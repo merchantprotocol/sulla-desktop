@@ -15,7 +15,7 @@
 
 import schedule from 'node-schedule';
 
-import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
+import { SCHEDULE_TRIGGER } from '../../../../packages/workflow-engine/src/definition.js';
 import Logging from '@pkg/utils/logging';
 import {
   WorkflowScheduleCronBuilder,
@@ -109,6 +109,7 @@ export class WorkflowSchedulerService {
     if (this.initialized) return;
 
     this.initialized = true;
+    const initialFilesStatus = await this.readFilesMountStatus();
     await this.refresh();
     if (this.containerOwned) {
       try {
@@ -123,7 +124,7 @@ export class WorkflowSchedulerService {
     } else {
       await this.catchUpMissedFires();
     }
-    await this.bindFilesMountReadyCatchUp();
+    await this.bindFilesMountReadyCatchUp(initialFilesStatus);
     this.recoveryMonitor = setInterval(() => void this.takeContainerOwnershipIfHealthy(), 5_000);
     this.recoveryMonitor.unref();
   }
@@ -158,11 +159,21 @@ export class WorkflowSchedulerService {
     }
   }
 
-  private async bindFilesMountReadyCatchUp(): Promise<void> {
+  private async readFilesMountStatus(): Promise<{ ready: boolean; generation?: number }> {
+    try {
+      const { getSullaFilesMountManager } = await import('@pkg/main/sullaFilesMountManager');
+      const status = getSullaFilesMountManager().status();
+      return { ready: status.ready === true, generation: status.generation };
+    } catch {
+      return { ready: false };
+    }
+  }
+
+  private async bindFilesMountReadyCatchUp(initialStatus: { ready: boolean; generation?: number }): Promise<void> {
     try {
       const { getSullaFilesMountManager } = await import('@pkg/main/sullaFilesMountManager');
       const mountManager = getSullaFilesMountManager();
-      let wasReady = false;
+      let wasReady = initialStatus.ready;
       const onChanged = (status: { ready: boolean }): void => {
         if (!status.ready) {
           wasReady = false;
@@ -175,7 +186,11 @@ export class WorkflowSchedulerService {
 
       mountManager.on('changed', onChanged);
       this.filesMountChangeCleanup = () => mountManager.off('changed', onChanged);
-      onChanged(mountManager.status());
+      const currentStatus = mountManager.status();
+      if (initialStatus.ready && currentStatus.ready && currentStatus.generation !== initialStatus.generation) {
+        wasReady = false;
+      }
+      onChanged(currentStatus);
     } catch (error) {
       console.warn('[WorkflowSchedulerService] Could not attach Files-ready schedule recovery:', error);
     }

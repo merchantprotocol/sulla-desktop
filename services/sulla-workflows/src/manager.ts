@@ -404,6 +404,8 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
           if (workflowUsesFilesMount && config.filesGuestMount && filesReadinessFailure) {
             results.push({
               workflowId: workflow.id,
+              workflowName: workflow.name,
+              nodeId: node.id,
               expectedAt: previous.toISOString(),
               status: 'deferred',
               reason: filesReadinessFailure,
