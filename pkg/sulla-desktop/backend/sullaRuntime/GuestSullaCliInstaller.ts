@@ -63,8 +63,11 @@ export class GuestSullaCliInstaller {
       timer = setTimeout(() => reject(new Error(`timed out after ${ this.timeoutMs }ms`)), this.timeoutMs);
     });
 
+    const installPromise = this.install();
+    installPromise.catch(() => undefined);
+
     try {
-      await Promise.race([this.install(), timeout]);
+      await Promise.race([installPromise, timeout]);
       this.logger.log(`[sulla-runtime] installed ${ this.targetPath }`);
 
       return true;

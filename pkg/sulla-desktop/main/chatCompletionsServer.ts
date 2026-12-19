@@ -1720,12 +1720,13 @@ export class ChatCompletionsServer {
 
         const workflowRunnerCredential = req.header('X-Sulla-Workflow-Runner-Credential');
         const workflowExecutionId = executionContext?.workflow_execution_id;
-        const isWorkflowRunCapability = !!executionContext && typeof workflowExecutionId === 'string' &&
-          executionContext.iss === 'sulla-workflow-manager' &&
+        const isWorkflowCapability = executionContext?.iss === 'sulla-workflow-manager';
+        const isWorkflowRunCapability = isWorkflowCapability && typeof workflowExecutionId === 'string' &&
           executionContext.agent_id === `workflow:${ workflowExecutionId }` &&
           req.header('X-Sulla-Workflow-Execution') === workflowExecutionId;
-        const isWorkflowVmExec = isWorkflowRunCapability && canonicalCategory === 'meta' && toolName === 'exec' && params.target === 'vm';
-        if (workflowRunnerCredential !== undefined || isWorkflowVmExec) {
+        const isWorkflowExec = isWorkflowCapability && canonicalCategory === 'meta' && toolName === 'exec';
+        const isWorkflowVmExec = isWorkflowRunCapability && isWorkflowExec && params.target === 'vm';
+        if (workflowRunnerCredential !== undefined || isWorkflowExec) {
           const bindWorkflowRunnerCredential = (tool as { bindWorkflowRunnerCredential?: (credential: string) => void }).bindWorkflowRunnerCredential;
           if (!isWorkflowVmExec || !/^[A-Za-z0-9_-]{43}$/.test(workflowRunnerCredential ?? '') || typeof bindWorkflowRunnerCredential !== 'function') {
             return res.status(403).json({ success: false, error: 'Workflow runner credential is not valid for this VM exec call' });

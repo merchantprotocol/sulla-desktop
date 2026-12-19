@@ -110,18 +110,16 @@ tool_api_curl() {
     [ "${#_workflow_token}" -eq 43 ] || { printf '%s\n' 'Invalid workflow run credential.' >&2; return 77; }
     case "$_manager_url" in
       http://127.0.0.1:*)
-        _manager_port="${_manager_url##*:}"
-        case "$_manager_port" in ''|*[!0-9]*) printf '%s\n' 'Workflow manager URL must use loopback and a numeric port.' >&2; return 77 ;; esac
+        _manager_port="${_manager_url#http://127.0.0.1:}"
+        case "$_manager_port" in ''|0*|*[!0-9]*|??????*) printf '%s\n' 'Workflow manager URL must use loopback and a numeric port.' >&2; return 77 ;; esac
+        [ "$_manager_port" -le 65535 ] || { printf '%s\n' 'Workflow manager URL must use loopback and a numeric port.' >&2; return 77; }
         ;;
       *) printf '%s\n' 'Workflow manager URL must use loopback HTTP.' >&2; return 77 ;;
     esac
     # Send the bearer through a pipe, never argv, environment or a file.
     if [ "$BODY_FROM_STDIN" = 1 ]; then
-      exec 4<&0
-      printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header @- "$@" "${_manager_url}${_path}"
-      _curl_status=$?
-      exec 4<&-
-      return "$_curl_status"
+      { printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header @/dev/fd/3 "$@" "${_manager_url}${_path}" 3<&0 <&4 4<&-; } 4<&0
+      return $?
     fi
     printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header @- "$@" "${_manager_url}${_path}"
     return $?
@@ -247,7 +245,6 @@ else
   elif [ -n "$BODY_FROM_STDIN" ]; then
     DATA_FLAG="--data-binary"
     DATA_ARG='@-'
-    if [ "$WORKFLOW_RUN" = 1 ]; then DATA_ARG='@/dev/fd/4'; fi
   else
     DATA_ARG="$BODY"
   fi

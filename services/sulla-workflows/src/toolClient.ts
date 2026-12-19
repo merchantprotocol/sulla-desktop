@@ -5,6 +5,8 @@
 
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { fetch as undiciFetch } from 'undici';
+
 import { config } from './config.js';
 import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
 import { WorkflowVmExecTransport } from './WorkflowVmExecTransport.js';
@@ -27,7 +29,7 @@ function unwrap(value: any): any {
 export class WorkflowToolClient {
   constructor(
     private readonly token: string,
-    private readonly request: typeof fetch = fetch,
+    private readonly request: typeof fetch = undiciFetch as unknown as typeof fetch,
     private readonly vmExecTransport: WorkflowVmExecTransport = new WorkflowVmExecTransport(),
   ) {}
 

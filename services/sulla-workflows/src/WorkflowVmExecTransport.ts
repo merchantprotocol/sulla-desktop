@@ -50,7 +50,7 @@ export class WorkflowVmExecTransport {
     // legacy native exec already uses Desktop's guest shell (runInGuest: true).
     // Make that same effective target explicit for its scoped credential and
     // transport budget; do not override an explicitly supplied target.
-    const legacyGuestExec = isNativeExec && !Object.hasOwn(args, 'target');
+    const legacyGuestExec = isNativeExec && (args.target === undefined || args.target === null);
     const isVmExec = isNativeExec && (args.target === 'vm' || legacyGuestExec);
     if (!isVmExec) return { isVmExec: false, forwardedInput: input };
 
