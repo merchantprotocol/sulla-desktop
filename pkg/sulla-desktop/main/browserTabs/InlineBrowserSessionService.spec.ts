@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({}) } }));
-vi.mock('@pkg/window', () => ({ getWindow: () => null }));
+vi.mock('@pkg/window', () => ({ getWindow: () => null, openUrlInApp: vi.fn() }));
 vi.mock('@pkg/window/internalTabViewManager', () => ({ InternalTabViewManager: { getInstance: () => ({ chatTabHosts: () => [], resolveOwner: () => null }) } }));
 vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { requestQuestion: vi.fn() } }));
 vi.mock('./GuestBridge', () => ({ GuestBridge: class {} }));
@@ -64,12 +64,14 @@ const caller = (overrides: Partial<ConstructorParameters<typeof TabCaller>[2]> =
 describe('InlineBrowserSessionService', () => {
   let views: InlineSessionHarness;
   let decisions: { requestQuestion: ReturnType<typeof vi.fn>; dismiss: ReturnType<typeof vi.fn>; subscribe: ReturnType<typeof vi.fn> };
+  let openUrlTab: ReturnType<typeof vi.fn>;
   let service: InlineBrowserSessionService;
   let decisionListeners: Array<(decision: any) => void>;
   let jobListener: ((job: { jobId: string; status: string; tasks: Array<{ status?: string; finishedAt?: number; returnedAt?: number } | null> }) => void) | undefined;
 
   beforeEach(() => {
     views = new InlineSessionHarness();
+    openUrlTab = vi.fn();
     decisionListeners = [];
     jobListener = undefined;
     decisions = {
@@ -78,7 +80,7 @@ describe('InlineBrowserSessionService', () => {
       subscribe: vi.fn((listener: (decision: any) => void) => { decisionListeners.push(listener); return () => undefined }),
     };
     const lifecycle = { subscribe: vi.fn((listener: (job: { jobId: string; status: string; tasks: Array<{ status?: string; finishedAt?: number; returnedAt?: number } | null> }) => void) => { jobListener = listener; return () => undefined }) };
-    service = new InlineBrowserSessionService(views, decisions as any, () => 100, () => `id-${ Math.random() }`, lifecycle);
+    service = new InlineBrowserSessionService(views, decisions as any, () => 100, () => `id-${ Math.random() }`, lifecycle, openUrlTab);
   });
 
   afterEach(() => service.dispose());
@@ -345,5 +347,20 @@ describe('InlineBrowserSessionService', () => {
     webContents.emit('did-finish-load');
 
     expect(service.snapshot(opened.snapshot.sessionId)).toMatchObject({ status: 'error', errorMessage: 'ERR_NAME_NOT_RESOLVED (-105)' });
+  });
+
+  it('opens the current inline page in the owner window tab strip and supports reopening', async() => {
+    // risk: TabRegistry.open(origin:'user') creates a hidden view that mirrorMainTabs ignores, so "Open in tab" opens nothing.
+    const opened = await service.openOrNavigate({ caller: caller(), assetId: 'sign-in', url: 'https://bragduel.com/api/auth/get-session' });
+
+    const first = await service.openInTab(opened.snapshot.sessionId);
+    expect(first?.tabId).toMatch(/^inline_tab_/);
+    expect(openUrlTab).toHaveBeenCalledWith('https://bragduel.com/api/auth/get-session', views.currentOwner);
+    expect(service.snapshot(opened.snapshot.sessionId)?.placement).toBe('tab');
+
+    await service.openOrNavigate({ caller: caller(), assetId: 'sign-in', url: 'https://bragduel.com/login' });
+    const second = await service.openInTab(opened.snapshot.sessionId);
+    expect(second?.tabId).toMatch(/^inline_tab_/);
+    expect(openUrlTab).toHaveBeenLastCalledWith('https://bragduel.com/login', views.currentOwner);
   });
 });
