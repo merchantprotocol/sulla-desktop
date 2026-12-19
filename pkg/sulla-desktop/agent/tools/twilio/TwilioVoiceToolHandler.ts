@@ -19,16 +19,11 @@ import {
 
 const VOICE_BRIDGE_UNAVAILABLE_MESSAGE = 'Twilio live voice bridge is not initialized on this Desktop instance.';
 const INTERACTIVE_MAKE_CALL_CONFLICT_MESSAGE = 'make_call with mode="interactive" cannot be combined with url, twiml, or applicationSid.';
-const VOICE_POLICY_IMMUTABLE_MESSAGE = 'Voice caller allow-list and forwarding settings are configured owner-only in Integrations -> Twilio and cannot be overridden via tool arguments.';
+const VOICE_POLICY_IMMUTABLE_MESSAGE = 'Voice forwarding settings are configured owner-only in Integrations -> Twilio and cannot be overridden via tool arguments.';
 const E164_PATTERN = /^\+[1-9]\d{6,14}$/;
 const MAX_CALL_TIMEOUT_SECONDS = 600;
 
 const FORBIDDEN_VOICE_POLICY_OVERRIDE_KEYS = Object.freeze([
-  'allowedCallerE164',
-  'allowedCallersE164',
-  'allowedCallers',
-  'voiceAllowedCallers',
-  'voice_allowed_callers',
   'forwardToE164',
   'voiceForwardTo',
   'voice_forward_to',
@@ -386,7 +381,10 @@ export class TwilioVoiceToolHandler {
   ): TwilioVoiceBridgePortCallStartOptions {
     this.assertNoPolicyOverrides(input);
     const to = this.optionalString(input.to, 'to');
-    if (to !== undefined && !E164_PATTERN.test(to)) {
+    if (to === undefined) {
+      throw new TwilioError(400, 'Twilio to is required and must be a valid E.164 phone number.');
+    }
+    if (!E164_PATTERN.test(to)) {
       throw new TwilioError(400, 'Twilio to must be a valid E.164 phone number.');
     }
     const from = this.optionalString(input.from, 'from');
@@ -401,7 +399,7 @@ export class TwilioVoiceToolHandler {
     const statusCallback = this.optionalString(input.statusCallback, 'statusCallback');
 
     return {
-      ...(to !== undefined ? { to } : {}),
+      to,
       ...(from !== undefined ? { from } : {}),
       ...(accountId !== undefined ? { accountId } : {}),
       ...(threadId !== undefined ? { threadId } : {}),
