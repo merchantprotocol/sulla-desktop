@@ -709,6 +709,14 @@ Electron.app.whenReady().then(async() => {
       console.warn('[Sulla] Failed to start secrets server:', err);
     }
 
+    // Register the live Twilio voice bridge service (stays idle until explicitly started).
+    try {
+      const { TwilioVoiceBridgeBootstrap } = await import('@pkg/main/voice/twilio/bridge');
+      TwilioVoiceBridgeBootstrap.install();
+    } catch (err) {
+      console.warn('[Sulla] Failed to install Twilio voice bridge:', err);
+    }
+
     // Install secrets are machine credentials, not wizard input. Generate them
     // before boot so the VM and managed services can start alongside onboarding.
     await ensureFirstLaunchInstallSecrets();
@@ -1421,6 +1429,16 @@ Electron.app.on('before-quit', async(event) => {
     await withTimeout('previewShares.closeAll', phaseTimeout(3_000, 2_000), previewShares.closeAll());
   } catch (err) {
     console.error('[Shutdown] Preview share shutdown error:', err);
+  }
+
+  // Restore armed Twilio voice webhooks and stop any dedicated live-voice tunnel
+  // BEFORE the secrets server and Vault shut down so credentials remain available.
+  try {
+    const { TwilioVoiceShutdownRegistry } = await import('@pkg/main/voice/twilio/lifecycle');
+
+    await withTimeout('twilioVoiceBridge.shutdownAll', phaseTimeout(6_000, 4_000), TwilioVoiceShutdownRegistry.shutdownAll(6_000));
+  } catch (err) {
+    console.error('[Shutdown] Twilio voice bridge shutdown error:', err);
   }
 
   // Shut down threat-proxy host-side refresh timer. The proxy container lives
