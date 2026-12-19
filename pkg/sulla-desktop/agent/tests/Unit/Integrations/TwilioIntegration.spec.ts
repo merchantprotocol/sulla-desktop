@@ -1159,7 +1159,14 @@ describe('Twilio Integrations Settings catalog and integration.yaml manifest', (
     expect(allowedCallersRe.test('5550100100')).toBe(false);
 
     const forwardToRe = new RegExp(byKey.get('voice_forward_to')!.validation!.pattern!);
-    expect(forwardToRe.test('+15550100100')).toBe(true);
-    expect(forwardToRe.test('5550100100')).toBe(false);
+    const catalogForwardToRe = new RegExp(catalogProp('voice_forward_to')!.validation!.pattern!);
+    for (const re of [forwardToRe, catalogForwardToRe]) {
+      expect(re.test('+15550100100')).toBe(true);
+      expect(re.test(' +15550100100 ')).toBe(true);
+      expect(re.test('\t+15550100100\n')).toBe(true);
+      expect(re.test('5550100100')).toBe(false);
+      expect(re.test(' 5550100100 ')).toBe(false);
+      expect(re.test('+15550100100,+15550100101')).toBe(false);
+    }
   });
 });

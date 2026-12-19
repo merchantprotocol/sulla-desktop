@@ -2018,4 +2018,237 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
       .rejects.toThrow(/account/i);
     expect(makeCallInputs).toHaveLength(0);
   });
+
+  // ── Epic F Option B Opus Review Fixes (SF-1, SF-2, SF-3) ───────────────────
+  // Story: If armVoiceWebhook throws mid-arm after Step 1 mutated voiceFallbackUrl, startBridge rolls back by invoking restoreNumberWebhook to restore pre-existing webhooks cleanly
+  // Asked: 2026-12-18 · Source: Epic F Option B Opus Review Fix SF-1 (PR #4310)
+  // Catches: leaving a partially mutated voiceFallbackUrl stranded on the Twilio number when Step 2 (arming voiceUrl) throws during startBridge
+  it('SF-1: rolls back via restoreNumberWebhook when armVoiceWebhook throws mid-arm after Step 1 mutated voiceFallbackUrl', async () => {
+    const tunnel = createFakeTunnelFactory();
+    const stopHttpServer = vi.fn(async () => undefined);
+    const fakeHttpServer: TwilioVoiceHttpServerPort = {
+      start: vi.fn(async () => ({ host: '127.0.0.1', port: 43_216 })),
+      stop: stopHttpServer,
+      setCanonicalPublicOrigin: vi.fn(),
+      getCanonicalPublicHost: () => 'synthetic-bridge-loopback.trycloudflare.com',
+      getInboundWebhookUrl: () => `${ PUBLIC_ORIGIN }/twilio/voice/inbound/tok-sf1`,
+      getOutboundWebhookUrl: nonce => `${ PUBLIC_ORIGIN }/twilio/voice/outbound/tok-sf1/${ nonce }`,
+      isRunning: () => true,
+    };
+
+    const updateCalls: Array<{ input: Record<string, unknown>; caller: unknown }> = [];
+    let updateAttempt = 0;
+    const { api } = createMockTwilioApi({
+      getConfig: vi.fn(async () => ({
+        activeAccountId: 'acme',
+        accounts: [{
+          accountId: 'acme',
+          active: true,
+          connected: true,
+          usable: true,
+          account_sid: ACCOUNT_SID,
+          default_from_number: BUSINESS_NUMBER,
+          voice_allowed_callers: [ALLOWED_CALLER],
+        }],
+      })),
+      listNumbers: vi.fn(async () => ({
+        incoming_phone_numbers: [{
+          sid: PHONE_SID,
+          account_sid: ACCOUNT_SID,
+          phone_number: BUSINESS_NUMBER,
+          voice_url: 'https://pbx.example.test/ivr',
+          voice_method: 'GET',
+          voice_fallback_url: '',
+        }],
+      })),
+      updateNumber: vi.fn(async (input, caller) => {
+        updateAttempt += 1;
+        updateCalls.push({ input: { ...input }, caller });
+        if (updateAttempt === 1) {
+          // Step 1 succeeds: temporarily sets voiceFallbackUrl to pre-existing voiceUrl.
+          return {
+            sid: input.phoneNumberSid,
+            voice_url: 'https://pbx.example.test/ivr',
+            voice_fallback_url: input.voiceFallbackUrl,
+          };
+        }
+        if (updateAttempt === 2) {
+          // Step 2 fails mid-arm while pointing voiceUrl at the live tunnel!
+          throw new Error('Twilio 500 mid-arm failure');
+        }
+        // Step 3: rollback restoreNumberWebhook restores pre-existing voiceUrl and clears voiceFallbackUrl.
+        return {
+          sid: input.phoneNumberSid,
+          voice_url: input.voiceUrl ?? '',
+          voice_fallback_url: input.voiceFallbackUrl ?? '',
+        };
+      }),
+    });
+
+    const service = new TwilioVoiceBridgeService({
+      twilioApi: api,
+      runtimeFactory: { createSessionRuntime: vi.fn() },
+      createTunnelSupervisor: tunnel.createTunnel,
+      createHttpServer: () => fakeHttpServer,
+    });
+    activeServices.push(service);
+
+    await expect(service.startBridge({}, { id: 'session-caller' }))
+      .rejects.toThrow(/Failed to arm voiceUrl/);
+
+    // Verify exact 3-call sequence: Step 1 (mutate fallback) -> Step 2 (failed arm) -> Step 3 (catch rollback restore).
+    expect(updateCalls).toHaveLength(3);
+    expect(updateCalls[0].input).toMatchObject({
+      phoneNumberSid: PHONE_SID,
+      voiceFallbackUrl: 'https://pbx.example.test/ivr',
+      voiceFallbackMethod: 'GET',
+    });
+    expect(updateCalls[1].input).toMatchObject({
+      phoneNumberSid: PHONE_SID,
+      voiceUrl: `${ PUBLIC_ORIGIN }/twilio/voice/inbound/tok-sf1`,
+      voiceMethod: 'POST',
+    });
+    expect(updateCalls[2].input).toMatchObject({
+      phoneNumberSid: PHONE_SID,
+      voiceUrl: 'https://pbx.example.test/ivr',
+      voiceMethod: 'GET',
+      voiceFallbackUrl: '',
+      voiceFallbackMethod: 'POST',
+    });
+    expect(service.getStatus().running).toBe(false);
+    expect(stopHttpServer).toHaveBeenCalledTimes(1);
+    expect(tunnel.getStops()).toBe(1);
+  });
+
+  // Story: When multiple Twilio accounts exist with no explicit accountId, activeAccountId, or active: true flag, startBridge and startVoiceCall fail closed with HTTP 400
+  // Asked: 2026-12-18 · Source: Epic F Option B Opus Review Fix SF-2 (PR #4310)
+  // Catches: silently selecting accounts[0] or the first usable account and modifying/dialing the wrong Twilio workspace
+  it('SF-2: fails closed with HTTP 400 in startBridge and startVoiceCall when multiple Twilio accounts exist without accountId, activeAccountId, or active: true', async () => {
+    const tunnel = createFakeTunnelFactory();
+    const fakeHttpServer: TwilioVoiceHttpServerPort = {
+      start: vi.fn(async () => ({ host: '127.0.0.1', port: 43_217 })),
+      stop: vi.fn(async () => undefined),
+      setCanonicalPublicOrigin: vi.fn(),
+      getCanonicalPublicHost: () => 'synthetic-bridge-loopback.trycloudflare.com',
+      getInboundWebhookUrl: () => `${ PUBLIC_ORIGIN }/twilio/voice/inbound/tok-sf2`,
+      getOutboundWebhookUrl: nonce => `${ PUBLIC_ORIGIN }/twilio/voice/outbound/tok-sf2/${ nonce }`,
+      isRunning: () => true,
+    };
+
+    const { api, updateCalls, makeCallInputs } = createMockTwilioApi({
+      getConfig: vi.fn(async () => ({
+        activeAccountId: undefined,
+        accounts: [
+          {
+            accountId: 'workspace-a',
+            active: false,
+            connected: true,
+            usable: true,
+            account_sid: ACCOUNT_SID,
+            default_from_number: BUSINESS_NUMBER,
+            voice_allowed_callers: [ALLOWED_CALLER],
+          },
+          {
+            accountId: 'workspace-b',
+            active: false,
+            connected: true,
+            usable: true,
+            account_sid: 'AC22222222222222222222222222222222',
+            default_from_number: '+15550100201',
+            voice_allowed_callers: [ALLOWED_CALLER_2],
+          },
+        ],
+      })),
+    });
+
+    const service = new TwilioVoiceBridgeService({
+      twilioApi: api,
+      runtimeFactory: { createSessionRuntime: vi.fn() },
+      createRestoreCaller: vi.fn(async () => ({ id: 'restore' })),
+      createTunnelSupervisor: tunnel.createTunnel,
+      createHttpServer: () => fakeHttpServer,
+    });
+    activeServices.push(service);
+
+    await expect(service.startBridge({}, { id: 'c' }))
+      .rejects.toMatchObject({ statusCode: 400 });
+    await expect(service.startVoiceCall({ to: ALLOWED_CALLER }, { id: 'c' }))
+      .rejects.toMatchObject({ statusCode: 400 });
+    expect(tunnel.getStarts()).toBe(0);
+    expect(updateCalls).toHaveLength(0);
+    expect(makeCallInputs).toHaveLength(0);
+
+    // Explicit accountId still succeeds cleanly when multiple accounts exist.
+    const started = await service.startBridge({ accountId: 'workspace-a' }, { id: 'c' });
+    expect(started.running).toBe(true);
+    expect(started.accountId).toBe('workspace-a');
+    await service.stopBridge('done-sf2');
+  });
+
+  // Story: startBridge fails closed with HTTP 400 when Vault voice_allowed_callers exceeds 25 entries or contains empty comma segments
+  // Asked: 2026-12-18 · Source: Epic F Option B Opus Review Fix SF-3 (PR #4310)
+  // Catches: TwilioVoiceBridgeService silently ignoring empty comma segments or accepting >25 callers out of parity with TwilioCredentialFormat
+  it('SF-3: fails closed with HTTP 400 on >25 voice_allowed_callers or empty comma segments without echoing phone numbers', async () => {
+    const tunnel = createFakeTunnelFactory();
+    const fakeHttpServer: TwilioVoiceHttpServerPort = {
+      start: vi.fn(async () => ({ host: '127.0.0.1', port: 43_218 })),
+      stop: vi.fn(async () => undefined),
+      setCanonicalPublicOrigin: vi.fn(),
+      getCanonicalPublicHost: () => 'synthetic-bridge-loopback.trycloudflare.com',
+      getInboundWebhookUrl: () => `${ PUBLIC_ORIGIN }/twilio/voice/inbound/tok-sf3`,
+      getOutboundWebhookUrl: nonce => `${ PUBLIC_ORIGIN }/twilio/voice/outbound/tok-sf3/${ nonce }`,
+      isRunning: () => true,
+    };
+
+    const twentySixCallers = Array.from(
+      { length: 26 },
+      (_, idx) => `+15550100${ String(idx + 1).padStart(3, '0') }`,
+    );
+
+    const invalidCases: Array<{ label: string; value: string | string[] }> = [
+      { label: '26-callers-array', value: twentySixCallers },
+      { label: '26-callers-csv', value: twentySixCallers.join(',') },
+      { label: 'double-comma-segment', value: '+15550100100,,+15550100101' },
+      { label: 'trailing-comma', value: '+15550100100,' },
+      { label: 'leading-comma', value: ',+15550100100' },
+      { label: 'empty-array-entry', value: ['+15550100100', '   '] },
+    ];
+
+    for (const testCase of invalidCases) {
+      const { api } = createMockTwilioApi({
+        getConfig: vi.fn(async () => ({
+          activeAccountId: 'acme',
+          accounts: [{
+            accountId: 'acme',
+            active: true,
+            connected: true,
+            usable: true,
+            account_sid: ACCOUNT_SID,
+            default_from_number: BUSINESS_NUMBER,
+            voice_allowed_callers: testCase.value as never,
+          }],
+        })),
+      });
+
+      const service = new TwilioVoiceBridgeService({
+        twilioApi: api,
+        runtimeFactory: { createSessionRuntime: vi.fn() },
+        createTunnelSupervisor: tunnel.createTunnel,
+        createHttpServer: () => fakeHttpServer,
+      });
+      activeServices.push(service);
+
+      let caught: (Error & { statusCode?: number }) | undefined;
+      try {
+        await service.startBridge({}, { id: 'c' });
+      } catch (err) {
+        caught = err as Error & { statusCode?: number };
+      }
+      expect(caught?.statusCode, testCase.label).toBe(400);
+      expect(caught?.message, `${ testCase.label } redaction`).not.toContain('+15550100100');
+      expect(caught?.message, `${ testCase.label } redaction`).not.toContain('+15550100001');
+    }
+
+    expect(tunnel.getStarts()).toBe(0);
+  });
 });

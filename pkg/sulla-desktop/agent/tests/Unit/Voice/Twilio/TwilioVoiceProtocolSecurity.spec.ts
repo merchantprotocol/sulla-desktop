@@ -193,6 +193,8 @@ describe('Epic F Story 1 & 7 — TwilioVoiceTwimlBuilder', () => {
       '<?xml version="1.0" encoding="UTF-8"?><Response><Redirect method="POST">https://pbx.example.test/ivr</Redirect></Response>',
     );
     expect(() => builder.buildRedirect('https://stale.trycloudflare.com/ivr')).toThrow(/tunnel|webhook/i);
+    expect(() => builder.buildRedirect('https://abc.trycloudflare.com./hook')).toThrow(/tunnel|webhook/i);
+    expect(() => builder.buildRedirect('https://trycloudflare.com./hook')).toThrow(/tunnel|webhook/i);
     expect(() => builder.buildRedirect('https://pbx.example.test/twilio/voice/inbound/tok')).toThrow(/tunnel|webhook/i);
     expect(() => builder.buildRedirect('ftp://pbx.example.test/ivr')).toThrow(/http:|https:/);
 
@@ -253,6 +255,20 @@ describe('Epic F Story 1 & 7 — TwilioVoiceSecurityGuard', () => {
       phoneNumberE164: BUSINESS_NUMBER,
       allowedCallersE164: [ALLOWED_CALLER],
       preservedVoiceUrl: 'https://stale.trycloudflare.com/voice',
+      signatureVerifier: verifier,
+    })).toThrow(/tunnel|webhook/i);
+    expect(() => new TwilioVoiceSecurityGuard({
+      accountSid: ACCOUNT_SID,
+      phoneNumberE164: BUSINESS_NUMBER,
+      allowedCallersE164: [ALLOWED_CALLER],
+      preservedVoiceUrl: 'https://abc.trycloudflare.com./hook',
+      signatureVerifier: verifier,
+    })).toThrow(/tunnel|webhook/i);
+    expect(() => new TwilioVoiceSecurityGuard({
+      accountSid: ACCOUNT_SID,
+      phoneNumberE164: BUSINESS_NUMBER,
+      allowedCallersE164: [ALLOWED_CALLER],
+      preservedVoiceUrl: 'https://trycloudflare.com./hook',
       signatureVerifier: verifier,
     })).toThrow(/tunnel|webhook/i);
 

@@ -465,6 +465,66 @@ describe('Epic F Story 2 & 8a — TwilioNumberWebhookGuard', () => {
     expect(caughtMessage).toContain('Failed to arm voiceUrl');
     expect(caughtMessage).not.toContain('secretPathToken9876543210');
   });
+
+  // Story: Trailing FQDN dots on trycloudflare.com URLs are classified as tunnel URLs (rejected for fallback and treated as stale) and Case B3 arming immediately clears stale tunnel voiceFallbackUrl to ""
+  // Asked: 2026-12-18 · Source: Epic F Option B Opus Review Fix SF-4 (PR #4310)
+  // Catches: trailing-dot FQDN bypass (`https://abc.trycloudflare.com./hook`) evading tunnel detection, or Case B3 leaving a dead tunnel URL in voiceFallbackUrl until bridge stop
+  it('SF-4: classifies trailing-dot trycloudflare FQDN URLs as tunnel URLs and clears voiceFallbackUrl="" during Case B3 arming', async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const api: TwilioNumberApiAdapter = {
+      listNumbers: vi.fn(async () => ({
+        incoming_phone_numbers: [{
+          sid: PHONE_SID,
+          account_sid: ACCOUNT_SID,
+          phone_number: BUSINESS_NUMBER,
+          voice_url: 'https://abc.trycloudflare.com./hook',
+          voice_fallback_url: 'https://abc.trycloudflare.com./fallback',
+        }],
+      })),
+      updateNumber: vi.fn(async (input) => {
+        updates.push({ ...input });
+        return {
+          sid: input.phoneNumberSid,
+          voice_url: input.voiceUrl ?? '',
+          voice_fallback_url: input.voiceFallbackUrl ?? '',
+        };
+      }),
+    };
+
+    // Trailing-dot trycloudflare URLs are rejected as canonicalForwardUrl.
+    expect(() => new TwilioNumberWebhookGuard({
+      twilioApi: api,
+      canonicalForwardUrl: 'https://abc.trycloudflare.com./hook',
+    })).toThrow(/trycloudflare/);
+    expect(() => new TwilioNumberWebhookGuard({
+      twilioApi: api,
+      canonicalForwardUrl: 'https://trycloudflare.com./hook',
+    })).toThrow(/trycloudflare/);
+
+    // resolvePhoneNumberSid classifies trailing-dot trycloudflare voice_url and voice_fallback_url as stale tunnel URLs.
+    const guard = new TwilioNumberWebhookGuard({ twilioApi: api });
+    const resolved = await guard.resolvePhoneNumberSid({ phoneNumberE164: BUSINESS_NUMBER, caller: {} });
+    expect(resolved.existingWebhook.hadStaleTunnelVoiceUrl).toBe(true);
+    expect(resolved.existingWebhook.hadStaleTunnelFallbackUrl).toBe(true);
+    expect(resolved.existingWebhook.nonTunnelVoiceUrl).toBeUndefined();
+    expect(resolved.existingWebhook.nonTunnelVoiceFallbackUrl).toBeUndefined();
+
+    // Case B3 arming immediately clears stale tunnel voiceFallbackUrl to '' instead of leaving it armed.
+    const armed = await guard.armVoiceWebhook({
+      phoneNumberSid: PHONE_SID,
+      liveInboundWebhookUrl: LIVE_INBOUND_URL,
+      caller: {},
+    });
+    expect(armed).toEqual({ phoneNumberSid: PHONE_SID, voiceFallbackVerified: false });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toEqual({
+      accountId: undefined,
+      phoneNumberSid: PHONE_SID,
+      voiceUrl: LIVE_INBOUND_URL,
+      voiceMethod: 'POST',
+      voiceFallbackUrl: '',
+    });
+  });
 });
 
 describe('Epic F Story 2 — TwilioClient & manifests voiceFallbackUrl support', () => {

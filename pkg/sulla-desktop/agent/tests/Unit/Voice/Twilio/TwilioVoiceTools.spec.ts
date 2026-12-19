@@ -552,4 +552,64 @@ describe('Epic F Story 3 & 7b — TwilioWorker dispatch and Vault session fencin
       toolDecisionPort.register(savedDecisionPort);
     }
   });
+
+  // Story: Invoking TwilioWorker.call() through real manifest schemas with undeclared voice policy override keys (direct, JSON string, or nested input wrapper) fails closed with HTTP 403 and never invokes the voice bridge
+  // Asked: 2026-12-18 · Source: Epic F Option B Opus Review Fix MF-1 (PR #4310)
+  // Catches: BaseTool.parseInput() silently stripping undeclared policy override keys so TwilioVoiceToolHandler never sees them and proceeds to start the bridge or place a call
+  it('MF-1: rejects undeclared policy override keys with HTTP 403 through real TwilioWorker.call() for direct objects, JSON strings, and nested input wrappers', async () => {
+    const savedDecisionPort = toolDecisionPort.resolve();
+    toolDecisionPort.register({
+      request: () => Promise.reject(new Error('unexpected approval request')),
+      requiresApproval: () => Promise.resolve(false),
+    });
+
+    try {
+      const clientNamed = vi.fn();
+      const fakeClient = { named: clientNamed } as unknown as TwilioClient;
+      const { port, startCalls, callStartCalls } = makeFakeBridgePort();
+      const handler = new TwilioVoiceToolHandler(() => port);
+      const caller: TwilioCaller = { execution: makeValidExecutionContext() };
+
+      const forbiddenKeys = [
+        'allowedCallerE164',
+        'forwardToE164',
+        'voice_allowed_callers',
+        'voice_forward_to',
+      ] as const;
+
+      const targets: Array<{ toolName: string; baseInput: Record<string, unknown> }> = [
+        { toolName: 'twilio_start_voice_bridge', baseInput: {} },
+        { toolName: 'twilio_start_voice_call', baseInput: { to: ALLOWED_CALLER } },
+        { toolName: 'twilio_make_call', baseInput: { mode: 'interactive', to: ALLOWED_CALLER } },
+      ];
+
+      for (const { toolName, baseInput } of targets) {
+        const worker = makeTwilioWorker(toolName, fakeClient, handler, caller);
+        for (const key of forbiddenKeys) {
+          const payloadObj = { ...baseInput, [key]: '+15550100199' };
+          const shapes: Array<{ label: string; raw: unknown }> = [
+            { label: 'direct-object', raw: payloadObj },
+            { label: 'json-string', raw: JSON.stringify(payloadObj) },
+            { label: 'nested-input-object', raw: { input: payloadObj } },
+            { label: 'nested-input-json-string', raw: JSON.stringify({ input: payloadObj }) },
+          ];
+
+          for (const { label, raw } of shapes) {
+            const res = await worker.call(raw);
+            expect(res.success, `${ toolName } ${ key } (${ label })`).toBe(false);
+            expect((res as { status?: number }).status, `${ toolName } ${ key } (${ label }) status`).toBe(403);
+            expect(String(res.result ?? ''), `${ toolName } ${ key } (${ label }) redaction`).not.toContain('+15550100199');
+          }
+        }
+      }
+
+      expect(port.startBridge).not.toHaveBeenCalled();
+      expect(port.startVoiceCall).not.toHaveBeenCalled();
+      expect(startCalls).toHaveLength(0);
+      expect(callStartCalls).toHaveLength(0);
+      expect(clientNamed).not.toHaveBeenCalled();
+    } finally {
+      toolDecisionPort.register(savedDecisionPort);
+    }
+  });
 });
