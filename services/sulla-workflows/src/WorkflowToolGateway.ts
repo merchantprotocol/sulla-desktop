@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { fetch as undiciFetch } from 'undici';
+
 import { WorkflowRunCredentials } from './WorkflowRunCredentials.js';
 import { WorkflowVmExecTransport } from './WorkflowVmExecTransport.js';
 
@@ -10,7 +12,7 @@ export class WorkflowToolGateway {
   constructor(
     private readonly credentials: WorkflowRunCredentials,
     private readonly toolApiUrl: string,
-    private readonly request: typeof fetch = fetch,
+    private readonly request: typeof fetch = undiciFetch as unknown as typeof fetch,
     private readonly vmExecTransport: WorkflowVmExecTransport = new WorkflowVmExecTransport(),
   ) {}
 

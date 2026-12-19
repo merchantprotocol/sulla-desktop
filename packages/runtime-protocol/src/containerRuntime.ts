@@ -70,6 +70,7 @@ export class DockerRuntimeDriver implements ContainerRuntimeDriver {
           : undefined,
       }, response => {
         const chunks: Buffer[] = [];
+        response.on('error', reject);
         response.on('data', chunk => chunks.push(Buffer.from(chunk)));
         response.on('end', () => {
           const responseBody = Buffer.concat(chunks);
