@@ -43,6 +43,10 @@ describe('PendingDecisionRepository', () => {
     expect(sql).toContain('(j.tasks -> candidate.task_index)->>\'spawnMode\' AS "spawnMode"');
     expect(sql).toContain('j.parent_job_id AS "parentJobId"');
     expect(sql).toContain('ORDER BY j.created_at DESC, candidate.task_index ASC LIMIT 1');
+    expect(sql).toContain('COALESCE(candidate.visibility, j.visibility) AS visibility');
+    expect(sql).toContain(`COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE) AS "promotedToTab"`);
+    expect(sql).toContain(`(j.visibility = 'tab' OR candidate.visibility = 'tab' OR COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE)) AS visible`);
+    expect(sql).not.toContain('parent_job_detached');
     expect(sql).not.toMatch(/jsonb_array_elements\s*\(\s*j\.tasks/i);
     expect(params).toEqual(['child-thread']);
   });

@@ -10,6 +10,8 @@ import type { DecisionCardTarget } from './DecisionChatCard';
 export interface DecisionCardHop {
   /** True when the thread is shown to the human in its own tab. */
   visible:         boolean;
+  /** True when the job has been detached from its originating parent. */
+  detached?:       boolean;
   parentThreadId?: string | null;
   parentChannel?:  string | null;
 }
@@ -20,14 +22,17 @@ export interface DecisionCardHopReader {
 
 type ResolvableRecord = Pick<DecisionRecord, 'conversationId' | 'channel'>;
 
-/** Places task-originated decision cards in the immediate parent's thread, hidden or visible. */
+/** Places hidden task decision cards in their immediate parent's thread while keeping visible/detached tabs in their own tab. */
 export class DecisionCardTargetResolver {
   constructor(private readonly hops: DecisionCardHopReader) {}
 
   async resolve(record: ResolvableRecord): Promise<DecisionCardTarget> {
-    const parent = await this.hop(record.conversationId);
-    return parent?.parentThreadId
-      ? { threadId: parent.parentThreadId, channel: parent.parentChannel || record.channel }
+    const hop = await this.hop(record.conversationId);
+    if (!hop || hop.visible || hop.detached) {
+      return { threadId: record.conversationId, channel: record.channel };
+    }
+    return hop.parentThreadId
+      ? { threadId: hop.parentThreadId, channel: hop.parentChannel || record.channel }
       : { threadId: record.conversationId, channel: record.channel };
   }
 

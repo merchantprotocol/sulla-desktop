@@ -26,6 +26,7 @@ import { getWindow, openUrlInApp, windowMapping } from '@pkg/window';
 import { buildContextMenuInjection } from '@pkg/window/browserContextMenu';
 import { BrowserLoginVault } from '@pkg/window/browserLoginVault';
 import { WindowOverlayLayers } from '@pkg/window/WindowOverlayLayers';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 const console = Logging.sulla;
 const perf = Logging.perf;
@@ -146,6 +147,8 @@ export class BrowserTabViewManager {
   getOwnerWindow(tabId: string): Electron.BrowserWindow | null { return this.ownerFor(tabId) }
 
   private windowForSender(sender: Electron.WebContents): Electron.BrowserWindow | null {
+    const tabOwner = InternalTabViewManager.getInstance().resolveOwner(sender);
+    if (tabOwner) return tabOwner;
     try { return Electron.BrowserWindow.fromWebContents(sender) ?? null } catch { return null }
   }
   /**
@@ -783,9 +786,13 @@ export class BrowserTabViewManager {
    * Returns true when the renderer may refocus its field.
    */
   reclaimChromeFocus(mainWebContents: Electron.WebContents, recentInputMs = 1_500): boolean {
+    if (!mainWebContents || mainWebContents.isDestroyed()) return false;
+    if (InternalTabViewManager.getInstance().isHiddenHost(mainWebContents)) return false;
     const mainWindow = this.windowForSender(mainWebContents);
     if (!mainWindow || mainWindow.isDestroyed()) return false;
     if (!mainWindow.isFocused()) return false;
+    if (mainWindow.webContents && mainWindow.webContents !== mainWebContents && mainWindow.webContents.isFocused()) return false;
+    if (InternalTabViewManager.getInstance().hasOtherFocusedVisibleHost(mainWebContents, mainWindow)) return false;
     if (Date.now() - this.lastPageUserInputAt < recentInputMs) return false;
     if (!mainWebContents.isFocused()) mainWebContents.focus();
 

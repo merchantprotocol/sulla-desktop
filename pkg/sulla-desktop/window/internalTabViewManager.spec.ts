@@ -672,6 +672,83 @@ it('refuses hidden-tab release for a draft or IPC activity but allows a truly id
   expect(instance.canReleaseHiddenTab('draft-chat')).toBe(true);
 });
 
+it('reports isHiddenHost true for hidden, crashed, releasing, or transferring tab hosts and false for visible or unknown senders', () => {
+  // risk: focus-guard reclaim — a hidden/crashed/releasing/transferring InternalTabView must never steal focus back from the active tab.
+  const owner = ownerWindow(901);
+  const instance = manager() as any;
+  instance.activate(owner, 'chat-tab', 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode: 'chat' });
+  const tab = instance.tabs.get('chat-tab');
+  const sender = tab.view.webContents;
+  const unregistered = { isDestroyed: () => false } as unknown as Electron.WebContents;
+
+  expect(instance.isHiddenHost(sender)).toBe(false);
+  expect(instance.isHiddenHost(unregistered)).toBe(false);
+
+  instance.setVisible(owner, 'chat-tab', false);
+  expect(instance.isHiddenHost(sender)).toBe(true);
+
+  instance.setVisible(owner, 'chat-tab', true);
+  expect(instance.isHiddenHost(sender)).toBe(false);
+
+  tab.crashed = true;
+  expect(instance.isHiddenHost(sender)).toBe(true);
+  tab.crashed = false;
+
+  tab.releasing = true;
+  expect(instance.isHiddenHost(sender)).toBe(true);
+  tab.releasing = false;
+
+  instance.markTransferring('chat-tab', true);
+  expect(instance.isHiddenHost(sender)).toBe(true);
+  instance.markTransferring('chat-tab', false);
+  expect(instance.isHiddenHost(sender)).toBe(false);
+});
+
+it('detects another focused visible InternalTabView in the same owner window via hasOtherFocusedVisibleHost', () => {
+  // risk: focus-guard reclaim — an unfocused tab must not steal keyboard focus from another visible focused InternalTabView in the same window.
+  const owner = ownerWindow(902);
+  const otherOwner = ownerWindow(903);
+  const instance = manager() as any;
+  const bounds = { x: 0, y: 0, width: 20, height: 20 };
+
+  instance.activate(owner, 'tab-a', 'main', bounds, { mode: 'chat' });
+  instance.activate(owner, 'tab-b', 'main', bounds, { mode: 'chat' });
+  instance.activate(otherOwner, 'tab-other-win', 'other', bounds, { mode: 'chat' });
+
+  const tabA = instance.tabs.get('tab-a');
+  const tabB = instance.tabs.get('tab-b');
+  const tabOtherWin = instance.tabs.get('tab-other-win');
+
+  // Focused tab in another window does not block owner.
+  tabOtherWin.view.webContents.isFocused.mockReturnValue(true);
+  expect(instance.hasOtherFocusedVisibleHost(tabA.view.webContents, owner)).toBe(false);
+
+  // Focusing sender itself does not count as "other".
+  tabA.view.webContents.isFocused.mockReturnValue(true);
+  expect(instance.hasOtherFocusedVisibleHost(tabA.view.webContents, owner)).toBe(false);
+  tabA.view.webContents.isFocused.mockReturnValue(false);
+
+  // Focusing another visible host in the same owner returns true.
+  tabB.view.webContents.isFocused.mockReturnValue(true);
+  expect(instance.hasOtherFocusedVisibleHost(tabA.view.webContents, owner)).toBe(true);
+
+  // Hidden, transferring, crashed, or releasing peers are excluded.
+  instance.markTransferring('tab-b', true);
+  expect(instance.hasOtherFocusedVisibleHost(tabA.view.webContents, owner)).toBe(false);
+  instance.markTransferring('tab-b', false);
+
+  instance.setVisible(owner, 'tab-b', false);
+  expect(instance.hasOtherFocusedVisibleHost(tabA.view.webContents, owner)).toBe(false);
+  instance.setVisible(owner, 'tab-b', true);
+
+  tabB.crashed = true;
+  expect(instance.hasOtherFocusedVisibleHost(tabA.view.webContents, owner)).toBe(false);
+  tabB.crashed = false;
+
+  tabB.releasing = true;
+  expect(instance.hasOtherFocusedVisibleHost(tabA.view.webContents, owner)).toBe(false);
+});
+
 it('forwards owner-initiated tab renames to live hosted views, updates released descriptors, and enforces owner trust + grapheme clamping', () => {
   const owner = ownerWindow(901);
   const intruder = ownerWindow(902);
