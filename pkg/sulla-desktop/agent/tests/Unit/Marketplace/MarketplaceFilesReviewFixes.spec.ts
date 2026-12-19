@@ -9,6 +9,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const ipcInvokeMock = vi.hoisted(() => vi.fn());
 
+vi.mock('electron', () => ({
+  default:       { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false } },
+  app:           { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  BrowserWindow: { getAllWindows: () => [] },
+  webContents:   { getAllWebContents: () => [] },
+  safeStorage:   {},
+}));
+
 vi.mock('@pkg/utils/ipcRenderer', () => ({
   ipcRenderer: {
     invoke: ipcInvokeMock,
@@ -296,7 +304,6 @@ describe('DR-3 & DR-10 · Disposal review approval before Trash purge and clean 
       filesClient:       files,
       repository:        db.createRepository(),
       lockManager:       new KeyedLockManager(),
-      grantStore:        null,
       signatureVerifier: signing.verifier,
       database:          db,
     });
@@ -336,7 +343,6 @@ describe('DR-3 & DR-10 · Disposal review approval before Trash purge and clean 
       filesClient:       files,
       repository:        db.createRepository(),
       lockManager:       new KeyedLockManager(),
-      grantStore:        null,
       signatureVerifier: signing.verifier,
       database:          db,
     });
@@ -384,7 +390,6 @@ describe('DR-4 · Atomic create-if-absent PUT /v1/files/import for seedOnly crea
       filesClient:       files,
       repository:        db.createRepository(),
       lockManager:       new KeyedLockManager(),
-      grantStore:        null,
       signatureVerifier: signing.verifier,
       database:          db,
     });

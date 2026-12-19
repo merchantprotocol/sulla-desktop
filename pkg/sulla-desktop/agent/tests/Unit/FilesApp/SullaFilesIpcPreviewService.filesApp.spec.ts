@@ -38,7 +38,7 @@ function makeSession(token: string, activePage = 'morning-report.html'): FilesAp
     sessionId:          'sess_preview_1',
     ownerWebContentsId: 101,
     authorityId:        'acct_alpha',
-    grantId:            'grant_goal_journal',
+    scopeId:            'scope_goal_journal',
     collectionId:       'col_home',
     rootFolder:         'Projects/goal-journal',
     manifestSha256:     'a'.repeat(64),

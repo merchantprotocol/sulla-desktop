@@ -51,7 +51,7 @@ function makeSession(overrides: Partial<FilesAppSessionRecord> = {}): FilesAppSe
     sessionId:          'sess_files_1',
     ownerWebContentsId: 101,
     authorityId:        'acct_alpha',
-    grantId:            'grant_goal_journal',
+    scopeId:            'scope_goal_journal',
     collectionId:       'col_home',
     rootFolder:         'Projects/goal-journal',
     manifestSha256:     'a'.repeat(64),
