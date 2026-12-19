@@ -124,8 +124,9 @@ export class TwilioVoiceTwimlBuilder {
       throw new Error('redirectUrl must use the http: or https: protocol with a valid host');
     }
 
-    const host = parsedUrl.hostname.toLowerCase();
+    const host = parsedUrl.hostname.toLowerCase().replace(/\.+$/, '');
     if (
+      !host ||
       host === TwilioVoiceTwimlBuilder.TRYCLOUDFLARE_HOST ||
       host.endsWith(TwilioVoiceTwimlBuilder.TRYCLOUDFLARE_DOMAIN_SUFFIX) ||
       TwilioVoiceTwimlBuilder.TWILIO_VOICE_PATH_RE.test(parsedUrl.pathname)

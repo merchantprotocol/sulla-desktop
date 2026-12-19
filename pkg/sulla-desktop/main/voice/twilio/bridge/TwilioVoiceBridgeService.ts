@@ -60,6 +60,7 @@ import {
 
 const E164_PATTERN = /^\+[1-9]\d{6,14}$/;
 const ACCOUNT_SID_PATTERN = /^AC[0-9a-fA-F]{32}$/;
+const MAX_ALLOWED_CALLERS = 25;
 const FORBIDDEN_POLICY_OVERRIDE_KEYS = Object.freeze([
   'allowedCallerE164',
   'allowedCallersE164',
@@ -80,6 +81,8 @@ const OUTBOUND_DESTINATION_FORBIDDEN_MESSAGE =
   'Outbound interactive voice call destination is not permitted by this Twilio account\'s voice_allowed_callers policy in Integrations -> Twilio.';
 const MISSING_PHONE_NUMBER_MESSAGE =
   'No valid Twilio phone number configured for the live voice bridge. Configure default_from_number in Integrations -> Twilio or provide a valid E.164 phoneNumberE164.';
+const MULTIPLE_ACCOUNTS_NO_ACTIVE_MESSAGE =
+  'Multiple Twilio accounts are configured and no active account is selected; specify accountId or set an active Twilio account in Integrations -> Twilio.';
 
 export interface TwilioBridgeAccountSummary {
   accountId: string;
@@ -496,7 +499,7 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
     let resolvedAccountId: string | undefined;
     let resolvedExistingWebhook: TwilioNumberWebhookSnapshot | undefined;
     let resolvedForwardToE164: string | undefined;
-    let webhookArmed = false;
+    let webhookArmAttempted = false;
 
     try {
       const config = await this.twilioApi.getConfig(requestedAccountId, caller);
@@ -589,6 +592,7 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
 
       httpServer.setCanonicalPublicOrigin(tunnelResult.publicOrigin);
 
+      webhookArmAttempted = true;
       const armed = await webhookGuard.armVoiceWebhook({
         accountId: resolvedAccountId,
         phoneNumberSid: resolvedPhoneNumberSid,
@@ -597,7 +601,6 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
         existingWebhook: resolvedExistingWebhook,
         ...(resolvedForwardToE164 !== undefined ? { forwardToE164: resolvedForwardToE164 } : {}),
       });
-      webhookArmed = true;
 
       const modelsReady = await this.probeModelsReady();
 
@@ -639,7 +642,7 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
 
       return this.getStatus();
     } catch (err) {
-      if (webhookArmed && webhookGuard && resolvedPhoneNumberSid) {
+      if (webhookArmAttempted && webhookGuard && resolvedPhoneNumberSid) {
         await webhookGuard.restoreNumberWebhook({
           accountId: resolvedAccountId,
           phoneNumberSid: resolvedPhoneNumberSid,
@@ -1073,7 +1076,17 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       const byActiveId = accounts.find(acc => acc.accountId === config.activeAccountId);
       if (byActiveId) return byActiveId;
     }
-    return accounts.find(acc => acc.active) ?? accounts.find(acc => acc.usable) ?? accounts[0];
+    const activeAccount = accounts.find(acc => acc.active === true);
+    if (activeAccount) {
+      return activeAccount;
+    }
+    if (accounts.length === 1) {
+      return accounts[0];
+    }
+    if (accounts.length > 1) {
+      throw TwilioVoiceBridgeService.createStatusError(400, MULTIPLE_ACCOUNTS_NO_ACTIVE_MESSAGE);
+    }
+    return undefined;
   }
 
   private static rejectPolicyOverrideArgs(rawOptions: unknown): void {
@@ -1100,8 +1113,15 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
 
     let rawItems: unknown[];
     if (typeof raw === 'string') {
-      rawItems = raw.split(',');
+      const trimmedRaw = raw.trim();
+      if (trimmedRaw.length === 0) {
+        return [];
+      }
+      rawItems = trimmedRaw.split(',');
     } else if (Array.isArray(raw)) {
+      if (raw.length === 0) {
+        return [];
+      }
       rawItems = [...raw];
     } else {
       throw TwilioVoiceBridgeService.createStatusError(
@@ -1120,10 +1140,7 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
         );
       }
       const trimmed = entry.trim();
-      if (!trimmed) {
-        continue;
-      }
-      if (!E164_PATTERN.test(trimmed)) {
+      if (!trimmed || !E164_PATTERN.test(trimmed)) {
         throw TwilioVoiceBridgeService.createStatusError(
           400,
           'Invalid E.164 phone number in Twilio account voice_allowed_callers configuration in Integrations -> Twilio.',
@@ -1132,6 +1149,12 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       if (!seen.has(trimmed)) {
         seen.add(trimmed);
         normalized.push(trimmed);
+        if (normalized.length > MAX_ALLOWED_CALLERS) {
+          throw TwilioVoiceBridgeService.createStatusError(
+            400,
+            `Invalid voice_allowed_callers configuration in Integrations -> Twilio: at most ${ MAX_ALLOWED_CALLERS } authorized callers are supported.`,
+          );
+        }
       }
     }
     return normalized;

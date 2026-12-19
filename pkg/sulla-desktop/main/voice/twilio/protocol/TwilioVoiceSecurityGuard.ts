@@ -606,8 +606,9 @@ export class TwilioVoiceSecurityGuard {
     if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
       throw new Error('preservedVoiceUrl must use the http: or https: protocol with a valid host');
     }
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
     if (
+      !host ||
       host === TwilioVoiceSecurityGuard.TRYCLOUDFLARE_HOST ||
       host.endsWith(TwilioVoiceSecurityGuard.TRYCLOUDFLARE_DOMAIN_SUFFIX) ||
       TwilioVoiceSecurityGuard.TWILIO_VOICE_PATH_RE.test(parsed.pathname)
