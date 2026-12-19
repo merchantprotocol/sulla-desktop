@@ -21,6 +21,8 @@ export interface WorkflowRunStartResponse {
 }
 
 export class WorkflowManagerClient {
+  static readonly SCHEDULE_CATCH_UP_TIMEOUT_MS = 45_000;
+
   private lastHealth: { healthy: boolean; checkedAt: number } | null = null;
   private localToken: string | null = null;
 
@@ -48,13 +50,13 @@ export class WorkflowManagerClient {
     return healthy;
   }
 
-  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async request<T>(method: string, path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
     const auth = await this.authorizationHeaders();
     const response = await fetch(`${ this.baseUrl }${ path }`, {
       method,
       headers: body === undefined ? auth : { ...auth, 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const json = await response.json().catch(() => ({})) as any;
     if (!response.ok) throw new Error(json.error ?? `Workflow manager returned HTTP ${ response.status }`);

@@ -429,6 +429,7 @@ export class SullaFilesWatcher {
   async setPaused(paused:boolean):Promise<SullaFilesStatus> { return this.operations.setPaused(paused) }
   async rootStatuses():Promise<SullaFilesRootStatus[]> { return this.operations.rootStatuses() }
   async configureRoot(id:string, input:{ paused?:boolean; syncMode?:'local' | 'server'; exclusions?:string[] }):Promise<SullaFilesRootStatus> { return this.operations.configureRoot(id, input) }
+  async resyncPublishedUseCases():Promise<void> { await this.useCases.scan() }
   async detachRoot(id:string):Promise<void> { return this.operations.detachRoot(id) }
   async pauseFor(ms:number):Promise<SullaFilesStatus> { return this.operations.pauseFor(ms) }
   async recentFiles(limit = 4):Promise<RecentSullaFile[]> { return this.operations.recentFiles(limit) }
