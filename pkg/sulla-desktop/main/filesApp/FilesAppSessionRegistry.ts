@@ -13,7 +13,7 @@ export interface FilesAppSessionRecord {
   sessionId:          string;
   ownerWebContentsId: number;
   authorityId:        string;
-  grantId:            string;
+  scopeId:            string;
   collectionId:       string;
   rootFolder:         string;
   manifestSha256:     string;
@@ -28,7 +28,7 @@ export interface FilesAppSessionRecord {
 export interface FilesAppCreateSessionInput {
   ownerWebContentsId: number;
   authorityId:        string;
-  grantId:            string;
+  scopeId:            string;
   collectionId:       string;
   rootFolder:         string;
   manifestSha256:     string;
@@ -88,7 +88,7 @@ export class FilesAppSessionRegistry {
       sessionId,
       ownerWebContentsId: input.ownerWebContentsId,
       authorityId:        input.authorityId,
-      grantId:            input.grantId,
+      scopeId:            input.scopeId,
       collectionId:       input.collectionId,
       rootFolder:         input.rootFolder,
       manifestSha256:     input.manifestSha256,
@@ -160,30 +160,6 @@ export class FilesAppSessionRegistry {
 
   revokeByWebContents(webContentsId: number): FilesAppSessionRecord[] {
     return this.revokeMatching((record) => record.ownerWebContentsId === webContentsId);
-  }
-
-  revokeByGrant(authorityId: string, collectionId: string, rootFolder: string): FilesAppSessionRecord[] {
-    return this.revokeMatching(
-      (record) =>
-        record.authorityId === authorityId &&
-        record.collectionId === collectionId &&
-        record.rootFolder === rootFolder,
-    );
-  }
-
-  revokeByGrantWithMismatchedManifest(
-    authorityId: string,
-    collectionId: string,
-    rootFolder: string,
-    manifestSha256: string,
-  ): FilesAppSessionRecord[] {
-    return this.revokeMatching(
-      (record) =>
-        record.authorityId === authorityId &&
-        record.collectionId === collectionId &&
-        record.rootFolder === rootFolder &&
-        record.manifestSha256 !== manifestSha256,
-    );
   }
 
   revokeByAuthority(authorityId: string): FilesAppSessionRecord[] {

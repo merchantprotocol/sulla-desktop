@@ -28,8 +28,6 @@ import type {
   FilesAppCloseSessionRequest,
   FilesAppCloseSessionResponse,
   FilesAppFileChangedEvent,
-  FilesAppGrantRecord,
-  FilesAppGrantRequest,
   FilesAppInspectRequest,
   FilesAppInspectResult,
   FilesAppListRequest,
@@ -38,8 +36,6 @@ import type {
   FilesAppReadRequest,
   FilesAppReadResponse,
   FilesAppResult,
-  FilesAppRevokeRequest,
-  FilesAppRevokeResponse,
   FilesAppSessionInfo,
   FilesAppSessionRevokedEvent,
   FilesAppWatchRequest,
@@ -907,16 +903,13 @@ export interface IpcMainInvokeEvents {
   'files-app:chat-send':         (request: FilesAppChatSendRequest) => FilesAppResult<FilesAppChatSendResponse>;
   'files-app:chat-stop':         (request: FilesAppChatStopRequest) => FilesAppResult<FilesAppChatStopResponse>;
   'files-app:close-session':     (request: FilesAppCloseSessionRequest) => FilesAppResult<FilesAppCloseSessionResponse>;
-  'files-app:deny':              (request: FilesAppGrantRequest) => FilesAppResult<FilesAppGrantRecord>;
   'files-app:files-list':        (request: FilesAppListRequest) => FilesAppResult<FilesAppListResponse>;
   'files-app:files-read':        (request: FilesAppReadRequest) => FilesAppResult<FilesAppReadResponse>;
   'files-app:files-watch-start': (request: FilesAppWatchRequest) => FilesAppResult<FilesAppWatchResponse>;
   'files-app:files-watch-stop':  (request: FilesAppWatchRequest) => FilesAppResult<FilesAppWatchResponse>;
   'files-app:files-write':       (request: FilesAppWriteRequest) => FilesAppResult<FilesAppWriteResponse>;
-  'files-app:grant':             (request: FilesAppGrantRequest) => FilesAppResult<FilesAppGrantRecord>;
   'files-app:inspect':           (request: FilesAppInspectRequest) => FilesAppResult<FilesAppInspectResult>;
   'files-app:open-session':      (request: FilesAppOpenSessionRequest) => FilesAppResult<FilesAppSessionInfo>;
-  'files-app:revoke':            (request: FilesAppRevokeRequest) => FilesAppResult<FilesAppRevokeResponse>;
   // #endregion
 
   'filesystem-get-root':        () => string;

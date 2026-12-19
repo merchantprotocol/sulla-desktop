@@ -72,7 +72,7 @@ export type FilesAppAgentAvailabilityResult =
 
 interface ActiveTurnState {
   sessionId:      string;
-  grantId:        string;
+  scopeId:        string;
   threadKey:      string;
   threadId:       string;
   turnId:         string;
@@ -249,8 +249,8 @@ export class FilesAppChatRelay {
     }
   }
 
-  buildScopedThreadId(grantId: string, threadKey: string): string {
-    return `files-app:${ grantId }:${ threadKey }`;
+  buildScopedThreadId(scopeId: string, threadKey: string): string {
+    return `files-app:${ scopeId }:${ threadKey }`;
   }
 
   async send(
@@ -318,7 +318,7 @@ export class FilesAppChatRelay {
     }
 
     const lock = this.rateLimiter.tryAcquireChatTurn(
-      session.grantId,
+      session.scopeId,
       request.threadKey,
       session.manifest.chat.maxTurnsPerMinute,
     );
@@ -332,7 +332,7 @@ export class FilesAppChatRelay {
       };
     }
 
-    const boundThreadId = this.buildScopedThreadId(session.grantId, request.threadKey);
+    const boundThreadId = this.buildScopedThreadId(session.scopeId, request.threadKey);
     const composedContent = serializedContext
       ? `${ request.text }${ FILES_APP_CONTEXT_MARKER }${ serializedContext }`
       : request.text;
@@ -343,7 +343,7 @@ export class FilesAppChatRelay {
 
     const turnState: ActiveTurnState = {
       sessionId:      session.sessionId,
-      grantId:        session.grantId,
+      scopeId:        session.scopeId,
       threadKey:      request.threadKey,
       threadId:       boundThreadId,
       turnId:         lock.turnId,
@@ -407,7 +407,7 @@ export class FilesAppChatRelay {
       return keyError;
     }
 
-    const threadId = this.buildScopedThreadId(session.grantId, threadKey);
+    const threadId = this.buildScopedThreadId(session.scopeId, threadKey);
     const active = this.activeTurns.get(threadId);
 
     this.sendStopRun(threadId);
@@ -422,7 +422,7 @@ export class FilesAppChatRelay {
         timestamp: this.now(),
       });
     } else {
-      this.rateLimiter.releaseChatTurn(session.grantId, threadKey);
+      this.rateLimiter.releaseChatTurn(session.scopeId, threadKey);
       this.sleepHold.release(this.sleepHoldKey(threadId));
     }
 
@@ -447,7 +447,7 @@ export class FilesAppChatRelay {
     const effectiveLimit = Number.isFinite(limit)
       ? Math.min(Math.max(1, Math.floor(limit)), MAX_HISTORY_LIMIT)
       : DEFAULT_HISTORY_LIMIT;
-    const threadId = this.buildScopedThreadId(session.grantId, threadKey);
+    const threadId = this.buildScopedThreadId(session.scopeId, threadKey);
 
     let persisted: FilesAppChatMessage[] = [];
 
@@ -487,8 +487,8 @@ export class FilesAppChatRelay {
     this.liveBuffers.clear();
   }
 
-  clearGrantBuffers(grantId: string): void {
-    const prefix = `files-app:${ grantId }:`;
+  clearScopeBuffers(scopeId: string): void {
+    const prefix = `files-app:${ scopeId }:`;
 
     for (const threadId of Array.from(this.liveBuffers.keys())) {
       if (threadId.startsWith(prefix)) {
@@ -793,7 +793,7 @@ export class FilesAppChatRelay {
       this.activeTurns.delete(threadId);
     }
 
-    this.rateLimiter.releaseChatTurn(turn.grantId, turn.threadKey, turn.turnId);
+    this.rateLimiter.releaseChatTurn(turn.scopeId, turn.threadKey, turn.turnId);
     this.sleepHold.release(this.sleepHoldKey(threadId));
   }
 
