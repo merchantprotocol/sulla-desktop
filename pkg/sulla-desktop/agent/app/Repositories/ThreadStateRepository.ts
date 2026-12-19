@@ -4,8 +4,6 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomUUID } from 'node:crypto';
-import fs from 'node:fs';
-import readline from 'node:readline';
 
 import { Service } from '@sulla/foundation';
 
@@ -33,6 +31,10 @@ export interface RedisThreadStateClientSource {
 }
 export interface ConversationHistoryLookup {
   getByThread(threadId: string): Promise<ConversationHistoryRecord | null>;
+}
+/** Stored conversation events (Postgres transcript + chat store), oldest first. */
+export interface StoredConversationEvents {
+  readConversation(id: string, options: { eventTypes?: readonly string[]; limit?: number; fromEnd?: boolean }): Promise<Array<{ type: string; event: Record<string, unknown> }>>;
 }
 export interface ThreadStateLogger {
   log(message: string): void;
@@ -196,17 +198,33 @@ export class RedisThreadStateRepository extends Service implements ThreadStateRe
   }
 }
 
-export class LogRecoveryThreadStateRepository extends Service implements ThreadStateRepository {
-  constructor(private readonly conversations: ConversationHistoryLookup, private readonly now: () => number = Date.now) { super(); }
+/**
+ * Last-resort thread restore: rebuilds a thread's messages from the stored
+ * conversation in Postgres (agent transcript + chat store), never from the
+ * ~/sulla/logs files, so it works with training logs off or the files gone.
+ */
+export class TranscriptRecoveryThreadStateRepository extends Service implements ThreadStateRepository {
+  /** Newest stored messages restored; older turns are carried by the conversation summary. */
+  static readonly MAX_RECOVERED_MESSAGES = 5_000;
+
+  constructor(
+    private readonly conversations: ConversationHistoryLookup,
+    private readonly history: StoredConversationEvents,
+    private readonly now: () => number = Date.now,
+  ) { super(); }
   async save(_state: BaseThreadState): Promise<void> {}
   async delete(_threadId: string): Promise<void> {}
   async load(threadId: string): Promise<BaseThreadState | null> {
     const record = await this.conversations.getByThread(threadId);
-    if (!record?.log_file || !fs.existsSync(record.log_file)) return null;
+    if (!record) return null;
+    const stored = await this.history.readConversation(threadId, {
+      eventTypes: ['message'],
+      limit:      TranscriptRecoveryThreadStateRepository.MAX_RECOVERED_MESSAGES,
+      fromEnd:    true,
+    });
     const messages: BaseThreadState['messages'] = [];
-    const lines = readline.createInterface({ input: fs.createReadStream(record.log_file, { encoding: 'utf-8' }), crlfDelay: Infinity });
-    for await (const line of lines) {
-      const event = this.parseEvent(line);
+    for (const entry of stored) {
+      const event = this.messageEvent(entry.event);
       if (event) messages.push(this.recoveredMessage(event));
     }
     if (messages.length === 0) return null;
@@ -214,11 +232,8 @@ export class LogRecoveryThreadStateRepository extends Service implements ThreadS
     if (summary) messages.unshift(summary);
     return this.reconstructedState(threadId, record, messages);
   }
-  private parseEvent(line: string): Record<string, unknown> | null {
-    try {
-      const event = JSON.parse(line.trim()) as Record<string, unknown>;
-      return event.type === 'message' && event.role && event.content ? event : null;
-    } catch { return null; }
+  private messageEvent(event: Record<string, unknown>): Record<string, unknown> | null {
+    return event.type === 'message' && event.role && event.content ? event : null;
   }
   private recoveredMessage(event: Record<string, unknown>): BaseThreadState['messages'][number] {
     const eventMetadata = this.asRecord(event.metadata) ?? {};
@@ -332,10 +347,10 @@ export class FallbackThreadStateRepository extends Service implements ThreadStat
     if (fallback) return fallback;
     try {
       const recovered = await this.recovery.load(threadId);
-      if (recovered) this.logger.log(`[ThreadStateStore] Restored thread ${ threadId } from disk JSONL, messages=${ recovered.messages.length }`);
+      if (recovered) this.logger.log(`[ThreadStateStore] Restored thread ${ threadId } from the stored transcript, messages=${ recovered.messages.length }`);
       return recovered;
     } catch (error) {
-      this.logger.error('[ThreadStateStore] Disk restoration failed for thread', threadId, error);
+      this.logger.error('[ThreadStateStore] Transcript restoration failed for thread', threadId, error);
       return null;
     }
   }

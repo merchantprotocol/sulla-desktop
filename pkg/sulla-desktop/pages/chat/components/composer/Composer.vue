@@ -76,7 +76,7 @@
             </option>
           </select>
           <EnvironmentPicker
-            v-if="remoteChat.available.value || remoteChat.remote.value"
+            v-if="showEnvironmentPicker"
             :selected="remoteSelected"
             :devices="remoteDevices"
             :bound="Boolean(remoteChat.bound.value || controller.messages.value.length)"
@@ -210,7 +210,7 @@
             @stop="stopVoice(true)"
           />
 
-          <div class="composer-tools" :class="{ 'remote-enabled': remoteChat.available.value || remoteChat.remote.value }">
+          <div class="composer-tools" :class="{ 'remote-enabled': showEnvironmentPicker }">
             <HeartbeatControl />
             <ComposerMic :live="isRecording" @toggle="toggleVoice" />
             <ComposerSend
@@ -297,7 +297,7 @@ const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
 const statusThreadId = computed(() => activityContext.backendThreadId?.value);
 const statusCheckIns = computed(() => threadActivity?.checkIns.value ?? []);
 const remoteTransport: RemoteChatTransport = {
-  connect: bound => ipcRenderer.invoke('remote-chat:connect', bound),
+  connect: () => ipcRenderer.invoke('remote-chat:connect'),
   send: frame => ipcRenderer.invoke('remote-chat:send', frame),
   listen: receive => {
     const listener = (_event: unknown, frame: Record<string, unknown>) => receive(frame);
@@ -388,15 +388,24 @@ const glowSubscriptions = [
     glow.streamed();
   }),
   controller.on('messageUpdated', ({ messageId, patch }) => {
+    const hasTextPatch = 'text' in patch && typeof patch.text === 'string';
+    if (patch.kind !== 'streaming' && !hasTextPatch) return;
+    const messages = controller.messages.value;
+    let message: (typeof messages)[number] | undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].id === messageId) {
+        message = messages[i];
+        break;
+      }
+    }
     const id = String(messageId);
-    const message = controller.messages.value.find(candidate => candidate.id === messageId);
     if (patch.kind === 'streaming') {
       const text = message && 'text' in message && typeof message.text === 'string' ? message.text : undefined;
       if (text !== undefined) streamedTextLengths.set(id, text.length);
       glow.streamed();
       return;
     }
-    if ((message?.kind !== 'streaming' && message?.kind !== 'sulla') || !('text' in patch) || typeof patch.text !== 'string') return;
+    if ((message?.kind !== 'streaming' && message?.kind !== 'sulla') || !hasTextPatch || typeof patch.text !== 'string') return;
     const previousLength = streamedTextLengths.get(id);
     if (previousLength !== undefined && patch.text.length > previousLength) glow.streamed();
     streamedTextLengths.set(id, patch.text.length);
@@ -405,6 +414,7 @@ const glowSubscriptions = [
 const modelKey = (model: RemoteModel) => JSON.stringify([model.providerId, model.modelId]);
 const remoteModelKey = computed(() => remoteChat.model.value ? modelKey(remoteChat.model.value) : '');
 const remoteDevices = remoteChat.pickerDevices;
+const showEnvironmentPicker = computed(() => remoteDevices.value.length > 0 || remoteChat.remote.value);
 const remoteSelected = computed<RemoteDevice | undefined>(() => {
   const id = remoteChat.bound.value?.deviceId ?? remoteChat.selected.value?.id;
   if (!id) return undefined;

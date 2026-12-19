@@ -120,3 +120,56 @@ describe('a chat opened under an existing thread id', () => {
     expect((merged.artifacts[0] as any).text).toBe('edited');
   });
 });
+
+describe('RestoredThreadMerger keeps when each row happened', () => {
+  const at = (item: any, createdAt: number) => ({ ...item, createdAt });
+
+  // risk: reopened chats lose their timeline — the live copy re-projected at reopen carries the reopen time.
+  it('keeps the stored createdAt when the live copy of a human message was re-stamped at reopen', () => {
+    const merged = new RestoredThreadMerger().list(
+      [at(message('u1', 'first'), 1_000), at(message('u2', 'second'), 2_000)],
+      [at(message('u1', 'first'), 9_000), at(message('u2', 'second'), 9_001)],
+    );
+
+    expect(ids(merged)).toEqual(['u1', 'u2']);
+    expect(merged.map(item => item.createdAt)).toEqual([1_000, 2_000]);
+  });
+
+  // risk: input-identity rows take the live copy but must keep their original time.
+  it('keeps the stored createdAt for rows matched by input identity', () => {
+    const merged = new RestoredThreadMerger().list(
+      [{ ...at(message('a', 'prompt'), 1_000), metadata: { inputProducerId: 'user:1' } }],
+      [{ ...at(message('b', 'prompt'), 9_000), metadata: { inputProducerId: 'user:1' } }],
+    );
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0].createdAt).toBe(1_000);
+  });
+
+  // risk: a stored row without a usable time must not erase the live time.
+  it('uses the live createdAt when the stored row has none, and an earlier live time when it has one', () => {
+    const merged = new RestoredThreadMerger().list(
+      [{ ...message('a'), createdAt: undefined }, at(message('b'), 5_000)],
+      [at(message('a'), 1_000), at(message('b'), 4_000)],
+    );
+
+    expect(merged.map(item => item.createdAt)).toEqual([1_000, 4_000]);
+  });
+});
+
+describe('a reopened chat merging its stored history', () => {
+  // risk: the reported bug — human messages re-projected at reopen took the reopen time and fell out of the timeline.
+  it('keeps the stored times for rows the remounted chat re-stamped before the stored page arrived', () => {
+    const chat = new ChatController({ threadId: asThreadId('t-reopen') });
+    chat.appendMessage({ ...message('u1', 'first'), createdAt: 9_000 });
+    chat.appendMessage({ ...message('u2', 'second'), createdAt: 9_001 });
+    chat.mergeCanonicalHistory([
+      { ...message('u1', 'first'), createdAt: 1_000 },
+      { id: asMessageId('r1'), kind: 'sulla', createdAt: 1_500, text: 'reply' } as any,
+      { ...message('u2', 'second'), createdAt: 2_000 },
+    ]);
+
+    expect(ids(chat.messages.value)).toEqual(['u1', 'r1', 'u2']);
+    expect(chat.messages.value.map(item => item.createdAt)).toEqual([1_000, 1_500, 2_000]);
+  });
+});

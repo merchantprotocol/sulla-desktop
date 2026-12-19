@@ -6,9 +6,12 @@ import { expect, it } from 'vitest';
 
 import { AgentTranscriptStoragePolicy } from '@pkg/agent/services/AgentTranscriptStoragePolicy';
 
-// risk: retention — malformed/too-short settings must not let retention delete the newest seven days.
-it('enforces a seven-day minimum transcript retention age', () => {
-  expect(new AgentTranscriptStoragePolicy(1).retentionAgeDays).toBe(7);
-  expect(AgentTranscriptStoragePolicy.fromEnvironment({ SULLA_AGENT_TRANSCRIPT_RETENTION_DAYS: '7' }).retentionAgeDays).toBe(7);
-  expect(AgentTranscriptStoragePolicy.fromEnvironment({ SULLA_AGENT_TRANSCRIPT_RETENTION_DAYS: '6' }).retentionAgeDays).toBe(14);
+// Story: Transcript retention uses fixed seven-day normal and three-day emergency horizons
+// Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A2/A7
+// Catches: environment overrides restoring unbounded retention or changing the emergency horizon
+it('keeps retention horizons fixed despite legacy environment overrides', () => {
+  expect(AgentTranscriptStoragePolicy.NORMAL_RETENTION_AGE_DAYS).toBe(7);
+  expect(AgentTranscriptStoragePolicy.EMERGENCY_RETENTION_AGE_DAYS).toBe(3);
+  const policy = AgentTranscriptStoragePolicy.fromEnvironment({ SULLA_AGENT_TRANSCRIPT_RETENTION_DAYS: '365' });
+  expect(policy).not.toHaveProperty('retentionAgeDays');
 });

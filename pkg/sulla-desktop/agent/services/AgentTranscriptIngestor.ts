@@ -9,22 +9,15 @@ import type {
   AgentTranscriptMessageInput,
   AgentTranscriptRepositoryPort,
 } from '../database/models/AgentTranscriptRepository';
-import { AgentTranscriptStorageCapacityError } from '../database/models/AgentTranscriptRepository';
-import type { TranscriptReadBatch } from './AgentTranscriptFileReader';
+import type { TranscriptReadBatch, TranscriptReadLimits } from './AgentTranscriptFileReader';
 import type { AgentTranscriptDiskSpaceGuard } from './AgentTranscriptDiskSpaceGuard';
 import { AgentTranscriptPayloadSanitizer } from './AgentTranscriptPayloadSanitizer';
 import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
+import type { TranscriptJobTaskLookup, TranscriptLogger } from './AgentTranscriptJobTaskLookup';
+import type { WalletCallIdRegistry } from './WalletCallIdRegistry';
 import { WalletProvenanceFilter } from './WalletProvenanceFilter';
 
-export interface TranscriptJobTaskLookup {
-  findByThreadId(threadId: string): Promise<AgentTranscriptJobTask | null>;
-}
-
-export interface TranscriptLogger {
-  warn(message: string, ...args: unknown[]): void;
-  error(message: string, ...args: unknown[]): void;
-  info?(message: string, ...args: unknown[]): void;
-}
+export { RepositoryTranscriptJobTaskLookup, type TranscriptJobTaskLookup, type TranscriptLogger } from './AgentTranscriptJobTaskLookup';
 
 export interface TranscriptClock {
   now(): Date;
@@ -38,15 +31,20 @@ export interface TranscriptDrainSummary {
   skippedWallet: number;
   hasMore: boolean;
   pausedForDisk?: boolean;
-  pausedForCapacity?: boolean;
 }
 
+/**
+ * Reads an older install's conv_*.jsonl transcript files into Postgres from a
+ * byte cursor. Content is stored in full, like the direct writer stores it:
+ * only inline media (data: URIs, long raw base64) is replaced by a marker, and
+ * a malformed line is kept whole. Used only by LegacyTranscriptImporter; live
+ * transcripts are written directly by AgentTranscriptDirectWriter.
+ */
 export class AgentTranscriptIngestor {
   private readonly activeDrains = new Map<string, Promise<TranscriptDrainSummary>>();
   private readonly batchLines = 100;
   private readonly batchBytes = 1024 * 1024;
   private readonly maxBatchesPerDrain = 25;
-  private capacityPauseWarned = false;
 
   constructor(
     private readonly repository: AgentTranscriptRepositoryPort,
@@ -58,25 +56,30 @@ export class AgentTranscriptIngestor {
     private readonly payloadSanitizer = new AgentTranscriptPayloadSanitizer(),
     private readonly diskSpaceGuard: Pick<AgentTranscriptDiskSpaceGuard, 'canIngest'> = { canIngest: async() => true },
     private readonly storagePolicy = new AgentTranscriptStoragePolicy(),
+    /** The live seal's registry: wallet ids this import finds are merged in right away. */
+    private readonly liveWalletCallIds: Pick<WalletCallIdRegistry, 'merge'> | null = null,
   ) {}
 
-  async ingestNextBatch(threadId: string, logFile: string): Promise<TranscriptDrainSummary> {
+  /**
+   * Imports the next batch of `logFile` into Postgres. `endOffset` stops the
+   * import at that byte (the size the importer recorded at cutover), so text
+   * a training-log export appended later to the same file is never imported.
+   */
+  async ingestNextBatch(threadId: string, logFile: string, endOffset?: number): Promise<TranscriptDrainSummary> {
     if (!await this.diskSpaceGuard.canIngest()) {
       return { lines: 0, inserted: 0, skipped: 0, malformed: 0, skippedWallet: 0, hasMore: true, pausedForDisk: true };
     }
     const cursor = await this.repository.getCursor(threadId);
     const cursorOffset = cursor?.byte_offset ?? 0;
-    const firstRead = await this.fileReader.readBatch(logFile, cursorOffset, {
-      maxLines: this.batchLines,
-      maxBytes: this.batchBytes,
-    });
+    const limits = { maxLines: this.batchLines, maxBytes: this.batchBytes, endOffset };
+    const firstRead = await this.fileReader.readBatch(logFile, cursorOffset, limits);
     const forceReset = Boolean(cursor && (
       cursor.file_identity !== firstRead.fileIdentity ||
       firstRead.fileSize < cursorOffset ||
       firstRead.startsAtLineBoundary === false
     ));
     const read = forceReset
-      ? await this.fileReader.readBatch(logFile, 0, { maxLines: this.batchLines, maxBytes: this.batchBytes })
+      ? await this.fileReader.readBatch(logFile, 0, limits)
       : firstRead;
     // Wallet call ids are thread-scoped rather than file-generation-scoped:
     // a result can arrive after a file replacement or a cursor reset.
@@ -105,12 +108,11 @@ export class AgentTranscriptIngestor {
         }
         malformed += 1;
         this.logger.warn(`[AgentTranscriptIngestor] Stored malformed transcript line at byte ${ line.sourceOffset } (${ threadId })`);
-        const safeLine = this.payloadSanitizer.sanitizeMalformedLine(line.rawLineBase64);
+        // Stored whole (as base64 of its exact bytes): full content, nothing cut.
         messages.push(this.toMessage(
-          threadId, read.fileIdentity, line.sourceOffset, line.rawLineBase64, safeLine.base64,
-          { _transcript_storage: { malformed_json: true, original_byte_size: safeLine.originalBytes } },
-          'malformed', jobTask, agentId,
-          safeLine.truncated ? 'malformed_json,payload_truncated' : 'malformed_json',
+          threadId, read.fileIdentity, line.sourceOffset, line.rawLineBase64, line.rawLineBase64,
+          { _transcript_storage: { malformed_json: true, original_byte_size: Buffer.byteLength(line.rawLineBase64, 'base64') } },
+          'malformed', jobTask, agentId, 'malformed_json',
         ));
         continue;
       }
@@ -135,6 +137,7 @@ export class AgentTranscriptIngestor {
       ));
     }
 
+    const walletCallIds = this.walletFilter.getThreadCallIds(threadId);
     let inserted: number;
     try {
       inserted = await this.repository.appendBatch({
@@ -144,29 +147,19 @@ export class AgentTranscriptIngestor {
         nextOffset: read.nextOffset,
         forceReset,
         skippedWallet,
-        walletCallIds: this.walletFilter.getThreadCallIds(threadId),
-        maxStorageBytes: this.storagePolicy.maxStorageBytes,
+        walletCallIds,
         jobTask,
         messages,
       });
-      this.capacityPauseWarned = false;
     } catch (error) {
-      if (error instanceof AgentTranscriptStorageCapacityError) {
-        if (!this.capacityPauseWarned) {
-          this.logger.warn(`[AgentTranscriptStorage] ingestion paused at the ${ this.storagePolicy.maxStorageBytes } byte live-storage cap`);
-          this.capacityPauseWarned = true;
-        }
-        return {
-          lines: read.lines.length, inserted: 0, skipped: read.lines.length, malformed,
-          skippedWallet, hasMore: true, pausedForCapacity: true,
-        };
-      }
       await this.repository.recordError(threadId, error).catch(() => undefined);
       const errorName = error instanceof Error ? error.name : 'UnknownError';
       this.logger.error(`[AgentTranscriptIngestor] Postgres transcript batch failed (${ errorName }); cursor retained for retry (${ threadId })`);
       throw error;
     }
 
+    // A resumed legacy thread's live events must be sealed against these ids too.
+    this.liveWalletCallIds?.merge(threadId, walletCallIds);
     if (skippedWallet > 0) {
       this.logger.warn(`[AgentTranscriptIngestor] skipped_wallet=${ skippedWallet } (${ threadId })`);
     }
@@ -181,41 +174,13 @@ export class AgentTranscriptIngestor {
     };
   }
 
-  async drainThread(threadId: string, logFile: string): Promise<TranscriptDrainSummary> {
-    return this.withThreadDrain(threadId, () => this.drainInBatches(threadId, logFile));
+  /** Imports `logFile` in bounded batches, up to `endOffset` when given. */
+  async drainThread(threadId: string, logFile: string, endOffset?: number): Promise<TranscriptDrainSummary> {
+    return this.withThreadDrain(threadId, () => this.drainInBatches(threadId, logFile, endOffset));
   }
 
   canIngest(): Promise<boolean> {
     return this.diskSpaceGuard.canIngest();
-  }
-
-  async drainThreadUntil(threadId: string, logFile: string, deadlineMs: number): Promise<TranscriptDrainSummary> {
-    return this.withThreadDrain(threadId, async() => {
-      const total: TranscriptDrainSummary = {
-        lines: 0, inserted: 0, skipped: 0, malformed: 0, skippedWallet: 0, hasMore: false,
-      };
-      let batchIndex = 0;
-      while (this.clock.now().getTime() < deadlineMs && batchIndex < this.maxBatchesPerDrain) {
-        const result = await this.ingestNextBatch(threadId, logFile);
-        total.lines += result.lines;
-        total.inserted += result.inserted;
-        total.skipped += result.skipped;
-        total.malformed += result.malformed;
-        total.skippedWallet += result.skippedWallet;
-        total.hasMore = result.hasMore;
-        batchIndex += 1;
-        if (result.pausedForDisk || result.pausedForCapacity) {
-          total.pausedForDisk = result.pausedForDisk;
-          total.pausedForCapacity = result.pausedForCapacity;
-          total.hasMore = true;
-          return total;
-        }
-        if (!result.hasMore) return total;
-      }
-      total.hasMore = true;
-      this.logger.warn(`[AgentTranscriptIngestor] Deletion drain yielded to pending recovery (${ threadId }, ${ this.clock.now().toISOString() })`);
-      return total;
-    });
   }
 
   private async withThreadDrain(
@@ -237,27 +202,26 @@ export class AgentTranscriptIngestor {
     }
   }
 
-  private async drainInBatches(threadId: string, logFile: string): Promise<TranscriptDrainSummary> {
+  private async drainInBatches(threadId: string, logFile: string, endOffset?: number): Promise<TranscriptDrainSummary> {
     const total: TranscriptDrainSummary = {
       lines: 0, inserted: 0, skipped: 0, malformed: 0, skippedWallet: 0, hasMore: false,
     };
     for (let batchIndex = 0; batchIndex < this.maxBatchesPerDrain; batchIndex += 1) {
-      const result = await this.ingestNextBatch(threadId, logFile);
+      const result = await this.ingestNextBatch(threadId, logFile, endOffset);
       total.lines += result.lines;
       total.inserted += result.inserted;
       total.skipped += result.skipped;
       total.malformed += result.malformed;
       total.skippedWallet += result.skippedWallet;
       total.hasMore = result.hasMore;
-      if (result.pausedForDisk || result.pausedForCapacity) {
+      if (result.pausedForDisk) {
         total.pausedForDisk = result.pausedForDisk;
-        total.pausedForCapacity = result.pausedForCapacity;
         total.hasMore = true;
         break;
       }
       if (!result.hasMore) break;
     }
-    if (total.hasMore && !total.pausedForDisk && !total.pausedForCapacity) {
+    if (total.hasMore && !total.pausedForDisk) {
       this.logger.warn(`[AgentTranscriptIngestor] Bounded drain yielded for retry (${ threadId }, ${ this.clock.now().toISOString() })`);
     }
     return total;
@@ -286,8 +250,9 @@ export class AgentTranscriptIngestor {
     const event = rawEvent && typeof rawEvent === 'object' && !Array.isArray(rawEvent)
       ? rawEvent as Record<string, unknown>
       : null;
-    const sanitized = this.payloadSanitizer.sanitizeEvent(rawEvent);
-    const rawEventErrors = [rawEventError, sanitized.truncated ? 'payload_truncated' : null].filter(Boolean).join(',') || null;
+    // Full content, as the direct writer stores it: only inline media is omitted.
+    const sanitized = this.payloadSanitizer.omitMedia(rawEvent);
+    const rawEventErrors = [rawEventError, sanitized.omitted ? 'media_omitted' : null].filter(Boolean).join(',') || null;
     const eventType = malformedType ?? this.boundedMetadata(event?.type);
     const timestamp = this.boundedMetadata(event?.ts);
     const eventTimestamp = timestamp && !Number.isNaN(Date.parse(timestamp))
@@ -322,29 +287,6 @@ export class AgentTranscriptIngestor {
   }
 }
 
-export class RepositoryTranscriptJobTaskLookup implements TranscriptJobTaskLookup {
-  private readonly cache = new Map<string, AgentTranscriptJobTask>();
-  private readonly maxCacheEntries = 1000;
-
-  constructor(private readonly repository: Pick<AgentTranscriptRepositoryPort, 'getJobTask'>) {}
-
-  async findByThreadId(threadId: string): Promise<AgentTranscriptJobTask | null> {
-    const cached = this.cache.get(threadId);
-    if (cached) return cached;
-    const result = await this.repository.getJobTask(threadId);
-    // Nulls are intentionally not cached; a later-created agent_job_tasks row
-    // must be picked up on the next transcript batch.
-    if (result) {
-      if (this.cache.size >= this.maxCacheEntries) {
-        const oldestKey = this.cache.keys().next().value;
-        if (oldestKey) this.cache.delete(oldestKey);
-      }
-      this.cache.set(threadId, result);
-    }
-    return result;
-  }
-}
-
 export interface TranscriptReadBatchPort {
-  readBatch(filePath: string, byteOffset: number, limits: { maxLines: number; maxBytes: number }): Promise<TranscriptReadBatch>;
+  readBatch(filePath: string, byteOffset: number, limits: TranscriptReadLimits): Promise<TranscriptReadBatch>;
 }

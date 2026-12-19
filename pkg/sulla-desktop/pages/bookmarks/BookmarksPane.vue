@@ -157,19 +157,416 @@
       >
     </div>
 
-    <div
-      ref="listRef"
-      class="bm-list"
-      tabindex="0"
-      role="tree"
-      :class="{ 'drop-root': dropHint?.zone === 'root' }"
-      @keydown="onListKeydown"
-      @dragover.prevent="onRootDragOver"
-      @dragleave="onRootDragLeave"
-      @drop.prevent="onDrop"
-      @contextmenu.prevent="openContextMenu($event, null)"
-      @keydown.esc="contextMenu = null"
-    >
+    <div class="bm-scroll">
+      <section
+        class="bm-pinned-box"
+        aria-label="Pinned to Start Page"
+      >
+        <div class="bm-section-head">
+          <span class="bm-section-label">
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 17v5" />
+              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+            </svg>
+            Pinned to Start Page
+          </span>
+          <span class="bm-pinned-count">{{ pinnedBookmarks.length }}</span>
+        </div>
+
+        <div
+          v-if="pinnedBookmarks.length === 0"
+          class="bm-pinned-empty"
+        >
+          No pinned bookmarks yet. Pin any bookmark or add a prompt pill to customize the start page — the 4 default prompts show while empty.
+        </div>
+
+        <div
+          v-else
+          class="bm-pinned-list"
+          role="list"
+          aria-label="Pinned start-page bookmarks"
+        >
+          <div
+            v-for="(bm, pinIndex) in pinnedBookmarks"
+            :key="bm.id"
+            class="bm-pin-row"
+            role="listitem"
+            draggable="true"
+            :data-pin-id="bm.id"
+            :data-dragging="pinnedDragId === bm.id ? 'true' : 'false'"
+            :data-drag-over="pinnedDragOverId === bm.id ? 'true' : 'false'"
+            :title="pinnedController.tooltipFor(bm)"
+            @click="onPinnedRowClick($event, bm)"
+            @dblclick="onPinnedRowDblClick(bm)"
+            @auxclick="onPinnedRowAuxClick($event, bm)"
+            @contextmenu.prevent.stop="openPinnedContextMenu($event, bm)"
+            @dragstart.stop="onPinnedDragStart($event, bm.id)"
+            @dragover.stop="onPinnedDragOver($event, bm.id)"
+            @dragleave.stop="onPinnedDragLeave($event, bm.id)"
+            @drop.stop="onPinnedDrop($event, bm.id)"
+            @dragend.stop="onPinnedDragEnd"
+          >
+            <span
+              class="bm-drag-grip"
+              aria-hidden="true"
+            >
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+              >
+                <circle
+                  cx="9"
+                  cy="6"
+                  r="1.7"
+                /><circle
+                  cx="15"
+                  cy="6"
+                  r="1.7"
+                /><circle
+                  cx="9"
+                  cy="12"
+                  r="1.7"
+                /><circle
+                  cx="15"
+                  cy="12"
+                  r="1.7"
+                /><circle
+                  cx="9"
+                  cy="18"
+                  r="1.7"
+                /><circle
+                  cx="15"
+                  cy="18"
+                  r="1.7"
+                />
+              </svg>
+            </span>
+
+            <span
+              v-if="pinnedKind(bm) === 'file'"
+              class="bm-kind-icon bm-kind-file"
+              data-kind="file"
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <rect
+                  x="3"
+                  y="3"
+                  width="7"
+                  height="9"
+                  rx="1.5"
+                /><rect
+                  x="14"
+                  y="3"
+                  width="7"
+                  height="5"
+                  rx="1.5"
+                /><rect
+                  x="14"
+                  y="12"
+                  width="7"
+                  height="9"
+                  rx="1.5"
+                /><rect
+                  x="3"
+                  y="16"
+                  width="7"
+                  height="5"
+                  rx="1.5"
+                />
+              </svg>
+            </span>
+            <span
+              v-else-if="pinnedKind(bm) === 'prompt'"
+              class="bm-kind-icon bm-kind-prompt"
+              data-kind="prompt"
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+              </svg>
+            </span>
+            <span
+              v-else-if="pinnedKind(bm) === 'artifact'"
+              class="bm-kind-icon bm-kind-artifact"
+              data-kind="artifact"
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line
+                  x1="8"
+                  y1="13"
+                  x2="16"
+                  y2="13"
+                />
+                <line
+                  x1="8"
+                  y1="17"
+                  x2="13"
+                  y2="17"
+                />
+              </svg>
+            </span>
+            <img
+              v-else-if="bm.favicon"
+              class="bm-icon bm-favicon"
+              :src="bm.favicon"
+              alt=""
+              draggable="false"
+            >
+            <span
+              v-else
+              class="bm-kind-icon bm-kind-url"
+              data-kind="url"
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <circle
+                  cx="12"
+                  cy="12"
+                  r="9"
+                />
+                <path d="M3.6 9h16.8M3.6 15h16.8" />
+                <path d="M11.5 3a15 15 0 0 0 0 18M12.5 3a15 15 0 0 1 0 18" />
+              </svg>
+            </span>
+
+            <span class="bm-pin-title">{{ bm.title }}</span>
+
+            <span
+              class="bm-pin-actions"
+              @click.stop
+              @dblclick.stop
+            >
+              <button
+                class="bm-pin-action-btn"
+                type="button"
+                :disabled="pinIndex === 0"
+                title="Move up"
+                aria-label="Move up"
+                @click="movePinnedBookmark(bm.id, -1)"
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                ><polyline points="18 15 12 9 6 15" /></svg>
+              </button>
+              <button
+                class="bm-pin-action-btn"
+                type="button"
+                :disabled="pinIndex === pinnedBookmarks.length - 1"
+                title="Move down"
+                aria-label="Move down"
+                @click="movePinnedBookmark(bm.id, 1)"
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                ><polyline points="6 9 12 15 18 9" /></svg>
+              </button>
+              <button
+                class="bm-pin-action-btn"
+                type="button"
+                title="Unpin from Start Page"
+                aria-label="Unpin from Start Page"
+                @click="toggleBookmarkPin(bm.id)"
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                ><line
+                  x1="18"
+                  y1="6"
+                  x2="6"
+                  y2="18"
+                /><line
+                  x1="6"
+                  y1="6"
+                  x2="18"
+                  y2="18"
+                /></svg>
+              </button>
+            </span>
+          </div>
+        </div>
+
+        <button
+          class="bm-add-prompt-trigger"
+          type="button"
+          :aria-expanded="promptFormOpen"
+          @click="togglePromptForm"
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <line
+              x1="12"
+              y1="5"
+              x2="12"
+              y2="19"
+            />
+            <line
+              x1="5"
+              y1="12"
+              x2="19"
+              y2="12"
+            />
+          </svg>
+          Add prompt pill
+        </button>
+
+        <form
+          v-if="promptFormOpen"
+          class="bm-prompt-form"
+          novalidate
+          @submit.prevent="submitPromptPill"
+          @keydown.esc.stop.prevent="closePromptForm"
+        >
+          <div class="bm-prompt-field">
+            <label for="bm-prompt-label-input">Pill label</label>
+            <input
+              id="bm-prompt-label-input"
+              ref="promptLabelRef"
+              v-model="promptLabel"
+              class="bm-input"
+              type="text"
+              placeholder="e.g. Daily Standup Brief"
+              maxlength="220"
+              spellcheck="false"
+            >
+          </div>
+          <div class="bm-prompt-field">
+            <label for="bm-prompt-text-input">Prompt text</label>
+            <input
+              id="bm-prompt-text-input"
+              ref="promptTextRef"
+              v-model="promptText"
+              class="bm-input"
+              type="text"
+              placeholder="What Sulla should run in chat…"
+              spellcheck="true"
+            >
+          </div>
+          <div
+            class="bm-uri-preview"
+            :title="promptUriPreview"
+          >
+            {{ promptUriPreview }}
+          </div>
+          <p
+            v-if="promptFormError"
+            class="bm-prompt-error"
+            role="alert"
+          >
+            {{ promptFormError }}
+          </p>
+          <div class="bm-edit-actions">
+            <button
+              class="bm-btn"
+              type="button"
+              @click="closePromptForm"
+            >
+              Cancel
+            </button>
+            <button
+              class="bm-btn bm-btn-primary"
+              type="submit"
+              :disabled="promptSubmitting"
+            >
+              Pin prompt
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <div class="bm-tree-section">
+        <div class="bm-section-head bm-tree-head">
+          <span class="bm-section-label">All Bookmarks</span>
+        </div>
+
+        <div
+          ref="listRef"
+          class="bm-list"
+          tabindex="0"
+          role="tree"
+          :class="{ 'drop-root': dropHint?.zone === 'root' }"
+          @keydown="onListKeydown"
+          @dragover.prevent="onRootDragOver"
+          @dragleave="onRootDragLeave"
+          @drop.prevent="onDrop"
+          @contextmenu.prevent="openContextMenu($event, null)"
+          @keydown.esc="contextMenu = null"
+        >
       <div
         v-if="!loaded && !error"
         class="bm-empty"
@@ -234,6 +631,7 @@
           <p
             v-if="editError"
             class="bm-edit-error"
+            role="alert"
           >
             {{ editError }}
           </p>
@@ -285,7 +683,7 @@
           role="treeitem"
           :aria-expanded="row.record.kind === 'folder' ? isExpanded(row.record.id) : undefined"
           :aria-selected="selectedId === row.record.id"
-          :title="row.record.url || row.record.title"
+          :title="pinnedController.tooltipFor(row.record)"
           :class="{
             selected: selectedId === row.record.id,
             open: isOpenInActiveTab(row.record),
@@ -382,8 +780,48 @@
               stroke-linecap="round"
               stroke-linejoin="round"
             >
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
+              <rect
+                x="3"
+                y="3"
+                width="7"
+                height="9"
+                rx="1.5"
+              /><rect
+                x="14"
+                y="3"
+                width="7"
+                height="5"
+                rx="1.5"
+              /><rect
+                x="14"
+                y="12"
+                width="7"
+                height="9"
+                rx="1.5"
+              /><rect
+                x="3"
+                y="16"
+                width="7"
+                height="5"
+                rx="1.5"
+              />
+            </svg>
+          </span>
+          <span
+            v-else-if="isPromptBookmark(row.record)"
+            class="bm-icon bm-icon-prompt"
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
             </svg>
           </span>
           <span
@@ -432,7 +870,7 @@
             @dblclick.stop
           >
             <button
-              class="bm-row-btn"
+              class="bm-row-btn bm-row-btn-secondary"
               type="button"
               title="Refresh containers"
               aria-label="Refresh containers"
@@ -457,7 +895,50 @@
             @dblclick.stop
           >
             <button
-              class="bm-row-btn"
+              v-if="pinnedController.canPin(row.record, row.readonly)"
+              class="bm-row-btn bm-pin-btn"
+              :class="{ pinned: row.record.pinned }"
+              type="button"
+              :data-pinned="row.record.pinned ? 'true' : 'false'"
+              :aria-pressed="row.record.pinned"
+              :title="row.record.pinned ? 'Unpin from Start Page' : 'Pin to Start Page'"
+              :aria-label="row.record.pinned ? 'Unpin from Start Page' : 'Pin to Start Page'"
+              @click="toggleBookmarkPin(row.record.id)"
+            >
+              <svg
+                v-if="row.record.pinned"
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path
+                  d="M12 17v5"
+                  fill="none"
+                />
+                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+              </svg>
+              <svg
+                v-else
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M12 17v5" />
+                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+              </svg>
+            </button>
+            <button
+              class="bm-row-btn bm-row-btn-secondary"
               type="button"
               title="Edit"
               aria-label="Edit"
@@ -475,7 +956,7 @@
               ><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
             </button>
             <button
-              class="bm-row-btn"
+              class="bm-row-btn bm-row-btn-secondary"
               type="button"
               title="Delete"
               aria-label="Delete"
@@ -495,14 +976,67 @@
           </span>
         </div>
       </template>
+        </div>
+      </div>
     </div>
 
-    <div v-if="contextMenu" class="bm-context-menu" role="menu" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }" @keydown.esc="contextMenu = null" @contextmenu.prevent>
-      <button v-if="!contextMenu.row || contextMenu.row.record.kind === 'folder'" type="button" role="menuitem" @click="contextNewFolder">New folder{{ contextMenu.row ? ' inside' : '' }}</button>
+    <div
+      v-if="contextMenu"
+      class="bm-context-menu"
+      role="menu"
+      :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+      @keydown.esc="contextMenu = null"
+      @contextmenu.prevent
+    >
+      <button
+        v-if="!contextMenu.row || contextMenu.row.record.kind === 'folder'"
+        type="button"
+        role="menuitem"
+        @click="contextNewFolder"
+      >
+        New folder{{ contextMenu.row ? ' inside' : '' }}
+      </button>
+      <button
+        v-if="contextMenu.row && contextMenu.row.record.kind === 'folder'"
+        type="button"
+        role="menuitem"
+        disabled
+        class="bm-menu-disabled"
+      >
+        Folders can't be pinned
+      </button>
       <template v-if="contextMenu.row && !contextMenu.row.readonly">
-        <button v-if="contextMenu.row.record.kind === 'bookmark'" type="button" role="menuitem" @click="contextOpen">Open</button>
-        <button type="button" role="menuitem" @click="contextRename">Rename</button>
-        <button type="button" role="menuitem" class="danger" @click="contextDelete">Delete</button>
+        <button
+          v-if="contextMenu.row.record.kind === 'bookmark'"
+          type="button"
+          role="menuitem"
+          @click="contextOpen"
+        >
+          {{ isPromptBookmark(contextMenu.row.record) ? 'Send prompt in chat' : 'Open' }}
+        </button>
+        <button
+          v-if="pinnedController.canPin(contextMenu.row.record, contextMenu.row.readonly)"
+          type="button"
+          role="menuitem"
+          @click="contextTogglePin"
+        >
+          {{ contextMenu.row.record.pinned ? 'Unpin from Start Page' : 'Pin to Start Page' }}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          @click="contextRename"
+        >
+          Rename
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="danger"
+          @click="contextDelete"
+        >
+          Delete
+        </button>
       </template>
     </div>
 
@@ -539,10 +1073,12 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router';
 
 import { useBookmarks, bookmarkUrlKey, type BookmarkNode, type BookmarkRecord } from '@pkg/composables/useBookmarks';
-import { openDocumentTab, useBrowserTabs } from '@pkg/composables/useBrowserTabs';
+import { openDocumentTab, openWorkspaceTab, useBrowserTabs } from '@pkg/composables/useBrowserTabs';
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
 import { supportsDocumentEditor } from '@pkg/pages/files/editor/editorTypes';
+import { PinnedBookmarksController, type BookmarkVisualKind } from '@pkg/pages/bookmarks/PinnedBookmarksController';
 import { SullaFileBookmarkOpener } from '@pkg/pages/bookmarks/SullaFileBookmarkOpener';
+import { SullaPromptBookmarkOpener } from '@pkg/pages/bookmarks/SullaPromptBookmarkOpener';
 import { SullaFileBookmarkLink } from '@pkg/shared/sullaFileBookmark';
 import type { ChatArtifactRecord } from '@pkg/shared/chatArtifacts';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -573,29 +1109,185 @@ const props = defineProps<{
 defineEmits<(e: 'close') => void>();
 
 const router = useRouter();
-const { tree, records, loaded, error, findByUrl, addBookmark, addFolder, update, remove, move } = useBookmarks();
+const { tree, records, pinnedBookmarks, loaded, error, findByUrl, addBookmark, addFolder, update, togglePin, reorderPinned, remove, move } = useBookmarks();
 const { tabs, previewTabId, openInPreviewTab, promoteTab, createTab, updateTab } = useBrowserTabs();
+const pinnedController = new PinnedBookmarksController();
 
 const query = ref('');
 const selectedId = ref<string | null>(null);
 const listRef = ref<HTMLElement | null>(null);
 const searchRef = ref<HTMLInputElement | null>(null);
 const actionError = ref<string | null>(null);
+let actionErrorTimer: ReturnType<typeof setTimeout> | null = null;
 const contextMenu = ref<{ x: number; y: number; row: Row | null } | null>(null);
 
+function showActionError(message: string): void {
+  actionError.value = message;
+  if (actionErrorTimer) clearTimeout(actionErrorTimer);
+  actionErrorTimer = setTimeout(() => {
+    actionError.value = null;
+    actionErrorTimer = null;
+  }, 5_000);
+}
+
 function openContextMenu(event: MouseEvent, row: Row | null): void {
-  const width = 176, height = row ? 144 : 44;
+  const width = 188, height = row ? 184 : 44;
   contextMenu.value = { x: Math.max(6, Math.min(event.clientX, window.innerWidth - width - 6)), y: Math.max(6, Math.min(event.clientY, window.innerHeight - height - 6)), row };
-  void nextTick(() => document.querySelector<HTMLElement>('.bm-context-menu button')?.focus());
+  void nextTick(() => document.querySelector<HTMLElement>('.bm-context-menu button:not(:disabled)')?.focus());
+}
+function openPinnedContextMenu(event: MouseEvent, record: BookmarkRecord): void {
+  const existingRow = rows.value.find(r => r.record.id === record.id);
+  const row: Row = existingRow ?? { record, depth: 0, node: { record, children: [] } };
+  openContextMenu(event, row);
 }
 function contextNewFolder(): void {
   const row = contextMenu.value?.row; contextMenu.value = null;
   const parentId = row?.record.kind === 'folder' ? row.record.id : null;
   void createFolder(parentId);
 }
-function contextRename(): void { const row = contextMenu.value?.row; contextMenu.value = null; if (row) startEdit(row.record); }
+function contextRename(): void {
+  const row = contextMenu.value?.row; contextMenu.value = null;
+  if (!row) return;
+  if (!rows.value.some(r => r.record.id === row.record.id)) reveal(row.record.id);
+  startEdit(row.record);
+}
 function contextDelete(): void { const row = contextMenu.value?.row; contextMenu.value = null; if (row) void removeRow(row); }
 function contextOpen(): void { const row = contextMenu.value?.row; contextMenu.value = null; if (row) keepOpen(row.record); }
+function contextTogglePin(): void {
+  const row = contextMenu.value?.row; contextMenu.value = null;
+  if (row && pinnedController.canPin(row.record, row.readonly)) void toggleBookmarkPin(row.record.id);
+}
+
+// ── Pinned to Start Page section ──
+const pinnedDragId = ref<string | null>(null);
+const pinnedDragOverId = ref<string | null>(null);
+const promptFormOpen = ref(false);
+const promptLabel = ref('');
+const promptText = ref('');
+const promptFormError = ref<string | null>(null);
+const promptSubmitting = ref(false);
+const promptLabelRef = ref<HTMLInputElement | null>(null);
+const promptTextRef = ref<HTMLInputElement | null>(null);
+
+const promptUriPreview = computed(() => pinnedController.buildPromptPreview(promptText.value));
+
+function pinnedKind(record: BookmarkRecord): BookmarkVisualKind {
+  return pinnedController.classifyKind(record);
+}
+
+async function toggleBookmarkPin(id: string): Promise<void> {
+  await run(() => togglePin(id));
+}
+
+async function movePinnedBookmark(id: string, direction: -1 | 1): Promise<void> {
+  const currentIds = pinnedBookmarks.value.map(bm => bm.id);
+  const nextIds = pinnedController.buildMoveOrder(currentIds, id, direction);
+  if (nextIds) await run(() => reorderPinned(nextIds));
+}
+
+function onPinnedDragStart(event: DragEvent, id: string): void {
+  if ((event.target as HTMLElement | null)?.closest('.bm-pin-actions')) {
+    event.preventDefault();
+
+    return;
+  }
+  dragId.value = null;
+  dropHint.value = null;
+  pinnedDragId.value = id;
+  pinnedDragOverId.value = null;
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('application/x-sulla-pinned-bookmark', id);
+    event.dataTransfer.setData('text/plain', id);
+  }
+}
+
+function onPinnedDragOver(event: DragEvent, targetId: string): void {
+  if (!pinnedDragId.value || pinnedDragId.value === targetId) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+  pinnedDragOverId.value = targetId;
+}
+
+function onPinnedDragLeave(event: DragEvent, targetId: string): void {
+  const current = event.currentTarget as HTMLElement | null;
+  const related = event.relatedTarget as Node | null;
+  if (current && related && current.contains(related)) return;
+  if (pinnedDragOverId.value === targetId) pinnedDragOverId.value = null;
+}
+
+async function onPinnedDrop(event: DragEvent, targetId: string): Promise<void> {
+  const sourceId = pinnedDragId.value;
+  pinnedDragId.value = null;
+  pinnedDragOverId.value = null;
+  if (!sourceId) return;
+  event.preventDefault();
+
+  const currentIds = pinnedBookmarks.value.map(bm => bm.id);
+  const nextIds = pinnedController.buildDropOrder(currentIds, sourceId, targetId);
+  if (nextIds) await run(() => reorderPinned(nextIds));
+}
+
+function onPinnedDragEnd(): void {
+  pinnedDragId.value = null;
+  pinnedDragOverId.value = null;
+}
+
+function onPinnedRowClick(event: MouseEvent, record: BookmarkRecord): void {
+  if (event.metaKey || event.ctrlKey) {
+    openInBackground(record);
+
+    return;
+  }
+  if (event.detail > 1) return;
+  preview(record);
+}
+
+function onPinnedRowDblClick(record: BookmarkRecord): void {
+  if (isPromptBookmark(record)) return;
+  keepOpen(record);
+}
+
+function onPinnedRowAuxClick(event: MouseEvent, record: BookmarkRecord): void {
+  if (event.button === 1) openInBackground(record);
+}
+
+function togglePromptForm(): void {
+  promptFormOpen.value = !promptFormOpen.value;
+  promptFormError.value = null;
+  if (promptFormOpen.value) {
+    void nextTick(() => promptLabelRef.value?.focus());
+  }
+}
+
+function closePromptForm(): void {
+  promptFormOpen.value = false;
+  promptLabel.value = '';
+  promptText.value = '';
+  promptFormError.value = null;
+}
+
+async function submitPromptPill(): Promise<void> {
+  if (promptSubmitting.value) return;
+  const prepared = pinnedController.preparePromptPill(promptLabel.value, promptText.value);
+  if (!prepared.ok) {
+    promptFormError.value = prepared.error;
+    void nextTick(() => promptTextRef.value?.focus());
+
+    return;
+  }
+
+  promptSubmitting.value = true;
+  promptFormError.value = null;
+  try {
+    await addBookmark({ url: prepared.url, title: prepared.title, pinned: true });
+    closePromptForm();
+  } catch (err) {
+    promptFormError.value = pinnedController.formatIpcError(err);
+  } finally {
+    promptSubmitting.value = false;
+  }
+}
 
 // ── Expanded folders (persisted) ──
 const EXPANDED_KEY = 'sulla:bookmarks-expanded';
@@ -660,7 +1352,7 @@ refreshDocker();
 dockerTimer = setInterval(refreshDocker, DOCKER_POLL_MS);
 
 function liveRecord(id: string, kind: 'bookmark' | 'folder', title: string, url: string | null, parentId: string | null, position: number): BookmarkRecord {
-  return { id, parent_id: parentId, kind, title, url, favicon: null, position, created_at: '', updated_at: '' };
+  return { id, parent_id: parentId, kind, title, url, favicon: null, position, pinned: false, pinnedPosition: null, created_at: '', updated_at: '' };
 }
 
 const dockerNode = computed<BookmarkNode | null>(() => {
@@ -746,9 +1438,24 @@ function isSullaFileBookmark(record: BookmarkRecord): boolean {
   return record.kind === 'bookmark' && SullaFileBookmarkLink.isSullaFileUrl(record.url);
 }
 
+const sullaPromptOpener = new SullaPromptBookmarkOpener({
+  openChatPrompt: request => openWorkspaceTab(request),
+});
+
+function isPromptBookmark(record: BookmarkRecord): boolean {
+  return sullaPromptOpener.isPromptBookmark(record);
+}
+
+async function openPromptBookmark(record: BookmarkRecord): Promise<void> {
+  const result = await sullaPromptOpener.open(record);
+  if (result.handled && !result.ok) {
+    showActionError(pinnedController.formatIpcError(result.error));
+  }
+}
+
 const sullaFileOpener = new SullaFileBookmarkOpener({
   canOpenInEditor: path => supportsDocumentEditor(path),
-  openDocument:    request => { openDocumentTab(request); },
+  openDocument:    request => { openDocumentTab({ ...request, reloadNonce: Date.now() }); },
   openWithFilesHandler: fileId => ipcRenderer.invoke('files-ui:open-file', { fileId }),
 });
 
@@ -757,7 +1464,7 @@ async function openSullaFile(record: BookmarkRecord): Promise<void> {
   try {
     await sullaFileOpener.open(record);
   } catch {
-    actionError.value = 'Could not open this file.';
+    showActionError('Could not open this file.');
   }
 }
 
@@ -821,6 +1528,11 @@ async function openArtifact(record: BookmarkRecord): Promise<void> {
 
 function preview(record: BookmarkRecord): void {
   if (record.kind !== 'bookmark' || !record.url) return;
+  if (isPromptBookmark(record)) {
+    void openPromptBookmark(record);
+
+    return;
+  }
   if (isSullaFileBookmark(record)) {
     void openSullaFile(record);
 
@@ -837,6 +1549,11 @@ function preview(record: BookmarkRecord): void {
 
 function keepOpen(record: BookmarkRecord): void {
   if (record.kind !== 'bookmark' || !record.url) return;
+  if (isPromptBookmark(record)) {
+    void openPromptBookmark(record);
+
+    return;
+  }
   if (isSullaFileBookmark(record)) {
     void openSullaFile(record);
 
@@ -858,6 +1575,11 @@ function keepOpen(record: BookmarkRecord): void {
 
 function openInBackground(record: BookmarkRecord): void {
   if (record.kind !== 'bookmark' || !record.url) return;
+  if (isPromptBookmark(record)) {
+    void openPromptBookmark(record);
+
+    return;
+  }
   if (isSullaFileBookmark(record)) {
     void openSullaFile(record);
 
@@ -890,6 +1612,7 @@ onBeforeUnmount(() => {
   if (dockerTimer) clearInterval(dockerTimer);
   if (previewTimer) clearTimeout(previewTimer);
   if (undoTimer) clearTimeout(undoTimer);
+  if (actionErrorTimer) clearTimeout(actionErrorTimer);
 });
 
 function onRowClick(event: MouseEvent, row: Row, _index: number): void {
@@ -913,6 +1636,7 @@ function onRowClick(event: MouseEvent, row: Row, _index: number): void {
 }
 
 function onRowDblClick(row: Row): void {
+  if (isPromptBookmark(row.record)) return;
   keepOpen(row.record);
 }
 
@@ -945,7 +1669,11 @@ function onListKeydown(event: KeyboardEvent): void {
     if (!next) return;
     selectedId.value = next.record.id;
     scrollSelectedIntoView();
-    if (next.record.kind === 'bookmark') previewSoon(next.record);
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = null;
+    }
+    if (next.record.kind === 'bookmark' && !isPromptBookmark(next.record)) previewSoon(next.record);
   };
 
   switch (event.key) {
@@ -1046,8 +1774,7 @@ async function run<T>(fn: () => Promise<T>): Promise<T | undefined> {
   try {
     return await fn();
   } catch (err) {
-    actionError.value = (err instanceof Error ? err.message : String(err)).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
-    setTimeout(() => { actionError.value = null }, 5_000);
+    showActionError(pinnedController.formatIpcError(err));
 
     return undefined;
   }
@@ -1148,7 +1875,7 @@ async function commitEdit(): Promise<void> {
     editError.value = null;
     listRef.value?.focus();
   } catch (err) {
-    editError.value = (err instanceof Error ? err.message : String(err)).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+    editError.value = pinnedController.formatIpcError(err);
   }
 }
 
@@ -1216,7 +1943,7 @@ async function undoDelete(): Promise<void> {
   const restored = await run(async() => {
     const created = record.kind === 'folder'
       ? await addFolder(record.title, parentId)
-      : await addBookmark({ url: record.url!, title: record.title, parentId });
+      : await addBookmark(pinnedController.buildUndoRestoreInput(record, parentId));
     await move(created.id, parentId, index);
 
     return created;
@@ -1235,6 +1962,8 @@ function onDragStart(event: DragEvent, row: Row): void {
 
     return;
   }
+  pinnedDragId.value = null;
+  pinnedDragOverId.value = null;
   dragId.value = row.record.id;
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = 'move';
@@ -1258,7 +1987,7 @@ function isDescendant(candidateId: string, ancestorId: string): boolean {
 }
 
 function onRowDragOver(event: DragEvent, row: Row): void {
-  if (!dragId.value || query.value) return;
+  if (pinnedDragId.value || !dragId.value || query.value) return;
   if (row.readonly) {
     dropHint.value = null;
 
@@ -1282,7 +2011,7 @@ function onRowDragOver(event: DragEvent, row: Row): void {
 }
 
 function onRootDragOver(event: DragEvent): void {
-  if (!dragId.value || query.value) return;
+  if (pinnedDragId.value || !dragId.value || query.value) return;
   // Only the empty area below the rows counts as "top level, at the end".
   if ((event.target as HTMLElement) === listRef.value) dropHint.value = { id: null, zone: 'root' };
 }
@@ -1292,6 +2021,7 @@ function onRootDragLeave(event: DragEvent): void {
 }
 
 async function onDrop(): Promise<void> {
+  if (pinnedDragId.value) return;
   const id = dragId.value;
   const hint = dropHint.value;
   dragId.value = null;
@@ -1419,23 +2149,273 @@ defineExpose({ focusSearch: () => searchRef.value?.focus(), reveal });
 }
 .bm-label { color: var(--text-primary); }
 .bm-icon, .bm-chevron { color: var(--text-secondary, var(--text-muted)); }
-.bm-context-menu { position: fixed; z-index: 1000; min-width: 168px; padding: 5px; border: 1px solid color-mix(in srgb, var(--text-primary) 18%, var(--bg-page)); border-radius: 8px; background: var(--bg-elevated, var(--bg-page)); box-shadow: 0 8px 24px color-mix(in srgb, var(--text-primary) 18%, transparent); }
+.bm-context-menu { position: fixed; z-index: 1000; min-width: 176px; padding: 5px; border: 1px solid color-mix(in srgb, var(--text-primary) 18%, var(--bg-page)); border-radius: 8px; background: var(--bg-elevated, var(--bg-page)); box-shadow: 0 8px 24px color-mix(in srgb, var(--text-primary) 18%, transparent); }
 .bm-context-menu button { display:block; width:100%; padding:7px 9px; border:0; border-radius:5px; background:transparent; color:var(--text-primary); text-align:left; font:inherit; cursor:pointer; }
-.bm-context-menu button:hover, .bm-context-menu button:focus-visible { outline:none; background:var(--accent-dim); }
-.bm-context-menu button.danger { color:var(--danger, var(--text-primary)); }
+.bm-context-menu button:hover:not(:disabled), .bm-context-menu button:focus-visible:not(:disabled) { outline:none; background:var(--accent-dim); }
+.bm-context-menu button:disabled, .bm-context-menu button.bm-menu-disabled { color:var(--text-muted, var(--text-dim)); opacity:0.65; cursor:not-allowed; }
+.bm-context-menu button.danger { color:var(--text-error, var(--status-error, var(--danger, var(--text-primary)))); }
 
-.bm-list {
+.bm-scroll {
   flex: 1;
+  min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
-  padding: 2px 6px 10px;
-  outline: none;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 8px 12px;
 }
-.bm-list::-webkit-scrollbar { width: 4px; }
-.bm-list::-webkit-scrollbar-track { background: transparent; }
-.bm-list::-webkit-scrollbar-thumb {
+.bm-scroll::-webkit-scrollbar { width: 4px; }
+.bm-scroll::-webkit-scrollbar-track { background: transparent; }
+.bm-scroll::-webkit-scrollbar-thumb {
   background: var(--border-default);
   border-radius: 2px;
+}
+
+.bm-pinned-box {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle, var(--border-default));
+  border-radius: 10px;
+  padding: 8px;
+  flex-shrink: 0;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text-primary) 5%, transparent);
+}
+
+.bm-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 4px 6px;
+}
+
+.bm-tree-head {
+  padding: 0 4px 4px;
+}
+
+.bm-section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.bm-section-label svg {
+  color: var(--primary-btn-bg, var(--accent));
+  flex-shrink: 0;
+}
+
+.bm-pinned-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-surface-alt, var(--bg-page));
+  color: var(--text-muted, var(--text-secondary));
+}
+
+.bm-pinned-empty {
+  padding: 9px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted, var(--text-secondary));
+  text-align: left;
+  border-radius: 7px;
+  background: var(--bg-surface-alt, var(--bg-page));
+}
+
+.bm-pinned-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bm-pin-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 3px 4px 3px 5px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, opacity 0.14s ease;
+}
+.bm-pin-row:hover {
+  background: var(--bg-hover, var(--accent-dim));
+}
+.bm-pin-row[data-dragging="true"] {
+  opacity: 0.45;
+  cursor: grabbing;
+}
+.bm-pin-row[data-drag-over="true"] {
+  border-color: var(--primary-btn-bg, var(--accent));
+  background: var(--accent-dim);
+}
+
+.bm-drag-grip {
+  color: var(--text-muted, var(--text-dim));
+  opacity: 0.45;
+  display: inline-flex;
+  flex-shrink: 0;
+  cursor: grab;
+}
+.bm-pin-row:hover .bm-drag-grip {
+  opacity: 0.9;
+}
+
+.bm-kind-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.bm-kind-file {
+  color: var(--primary-btn-bg, var(--accent));
+}
+.bm-kind-artifact {
+  color: var(--status-info, var(--text-secondary));
+}
+.bm-kind-prompt,
+.bm-kind-url {
+  color: var(--text-secondary);
+}
+
+.bm-pin-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bm-pin-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.bm-pin-row:hover .bm-pin-actions,
+.bm-pin-row:focus-within .bm-pin-actions {
+  opacity: 1;
+}
+
+.bm-pin-action-btn {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted, var(--text-secondary));
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.bm-pin-action-btn:hover:not(:disabled) {
+  background: var(--bg-active, var(--accent-dim));
+  color: var(--text-primary);
+}
+.bm-pin-action-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.bm-add-prompt-trigger {
+  margin-top: 6px;
+  width: 100%;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px dashed var(--border-default);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.bm-add-prompt-trigger:hover {
+  border-color: var(--primary-btn-bg, var(--accent));
+  background: var(--accent-dim);
+  color: var(--primary-btn-bg, var(--accent));
+}
+
+.bm-prompt-form {
+  margin-top: 8px;
+  padding: 9px;
+  border-radius: 8px;
+  background: var(--bg-surface-alt, var(--bg-page));
+  border: 1px solid var(--border-subtle, var(--border-default));
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.bm-prompt-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.bm-prompt-field label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.bm-uri-preview {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted, var(--text-secondary));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle, var(--border-default));
+  user-select: text;
+}
+
+.bm-prompt-error {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-error, var(--status-error, var(--text-primary)));
+}
+
+.bm-tree-section {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-height: 0;
+}
+
+.bm-list {
+  flex: 1 0 auto;
+  min-height: 80px;
+  padding: 0;
+  outline: none;
 }
 .bm-list.drop-root {
   box-shadow: inset 0 -2px 0 var(--accent);
@@ -1535,7 +2515,10 @@ defineExpose({ focusSearch: () => searchRef.value?.focus(), reveal });
   color: var(--status-info);
 }
 .bm-icon-file {
-  color: var(--accent);
+  color: var(--primary-btn-bg, var(--accent));
+}
+.bm-icon-prompt {
+  color: var(--text-secondary);
 }
 .bm-favicon {
   object-fit: contain;
@@ -1566,13 +2549,28 @@ defineExpose({ focusSearch: () => searchRef.value?.focus(), reveal });
 }
 
 .bm-row-actions {
-  display: none;
+  display: flex;
   align-items: center;
   gap: 1px;
+  flex-shrink: 0;
 }
-.bm-row:hover .bm-row-actions,
-.bm-row.selected .bm-row-actions {
+.bm-row-btn-secondary {
+  display: none;
+}
+.bm-row:hover .bm-row-btn-secondary,
+.bm-row:focus-within .bm-row-btn-secondary,
+.bm-row.selected .bm-row-btn-secondary {
   display: flex;
+}
+.bm-pin-btn {
+  opacity: 0;
+  transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+.bm-row:hover .bm-pin-btn,
+.bm-row:focus-within .bm-pin-btn,
+.bm-row.selected .bm-pin-btn,
+.bm-pin-btn.pinned {
+  opacity: 1;
 }
 .bm-row-btn {
   display: flex;
@@ -1760,7 +2758,7 @@ defineExpose({ focusSearch: () => searchRef.value?.focus(), reveal });
   font-family: ui-monospace, 'SF Mono', monospace;
 }
 
-.bm-list { padding: 4px 8px 12px; }
+.bm-list { padding: 0; }
 .bm-row {
   height: 36px;
   margin-bottom: 3px;
@@ -1806,6 +2804,12 @@ defineExpose({ focusSearch: () => searchRef.value?.focus(), reveal });
   color: var(--text-primary);
   background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
+.bm-row-btn.bm-pin-btn.pinned {
+  color: var(--primary-btn-bg, var(--accent));
+}
+.bm-row-btn.bm-pin-btn.pinned:hover {
+  color: var(--primary-btn-hover-bg, var(--primary-btn-bg, var(--accent)));
+}
 
 .bm-edit,
 .bm-confirm {
@@ -1817,17 +2821,35 @@ defineExpose({ focusSearch: () => searchRef.value?.focus(), reveal });
 
 .bm-input {
   height: 34px;
-  color: var(--text-secondary);
+  box-sizing: border-box;
+  color: var(--text-primary);
   background: color-mix(in srgb, var(--bg-page) 72%, transparent);
   border-color: color-mix(in srgb, var(--border-subtle) 75%, transparent);
   border-radius: 9px;
 }
+.bm-prompt-form .bm-input {
+  height: 30px;
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  border-radius: 6px;
+}
 
 .bm-btn { border-radius: 12px; }
 .bm-btn-primary {
-  background: linear-gradient(180deg, var(--accent-hover), var(--accent));
-  border-color: var(--accent-hover);
-  box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 30%, transparent);
+  background: var(--primary-btn-bg, var(--accent));
+  border-color: var(--primary-btn-bg, var(--accent));
+  color: var(--primary-btn-text, var(--text-on-accent, #ffffff));
+  box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.bm-btn-primary:hover:not(:disabled) {
+  background: var(--primary-btn-hover-bg, var(--accent-primary-hover, var(--accent)));
+  border-color: var(--primary-btn-hover-bg, var(--accent-primary-hover, var(--accent)));
+  color: var(--primary-btn-text, var(--text-on-accent, #ffffff));
+  filter: none;
+}
+.bm-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .bm-toast,

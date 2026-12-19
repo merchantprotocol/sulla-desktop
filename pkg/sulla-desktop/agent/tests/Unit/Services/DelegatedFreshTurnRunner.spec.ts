@@ -8,6 +8,7 @@ import { injectSteer } from '../../../utils/steerChannel';
 import { DeferredStallInput } from '../../../app/Services/DeferredStallInput';
 import type { PendingCompletion } from '../../../services/AgentCompletionInbox';
 import { DelegatedFreshTurnRunner, type DelegatedFreshTurnPorts } from '../../../services/DelegatedFreshTurnRunner';
+import { DelegatedWakeSettlementPolicy } from '../../../services/DelegatedWakeSettlementPolicy';
 import { TurnOutputCounter } from '../../../services/TurnOutputCounter';
 
 type TurnEffect = (state: any) => void;
@@ -171,7 +172,8 @@ describe('DelegatedFreshTurnRunner', () => {
     await expect(new DelegatedFreshTurnRunner(task.ports()).run(task.state))
       .rejects.toThrow('wake=sub_agent_completion, unconsumedCompletionJobs=child-1');
 
-    expect(task.executions).toBe(2); // the empty turn was retried
+    // each empty wake parks (a completion is still waiting) and runs again, turn + retry; the last one fails
+    expect(task.executions).toBe(2 * DelegatedWakeSettlementPolicy.MAX_EMPTY_WAKES);
     expect(task.rerouted).toHaveLength(1);
     expect(task.acknowledged).toEqual([]);
   });
@@ -222,7 +224,7 @@ describe('DelegatedFreshTurnRunner', () => {
     await expect(new DelegatedFreshTurnRunner(task.ports()).run(task.state))
       .rejects.toThrow('wake=sub_agent_completion, unconsumedCompletionJobs=child-1');
 
-    expect(task.executions).toBe(2);
+    expect(task.executions).toBe(2 * DelegatedWakeSettlementPolicy.MAX_EMPTY_WAKES);
     expect(task.rerouted).toHaveLength(1);
     expect(task.acknowledged).toEqual([]);
   });
@@ -281,13 +283,15 @@ describe('DelegatedFreshTurnRunner', () => {
     );
     await handoff.deliver('manager', 'thread-e1', task.state);
     await handoff.deliver('manager', 'thread-e1', task.state);
-    expect(injectedAcks).toHaveLength(2);
+    // a terminal result is acknowledged only once consumed (never at injection); the advisory stall is acknowledged at once
+    expect(injectedAcks).toEqual([stall]);
     await expect(new DelegatedFreshTurnRunner(task.ports()).run(task.state))
       .rejects.toThrow('unconsumedCompletionJobs=real-child');
-    expect(task.executions).toBe(2);
+    // the live child parks the first empty wake once; after it finishes the next empty wake is past the bound
+    expect(task.executions).toBe(4);
+    expect(task.calls.filter(call => call === 'waitForWake')).toHaveLength(1);
     expect(task.rerouted).toEqual([{ reason: expect.any(String), entries: [terminal] }]);
     expect(task.acknowledged).toEqual([]);
-    expect(task.calls).not.toContain('waitForWake');
   });
 
 });

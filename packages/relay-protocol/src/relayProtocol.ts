@@ -5,6 +5,8 @@
 
 import { createHash } from 'node:crypto';
 
+export const RELAY_LOCAL_TOOL_SESSION_HEADER = 'X-Sulla-Tool-Session';
+
 export interface RelayToolResult {
   success: boolean;
   result?: unknown;
@@ -13,37 +15,41 @@ export interface RelayToolResult {
 
 /** Serializable capability claims and request identity carried over the relay. */
 export interface RelayToolExecutionContext {
-  v:                      1;
-  iss:                    string;
-  aud:                    'sulla-tools';
-  sub:                    string;
-  org_id?:                string;
-  group_ids?:             string[];
-  agent_id?:              string;
-  pod_id?:                string;
-  thread_id?:             string;
-  job_id?:                string;
-  workflow_execution_id?: string;
-  device_id?:             string;
-  credential_scope?:      {
-    integration_id: string;
-    account_id:     string;
-    repository?:    string;
+  v:                        1;
+  iss:                      string;
+  aud:                      'sulla-tools';
+  sub:                      string;
+  org_id?:                  string;
+  group_ids?:               string[];
+  agent_id?:                string;
+  pod_id?:                  string;
+  thread_id?:               string;
+  job_id?:                  string;
+  task_index?:              number;
+  tool_session_generation?: string;
+  workflow_execution_id?:   string;
+  device_id?:               string;
+  credential_scope?:        {
+    integration_id?: string;
+    account_id?:     string;
+    item_id?:        string;
+    repository?:     string;
   };
-  scopes:                 string[];
-  iat:                    number;
-  exp:                    number;
-  jti:                    string;
-  request_id:             string;
+  scopes:                   string[];
+  iat:                      number;
+  exp:                      number;
+  jti:                      string;
+  request_id:               string;
 }
 
 export interface RelayError {
-  code:       'DEVICE_OFFLINE' | 'DEADLINE_EXCEEDED' | 'BACKPRESSURE' | 'FORBIDDEN' | 'BAD_REQUEST' | 'INTERNAL'
+  code:               'DEVICE_OFFLINE' | 'DEADLINE_EXCEEDED' | 'BACKPRESSURE' | 'FORBIDDEN' | 'BAD_REQUEST' | 'INTERNAL'
     | 'REQUEST_IN_PROGRESS' | 'REQUEST_ID_REUSE' | 'RESULT_TOO_LARGE';
-  message:    string;
-  retryable?: boolean;
+  message:            string;
+  retryable?:         boolean;
+  sideEffectUnknown?: boolean;
   /** Structured context, e.g. ToolDeadlineDetails on DEADLINE_EXCEEDED. */
-  details?:   unknown;
+  details?:           unknown;
 }
 
 interface RelayEnvelopeBase {
@@ -52,41 +58,55 @@ interface RelayEnvelopeBase {
 }
 
 export interface RelayToolCallEnvelope extends RelayEnvelopeBase {
-  type:             'tool-call';
-  action?:          'offer' | 'execute' | 'cancel';
-  originReplicaId?: string;
+  type:                'tool-call';
+  action?:             'offer' | 'execute' | 'cancel';
+  originReplicaId?:    string;
   /** Binds retries/results to the authenticated user, capability context and exact payload. */
   requestFingerprint?: string;
-  ctx?:             RelayToolExecutionContext;
-  category?:        string;
-  tool?:            string;
-  args?:            unknown;
+  ctx?:                RelayToolExecutionContext;
+  category?:           string;
+  tool?:               string;
+  args?:               unknown;
   /** Remaining budget assigned by the relay on receipt; never compare host clocks. */
-  remainingMs?:     number;
-  operationTypes?:  string[];
+  remainingMs?:        number;
+  operationTypes?:     string[];
+  /**
+   * Transient local-only verified Desktop container tool session proof for local Twilio execute envelopes.
+   * Never include in ctx, requestFingerprint, offers, results, acks, cancels, or logs.
+   */
+  localToolSession?:   string;
+}
+
+export interface RelayToolCallProgressEnvelope {
+  type:               'tool-call-progress';
+  requestId:          string;
+  deviceId:           string;
+  requestFingerprint: string;
+  state:              'started' | 'heartbeat' | 'resumed';
+  maxWaitMs?:         number;
 }
 
 export interface RelayToolResultEnvelope extends RelayEnvelopeBase {
-  type:             'tool-result';
-  originReplicaId?: string;
+  type:                'tool-result';
+  originReplicaId?:    string;
   requestFingerprint?: string;
-  result?:          RelayToolResult;
-  error?:           RelayError;
+  result?:             RelayToolResult;
+  error?:              RelayError;
   /** Monotonic per request. A late final result supersedes a provisional timeout. */
-  resultRevision?:  number;
-  provisional?:     boolean;
-  late?:            boolean;
+  resultRevision?:     number;
+  provisional?:        boolean;
+  late?:               boolean;
 }
 
 export interface RelayToolResultAckEnvelope extends RelayEnvelopeBase {
-  type: 'tool-result-ack';
-  resultRevision: number;
+  type:               'tool-result-ack';
+  resultRevision:     number;
   requestFingerprint: string;
 }
 
 /** Desktop asks the relay to revalidate the original Redis lease after receiving an offer. */
 export interface RelayToolCallClaimEnvelope extends RelayEnvelopeBase {
-  type: 'tool-call-claim';
+  type:               'tool-call-claim';
   requestFingerprint: string;
 }
 
@@ -97,16 +117,16 @@ export interface RelayStreamEnvelope extends RelayEnvelopeBase {
   data:    unknown;
 }
 
-export type RelayEnvelope = RelayToolCallEnvelope | RelayToolResultEnvelope | RelayToolResultAckEnvelope
-  | RelayToolCallClaimEnvelope | RelayStreamEnvelope;
+export type RelayEnvelope = RelayToolCallEnvelope | RelayToolCallProgressEnvelope | RelayToolResultEnvelope
+  | RelayToolResultAckEnvelope | RelayToolCallClaimEnvelope | RelayStreamEnvelope;
 
 export interface RelayRequestIdentity {
   deviceId: string;
-  userId: string;
-  ctx: RelayToolExecutionContext;
+  userId:   string;
+  ctx:      RelayToolExecutionContext;
   category: string;
-  tool: string;
-  args: unknown;
+  tool:     string;
+  args:     unknown;
 }
 
 function canonicalJson(value: unknown): string {

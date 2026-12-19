@@ -4,11 +4,17 @@
 
 import '../../Support/TestHomeEnv';
 
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TestDatabase } from '../../Support/TestDatabase';
+import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
+import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
+import { ChatRunLoopGuard } from '../../../services/ChatRunLoopGuard';
+import { TurnOutputCounter } from '../../../services/TurnOutputCounter';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import type { AgentInboxEntry } from '../../../services/AgentInbox';
@@ -39,6 +45,7 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 
 dbDescribe('a parked manager wakes itself through its own in-process loop (real Postgres)', () => {
   const database = new TestDatabase();
+  let settingsDirectory: string | undefined;
   let registry: typeof import('../../../tools/agents/jobRegistry');
   let jobDelivery: typeof import('../../../tools/agents/jobDelivery');
   let inbox: typeof import('../../../services/AgentCompletionInbox');
@@ -48,6 +55,10 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
   let BackendGraphWebSocketService: typeof import('../../../services/BackendGraphWebSocketService').BackendGraphWebSocketService;
 
   beforeAll(async() => {
+    // Spawn setup reads model routing through the settings model; outside the
+    // app it has no installation file, so give it an isolated one.
+    settingsDirectory = await mkdtemp(join(tmpdir(), 'sulla-parked-manager-wake-'));
+    SullaSettingsModel.setFallbackFilePath(join(settingsDirectory, 'settings.json'));
     await database.initialize();
     process.env.SULLA_DATABASE_URL = database.appUrl();
     process.env.PGOPTIONS = `-csearch_path=${ database.schema },public`;
@@ -64,8 +75,17 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     agentDefinitionService = (await import('../../../services/AgentDefinitionService')).agentDefinitionService;
     BackendGraphWebSocketService = (await import('../../../services/BackendGraphWebSocketService')).BackendGraphWebSocketService;
   }, 60_000);
-  afterAll(async() => database.dispose());
-  afterEach(() => { inbox.clearCompletionInboxes(); vi.restoreAllMocks() });
+  afterAll(async() => {
+    await database.dispose();
+    if (settingsDirectory) await rm(settingsDirectory, { recursive: true, force: true });
+  });
+  // Keep the scripted graphs independent of persisted user model settings.
+  beforeEach(() => { vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(recommendedState()) });
+  afterEach(() => {
+    inbox.clearCompletionInboxes();
+    inbox.registerCompletionIdleDispatcher(() => undefined);
+    vi.restoreAllMocks();
+  });
 
   class SpawnHarness extends SpawnAgentWorker {
     runHarness(threadId: string, wsChannel: string, input: unknown) {
@@ -94,9 +114,29 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     (instance as any).readinessWaits = new Map();
     (instance as any).dispatchedRuns = new Set();
     (instance as any).activeCompletionConsumptions = new Map();
+    (instance as any).completionWakeFlights = new Map();
+    (instance as any).completionWakeSettlements = new Set();
+    (instance as any).messageWakeAttempts = new Map();
+    // handleCompletionWake awaits automatic-execution readiness on this signal.
+    (instance as any).recoveryAbort = new AbortController();
     (instance as any).runLocationResolver = { resolve: () => 'vm' };
     (instance as any).wsService = { send: vi.fn() };
+    (instance as any).chatRunLoopGuard = new ChatRunLoopGuard();
     return instance;
+  }
+
+  /**
+   * The real constructor registers handleCompletionWake as the completion idle
+   * dispatcher; bareInstance() skips it, so a backed-off retry would have no
+   * receiver. Stand in for it the same way CompletionDeliverOnce.spec.ts does.
+   */
+  function routeCompletionRetries(service: InstanceType<typeof BackendGraphWebSocketService>) {
+    inbox.registerCompletionIdleDispatcher((channel, thread) => {
+      const entries = inbox.takeAgentCompletions(channel, thread);
+      if (entries.length) void (service as any).dispatchToAgent(channel, 'sulla-desktop', inbox.formatCompletionBatch(entries), thread, undefined, 'coding-manager', 'system', {
+        source: 'sub_agent_completion', completionEntries: entries,
+      });
+    });
   }
 
   async function attachRealLifecycleInbox(service: InstanceType<typeof BackendGraphWebSocketService>) {
@@ -130,7 +170,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
       activeCompletionConsumptions: new Map(),
     });
     const notices = new AgentParentLifecycleNoticeService(agentJobProvider.states, inbox);
-    return { inbox, notices, agentWaitProvider };
+    return { inbox, notices, agentWaitProvider, runGuard };
   }
 
   it('redelivers an ordinary completion after graph execution fails, then acknowledges it exactly once after success', async() => {
@@ -160,11 +200,17 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
     const service = bareInstance();
+    // Only the delivery that owns the inbox claim may hand a failed result back,
+    // so claim it exactly as handleCompletionWake does before dispatching.
+    inbox.enqueueAgentCompletion('coding-manager', parentThread, completion);
+    const claimed = inbox.takeAgentCompletions('coding-manager', parentThread);
+    expect(claimed).toHaveLength(1);
+    routeCompletionRetries(service);
 
     await (service as any).dispatchToAgent(
       'coding-manager', 'sulla-desktop', 'child finished', parentThread,
       undefined, 'coding-manager', 'system',
-      { source: 'sub_agent_completion', completionEntries: [completion] },
+      { source: 'sub_agent_completion', completionEntries: claimed },
     );
 
     await vi.waitFor(() => expect(graph.execute).toHaveBeenCalledTimes(2), { timeout: 2_000, interval: 10 });
@@ -203,7 +249,9 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
 
-    await (bareInstance() as any).dispatchToAgent('coding-manager', 'sulla-desktop', 'resume', parentThread,
+    const service = bareInstance();
+    routeCompletionRetries(service);
+    await (service as any).dispatchToAgent('coding-manager', 'sulla-desktop', 'resume', parentThread,
       undefined, 'coding-manager', 'system', {});
 
     await vi.waitFor(() => expect(graph.execute).toHaveBeenCalledTimes(2), { timeout: 2_000, interval: 10 });
@@ -301,6 +349,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
         fakeState.metadata.cycleComplete = true;
         if (executeCalls.length === 2) {
           fakeState.messages.push({ role: 'assistant', content: 'worker 0 acknowledged; waiting for worker 1' });
+          new TurnOutputCounter(fakeState.metadata).record();
           return fakeState;
         }
         const rr = new ReturnResultHarness();
@@ -328,6 +377,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
 
     // The manager's first turn ran and parked in-process waiting on its child.
     await vi.waitFor(() => expect(executeCalls).toEqual([1]), { timeout: 2_000, interval: 10 });
+    expect(await agentJobLifecycle.openChildren(managerThreadId)).toBe(2);
     await vi.waitFor(() => expect(agentJobLifecycle.hasLiveWaiter(managerThreadId)).toBe(true), { timeout: 2_000, interval: 10 });
     expect((await registry.getJob(managerJobId))?.status).toBe('parked');
 
@@ -346,7 +396,12 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     // The manager's own in-process loop resumed and ran its second turn
     // itself — not a disconnected dispatchToAgent turn.
     await vi.waitFor(() => expect(executeCalls).toEqual([1, 2]), { timeout: 2_000, interval: 10 });
-    await vi.waitFor(() => expect(agentJobLifecycle.hasLiveWaiter(managerThreadId)).toBe(true), { timeout: 2_000, interval: 10 });
+    expect(await agentJobLifecycle.openChildren(managerThreadId)).toBe(1);
+    await vi.waitFor(async() => {
+      const job = await registry.getJob(managerJobId);
+      expect(job?.tasks[0]?.status, JSON.stringify({ jobStatus: job?.status, error: job?.error, taskStatus: job?.tasks[0]?.status })).toBe('parked');
+      expect(agentJobLifecycle.hasLiveWaiter(managerThreadId)).toBe(true);
+    }, { timeout: 2_000, interval: 10 });
     expect((await registry.getJob(managerJobId))?.status).toBe('parked');
 
     // Task one settles later and causes a distinct second follow-up turn.
@@ -430,13 +485,16 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     await jobDelivery.wakeParentGraph('coding-manager', managerThreadId, workerJobId, [result], undefined, 0);
     (bareInstance() as any).handleCompletionWake('coding-manager', managerThreadId);
 
+    // An empty wake with a completion still waiting parks and retries; the job fails only once
+    // the empty-wake bound is spent. Keep waking the parked runner until it gives up.
     await vi.waitFor(async() => {
+      if (agentJobLifecycle.hasLiveWaiter(managerThreadId)) agentJobLifecycle.wake(managerThreadId);
       const job = await registry.getJob(launch.jobId);
       expect(job?.status).toBe('failed');
       // The failure row and its lifecycle diagnostic are the observable unit;
       // don't stop waiting at an unrelated intermediate failed rollup.
       expect(job?.error).toContain(`job=${ launch.jobId }`);
-    }, { timeout: 2_000, interval: 10 });
+    }, { timeout: 5_000, interval: 10 });
     const failed = await registry.getJob(launch.jobId);
     expect(failed?.error).toContain(`job=${ launch.jobId }`);
     expect(failed?.error).toContain('wake=sub_agent_completion');
@@ -522,13 +580,21 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     notices.start();
     try {
       await registry.updateJobTask(child.jobId, 0, { status: 'blocked' });
+      await vi.waitFor(async() => {
+        const rows = await database.query<{ message_id: string }>(
+          `SELECT message_id FROM agent_inbox_messages WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
+        expect(rows).toHaveLength(1);
+      }, { timeout: 2_000, interval: 10 });
       await vi.waitFor(() => expect(graph.execute).toHaveBeenCalledTimes(1), { timeout: 2_000, interval: 10 });
-      const inboxRows = await database.query<{ message_id: string; delivered_at: unknown; body: string }>(
-        `SELECT message_id, delivered_at, body FROM agent_inbox_messages
-         WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
-      expect(inboxRows).toHaveLength(1);
+      const inboxRows = await vi.waitFor(async() => {
+        const rows = await database.query<{ message_id: string; delivered_at: unknown; body: string }>(
+          `SELECT message_id, delivered_at, body FROM agent_inbox_messages
+           WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
+        expect(rows).toHaveLength(1);
+        expect(rows[0].delivered_at).toBeTruthy();
+        return rows;
+      }, { timeout: 2_000, interval: 10 });
       expect(inboxRows[0].body).toContain('A child agent entered the blocked state.');
-      expect(inboxRows[0].delivered_at).toBeTruthy();
       expect(state.messages.some((message: any) => message.content?.includes('[Direct child lifecycle notice]'))).toBe(true);
       expect(dispatch).toHaveBeenCalledTimes(1);
       expect(await agentWaitProvider.repository.pending(parent.jobId, 0)).toBeNull();
@@ -593,6 +659,9 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
       notices.stop();
       await agentWaitProvider.cancel(parent.jobId, 0);
       await database.query('DELETE FROM human_decisions WHERE id=$1', [decisionId]);
+      // This test intentionally leaves the notice unread; remove it so later replay tests start clean.
+      await database.query(
+        `DELETE FROM agent_inbox_messages WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
     }
   });
 
@@ -610,6 +679,8 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
       import('../../../services/ReceiverRunGuard'),
       import('../../../database/PostgresClient'),
     ]);
+    // Isolation: replay covers every pending lifecycle target, so drop unread rows earlier tests left behind.
+    await database.query(`DELETE FROM agent_inbox_messages WHERE ids->>'parentLifecycleNotice'='true' AND delivered_at IS NULL`);
     const wakes: Array<AgentInboxEntry[]> = [];
     const repository = new PostgresAgentInboxRepository(new DesktopPostgresConnection(postgresClient));
     const inbox = new AgentInbox(repository, {
@@ -704,6 +775,85 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     } finally {
       notices.stop();
       if (agentJobLifecycle.hasLiveWaiter(parentThread)) agentJobLifecycle.wake(parentThread);
+    }
+  });
+
+  it('delivers a newer human decision answer behind an older blocked child lifecycle notice, then drains the lifecycle notice once the remaining decision clears', async() => {
+    // risk: primary HOL deadlock — a parked parent with an older pending card and a blocked child lifecycle notice must still receive the human answer to a second card.
+    const parentThread = `lifecycle-hol-parent-${ Date.now() }`;
+    const pendingDecisionId = `lifecycle-hol-pending-${ Date.now() }`;
+    const answeredDecisionId = `lifecycle-hol-answered-${ Date.now() }`;
+    const parent = await registry.createJob([
+      { agentId: 'coding-manager', label: 'parent', prompt: 'manage', status: 'running', threadId: parentThread, depth: 1 },
+    ], 'sulla-desktop', 'lifecycle-hol-root');
+    const child = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'child', prompt: 'build', status: 'running', threadId: `lifecycle-hol-child-${ Date.now() }`, depth: 2 },
+    ], 'coding-manager', parentThread);
+    await database.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb)', [
+      pendingDecisionId,
+      'lifecycle-hol-test',
+      'pending',
+      JSON.stringify({
+        id: pendingDecisionId, conversationId: parentThread, channel: 'coding-manager', kind: 'question',
+        status: 'pending', attention: 'active', createdAt: Date.now(), expiresAt: Date.now() + 3_600_000,
+        payload: { answerRoute: 'inbox' },
+      }),
+    ]);
+
+    const service = bareInstance();
+    const { inbox, notices, runGuard } = await attachRealLifecycleInbox(service);
+    const wokenBatches: string[][] = [];
+    vi.spyOn(service as any, 'wakeInbox').mockImplementation(async(...args: unknown[]) => {
+      const entries = args[2] as AgentInboxEntry[];
+      wokenBatches.push(entries.map(entry => entry.envelope.ids.messageId));
+      return 'accepted';
+    });
+    const target = { channel: 'coding-manager', threadId: parentThread };
+    notices.start();
+    try {
+      await registry.updateJobTask(child.jobId, 0, { status: 'blocked' });
+      const [lifecycleRow] = await vi.waitFor(async() => {
+        const rows = await database.query<{ message_id: string; delivered_at: unknown; lease_owner: string | null }>(
+          `SELECT message_id, delivered_at, lease_owner FROM agent_inbox_messages
+           WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
+        expect(rows).toHaveLength(1);
+        expect(rows[0].lease_owner).toBeNull();
+        expect((await registry.getJob(child.jobId))?.tasks[0]?.parentLifecycleNotices ?? []).toHaveLength(0);
+        expect((notices as any).drains.size).toBe(0);
+        expect(runGuard.isActive(target)).toBe(false);
+        return rows;
+      }, { timeout: 2_000, interval: 10 });
+      notices.stop();
+      expect(lifecycleRow.delivered_at).toBeNull();
+      expect(wokenBatches).toEqual([]);
+      await database.query(`UPDATE agent_inbox_messages SET created_at = now() - interval '60 seconds' WHERE message_id = $1`, [lifecycleRow.message_id]);
+
+      const humanAnswerId = `decision-answer:${ answeredDecisionId }`;
+      await inbox.queue({
+        target,
+        envelope: { from: 'human', kind: 'human', body: 'Choose?: B', ids: { messageId: humanAnswerId, threadId: parentThread } },
+      });
+
+      expect(await inbox.flush(target)).toBe(1);
+      expect(wokenBatches).toEqual([[humanAnswerId]]);
+      const afterAnswer = await database.query<{ message_id: string; delivered_at: unknown; lease_owner: string | null }>(
+        `SELECT message_id, delivered_at, lease_owner FROM agent_inbox_messages WHERE message_id = ANY($1::text[])`,
+        [[lifecycleRow.message_id, humanAnswerId]],
+      );
+      expect(afterAnswer.find(row => row.message_id === humanAnswerId)?.delivered_at).not.toBeNull();
+      expect(afterAnswer.find(row => row.message_id === lifecycleRow.message_id)).toMatchObject({ delivered_at: null, lease_owner: null });
+
+      await database.query(`UPDATE human_decisions SET status = 'answered', record = jsonb_set(record, '{status}', '"answered"'::jsonb) WHERE id = $1`, [pendingDecisionId]);
+      expect(await inbox.wakePending(target, { lifecycleOnly: true })).toBe(1);
+      expect(wokenBatches).toEqual([[humanAnswerId], [lifecycleRow.message_id]]);
+      const [afterUnblock] = await database.query<{ delivered_at: unknown }>(
+        `SELECT delivered_at FROM agent_inbox_messages WHERE message_id = $1`, [lifecycleRow.message_id]);
+      expect(afterUnblock.delivered_at).not.toBeNull();
+    } finally {
+      notices.stop();
+      await database.query('DELETE FROM human_decisions WHERE id=$1', [pendingDecisionId]);
+      await database.query('DELETE FROM agent_inbox_messages WHERE receiver_thread_id=$1', [parentThread]);
+      void parent;
     }
   });
 

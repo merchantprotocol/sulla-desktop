@@ -98,6 +98,16 @@ export class RestoringThreadPersister implements ThreadPersister {
     this.held.set(id, held);
   }
 
+  refreshCache(state: ThreadState): void {
+    const id = state.thread?.id;
+    if (!id || this.held.has(id)) return;
+    this.inner.refreshCache?.(state);
+  }
+
+  acknowledgeOutboxMessages(id: ThreadId, messageIds: readonly string[]): void {
+    this.inner.acknowledgeOutboxMessages?.(id, messageIds);
+  }
+
   load(id: ThreadId): ThreadState | null | Promise<ThreadState | null> { return this.inner.load(id); }
   list(): ThreadState[] | Promise<ThreadState[]> { return this.inner.list(); }
   remove(id: ThreadId): void | Promise<void> { return this.inner.remove(id); }

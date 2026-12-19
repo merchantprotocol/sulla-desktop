@@ -53,6 +53,11 @@ export interface ProviderSessionIdReader {
   get(key: string): Promise<string | undefined>;
 }
 
+export interface ProviderSessionIdEraser {
+  delete(key: string): Promise<void>;
+  deleteByPrefix(prefix: string): Promise<string[]>;
+}
+
 type ProviderWorkspaceMarkerAtomicWriter = (
   target: string,
   data: string | Buffer,
@@ -140,6 +145,49 @@ export class ProviderWorkspaceSessionDetector {
       // ProviderSessionStore also treats an unavailable durable store as a fresh CLI session.
       return false;
     }
+  }
+}
+
+/**
+ * Forgets provider CLI session ids whose rollout files lived in a container-local home.
+ *
+ * Codex (~/.codex) and Antigravity (~/.gemini) keep their resumable state in tmpfs
+ * homes that start empty in every new or restarted container, while the session id
+ * survives in the durable provider session store. Resuming that id against an empty
+ * home can fail with wording the CLI recovery heuristics do not recognise, so the
+ * launcher drops these ids and the next turn reseeds from curated history instead.
+ */
+export class ContainerProviderSessionReset {
+  constructor(
+    private readonly sessionStore: ProviderSessionIdEraser,
+    private readonly antigravityKey: (conversationId: string) => Promise<string> = async conversationId => {
+      const { antigravityConversationKey } = await import('../languagemodels/antigravityProfile');
+      return antigravityConversationKey(conversationId);
+    },
+  ) {}
+
+  /** Returns the store keys that were cleared. */
+  async reset(conversationId: string, model?: string): Promise<string[]> {
+    if (!conversationId) return [];
+    const removed = new Set<string>();
+    // Codex keys are per conversation and model (`codex_session:<id>@<model>`); fallback
+    // routing can leave several, so drop every model's id for this conversation. The
+    // current model's key is also deleted exactly in case it only remains in the cache.
+    for (const key of await this.sessionStore.deleteByPrefix(`codex_session:${ conversationId }@`)) removed.add(key);
+    const codexKey = `codex_session:${ conversationId }@${ new CodexModelResolver().resolve(model) }`;
+    await this.sessionStore.delete(codexKey);
+    removed.add(codexKey);
+    let antigravityKey: string | undefined;
+    try {
+      antigravityKey = `antigravity_session:container:${ await this.antigravityKey(conversationId) }`;
+    } catch {
+      antigravityKey = undefined;
+    }
+    if (antigravityKey) {
+      await this.sessionStore.delete(antigravityKey);
+      removed.add(antigravityKey);
+    }
+    return [...removed];
   }
 }
 

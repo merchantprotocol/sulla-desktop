@@ -2,6 +2,7 @@
 import '../../Support/TestHomeEnv';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
 import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
 import { SpawnAgentWorker } from '@pkg/agent/tools/agents/spawn_agent';
@@ -16,6 +17,9 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ installWorkerRoute: v
 
 function harness() {
   vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
+  // No agent definition exists for the synthetic channel. Without this stub the lookup
+  // reaches Postgres and waits 20s+ on the service secret, timing out every launch case.
+  vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue(null);
   const worker = new SpawnAgentWorker(); worker.name = 'spawn_agent'; worker.setState({ metadata: { subAgentDepth: 0, wsChannel: 'synthetic' } } as any); worker.schemaDef = agentToolManifests.find(m => m.name === 'spawn_agent')!.schemaDef!;
   const launch = vi.spyOn(worker as any, 'launchHidden').mockResolvedValue({ successBoolean: true, responseString: 'accepted', result: {} });
   return { worker, launch };
@@ -29,11 +33,16 @@ describe('spawn_agent effort input', () => {
     expect(resolve).toHaveBeenCalledWith('agents', { mode: 'pin', provider: 'codex', model: 'gpt-6-luna', effort: 'max' });
     expect(launch.mock.calls[0][0]).toEqual([expect.objectContaining({ model: 'gpt-6-luna', provider: 'codex', effort: 'max' })]);
   });
-  it('leaves an omitted effort alone and does not require the new catalog check', async() => {
+  it('leaves an omitted effort alone and only runs the catalog check when an explicit model override is passed', async() => {
     const { worker, launch } = harness();
-    await worker.call({ tasks: [{ prompt: 'synthetic work', model: 'gpt-6-luna' }] });
+    await worker.call({ tasks: [{ prompt: 'synthetic work' }] });
     expect(resolve).not.toHaveBeenCalled();
-    const tasks = launch.mock.calls[0][0] as { effort?: string }[];
+    expect((launch.mock.calls[0][0] as { effort?: string }[])[0].effort).toBeUndefined();
+
+    await worker.call({ tasks: [{ prompt: 'synthetic work', model: 'gpt-6-luna' }] });
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith('agents', { mode: 'pin', provider: 'codex', model: 'gpt-6-luna' });
+    const tasks = launch.mock.calls[1][0] as { effort?: string }[];
     expect(tasks[0].effort).toBeUndefined();
   });
   it('refuses unsupported effort before launching any child', async() => {

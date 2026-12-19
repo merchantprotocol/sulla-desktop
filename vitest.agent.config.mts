@@ -107,6 +107,10 @@ if (agentTestConfig.test) {
   agentTestConfig.test.include = [
     ...(agentTestConfig.test.include ?? []),
     'pkg/sulla-desktop/components/studio/teams/TeamsListEditor.spec.ts',
+    // Chat tabs never go black (epic #3974)
+    'pkg/sulla-desktop/window/ChatViewOnScreenProbe.spec.ts',
+    'pkg/sulla-desktop/window/ChatViewSurfaceRefresher.spec.ts',
+    'pkg/sulla-desktop/main/TabOpenTelemetry.spec.ts',
     'pkg/sulla-desktop/pages/capture-studio/services/CapturePipAssignmentPolicy.spec.ts',
     'pkg/sulla-desktop/pages/capture-studio/services/CapturePipSlotPicker.spec.ts',
     'pkg/sulla-desktop/main/startup/OwnerChatNavigationService.spec.ts',
@@ -123,6 +127,14 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/composables/TabAgentHeaderLifecycle.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupMenuActions.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupPopoverBridge.spec.ts',
+    'pkg/sulla-desktop/composables/TabTitleMeasurer.spec.ts',
+    'pkg/sulla-desktop/composables/TabStripLayoutAllocator.spec.ts',
+    'pkg/sulla-desktop/composables/TabRapidCloseLock.spec.ts',
+    'pkg/sulla-desktop/composables/TabDragGeometry.spec.ts',
+    'pkg/sulla-desktop/composables/TabHoverController.spec.ts',
+    'pkg/sulla-desktop/main/TabHoverCursorWatch.spec.ts',
+    'pkg/sulla-desktop/main/tabHoverWindow.spec.ts',
+    'pkg/sulla-desktop/pages/chat/services/HostedTabRenameBridge.spec.ts',
     // Conversations Discover (S4)
     'pkg/sulla-desktop/pages/conversations/DiscoveryDirectoryModel.spec.ts',
     'pkg/sulla-desktop/pages/conversations/components/CreateConversationServerDialogDraft.spec.ts',
@@ -166,6 +178,10 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersA2aListener.spec.ts',
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersA2aRuntime.spec.ts',
     'pkg/sulla-desktop/main/power/A2aWakeAssertionService.spec.ts',
+    // Wake never bursts containers (epic #3854): W1/W2/W5 admission, W3 start-path tripwire, W4 recorder.
+    'pkg/sulla-desktop/main/power/WakeAdmission.spec.ts',
+    'pkg/sulla-desktop/main/power/WakeAdmission.start-paths.spec.ts',
+    'pkg/sulla-desktop/main/diagnostics/ResourceRecorder.wake-memory.spec.ts',
     // Human messages reach agents (channel + DM listener, channel-thread reply tool).
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersHumanChannelMessages.spec.ts',
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersSystemThreadRoot.spec.ts',
@@ -185,6 +201,12 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/main/update/index.spec.ts',
     'pkg/sulla-desktop/pages/chat/components/chrome/ModeRailTooltip.spec.ts',
     'pkg/sulla-desktop/main/modeRailTooltipWindow.spec.ts',
+    // Privileged scheme registration & internal-protocol webRequest bypass (epic/fix-preview-scheme-registration).
+    'pkg/sulla-desktop/main/PrivilegedSchemeRegistry.spec.ts',
+    'pkg/sulla-desktop/SullaWebRequestFixer.spec.ts',
+    // Birch Epic C multi-account OAuth UI fixes (BIRCH-1..BIRCH-3).
+    'pkg/sulla-desktop/utils/OAuthAccountTargetResolver.spec.ts',
+    'pkg/sulla-desktop/pages/BirchOAuthUi.spec.ts',
   ];
 }
 

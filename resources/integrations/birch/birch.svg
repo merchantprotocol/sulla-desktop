@@ -1,0 +1,5 @@
+<svg width="128" height="128" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Birch">
+  <rect width="128" height="128" rx="28" fill="#0F2A1D"/>
+  <path d="M64 22C45 31 32 50 32 71c0 15.5 10.6 28.4 25 32.1V72.5L46.5 62c-1.8-1.8-1.8-4.7 0-6.5 1.8-1.8 4.7-1.8 6.5 0L59.5 62V43.5c0-2.5 2-4.5 4.5-4.5s4.5 2 4.5 4.5V56l8-8c1.8-1.8 4.7-1.8 6.5 0 1.8 1.8 1.8 4.7 0 6.5L68.5 69v34.1C84.2 99.6 96 86.6 96 71c0-21-13-40-32-49Z" fill="#22C55E"/>
+  <path d="M64 39v67" stroke="#DCFCE7" stroke-width="5" stroke-linecap="round"/>
+</svg>

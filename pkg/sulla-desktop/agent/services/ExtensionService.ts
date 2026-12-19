@@ -275,7 +275,7 @@ export class ExtensionService {
     let flight: Promise<InstalledExtension[]>;
 
     flight = this.loadInstalledExtensions().then(result => {
-      // A response started before uninstall must not repopulate the cleared cache.
+      // A response started before an install, start, stop or uninstall must not repopulate the cleared cache.
       if (generation === this.installedExtensionsGeneration) {
         // Empty is a valid result; retain it as the last-known-good snapshot too.
         this.installedExtensionsCache = result;
@@ -378,6 +378,7 @@ export class ExtensionService {
         return { ok: false, error: message };
       }
 
+      this.invalidateInstalledExtensionsCache();
       console.info(`[ExtensionService] Installed extension ${ id }`);
 
       return { ok: true };
@@ -404,6 +405,7 @@ export class ExtensionService {
         return { ok: false, error: message };
       }
 
+      this.invalidateInstalledExtensionsCache();
       console.info(`[ExtensionService] Started extension ${ id }`);
 
       return { ok: true };
@@ -430,6 +432,7 @@ export class ExtensionService {
         return { ok: false, error: message };
       }
 
+      this.invalidateInstalledExtensionsCache();
       console.info(`[ExtensionService] Stopped extension ${ id }`);
 
       return { ok: true };

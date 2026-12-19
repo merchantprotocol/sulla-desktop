@@ -962,10 +962,12 @@
   "cue": "start a project for this and track the tasks",
   "area": "Goals and projects (being improved)",
   "subjects": [
-   "sulla-projects"
+   "sulla-projects",
+   "sulla-files-memory"
   ],
   "skills": [
-   "sulla-manage-a-project"
+   "sulla-manage-a-project",
+   "sulla-manage-file-memories"
   ],
   "coverage": "covered"
  },
@@ -973,7 +975,8 @@
   "cue": "where are we with all this?",
   "area": "Goals and projects (being improved)",
   "subjects": [
-   "sulla-projects"
+   "sulla-projects",
+   "sulla-files-memory"
   ],
   "skills": [
    "sulla-manage-a-project"
@@ -985,7 +988,8 @@
   "area": "Goals and projects (being improved)",
   "subjects": [
    "sulla-agents",
-   "sulla-projects"
+   "sulla-projects",
+   "sulla-files-memory"
   ],
   "skills": [
    "sulla-spawn-and-manage-agents",
@@ -998,10 +1002,12 @@
   "cue": "review everything, find the gaps and add tasks",
   "area": "Goals and projects (being improved)",
   "subjects": [
-   "sulla-projects"
+   "sulla-projects",
+   "sulla-files-memory"
   ],
   "skills": [
-   "sulla-manage-a-project"
+   "sulla-manage-a-project",
+   "sulla-manage-file-memories"
   ],
   "coverage": "covered"
  },

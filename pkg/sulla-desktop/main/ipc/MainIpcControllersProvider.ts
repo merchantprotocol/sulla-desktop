@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { BrowserWindow, dialog, ipcMain, webContents } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, webContents } from 'electron';
 import * as fs from 'fs/promises';
 
 import { AgentTabContractIpcController } from '../agentTabContractIpc';
@@ -20,6 +20,8 @@ import { ConversationAgentDmLiveSubscription, ConversationAgentDmsIpcController,
 import { ConversationAgentDmsCloudClient } from '../cloud/ConversationAgentDmsCloudClient';
 import { ConversationServerPresenceIpcController } from '../ConversationServerPresenceIpc';
 import { ConversationMessagesIpcController } from '../conversationMessagesIpc';
+import { DashboardPromptBridgeGuard } from '../dashboard/DashboardPromptBridgeGuard';
+import { DashboardPromptBridgeIpc } from '../dashboard/DashboardPromptBridgeIpc';
 import { ExtensionUiIpcController } from '../extensionUiIpc';
 import { IntegrationGrantIpcController, IntegrationGrantPackageStore } from '../integrationGrantIpc';
 import { getIpcMainProxy } from '../ipcMain';
@@ -29,6 +31,8 @@ import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { ModelDefaultsIpcController } from '../modelDefaultsIpc';
 import { ModelRoutingIpcController } from '../modelRoutingIpc';
 import { OrgConversationsIpcController } from '../orgConversationsIpc';
+import { RemoteAccessIpcController } from '../remoteWeb/RemoteAccessIpcController';
+import { remoteAccessProvider } from '../remoteWeb/RemoteAccessServiceProvider';
 import { LazyBundleMarketplace, SullaBundleIpcController } from '../sullaBundleEvents';
 import { SullaPatchIpcController } from '../sullaPatchEvents';
 import { SupportSessionCloudClient, SupportSessionIpcController } from '../supportSessionIpc';
@@ -57,7 +61,7 @@ import { getDatabaseReadGuard } from '@pkg/main/DatabaseReadGuard';
 import { listDockerLinks } from '@pkg/main/dockerLinks';
 import Logging from '@pkg/utils/logging';
 import { safeSend } from '@pkg/utils/safeSend';
-import { resolveSullaLogsDir } from '@pkg/agent/utils/sullaPaths';
+import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
 
 import type { IpcMainRegistrar, IpcRegistrar } from './IpcController';
 
@@ -81,6 +85,7 @@ export class MainIpcControllersProvider {
   readonly conversationPresence: ConversationServerPresenceIpcController;
   readonly conversationAgentDms: ConversationAgentDmsIpcController;
   readonly bookmarks:            BookmarksIpcController;
+  readonly dashboardPromptBridge: DashboardPromptBridgeIpc;
   readonly chatMessages:         ChatMessagesIpcController;
   readonly conversationMessages: ConversationMessagesIpcController;
   readonly chatArtifacts:        ChatArtifactsIpcController;
@@ -89,6 +94,7 @@ export class MainIpcControllersProvider {
   readonly usage:                UsageIpcController;
   readonly sullaBundle:          SullaBundleIpcController;
   readonly sullaPatch:           SullaPatchIpcController;
+  readonly remoteAccess:         RemoteAccessIpcController;
 
   constructor(raw: IpcMainRegistrar = ipcMain as unknown as IpcMainRegistrar, proxy: IpcRegistrar = getIpcMainProxy(Logging.background) as unknown as IpcRegistrar) {
     initializeMainClaudeModelCatalogBoundary();
@@ -103,7 +109,7 @@ export class MainIpcControllersProvider {
       for (const win of BrowserWindow.getAllWindows()) win.webContents.send(channel, payload);
     };
 
-    this.chatWindowHistory = new ChatWindowHistoryRecorder(ConversationThreadStore, new BackendMessageProjector(), {
+    this.chatWindowHistory = new ChatWindowHistoryRecorder(ConversationThreadStore, () => new BackendMessageProjector(), {
       debug: (message, details) => log.log(message, details),
       warn:  (message, details) => log.warn(message, details),
     });
@@ -165,7 +171,16 @@ export class MainIpcControllersProvider {
       listDockerLinks,
       isAppWindow:           sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
     });
-    this.chatMessages = new ChatMessagesIpcController(raw, ConversationThreadStore as any, log, new ConversationToolPayloadStore(ConversationHistoryModel, resolveSullaLogsDir));
+    const dashboardPromptBridgeGuard = new DashboardPromptBridgeGuard();
+    this.dashboardPromptBridge = new DashboardPromptBridgeIpc(raw, dashboardPromptBridgeGuard, {
+      isAppWindow:        sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
+      resolveOwnerWindow: sender => agentWindowFromSender(sender),
+      attachWebContents:  attach => {
+        for (const wc of webContents.getAllWebContents()) attach(wc);
+        app.on('web-contents-created', (_event, contents) => attach(contents));
+      },
+    });
+    this.chatMessages = new ChatMessagesIpcController(raw, ConversationThreadStore as any, log, new ConversationToolPayloadStore(new ConversationHistoryReader()));
     this.conversationMessages = new ConversationMessagesIpcController(raw, ConversationMessagesModel, log);
     this.chatArtifacts = new ChatArtifactsIpcController(raw, {
       service: () => {
@@ -186,5 +201,10 @@ export class MainIpcControllersProvider {
     });
     this.sullaBundle = new SullaBundleIpcController(proxy, new LazyBundleMarketplace(), log);
     this.sullaPatch = new SullaPatchIpcController(raw, fs, log);
+    this.remoteAccess = new RemoteAccessIpcController(raw, {
+      coordinator: remoteAccessProvider.getCoordinator(),
+      tabs:        remoteAccessProvider.getTabRegistry(),
+      broadcast:   broadcastToWindows,
+    });
   }
 }

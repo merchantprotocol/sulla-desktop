@@ -98,6 +98,7 @@ export interface Thread {
   /** Chat-local inference selection. Never written to global model settings. */
   agentId?:         string | null;
   providerId?:      string | null;
+  effort?:          string | null;
   runLocation?: 'vm' | 'container';
   remote?: RemoteThreadBinding;
   /** Latest non-prose AGENT_CONTINUE STATUS_REPORT shown in the pinned live status strip. */

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { VaultApprovalContext } from '../contracts.js';
+
 /** The local authority's typed failure: a stable code, the HTTP status, and an optional non-secret reason. */
 export class LocalVaultError extends Error {
   constructor(
@@ -11,21 +13,8 @@ export class LocalVaultError extends Error {
     message: string,
     /** Non-secret diagnostic reason (e.g. `connect_ECONNREFUSED`) surfaced to broker callers. */
     public readonly reason?: string,
-    /** Safe, operation-specific approval display data. Never contains credentials or request bodies. */
-    public readonly approvalContext?: {
-      selectedEnvironment: 'staging' | 'production';
-      effectiveEnvironment: 'staging' | 'production';
-      instanceId: string;
-      method: string;
-      path: string;
-      query: string;
-      options: Record<string, string | boolean>;
-      requesterAgentId: string;
-      jobId: string | null;
-      threadId: string | null;
-      action: string;
-      changes: Record<string, string>;
-    },
+    /** Safe, operation-specific approval display data. Never contains credentials or secrets. */
+    public readonly approvalContext?: VaultApprovalContext,
     public readonly retryAfterSeconds?: number,
   ) {
     super(message);

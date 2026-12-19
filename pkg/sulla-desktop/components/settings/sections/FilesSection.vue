@@ -127,7 +127,7 @@ const agentContainerPruneStatusText = computed(() => {
   const lastRun = lastResult ? new Date(lastResult.finishedAt).toLocaleString() : 'not yet run';
   const freed = byteSize(lastResult?.totalBytesFreed ?? 0);
 
-  return `Finished agent containers are removed automatically after ${ retentionLabel } h, or right away when disk reaches ${ threshold }%. Last run: ${ lastRun }, freed ${ freed }.`;
+  return `Idle agent containers (parked, finished, stopped or failed) are removed after ${ retentionLabel } h with no save step, or sooner when disk reaches ${ threshold }%. Last run: ${ lastRun }, freed ${ freed }.`;
 });
 
 async function loadAgentContainerPruneStatus() {

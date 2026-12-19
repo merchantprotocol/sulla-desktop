@@ -1,56 +1,57 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
-// "Sulla" is a trademark. See TRADEMARK.md.
 
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
+import { describe, expect, it } from 'vitest';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import type { ConversationHistoryEvent } from '@pkg/agent/services/ConversationHistoryReader';
+import {
+  AgentConversationLogReader,
+  type AgentConversationHistorySource,
+} from '@pkg/main/agentConversationLog';
 
-import { readConversationLog } from '@pkg/main/agentConversationLog';
+class MemoryConversationHistorySource implements AgentConversationHistorySource {
+  private nextId = 1;
+  private readonly events: ConversationHistoryEvent[] = [];
 
-class ConversationLogFixture {
-  readonly directory: string;
-  readonly file: string;
-
-  private constructor(directory: string) {
-    this.directory = directory;
-    this.file = path.join(directory, 'conversation.jsonl');
+  append(event: { role: 'user' | 'assistant'; ts: string; content: string }): void {
+    const id = this.nextId++;
+    this.events.push({
+      key: `t:${ id }`,
+      source: 'transcript',
+      threadId: 'thread-1',
+      type: 'message',
+      role: event.role,
+      ts: event.ts,
+      event: { type: 'message', ...event },
+    });
   }
 
-  static async create(lines: object[]): Promise<ConversationLogFixture> {
-    const fixture = new ConversationLogFixture(await mkdtemp(path.join(os.tmpdir(), 'sulla-conversation-log-')));
-
-    await writeFile(fixture.file, lines.map(line => JSON.stringify(line)).join('\n') + '\n');
-    return fixture;
+  async readConversation(): Promise<ConversationHistoryEvent[]> {
+    return [...this.events];
   }
 
-  async append(line: object): Promise<void> {
-    await appendFile(this.file, `${ JSON.stringify(line) }\n`);
+  async latestEvents(): Promise<Map<string, ConversationHistoryEvent[]>> {
+    return new Map();
   }
 
-  async dispose(): Promise<void> {
-    await rm(this.directory, { recursive: true, force: true });
+  async firstUserMessages(): Promise<Map<string, ConversationHistoryEvent>> {
+    return new Map();
   }
 }
 
-describe('readConversationLog', () => {
-  let fixture: ConversationLogFixture | undefined;
+describe('AgentConversationLogReader', () => {
+  it('keeps transcript entry offsets stable when stored history grows', async() => {
+    // risk: activity accuracy — repeated reads need durable identities for each stored transcript record.
+    const source = new MemoryConversationHistorySource();
+    source.append({ role: 'user', ts: '1', content: 'first' });
+    source.append({ role: 'assistant', ts: '2', content: 'second' });
+    const reader = new AgentConversationLogReader(source);
 
-  afterEach(async() => fixture?.dispose());
+    const first = await reader.read('thread-1');
 
-  it('keeps source offsets stable when the JSONL file grows', async() => {
-    // risk: activity accuracy — repeated tail reads need durable identities for each source record.
-    fixture = await ConversationLogFixture.create([
-      { type: 'message', role: 'user', ts: '1', content: 'first' },
-      { type: 'message', role: 'assistant', ts: '2', content: 'second' },
-    ]);
-    const first = await readConversationLog(fixture.file, fixture.directory);
-
-    await fixture.append({ type: 'message', role: 'assistant', ts: '3', content: 'third' });
-    const second = await readConversationLog(fixture.file, fixture.directory);
+    source.append({ role: 'assistant', ts: '3', content: 'third' });
+    const second = await reader.read('thread-1');
 
     expect(first.entries.map(entry => entry.offset)).toEqual(second.entries.slice(0, 2).map(entry => entry.offset));
     expect(second.entries[2]?.offset).toBeGreaterThan(first.entries[1]?.offset ?? -1);

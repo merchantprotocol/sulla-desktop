@@ -17,10 +17,18 @@ export interface AgentDecisionAnswerPort {
   answerAsAgent(threadId: string, decisionId: string, action: DecisionAgentAction, answers?: DecisionResponse['answers'], note?: string): Promise<{ settled: boolean; reason?: string }>;
 }
 
+export interface QuestionChatResolvePort {
+  resolveQuestionInChat(
+    threadId: string,
+    input: { decisionId: string; answerSummary?: string; answers?: DecisionResponse['answers'] },
+  ): Promise<{ settled: boolean; reason?: string }>;
+}
+
 export interface ToolDecisionPort {
   requiresApproval(toolName: string): Promise<boolean>;
   request(input: ToolDecisionRequest, timeoutMs?: number, signal?: AbortSignal): Promise<ToolDecisionHandle>;
   answerAsAgent?: AgentDecisionAnswerPort['answerAsAgent'];
+  resolveQuestionInChat?: QuestionChatResolvePort['resolveQuestionInChat'];
   /** Look up a scoped existing decision by opaque local payload; never used to dispatch on its own. */
   findApprovalForPayload?(key: string, value: string): Promise<DecisionRecord | undefined>;
 }
@@ -40,6 +48,10 @@ export class UnavailableToolDecisionPort implements ToolDecisionPort {
 
   async answerAsAgent(): Promise<{ settled: boolean; reason: string }> {
     return { settled: false, reason: 'Decision answering is unavailable in this runtime.' };
+  }
+
+  async resolveQuestionInChat(): Promise<{ settled: boolean; reason: string }> {
+    return { settled: false, reason: 'Question chat sync is unavailable in this runtime.' };
   }
 
   async findApprovalForPayload(): Promise<undefined> {
@@ -62,6 +74,12 @@ export class ToolDecisionPortRegistry {
   resolveAgentAnswerPort(): AgentDecisionAnswerPort {
     return typeof this.port.answerAsAgent === 'function'
       ? this.port as AgentDecisionAnswerPort
+      : new UnavailableToolDecisionPort();
+  }
+
+  resolveQuestionChatPort(): QuestionChatResolvePort {
+    return typeof this.port.resolveQuestionInChat === 'function'
+      ? this.port as QuestionChatResolvePort
       : new UnavailableToolDecisionPort();
   }
 }

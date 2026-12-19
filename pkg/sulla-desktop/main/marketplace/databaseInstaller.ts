@@ -28,7 +28,7 @@ export type InstallableKind = 'agent' | 'skill' | 'routine' | 'function' | 'inte
 /** Marketplace bundles never publish Python bytecode or its cache directory. */
 export class MarketplaceBundleFilePolicy {
   static isGeneratedCacheFile(filePath: string): boolean {
-    return filePath.split('/').some(part => part === '__pycache__') || filePath.endsWith('.pyc');
+    return filePath.split('/').some(part => part === '__pycache__') || /\.py[co]$/.test(filePath);
   }
 }
 

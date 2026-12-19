@@ -44,6 +44,17 @@ let containerDispatcher:Promise<Agent> | undefined;
 
 export type FilesCallerContext = Partial<Pick<ToolExecutionContext, 'sub' | 'org_id' | 'group_ids' | 'agent_id' | 'job_id' | 'thread_id' | 'device_id'>>;
 
+/** Typed HTTP error returned by Sulla Files so callers can distinguish 404/423/503 from unexpected failures. */
+export class FilesHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'FilesHttpError';
+    this.status = status;
+  }
+}
+
 function filesApi():FilesApi {
   // Standalone SULLA_FILES_SERVER_URL traffic is owned by SullaFilesWatcher;
   // this local client must never send local identity authority to that origin.
@@ -153,15 +164,27 @@ export class FilesContainerClient {
     });
     if (response.status === 401) this.invalidatePrincipal();
     if (!response.ok) {
-      const body = await response.clone().json().catch(() => ({})) as { error?: unknown };
-      throw new Error(typeof body.error === 'string' && body.error ? body.error : `Sulla Files returned ${ response.status }`);
+      let body: { error?: unknown } = {};
+      try {
+        body = await response.json().catch(() => ({})) as { error?: unknown };
+      } finally {
+        if (!response.bodyUsed) await response.body?.cancel().catch(() => undefined);
+      }
+      const errorMessage = body && typeof body === 'object' && typeof body.error === 'string' && body.error
+        ? body.error
+        : `Sulla Files returned ${ response.status }`;
+      throw new FilesHttpError(response.status, errorMessage);
     }
     return response;
   }
 
   async json<T>(path:string, context:FilesCallerContext, init:RequestInit = {}):Promise<T> {
     const response = await this.request(path, context, init);
-    return response.status === 204 ? undefined as T : response.json() as Promise<T>;
+    if (response.status === 204) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined as T;
+    }
+    return response.json() as Promise<T>;
   }
 
   private async localPrincipal(api:URL, request:FilesFetch, servicePassword:string):Promise<string> {
@@ -186,7 +209,10 @@ export class FilesContainerClient {
       signal:   AbortSignal.timeout(this.dependencies.identityTimeoutMs),
     });
     if (response.status === 401) this.invalidatePrincipal();
-    if (!response.ok) throw new Error('Sulla Files could not resolve the local principal');
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error('Sulla Files could not resolve the local principal');
+    }
     const body = await response.json() as { principalId?: unknown };
     if (typeof body.principalId !== 'string' || !body.principalId) throw new Error('Sulla Files returned an invalid local principal');
     if (generation === this.principalGeneration) this.principal = { id: body.principalId, expiresAt: this.dependencies.now() + PRINCIPAL_CACHE_TTL_MS };

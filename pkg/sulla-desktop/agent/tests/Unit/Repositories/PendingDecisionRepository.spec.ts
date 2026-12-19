@@ -4,8 +4,9 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { PGlite } from '@electric-sql/pglite';
 import { PostgresConnection } from '@sulla/foundation/postgres';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../../Support/TestDatabase';
@@ -168,6 +169,106 @@ describe('PendingDecisionRepository', () => {
     expect(sql).toContain("jsonb_set(record,'{answerDelivery}','\"delivered\"')");
     expect(sql).toContain("record->>'answerDelivery'='queued'");
     expect(params).toEqual(['decision-1']);
+  });
+});
+
+describe('PendingDecisionRepository.findConversation against PGlite', () => {
+  let pg: PGlite;
+  let repository: PendingDecisionRepository;
+
+  beforeAll(async() => {
+    pg = new PGlite();
+    await pg.exec(`
+      CREATE TABLE conversation_history (
+        id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, agent_id TEXT, hidden BOOLEAN DEFAULT FALSE,
+        source TEXT, deleted_at TIMESTAMPTZ, last_active_at TIMESTAMPTZ DEFAULT now(), thread_state JSONB
+      );
+    `);
+    repository = new PendingDecisionRepository({
+      query: async<T>(sql: string, params?: unknown[]) => (await pg.query(sql, params)).rows as T[],
+    });
+  }, 60_000);
+
+  afterAll(async() => { await pg?.close() });
+
+  beforeEach(async() => { await pg.exec('DELETE FROM conversation_history') });
+
+  async function insertConversation(row: {
+    id: string; threadId?: string | null; type: string; agentId?: string | null; hidden?: boolean;
+    source?: string | null; deletedAt?: string | null; lastActiveAt?: string; threadState?: Record<string, unknown> | null;
+  }) {
+    await pg.query(
+      `INSERT INTO conversation_history (id, thread_id, type, agent_id, hidden, source, deleted_at, last_active_at, thread_state)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, COALESCE($8::timestamptz, now()), $9::jsonb)`,
+      [row.id, row.threadId ?? null, row.type, row.agentId ?? null, row.hidden ?? false, row.source ?? null,
+        row.deletedAt ?? null, row.lastActiveAt ?? null, row.threadState ? JSON.stringify(row.threadState) : null],
+    );
+  }
+
+  it('finds a visible top-level Desktop chat tab by thread_state backendThreadId alongside its graph row', async() => {
+    // risk: user communication — top-level Desktop chat tabs store backendThreadId in thread_state while the graph row has type='graph'.
+    await insertConversation({
+      id: 'tab-1', type: 'chat', threadId: 't_ui_1', hidden: false, agentId: 'sulla-desktop',
+      threadState: { thread: { id: 't_ui_1', backendThreadId: 'thread_backend_1' } },
+    });
+    await insertConversation({
+      id: 'thread_backend_1', type: 'graph', threadId: 'thread_backend_1', hidden: false, agentId: 'sulla-desktop',
+    });
+
+    await expect(repository.findConversation('thread_backend_1')).resolves.toEqual({ id: 'tab-1' });
+  });
+
+  it('prefers a direct id/thread_id match over a newer backendThreadId match even when thread_id is null', async() => {
+    // risk: deterministic routing — a direct chat row must beat a newer backendThreadId-only row, including with NULL thread_id.
+    await insertConversation({
+      id: 'tab-indirect', type: 'chat', threadId: null, hidden: false, lastActiveAt: '2026-12-10T13:00:00Z',
+      threadState: { thread: { backendThreadId: 'thread_backend_2' } },
+    });
+    await insertConversation({
+      id: 'tab-direct', type: 'chat', threadId: 'thread_backend_2', hidden: false, lastActiveAt: '2026-12-10T11:00:00Z',
+    });
+
+    await expect(repository.findConversation('thread_backend_2')).resolves.toEqual({ id: 'tab-direct' });
+  });
+
+  it('excludes deleted chats, hidden non-placeholders, and non-exact hidden placeholders matching backendThreadId', async() => {
+    // risk: lifecycle safety — deleted/hidden tabs must never resolve via backendThreadId, and hidden placeholders stay strictly pinned to id=thread_id=$1.
+    await insertConversation({
+      id: 'tab-deleted', type: 'chat', threadId: 't_ui_del', hidden: false, deletedAt: '2026-12-10T12:00:00Z',
+      threadState: { thread: { id: 't_ui_del', backendThreadId: 'thread_deleted' } },
+    });
+    await insertConversation({
+      id: 'tab-hidden', type: 'chat', threadId: 't_ui_hid', hidden: true, source: null,
+      threadState: { thread: { id: 't_ui_hid', backendThreadId: 'thread_hidden' } },
+    });
+    await insertConversation({
+      id: 'placeholder-other', type: 'chat', threadId: 'placeholder-other', hidden: true, source: 'thread-placeholder',
+      threadState: { thread: { id: 'placeholder-other', backendThreadId: 'thread_placeholder_state' } },
+    });
+    await insertConversation({
+      id: 'placeholder-exact', type: 'chat', threadId: 'placeholder-exact', hidden: true, source: 'thread-placeholder',
+    });
+
+    await expect(repository.findConversation('thread_deleted')).resolves.toBeNull();
+    await expect(repository.findConversation('thread_hidden')).resolves.toBeNull();
+    await expect(repository.findConversation('thread_hidden', { allowHiddenPlaceholder: true })).resolves.toBeNull();
+    await expect(repository.findConversation('thread_placeholder_state', { allowHiddenPlaceholder: true })).resolves.toBeNull();
+    await expect(repository.findConversation('placeholder-exact')).resolves.toBeNull();
+    await expect(repository.findConversation('placeholder-exact', { allowHiddenPlaceholder: true })).resolves.toEqual({ id: 'placeholder-exact' });
+  });
+
+  it('prefers a visible backendThreadId chat tab over an exact hidden thread-placeholder', async() => {
+    // risk: lifecycle safety — once a real visible chat tab owns the backend thread, it must outrank any hidden placeholder.
+    await insertConversation({
+      id: 'thread_backend_3', type: 'chat', threadId: 'thread_backend_3', hidden: true, source: 'thread-placeholder',
+      lastActiveAt: '2026-12-10T13:00:00Z',
+    });
+    await insertConversation({
+      id: 'tab-visible', type: 'chat', threadId: 't_ui_3', hidden: false, lastActiveAt: '2026-12-10T11:00:00Z',
+      threadState: { thread: { id: 't_ui_3', backendThreadId: 'thread_backend_3' } },
+    });
+
+    await expect(repository.findConversation('thread_backend_3', { allowHiddenPlaceholder: true })).resolves.toEqual({ id: 'tab-visible' });
   });
 });
 

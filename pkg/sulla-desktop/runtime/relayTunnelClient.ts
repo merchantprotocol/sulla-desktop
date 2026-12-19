@@ -8,12 +8,18 @@ import { performance } from 'node:perf_hooks';
 import WebSocket from 'ws';
 
 import type {
-  RelayEnvelope, RelayError, RelayToolCallEnvelope, RelayToolExecutionContext, RelayToolResult, RelayToolResultAckEnvelope,
+  RelayEnvelope, RelayError, RelayToolCallEnvelope, RelayToolCallProgressEnvelope,
+  RelayToolExecutionContext, RelayToolResult, RelayToolResultAckEnvelope,
 } from './relayProtocol.js';
 import {
   RELAY_RESULT_OUTBOX_ERROR_RESERVE_BYTES, RELAY_RESULT_OUTBOX_MAX_BYTES,
   RELAY_RESULT_OUTBOX_MAX_ENTRIES, RELAY_TOOL_RESULT_MAX_BYTES,
 } from './relayProtocol.js';
+import {
+  HUMAN_WAIT_HEARTBEAT_MS,
+  HumanWaitAwareDeadline,
+  type HumanWaitScope,
+} from '../../../packages/runtime-protocol/src/humanWaitHeartbeat.js';
 import { ToolDeadlinePolicy } from '../../../packages/runtime-protocol/src/toolDeadlinePolicy.js';
 import { LateToolResultStore, type LateToolResult } from './LateToolResultStore.js';
 
@@ -24,12 +30,24 @@ const LATE_RESULT_WINDOW_MS = 10 * 60_000;
 const MAX_DEADLINE_MS = new ToolDeadlinePolicy().maxDeadlineMs;
 const ERROR_RESERVE_BYTES = RELAY_RESULT_OUTBOX_ERROR_RESERVE_BYTES;
 
+export interface RelayToolExecuteContext {
+  localToolSession?: string;
+  humanWaitScope?:   HumanWaitScope;
+}
+
 export interface RelayToolTunnelOptions {
   relayUrl:      string;
   deviceToken:   string | (() => string | Promise<string>);
   deviceId:      () => Promise<string>;
   currentUserId: () => Promise<string>;
-  execute:       (ctx: RelayToolExecutionContext, category: string, tool: string, args: unknown, signal: AbortSignal) => Promise<RelayToolResult>;
+  execute:       (
+    ctx: RelayToolExecutionContext,
+    category: string,
+    tool: string,
+    args: unknown,
+    signal: AbortSignal,
+    context?: RelayToolExecuteContext,
+  ) => Promise<RelayToolResult>;
   operationTypes?: (category: string, tool: string) => readonly string[];
   lateResults?:    LateToolResultStore;
   createSocket?: (url: string, token: string) => WebSocket;
@@ -43,13 +61,20 @@ interface QueuedResult {
 }
 
 interface ActiveCall {
-  controller: AbortController;
-  startedAt: number;
-  delay: number;
-  timedOut: boolean;
-  expired: boolean;
-  settled: boolean;
-  expiryTimer: ReturnType<typeof setTimeout> | null;
+  controller:         AbortController;
+  deadline:           HumanWaitAwareDeadline;
+  deviceId:           string;
+  requestFingerprint: string;
+  startedAt:          number;
+  delay:              number;
+  timedOut:           boolean;
+  timedOutAt:         number | null;
+  cancelled:          boolean;
+  expired:            boolean;
+  settled:            boolean;
+  humanWaitDepth:     number;
+  heartbeatTimer:     ReturnType<typeof setInterval> | null;
+  expiryTimer:        ReturnType<typeof setTimeout> | null;
 }
 
 export function validateRelayToolCallUser(ctx: RelayToolExecutionContext, ownUserId: string): RelayError | null {
@@ -109,9 +134,18 @@ export class RelayToolTunnel {
     this.reconnectTimer = null;
     this.resultRetryTimer = null;
     for (const call of this.calls.values()) {
+      call.cancelled = true;
       call.expired = true;
+      if (call.heartbeatTimer) {
+        clearInterval(call.heartbeatTimer);
+        call.heartbeatTimer = null;
+      }
+      if (call.expiryTimer) {
+        clearTimeout(call.expiryTimer);
+        call.expiryTimer = null;
+      }
+      call.deadline.dispose();
       call.controller.abort();
-      if (call.expiryTimer) clearTimeout(call.expiryTimer);
     }
     this.calls.clear();
     this.offers.clear();
@@ -139,6 +173,7 @@ export class RelayToolTunnel {
         this.options.log?.log(`[RelayToolTunnel] Connected as device ${ deviceId }`);
         this.flushOutbox();
         this.flushClaims();
+        this.flushHumanWaitHeartbeats();
       });
       socket.on('message', data => {
         this.handleMessage(String(data)).catch(error => this.options.log?.warn('[RelayToolTunnel] Message failed:', error));
@@ -179,6 +214,8 @@ export class RelayToolTunnel {
     }
     if (envelope.type !== 'tool-call') return;
     const call = envelope;
+    const localToolSession = call.action === 'execute' ? call.localToolSession : undefined;
+    delete call.localToolSession;
     if (call.action === 'cancel') {
       this.offers.delete(call.requestId);
       this.pendingClaims.delete(call.requestId);
@@ -227,7 +264,7 @@ export class RelayToolTunnel {
     // Subtract the full Desktop-monotonic claim round trip, including response transit,
     // so a delayed grant cannot renew an already-expired request lease.
     const claimRoundTripMs = Math.max(0, Math.ceil(performance.now() - claimSentAt));
-    const delay = call.remainingMs! - claimRoundTripMs;
+    const delay = Math.min(MAX_DEADLINE_MS, call.remainingMs! - claimRoundTripMs);
     if (delay <= 0) {
       this.enqueueResult({
         type: 'tool-result', requestId: call.requestId, deviceId: call.deviceId,
@@ -239,41 +276,75 @@ export class RelayToolTunnel {
       });
       return;
     }
+    const deadline = new HumanWaitAwareDeadline(delay);
     const active: ActiveCall = {
-      controller: new AbortController(), startedAt: performance.now(), delay,
-      timedOut: false, expired: false, settled: false, expiryTimer: null,
+      controller:         new AbortController(),
+      deadline,
+      deviceId:           call.deviceId,
+      requestFingerprint: call.requestFingerprint!,
+      startedAt:          performance.now(),
+      delay,
+      timedOut:           false,
+      timedOutAt:         null,
+      cancelled:          false,
+      expired:            false,
+      settled:            false,
+      humanWaitDepth:     0,
+      heartbeatTimer:     null,
+      expiryTimer:        null,
     };
     this.calls.set(call.requestId, active);
-    let rejectDeadline: (error: Error) => void = () => undefined;
-    const timer = setTimeout(() => {
-      active.timedOut = true;
-      // Reject before abort so the race observes the timeout even when the tool settles inside abort().
-      rejectDeadline(new Error('deadline'));
-      active.controller.abort();
-    }, delay);
-    const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject; });
-    const execution = Promise.resolve().then(() => this.options.execute(call.ctx!, call.category!, call.tool!, call.args, active.controller.signal));
+
+    const stopHeartbeat = () => {
+      if (active.heartbeatTimer) {
+        clearInterval(active.heartbeatTimer);
+        active.heartbeatTimer = null;
+      }
+    };
+    const clearExpiryTimer = () => {
+      if (active.expiryTimer) {
+        clearTimeout(active.expiryTimer);
+        active.expiryTimer = null;
+      }
+    };
     const releaseCall = () => {
       if (this.calls.get(call.requestId) === active) this.calls.delete(call.requestId);
       this.flushClaims();
     };
+    const enqueueIfNotCancelled = (resultEnvelope: Extract<RelayEnvelope, { type: 'tool-result' }>) => {
+      if (active.cancelled) return;
+      this.enqueueResult(resultEnvelope);
+    };
+
+    let rejectDeadline: (error: Error) => void = () => undefined;
+    const deadlinePromise = new Promise<never>((_resolve, reject) => { rejectDeadline = reject; });
+    deadlinePromise.catch(() => undefined);
+
+    let rejectCancel: (error: Error) => void = () => undefined;
+    const cancelPromise = new Promise<never>((_resolve, reject) => { rejectCancel = reject; });
+    cancelPromise.catch(() => undefined);
+
     // One canonical primary (revision 1) and one buffered original outcome. Settlement timing
     // never decides whether an outcome is kept: after a timeout primary, every original value or
     // genuine failure becomes late revision 2 exactly once; only a deadline AbortError is cancellation.
     let primary: 'on-time' | 'timeout' | null = null;
     let outcome: { kind: 'value'; result: RelayToolResult } | { kind: 'error'; cause: unknown } | null = null;
     let lateHandled = false;
+
+    const executionSignal = AbortSignal.any([active.controller.signal, deadline.signal]);
+
     const deliverLate = () => {
-      if (primary !== 'timeout' || !outcome || lateHandled) return;
+      if (active.cancelled || primary !== 'timeout' || !outcome || lateHandled) return;
       lateHandled = true;
       const settled = outcome;
-      if (!active.expired && performance.now() - active.startedAt <= active.delay + LATE_RESULT_WINDOW_MS
-        && !(settled.kind === 'error' && isDeadlineCancellation(settled.cause, active.controller.signal))) {
+      if (!active.expired && active.timedOutAt !== null
+        && performance.now() - active.timedOutAt <= LATE_RESULT_WINDOW_MS
+        && !(settled.kind === 'error' && isDeadlineCancellation(settled.cause, executionSignal))) {
         const late = settled.kind === 'value'
           ? this.lateResults.record(call.requestId, settled.result)
           : this.lateResults.record(call.requestId, undefined, settled.cause);
         this.options.log?.warn(`[RelayToolTunnel] Late tool result for ${ call.requestId }: ${ late.outcome }`);
-        this.enqueueResult(settled.kind === 'value'
+        enqueueIfNotCancelled(settled.kind === 'value'
           ? {
             type: 'tool-result', requestId: call.requestId, deviceId: call.deviceId,
             requestFingerprint: call.requestFingerprint, resultRevision: 2, late: true, result: settled.result,
@@ -287,23 +358,14 @@ export class RelayToolTunnel {
       // The late original outcome is retained above before its reservation is released.
       releaseCall();
     };
-    const settle = (settled: NonNullable<typeof outcome>) => {
-      active.settled = true;
-      if (active.expiryTimer) clearTimeout(active.expiryTimer);
-      outcome ??= settled;
-      // Before the primary is published the continuation below owns publication and release.
-      deliverLate();
-    };
-    execution.then(result => settle({ kind: 'value', result }), cause => settle({ kind: 'error', cause }));
-
-    active.expiryTimer = setTimeout(() => {
-      active.expired = true;
-      active.controller.abort();
-      if (this.calls.get(call.requestId) === active) this.calls.delete(call.requestId);
-    }, delay + LATE_RESULT_WINDOW_MS);
 
     const publishPrimaryTimeout = () => {
-      const elapsedMs = Math.max(0, Math.round(performance.now() - active.startedAt));
+      if (active.cancelled || primary !== null) return;
+      primary = 'timeout';
+      active.timedOut = true;
+      active.timedOutAt ??= performance.now();
+      stopHeartbeat();
+      const elapsedMs = Math.max(0, Math.round(active.timedOutAt - active.startedAt));
       const operationTypes = call.operationTypes ?? this.options.operationTypes?.(call.category!, call.tool!) ?? [];
       const error: RelayError = {
         code:      'DEADLINE_EXCEEDED',
@@ -311,32 +373,108 @@ export class RelayToolTunnel {
         retryable: true,
         details:   this.deadlinePolicy.timeoutDetails(call.tool!, delay, elapsedMs, operationTypes),
       };
-      this.enqueueResult({
+      enqueueIfNotCancelled({
         type: 'tool-result', requestId: call.requestId, deviceId: call.deviceId,
         requestFingerprint: call.requestFingerprint, resultRevision: 1, provisional: true, error,
       });
-      primary = 'timeout';
+      if (!active.settled && !active.expiryTimer) {
+        active.expiryTimer = setTimeout(() => {
+          active.expiryTimer = null;
+          active.expired = true;
+          active.controller.abort();
+          releaseCall();
+        }, LATE_RESULT_WINDOW_MS);
+        active.expiryTimer.unref?.();
+      }
       // An outcome that settled before or during the abort is now kept as revision 2.
       deliverLate();
     };
+
+    // Register before invoking execute() so active.timedOut is set before any tool abort listener runs.
+    const onDeadlineAbort = () => {
+      if (active.cancelled || active.settled) return;
+      active.timedOut = true;
+      active.timedOutAt = performance.now();
+      rejectDeadline(new Error('deadline'));
+    };
+    const onCancelAbort = () => {
+      if (active.cancelled) rejectCancel(new Error('cancelled'));
+    };
+    deadline.signal.addEventListener('abort', onDeadlineAbort, { once: true });
+    active.controller.signal.addEventListener('abort', onCancelAbort, { once: true });
+
+    const humanWaitScope: HumanWaitScope = {
+      whileWaitingOnHuman: async <T>(work: Promise<T>): Promise<T> => {
+        if (active.cancelled || active.settled || active.timedOut) return work;
+        const entered = active.humanWaitDepth === 0;
+        active.humanWaitDepth += 1;
+        if (entered) {
+          clearExpiryTimer();
+          this.sendProgress(call.requestId, active.deviceId, active.requestFingerprint, 'started');
+          active.heartbeatTimer = setInterval(() => {
+            if (active.cancelled || active.settled || active.timedOut || active.humanWaitDepth <= 0) {
+              stopHeartbeat();
+              return;
+            }
+            this.sendProgress(call.requestId, active.deviceId, active.requestFingerprint, 'heartbeat');
+          }, HUMAN_WAIT_HEARTBEAT_MS);
+          active.heartbeatTimer.unref?.();
+        }
+        try {
+          return await deadline.whileWaitingOnHuman(work);
+        } finally {
+          active.humanWaitDepth = Math.max(0, active.humanWaitDepth - 1);
+          if (active.humanWaitDepth === 0) {
+            stopHeartbeat();
+            if (active.cancelled || active.settled || active.timedOut) {
+              deadline.dispose();
+            } else {
+              this.sendProgress(call.requestId, active.deviceId, active.requestFingerprint, 'resumed');
+            }
+          }
+        }
+      },
+    };
+
+    const executeContext: RelayToolExecuteContext = {
+      ...(localToolSession !== undefined ? { localToolSession } : {}),
+      humanWaitScope,
+    };
+    const execution = Promise.resolve().then(() =>
+      this.options.execute(call.ctx!, call.category!, call.tool!, call.args, executionSignal, executeContext),
+    );
+    const settle = (settled: NonNullable<typeof outcome>) => {
+      active.settled = true;
+      stopHeartbeat();
+      clearExpiryTimer();
+      deadline.dispose();
+      if (active.cancelled) return;
+      outcome ??= settled;
+      // Before the primary is published the continuation below owns publication and release.
+      deliverLate();
+    };
+    execution.then(result => settle({ kind: 'value', result }), cause => settle({ kind: 'error', cause }));
+
     try {
-      const result = await Promise.race([execution, deadline]);
+      const result = await Promise.race([execution, deadlinePromise, cancelPromise]);
+      if (active.cancelled) return;
       if (active.timedOut) {
         // The tool resolved during the deadline abort: report the timeout first, then keep the value late.
         outcome ??= { kind: 'value', result };
         publishPrimaryTimeout();
       } else {
-        this.enqueueResult({
+        enqueueIfNotCancelled({
           type: 'tool-result', requestId: call.requestId, deviceId: call.deviceId,
           requestFingerprint: call.requestFingerprint, resultRevision: 1, result,
         });
         primary = 'on-time';
       }
     } catch (cause) {
-      const timedOut = active.timedOut || active.controller.signal.aborted;
-      if (timedOut) publishPrimaryTimeout();
-      else {
-        this.enqueueResult({
+      if (active.cancelled) return;
+      if (active.timedOut || deadline.signal.aborted) {
+        publishPrimaryTimeout();
+      } else {
+        enqueueIfNotCancelled({
           type: 'tool-result', requestId: call.requestId, deviceId: call.deviceId,
           requestFingerprint: call.requestFingerprint, resultRevision: 1,
           error: { code: 'INTERNAL', message: cause instanceof Error ? cause.message : String(cause) },
@@ -344,9 +482,15 @@ export class RelayToolTunnel {
         primary = 'on-time';
       }
     } finally {
-      clearTimeout(timer);
-      if (active.settled && primary === 'on-time') {
-        if (active.expiryTimer) clearTimeout(active.expiryTimer);
+      deadline.signal.removeEventListener('abort', onDeadlineAbort);
+      active.controller.signal.removeEventListener('abort', onCancelAbort);
+      deadline.dispose();
+      stopHeartbeat();
+      if (active.cancelled) {
+        clearExpiryTimer();
+        releaseCall();
+      } else if (active.settled && primary === 'on-time') {
+        clearExpiryTimer();
         // The on-time result is in the outbox now; only then may the slot go to a queued offer.
         releaseCall();
       }
@@ -356,10 +500,51 @@ export class RelayToolTunnel {
   private cancel(requestId: string): void {
     const active = this.calls.get(requestId);
     if (!active) return;
+    active.cancelled = true;
     active.expired = true;
+    if (active.heartbeatTimer) {
+      clearInterval(active.heartbeatTimer);
+      active.heartbeatTimer = null;
+    }
+    if (active.expiryTimer) {
+      clearTimeout(active.expiryTimer);
+      active.expiryTimer = null;
+    }
+    active.deadline.dispose();
     active.controller.abort();
-    if (active.expiryTimer) clearTimeout(active.expiryTimer);
     this.calls.delete(requestId);
+    this.flushClaims();
+  }
+
+  private sendProgress(
+    requestId: string,
+    deviceId: string,
+    requestFingerprint: string,
+    state: RelayToolCallProgressEnvelope['state'],
+  ): void {
+    const socket = this.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    const envelope: RelayToolCallProgressEnvelope = {
+      type: 'tool-call-progress',
+      requestId,
+      deviceId,
+      requestFingerprint,
+      state,
+    };
+    try {
+      socket.send(JSON.stringify(envelope));
+    } catch (error) {
+      this.options.log?.warn('[RelayToolTunnel] Progress send failed:', error);
+      this.disconnected(socket);
+    }
+  }
+
+  private flushHumanWaitHeartbeats(): void {
+    for (const [requestId, active] of this.calls) {
+      if (active.humanWaitDepth > 0 && !active.cancelled && !active.settled) {
+        this.sendProgress(requestId, active.deviceId, active.requestFingerprint, 'heartbeat');
+      }
+    }
   }
 
   private acknowledge(ack: RelayToolResultAckEnvelope): void {
@@ -377,6 +562,7 @@ export class RelayToolTunnel {
   }
 
   private enqueueResult(envelope: Extract<RelayEnvelope, { type: 'tool-result' }>): void {
+    if (this.calls.get(envelope.requestId)?.cancelled) return;
     const prior = this.outbox.get(envelope.requestId);
     // A duplicate or reordered publication must not replace a newer retained result.
     if (prior?.envelope.type === 'tool-result' && (envelope.resultRevision ?? 1) < (prior.envelope.resultRevision ?? 1)) return;

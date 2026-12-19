@@ -76,7 +76,7 @@ this branch), and the use cases it would close. CLI names drop the `<category>_`
 account ids with `sulla vault/list_accounts '{}'`.
 
 1. **`sulla-resume-after-restart`**: after the app restarts or crashes, check health, find the work that was cut off, and resume it.
-   Relies on: `sulla agents/check_agent_jobs`, `sulla docker/ps`, `sulla docker/logs`, `sulla pg/queryone`, `sulla models/providers`, `sulla github/git_status`, `sulla github/list_prs`, `sulla files/search` (for each project's TASKS.md).
+   Relies on: `sulla agents/check_agent_jobs`, `sulla docker/ps`, `sulla docker/logs`, `sulla pg/queryone`, `sulla models/providers`, `sulla github/git_status`, `sulla github/list_prs`, `sulla files/search` (for active agent working notes and task checklists in `Memory/`).
    Closes: "I just restarted, run some diagnostics", "we crashed, pick up where you left off", "did everything from last night get in?", "check Postgres before doing anything else".
 2. **`sulla-ship-a-code-change`**: change code in any repo end to end. Clone or add a worktree, branch, edit, read a build error log, commit, push, open a draft PR, read CI, clean up. `sulla-change-sulla-source` covers only Sulla's own source.
    Relies on: `sulla github/git_worktree`, `github/git_branch`, `github/git_add`, `github/git_commit`, `github/git_push`, `github/create_pr`, `github/ready_pr`, `github/check_runs`, `github/ci_logs`, `sulla meta/exec`.

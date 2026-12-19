@@ -6,11 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { agentToolManifests } from '../../../../tools/agents/manifests';
 import { AgentWaitWorker } from '../../../../tools/agents/wait';
-import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../../tools/toolDecisionPort';
+import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionPort } from '../../../../tools/toolDecisionPort';
 
 const runtime = vi.hoisted(() => ({
   taskForThread: vi.fn((_threadId: string): Promise<any> => Promise.resolve(null)),
-  park:          vi.fn((): Promise<void> => Promise.resolve(undefined)),
+  park:          vi.fn((): Promise<any> => Promise.resolve(undefined)),
 }));
 
 vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({
@@ -33,12 +33,19 @@ function target(taskStatus: string, threadId = 'worker-thread') {
   });
 }
 
+class NoApprovalNeededPort implements ToolDecisionPort {
+  requiresApproval(): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+
+  request(): Promise<never> {
+    return Promise.reject(new Error('unexpected approval request'));
+  }
+}
+
 describe('AgentWaitWorker', () => {
   beforeEach(() => {
-    toolDecisionPort.register({
-      requiresApproval: () => Promise.resolve(false),
-      request:          () => Promise.reject(new Error('not expected in AgentWaitWorker.spec.ts')),
-    });
+    toolDecisionPort.register(new NoApprovalNeededPort());
     runtime.taskForThread.mockReset();
     runtime.taskForThread.mockResolvedValue(null);
     runtime.park.mockReset();
@@ -54,7 +61,6 @@ describe('AgentWaitWorker', () => {
     expect(manifest).toBeDefined();
     expect((manifest?.schemaDef?.reason as { optional?: boolean })?.optional).not.toBe(true);
   });
-
   it.each([
     { status: 'running', seconds: 5, reason: 'FE CI running on cecd3fb' },
     { status: 'parked', seconds: 8 * 60 * 60, reason: 'Waiting for staging deployment rollout' },
@@ -103,5 +109,27 @@ describe('AgentWaitWorker', () => {
     const missing = await invokeWait({ seconds: 5, reason: 'Waiting for CI checks' }, {});
     expect(missing.success).toBe(false);
     expect(missing.result).toContain('state.metadata.threadId is missing');
+  });
+
+  // Story: agents/wait reports the authoritative PostgreSQL wakeAt returned by parking rather than host wall-clock time
+  // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (live acceptance failures on afec44f564)
+  // Catches: wait tool reporting skewed host request.wakeAt instead of the persisted DB wakeAt
+  it('formats scheduled.wakeAt from parking in its response when available', async() => {
+    target('running');
+    const dbWakeAt = new Date('2026-12-17T15:30:45.000Z');
+    runtime.park.mockResolvedValue({
+      waitId:      'wait-db',
+      jobId:       'durable-job',
+      taskIndex:   2,
+      wakeAt:      dbWakeAt,
+      reason:      'check CI',
+      state:       'scheduled',
+      dbNow:       new Date('2026-12-17T15:30:00.000Z'),
+      remainingMs: 45_000,
+    });
+
+    const result = await invokeWait({ seconds: 45, reason: 'check CI' });
+    expect(result.success).toBe(true);
+    expect(result.result).toContain(dbWakeAt.toISOString());
   });
 });

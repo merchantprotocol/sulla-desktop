@@ -4,7 +4,7 @@
 
 import type { PostgresConnection } from '@sulla/foundation/postgres';
 import Logging from '@pkg/utils/logging';
-import type { AgentInboxClaim, AgentInboxEntry, AgentInboxRepository, AgentInboxTarget, AgentMessageKind } from '../../services/AgentInbox';
+import type { AgentInboxClaim, AgentInboxClaimOptions, AgentInboxEntry, AgentInboxRepository, AgentInboxTarget, AgentMessageKind } from '../../services/AgentInbox';
 import { ConsumedInputRegistry } from '../../services/ConsumedInputRegistry';
 import { InputAcknowledgementDiagnostics } from '../../services/InputAcknowledgementDiagnostics';
 import { PostgresConsumedInputStore } from './PostgresConsumedInputStore';
@@ -27,21 +27,51 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
     [entry.envelope.ids.messageId, entry.target.channel, entry.target.threadId ?? null, entry.target.agentId ?? null, entry.envelope.from, entry.envelope.kind, entry.envelope.body, JSON.stringify(entry.envelope.ids), entry.envelope.kind === 'org' ? entry.envelope.ids.hostSeq ?? null : null]);
     return Boolean(rows?.length);
   }
-  async claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim> {
+  async claim(target: AgentInboxTarget, owner: string, options?: AgentInboxClaimOptions): Promise<AgentInboxClaim> {
+    const excludeMessageIds = [...new Set((options?.excludeMessageIds ?? []).filter(Boolean))];
+    const lifecycleOnly = options?.lifecycleOnly === true;
+    const excludeKinds = [...new Set((options?.excludeKinds ?? []).filter(Boolean))];
     const rows = await this.connection.select<any>(`WITH candidates AS (
       SELECT message_id FROM agent_inbox_messages WHERE receiver_channel=$1 AND delivered_at IS NULL
         AND ($2::text IS NULL OR receiver_thread_id=$2 OR receiver_thread_id IS NULL)
         AND (kind <> 'human' OR (receiver_thread_id IS NOT NULL AND receiver_thread_id=$2::text))
         AND (lease_expires_at IS NULL OR lease_expires_at<now())
+        AND (cardinality($5::text[]) = 0 OR NOT (message_id = ANY($5::text[])))
+        AND (NOT $6::boolean OR ids->>'parentLifecycleNotice' = 'true')
+        AND (cardinality($7::text[]) = 0 OR NOT (kind = ANY($7::text[])))
         AND (kind='human') = (SELECT (first.kind='human') FROM agent_inbox_messages first
           WHERE first.receiver_channel=$1 AND first.delivered_at IS NULL
             AND ($2::text IS NULL OR first.receiver_thread_id=$2 OR first.receiver_thread_id IS NULL)
             AND (first.kind<>'human' OR (first.receiver_thread_id IS NOT NULL AND first.receiver_thread_id=$2::text))
-            AND (first.lease_expires_at IS NULL OR first.lease_expires_at<now()) ORDER BY CASE WHEN first.kind='org' THEN first.host_seq END NULLS LAST,first.created_at,first.message_id LIMIT 1)
-        ORDER BY CASE WHEN kind='org' THEN host_seq END NULLS LAST,created_at,message_id FOR UPDATE SKIP LOCKED)
-      UPDATE agent_inbox_messages inbox SET lease_owner=$3,lease_expires_at=now()+($4*interval '1 second')
-      FROM candidates WHERE inbox.message_id=candidates.message_id RETURNING inbox.*`, [target.channel, target.threadId ?? null, owner, LEASE_SECONDS]);
+            AND (first.lease_expires_at IS NULL OR first.lease_expires_at<now())
+            AND (cardinality($5::text[]) = 0 OR NOT (first.message_id = ANY($5::text[])))
+            AND (NOT $6::boolean OR first.ids->>'parentLifecycleNotice' = 'true')
+            AND (cardinality($7::text[]) = 0 OR NOT (first.kind = ANY($7::text[])))
+          ORDER BY CASE WHEN first.kind='org' THEN first.host_seq END NULLS LAST,first.created_at,first.message_id LIMIT 1)
+        ORDER BY CASE WHEN kind='org' THEN host_seq END NULLS LAST,created_at,message_id FOR UPDATE SKIP LOCKED),
+      updated AS (
+        UPDATE agent_inbox_messages inbox SET lease_owner=$3,lease_expires_at=now()+($4*interval '1 second')
+        FROM candidates WHERE inbox.message_id=candidates.message_id RETURNING inbox.*
+      )
+      SELECT * FROM updated ORDER BY CASE WHEN kind='org' THEN host_seq END NULLS LAST,created_at,message_id`,
+    [target.channel, target.threadId ?? null, owner, LEASE_SECONDS, excludeMessageIds as unknown as string, lifecycleOnly, excludeKinds as unknown as string]);
     return { owner, target, entries: rows.map(row => this.map(row, target)) };
+  }
+  async hasPending(target: AgentInboxTarget, options?: AgentInboxClaimOptions): Promise<boolean> {
+    const excludeMessageIds = [...new Set((options?.excludeMessageIds ?? []).filter(Boolean))];
+    const lifecycleOnly = options?.lifecycleOnly === true;
+    const excludeKinds = [...new Set((options?.excludeKinds ?? []).filter(Boolean))];
+    const rows = await this.connection.select<{ present: number }>(`SELECT 1 AS present FROM agent_inbox_messages
+      WHERE receiver_channel=$1 AND delivered_at IS NULL
+        AND ($2::text IS NULL OR receiver_thread_id=$2 OR receiver_thread_id IS NULL)
+        AND (kind <> 'human' OR (receiver_thread_id IS NOT NULL AND receiver_thread_id=$2::text))
+        AND (lease_expires_at IS NULL OR lease_expires_at<now())
+        AND (cardinality($3::text[]) = 0 OR NOT (message_id = ANY($3::text[])))
+        AND (NOT $4::boolean OR ids->>'parentLifecycleNotice' = 'true')
+        AND (cardinality($5::text[]) = 0 OR NOT (kind = ANY($5::text[])))
+      LIMIT 1`,
+    [target.channel, target.threadId ?? null, excludeMessageIds as unknown as string, lifecycleOnly, excludeKinds as unknown as string]);
+    return rows.length > 0;
   }
   async acknowledge(claim: AgentInboxClaim): Promise<void> {
     const messageIds = claim.entries.map(entry => entry.envelope.ids.messageId);

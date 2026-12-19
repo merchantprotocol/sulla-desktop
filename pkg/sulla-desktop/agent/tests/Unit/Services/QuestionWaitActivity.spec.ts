@@ -14,6 +14,7 @@ import { DecisionRouteResolver } from '@pkg/agent/services/DecisionRouteResolver
 import { DecisionService } from '@pkg/agent/services/DecisionService';
 import { ReportProgressWorker } from '@pkg/agent/tools/agents/report_progress';
 import { AskUserQuestionWorker } from '@pkg/agent/tools/meta/ask_user_question';
+import type { AgentTaskWait } from '@pkg/agent/app/Repositories/AgentTaskWaitRepository';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import { MCPServerHost } from '@pkg/main/MCPServerHost';
 import { SubAgentTraceProjection } from '@pkg/pages/chat/components/transcript/SubAgentTraceProjection';
@@ -158,7 +159,15 @@ afterEach(() => { live.service = undefined; live.requestDispatches.length = 0 })
 
 async function trackQuestionParking() {
   const { agentWaitProvider } = await import('@pkg/agent/services/AgentWaitServices');
-  return vi.spyOn(agentWaitProvider.parking, 'park').mockResolvedValue(undefined);
+  const syntheticWait: AgentTaskWait = {
+    waitId: 'fixture-wait-1',
+    jobId: 'fixture-child-job',
+    taskIndex: 2,
+    wakeAt: new Date(0),
+    reason: 'synthetic',
+    state: 'scheduled',
+  };
+  return vi.spyOn(agentWaitProvider.parking, 'park').mockResolvedValue(syntheticWait);
 }
 
 describe('question receipts and check-in trace projection', () => {

@@ -24,6 +24,7 @@ const route = { version: 1, slug: CHANNEL, agentId: 'mapped-worker-id', revision
 
 async function harness() {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+  const { ChatRunLoopGuard } = await import('../../../services/ChatRunLoopGuard');
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
   const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
   const { agentDefinitionService } = await import('../../../services/AgentDefinitionService');
@@ -32,22 +33,30 @@ async function harness() {
   const graph = { execute: vi.fn() };
   vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
   vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(null);
+  vi.spyOn(parkedAgentRehydrator, 'runningHiddenTask').mockResolvedValue(undefined);
+  vi.spyOn(parkedAgentRehydrator, 'terminalDelegatedTask').mockResolvedValue(undefined);
   vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ id: 'mapped-worker-id', slug: CHANNEL, run_location: 'container' } as any);
   // The connected Codex subscription reports no models: a live-catalog outage, not an owner change.
   const providerInfo = vi.spyOn(modelRouter, 'providerInfo').mockResolvedValue([{ id: 'codex', connected: true, models: [] }] as any);
   vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue({ neverUse: [] } as any);
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
   const sent: any[] = [];
-  Object.assign(service, { runLocationResolver: { resolve: () => 'container' }, activeAborts: new Map(), activeCompletionConsumptions: new Map(), resumeContexts: new Map(), conversationContainers: new Map(), wsService: { send: (_channel: string, msg: any) => { sent.push(msg); return true } } });
+  Object.assign(service, { runLocationResolver: { resolve: () => 'container' }, chatRunLoopGuard: new ChatRunLoopGuard(), activeAborts: new Map(), activeCompletionConsumptions: new Map(), resumeContexts: new Map(), conversationContainers: new Map(), wsService: { send: (_channel: string, msg: any) => { sent.push(msg); return true } } });
   return { service, state, graph, sent, providerInfo };
 }
 
 describe('Stop during a worker route catalog wait', () => {
+  // Story: Jonathon can stop a quota-blocked worker without waiting for provider recovery
+  // Asked: 2026-12-15 · Source: quota-wait CI fix brief
+  // Catches: Stop failing to abort a turn before provider catalog lookup begins
   it('ends the waiting turn through its own run handle without launching or reporting an error', async() => {
-    const { service, state, graph, sent, providerInfo } = await harness();
+    const { service, state, graph, sent } = await harness();
     const turn = service.executeReadyTurn(CHANNEL, CHANNEL, 'continue the review', THREAD, undefined, CHANNEL, 'keyboard');
-    await vi.waitFor(() => expect(providerInfo).toHaveBeenCalled());
-    const runHandle = service.activeAborts.get(service.abortKey(CHANNEL, THREAD));
+    let runHandle: any;
+    await vi.waitFor(() => {
+      runHandle = service.activeAborts.get(service.abortKey(CHANNEL, THREAD));
+      expect(runHandle).toBeDefined();
+    });
     expect(runHandle?.signal.aborted).toBe(false);
 
     const stoppedAt = Date.now();

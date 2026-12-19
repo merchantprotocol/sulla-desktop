@@ -16,6 +16,11 @@ export interface SkillRegistryInitOptions {
   filesystemSkillDirs?: string[];
 }
 
+export interface SkillSummaryQueryOptions {
+  /** Include explicit-only skills in summary listings. Defaults to false (fail-closed). */
+  includeExplicitOnly?: boolean;
+}
+
 /** The runtime view of one skill_definitions row. */
 export function skillServiceFromDefinition(row: SkillDefinition): SkillService | null {
   return SkillService.fromParts('database', { ...row.frontmatter, slug: row.slug, title: row.title }, row.body, row.files);
@@ -27,8 +32,8 @@ export function skillServiceFromDefinition(row: SkillDefinition): SkillService |
  * folders at startup; skills arrive via built-in seeding, install or save.
  */
 export class SkillsRegistry {
-  private readonly cacheKey = 'sulla:skills:summary';
-  private readonly cacheTimestampKey = 'sulla:skills:summary:timestamp';
+  private readonly cacheKey = 'sulla:skills:summary:v2';
+  private readonly cacheTimestampKey = 'sulla:skills:summary:v2:timestamp';
   private readonly cacheTTLSeconds = 3600;
 
   private static instance: SkillsRegistry | null = null;
@@ -141,26 +146,35 @@ export class SkillsRegistry {
     return skills.map(skill => skill.getSchema());
   }
 
-  async getSkillSummaries(): Promise<SkillSummarySchema[]> {
+  async getSkillSummaries(options: SkillSummaryQueryOptions = {}): Promise<SkillSummarySchema[]> {
+    const includeExplicitOnly = options.includeExplicitOnly === true;
+
+    if (includeExplicitOnly) {
+      if (!this.initialized) {
+        await this.initialize(this.lastInitOptions);
+      }
+      return this.buildSummariesFromCurrentMap({ includeExplicitOnly: true });
+    }
+
     await this.ensureInitialized();
 
     if (this.cachedSummaries && this.cachedSummaries.length > 0) {
       this.triggerBackgroundRefreshIfNeeded();
-      return this.cachedSummaries;
+      return this.cachedSummaries.filter(summary => summary.explicitOnly !== true);
     }
 
-    const summaries = this.buildSummariesFromCurrentMap();
+    const summaries = this.buildSummariesFromCurrentMap({ includeExplicitOnly: false });
     this.cachedSummaries = summaries;
     this.cachedAtSeconds = Math.floor(Date.now() / 1000);
     return summaries;
   }
 
-  async getPlanRetrievalSkillList(): Promise<{ slug: string; name: string; triggers: string[]; description: string }[]> {
+  async getPlanRetrievalSkillList(options: SkillSummaryQueryOptions = {}): Promise<SkillSummarySchema[]> {
     if (!this.initialized) {
       await this.initialize(this.lastInitOptions);
     }
 
-    return this.buildSummariesFromCurrentMap();
+    return this.buildSummariesFromCurrentMap(options);
   }
 
   async getPlanRetrievalSkillPrompt(): Promise<string> {
@@ -189,8 +203,11 @@ export class SkillsRegistry {
       : '_No skills found in the knowledge base yet._';
   }
 
-  private buildSummariesFromCurrentMap(): SkillSummarySchema[] {
-    return Array.from(this.skillsBySlug.values()).map(skill => skill.getSummarySchema());
+  private buildSummariesFromCurrentMap(options: SkillSummaryQueryOptions = {}): SkillSummarySchema[] {
+    const includeExplicitOnly = options.includeExplicitOnly === true;
+    return Array.from(this.skillsBySlug.values())
+      .filter(skill => includeExplicitOnly || !skill.explicitOnly)
+      .map(skill => skill.getSummarySchema());
   }
 
   private async hydrateSummariesFromCache(): Promise<void> {
@@ -209,7 +226,7 @@ export class SkillsRegistry {
       const parsed = JSON.parse(cachedPayload) as SkillSummarySchema[];
       if (!Array.isArray(parsed)) return;
 
-      this.cachedSummaries = parsed;
+      this.cachedSummaries = parsed.filter(summary => Boolean(summary) && summary.explicitOnly !== true);
       this.cachedAtSeconds = timestampStr ? parseInt(timestampStr, 10) || 0 : 0;
     } catch (error) {
       console.warn('[SkillsRegistry] Failed to hydrate summary cache:', error);

@@ -3,10 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DeferredStallInput } from '../../app/Services/DeferredStallInput';
@@ -26,7 +22,7 @@ const boundary = vi.hoisted(() => {
     del: vi.fn(async(key: string) => redisValues.delete(key) ? 1 : 0),
   };
 
-  return { getByThread: vi.fn(), redis, redisValues };
+  return { getByThread: vi.fn(), readConversation: vi.fn(), redis, redisValues };
 });
 
 vi.mock('../../database/RedisClient', () => ({
@@ -35,6 +31,12 @@ vi.mock('../../database/RedisClient', () => ({
 
 vi.mock('../../database/models/ConversationHistoryModel', () => ({
   ConversationHistoryModel: { getByThread: boundary.getByThread },
+}));
+
+vi.mock('../../services/ConversationHistoryReader', () => ({
+  ConversationHistoryReader: class {
+    readConversation = boundary.readConversation;
+  },
 }));
 
 const makeState = (threadId: string, content = 'hello'): BaseThreadState => ({
@@ -48,6 +50,7 @@ describe('ThreadStateStore characterization', () => {
     boundary.redisValues.clear();
     vi.clearAllMocks();
     boundary.getByThread.mockResolvedValue(null);
+    boundary.readConversation.mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -93,26 +96,29 @@ describe('ThreadStateStore characterization', () => {
     await store.deleteThreadState('thread-fallback');
   });
 
-  it('reconstructs messages from the JSONL recovery log when caches miss', async() => {
+  it('reconstructs messages from the stored Postgres transcript when caches miss', async() => {
     // risk: conversation recovery
     boundary.redis.status = 'end';
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'thread-state-'));
-    const logFile = path.join(directory, 'thread.jsonl');
-    fs.writeFileSync(logFile, [
-      JSON.stringify({ type: 'message', role: 'user', content: 'restored', ts: '2026-11-04T00:00:00Z' }),
-      '{malformed',
-      JSON.stringify({ type: 'tool', content: 'ignored' }),
-    ].join('\n'));
     boundary.getByThread.mockResolvedValue({
-      id: 'conversation-1', channel_id: 'channel-1', log_file: logFile, last_summary: null, summary: 'summary',
+      id: 'conversation-1', channel_id: 'channel-1', log_file: null, last_summary: null, summary: 'summary',
     });
+    boundary.readConversation.mockResolvedValue([
+      {
+        key: 't:1', source: 'transcript', threadId: 'thread-log', type: 'message', role: 'user', ts: '2026-11-04T00:00:00Z',
+        event: { type: 'message', role: 'user', content: 'restored', ts: '2026-11-04T00:00:00Z' },
+      },
+      {
+        key: 't:2', source: 'transcript', threadId: 'thread-log', type: 'tool', role: null, ts: null,
+        event: { type: 'tool', content: 'ignored' },
+      },
+    ]);
 
     const store = await import('../../nodes/ThreadStateStore');
     const restored = await store.loadThreadState('thread-log');
 
+    expect(boundary.readConversation).toHaveBeenCalledWith('thread-log', expect.objectContaining({ eventTypes: ['message'] }));
     expect(restored?.messages.map(message => message.content)).toEqual(['restored']);
     expect(restored?.metadata.threadId).toBe('thread-log');
-    fs.rmSync(directory, { recursive: true, force: true });
   });
   it('never restores a pending stall steer, but restores unrelated and terminal input', async() => {
     // risk: a process restart can never validate the previous process's stall episode.

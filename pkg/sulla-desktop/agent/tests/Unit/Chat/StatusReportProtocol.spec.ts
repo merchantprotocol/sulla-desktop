@@ -12,6 +12,7 @@ import { createMessageDispatcher } from '@pkg/agent/database/models/MessageDispa
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import { AgentNode } from '@pkg/agent/nodes/AgentNode';
 import { HeartbeatNode } from '@pkg/agent/nodes/HeartbeatNode';
+import { OverheardTurnPolicy } from '@pkg/agent/utils/OverheardTurnPolicy';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
 import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
@@ -34,14 +35,20 @@ vi.mock('@pkg/agent/middleware/SubconsciousMiddleware', () => ({
 describe('STATUS_REPORT protocol wiring (T2-8)', () => {
   it('never leaks AGENT_CONTINUE STATUS_REPORT or "Continuing." into user-visible chat prose', () => {
     const node = Object.create(AgentNode.prototype);
+    node.overheardPolicy = new OverheardTurnPolicy();
 
+    const voiceState = { metadata: { inputSource: 'voice' } } as any;
     const silentContinue = '<overheard>checking child</overheard><AGENT_CONTINUE><STATUS_REPORT>Waiting for GitHub FE CI on cecd3fb</STATUS_REPORT></AGENT_CONTINUE>';
     const outcome = node.extractAgentOutcome(silentContinue);
     expect(outcome).toMatchObject({
       status:       'continue',
       statusReport: 'Waiting for GitHub FE CI on cecd3fb',
     });
-    expect(node.toUserVisibleAgentMessage(silentContinue, outcome)).toBe('');
+    expect(node.toUserVisibleAgentMessage(silentContinue, outcome, voiceState)).toBe('');
+
+    const textContinue = '<AGENT_CONTINUE><STATUS_REPORT>Waiting for GitHub FE CI on cecd3fb</STATUS_REPORT></AGENT_CONTINUE>';
+    const textOutcome = node.extractAgentOutcome(textContinue);
+    expect(node.toUserVisibleAgentMessage(textContinue, textOutcome)).toBe('');
 
     const bareContinue = '<AGENT_CONTINUE></AGENT_CONTINUE>';
     const bareOutcome = node.extractAgentOutcome(bareContinue);
@@ -184,6 +191,7 @@ describe('STATUS_REPORT protocol wiring (T2-8)', () => {
     const runTurn = async(rawReply: string) => {
       emitted.length = 0;
       const node = Object.create(AgentNode.prototype);
+      node.overheardPolicy = new OverheardTurnPolicy();
       node.id = 'agent';
       node.name = 'AgentNode';
       node.enrichPrompt = vi.fn().mockResolvedValue('prompt');

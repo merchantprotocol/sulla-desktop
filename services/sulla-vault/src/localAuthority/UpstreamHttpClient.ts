@@ -94,16 +94,17 @@ export class UpstreamHttpClient {
       failureMessage: string;
       timeline?: CallTimeline;
       signal?: AbortSignal;
+      beforeAttempt?: () => void;
     },
     hooks: {
       onRequest(request: ClientRequest): void;
       onResponse(request: ClientRequest, response: IncomingMessage): void;
-      onError(request: ClientRequest, error: LocalVaultError): void;
+      onError(request: ClientRequest | undefined, error: LocalVaultError): void;
       canRetry?(): boolean;
     },
   ): void {
     const maxAttempts = UPSTREAM_MAX_ATTEMPTS;
-    const start = (addresses: PinnedAddress[], attempt: number) => {
+    const start = (addresses: PinnedAddress[], attempt: number, previousRequest?: ClientRequest) => {
       let connected = false;
       let reusedSocket = false;
       let connectStartedAt: number | undefined;
@@ -128,7 +129,15 @@ export class UpstreamHttpClient {
         connectMeasured = true;
         options.timeline?.recordDuration('connectTlsMs', performance.now() - connectStartedAt);
       };
-      this.host.requireGeneration(options.generation);
+      try {
+        options.beforeAttempt?.();
+        this.host.requireGeneration(options.generation);
+      } catch (error) {
+        hooks.onError(previousRequest, error instanceof LocalVaultError
+          ? error
+          : new LocalVaultError('upstream_failed', 502, options.failureMessage, 'upstream_failed'));
+        return;
+      }
       // Family-autoselection fields are honoured by net.connect but missing from http's option types.
       const requestOptions: https.RequestOptions & { autoSelectFamily?: boolean; autoSelectFamilyAttemptTimeout?: number } = {
         protocol: 'https:',
@@ -219,7 +228,7 @@ export class UpstreamHttpClient {
           await retryDelay(UPSTREAM_RETRY_DELAYS_MS[attempt - 1], undefined, { signal });
           signal?.throwIfAborted();
           if (!(hooks.canRetry?.() ?? true)) throw failure;
-          start(retryAddresses, attempt + 1);
+          start(retryAddresses, attempt + 1, request);
         }).catch(error => {
           const chosen = signal?.aborted ? signal.reason : error;
           hooks.onError(request, chosen instanceof LocalVaultError ? chosen : failure);
@@ -278,6 +287,8 @@ export class UpstreamHttpClient {
     timeline?: CallTimeline,
     signal?: AbortSignal,
     allowPreTlsRetries = true,
+    beforeAttempt?: () => void,
+    maxResponseBytes?: number,
   ): Promise<BrokerExecuteResponse> {
     const method = methodInput.toUpperCase();
     if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
@@ -308,6 +319,7 @@ export class UpstreamHttpClient {
         failureMessage: 'Broker upstream request failed',
         timeline,
         signal,
+        beforeAttempt,
       }, {
         onRequest: () => undefined,
         onError: (_request, error) => reject(error),
@@ -317,6 +329,7 @@ export class UpstreamHttpClient {
             return;
           }
           this.bufferedResponseReader.read(response, {
+            maxResponseBytes,
             onError: error => {
               this.host.inFlight.delete(request);
               reject(signal?.aborted ? signal.reason : error);

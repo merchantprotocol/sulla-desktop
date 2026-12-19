@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { createContext, runInNewContext, Script } from 'node:vm';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -10,6 +11,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 class FakeElement {
+  id = '';
+  title = '';
+  offsetWidth = 0;
+  offsetHeight = 0;
   hidden = false;
   checked = false;
   value = '';
@@ -36,9 +41,12 @@ class FakeElement {
   getContext():Record<string, unknown> { return {} }
   getBoundingClientRect():{ left:number; top:number; width:number; height:number } { return { left: 0, top: 0, width: 1, height: 1 } }
   setAttribute(_name:string, _value:string):void {}
+  getAttribute(_name:string):string | null { return null }
   matches(_selector:string):boolean { return false }
   querySelectorAll():FakeElement[] { return [] }
   appendChild(_child:unknown):void {}
+  replaceChildren():void {}
+  append(..._nodes:unknown[]):void {}
   setPointerCapture(_pointerId:number):void {}
   toDataURL():string { return 'data:image/png;base64,' }
 }
@@ -96,6 +104,7 @@ class TrayScriptHarness {
     querySelectorAll: (_selector:string) => [] as FakeElement[],
     addEventListener: (_name:string, _listener:(...args:any[]) => unknown) => undefined,
     createElement: (_tag:string) => new FakeElement(),
+    createTextNode: (_text:string) => new FakeElement(),
   };
   private readonly window = {
     location: { search: '?file=%2Ftmp%2Fshot.png' },
@@ -118,11 +127,13 @@ class TrayScriptHarness {
       .sort((first, second) => Number(first.deferred) - Number(second.deferred) || first.order - second.order);
     if (scripts.length === 0) throw new Error(`${ page }.html has no external scripts`);
 
+    const localRequire = createRequire(import.meta.url);
     const context = createContext({
       require: (name:string) => {
         if (name === 'electron') return { ipcRenderer: this.ipcRenderer };
         if (name === 'node:url') return { pathToFileURL };
         if (name === 'node:fs') return { writeFileSync: () => undefined };
+        if (name === './TrayPanelRendererControllers.cjs') return localRequire(path.join(this.directory, 'TrayPanelRendererControllers.cjs'));
         return {};
       },
       document: this.document,

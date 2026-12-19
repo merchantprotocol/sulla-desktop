@@ -6,112 +6,227 @@
 -->
 <template>
   <div class="cpane-file" :class="{ 'cpane-file--fill': fills }">
-    <ChatPaneNotice v-if="!view" tone="loading" message="Loading preview…" />
-    <ChatPaneNotice v-else-if="view.status === 'notice'" :tone="view.reason === 'empty' ? 'info' : 'error'" :message="view.message">
-      <button v-if="view.canOpenInTab" type="button" @click="emit('open-in-tab')">Open in tab</button>
-      <button v-if="view.reason === 'error' || view.reason === 'offline'" type="button" @click="reload">Try again</button>
-    </ChatPaneNotice>
-    <template v-else-if="view.status === 'ready'">
-      <InlineHtmlPreview
-        v-if="view.body.kind === 'html'"
-        :key="'html-' + view.document.versionId"
-        class="cpane-html"
-        :file-id="view.document.fileId"
-        :name="view.document.name"
-        :path="view.document.path"
-        :source="view.body.source"
-        :asset-base-url="view.body.assetBaseUrl"
-        view="desktop"
-        @open-in-tab="emit('open-in-tab')"
+    <FilesAppFrame
+      v-if="isGrantedFilesApp && filesAppInspect"
+      :file-id="activeFileId"
+      :inspect="filesAppInspect"
+      :ipc="filesAppIpc"
+      :page-updated="pageUpdated"
+      @allow="allowFilesApp"
+      @deny="denyFilesApp"
+      @revoke="revokeFilesApp"
+      @reload-page="handleReloadFilesApp"
+      @open-external="openExternalUrl"
+      @navigated="handleFilesAppNavigated"
+      @session-revoked="handleFilesAppSessionRevoked"
+    />
+    <template v-else>
+      <FilesAppTrustBanner
+        v-if="showFilesAppBanner && filesAppInspect"
+        :inspect="filesAppInspect"
+        :busy="filesAppBusy"
+        :error="filesAppError"
+        @allow="allowFilesApp"
+        @deny="denyFilesApp"
+        @revoke="revokeFilesApp"
       />
-      <div v-else-if="view.body.kind === 'image'" class="cpane-well cpane-image">
-        <InlineImagePreview
-          :key="'image-' + view.document.versionId"
+      <ChatPaneNotice v-if="!view" tone="loading" message="Loading preview…" />
+      <ChatPaneNotice v-else-if="view.status === 'notice'" :tone="view.reason === 'empty' ? 'info' : 'error'" :message="view.message">
+        <button v-if="view.canOpenInTab" type="button" @click="emit('open-in-tab')">Open in tab</button>
+        <button v-if="view.reason === 'error' || view.reason === 'offline'" type="button" @click="reload">Try again</button>
+      </ChatPaneNotice>
+      <template v-else-if="view.status === 'ready'">
+        <InlineHtmlPreview
+          v-if="view.body.kind === 'html'"
+          :key="'html-' + view.document.versionId"
+          class="cpane-html"
           :file-id="view.document.fileId"
           :name="view.document.name"
           :path="view.document.path"
-          :bytes="view.body.bytes"
-          :mime-type="view.body.mimeType"
-          :alt-text="view.document.name"
+          :source="view.body.source"
+          :asset-base-url="view.body.assetBaseUrl"
+          view="desktop"
           @open-in-tab="emit('open-in-tab')"
         />
-      </div>
-      <ChatPanePdfBody
-        v-else-if="view.body.kind === 'pdf'"
-        :key="'pdf-' + view.document.versionId"
-        :bytes="view.body.bytes"
-        :loader="view.body.loader"
-        @open-in-tab="emit('open-in-tab')"
-      />
-      <div v-else-if="view.body.kind === 'media'" class="cpane-well cpane-media">
-        <audio v-if="view.body.mediaType === 'audio'" :key="'audio-' + view.document.versionId" :src="view.body.source" :aria-label="'Audio: ' + view.document.name" controls preload="metadata" />
-        <video v-else :key="'video-' + view.document.versionId" :src="view.body.source" :aria-label="'Video: ' + view.document.name" controls preload="metadata" playsinline />
-      </div>
-      <div v-else class="cpane-text">
-        <InlineTextPreview
-          :key="'text-' + view.document.versionId"
-          :kind="view.body.textKind"
-          :content="view.body.content"
-          :file-name="view.document.name"
-          :version-token="view.document.versionId"
-          :authorized="true"
-          :complete="!view.body.truncated"
+        <div v-else-if="view.body.kind === 'image'" class="cpane-well cpane-image">
+          <InlineImagePreview
+            :key="'image-' + view.document.versionId"
+            :file-id="view.document.fileId"
+            :name="view.document.name"
+            :path="view.document.path"
+            :bytes="view.body.bytes"
+            :mime-type="view.body.mimeType"
+            :alt-text="view.document.name"
+            @open-in-tab="emit('open-in-tab')"
+          />
+        </div>
+        <ChatPanePdfBody
+          v-else-if="view.body.kind === 'pdf'"
+          :key="'pdf-' + view.document.versionId"
+          :bytes="view.body.bytes"
+          :loader="view.body.loader"
+          @open-in-tab="emit('open-in-tab')"
         />
-      </div>
+        <div v-else-if="view.body.kind === 'media'" class="cpane-well cpane-media">
+          <audio v-if="view.body.mediaType === 'audio'" :key="'audio-' + view.document.versionId" :src="view.body.source" :aria-label="'Audio: ' + view.document.name" controls preload="metadata" />
+          <video v-else :key="'video-' + view.document.versionId" :src="view.body.source" :aria-label="'Video: ' + view.document.name" controls preload="metadata" playsinline />
+        </div>
+        <div v-else class="cpane-text">
+          <InlineTextPreview
+            :key="'text-' + view.document.versionId"
+            :kind="view.body.textKind"
+            :content="view.body.content"
+            :file-name="view.document.name"
+            :version-token="view.document.versionId"
+            :authorized="true"
+            :complete="!view.body.truncated"
+          />
+        </div>
+      </template>
     </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 
 import InlineHtmlPreview from '@pkg/pages/chat/components/files/InlineHtmlPreview.vue';
 import InlineImagePreview from '@pkg/pages/chat/components/files/InlineImagePreview.vue';
 import InlineTextPreview from '@pkg/pages/chat/components/files/inline/InlineTextPreview.vue';
 import type { ChatPaneBodyMeta } from '@pkg/pages/chat/services/pane/ChatPaneBodyMeta';
-import type { ChatPaneFileView } from '@pkg/pages/chat/services/pane/ChatPaneFileLoader';
+import type { ChatPaneFileDocument, ChatPaneFileView } from '@pkg/pages/chat/services/pane/ChatPaneFileLoader';
 import type { ChatPaneServices } from '@pkg/pages/chat/services/pane/ChatPaneServices';
+import FilesAppFrame from '@pkg/pages/files/apps/FilesAppFrame.vue';
+import { FilesAppIpcClient } from '@pkg/pages/files/apps/FilesAppIpcClient';
+import FilesAppTrustBanner from '@pkg/pages/files/apps/FilesAppTrustBanner.vue';
+import type { FilesAppInspectResult } from '@pkg/shared/filesAppBridge';
 
 import ChatPaneNotice from './ChatPaneNotice.vue';
 import ChatPanePdfBody from './ChatPanePdfBody.vue';
 
 const props = defineProps<{ fileId: string; services: ChatPaneServices }>();
-const emit = defineEmits<{ meta: [meta: ChatPaneBodyMeta]; 'open-in-tab': [] }>();
+const emit = defineEmits<{ meta: [meta: ChatPaneBodyMeta]; 'active-file': [fileId: string]; 'open-in-tab': [] }>();
 
 type ShownView = Exclude<ChatPaneFileView, { status: 'cancelled' }>;
 const view = shallowRef<ShownView | null>(null);
-const fills = computed(() => view.value?.status === 'ready' && view.value.body.kind === 'html');
+const activeFileId = ref(props.fileId);
+const filesAppIpc = new FilesAppIpcClient();
+const filesAppInspect = shallowRef<FilesAppInspectResult | null>(null);
+const filesAppBusy = ref(false);
+const filesAppError = ref('');
+const pageUpdated = ref(false);
+
+const isGrantedFilesApp = computed(() => Boolean(
+  filesAppInspect.value?.hasManifest
+  && filesAppInspect.value.valid
+  && filesAppInspect.value.pageAllowed
+  && filesAppInspect.value.grantStatus === 'granted',
+));
+const showFilesAppBanner = computed(() => Boolean(
+  filesAppInspect.value && (filesAppInspect.value.hasManifest || filesAppInspect.value.rootFolderRejectedReason),
+));
+const fills = computed(() => (
+  isGrantedFilesApp.value
+  || (view.value?.status === 'ready' && view.value.body.kind === 'html')
+));
 const watcher = props.services.createFileWatcher();
 const requestId = `pane-${ crypto.randomUUID() }`;
 let releaseCurrent: () => void = () => undefined;
 let sequence = 0;
 let disposed = false;
 
-async function load(): Promise<void> {
+function isHtmlDocument(document?: ChatPaneFileDocument): boolean {
+  if (!document) return false;
+  if (/\.html?$/i.test(document.name) || /\.html?$/i.test(document.path)) return true;
+  return /^text\/html\b/i.test(document.mime);
+}
+
+function isHtmlCandidate(next: ShownView): boolean {
+  if (next.status === 'ready' && next.body.kind === 'html') return true;
+  if (next.status === 'notice' && next.reason === 'too-large' && isHtmlDocument(next.document)) return true;
+  return false;
+}
+
+async function inspectFilesApp(fileId: string): Promise<FilesAppInspectResult | null> {
+  if (!filesAppIpc.isAvailable()) return null;
+  try {
+    const result = await filesAppIpc.inspect(fileId);
+    if (!result.ok) return null;
+    if (result.data.hasManifest || result.data.rootFolderRejectedReason) {
+      return result.data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function watchActiveDocument(fileId: string, versionId: string): void {
+  if (!versionId) {
+    watcher.stop();
+    return;
+  }
+  watcher.watch(fileId, versionId, nextVersion => {
+    if (isGrantedFilesApp.value && nextVersion !== 'deleted') {
+      // Non-destructive update indicator: never auto-remount a live Files App iframe.
+      pageUpdated.value = true;
+      return;
+    }
+    void load(activeFileId.value);
+  });
+}
+
+async function load(targetFileId = activeFileId.value): Promise<void> {
   const mine = ++sequence;
-  const result = await props.services.fileLoader.load(props.fileId, requestId);
+  activeFileId.value = targetFileId;
+  const result = await props.services.fileLoader.load(targetFileId, requestId);
   if (disposed || mine !== sequence || result.view.status === 'cancelled') {
     result.release();
     return;
   }
+
+  let nextInspect: FilesAppInspectResult | null = null;
+  if (isHtmlCandidate(result.view)) {
+    nextInspect = await inspectFilesApp(targetFileId);
+    if (disposed || mine !== sequence) {
+      result.release();
+      return;
+    }
+  }
+
+  const granted = Boolean(
+    nextInspect?.hasManifest
+    && nextInspect.valid
+    && nextInspect.pageAllowed
+    && nextInspect.grantStatus === 'granted',
+  );
+
   // Swap only once the new version is ready, so a live refresh never flashes a blank pane.
   const previousRelease = releaseCurrent;
-  releaseCurrent = result.release;
+  if (granted) {
+    result.release();
+    releaseCurrent = () => undefined;
+  } else {
+    releaseCurrent = result.release;
+  }
+  filesAppInspect.value = nextInspect;
+  pageUpdated.value = false;
   view.value = result.view;
   previousRelease();
-  publishMeta(result.view);
+  publishMeta(result.view, granted);
+
   const document = 'document' in result.view ? result.view.document : undefined;
   const deleted = result.view.status === 'notice' && result.view.reason === 'deleted';
-  if (document?.versionId && !deleted) watcher.watch(props.fileId, document.versionId, () => { void load() });
+  if (document?.versionId && !deleted) watchActiveDocument(targetFileId, document.versionId);
   else watcher.stop();
 }
 
 function reload(): void {
   view.value = null;
-  void load();
+  void load(activeFileId.value);
 }
 
-function publishMeta(next: ShownView): void {
+function publishMeta(next: ShownView, grantedFilesApp = false): void {
   const document = 'document' in next ? next.document : undefined;
   if (!document) {
     emit('meta', { canOpenInTab: false });
@@ -119,10 +234,128 @@ function publishMeta(next: ShownView): void {
   }
   const kind = next.status === 'ready' ? next.body.kind : undefined;
   const icon = kind === 'pdf' || /\.pdf$/i.test(document.name) ? 'pdf' : kind === 'image' ? 'image' : kind === 'media' ? 'media' : 'document';
-  emit('meta', { name: document.name, location: document.path, updatedAt: document.updatedAt ?? null, icon, canOpenInTab: next.status === 'ready' || next.canOpenInTab });
+  emit('meta', {
+    name:         document.name,
+    location:     document.path,
+    updatedAt:    document.updatedAt ?? null,
+    icon,
+    canOpenInTab: grantedFilesApp || next.status === 'ready' || next.canOpenInTab,
+  });
 }
 
-onMounted(() => { void load() });
+async function allowFilesApp(): Promise<void> {
+  const inspected = filesAppInspect.value;
+  if (!inspected?.manifestSha256 || filesAppBusy.value) return;
+  filesAppBusy.value = true;
+  filesAppError.value = '';
+  try {
+    const result = await filesAppIpc.grant({
+      collectionId:   inspected.collectionId,
+      rootFolder:     inspected.rootFolder,
+      manifestSha256: inspected.manifestSha256,
+    });
+    if (disposed) return;
+    if (!result.ok) {
+      filesAppError.value = result.error;
+      return;
+    }
+    const refreshed = await inspectFilesApp(activeFileId.value);
+    if (disposed) return;
+    filesAppInspect.value = refreshed;
+    pageUpdated.value = false;
+    if (refreshed?.grantStatus === 'granted') {
+      releaseCurrent();
+      releaseCurrent = () => undefined;
+      if (view.value) publishMeta(view.value, true);
+    }
+  } finally {
+    if (!disposed) filesAppBusy.value = false;
+  }
+}
+
+async function denyFilesApp(): Promise<void> {
+  const inspected = filesAppInspect.value;
+  if (!inspected?.manifestSha256 || filesAppBusy.value) return;
+  filesAppBusy.value = true;
+  filesAppError.value = '';
+  try {
+    const result = await filesAppIpc.deny({
+      collectionId:   inspected.collectionId,
+      rootFolder:     inspected.rootFolder,
+      manifestSha256: inspected.manifestSha256,
+    });
+    if (disposed) return;
+    if (!result.ok) {
+      filesAppError.value = result.error;
+      return;
+    }
+    filesAppInspect.value = await inspectFilesApp(activeFileId.value);
+  } finally {
+    if (!disposed) filesAppBusy.value = false;
+  }
+}
+
+async function revokeFilesApp(): Promise<void> {
+  const inspected = filesAppInspect.value;
+  if (!inspected || filesAppBusy.value) return;
+  filesAppBusy.value = true;
+  filesAppError.value = '';
+  try {
+    const result = await filesAppIpc.revoke({
+      collectionId: inspected.collectionId,
+      rootFolder:   inspected.rootFolder,
+    });
+    if (disposed) return;
+    if (!result.ok) {
+      filesAppError.value = result.error;
+      return;
+    }
+    pageUpdated.value = false;
+    await load(activeFileId.value);
+  } finally {
+    if (!disposed) filesAppBusy.value = false;
+  }
+}
+
+function handleReloadFilesApp(): void {
+  pageUpdated.value = false;
+}
+
+function handleFilesAppSessionRevoked(): void {
+  pageUpdated.value = false;
+  void load(activeFileId.value);
+}
+
+async function handleFilesAppNavigated(target: { fileId: string; name: string; path: string }): Promise<void> {
+  activeFileId.value = target.fileId;
+  pageUpdated.value = false;
+  emit('active-file', target.fileId);
+  emit('meta', {
+    name:         target.name,
+    location:     target.path,
+    icon:         'document',
+    canOpenInTab: true,
+  });
+  const refreshed = await inspectFilesApp(target.fileId);
+  if (disposed || activeFileId.value !== target.fileId) return;
+  if (refreshed) {
+    filesAppInspect.value = refreshed;
+  }
+  watcher.stop();
+  const nextResult = await props.services.fileLoader.load(target.fileId, requestId);
+  nextResult.release();
+  if (disposed || activeFileId.value !== target.fileId) return;
+  const document = 'document' in nextResult.view ? nextResult.view.document : undefined;
+  if (document?.versionId) {
+    watchActiveDocument(target.fileId, document.versionId);
+  }
+}
+
+function openExternalUrl(href: string): void {
+  void props.services.tabs.openUrl(href);
+}
+
+onMounted(() => { void load(props.fileId) });
 onBeforeUnmount(() => {
   disposed = true;
   watcher.stop();

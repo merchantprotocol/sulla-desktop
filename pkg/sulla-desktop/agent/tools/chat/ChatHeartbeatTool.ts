@@ -32,6 +32,7 @@ export abstract class ChatHeartbeatTool extends BaseTool {
       enabled: status.enabled, intervalMinutes: status.intervalMinutes, nextAt: status.nextAt,
       paused: status.paused ?? false, actor: status.actor ?? null, changedAt: status.changedAt ?? null,
       expiresAt: status.enabled ? status.expiresAt : null,
+      message: status.enabled ? (status.message ?? null) : null,
     });
   }
 }

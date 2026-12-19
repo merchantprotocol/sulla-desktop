@@ -50,6 +50,8 @@ export interface DockerImageRetentionSnapshot {
   containers: readonly DockerImageRetentionContainer[];
   pins: DockerImageRetentionPins;
   blockers?: readonly string[];
+  /** Non-blocking diagnostics (e.g. why size accounting was unavailable). */
+  notes?: readonly string[];
 }
 
 /** Domain API only. Implementations must use Docker image/container APIs, never store files or force removal. */
