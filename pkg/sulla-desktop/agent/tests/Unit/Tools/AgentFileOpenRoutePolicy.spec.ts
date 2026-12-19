@@ -67,6 +67,46 @@ describe('AgentFileOpenRoutePolicy', () => {
     // risk: permission boundary
     expect(policy.route('active-window', visibleTrustedContext)).toMatchObject({ kind: 'reject', reason: 'invalid-placement' });
   });
+
+  // Story: Opening an HTML mockup with default placement renders an inline card and mirrors to the single right pane in a visible Desktop chat
+  // Asked: 2026-12-19 · Source: Desktop HTML Mockup Inline + Single-Pane Mirror spec (Epic PR #4343)
+  // Catches: omitting mirrorToPane for default HTML opens, or leaking mirrorToPane onto non-HTML / explicit inline / explicit tab / explicit pane / hidden calls
+  it('sets mirrorToPane only for omitted-placement HTML opens in a visible Desktop chat', () => {
+    const htmlDefault = policy.route(undefined, visibleTrustedContext, { isHtmlFile: true });
+    expect(htmlDefault).toEqual({ kind: 'inline', threadId: 'thread-a', onFailure: 'propagate', mirrorToPane: true });
+
+    const htmlExplicitInline = policy.route('inline', visibleTrustedContext, { isHtmlFile: true });
+    expect(htmlExplicitInline).toEqual({ kind: 'inline', threadId: 'thread-a', onFailure: 'propagate' });
+    expect('mirrorToPane' in htmlExplicitInline).toBe(false);
+
+    const nonHtmlDefault = policy.route(undefined, visibleTrustedContext, { isHtmlFile: false });
+    expect(nonHtmlDefault).toEqual({ kind: 'inline', threadId: 'thread-a', onFailure: 'propagate' });
+    expect('mirrorToPane' in nonHtmlDefault).toBe(false);
+
+    const htmlExplicitTab = policy.route('tab', visibleTrustedContext, { isHtmlFile: true });
+    expect(htmlExplicitTab).toEqual({ kind: 'legacy-tab', reason: 'requested-tab' });
+
+    const htmlExplicitPane = policy.route('pane', visibleTrustedContext, { isHtmlFile: true });
+    expect(htmlExplicitPane).toEqual({ kind: 'pane', threadId: 'thread-a' });
+  });
+
+  // Story: Hidden, sub-agent, relayed, muted, and thread-mismatched HTML opens never render inline or mirror to the pane
+  // Asked: 2026-12-19 · Source: Desktop HTML Mockup Inline + Single-Pane Mirror spec (Epic PR #4343)
+  // Catches: ineligible callers on HTML files accidentally getting inline or pane-mirror routing
+  it.each([
+    ['no originating thread', { ...visibleTrustedContext, threadId: undefined }, 'no-thread'],
+    ['no chat transport', { ...visibleTrustedContext, hasChatTransport: false }, 'no-chat-transport'],
+    ['hidden chat', { ...visibleTrustedContext, isDesktopChatVisible: false }, 'not-visible-desktop-chat'],
+    ['sub-agent', { ...visibleTrustedContext, isSubAgent: true }, 'sub-agent'],
+    ['relayed turn', { ...visibleTrustedContext, isRelayed: true }, 'relayed-turn'],
+    ['muted worker', { ...visibleTrustedContext, isChatMuted: true }, 'chat-muted'],
+    ['subconscious worker', { ...visibleTrustedContext, isSubconsciousSilent: true }, 'chat-muted'],
+    ['mismatched execution thread', { ...visibleTrustedContext, executionThreadId: 'thread-b' }, 'thread-mismatch'],
+  ])('keeps %s on legacy-tab without pane mirroring even when isHtmlFile is true', (_name, context, reason) => {
+    const decision = policy.route(undefined, context, { isHtmlFile: true });
+    expect(decision).toEqual({ kind: 'legacy-tab', reason });
+    expect('mirrorToPane' in decision).toBe(false);
+  });
 });
 
 describe('InlineFileReferenceMessageFactory', () => {

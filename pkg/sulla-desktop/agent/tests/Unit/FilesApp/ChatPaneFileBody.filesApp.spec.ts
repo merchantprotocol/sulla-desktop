@@ -220,6 +220,7 @@ describe('ChatPaneFileBody + FilesAppFrame (interactive Files App mount, recover
     expect(iframe.exists()).toBe(true);
     expect(iframe.attributes('src')).toBe(session.previewUrl);
     expect(wrapper.find('.inline-html-preview-stub').exists()).toBe(false);
+    expect(wrapper.find('.cpane-html-bar').exists()).toBe(false);
     expect(wrapper.find('button').exists()).toBe(false);
 
     const calledChannels = ipcInvokeMock.mock.calls.map(([ch]) => ch);
@@ -303,6 +304,10 @@ describe('ChatPaneFileBody + FilesAppFrame (interactive Files App mount, recover
 
     expect(failedWrapper.findComponent(FilesAppFrame).exists()).toBe(false);
     expect(failedWrapper.find('.inline-html-preview-stub').exists()).toBe(true);
+    expect(failedWrapper.find('.cpane-html-bar').exists()).toBe(true);
+    expect(failedWrapper.find('[aria-label="Desktop width for index.html"]').exists()).toBe(true);
+    expect(failedWrapper.find('[aria-label="Phone width for index.html"]').exists()).toBe(true);
+    expect(failedWrapper.find('[aria-label="Full screen preview of index.html"]').exists()).toBe(true);
   });
 
   // Story: Authority changes remount FilesAppFrame with a fresh session (no blank iframe), while closed/shutdown revocations fall back cleanly to read-only HTML preview
