@@ -14,9 +14,11 @@ import {
   type TwilioNumberApiAdapter,
   type TwilioNumberWebhookGuardOptions,
   type TwilioNumberWebhookSnapshot,
+  type TwilioWebhookGuardLogger,
 } from '../lifecycle/TwilioNumberWebhookGuard';
 import {
   TwilioTunnelSupervisor,
+  type TwilioTunnelLogger,
   type TwilioTunnelStartOptions,
   type TwilioTunnelStartResult,
   type TwilioTunnelUnexpectedExitInfo,
@@ -172,6 +174,142 @@ export interface TwilioVoiceBridgeServiceOptions {
   createThreadId?: () => string;
 }
 
+type TwilioVariadicLogLevel = 'info' | 'warn' | 'error';
+
+/**
+ * Adapts a structured `TwilioVoiceLogger` (typically wrapped with
+ * `TwilioVoiceTokenRedactor.wrapLogger`) to variadic logger ports such as
+ * `TwilioTunnelLogger` and `TwilioWebhookGuardLogger` while preserving
+ * message/metadata structure and secret redaction for single- and multi-arg calls.
+ */
+class TwilioVariadicLoggerAdapter implements TwilioTunnelLogger, TwilioWebhookGuardLogger {
+  private readonly target: TwilioVoiceLogger;
+
+  constructor(target: TwilioVoiceLogger) {
+    this.target = target;
+  }
+
+  readonly info = (...args: unknown[]): void => {
+    this.forward('info', args);
+  };
+
+  readonly warn = (...args: unknown[]): void => {
+    this.forward('warn', args);
+  };
+
+  readonly error = (...args: unknown[]): void => {
+    this.forward('error', args);
+  };
+
+  private forward(level: TwilioVariadicLogLevel, args: readonly unknown[]): void {
+    if (args.length === 0 || !this.target[level]) {
+      return;
+    }
+
+    const [first, ...rest] = args;
+    const { message, meta } = TwilioVariadicLoggerAdapter.normalizeArgs(first, rest);
+    if (meta !== undefined) {
+      this.target[level]?.(message, meta);
+    } else {
+      this.target[level]?.(message);
+    }
+  }
+
+  private static normalizeArgs(
+    first: unknown,
+    rest: readonly unknown[],
+  ): { message: string; meta?: Record<string, unknown> } {
+    if (typeof first === 'string') {
+      const meta = TwilioVariadicLoggerAdapter.normalizeExtraArgs(rest);
+      return meta !== undefined ? { message: first, meta } : { message: first };
+    }
+
+    if (first instanceof Error) {
+      const message = first.message || first.name || 'Error';
+      if (rest.length === 0) {
+        return { message, meta: { error: first } };
+      }
+      if (
+        rest.length === 1 &&
+        TwilioVariadicLoggerAdapter.isPlainRecord(rest[0]) &&
+        !Object.prototype.hasOwnProperty.call(rest[0], 'error')
+      ) {
+        return { message, meta: { ...rest[0], error: first } };
+      }
+      return { message, meta: { error: first, args: [...rest] } };
+    }
+
+    if (TwilioVariadicLoggerAdapter.isPlainRecord(first)) {
+      if (rest.length === 0) {
+        return { message: '', meta: first };
+      }
+      if (!Object.prototype.hasOwnProperty.call(first, 'extra')) {
+        return { message: '', meta: { ...first, extra: [...rest] } };
+      }
+      return { message: '', meta: { args: [first, ...rest] } };
+    }
+
+    if (first instanceof URL) {
+      const meta = TwilioVariadicLoggerAdapter.normalizeExtraArgs(rest);
+      return meta !== undefined ? { message: first.toString(), meta } : { message: first.toString() };
+    }
+
+    if (first instanceof Date) {
+      const meta = TwilioVariadicLoggerAdapter.normalizeExtraArgs(rest);
+      return meta !== undefined ? { message: first.toISOString(), meta } : { message: first.toISOString() };
+    }
+
+    if (typeof first === 'object' && first !== null) {
+      return {
+        message: '',
+        meta: rest.length === 0 ? { detail: first } : { args: [first, ...rest] },
+      };
+    }
+
+    const message = String(first);
+    const meta = TwilioVariadicLoggerAdapter.normalizeExtraArgs(rest);
+    return meta !== undefined ? { message, meta } : { message };
+  }
+
+  private static normalizeExtraArgs(rest: readonly unknown[]): Record<string, unknown> | undefined {
+    if (rest.length === 0) {
+      return undefined;
+    }
+
+    if (rest.length === 1) {
+      const single = rest[0];
+      if (single === undefined) {
+        return undefined;
+      }
+      if (TwilioVariadicLoggerAdapter.isPlainRecord(single)) {
+        return single;
+      }
+      if (single instanceof Error) {
+        return { error: single };
+      }
+      return { detail: single };
+    }
+
+    const [firstExtra, ...remaining] = rest;
+    if (
+      TwilioVariadicLoggerAdapter.isPlainRecord(firstExtra) &&
+      !Object.prototype.hasOwnProperty.call(firstExtra, 'extra')
+    ) {
+      return { ...firstExtra, extra: remaining };
+    }
+
+    return { args: [...rest] };
+  }
+
+  private static isPlainRecord(value: unknown): value is Record<string, unknown> {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return false;
+    }
+    const proto: unknown = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  }
+}
+
 /**
  * Orchestrates the live two-way Twilio Voice Bridge lifecycle:
  *
@@ -245,7 +383,8 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
     this.twilioApi = options.twilioApi;
     this.runtimeFactory = options.runtimeFactory;
     this.createRestoreCaller = options.createRestoreCaller;
-    this.createTunnelSupervisor = options.createTunnelSupervisor ?? (logger => new TwilioTunnelSupervisor({ logger }));
+    this.createTunnelSupervisor = options.createTunnelSupervisor
+      ?? (logger => new TwilioTunnelSupervisor({ logger: new TwilioVariadicLoggerAdapter(logger) }));
     this.createHttpServer = options.createHttpServer ?? (serverOpts => new TwilioVoiceHttpServer(serverOpts));
     this.createWebhookGuard = options.createWebhookGuard ?? (guardOpts => new TwilioNumberWebhookGuard(guardOpts));
     this.createSignatureVerifier = options.createSignatureVerifier;
@@ -529,7 +668,7 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
         createRestoreCaller: this.createRestoreCaller,
         ...(resolvedForwardToE164 !== undefined ? { forwardToE164: resolvedForwardToE164 } : {}),
         restoreTimeoutMs: this.restoreTimeoutMs,
-        logger: safeLogger,
+        logger: new TwilioVariadicLoggerAdapter(safeLogger),
       });
 
       const resolvedNumber = await webhookGuard.resolvePhoneNumberSid({

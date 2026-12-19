@@ -301,7 +301,7 @@ export class TwilioVoiceHttpServer {
     this.server = server;
     this.boundAddress = { host: this.host, port: resolvedPort };
 
-    this.logger.info('TwilioVoiceHttpServer listening on loopback', {
+    this.logger.info?.('TwilioVoiceHttpServer listening on loopback', {
       host: this.boundAddress.host,
       port: this.boundAddress.port,
     });
@@ -404,7 +404,7 @@ export class TwilioVoiceHttpServer {
         });
 
         if (!auth.ok) {
-          this.logger.warn('Rejected inbound Twilio webhook', {
+          this.logger.warn?.('Rejected inbound Twilio webhook', {
             statusCode: auth.statusCode,
             reason: auth.reason,
           });
@@ -460,7 +460,7 @@ export class TwilioVoiceHttpServer {
         });
 
         if (!auth.ok) {
-          this.logger.warn('Rejected outbound Twilio webhook', {
+          this.logger.warn?.('Rejected outbound Twilio webhook', {
             statusCode: auth.statusCode,
             reason: auth.reason,
           });
@@ -477,7 +477,7 @@ export class TwilioVoiceHttpServer {
         this.sendXml(res, 200, xml);
       }
     } catch (err) {
-      this.logger.error('Unhandled error in TwilioVoiceHttpServer webhook handler', {
+      this.logger.error?.('Unhandled error in TwilioVoiceHttpServer webhook handler', {
         error: this.redactor.redactError(err),
       });
       if (!res.headersSent) {
@@ -513,7 +513,7 @@ export class TwilioVoiceHttpServer {
 
     const consumed = this.securityGuard.consumeStreamToken(streamToken);
     if (!consumed.ok) {
-      this.logger.warn('Rejected Twilio Media Streams WebSocket upgrade', {
+      this.logger.warn?.('Rejected Twilio Media Streams WebSocket upgrade', {
         statusCode: consumed.statusCode,
         reason: consumed.reason,
       });
@@ -542,7 +542,7 @@ export class TwilioVoiceHttpServer {
       try {
         this.onSessionConnected(session);
       } catch (err) {
-        this.logger.error('onSessionConnected callback threw; closing Media Streams session', {
+        this.logger.error?.('onSessionConnected callback threw; closing Media Streams session', {
           sessionId,
           error: this.redactor.redactError(err),
         });
