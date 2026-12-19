@@ -40,6 +40,11 @@ type ReadBodyResult =
   | { ok: true; body: string }
   | { ok: false; statusCode: 400 | 413 };
 
+interface TwilioVoiceServerStartAttempt {
+  readonly epoch: number;
+  cancelled: boolean;
+}
+
 /**
  * Dedicated loopback-only (`127.0.0.1:0`) HTTP + WebSocket server for Twilio
  * Voice webhooks and Twilio Media Streams upgrades.
@@ -70,6 +75,10 @@ export class TwilioVoiceHttpServer {
   private wss: WebSocketServer | null = null;
   private boundAddress: TwilioVoiceServerAddress | null = null;
   private canonicalPublicOrigin: string | null = null;
+  private startPromise: Promise<TwilioVoiceServerAddress> | null = null;
+  private stopPromise: Promise<void> | null = null;
+  private startEpoch = 0;
+  private activeStartAttempt: TwilioVoiceServerStartAttempt | null = null;
 
   constructor(options: TwilioVoiceHttpServerOptions) {
     const host = options.host ?? TwilioVoiceDefaults.DEFAULT_LOOPBACK_HOST;
@@ -175,10 +184,82 @@ export class TwilioVoiceHttpServer {
   }
 
   async start(): Promise<TwilioVoiceServerAddress> {
+    while (this.stopPromise) {
+      await this.stopPromise;
+    }
+
     if (this.server && this.boundAddress) {
       return { ...this.boundAddress };
     }
 
+    if (this.startPromise) {
+      const addr = await this.startPromise;
+      return { ...addr };
+    }
+
+    const epoch = ++this.startEpoch;
+    const attempt: TwilioVoiceServerStartAttempt = { epoch, cancelled: false };
+    this.activeStartAttempt = attempt;
+
+    const pending = this.bindServer(attempt);
+    this.startPromise = pending;
+    try {
+      const addr = await pending;
+      return { ...addr };
+    } finally {
+      if (this.startPromise === pending) {
+        this.startPromise = null;
+      }
+      if (this.activeStartAttempt === attempt) {
+        this.activeStartAttempt = null;
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+
+    if (this.activeStartAttempt) {
+      this.activeStartAttempt.cancelled = true;
+      this.activeStartAttempt = null;
+    }
+
+    const run = (async() => {
+      try {
+        const pendingStart = this.startPromise;
+        if (pendingStart) {
+          try {
+            await pendingStart;
+          } catch {
+            // In-flight startup failed or was cancelled; newly bound sockets were already closed.
+          }
+        }
+
+        for (const session of [...this.sessions]) {
+          session.close(1001, 'Server stopping');
+        }
+        this.sessions.clear();
+
+        const wss = this.wss;
+        this.wss = null;
+
+        const server = this.server;
+        this.server = null;
+        this.boundAddress = null;
+
+        await this.closeResources(server, wss);
+      } finally {
+        this.stopPromise = null;
+      }
+    })();
+
+    this.stopPromise = run;
+    return run;
+  }
+
+  private async bindServer(attempt: TwilioVoiceServerStartAttempt): Promise<TwilioVoiceServerAddress> {
     const wss = new WebSocketServer({
       noServer: true,
       maxPayload: this.maxWsPayloadBytes,
@@ -190,19 +271,29 @@ export class TwilioVoiceHttpServer {
       this.handleUpgrade(req, socket, head);
     });
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.removeListener('listening', onListening);
-        reject(err);
-      };
-      const onListening = () => {
-        server.removeListener('error', onError);
-        resolve();
-      };
-      server.once('error', onError);
-      server.once('listening', onListening);
-      server.listen(this.requestedPort, this.host);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.removeListener('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.removeListener('error', onError);
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(this.requestedPort, this.host);
+      });
+    } catch (err) {
+      await this.closeResources(null, wss);
+      throw err;
+    }
+
+    if (attempt.cancelled || this.activeStartAttempt !== attempt || this.startEpoch !== attempt.epoch) {
+      await this.closeResources(server, wss);
+      throw new Error('TwilioVoiceHttpServer startup was cancelled by stop()');
+    }
 
     const address = server.address();
     const resolvedPort = typeof address === 'object' && address !== null ? address.port : this.requestedPort;
@@ -218,19 +309,7 @@ export class TwilioVoiceHttpServer {
     return { ...this.boundAddress };
   }
 
-  async stop(): Promise<void> {
-    for (const session of [...this.sessions]) {
-      session.close(1001, 'Server stopping');
-    }
-    this.sessions.clear();
-
-    const wss = this.wss;
-    this.wss = null;
-
-    const server = this.server;
-    this.server = null;
-    this.boundAddress = null;
-
+  private async closeResources(server: http.Server | null, wss: WebSocketServer | null): Promise<void> {
     if (wss) {
       await new Promise<void>((resolve) => {
         wss.close(() => resolve());

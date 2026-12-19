@@ -18,9 +18,9 @@ export class TwilioVoiceTokenRedactor {
   private static readonly INBOUND_PATH_RE = /(\/twilio\/voice\/inbound\/)([^/?#\s"'<>()[\]{},;]+)/g;
   private static readonly STREAM_PATH_RE = /(\/twilio\/voice\/stream\/)([^/?#\s"'<>()[\]{},;]+)/g;
 
-  private static readonly JSON_SENSITIVE_FIELD_RE = /(["'])(voice_url|voiceUrl|stream_token|streamToken|webhook_token|webhookToken|outbound_nonce|outboundNonce|auth_token|authToken|authTokenForSignature|api_key_secret|apiKeySecret|x-twilio-signature|xTwilioSignature)\1(\s*:\s*)(["'])(?:\\.|(?!\4).)*\4/gi;
-  private static readonly KV_SENSITIVE_FIELD_RE = /\b(voice_url|voiceUrl|stream_token|streamToken|webhook_token|webhookToken|outbound_nonce|outboundNonce|auth_token|authToken|authTokenForSignature|api_key_secret|apiKeySecret|x-twilio-signature|xTwilioSignature)(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;'"<>()[\]{}]+)/gi;
-  private static readonly AUTH_HEADER_RE = /\b(authorization\s*:\s*)(?:basic|bearer)\s+[^\s,;'"<>]+/gi;
+  private static readonly JSON_SENSITIVE_FIELD_RE = /(["'])(voice_url|voiceUrl|stream_token|streamToken|webhook_token|webhookToken|outbound_nonce|outboundNonce|auth_token|authToken|authTokenForSignature|api_key_secret|apiKeySecret|authorization|x-twilio-signature|xTwilioSignature)\1(\s*:\s*)(["'])(?:\\.|(?!\4).)*\4/gi;
+  private static readonly KV_SENSITIVE_FIELD_RE = /\b(voice_url|voiceUrl|stream_token|streamToken|webhook_token|webhookToken|outbound_nonce|outboundNonce|auth_token|authToken|authTokenForSignature|api_key_secret|apiKeySecret|authorization|x-twilio-signature|xTwilioSignature)(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;'"<>()[\]{}]+)/gi;
+  private static readonly AUTH_HEADER_RE = /\b(authorization\s*[=:]\s*)(?:basic|bearer)\s+[^\s&,;'"<>()[\]{}]+/gi;
 
   private readonly secrets = new Set<string>();
   private readonly sensitiveKeys = new Set<string>([
@@ -81,12 +81,12 @@ export class TwilioVoiceTokenRedactor {
       `$1$2$1$3$4${ TwilioVoiceTokenRedactor.REDACTED }$4`,
     );
     output = output.replace(
-      TwilioVoiceTokenRedactor.KV_SENSITIVE_FIELD_RE,
-      `$1$2${ TwilioVoiceTokenRedactor.REDACTED }`,
-    );
-    output = output.replace(
       TwilioVoiceTokenRedactor.AUTH_HEADER_RE,
       `$1${ TwilioVoiceTokenRedactor.REDACTED }`,
+    );
+    output = output.replace(
+      TwilioVoiceTokenRedactor.KV_SENSITIVE_FIELD_RE,
+      `$1$2${ TwilioVoiceTokenRedactor.REDACTED }`,
     );
 
     output = output.replace(

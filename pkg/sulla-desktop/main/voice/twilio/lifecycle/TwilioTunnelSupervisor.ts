@@ -44,6 +44,11 @@ export interface TwilioTunnelSupervisorOptions {
   logger?:           TwilioTunnelLogger;
 }
 
+interface TwilioTunnelStartupAttempt {
+  readonly epoch: number;
+  cancelled:      boolean;
+}
+
 /**
  * Supervises a dedicated Cloudflare Quick Tunnel (`cloudflared`) process for
  * Twilio live voice webhooks without cookie auth or idle-sweeping.
@@ -59,6 +64,8 @@ export class TwilioTunnelSupervisor {
   private publicOrigin: string | null = null;
   private starting = false;
   private stopping = false;
+  private startEpoch = 0;
+  private activeStartAttempt: TwilioTunnelStartupAttempt | null = null;
   private stopPromise: Promise<void> | null = null;
   private detachRuntimeListeners: (() => void) | null = null;
   private cancelStartup: ((reason: string) => void) | null = null;
@@ -91,10 +98,16 @@ export class TwilioTunnelSupervisor {
     if (this.starting || this.child !== null) {
       throw new Error('TwilioTunnelSupervisor is already starting or running.');
     }
+    if (this.stopping) {
+      throw new Error('TwilioTunnelSupervisor is currently stopping.');
+    }
     if (options.signal?.aborted) {
       throw new Error('Twilio tunnel startup was aborted before starting.');
     }
 
+    const epoch = ++this.startEpoch;
+    const attempt: TwilioTunnelStartupAttempt = { epoch, cancelled: false };
+    this.activeStartAttempt = attempt;
     this.starting = true;
     this.stopping = false;
     let spawnedChild: ChildProcess | null = null;
@@ -102,12 +115,16 @@ export class TwilioTunnelSupervisor {
     let erroredDuringStartup = false;
 
     try {
+      if (!this.isStartupAttemptActive(attempt)) {
+        throw new Error('Twilio tunnel startup was cancelled by stop().');
+      }
+
       const binaryPath = await this.ensureBinary();
+      if (!this.isStartupAttemptActive(attempt) || this.stopping) {
+        throw new Error('Twilio tunnel startup was cancelled by stop().');
+      }
       if (options.signal?.aborted) {
         throw new Error('Twilio tunnel startup was aborted while resolving cloudflared.');
-      }
-      if (this.stopping) {
-        throw new Error('Twilio tunnel startup was cancelled by stop().');
       }
 
       const targetUrl = `http://127.0.0.1:${ localPort }`;
@@ -125,12 +142,13 @@ export class TwilioTunnelSupervisor {
         () => { erroredDuringStartup = true },
       );
 
-      if (this.stopping || options.signal?.aborted) {
+      if (!this.isStartupAttemptActive(attempt) || this.stopping || options.signal?.aborted) {
         throw new Error('Twilio tunnel startup was cancelled before completion.');
       }
 
       this.publicOrigin = publicOrigin;
       this.starting = false;
+      this.activeStartAttempt = null;
 
       // Drain pipes continuously so full buffers cannot stall cloudflared.
       spawnedChild.stdout?.resume?.();
@@ -147,14 +165,18 @@ export class TwilioTunnelSupervisor {
         pid: spawnedChild.pid,
       };
     } catch (error) {
-      this.starting = false;
-      this.publicOrigin = null;
-      this.detachRuntimeListeners?.();
-      this.detachRuntimeListeners = null;
+      const isCurrentAttempt = this.activeStartAttempt === attempt && this.startEpoch === attempt.epoch;
+      if (isCurrentAttempt) {
+        this.activeStartAttempt = null;
+        this.starting = false;
+        this.publicOrigin = null;
+        this.detachRuntimeListeners?.();
+        this.detachRuntimeListeners = null;
+      }
 
       if (spawnedChild) {
         try {
-          if (this.stopPromise) {
+          if (this.stopPromise && this.child === spawnedChild) {
             await this.stopPromise;
           } else if (!exitedDuringStartup) {
             await this.terminateChild(spawnedChild, erroredDuringStartup);
@@ -179,13 +201,18 @@ export class TwilioTunnelSupervisor {
     }
 
     const activeChild = this.child;
-    if (!activeChild && !this.starting) {
+    const activeAttempt = this.activeStartAttempt;
+    if (!activeChild && !this.starting && !activeAttempt) {
       this.publicOrigin = null;
       this.stopping = false;
       return;
     }
 
     this.stopping = true;
+    if (activeAttempt) {
+      activeAttempt.cancelled = true;
+      this.activeStartAttempt = null;
+    }
     this.detachRuntimeListeners?.();
     this.detachRuntimeListeners = null;
 
@@ -203,6 +230,7 @@ export class TwilioTunnelSupervisor {
           this.child = null;
         }
         this.publicOrigin = null;
+        this.activeStartAttempt = null;
         this.starting = false;
         this.stopping = false;
         this.stopPromise = null;
@@ -211,6 +239,12 @@ export class TwilioTunnelSupervisor {
 
     this.stopPromise = run;
     return run;
+  }
+
+  private isStartupAttemptActive(attempt: TwilioTunnelStartupAttempt): boolean {
+    return !attempt.cancelled &&
+      this.activeStartAttempt === attempt &&
+      this.startEpoch === attempt.epoch;
   }
 
   isRunning(): boolean {
@@ -239,9 +273,15 @@ export class TwilioTunnelSupervisor {
       let settled = false;
       let output = '';
 
+      const cancelFn = (reason: string) => {
+        finishReject(new Error(reason));
+      };
+
       const cleanup = () => {
         clearTimeout(timer);
-        this.cancelStartup = null;
+        if (this.cancelStartup === cancelFn) {
+          this.cancelStartup = null;
+        }
         child.stdout?.off('data', onData);
         child.stderr?.off('data', onData);
         child.off('error', onError);
@@ -305,9 +345,7 @@ export class TwilioTunnelSupervisor {
         finishReject(new Error(`Timed out after ${ this.startupTimeoutMs }ms waiting for cloudflared tunnel URL.`));
       }, this.startupTimeoutMs);
 
-      this.cancelStartup = (reason: string) => {
-        finishReject(new Error(reason));
-      };
+      this.cancelStartup = cancelFn;
 
       child.stdout?.on('data', onData);
       child.stderr?.on('data', onData);

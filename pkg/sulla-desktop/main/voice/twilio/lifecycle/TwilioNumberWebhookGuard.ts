@@ -7,7 +7,13 @@ const DEFAULT_RESTORE_TIMEOUT_MS = 5_000;
 const TRYCLOUDFLARE_DOMAIN_SUFFIX = '.trycloudflare.com';
 const TRYCLOUDFLARE_HOST = 'trycloudflare.com';
 const URL_IN_TEXT_PATTERN = /https?:\/\/[^\s'"<>]+/gi;
+const ENCODED_URL_IN_TEXT_PATTERN = /https?%3a%2f%2f[^\s'"<>&,;]+/gi;
+const VOICE_URL_PARAM_PATTERN = /\b(VoiceUrl|VoiceFallbackUrl|voice_url|voice_fallback_url)=([^\s&'"<>]+)/gi;
+const TWILIO_VOICE_PATH_PATTERN = /\/twilio\/voice\/(?:inbound|outbound|stream)\//i;
+const RAW_TWILIO_VOICE_PATH_TOKEN_PATTERN = /(\/twilio\/voice\/(?:inbound|outbound|stream)\/)(?!\[REDACTED\])([^\s/?#'"<>()[\]{},;]+)(?:\/([^\s/?#'"<>()[\]{},;]+))?/gi;
+const ENCODED_TWILIO_VOICE_PATH_TOKEN_PATTERN = /(%2ftwilio%2fvoice%2f(?:inbound|outbound|stream)%2f)(?!\[REDACTED\])([^\s&'"<>()[\]{},;]+)/gi;
 const SECRET_PARAM_PATTERN = /\b(token|secret|auth|key|signature|sig|password|bearer)=([^&\s'"]+)/gi;
+const MIN_GENERIC_PATH_TOKEN_LEN = 8;
 const MAX_SANITIZED_ERROR_LEN = 300;
 
 export interface TwilioNumberApiAdapter {
@@ -348,26 +354,151 @@ export class TwilioNumberWebhookGuard {
   private sanitizeErrorMessage(error: unknown, redactExactUrl?: string): string {
     let message = error instanceof Error ? error.message : String(error ?? 'Unknown error');
     if (redactExactUrl) {
-      message = message.split(redactExactUrl).join('[REDACTED_URL]');
+      message = TwilioNumberWebhookGuard.redactExactUrlVariants(message, redactExactUrl);
+      message = TwilioNumberWebhookGuard.redactSecretPathTokens(message, redactExactUrl);
     }
     message = message.replace(URL_IN_TEXT_PATTERN, (matchedUrl) => {
-      try {
-        const parsed = new URL(matchedUrl);
-        const host = parsed.hostname.toLowerCase();
-        if (
-          host === TRYCLOUDFLARE_HOST ||
-          host.endsWith(TRYCLOUDFLARE_DOMAIN_SUFFIX) ||
-          parsed.search.length > 0
-        ) {
-          return '[REDACTED_URL]';
-        }
-        return matchedUrl;
-      } catch {
+      return TwilioNumberWebhookGuard.isSensitiveUrl(matchedUrl) ? '[REDACTED_URL]' : matchedUrl;
+    });
+    message = message.replace(ENCODED_URL_IN_TEXT_PATTERN, (matchedEncodedUrl) => {
+      const decoded = TwilioNumberWebhookGuard.safeDecodeURIComponent(matchedEncodedUrl);
+      if (decoded === null || TwilioNumberWebhookGuard.isSensitiveUrl(decoded)) {
         return '[REDACTED_URL]';
       }
+      return matchedEncodedUrl;
     });
+    message = message.replace(VOICE_URL_PARAM_PATTERN, (fullMatch: string, paramName: string, paramValue: string) => {
+      if (paramValue === '[REDACTED_URL]' || paramValue === '[REDACTED]') {
+        return fullMatch;
+      }
+      const decoded = TwilioNumberWebhookGuard.safeDecodeURIComponent(paramValue) ?? paramValue;
+      const lowerDecoded = decoded.toLowerCase();
+      if (
+        lowerDecoded.includes(TRYCLOUDFLARE_HOST) ||
+        TWILIO_VOICE_PATH_PATTERN.test(decoded) ||
+        (/^https?:\/\//i.test(decoded) && TwilioNumberWebhookGuard.isSensitiveUrl(decoded))
+      ) {
+        return `${ paramName }=[REDACTED_URL]`;
+      }
+      return fullMatch;
+    });
+    message = message.replace(RAW_TWILIO_VOICE_PATH_TOKEN_PATTERN, '$1[REDACTED]');
+    message = message.replace(ENCODED_TWILIO_VOICE_PATH_TOKEN_PATTERN, '$1[REDACTED]');
     message = message.replace(SECRET_PARAM_PATTERN, '$1=[REDACTED]');
     return message.slice(0, MAX_SANITIZED_ERROR_LEN);
+  }
+
+  private static redactExactUrlVariants(message: string, rawUrl: string): string {
+    let result = message.split(rawUrl).join('[REDACTED_URL]');
+    const variants = new Set<string>([
+      encodeURIComponent(rawUrl),
+      encodeURI(rawUrl),
+      new URLSearchParams({ u: rawUrl }).toString().slice(2),
+    ]);
+    variants.delete(rawUrl);
+    for (const variant of variants) {
+      if (!variant) continue;
+      result = result.replace(
+        new RegExp(TwilioNumberWebhookGuard.escapeRegExp(variant), 'gi'),
+        '[REDACTED_URL]',
+      );
+    }
+    return result;
+  }
+
+  private static redactSecretPathTokens(message: string, rawUrl: string): string {
+    const tokens = TwilioNumberWebhookGuard.extractSecretPathTokens(rawUrl);
+    if (tokens.size === 0) {
+      return message;
+    }
+
+    let result = message;
+    const sorted = Array.from(tokens).sort((a, b) => b.length - a.length);
+    for (const token of sorted) {
+      result = result.split(token).join('[REDACTED]');
+      const encoded = encodeURIComponent(token);
+      if (encoded !== token) {
+        result = result.replace(
+          new RegExp(TwilioNumberWebhookGuard.escapeRegExp(encoded), 'gi'),
+          '[REDACTED]',
+        );
+      }
+    }
+    return result;
+  }
+
+  private static extractSecretPathTokens(rawUrl: string): Set<string> {
+    const tokens = new Set<string>();
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return tokens;
+    }
+
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length === 0) {
+      return tokens;
+    }
+
+    const addToken = (segment: string | undefined) => {
+      if (!segment) return;
+      tokens.add(segment);
+      const decoded = TwilioNumberWebhookGuard.safeDecodeURIComponent(segment);
+      if (decoded && decoded !== segment) {
+        tokens.add(decoded);
+      }
+    };
+
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i].toLowerCase();
+      if (
+        seg === 'twilio' &&
+        segments[i + 1]?.toLowerCase() === 'voice'
+      ) {
+        const routeType = segments[i + 2]?.toLowerCase();
+        if (routeType === 'inbound' || routeType === 'stream') {
+          addToken(segments[i + 3]);
+        } else if (routeType === 'outbound') {
+          addToken(segments[i + 3]);
+          addToken(segments[i + 4]);
+        }
+      }
+    }
+
+    const lastSegment = segments[segments.length - 1];
+    if (lastSegment.length >= MIN_GENERIC_PATH_TOKEN_LEN) {
+      addToken(lastSegment);
+    }
+
+    return tokens;
+  }
+
+  private static isSensitiveUrl(rawUrl: string): boolean {
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase();
+      return (
+        host === TRYCLOUDFLARE_HOST ||
+        host.endsWith(TRYCLOUDFLARE_DOMAIN_SUFFIX) ||
+        parsed.search.length > 0 ||
+        TWILIO_VOICE_PATH_PATTERN.test(parsed.pathname)
+      );
+    } catch {
+      return true;
+    }
+  }
+
+  private static safeDecodeURIComponent(value: string): string | null {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return null;
+    }
+  }
+
+  private static escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
 
   private static validateCanonicalForwardUrl(rawUrl: string): string {
