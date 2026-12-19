@@ -13,23 +13,36 @@ export class HtmlAssetBaseUrlResolver {
     'https:',
     'http:',
   ];
+  private static readonly ALLOWED_SCHEME_PREFIX = /^(?:sulla-files-preview|https?):\/\//i;
   private static readonly CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 
   normalize(raw: unknown): string {
     if (typeof raw !== 'string') return '';
     const trimmed = raw.trim();
     if (!trimmed || HtmlAssetBaseUrlResolver.CONTROL_CHARS.test(trimmed)) return '';
+    if (!HtmlAssetBaseUrlResolver.ALLOWED_SCHEME_PREFIX.test(trimmed)) return '';
+    const cut = trimmed.search(/[?#]/);
+    const candidate = cut >= 0 ? trimmed.slice(0, cut) : trimmed;
+    if (candidate.includes('\\')) return '';
+    const schemeEnd = candidate.indexOf('://') + 3;
+    const pathStart = candidate.indexOf('/', schemeEnd);
+    const authority = pathStart >= 0 ? candidate.slice(schemeEnd, pathStart) : candidate.slice(schemeEnd);
+    if (!authority || authority.includes('@')) return '';
     let parsed: URL;
     try {
-      parsed = new URL(trimmed);
+      parsed = new URL(candidate);
     } catch {
       return '';
     }
-    if (!HtmlAssetBaseUrlResolver.ALLOWED_PROTOCOLS.includes(parsed.protocol) || !parsed.hostname) {
+    if (
+      !HtmlAssetBaseUrlResolver.ALLOWED_PROTOCOLS.includes(parsed.protocol)
+      || !parsed.hostname
+      || parsed.username
+      || parsed.password
+    ) {
       return '';
     }
-    const cut = trimmed.search(/[?#]/);
-    return cut >= 0 ? trimmed.slice(0, cut) : trimmed;
+    return candidate;
   }
 
   resolve(previewUrl: unknown): string {
