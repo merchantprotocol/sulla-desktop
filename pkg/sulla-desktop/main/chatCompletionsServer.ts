@@ -603,9 +603,13 @@ export class ChatCompletionsServer {
         if (category === 'twilio') {
           // Twilio execution budget pauses while waiting on a human Decide card (HumanWaitAwareDeadline);
           // only the caller disconnecting or the tool's own work exhausting the budget cancels it.
-          const twilioBudgetCapMs = toolName === 'twilio_list_usage' || toolName === 'twilio_download_recording'
-            ? 60_000
-            : Math.max(TWILIO_DEADLINE_MS, 30_000);
+          const twilioBudgetCapMs =
+            toolName === 'twilio_list_usage'
+            || toolName === 'twilio_download_recording'
+            || toolName === 'twilio_start_voice_bridge'
+            || toolName === 'twilio_start_voice_call'
+              ? 60_000
+              : Math.max(TWILIO_DEADLINE_MS, 30_000);
           const executionBudgetMs = Math.min(requestedDeadlineMs, twilioBudgetCapMs);
           const remainingBudgetMs = executionBudgetMs - (Date.now() - startedAt);
           if (remainingBudgetMs <= 0) throw new Error('Desktop executor deadline exceeded before Twilio dispatch');

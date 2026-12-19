@@ -29,7 +29,12 @@ export type TwilioHttpMethod = typeof TWILIO_HTTP_METHODS[number];
 export const TWILIO_RECORDING_FORMATS = Object.freeze(['mp3', 'wav'] as const);
 export type TwilioRecordingFormat = typeof TWILIO_RECORDING_FORMATS[number];
 
-export const TWILIO_EXTENDED_DEADLINE_ACTIONS = Object.freeze(['list_usage', 'download_recording'] as const);
+export const TWILIO_EXTENDED_DEADLINE_ACTIONS = Object.freeze([
+  'list_usage',
+  'download_recording',
+  'start_voice_bridge',
+  'start_voice_call',
+] as const);
 
 export const TWILIO_NUMBER_TYPES = Object.freeze(['Local', 'TollFree', 'Mobile'] as const);
 export type TwilioNumberType = typeof TWILIO_NUMBER_TYPES[number];
