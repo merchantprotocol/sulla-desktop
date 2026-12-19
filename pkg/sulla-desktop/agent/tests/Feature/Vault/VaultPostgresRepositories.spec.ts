@@ -187,9 +187,11 @@ describe.sequential('vault Postgres repositories',()=>{
     await expect(items.findOwnedIntegrationCredential([fx.user, 'twilio/collection-acct'])).resolves.toMatchObject({ rowCount: 0, rows: [] });
 
     // Deprecated 4-arg updateCiphertextIfRevision (retained for frozen E9Legacy) refuses soft-deleted rows.
-    await expect(items.updateCiphertextIfRevision([
+    const updatedActive = await items.updateCiphertextIfRevision<{ revision: number | string }>([
       { ciphertext: 'still-active' }, { ciphertext: 'key-2' }, humanItemId, 1,
-    ])).resolves.toMatchObject({ rowCount: 1, rows: [{ revision: 2 }] });
+    ]);
+    expect(updatedActive.rowCount).toBe(1);
+    expect(Number(updatedActive.rows[0]?.revision)).toBe(2);
     await expect(items.updateCiphertextIfRevision([
       { ciphertext: 'revive-attempt' }, { ciphertext: 'key-x' }, deletedItemId, 2,
     ])).resolves.toMatchObject({ rowCount: 0, rows: [] });
