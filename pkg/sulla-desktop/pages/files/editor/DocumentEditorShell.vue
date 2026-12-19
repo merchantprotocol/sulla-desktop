@@ -345,6 +345,7 @@ async function rotateFilesAppSession():Promise<void>{
       filesAppSession.value=null;
       failed=true;
       await filesAppBridge.detach({closeRemoteSession:false});
+      void filesAppIpc.closeSession({sessionId:previousSessionId});
     }
   }finally{
     if(appGen===filesAppGeneration)filesAppRotating=false;
@@ -560,6 +561,7 @@ async function refreshInPlace(){
     let nextGrant:{token:string;url:string}|null=null;
     let nextFilesAppSession:FilesAppSessionInfo|null=null;
     let filesAppRotationFailed=false;
+    let failedPreviousSessionId:string|null=null;
     const filesAppRotationAlreadyInFlight=usingFilesApp&&filesAppRotating;
     if(usingFilesApp){
       const currentSession=filesAppSession.value;
@@ -579,6 +581,7 @@ async function refreshInPlace(){
             nextFilesAppSession={...sessionResult.data,previewUrl:nextPreviewUrl};
           }else{
             filesAppRotationFailed=true;
+            failedPreviousSessionId=previousSessionId;
           }
         }finally{
           if(appGen===filesAppGeneration)filesAppRotating=false;
@@ -621,7 +624,11 @@ async function refreshInPlace(){
       filesAppSession.value=nextFilesAppSession;
     }else if(filesAppRotationFailed){
       filesAppSession.value=null;
-      await filesAppBridge.detach({closeRemoteSession:false});
+      const attachedSessionId=filesAppBridge.currentSessionId;
+      await filesAppBridge.detach({closeRemoteSession:true});
+      if(failedPreviousSessionId&&attachedSessionId!==failedPreviousSessionId){
+        void filesAppIpc.closeSession({sessionId:failedPreviousSessionId});
+      }
       if(generation!==loadGeneration||props.item.id!==fileId)return;
       await fallbackToRegularHtmlPreview(fileId,generation);
       return;

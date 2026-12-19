@@ -250,6 +250,7 @@ function handleFilesAppSessionRevoked(reason?: FilesAppSessionRevokedEvent['reas
 }
 
 async function handleFilesAppNavigated(target: { fileId: string; name: string; path: string }): Promise<void> {
+  const mountEpoch = filesAppMountEpoch.value;
   activeFileId.value = target.fileId;
   filesAppOpenFailed.value = false;
   emit('active-file', target.fileId);
@@ -260,14 +261,14 @@ async function handleFilesAppNavigated(target: { fileId: string; name: string; p
     canOpenInTab: true,
   });
   const refreshed = await inspectFilesApp(target.fileId);
-  if (disposed || activeFileId.value !== target.fileId) return;
+  if (disposed || activeFileId.value !== target.fileId || filesAppMountEpoch.value !== mountEpoch) return;
   if (refreshed) {
     filesAppInspect.value = refreshed;
   }
   watcher.stop();
   const nextResult = await props.services.fileLoader.load(target.fileId, requestId);
   nextResult.release();
-  if (disposed || activeFileId.value !== target.fileId) return;
+  if (disposed || activeFileId.value !== target.fileId || filesAppMountEpoch.value !== mountEpoch) return;
   const document = 'document' in nextResult.view ? nextResult.view.document : undefined;
   if (document?.versionId) {
     watchActiveDocument(target.fileId, document.versionId);

@@ -62,7 +62,10 @@ async function activateSession(session: FilesAppSessionInfo, fallbackSuffix = ''
     await nextTick();
   }
   const frame = iframeRef.value;
-  if (!frame || disposed) return;
+  if (!frame || disposed) {
+    void props.ipc.closeSession({ sessionId: session.sessionId });
+    return;
+  }
 
   const targetUrl = pageNavigator.withPreservedQueryHash(session, fallbackSuffix);
   const previousUrl = activePreviewUrl.value;
@@ -89,7 +92,11 @@ async function openForFile(fileId: string): Promise<void> {
     return;
   }
   if (!result.ok) {
-    await bridge.detach({ closeRemoteSession: false });
+    const attachedSessionId = bridge.currentSessionId;
+    await bridge.detach({ closeRemoteSession: true });
+    if (previousSessionId && attachedSessionId !== previousSessionId) {
+      void props.ipc.closeSession({ sessionId: previousSessionId });
+    }
     if (disposed || seq !== openSequence) return;
     activeSession.value = null;
     activePreviewUrl.value = '';

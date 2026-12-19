@@ -17,7 +17,7 @@ export interface PackageUpdateResult { ok: boolean; error?: string }
  * Updates an installed use case to the version listed in Use Cases.
  *
  * Uses the atomic in-place `packages:update` IPC whenever available so active
- * state, Files App trust grants, `seedOnly` user data, and v1 rollback are
+ * state, `seedOnly` user data, and v1 rollback are
  * preserved without uninstalling first. Falls back to uninstall + install only
  * for legacy installer ports that do not implement `update()`.
  */
