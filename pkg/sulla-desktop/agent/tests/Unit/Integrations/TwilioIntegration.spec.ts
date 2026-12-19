@@ -64,7 +64,7 @@ const TRUSTED_CONTEXT: ToolExecutionContext = {
   credential_scope: { integration_id: 'twilio' },
 } as ToolExecutionContext;
 
-const EXPECTED_28_TOOLS = [
+const EXPECTED_32_TOOLS = [
   // Account Management (8)
   'twilio_get_config',
   'twilio_get_account',
@@ -81,8 +81,12 @@ const EXPECTED_28_TOOLS = [
   'twilio_buy_number',
   'twilio_update_number',
   'twilio_release_number',
-  // Voice (6)
+  // Voice (10)
   'twilio_make_call',
+  'twilio_start_voice_bridge',
+  'twilio_stop_voice_bridge',
+  'twilio_voice_bridge_status',
+  'twilio_start_voice_call',
   'twilio_list_calls',
   'twilio_get_call',
   'twilio_update_call',
@@ -104,6 +108,8 @@ const EXPECTED_28_TOOLS = [
 const EXTENDED_DEADLINE_TOOLS = new Set([
   'twilio_list_usage',
   'twilio_download_recording',
+  'twilio_start_voice_bridge',
+  'twilio_start_voice_call',
 ]);
 
 const RECORDING_SID = 'RE11111111111111111111111111111111';
@@ -219,13 +225,13 @@ function createClientFixture(options: {
 }
 
 describe('Twilio tool manifests', () => {
-  // Story: All 28 requested Twilio CLI tools (including download_recording) are declared as desktop-local, relayable manifests with 60s extended deadlines where needed and raw 'any' confirm fields
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 1, 3, 4, 9)
-  // Catches: missing/renamed Twilio tools, marking Twilio non-relayable, wrong deadlineMs on download_recording/list_usage, or declaring confirm as 'boolean'
-  it('declares all 28 expected twilio_* tools with desktop-local placement, relayable: true, proper deadlines, and raw any confirm fields', () => {
+  // Story: All 32 requested Twilio CLI tools (including download_recording and Epic F live voice bridge tools) are declared as desktop-local, relayable manifests with 60s extended deadlines where needed and raw 'any' confirm fields
+  // Asked: 2026-12-17 & 2026-12-18 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 3, 4, 9) & /mnt/sulla-files/Memory/sulla/twilio-voice-calls/BRIEF.md
+  // Catches: missing/renamed Twilio tools, marking Twilio non-relayable, wrong deadlineMs on download_recording/list_usage/start_voice_bridge/start_voice_call, or declaring confirm as 'boolean'
+  it('declares all 32 expected twilio_* tools with desktop-local placement, relayable: true, proper deadlines, and raw any confirm fields', () => {
     const names = twilioToolManifests.map(manifest => manifest.name);
-    expect(names).toEqual([...EXPECTED_28_TOOLS]);
-    expect(new Set(names).size).toBe(28);
+    expect(names).toEqual([...EXPECTED_32_TOOLS]);
+    expect(new Set(names).size).toBe(32);
 
     for (const manifest of twilioToolManifests) {
       const expectedDeadline = EXTENDED_DEADLINE_TOOLS.has(manifest.name)
