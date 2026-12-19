@@ -557,7 +557,7 @@ describe('D4: SupportUpdateBridge wired delegation and standalone fail-closed be
     };
     const adapter: SupportUpdateAdapter = {
       getState:        vi.fn(() => wiredState),
-      status:          vi.fn(() => ({ currentVersion: '1.8.3', channel: 'nightly', available: '1.8.4', status: 'downloaded' })),
+      status:          vi.fn(() => ({ currentVersion: '1.8.3', channel: 'nightly' as const, available: '1.8.4', status: 'downloaded' })),
       installUpdate:   vi.fn(async() => undefined),
       setChannel:      vi.fn(async() => wiredState),
       checkAndInstall: vi.fn(async() => wiredState),
