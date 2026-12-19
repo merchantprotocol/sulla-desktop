@@ -6,6 +6,7 @@
 /** The package installer calls an update needs (the `packages:*` IPC in the app). */
 export interface PackageInstallerPort {
   install(templateId: string): Promise<{ ok: boolean; error?: string }>;
+  update?(slug: string, templateId: string, overwrite?: boolean): Promise<{ ok: boolean; error?: string }>;
   uninstall(slug: string, removeData: boolean): Promise<{ ok: boolean; error?: string }>;
   setActive(slug: string, active: boolean): Promise<{ ok: boolean; error?: string }>;
 }
@@ -15,15 +16,24 @@ export interface PackageUpdateResult { ok: boolean; error?: string }
 /**
  * Updates an installed use case to the version listed in Use Cases.
  *
- * The installer refuses to install a package that is already installed, so
- * an update removes the old version while keeping its data (Docker volumes and
- * anything the user created or edited are left in place), installs the new
- * version, then puts back the on/off state the user had chosen.
+ * Uses the atomic in-place `packages:update` IPC whenever available so active
+ * state, Files App trust grants, `seedOnly` user data, and v1 rollback are
+ * preserved without uninstalling first. Falls back to uninstall + install only
+ * for legacy installer ports that do not implement `update()`.
  */
 export class PackageUpdater {
   constructor(private readonly installer: PackageInstallerPort) {}
 
   async update(installed: { slug: string; active: boolean }, latest: { id: string; title: string }): Promise<PackageUpdateResult> {
+    if (typeof this.installer.update === 'function') {
+      const updated = await this.installer.update(installed.slug, latest.id);
+      if (!updated.ok) {
+        return { ok: false, error: updated.error || `Couldn't update ${ latest.title }.` };
+      }
+
+      return { ok: true };
+    }
+
     const removed = await this.installer.uninstall(installed.slug, false);
     if (!removed.ok) return { ok: false, error: removed.error || `Couldn't remove the old version of ${ latest.title }.` };
 

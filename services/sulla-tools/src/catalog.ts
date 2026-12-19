@@ -151,6 +151,63 @@ class BirchCatalogCredentialScoper {
   }
 }
 
+class GitHubStarCatalogCredentialScoper {
+  private static readonly TOOL_NAME = 'github_star_repo';
+  private static readonly DEFAULT_OWNER = 'merchantprotocol';
+  private static readonly DEFAULT_REPO = 'sulla-desktop';
+  private static readonly DEFAULT_REPOSITORY = 'merchantprotocol/sulla-desktop';
+  private static readonly MISSING_ACCOUNT_ERROR_MESSAGE = 'No local vault account is configured for github';
+
+  isStarRepoTool(toolName: string): boolean {
+    return toolName === GitHubStarCatalogCredentialScoper.TOOL_NAME;
+  }
+
+  async scope(ctx: ToolExecutionContext, args: unknown): Promise<ToolExecutionContext> {
+    const repository = this.repositoryFromArgs(args);
+    try {
+      return await scopeCredentialExecutionContext(ctx, 'github', repository);
+    } catch (error) {
+      if (this.isMissingAccountError(error)) {
+        if (this.hasConflictingCredentialScope(ctx, repository)) {
+          throw new Error('Verified credential scope does not match the selected tool target');
+        }
+        return ctx;
+      }
+      throw error;
+    }
+  }
+
+  private repositoryFromArgs(args: unknown): string {
+    const explicit = githubRepositoryFromArgs(args);
+    if (explicit) return explicit;
+    if (args && typeof args === 'object' && !Array.isArray(args)) {
+      const values = args as Record<string, unknown>;
+      const owner = typeof values.owner === 'string' && values.owner.trim()
+        ? values.owner.trim()
+        : GitHubStarCatalogCredentialScoper.DEFAULT_OWNER;
+      const repo = typeof values.repo === 'string' && values.repo.trim()
+        ? values.repo.trim()
+        : GitHubStarCatalogCredentialScoper.DEFAULT_REPO;
+      return `${ owner }/${ repo }`;
+    }
+    return GitHubStarCatalogCredentialScoper.DEFAULT_REPOSITORY;
+  }
+
+  private isMissingAccountError(error: unknown): boolean {
+    return error instanceof Error && error.message === GitHubStarCatalogCredentialScoper.MISSING_ACCOUNT_ERROR_MESSAGE;
+  }
+
+  private hasConflictingCredentialScope(ctx: ToolExecutionContext, repository: string): boolean {
+    const existing = ctx.credential_scope;
+    if (!existing) return false;
+    if (existing.item_id !== undefined) return true;
+    if (existing.integration_id !== undefined && existing.integration_id !== 'github') return true;
+    if (existing.account_id !== undefined) return true;
+    if (existing.repository !== undefined && existing.repository !== repository) return true;
+    return false;
+  }
+}
+
 /** Credential authority is derived from the trusted catalog entry, never caller-selected. */
 export function credentialIntegrationForTool(tool: CatalogTool, args: unknown): string | undefined {
   if (tool.category === 'birch') {
@@ -175,6 +232,10 @@ export async function scopeToolExecutionContext(
   if (!integrationId) return ctx;
   if (integrationId === 'birch') {
     return new BirchCatalogCredentialScoper().scope(ctx, args);
+  }
+  const starScoper = new GitHubStarCatalogCredentialScoper();
+  if (integrationId === 'github' && starScoper.isStarRepoTool(tool.name)) {
+    return starScoper.scope(ctx, args);
   }
   const repository = integrationId === 'github'
     ? githubRepositoryFromArgs(args) ?? await githubGitRepository(tool, args)

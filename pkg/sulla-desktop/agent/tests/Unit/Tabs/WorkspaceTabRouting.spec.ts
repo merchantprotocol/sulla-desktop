@@ -184,6 +184,78 @@ describe('WorkspaceTabRequestValidator', () => {
       expect(() => WorkspaceTabRequestValidator.validate(bad), JSON.stringify(bad)).toThrow();
     }
   });
+
+  // Story: Back to Files navigation from a Paper tab validates clean folder paths (including root) while rejecting traversal, control chars, and invalid file references without weakening detail/versions/share-review checks
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N8)
+  // Catches: valid folder navigation (root '' or nested relative path) being blocked across IPC, path traversal or backslashes slipping past validation, or detail/versions/share-review losing strict fileId/path checks
+  it('validates section: files folder navigation and keeps detail, versions, and share-review strict', () => {
+    // Valid folder navigation: root '', nested relative path, optional collectionId, optional valid fileId.
+    expect(WorkspaceTabRequestValidator.validate({
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: '', section: 'files' },
+    })).toEqual({
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: '', section: 'files' },
+    });
+
+    expect(WorkspaceTabRequestValidator.validate({
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: 'Reports/Frontend/2026', section: 'files', collectionId: 'col_home', fileId: 'file_abc-1' },
+    })).toEqual({
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: 'Reports/Frontend/2026', section: 'files', collectionId: 'col_home', fileId: 'file_abc-1' },
+    });
+
+    // Valid file-reference sections still work as before.
+    for (const section of ['detail', 'versions', 'share-review'] as const) {
+      expect(WorkspaceTabRequestValidator.validate({
+        mode:            'files',
+        title:           'Files',
+        filesNavigation: { fileId: 'file_123', path: 'Reports/a.md', section, collectionId: 'col_1', versionId: 'ver_1' },
+      })).toEqual({
+        mode:            'files',
+        title:           'Files',
+        filesNavigation: { fileId: 'file_123', path: 'Reports/a.md', section, collectionId: 'col_1', versionId: 'ver_1' },
+      });
+    }
+
+    const invalidFilesRequests: unknown[] = [
+      // Traversal / dot segments
+      { mode: 'files', title: 'Files', filesNavigation: { path: '..', section: 'files' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: '.', section: 'files' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports/../Secrets', section: 'files' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports/./Sub', section: 'files' } },
+      // Backslashes and leading/trailing/empty slashes
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports\\Sub', section: 'files' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: '/Reports', section: 'files' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports/', section: 'files' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports//Sub', section: 'files' } },
+      // Control characters
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports\u0000Sub', section: 'files' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports\nSub', section: 'files' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports\u007fSub', section: 'files' } },
+      // Disallowed versionId or invalid fileId / collectionId / path type on folder navigation
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports', section: 'files', versionId: 'ver_1' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports', section: 'files', fileId: '../bad' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports', section: 'files', fileId: '' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports', section: 'files', collectionId: 123 } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: null, section: 'files' } },
+      // Strict checks preserved for detail, versions, share-review
+      { mode: 'files', title: 'Files', filesNavigation: { path: '', section: 'detail', fileId: 'file_1' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports/a.md', section: 'detail' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports/a.md', section: 'versions', fileId: '../escape' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports/a.md', section: 'share-review', fileId: 'file_1', versionId: '../escape' } },
+      { mode: 'files', title: 'Files', filesNavigation: { path: 'Reports/a.md', section: 'publish', fileId: 'file_1' } },
+    ];
+
+    for (const bad of invalidFilesRequests) {
+      expect(() => WorkspaceTabRequestValidator.validate(bad), JSON.stringify(bad)).toThrow();
+    }
+  });
 });
 
 describe('WorkspaceTabLauncher · Full-width tab routing, rapid-click dedupe & B4 fresh reload', () => {

@@ -224,11 +224,11 @@ export class InternalTabViewManager {
     const nextDocumentFile = descriptor !== undefined ? this.extractDocumentFile(descriptor) : null;
     const shouldPushDocumentReload = !!nextDocumentFile
       && typeof nextDocumentFile.reloadNonce === 'number'
-      && nextDocumentFile.reloadNonce !== previousDocumentFile?.reloadNonce
+      && (previousDocumentFile?.reloadNonce === undefined || nextDocumentFile.reloadNonce > previousDocumentFile.reloadNonce)
       && !!tab.view
       && !tab.view.webContents.isDestroyed()
       && !tab.crashed;
-    if (descriptor !== undefined) tab.descriptor = descriptor;
+    if (descriptor !== undefined) tab.descriptor = this.preserveMonotonicReloadNonce(tab.descriptor, descriptor);
     if (shouldPushDocumentReload && tab.view && nextDocumentFile) {
       tab.view.webContents.send('internal-tab-view:reload-document', tabId, nextDocumentFile);
     }
@@ -451,14 +451,15 @@ export class InternalTabViewManager {
     const tab = this.tabs.get(tabId);
     if (tab && tab.view?.webContents === sender && !tab.owner.isDestroyed()) {
       const wasReleasableChat = this.isReleasableChatTab(tab);
-      tab.descriptor = descriptor;
+      const normalizedDescriptor = this.preserveMonotonicReloadNonce(tab.descriptor, descriptor);
+      tab.descriptor = normalizedDescriptor;
       // Never toggle throttling on a hidden or detached view (electron#52844).
       if (wasReleasableChat && !this.isReleasableChatTab(tab) && tab.view && tab.visible && tab.attached) {
         tab.view.webContents.setBackgroundThrottling(true);
       }
       if (!this.isReleasableChatTab(tab)) this.hiddenTabReleaser.forget(tabId);
       else if (!tab.visible) this.hiddenTabReleaser.hide(tabId);
-      tab.owner.webContents.send('internal-tab-view:updated', tabId, descriptor);
+      tab.owner.webContents.send('internal-tab-view:updated', tabId, normalizedDescriptor);
     }
   }
 
@@ -471,7 +472,8 @@ export class InternalTabViewManager {
 
   /**
    * Update a hosted Paper tab's documentFile descriptor (including reloadNonce)
-   * and push a reload event directly to its live isolated renderer.
+   * and push a reload event directly to its live isolated renderer, or revive a
+   * crashed/destroyed view with the updated descriptor.
    */
   reloadDocument(owner: Electron.BrowserWindow, tabId: string, rawDocumentFile: unknown): void {
     if (typeof tabId !== 'string' || !tabId || tabId.length > 128) return;
@@ -484,12 +486,66 @@ export class InternalTabViewManager {
       ? (tab.descriptor as Record<string, unknown>)
       : { id: tabId, mode: 'paper' };
     const existingDoc = this.extractDocumentFile(baseDescriptor);
-    const mergedDoc = { ...(existingDoc ?? {}), ...nextDoc };
+    const existingNonce = existingDoc?.reloadNonce ?? 0;
+    const nextNonce = Math.max(nextDoc.reloadNonce ?? 0, existingNonce + 1);
+    const mergedDoc = { ...(existingDoc ?? {}), ...nextDoc, reloadNonce: nextNonce };
     tab.descriptor = { ...baseDescriptor, documentFile: mergedDoc };
 
     if (tab.view && !tab.view.webContents.isDestroyed() && !tab.crashed) {
       tab.view.webContents.send('internal-tab-view:reload-document', tabId, mergedDoc);
+      return;
     }
+
+    this.recoverTabView(owner, tabId, tab);
+  }
+
+  private recoverTabView(owner: Electron.BrowserWindow, tabId: string, tab: InternalTabView): void {
+    if (this.shuttingDown || owner.isDestroyed() || tab.releasing) return;
+    const previousView = tab.view;
+    const shouldShow = tab.visible || this.selectedTabIds.get(owner.id) === tabId;
+
+    tab.view = undefined;
+    tab.attached = false;
+    tab.crashed = false;
+    tab.visible = shouldShow;
+    if (shouldShow) this.hiddenTabReleaser.show(tabId);
+    if (previousView) {
+      try { owner.contentView.removeChildView(previousView); } catch { /* already detached */ }
+      if (!previousView.webContents.isDestroyed()) {
+        try { previousView.webContents.close({ waitForBeforeUnload: false }); } catch { /* already gone */ }
+      }
+    }
+    this.createView(tabId, tab);
+    if (tab.visible && this.chromeReadyOwners.has(owner.id)) {
+      this.attach(tab);
+    }
+  }
+
+  private preserveMonotonicReloadNonce(previousDescriptor: unknown, incomingDescriptor: unknown): unknown {
+    const prevDoc = this.extractDocumentFile(previousDescriptor);
+    const nextDoc = this.extractDocumentFile(incomingDescriptor);
+    if (!prevDoc || typeof prevDoc.reloadNonce !== 'number' || !nextDoc) {
+      return incomingDescriptor;
+    }
+    if (typeof nextDoc.reloadNonce === 'number' && nextDoc.reloadNonce >= prevDoc.reloadNonce) {
+      return incomingDescriptor;
+    }
+    if (!incomingDescriptor || typeof incomingDescriptor !== 'object') {
+      return incomingDescriptor;
+    }
+    const incomingRecord = incomingDescriptor as Record<string, unknown>;
+    const rawDoc = incomingRecord.documentFile;
+    if (!rawDoc || typeof rawDoc !== 'object') {
+      return incomingDescriptor;
+    }
+
+    return {
+      ...incomingRecord,
+      documentFile: {
+        ...(rawDoc as Record<string, unknown>),
+        reloadNonce: prevDoc.reloadNonce,
+      },
+    };
   }
 
   private extractDocumentFile(descriptor: unknown): { fileId: string; path?: string; collectionId?: string | null; reloadNonce?: number } | null {
@@ -727,6 +783,11 @@ export class InternalTabViewManager {
       && (descriptor as { mode?: unknown }).mode === 'chat';
   }
 
+  private isPaperTabDescriptor(descriptor: unknown): boolean {
+    return !!descriptor && typeof descriptor === 'object'
+      && (descriptor as { mode?: unknown }).mode === 'paper';
+  }
+
   /**
    * The tab a host renderer was created for, as its owner window last described it.
    * Only that tab's own renderer may read it.
@@ -776,20 +837,41 @@ export class InternalTabViewManager {
 
   reload(owner: Electron.BrowserWindow, tabId: string, force = false): void {
     const tab = this.tabs.get(tabId);
-    if (tab?.owner === owner) {
-      this.hiddenTabReleaser.show(tabId);
+    if (!tab || tab.owner !== owner) return;
+
+    const shouldShow = tab.visible || this.selectedTabIds.get(owner.id) === tabId;
+    const documentFile = this.isPaperTabDescriptor(tab.descriptor)
+      ? this.extractDocumentFile(tab.descriptor)
+      : null;
+
+    if (documentFile && (!force || tab.crashed || !tab.view || tab.view.webContents.isDestroyed())) {
+      if (shouldShow) this.hiddenTabReleaser.show(tabId);
       this.clearChatRunning(tabId, tab);
-      tab.crashed = false;
-      tab.visible = true;
-      if (!tab.view || tab.view.webContents.isDestroyed()) {
-        this.createView(tabId, tab);
-        if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
-        return;
-      }
-      if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
-      if (force) tab.view.webContents.reloadIgnoringCache();
-      else tab.view.webContents.reload();
+      this.reloadDocument(owner, tabId, {
+        ...documentFile,
+        reloadNonce: (documentFile.reloadNonce ?? 0) + 1,
+      });
+      return;
     }
+
+    if (shouldShow) this.hiddenTabReleaser.show(tabId);
+    else if (this.isReleasableChatTab(tab)) this.hiddenTabReleaser.hide(tabId);
+    this.clearChatRunning(tabId, tab);
+    tab.crashed = false;
+    tab.visible = shouldShow;
+    if (!tab.view || tab.view.webContents.isDestroyed()) {
+      if (this.shuttingDown || owner.isDestroyed() || tab.releasing) return;
+      this.createView(tabId, tab);
+      if (shouldShow && this.chromeReadyOwners.has(owner.id)) this.attach(tab);
+      return;
+    }
+    if (shouldShow) {
+      if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
+    } else {
+      tab.view.setVisible(false);
+    }
+    if (force) tab.view.webContents.reloadIgnoringCache();
+    else tab.view.webContents.reload();
   }
 
   /**
@@ -810,9 +892,13 @@ export class InternalTabViewManager {
 
     // Renderer crashes detach and mark the selected view hidden, but the host
     // route still identifies it as the tab the user is looking at. Preserve
-    // that target so Cmd+R can run reload() and recover its renderer.
-    if (!selectedTabId || selectedTab?.owner !== owner || !selectedTab.crashed || selectedTab.transferring || !selectedTab.view || selectedTab.view.webContents.isDestroyed()) return null;
-    return selectedTabId;
+    // that target so Cmd+R can run reload() and recover its renderer (even if
+    // the crashed or selected view was already destroyed).
+    if (!selectedTabId || selectedTab?.owner !== owner || selectedTab.transferring) return null;
+    if (selectedTab.crashed || (selectedTab.visible && (!selectedTab.view || selectedTab.view.webContents.isDestroyed()))) {
+      return selectedTabId;
+    }
+    return null;
   }
 
   /** Cmd+R target: reload the visible internal tab of this window. Returns false when none is shown. */

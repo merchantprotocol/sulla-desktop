@@ -173,12 +173,13 @@ export class MainIpcControllersProvider {
     });
     const dashboardPromptBridgeGuard = new DashboardPromptBridgeGuard();
     this.dashboardPromptBridge = new DashboardPromptBridgeIpc(raw, dashboardPromptBridgeGuard, {
-      isAppWindow:        sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
+      isAppWindow:        sender => !!agentWindowFromSender(sender),
       resolveOwnerWindow: sender => agentWindowFromSender(sender),
       attachWebContents:  attach => {
         for (const wc of webContents.getAllWebContents()) attach(wc);
         app.on('web-contents-created', (_event, contents) => attach(contents));
       },
+      warn:               message => log.warn(message),
     });
     this.chatMessages = new ChatMessagesIpcController(raw, ConversationThreadStore as any, log, new ConversationToolPayloadStore(new ConversationHistoryReader()));
     this.conversationMessages = new ConversationMessagesIpcController(raw, ConversationMessagesModel, log);

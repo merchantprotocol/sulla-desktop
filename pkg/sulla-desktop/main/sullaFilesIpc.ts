@@ -88,11 +88,12 @@ export class SullaFilesIpcElectronRuntime {
         watcher as Parameters<typeof createUseCaseSuggestionIpcRegistrar>[2],
       ).register(),
       filesAppSessionLookup: filesAppSessions,
-      registerFilesApp: ({ api, previewTokens, rawIpc, desktop }) => {
+      registerFilesApp: ({ api, previewTokens, previewFolderCache, rawIpc, desktop }) => {
         const grantStore = new FilesAppGrantStore(path.join(desktop.userDataPath(), 'files-app-grants.json'));
         const bridge = new FilesAppBridgeService({
           api,
           previewTokens,
+          previewFolderCache,
           grantStore,
           sessions: filesAppSessions,
         });

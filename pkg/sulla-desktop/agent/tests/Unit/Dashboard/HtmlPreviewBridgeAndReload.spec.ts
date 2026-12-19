@@ -8,7 +8,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 
-const ipcInvoke = vi.hoisted(() => vi.fn(async(_channel?: string, ..._args: unknown[]) => []));
+const ipcInvoke = vi.hoisted(() => vi.fn(async(_channel?: string, ..._args: unknown[]): Promise<unknown> => []));
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({
   ipcRenderer: {
@@ -299,6 +299,215 @@ describe('HostChromeGestureIsolator & SullaHtmlBuilder preview bridge', () => {
     await nextTick();
     expect(ipcInvoke.mock.calls.filter(([channel]) => channel === 'dashboard-action:mark-ready')).toHaveLength(1);
     expect(areaIframe.getAttribute('src')).toBe('sulla-files-preview://tok-b/index.html?_r=1');
+  });
+
+  // Story: SullaHtmlBuilder forwards trusted hostContext (userActivationActive, iframeFocused) on dashboard actions and safely filters showToast inputs (Hop 2)
+  // Asked: 2026-12-18 · Source: START-PAGE-PILLS-BRIEF.md, MORNING-REPORT-BRIEF.md, ACCEPTANCE-start-page-pills.md (A9), ACCEPTANCE-morning-report.md (M5)
+  // Catches: missing/inverted hostContext breaking macOS AXPress Path 2 or non-string/whitespace/post-destroy showToast calls breaking the preview toast
+  it('passes hostContext to onDashboardAction and safely ignores invalid or post-destroy showToast inputs', () => {
+    const api = (globalThis as any).SullaHtmlBuilder;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const onDashboardAction = vi.fn();
+    const builder = api.mount(host, {
+      source:        '<h1>Dashboard</h1>',
+      savedSource:   '<h1>Dashboard</h1>',
+      previewUrl:    'sulla-files-preview://tok-ctx/index.html',
+      canRunScripts: true,
+      sandboxFlags:  'allow-scripts allow-forms',
+      onDashboardAction,
+    });
+    mountedHosts.push({ host, builder });
+
+    const iframe = host.querySelector('iframe')!;
+    const toastEl = host.querySelector<HTMLElement>('#toast')!;
+    expect(iframe.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+
+    const prevActivationDesc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'userActivation');
+    const prevActiveElementDesc = Object.getOwnPropertyDescriptor(document, 'activeElement');
+    let isActive = true;
+    let focusedElement: Element | null = iframe;
+
+    Object.defineProperty(globalThis.navigator, 'userActivation', {
+      configurable: true,
+      get:          () => ({ isActive }),
+    });
+    Object.defineProperty(document, 'activeElement', {
+      configurable: true,
+      get:          () => focusedElement,
+    });
+
+    try {
+      window.dispatchEvent(new MessageEvent('message', {
+        source: iframe.contentWindow,
+        data:   { type: 'sulla-dashboard-action', action: 'send-prompt', prompt: '  Inspect Q4 KPIs  ', mode: 'prefill' },
+      }));
+      expect(onDashboardAction).toHaveBeenCalledTimes(1);
+      expect(onDashboardAction).toHaveBeenLastCalledWith(
+        { action: 'send-prompt', prompt: 'Inspect Q4 KPIs', mode: 'prefill' },
+        { userActivationActive: true, iframeFocused: true },
+      );
+
+      isActive = false;
+      focusedElement = document.body;
+      window.dispatchEvent(new MessageEvent('message', {
+        source: iframe.contentWindow,
+        data:   { type: 'sulla-dashboard-action', action: 'send-prompt', prompt: 'Second action' },
+      }));
+      expect(onDashboardAction).toHaveBeenCalledTimes(2);
+      expect(onDashboardAction).toHaveBeenLastCalledWith(
+        { action: 'send-prompt', prompt: 'Second action', mode: 'new-chat' },
+        { userActivationActive: false, iframeFocused: false },
+      );
+
+      // showToast safely ignores non-strings and whitespace-only values, trims valid strings, and escapes HTML.
+      toastEl.classList.remove('on');
+      toastEl.innerHTML = '';
+      builder.showToast(null);
+      builder.showToast(123);
+      builder.showToast('   \t\n  ');
+      expect(toastEl.classList.contains('on')).toBe(false);
+      expect(toastEl.textContent).toBe('');
+
+      builder.showToast('  <img src=x onerror=alert(1)> Please wait  ');
+      expect(toastEl.classList.contains('on')).toBe(true);
+      expect(toastEl.textContent).toBe('<img src=x onerror=alert(1)> Please wait');
+      expect(toastEl.querySelector('img')).toBeNull();
+
+      // Calling showToast after destroy() is a safe no-op.
+      builder.destroy();
+      expect(() => builder.showToast('After destroy')).not.toThrow();
+    } finally {
+      if (prevActivationDesc) {
+        Object.defineProperty(globalThis.navigator, 'userActivation', prevActivationDesc);
+      } else {
+        delete (globalThis.navigator as unknown as Record<string, unknown>).userActivation;
+      }
+      if (prevActiveElementDesc) {
+        Object.defineProperty(document, 'activeElement', prevActiveElementDesc);
+      } else {
+        delete (document as unknown as Record<string, unknown>).activeElement;
+      }
+    }
+  });
+
+  // Story: HtmlEditingArea forwards hostContext over IPC, logs concise rejection warnings without leaking prompt text, and displays static toasts only on failures (Hop 2)
+  // Asked: 2026-12-18 · Source: START-PAGE-PILLS-BRIEF.md, MORNING-REPORT-BRIEF.md, ACCEPTANCE-start-page-pills.md (A9), ACCEPTANCE-morning-report.md (M5)
+  // Catches: silent IPC rejection drops, prompt text leaking into console.warn, wrong toast shown on cooldown/rate-limited vs generic failures, or toast appearing on ok:true
+  it('forwards hostContext from HtmlEditingArea, logs redacted warnings, and displays static rejection toasts only on failures', async() => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const wrapper = mount(HtmlEditingArea, {
+      attachTo: document.body,
+      props:    {
+        modelValue:  '<h1>Morning Report</h1>',
+        savedSource: '<h1>Morning Report</h1>',
+        previewUrl:  'sulla-files-preview://tok-area/index.html',
+        reloadKey:   0,
+        readOnly:    false,
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    const iframe = wrapper.element.querySelector('iframe')!;
+    const toastEl = wrapper.element.querySelector('#toast') as HTMLElement;
+    const resetToast = () => {
+      toastEl.classList.remove('on');
+      toastEl.innerHTML = '';
+    };
+
+    const prevActivationDesc = Object.getOwnPropertyDescriptor(globalThis.navigator, 'userActivation');
+    const prevActiveElementDesc = Object.getOwnPropertyDescriptor(document, 'activeElement');
+    Object.defineProperty(globalThis.navigator, 'userActivation', {
+      configurable: true,
+      get:          () => ({ isActive: true }),
+    });
+    Object.defineProperty(document, 'activeElement', {
+      configurable: true,
+      get:          () => iframe,
+    });
+
+    try {
+      // 1) Successful dispatch forwards hostContext and neither warns nor toasts.
+      resetToast();
+      ipcInvoke.mockClear();
+      warnSpy.mockClear();
+      ipcInvoke.mockResolvedValueOnce({ ok: true });
+      window.dispatchEvent(new MessageEvent('message', {
+        source: iframe.contentWindow,
+        data:   { type: 'sulla-dashboard-action', action: 'send-prompt', prompt: 'SECRET_OK_PROMPT', mode: 'new-chat' },
+      }));
+      await flushPromises();
+      expect(ipcInvoke).toHaveBeenCalledWith(
+        'dashboard-action:send-prompt',
+        { action: 'send-prompt', prompt: 'SECRET_OK_PROMPT', mode: 'new-chat' },
+        { userActivationActive: true, iframeFocused: true },
+      );
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(toastEl.classList.contains('on')).toBe(false);
+
+      // 2) Cooldown and rate-limited rejections show the wait toast and log reason without prompt text.
+      for (const reason of ['cooldown', 'rate-limited']) {
+        resetToast();
+        warnSpy.mockClear();
+        ipcInvoke.mockResolvedValueOnce({ ok: false, reason });
+        const secretPrompt = `SECRET_${ reason }_PROMPT`;
+        window.dispatchEvent(new MessageEvent('message', {
+          source: iframe.contentWindow,
+          data:   { type: 'sulla-dashboard-action', action: 'send-prompt', prompt: secretPrompt },
+        }));
+        await flushPromises();
+        expect(warnSpy).toHaveBeenCalledWith('[HtmlEditingArea] dashboard-action:send-prompt rejected:', reason);
+        expect(warnSpy.mock.calls.flat().join(' ')).not.toContain(secretPrompt);
+        expect(toastEl.classList.contains('on')).toBe(true);
+        expect(toastEl.textContent).toBe('Please wait a moment before sending another prompt.');
+      }
+
+      // 3) Non-rate-limit rejection shows generic static toast and logs reason without prompt text.
+      resetToast();
+      warnSpy.mockClear();
+      ipcInvoke.mockResolvedValueOnce({ ok: false, reason: 'missing-user-gesture' });
+      window.dispatchEvent(new MessageEvent('message', {
+        source: iframe.contentWindow,
+        data:   { type: 'sulla-dashboard-action', action: 'send-prompt', prompt: 'SECRET_GESTURE_PROMPT' },
+      }));
+      await flushPromises();
+      expect(warnSpy).toHaveBeenCalledWith('[HtmlEditingArea] dashboard-action:send-prompt rejected:', 'missing-user-gesture');
+      expect(warnSpy.mock.calls.flat().join(' ')).not.toContain('SECRET_GESTURE_PROMPT');
+      expect(toastEl.classList.contains('on')).toBe(true);
+      expect(toastEl.textContent).toBe('Could not send dashboard prompt to chat.');
+
+      // 4) IPC invocation error shows generic static toast and logs error message without prompt text.
+      resetToast();
+      warnSpy.mockClear();
+      ipcInvoke.mockRejectedValueOnce(new Error('ipc channel closed'));
+      window.dispatchEvent(new MessageEvent('message', {
+        source: iframe.contentWindow,
+        data:   { type: 'sulla-dashboard-action', action: 'send-prompt', prompt: 'SECRET_IPC_ERR_PROMPT' },
+      }));
+      await flushPromises();
+      expect(warnSpy).toHaveBeenCalledWith('[HtmlEditingArea] dashboard-action:send-prompt rejected:', 'ipc channel closed');
+      expect(warnSpy.mock.calls.flat().join(' ')).not.toContain('SECRET_IPC_ERR_PROMPT');
+      expect(toastEl.classList.contains('on')).toBe(true);
+      expect(toastEl.textContent).toBe('Could not send dashboard prompt to chat.');
+
+      // 5) dashboard-action:mark-ready failure logs console.warn cleanly.
+      warnSpy.mockClear();
+      ipcInvoke.mockRejectedValueOnce(new Error('mark-ready unavailable'));
+      await wrapper.setProps({ reloadKey: 1 });
+      await flushPromises();
+      expect(warnSpy).toHaveBeenCalledWith('[HtmlEditingArea] dashboard-action:mark-ready failed:', 'mark-ready unavailable');
+    } finally {
+      if (prevActivationDesc) {
+        Object.defineProperty(globalThis.navigator, 'userActivation', prevActivationDesc);
+      } else {
+        delete (globalThis.navigator as unknown as Record<string, unknown>).userActivation;
+      }
+      if (prevActiveElementDesc) {
+        Object.defineProperty(document, 'activeElement', prevActiveElementDesc);
+      } else {
+        delete (document as unknown as Record<string, unknown>).activeElement;
+      }
+    }
   });
 });
 

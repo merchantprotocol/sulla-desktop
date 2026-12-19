@@ -25,6 +25,7 @@ import { TwilioError } from '../../../integrations/twilio/TwilioError';
 import type { VaultAskFirstExecutionOptions, VaultAskFirstExecutor } from '../../../services/VaultAskFirstApprovalTypes';
 import { twilioToolManifests } from '../../../tools/twilio/manifests';
 import { TwilioWorker } from '../../../tools/twilio/TwilioWorker';
+import { ToolInputValidationError } from '../../../tools/base';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import { LocalVaultBrokerClient, VaultBrokerError } from '../../../../vault-broker';
 import { TwilioCredentialFormat } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioCredentialFormat.js';
@@ -64,7 +65,7 @@ const TRUSTED_CONTEXT: ToolExecutionContext = {
   credential_scope: { integration_id: 'twilio' },
 } as ToolExecutionContext;
 
-const EXPECTED_28_TOOLS = [
+const EXPECTED_32_TOOLS = [
   // Account Management (8)
   'twilio_get_config',
   'twilio_get_account',
@@ -81,8 +82,12 @@ const EXPECTED_28_TOOLS = [
   'twilio_buy_number',
   'twilio_update_number',
   'twilio_release_number',
-  // Voice (6)
+  // Voice (10)
   'twilio_make_call',
+  'twilio_start_voice_bridge',
+  'twilio_stop_voice_bridge',
+  'twilio_voice_bridge_status',
+  'twilio_start_voice_call',
   'twilio_list_calls',
   'twilio_get_call',
   'twilio_update_call',
@@ -104,6 +109,8 @@ const EXPECTED_28_TOOLS = [
 const EXTENDED_DEADLINE_TOOLS = new Set([
   'twilio_list_usage',
   'twilio_download_recording',
+  'twilio_start_voice_bridge',
+  'twilio_start_voice_call',
 ]);
 
 const RECORDING_SID = 'RE11111111111111111111111111111111';
@@ -219,13 +226,13 @@ function createClientFixture(options: {
 }
 
 describe('Twilio tool manifests', () => {
-  // Story: All 28 requested Twilio CLI tools (including download_recording) are declared as desktop-local, relayable manifests with 60s extended deadlines where needed and raw 'any' confirm fields
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 1, 3, 4, 9)
-  // Catches: missing/renamed Twilio tools, marking Twilio non-relayable, wrong deadlineMs on download_recording/list_usage, or declaring confirm as 'boolean'
-  it('declares all 28 expected twilio_* tools with desktop-local placement, relayable: true, proper deadlines, and raw any confirm fields', () => {
+  // Story: All 32 requested Twilio CLI tools (including download_recording and Epic F live voice bridge tools) are declared as desktop-local, relayable manifests with 60s extended deadlines where needed and raw 'any' confirm fields
+  // Asked: 2026-12-17 & 2026-12-18 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 3, 4, 9) & /mnt/sulla-files/Memory/sulla/twilio-voice-calls/BRIEF.md
+  // Catches: missing/renamed Twilio tools, marking Twilio non-relayable, wrong deadlineMs on download_recording/list_usage/start_voice_bridge/start_voice_call, or declaring confirm as 'boolean'
+  it('declares all 32 expected twilio_* tools with desktop-local placement, relayable: true, proper deadlines, and raw any confirm fields', () => {
     const names = twilioToolManifests.map(manifest => manifest.name);
-    expect(names).toEqual([...EXPECTED_28_TOOLS]);
-    expect(new Set(names).size).toBe(28);
+    expect(names).toEqual([...EXPECTED_32_TOOLS]);
+    expect(new Set(names).size).toBe(32);
 
     for (const manifest of twilioToolManifests) {
       const expectedDeadline = EXTENDED_DEADLINE_TOOLS.has(manifest.name)
@@ -247,6 +254,27 @@ describe('Twilio tool manifests', () => {
       } else {
         expect(manifest.schemaDef.confirm, `${ manifest.name } should not define confirm`).toBeUndefined();
       }
+    }
+  });
+
+  // Story: twilio_list_alerts manifest exposes Monitor v1 Alerts parameters while keeping its registered tool name for bundled-tools-parity
+  // Asked: 2026-12-18 · Source: Epic D-Fix 3 brief (Twilio list_alerts Monitor v1 migration)
+  // Catches: leaving removed v2010 Notifications parameters on the tool schema or dropping Monitor v1 logLevel/startDate/endDate/pageUrl/pageToken fields
+  it('exposes Monitor v1 Alerts parameters on twilio_list_alerts manifest and omits removed v2010 fields', () => {
+    const listAlertsManifest = twilioToolManifests.find(m => m.name === 'twilio_list_alerts');
+    expect(listAlertsManifest).toBeDefined();
+    expect(listAlertsManifest!.schemaDef).toMatchObject({
+      accountId: { type: 'string', optional: true },
+      logLevel:  { type: 'enum', enum: ['error', 'warning', 'notice', 'debug'], optional: true },
+      startDate: { type: 'string', optional: true },
+      endDate:   { type: 'string', optional: true },
+      pageSize:  { type: 'number', optional: true },
+      pageUrl:   { type: 'string', optional: true },
+      pageToken: { type: 'string', optional: true },
+    });
+
+    for (const removedField of ['log', 'messageDate', 'messageDateAfter', 'messageDateBefore', 'pageUri', 'subaccountSid']) {
+      expect(listAlertsManifest!.schemaDef[removedField], `removed field ${ removedField }`).toBeUndefined();
     }
   });
 });
@@ -284,6 +312,64 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
     await expect(f.client.named('list_numbers', { accountId: 'missing-account' }, f.caller))
       .rejects.toMatchObject({ status: 404 });
     expect(f.requests).toHaveLength(3);
+  });
+
+  // Story: TwilioClient.getConfig() projects read-only voice_allowed_callers (deduped array) and voice_forward_to from Vault metadata and omits them when blank or invalid
+  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
+  // Catches: TwilioClient.getConfig() dropping voice_allowed_callers/voice_forward_to or exposing invalid/unparsed values to TwilioVoiceBridgeService
+  it('projects read-only voice_allowed_callers array and voice_forward_to in getConfig() and omits blank or invalid entries', async () => {
+    const f = createClientFixture({
+      metadata: () => ({
+        integrationId: 'twilio',
+        activeAccountId: 'configured',
+        accounts: [
+          {
+            accountId: 'configured',
+            label: 'Configured Voice',
+            connected: true,
+            credentialRequired: true,
+            active: true,
+            revision: 1,
+            properties: {
+              account_sid: ALPHA_SID,
+              default_from_number: '+15550100200',
+              voice_allowed_callers: ' +15550100100 , +15550100101 , +15550100100 ',
+              voice_forward_to: ' +15550100100 ',
+              region: 'us1',
+              has_api_key: 'true',
+              has_auth_token: 'false',
+              usable: 'true',
+            },
+          },
+          {
+            accountId: 'invalid-and-blank',
+            label: 'Invalid Voice',
+            connected: true,
+            credentialRequired: true,
+            active: false,
+            revision: 1,
+            properties: {
+              account_sid: BETA_SID,
+              voice_allowed_callers: '+15550100100,bad-num',
+              voice_forward_to: '   ',
+              region: 'us1',
+              has_api_key: 'false',
+              has_auth_token: 'true',
+              usable: 'true',
+            },
+          },
+        ],
+      }),
+    });
+
+    const config = await f.client.getConfig(f.caller);
+    const configured = config.accounts.find(a => a.accountId === 'configured')!;
+    const invalidAndBlank = config.accounts.find(a => a.accountId === 'invalid-and-blank')!;
+
+    expect(configured.voice_allowed_callers).toEqual(['+15550100100', '+15550100101']);
+    expect(configured.voice_forward_to).toBe('+15550100100');
+    expect(invalidAndBlank).not.toHaveProperty('voice_allowed_callers');
+    expect(invalidAndBlank).not.toHaveProperty('voice_forward_to');
   });
 
   // Story: make_call and send_message default From to the account's default_from_number when omitted, honor messagingServiceSid, and reject missing senders with 400
@@ -357,29 +443,70 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
     expect(f.requests).toHaveLength(3);
   });
 
-  // Story: list_alerts routes to api.twilio.com Notifications.json (never monitor.twilio.com) and list_messaging_services routes to messaging.twilio.com/v1/Services
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 3, 5)
-  // Catches: routing alerts to blocked monitor.twilio.com host or mis-formatting v2010 filter query params
-  it('routes list_alerts to api.twilio.com Notifications.json and list_messaging_services to messaging.twilio.com/v1/Services', async() => {
+  // Story: list_alerts routes to Monitor v1 Alerts on monitor.twilio.com/v1/Alerts with Monitor v1 filters and path-scoped pageUrl, and list_messaging_services enforces /v1/Services pageUrl
+  // Asked: 2026-12-18 · Source: Epic D ACCEPTANCE.md Criterion 10 & Epic D-Fix 3 brief (live verification on d5c23e54)
+  // Catches: routing list_alerts to removed v2010 Notifications.json, dropping Monitor v1 query params, or accepting cross-endpoint pageUrl paths on list_alerts or list_messaging_services
+  it('routes list_alerts to monitor.twilio.com/v1/Alerts with Monitor v1 filters and enforces path-scoped pageUrl on list_alerts and list_messaging_services', async() => {
     const f = createClientFixture();
 
     await f.client.named('list_alerts', {
-      log: 0,
-      messageDateAfter: '2026-12-01',
-      messageDateBefore: '2026-12-17',
+      logLevel: 'error',
+      startDate: '2026-12-01T00:00:00Z',
+      endDate: '2026-12-18T23:59:59Z',
       pageSize: 25,
+      pageToken: 'PT_SYNTHETIC_1',
     }, f.caller);
 
     const alertUrl = new URL(f.requests[0].url);
-    expect(alertUrl.origin).toBe('https://api.twilio.com');
-    expect(alertUrl.pathname).toBe(`/2010-04-01/Accounts/${ ALPHA_SID }/Notifications.json`);
-    expect(alertUrl.searchParams.get('Log')).toBe('0');
-    expect(alertUrl.searchParams.get('MessageDate>')).toBe('2026-12-01');
-    expect(alertUrl.searchParams.get('MessageDate<')).toBe('2026-12-17');
+    expect(alertUrl.origin).toBe('https://monitor.twilio.com');
+    expect(alertUrl.pathname).toBe('/v1/Alerts');
+    expect(alertUrl.pathname).not.toContain('Notifications.json');
+    expect(alertUrl.searchParams.get('LogLevel')).toBe('error');
+    expect(alertUrl.searchParams.get('StartDate')).toBe('2026-12-01T00:00:00Z');
+    expect(alertUrl.searchParams.get('EndDate')).toBe('2026-12-18T23:59:59Z');
     expect(alertUrl.searchParams.get('PageSize')).toBe('25');
+    expect(alertUrl.searchParams.get('PageToken')).toBe('PT_SYNTHETIC_1');
 
+    // Valid Monitor v1 Alerts pageUrl passes through cleanly.
+    const validAlertsPageUrl = 'https://monitor.twilio.com/v1/Alerts?PageSize=25&Page=1&PageToken=PT_NEXT_2';
+    await f.client.named('list_alerts', { pageUrl: validAlertsPageUrl }, f.caller);
+    expect(f.requests[1].url).toBe(validAlertsPageUrl);
+
+    // Cross-path and wrong-host pageUrl values are rejected with 400 before calling Vault broker.
+    const requestsBeforeBadAlertPageUrl = f.requests.length;
+    for (const badPageUrl of [
+      'https://monitor.twilio.com/v1/Events?Page=1',
+      'https://monitor.twilio.com/v1/Services?Page=1',
+      'https://monitor.twilio.com/v1/Alerts/NO11111111111111111111111111111111',
+      'https://api.twilio.com/v1/Alerts?Page=1',
+    ]) {
+      await expect(
+        f.client.named('list_alerts', { pageUrl: badPageUrl }, f.caller),
+        `list_alerts pageUrl=${ badPageUrl }`,
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(f.requests).toHaveLength(requestsBeforeBadAlertPageUrl);
+
+    // list_messaging_services routes to /v1/Services and scopes pageUrl strictly to /v1/Services.
     await f.client.named('list_messaging_services', { pageSize: 10 }, f.caller);
-    expect(f.requests[1].url).toBe('https://messaging.twilio.com/v1/Services?PageSize=10');
+    expect(f.requests[2].url).toBe('https://messaging.twilio.com/v1/Services?PageSize=10');
+
+    const validServicesPageUrl = 'https://messaging.twilio.com/v1/Services?PageSize=10&Page=1';
+    await f.client.named('list_messaging_services', { pageUrl: validServicesPageUrl }, f.caller);
+    expect(f.requests[3].url).toBe(validServicesPageUrl);
+
+    const requestsBeforeBadServicesPageUrl = f.requests.length;
+    for (const badServicesPageUrl of [
+      'https://messaging.twilio.com/v1/Alerts?Page=1',
+      'https://messaging.twilio.com/v1/AlphaSenders?Page=1',
+      'https://monitor.twilio.com/v1/Services?Page=1',
+    ]) {
+      await expect(
+        f.client.named('list_messaging_services', { pageUrl: badServicesPageUrl }, f.caller),
+        `list_messaging_services pageUrl=${ badServicesPageUrl }`,
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(f.requests).toHaveLength(requestsBeforeBadServicesPageUrl);
 
     // Subaccount endpoints return the Main API Key / Auth Token hint on upstream 403.
     const subaccountDenied = createClientFixture({
@@ -392,37 +519,86 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
       });
   });
 
-  // Story: TwilioClient.list_alerts accepts only canonical 0/1 alert log levels and rejects blank, non-integer, boolean, or null values with 400
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Epic D, Criterion 5, Opus cleanup)
-  // Catches: Number('') / Number(' ') / Number(null) / Number(true) silently coercing invalid log inputs into 0 or 1 instead of failing 400
-  it('strictly validates list_alerts log level without coercing blank, null, boolean, or non-binary values', async() => {
-    const validCases: Array<{ input: unknown; expected: string }> = [
-      { input: 0, expected: '0' },
-      { input: 1, expected: '1' },
-      { input: '0', expected: '0' },
-      { input: '1', expected: '1' },
-      { input: ' 1 ', expected: '1' },
+  // Story: TwilioClient.list_alerts accepts Monitor v1 logLevel and backward-compatible legacy aliases while strictly rejecting conflicts, removed v2010 params, and blank/invalid values
+  // Asked: 2026-12-18 · Source: Epic D-Fix 3 brief & Opus plan review
+  // Catches: silently dropping blank filter strings, coercing invalid log inputs, allowing conflicting primary+legacy filters, or silently ignoring removed v2010 params when pageUrl is supplied
+  it('validates list_alerts Monitor v1 logLevel, legacy aliases, conflict checks, and unconditional rejection of removed v2010 params', async() => {
+    const validLevelCases: Array<{ input: Record<string, unknown>; expected: string }> = [
+      { input: { logLevel: 'error' }, expected: 'error' },
+      { input: { logLevel: 'warning' }, expected: 'warning' },
+      { input: { logLevel: 'notice' }, expected: 'notice' },
+      { input: { logLevel: 'debug' }, expected: 'debug' },
+      { input: { logLevel: 'ERROR' }, expected: 'error' },
+      { input: { logLevel: ' Warning ' }, expected: 'warning' },
+      { input: { log: 0 }, expected: 'error' },
+      { input: { log: 1 }, expected: 'warning' },
+      { input: { log: '0' }, expected: 'error' },
+      { input: { log: '1' }, expected: 'warning' },
+      { input: { log: ' 1 ' }, expected: 'warning' },
     ];
 
     const validFixture = createClientFixture();
-    for (const { input, expected } of validCases) {
-      await validFixture.client.named('list_alerts', { log: input }, validFixture.caller);
+    for (const { input, expected } of validLevelCases) {
+      await validFixture.client.named('list_alerts', input, validFixture.caller);
       const sentUrl = new URL(validFixture.requests[validFixture.requests.length - 1].url);
-      expect(sentUrl.searchParams.get('Log'), `log=${ JSON.stringify(input) }`).toBe(expected);
+      expect(sentUrl.origin).toBe('https://monitor.twilio.com');
+      expect(sentUrl.pathname).toBe('/v1/Alerts');
+      expect(sentUrl.searchParams.get('LogLevel'), JSON.stringify(input)).toBe(expected);
     }
-    expect(validFixture.requests).toHaveLength(validCases.length);
+
+    // Legacy messageDateAfter / messageDateBefore map to Monitor v1 StartDate / EndDate.
+    await validFixture.client.named('list_alerts', {
+      messageDateAfter: '2026-12-01',
+      messageDateBefore: '2026-12-18',
+    }, validFixture.caller);
+    const legacyDateUrl = new URL(validFixture.requests[validFixture.requests.length - 1].url);
+    expect(legacyDateUrl.searchParams.get('StartDate')).toBe('2026-12-01');
+    expect(legacyDateUrl.searchParams.get('EndDate')).toBe('2026-12-18');
+    expect(legacyDateUrl.searchParams.get('MessageDate>')).toBeNull();
+    expect(legacyDateUrl.searchParams.get('MessageDate<')).toBeNull();
 
     const invalidFixture = createClientFixture();
-    const invalidInputs: unknown[] = ['', ' ', 'abc', 2, -1, 1.5, true, false, null, Number.NaN];
-    for (const badLog of invalidInputs) {
+    const validPageUrl = 'https://monitor.twilio.com/v1/Alerts?Page=1';
+    const invalidInputs: Array<{ label: string; input: Record<string, unknown> }> = [
+      // Conflicting primary + legacy parameters
+      { label: 'logLevel + log', input: { logLevel: 'error', log: 0 } },
+      { label: 'startDate + messageDateAfter', input: { startDate: '2026-12-01', messageDateAfter: '2026-12-01' } },
+      { label: 'endDate + messageDateBefore', input: { endDate: '2026-12-18', messageDateBefore: '2026-12-18' } },
+      // Removed v2010 parameters (standalone and even when pageUrl is passed)
+      { label: 'pageUri alone', input: { pageUri: `/2010-04-01/Accounts/${ ALPHA_SID }/Notifications.json?Page=1` } },
+      { label: 'pageUri with pageUrl', input: { pageUrl: validPageUrl, pageUri: `/2010-04-01/Accounts/${ ALPHA_SID }/Notifications.json?Page=1` } },
+      { label: 'subaccountSid alone', input: { subaccountSid: SUBACCOUNT_SID } },
+      { label: 'subaccountSid with pageUrl', input: { pageUrl: validPageUrl, subaccountSid: SUBACCOUNT_SID } },
+      { label: 'messageDate alone', input: { messageDate: '2026-12-18' } },
+      { label: 'messageDate with pageUrl', input: { pageUrl: validPageUrl, messageDate: '2026-12-18' } },
+      // Blank and invalid logLevel values
+      { label: 'logLevel blank', input: { logLevel: '' } },
+      { label: 'logLevel whitespace', input: { logLevel: '   ' } },
+      { label: 'logLevel unknown', input: { logLevel: 'critical' } },
+      { label: 'logLevel number', input: { logLevel: 0 } },
+      { label: 'logLevel null', input: { logLevel: null } },
+      // Blank and invalid legacy log values
+      ...(['', ' ', 'abc', 2, -1, 1.5, true, false, null, Number.NaN] as unknown[]).map(badLog => ({
+        label: `log=${ String(badLog) }`,
+        input: { log: badLog },
+      })),
+      // Blank and non-string date bounds (no silent empty-string dropping)
+      { label: 'startDate blank', input: { startDate: '' } },
+      { label: 'startDate whitespace', input: { startDate: '   ' } },
+      { label: 'endDate blank', input: { endDate: '' } },
+      { label: 'endDate whitespace', input: { endDate: '   ' } },
+      { label: 'messageDateAfter blank', input: { messageDateAfter: '' } },
+      { label: 'messageDateBefore whitespace', input: { messageDateBefore: '   ' } },
+    ];
+    for (const { label, input } of invalidInputs) {
       let caught: unknown;
       try {
-        await invalidFixture.client.named('list_alerts', { log: badLog }, invalidFixture.caller);
+        await invalidFixture.client.named('list_alerts', input, invalidFixture.caller);
       } catch (error) {
         caught = error;
       }
-      expect(caught, `log=${ String(badLog) }`).toBeInstanceOf(TwilioError);
-      expect(caught, `log=${ String(badLog) }`).toMatchObject({ status: 400 });
+      expect(caught, label).toBeInstanceOf(TwilioError);
+      expect(caught, label).toMatchObject({ status: 400 });
     }
     expect(invalidFixture.requests).toHaveLength(0);
   });
@@ -539,8 +715,22 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
     const ieFixture = createClientFixture({ metadata: () => regionalMeta('ie1') });
     await ieFixture.client.named('list_numbers', { accountId: 'eu' }, ieFixture.caller);
     await ieFixture.client.named('list_messaging_services', { accountId: 'eu' }, ieFixture.caller);
+    await ieFixture.client.named('list_alerts', { accountId: 'eu', logLevel: 'warning' }, ieFixture.caller);
+    await ieFixture.client.named('list_alerts', {
+      accountId: 'eu',
+      pageUrl: 'https://monitor.ie1.twilio.com/v1/Alerts?PageSize=20&Page=1&PageToken=PT_EU_1',
+    }, ieFixture.caller);
     expect(ieFixture.requests[0].url).toBe(`https://api.ie1.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/IncomingPhoneNumbers.json`);
     expect(ieFixture.requests[1].url).toBe('https://messaging.ie1.twilio.com/v1/Services');
+    expect(ieFixture.requests[2].url).toBe('https://monitor.ie1.twilio.com/v1/Alerts?LogLevel=warning');
+    expect(ieFixture.requests[3].url).toBe('https://monitor.ie1.twilio.com/v1/Alerts?PageSize=20&Page=1&PageToken=PT_EU_1');
+
+    // Regional account rejects non-regional monitor.twilio.com pageUrl.
+    await expect(ieFixture.client.named('list_alerts', {
+      accountId: 'eu',
+      pageUrl: 'https://monitor.twilio.com/v1/Alerts?Page=1',
+    }, ieFixture.caller)).rejects.toMatchObject({ status: 400 });
+    expect(ieFixture.requests).toHaveLength(4);
 
     const badRegionFixture = createClientFixture({ metadata: () => regionalMeta('eu-west-1') });
     await expect(badRegionFixture.client.named('list_numbers', { accountId: 'eu' }, badRegionFixture.caller))
@@ -867,6 +1057,107 @@ describe('TwilioWorker dispatch and TwilioError redaction', () => {
     }
   });
 
+  // Story: Calling twilio_list_alerts through real TwilioWorker.call normalizes mixed-case/whitespace logLevel, preserves legacy aliases and wrapper shapes, and strictly rejects conflicts, removed params, and blank/invalid filters
+  // Asked: 2026-12-18 · Source: Epic D-Fix 3 brief & Opus plan review
+  // Catches: BaseTool rejecting mixed-case/padded logLevel, silently stripping legacy keys (log/messageDateAfter/messageDateBefore/pageUri/subaccountSid/messageDate), or failing on JSON string / { input } wrapper payloads
+  it('handles twilio_list_alerts normalization, legacy compatibility, wrapper shapes, and strict rejections through real TwilioWorker.call', async() => {
+    const f = createClientFixture();
+
+    const makeAlertsWorker = () => {
+      const manifest = twilioToolManifests.find(m => m.name === 'twilio_list_alerts')!;
+      const worker = new TwilioWorker(() => f.client);
+      worker.name = manifest.name;
+      worker.description = manifest.description;
+      worker.schemaDef = manifest.schemaDef;
+      worker.bindTwilioCaller(f.caller);
+      return worker;
+    };
+
+    const savedDecisionPort = toolDecisionPort.resolve();
+    toolDecisionPort.register({
+      request: () => Promise.reject(new Error('unexpected approval request')),
+      requiresApproval: () => Promise.resolve(false),
+    });
+    try {
+      // 1. Mixed-case and padded logLevel values normalize before BaseTool enum validation.
+      const upperErr = await makeAlertsWorker().call({ logLevel: 'ERROR', pageSize: 10 });
+      expect(upperErr.success).toBe(true);
+      expect(f.requests[0].url).toBe('https://monitor.twilio.com/v1/Alerts?LogLevel=error&PageSize=10');
+
+      const paddedWarn = await makeAlertsWorker().call({ logLevel: ' Warning ' });
+      expect(paddedWarn.success).toBe(true);
+      expect(f.requests[1].url).toBe('https://monitor.twilio.com/v1/Alerts?LogLevel=warning');
+
+      // 2. Legacy aliases (log 0/1/'0'/'1', messageDateAfter, messageDateBefore) pass through TwilioWorker.parseInput.
+      const legacyNum = await makeAlertsWorker().call({
+        log: 0,
+        messageDateAfter: '2026-12-01',
+        messageDateBefore: '2026-12-18',
+      });
+      expect(legacyNum.success).toBe(true);
+      expect(f.requests[2].url).toBe('https://monitor.twilio.com/v1/Alerts?LogLevel=error&StartDate=2026-12-01&EndDate=2026-12-18');
+
+      const legacyStr = await makeAlertsWorker().call({ log: '1' });
+      expect(legacyStr.success).toBe(true);
+      expect(f.requests[3].url).toBe('https://monitor.twilio.com/v1/Alerts?LogLevel=warning');
+
+      // 3. JSON string and nested { input: ... } wrapper shapes normalize and forward legacy keys cleanly.
+      const jsonStringRes = await makeAlertsWorker().call(JSON.stringify({
+        logLevel: ' Notice ',
+        messageDateAfter: '2026-12-05',
+      }));
+      expect(jsonStringRes.success).toBe(true);
+      expect(f.requests[4].url).toBe('https://monitor.twilio.com/v1/Alerts?LogLevel=notice&StartDate=2026-12-05');
+
+      const nestedRes = await makeAlertsWorker().call({
+        input: { logLevel: 'DEBUG', messageDateBefore: '2026-12-18' },
+      });
+      expect(nestedRes.success).toBe(true);
+      expect(f.requests[5].url).toBe('https://monitor.twilio.com/v1/Alerts?LogLevel=debug&EndDate=2026-12-18');
+
+      const nestedLegacyOnly = await makeAlertsWorker().call({ input: { log: '0' } });
+      expect(nestedLegacyOnly.success).toBe(true);
+      expect(f.requests[6].url).toBe('https://monitor.twilio.com/v1/Alerts?LogLevel=error');
+
+      const requestCountBeforeRejects = f.requests.length;
+
+      // 4. Conflicting primary+legacy pairs, removed v2010 params (even with pageUrl or wrapped), and blank/invalid values fail with 400.
+      const validPageUrl = 'https://monitor.twilio.com/v1/Alerts?Page=1';
+      const rejectedInputs: Array<{ label: string; raw: unknown }> = [
+        { label: 'conflict logLevel+log', raw: { logLevel: 'error', log: 0 } },
+        { label: 'conflict startDate+messageDateAfter', raw: { startDate: '2026-12-01', messageDateAfter: '2026-12-01' } },
+        { label: 'conflict endDate+messageDateBefore', raw: { endDate: '2026-12-18', messageDateBefore: '2026-12-18' } },
+        { label: 'removed pageUri', raw: { pageUri: `/2010-04-01/Accounts/${ ALPHA_SID }/Notifications.json?Page=1` } },
+        { label: 'removed pageUri with pageUrl', raw: { pageUrl: validPageUrl, pageUri: `/2010-04-01/Accounts/${ ALPHA_SID }/Notifications.json?Page=1` } },
+        { label: 'removed subaccountSid with pageUrl', raw: { pageUrl: validPageUrl, subaccountSid: SUBACCOUNT_SID } },
+        { label: 'removed messageDate with pageUrl', raw: { pageUrl: validPageUrl, messageDate: '2026-12-18' } },
+        { label: 'removed pageUri in JSON nested wrapper', raw: JSON.stringify({ input: { pageUri: `/2010-04-01/Accounts/${ ALPHA_SID }/Notifications.json` } }) },
+        { label: 'blank startDate', raw: { startDate: '' } },
+        { label: 'whitespace endDate', raw: { endDate: '   ' } },
+        { label: 'invalid legacy log', raw: { log: 2 } },
+        { label: 'blank legacy log', raw: { log: '' } },
+        { label: 'null legacy log', raw: { log: null } },
+      ];
+      for (const { label, raw } of rejectedInputs) {
+        const res = await makeAlertsWorker().call(raw) as { success: boolean; status?: number; result?: unknown };
+        expect(res.success, label).toBe(false);
+        expect(res.status, label).toBe(400);
+      }
+
+      // 5. Blank or invalid logLevel rejects at TwilioWorker.call input validation before execution.
+      for (const badLogLevel of ['', '   ', 'critical']) {
+        await expect(
+          makeAlertsWorker().call({ logLevel: badLogLevel }),
+          `logLevel=${ JSON.stringify(badLogLevel) }`,
+        ).rejects.toBeInstanceOf(ToolInputValidationError);
+      }
+
+      expect(f.requests).toHaveLength(requestCountBeforeRejects);
+    } finally {
+      toolDecisionPort.register(savedDecisionPort);
+    }
+  });
+
   // Story: TwilioError redacts SK-prefixed key SIDs, strips control characters, bounds length, and sanitizes Retry-After
   // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 2, 6)
   // Catches: leaking SK key SIDs or control chars into agent-visible error messages or accepting invalid Retry-After values
@@ -889,6 +1180,84 @@ describe('TwilioWorker dispatch and TwilioError redaction', () => {
     expect(TwilioError.fromFailure(new VaultBrokerError('invalid_operation', 'changed', 409))).toMatchObject({ status: 409 });
     expect(TwilioError.fromFailure(new VaultBrokerError('twilio_write_outcome_unknown', 'write unknown', 502))).toMatchObject({ status: 502 });
     expect(TwilioError.fromFailure(new VaultBrokerError('invalid_operation', `bad ${ fakeKeySid }`, 400)).message).not.toContain(fakeKeySid);
+  });
+
+  // Story: Vault policy_denied 403 guidance is surfaced to callers (with clean fallback when blank) while TwilioError.sanitizeMessage redacts credential pairs, auth headers, SK SIDs, and 32-hex tokens without mangling normal prose or non-secret SIDs
+  // Asked: 2026-12-18 · Source: Epic D-Fix 3 brief & ACCEPTANCE.md Criteria 2 & 7
+  // Catches: swallowing actionable Vault policy_denied guidance behind a generic error, leaking auth tokens or Basic/Bearer headers, or corrupting English prose ("Basic authentication failed") and AC/NO/SM/RE SIDs
+  it('surfaces sanitized Vault policy_denied 403 guidance with fallback and hardens secret redaction without mangling prose or non-secret SIDs', async() => {
+    const fakeKeySid = `${ 'SK' }${ 'ab'.repeat(16) }`;
+    const fakeHexToken = '0123456789abcdef0123456789abcdef';
+    const fakeAlertSid = 'NO1234567890abcdef1234567890abcd';
+    const fakeBasicToken = 'QUMxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE6c2VjcmV0';
+    const fakeBearerJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+    const fakeBearerMixed = 'syntheticTokenValueAbc';
+
+    // 1. Vault policy_denied surfaces sanitized Vault guidance (and falls back cleanly when blank/whitespace).
+    const vaultGuidance = 'Twilio credential policy denied this agent. Enable agent access in Vault settings.';
+    const surfaced = TwilioError.fromFailure(new VaultBrokerError('policy_denied', vaultGuidance, 403));
+    expect(surfaced).toBeInstanceOf(TwilioError);
+    expect(surfaced.status).toBe(403);
+    expect(surfaced.message).toBe(vaultGuidance);
+
+    const secretPolicyDenied = TwilioError.fromFailure(
+      new VaultBrokerError('policy_denied', `Denied for ${ ALPHA_SID }:${ fakeHexToken } using Basic ${ fakeBasicToken }`, 403),
+    );
+    expect(secretPolicyDenied.status).toBe(403);
+    expect(secretPolicyDenied.message).toContain('[REDACTED]');
+    expect(secretPolicyDenied.message).toContain('Basic [REDACTED]');
+    expect(secretPolicyDenied.message).not.toContain(fakeHexToken);
+    expect(secretPolicyDenied.message).not.toContain(fakeBasicToken);
+
+    for (const blankMsg of ['', '   \r\n\t  ']) {
+      const fallback = TwilioError.fromFailure(new VaultBrokerError('policy_denied', blankMsg, 403));
+      expect(fallback.status).toBe(403);
+      expect(fallback.message).toBe('Twilio authorization was denied, expired, or the connection changed. Nothing further was sent.');
+    }
+
+    // End-to-end through TwilioWorker.call: policy_denied surfaces the Vault message on 403.
+    const deniedFixture = createClientFixture({
+      execute: () => {
+        throw new VaultBrokerError('policy_denied', vaultGuidance, 403);
+      },
+    });
+    const manifest = twilioToolManifests.find(m => m.name === 'twilio_list_alerts')!;
+    const worker = new TwilioWorker(() => deniedFixture.client);
+    worker.name = manifest.name;
+    worker.description = manifest.description;
+    worker.schemaDef = manifest.schemaDef;
+    worker.bindTwilioCaller(deniedFixture.caller);
+    const savedDecisionPort = toolDecisionPort.resolve();
+    toolDecisionPort.register({
+      request: () => Promise.reject(new Error('unexpected approval request')),
+      requiresApproval: () => Promise.resolve(false),
+    });
+    try {
+      const workerRes = await worker.call({}) as { success: boolean; status?: number; result?: unknown };
+      expect(workerRes.success).toBe(false);
+      expect(workerRes.status).toBe(403);
+      expect(workerRes.result).toBe(vaultGuidance);
+    } finally {
+      toolDecisionPort.register(savedDecisionPort);
+    }
+
+    // 2. Hardened sanitizeMessage redacts sid:secret pairs, token-shaped Basic/Bearer, SK SIDs, and standalone 32-hex tokens.
+    const redacted = TwilioError.sanitizeMessage(
+      `Pair1 ${ ALPHA_SID }:superSecret1 Pair2 ${ fakeKeySid }:superSecret2 Basic ${ fakeBasicToken } Bearer ${ fakeBearerJwt } Bearer ${ fakeBearerMixed } key ${ fakeKeySid } tok ${ fakeHexToken }`,
+    );
+    expect(redacted).not.toContain('superSecret1');
+    expect(redacted).not.toContain('superSecret2');
+    expect(redacted).not.toContain(fakeBasicToken);
+    expect(redacted).not.toContain(fakeBearerJwt);
+    expect(redacted).not.toContain(fakeBearerMixed);
+    expect(redacted).not.toContain(fakeKeySid);
+    expect(redacted).not.toContain(fakeHexToken);
+    expect(redacted).toContain('Basic [REDACTED]');
+    expect(redacted).toContain('Bearer [REDACTED]');
+
+    // 3. Normal English prose and non-secret AC/NO/SM/RE SIDs remain intact.
+    const prose = `Basic authentication failed and Bearer authorization failed for ${ ALPHA_SID } ${ fakeAlertSid } ${ MSG_SID } ${ RECORDING_SID }`;
+    expect(TwilioError.sanitizeMessage(prose)).toBe(prose);
   });
 
   // Story: TwilioError preserves distinct HTTP statuses for Vault authorization denials (403) and upstream timeouts (504) vs unavailability (502) while sanitizing messages
@@ -1072,5 +1441,37 @@ describe('Twilio Integrations Settings catalog and integration.yaml manifest', (
     expect(byKey.get('auth_token')).toMatchObject({ type: 'password', required: false });
     expect(byKey.get('region')).toMatchObject({ type: 'text', required: false });
     expect(byKey.get('default_from_number')).toMatchObject({ type: 'text', required: false });
+
+    // Option B parity: both integration.yaml and communication.ts expose voice_allowed_callers and voice_forward_to beside default_from_number with matching validation patterns.
+    const yamlKeys = parsed.properties.map(p => p.key);
+    const catalogKeys = (nativeSlackIntegration.twilio.properties ?? []).map(p => p.key);
+    expect(yamlKeys.indexOf('voice_allowed_callers')).toBe(yamlKeys.indexOf('default_from_number') + 1);
+    expect(yamlKeys.indexOf('voice_forward_to')).toBe(yamlKeys.indexOf('voice_allowed_callers') + 1);
+    expect(catalogKeys.indexOf('voice_allowed_callers')).toBe(catalogKeys.indexOf('default_from_number') + 1);
+    expect(catalogKeys.indexOf('voice_forward_to')).toBe(catalogKeys.indexOf('voice_allowed_callers') + 1);
+
+    const catalogProp = (key: string) => nativeSlackIntegration.twilio.properties?.find(f => f.key === key);
+    for (const key of ['voice_allowed_callers', 'voice_forward_to'] as const) {
+      expect(byKey.get(key)).toMatchObject({ type: 'text', required: false });
+      expect(catalogProp(key)).toMatchObject({ type: 'text', required: false });
+      expect(byKey.get(key)!.validation?.pattern).toBe(catalogProp(key)!.validation?.pattern);
+    }
+
+    const allowedCallersRe = new RegExp(byKey.get('voice_allowed_callers')!.validation!.pattern!);
+    expect(allowedCallersRe.test('+15550100100')).toBe(true);
+    expect(allowedCallersRe.test(' +15550100100 , +15550100101 ')).toBe(true);
+    expect(allowedCallersRe.test('+15550100100,')).toBe(false);
+    expect(allowedCallersRe.test('5550100100')).toBe(false);
+
+    const forwardToRe = new RegExp(byKey.get('voice_forward_to')!.validation!.pattern!);
+    const catalogForwardToRe = new RegExp(catalogProp('voice_forward_to')!.validation!.pattern!);
+    for (const re of [forwardToRe, catalogForwardToRe]) {
+      expect(re.test('+15550100100')).toBe(true);
+      expect(re.test(' +15550100100 ')).toBe(true);
+      expect(re.test('\t+15550100100\n')).toBe(true);
+      expect(re.test('5550100100')).toBe(false);
+      expect(re.test(' 5550100100 ')).toBe(false);
+      expect(re.test('+15550100100,+15550100101')).toBe(false);
+    }
   });
 });

@@ -451,6 +451,7 @@ import { isTabCloseable } from './tabStrip';
 
 import { getExtensionService } from '@pkg/agent';
 import WindowDragLogo from '@pkg/components/WindowDragLogo.vue';
+import { InternalTabIpcSerializer } from '@pkg/composables/InternalTabIpcSerializer';
 import { TabDragClickSuppression } from '@pkg/composables/TabDragClickSuppression';
 import { TabDragGeometry, type TabDragSlotRect } from '@pkg/composables/TabDragGeometry';
 import { TabGroupColorPalette } from '@pkg/composables/TabGroupColorPalette';
@@ -535,6 +536,7 @@ if (!injectedTabStrip) throw new Error('Window tab strip state is not provided')
 const windowTabStrip = injectedTabStrip;
 
 const extensionService = getExtensionService();
+const internalTabIpcSerializer = new InternalTabIpcSerializer();
 const router = useRouter();
 const {
   tabs: browserTabs, closedTabs, tabOrder, previewTabId, pinnedTabIds,
@@ -2200,6 +2202,50 @@ function cancelRename(): void {
   renamingTabId.value = null;
 }
 
+function reloadHeaderTab(browserId: string, tabRoute: string): void {
+  const bt = browserTabs.find(t => t.id === browserId);
+
+  if (!bt) {
+    void router.push('/Chat').then(() => router.push(tabRoute));
+    return;
+  }
+
+  if (bt.mode === 'paper' && bt.documentFile) {
+    const nextDoc = internalTabIpcSerializer.serializeDocumentFile({
+      ...bt.documentFile,
+      reloadNonce: (bt.documentFile.reloadNonce ?? 0) + 1,
+    });
+
+    updateTab(bt.id, { documentFile: nextDoc });
+    void Promise.resolve(ipcRenderer.invoke('internal-tab-view:reload-document', bt.id, nextDoc)).catch((err: unknown) => {
+      console.warn('[AgentHeader] Failed to reload document tab:', err);
+    });
+    return;
+  }
+
+  if (bt.mode === 'browser') {
+    void Promise.resolve(ipcRenderer.invoke('browser-tab-view:reload', bt.id)).catch((err: unknown) => {
+      console.warn('[AgentHeader] Failed to reload browser tab:', err);
+    });
+    return;
+  }
+
+  let processPerTab = true;
+  try {
+    processPerTab = localStorage.getItem('tabs.processPerTab') !== 'false';
+  } catch {
+    processPerTab = true;
+  }
+  if (processPerTab) {
+    void Promise.resolve(ipcRenderer.invoke('internal-tab-view:reload', bt.id)).catch((err: unknown) => {
+      console.warn('[AgentHeader] Failed to reload internal tab:', err);
+    });
+    return;
+  }
+
+  void router.push('/Chat').then(() => router.push(tabRoute));
+}
+
 /** Handle a context-menu action forwarded back from the popup window via IPC. */
 function handleTabContextMenuAction(action: string, headerTab: HeaderTab): void {
   const { id: tabId, browserId, route: tabRoute } = headerTab;
@@ -2297,7 +2343,7 @@ function handleTabContextMenuAction(action: string, headerTab: HeaderTab): void 
 
   case 'reload':
     if (browserId) {
-      router.push('/Chat').then(() => router.push(tabRoute));
+      reloadHeaderTab(browserId, tabRoute);
     }
     break;
 

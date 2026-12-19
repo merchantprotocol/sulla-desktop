@@ -23,7 +23,7 @@ import { DeltaValidator } from './deltaValidation';
 
 const console = Logging.background;
 type Role = 'user' | 'assistant';
-type Link = { id:string; remote_conversation_id:string; privacy_mode:LinkPrivacyMode; upload_cursor:number };
+type Link = { id:string; remote_conversation_id:string; privacy_mode:LinkPrivacyMode; upload_cursor:number; has_pending_cloud_results?:number | boolean | null };
 type CloudResult = { id:string; clientRequestId:string; ciphertext:string; nonce:string; keyVersion:number; messageId:string; responseCiphertext:string; responseNonce:string; responseKeyVersion:number; createdAt:string; completedAt:string };
 class LinkRateLimitError extends Error {
   constructor(readonly retryAfterMs:number) { super(`Link rate limited; retry after ${ retryAfterMs }ms`) }
@@ -36,7 +36,8 @@ const aad = (conversationId:string, role:Role, messageId:string) => Buffer.from(
 /** D1 datetime('now') is UTC without a zone. */
 const utc = (v:string) => (/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : `${ v.replace(' ', 'T') }Z`);
 
-class ConversationSyncServiceImpl {
+export class ConversationSyncServiceImpl {
+  private static readonly POLL_INTERVAL_MS = 120_000;
   private timer:ReturnType<typeof setInterval>|null = null;
   private keys = new Map<string, Buffer>();
   // Conversations this Desktop has ever linked. "Link all" only auto-links
@@ -53,7 +54,7 @@ class ConversationSyncServiceImpl {
   private readonly linkBackoff = new CloudCallBackoff('conversation linking', console);
   private readonly resultsBackoff = new CloudCallBackoff('Cloud results pull', console);
 
-  start() { if (this.timer) return; this.loadKeys(); this.timer=setInterval(()=>this.syncNow().catch(e=>console.warn('[ConversationSync] sync failed:',e)),30_000); void this.syncNow().catch(() => undefined); }
+  start() { if (this.timer) return; this.loadKeys(); this.timer=setInterval(()=>this.syncNow().catch(e=>console.warn('[ConversationSync] sync failed:',e)),ConversationSyncServiceImpl.POLL_INTERVAL_MS); void this.syncNow().catch(() => undefined); }
   stop() { if(this.timer) clearInterval(this.timer); this.timer=null; if(this.linkRetryTimer)clearTimeout(this.linkRetryTimer);this.linkRetryTimer=null; }
   setDispatcher(fn:Dispatch) { this.dispatcher=fn; }
 
@@ -213,7 +214,7 @@ class ConversationSyncServiceImpl {
   }
   /** Profile › Conversations off with "delete the Cloud copy": unlink every chat and drop its Cloud copy. */
   async deleteAllCloudCopies(){
-    const r=await cloudRequest('GET','/cloud-chat-links');if(!r.ok)throw new Error(`Listing linked chats failed (${r.status})`);
+    const r=await cloudRequest('GET','/cloud-chat-links?includeCounts=0');if(!r.ok)throw new Error(`Listing linked chats failed (${r.status})`);
     const payload=await r.json() as any;
     for(const link of (payload.data?.conversations??[]) as Link[]){await this.unlink(link.id,true);this.linked.delete(link.remote_conversation_id)}
     this.historyLinked=false;
@@ -232,11 +233,12 @@ class ConversationSyncServiceImpl {
     // Profile › Conversations links every chat: the first pass after start
     // covers the whole history, later passes only pick up new chats.
     this.historyLinked=await this.linkConversations(true,this.historyLinked?50:2000);
-    const r=await cloudRequest('GET','/cloud-chat-links');if(!r.ok)return;
+    const r=await cloudRequest('GET','/cloud-chat-links?includeCounts=0');if(!r.ok)return;
     const payload=await r.json() as any;
     for(const link of (payload.data?.conversations??[]) as Link[]){
       const conv=link.remote_conversation_id;
-      if(link.privacy_mode==='encrypted_bodies'&&this.resultsBackoff.canAttempt()) await this.pullCloudResults(link).catch(err=>{
+      const shouldPullCloudResults = link.has_pending_cloud_results !== 0 && link.has_pending_cloud_results !== false;
+      if(link.privacy_mode==='encrypted_bodies'&&shouldPullCloudResults&&this.resultsBackoff.canAttempt()) await this.pullCloudResults(link).catch(err=>{
         if(err instanceof CloudTransportError) this.resultsBackoff.failed(err.code);
         else console.warn(`[ConversationSync] cloud results failed for ${link.id}: ${err instanceof Error?err.message:String(err)}`);
       });

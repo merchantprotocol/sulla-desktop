@@ -207,6 +207,9 @@ if (agentTestConfig.test) {
     // Birch Epic C multi-account OAuth UI fixes (BIRCH-1..BIRCH-3).
     'pkg/sulla-desktop/utils/OAuthAccountTargetResolver.spec.ts',
     'pkg/sulla-desktop/pages/BirchOAuthUi.spec.ts',
+    // Fast Document & Link Navigation (Epic C, N1-N13).
+    'pkg/sulla-desktop/pages/files/DesktopFilesDataSource.resolveFile.spec.ts',
+    'pkg/sulla-desktop/main/FilesPreviewFolderIndexCache.spec.ts',
   ];
 }
 

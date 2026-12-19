@@ -64,6 +64,9 @@ function makePreviewHarness(sessionMap = new Map<string, FilesAppSessionRecord>(
     { id: 'f_commented', path: 'Projects/goal-journal/commented-head.html' },
     { id: 'f_css', path: 'Projects/goal-journal/style.css' },
     { id: 'f_js', path: 'Projects/goal-journal/app.js' },
+    { id: 'f_font', path: 'Projects/goal-journal/assets/inter.woff2' },
+    { id: 'f_png', path: 'Projects/goal-journal/assets/logo.png' },
+    { id: 'f_htm', path: 'Projects/goal-journal/legacy.htm' },
   ];
   const contents: Record<string, string> = {
     f_morning:   '<!doctype html><html><head><title>Morning</title></head><body><h1>Morning</h1></body></html>',
@@ -72,6 +75,9 @@ function makePreviewHarness(sessionMap = new Map<string, FilesAppSessionRecord>(
     f_commented: '<!doctype html><!-- <head><title>Fake</title> --><html><head data-real="1"><title>Real</title></head><body><h1>Real</h1></body></html>',
     f_css:       'body { color: #111; }',
     f_js:        'console.log("app");',
+    f_font:      'wOF2-synthetic-font',
+    f_png:       'PNG-synthetic-image',
+    f_htm:       '<!doctype html><html><head></head><body>Legacy</body></html>',
   };
   const api = {
     listingRequest: vi.fn(async () => new Response(JSON.stringify(files), { status: 200 })),
@@ -107,8 +113,8 @@ function makePreviewHarness(sessionMap = new Map<string, FilesAppSessionRecord>(
     service,
     tokens,
     api,
-    fetchPreview(url: string, method = 'GET') {
-      return handler!({ url, method } as Request);
+    fetchPreview(url: string, method = 'GET', headers?: Headers) {
+      return handler!((headers ? { url, method, headers } : { url, method }) as Request);
     },
   };
 }
@@ -274,5 +280,57 @@ describe('SullaFilesIpcPreviewService (Files App isolation & shim injection)', (
     expect(plainHtml).not.toContain('sulla-app-hello');
     expect(plainHtml.indexOf('sulla-files-nav')).toBeGreaterThan(plainHtml.indexOf('<head data-real="1">'));
     expect(plainHtml.indexOf('sulla-files-nav')).toBeLessThan(plainHtml.indexOf('<title>Real</title>'));
+  });
+
+  // Story: Files App non-HTML static assets (fonts, CSS, images) return Origin-scoped CORS for app://. so HTML Edit mode srcdoc frames can load them without exposing HTML pages or wildcard CORS
+  // Asked: 2026-12-18 · Source: Memory/ripplecore-research-hub/EPIC-G-BRIEF.md & EPIC-G-ACCEPTANCE.md (EG-1)
+  // Catches: broken @font-face/CSS/image loads in Files App Edit mode, wildcard `*` CORS on Files App assets, CORS leaking onto .html/.htm documents or foreign origins, or crashes on headerless mock requests
+  it('sets access-control-allow-origin: app://. and vary: origin only for Files App non-HTML assets requested by app://.', async () => {
+    const sessionMap = new Map<string, FilesAppSessionRecord>();
+    const { tokens, fetchPreview } = makePreviewHarness(sessionMap);
+
+    const token = tokens.issue('col_home', 'Projects/goal-journal', 'morning-report.html', true);
+    sessionMap.set(token, makeSession(token, 'morning-report.html'));
+
+    const appOriginHeaders = new Headers({ origin: 'app://.' });
+
+    // Non-HTML static assets (.woff2, .css, .png) from app://. receive scoped CORS + Vary: origin (never '*').
+    for (const assetPath of ['assets/inter.woff2', 'style.css', 'assets/logo.png']) {
+      const res = await fetchPreview(`sulla-files-preview://${ token }/${ assetPath }`, 'GET', appOriginHeaders);
+      expect(res.status, assetPath).toBe(200);
+      expect(res.headers.get('access-control-allow-origin'), assetPath).toBe('app://.');
+      expect(res.headers.get('vary'), assetPath).toBe('origin');
+    }
+
+    // Active .html and .htm documents NEVER receive access-control-allow-origin or vary: origin even with Origin: app://.
+    const htmlRes = await fetchPreview(`sulla-files-preview://${ token }/morning-report.html`, 'GET', appOriginHeaders);
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get('access-control-allow-origin')).toBeNull();
+    expect(htmlRes.headers.get('vary')).toBeNull();
+
+    const htmToken = tokens.issue('col_home', 'Projects/goal-journal', 'legacy.htm', true);
+    sessionMap.set(htmToken, makeSession(htmToken, 'legacy.htm'));
+    const htmRes = await fetchPreview(`sulla-files-preview://${ htmToken }/legacy.htm`, 'GET', appOriginHeaders);
+    expect(htmRes.status).toBe(200);
+    expect(htmRes.headers.get('access-control-allow-origin')).toBeNull();
+    expect(htmRes.headers.get('vary')).toBeNull();
+
+    // Foreign origins (https, null, other app:// host) NEVER receive access-control-allow-origin or vary: origin.
+    for (const foreignOrigin of ['https://evil.example', 'null', 'app://other']) {
+      const foreignRes = await fetchPreview(
+        `sulla-files-preview://${ token }/assets/inter.woff2`,
+        'GET',
+        new Headers({ origin: foreignOrigin }),
+      );
+      expect(foreignRes.status, foreignOrigin).toBe(200);
+      expect(foreignRes.headers.get('access-control-allow-origin'), foreignOrigin).toBeNull();
+      expect(foreignRes.headers.get('vary'), foreignOrigin).toBeNull();
+    }
+
+    // Headerless mock requests (no `headers` property) still succeed cleanly with no CORS headers.
+    const headerlessRes = await fetchPreview(`sulla-files-preview://${ token }/assets/inter.woff2`);
+    expect(headerlessRes.status).toBe(200);
+    expect(headerlessRes.headers.get('access-control-allow-origin')).toBeNull();
+    expect(headerlessRes.headers.get('vary')).toBeNull();
   });
 });

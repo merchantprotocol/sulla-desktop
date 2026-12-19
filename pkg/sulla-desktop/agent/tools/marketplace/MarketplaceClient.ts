@@ -8,7 +8,8 @@
  *
  * A thin adapter over the same code the Marketplace tab uses:
  *   - HTTP:    main/marketplace/client.ts   (Sulla Cloud workers API)
- *   - install: main/marketplace/install.ts  (safe unzip, install marker, updates)
+ *   - install: main/marketplace/install.ts  (download, Ed25519 verify, install/update)
+ *   - files:   main/marketplace/MarketplaceFilesInstallService.ts (Files bundles & Apps)
  *   - publish: main/marketplace/publish.ts  (manifest + zip + two-step submit)
  *
  * The agent addresses artifacts as <kind>/<slug>; the API is keyed by
@@ -17,11 +18,17 @@
  * and list_published need a Sulla Cloud session (sign in from the app).
  */
 
-import { ArtifactKind, fromMarketplaceKind, MarketplaceKind, toMarketplaceKind } from './types';
+import type { FilesSummary } from '@pkg/main/marketplace/filesBundleTypes';
+import {
+  fromMarketplaceKind,
+  type MarketplaceKind,
+  type SearchableKind,
+  toMarketplaceKind,
+} from './types';
 
 export interface MarketplaceListing {
   id:             string;
-  kind:           ArtifactKind;
+  kind:           SearchableKind;
   slug:           string;
   name:           string;
   version:        string;
@@ -34,21 +41,22 @@ export interface MarketplaceListing {
   downloads:      number;
   bundleSize?:    number | null;
   updatedAt?:     string;
+  filesSummary?:  FilesSummary | null;
   /** Local install of this listing (or an older listing with the same slug), if any. */
   installed?:     { version: string; path: string; templateId: string } | null;
 }
 
 export interface SearchOptions {
   query?:    string;
-  kind?:     ArtifactKind;
-  kinds?:    ArtifactKind[];
+  kind?:     SearchableKind;
+  kinds?:    SearchableKind[];
   category?: string;
   limit?:    number;
 }
 
 export const SIGN_IN_HINT = 'Sign in to Sulla Cloud in Sulla Desktop (Marketplace tab or My Profile), then retry.';
 
-function requireMarketplaceKind(kind: ArtifactKind): MarketplaceKind {
+function requireMarketplaceKind(kind: SearchableKind): MarketplaceKind {
   const mk = toMarketplaceKind(kind);
   if (!mk) throw new Error(`"${ kind }" artifacts aren't distributed through the marketplace.`);
 
@@ -69,6 +77,8 @@ export class MarketplaceClient {
       installed.find(a => a.kind === row.kind && a.slug === row.slug) ?? null;
 
     const tags = Array.isArray(row.tags) ? row.tags : [];
+    const filesSummary = (row.filesSummary ?? row.files ?? null) as FilesSummary | null;
+
     return {
       id:          row.id,
       kind:        fromMarketplaceKind(row.kind),
@@ -84,6 +94,7 @@ export class MarketplaceClient {
       downloads:   Number(row.download_count ?? 0),
       bundleSize:  row.bundle_size ?? null,
       updatedAt:   row.updated_at,
+      ...(filesSummary ? { filesSummary } : {}),
       installed:   local ? { version: local.version, path: local.path, templateId: local.templateId } : null,
     };
   }
@@ -103,7 +114,7 @@ export class MarketplaceClient {
   }
 
   /** Newest approved listing for (kind, slug), or null. */
-  async resolve(kind: ArtifactKind, slug: string): Promise<MarketplaceListing | null> {
+  async resolve(kind: SearchableKind, slug: string): Promise<MarketplaceListing | null> {
     const { findTemplateBySlug } = await api();
     const row = await findTemplateBySlug(requireMarketplaceKind(kind), slug);
     if (!row) return null;
@@ -111,7 +122,7 @@ export class MarketplaceClient {
     return this.toListing(row, await listInstalledSafe());
   }
 
-  async info(kind: ArtifactKind, slug: string): Promise<{ listing: MarketplaceListing; manifest: Record<string, unknown> }> {
+  async info(kind: SearchableKind, slug: string): Promise<{ listing: MarketplaceListing; manifest: Record<string, unknown> }> {
     const listing = await this.resolve(kind, slug);
     if (!listing) throw new Error(notFound(kind, slug));
     const { fetchPublicTemplate } = await api();
@@ -120,7 +131,7 @@ export class MarketplaceClient {
     return { listing, manifest: detail.manifest ?? {} };
   }
 
-  async install(kind: ArtifactKind, slug: string, opts: { overwrite?: boolean } = {}) {
+  async install(kind: SearchableKind, slug: string, opts: { overwrite?: boolean } = {}) {
     const listing = await this.resolve(kind, slug);
     if (!listing) throw new Error(notFound(kind, slug));
     const { installTemplate } = await installer();
@@ -134,12 +145,53 @@ export class MarketplaceClient {
     };
   }
 
+  async diffFiles(slug: string) {
+    const listing = await this.resolve('files', slug);
+    if (!listing) throw new Error(notFound('files', slug));
+    const { downloadTemplatePayload, fetchPublicTemplate } = await api();
+    const { FilesBundlePolicyConstants } = await import('@pkg/main/marketplace/filesBundleTypes');
+    const { MarketplaceFilesInstallService } = await import('@pkg/main/marketplace/MarketplaceFilesInstallService');
+
+    const detail = await fetchPublicTemplate(listing.id);
+    const downloaded = await downloadTemplatePayload(
+      detail.id,
+      FilesBundlePolicyConstants.FILES_BUNDLE_LIMITS.maxCompressedBytes,
+    );
+    const diff = await new MarketplaceFilesInstallService().diffStandaloneFiles(
+      detail,
+      downloaded.bytes,
+      downloaded.headers,
+    );
+
+    return { listing, diff };
+  }
+
+  async uninstall(kind: SearchableKind, slug: string, opts: { removeData?: boolean } = {}) {
+    const removeData = opts.removeData === true;
+    if (kind === 'files') {
+      const { MarketplaceFilesInstallService } = await import('@pkg/main/marketplace/MarketplaceFilesInstallService');
+      const result = await new MarketplaceFilesInstallService().uninstallStandaloneFiles(slug, { removeData });
+
+      return { kind: 'files' as const, result };
+    }
+    if (kind === 'package') {
+      const { uninstallPackage } = await import('@pkg/main/marketplace/databaseInstaller');
+      const result = await uninstallPackage(slug, removeData);
+
+      return { kind: 'package' as const, result };
+    }
+
+    throw new Error(`Uninstall is supported for "files" and "package" kinds (got "${ kind }").`);
+  }
+
   /** Download + safely extract the latest listing into a temp dir. Caller must call `cleanup()`. */
-  async fetchLatest(kind: ArtifactKind, slug: string) {
+  async fetchLatest(kind: SearchableKind, slug: string) {
     const listing = await this.resolve(kind, slug);
     if (!listing) throw new Error(notFound(kind, slug));
     const { fetchAndExtract } = await installer();
-    const extracted = await fetchAndExtract(listing.id);
+    const extracted = await fetchAndExtract(listing.id, undefined, {
+      requireSignature: kind === 'files',
+    });
     const fs = await import('fs');
 
     return {
@@ -149,7 +201,10 @@ export class MarketplaceClient {
     };
   }
 
-  async publish(kind: ArtifactKind, slug: string, version?: string) {
+  async publish(kind: SearchableKind, slug: string, version?: string) {
+    if (kind === 'package') {
+      throw new Error('Use publishPackage to publish a package.');
+    }
     const { publishLocalArtifact } = await import('@pkg/main/marketplace/publish');
 
     return await publishLocalArtifact({
@@ -180,14 +235,32 @@ export class MarketplaceClient {
 }
 
 async function listInstalledSafe() {
+  const results: Array<{ templateId: string; kind: MarketplaceKind; slug: string; version: string; path: string }> = [];
   try {
-    return await (await installer()).listInstalledIncludingAgents();
+    const artifacts = await (await installer()).listInstalledIncludingAgents();
+    results.push(...artifacts);
   } catch {
-    return [];
+    // ignore offline/unavailable DB or Files
   }
+  try {
+    const { listInstalledPackages } = await import('@pkg/main/marketplace/databaseInstaller');
+    const packages = await listInstalledPackages();
+    for (const pkg of packages) {
+      results.push({
+        templateId: pkg.templateId ?? (pkg.manifest as any)?.id ?? '',
+        kind:       'package',
+        slug:       pkg.slug,
+        version:    pkg.version,
+        path:       `database:installed_packages/${ pkg.slug }`,
+      });
+    }
+  } catch {
+    // ignore offline/unavailable DB
+  }
+  return results;
 }
 
-function notFound(kind: ArtifactKind, slug: string): string {
+function notFound(kind: SearchableKind, slug: string): string {
   return `No approved marketplace listing for ${ kind }/${ slug }. Try \`sulla marketplace/search '{"query":"${ slug }"}'\`.`;
 }
 
@@ -196,10 +269,16 @@ export function isAuthError(err: unknown): boolean {
   return /Not signed in to Sulla Cloud|\b401\b|\b403\b|Invalid or expired access token/i.test(String((err as Error)?.message ?? err));
 }
 
-let singleton: MarketplaceClient | null = null;
+export class MarketplaceClientProvider {
+  private instance?: MarketplaceClient;
+
+  resolve(): MarketplaceClient {
+    return this.instance ??= new MarketplaceClient();
+  }
+}
+
+export const marketplaceClientProvider = new MarketplaceClientProvider();
 
 export function getMarketplaceClient(): MarketplaceClient {
-  if (!singleton) singleton = new MarketplaceClient();
-
-  return singleton;
+  return marketplaceClientProvider.resolve();
 }

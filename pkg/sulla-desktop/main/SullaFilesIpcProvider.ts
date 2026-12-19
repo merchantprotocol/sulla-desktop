@@ -12,6 +12,7 @@ import { SullaFilesIpcMediaService } from './SullaFilesIpcMediaService';
 import { SullaFilesIpcNativeSourceHandlers } from './SullaFilesIpcNativeSourceHandlers';
 import { SullaFilesIpcOpenedCopyService } from './SullaFilesIpcOpenedCopyService';
 import { SullaFilesIpcOperationHandlers } from './SullaFilesIpcOperationHandlers';
+import { FilesPreviewFolderIndexCache } from './FilesPreviewFolderIndexCache';
 import { FilesPreviewTokenRegistry } from './FilesPreviewTokenRegistry';
 import { SullaFilesIpcPreviewService, type FilesAppPreviewSessionLookup } from './SullaFilesIpcPreviewService';
 import { SullaFilesIpcPreviewReadService } from './SullaFilesIpcPreviewReadService';
@@ -33,11 +34,12 @@ import type { SullaFilesClient } from './sullaFilesClient';
 import type { SullaFilesChatImport, SullaFilesIpcDesktop, SullaFilesIpcLogger, SullaFilesIpcRegistrar, SullaFilesIpcServices } from './SullaFilesIpcSupport';
 
 export interface SullaFilesAppRegistrationContext {
-  api:           SullaFilesIpcApi;
-  previewTokens: FilesPreviewTokenRegistry;
-  rawIpc:        SullaFilesIpcRegistrar;
-  desktop:       SullaFilesIpcDesktop;
-  logger:        SullaFilesIpcLogger;
+  api:                SullaFilesIpcApi;
+  previewTokens:      FilesPreviewTokenRegistry;
+  previewFolderCache: FilesPreviewFolderIndexCache;
+  rawIpc:             SullaFilesIpcRegistrar;
+  desktop:            SullaFilesIpcDesktop;
+  logger:             SullaFilesIpcLogger;
 }
 
 export interface SullaFilesIpcProviderDependencies {
@@ -75,6 +77,7 @@ export class SullaFilesIpcProvider {
     const upload = new SullaFilesIpcUploadService(client);
     const media = new SullaFilesIpcMediaService(protocol, client);
     const previewTokens = new FilesPreviewTokenRegistry();
+    const previewFolderCache = new FilesPreviewFolderIndexCache();
     const preview = new SullaFilesIpcPreviewService(
       protocol,
       api,
@@ -83,6 +86,7 @@ export class SullaFilesIpcProvider {
       undefined,
       undefined,
       this.deps.filesAppSessionLookup,
+      previewFolderCache,
     );
     const previewSession = Electron.session.fromPartition(INLINE_HTML_PREVIEW_PARTITION, { cache: false });
     new InlineHtmlPreviewSessionPolicy(
@@ -110,8 +114,8 @@ export class SullaFilesIpcProvider {
     void services.fileProvider().start();
     desktop.onceWillQuit(() => { void services.fileProvider().stop() });
 
-    const browse = new SullaFilesIpcBrowseHandlers(api);
-    const operations = new SullaFilesIpcOperationHandlers(api);
+    const browse = new SullaFilesIpcBrowseHandlers(api, previewFolderCache);
+    const operations = new SullaFilesIpcOperationHandlers(api, previewFolderCache);
     browse.registerFeed(ipc);
     operations.registerOperations(ipc);
     try { media.initialize() } catch (error) { logger.error('Files media protocol failed to initialize:', error) }
@@ -127,13 +131,13 @@ export class SullaFilesIpcProvider {
     const sharing = new SullaFilesIpcSharingHandlers(api, services, upload);
     const references = new SullaFilesIpcReferenceHandlers({ api, desktop, services, upload, copies, reveal, downloads, chatImport, logger });
     const settings = new SullaFilesIpcSettingsHandlers(api, services, desktop);
-    const uploads = new SullaFilesIpcUploadHandlers(api, upload, media, desktop, logger);
+    const uploads = new SullaFilesIpcUploadHandlers(api, upload, media, desktop, logger, previewFolderCache);
 
     browse.register(ipc);
     preview.register(ipc);
     previewRead.register(ipc);
     new SullaFilesIpcLiveHandlers(api).register(rawIpc);
-    this.deps.registerFilesApp?.({ api, previewTokens, rawIpc, desktop, logger });
+    this.deps.registerFilesApp?.({ api, previewTokens, previewFolderCache, rawIpc, desktop, logger });
     operations.register(ipc);
     sharing.register(ipc);
     references.registerChat(ipc);

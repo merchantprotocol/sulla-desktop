@@ -13,10 +13,14 @@
  *
  *   marketplace-browse         → GET    /marketplace/browse
  *   marketplace-detail         → GET    /marketplace/templates/:id
- *   marketplace-install        → download + safe-unzip + install (or update in place)
+ *   marketplace-install        → download + verify + install (or update in place)
  *   marketplace-installed      → what's installed locally from the marketplace
  *   marketplace-my-submissions → GET    /marketplace/mine
  *   marketplace-takedown       → DELETE /marketplace/templates/:id
+ *   packages:install           → download raw payload + verify Ed25519 + install
+ *   packages:update            → download raw payload + verify Ed25519 + update in place
+ *   packages:uninstall         → remove package items & Files bundles (respects removeData)
+ *   packages:set-active        → enable/disable package items (no-op for files)
  *
  * Reads are public on the server; the JWT is attached when the user is
  * signed in but not required. Whether the Marketplace tab asks users to
@@ -37,27 +41,53 @@ export function initSullaMarketplaceEvents(): void {
     description: string;
     topic?:      string;
     version?:    string;
-    items:       { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string }[];
+    items:       { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
   }) => {
     try {
       const { publishPackage } = await import('@pkg/main/marketplace/publish');
-      return await publishPackage(args);
+      return await publishPackage(args as any);
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
     }
   });
-  ipcMainProxy.handle('packages:install', async(_event, input: { templateId?: string } = {}) => {
+
+  ipcMainProxy.handle('packages:install', async(_event, input: { templateId?: string; overwrite?: boolean } = {}) => {
     const templateId = typeof input?.templateId === 'string' ? input.templateId.trim() : '';
     if (!templateId) return { ok: false, package: { slug: '', version: '' }, installed: [], error: 'packages:install requires templateId' };
     try {
-      const { fetchPublicTemplate } = await import('@pkg/main/marketplace/client');
-      const { installPackageManifest } = await import('@pkg/main/marketplace/databaseInstaller');
-      const detail = await fetchPublicTemplate(templateId);
-      if (detail.kind !== 'package') return { ok: false, package: { slug: detail.slug, version: detail.version }, installed: [], error: `Template ${ templateId } is not a package` };
-      return await installPackageManifest(templateId, detail.manifest, detail.author_display);
+      // MF-2: Always download raw payload bytes from GET /templates/:id/download and verify uniformly.
+      const { downloadVerifyAndInstallPackage } = await import('@pkg/main/marketplace/install');
+      const { result } = await downloadVerifyAndInstallPackage(templateId, {
+        overwrite: input.overwrite === true,
+      });
+      return result;
     } catch (err) {
       console.error('[Sulla] packages:install failed:', err);
       return { ok: false, package: { slug: '', version: '' }, installed: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMainProxy.handle('packages:update', async(_event, input: { slug?: string; templateId?: string; overwrite?: boolean } = {}) => {
+    const slug = typeof input?.slug === 'string' ? input.slug.trim() : '';
+    if (!slug) return { ok: false, error: 'packages:update requires slug' };
+    try {
+      let templateId = typeof input?.templateId === 'string' ? input.templateId.trim() : '';
+      if (!templateId) {
+        const { findTemplateBySlug } = await import('@pkg/main/marketplace/client');
+        const listing = await findTemplateBySlug('package', slug);
+        if (!listing) return { ok: false, error: `No approved marketplace package found for "${ slug }"` };
+        templateId = listing.id;
+      }
+      const { downloadVerifyAndInstallPackage } = await import('@pkg/main/marketplace/install');
+      const { result } = await downloadVerifyAndInstallPackage(templateId, {
+        overwrite:    input.overwrite === true,
+        update:       true,
+        expectedSlug: slug,
+      });
+      return result;
+    } catch (err) {
+      console.error('[Sulla] packages:update failed:', err);
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 

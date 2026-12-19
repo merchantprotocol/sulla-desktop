@@ -212,4 +212,63 @@ describe('HostedTabRenameBridge + InternalTabViewIpc end-to-end rename flow (B1)
 
     manager.destroy(owner, 'chat-released-1');
   });
+
+  // Story: Hosted chat tab updates clear transient initialPrompt and initialPromptMode independently without affecting non-chat tabs (Hop 4)
+  // Asked: 2026-12-18 · Source: START-PAGE-PILLS-BRIEF.md, MORNING-REPORT-BRIEF.md, ACCEPTANCE-start-page-pills.md (A9), ACCEPTANCE-morning-report.md (M5)
+  // Catches: stale initialPrompt or initialPromptMode re-sending on reload, or omitting initialPromptMode accidentally wiping a live initialPrompt
+  it('clears initialPrompt and initialPromptMode independently on chat tab updates while leaving non-chat tabs untouched', () => {
+    // 1) Chat descriptor omitting both transient prompt fields explicitly clears both in owner patch.
+    const bothCleared = HostedTabRenameBridge.ownerPatchForHostedUpdate({
+      id:      'chat-prompt-1',
+      url:     'about:blank',
+      title:   'Morning Report',
+      favicon: '',
+      loading: false,
+      mode:    'chat',
+    });
+    expect('initialPrompt' in bothCleared).toBe(true);
+    expect(bothCleared.initialPrompt).toBeUndefined();
+    expect('initialPromptMode' in bothCleared).toBe(true);
+    expect(bothCleared.initialPromptMode).toBeUndefined();
+
+    // 2) Live initialPrompt is preserved when initialPromptMode is omitted, while initialPromptMode is cleared.
+    const promptPreserved = HostedTabRenameBridge.ownerPatchForHostedUpdate({
+      id:            'chat-prompt-2',
+      url:           'about:blank',
+      title:         'New Chat',
+      favicon:       '',
+      loading:       false,
+      mode:          'chat',
+      initialPrompt: 'Summarize morning blockers',
+    });
+    expect(promptPreserved.initialPrompt).toBe('Summarize morning blockers');
+    expect('initialPromptMode' in promptPreserved).toBe(true);
+    expect(promptPreserved.initialPromptMode).toBeUndefined();
+
+    // 3) Live initialPromptMode is preserved when initialPrompt is omitted, while initialPrompt is cleared.
+    const modePreserved = HostedTabRenameBridge.ownerPatchForHostedUpdate({
+      id:                'chat-prompt-3',
+      url:               'about:blank',
+      title:             'New Chat',
+      favicon:           '',
+      loading:           false,
+      mode:              'chat',
+      initialPromptMode: 'prefill',
+    });
+    expect('initialPrompt' in modePreserved).toBe(true);
+    expect(modePreserved.initialPrompt).toBeUndefined();
+    expect(modePreserved.initialPromptMode).toBe('prefill');
+
+    // 4) Non-chat tab descriptors do not have initialPrompt or initialPromptMode keys injected.
+    const nonChatPatch = HostedTabRenameBridge.ownerPatchForHostedUpdate({
+      id:      'files-prompt-1',
+      url:     'about:blank',
+      title:   'Files',
+      favicon: '',
+      loading: false,
+      mode:    'files',
+    });
+    expect('initialPrompt' in nonChatPatch).toBe(false);
+    expect('initialPromptMode' in nonChatPatch).toBe(false);
+  });
 });

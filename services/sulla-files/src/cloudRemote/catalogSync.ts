@@ -107,10 +107,12 @@ export function buildCollectionItems(collection: CollectionRow, files: FileRow[]
 export class CatalogSyncService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private readyTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly broker?: FilesCloudBroker;
+  private readonly broker?: Pick<FilesCloudBroker, 'execute'>;
   private readonly cloudDeviceId?: string;
   private status: CatalogSyncStatus = {};
   private inFlight: Promise<CatalogSyncStatus> | null = null;
+  private lastPushedDigest: string | null = null;
+  private generation = 0;
 
   // Until Files is unlocked, config.userId is still the 'desktop-user' placeholder, so a push would
   // send an empty full snapshot and wipe this device's list in Cloud.
@@ -119,10 +121,12 @@ export class CatalogSyncService {
     private readonly config: Config,
     private readonly isReady: () => boolean = () => true,
     private readonly catalog: Pick<PgCloudCatalogRepository, 'visibleCollections' | 'visibleFiles'> = new PgCloudCatalogRepository(db),
+    broker?: Pick<FilesCloudBroker, 'execute'>,
+    cloudDeviceId?: string,
   ) {
     // The Cloud only accepts a push for a device id it registered; config.deviceId is the hostname.
-    this.cloudDeviceId = process.env.SULLA_FILES_CLOUD_DEVICE_ID?.trim() || undefined;
-    this.broker = config.mode === 'desktop' && config.vaultBrokerServiceToken && this.cloudDeviceId ? new FilesCloudBroker(config) : undefined;
+    this.cloudDeviceId = (cloudDeviceId ?? process.env.SULLA_FILES_CLOUD_DEVICE_ID)?.trim() || undefined;
+    this.broker = broker ?? (config.mode === 'desktop' && config.vaultBrokerServiceToken && this.cloudDeviceId ? new FilesCloudBroker(config) : undefined);
   }
 
   start(): void {
@@ -137,6 +141,8 @@ export class CatalogSyncService {
     if (this.readyTimer) clearTimeout(this.readyTimer);
     this.timer = null;
     this.readyTimer = null;
+    this.lastPushedDigest = null;
+    this.generation += 1;
   }
 
   private firstSyncWhenReady(): void {
@@ -160,6 +166,7 @@ export class CatalogSyncService {
 
   private async run(): Promise<CatalogSyncStatus> {
     if (!this.broker || !this.isReady()) return this.status;
+    const runGeneration = this.generation;
     try {
       const collections = await this.catalog.visibleCollections(this.config.userId);
 
@@ -171,12 +178,22 @@ export class CatalogSyncService {
         items.push(...buildCollectionItems(collection, files.filter(file => !isProtectedPath(file.path))));
       }
 
+      const itemsToPush = items.slice(0, MAX_ITEMS);
+      const digest = createHash('sha256').update(JSON.stringify(itemsToPush)).digest('hex');
+      if (this.lastPushedDigest === digest) {
+        this.status = { lastSyncAt: new Date().toISOString(), itemCount: itemsToPush.length };
+        return this.status;
+      }
+
       await this.cloud(`/cloud-files/v1/catalog/${ encodeURIComponent(this.cloudDeviceId as string) }`, {
         method: 'PUT',
-        body: JSON.stringify({ items: items.slice(0, MAX_ITEMS), fullSnapshot: true }),
+        body: JSON.stringify({ items: itemsToPush, fullSnapshot: true }),
       });
 
-      this.status = { lastSyncAt: new Date().toISOString(), itemCount: items.length };
+      if (this.generation === runGeneration) {
+        this.lastPushedDigest = digest;
+      }
+      this.status = { lastSyncAt: new Date().toISOString(), itemCount: itemsToPush.length };
       return this.status;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

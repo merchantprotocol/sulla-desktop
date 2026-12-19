@@ -19,6 +19,7 @@ import { WindowBoundsStore } from './WindowBoundsStore';
 import { AgentWindowPersistence } from './AgentWindowPersistence';
 import { shouldQuitOnAgentWindowClosed } from './agentWindowClose';
 import { agentWindowRegistry, initialTabsQuery, setAgentWindowCreator, setAgentWindowMapping, type AgentWindowOptions } from './agentWindows';
+import { supportWindowHost } from './SupportWindowHost';
 import { TabTransferService } from '@pkg/main/tabs/TabTransferService';
 import { FilesPreviewFrameNavigationGuard } from '@pkg/main/FilesPreviewFrameNavigationGuard';
 import { InternalTabViewManager } from './internalTabViewManager';
@@ -47,6 +48,8 @@ setAgentWindowMapping(windowMapping);
 
 export { webRoot, mainUrl, agentWindowUrl } from './agentWindowUrl';
 import { webRoot, mainUrl } from './agentWindowUrl';
+
+supportWindowHost.register({ getWindow, createWindow, send, webRoot });
 
 /**
  * Restore or focus a window if it is already open

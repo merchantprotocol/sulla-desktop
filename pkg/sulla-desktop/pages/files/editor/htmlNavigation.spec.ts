@@ -42,4 +42,27 @@ describe('HtmlNavigation',()=>{
     expect(nav.forward()).toBeNull();
     expect(nav.back()).toBe('b.html');
   });
+
+  // Story: Failed Back/Forward navigation restores the committed history index and collection switches reset history cleanly
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N3)
+  // Catches: broken snapshot/restore rollback, wrong peek/replaceCurrent behavior, or leaked history entries after reset()
+  it('supports snapshot/restore rollback, peek, replaceCurrent, and reset',()=>{
+    const nav=new HtmlNavigation();
+    nav.push('a.html');nav.push('b.html');nav.push('c.html');
+    const committed=nav.snapshot();
+    expect(nav.peek('back')).toBe('b.html');
+    expect(nav.peek('forward')).toBeNull();
+    expect(nav.back()).toBe('b.html');
+    expect(nav.current).toBe('b.html');
+    nav.restore(committed);
+    expect(nav.current).toBe('c.html');
+    expect(nav.canBack).toBe(true);
+    expect(nav.canForward).toBe(false);
+    nav.replaceCurrent('c-renamed.html');
+    expect(nav.current).toBe('c-renamed.html');
+    nav.reset('other/start.html');
+    expect(nav.current).toBe('other/start.html');
+    expect(nav.canBack).toBe(false);
+    expect(nav.canForward).toBe(false);
+  });
 });

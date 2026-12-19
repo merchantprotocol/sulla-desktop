@@ -19,6 +19,7 @@ import { DesktopDeviceIdentity } from '../../../../main/cloud/device/DesktopDevi
 import { FileDeviceIdStore } from '../../../../main/cloud/device/FileDeviceIdStore';
 import { FileDeviceKeyStore } from '../../../../main/cloud/device/FileDeviceKeyStore';
 import { NodeDeviceCrypto, NodeRandomSource } from '../../../../main/cloud/device/NodeDeviceCrypto';
+import paths from '../../../../utils/paths';
 
 /**
  * The device key code on origin/main before D-ID-2 (main/cloud/deviceKey.ts), copied as the parity reference:
@@ -301,5 +302,67 @@ describe('signature known-answer parity with the old deviceKey.ts', () => {
     expect(proof.ts).toBe(NOW_SECONDS);
     expect(verifier.verify(publicKey, 'user-1', id, null, proof, NOW_SECONDS)).toBe(true);
     expect(verifier.verify(publicKey, 'user-2', id, null, proof, NOW_SECONDS)).toBe(false);
+  });
+});
+
+describe('DesktopDeviceIdentity.registerLegacyIdSource & standalone isolation', () => {
+  let originalSullaConfig = '';
+
+  beforeEach(() => {
+    originalSullaConfig = paths.sullaConfig;
+    paths.sullaConfig = dir;
+    DesktopDeviceIdentity.useInstance(null);
+    DesktopDeviceIdentity.registerLegacyIdSource(null);
+  });
+
+  afterEach(() => {
+    DesktopDeviceIdentity.useInstance(null);
+    DesktopDeviceIdentity.registerLegacyIdSource(null);
+    paths.sullaConfig = originalSullaConfig;
+  });
+
+  // Story: Main-app startup migrates legacy sullaCloudDeviceId into ~/.sulla/device-id when a legacy source is registered
+  // Asked: 2026-12-18 · Source: Epic D (Support Center Standalone Isolation & OOP Policy Checker, PR #4271)
+  // Catches: registered legacy device ID source not being consulted by DesktopDeviceIdentity.current() on first boot
+  it('migrates legacy sullaCloudDeviceId when a legacy source is registered', async() => {
+    const legacyId = 'f0e1d2c3-b4a5-4678-9abc-def012345678';
+    const read = vi.fn(async() => legacyId);
+    DesktopDeviceIdentity.registerLegacyIdSource({ read });
+
+    const id = await DesktopDeviceIdentity.current().service.deviceId();
+
+    expect(id.value).toBe(legacyId);
+    expect(read).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(idFile(), 'utf-8')).toBe(legacyId);
+  });
+
+  // Story: Standalone Support Center mints a device ID without touching the agent database when no legacy source is registered
+  // Asked: 2026-12-18 · Source: Epic D (Support Center Standalone Isolation & OOP Policy Checker, PR #4271)
+  // Catches: unregistered DesktopDeviceIdentity.current() attempting to load SullaSettingsModel or failing without a legacy source
+  it('stays DB-free and returns null from the delegated legacy source when unregistered', async() => {
+    const id = await DesktopDeviceIdentity.current().service.deviceId();
+
+    expect(id.value).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(fs.readFileSync(idFile(), 'utf-8')).toBe(id.value);
+  });
+
+  // Story: Resetting the DesktopDeviceIdentity singleton with useInstance(null) preserves the registered legacy ID source
+  // Asked: 2026-12-18 · Source: Epic D (Support Center Standalone Isolation & OOP Policy Checker, PR #4271)
+  // Catches: DesktopDeviceIdentity.useInstance(null) wiping the host-registered legacy ID source and skipping migration on rebuild
+  it('preserves registered legacy source across DesktopDeviceIdentity.useInstance(null)', async() => {
+    const legacyId = 'a1b2c3d4-e5f6-4789-abcd-ef0123456789';
+    const read = vi.fn(async() => legacyId);
+    DesktopDeviceIdentity.registerLegacyIdSource({ read });
+
+    // Force an initial singleton build, then drop it with useInstance(null) before reading deviceId.
+    const firstInstance = DesktopDeviceIdentity.current();
+    DesktopDeviceIdentity.useInstance(null);
+    const rebuiltInstance = DesktopDeviceIdentity.current();
+
+    expect(rebuiltInstance).not.toBe(firstInstance);
+    const id = await rebuiltInstance.service.deviceId();
+    expect(id.value).toBe(legacyId);
+    expect(read).toHaveBeenCalledOnce();
+    expect(fs.readFileSync(idFile(), 'utf-8')).toBe(legacyId);
   });
 });

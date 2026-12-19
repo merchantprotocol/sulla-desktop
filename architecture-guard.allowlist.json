@@ -868,12 +868,6 @@
       },
       "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/agent/tools/marketplace/MarketplaceClient.ts": {
-      "rules": {
-        "mutable-state": 1
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
-    },
     "pkg/sulla-desktop/agent/tools/memorypacks/common.ts": {
       "rules": {
         "raw-sql": 1,
@@ -1674,16 +1668,9 @@
     },
     "pkg/sulla-desktop/main/marketplace/bundleFiles.ts": {
       "rules": {
-        "mutable-state": 2,
         "procedural-module": 2
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
-    },
-    "pkg/sulla-desktop/main/marketplace/client.ts": {
-      "rules": {
-        "procedural-module": 11
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/main/marketplace/cloudInstall/deviceInstallSync.ts": {
       "rules": {
@@ -1699,7 +1686,7 @@
     },
     "pkg/sulla-desktop/main/marketplace/databaseInstaller.ts": {
       "rules": {
-        "raw-sql": 64
+        "raw-sql": 57
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories"
     },
@@ -1727,12 +1714,6 @@
         "procedural-module": 1
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
-    },
-    "pkg/sulla-desktop/main/marketplace/signature.ts": {
-      "rules": {
-        "procedural-module": 5
-      },
-      "reason": "pre-existing procedural module; convert to a Service/Repository class"
     },
     "pkg/sulla-desktop/main/mobileCompanion.ts": {
       "rules": {
@@ -2450,12 +2431,6 @@
     "scripts/check-license-headers.mjs": {
       "rules": {
         "mutable-state": 3
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
-    },
-    "scripts/check-support-standalone.mjs": {
-      "rules": {
-        "mutable-state": 5
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
