@@ -142,6 +142,35 @@ export class LegacyVaultAuthorityDriver {
     return next;
   }
 
+  /**
+   * Unlocks with an already-derived master key through the same `activateMasterKey` step the OS-cache
+   * (bootstrap) unlock uses, skipping only the Argon2 derivation. The caller's key is not consumed.
+   */
+  async activate(masterKey: Uint8Array): Promise<{ sessionId: string; csrf: string }> {
+    const copy = Uint8Array.from(masterKey);
+    try {
+      await this.authority.runSecurityOperation(() => this.authority.activateMasterKey(copy));
+    } finally {
+      copy.fill(0);
+    }
+    this.session = null;
+    return this.humanSession();
+  }
+
+  /** The driver's current human session (created on first use; `unlocked` once the vault holds keys). */
+  humanSession(): { sessionId: string; csrf: string } {
+    return this.current;
+  }
+
+  /** The vault master key for `password`, derived with the KDF stored on the account (one real Argon2 run). */
+  async deriveMasterKey(password: string): Promise<Uint8Array> {
+    const stored = await this.authority.userRepository.findActiveKdf<{ kdf: unknown }>();
+    const crypto = await this.authority.localCryptoProvider.get();
+    const kdf = stored.rowCount ? crypto.readKdf(stored.rows[0].kdf)?.passwordKdf() : undefined;
+    if (!kdf) throw new Error('the vault account has no password KDF yet');
+    return crypto.credential.deriveMasterKey(password, kdf);
+  }
+
   async unlock(password: string) { const s = this.current; return this.remember(await this.authority.unlockHumanSession(s.sessionId, s.csrf, password)) }
   async lock() { const s = this.current; return this.remember(await this.authority.lockHumanSession(s.sessionId, s.csrf)) }
   list() { const s = this.current; return this.authority.listHumanItems(s.sessionId, s.csrf) }
@@ -153,4 +182,95 @@ export class LegacyVaultAuthorityDriver {
   exportBackup(password: string) { const s = this.current; return this.authority.exportHumanBackup(s.sessionId, s.csrf, password) }
   importBackup(password: string, envelope: Parameters<LocalVaultAuthority['importHumanBackup']>[3]) { const s = this.current; return this.authority.importHumanBackup(s.sessionId, s.csrf, password, envelope) }
   status() { return this.authority.status() }
+}
+
+/**
+ * Every row and sequence position of the migrated vault schema, copied once into a side schema of the same
+ * database and put back on demand: TRUNCATE every table, re-insert the copied rows (triggers and FK checks
+ * off, so the stored values come back byte-for-byte) and reset every sequence.
+ */
+class LegacyVaultSnapshot {
+  private static readonly SCHEMA = 'legacy_vault_snapshot';
+
+  private constructor(private readonly db: Database, private readonly statements: string[]) {}
+
+  static async capture(db: Database): Promise<LegacyVaultSnapshot> {
+    const schema = (await db.query<{ name: string }>('SELECT current_schema() AS name')).rows[0].name;
+    const tables = (await db.query<{ name: string }>('SELECT tablename AS name FROM pg_tables WHERE schemaname=$1 ORDER BY tablename', [schema])).rows;
+    const sequences = (await db.query<{ name: string; last: string | null }>(
+      'SELECT sequencename AS name, last_value::text AS last FROM pg_sequences WHERE schemaname=$1 ORDER BY sequencename', [schema])).rows;
+    const live = (name: string) => `${ LegacyVaultSnapshot.ident(schema) }.${ LegacyVaultSnapshot.ident(name) }`;
+    const copy = (name: string) => `${ LegacyVaultSnapshot.ident(LegacyVaultSnapshot.SCHEMA) }.${ LegacyVaultSnapshot.ident(name) }`;
+
+    await db.query(`CREATE SCHEMA ${ LegacyVaultSnapshot.ident(LegacyVaultSnapshot.SCHEMA) }`);
+    const statements = ['SET LOCAL session_replication_role = replica', `TRUNCATE ${ tables.map(table => live(table.name)).join(', ') } CASCADE`];
+    for (const table of tables) {
+      await db.query(`CREATE TABLE ${ copy(table.name) } AS SELECT * FROM ${ live(table.name) }`);
+      const rows = await db.query<{ n: number }>(`SELECT count(*)::int AS n FROM ${ copy(table.name) }`);
+      if (rows.rows[0].n > 0) statements.push(`INSERT INTO ${ live(table.name) } OVERRIDING SYSTEM VALUE SELECT * FROM ${ copy(table.name) }`);
+    }
+    for (const sequence of sequences) {
+      statements.push(sequence.last === null
+        ? `ALTER SEQUENCE ${ live(sequence.name) } RESTART`
+        : `SELECT setval('${ live(sequence.name).replaceAll("'", "''") }', ${ BigInt(sequence.last) }, true)`);
+    }
+    return new LegacyVaultSnapshot(db, statements);
+  }
+
+  /** Runs in one transaction; a failed restore rolls back instead of leaving a half-reset database. */
+  async restore(): Promise<void> {
+    await this.db.query('BEGIN');
+    try {
+      for (const statement of this.statements) await this.db.query(statement);
+      await this.db.query('COMMIT');
+    } catch (error) {
+      await this.db.query('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private static ident(name: string): string {
+    return `"${ name.replaceAll('"', '""') }"`;
+  }
+}
+
+/**
+ * One migrated in-process PGlite per spec file whose vault account was created by a real first password
+ * unlock (production KDF). `checkout()` puts the database back to exactly that state and returns a brand-new
+ * LocalVaultAuthority unlocked with the master key derived once here, so every test starts from identical,
+ * unshared vault state without replaying the migrations, booting another PGlite or re-running Argon2.
+ */
+export class LegacyVaultTemplate {
+  private constructor(
+    readonly database: LegacyVaultDatabase,
+    private readonly snapshot: LegacyVaultSnapshot,
+    private readonly masterKey: Uint8Array,
+  ) {}
+
+  static async create(password: string): Promise<LegacyVaultTemplate> {
+    const database = await new LegacyVaultDatabase('').open();
+    try {
+      const first = new LegacyVaultAuthorityDriver(database.db);
+      await first.unlock(password);
+      const masterKey = await first.deriveMasterKey(password);
+      first.authority.lockNow();
+      return new LegacyVaultTemplate(database, await LegacyVaultSnapshot.capture(database.db), masterKey);
+    } catch (error) {
+      await database.close();
+      throw error;
+    }
+  }
+
+  /** Restores the template state and returns a fresh, unlocked authority driver over it. */
+  async checkout(): Promise<LegacyVaultAuthorityDriver> {
+    await this.snapshot.restore();
+    const driver = new LegacyVaultAuthorityDriver(this.database.db);
+    await driver.activate(this.masterKey);
+    return driver;
+  }
+
+  async close(): Promise<void> {
+    this.masterKey.fill(0);
+    await this.database.close();
+  }
 }

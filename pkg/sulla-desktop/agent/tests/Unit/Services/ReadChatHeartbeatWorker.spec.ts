@@ -18,7 +18,7 @@ vi.mock('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider', () => ({
 vi.mock('@pkg/agent/tools/agents/jobRegistry', () => ({ getJob: mocks.getJob }));
 
 class Setter extends SetChatHeartbeatWorker {
-  set(intervalMinutes: number) { return this._validatedCall({ intervalMinutes }) }
+  set(intervalMinutes: number, message?: string) { return this._validatedCall({ intervalMinutes, ...(message !== undefined ? { message } : {}) }) }
 }
 
 class Reader extends ReadChatHeartbeatWorker {
@@ -57,7 +57,8 @@ describe('read_heartbeat', () => {
         executionContext: undefined,
       },
       {
-        threadId: 'delegate-thread', interval: 7, paused: true,
+        // Active execution does not pause the heartbeat clock (see ChatHeartbeatAuthority.spec.ts).
+        threadId: 'delegate-thread', interval: 7, paused: false,
         metadata: { wsChannel: 'codex-sol-worker', modelDecisionTask: { jobId: 'old', taskIndex: 8, threadId: 'delegate-thread' } },
         executionContext: { thread_id: 'delegate-thread', job_id: 'old', task_index: 8 },
       },
@@ -103,5 +104,52 @@ describe('read_heartbeat', () => {
     expect(configure).not.toHaveBeenCalled();
     expect(mocks.route).not.toHaveBeenCalled();
     expect(mocks.getJob).not.toHaveBeenCalled();
+  });
+
+  // Story: Callers using chat/read_heartbeat can inspect the active saved message when enabled and receive null when disabled or missing on legacy rows
+  // Asked: 2026-12-17 · Source: CHAT-HEARTBEAT-VISIBILITY-BRIEF.md (AC6, BK3)
+  // Catches: read_heartbeat omitting the saved message, returning stale text when disabled, or crashing on legacy rows without a message field
+  it('reports the active saved message when enabled and null when disabled or absent on legacy records', async() => {
+    const setter = new Setter();
+    const reader = new Reader();
+    for (const tool of [setter, reader]) {
+      tool.setState({ metadata: { threadId: 'echo-thread', wsChannel: 'sulla-desktop' } } as any);
+    }
+
+    expect((await setter.set(5, 'Verify deploy queue')).successBoolean).toBe(true);
+    const enabledStatus = JSON.parse((await reader.read()).responseString);
+    expect(enabledStatus).toMatchObject({
+      enabled: true,
+      intervalMinutes: 5,
+      message: 'Verify deploy queue',
+    });
+
+    expect((await setter.set(0)).successBoolean).toBe(true);
+    const disabledStatus = JSON.parse((await reader.read()).responseString);
+    expect(disabledStatus).toMatchObject({
+      enabled: false,
+      intervalMinutes: null,
+      message: null,
+    });
+
+    // Legacy row compatibility: missing/undefined message on an enabled status still serializes cleanly as null.
+    const legacyReader = new Reader();
+    legacyReader.setState({ metadata: { threadId: 'legacy-thread', wsChannel: 'sulla-desktop' } } as any);
+    vi.spyOn(authority, 'read').mockResolvedValueOnce({
+      threadId: 'legacy-thread',
+      enabled: true,
+      intervalMinutes: 10,
+      nextAt: Date.now() + 600_000,
+      pending: false,
+      startedAt: Date.now(),
+      expiresAt: null,
+      message: undefined as any,
+    });
+    const legacyStatus = JSON.parse((await legacyReader.read()).responseString);
+    expect(legacyStatus).toMatchObject({
+      enabled: true,
+      intervalMinutes: 10,
+      message: null,
+    });
   });
 });

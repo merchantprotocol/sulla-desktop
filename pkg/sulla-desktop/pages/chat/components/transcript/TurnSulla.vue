@@ -151,10 +151,16 @@ onBeforeUnmount(() => clearTimeout(releaseTimer));
 function onHoverBlock(event: MouseEvent): void {
   const target = event.target as HTMLElement | null;
   if (target?.closest('.block-reply')) return;
-  const block = target?.closest<HTMLElement>(REPLY_BLOCKS);
   const turn = turnEl.value;
-  if (!block || !turn?.contains(block)) {
-    releaseBlock();
+  const body = turn?.querySelector<HTMLElement>('.chat-body');
+  const block = target?.closest<HTMLElement>(REPLY_BLOCKS);
+  if (!block || !turn || !body?.contains(block)) {
+    if (target && !body?.contains(target) && target.closest('button, a')) {
+      holdBlock();
+      hoverBlock.value = null;
+    } else {
+      releaseBlock();
+    }
     return;
   }
   holdBlock();

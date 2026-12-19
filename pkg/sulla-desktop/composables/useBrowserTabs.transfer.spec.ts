@@ -6,9 +6,11 @@ import { adoptTransferredTab, applyTransferAdoption, type BrowserTab, persistAct
 
 // useBrowserTabs registers ipcRenderer listeners at module load. Mock the typed
 // wrapper so the spec never loads the real 'electron' package (binary path only in Node).
+const ipcHandlers = vi.hoisted(() => new Map<string, (...args: any[]) => void>());
+
 vi.mock('@pkg/utils/ipcRenderer', () => ({
   ipcRenderer: {
-    on: vi.fn(),
+    on: vi.fn((channel: string, handler: (...args: any[]) => void) => { ipcHandlers.set(channel, handler); }),
     once: vi.fn(),
     send: vi.fn(),
     sendSync: vi.fn(),
@@ -165,7 +167,7 @@ describe('explicit agent activation routing', () => {
     // risk: asynchronous registry broadcast drops activation of a newly-opened tab
     const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
     const { useBrowserTabs } = await import('./useBrowserTabs');
-    const handler = vi.mocked(ipcRenderer.on).mock.calls.find(([channel]: readonly unknown[]) => channel === 'tabs:request-activation')?.[1] as any;
+    const handler = ipcHandlers.get('tabs:request-activation')!;
     const store = useBrowserTabs();
     let knownAtNavigation = false;
     const navigate = (event: Event) => {

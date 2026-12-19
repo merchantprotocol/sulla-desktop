@@ -82,7 +82,7 @@ class RendererProducerFixture {
   private nextEventId = 0;
 
   constructor(hydrateFrom?: ReturnType<ChatController['serialize']>) {
-    this.controller = new ChatController(hydrateFrom ? { hydrateFrom } : { threadId: 'local-producer-fixture' });
+    this.controller = new ChatController((hydrateFrom ? { hydrateFrom } : { threadId: 'local-producer-fixture' }) as any);
     this.adapter = new PersonaAdapter(this.controller, {}, this.chat as any);
   }
 

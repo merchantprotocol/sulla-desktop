@@ -21,12 +21,10 @@ import {
   createJob,
   failJob,
   findTaskByThread,
-  getBudgetWorkerCount,
   getRunningWorkerCount,
   getJob,
   getTaskAbortSignal,
   markCompletionDelivered,
-  markTaskCompletionDelivered,
   recordTaskCompletionOnce,
   stoppedTaskResult,
   MAX_SUBAGENT_DEPTH,
@@ -36,8 +34,14 @@ import {
 import { agentJobLifecycle } from '../../services/AgentJobLifecycleService';
 import { agentWaitProvider } from '../../services/AgentWaitServices';
 import { AgentWaitRequest } from '../../services/AgentWaitRequest';
+import { QuotaWaitParkingPolicy } from '../../services/QuotaWaitParkingPolicy';
 import { DelegatedTurnSettlementPolicy, MissingContractAfterReminderError } from '../../services/DelegatedTurnSettlementPolicy';
 import { DelegatedFreshTurnRunner } from '../../services/DelegatedFreshTurnRunner';
+import { DelegatedDescendantCounter } from '../../services/DelegatedDescendantCounter';
+import { DelegatedPendingInputProbe } from '../../services/DelegatedPendingInputProbe';
+import { ManagerCompletionInboxReturn } from '../../services/ManagerCompletionInboxReturn';
+import { ResumeLaunchRecovery } from '../../services/ResumeLaunchRecovery';
+import { StalledWorkBlockerReporter } from '../../services/StalledWorkBlockerReporter';
 import { RunnerTaskSettlement } from '../../services/RunnerTaskSettlement';
 import { threadSlug } from './threadSlug';
 import { DEFAULT_AGENT_RUN_LOCATION } from '../../database/models/AgentDefinitionModel';
@@ -52,7 +56,7 @@ import {
 } from '../../database/models/AgentDelegationModel';
 import { saveThreadState } from '../../nodes/ThreadStateStore';
 import { combineAborts } from '../../services/AbortService';
-import { notifyAgentCompletionsReady } from '../../services/AgentCompletionInbox';
+import { hasQueuedAgentCompletions, notifyAgentCompletionsReady, requeueAgentCompletionQuietly, takeAgentCompletions } from '../../services/AgentCompletionInbox';
 import { agentDefinitionService } from '../../services/AgentDefinitionService';
 import { ParkedContainerLifecycle } from '../../services/ParkedContainerLifecycle';
 import { agentExecutionReadiness, executionAbort } from '../../services/AgentExecutionReadiness';
@@ -62,7 +66,6 @@ import { FailedManagerCompletionRerouter } from '../../services/FailedManagerCom
 import { trackHiddenAgentRun } from '../../services/HiddenAgentRuns';
 import { HiddenAgentTaskRunner } from '../../services/HiddenAgentTaskRunner';
 import { budgetPolicyService } from '../../services/BudgetPolicyService';
-import { budgetWorkerAdmission } from '../../services/BudgetWorkerAdmission';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingOutcomePolicy } from '../../services/TurnTiming';
 import { TurnTimingRouteLabel } from '../../services/TurnTimingRouteLabel';
 import { cliPinnedModelId } from '../../languagemodels/ModelTierResolver';
@@ -73,6 +76,8 @@ import { JobLineageRootChatThreadFinder, TabVisibilityResolver, type TabVisibili
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 import { AgentTaskLastStateSnapshot, AgentTaskWorkspaceInspector } from '../../app/Services/AgentTaskOperationalSnapshot';
 import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTerminalErrorFormatter';
+import { ContainerWorkspaceSeedRequest } from '../../services/ContainerWorkspaceSeedRequest';
+import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
@@ -82,6 +87,8 @@ import type { ResultReference } from '../../../shared/agentResults/AgentResultCa
 import type { WorkerModelRoute } from '../../languagemodels/workerModelBindings';
 import type { ModelDecision } from '../../languagemodels/modelPrecedence';
 import type { RoutableAgent } from '../../services/ChatAgentRouting';
+import { ModelOverrideRefusal } from '../../languagemodels/ModelOverrideRefusal';
+import { DelegatedTurnScope } from '../../services/AmbientAgentScope';
 
 export function childAbortForJob(asyncJob: boolean, parentAbort: any, taskAbortSignal?: AbortSignal) {
   return asyncJob ? combineAborts(undefined, taskAbortSignal) : combineAborts(parentAbort, taskAbortSignal);
@@ -118,7 +125,7 @@ interface SpawnTask {
   label?:     string;
   /** Optional legacy task correlation id. */
   projectTaskId?: string;
-  /** Existing worktree to clone into the container job's retained workspace. */
+  /** Clean Git checkout inside the live caller container; never a VM /mnt/worktrees path. */
   workspacePath?: string;
   /** What the child must return. Omit for the default {status, summary, output}. */
   contract?:   unknown;
@@ -235,6 +242,7 @@ export class SpawnAgentWorker extends BaseTool {
     workspaceInspector = new AgentTaskWorkspaceInspector(),
     lastStateSnapshot = new AgentTaskLastStateSnapshot(),
     terminalErrors = new AgentJobTerminalErrorFormatter(),
+    private readonly workspaceSeedRequest = new ContainerWorkspaceSeedRequest(currentAgentContainerRuntime),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
@@ -242,12 +250,26 @@ export class SpawnAgentWorker extends BaseTool {
     this.terminalErrors = terminalErrors;
   }
 
-  private async operationalSnapshot(workspacePath: string | undefined, state: unknown): Promise<{
+  private async operationalSnapshot(workspacePath: string | undefined, state: unknown, containerWorkspace = false): Promise<{
     branch?: string;
     lastState: ReturnType<AgentTaskLastStateSnapshot['capture']>;
   }> {
-    const branch = await this.workspaceInspector.branch(workspacePath);
+    const branch = containerWorkspace ? undefined : await this.workspaceInspector.branch(workspacePath);
     return { ...(branch ? { branch } : {}), lastState: this.lastStateSnapshot.capture(state) };
+  }
+
+  private async appendQuotaWaitNotice(state: any, policy: QuotaWaitParkingPolicy,
+    context: import('../../services/QuotaWaitParkingPolicy').QuotaWaitContext, stillWaiting: boolean): Promise<void> {
+    const previous = state.metadata.quotaWaitNotice as { episode?: string } | undefined;
+    const episode = policy.noticeEpisode(context, previous?.episode);
+    const text = policy.statusText(context, stillWaiting);
+    if (!context.quiet) state.metadata.quotaWaitNotice = { episode, at: Date.now() };
+    state.metadata.agent = { ...(state.metadata.agent ?? {}), status: 'blocked', blocker_reason: context.statusText };
+    state.metadata.waitingForUser = false;
+    if (!context.quiet && (stillWaiting || previous?.episode !== episode)) {
+      state.messages.push({ role: 'assistant', content: text, metadata: { nodeId: 'agent', kind: 'quota_wait', timestamp: Date.now() } });
+      await saveThreadState(state);
+    }
   }
 
   private assertDeduplicatedEffort(tasks: SpawnTask[], existing: AgentJobTask[]): void {
@@ -434,8 +456,8 @@ export class SpawnAgentWorker extends BaseTool {
         if (precedence.step === 'override') {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const requested = precedence.requested!;
-          try { await modelRouter.resolve('agents', precedence.choice); } catch {
-            throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+          try { await modelRouter.resolve('agents', precedence.choice); } catch (error) {
+            throw new ModelOverrideRefusal(requested, error);
           }
           tasks[i].provider = requested.provider;
           tasks[i].model = requested.model;
@@ -490,15 +512,33 @@ export class SpawnAgentWorker extends BaseTool {
         tabLaunchEnabled:  this.allowVisibleTabs,
         callerThreadId:    parentThreadId,
       });
+      if (tasks[i].workspacePath && decision.visibility === 'tab') {
+        const reason = 'workspacePath seeding is unsupported for visible agent tabs; use a hidden container task.';
+        await this.rejectTasks([tasks[i]], reason);
+        return { successBoolean: false, responseString: `Task at index ${ i }: ${ reason }` };
+      }
       plans.push({ decision, routable });
 
       // A downgraded tab runs hidden, so it still needs a real agent selector.
-      if (decision.visibility === 'hidden' && selector && !await agentDefinitionService.findBySlug(selector)) {
+      const definition = decision.visibility === 'hidden' && selector ? await agentDefinitionService.findBySlug(selector) : undefined;
+      if (decision.visibility === 'hidden' && selector && !definition) {
         await this.rejectTasks([tasks[i]], `unknown agent "${ selector }"`);
         return {
           successBoolean: false,
           responseString: `Task at index ${ i } references agent "${ selector }" but no enabled agent definition exists. Use a valid agentId (or omit it to use the default agent).`,
         };
+      }
+
+      // "" and null mean "no seed", exactly like an omitted field.
+      if (this.workspaceSeedRequest.omitted(tasks[i].workspacePath)) delete tasks[i].workspacePath;
+      // Refuse an unusable container seed before any worker container is created.
+      if (tasks[i].workspacePath !== undefined &&
+        effectiveAgentRunLocation(String(tasks[i].runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION)) === 'container') {
+        const seedProblem = this.workspaceSeedRequest.problem(tasks[i].workspacePath);
+        if (seedProblem) {
+          await this.rejectTasks([tasks[i]], seedProblem);
+          return { successBoolean: false, responseString: `Task at index ${ i }: ${ seedProblem }` };
+        }
       }
     }
 
@@ -533,15 +573,14 @@ export class SpawnAgentWorker extends BaseTool {
     }
 
     if (hiddenTasks.length === 0) {
-      const policy = await budgetPolicyService.read();
-      const running = await getBudgetWorkerCount();
+      const running = await getRunningWorkerCount();
       return this.withTaskVisibility(this.response({
           mode:          'tab',
           jobId:         tabs[0].jobId,
           contractId:    tabs[0].contractId,
           childThreadId: tabs[0].childThreadId,
           tabs,
-          budget: { allowance: policy?.machine?.max_concurrent_workers ?? null, running, queued: budgetWorkerAdmission.queued, providerPace: null },
+          agents: { running },
           message:       `${ tabs.length } agent tab(s) opened. Each stays open until its agent returns its contract; the result wakes this graph. Your <subagent_directory> shows their progress every turn.`,
       }), decisions);
     }
@@ -705,7 +744,12 @@ export class SpawnAgentWorker extends BaseTool {
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
     const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
-    const workspaceBranches = await Promise.all(tasks.map(task => this.workspaceInspector.branch(task.workspacePath)));
+    const workspaceBranches = await Promise.all(tasks.map(async task => {
+      const selector = taskAgentSelector(task);
+      const definition = selector ? await agentDefinitionService.findBySlug(selector) : null;
+      const location = effectiveAgentRunLocation(String(task.runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION));
+      return location === 'container' ? undefined : this.workspaceInspector.branch(task.workspacePath);
+    }));
     const jobTasks: AgentJobTask[] = tasks.map((task, index) => {
       const agentId = taskAgentSelector(task) || parentChannel;
       return {
@@ -784,6 +828,7 @@ export class SpawnAgentWorker extends BaseTool {
 
       let subStateRef: any;
       let containerLifecycle: ParkedContainerLifecycle | undefined;
+      let runLocation: 'vm' | 'container' = 'container';
       let taskResult: AgentJobResult | undefined;
       const returnedTask = async() => {
         if (!activityJobId) return undefined;
@@ -796,6 +841,17 @@ export class SpawnAgentWorker extends BaseTool {
       // Set only once this runner registered with sleep prevention, so a runner that throws
       // earlier never decrements another live runner's count in the finally below.
       let runnerRegistered = false;
+      // This runner is the only turn owner for its thread from before its
+      // first turn until its loop has fully ended, across every park and the
+      // container stop/start around it. Wake producers that see the claim
+      // inject + wake() instead of dispatching a second (dormant) turn.
+      agentJobLifecycle.claimRunner(threadId);
+      let runnerClaimed = true;
+      const releaseRunnerClaim = () => {
+        if (!runnerClaimed) return;
+        runnerClaimed = false;
+        agentJobLifecycle.releaseRunner(threadId);
+      };
       try {
         const { graph, state: subState } = await GraphRegistry.getOrCreateAgentGraph(
           agentConfigChannel,
@@ -839,8 +895,8 @@ export class SpawnAgentWorker extends BaseTool {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const precedence = resolveLaunchModelPrecedence({ override: { provider: task.provider, model: task.model, effort: task.effort } });
           const requested = precedence.requested!;
-          await modelRouter.resolve('agents', precedence.choice).catch(() => {
-            throw new Error(`Requested model ${ requested.provider }/${ requested.model } is not available (not connected or unknown); refusing to run a different model.`);
+          await modelRouter.resolve('agents', precedence.choice).catch(error => {
+            throw new ModelOverrideRefusal(requested, error);
           });
         }
 
@@ -868,6 +924,13 @@ export class SpawnAgentWorker extends BaseTool {
         subState.metadata.productOwnerWorkflowStep = task.workflowStep;
         subState.metadata.delegatedJobId = activityJobId;
         subState.metadata.delegatedTaskIndex = index;
+        // Any later turn on this hidden thread (dispatched, dormant or after a
+        // restart) must use the runner's workspace key, so the launch gate
+        // serializes it with the runner and it finds the same workspace (G4).
+        if (activityJobId) {
+          const { delegatedThreadPersistenceKey } = await import('../../services/DelegatedContainerKey');
+          subState.metadata.containerPersistenceKey = delegatedThreadPersistenceKey(threadId);
+        }
         subState.metadata.delegatedGeneration = input.generation ?? 1;
         subState.metadata.managerAgentId = parentAgentId || parentChannel;
         subState.metadata.managerThreadId = parentThreadId;
@@ -911,7 +974,9 @@ export class SpawnAgentWorker extends BaseTool {
           if (!active.includes(threadId)) active.push(threadId);
         }
 
-        const runLocation = effectiveAgentRunLocation(String(subState.metadata.agent?.runLocation ?? DEFAULT_AGENT_RUN_LOCATION));
+        runLocation = effectiveAgentRunLocation(String(subState.metadata.agent?.runLocation ?? DEFAULT_AGENT_RUN_LOCATION)) === 'vm'
+          ? 'vm'
+          : 'container';
         if (runLocation === 'container') {
           const { modelRouter } = await import('../../languagemodels/modelRouter');
           const { effectiveModelChoice } = await import('../../languagemodels/threadModelChoice');
@@ -921,38 +986,90 @@ export class SpawnAgentWorker extends BaseTool {
           if (!activityJobId) throw new Error('Container agents require a durable job identity');
           const promptMessage = subState.messages[subState.messages.length - 1];
           if (typeof promptMessage?.content === 'string') {
-            promptMessage.content += '\n\n[Container workspace] Agent-local file, shell, and Git work runs in the bounded job workspace shown by pwd. The workspace survives container exit; the container itself is removed when this job ends.';
+            promptMessage.content += '\n\n[Container workspace] Agent-local file, shell, and Git work runs in this container. Save important work to Sulla Files or a pushed GitHub branch; local workspace and provider homes may be removed with the container.';
           }
           const { createAgentContainerLifecycle } = await import('../../services/AgentContainerLauncher');
           const { delegatedThreadPersistenceKey } = await import('../../services/DelegatedContainerKey');
-          const createLifecycle = () => createAgentContainerLifecycle({
-            kind: 'delegated',
-            jobId: activityJobId!,
-            taskIndex: index,
-            provider,
-            model:          routed?.model || subState.metadata.agent?.model,
-            providerCliSnapshot: input.task.providerCliSnapshot,
-            workspacePath:  task.workspacePath,
-            state: subState,
-            signal: combined?.signal ?? taskAbortSignal,
-            // A scheduled wait may exceed the container idle limit. Recreated
-            // runtimes must resume the same workspace and provider home.
-            persistenceKey: delegatedThreadPersistenceKey(threadId),
-          });
+          let lifecycleCreated = false;
+          const createLifecycle = () => {
+            const recoverExistingWorkspace = lifecycleCreated;
+            lifecycleCreated = true;
+            return createAgentContainerLifecycle({
+              kind: 'delegated',
+              jobId: activityJobId!,
+              taskIndex: index,
+              provider,
+              model:          routed?.model || subState.metadata.agent?.model,
+              providerCliSnapshot: input.task.providerCliSnapshot,
+              workspacePath:  task.workspacePath,
+              state: subState,
+              signal: combined?.signal ?? taskAbortSignal,
+              // A scheduled wait may exceed the container idle limit. Resume
+              // the exact retained container when it still exists; the first
+              // launch of each task starts fresh. A container removed while
+              // idle is never restored: the wake starts fresh and recovers
+              // only from Files or the pushed Git branch.
+              recoverExistingWorkspace,
+              // This runner owns the task: a matching container still running
+              // on resume is a stray duplicate, evicted rather than fatal.
+              evictDuplicateOnResume: recoverExistingWorkspace,
+              persistenceKey: delegatedThreadPersistenceKey(threadId),
+            });
+          };
           containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
         }
 
+        const quotaWaitPolicy = new QuotaWaitParkingPolicy();
         // Execute and settle every delegated turn through one policy loop.
         // The loop is intentionally re-entered after every wake/reminder so a
         // worker can schedule any number of waits on the same thread.
         const executeGraph = async() => {
           if (agentExecutionReadiness.active) await agentExecutionReadiness.wait(combined?.signal ?? taskAbortSignal);
-          const result = containerLifecycle ? await containerLifecycle.execute(() => graph.execute(subState)) : await graph.execute(subState);
-          if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result));
+          const quotaWait = (subState.metadata as any).quotaWait
+            ? await quotaWaitPolicy.checkRecordedWait(subState)
+            : undefined;
+          if (quotaWait) {
+            await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, quotaWait, Boolean((subState.metadata as any).quotaWaitNotice));
+            return subState;
+          }
+          // VM jobs must not inherit the spawner's container scope; container jobs enter their own.
+          const result = await new DelegatedTurnScope(containerLifecycle).run(() => graph.execute(subState));
+          if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result, runLocation === 'container'));
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           return result;
         };
         const failedManagerCompletionRerouter = new FailedManagerCompletionRerouter();
+        const descendantCounter = new DelegatedDescendantCounter(() => agentJobProvider.states.refreshLive());
+        const ownInboxChannel = String(subState.metadata.wsChannel || agentConfigChannel);
+        const pendingInput = new DelegatedPendingInputProbe(subState, { port: { hasQueued: hasQueuedAgentCompletions }, channel: ownInboxChannel, threadId });
+        const hasUnreadInput = () => pendingInput.hasUnreadInput();
+        const ownInbox = new ManagerCompletionInboxReturn(
+          { take: takeAgentCompletions, requeueQuietly: requeueAgentCompletionQuietly },
+          ownInboxChannel, threadId);
+        const stalledWorkBlockers = new StalledWorkBlockerReporter();
+        const resumeRecovery = new ResumeLaunchRecovery({
+          park:        (jobId, taskIndex, request) => agentWaitProvider.parking.park(jobId, taskIndex, request),
+          pendingWait: (jobId, taskIndex) => agentWaitProvider.repository.pending(jobId, taskIndex),
+          restoreWait: wait => agentWaitProvider.parking.restore({ ...wait, state: 'scheduled' }),
+          waitForWake: (wakeThreadId, signal) => agentJobLifecycle.waitForWake(wakeThreadId, signal, hasUnreadInput),
+          // The runner loop's own post-wake checks: shutdown/sleep hands the task
+          // to restart recovery, a returned task stops the loop.
+          afterWake:   async() => {
+            if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
+            return !(combined?.signal ?? taskAbortSignal)?.aborted && !await returnedTask();
+          },
+          resume:      (jobId, taskIndex) => agentJobLifecycle.resume(jobId, taskIndex),
+          cancelWait:  (jobId, taskIndex, waitId) => agentWaitProvider.cancel(jobId, taskIndex, waitId),
+          openWork:    workThreadId => descendantCounter.openDescendantsForThread(workThreadId),
+          raiseBlocker: (blockedThreadId, summary, blocker) => stalledWorkBlockers.raise(blockedThreadId, summary, blocker),
+          warn:        message => Logging.background.warn(message),
+        });
+        const resumeTarget = { jobId: activityJobId!, taskIndex: index, threadId, signal: combined?.signal ?? taskAbortSignal };
+        // Every turn start consumes wakes latched before it (G6).
+        const beginRunnerTurn = () => {
+          subState.metadata.delegatedRunActive = true;
+          agentJobLifecycle.beginRunnerTurn(threadId);
+        };
         const freshTurnRunner = new DelegatedFreshTurnRunner({
           jobId:                  activityJobId,
           taskIndex:              index,
@@ -967,11 +1084,20 @@ export class SpawnAgentWorker extends BaseTool {
           pendingWait:            (jobId, taskIndex) => agentWaitProvider.repository.pending(jobId, taskIndex),
           updateJobTask,
           endWakeTurn:            (jobId, taskIndex) => agentJobLifecycle.endWakeTurn(jobId, taskIndex),
-          waitForWake:            (wakeThreadId, signal) => agentJobLifecycle.waitForWake(wakeThreadId, signal),
+          waitForWake:            (wakeThreadId, signal) => agentJobLifecycle.waitForWake(wakeThreadId, signal, hasUnreadInput),
           resume:                 (jobId, taskIndex) => agentJobLifecycle.resume(jobId, taskIndex),
           rerouteCompletions:     (manager, taskIndex, reason, entries) => failedManagerCompletionRerouter.route(manager, taskIndex, reason, entries),
+          // Durable delivery mark AND the inbox claim ack (acknowledgedKeys), so a
+          // consumed result is never replayed to this manager.
           acknowledgeCompletions: entries => Promise.all(entries.map(entry =>
-            markTaskCompletionDelivered(entry.jobId, entry.taskIndex))),
+            agentJobProvider.completionAcknowledgements.acknowledge(entry))),
+          openDescendants:        descendantThreadId => descendantCounter.openDescendantsForThread(descendantThreadId),
+          scheduleRetryWake:      (jobId, taskIndex, seconds, reason) => agentWaitProvider.parking.park(jobId, taskIndex, AgentWaitRequest.create(seconds, reason)),
+          cancelRetryWake:        (jobId, taskIndex, waitId) => agentWaitProvider.cancel(jobId, taskIndex, waitId),
+          raiseBlocker:           (blockedThreadId, summary, blocker) => stalledWorkBlockers.raise(blockedThreadId, summary, blocker),
+          warn:                   message => Logging.background.warn(message),
+          returnCompletions:      entries => ownInbox.giveBack(entries),
+          reclaimCompletions:     entries => ownInbox.reclaim(entries),
         });
         const runFreshTurn = (currentState: any) => freshTurnRunner.run(currentState);
 
@@ -989,11 +1115,50 @@ export class SpawnAgentWorker extends BaseTool {
           // missing-contract failure.
           const taskStillParked = (await getJob(activityJobId))?.tasks[index]?.status === 'parked';
           const turnOutcome = extractAgentTurnOutcome(finalState, task.prompt);
+          const hadQuotaWait = Boolean((subState.metadata as any).quotaWait);
+          const quotaWait = hadQuotaWait ? await quotaWaitPolicy.checkRecordedWait(subState) : undefined;
+          if (!returned && hadQuotaWait && !quotaWait) {
+            // A reset may pass between the refusal and settlement. Clear the
+            // stale blocker and make one ordinary run instead of completing a
+            // task as blocked.
+            const turn = await runFreshTurn(finalState);
+            finalState = turn.finalState;
+            returned = turn.returned;
+            continue;
+          }
           const settlement = settlementPolicy.decide({
             returned: Boolean(returned), openChildren, pendingWait: Boolean(pendingWait) || taskStillParked, reminderSent,
-            autoParkCount, finalText: turnOutcome.text, schemaContract: Boolean(contract.schema),
+            quotaWait: Boolean(quotaWait), autoParkCount, finalText: turnOutcome.text, schemaContract: Boolean(contract.schema),
           });
           if (settlement === 'terminal' || settlement === 'fail') break;
+
+          if (settlement === 'quota_park' && quotaWait) {
+            await agentWaitProvider.parking.park(activityJobId, index, quotaWaitPolicy.waitRequest(quotaWait));
+            subState.metadata.delegatedRunActive = false;
+            // Waiter first, then stop the container: a wake during the stop is
+            // latched/released here instead of starting a second copy.
+            await agentJobLifecycle.parkAndWaitForWake(threadId, async() => { await containerLifecycle?.park() }, combined?.signal ?? taskAbortSignal, hasUnreadInput);
+            if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
+            if (taskAbortSignal?.aborted) break;
+            returned = await returnedTask();
+            if (returned) continue;
+            await agentJobLifecycle.resume(activityJobId, index);
+            await agentWaitProvider.cancel(activityJobId, index);
+            const stillBlocked = await quotaWaitPolicy.checkRecordedWait(subState);
+            if (stillBlocked) {
+              // This wake may carry a message for the parked task. Persist the
+              // explanation now because the next loop iteration re-parks
+              // directly and never calls executeGraph.
+              await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, stillBlocked, true);
+              continue;
+            }
+            if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) { returned = await returnedTask(); break; }
+            beginRunnerTurn();
+            const turn = await runFreshTurn(finalState);
+            finalState = turn.finalState;
+            returned = turn.returned;
+            continue;
+          }
 
           if (settlement === 'remind') {
             DeferredStallInput.appendActionable(subState, { role: 'user', content: CONTRACT_REMINDER, metadata: { source: 'contract_reminder' } });
@@ -1009,8 +1174,9 @@ export class SpawnAgentWorker extends BaseTool {
             const reason = 'ended turn without returning; auto-parked';
             await agentWaitProvider.parking.park(activityJobId, index, AgentWaitRequest.create(300, reason));
             subState.metadata.delegatedRunActive = false;
-            await containerLifecycle?.park();
-            await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
+            // Waiter first, then stop the container: a wake during the stop is
+            // latched/released here instead of starting a second copy.
+            await agentJobLifecycle.parkAndWaitForWake(threadId, async() => { await containerLifecycle?.park() }, combined?.signal ?? taskAbortSignal, hasUnreadInput);
             if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
             if (taskAbortSignal?.aborted) break;
             await agentJobLifecycle.resume(activityJobId, index);
@@ -1019,8 +1185,8 @@ export class SpawnAgentWorker extends BaseTool {
               finalState = { ...finalState, messages: [...(finalState.messages ?? []), { role: 'assistant', content: 'ended turn 3 times without returning' }] };
               break;
             }
-            await containerLifecycle?.resume();
-            subState.metadata.delegatedRunActive = true;
+            if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) { returned = await returnedTask(); break; }
+            beginRunnerTurn();
             DeferredStallInput.appendActionable(subState, { role: 'user', content: 'You ended your turn without return_result. Continue your task; call return_result when done or agents/wait to wait.', metadata: { source: 'auto_park_resume' } });
             const turn = await runFreshTurn(finalState);
             finalState = turn.finalState;
@@ -1032,15 +1198,19 @@ export class SpawnAgentWorker extends BaseTool {
           // parkWhenWaiting(), including its own fresh open-child check.
           if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index, threadId)) continue;
           subState.metadata.delegatedRunActive = false;
-          if (settlement === 'wait_park') await containerLifecycle?.park();
-          await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
+          // Child and decision/timer parks both stop the container (C2): deps reclaimed, removed after 24 h idle.
+          // The waiter is registered before the stop so a wake during it is never routed as dormant.
+          await agentJobLifecycle.parkAndWaitForWake(threadId, async() => { await containerLifecycle?.parkFor(settlement) }, combined?.signal ?? taskAbortSignal, hasUnreadInput);
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           if (taskAbortSignal?.aborted) break;
           returned = await returnedTask();
           if (returned) continue;
           await agentJobLifecycle.resume(activityJobId, index);
-          if (settlement === 'wait_park') await containerLifecycle?.resume();
-          subState.metadata.delegatedRunActive = true;
+          // A retryable launch refusal (duplicate still stopping, vault locked,
+          // tools starting) re-parks and retries; it never fails a manager
+          // that still has live children (G1).
+          if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resumeFor(settlement) })) { returned = await returnedTask(); break; }
+          beginRunnerTurn();
           const turn = await runFreshTurn(finalState);
           finalState = turn.finalState;
           returned = turn.returned;
@@ -1072,7 +1242,7 @@ export class SpawnAgentWorker extends BaseTool {
         });
         if (activityJobId) {
           await updateJobTask(activityJobId, index, {
-            status: taskResult.status, threadId, finishedAt: Date.now(), ...await this.operationalSnapshot(task.workspacePath, finalState),
+            status: taskResult.status, threadId, finishedAt: Date.now(), ...await this.operationalSnapshot(task.workspacePath, finalState, runLocation === 'container'),
           });
           await emitSubAgentExchange(parentChannel, parentThreadId, {
             direction: 'from_agent',
@@ -1098,7 +1268,7 @@ export class SpawnAgentWorker extends BaseTool {
           if (activityJobId) {
             await updateJobTask(activityJobId, index, {
               status: taskResult.status, threadId, finishedAt: Date.now(),
-              ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef) : {}),
+              ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef, runLocation === 'container') : {}),
             });
           }
           return taskResult;
@@ -1119,7 +1289,7 @@ export class SpawnAgentWorker extends BaseTool {
         if (activityJobId) {
           await updateJobTask(activityJobId, index, {
             status: stopped ? 'stopped' : 'error', threadId, finishedAt: Date.now(),
-            ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef) : {}),
+            ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef, runLocation === 'container') : {}),
           });
           await emitSubAgentExchange(parentChannel, parentThreadId, {
             direction: 'from_agent',
@@ -1154,6 +1324,10 @@ export class SpawnAgentWorker extends BaseTool {
             }
           }
         } finally {
+          // First, so nothing below can skip it: the loop has ended and the
+          // container is closed, so later input (including the completions
+          // re-notified below) must take the ordinary dormant-wake path.
+          releaseRunnerClaim();
           taskAbortSignal?.removeEventListener('abort', cancelScheduledWait);
           if (activityJobId && !agentExecutionReadiness.draining && !subStateRef?.metadata?.runtimeInterrupted) await agentWaitProvider.cancel(activityJobId, index).catch(() => {});
           if (subStateRef?.metadata) {
@@ -1189,7 +1363,6 @@ export class SpawnAgentWorker extends BaseTool {
       const timingRoute = new TurnTimingRouteLabel(cliPinnedModelId).route(task.provider || selectedRoute?.provider, task.model || selectedRoute?.model || null);
       const threadId = `spawn-agent-${ threadSlug(label) }-${ Date.now() }-${ index }`;
       const timingClock = new SystemTurnTimingClock();
-      const acceptedAtClockMs = timingClock.now();
       const startedAtMs = timingClock.epochNow();
       const turnTiming = new TurnTiming({
         clock: timingClock,
@@ -1205,25 +1378,12 @@ export class SpawnAgentWorker extends BaseTool {
       });
       let outcome: 'ok' | 'error' | 'aborted' = 'error';
       try {
-        const result = await budgetWorkerAdmission.run(async() => {
-          const policy = await budgetPolicyService.read();
-          const liveRunning = await getBudgetWorkerCount();
-          return {
-            allowance: policy?.machine?.max_concurrent_workers ?? null,
-            // Running tasks held by this gate have reserved a slot but may not
-            // yet have persisted status=running. Don't count them twice.
-            running: Math.max(0, liveRunning - budgetWorkerAdmission.running),
-          };
-        }, () => {
-          turnTiming.setQueueWaitMs(timingClock.now() - acceptedAtClockMs);
-          const taskRun = {
-            task: jobTasks[index],
-            taskIndex: index,
-            threadId,
-            generation: jobTasks[index].generation ?? 1,
-            turnTiming,
-          };
-          return taskRunner.run(taskRun);
+        const result = await taskRunner.run({
+          task: jobTasks[index],
+          taskIndex: index,
+          threadId,
+          generation: jobTasks[index].generation ?? 1,
+          turnTiming,
         });
         outcome = TurnTimingOutcomePolicy.forDelegatedResult(result.status);
         return result;
@@ -1256,8 +1416,6 @@ export class SpawnAgentWorker extends BaseTool {
       if (activityJobId && !await this.runnerSettlement.settle(activityJobId, index, result)) {
         console.log(`[spawn_agent] Task ${ activityJobId }#${ index } was already settled and delivered; skipping the runner's delivery`);
       }
-      // Completion anywhere can release a slot for this FIFO queue.
-      await budgetWorkerAdmission.slotMayHaveFreed();
       return result;
     };
 
@@ -1324,7 +1482,8 @@ export class SpawnAgentWorker extends BaseTool {
         jobId:     job.jobId,
         taskCount: tasks.length,
         parallel,
-        budget: { allowance: policy?.machine?.max_concurrent_workers ?? null, running, queued: budgetWorkerAdmission.queued, providerPace: providerPaces.length === 1 ? providerPaces[0].pace : providerPaces },
+        agents: { running },
+        providerPace: providerPaces.length === 1 ? providerPaces[0].pace : providerPaces,
         ...(warnings.length ? { warning: warnings.join(' ') } : {}),
         message:   `${ tasks.length } sub-agent(s) launched in the background. Results will wake this graph when they finish (check_agent_jobs is the fallback/history read).`,
       };
@@ -1363,7 +1522,7 @@ export class SpawnAgentWorker extends BaseTool {
 
     const allSuccess = results.every(r => r.status === 'completed');
     const policy = await budgetPolicyService.read();
-    const running = await getBudgetWorkerCount();
+    const running = await getRunningWorkerCount();
     const providerPaces = await Promise.all(tasks.map(async task => {
       const definition = taskAgentSelector(task) ? await agentDefinitionService.findBySlug(taskAgentSelector(task)!) : null;
       const provider = task.provider?.trim() || definition?.provider || undefined;
@@ -1376,7 +1535,8 @@ export class SpawnAgentWorker extends BaseTool {
 
     return this.response({
       mode: 'sync', jobId: syncJob.jobId, taskCount: tasks.length, parallel,
-      budget: { allowance: policy?.machine?.max_concurrent_workers ?? null, running, queued: budgetWorkerAdmission.queued, providerPace: providerPaces.length === 1 ? providerPaces[0].pace : providerPaces },
+      agents: { running },
+      providerPace: providerPaces.length === 1 ? providerPaces[0].pace : providerPaces,
       results,
       message: tasks.length === 1
         ? results[0].output

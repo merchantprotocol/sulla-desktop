@@ -137,7 +137,7 @@ provision:
   - mode: system
     script: |
       curl -fsSL https://raw.githubusercontent.com/anthropics/claude-code/main/install.sh | sh
-      npm install -g @anthropic-ai/claude-code
+      npm install -g @anthropic-ai/claude-code@2.1.347
 ```
 
 **Project Mount Manager UI:**

@@ -11,7 +11,16 @@ import type { BaseThreadState } from './Graph';
 export async function saveThreadState(state: BaseThreadState): Promise<void> {
   // Process-local abort callbacks and run ownership cannot survive a restart.
   const metadata = { ...state.metadata, options: { ...state.metadata.options, abort: undefined } };
-  return threadStateProvider.repository.save({ ...state, messages: DeferredStallInput.persistentMessages(state.messages), metadata: Object.assign(metadata, { delegatedRunActive: false, runtimeRunnerActive: false, runtimeInterrupted: false }) });
+  const messages = DeferredStallInput.persistentMessages(state.messages).map(message => {
+    const messageMetadata = message.metadata as Record<string, any> | undefined;
+    if (messageMetadata?.steerPending !== true || !Array.isArray(messageMetadata.parentInputWait)) return message;
+    // The durable queue row is the retry source; never serialize a runtime-only pending steer/callback.
+    const persistedMetadata = { ...messageMetadata };
+    delete persistedMetadata.steerPending;
+    delete persistedMetadata.parentInputWait;
+    return { ...message, metadata: persistedMetadata };
+  });
+  return threadStateProvider.repository.save({ ...state, messages, metadata: Object.assign(metadata, { delegatedRunActive: false, runtimeRunnerActive: false, runtimeInterrupted: false }) });
 }
 
 export async function loadThreadState(threadId: string): Promise<BaseThreadState | null> {

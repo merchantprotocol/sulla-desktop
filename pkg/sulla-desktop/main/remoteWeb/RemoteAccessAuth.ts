@@ -1,0 +1,467 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import crypto from 'node:crypto';
+
+import type { PairedDeviceSummary, RemoteAccessConfig } from '@pkg/shared/remoteAccess';
+
+export const REMOTE_SESSION_COOKIE = 'sulla_remote_session';
+export const DEFAULT_REMOTE_LOCAL_PORT = 6125;
+export const DEFAULT_REMOTE_HTTPS_PORT = 8443;
+/** A pairing code is single-use and only valid for this long after it was minted. */
+export const PAIRING_TOKEN_TTL_MS = 10 * 60 * 1000;
+
+export interface RemoteSessionRecord {
+  sessionId:      string;
+  secretHash:     string;
+  deviceName:     string;
+  tailscaleLogin: string | null;
+  createdAt:      string;
+  lastSeenAt:     string;
+}
+
+export interface RemoteAuthState {
+  config:           RemoteAccessConfig;
+  pairingToken:     string;
+  /** ISO time the current pairing token was minted; tokens expire PAIRING_TOKEN_TTL_MS later. */
+  pairingIssuedAt?: string | null;
+  sessions:         RemoteSessionRecord[];
+}
+
+export interface ActivePairing {
+  token:     string;
+  issuedAt:  string;
+  expiresAt: string;
+}
+
+export interface HostOriginOptions {
+  /** Reject the request when no Origin header is present (WS upgrades and state-changing API calls). */
+  requireOrigin?: boolean;
+}
+
+export interface RemoteAuthStorage {
+  load(): Promise<Partial<RemoteAuthState> | null>;
+  save(state: RemoteAuthState): Promise<void>;
+}
+
+export interface AuthVerificationResult {
+  ok:             boolean;
+  session?:       PairedDeviceSummary;
+  tailscaleLogin: string | null;
+  reason?:        string;
+}
+
+const DEFAULT_CONFIG: RemoteAccessConfig = {
+  enabled:               false,
+  httpsPort:             DEFAULT_REMOTE_HTTPS_PORT,
+  localPort:             DEFAULT_REMOTE_LOCAL_PORT,
+  requireTailscaleLogin: true,
+  allowedLogins:         [],
+  defaultAgentId:        'sulla-desktop',
+};
+
+/**
+ * Owns pairing tokens, HttpOnly device sessions, Tailscale-User-Login locking,
+ * and Host/Origin checks against DNS rebinding and cross-site WebSocket hijacking.
+ *
+ * Pairing codes are one-time and short-lived: each successful pair rotates the
+ * code, and a code older than PAIRING_TOKEN_TTL_MS is rejected.
+ */
+export class RemoteAccessAuth {
+  private state: RemoteAuthState = {
+    config:          { ...DEFAULT_CONFIG },
+    pairingToken:    '',
+    pairingIssuedAt: null,
+    sessions:        [],
+  };
+  private initialized = false;
+  private readonly pairedListeners = new Set<(session: PairedDeviceSummary) => void>();
+  private ownerTailscaleLogin: string | null = null;
+  private allowedDnsName: string | null = null;
+
+  constructor(
+    private readonly storage: RemoteAuthStorage,
+    private readonly now: () => Date = () => new Date(),
+  ) {}
+
+  async initialize(): Promise<void> {
+    if (this.initialized) return;
+    const loaded = await this.storage.load();
+    const config: RemoteAccessConfig = {
+      ...DEFAULT_CONFIG,
+      ...(loaded?.config ?? {}),
+      httpsPort:     this.sanitizePort(loaded?.config?.httpsPort, DEFAULT_REMOTE_HTTPS_PORT),
+      localPort:     this.sanitizePort(loaded?.config?.localPort, DEFAULT_REMOTE_LOCAL_PORT),
+      allowedLogins: Array.isArray(loaded?.config?.allowedLogins)
+        ? loaded!.config!.allowedLogins.map(v => String(v).trim().toLowerCase()).filter(Boolean)
+        : [],
+    };
+    const sessions = Array.isArray(loaded?.sessions) ? loaded!.sessions : [];
+
+    // Never carry a pairing code across restarts: older builds stored a permanent,
+    // reusable code. Mint a fresh, never-displayed one; it expires on its own.
+    this.state = {
+      config,
+      pairingToken:    this.generateToken(24),
+      pairingIssuedAt: this.now().toISOString(),
+      sessions,
+    };
+    this.initialized = true;
+    await this.persist();
+  }
+
+  setTailscaleContext(dnsName: string | null, ownerLogin: string | null): void {
+    this.allowedDnsName = dnsName ? dnsName.trim().toLowerCase().replace(/\.$/, '') : null;
+    this.ownerTailscaleLogin = ownerLogin ? ownerLogin.trim().toLowerCase() : null;
+  }
+
+  getConfig(): RemoteAccessConfig {
+    return { ...this.state.config, allowedLogins: [...this.state.config.allowedLogins] };
+  }
+
+  getPairingToken(): string {
+    return this.state.pairingToken;
+  }
+
+  /** The current pairing code and its expiry, or null when it has expired. */
+  getActivePairing(): ActivePairing | null {
+    const issuedAt = this.state.pairingIssuedAt;
+    if (!this.state.pairingToken || !issuedAt) return null;
+    const issuedMs = Date.parse(issuedAt);
+    if (!Number.isFinite(issuedMs)) return null;
+    const expiresMs = issuedMs + PAIRING_TOKEN_TTL_MS;
+    if (this.now().getTime() >= expiresMs) return null;
+    return { token: this.state.pairingToken, issuedAt, expiresAt: new Date(expiresMs).toISOString() };
+  }
+
+  /** Subscribe to successful pairings (used to surface a desktop notification). */
+  onDevicePaired(listener: (session: PairedDeviceSummary) => void): () => void {
+    this.pairedListeners.add(listener);
+    return () => { this.pairedListeners.delete(listener); };
+  }
+
+  listSessions(): PairedDeviceSummary[] {
+    return this.state.sessions.map(({ sessionId, deviceName, tailscaleLogin, createdAt, lastSeenAt }) => ({
+      sessionId,
+      deviceName,
+      tailscaleLogin,
+      createdAt,
+      lastSeenAt,
+    }));
+  }
+
+  async updateConfig(patch: Partial<RemoteAccessConfig>): Promise<RemoteAccessConfig> {
+    const next: RemoteAccessConfig = {
+      ...this.state.config,
+      ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+      ...(patch.httpsPort !== undefined ? { httpsPort: this.sanitizePort(patch.httpsPort, this.state.config.httpsPort) } : {}),
+      ...(patch.localPort !== undefined ? { localPort: this.sanitizePort(patch.localPort, this.state.config.localPort) } : {}),
+      ...(typeof patch.requireTailscaleLogin === 'boolean' ? { requireTailscaleLogin: patch.requireTailscaleLogin } : {}),
+      ...(Array.isArray(patch.allowedLogins)
+        ? { allowedLogins: [...new Set(patch.allowedLogins.map(v => String(v).trim().toLowerCase()).filter(Boolean))] }
+        : {}),
+      ...(typeof patch.defaultAgentId === 'string' && patch.defaultAgentId.trim()
+        ? { defaultAgentId: patch.defaultAgentId.trim().slice(0, 100) }
+        : {}),
+    };
+    this.state.config = next;
+    await this.persist();
+    return this.getConfig();
+  }
+
+  async rotatePairingToken(): Promise<string> {
+    this.mintPairingToken();
+    await this.persist();
+    return this.state.pairingToken;
+  }
+
+  /** Mint a fresh pairing code for an explicit 'Pair a device' action. */
+  async startPairing(): Promise<ActivePairing> {
+    await this.rotatePairingToken();
+    return this.getActivePairing()!;
+  }
+
+  async pairDevice(
+    token: string,
+    deviceName: string,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<{ ok: true; cookieValue: string; session: PairedDeviceSummary } | { ok: false; reason: string; status: number }> {
+    const loginCheck = this.verifyTailscaleLoginHeader(headers);
+    if (!loginCheck.ok) {
+      return { ok: false, reason: loginCheck.reason ?? 'Tailscale user not permitted', status: 403 };
+    }
+    const active = this.getActivePairing();
+    if (!active || !this.timingSafeEquals(token.trim(), active.token)) {
+      return { ok: false, reason: active ? 'Invalid pairing code' : 'Pairing code expired', status: 401 };
+    }
+    // Single use: rotate synchronously, before any await, so a concurrent request
+    // presenting the same code is rejected.
+    this.mintPairingToken();
+
+    const sessionId = `rs_${ this.generateToken(12) }`;
+    const secret = this.generateToken(24);
+    const nowIso = this.now().toISOString();
+    const cleanName = (deviceName || 'Mobile Device').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Mobile Device';
+    const record: RemoteSessionRecord = {
+      sessionId,
+      secretHash:     this.hashSecret(secret),
+      deviceName:     cleanName,
+      tailscaleLogin: loginCheck.tailscaleLogin,
+      createdAt:      nowIso,
+      lastSeenAt:     nowIso,
+    };
+
+    // Cap stored sessions to prevent unbounded growth.
+    this.state.sessions = [record, ...this.state.sessions].slice(0, 25);
+    await this.persist();
+
+    const session: PairedDeviceSummary = {
+      sessionId:      record.sessionId,
+      deviceName:     record.deviceName,
+      tailscaleLogin: record.tailscaleLogin,
+      createdAt:      record.createdAt,
+      lastSeenAt:     record.lastSeenAt,
+    };
+    for (const listener of [...this.pairedListeners]) {
+      try { listener(session); } catch { /* listeners must not break pairing */ }
+    }
+    return { ok: true, cookieValue: `${ sessionId }.${ secret }`, session };
+  }
+
+  async renameSession(sessionId: string, deviceName: string): Promise<PairedDeviceSummary | null> {
+    const record = this.state.sessions.find(s => s.sessionId === sessionId);
+    if (!record) return null;
+    record.deviceName = deviceName.replace(/\s+/g, ' ').trim().slice(0, 60) || record.deviceName;
+    record.lastSeenAt = this.now().toISOString();
+    await this.persist();
+    return {
+      sessionId:      record.sessionId,
+      deviceName:     record.deviceName,
+      tailscaleLogin: record.tailscaleLogin,
+      createdAt:      record.createdAt,
+      lastSeenAt:     record.lastSeenAt,
+    };
+  }
+
+  async revokeSession(sessionId: string): Promise<boolean> {
+    const before = this.state.sessions.length;
+    this.state.sessions = this.state.sessions.filter(s => s.sessionId !== sessionId);
+    if (this.state.sessions.length === before) return false;
+    await this.persist();
+    return true;
+  }
+
+  async revokeAllSessions(): Promise<void> {
+    this.state.sessions = [];
+    await this.persist();
+  }
+
+  /**
+   * Exact-match Host/Origin allowlist. Host may be this node's Tailscale DNS name
+   * (optionally with the configured HTTPS port) or loopback. Origin must equal the
+   * full serve origin (https + DNS name + port); loopback origins are never trusted.
+   * Fails closed while the DNS name is unknown.
+   */
+  verifyHostAndOrigin(
+    headers: Record<string, string | string[] | undefined>,
+    options: HostOriginOptions = {},
+  ): { ok: boolean; reason?: string } {
+    const host = this.headerValue(headers, 'host');
+    if (!host) return { ok: false, reason: 'Missing Host header' };
+    if (!this.isAllowedHost(host.trim().toLowerCase())) {
+      return { ok: false, reason: `Disallowed Host header: ${ this.stripPort(host).toLowerCase() }` };
+    }
+
+    const origin = this.headerValue(headers, 'origin');
+    if (!origin) {
+      return options.requireOrigin ? { ok: false, reason: 'Missing Origin header' } : { ok: true };
+    }
+    let parsedOrigin: string;
+    try {
+      parsedOrigin = new URL(origin).origin.toLowerCase();
+    } catch {
+      return { ok: false, reason: 'Malformed Origin header' };
+    }
+    const expected = this.expectedOrigin();
+    if (!expected || parsedOrigin !== expected) {
+      return { ok: false, reason: `Disallowed Origin: ${ parsedOrigin }` };
+    }
+    return { ok: true };
+  }
+
+  verifyTailscaleLoginHeader(headers: Record<string, string | string[] | undefined>): { ok: boolean; tailscaleLogin: string | null; reason?: string } {
+    const rawLogin = this.headerValue(headers, 'tailscale-user-login');
+    const login = rawLogin ? rawLogin.trim().toLowerCase() : null;
+    if (!this.state.config.requireTailscaleLogin) {
+      return { ok: true, tailscaleLogin: login };
+    }
+
+    // No Host-based exemption: Host is client-controlled and never decides trust.
+    // The desktop's own reachability probe uses the unauthenticated health route.
+
+    if (!login) {
+      return { ok: false, tailscaleLogin: null, reason: 'Missing Tailscale-User-Login header' };
+    }
+
+    const permitted = new Set<string>(this.state.config.allowedLogins);
+    if (this.ownerTailscaleLogin) permitted.add(this.ownerTailscaleLogin);
+    if (permitted.size > 0 && !permitted.has(login)) {
+      return { ok: false, tailscaleLogin: login, reason: `Tailscale user "${ login }" is not in the allowed list` };
+    }
+
+    return { ok: true, tailscaleLogin: login };
+  }
+
+  verifyRequest(
+    headers: Record<string, string | string[] | undefined>,
+    options: HostOriginOptions = {},
+  ): AuthVerificationResult {
+    const hostCheck = this.verifyHostAndOrigin(headers, options);
+    if (!hostCheck.ok) {
+      return { ok: false, tailscaleLogin: null, reason: hostCheck.reason };
+    }
+    const loginCheck = this.verifyTailscaleLoginHeader(headers);
+    if (!loginCheck.ok) {
+      return { ok: false, tailscaleLogin: loginCheck.tailscaleLogin, reason: loginCheck.reason };
+    }
+
+    const cookieVal = this.readSessionCookie(headers);
+    if (!cookieVal) {
+      return { ok: false, tailscaleLogin: loginCheck.tailscaleLogin, reason: 'Not paired' };
+    }
+    const dot = cookieVal.indexOf('.');
+    if (dot <= 0) {
+      return { ok: false, tailscaleLogin: loginCheck.tailscaleLogin, reason: 'Malformed session cookie' };
+    }
+    const sessionId = cookieVal.slice(0, dot);
+    const secret = cookieVal.slice(dot + 1);
+    const record = this.state.sessions.find(s => s.sessionId === sessionId);
+    if (!record || !this.timingSafeEquals(this.hashSecret(secret), record.secretHash)) {
+      return { ok: false, tailscaleLogin: loginCheck.tailscaleLogin, reason: 'Invalid or revoked session' };
+    }
+
+    record.lastSeenAt = this.now().toISOString();
+    if (loginCheck.tailscaleLogin) record.tailscaleLogin = loginCheck.tailscaleLogin;
+    return {
+      ok:             true,
+      tailscaleLogin: loginCheck.tailscaleLogin,
+      session:        {
+        sessionId:      record.sessionId,
+        deviceName:     record.deviceName,
+        tailscaleLogin: record.tailscaleLogin,
+        createdAt:      record.createdAt,
+        lastSeenAt:     record.lastSeenAt,
+      },
+    };
+  }
+
+  buildSetCookieHeader(cookieValue: string, secure: boolean): string {
+    const parts = [
+      `${ REMOTE_SESSION_COOKIE }=${ encodeURIComponent(cookieValue) }`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Strict',
+      `Max-Age=${ 60 * 60 * 24 * 90 }`,
+    ];
+    if (secure) parts.push('Secure');
+    return parts.join('; ');
+  }
+
+  buildClearCookieHeader(secure: boolean): string {
+    const parts = [
+      `${ REMOTE_SESSION_COOKIE }=`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Strict',
+      'Max-Age=0',
+    ];
+    if (secure) parts.push('Secure');
+    return parts.join('; ');
+  }
+
+  private readSessionCookie(headers: Record<string, string | string[] | undefined>): string | null {
+    const cookieHeader = this.headerValue(headers, 'cookie');
+    if (!cookieHeader) return null;
+    for (const part of cookieHeader.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq < 0) continue;
+      const key = part.slice(0, eq).trim();
+      if (key === REMOTE_SESSION_COOKIE) {
+        try { return decodeURIComponent(part.slice(eq + 1).trim()); } catch { return null; }
+      }
+    }
+    return null;
+  }
+
+  private isAllowedHost(host: string): boolean {
+    const hostname = this.stripPort(host);
+    if (hostname === '127.0.0.1' || hostname === 'localhost') return true;
+    if (!this.allowedDnsName || hostname !== this.allowedDnsName) return false;
+    const port = this.portOf(host);
+    return port === null || port === this.state.config.httpsPort;
+  }
+
+  private expectedOrigin(): string | null {
+    if (!this.allowedDnsName) return null;
+    const port = this.state.config.httpsPort;
+    return port === 443 ? `https://${ this.allowedDnsName }` : `https://${ this.allowedDnsName }:${ port }`;
+  }
+
+  private portOf(host: string): number | null {
+    const rest = host.startsWith('[') ? host.slice(host.indexOf(']') + 1) : host;
+    const colon = rest.lastIndexOf(':');
+    if (colon < 0) return null;
+    const n = Number(rest.slice(colon + 1));
+    return Number.isInteger(n) ? n : -1;
+  }
+
+  private mintPairingToken(): void {
+    this.state.pairingToken = this.generateToken(24);
+    this.state.pairingIssuedAt = this.now().toISOString();
+  }
+
+  private stripPort(host: string): string {
+    if (host.startsWith('[')) {
+      const end = host.indexOf(']');
+      return end > 0 ? host.slice(1, end) : host;
+    }
+    return host.split(':')[0] ?? host;
+  }
+
+  private headerValue(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
+    const direct = headers[name] ?? headers[name.toLowerCase()];
+    if (Array.isArray(direct)) return direct[0];
+    return typeof direct === 'string' ? direct : undefined;
+  }
+
+  private sanitizePort(value: unknown, fallback: number): number {
+    const n = Number(value);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
+  }
+
+  private generateToken(bytes: number): string {
+    return crypto.randomBytes(bytes).toString('base64url');
+  }
+
+  private hashSecret(secret: string): string {
+    return crypto.createHash('sha256').update(secret).digest('hex');
+  }
+
+  private timingSafeEquals(left: string, right: string): boolean {
+    const a = Buffer.from(left, 'utf8');
+    const b = Buffer.from(right, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  private async persist(): Promise<void> {
+    await this.storage.save({
+      config:          this.getConfig(),
+      pairingToken:    this.state.pairingToken,
+      pairingIssuedAt: this.state.pairingIssuedAt ?? null,
+      sessions:        this.state.sessions.map(s => ({ ...s })),
+    });
+  }
+}

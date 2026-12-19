@@ -144,7 +144,7 @@ describe('ChatPage with the artifact pane', () => {
     expect(page.find('.sdk').exists()).toBe(false);
     expect(page.find('.sd-artifact-panel').exists()).toBe(false);
 
-    await page.get('.cpane-header button[aria-label="Close"]').trigger('click');
+    await page.get('.cpane-header button[aria-label="Close pane"]').trigger('click');
     await flushPromises();
 
     expect(page.find('.cpane').classes()).not.toContain('cpane--open');

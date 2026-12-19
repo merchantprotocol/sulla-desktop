@@ -58,7 +58,7 @@ function chatEventMessageId(_ctx: DispatchContext, agentId: string, threadId: st
 }
 
 function appendThinkingMessage(
-  ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage, content: string, reportingActivity?: 'status' | 'tool',
+  ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage, content: string, reportingActivity?: 'status' | 'tool', createdAt?: number,
 ): void {
   const last = ctx.messages[ctx.messages.length - 1] as (ChatMessage & { _completed?: boolean }) | undefined;
   const sourceId = msg.id ? chatEventMessageId(ctx, agentId, msgThreadId, msg) : undefined;
@@ -81,10 +81,13 @@ function appendThinkingMessage(
   }
 
   const id = chatEventMessageId(ctx, agentId, msgThreadId, msg, 'thinking');
+  const resolvedCreatedAt = typeof createdAt === 'number' && Number.isFinite(createdAt) && createdAt > 0
+    ? createdAt
+    : (typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp) && msg.timestamp > 0 ? msg.timestamp : undefined);
   ctx.messages.push({
     id, channelId: agentId, threadId: msgThreadId, role: 'assistant', kind: 'thinking', content, reportingActivity,
     ...(sourceId ? { thinkingEventIds: [sourceId] } : {}),
-    ...(Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {}),
+    ...(resolvedCreatedAt !== undefined ? { createdAt: resolvedCreatedAt } : {}),
   });
 }
 
@@ -327,6 +330,39 @@ class RemoteA2aMetadataReader {
   }
 }
 
+/** Resolves canonical event timestamps across payload fields before falling back to live receipt time. */
+class MessageTimestampResolver {
+  constructor(private readonly now: () => number = Date.now) {}
+
+  valid(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+  }
+
+  resolve(
+    msg: WebSocketMessage,
+    data: Record<string, unknown> | null,
+    inlineFileReference?: Record<string, unknown>,
+  ): number {
+    return this.valid(inlineFileReference?.createdAt)
+      ?? this.valid(data?.createdAt)
+      ?? this.valid(data?.timestamp)
+      ?? this.valid(msg.timestamp)
+      ?? this.now();
+  }
+
+  resolveRemoteA2a(msg: WebSocketMessage, metadata: RemoteA2aMessageMetadata): number {
+    const parsed = metadata.remoteA2a?.receivedAt ? Date.parse(metadata.remoteA2a.receivedAt) : NaN;
+    const data = msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data)
+      ? msg.data as Record<string, unknown>
+      : null;
+    return this.valid(parsed) ?? this.resolve(msg, data);
+  }
+
+  resolveRestored(row: Record<string, unknown>): number | undefined {
+    return this.valid(row.timestamp) ?? this.valid(row.createdAt);
+  }
+}
+
 // ─── Dispatcher ─────────────────────────────────────────────────
 
 export class MessageDispatcher {
@@ -334,7 +370,10 @@ export class MessageDispatcher {
   private readonly recentChatEvents = new Set<string>();
   private restoredChatEvents = false;
 
-  constructor(private readonly remoteA2aMetadataReader = new RemoteA2aMetadataReader()) {}
+  constructor(
+    private readonly remoteA2aMetadataReader = new RemoteA2aMetadataReader(),
+    private readonly timestampResolver = new MessageTimestampResolver(),
+  ) {}
 
   register(type: string, handler: MessageHandler): void {
     this.handlers.set(type, handler);
@@ -347,7 +386,7 @@ export class MessageDispatcher {
       return;
     }
     if (remoteA2a.kind === 'valid') {
-      this.appendRemoteA2aMessage(ctx, agentId, remoteA2a.threadId, remoteA2a.metadata);
+      this.appendRemoteA2aMessage(ctx, agentId, remoteA2a.threadId, remoteA2a.metadata, msg);
       return;
     }
 
@@ -398,6 +437,7 @@ export class MessageDispatcher {
     agentId: string,
     threadId: string,
     metadata: RemoteA2aMessageMetadata,
+    msg: WebSocketMessage,
   ): void {
     const cloudMessageId = metadata.remoteA2a?.cloudMessageId ?? metadata.remoteA2aStop?.cloudMessageId;
     if (!cloudMessageId) return;
@@ -406,6 +446,7 @@ export class MessageDispatcher {
     if (ctx.messages.some(message => message.id === id)) return;
     ctx.messages.push({
       id,
+      createdAt: this.timestampResolver.resolveRemoteA2a(msg, metadata),
       channelId: agentId,
       threadId,
       role: 'system',
@@ -460,7 +501,9 @@ function reconcileStreamSegments(segments: string[], final: string, oneStream: b
 
 function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage): void {
   const data = msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data) ? msg.data as Record<string, any> : null;
-  const creationTime = Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {};
+  const timestampResolver = new MessageTimestampResolver();
+  const resolvedTimestamp = timestampResolver.resolve(msg, data);
+  const creationTime = { createdAt: resolvedTimestamp };
   const producerIdentity = new ProducerIdentityReconciler();
   const supersededEvent = producerIdentity.readSupersededEvent(msg.type, data);
   if (supersededEvent) {
@@ -485,7 +528,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     }
     return;
   }
-  if (data && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, data)) return;
+  if (data && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, data, resolvedTimestamp)) return;
   const activity = msg.data as { kind?: string; role?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity']; metadata?: { source?: string } } | null;
   const inline = msg.data && typeof msg.data === 'object' ? (msg.data as any).inlineFileReference : undefined;
   if ((msg.data as any)?.kind === 'inline_file_reference') {
@@ -498,8 +541,13 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       ![fileId, collectionId, toolCallId, inlineThreadId].every((value: unknown) => typeof value === 'string' && value.trim().length > 0)) return;
     const id = `inline-file:${agentId}:${msgThreadId}:${toolCallId}`;
     if (ctx.messages.some(message => message.id === id)) return;
+    const inlineCreatedAt = timestampResolver.resolve(
+      msg,
+      data,
+      inline && typeof inline === 'object' ? inline as Record<string, unknown> : undefined,
+    );
     ctx.messages.push({
-      id, channelId: agentId, threadId: msgThreadId, role: 'assistant', content: '',
+      id, createdAt: inlineCreatedAt, channelId: agentId, threadId: msgThreadId, role: 'assistant', content: '',
       kind: 'inline_file_reference', inlineFileReference: {
         file_id: fileId, collection_id: collectionId,
         tool_call_id: toolCallId, thread_id: inlineThreadId,
@@ -516,8 +564,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (ctx.messages.some(message => message.id === id)) return;
     const record: ChatMessage & { _completed: boolean } = {
       id,
+      ...creationTime,
       channelId: agentId, threadId: msgThreadId, role: 'assistant', kind: 'thinking', content: '',
-      ...(Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {}),
       chatToolActivity: activity.chatToolActivity,
       _completed: true,
     };
@@ -699,13 +747,15 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     const reason = typeof ta?.reason === 'string' ? ta.reason.trim() : '';
     const command = typeof ta?.command === 'string' ? ta.command.trim() : '';
     if (!approvalId || !reason || !command) return;
-    if (ctx.messages.some(message => message.kind === 'tool_approval' && message.threadId === msgThreadId &&
-      message.toolApproval?.approvalId === approvalId)) return;
+    const id = `decision-approval-${ approvalId }`;
+    if (ctx.messages.some(message => message.id === id || (message.kind === 'tool_approval' && message.threadId === msgThreadId &&
+      message.toolApproval?.approvalId === approvalId))) return;
     const title = typeof ta?.title === 'string' && ta.title.trim() ? ta.title.trim() : undefined;
     const expiresAt = typeof ta?.expiresAt === 'number' && Number.isFinite(ta.expiresAt) ? ta.expiresAt : undefined;
 
     ctx.messages.push({
-      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'tool_approval'),
+      id,
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -748,12 +798,14 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
         : [],
     })).filter((q: any) => q.question && (q.options.length > 0 || q.freeText));
     if (!questionId || questions.length === 0) return;
+    const id = `decision-question-${ questionId }`;
     // A replayed decision card is the same card: one per decision id per thread.
-    if (ctx.messages.some(message => message.kind === 'tool_question' && message.threadId === msgThreadId &&
-      message.toolQuestion?.questionId === questionId)) return;
+    if (ctx.messages.some(message => message.id === id || (message.kind === 'tool_question' && message.threadId === msgThreadId &&
+      message.toolQuestion?.questionId === questionId))) return;
 
     ctx.messages.push({
-      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'tool_question'),
+      id,
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -870,6 +922,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
 
     ctx.messages.push({
       id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'workflow_document'),
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -962,10 +1015,14 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (producer && retiredAttempt) {
       const retiredIndex = ctx.messages.findLastIndex(message => message.channelId === agentId && message.threadId === msgThreadId &&
         producerIdentity.sameIdentity(message.producer, producer));
+      const existingRetired = retiredIndex >= 0 ? ctx.messages[retiredIndex] : undefined;
+      const retiredCreationTime = timestampResolver.valid(existingRetired?.createdAt) !== undefined
+        ? { createdAt: existingRetired!.createdAt }
+        : creationTime;
       const retiredMessage: ProducerAwareChatMessage & { _completed?: boolean } = {
-        ...(retiredIndex >= 0 ? ctx.messages[retiredIndex] : {} as ProducerAwareChatMessage),
-        id: retiredIndex >= 0 ? ctx.messages[retiredIndex].id : producerIdentity.messageId(agentId, msgThreadId, producer),
-        ...creationTime,
+        ...(existingRetired ?? {} as ProducerAwareChatMessage),
+        id: existingRetired ? existingRetired.id : producerIdentity.messageId(agentId, msgThreadId, producer),
+        ...retiredCreationTime,
         channelId: agentId,
         threadId: msgThreadId,
         role: 'assistant',
@@ -1121,7 +1178,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   if (kind === 'thinking' && role === 'assistant') {
     appendThinkingMessage(ctx, agentId, msgThreadId, msg, finalContent,
       msg.type === 'assistant_message' && (data?.reportingActivity === 'tool' || data?.reportingActivity === 'status')
-        ? data.reportingActivity : undefined);
+        ? data.reportingActivity : undefined,
+      resolvedTimestamp);
     return;
   }
 
@@ -1135,10 +1193,14 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (retiredAttempt) {
       const retiredIndex = ctx.messages.findLastIndex(message => message.channelId === agentId && message.threadId === msgThreadId &&
         producerIdentity.sameIdentity(message.producer, producer));
+      const existingRetired = retiredIndex >= 0 ? ctx.messages[retiredIndex] : undefined;
+      const retiredCreationTime = timestampResolver.valid(existingRetired?.createdAt) !== undefined
+        ? { createdAt: existingRetired!.createdAt }
+        : creationTime;
       const retiredMessage: ProducerAwareChatMessage & { _completed?: boolean } = {
-        ...(retiredIndex >= 0 ? ctx.messages[retiredIndex] : {} as ProducerAwareChatMessage),
-        id: retiredIndex >= 0 ? ctx.messages[retiredIndex].id : producerIdentity.messageId(agentId, msgThreadId, producer),
-        ...creationTime,
+        ...(existingRetired ?? {} as ProducerAwareChatMessage),
+        id: existingRetired ? existingRetired.id : producerIdentity.messageId(agentId, msgThreadId, producer),
+        ...retiredCreationTime,
         channelId: agentId,
         threadId: msgThreadId,
         role: 'assistant',
@@ -1327,6 +1389,7 @@ function handleSpeakDispatch(ctx: DispatchContext, agentId: string, msgThreadId:
   console.log(`[MessageDispatcher] speak_dispatch → "${ text.slice(0, 80) }" seq=${ pipelineSequence }`);
   ctx.messages.push({
     id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'speak'),
+    createdAt: new MessageTimestampResolver().resolve(msg, data),
     channelId: agentId,
     threadId:  msgThreadId,
     role:      'assistant',
@@ -1391,7 +1454,7 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
         role:      'assistant',
         kind:      'tool',
         content:   '',
-        createdAt: Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
+        createdAt: new MessageTimestampResolver().resolve(msg, data),
         toolCard:  {
           toolRunId,
           toolName,
@@ -1445,7 +1508,7 @@ function handleChatImage(ctx: DispatchContext, agentId: string, msgThreadId: str
 
   ctx.messages.push({
     id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'chat_image'),
-    createdAt: Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
+    createdAt: new MessageTimestampResolver().resolve(msg, data),
     channelId: agentId,
     threadId:  msgThreadId,
     role,
@@ -1484,11 +1547,13 @@ function handleTransferData(ctx: DispatchContext, agentId: string, _threadId: st
     ctx.stopReason.value = reason;
     ctx.registry.setLoading(agentId, false);
 
-    // Mark all open thinking bubbles as completed so the helix/timer stops
+    // Mark all open thinking and streaming bubbles as completed so the helix/timer/cursor stops
     for (let i = ctx.messages.length - 1; i >= 0; i--) {
       const m = ctx.messages[i];
-      if (m.kind === 'thinking' && m.role === 'assistant' && !(m as any)._completed) {
-        console.log(`[ThinkingTrace] CLOSED thinking bubble id=${ m.id } reason=${ event } (channel=${ agentId }, bubbleThreadId=${ m.threadId })`);
+      if ((m.kind === 'thinking' || m.kind === 'streaming') && m.role === 'assistant' && !(m as any)._completed) {
+        if (m.kind === 'thinking') {
+          console.log(`[ThinkingTrace] CLOSED thinking bubble id=${ m.id } reason=${ event } (channel=${ agentId }, bubbleThreadId=${ m.threadId })`);
+        }
         (ctx.messages[i] as any)._completed = true;
       }
     }
@@ -1513,6 +1578,7 @@ function handleThreadRestored(ctx: DispatchContext, agentId: string, msgThreadId
 
   if (restoredMessages.length > 0 && ctx.messages.length === 0) {
     console.log(`[MessageDispatcher] Restoring ${ restoredMessages.length } messages from thread ${ data.threadId }`);
+    const timestampResolver = new MessageTimestampResolver();
     for (const [index, m] of restoredMessages.entries()) {
       if ((m.metadata)?._conversationSummary) continue;
       const remoteA2a = new RemoteA2aMetadataReader().read('remote_a2a_card', { threadId: msgThreadId, metadata: m.metadata });
@@ -1526,8 +1592,10 @@ function handleThreadRestored(ctx: DispatchContext, agentId: string, msgThreadId
       // like the live remote_a2a_card event, so don't render that untrusted envelope twice.
       const content = remoteA2a.kind === 'valid' ? '' : stripProtocolTagsForUi(contentToString(m.content));
       if (!content.trim() && remoteA2a.kind !== 'valid') continue;
+      const restoredAt = timestampResolver.resolveRestored(m && typeof m === 'object' ? m as Record<string, unknown> : {});
       ctx.messages.push({
         id:        id || `restored_${ msg.id || (Number.isFinite(msg.timestamp) ? msg.timestamp : 0) }_${ index }`,
+        ...(restoredAt !== undefined ? { createdAt: restoredAt } : {}),
         channelId: agentId,
         threadId:  msgThreadId,
         role,
@@ -1564,10 +1632,12 @@ function handleWorkflowExecutionEvent(ctx: DispatchContext, agentId: string, msg
   const workflowRunId: string = data.thread_id || `wf_${ Date.now() }`;
   const totalNodes: number = typeof data.totalNodes === 'number' ? data.totalNodes : 0;
   const nodeIndex: number = typeof data.nodeIndex === 'number' ? data.nodeIndex : 0;
+  const eventCreatedAt = new MessageTimestampResolver().resolve(msg, data);
 
   if (eventType === 'workflow_started') {
     ctx.messages.push({
       id:           chatEventMessageId(ctx, agentId, msgThreadId, msg, 'workflow_started'),
+      createdAt:    eventCreatedAt,
       channelId:    agentId,
       threadId:     msgThreadId,
       role:         'assistant',
@@ -1588,6 +1658,7 @@ function handleWorkflowExecutionEvent(ctx: DispatchContext, agentId: string, msg
   if (eventType === 'node_started') {
     ctx.messages.push({
       id:           chatEventMessageId(ctx, agentId, msgThreadId, msg, `workflow_node_${ nodeId }`),
+      createdAt:    eventCreatedAt,
       channelId:    agentId,
       threadId:     msgThreadId,
       role:         'assistant',
@@ -1658,7 +1729,7 @@ function handleWorkflowExecutionEvent(ctx: DispatchContext, agentId: string, msg
     } else {
       ctx.messages.push({
         id:               chatEventMessageId(ctx, agentId, msgThreadId, msg, 'sub_agent_activity'),
-        createdAt:        Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
+        createdAt:        eventCreatedAt,
         channelId:        agentId,
         threadId:         msgThreadId,
         role:             'assistant',

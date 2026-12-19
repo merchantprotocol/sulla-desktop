@@ -20,6 +20,7 @@ import { AgentWindowPersistence } from './AgentWindowPersistence';
 import { shouldQuitOnAgentWindowClosed } from './agentWindowClose';
 import { agentWindowRegistry, initialTabsQuery, setAgentWindowCreator, setAgentWindowMapping, type AgentWindowOptions } from './agentWindows';
 import { TabTransferService } from '@pkg/main/tabs/TabTransferService';
+import { FilesPreviewFrameNavigationGuard } from '@pkg/main/FilesPreviewFrameNavigationGuard';
 import { InternalTabViewManager } from './internalTabViewManager';
 
 import type { FailureDetails } from '@pkg/backend/backend';
@@ -131,6 +132,7 @@ export function createWindow(name: string, url: string, options: Electron.Browse
     openUrlInApp(input);
     event.preventDefault();
   });
+  new FilesPreviewFrameNavigationGuard().attach(window.webContents);
   window.webContents.setWindowOpenHandler((details) => {
     if (isInternalURL(details.url)) {
       window?.webContents.loadURL(details.url);

@@ -32,11 +32,17 @@ function truncateForStorage(v: unknown): unknown {
   return `${ s.slice(0, MAX_PERSISTED_TOOL_CHARS) }\n\n[truncated ${ s.length - MAX_PERSISTED_TOOL_CHARS } chars]`;
 }
 
+export interface ChatInterfaceOptions {
+  /** When false, skip restoring/persisting the legacy `chat_messages_<scope>` localStorage mirror. */
+  restoreLegacyMessages?: boolean;
+}
+
 export class ChatInterface {
   private readonly persona:            AgentPersonaService;
   private readonly registry:           AgentPersonaRegistry;
   private readonly channelId:          string;
   private readonly tabId?:             string;
+  private readonly restoreLegacyMessages: boolean;
   /** Unique key for this tab's localStorage — scoped by tabId when provided */
   private readonly storageScope:       string;
   private readonly messagesStorageKey: string;
@@ -61,9 +67,10 @@ export class ChatInterface {
    *                   (messages, threadId, hasSentMessage) are scoped to this tab so
    *                   multiple chat tabs can coexist independently.
    */
-  constructor(channelId: string = DEFAULT_CHANNEL, tabId?: string) {
+  constructor(channelId: string = DEFAULT_CHANNEL, tabId?: string, options?: ChatInterfaceOptions) {
     this.channelId = channelId;
     this.tabId = tabId;
+    this.restoreLegacyMessages = options?.restoreLegacyMessages ?? true;
     // Use tabId for storage scoping when available, otherwise fall back to channelId
     this.storageScope = tabId ? `${ channelId }_${ tabId }` : channelId;
     touchChatStorageScope(this.storageScope);
@@ -95,8 +102,10 @@ export class ChatInterface {
       this.persona.setThreadId(`thread_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`);
     }
 
-    // Restore persisted messages from localStorage
-    this.restoreMessages();
+    // Restore persisted messages from localStorage (opt-in; canonical chat tabs use ChatController/DB).
+    if (this.restoreLegacyMessages) {
+      this.restoreMessages();
+    }
     this.trimMessages();
 
     // Mirror explicit message revisions instead of deep-watching the full
@@ -137,6 +146,7 @@ export class ChatInterface {
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
 
   private schedulePersist(): void {
+    if (this.restoreLegacyMessages === false) return;
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
@@ -145,6 +155,7 @@ export class ChatInterface {
   }
 
   private persistMessages(): void {
+    if (this.restoreLegacyMessages === false) return;
     try {
       // Strip image dataUrls, truncate large HTML, and cap tool result/output
       // so a single giant payload can't wipe out localStorage or, on restore,
@@ -282,7 +293,7 @@ export class ChatInterface {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
-      this.persistMessages();
+      if (this.restoreLegacyMessages !== false) this.persistMessages();
     }
     this.persona.stopListening();
   }

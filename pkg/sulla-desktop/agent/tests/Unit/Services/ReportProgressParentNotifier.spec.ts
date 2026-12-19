@@ -12,7 +12,7 @@ import { ReportProgressParentNotifier } from '../../../services/ReportProgressPa
 import type { AgentJobCheckinReceipt } from '../../../database/models/AgentJobMessagingModel';
 
 const receipt: AgentJobCheckinReceipt = {
-  target: { jobId: 'child-job', taskIndex: 3, threadId: 'child-thread', parentThreadId: 'hidden-manager-thread', label: 'worker' },
+  target: { jobId: 'child-job', taskIndex: 3, jobStatus: 'running', taskStatus: 'running', threadId: 'child-thread', parentThreadId: 'hidden-manager-thread', label: 'worker' },
   checkin: { step: 'blocked', summary: 'Need a schema choice', blockers: ['Choose the schema'], filesTouched: [], createdAt: 12 },
   blockersChanged: true,
 };
@@ -20,7 +20,7 @@ const receipt: AgentJobCheckinReceipt = {
 describe('ReportProgressParentNotifier', () => {
   it('sends a changed blocker as ordinary orchestrator input to the exact parent task', async() => {
     // risk: parent visibility — a hidden/container parent gets the blocker notice without adding a decision or human inbox card.
-    const send = vi.fn(async() => true);
+    const send = vi.fn(async(..._args: any[]) => true);
     const notifier = new ReportProgressParentNotifier({
       taskForThread: vi.fn(async() => ({ jobId: 'manager-job', taskIndex: 2, jobStatus: 'completed', taskStatus: 'completed', threadId: 'hidden-manager-thread' })),
     }, { send });

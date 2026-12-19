@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 
 import { ProviderBridgeRunCorrelation } from './ProviderBridgeRunCorrelation';
 import { ModelCliDiagnosticRun } from './ModelCliDiagnosticRun';
+import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
 
 export { ModelCliDiagnosticRun };
 
@@ -39,6 +40,12 @@ export interface ModelCliDiagnosticRecord {
   code?: ModelCliProviderCode;
   retryAfterSeconds?: number;
   resetAfterSeconds?: number;
+  source?: string;
+  /** Exit code of the provider process, when a failed attempt's process exited. */
+  exitCode?: number;
+  signal?: string;
+  /** Last stderr lines of that process (bounded, secrets masked; see CliExitEvidence). */
+  stderrTail?: string;
 }
 
 export type ModelCliLifecycleTracePhase =
@@ -107,6 +114,7 @@ export class ModelCliErrorDiagnostics {
     private readonly now: Clock = () => Date.now(),
     private readonly createRunId: RunIdFactory = () => randomUUID(),
     private readonly lifecycleTraceWriter?: ModelCliLifecycleTraceWriter,
+    private readonly quotaGate = new ModelCliQuotaGateService(),
   ) {}
 
   start(cli: ModelCliId, state?: unknown): ModelCliDiagnosticRun {
@@ -118,11 +126,12 @@ export class ModelCliErrorDiagnostics {
     let threadId: string | undefined;
     let canonicalRunId: string | undefined;
     let clientRunId: string | undefined;
+    let source: string | undefined;
     try {
       const traceState = state && typeof state === 'object'
         ? state as {
           __turnTiming?: { runId?: unknown };
-          metadata?: { conversationId?: unknown; threadId?: unknown; runId?: unknown; clientRunId?: unknown; isSubAgent?: unknown };
+          metadata?: { conversationId?: unknown; threadId?: unknown; runId?: unknown; clientRunId?: unknown; isSubAgent?: unknown; source?: unknown; wakeSource?: unknown; inputSource?: unknown };
         }
         : undefined;
       const metadata = traceState?.metadata;
@@ -132,10 +141,25 @@ export class ModelCliErrorDiagnostics {
       clientRunId = metadata?.isSubAgent === true || typeof metadata?.clientRunId !== 'string'
         ? undefined
         : metadata.clientRunId;
+      source = this.safeSource(metadata?.source) ?? this.safeSource(metadata?.wakeSource) ?? this.safeSource(metadata?.inputSource);
     } catch {
       // An unusual state object must not prevent a CLI run from starting.
     }
-    return new ModelCliDiagnosticRun(safeCli, runId, this.write, this.now, bridgeCorrelation, this.lifecycleTraceWriter, threadId, canonicalRunId, clientRunId);
+    return new ModelCliDiagnosticRun(
+      safeCli,
+      runId,
+      this.write,
+      this.now,
+      bridgeCorrelation,
+      this.lifecycleTraceWriter,
+      threadId,
+      canonicalRunId,
+      clientRunId,
+      this.quotaGate,
+      state,
+      source,
+      this.quotaGate.resolveAccountKey(safeCli, state),
+    );
   }
 
   private safeCli(value: unknown): ModelCliId {
@@ -153,5 +177,9 @@ export class ModelCliErrorDiagnostics {
 
   private safeRunId(value: unknown): string | undefined {
     return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value) ? value : undefined;
+  }
+
+  private safeSource(value: unknown): string | undefined {
+    return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(value) ? value : undefined;
   }
 }

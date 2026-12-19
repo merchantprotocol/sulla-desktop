@@ -20,6 +20,8 @@ import { ModelRecoveryPolicy } from '../languagemodels/ModelRecoveryPolicy';
 import { issueProviderExecutionContext } from '../languagemodels/providerBroker';
 import { classifyLLMFailure, redactLLMFailureMessage } from '../languagemodels/providerRecovery';
 import { modelRouter, type ModelCandidate } from '../languagemodels/modelRouter';
+import { ModelCliQuotaGateService } from '../languagemodels/quota/ModelCliQuotaGateService';
+import type { QuotaGateDecision } from '../languagemodels/quota/QuotaGateTypes';
 import { findVaultFailure, ProviderFailure, VaultUnreachable } from '../languagemodels/failures';
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { VaultUnreachableRecovery } from '../languagemodels/vaultGate';
@@ -34,6 +36,7 @@ import { AgentModelStatusRegistry } from '../services/AgentModelStatusRegistry';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
 import { parseJson } from '../services/JsonParseService';
 import { RunActivity } from '../services/RunActivity';
+import { ChatRunLoopGuard } from '../services/ChatRunLoopGuard';
 import { ProviderToolActionRecorder, TurnToolActivity } from '../services/TurnToolActivity';
 import { ToolStepRecorder } from '../services/ToolStepRecorder';
 import type { ChatStallTraceFields } from '../services/ChatStallTraceRecorder';
@@ -44,6 +47,7 @@ import { toolRegistry } from '../tools/registry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { markSteerDelivered, pendingSteers } from '../utils/steerChannel';
+import { OverheardTurnPolicy } from '../utils/OverheardTurnPolicy';
 import { a2aMarkersToText, isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { resolveSullaProjectsDir, resolveSullaSkillsDir, resolveSullaAgentsDir, resolveSullaCodebaseDir, resolveSullaHomeDir, resolveMemorySeedDir } from '../utils/sullaPaths';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
@@ -588,6 +592,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    *  still appended in call order). See ToolExecutorContext.parallelToolCalls. */
   protected parallelToolCalls = false;
   private routingCandidates: ModelCandidate[] = [];
+  private readonly quotaGateRouting = new ModelCliQuotaGateService();
 
   constructor(
     id: string,
@@ -595,6 +600,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy(),
     private readonly loopProviderResolution: LoopProviderResolution = new LoopProviderResolution(),
     private readonly turnTimingRouteLabel: TurnTimingRouteLabel = new TurnTimingRouteLabel(cliPinnedModelId),
+    protected readonly overheardPolicy: OverheardTurnPolicy = new OverheardTurnPolicy(),
   ) {
     this.id = id;
     this.name = name;
@@ -607,7 +613,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
     return this.loopProviderResolution.run(async({ stage, signal }) => {
       if (workerRoute) {
-        this.routingCandidates = await stage('workerModelRouting.resolveRoute', () => workerModelRouting.resolveRoute(workerRoute, signal));
+        const routeCandidates = await stage('workerModelRouting.resolveRoute', () => workerModelRouting.resolveRoute(workerRoute, signal));
+        const quota = await stage('providerQuotaGate.filterWorkerRoute', () => this.quotaGateRouting.filterCandidates(routeCandidates, state));
+        if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
+        this.routingCandidates = quota.candidates;
         const selected = this.routingCandidates[0];
         await stage('workerModelRouting.persistSelection', () => workerModelRouting.persistSelection(state, selected));
         const service = await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort));
@@ -615,17 +624,26 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         return service;
       }
       const resolved = await stage('turnProviderResolver.resolve', () => turnProviderResolver.resolve(state));
-      this.routingCandidates = resolved.candidates;
-      await stage('modelDecision.persist', () => this.persistModelDecision(state, resolved.provider));
+      const quota = await stage('providerQuotaGate.filterResolvedRoute', () => this.quotaGateRouting.filterCandidates(resolved.candidates, state));
+      if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
+      this.routingCandidates = quota.candidates;
+      const selected = this.routingCandidates[0];
+      const original = resolved.candidates[0];
+      const selectedSame = !!selected && !!original && selected.provider === original.provider && selected.model === original.model && selected.effort === original.effort;
+      const provider = selected && !selectedSame
+        ? await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort))
+        : resolved.provider;
+      turnProviderMemo.set(state, provider, this.routingCandidates);
+      await stage('modelDecision.persist', () => this.persistModelDecision(state, provider));
       if ((state.metadata as any).delegatedJobId) {
-        const service = resolved.provider;
-        const provider = service.getProviderId?.();
+        const service = provider;
+        const providerId = service.getProviderId?.();
         const model = service.getModel();
         const effort = service.getEffort?.();
-        const selected = resolved.candidates[0] ?? (provider && model ? { provider, model, ...(effort ? { effort } : {}) } : undefined);
-        if (selected) await stage('workerModelRouting.recordInheritedSelection', () => workerModelRouting.recordInheritedSelection(state, selected));
+        const inheritedSelection = selected ?? (providerId && model ? { provider: providerId, model, ...(effort ? { effort } : {}) } : undefined);
+        if (inheritedSelection) await stage('workerModelRouting.recordInheritedSelection', () => workerModelRouting.recordInheritedSelection(state, inheritedSelection));
       }
-      return resolved.provider;
+      return provider;
     }, runSignal);
   }
 
@@ -1074,6 +1092,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     state.messages = state.messages.filter(message => message.metadata?.source !== 'subconscious_context');
 
     const metadata = state.metadata as any;
+    const isWorkflowTurn = Boolean(metadata.workflowNodeId || metadata.activeWorkflow || metadata.scopedWorkflowId);
+    if (isWorkflowTurn) {
+      metadata.fileMemoryIndexContext = '';
+    }
     let brain = typeof metadata.brainMemoryContext === 'string' ? metadata.brainMemoryContext : '';
     // Native tool results use the user role for transport. Inserting recall
     // before one would split the assistant tool call from its result.
@@ -1105,6 +1127,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         teamDirectory: String(metadata.teamDirectoryContext || ''),
         installedSkills: String(metadata.skillRecallContext || ''),
         subagentDirectory: String(metadata.subagentDirectoryContext || ''),
+        fileMemoryIndex: isWorkflowTurn
+          ? undefined
+          : (typeof metadata.fileMemoryIndexContext === 'string' ? metadata.fileMemoryIndexContext : undefined),
       });
       metadata.memoryBudgetLogTurnMarker = turnMarker;
     }
@@ -1118,6 +1143,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       ['subagent_directory', 'subagentDirectoryContext'],
       ['brain_memory', 'brainMemoryContext'],
     ];
+    if (!isWorkflowTurn) {
+      fields.push(['file_memory_index', 'fileMemoryIndexContext']);
+    }
     const blocks = this.agentAwarenessPolicy.filterContextFields(fields, { agent_awareness: metadata.agentAwareness }, metadata.supportSessionId).flatMap(([tag, key]) => {
       const value = metadata[key];
       return typeof value === 'string' && value.trim()
@@ -1431,18 +1459,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
       // Configure the ChatController mode based on request metadata.
       // The controller's extractors will handle prompt enrichment and response parsing.
-      const inputSource = (state.metadata as any).inputSource ?? '';
-      const voiceMode = (state.metadata as any).voiceMode ?? '';
-      // 'voice' is what the chat surfaces send for spoken turns; 'microphone' is the
-      // sensory/relay spelling. Both mean the user is talking — answer in voice mode.
-      if (inputSource === 'microphone' || inputSource === 'voice') {
-        chatMode = (voiceMode === 'secretary' || voiceMode === 'intake') ? voiceMode as ChatMode : 'voice';
-      } else if (inputSource === 'secretary-analysis' || voiceMode === 'secretary') {
-        // Only the periodic transcript analysis is an extraction turn. Wake-word
-        // commands and private messages from the Secretary tab ('secretary-wake',
-        // 'secretary-chat') are questions for Sulla and get a normal reply.
-        chatMode = 'secretary';
-      }
+      chatMode = this.overheardPolicy.resolveChatMode(state);
       controller.setMode(chatMode);
 
       // Always use streaming when available — voice mode adds progressive TTS dispatch
@@ -1541,6 +1558,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       const candidates = new ModelRecoveryPolicy().candidates(this.routingCandidates, {
         provider: this.llm.getProviderName?.() || 'primary', model: this.llm.getModel?.() || '',
       });
+      const quota = await this.quotaGateRouting.filterCandidates(candidates, state);
+      if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
+      const blockedProviders = new Set(quota.blocked.map(decision => decision.providerId.toLowerCase()));
       let lastErr: unknown = err;
       let lastRecovery = classifyLLMFailure(err);
       const recoveryPolicy = new ModelRecoveryPolicy();
@@ -1551,6 +1571,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
       for (let index = 0; index < candidates.length; index++) {
         const candidate = candidates[index];
+        const gateBlocked = blockedProviders.has(candidate.provider.toLowerCase());
+        if (gateBlocked && index > 0) continue;
         const attemptEpoch = index === 0 ? primaryAttemptEpoch : modelRouter.attemptToken?.(candidate.provider);
         let service: BaseLanguageModel;
         try {
@@ -1565,7 +1587,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         // The primary's initial call happened above. Every fallback candidate starts fresh;
         // its own error (never the preceding provider's) decides whether it gets two retries.
         let recovery = index === 0 ? lastRecovery : undefined;
-        const attempts = index === 0 ? recoveryPolicy.additionalAttempts(recovery!) : 3;
+        const attempts = gateBlocked ? 0 : index === 0 ? recoveryPolicy.additionalAttempts(recovery!) : 3;
 
         for (let attempt = 0; attempt < attempts; attempt++) {
           try {
@@ -1728,7 +1750,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
 
     const mergedMessages: ChatMessage[] = [
-      ...(state.messages || []).filter(msg => msg.role !== 'system').map(msg => ({
+      ...(state.messages || []).filter(msg =>
+        msg.role !== 'system' && msg.metadata?.source !== ChatRunLoopGuard.NOTICE_SOURCE).map(msg => ({
         ...msg,
         content: typeof msg.content === 'string'
           ? a2aMarkersToText(msg.content)
@@ -1785,20 +1808,22 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
      */
   protected appendResponse(state: BaseThreadState, content: string, rawProviderContent?: any, producer?: ProducerIdentity): void {
     const contentStr = typeof content === 'string' ? content : JSON.stringify(content);
-    const normalizedContent = stripProtocolTagsForUi(contentStr);
-    const keepPrivateOverheardContext = isOverheardProtocolTurn(contentStr);
+    const allowSilent = this.overheardPolicy.allowsSilentOverheard(state);
+    const keepPrivateOverheardContext = allowSilent && isOverheardProtocolTurn(contentStr);
+    const visibleContent = allowSilent
+      ? stripProtocolTagsForUi(contentStr)
+      : this.overheardPolicy.normalizeNonVoiceOverheard(contentStr);
 
     // Determine if the raw provider content has tool_use blocks
     const hasToolUseBlocks = Array.isArray(rawProviderContent) &&
             rawProviderContent.some((b: any) => b?.type === 'tool_use');
 
-    // Real model output for DelegatedTurnProgressProbe, counted before the
-    // dedup/blank-after-strip early returns below (a wrapper-only or repeated
-    // reply is still the model answering).
-    if (contentStr.trim() || hasToolUseBlocks) new TurnOutputCounter(state.metadata as any).record();
+    // Count user-visible output only after protocol wrappers have been stripped;
+    // tool-use blocks remain meaningful progress even when they carry no text.
+    if (visibleContent.trim() || hasToolUseBlocks) new TurnOutputCounter(state.metadata as any).record();
 
     // If pure tool_use response with no text, still store the native content
-    if (!normalizedContent && !hasToolUseBlocks && !keepPrivateOverheardContext) {
+    if (!visibleContent && !hasToolUseBlocks && !keepPrivateOverheardContext) {
       return;
     }
 
@@ -1808,12 +1833,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     if (hasToolUseBlocks) {
       messageContent = rawProviderContent.map((block: any) => {
         if (block?.type === 'text' && typeof block.text === 'string') {
-          return { ...block, text: isOverheardProtocolTurn(block.text) ? block.text.trim() : stripProtocolTagsForUi(block.text) };
+          const blockText = allowSilent && isOverheardProtocolTurn(block.text)
+            ? block.text.trim()
+            : (allowSilent ? stripProtocolTagsForUi(block.text) : this.overheardPolicy.normalizeNonVoiceOverheard(block.text));
+          return { ...block, text: blockText };
         }
         return block;
       });
     } else {
-      messageContent = keepPrivateOverheardContext ? contentStr.trim() : stripProtocolTagsForUi(contentStr);
+      messageContent = keepPrivateOverheardContext ? contentStr.trim() : visibleContent;
     }
 
     const messageMeta: Record<string, any> = {
@@ -1825,17 +1853,25 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     if (this.currentNodeRunContext) {
       this.currentNodeRunContext.messages.push({
         role:     'assistant',
-        content:  normalizedContent || '',
+        content:  visibleContent || '',
         metadata: messageMeta,
       });
     }
 
-    // Deduplicate — skip if a recent assistant message is identical or near-identical
+    // Deduplicate — skip if a recent assistant message in the same turn is identical or near-identical.
+    // Stop at any non-tool user message so consecutive identical replies across separate turns
+    // (such as repeated heartbeat check-ins) are still persisted.
     if (typeof messageContent === 'string' && messageContent.trim().length > 0) {
       const DEDUP_WINDOW = 3;
       const SIMILARITY_THRESHOLD = 0.85;
       for (let i = state.messages.length - 1; i >= 0 && i >= state.messages.length - DEDUP_WINDOW; i--) {
-        const prev = state.messages[i];
+        const prev = state.messages[i] as any;
+        if (prev.role === 'user') {
+          const isToolResult = prev.metadata?.kind === 'tool_result'
+            || (Array.isArray(prev.content) && prev.content.some((block: any) => block?.type === 'tool_result'));
+          if (!isToolResult) break;
+          continue;
+        }
         if (prev.role === 'assistant' && typeof prev.content === 'string') {
           if (prev.content.trim() === messageContent.trim() ||
               BaseNode.jaccardSimilarity(prev.content, messageContent) > SIMILARITY_THRESHOLD) {
@@ -1862,6 +1898,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    * Extractors handle speak extraction (voice mode), thinking extraction,
    * and streaming dispatch (text mode). See ChatController + Extractors.
    */
+  private throwQuotaWait(decision: Extract<QuotaGateDecision, { blocked: true }>, state: BaseThreadState): never {
+    const metadata = state.metadata as any;
+    const source = typeof metadata?.source === 'string' ? metadata.source
+      : typeof metadata?.wakeSource === 'string' ? metadata.wakeSource
+        : typeof metadata?.inputSource === 'string' ? metadata.inputSource : undefined;
+    this.quotaGateRouting.logRefusal(decision, source, line => Logging.background.warn(line));
+    throw this.quotaGateRouting.refusal(decision);
+  }
+
   private async callLLMStreaming(
     state: BaseThreadState,
     messages: ChatMessage[],
@@ -1954,6 +1999,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         return false;
       }
     }, STREAM_THROTTLE_MS);
+    const unwrappedOverheardSegments = new Map<string, string>();
     let requestCheckpoint = {
       contentBuffer,
       displayBuffer,
@@ -1962,16 +2008,22 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       streamingOpen,
       segments: segments.checkpoint(),
       extractorStream: controller.checkpointStream?.() ?? [],
+      unwrappedOverheardSegments: [...unwrappedOverheardSegments.entries()],
     };
     const flushOpenSegmentText = (): boolean => {
       streamThrottle.reset();
       if (isVoiceMode) return false;
       const hadText = contentBuffer.trim().length > 0;
       if (hadText) {
-        const stripped = stripProtocolTagsStreaming(displayBuffer);
-        if (stripped.trim()) {
-          sendStreamingUpdate(stripped);
+        const resolved = this.overheardPolicy.resolveSegmentFlushText(state, displayBuffer);
+        if (resolved.text.trim()) {
+          sendStreamingUpdate(resolved.text);
           streamingWsSent = true;
+          if (resolved.fromOverheard) {
+            unwrappedOverheardSegments.set(segments.currentSegmentId, displayBuffer);
+          } else {
+            unwrappedOverheardSegments.delete(segments.currentSegmentId);
+          }
         }
       }
       return hadText;
@@ -2050,7 +2102,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       // skipping it left the bubble on its first update and glued the next
       // paragraph onto it. Other repeated lines (status heartbeats) stay
       // suppressed and don't split the reply.
-      const hasText = !isVoiceMode && segments.hasOpenText && stripProtocolTagsStreaming(displayBuffer).trim().length > 0;
+      const hasText = !isVoiceMode && segments.hasOpenText
+        && this.overheardPolicy.resolveSegmentFlushText(state, displayBuffer).text.trim().length > 0;
       if (message === lastActivity && !(segments.isToolActivity(reportingActivity) && hasText)) return;
       const flushedStreaming = segments.isToolActivity(reportingActivity)
         ? closeSegmentForToolWork()
@@ -2211,8 +2264,12 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           streamingOpen = requestCheckpoint.streamingOpen;
           segments.restore(requestCheckpoint.segments);
           controller.restoreStream?.(requestCheckpoint.extractorStream);
+          unwrappedOverheardSegments.clear();
+          for (const [segmentId, rawSegment] of requestCheckpoint.unwrappedOverheardSegments) {
+            unwrappedOverheardSegments.set(segmentId, rawSegment);
+          }
           if (!isVoiceMode && replaceVisibleBubble) {
-            sendStreamingUpdate(stripProtocolTagsStreaming(displayBuffer));
+            sendStreamingUpdate(this.overheardPolicy.resolveSegmentFlushText(state, displayBuffer).text);
             streamingWsSent = true;
           }
         },
@@ -2225,6 +2282,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
             streamingOpen,
             segments: segments.checkpoint(),
             extractorStream: controller.checkpointStream?.() ?? [],
+            unwrappedOverheardSegments: [...unwrappedOverheardSegments.entries()],
           };
           for (const steer of promptSteers) {
             if (steer.metadata?.steerPending === true) markSteerDelivered(steer);
@@ -2273,10 +2331,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       streamThrottle.stop();
       if (!isVoiceMode) {
         if (contentBuffer.trim()) {
-          const stripped = stripProtocolTagsStreaming(displayBuffer);
-          if (stripped.trim()) {
-            sendStreamingUpdate(stripped);
+          const resolved = this.overheardPolicy.resolveSegmentFlushText(state, displayBuffer);
+          if (resolved.text.trim()) {
+            sendStreamingUpdate(resolved.text);
             streamingWsSent = true;
+            if (resolved.fromOverheard) {
+              unwrappedOverheardSegments.set(segments.currentSegmentId, displayBuffer);
+            } else {
+              unwrappedOverheardSegments.delete(segments.currentSegmentId);
+            }
           }
           contentBuffer = '';
           displayBuffer = '';
@@ -2338,6 +2401,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // Run post-completion processing through all active extractors
     // (thinking extraction, speak tag cleanup, secretary analysis, etc.)
     controller.processComplete(reply, ctx);
+
+    // Ensure persisted reply content reflects any non-voice overheard-only segments
+    // that were unwrapped during streaming without duplicating earlier prose.
+    if (!isVoiceMode && !this.overheardPolicy.allowsSilentOverheard(state)
+      && unwrappedOverheardSegments.size > 0 && typeof reply.content === 'string') {
+      reply.content = this.overheardPolicy.materializeUnwrappedSegments(
+        reply.content,
+        [...unwrappedOverheardSegments.values()],
+      );
+    }
 
     return reply;
   }

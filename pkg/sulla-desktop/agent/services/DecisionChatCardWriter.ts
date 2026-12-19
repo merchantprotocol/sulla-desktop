@@ -50,11 +50,16 @@ export class DecisionChatCardWriter {
   }
 
   private async send(card: DecisionChatCard): Promise<boolean> {
+    const timestamp = typeof card.createdAt === 'number' && Number.isFinite(card.createdAt) && card.createdAt > 0
+      ? card.createdAt
+      : this.now();
     let sent = false;
     try {
       sent = await (await this.bus()).send(card.channel, {
-        type: 'assistant_message',
-        data: { content: '', role: 'assistant', kind: card.kind, thread_id: card.threadId, timestamp: this.now(), ...card.card },
+        id:        `decision-card:${ card.decisionId }`,
+        type:      'assistant_message',
+        timestamp,
+        data:      { content: '', role: 'assistant', kind: card.kind, thread_id: card.threadId, timestamp, createdAt: timestamp, ...card.card },
       }) === true;
     } catch { sent = false }
     try {

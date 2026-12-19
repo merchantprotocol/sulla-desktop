@@ -15,12 +15,12 @@ import { LedgerDrafts } from '@pkg/components/settings/sections/modelRouting/led
 
 function state(): any {
   const codexModels = [{ id: 'gpt-6-sol', label: 'GPT-6 Sol', efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'low' }, { id: 'gpt-6-luna', label: 'GPT-6 Luna', efforts: [{ id: 'low' }, { id: 'high' }] }];
-  const none = { frontier: [], standard: [], fast: [], coding: [], local: [] };
+  const none = { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] };
   return {
     agentsList:          [{ provider: 'codex', class: 'coding', enabled: true }],
     subconsciousList:    [],
     classes:             { ...none, coding: [{ provider: 'codex', model: 'gpt-6-luna', chosen: true }] },
-    followProviderOrder: { frontier: true, standard: true, fast: true, coding: false, local: true },
+    followProviderOrder: { frontier: true, standard: true, fast: true, coding: false, subconscious: false, local: true },
     neverUse:            [],
     providers:           [{ id: 'codex', name: 'codex', connected: true, local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null, models: codexModels }],
     recommended:         { agentsList: [], subconsciousList: [], classes: none, followProviderOrder: {}, neverUse: [] },
@@ -28,7 +28,7 @@ function state(): any {
     classUsers:          {},
   };
 }
-const mountLedger = (s = state()) => mount(RoleLedger, { props: { state: s, now: Date.now(), refreshing: false }, attachTo: document.body });
+const mountLedger = (s = state()) => mount(RoleLedger, { props: { state: s, now: Date.now() }, attachTo: document.body });
 const bar = () => document.body.querySelector('.ld-bar');
 
 afterEach(() => { document.body.innerHTML = ''; LedgerDrafts.shared.clear(); vi.unstubAllGlobals() });
@@ -38,18 +38,18 @@ describe('unsaved model choices are visible and survive leaving the page', () =>
   it('adds the connected Antigravity CLI default to each cloud role', async() => {
     const s = state();
     s.providers.push({
-      id: 'antigravity', name: 'Google Antigravity', connected: true, local: false,
+      id: 'antigravity', name: 'Google Antigravity', connected: true, local: false, accessMethod: 'subscription-cli', accessLabel: 'Subscription · CLI',
       models: [{ id: 'antigravity', label: 'Auto (Antigravity default)' }],
     });
     const w = mountLedger(s);
 
-    for (const role of ['Frontier', 'Standard', 'Fast', 'Coding']) {
+    for (const role of ['Frontier', 'Standard', 'Fast', 'Coding', 'Subconscious']) {
       await w.get(`[aria-label="Add provider to ${ role }"]`).trigger('click');
       const add = w.findAll('button').find(button => button.text() === 'Add Google Antigravity')!;
       await add.trigger('click');
       expect(w.get(`[aria-label^="Google Antigravity model for ${ role }:"]`).text()).toBe('Auto (Antigravity default)');
     }
-    expect(w.findAll('.ld-line').filter(line => line.text().includes('CLI account · Desktop chat'))).toHaveLength(4);
+    expect(w.findAll('.ld-line').filter(line => line.text().includes('Subscription · CLI'))).toHaveLength(5);
     w.unmount();
   });
 
@@ -58,7 +58,7 @@ describe('unsaved model choices are visible and survive leaving the page', () =>
     s.providers.push({ id: 'antigravity', name: 'Google Antigravity', connected: true, models: [{ id: 'antigravity', label: 'Auto (Antigravity default)' }] });
     s.agentsList.push({ provider: 'offline', class: 'fast', enabled: false });
     const entries = [{ provider: 'codex', model: 'gpt-6-luna' }, { provider: 'offline', model: 'saved-model' }, { provider: 'antigravity', model: 'antigravity' }];
-    for (const role of ['frontier', 'standard', 'fast', 'coding']) s.classes[role] = [...entries];
+    for (const role of ['frontier', 'standard', 'fast', 'coding', 'subconscious']) s.classes[role] = [...entries];
     vi.stubGlobal('matchMedia', () => ({ matches: true }));
     const w = mountLedger(s);
     const rows = w.findAll('[aria-label="Fast provider order"] [data-key]');
@@ -80,7 +80,7 @@ describe('unsaved model choices are visible and survive leaving the page', () =>
     await nextTick();
     const [patch] = w.emitted('save')![0] as [ModelRoutingState];
     expect(patch.classes.fast).toEqual([...entries].reverse());
-    for (const role of ['frontier', 'standard', 'coding'] as const) expect(patch.classes[role]).toEqual(entries);
+    for (const role of ['frontier', 'standard', 'coding', 'subconscious'] as const) expect(patch.classes[role]).toEqual(entries);
     expect(patch.followProviderOrder).toEqual({ ...s.followProviderOrder, fast: false });
     w.unmount();
   });

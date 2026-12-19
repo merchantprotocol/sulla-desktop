@@ -24,7 +24,7 @@ import parser from 'cron-parser';
 
 import { buildCronExpression, getWorkflowSchedulerService } from '@pkg/agent/services/WorkflowSchedulerService';
 
-export type RunOutcome = 'ok' | 'failed' | 'running' | 'stopped';
+export type RunOutcome = 'ok' | 'failed' | 'queued' | 'running' | 'stopped';
 
 export interface RunSummary {
   executionId: string;
@@ -89,6 +89,7 @@ function iso(value: unknown): string | null {
 
 export function runOutcome(row: { status?: string; error?: string | null; terminal_reason?: string | null }): RunOutcome {
   if (row.status === 'completed') return 'ok';
+  if (row.status === 'queued') return 'queued';
   if (row.status === 'running' || row.status === 'suspended') return 'running';
   if (STOPPED_REASONS.has(String(row.terminal_reason ?? '')) || STOPPED_REASONS.has(String(row.error ?? ''))) return 'stopped';
 

@@ -7,18 +7,26 @@ vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/s
 
 import { ConversationHistoryModel } from '../../../database/models/ConversationHistoryModel';
 import { SullaLogger, type ConversationEvent } from '../../../services/SullaLogger';
-import { OrderedDiagnosticAppendQueue, type ConversationEventAppender } from '../../../services/ConversationEventAppender';
+import type { AgentTranscriptRuntimePort } from '../../../services/AgentTranscriptRuntime';
+import { AgentTranscriptWalletSeal, type SealedTranscriptEvent } from '../../../services/AgentTranscriptWalletSeal';
 
-class MemoryConversationAppender implements ConversationEventAppender {
-  readonly writes: Array<{ path: string; contents: string }> = [];
-  readonly writesCompleted: Promise<void>;
-  private resolveWritesCompleted!: () => void;
-  constructor() { this.writesCompleted = new Promise(resolve => { this.resolveWritesCompleted = resolve }) }
-  append(path: string, contents: string): void { this.writes.push({ path, contents }) }
-  async appendDiagnostic(path: string, contents: string): Promise<void> {
-    this.writes.push({ path, contents });
-    if (this.writes.length === 2) this.resolveWritesCompleted();
+class MemoryTranscriptRuntime implements AgentTranscriptRuntimePort {
+  readonly accepted: Array<{ threadId: string; event: ConversationEvent }> = [];
+  private readonly walletSeal = new AgentTranscriptWalletSeal();
+
+  seal(threadId: string, event: Record<string, unknown>): SealedTranscriptEvent {
+    return this.walletSeal.seal(threadId, event);
   }
+
+  accept(threadId: string, sealed: SealedTranscriptEvent): 'queued' | 'excluded' | 'refused' {
+    if (!sealed.event) return 'excluded';
+    this.accepted.push({ threadId, event: sealed.event as ConversationEvent });
+    return 'queued';
+  }
+
+  async flushThread(): Promise<boolean> { return true }
+  forgetPromptState(): void {}
+  async backfill() { return { files: 0, lines: 0, inserted: 0, skipped: 0, malformed: 0, errors: 0 } }
 }
 
 describe('SullaLogger chat stall trace append', () => {
@@ -27,48 +35,14 @@ describe('SullaLogger chat stall trace append', () => {
   it('constructs the lazy logger without synchronous filesystem access', () => {
     // risk: cancellation — a cold Stop must not block on log-directory creation before aborting.
     const mkdirSync = vi.spyOn(fs, 'mkdirSync');
-    new SullaLogger(new MemoryConversationAppender());
+    new SullaLogger(new MemoryTranscriptRuntime());
     expect(mkdirSync).not.toHaveBeenCalled();
   });
 
-  it('bounds accepted diagnostic writes while a persistence operation is pending', async() => {
-    // risk: resource exhaustion — stalled storage cannot grow the in-memory diagnostics queue without limit.
-    const writes: string[] = [];
-    let releaseFirst!: () => void;
-    let releaseSecond!: () => void;
-    let notifyFirstStarted!: () => void;
-    let notifySecondStarted!: () => void;
-    const firstWriteStarted = new Promise<void>(resolve => { notifyFirstStarted = resolve });
-    const secondWriteStarted = new Promise<void>(resolve => { notifySecondStarted = resolve });
-    const queue = new OrderedDiagnosticAppendQueue({
-      append: () => undefined,
-      appendDiagnostic: async(_path, contents) => {
-        writes.push(contents);
-        if (writes.length === 1) {
-          notifyFirstStarted();
-          await new Promise<void>(resolve => { releaseFirst = resolve });
-        } else if (writes.length === 2) {
-          notifySecondStarted();
-          await new Promise<void>(resolve => { releaseSecond = resolve });
-        }
-      },
-    }, async() => undefined, () => undefined, 2);
-
-    expect(queue.enqueue([{ filePath: '/synthetic/first', contents: 'first' }])).toBe(true);
-    expect(queue.enqueue([{ filePath: '/synthetic/second', contents: 'second' }])).toBe(true);
-    expect(queue.enqueue([{ filePath: '/synthetic/overflow', contents: 'overflow' }])).toBe(false);
-    await firstWriteStarted;
-    expect(writes).toEqual(['first']);
-    releaseFirst();
-    await secondWriteStarted;
-    expect(writes).toEqual(['first', 'second']);
-    releaseSecond();
-  });
-
-  it('queues diagnostic rows without emitting conversation events or touching activity', async() => {
+  it('queues diagnostic rows without emitting conversation events or touching activity', () => {
     // risk: UX and liveness — diagnostics cannot make a chat appear newly active or alter the stall it observes.
-    const appender = new MemoryConversationAppender();
-    const logger = new SullaLogger(appender);
+    const runtime = new MemoryTranscriptRuntime();
+    const logger = new SullaLogger(runtime);
     const conversationEvent = vi.fn();
     const updateActivity = vi.spyOn(ConversationHistoryModel, 'updateActivity');
     logger.on('event', conversationEvent);
@@ -79,14 +53,11 @@ describe('SullaLogger chat stall trace append', () => {
     });
 
     expect(result).toBe('written');
-    expect(appender.writes).toHaveLength(0);
-    await appender.writesCompleted;
-    expect(appender.writes).toHaveLength(2);
-    expect(appender.writes[0]?.path).toContain('sulla-desktop_');
-    expect(appender.writes[1]?.path).toContain('conv_');
-    const row = JSON.parse(appender.writes[1]?.contents.trim() ?? '{}') as ConversationEvent;
+    expect(runtime.accepted).toHaveLength(1);
+    expect(runtime.accepted[0]?.threadId).toBe('thread_1700000000000_1');
+    const row = runtime.accepted[0]?.event;
     expect(row).toMatchObject({ type: 'chat_stall_trace', schemaVersion: 1, phase: 'model_activity' });
-    expect(row.threadId).toMatch(/^[a-f0-9]{64}$/);
+    expect(row?.threadId).toMatch(/^[a-f0-9]{64}$/);
     expect(conversationEvent).not.toHaveBeenCalled();
     expect(updateActivity).not.toHaveBeenCalled();
   });

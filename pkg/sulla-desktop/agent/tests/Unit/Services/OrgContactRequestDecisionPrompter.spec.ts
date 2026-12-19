@@ -35,7 +35,7 @@ describe('OrgContactRequestDecisionPrompter', () => {
     await service.request(prompt(vi.fn(async () => [])));
 
     expect(request).toHaveBeenCalledOnce();
-    expect(request.mock.calls[0][0]).not.toHaveProperty('payload.decisionAuthority', 'human');
+    expect((request.mock.calls as unknown as Array<[unknown]>)[0][0]).not.toHaveProperty('payload.decisionAuthority', 'human');
   });
 
   it('keeps the saved decision open and the request held while the human has not answered', async () => {

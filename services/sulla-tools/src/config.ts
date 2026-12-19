@@ -19,6 +19,7 @@ export const config = {
   relayUrl:              process.env.SULLA_RELAY_URL ?? '',
   relayToken:            process.env.SULLA_RELAY_TOKEN ?? '',
   relayDeviceId:         process.env.SULLA_RELAY_DEVICE_ID ?? '',
+  relayLocalMode:        process.env.SULLA_RELAY_LOCAL_MODE === '1',
   requestTimeoutMs:     Math.max(100, Number(process.env.SULLA_TOOL_TIMEOUT_MS ?? 30_000)),
 };
 

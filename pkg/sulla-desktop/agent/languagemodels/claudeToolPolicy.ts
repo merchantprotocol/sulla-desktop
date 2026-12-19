@@ -41,7 +41,7 @@ export const DELEGATED_NATIVE_TOOL_DENYLIST = 'Monitor TaskOutput TaskStop Sched
 /**
  * Additional native tools disabled for SUBCONSCIOUS memory-processing spawns.
  *
- * Subconscious agents (memory recall, V7 writer and summarizer) process memory
+ * Subconscious agents (memory recall, domain memory writers and summarizer) process memory
  * context and must never take real action on the host. Their Sulla-registry
  * toolset is already locked down via `allowedToolNames`, but that gate does NOT
  * govern Claude Code's OWN built-in tools. Spawned with
@@ -61,12 +61,15 @@ export const SUPPORT_NATIVE_TOOL_DENYLIST = 'Bash Read Write Edit MultiEdit Note
 
 /**
  * Full `--disallowedTools` value for a spawn. Every acting agent — primary
- * chat, heartbeat, reviewers, workflow nodes, spawned sub-agents — gets the same base set. Only subconscious observers (memory
- * curators, never a swimlane actor) additionally lose the native actor tools.
+ * chat, heartbeat, reviewers, workflow nodes, spawned sub-agents — gets the
+ * same base set. Subconscious observers (including domain memory writers) and
+ * MCP-only locked-down turns lose all native actor tools.
  */
 export class ClaudeToolPolicy {
   public disallowedToolsFor(metadata: Record<string, unknown> | null | undefined): string {
-    if (this.isObserverSpawn(metadata)) return `${ BASE_DISALLOWED_TOOLS } ${ SUBCONSCIOUS_NATIVE_TOOL_DENYLIST }`;
+    if (this.isObserverSpawn(metadata) || this.isMcpOnlyTools(metadata)) {
+      return `${ BASE_DISALLOWED_TOOLS } ${ SUBCONSCIOUS_NATIVE_TOOL_DENYLIST }`;
+    }
     const acting = `${ BASE_DISALLOWED_TOOLS } ${ ACTING_NATIVE_TOOL_DENYLIST }`;
     if (this.isSupportSession(metadata)) return `${ acting } ${ SUPPORT_NATIVE_TOOL_DENYLIST }`;
     return this.isDelegatedSpawn(metadata) ? `${ acting } ${ DELEGATED_NATIVE_TOOL_DENYLIST }` : acting;
@@ -80,6 +83,11 @@ export class ClaudeToolPolicy {
   /** Delegated workers and delegated managers share the Sulla-only controls. */
   public isDelegatedSpawn(metadata: Record<string, unknown> | null | undefined): boolean {
     return metadata?.isSubAgent === true;
+  }
+
+  /** Turns restricted to Sulla MCP tools only (zero native CLI/shell/file/web tools). */
+  public isMcpOnlyTools(metadata: Record<string, unknown> | null | undefined): boolean {
+    return metadata?.mcpOnlyTools === true;
   }
 
   /** Observers lose native actor tools; acting primary agents retain Bash/Read/etc. */

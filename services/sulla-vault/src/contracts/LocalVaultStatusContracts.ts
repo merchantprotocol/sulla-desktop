@@ -34,26 +34,35 @@ export type LocalVaultErrorCode =
   | 'upstream_timeout'
   | 'unsupported_secret_egress';
 
+/** Safe, zero-secret display metadata returned on HTTP 428 approval_required. Never contains secrets or credentials. */
+export interface VaultApprovalContext {
+  integrationId?:       string;
+  accountId?:           string;
+  itemId?:              string;
+  itemName?:            string;
+  host?:                string;
+  method:               string;
+  path:                 string;
+  query:                string;
+  requesterAgentId:     string;
+  jobId:                string | null;
+  threadId:             string | null;
+  action:               string;
+  summary?:             string;
+  changes:              Record<string, string>;
+  selectedEnvironment?: 'staging' | 'production';
+  effectiveEnvironment?: 'staging' | 'production';
+  instanceId?:          string;
+  options?:             Record<string, string | boolean>;
+}
+
 export interface LocalVaultErrorResponse {
   error:   LocalVaultErrorCode | string;
   message: string;
   /** Present only for approval_required; contains no secret or credential ref. */
   operationId?: string;
-  /** Clerk-only safe display context; contains neither a credential nor request body. */
-  approvalContext?: {
-    selectedEnvironment: 'staging' | 'production';
-    effectiveEnvironment: 'staging' | 'production';
-    instanceId: string;
-    method: string;
-    path: string;
-    query: string;
-    options: Record<string, string | boolean>;
-    requesterAgentId: string;
-    jobId: string | null;
-    threadId: string | null;
-    action: string;
-    changes: Record<string, string>;
-  };
+  /** Safe, zero-secret display context for Decide approval cards; never contains credentials. */
+  approvalContext?: VaultApprovalContext;
   /** Non-secret diagnostic reason for egress failures, e.g. `connect_ECONNREFUSED` or `dns_EAI_AGAIN`. */
   reason?: string;
   /** True when the failure is a transient egress problem the caller may retry after a pause. */

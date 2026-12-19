@@ -78,6 +78,12 @@ export interface PaginatedResult<T = any> {
  *   const result = await client.call('search', { q: 'funny cats', maxResults: 10 });
  */
 export class ConfigApiClient {
+  static readonly NATIVE_GUARDED_SLUGS: readonly string[] = Object.freeze(['clerk', 'twilio']);
+
+  static isNativeGuardedSlug(slug: string): boolean {
+    return ConfigApiClient.NATIVE_GUARDED_SLUGS.includes(slug);
+  }
+
   private integration:    LoadedIntegration;
   private slug:           string;
   private baseUrl:        string;
@@ -144,7 +150,9 @@ export class ConfigApiClient {
     params: Record<string, any> = {},
     options: CallOptions = {},
   ): Promise<PaginatedResult<T> | T> {
-    if (this.slug === 'clerk') throw new Error('Use the native guarded Clerk integration.');
+    if (ConfigApiClient.isNativeGuardedSlug(this.slug)) {
+      throw new Error(`Use the native guarded ${ this.slug === 'twilio' ? 'Twilio' : 'Clerk' } integration.`);
+    }
     const epConfig = this.integration.endpoints.get(endpointName);
     if (!epConfig) {
       const available = this.endpointNames.join(', ');

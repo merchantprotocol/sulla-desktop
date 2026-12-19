@@ -105,10 +105,12 @@ export function initSullaEvents(): void {
   initThreadShelfIpc();
   initRemoteChatViewerIpc();
   ipcControllers.bookmarks.register();
+  ipcControllers.dashboardPromptBridge.register();
   ipcControllers.chatMessages.register();
   ipcControllers.conversationMessages.register();
   ipcControllers.chatArtifacts.register();
   ipcControllers.chatHeartbeat.register();
+  ipcControllers.remoteAccess.register();
   initClaudeOAuthEvents();
   initIntegrationOAuthEvents();
   initClaudeCodeTestEvents();
@@ -825,19 +827,15 @@ export function initSullaEvents(): void {
   });
 
   // ─────────────────────────────────────────────────────────────
-  // Voice event logging — persists frontend voice events to thread log files
+  // Voice event logging — persists frontend voice events to the thread's
+  // Postgres transcript (and the training export when it is switched on)
   // ─────────────────────────────────────────────────────────────
 
   ipcMainProxy.on('voice-log', (_event: unknown, entry: { type: string; ts: string; threadId: string; channel: string; [key: string]: unknown }) => {
     try {
       const { getConversationLogger } = require('@pkg/agent/services/ConversationLogger');
       const logger = getConversationLogger();
-      const { threadId, channel, ...eventData } = entry;
-
-      // Ensure the log file path is resolved with the correct channel prefix
-      // so voice logs land in the same file as the graph conversation
-      // (e.g., sulla-desktop_thread_123.log)
-      (logger).resolveFilePath(threadId, channel);
+      const { threadId, channel: _channel, ...eventData } = entry;
 
       logger.log(threadId, {
         ...eventData,

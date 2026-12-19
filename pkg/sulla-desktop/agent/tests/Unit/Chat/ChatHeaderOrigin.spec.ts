@@ -30,4 +30,16 @@ describe('an agent\'s own chat tab', () => {
     const header = mount(ChatHeader, { global: { provide: { [ChatControllerKey as symbol]: controller } } });
     expect(header.find('.ch-origin').exists()).toBe(false);
   });
+
+  it('omits the legacy floating .ch-title pill while keeping reporting, drawer toggle, and center spacer intact', async() => {
+    const header = mount(ChatHeader, { global: { provide: { [ChatControllerKey as symbol]: controller } } });
+
+    expect(header.find('.ch-title').exists()).toBe(false);
+    expect(header.find('.ch-center').exists()).toBe(true);
+    expect(header.find('.ch-reporting').exists()).toBe(true);
+    expect(header.find('.ch-drawer-toggle').exists()).toBe(true);
+
+    await header.find('.ch-drawer-toggle').trigger('click');
+    expect(header.emitted('toggle-drawer')).toHaveLength(1);
+  });
 });

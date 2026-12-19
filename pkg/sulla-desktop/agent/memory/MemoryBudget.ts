@@ -61,6 +61,7 @@ export interface MemoryBudgetLogInput {
   teamDirectory?: string;
   installedSkills?: string;
   subagentDirectory?: string;
+  fileMemoryIndex?: string;
 }
 
 /** Measures precisely the brain-memory wrapper BaseNode injects. */
@@ -340,6 +341,7 @@ export class MemoryBudgetLog {
       `team_directory=${ (input.teamDirectory || '').trim().length }`,
       `installed_skills=${ (input.installedSkills || '').trim().length }`,
       `subagent_directory=${ (input.subagentDirectory || '').trim().length }`,
+      `file_memory_index=${ (input.fileMemoryIndex || '').trim().length }`,
     ];
     this.writeLine(fields.join(' '));
   }

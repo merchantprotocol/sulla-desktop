@@ -13,6 +13,30 @@ export class BookmarksListWorker extends BookmarkTool {
     const folderId = typeof input.folderId === 'string' && input.folderId.trim() ? input.folderId.trim() : null;
     if (folderId) this.findFolder(all, folderId);
 
+    if (input.pinnedOnly === true) {
+      let candidates = all;
+      if (folderId) {
+        const folderIds = new Set<string>([folderId]);
+        let added = true;
+        while (added) {
+          added = false;
+          for (const record of all) {
+            if (record.kind === 'folder' && record.parent_id && folderIds.has(record.parent_id) && !folderIds.has(record.id)) {
+              folderIds.add(record.id);
+              added = true;
+            }
+          }
+        }
+        candidates = all.filter(record => record.parent_id !== null && folderIds.has(record.parent_id));
+      }
+
+      const pinned = this.sortPinned(
+        candidates.filter(record => record.kind === 'bookmark' && record.pinned === true),
+      );
+
+      return this.response(pinned.map(record => this.output(record)));
+    }
+
     const childrenOf = (parentId: string | null): BookmarkRecord[] => all
       .filter(record => (record.parent_id ?? null) === parentId)
       .sort((a, b) => a.position - b.position || String(a.created_at).localeCompare(String(b.created_at)));

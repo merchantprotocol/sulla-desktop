@@ -11,6 +11,7 @@
     :collection-id="documentFile.collectionId"
     :item="item"
     :files="[item]"
+    :reload-key="documentFile.reloadNonce"
     @back="backToFiles"
     @navigate="navigateFile"
     @open-external="openExternal"
@@ -42,7 +43,8 @@ import DocumentEditorShell from './files/editor/DocumentEditorShell.vue';
 import type { FilesItem } from './files/types';
 import { HtmlNavigation } from './files/editor/htmlNavigation';
 
-const props = defineProps<{ tabId: string; documentFile: NonNullable<BrowserTab['documentFile']> }>();
+type DocumentFileProp = NonNullable<BrowserTab['documentFile']> & { reloadNonce?: number };
+const props = defineProps<{ tabId: string; documentFile: DocumentFileProp }>();
 const dataSource = new DesktopFilesDataSource();
 const item = ref<FilesItem | null>(null);
 const loadError = ref('');
@@ -109,7 +111,12 @@ async function load(attempt = 0):Promise<void> {
     }
     updateTab(props.tabId, {
       title: found.path.split('/').at(-1) || 'Paper',
-      documentFile: { fileId: found.id, path: found.path, collectionId: snapshot.collection.id },
+      documentFile: {
+        fileId: found.id,
+        path: found.path,
+        collectionId: snapshot.collection.id,
+        ...(props.documentFile.reloadNonce !== undefined ? { reloadNonce: props.documentFile.reloadNonce } : {}),
+      },
     });
   } catch (error) {
     if (generation !== loadGeneration) return;
@@ -183,6 +190,10 @@ function onSaved(saved:FilesItem):void {
 }
 
 watch(() => `${ props.documentFile.collectionId ?? '' }|${ props.documentFile.fileId }`, () => load());
+watch(() => props.documentFile.reloadNonce, (next, prev) => {
+  if (next === undefined || next === prev) return;
+  if (!item.value) void load();
+});
 onMounted(() => load());
 onBeforeUnmount(() => { loadGeneration++; cancelRetry() });
 </script>

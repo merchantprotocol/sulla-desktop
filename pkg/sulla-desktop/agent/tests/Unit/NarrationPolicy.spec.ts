@@ -23,14 +23,16 @@ describe('narration policy visibility', () => {
     basePrompt: '',
   });
 
+  // Story: Human-facing sessions (both full and local modes) receive answer-first guidance while delegated sub-agent sessions keep the existing narration section unchanged
+  // Asked: 2026-11-27 · Source: PR #2996 (861279a3a, Jonathon)
+  // Catches: answer-first guidance being omitted from full or local human-facing sessions or leaking into delegated sub-agent prompts
   it('shows answer-first guidance to human-facing sessions but keeps delegated sections unchanged', () => {
-    // risk: latency — human-facing turns must emit a first sentence before starting quiet tool work.
     for (const mode of ['full', 'local'] as const) {
       const visible = buildNarrationPolicySection(context(mode, false));
       const delegated = buildNarrationPolicySection(context(mode, true));
 
-      expect(visible?.content).toContain('when a human is reading');
-      expect(delegated?.content).not.toContain('when a human is reading');
+      expect(visible?.content).toMatch(/when a human is reading/i);
+      expect(delegated?.content).not.toMatch(/when a human is reading/i);
       expect(delegated?.content).toMatch(mode === 'local' ? /^## Narration/ : /^## Tool Result Narration/);
     }
   });

@@ -152,6 +152,7 @@ import { ReplyCitationProjection } from './ReplyCitationProjection';
 import { DetailedTraceProjection } from './DetailedTraceProjection';
 import { DetailedTimelineProjection, DetailedTimelineSegmenter, type DetailedTimelineItem } from './DetailedTimelineProjection';
 import { TranscriptWindowingController } from './TranscriptWindowingController';
+import { PaintOrTimeoutGate } from '../../services/PaintOrTimeoutGate';
 import { TRANSCRIPT_SCROLL_MEMORY_KEY, TranscriptScrollMemory } from './TranscriptScrollMemory';
 import { TranscriptScrollReleaseSaver } from './TranscriptScrollReleaseSaver';
 import ScrollPill from './ScrollPill.vue';
@@ -245,7 +246,9 @@ function reportLabelVisible(entry: TranscriptEntry): boolean {
   if (entry.message.kind === 'proactive' && entry.message.result) return false;
   return !['Message', 'Reply', 'Evidence', 'Handoff'].includes(entry.label);
 }
-const { showPill, scrollToBottom: followToBottom } = useScrollAnchor(scroller, transcriptEntries);
+const { showPill, scrollToBottom: followToBottom, isFollowingBottom } = useScrollAnchor(scroller, transcriptEntries);
+const paintGate = new PaintOrTimeoutGate(undefined, 50);
+let lastReadyScrollerHeight = 0;
 
 // Detailed activity has its own timestamps; only cards participate in
 // the existing shared card-minute stamps.
@@ -284,10 +287,12 @@ watch(() => controller.hasMoreOlder, hasMore => {
 }, { flush: 'sync' });
 let pageEpoch = 0;
 let restoreGeneration = 0;
+let pendingRestoreThreadId: string | null = null;
 watch(() => controller.thread.value.id, (_, previousThreadId) => {
   saveScrollPosition(previousThreadId);
   pageEpoch++;
   restoreGeneration++;
+  pendingRestoreThreadId = null;
   loadingOlder = false;
   historyExhausted = false;
   reconciler?.setStalled(false);
@@ -323,22 +328,29 @@ async function loadOlderOnScroll(): Promise<void> {
 }
 onMounted(async () => {
   window.addEventListener('chat:jump-to-message', onJump);
+  document.addEventListener('visibilitychange', onDocumentVisibilityChange);
   scroller.value?.addEventListener('scroll', onTranscriptScroll, { passive: true });
   scroller.value?.addEventListener('wheel', cancelPendingRestore, { passive: true });
   scroller.value?.addEventListener('touchstart', cancelPendingRestore, { passive: true });
   scroller.value?.addEventListener('pointerdown', cancelPendingRestore, { passive: true });
   scroller.value?.addEventListener('keydown', cancelPendingRestore, { passive: true });
   scrollReleaseSaver.attach();
+  attachWindowingObservers();
   await nextTick();
   refreshWindowing();
   await restoreSavedScrollPosition(controller.thread.value.id);
 });
 onActivated(() => {
+  document.addEventListener('visibilitychange', onDocumentVisibilityChange);
   scrollReleaseSaver.attach();
+  attachWindowingObservers();
+  refreshWindowing();
   void restoreSavedScrollPosition(controller.thread.value.id);
 });
 onDeactivated(() => {
+  document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
   saveScrollPosition(controller.thread.value.id);
+  detachWindowingObservers();
   // A kept-alive, detached transcript has no live layout to capture on a later release.
   scrollReleaseSaver.detach();
 });
@@ -348,11 +360,13 @@ onBeforeUnmount(() => {
   pageEpoch++;
   restoreGeneration++;
   window.removeEventListener('chat:jump-to-message', onJump);
+  document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
   scroller.value?.removeEventListener('scroll', onTranscriptScroll);
   scroller.value?.removeEventListener('wheel', cancelPendingRestore);
   scroller.value?.removeEventListener('touchstart', cancelPendingRestore);
   scroller.value?.removeEventListener('pointerdown', cancelPendingRestore);
   scroller.value?.removeEventListener('keydown', cancelPendingRestore);
+  detachWindowingObservers();
   disposeWindowingControllers();
 });
 
@@ -415,6 +429,7 @@ const standardWindowing = new TranscriptWindowingController<RenderedTranscriptEn
     }
   },
   onChange: () => { windowingRevision.value++; },
+  onScrollerReady,
   overscan: 8,
   gap: 18,
   ...(resizeObserverFactory ? { resizeObserverFactory } : {}),
@@ -434,6 +449,7 @@ const detailedWindowing = new TranscriptWindowingController<DetailedWindowEntry>
   },
   spacingBeforeOf: entry => entry.spacingBefore,
   onChange: () => { windowingRevision.value++; },
+  onScrollerReady,
   overscan: 8,
   ...(resizeObserverFactory ? { resizeObserverFactory } : {}),
 });
@@ -494,12 +510,52 @@ function refreshWindowing(): void {
   activeWindowing().refreshViewport(el, activeListStart());
 }
 
+function attachWindowingObservers(): void {
+  const el = scroller.value;
+  if (!el) return;
+  standardWindowing.attachScroller(el, standardListStart);
+  detailedWindowing.attachScroller(el, detailedListStart);
+}
+
+function detachWindowingObservers(): void {
+  standardWindowing.detachScroller();
+  detailedWindowing.detachScroller();
+  lastReadyScrollerHeight = 0;
+}
+
+function onScrollerReady(el: HTMLElement): void {
+  const height = el.clientHeight;
+  if (height <= 0 || height === lastReadyScrollerHeight) return;
+  lastReadyScrollerHeight = height;
+  const threadId = controller.thread.value.id;
+  const restoreEpoch = restoreGeneration;
+  // The scroller's ResizeObserver runs before Vue paints the newly-sized
+  // window. Wait for that render before pinning the virtual window at the end.
+  void nextTick().then(() => {
+    if (scroller.value !== el || el.clientHeight <= 0 || height !== lastReadyScrollerHeight ||
+      threadId !== controller.thread.value.id || restoreEpoch !== restoreGeneration) return;
+    if (pendingRestoreThreadId === threadId || scrollMemory.get(threadId)) {
+      pendingRestoreThreadId = threadId;
+      void restoreSavedScrollPosition(threadId);
+    } else if (isFollowingBottom()) {
+      scrollToBottom();
+    }
+  });
+}
+
+function onDocumentVisibilityChange(): void {
+  if (document.visibilityState === 'visible') refreshWindowing();
+}
+
 function onTranscriptScroll(): void {
   refreshWindowing();
   void loadOlderOnScroll();
 }
 
-function cancelPendingRestore(): void { restoreGeneration++; }
+function cancelPendingRestore(): void {
+  restoreGeneration++;
+  pendingRestoreThreadId = null;
+}
 
 function saveScrollPosition(threadId: string): void {
   const el = scroller.value;
@@ -514,7 +570,7 @@ async function restoreVisibleAnchor(anchor: { anchorMessageId: string; offset: n
   const windowing = activeWindowing();
   if (!windowing.restoreAnchor(el, activeListStart(), anchor.anchorMessageId, anchor.offset)) return false;
   await nextTick();
-  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  await paintGate.wait();
   if (controller.thread.value.id !== threadId) return false;
   windowing.restoreAnchor(el, activeListStart(), anchor.anchorMessageId, anchor.offset);
   refreshWindowing();
@@ -530,13 +586,13 @@ async function loadPagesUntilAnchor(threadId: string, anchorMessageId: string, g
     activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
     if (controller.messages.value.some(message => String(message.id) === anchorMessageId)) {
       scrollMemory.forget(threadId);
-      scrollToBottom();
+      void scrollToBottom();
       return;
     }
     if (!controller.hasMoreOlder) {
       historyExhausted = true;
       scrollMemory.forget(threadId);
-      scrollToBottom();
+      void scrollToBottom();
       return;
     }
     if (pagesLoaded >= maxPages || rowsLoaded >= maxRows) break;
@@ -551,17 +607,22 @@ async function loadPagesUntilAnchor(threadId: string, anchorMessageId: string, g
   if (generation === restoreGeneration && controller.thread.value.id === threadId &&
     activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
     scrollMemory.forget(threadId);
-    scrollToBottom();
+    void scrollToBottom();
   }
 }
 
 async function restoreSavedScrollPosition(threadId: string): Promise<void> {
   const position = scrollMemory.get(threadId);
   const el = scroller.value;
-  if (!position || !el) return;
+  if (!position || !el) {
+    if (pendingRestoreThreadId === threadId) pendingRestoreThreadId = null;
+    if (!position && el) void scrollToBottom();
+    return;
+  }
+  pendingRestoreThreadId = threadId;
   const generation = ++restoreGeneration;
   await nextTick();
-  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  await paintGate.wait();
   if (generation !== restoreGeneration || controller.thread.value.id !== threadId) return;
   if (activeWindowing().indexOfAnchorMessage(position.anchorMessageId) === undefined) {
     await loadPagesUntilAnchor(threadId, position.anchorMessageId, generation);
@@ -570,16 +631,20 @@ async function restoreSavedScrollPosition(threadId: string): Promise<void> {
   if (generation !== restoreGeneration || controller.thread.value.id !== threadId) return;
   // Mark this programmatic return as a reader-position change so the existing
   // stick-to-bottom controller does not immediately pull the restored chat down.
-  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 0 }));
+  if (el.clientHeight > 0) {
+    el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 0 }));
+  }
   if (activeWindowing().restoreAnchor(el, activeListStart(), position.anchorMessageId, position.offset)) {
     await nextTick();
     refreshWindowing();
+    if (el.clientHeight > 0 && pendingRestoreThreadId === threadId) pendingRestoreThreadId = null;
   }
 }
 
 function scrollToBottom(): void {
-  followToBottom();
-  requestAnimationFrame(refreshWindowing);
+  void followToBottom();
+  const el = scroller.value;
+  if (el?.clientHeight) activeWindowing().pinWindowToEnd(el);
 }
 
 function registerStandardRow(id: string, element: unknown): void {

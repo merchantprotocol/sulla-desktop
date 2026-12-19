@@ -14,7 +14,7 @@ import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { resolveRoutableAgent, SULLA_ROUTE_AGENT_ID, DEFAULT_ROUTE_GRAPH_AGENT_ID, type RoutableAgent } from '../services/ChatAgentRouting';
 import { isKnownProvider } from './modelRouter';
 import { isAgentModelChoice } from './threadModelChoice';
-import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
+import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
 import type { AgentModelChoice } from './modelRoutingTypes';
 
 export const MODEL_DEFAULTS_SETTING = 'modelDefaults';
@@ -76,7 +76,7 @@ export async function getModelDefaults(readOnly = false): Promise<ModelDefaults>
 }
 
 /** Full validation for a value the human picked: the agent must exist and be enabled; a pin needs a known provider. */
-export async function validateModelDefault(value: unknown): Promise<ModelDefaultChoice> {
+export async function validateModelDefault(value: unknown, key?: ModelDefaultKey): Promise<ModelDefaultChoice> {
   if (!isModelDefaultChoice(value)) throw new Error('Invalid model default');
   if (value.kind === 'agent') {
     const agentId = value.agentId.trim();
@@ -86,6 +86,7 @@ export async function validateModelDefault(value: unknown): Promise<ModelDefault
   const choice = value.choice;
   if (choice.mode === 'pin') {
     if (!isKnownProvider(choice.provider)) throw new Error(`Unknown model provider: ${ choice.provider }`);
+    if (key === 'heartbeat' && choice.provider === 'antigravity') throw new Error('Google Antigravity cannot be pinned for Heartbeat.');
     return { kind: 'model', choice: { mode: 'pin', provider: choice.provider, model: choice.model.trim() } };
   }
   return { kind: 'model', choice: choice.mode === 'class' ? { mode: 'class', class: choice.class } : { mode: 'list' } };
@@ -94,7 +95,7 @@ export async function validateModelDefault(value: unknown): Promise<ModelDefault
 export async function setModelDefaults(patch: Partial<ModelDefaults>): Promise<ModelDefaults> {
   const current = await getModelDefaults();
   const next: ModelDefaults = { ...current };
-  for (const key of MODEL_DEFAULT_KEYS) if (patch?.[key] !== undefined) next[key] = await validateModelDefault(patch[key]);
+  for (const key of MODEL_DEFAULT_KEYS) if (patch?.[key] !== undefined) next[key] = await validateModelDefault(patch[key], key);
   await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, next, 'json');
   return next;
 }

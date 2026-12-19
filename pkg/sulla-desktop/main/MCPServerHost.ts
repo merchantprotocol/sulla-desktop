@@ -45,7 +45,10 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 
 import { toolRegistry } from '@pkg/agent/tools/registry';
+import { domainMemoryToolManifests } from '@pkg/agent/tools/domainmemory/manifests';
+import type { FieldSchema } from '@pkg/agent/tools/ToolTypes';
 import { AgentDefinitionToolPolicy } from '@pkg/agent/services/AgentDefinitionToolPolicy';
+import type { ContainerSessionLeases } from '@pkg/agent/services/ContainerSessionLeases';
 import { agentContainerRuntimeRegistry, ContainerExecutionContextFactory, currentAgentContainerRuntime, type AgentContainerRuntimeBinding } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { activateWorkflowOnState } from '@pkg/agent/tools/workflow/execute_workflow';
 import { registerGraphBrowserControllerMcp } from '@pkg/agent/utils/graphBrowserControllerMcp';
@@ -56,7 +59,8 @@ import {
 } from '@pkg/agent/tools/meta/askUserQuestionShared';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 import { ClerkToolSessionResolver } from './ClerkToolSessionResolver';
-import { buildGraphToolHandler, resolveGraphToolSurface } from './graphToolSurface';
+import { TwilioToolSessionResolver } from './TwilioToolSessionResolver';
+import { buildGraphToolHandler, resolveGraphToolSurface, type GraphToolCallResult } from './graphToolSurface';
 import { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 import { firstRunTracePath } from './firstRun/firstRunTraceFile';
 import { DEFAULT_SESSION_TTL_MS, ToolSessionRegistry, type ToolSession } from './mcpToolSessions';
@@ -88,6 +92,70 @@ export interface RegisteredSession {
   revoke: () => void;
   prepareCliLease?: () => Promise<void>;
 }
+
+export interface AcquiredContainerSession {
+  session:    RegisteredSession;
+  /** True when bound to a live container lease issuer and reusable across turns. */
+  persistent: boolean;
+  /** True when an existing container-scoped session was rebound rather than newly minted. */
+  reused:     boolean;
+}
+
+interface DynamicMcpToolRegistrar {
+  registerTool(
+    name: string,
+    config: { description: string; inputSchema: Record<string, z.ZodTypeAny> },
+    handler: (args: Record<string, unknown>, extra: { signal: AbortSignal }) => Promise<GraphToolCallResult>,
+  ): unknown;
+}
+
+/** Converts declarative Sulla tool `schemaDef` records into Zod raw shapes for MCP `registerTool`. */
+class McpToolSchemaConverter {
+  toZodShape(schemaDef: Record<string, FieldSchema>): Record<string, z.ZodTypeAny> {
+    const shape: Record<string, z.ZodTypeAny> = {};
+    for (const [key, spec] of Object.entries(schemaDef)) {
+      if (!spec || typeof spec !== 'object') continue;
+      shape[key] = this.fieldToZod(spec);
+    }
+    return shape;
+  }
+
+  private fieldToZod(spec: FieldSchema): z.ZodTypeAny {
+    let schema: z.ZodTypeAny;
+    const enumValues = Array.isArray(spec.enum) && spec.enum.length > 0 && spec.enum.every(v => typeof v === 'string')
+      ? spec.enum as [string, ...string[]]
+      : null;
+
+    switch (spec.type) {
+    case 'enum':
+    case 'string':
+      schema = enumValues ? z.enum(enumValues) : z.string();
+      break;
+    case 'number':
+      schema = z.number();
+      break;
+    case 'boolean':
+      schema = z.boolean();
+      break;
+    case 'array':
+      schema = z.array(spec.items ? this.fieldToZod(spec.items) : z.any());
+      break;
+    case 'object':
+      schema = spec.properties ? z.object(this.toZodShape(spec.properties)) : z.record(z.any());
+      break;
+    case 'any':
+    default:
+      schema = z.any();
+      break;
+    }
+
+    if (spec.nullable) schema = schema.nullable();
+    if (spec.optional) schema = schema.optional();
+    if (spec.description) schema = schema.describe(spec.description);
+    return schema;
+  }
+}
+
 let hostInstance: MCPServerHost | null = null;
 
 export function getMCPServerHost(): MCPServerHost {
@@ -95,11 +163,23 @@ export function getMCPServerHost(): MCPServerHost {
   return hostInstance;
 }
 export class MCPServerHost {
+  private static readonly MCP_ONLY_SUPPRESSED_TOOLS: ReadonlySet<string> = new Set([
+    'ping',
+    'sulla_session_info',
+    'browse_tools',
+    'execute_workflow',
+    'ask_user_question',
+    'sulla_tool',
+    'browser_controller',
+  ]);
+
   private readonly clerkSessions: ClerkToolSessionResolver;
+  private readonly twilioSessions: TwilioToolSessionResolver;
 
   constructor(private readonly agentAwarenessPolicy = new AgentAwarenessPolicy()) {
     // This listener authenticates exclusively against its own live MCP session registry, never an installation key.
     this.clerkSessions = new ClerkToolSessionResolver(this, configuredVaultBrokerProvider, () => null, agentAwarenessPolicy);
+    this.twilioSessions = new TwilioToolSessionResolver(this, configuredVaultBrokerProvider, () => null, agentAwarenessPolicy);
   }
 
   private httpServer: HttpServer | null = null;
@@ -107,8 +187,10 @@ export class MCPServerHost {
   private starting: Promise<void> | null = null;
 
   private readonly sessions = new ToolSessionRegistry();
+  private containerProviderSessions = new WeakMap<ContainerSessionLeases, Map<string, RegisteredSession>>();
   private readonly executionContexts = new ContainerExecutionContextFactory();
   private readonly containerToolPolicy = new AgentDefinitionToolPolicy();
+  private readonly schemaConverter = new McpToolSchemaConverter();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   get running(): boolean {
@@ -147,7 +229,7 @@ export class MCPServerHost {
     if (!this.port) throw new Error(`${ LOG } cannot register session: server not started`);
     const runtime = binding ?? currentAgentContainerRuntime();
     const leases = runtime && agentContainerRuntimeRegistry.sessionLeases(runtime);
-    const id = this.sessions.register(state, ttlMs, this.containerExecutionContext(state, ttlMs, runtime), transportVersion ?? leases?.transportVersion);
+    const id = this.sessions.register(state, ttlMs, this.containerExecutionContext(state, ttlMs, binding), transportVersion ?? leases?.transportVersion);
 
     return {
       id,
@@ -160,6 +242,64 @@ export class MCPServerHost {
         if (leases) void leases.retire(id).catch(() => {});
       },
     };
+  }
+
+  /**
+   * Acquire a stable per-container, per-thread provider session (and its CLI
+   * lease) so turns for each thread inside a persistent container (including
+   * multiple concurrent domain writers sharing one container) reuse their own
+   * `SULLA_TOOL_SESSION`, `LEASE_<SHA256>`, and MCP config without clobbering
+   * other threads. Outside a live container lease lifecycle, or when `threadId`
+   * is missing/empty, falls back to a fresh uncached per-turn session.
+   */
+  acquireContainerSession(
+    state: BaseThreadState,
+    ttlMs: number = DEFAULT_SESSION_TTL_MS,
+    binding?: AgentContainerRuntimeBinding,
+  ): AcquiredContainerSession {
+    if (!this.port) throw new Error(`${ LOG } cannot register session: server not started`);
+    const runtime = binding ?? currentAgentContainerRuntime();
+    const leases = runtime && agentContainerRuntimeRegistry.sessionLeases(runtime);
+    const threadId = typeof state?.metadata?.threadId === 'string' ? state.metadata.threadId.trim() : '';
+    if (!leases || leases.isClosed || !threadId) {
+      return { session: this.registerSession(state, ttlMs, binding), persistent: false, reused: false };
+    }
+    let byThread = this.containerProviderSessions.get(leases);
+    const existing = byThread?.get(threadId);
+    if (existing) {
+      this.rebindSession(existing.id, state, ttlMs, binding);
+      return { session: existing, persistent: true, reused: true };
+    }
+    const base = this.registerSession(state, ttlMs, binding);
+    const session: RegisteredSession = {
+      ...base,
+      revoke: () => {
+        const currentByThread = this.containerProviderSessions.get(leases);
+        if (currentByThread?.get(threadId) === session) {
+          currentByThread.delete(threadId);
+          if (currentByThread.size === 0) this.containerProviderSessions.delete(leases);
+        }
+        base.revoke();
+      },
+    };
+    if (!byThread) {
+      byThread = new Map<string, RegisteredSession>();
+      this.containerProviderSessions.set(leases, byThread);
+    }
+    byThread.set(threadId, session);
+    return { session, persistent: true, reused: false };
+  }
+
+  /** Remove and revoke a single thread's cached container provider session (e.g. on domain writer reset/close). */
+  releaseContainerSession(leases: ContainerSessionLeases, threadId: string): void {
+    const key = typeof threadId === 'string' ? threadId.trim() : '';
+    if (!key) return;
+    const byThread = this.containerProviderSessions.get(leases);
+    const existing = byThread?.get(key);
+    if (!existing) return;
+    byThread!.delete(key);
+    if (byThread!.size === 0) this.containerProviderSessions.delete(leases);
+    existing.revoke();
   }
 
   ownLauncherSession(id: string): () => boolean {
@@ -188,7 +328,48 @@ export class MCPServerHost {
     const version = runtime && (this.sessions.hasLauncherOwner(id)
       ? agentContainerRuntimeRegistry.launcherTransportVersion(runtime, id)
       : agentContainerRuntimeRegistry.sessionLeases(runtime)?.transportVersion);
-    return this.sessions.rebind(id, state, ttlMs, this.containerExecutionContext(state, effectiveTtl, runtime), version);
+    return this.sessions.rebind(id, state, ttlMs, this.containerExecutionContext(state, effectiveTtl, binding), version);
+  }
+
+  /**
+   * Extend a live launcher-owned container session's TTL and capability expiry in place
+   * without rotating `jti` / `clerkGeneration` or firing invalidation listeners. Used by
+   * the container launcher's periodic renewal timer so open human-wait Decide approvals
+   * are not cancelled mid-wait. Fails closed unless the session is launcher-owned and
+   * matches the live container binding.
+   */
+  extendLauncherSession(
+    id: string,
+    state: BaseThreadState,
+    ttlMs: number,
+    binding?: AgentContainerRuntimeBinding,
+  ): boolean {
+    if (!id || !Number.isFinite(ttlMs) || ttlMs <= 0) return false;
+    if (!this.sessions.hasLauncherOwner(id)) return false;
+    const runtime = binding ?? currentAgentContainerRuntime();
+    if (!runtime) return false;
+    const expected = this.containerExecutionContext(state, ttlMs, binding);
+    if (!expected) return false;
+    const session = this.sessions.peek(id);
+    if (!session) return false;
+    const registeredLeases = agentContainerRuntimeRegistry.sessionLeases(runtime);
+    if (registeredLeases || session.transportVersion === '2') {
+      const version = agentContainerRuntimeRegistry.launcherTransportVersion(runtime, id);
+      if (!version || (session.transportVersion && version !== session.transportVersion)) {
+        return false;
+      }
+    }
+    const extended = this.sessions.extendTtl(id, state, ttlMs, {
+      sub:        expected.sub,
+      org_id:     expected.org_id,
+      agent_id:   expected.agent_id,
+      pod_id:     expected.pod_id,
+      job_id:     expected.job_id,
+      thread_id:  expected.thread_id,
+      task_index: expected.task_index,
+      device_id:  expected.device_id,
+    });
+    return extended !== null;
   }
 
   /** Bind CLI calls to the same live graph as their provider MCP session. */
@@ -332,6 +513,7 @@ export class MCPServerHost {
       this.sweepTimer = null;
     }
     this.sessions.clear();
+    this.containerProviderSessions = new WeakMap<ContainerSessionLeases, Map<string, RegisteredSession>>();
     if (!s) return;
     await new Promise<void>((resolve) => {
       s.close(() => resolve());
@@ -388,6 +570,15 @@ export class MCPServerHost {
       },
     );
 
+    // MCP-only lockdown (e.g. domain memory writers): expose ONLY `ping`,
+    // `sulla_session_info`, and each explicitly allowed tool directly with its
+    // real JSON input schema. Suppress `execute_workflow`, `ask_user_question`,
+    // `browse_tools`, generic `sulla_tool`, and `browser_controller`.
+    if (session.state.metadata?.mcpOnlyTools === true) {
+      this.registerMcpOnlyTools(server, session);
+      return server;
+    }
+
     // execute_workflow — the whole reason this bridge exists. Delegates to
     // the same activateWorkflowOnState function that the in-process
     // BaseTool version calls, so semantics stay identical. The mutation
@@ -409,8 +600,10 @@ export class MCPServerHost {
           resume:     z.boolean().optional().describe('Resume from the most recent checkpoint for this workflow instead of starting fresh.'),
         },
       },
-      async ({ workflowId, message, resume }) => {
-        const result = await activateWorkflowOnState(session.state, { workflowId, message, resume });
+      async ({ workflowId, message, resume }, extra: { signal?: AbortSignal }) => {
+        const result = await activateWorkflowOnState(session.state, {
+          workflowId, message, resume, admissionSignal: extra?.signal,
+        });
         return {
           content: [{ type: 'text' as const, text: result.responseString }],
           isError: !result.ok,
@@ -430,6 +623,7 @@ export class MCPServerHost {
           'Save one or more persistent multiple-choice questions as a decision card. A delegated agent\'s question is routed to its direct parent first; any ancestor agent or the human may answer. Ancestors may also approve or deny approvals.',
           'Returns a saved-question receipt immediately without parking the asker or holding this tool call open. The answer arrives later as ordinary chat input. Do not infer a choice or repeat the question.',
           'Use this whenever the next step requires the user to choose. Continue independent work or end the turn naturally; do decision-dependent work only after the saved answer arrives as ordinary later user input.',
+          'When the human answers an open plain question card in plain chat instead of clicking the card, call ask_user_question with resolveAnsweredInChat ({ decisionId, answerSummary }) to keep the inline card and Decide in sync (never for approvals or task: true cards).',
         ].join(' '),
         inputSchema: {
           questions: z.array(z.object({
@@ -443,11 +637,37 @@ export class MCPServerHost {
               label:       z.string().describe('The option text the user selects.'),
               description: z.string().optional().describe('Optional one-line explanation of this option.'),
             })).optional().describe('2–4 distinct options the user can choose from. Optional for a task (defaults to Done) and for a freeText question.'),
-          })).describe('1–4 questions to save as decision cards. Plain delegated questions route to the parent first; tasks require the human.'),
+          })).optional().describe('1–4 questions to save as decision cards. Plain delegated questions route to the parent first; tasks require the human. Mutually exclusive with resolveAnsweredInChat.'),
+          resolveAnsweredInChat: z.object({
+            decisionId:    z.string().describe('The decision id of the open plain question card that the human already answered in chat.'),
+            answerSummary: z.string().optional().describe('Short plain-text summary of what the human answered in chat (capped at 1000 characters).'),
+            answers:       z.array(z.object({
+              question: z.string(),
+              selected: z.array(z.string()),
+            })).optional().describe('Structured per-question answers for multi-question cards.'),
+          }).optional().describe('Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Mutually exclusive with questions. Never applies to approvals, publish requests, or task: true cards.'),
           timeoutMs: z.number().optional().describe('Legacy compatibility field. Questions no longer expire while waiting for the user.'),
         },
       },
-      async ({ questions }, extra: { signal?: AbortSignal }) => {
+      async (
+        { questions, resolveAnsweredInChat }: {
+          questions?: Array<{
+            question:     string;
+            header?:      string;
+            multiSelect?: boolean;
+            task?:        boolean;
+            command?:     string;
+            freeText?:    boolean;
+            options?:     Array<{ label: string; description?: string }>;
+          }>;
+          resolveAnsweredInChat?: {
+            decisionId:    string;
+            answerSummary?: string;
+            answers?:       Array<{ question: string; selected: string[] }>;
+          };
+        },
+        extra: { signal?: AbortSignal },
+      ) => {
         // The claude-code MCP path bypasses BaseNode's in-loop tool filtering,
         // so honor the calling agent's allowlist here. `exec` grants the full
         // CLI catalog (including meta/ask_user_question), so an equivalent
@@ -464,6 +684,40 @@ export class MCPServerHost {
           };
         }
 
+        if (resolveAnsweredInChat !== undefined && questions !== undefined) {
+          return {
+            content: [{ type: 'text' as const, text: 'ask_user_question: pass either `questions` or `resolveAnsweredInChat`, not both.' }],
+            isError: true,
+          };
+        }
+
+        if (resolveAnsweredInChat !== undefined) {
+          const threadId = typeof session.state.metadata?.threadId === 'string' ? session.state.metadata.threadId.trim() : '';
+          if (!threadId || (session.executionContext?.thread_id && session.executionContext.thread_id !== threadId)) {
+            return {
+              content: [{ type: 'text' as const, text: 'ask_user_question resolveAnsweredInChat requires a verified tool session.' }],
+              isError: true,
+            };
+          }
+          const { decisionService } = await import('@pkg/agent/services/DecisionService');
+          const outcome = await decisionService.resolveQuestionInChat(threadId, {
+            decisionId: resolveAnsweredInChat.decisionId,
+            ...(resolveAnsweredInChat.answerSummary !== undefined ? { answerSummary: resolveAnsweredInChat.answerSummary } : {}),
+            ...(resolveAnsweredInChat.answers !== undefined ? { answers: resolveAnsweredInChat.answers } : {}),
+          });
+          return {
+            content: [{ type: 'text' as const, text: outcome.settled ? 'Question card marked answered in chat.' : (outcome.reason ?? 'Question card could not be resolved.') }],
+            ...(outcome.settled ? {} : { isError: true }),
+          };
+        }
+
+        if (questions === undefined) {
+          return {
+            content: [{ type: 'text' as const, text: 'ask_user_question: pass either `questions` or `resolveAnsweredInChat`.' }],
+            isError: true,
+          };
+        }
+
         const { questions: normalized, error } = normalizeQuestions({ questions });
         if (error) {
           return { content: [{ type: 'text' as const, text: error }], isError: true };
@@ -472,9 +726,11 @@ export class MCPServerHost {
         const { decisionService } = await import('@pkg/agent/services/DecisionService');
         const stopSignals = [session.state.metadata.options?.abort?.signal, extra?.signal].filter((signal): signal is AbortSignal => !!signal);
         const { record } = await decisionService.requestQuestion({
-          title: normalized[0].question, questions: normalized,
+          title:          normalized[0].question,
+          questions:      normalized,
           conversationId: session.state.metadata.threadId,
-          channel: session.state.metadata.wsChannel || 'sulla-desktop',
+          channel:        session.state.metadata.wsChannel || 'sulla-desktop',
+          payload:        { askedVia: 'ask_user_question' },
         }, stopSignals.length ? AbortSignal.any(stopSignals) : undefined);
         // DecisionService saved and delivers this decision's one chat card; MCP returns the receipt only.
         return {
@@ -536,10 +792,11 @@ export class MCPServerHost {
         graphToolSurface,
         name => toolRegistry.createTool(name),
         {
-          state:              projectionState,
-          executionContext:   session.executionContext,
-          resolveClerkCaller: (name, signal) => this.clerkSessions.resolveSession(session.id, name, signal, projectionState),
-          executionTarget:    name => toolRegistry.getExecutionTarget(name),
+          state:               projectionState,
+          executionContext:    session.executionContext,
+          resolveClerkCaller:  (name, signal) => this.clerkSessions.resolveSession(session.id, name, signal, projectionState),
+          resolveTwilioCaller: (name, signal) => this.twilioSessions.resolveSession(session.id, name, signal, projectionState),
+          executionTarget:     name => toolRegistry.getExecutionTarget(name),
         },
         this.agentAwarenessPolicy,
       );
@@ -572,6 +829,59 @@ export class MCPServerHost {
     registerGraphBrowserControllerMcp(server, session.state);
 
     return server;
+  }
+
+  private registerMcpOnlyTools(server: McpServer, session: ToolSession): void {
+    const projectionState = session.state;
+    const containerProjection = !!session.executionContext;
+    const definitionToolNames = containerProjection ? this.containerToolPolicy.definitionToolNames(projectionState.metadata) : null;
+    const graphAllowed = resolveGraphToolSurface(projectionState.metadata, this.agentAwarenessPolicy);
+    let candidateTools: string[];
+    if (definitionToolNames && graphAllowed) {
+      const graphSet = new Set(graphAllowed);
+      candidateTools = definitionToolNames.filter(name => graphSet.has(name));
+    } else if (definitionToolNames) {
+      candidateTools = this.agentAwarenessPolicy.filterToolNames(definitionToolNames, { agent_awareness: projectionState.metadata.agentAwareness });
+    } else {
+      candidateTools = graphAllowed ?? [];
+    }
+
+    const directTools = candidateTools.filter(name =>
+      name !== 'exec' && !MCPServerHost.MCP_ONLY_SUPPRESSED_TOOLS.has(name));
+    if (directTools.length === 0) return;
+
+    const dispatch = buildGraphToolHandler(
+      directTools,
+      name => toolRegistry.createTool(name),
+      {
+        state:               projectionState,
+        executionContext:    session.executionContext,
+        resolveClerkCaller:  (name, signal) => this.clerkSessions.resolveSession(session.id, name, signal, projectionState),
+        resolveTwilioCaller: (name, signal) => this.twilioSessions.resolveSession(session.id, name, signal, projectionState),
+        executionTarget:     name => toolRegistry.getExecutionTarget(name),
+      },
+      this.agentAwarenessPolicy,
+    );
+
+    const registrar = server as unknown as DynamicMcpToolRegistrar;
+    for (const toolName of directTools) {
+      const { description, inputSchema } = this.directToolMetadata(toolName);
+      registrar.registerTool(
+        toolName,
+        { description, inputSchema },
+        (args, extra) => dispatch({ tool: toolName, args: args ?? {} }, extra),
+      );
+    }
+  }
+
+  private directToolMetadata(toolName: string): { description: string; inputSchema: Record<string, z.ZodTypeAny> } {
+    const manifest = domainMemoryToolManifests.find(entry => entry.name === toolName);
+    const schemaDef = toolRegistry.getSchemaDef?.(toolName) ?? manifest?.schemaDef;
+    const description = toolRegistry.getToolDescription?.(toolName) || manifest?.description || `Run the ${ toolName } tool.`;
+    const inputSchema = schemaDef
+      ? this.schemaConverter.toZodShape(schemaDef as Record<string, FieldSchema>)
+      : {};
+    return { description, inputSchema };
   }
 
   private containerExecutionContext(state: BaseThreadState, ttlMs: number, binding?: AgentContainerRuntimeBinding): ToolExecutionContext | undefined {

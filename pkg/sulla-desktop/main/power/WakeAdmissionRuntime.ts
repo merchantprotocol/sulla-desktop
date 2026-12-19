@@ -1,0 +1,117 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import Electron from 'electron';
+
+import { resourceRecorderHolder } from '@pkg/main/diagnostics/installEarlyWriteMonitor';
+import { eventLoopLagMonitor } from '@pkg/main/eventLoopLagMonitor';
+import { WakeAdmission } from './WakeAdmission';
+import type { ClassifiedMainStall } from './SystemSleepStallClassifier';
+
+type PowerMonitorPort = Pick<Electron.PowerMonitor, 'on'>;
+type GuestMemoryReaderHolderPort = Pick<typeof resourceRecorderHolder, 'getGuestMemoryReader'>;
+
+interface WakeAdmissionRuntimeDependencies {
+  powerMonitor: PowerMonitorPort;
+  guestMemoryReaderHolder: GuestMemoryReaderHolderPort;
+  now: () => number;
+}
+
+/** Composes the one main-process admission gate with authoritative runtime inputs. */
+export class WakeAdmissionRuntime {
+  private readonly admission = new WakeAdmission();
+  private started = false;
+  private lastAuthoritativeWakeAtMs = Number.NEGATIVE_INFINITY;
+
+  constructor(private readonly dependencies: WakeAdmissionRuntimeDependencies) {}
+
+  /** Attach power hooks once and return the same gate to every caller in Electron main. */
+  getAdmission(): WakeAdmission {
+    this.start();
+
+    return this.admission;
+  }
+
+  private start(): void {
+    if (this.started) return;
+    this.dependencies.powerMonitor.on('suspend', this.onSuspend);
+    this.dependencies.powerMonitor.on('resume', this.onResume);
+    this.dependencies.powerMonitor.on('unlock-screen', this.onUnlock);
+    eventLoopLagMonitor.onSystemSleep(this.onObservedSystemSleep);
+    this.started = true;
+  }
+
+  private readonly onSuspend = (): void => {
+    this.invalidateGuestMemory();
+    this.admission.onSuspend();
+  };
+
+  private readonly onResume = (): void => {
+    this.recordAuthoritativeWake();
+    this.invalidateGuestMemory();
+    this.admission.onResume();
+  };
+
+  private readonly onUnlock = (): void => {
+    this.recordAuthoritativeWake();
+    this.invalidateGuestMemory();
+    // Unlock is authoritative evidence that the interactive session is awake.
+    // It may be the only full-wake signal Electron delivered after DarkWake.
+    if (this.admission.status().powerState !== 'awake') this.admission.onResume();
+    this.admission.onUnlock();
+  };
+
+  private readonly onObservedSystemSleep = (stall: ClassifiedMainStall): void => {
+    if (stall.cause !== 'system-sleep') return;
+
+    // The kernel-backed classifier proves sleep occurred, not that the Mac
+    // completed a FullWake. Keep an unknown/missed-resume wake blocked until
+    // Electron reports resume/unlock; if Electron never delivers either, this
+    // hold intentionally remains fail-closed rather than timing out. Never use
+    // this fallback to clear an explicit suspended or dark-wake state. A recent
+    // authoritative wake in this event-loop gap already handles this boundary.
+    this.invalidateGuestMemory();
+    if (this.lastAuthoritativeWakeAtMs >= stall.startMs) return;
+    if (this.admission.status().powerState === 'awake') this.admission.onDarkWake();
+  };
+
+  private recordAuthoritativeWake(): void {
+    this.lastAuthoritativeWakeAtMs = this.dependencies.now();
+  }
+
+  private invalidateGuestMemory(): void {
+    try {
+      this.dependencies.guestMemoryReaderHolder.getGuestMemoryReader()?.invalidateGuestMemory();
+    } catch {
+      // Diagnostics only: a missing or changing backend must not affect power handling.
+    }
+  }
+}
+
+class ElectronMainWakeAdmissionProvider {
+  private runtime: WakeAdmissionRuntime | null = null;
+
+  getAdmission(): WakeAdmission {
+    if (!Electron.app.isReady()) {
+      throw new Error('Wake admission is unavailable before Electron app readiness.');
+    }
+    if (!this.runtime) {
+      this.runtime = new WakeAdmissionRuntime({
+        powerMonitor: Electron.powerMonitor,
+        guestMemoryReaderHolder: resourceRecorderHolder,
+        now: () => Date.now(),
+      });
+    }
+
+    return this.runtime.getAdmission();
+  }
+}
+
+const electronMainWakeAdmissionProvider = new ElectronMainWakeAdmissionProvider();
+
+/** The single admission instance shared by physical-launch and provider adapters. */
+export function getWakeAdmission(): WakeAdmission {
+  return electronMainWakeAdmissionProvider.getAdmission();
+}

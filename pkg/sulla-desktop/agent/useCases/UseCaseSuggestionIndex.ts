@@ -17,7 +17,7 @@ export interface UseCaseInput { name: string; label?: string; required?: boolean
  * Only rows at or above the mode's threshold are ever returned.
  */
 export interface UseCaseSuggestion { type: UseCaseType; slug: string; title: string; description: string; score: number; reason: 'semantic match' | 'keyword match'; inputs?: UseCaseInput[] }
-export interface UseCaseCatalogItem { type: UseCaseType; slug: string; title: string; description: string; inputs?: UseCaseInput[]; triggers?: string[]; tags?: string[] }
+export interface UseCaseCatalogItem { type: UseCaseType; slug: string; title: string; description: string; inputs?: UseCaseInput[]; triggers?: string[]; tags?: string[]; readonly explicitOnly?: boolean }
 export interface UseCaseCatalogSource {
   listPublished(): Promise<UseCaseCatalogItem[]>;
   findPublished(type: UseCaseType, slug: string): Promise<UseCaseCatalogItem | null>;
@@ -45,14 +45,18 @@ export class LocalUseCaseChangeNotifier implements UseCaseChangeNotifier {
 }
 
 export interface SuggestionOptions {
-  types?:        UseCaseType[];
+  types?:                 UseCaseType[];
   /** Restrict results to these slugs. Applied before `limit`; an empty list returns nothing. */
-  allowedSlugs?: string[];
+  allowedSlugs?:          string[];
   /** 1..50, default 8. */
-  limit?:        number;
+  limit?:                 number;
   /** Overrides the active mode's threshold, 0..1. */
-  minScore?:     number;
+  minScore?:              number;
+  /** Include explicit-only use cases. Defaults to false (fail-closed against auto-injection). */
+  readonly includeExplicitOnly?: boolean;
 }
+
+export type UseCaseSuggestionOptions = SuggestionOptions;
 
 export interface SuggestionIndexTuning {
   /** Minimum semantic score; below it the query is treated as unrelated and nothing is suggested. */
@@ -83,7 +87,7 @@ const MAX_ALLOWED_SLUGS = 2_000;
 const MAX_SLUG_LENGTH = 200;
 
 interface IndexedItem { item: UseCaseCatalogItem; document: string; vector?: Float32Array; tokens: Set<string> }
-interface NormalizedOptions { types?: Set<UseCaseType>; allowedSlugs?: Set<string>; limit: number; minScore?: number }
+interface NormalizedOptions { types?: Set<UseCaseType>; allowedSlugs?: Set<string>; limit: number; minScore?: number; includeExplicitOnly: boolean }
 interface Scored { entry: IndexedItem; score: number; keyword: number }
 
 /**
@@ -165,6 +169,7 @@ export class UseCaseSuggestionIndex {
     let considered = 0;
     if (queryTokens.size || query) {
       for (const entry of this.items.values()) {
+        if (entry.item.explicitOnly === true && !opts.includeExplicitOnly) continue;
         if (opts.types && !opts.types.has(entry.item.type)) continue;
         if (opts.allowedSlugs && !opts.allowedSlugs.has(entry.item.slug)) continue;
         considered++;
@@ -371,7 +376,8 @@ export class UseCaseSuggestionIndex {
     const rawLimit = Number(options.limit ?? DEFAULT_LIMIT);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(MAX_LIMIT, Math.floor(rawLimit))) : DEFAULT_LIMIT;
     const minScore = options.minScore === undefined || !Number.isFinite(options.minScore) ? undefined : Math.max(0, Math.min(1, options.minScore));
-    return { types, allowedSlugs, limit, minScore };
+    const includeExplicitOnly = options.includeExplicitOnly === true;
+    return { types, allowedSlugs, limit, minScore, includeExplicitOnly };
   }
 
   private key(type: UseCaseType, slug: string): string { return `${ type }:${ slug }`; }

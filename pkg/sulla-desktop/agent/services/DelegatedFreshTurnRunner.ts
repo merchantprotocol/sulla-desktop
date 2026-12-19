@@ -28,6 +28,22 @@ export interface DelegatedFreshTurnPorts {
   resume(jobId: string, taskIndex: number): Promise<unknown>;
   rerouteCompletions(manager: any, taskIndex: number, reason: string, entries: any[]): Promise<unknown>;
   acknowledgeCompletions(entries: PendingCompletion[]): Promise<unknown>;
+  /** Open tasks anywhere below this thread (children, grandchildren ...); a parked child can return while its own workers run. */
+  openDescendants?(threadId: string): Promise<number>;
+  /** Re-parks with a timer so an empty turn is retried even if no other wake arrives. */
+  scheduleRetryWake?(jobId: string, taskIndex: number, seconds: number, reason: string): Promise<{ waitId?: string } | undefined>;
+  /** Cancels only that retry wait once another wake ran the task first, so it never fires a stale wake later. */
+  cancelRetryWake?(jobId: string, taskIndex: number, waitId: string): Promise<unknown>;
+  /** Raises a blocker to the parent (progress/parent-notice path) when empty wakes hit their ceiling. */
+  raiseBlocker?(threadId: string, summary: string, blocker: string): Promise<unknown>;
+  /** The runtime's background log (Logging), for the one line a stalled manager writes. */
+  warn?(message: string): void;
+  /** Puts unconsumed completions back on the manager's own inbox while it is parked. */
+  returnCompletions?(entries: PendingCompletion[]): void;
+  /** After the wake: takes back the returned completions still queued (they are already in the transcript). */
+  reclaimCompletions?(entries: PendingCompletion[]): PendingCompletion[];
+  /** Waits for a wake honouring a latch only while unread input remains. */
+  hasUnreadInput?(): boolean;
 }
 
 export interface DelegatedFreshTurnResult { finalState: any; returned: any }
@@ -36,9 +52,10 @@ export interface DelegatedFreshTurnResult { finalState: any; returned: any }
  * Runs one delegated turn after a wake, reminder or resume, retrying once when
  * the turn did nothing. Only real output (a non-blank token, a tool call or
  * an appended reply, see DelegatedTurnProgressProbe) is progress. A
- * truly empty turn parks while something can wake it, hands back to the
- * settlement loop when nothing was waiting to be consumed, and fails only when
- * child completions would be stranded or the empty-turn bound is exceeded.
+ * truly empty turn parks while something can wake it (always while children
+ * or deeper descendants run), hands back to the settlement loop when nothing
+ * was waiting to be consumed, and fails only when nothing runs below the task
+ * and the empty-turn bound is exceeded.
  */
 export class DelegatedFreshTurnRunner {
   constructor(
@@ -60,20 +77,24 @@ export class DelegatedFreshTurnRunner {
     const progress = new DelegatedTurnProgressProbe(state);
     currentState = await this.executeOnce();
     let returned = await ports.returnedTask();
-    if (!returned && !progress.madeProgress()) {
+    if (!returned && !progress.waitingOnQuota() && !progress.madeProgress()) {
       entries = this.claimWakeEntries(entries);
       currentInputs = [...currentInputs, ...DeferredStallInput.actionableMessages(state)];
       currentState = await this.executeOnce();
       returned = await ports.returnedTask();
-      if (!returned && !progress.madeProgress()) return this.settleEmptyTurn(currentState, entries, currentInputs.length > 0, currentInputs.at(-1)?.metadata?.source);
+      if (!returned && !progress.waitingOnQuota() && !progress.madeProgress()) return this.settleEmptyTurn(currentState, entries, currentInputs.length > 0, currentInputs.at(-1)?.metadata?.source);
     }
     if (jobId && (returned || progress.madeProgress())) {
       const currentTask = (await ports.getJob(jobId))?.tasks[taskIndex];
-      const completionUpdate = currentTask && this.policy.completionUpdate(currentTask);
+      const completionUpdate = currentTask && !progress.waitingOnQuota() && this.policy.completionUpdate(currentTask);
       if (completionUpdate) await ports.updateJobTask(jobId, taskIndex, completionUpdate);
     }
     const completions = entries.filter(entry => CompletionKey.isTaskCompletion(entry));
-    if (completions.length) await ports.acknowledgeCompletions(completions);
+    if (completions.length && !returned && progress.waitingOnQuota()) {
+      // Keep the completion claim alive: the manager's injected steer remains
+      // pending in its transcript, but it cannot read it until the provider is back.
+      DelegatedCompletionHandoff.recordWakeEntries(state, completions);
+    } else if (completions.length) await ports.acknowledgeCompletions(completions);
     return { finalState: currentState, returned };
   }
 
@@ -102,18 +123,41 @@ export class DelegatedFreshTurnRunner {
     if (advisoryOnly) return { finalState: currentState, returned: undefined };
     const job = await ports.getJob(jobId);
     const liveChildren = await ports.openChildren(threadId);
+    const descendantsRunning = liveChildren > 0 ? liveChildren : await ports.openDescendants?.(threadId).catch(() => 0) ?? 0;
     const pendingWait = Boolean(await ports.pendingWait(jobId, taskIndex));
     const emptyWakeCount = (job?.tasks[taskIndex]?.emptyWakeCount ?? 0) + 1;
-    const action = this.policy.emptyTurnAction({ liveChildren, pendingWait, consecutiveEmptyWakes: emptyWakeCount, pendingCompletions: completionEntries.length });
-    if (action === 'park') {
-      await ports.updateJobTask(jobId, taskIndex, { emptyWakeCount, waitReason: this.policy.reason(liveChildren) });
-      await ports.endWakeTurn(jobId, taskIndex);
+    const quotaWait = Boolean(currentState?.metadata?.quotaWait);
+    const action = this.policy.emptyTurnAction({ liveChildren, descendantsRunning, pendingWait, consecutiveEmptyWakes: emptyWakeCount, pendingCompletions: completionEntries.length, quotaWait });
+    if (action === 'park' || action === 'block') {
+      const liveWork = Math.max(liveChildren, descendantsRunning);
+      await ports.updateJobTask(jobId, taskIndex, { emptyWakeCount, waitReason: this.policy.reason(liveWork) });
+      if (action === 'block') {
+        const blocker = `Woke ${ emptyWakeCount } times in a row without producing anything while ${ liveWork } task(s) below are still open; no longer retrying on a timer (job ${ jobId } task ${ taskIndex }).`;
+        ports.warn?.(`[DelegatedFreshTurnRunner] ${ blocker }`);
+        await ports.raiseBlocker?.(threadId, 'Manager stalled on empty wakes', blocker).catch(() => undefined);
+      }
+      // A backoff timer guarantees the retry even when no child or message will
+      // wake the task; an existing scheduled/quota wait already does. Past the
+      // ceiling (block) only a real wake runs the task again.
+      let retryWait: { waitId?: string } | undefined;
+      if (action === 'park' && !pendingWait && !quotaWait && ports.scheduleRetryWake) {
+        retryWait = await ports.scheduleRetryWake(jobId, taskIndex, this.policy.retryWaitSeconds(emptyWakeCount), this.policy.reason(liveWork));
+      } else {
+        await ports.endWakeTurn(jobId, taskIndex);
+      }
+      // Unconsumed completions stay the manager's: back on its own inbox
+      // (durable if this runner is lost), never rerouted to the grandparent.
+      const returned = completionEntries.length && ports.returnCompletions && ports.reclaimCompletions ? completionEntries : [];
+      if (returned.length) ports.returnCompletions!(returned);
       await ports.waitForWake(threadId, ports.signal);
       if (ports.signal?.aborted) return { finalState: currentState, returned: undefined };
       await ports.resume(jobId, taskIndex);
+      // Another wake may have arrived before the retry timer: retire that timer.
+      if (retryWait?.waitId) await ports.cancelRetryWake?.(jobId, taskIndex, retryWait.waitId).catch(() => undefined);
+      const carried = returned.length ? ports.reclaimCompletions!(returned) : completionEntries;
       // Unsettled terminal entries remain owned across another park, even if
       // the next handoff is advisory-only or the graph trimmed the old prompt.
-      return await this.runBatch(currentState, completionEntries);
+      return await this.runBatch(currentState, carried);
     }
     if (action === 'settle') {
       // Nothing was waiting to be consumed (a contract reminder, resume nudge

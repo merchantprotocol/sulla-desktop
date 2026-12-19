@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { CliExitEvidence } from './CliExitEvidence';
 import { CliFaultError, CliHandoffFailure, CliRecoveryExhaustedError, ContainerLifecycleLostError } from './cliFaultRecovery';
 import { QuotaExceeded, RateLimited } from './failures';
 import { InfrastructureFailure } from './providerRecovery';
 import { ProviderBridgeRunCorrelation } from './ProviderBridgeRunCorrelation';
+import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
+
+import type { QuotaGateDecision, QuotaGateProbeLease } from './quota/QuotaGateTypes';
 import type {
   ModelCliDiagnosticRecord,
   ModelCliFailureOutcome,
@@ -33,12 +37,15 @@ export class ModelCliDiagnosticRun {
   private attempt = 1;
   private retryCount = 0;
   private currentEvidence: SafeEvidence | undefined;
+  private accountKey: string | undefined;
   private lastReason: ModelCliFailureReason = 'unknown';
   private traceStarted = false;
   private processStartedForAttempt = false;
   private runtimeExecStartedForAttempt = false;
   private timeoutRecordedForAttempt = false;
   private lastActivityTraceAt: number | undefined;
+  /** Exit evidence of this attempt's failed process; consumed by the next failure line. */
+  private lastExit: CliExitEvidence | undefined;
 
   constructor(
     private readonly cli: ModelCliId,
@@ -50,16 +57,30 @@ export class ModelCliDiagnosticRun {
     private readonly threadId?: string,
     private readonly canonicalRunId?: string,
     private readonly clientRunId?: string,
+    private readonly quotaGate = new ModelCliQuotaGateService(),
+    private readonly state?: unknown,
+    private readonly source?: string,
+    private readonly accountKeyPromise?: Promise<string | undefined>,
   ) {}
 
   async execute<T>(operation: (run: ModelCliDiagnosticRun) => Promise<T>): Promise<T> {
+    let probeLease: QuotaGateProbeLease | undefined;
     try {
+      const admission = await this.quotaGate.acquireRun(this.cli, this.state, this.accountKeyPromise);
+      this.accountKey = admission.accountKey;
+      probeLease = admission.probeLease;
+      if (admission.decision.blocked) {
+        throw this.quotaGate.refusal(admission.decision, this.safeTimestamp(this.now()), this.accountKey);
+      }
       const result = await operation(this);
+      this.quotaGate.recordSuccess(this.cli, this.accountKey, probeLease);
       this.recovered();
       return result;
     } catch (error) {
       this.failed(error);
       throw error;
+    } finally {
+      if (probeLease) this.quotaGate.releaseProbe(probeLease);
     }
   }
 
@@ -70,6 +91,7 @@ export class ModelCliDiagnosticRun {
     this.runtimeExecStartedForAttempt = false;
     this.timeoutRecordedForAttempt = false;
     this.lastActivityTraceAt = undefined;
+    this.lastExit = undefined;
   }
 
   /** Called only from an observed provider child-process `spawn`, never its runtime wrapper. */
@@ -97,7 +119,8 @@ export class ModelCliDiagnosticRun {
     this.emitLifecycleTrace('model_activity', { at, source: 'cli_output' });
   }
 
-  processExited(outcome: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'unknown'): void {
+  processExited(outcome: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'unknown', exit?: CliExitEvidence): void {
+    this.lastExit = outcome === 'failed' || outcome === 'unknown' ? exit : undefined;
     if (!this.processStartedForAttempt) return;
     const status = outcome === 'cancelled' ? 'stopped' : outcome;
     const success = outcome === 'completed' ? true
@@ -157,9 +180,24 @@ export class ModelCliDiagnosticRun {
   }
 
   failed(error: unknown): void {
+    const refusal = this.activeWaitRefusal(error);
+    if (refusal) {
+      this.quotaGate.logRefusal(refusal, this.source, this.write);
+      return;
+    }
     const stopped = this.isIntentionalStop(error);
     const unsafe = !stopped && this.isUnsafeRecovery(error);
     const evidence = this.evidenceFor(error);
+    if (!stopped && !unsafe) {
+      this.quotaGate.recordFailure(this.cli, this.accountKey, {
+        ...this.evidenceFields(evidence),
+        ...(evidence.reason === 'quota_usage' && evidence.resetAfterSeconds === undefined && evidence.retryAfterSeconds !== undefined
+          ? { resetAfterSeconds: evidence.retryAfterSeconds }
+          : {}),
+        reason: evidence.reason,
+        cause: error,
+      });
+    }
     const reason: ModelCliFailureReason = stopped
       ? 'intentional_stop'
       : unsafe ? 'unsafe_recovery'
@@ -199,8 +237,18 @@ export class ModelCliDiagnosticRun {
       ...(this.safeSeconds(fields.resetAfterSeconds, 30 * 24 * 60 * 60) !== undefined
         ? { resetAfterSeconds: this.safeSeconds(fields.resetAfterSeconds, 30 * 24 * 60 * 60) }
         : {}),
+      ...(this.source ? { source: this.source } : {}),
+      ...(fields.outcome === 'retrying' || fields.outcome === 'failed' ? this.takeExitFields() : {}),
     };
     try { this.write(`[ModelCliError] ${ JSON.stringify(record) }`) } catch { /* diagnostics must never affect a CLI run */ }
+  }
+
+  /** The failed process's exit code and stderr tail, reported once on the failure line that follows it. */
+  private takeExitFields(): ReturnType<CliExitEvidence['fields']> {
+    const exit = this.lastExit;
+    this.lastExit = undefined;
+
+    return exit?.fields() ?? {};
   }
 
   private emitLifecycleTrace(
@@ -317,6 +365,31 @@ export class ModelCliDiagnosticRun {
 
   private isUnsafeRecovery(error: unknown): boolean {
     return this.causeChain(error).some(cause => cause instanceof CliFaultError && cause.unsafeToFallback);
+  }
+
+  private activeWaitRefusal(error: unknown): Extract<QuotaGateDecision, { blocked: true }> | undefined {
+    if (!error || typeof error !== 'object') return undefined;
+    const refusal = error as {
+      providerQuotaWaitActive?: unknown;
+      providerId?: unknown;
+      waitKind?: unknown;
+      untilMs?: unknown;
+      reason?: unknown;
+      accountRef?: unknown;
+      probeInProgress?: unknown;
+    };
+    if (refusal.providerQuotaWaitActive !== true || typeof refusal.providerId !== 'string' ||
+      (refusal.waitKind !== 'quota' && refusal.waitKind !== 'rate_limit') ||
+      typeof refusal.untilMs !== 'number' || typeof refusal.reason !== 'string') return undefined;
+    return {
+      blocked: true,
+      providerId: refusal.providerId,
+      kind: refusal.waitKind,
+      untilMs: refusal.untilMs,
+      reason: refusal.reason,
+      ...(typeof refusal.accountRef === 'string' ? { accountRef: refusal.accountRef } : {}),
+      ...(refusal.probeInProgress === true ? { probeInProgress: true as const } : {}),
+    };
   }
 
   private causeChain(error: unknown): unknown[] {
