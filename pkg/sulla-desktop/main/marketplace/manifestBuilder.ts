@@ -31,6 +31,7 @@ import yaml from 'yaml';
 
 import { listBundleFiles } from './bundleFiles';
 import { findAgentSecret } from './agentPublishSafety';
+import { FilesManifestBuilder } from './FilesFolderPublishService';
 
 import type { AgentMarketplaceManifest } from '@pkg/agent/services/AgentDefinitionService';
 import Logging from '@pkg/utils/logging';
@@ -148,17 +149,26 @@ function readOptionalFile(filePath: string): string | null {
 
 // ─── Per-kind builders ──────────────────────────────────────────────
 
-interface BuildOptions {
+export interface BuildOptions {
   /** The slug the bundle lives under in the zip. */
   slug:       string;
   /** Absolute path to the bundle directory on disk. */
   bundleRoot: string;
+  /** Target path in Sulla Files (`Dashboards|Templates|Documents/<slug>`) for `kind: 'files'`. */
+  targetPath?: string;
+  /** Seed-only relative paths or globs for `kind: 'files'`. */
+  seedOnly?:   readonly string[];
+  /** Extra exclude globs for `kind: 'files'`. */
+  exclude?:    readonly string[];
   /** Optional overrides the user provided in the publish modal. */
   overrides?: {
     name?:        string;
     description?: string;
     version?:     string;
     tags?:        string[];
+    targetPath?:  string;
+    seedOnly?:    readonly string[];
+    exclude?:     readonly string[];
   };
   /**
    * Rewrite routine.yaml on disk with the sanitized copy so the zipped
@@ -733,6 +743,14 @@ export function buildManifest(kind: MarketplaceKind, opts: BuildOptions): Record
     case 'agent': return buildAgentManifest(opts);
     case 'recipe': return buildRecipeManifest(opts);
     case 'integration': return buildIntegrationManifest(opts);
+    case 'files': return new FilesManifestBuilder().buildFromDirectory({
+      slug:       opts.slug,
+      bundleRoot: opts.bundleRoot,
+      targetPath: opts.targetPath ?? opts.overrides?.targetPath,
+      seedOnly:   opts.seedOnly ?? opts.overrides?.seedOnly,
+      exclude:    opts.exclude ?? opts.overrides?.exclude,
+      overrides:  opts.overrides,
+    });
     default: throw new Error(`unsupported kind: ${ String(kind) }`);
     }
   } catch (err) {
