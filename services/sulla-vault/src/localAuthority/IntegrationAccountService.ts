@@ -227,15 +227,21 @@ export class IntegrationAccountService {
         keys.userKey, { itemId, ownerId: keys.userId },
       )) as VaultItemPlaintext;
       plaintext.integration ??= { integrationId, accountId, properties: {} };
+      let mergedValues = values;
       if (integrationId === 'twilio') {
-        new TwilioCredentialFormat().validateImportValues(values, plaintext.integration.properties, input.connected !== false);
+        const twilioFormat = new TwilioCredentialFormat();
+        twilioFormat.validateImportValues(values, plaintext.integration.properties, input.connected !== false);
+        mergedValues = twilioFormat.normalizeImportValues(values);
       }
       if (clerk) previousClerkValues = plaintext.integration.properties;
-      else plaintext.integration.properties = { ...plaintext.integration.properties, ...values };
+      else plaintext.integration.properties = { ...plaintext.integration.properties, ...mergedValues };
       plaintext.name = label;
     } else {
+      let initialValues = values;
       if (integrationId === 'twilio') {
-        new TwilioCredentialFormat().validateImportValues(values, {}, input.connected !== false);
+        const twilioFormat = new TwilioCredentialFormat();
+        twilioFormat.validateImportValues(values, {}, input.connected !== false);
+        initialValues = twilioFormat.normalizeImportValues(values);
       }
       const sites = trustedOriginsForIntegration(integrationId);
       if (['custom', 'azure-openai'].includes(integrationId) && (values.base_url || values.resource_url)) {
@@ -256,7 +262,7 @@ export class IntegrationAccountService {
       };
       plaintext = {
         type: 'apiKey', name: label, agentPolicy: policy,
-        integration: { integrationId, accountId, properties: values },
+        integration: { integrationId, accountId, properties: initialValues },
       };
     }
     if (clerk && allowedAgentIds !== undefined) {
