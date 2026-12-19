@@ -242,6 +242,7 @@ export class MarketplaceSignatureVerifier {
   ): boolean {
     const candidates = [
       signature.value,
+      `${ signature.algorithm };${ signature.keyId };${ signature.value }`,
       `${ signature.algorithm }:${ signature.keyId }:${ signature.value }`,
       `${ signature.keyId }:${ signature.value }`,
     ];
