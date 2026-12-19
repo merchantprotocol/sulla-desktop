@@ -1773,6 +1773,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         () => log.warn('[AgentContainer] Provider workspace layout marker unavailable; using the private legacy cwd'),
       ).resolve({
         agentId,
+        legacyAgentIds: run.state.metadata.wsChannel && run.state.metadata.wsChannel !== agentId
+          ? [run.state.metadata.wsChannel]
+          : undefined,
         storageWorkspacePath: dirs.workspace,
         metadataRoot: dirs.persistentRoot,
         sessionKey: AgentProviderWorkspaceLayoutPolicy.sessionKey(run.provider, run.model ?? undefined),
@@ -1919,6 +1922,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       containerId!, providerWorkspace, identity, startAndValidateWorker,
       workspaceSeedSource,
       workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
+      retainedContainer?.details?.Config?.WorkingDir,
     );
     await launchGate?.release();
     launchGate = undefined;

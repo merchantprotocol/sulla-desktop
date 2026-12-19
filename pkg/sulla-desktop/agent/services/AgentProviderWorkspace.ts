@@ -37,6 +37,8 @@ export interface ProviderWorkspaceLayoutMarkerStore {
 
 export interface ProviderWorkspaceSelectionInput {
   agentId: string;
+  /** Historical agent identities (e.g. channel id before per-agent chat routing) whose marker still identifies this session. */
+  legacyAgentIds?: readonly string[];
   storageWorkspacePath: string;
   /** Not mounted into the container; holds resume-compatibility markers. */
   metadataRoot?: string;
@@ -359,9 +361,16 @@ export class AgentProviderWorkspaceLayoutPolicy {
     return `provider:${ provider }`;
   }
 
+  /** Pre-migration keys whose persisted marker still identifies an existing session's workspace alias. */
+  private static legacySessionKeys(sessionKey: string): readonly string[] {
+    if (sessionKey === 'antigravity') return ['provider:antigravity'];
+    return [];
+  }
+
   resolve(input: ProviderWorkspaceSelectionInput): Promise<ProviderWorkspaceSelection> {
     const candidate = this.workspaceResolver.resolve(input.agentId, input.storageWorkspacePath);
-    const cacheKey = `${ input.metadataRoot ?? ''}\0${ input.sessionKey }\0${ candidate.storageWorkspacePath }\0${ candidate.providerWorkspacePath }\0${ Number(input.hasExistingSession) }`;
+    const legacyIdsKey = input.legacyAgentIds?.join(',') ?? '';
+    const cacheKey = `${ input.metadataRoot ?? ''}\0${ input.sessionKey }\0${ candidate.storageWorkspacePath }\0${ candidate.providerWorkspacePath }\0${ legacyIdsKey }\0${ Number(input.hasExistingSession) }`;
     const existing = this.selections.get(cacheKey);
     if (existing) return existing;
 
@@ -391,14 +400,35 @@ export class AgentProviderWorkspaceLayoutPolicy {
     }
 
     let existingMarker: string | undefined;
+    let matchedLegacyKey = false;
     try {
       existingMarker = await this.markerStore.read(metadataRoot, input.sessionKey);
+      if (existingMarker === undefined) {
+        for (const legacyKey of AgentProviderWorkspaceLayoutPolicy.legacySessionKeys(input.sessionKey)) {
+          const legacyMarker = await this.markerStore.read(metadataRoot, legacyKey);
+          if (legacyMarker !== undefined) {
+            existingMarker = legacyMarker;
+            matchedLegacyKey = true;
+            break;
+          }
+        }
+      }
     } catch (error) {
       if (input.hasExistingSession) throw error;
       this.onMarkerFailure(error);
       return this.legacy(candidate);
     }
-    if (existingMarker === marker) return { ...candidate, layout: 'agent-alias-v1' };
+    const matchedCandidate = this.matchPersistedMarker(existingMarker, candidate, input);
+    if (matchedCandidate) {
+      if (matchedLegacyKey && existingMarker) {
+        try {
+          await this.markerStore.write(metadataRoot, input.sessionKey, existingMarker);
+        } catch (error) {
+          this.onMarkerFailure(error);
+        }
+      }
+      return { ...matchedCandidate, layout: 'agent-alias-v1' };
+    }
     if (input.hasExistingSession) {
       if (existingMarker !== undefined) throw new Error('Provider workspace layout marker does not match the persisted session');
       return this.legacy(candidate);
@@ -411,6 +441,23 @@ export class AgentProviderWorkspaceLayoutPolicy {
       return this.legacy(candidate);
     }
     return { ...candidate, layout: 'agent-alias-v1' };
+  }
+
+  private matchPersistedMarker(
+    existingMarker: string | undefined,
+    primary: ResolvedAgentProviderWorkspace,
+    input: ProviderWorkspaceSelectionInput,
+  ): ResolvedAgentProviderWorkspace | undefined {
+    if (!existingMarker) return undefined;
+    if (existingMarker === `agent-alias-v1:${ path.posix.basename(primary.providerWorkspacePath) }`) return primary;
+    for (const legacyAgentId of input.legacyAgentIds ?? []) {
+      if (!legacyAgentId || legacyAgentId === input.agentId) continue;
+      const legacyCandidate = this.workspaceResolver.resolve(legacyAgentId, input.storageWorkspacePath);
+      if (existingMarker === `agent-alias-v1:${ path.posix.basename(legacyCandidate.providerWorkspacePath) }`) {
+        return legacyCandidate;
+      }
+    }
+    return undefined;
   }
 
   private legacy(candidate: ResolvedAgentProviderWorkspace): ProviderWorkspaceSelection {
