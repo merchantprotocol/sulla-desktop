@@ -128,6 +128,7 @@ export class TwilioCallSessionController {
 
   private vadSpeaking = false;
   private inSpeech = false;
+  private speechSuppressedUntilEnd = false;
   private bargeInSpeechFrames = 0;
 
   private utteranceChunks: Float32Array[] = [];
@@ -265,6 +266,8 @@ export class TwilioCallSessionController {
 
     this.clearSmartTurnGraceTimer();
     this.pendingIncompleteAudio = null;
+    this.vadSpeaking = false;
+    this.speechSuppressedUntilEnd = false;
     this.resetUtteranceBuffer();
 
     try {
@@ -505,9 +508,11 @@ export class TwilioCallSessionController {
 
     if (sawSpeechStart) {
       this.vadSpeaking = true;
+      this.speechSuppressedUntilEnd = false;
     }
     if (sawSpeechEnd) {
       this.vadSpeaking = false;
+      this.speechSuppressedUntilEnd = false;
     }
 
     const isBotSpeaking = this.playbackPacer.isSpeaking();
@@ -521,7 +526,7 @@ export class TwilioCallSessionController {
         if (this.bargeInSpeechFrames >= this.bargeInMinSpeechFrames) {
           this.bargeInSpeechFrames = 0;
           this.triggerBargeIn();
-          this.startUtteranceWithPreRoll();
+          this.startUtteranceWithPreRoll(frame);
         }
       } else {
         this.bargeInSpeechFrames = 0;
@@ -532,26 +537,20 @@ export class TwilioCallSessionController {
     this.bargeInSpeechFrames = 0;
 
     if (sawSpeechStart) {
-      if (this.pendingIncompleteAudio) {
-        const carried = this.pendingIncompleteAudio;
-        this.clearSmartTurnGraceTimer();
-        this.pendingIncompleteAudio = null;
-        this.inSpeech = true;
-        this.utteranceChunks = [];
-        this.utteranceSamples = 0;
-        this.appendAudioChunk(carried);
-        this.appendAudioChunk(frame);
-      } else if (!this.inSpeech) {
-        this.startUtteranceWithPreRoll();
+      if (this.pendingIncompleteAudio || !this.inSpeech) {
+        this.beginSpeechCapture(frame);
       } else {
         this.appendAudioChunk(frame);
       }
+    } else if (!this.inSpeech && this.vadSpeaking && !sawSpeechEnd && !this.speechSuppressedUntilEnd) {
+      this.beginSpeechCapture(frame);
     } else if (this.inSpeech) {
       this.appendAudioChunk(frame);
     }
 
     if (this.inSpeech && this.utteranceSamples >= this.maxUtteranceSamples) {
       const audio = this.takeUtteranceAudio();
+      this.speechSuppressedUntilEnd = !sawSpeechEnd;
       await this.finalizeUtterance(audio, true);
       return;
     }
@@ -565,6 +564,7 @@ export class TwilioCallSessionController {
   private triggerBargeIn(): void {
     this.clearSmartTurnGraceTimer();
     this.pendingIncompleteAudio = null;
+    this.speechSuppressedUntilEnd = false;
 
     this.playbackPacer.interrupt();
 
@@ -590,7 +590,22 @@ export class TwilioCallSessionController {
     });
   }
 
-  private startUtteranceWithPreRoll(): void {
+  private beginSpeechCapture(frame: Float32Array): void {
+    if (this.pendingIncompleteAudio) {
+      const carried = this.pendingIncompleteAudio;
+      this.clearSmartTurnGraceTimer();
+      this.pendingIncompleteAudio = null;
+      this.inSpeech = true;
+      this.utteranceChunks = [];
+      this.utteranceSamples = 0;
+      this.appendAudioChunk(carried);
+      this.appendAudioChunk(frame);
+    } else {
+      this.startUtteranceWithPreRoll(frame);
+    }
+  }
+
+  private startUtteranceWithPreRoll(currentFrame?: Float32Array): void {
     this.inSpeech = true;
     this.utteranceChunks = [];
     this.utteranceSamples = 0;
@@ -598,6 +613,8 @@ export class TwilioCallSessionController {
     const preRoll = this.sileroBuffer.getPreRollAudio();
     if (preRoll.length > 0) {
       this.appendAudioChunk(preRoll);
+    } else if (currentFrame) {
+      this.appendAudioChunk(currentFrame);
     }
   }
 
@@ -671,13 +688,17 @@ export class TwilioCallSessionController {
       return;
     }
 
-    // Cancel any stale in-flight turn before dispatching the new utterance.
+    // Cancel any stale in-flight turn and interrupt residual playback before dispatching the new utterance.
+    const shouldInterruptPlayback = this.activeTurnAbort !== null || this.playbackPacer.isSpeaking();
     if (this.activeTurnAbort) {
       try {
         this.activeTurnAbort.abort();
       } catch {
         // Ignore prior turn abort errors.
       }
+    }
+    if (shouldInterruptPlayback) {
+      this.playbackPacer.interrupt();
     }
 
     const turnAbort = new AbortController();

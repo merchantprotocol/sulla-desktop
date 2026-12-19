@@ -15,9 +15,10 @@ import type { VoiceLogger } from '../../engine/VoiceEngines';
 import voiceModelManifest from '../../models/voice-model-manifest.json';
 import { TwilioVoiceBridgeProviderRegistry } from '../lifecycle/TwilioVoiceBridgeProviderRegistry';
 import { TwilioVoiceShutdownRegistry } from '../lifecycle/TwilioVoiceShutdownRegistry';
-import type {
-  TwilioVoiceBridgeModelsReady,
-  TwilioVoiceLogger,
+import {
+  TwilioVoiceDefaults,
+  type TwilioVoiceBridgeModelsReady,
+  type TwilioVoiceLogger,
 } from '../TwilioVoiceTypes';
 import { TwilioChatTurnRunner } from './TwilioChatTurnRunner';
 import type { TwilioPlaybackTtsPort } from './TwilioVoicePlaybackPacer';
@@ -429,6 +430,60 @@ class DesktopTwilioVoiceRuntimeFactory implements TwilioVoiceRuntimeFactory {
 }
 
 /**
+ * Decorator around `TwilioVoiceBridgeTwilioApi` that captures the arming
+ * caller's `execution.agent_id` during bridge startup so shutdown webhook
+ * restore mints a local broker context for the same authorized agent.
+ */
+class ArmingCallerTrackingTwilioApi implements TwilioVoiceBridgeTwilioApi {
+  constructor(
+    private readonly inner: TwilioVoiceBridgeTwilioApi,
+    private readonly onArmingCaller: (caller: unknown, resetIfMissing: boolean) => void,
+  ) {}
+
+  getConfig(accountId: string | undefined, caller: unknown): Promise<TwilioBridgeConfigResponse> {
+    this.onArmingCaller(caller, true);
+    return this.inner.getConfig(accountId, caller);
+  }
+
+  listNumbers(
+    input: { accountId?: string; phoneNumber?: string },
+    caller: unknown,
+  ): Promise<unknown> {
+    return this.inner.listNumbers(input, caller);
+  }
+
+  updateNumber(
+    input: {
+      accountId?: string;
+      phoneNumberSid: string;
+      voiceUrl?: string;
+      voiceMethod?: 'GET' | 'POST';
+      voiceFallbackUrl?: string;
+      voiceFallbackMethod?: 'GET' | 'POST';
+    },
+    caller: unknown,
+  ): Promise<unknown> {
+    this.onArmingCaller(caller, false);
+    return this.inner.updateNumber(input, caller);
+  }
+
+  makeCall(
+    input: {
+      accountId?: string;
+      from: string;
+      to: string;
+      url: string;
+      method: 'POST';
+      timeout?: number;
+      statusCallback?: string;
+    },
+    caller: unknown,
+  ): Promise<unknown> {
+    return this.inner.makeCall(input, caller);
+  }
+}
+
+/**
  * Wires and registers the Desktop `TwilioVoiceBridgeService` into both
  * `TwilioVoiceBridgePortRegistry` and `TwilioVoiceBridgeProviderRegistry`
  * with a fresh-broker-context `createRestoreCaller` factory for safe quit teardown.
@@ -436,6 +491,7 @@ class DesktopTwilioVoiceRuntimeFactory implements TwilioVoiceRuntimeFactory {
 export class TwilioVoiceBridgeBootstrap {
   private readonly options: TwilioVoiceBridgeBootstrapOptions;
   private readonly restoreCallers = new WeakSet<object>();
+  private armingAgentId: string | undefined;
 
   constructor(options: TwilioVoiceBridgeBootstrapOptions = {}) {
     this.options = options;
@@ -465,9 +521,13 @@ export class TwilioVoiceBridgeBootstrap {
     }
 
     const restoreTimeoutMs = this.options.restoreTimeoutMs ?? DEFAULT_RESTORE_TIMEOUT_MS;
-    const twilioApi = this.options.twilioApi ?? new DesktopTwilioBridgeApiAdapter(
+    const baseTwilioApi = this.options.twilioApi ?? new DesktopTwilioBridgeApiAdapter(
       this.restoreCallers,
       this.options.brokerProvider,
+    );
+    const twilioApi = new ArmingCallerTrackingTwilioApi(
+      baseTwilioApi,
+      (caller, resetIfMissing) => this.recordArmingCaller(caller, resetIfMissing),
     );
     const createRestoreCaller = this.options.createRestoreCaller ?? ((accountId, signal) =>
       this.mintDesktopRestoreCaller(accountId, signal, restoreTimeoutMs));
@@ -480,6 +540,8 @@ export class TwilioVoiceBridgeBootstrap {
       twilioApi,
       runtimeFactory,
       createRestoreCaller,
+      pinnedAllowedCallerE164: TwilioVoiceDefaults.DEFAULT_ALLOWED_CALLER_E164,
+      pinnedForwardToE164: TwilioVoiceDefaults.DEFAULT_ALLOWED_CALLER_E164,
       shutdownRegistry: this.options.shutdownRegistry ?? TwilioVoiceShutdownRegistry.getInstance(),
       restoreTimeoutMs,
       logger: this.options.logger,
@@ -488,6 +550,19 @@ export class TwilioVoiceBridgeBootstrap {
     portRegistry.register(service);
     providerRegistry.setProvider(service);
     return service;
+  }
+
+  private recordArmingCaller(caller: unknown, resetIfMissing: boolean): void {
+    if (!caller || typeof caller !== 'object' || this.restoreCallers.has(caller)) {
+      return;
+    }
+    const execution = (caller as { execution?: { agent_id?: unknown } }).execution;
+    const agentId = typeof execution?.agent_id === 'string' ? execution.agent_id.trim() : '';
+    if (agentId.length > 0) {
+      this.armingAgentId = agentId;
+    } else if (resetIfMissing) {
+      this.armingAgentId = undefined;
+    }
   }
 
   /**
@@ -504,9 +579,10 @@ export class TwilioVoiceBridgeBootstrap {
       throw new Error('Twilio restore caller mint aborted before broker context issuance.');
     }
 
+    const restoreAgentId = this.armingAgentId || RESTORE_AGENT_ID;
     const provider = this.options.brokerProvider ?? (await import('../../../../vault-broker')).configuredVaultBrokerProvider;
     const execution = await provider.issueLocalBrokerContext({
-      agentId: RESTORE_AGENT_ID,
+      agentId: restoreAgentId,
       podId: RESTORE_POD_ID,
       credentialScope: {
         integration_id: 'twilio',
@@ -519,7 +595,7 @@ export class TwilioVoiceBridgeBootstrap {
       execution,
       signal,
       deadlineAt: Date.now() + restoreTimeoutMs,
-      channel: RESTORE_AGENT_ID,
+      channel: restoreAgentId,
       toolName: 'update_number',
     };
     this.restoreCallers.add(caller);

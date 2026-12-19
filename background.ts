@@ -711,8 +711,14 @@ Electron.app.whenReady().then(async() => {
 
     // Register the live Twilio voice bridge service (stays idle until explicitly started).
     try {
-      const { TwilioVoiceBridgeBootstrap } = await import('@pkg/main/voice/twilio/bridge');
-      TwilioVoiceBridgeBootstrap.install();
+      const { TwilioVoiceBridgeBootstrap, TwilioVoiceTokenRedactor } = await import('@pkg/main/voice/twilio');
+      const voiceLogger = new TwilioVoiceTokenRedactor().wrapLogger({
+        debug: (message, meta) => (meta ? console.debug(message, meta) : console.debug(message)),
+        info:  (message, meta) => (meta ? console.info(message, meta) : console.info(message)),
+        warn:  (message, meta) => (meta ? console.warn(message, meta) : console.warn(message)),
+        error: (message, meta) => (meta ? console.error(message, meta) : console.error(message)),
+      });
+      TwilioVoiceBridgeBootstrap.install({ logger: voiceLogger });
     } catch (err) {
       console.warn('[Sulla] Failed to install Twilio voice bridge:', err);
     }
