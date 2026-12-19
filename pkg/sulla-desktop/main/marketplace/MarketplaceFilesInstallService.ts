@@ -1541,7 +1541,7 @@ export class FilesBundlePayloadValidator {
  * requests.
  */
 export class SullaFilesBundleStorageAdapter {
-  private static readonly DESKTOP_AUTHORITY: FilesRequestOptions = Object.freeze({
+  private static readonly DESKTOP_AUTHORITY: FilesRequestOptions = Object.freeze<FilesRequestOptions>({
     authority: { kind: 'desktop' },
   });
 
