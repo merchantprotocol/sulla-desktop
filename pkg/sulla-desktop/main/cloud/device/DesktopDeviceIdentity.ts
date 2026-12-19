@@ -72,15 +72,15 @@ export class DesktopHostInfo {
   }
 }
 
-/** The id used to live in SullaSettings (Electron userData); loaded lazily so the key path stays DB-free. */
-export class SettingsLegacyDeviceIdSource implements LegacyDeviceIdSource {
-  static readonly KEY = 'sullaCloudDeviceId';
+/** Delegates legacy device-id lookup to the source registered by the host process (null in standalone mode). */
+class DelegatedLegacyDeviceIdSource implements LegacyDeviceIdSource {
+  constructor(private readonly getSource: () => LegacyDeviceIdSource | null) {}
 
   async read(): Promise<string | null> {
-    const { SullaSettingsModel } = await import('@pkg/agent/database/models/SullaSettingsModel');
-    const existing = (await SullaSettingsModel.get(SettingsLegacyDeviceIdSource.KEY, '')) as string;
+    const source = this.getSource();
+    if (!source) return null;
 
-    return existing || null;
+    return source.read();
   }
 }
 
@@ -92,8 +92,13 @@ export class SettingsLegacyDeviceIdSource implements LegacyDeviceIdSource {
  */
 export class DesktopDeviceIdentity {
   private static shared: DesktopDeviceIdentity | null = null;
+  private static legacyIdSource: LegacyDeviceIdSource | null = null;
 
   constructor(readonly service: DeviceIdentityService, private readonly ids: FileDeviceIdStore, private readonly host: DesktopHostInfo) {}
+
+  static registerLegacyIdSource(source: LegacyDeviceIdSource | null): void {
+    DesktopDeviceIdentity.legacyIdSource = source;
+  }
 
   static forDirectory(directory: () => string, appVersion: () => Promise<string | null> | string | null, legacy: LegacyDeviceIdSource | null): DesktopDeviceIdentity {
     const clock = new SystemClock();
@@ -111,7 +116,7 @@ export class DesktopDeviceIdentity {
     DesktopDeviceIdentity.shared ??= DesktopDeviceIdentity.forDirectory(
       () => paths.sullaConfig,
       async() => (await import('@pkg/utils/version')).getProductionVersion(),
-      new SettingsLegacyDeviceIdSource(),
+      new DelegatedLegacyDeviceIdSource(() => DesktopDeviceIdentity.legacyIdSource),
     );
 
     return DesktopDeviceIdentity.shared;
