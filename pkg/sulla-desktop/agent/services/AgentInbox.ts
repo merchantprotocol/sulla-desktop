@@ -72,6 +72,8 @@ export interface AgentInboxDeliveryPolicy {
   wake(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt>;
   /** Lifecycle notices remain durably unread while their exact parent is paused or terminal. */
   canWake?(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<boolean> | boolean;
+  /** Obsolete lifecycle notices (already resumed/completed/pruned child) are acknowledged silently without waking. */
+  isObsolete?(target: AgentInboxTarget, entry: AgentInboxEntry): Promise<boolean> | boolean;
 }
 export interface AgentInboxScheduler { schedule(callback: () => void): void }
 export interface AgentInboxReceiveOptions { returnAfterDurableEnqueue?: boolean }
@@ -183,6 +185,9 @@ export class AgentInbox {
       const wakeEntries: AgentInboxEntry[] = [];
       const deferredEntries: AgentInboxEntry[] = [];
       try {
+        const liveEntries = await this.acknowledgeObsoleteEntries(claim);
+        if (!liveEntries.length) continue;
+        claim = { ...claim, entries: liveEntries };
         for (const entry of claim.entries) {
           if ((options.lifecycleOnly && entry.envelope.ids.parentLifecycleNotice !== true)
             || entry.envelope.kind === 'human' || entry.envelope.kind === 'decision'
@@ -283,6 +288,14 @@ export class AgentInbox {
             break;
           }
           claim = { ...claim, entries: lifecycleEntries };
+        }
+        try {
+          const liveEntries = await this.acknowledgeObsoleteEntries(claim);
+          if (!liveEntries.length) continue;
+          claim = { ...claim, entries: liveEntries };
+        } catch (error) {
+          await this.repository.release(claim);
+          throw error;
         }
         if (this.delivery.canWake) {
           const allowed: AgentInboxEntry[] = [];
@@ -530,6 +543,18 @@ export class AgentInbox {
       groups.set(key, group);
     }
     return [...groups.values()];
+  }
+
+  private async acknowledgeObsoleteEntries(claim: AgentInboxClaim): Promise<AgentInboxEntry[]> {
+    if (!this.delivery.isObsolete) return claim.entries;
+    const obsolete: AgentInboxEntry[] = [];
+    const live: AgentInboxEntry[] = [];
+    for (const entry of claim.entries) {
+      if (await this.delivery.isObsolete(entry.target, entry)) obsolete.push(entry);
+      else live.push(entry);
+    }
+    if (obsolete.length) await this.repository.acknowledge({ ...claim, entries: obsolete });
+    return live;
   }
 
   private async deliverEnqueued(entry: AgentInboxEntry): Promise<void> {
