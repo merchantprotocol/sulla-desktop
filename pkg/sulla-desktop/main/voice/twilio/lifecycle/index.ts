@@ -9,10 +9,13 @@ export {
   type ArmVoiceWebhookResult,
   type ResolvePhoneNumberSidInput,
   type ResolvedPhoneNumber,
+  type RestoreNumberWebhookInput,
+  type RestoreNumberWebhookResult,
   type RestoreToForwardUrlInput,
   type RestoreToForwardUrlResult,
   type TwilioNumberApiAdapter,
   type TwilioNumberWebhookGuardOptions,
+  type TwilioNumberWebhookSnapshot,
   type TwilioWebhookGuardLogger,
 } from './TwilioNumberWebhookGuard';
 export {

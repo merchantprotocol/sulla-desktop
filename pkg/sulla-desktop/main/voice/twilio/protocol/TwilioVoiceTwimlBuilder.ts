@@ -23,6 +23,9 @@ export interface BuildConnectStreamInput {
 export class TwilioVoiceTwimlBuilder {
   private static readonly CALL_SID_RE = /^CA[0-9a-fA-F]{32}$/;
   private static readonly E164_RE = /^\+[1-9]\d{6,14}$/;
+  private static readonly TWILIO_VOICE_PATH_RE = /\/twilio\/voice\/(?:inbound|outbound|stream)/i;
+  private static readonly TRYCLOUDFLARE_HOST = 'trycloudflare.com';
+  private static readonly TRYCLOUDFLARE_DOMAIN_SUFFIX = '.trycloudflare.com';
   private static readonly MIN_TIMEOUT_SECONDS = 1;
   private static readonly MAX_TIMEOUT_SECONDS = 600;
 
@@ -102,5 +105,42 @@ export class TwilioVoiceTwimlBuilder {
     }
 
     return `<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="${ timeoutSeconds }">${ this.escapeXml(targetE164) }</Dial></Response>`;
+  }
+
+  buildRedirect(redirectUrl: string, method: 'GET' | 'POST' = 'POST'): string {
+    if (typeof redirectUrl !== 'string' || !redirectUrl.trim()) {
+      throw new Error('redirectUrl must be a non-empty http:// or https:// URL');
+    }
+
+    const trimmed = redirectUrl.trim();
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(trimmed);
+    } catch {
+      throw new Error('redirectUrl must be a valid http:// or https:// URL');
+    }
+
+    if ((parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') || !parsedUrl.hostname) {
+      throw new Error('redirectUrl must use the http: or https: protocol with a valid host');
+    }
+
+    const host = parsedUrl.hostname.toLowerCase();
+    if (
+      host === TwilioVoiceTwimlBuilder.TRYCLOUDFLARE_HOST ||
+      host.endsWith(TwilioVoiceTwimlBuilder.TRYCLOUDFLARE_DOMAIN_SUFFIX) ||
+      TwilioVoiceTwimlBuilder.TWILIO_VOICE_PATH_RE.test(parsedUrl.pathname)
+    ) {
+      throw new Error('redirectUrl must not point to a tunnel or Twilio voice bridge webhook');
+    }
+
+    if (method !== 'GET' && method !== 'POST') {
+      throw new Error('method must be GET or POST');
+    }
+
+    return `<?xml version="1.0" encoding="UTF-8"?><Response><Redirect method="${ method }">${ this.escapeXml(trimmed) }</Redirect></Response>`;
+  }
+
+  buildReject(): string {
+    return '<?xml version="1.0" encoding="UTF-8"?><Response><Say>This line is not configured to accept calls from your number.</Say><Hangup/></Response>';
   }
 }

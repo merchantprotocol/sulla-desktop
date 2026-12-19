@@ -277,14 +277,13 @@ export class TwilioToolManifestFactory {
       ),
       this.create(
         'start_voice_bridge',
-        'Start Sulla Desktop\'s live two-way Twilio phone call voice bridge (dedicated local tunnel, verified voiceFallbackUrl, and inbound caller routing). Outputs are strictly non-secret and never expose raw webhook/stream tokens or voiceUrl.',
+        'Start Sulla Desktop\'s live two-way Twilio phone call voice bridge (dedicated local tunnel, webhook fallback handling, and inbound caller routing). Authorized callers (voice_allowed_callers) and optional fallback forwarding (voice_forward_to) are read owner-only from Integrations -> Twilio and cannot be overridden via tool arguments. Outputs are strictly non-secret and never expose raw webhook/stream tokens or voiceUrl.',
         {
-          accountSid:        { type: 'string', optional: true, description: 'Optional Twilio Account SID (AC...) to target.' },
-          phoneNumberE164:   { type: 'string', optional: true, description: 'Optional Twilio E.164 business phone number to bind for live voice calls.' },
-          allowedCallerE164: { type: 'string', optional: true, description: 'Optional E.164 phone number allowed to connect to the live voice bridge.' },
-          threadId:          { type: 'string', optional: true, description: 'Optional Sulla chat thread ID to bind to voice calls (defaults to current thread).' },
-          agentId:           { type: 'string', optional: true, description: 'Optional agent ID to use for new threads created by voice calls.' },
-          voiceId:           { type: 'string', optional: true, description: 'Optional Kokoro TTS voice ID for spoken replies.' },
+          accountSid:      { type: 'string', optional: true, description: 'Optional Twilio Account SID (AC...) to target.' },
+          phoneNumberE164: { type: 'string', optional: true, description: 'Optional Twilio E.164 phone number to bind for live voice calls (defaults to the account\'s default_from_number in Integrations -> Twilio).' },
+          threadId:        { type: 'string', optional: true, description: 'Optional Sulla chat thread ID to bind to voice calls (defaults to current thread).' },
+          agentId:         { type: 'string', optional: true, description: 'Optional agent ID to use for new threads created by voice calls.' },
+          voiceId:         { type: 'string', optional: true, description: 'Optional Kokoro TTS voice ID for spoken replies.' },
         },
         'execute',
         'write',
@@ -293,7 +292,7 @@ export class TwilioToolManifestFactory {
       ),
       this.create(
         'stop_voice_bridge',
-        'Stop the live Twilio voice bridge, terminate cloudflared, close active calls, and restore voiceUrl to the canonical forwarding URL.',
+        'Stop the live Twilio voice bridge, terminate cloudflared, close active calls, and restore the number\'s pre-existing non-tunnel voiceUrl (or configured voice_forward_to Twimlet fallback).',
         {
           reason: { type: 'string', optional: true, description: 'Optional reason for stopping the live Twilio voice bridge.' },
         },
@@ -309,10 +308,10 @@ export class TwilioToolManifestFactory {
       ),
       this.create(
         'start_voice_call',
-        'Ensure the live Twilio voice bridge is running and place an outbound two-way voice call to the pinned allowed caller (+12063564014) connected to the bound Sulla chat thread. Never exposes raw webhook/stream tokens or voiceUrl.',
+        'Ensure the live Twilio voice bridge is running and place an outbound two-way voice call to an authorized caller in the Twilio account\'s voice_allowed_callers configured in Integrations -> Twilio (auto-selected when exactly one caller is configured; required when multiple callers are configured), connected to the bound Sulla chat thread. Never exposes raw webhook/stream tokens or voiceUrl.',
         {
-          to:             { type: 'string', optional: true, description: 'Destination E.164 phone number (defaults to the pinned allowed caller +12063564014).' },
-          from:           { type: 'string', optional: true, description: 'Caller ID E.164 phone number (defaults to the bridge or account default number).' },
+          to:             { type: 'string', optional: true, description: 'Destination E.164 phone number; must be in the Twilio account\'s voice_allowed_callers in Integrations -> Twilio (auto-selected when exactly one caller is configured; required when multiple are configured).' },
+          from:           { type: 'string', optional: true, description: 'Caller ID E.164 phone number (defaults to the bridge or account default_from_number).' },
           threadId:       { type: 'string', optional: true, description: 'Chat thread ID to bind to the live voice call (defaults to current thread).' },
           agentId:        { type: 'string', optional: true, description: 'Agent ID to use for new threads if needed.' },
           timeoutSeconds: { type: 'number', optional: true, description: 'Ring timeout in seconds (1–600).' },

@@ -8,10 +8,7 @@
  * voice bridge.
  */
 export class TwilioVoiceDefaults {
-  static readonly DEFAULT_ALLOWED_CALLER_E164 = '+12063564014';
-  static readonly DEFAULT_BUSINESS_NUMBER_E164 = '+12084284430';
   static readonly DEFAULT_FORWARD_TIMEOUT_SECONDS = 30;
-  static readonly CANONICAL_FORWARD_TWIMLET_URL = 'https://twimlets.com/forward?PhoneNumber=%2B12063564014&Timeout=30';
   static readonly DEFAULT_OUTBOUND_NONCE_TTL_MS = 90_000;
   static readonly DEFAULT_STREAM_TOKEN_TTL_MS = 45_000;
   static readonly DEFAULT_WS_START_TIMEOUT_MS = 5_000;
@@ -21,7 +18,30 @@ export class TwilioVoiceDefaults {
   static readonly DEFAULT_TOKEN_BYTES = 32;
   static readonly MIN_TOKEN_BYTES = 24;
 
+  private static readonly E164_RE = /^\+[1-9]\d{6,14}$/;
+  private static readonly MIN_FORWARD_TIMEOUT_SECONDS = 1;
+  private static readonly MAX_FORWARD_TIMEOUT_SECONDS = 600;
+
   private constructor() {}
+
+  static buildForwardTwimletUrl(
+    forwardToE164: string,
+    timeoutSeconds: number = TwilioVoiceDefaults.DEFAULT_FORWARD_TIMEOUT_SECONDS,
+  ): string {
+    if (typeof forwardToE164 !== 'string' || !TwilioVoiceDefaults.E164_RE.test(forwardToE164)) {
+      throw new Error('forwardToE164 must be a valid E.164 phone number');
+    }
+    if (
+      !Number.isInteger(timeoutSeconds) ||
+      timeoutSeconds < TwilioVoiceDefaults.MIN_FORWARD_TIMEOUT_SECONDS ||
+      timeoutSeconds > TwilioVoiceDefaults.MAX_FORWARD_TIMEOUT_SECONDS
+    ) {
+      throw new Error(
+        `timeoutSeconds must be an integer between ${ TwilioVoiceDefaults.MIN_FORWARD_TIMEOUT_SECONDS } and ${ TwilioVoiceDefaults.MAX_FORWARD_TIMEOUT_SECONDS }`,
+      );
+    }
+    return `https://twimlets.com/forward?PhoneNumber=${ encodeURIComponent(forwardToE164) }&Timeout=${ timeoutSeconds }`;
+  }
 }
 
 export type TwilioVoiceCallDirection = 'inbound' | 'outbound';
@@ -39,7 +59,10 @@ export interface TwilioVoiceBridgeStartOptions {
   accountId?: string;
   accountSid?: string;
   phoneNumberE164?: string;
+  /** Forbidden owner-only Vault policy override; rejected with HTTP 403 if supplied. */
   allowedCallerE164?: string;
+  /** Forbidden owner-only Vault policy override; rejected with HTTP 403 if supplied. */
+  forwardToE164?: string;
   threadId?: string;
   agentId?: string;
   voiceId?: string;
@@ -56,7 +79,9 @@ export interface TwilioVoiceBridgeStatus {
   accountId?: string;
   accountSid?: string;
   phoneNumberE164?: string;
+  allowedCallersE164?: string[];
   allowedCallerE164?: string;
+  forwardToE164?: string;
   boundThreadId?: string;
   publicHost?: string;
   voiceFallbackVerified: boolean;
