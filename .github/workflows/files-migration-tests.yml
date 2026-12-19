@@ -45,6 +45,10 @@ jobs:
           npm --prefix packages/vault-crypto ci --ignore-scripts
           npm --prefix packages/vault-crypto run build
           npm --prefix services/sulla-files ci --ignore-scripts
+      - name: Typecheck sulla-files service
+        run: npm --prefix services/sulla-files exec -- tsc --noEmit -p services/sulla-files/tsconfig.json
+      - name: Verify Cloud Remote catalog dedupe and adaptive polling
+        run: yarn vitest run services/sulla-files/tests/CloudRemoteSync.test.ts
       - name: Verify stale writes across Files service process restart
         run: yarn vitest run services/sulla-files/tests/FilesServiceRestart.test.ts
       - name: Verify mount conflict, truncate and rename behavior
