@@ -989,18 +989,23 @@ export function openDocumentTab(documentFile: WorkspaceDocumentFile, focus = tru
     const existingPlain = existing.documentFile
       ? internalTabIpcSerializer.serializeDocumentFile(existing.documentFile)
       : undefined;
+    const isReloadRequest = plainInput.reloadNonce !== undefined;
     const docChanged = existingPlain?.path !== plainInput.path
       || (plainInput.collectionId !== undefined && existingPlain?.collectionId !== plainInput.collectionId)
-      || (plainInput.reloadNonce !== undefined && existingPlain?.reloadNonce !== plainInput.reloadNonce);
+      || isReloadRequest;
     if (docChanged) {
+      const nextNonce = isReloadRequest
+        ? Math.max(plainInput.reloadNonce!, (existingPlain?.reloadNonce ?? 0) + 1)
+        : existingPlain?.reloadNonce;
       const nextDoc = internalTabIpcSerializer.serializeDocumentFile({
         ...(existingPlain ?? {}),
         ...plainInput,
+        ...(nextNonce !== undefined ? { reloadNonce: nextNonce } : {}),
       });
       existing.documentFile = nextDoc;
       existing.title = nextDoc.path.split('/').at(-1) || 'Paper';
       existing.lastAccessedAt = Date.now();
-      if (plainInput.reloadNonce !== undefined) {
+      if (isReloadRequest) {
         try {
           void Promise.resolve(ipcRenderer.invoke('internal-tab-view:reload-document', existing.id, nextDoc)).catch(() => undefined);
         } catch { /* non-Electron context */ }

@@ -25,14 +25,22 @@ export class InternalTabIpcSerializer {
    */
   serializeTabDescriptor(tab: BrowserTab): BrowserTab {
     const raw = this.unwrap(tab) as unknown as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object') {
+      return {} as BrowserTab;
+    }
     const seen = new WeakSet<object>();
-    if (raw && typeof raw === 'object') seen.add(raw);
+    seen.add(raw);
 
     const result: Record<string, unknown> = {};
     for (const key of Object.keys(raw)) {
       if (key === 'openStartedAt') continue;
 
-      const value = raw[key];
+      let value: unknown;
+      try {
+        value = raw[key];
+      } catch {
+        continue;
+      }
       if (value === undefined) continue;
 
       if (key === 'documentFile' && value && typeof value === 'object') {
