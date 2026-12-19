@@ -13,9 +13,11 @@ import WebSocket from 'ws';
 import type { VMBackend } from '@pkg/backend/backend';
 import { supportCloudRequest } from '@pkg/main/support/supportCloud';
 import { supportDeviceIdentity } from '@pkg/main/support/supportIdentity';
+import { supportUpdateBridge } from '@pkg/main/support/SupportUpdateBridge';
 import { SupportStateStore, type RemoteSupportActivity, type SupportState } from '@pkg/main/supportState';
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
+import { supportWindowHost } from '@pkg/window/SupportWindowHost';
 
 const console = Logging.background;
 const RECONNECT_MIN_MS = 1_000;
@@ -32,9 +34,7 @@ const MAX_EXEC_OUTPUT_BYTES = 1024 * 1024;
 const CONTAINER_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const PROVIDER = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const AI_PROVIDERS = new Set(['anthropic', 'claude', 'openai', 'codex', 'google', 'gemini', 'xai', 'grok', 'ollama', 'local']);
-const windowApi = (): any => require('@pkg/window');
 const agentWindowsApi = (): any => require('@pkg/window/agentWindows');
-const updateApi = (): any => require('@pkg/main/update/UpdateManager').supportUpdateApi;
 
 type Runtime = Pick<VMBackend, 'state' | 'memory' | 'executor' | 'start' | 'stop'>;
 type JsonObject = Record<string, unknown>;
@@ -119,8 +119,8 @@ function finishActivity(eventId: string, status: RemoteSupportActivity['status']
 }
 function broadcast() {
   const state = stateStore().read();
-  windowApi().send('support:remote-state' as any, state.remote);
-  windowApi().getWindow('support-center')?.webContents.send('support:remote-state', state.remote);
+  supportWindowHost.send('support:remote-state', state.remote);
+  supportWindowHost.getWindow('support-center')?.webContents.send('support:remote-state', state.remote);
 }
 async function jsonCloud(method: string, pathname: string, body?: unknown, headers?: Record<string, string>, exactDeviceId?: string): Promise<any> {
   const response = await supportCloudRequest(method, pathname, { headers: { accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }, exactDeviceId);
@@ -214,7 +214,7 @@ export class RemoteSupportService {
     const token = crypto.randomBytes(32).toString('base64url');
     const result = await jsonCloud('POST', '/support/sessions', {
       deviceId, message: clean, appVersion: app.getVersion(), platform: `${ process.platform }-${ process.arch }`,
-      deviceName: metadata.name, updateChannel: updateApi().status().channel, runtimeHealth: this.runtimeHealth(), token,
+      deviceName: metadata.name, updateChannel: supportUpdateBridge.status().channel, runtimeHealth: this.runtimeHealth(), token,
     }, undefined, deviceId);
     const session = result.session;
     const expiresAt = result.grant?.expiresAt;
@@ -529,14 +529,14 @@ export class RemoteSupportService {
     if (name === 'support.update.set_channel') {
       const args = exactKeys(raw, ['channel', 'pinnedVersion']); if (!['lts', 'nightly'].includes(String(args.channel))) throw new Error('Invalid update channel.');
       if (args.pinnedVersion !== undefined && args.pinnedVersion !== null && (typeof args.pinnedVersion !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(args.pinnedVersion))) throw new Error('Invalid pinned semantic version.');
-      const previousChannel = updateApi().status().channel; const state = await updateApi().setChannel(args.channel as 'lts' | 'nightly', { pinnedVersion: args.pinnedVersion as string | undefined, setBy: 'support' });
+      const previousChannel = supportUpdateBridge.status().channel; const state = await supportUpdateBridge.setChannel(args.channel as 'lts' | 'nightly', { pinnedVersion: args.pinnedVersion as string | undefined, setBy: 'support' });
       return textResult({ channel: state.channel, pinnedVersion: state.pinnedVersion || null, previousChannel });
     }
     if (name === 'support.update.check_and_install') {
-      exactKeys(raw, []); try { const state = await updateApi().checkAndInstall(); return textResult({ status: state.phase === 'not-available' ? 'up_to_date' : state.phase === 'downloading' ? 'downloading' : state.phase === 'downloaded' ? 'restart_pending' : state.phase === 'error' ? 'error' : 'installing', version: state.availableVersion || null, error: state.error || null }) } catch (error) { return textResult({ status: 'error', version: null, error: redacted(error instanceof Error ? error.message : String(error)) }) }
+      exactKeys(raw, []); try { const state = await supportUpdateBridge.checkAndInstall(); return textResult({ status: state.phase === 'not-available' ? 'up_to_date' : state.phase === 'downloading' ? 'downloading' : state.phase === 'downloaded' ? 'restart_pending' : state.phase === 'error' ? 'error' : 'installing', version: state.availableVersion || null, error: state.error || null }) } catch (error) { return textResult({ status: 'error', version: null, error: redacted(error instanceof Error ? error.message : String(error)) }) }
     }
     if (name === 'support.update.status') {
-      exactKeys(raw, []); const status = updateApi().status(); return textResult({ channel: status.channel, pinnedVersion: status.pinnedVersion || null, currentVersion: status.currentVersion, availableVersion: status.available || null, status: status.status, lastCheckedAt: null, error: status.error || null, lastUpdateResult: status.lastUpdateResult || null });
+      exactKeys(raw, []); const status = supportUpdateBridge.status(); return textResult({ channel: status.channel, pinnedVersion: status.pinnedVersion || null, currentVersion: status.currentVersion, availableVersion: status.available || null, status: status.status, lastCheckedAt: null, error: status.error || null, lastUpdateResult: status.lastUpdateResult || null });
     }
     throw new Error('Tool is not in the support allowlist.');
   }
@@ -572,7 +572,7 @@ export class RemoteSupportService {
   private async reportDeviceStatus() {
     const remote = this.state().remote; if (!remote.sessionId || !remote.grant || !this.isCurrentGrant(remote.grant)) return;
     const deviceId=remote.grant.deviceId; const deviceName=require('node:os').hostname() || 'Sulla Desktop';
-    await jsonCloud('POST', `/support/sessions/${ encodeURIComponent(remote.sessionId) }/device-status`, { deviceId, appVersion: app.getVersion(), updateChannel: updateApi().status().channel, runtimeHealth: this.runtimeHealth(), deviceName }, undefined, deviceId);
+    await jsonCloud('POST', `/support/sessions/${ encodeURIComponent(remote.sessionId) }/device-status`, { deviceId, appVersion: app.getVersion(), updateChannel: supportUpdateBridge.status().channel, runtimeHealth: this.runtimeHealth(), deviceName }, undefined, deviceId);
   }
 }
 

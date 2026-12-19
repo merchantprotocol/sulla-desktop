@@ -6,10 +6,10 @@
 import { app, type IpcMain, type IpcMainInvokeEvent } from 'electron';
 
 import {
-  GitHubStarRepoService,
-  type GitHubStarRepoResult,
-} from '@pkg/agent/tools/github/GitHubStarRepoService';
-import { createGitHubServiceOctokit } from '@pkg/agent/tools/github/octokit';
+  supportGitHubStarBridge,
+  type SupportGitHubStarProvider,
+  type SupportGitHubStarResult,
+} from '@pkg/main/support/SupportGitHubStarBridge';
 import {
   SupportFeedbackService,
   type SupportFeedbackCategory,
@@ -37,7 +37,7 @@ export interface SupportCommunityIpcControllerDeps {
   feedbackService?:    () => Pick<SupportFeedbackService, 'sendFeedback'>;
   testimonialService?: () => Pick<SupportTestimonialService, 'list' | 'submit'>;
   referralService?:    () => Pick<SupportReferralService, 'getProfile' | 'sendReferral'>;
-  githubStarService?:  () => Pick<GitHubStarRepoService, 'starDefault'>;
+  githubStarService?:  () => Pick<SupportGitHubStarProvider, 'starDefault'>;
   stateStore?:         () => Pick<SupportStateStore, 'read'>;
 }
 
@@ -72,7 +72,7 @@ export class SupportCommunityIpcController {
   private readonly feedbackServiceFactory: () => Pick<SupportFeedbackService, 'sendFeedback'>;
   private readonly testimonialServiceFactory: () => Pick<SupportTestimonialService, 'list' | 'submit'>;
   private readonly referralServiceFactory: () => Pick<SupportReferralService, 'getProfile' | 'sendReferral'>;
-  private readonly githubStarServiceFactory: () => Pick<GitHubStarRepoService, 'starDefault'>;
+  private readonly githubStarServiceFactory: () => Pick<SupportGitHubStarProvider, 'starDefault'>;
   private readonly stateStoreFactory: () => Pick<SupportStateStore, 'read'>;
 
   constructor(deps: SupportCommunityIpcControllerDeps) {
@@ -80,9 +80,7 @@ export class SupportCommunityIpcController {
     this.feedbackServiceFactory = deps.feedbackService ?? (() => new SupportFeedbackService());
     this.testimonialServiceFactory = deps.testimonialService ?? (() => new SupportTestimonialService());
     this.referralServiceFactory = deps.referralService ?? (() => new SupportReferralService());
-    this.githubStarServiceFactory = deps.githubStarService ?? (() => new GitHubStarRepoService({
-      createOctokit: () => createGitHubServiceOctokit('support-center'),
-    }));
+    this.githubStarServiceFactory = deps.githubStarService ?? (() => supportGitHubStarBridge);
     this.stateStoreFactory = deps.stateStore ?? (() => new SupportStateStore(app.getPath('userData')));
   }
 
@@ -117,7 +115,7 @@ export class SupportCommunityIpcController {
     }
   }
 
-  async handleStarGithub(event: IpcMainInvokeEvent): Promise<GitHubStarRepoResult> {
+  async handleStarGithub(event: IpcMainInvokeEvent): Promise<SupportGitHubStarResult> {
     this.authorize(event);
     try {
       return await this.githubStarServiceFactory().starDefault();
