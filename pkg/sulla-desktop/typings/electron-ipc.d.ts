@@ -13,6 +13,8 @@
 import Electron from 'electron';
 import semver from 'semver';
 
+import type { MarketplaceKind } from '@pkg/composables/marketplaceKinds';
+import type { FilesSummary } from '@pkg/main/marketplace/filesBundleTypes';
 import { SnapshotDialog, SnapshotEvent } from '@pkg/main/snapshots/types';
 import type { ChatTabActivityArgs } from '@pkg/shared/ChatTabActivity';
 import type {
@@ -59,7 +61,7 @@ import type { Direction, RecursivePartial } from '@pkg/utils/typeUtils';
  */
 export interface MarketplaceBrowseRow {
   id:                   string;
-  kind:                 'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+  kind:                 MarketplaceKind;
   slug:                 string;
   name:                 string;
   description?:         string | null;
@@ -78,6 +80,8 @@ export interface MarketplaceBrowseRow {
   kind_label?:          string;
   desktop_only?:        boolean;
   summary?:             Record<string, unknown> | null;
+  filesSummary?:        FilesSummary | null;
+  files?:               FilesSummary | null;
   // Optional listing facets from the browse API. Missing = no data; never invented.
   price_cents?:             number | null;
   currency?:                string | null;
@@ -1058,8 +1062,8 @@ export interface IpcMainInvokeEvents {
   // kind's install target, and (for recipes) run the existing extension
   // install pipeline against local assets. Does NOT auto-start recipes —
   // the user clicks Launch separately from the library UI.
-  'bundles-install-from-marketplace': (templateId: string) => {
-    kind:              'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+  'bundles-install-from-marketplace': (templateId: string, opts?: { overwrite?: boolean; replaces?: string }) => {
+    kind:              MarketplaceKind;
     slug:              string;
     path:              string;
     name:              string;
@@ -1076,7 +1080,7 @@ export interface IpcMainInvokeEvents {
   // Publish: build a sulla/v3 manifest from a local bundle folder, then
   // two-step submit (POST /submit-manifest → PUT /bundle).
   'bundles-publish': (args: {
-    kind:         'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+    kind:         'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration' | 'files';
     slug?:        string;
     extensionId?: string;
     overrides?:   { name?: string; description?: string; version?: string; tags?: string[] };
@@ -1094,7 +1098,7 @@ export interface IpcMainInvokeEvents {
   // individual errors; per-folder results + summary counts come back.
   'bundles-publish-bulk-from-dir': (args: {
     sourceDir: string;
-    kind:      'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+    kind:      'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration' | 'files';
     filter?:   string[];
     dryRun?:   boolean;
   }) => {
@@ -1113,8 +1117,8 @@ export interface IpcMainInvokeEvents {
   // takedown need a session. `{ error }` comes back on network failure or
   // a non-2xx response.
   'marketplace-browse':  (opts?: {
-    kind?:     'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
-    kinds?:    ('package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration')[];
+    kind?:     MarketplaceKind;
+    kinds?:    MarketplaceKind[];
     q?:        string;
     category?: string;
     sort?:  'popular' | 'newest' | 'featured';
@@ -1127,12 +1131,16 @@ export interface IpcMainInvokeEvents {
     limit:     number;
   } | { error: string };
   'marketplace-detail':  (id: string) => {
-    template: MarketplaceBrowseRow & { manifest: Record<string, unknown> };
+    template: MarketplaceBrowseRow & {
+      manifest:      Record<string, unknown>;
+      filesSummary?: FilesSummary | null;
+      files?:        FilesSummary | null;
+    };
   } | { error: string };
   'marketplace-checkout': (id: string) => { url: string; sessionId: string } | { error: string };
   'marketplace-entitlements': () => { entitlements: { template_id?: string; templateId?: string }[] } | { error: string };
   'marketplace-install': (id: string, opts?: { overwrite?: boolean; replaces?: string }) => {
-    kind:              'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+    kind:              MarketplaceKind;
     slug:              string;
     path:              string;
     name:              string;
@@ -1144,7 +1152,7 @@ export interface IpcMainInvokeEvents {
     warnings?:         string[];
   } | { error: string };
   'marketplace-install-all': (id: string, opts?: { overwrite?: boolean; replaces?: string }) => {
-    kind:              'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+    kind:              MarketplaceKind;
     slug:              string;
     path:              string;
     name:              string;
@@ -1155,13 +1163,13 @@ export interface IpcMainInvokeEvents {
     updated?:          boolean;
     warnings?:         string[];
   } | { error: string };
-  'marketplace-resolve': (kind: 'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration', slug: string) => {
+  'marketplace-resolve': (kind: MarketplaceKind, slug: string) => {
     template: MarketplaceBrowseRow;
   } | { error: string };
   'marketplace-installed': () => {
     installed: {
       templateId: string;
-      kind:       'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+      kind:       MarketplaceKind;
       slug:       string;
       version:    string;
       path:       string;
@@ -1191,7 +1199,7 @@ export interface IpcMainInvokeEvents {
     description: string;
     topic?: string;
     version?: string;
-    items: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string }[];
+    items: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
   }) => {
     templateId: string;
     slug: string;
@@ -1200,16 +1208,23 @@ export interface IpcMainInvokeEvents {
     status: 'pending' | 'approved';
   } | { error: string };
 
-  'packages:install': (input: { templateId: string }) => {
+  'packages:install': (input: { templateId: string; overwrite?: boolean }) => {
     ok: boolean;
     package: { slug: string; version: string };
-    installed: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string }[];
-    skipped?: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string; reason: string }[];
+    installed: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
+    skipped?: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string; reason: string }[];
+    error?: string;
+  };
+  'packages:update': (input: { slug: string; templateId?: string; overwrite?: boolean }) => {
+    ok: boolean;
+    package?: { slug: string; version: string };
+    installed?: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
+    skipped?: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string; reason: string }[];
     error?: string;
   };
   'packages:uninstall': (input: { slug: string; removeData?: boolean }) => {
     ok: boolean;
-    removed: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string }[];
+    removed: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
     error?: string;
   };
   'packages:set-active': (input: { slug: string; active: boolean }) => { ok: boolean; active?: boolean; recipes?: string[]; error?: string };
@@ -1222,7 +1237,7 @@ export interface IpcMainInvokeEvents {
     installedAt: string;
     manifest: Record<string, unknown>;
     active: boolean;
-    items: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string }[];
+    items: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
   }[];
 
   // Library — reads the local on-disk registries populated by marketplace installs
