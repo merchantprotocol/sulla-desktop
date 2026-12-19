@@ -36,6 +36,8 @@ import { MobyClient } from './mobyClient';
 const ENDPOINT = 'unix:///tmp/sulla-test.sock';
 const vm = {} as any;
 const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+const DOCKER_ENV_KEYS = ['DOCKER_CONTEXT', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH'] as const;
+const savedDockerEnv: Record<string, string | undefined> = {};
 
 function setPlatform(platform: NodeJS.Platform) {
   Object.defineProperty(process, 'platform', { ...realPlatform, value: platform });
@@ -50,10 +52,21 @@ function lastSpawnFileCall() {
 describe('MobyClient.runClient', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    for (const key of DOCKER_ENV_KEYS) {
+      savedDockerEnv[key] = process.env[key];
+      delete process.env[key];
+    }
   });
 
   afterEach(() => {
     Object.defineProperty(process, 'platform', realPlatform);
+    for (const key of DOCKER_ENV_KEYS) {
+      if (savedDockerEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedDockerEnv[key];
+      }
+    }
   });
 
   describe('on macOS (default constructor)', () => {
@@ -123,6 +136,64 @@ describe('MobyClient.runClient', () => {
       expect(options.env.DOCKER_HOST).toBe(ENDPOINT);
       expect(options).not.toHaveProperty('executable');
       expect(options).not.toHaveProperty('systemExecutable');
+    });
+  });
+
+  describe('Docker context and TLS env sanitization', () => {
+    beforeEach(() => setPlatform('darwin'));
+
+    // Story: Jonathon's MobyClient Docker CLI calls always target Sulla's unix socket without conflicting DOCKER_CONTEXT or remote TLS vars
+    // Asked: 2026-12-19 · Source: epic/pin-extension-docker-context (PR #4338)
+    // Catches: MobyClient.runClient leaking DOCKER_CONTEXT, DOCKER_TLS_VERIFY, or DOCKER_CERT_PATH from process.env or caller options for unix:// endpoints
+    it('strips DOCKER_CONTEXT, DOCKER_TLS_VERIFY, and DOCKER_CERT_PATH for unix:// endpoints', async() => {
+      process.env.DOCKER_CONTEXT = 'orbstack';
+      process.env.DOCKER_TLS_VERIFY = '1';
+      process.env.DOCKER_CERT_PATH = '/Users/tester/.docker/certs';
+
+      const client = new MobyClient(vm, ENDPOINT);
+
+      await client.runClient(['ps'], 'pipe', {
+        env: {
+          DOCKER_CONTEXT:    'desktop-linux',
+          DOCKER_TLS_VERIFY: '1',
+          DOCKER_CERT_PATH:  '/caller/certs',
+        },
+      });
+
+      const { options } = lastSpawnFileCall();
+
+      expect(options.env.DOCKER_HOST).toBe(ENDPOINT);
+      expect(options.env).not.toHaveProperty('DOCKER_CONTEXT');
+      expect(options.env).not.toHaveProperty('DOCKER_TLS_VERIFY');
+      expect(options.env).not.toHaveProperty('DOCKER_CERT_PATH');
+
+      client.runClient(['events'], 'stream');
+      const [, , streamOptions] = spawn.mock.calls.at(-1) as unknown as [string, string[], Record<string, any>];
+
+      expect(streamOptions.env.DOCKER_HOST).toBe(ENDPOINT);
+      expect(streamOptions.env).not.toHaveProperty('DOCKER_CONTEXT');
+      expect(streamOptions.env).not.toHaveProperty('DOCKER_TLS_VERIFY');
+      expect(streamOptions.env).not.toHaveProperty('DOCKER_CERT_PATH');
+    });
+
+    // Story: Jonathon's MobyClient calls against a non-unix remote TCP endpoint still clear DOCKER_CONTEXT without breaking TLS verification
+    // Asked: 2026-12-19 · Source: epic/pin-extension-docker-context (PR #4338)
+    // Catches: MobyClient.runClient stripping TLS vars from remote tcp:// endpoints or leaving DOCKER_CONTEXT alongside DOCKER_HOST
+    it('strips DOCKER_CONTEXT while preserving TLS vars for non-unix endpoints', async() => {
+      process.env.DOCKER_CONTEXT = 'orbstack';
+      process.env.DOCKER_TLS_VERIFY = '1';
+      process.env.DOCKER_CERT_PATH = '/Users/tester/.docker/certs';
+
+      const client = new MobyClient(vm, 'tcp://docker.example:2376');
+
+      await client.runClient(['ps'], 'pipe');
+
+      const { options } = lastSpawnFileCall();
+
+      expect(options.env.DOCKER_HOST).toBe('tcp://docker.example:2376');
+      expect(options.env).not.toHaveProperty('DOCKER_CONTEXT');
+      expect(options.env.DOCKER_TLS_VERIFY).toBe('1');
+      expect(options.env.DOCKER_CERT_PATH).toBe('/Users/tester/.docker/certs');
     });
   });
 });
