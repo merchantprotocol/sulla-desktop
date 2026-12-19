@@ -24,31 +24,54 @@ const EXCLUDED_FILES = new Set([
   'id_rsa', 'id_ed25519',
 ]);
 
-export function isExcludedFromBundle(name: string, isDir: boolean): boolean {
-  if (isDir) return EXCLUDED_DIRS.has(name);
-  if (EXCLUDED_FILES.has(name)) return true;
-  // .env, .env.local, .env.production … but keep documented templates.
-  if (/^\.env(\..+)?$/.test(name) && !/^\.env\.(example|sample|template)$/.test(name)) return true;
-  if (/\.(pem|key|p12|pfx)$/i.test(name)) return true;
+class BundleFilePolicy {
+  private static readonly DOT_ENV_RE = /^\.env(\..+)?$/;
+  private static readonly ALLOWED_ENV_TEMPLATE_RE = /^\.env\.(example|sample|template)$/;
+  private static readonly SENSITIVE_EXT_RE = /\.(pem|key|p12|pfx|db|sqlite|sqlite3)$/i;
+  private static readonly SSH_KEY_PREFIX_RE = /^(?:id_rsa|id_ed25519)/i;
 
-  return false;
+  isExcluded(name: string, isDir: boolean): boolean {
+    if (isDir) return EXCLUDED_DIRS.has(name);
+    if (EXCLUDED_FILES.has(name)) return true;
+    // .env, .env.local, .env.production … but keep documented templates.
+    if (BundleFilePolicy.DOT_ENV_RE.test(name) && !BundleFilePolicy.ALLOWED_ENV_TEMPLATE_RE.test(name)) return true;
+    if (BundleFilePolicy.SENSITIVE_EXT_RE.test(name)) return true;
+    if (BundleFilePolicy.SSH_KEY_PREFIX_RE.test(name)) return true;
+
+    return false;
+  }
+
+  listFiles(root: string): string[] {
+    const out: string[] = [];
+    const stack: string[] = [root];
+
+    while (stack.length > 0) {
+      const dir = stack.pop()!;
+      const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+        a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+      );
+
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          if (!this.isExcluded(entry.name, true)) stack.push(full);
+        } else if (entry.isFile() && !this.isExcluded(entry.name, false)) {
+          out.push(full);
+        }
+      }
+    }
+
+    return out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+}
+
+export function isExcludedFromBundle(name: string, isDir: boolean): boolean {
+  return new BundleFilePolicy().isExcluded(name, isDir);
 }
 
 /** Absolute paths of every publishable regular file under `root`. Symlinks are skipped. */
 export function listBundleFiles(root: string): string[] {
-  const out: string[] = [];
-  const stack: string[] = [root];
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (!isExcludedFromBundle(entry.name, true)) stack.push(full);
-      } else if (entry.isFile() && !isExcludedFromBundle(entry.name, false)) {
-        out.push(full);
-      }
-    }
-  }
-
-  return out;
+  return new BundleFilePolicy().listFiles(root);
 }
