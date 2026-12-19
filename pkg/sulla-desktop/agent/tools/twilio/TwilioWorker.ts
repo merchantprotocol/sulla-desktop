@@ -29,8 +29,22 @@ export class TwilioWorker extends BaseTool {
     }
   }
 
+  private get action(): string {
+    return this.name.replace(/^twilio_/, '');
+  }
+
+  protected override parseInput(raw: unknown): Record<string, unknown> {
+    const parsed = super.parseInput(raw);
+    return TwilioVoiceToolHandler.preserveForbiddenVoicePolicyOverrideKeys(
+      raw,
+      parsed,
+      this.action,
+      this.schemaDef,
+    );
+  }
+
   protected async _validatedCall(input: Record<string, unknown>): Promise<ToolResponse> {
-    const action = this.name.replace(/^twilio_/, '');
+    const action = this.action;
     const isVoiceAction = this.voiceHandler.handlesAction(action, input);
     try {
       const metadata = this.state?.metadata;

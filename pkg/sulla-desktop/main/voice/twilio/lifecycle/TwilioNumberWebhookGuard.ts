@@ -209,7 +209,7 @@ export class TwilioNumberWebhookGuard {
    * - Case B (no `voice_forward_to`): preserves pre-existing non-tunnel `voiceFallbackUrl` verbatim;
    *   if absent but a pre-existing non-tunnel `voiceUrl` exists, temporarily arms & verifies it as
    *   `voiceFallbackUrl` before pointing `voiceUrl` at the live tunnel; otherwise arms `voiceUrl`
-   *   without overwriting fallback (`voiceFallbackVerified = false`).
+   *   (`voiceFallbackVerified = false`) and clears any stale tunnel `voiceFallbackUrl` immediately.
    * Never logs or returns `liveInboundWebhookUrl` or Twilio's raw `voice_url`.
    */
   async armVoiceWebhook(input: ArmVoiceWebhookInput): Promise<ArmVoiceWebhookResult> {
@@ -314,6 +314,11 @@ export class TwilioNumberWebhookGuard {
       voiceFallbackVerified = true;
     }
 
+    const clearStaleFallback =
+      snapshot.nonTunnelVoiceFallbackUrl === undefined
+      && snapshot.nonTunnelVoiceUrl === undefined
+      && snapshot.hadStaleTunnelFallbackUrl;
+
     try {
       await this.twilioApi.updateNumber(
         {
@@ -321,6 +326,7 @@ export class TwilioNumberWebhookGuard {
           phoneNumberSid,
           voiceUrl:    liveUrl,
           voiceMethod: 'POST',
+          ...(clearStaleFallback ? { voiceFallbackUrl: '' } : {}),
         },
         input.caller,
       );
@@ -627,10 +633,14 @@ export class TwilioNumberWebhookGuard {
     return tokens;
   }
 
+  private static normalizeHostname(hostname: string): string {
+    return hostname.toLowerCase().replace(/\.+$/, '');
+  }
+
   private static isSensitiveUrl(rawUrl: string): boolean {
     try {
       const parsed = new URL(rawUrl);
-      const host = parsed.hostname.toLowerCase();
+      const host = TwilioNumberWebhookGuard.normalizeHostname(parsed.hostname);
       return (
         host === TRYCLOUDFLARE_HOST ||
         host.endsWith(TRYCLOUDFLARE_DOMAIN_SUFFIX) ||
@@ -668,7 +678,7 @@ export class TwilioNumberWebhookGuard {
     if (parsed.protocol !== 'https:') {
       throw new Error('canonicalForwardUrl must use the https: protocol.');
     }
-    const host = parsed.hostname.toLowerCase();
+    const host = TwilioNumberWebhookGuard.normalizeHostname(parsed.hostname);
     if (
       !host ||
       host === TRYCLOUDFLARE_HOST ||
@@ -776,7 +786,10 @@ export class TwilioNumberWebhookGuard {
     if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
       return { isStaleTunnel: false };
     }
-    const host = parsed.hostname.toLowerCase();
+    const host = TwilioNumberWebhookGuard.normalizeHostname(parsed.hostname);
+    if (!host) {
+      return { isStaleTunnel: false };
+    }
     const isTunnel =
       host === TRYCLOUDFLARE_HOST ||
       host.endsWith(TRYCLOUDFLARE_DOMAIN_SUFFIX) ||

@@ -85,6 +85,70 @@ export class TwilioVoiceToolHandler {
     'start_voice_call',
   ] as const);
 
+  static readonly FORBIDDEN_VOICE_POLICY_OVERRIDE_KEYS = FORBIDDEN_VOICE_POLICY_OVERRIDE_KEYS;
+
+  /**
+   * Preserves undeclared voice policy override keys from raw tool input onto the
+   * schema-parsed object for policy-protected voice actions so `assertNoPolicyOverrides`
+   * reliably rejects them with HTTP 403 instead of letting `BaseTool.parseInput` drop them.
+   */
+  static preserveForbiddenVoicePolicyOverrideKeys(
+    raw: unknown,
+    parsed: Record<string, unknown>,
+    action: string,
+    schemaDef?: Readonly<Record<string, unknown>>,
+  ): Record<string, unknown> {
+    const normalizedAction = typeof action === 'string' ? action.trim().replace(/^twilio_/, '') : '';
+    const isPolicyProtectedAction =
+      normalizedAction === 'start_voice_bridge'
+      || normalizedAction === 'start_voice_call'
+      || (
+        normalizedAction === 'make_call'
+        && typeof parsed?.mode === 'string'
+        && parsed.mode.trim().toLowerCase() === 'interactive'
+      );
+    if (!isPolicyProtectedAction) {
+      return parsed;
+    }
+
+    let source: unknown = raw;
+    if (typeof source === 'string') {
+      try {
+        source = JSON.parse(source);
+      } catch {
+        return parsed;
+      }
+    }
+    if (!source || typeof source !== 'object' || Array.isArray(source)) {
+      return parsed;
+    }
+
+    let sourceRecord = source as Record<string, unknown>;
+    const nestedInput = sourceRecord.input;
+    if (nestedInput && typeof nestedInput === 'object' && !Array.isArray(nestedInput)) {
+      const nestedRecord = nestedInput as Record<string, unknown>;
+      const knownKeys = schemaDef ? Object.keys(schemaDef) : Object.keys(parsed);
+      const topLevelHasKnownFields = knownKeys.some(key => sourceRecord[key] !== undefined)
+        || FORBIDDEN_VOICE_POLICY_OVERRIDE_KEYS.some(key => sourceRecord[key] !== undefined);
+      const nestedHasKnownFields = knownKeys.some(key => nestedRecord[key] !== undefined)
+        || FORBIDDEN_VOICE_POLICY_OVERRIDE_KEYS.some(key => nestedRecord[key] !== undefined);
+      if (!topLevelHasKnownFields && nestedHasKnownFields) {
+        sourceRecord = nestedRecord;
+      }
+    }
+
+    let preserved: Record<string, unknown> | null = null;
+    for (const key of FORBIDDEN_VOICE_POLICY_OVERRIDE_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(sourceRecord, key) && sourceRecord[key] !== undefined) {
+        if (!preserved) {
+          preserved = { ...parsed };
+        }
+        preserved[key] = sourceRecord[key];
+      }
+    }
+    return preserved ?? parsed;
+  }
+
   constructor(
     private readonly getBridgePort: () => TwilioVoiceBridgePort | null = () => TwilioVoiceBridgePortRegistry.get(),
   ) {}
