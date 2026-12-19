@@ -1117,23 +1117,22 @@
 .scroll-pill {
   height: 30px;
   padding: 0 14px;
-  border: 0;
-  border-radius: 15px;
-  color: var(--text-primary);
+  border: 1px solid color-mix(in srgb, var(--accent-primary-hover, var(--accent)) 65%, transparent);
+  border-radius: 999px;
+  color: var(--text-on-accent);
   background: var(--accent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-hover) 35%, transparent), 0 8px 24px var(--bg-page);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--bg-page) 55%, transparent);
   font-size: 11px;
   letter-spacing: 0;
   text-transform: none;
-  transition: transform var(--dur-move) var(--spring);
+  transition: background-color 0.2s ease, transform var(--dur-move) var(--spring);
   animation: noir-thread-in .5s var(--ease-enter) both;
 }
-.scroll-pill {
-  background: color-mix(in srgb, var(--bg-surface) 95%, transparent);
-  box-shadow: inset 0 0 0 1px var(--accent-border), var(--elev-float);
+.scroll-pill:hover {
+  color: var(--text-on-accent);
+  background: var(--accent-primary-hover, var(--accent));
+  transform: translateX(-50%) translateY(-2px);
 }
-.scroll-pill:hover { color: var(--text-primary); background: var(--accent); transform: translateX(-50%) translateY(-2px); }
-.scroll-pill:hover { background: color-mix(in srgb, var(--bg-surface) 95%, transparent); }
 
 @keyframes noir-thread-spin { to { transform: rotate(1turn); } }
 @keyframes noir-thread-pulse { 50% { opacity: .25; } }
