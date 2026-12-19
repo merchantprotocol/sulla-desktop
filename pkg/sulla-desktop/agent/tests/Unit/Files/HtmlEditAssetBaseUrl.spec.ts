@@ -236,6 +236,73 @@ describe('HtmlAssetBaseUrlResolver & SullaHtmlBuilder AssetBaseUrlResolver (EG-1
     expect(jsResolver.resolve('javascript:alert(1)', 'sulla-files-preview://preview/b.html'))
       .toBe('sulla-files-preview://preview/b.html');
   });
+
+  // Story: Both TypeScript and html-builder.js asset base URL resolvers reject schemeless URLs, missing-slash schemes, backslashes, and authority userinfo while allowing '@' in paths
+  // Asked: 2026-12-18 · Source: Memory/ripplecore-research-hub/EPIC-G-BRIEF.md & EPIC-G-ACCEPTANCE.md (EG-1, EG-3)
+  // Catches: URL parsing divergence or unsafe authority/backslash smuggling into <base href>, or falsely rejecting valid scoped paths containing '@'
+  it('maintains strict URL parity across TS and JS resolvers for schemeless, missing-slash, backslash, userinfo, and @-in-path URLs (MF-2)', () => {
+    const tsResolver = new HtmlAssetBaseUrlResolver();
+    const api = (globalThis as any).SullaHtmlBuilder;
+    const jsResolver = new api._test.AssetBaseUrlResolver();
+    const injector = new api._test.HtmlDocumentInjector();
+
+    const rejectedCases: string[] = [
+      // Schemeless strings
+      'example.com/index.html',
+      'tok-1/research-hub/index.html',
+      'nested/sub/page.html',
+      // Missing '//' after scheme
+      'http:example.com/a.html',
+      'https:example.com/a.html',
+      'sulla-files-preview:tok-1/a.html',
+      // Backslashes in authority or path
+      'http://example.com\\a.html',
+      'https://vault.example/dir\\index.html',
+      'sulla-files-preview://tok-1\\evil/index.html',
+      'sulla-files-preview://tok-1/dir\\index.html',
+      'http:\\\\example.com/a.html',
+      // Authority userinfo ('@' in authority)
+      'http://user@host/a.html',
+      'http://user:pass@host:8080/a.html',
+      'https://admin@vault.example/index.html',
+      'sulla-files-preview://user@tok/a.html',
+      'sulla-files-preview://user:pass@tok/a.html',
+      'sulla-files-preview://@tok/a.html',
+    ];
+
+    for (const bad of rejectedCases) {
+      expect(tsResolver.normalize(bad), `ts-reject:${ bad }`).toBe('');
+      expect(tsResolver.resolve(bad), `ts.resolve-reject:${ bad }`).toBe('');
+      expect(jsResolver.normalize(bad), `js-reject:${ bad }`).toBe('');
+      expect(injector.inject('<html><head></head><body>Hi</body></html>', false, bad), `inject-reject:${ bad }`)
+        .not.toContain('<base');
+    }
+
+    const allowedAtInPathCases: Array<[string, string]> = [
+      [
+        'sulla-files-preview://tok/@scope/index.html',
+        'sulla-files-preview://tok/@scope/index.html',
+      ],
+      [
+        'sulla-files-preview://tok/@scope/index.html?v=2#hero',
+        'sulla-files-preview://tok/@scope/index.html',
+      ],
+      [
+        'http://127.0.0.1:8080/user@dir/index.html',
+        'http://127.0.0.1:8080/user@dir/index.html',
+      ],
+      [
+        'https://vault.example:8443/org/@team/docs/page.html?tab=1#top',
+        'https://vault.example:8443/org/@team/docs/page.html',
+      ],
+    ];
+
+    for (const [input, expected] of allowedAtInPathCases) {
+      expect(tsResolver.normalize(input), `ts-allow:${ input }`).toBe(expected);
+      expect(tsResolver.resolve(input), `ts.resolve-allow:${ input }`).toBe(expected);
+      expect(jsResolver.normalize(input), `js-allow:${ input }`).toBe(expected);
+    }
+  });
 });
 
 describe('HtmlDocumentInjector & injectDocument (EG-1, EG-3)', () => {
@@ -299,6 +366,82 @@ describe('HtmlDocumentInjector & injectDocument (EG-1, EG-3)', () => {
       expect(injector.inject('<html><head></head><body>Hi</body></html>', false, unsafeBase), unsafeBase)
         .not.toContain('<base');
     }
+  });
+
+  // Story: injectDocument scans HTML5 quoted/unquoted attributes, comments, CDATA, processing instructions, and nested templates accurately and preserves a leading UTF-8 BOM on fragment fallback
+  // Asked: 2026-12-18 · Source: Memory/ripplecore-research-hub/EPIC-G-BRIEF.md & EPIC-G-ACCEPTANCE.md (EG-1, EG-3)
+  // Catches: premature tag termination on '>' inside quoted attributes corrupting markup or missing author <base href>, injection inside raw-text/template subtrees, or UTF-8 BOM placed after injected <base>
+  it('handles quoted ">" attributes, unquoted attributes, CDATA/PI/nested templates, and UTF-8 BOM fragment fallback (MF-3)', () => {
+    const api = (globalThis as any).SullaHtmlBuilder;
+    const base = 'sulla-files-preview://tok-mf3/research-hub/index.html?v=1#sec';
+    const expectedTag = '<base href="sulla-files-preview://tok-mf3/research-hub/index.html">';
+
+    // 1. Double- and single-quoted '>' inside <head> and <meta> attributes never terminate tag scanning early.
+    const doubleQuotedHead = '<!doctype html><html><head data-x="a>b"><link rel="stylesheet" href="styles.css"></head><body>Hi</body></html>';
+    expect(api._test.injectDocument(doubleQuotedHead, false, base)).toBe(
+      `<!doctype html><html><head data-x="a>b">${ expectedTag }<link rel="stylesheet" href="styles.css"></head><body>Hi</body></html>`,
+    );
+
+    const singleQuotedMeta = '<!doctype html><html><head data-y=\'1>0\'><meta content=\'1>0\' name=\'cmp\'><link rel="stylesheet" href="styles.css"></head><body>Hi</body></html>';
+    expect(api._test.injectDocument(singleQuotedMeta, false, base)).toBe(
+      `<!doctype html><html><head data-y='1>0'>${ expectedTag }<meta content='1>0' name='cmp'><link rel="stylesheet" href="styles.css"></head><body>Hi</body></html>`,
+    );
+
+    // 2. Existing <base> with '>' inside double- or single-quoted attributes before href is still detected (no duplicate <base>).
+    const baseWithQuotedGt = '<!doctype html><html><head><meta content=\'1>0\'><base data-x="a>b" href="https://author.example/"></head><body>Hi</body></html>';
+    expect(api._test.injectDocument(baseWithQuotedGt, false, base)).toBe(baseWithQuotedGt);
+
+    const baseWithSingleQuotedGt = '<!doctype html><html><head><base data-y=\'a>b\' href=\'https://author.example/\'></head><body>Hi</body></html>';
+    expect(api._test.injectDocument(baseWithSingleQuotedGt, false, base)).toBe(baseWithSingleQuotedGt);
+
+    // A <base> with quoted '>' and NO href attribute still receives injected <base href>.
+    const baseNoHrefQuotedGt = '<!doctype html><html><head><base data-x="a>b" target="_blank"></head><body>Hi</body></html>';
+    expect(api._test.injectDocument(baseNoHrefQuotedGt, false, base)).toBe(
+      `<!doctype html><html><head>${ expectedTag }<base data-x="a>b" target="_blank"></head><body>Hi</body></html>`,
+    );
+
+    // 3. Unquoted attributes, comments, CDATA, processing instructions, and nested <template> with quoted '>' are preserved untouched.
+    const complexDoc = [
+      '<?xml version="1.0" encoding="utf-8"?>',
+      '<?pi-ignore <head><base href="https://fake-pi.example/">?>',
+      '<!-- <head data-x="a>b"><base href="https://fake-comment.example/"></head> -->',
+      '<![CDATA[<head><base href="https://fake-cdata.example/"></head>]]>',
+      '<!doctype html>',
+      '<html lang=en data-mode=preview>',
+      '<head data-env=prod data-expr="x>y">',
+      '<meta name=viewport content=\'width=device-width,1>0\'>',
+      '<template data-t="a>b">',
+      '<template data-inner=\'c>d\'><base href="https://fake-nested-tpl.example/"></template>',
+      '<script>const x = "</template><base href=\\"https://fake-tpl-script.example/\\">";</script>',
+      '</template>',
+      '<link rel=stylesheet href=styles.css>',
+      '</head>',
+      '<body><p>OK</p></body>',
+      '</html>',
+    ].join('');
+    const outComplex = api._test.injectDocument(complexDoc, false, base);
+    const headCloseMarker = '<head data-env=prod data-expr="x>y">';
+    expect(outComplex).toContain(`${ headCloseMarker }${ expectedTag }<meta name=viewport content='width=device-width,1>0'>`);
+    expect(outComplex).toContain('<![CDATA[<head><base href="https://fake-cdata.example/"></head>]]>');
+    expect(outComplex).toContain('<?pi-ignore <head><base href="https://fake-pi.example/">?>');
+    expect(outComplex).toContain('<template data-t="a>b"><template data-inner=\'c>d\'><base href="https://fake-nested-tpl.example/"></template>');
+    expect(outComplex.split(expectedTag)).toHaveLength(2);
+
+    // Unquoted href on existing <base> is also recognized.
+    const unquotedBaseHref = '<html><head><base target=_blank href=https://author.example/></head><body>Hi</body></html>';
+    expect(api._test.injectDocument(unquotedBaseHref, false, base)).toBe(unquotedBaseHref);
+
+    // 4. Leading UTF-8 BOM (\uFEFF) stays at index 0 for BOM-only, BOM + plain fragment (run=false and run=true), and BOM + <!DOCTYPE>.
+    expect(api._test.injectDocument('\uFEFF', false, base)).toBe(`\uFEFF${ expectedTag }`);
+    expect(api._test.injectDocument('\uFEFF<p>Plain fragment</p>', false, base)).toBe(
+      `\uFEFF${ expectedTag }<p>Plain fragment</p>`,
+    );
+    const bomRunFragment = api._test.injectDocument('\uFEFF<p>Plain fragment</p>', true, base);
+    expect(bomRunFragment.startsWith(`\uFEFF${ expectedTag }<script>`)).toBe(true);
+    expect(bomRunFragment.endsWith('<p>Plain fragment</p>')).toBe(true);
+    expect(api._test.injectDocument('\uFEFF<!DOCTYPE html><p>Standards</p>', false, base)).toBe(
+      `\uFEFF<!DOCTYPE html>${ expectedTag }<p>Standards</p>`,
+    );
   });
 
   // Story: In unsaved run=true previews with <base> injected, clicking #hash links scrolls in-frame instead of navigating to the base URL while external http(s) and relative links route through sulla-files-nav
@@ -583,7 +726,8 @@ describe('HtmlEditingArea.vue · assetBaseUrl propagation, revocation, omission 
   it('propagates and clears assetBaseUrl while omitting the option when unset and preserving hydrateOnly', async() => {
     const syncPreview = vi.fn();
     const realMount = (globalThis as any).SullaHtmlBuilder.mount;
-    const mountSpy = vi.spyOn((globalThis as any).SullaHtmlBuilder, 'mount').mockImplementation((host: HTMLElement, opts: Record<string, unknown>) => {
+    const mountSpy = vi.spyOn((globalThis as any).SullaHtmlBuilder, 'mount').mockImplementation((...args: any[]) => {
+      const [host, opts] = args as [HTMLElement, Record<string, unknown>];
       const real = realMount(host, opts);
       return {
         ...real,
@@ -604,7 +748,7 @@ describe('HtmlEditingArea.vue · assetBaseUrl propagation, revocation, omission 
     mountedWrappers.push(omittedWrapper);
     await nextTick();
     expect(mountSpy).toHaveBeenCalledTimes(1);
-    expect(mountSpy.mock.calls[0][1].assetBaseUrl).toBeUndefined();
+    expect((mountSpy.mock.calls[0][1] as Record<string, unknown> | undefined)?.assetBaseUrl).toBeUndefined();
 
     // Lazy hydration with unset assetBaseUrl passes only { hydrateOnly: true }.
     await omittedWrapper.setProps({
@@ -675,6 +819,119 @@ describe('HtmlEditingArea.vue · assetBaseUrl propagation, revocation, omission 
       { assetBaseUrl: '' },
     );
   });
+
+  // Story: Coalesced sandboxFlags changes alongside previewUrl or assetBaseUrl (both with syncPreview and on the fallback path without syncPreview) always re-render with updated iframe sandbox flags, while Editing ON enforces sandbox="allow-same-origin" only
+  // Asked: 2026-12-18 · Source: Memory/ripplecore-research-hub/EPIC-G-BRIEF.md & EPIC-G-ACCEPTANCE.md (EG-2, EG-4)
+  // Catches: dropped iframe re-renders leaving stale sandbox flags when sandboxFlags updates in the same Vue flush as assetBaseUrl/previewUrl, or Editing ON inheriting allow-scripts
+  it('never drops coalesced sandboxFlags forceRender with syncPreview or on the fallback path without syncPreview (MF-1)', async() => {
+    const docHtml = '<!doctype html><html><head><link rel="stylesheet" href="styles.css"></head><body><h1>Sandbox Parity</h1></body></html>';
+
+    // 1. Coalesced syncPreview path: sandboxFlags + assetBaseUrl change in the same flush while Editing OFF (savedUrl mode).
+    const coalescedWrapper = mount(HtmlEditingArea, {
+      props: {
+        modelValue:   docHtml,
+        savedSource:  docHtml,
+        previewUrl:   'sulla-files-preview://tok-sb-1/index.html',
+        assetBaseUrl: 'sulla-files-preview://tok-sb-1/index.html',
+        sandboxFlags: 'allow-scripts allow-forms',
+        sourceLoaded: true,
+        readOnly:     false,
+      },
+    });
+    mountedWrappers.push(coalescedWrapper);
+    await nextTick();
+
+    const frame = coalescedWrapper.element.querySelector('iframe')!;
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+
+    // Without forceRender, changing only sandboxFlags + assetBaseUrl in savedUrl mode would hit the no-op guard and leave stale sandbox flags.
+    await coalescedWrapper.setProps({
+      sandboxFlags: 'allow-scripts allow-forms allow-modals',
+      assetBaseUrl: 'sulla-files-preview://tok-sb-2/index.html',
+    });
+    await nextTick();
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms allow-modals');
+
+    // Coalesced sandboxFlags + previewUrl change in the same flush updates both sandbox and src immediately.
+    await coalescedWrapper.setProps({
+      sandboxFlags: 'allow-scripts allow-popups',
+      previewUrl:   'sulla-files-preview://tok-sb-3/index.html',
+      assetBaseUrl: 'sulla-files-preview://tok-sb-3/index.html',
+    });
+    await nextTick();
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-popups');
+    expect(frame.getAttribute('src')).toBe('sulla-files-preview://tok-sb-3/index.html');
+
+    // Flip Editing ON: ALWAYS enforces sandbox="allow-same-origin" only, even when sandboxFlags + assetBaseUrl change together in the same batch.
+    (coalescedWrapper.element.querySelector('#editTog') as HTMLButtonElement)!.click();
+    await nextTick();
+    expect(frame.getAttribute('sandbox')).toBe('allow-same-origin');
+    expect(frame.getAttribute('srcdoc')).toContain('<base href="sulla-files-preview://tok-sb-3/index.html">');
+
+    await coalescedWrapper.setProps({
+      sandboxFlags: 'allow-scripts allow-forms allow-modals',
+      assetBaseUrl: 'sulla-files-preview://tok-sb-4/index.html',
+    });
+    await nextTick();
+    expect(frame.getAttribute('sandbox')).toBe('allow-same-origin');
+    expect(frame.getAttribute('srcdoc')).toContain('<base href="sulla-files-preview://tok-sb-4/index.html">');
+
+    // Flip Editing OFF: restores the latest sandboxFlags without allow-same-origin.
+    (coalescedWrapper.element.querySelector('#editTog') as HTMLButtonElement)!.click();
+    await nextTick();
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms allow-modals');
+    expect(frame.getAttribute('sandbox')).not.toContain('allow-same-origin');
+
+    // 2. Fallback path without syncPreview: setSandboxFlags receives shouldRender=true and updates iframe sandbox immediately.
+    const realMount = (globalThis as any).SullaHtmlBuilder.mount;
+    vi.spyOn((globalThis as any).SullaHtmlBuilder, 'mount').mockImplementation((...args: any[]) => {
+      const [host, opts] = args as [HTMLElement, Record<string, unknown>];
+      const real = realMount(host, opts);
+      return {
+        ...real,
+        syncPreview: undefined,
+      };
+    });
+
+    const fallbackWrapper = mount(HtmlEditingArea, {
+      props: {
+        modelValue:   docHtml,
+        savedSource:  docHtml,
+        previewUrl:   'sulla-files-preview://tok-fb-1/index.html',
+        assetBaseUrl: 'sulla-files-preview://tok-fb-1/index.html',
+        sandboxFlags: 'allow-scripts allow-forms',
+        sourceLoaded: true,
+        readOnly:     false,
+      },
+    });
+    mountedWrappers.push(fallbackWrapper);
+    await nextTick();
+
+    const fallbackFrame = fallbackWrapper.element.querySelector('iframe')!;
+    expect(fallbackFrame.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+
+    await fallbackWrapper.setProps({
+      sandboxFlags: 'allow-scripts allow-forms allow-modals',
+      assetBaseUrl: 'sulla-files-preview://tok-fb-2/index.html',
+    });
+    await nextTick();
+    expect(fallbackFrame.getAttribute('sandbox')).toBe('allow-scripts allow-forms allow-modals');
+
+    await fallbackWrapper.setProps({
+      sandboxFlags: 'allow-scripts allow-popups',
+      previewUrl:   'sulla-files-preview://tok-fb-3/index.html',
+      assetBaseUrl: 'sulla-files-preview://tok-fb-3/index.html',
+    });
+    await nextTick();
+    expect(fallbackFrame.getAttribute('sandbox')).toBe('allow-scripts allow-popups');
+    expect(fallbackFrame.getAttribute('src')).toBe('sulla-files-preview://tok-fb-3/index.html');
+
+    // Editing ON on fallback path still strictly enforces sandbox="allow-same-origin" only with latest <base href>.
+    (fallbackWrapper.element.querySelector('#editTog') as HTMLButtonElement)!.click();
+    await nextTick();
+    expect(fallbackFrame.getAttribute('sandbox')).toBe('allow-same-origin');
+    expect(fallbackFrame.getAttribute('srcdoc')).toContain('<base href="sulla-files-preview://tok-fb-3/index.html">');
+  });
 });
 
 describe('DocumentEditorShell.vue · End-to-end HTML Edit styling, async tokens, file switch & Files App (EG-1..EG-4)', () => {
@@ -723,7 +980,7 @@ describe('DocumentEditorShell.vue · End-to-end HTML Edit styling, async tokens,
     expect(frame.getAttribute('src')).toBe('sulla-files-preview://tok-a-1/Research%20Hub/index.html?v=1#top');
 
     // Flip Editing ON -> lazy loads HTML source and injects stripped <base href> preserving %20 encoding.
-    wrapper.element.querySelector<HTMLButtonElement>('#editTog')!.click();
+    (wrapper.element.querySelector('#editTog') as HTMLButtonElement)!.click();
     await flushPromises();
     await nextTick();
 
@@ -769,7 +1026,7 @@ describe('DocumentEditorShell.vue · End-to-end HTML Edit styling, async tokens,
     await nextTick();
 
     const frameB = wrapper.element.querySelector('iframe')!;
-    wrapper.element.querySelector<HTMLButtonElement>('#editTog')!.click();
+    (wrapper.element.querySelector('#editTog') as HTMLButtonElement)!.click();
     await flushPromises();
     await nextTick();
 
@@ -843,7 +1100,7 @@ describe('DocumentEditorShell.vue · End-to-end HTML Edit styling, async tokens,
     expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms allow-modals');
 
     // Editing ON: switches to sandbox="allow-same-origin" ONLY and injects stripped <base href>.
-    wrapper.element.querySelector<HTMLButtonElement>('#editTog')!.click();
+    (wrapper.element.querySelector('#editTog') as HTMLButtonElement)!.click();
     await flushPromises();
     await nextTick();
     expect(frame.getAttribute('sandbox')).toBe('allow-same-origin');
@@ -851,7 +1108,7 @@ describe('DocumentEditorShell.vue · End-to-end HTML Edit styling, async tokens,
     expect(frame.getAttribute('srcdoc')).toContain('<base href="sulla-files-preview://tok-files-app/index.html">');
 
     // Editing OFF again: restores Files App sandbox without allow-same-origin.
-    wrapper.element.querySelector<HTMLButtonElement>('#editTog')!.click();
+    (wrapper.element.querySelector('#editTog') as HTMLButtonElement)!.click();
     await flushPromises();
     await nextTick();
     expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-forms allow-modals');
