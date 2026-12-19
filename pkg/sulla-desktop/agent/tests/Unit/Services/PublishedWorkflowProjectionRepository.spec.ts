@@ -28,13 +28,14 @@ const WORKFLOWS_SCHEMA = `
     content_hash TEXT,
     use_case_file_id UUID,
     use_case_version_id UUID,
+    owner_issuer TEXT,
+    owner_subject TEXT,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 `;
 
 describe('PublishedWorkflowProjectionRepository', () => {
   let db: PGlite;
-  const repository = new PublishedWorkflowProjectionRepository();
 
   const client = {
     query: async(sql: string, params?: unknown[]) => {
@@ -42,6 +43,15 @@ describe('PublishedWorkflowProjectionRepository', () => {
       return { rows: result.rows };
     },
   };
+
+  const reader = {
+    queryOne: async<T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+      const result = await db.query<T>(sql, params);
+      return result.rows[0] ?? null;
+    },
+  };
+
+  const repository = new PublishedWorkflowProjectionRepository(reader);
 
   beforeAll(async() => {
     db = new PGlite();
@@ -84,6 +94,8 @@ describe('PublishedWorkflowProjectionRepository', () => {
       use_case_file_id: FILE_ID,
       use_case_version_id: VERSION_V1,
       content_hash: hashRoutineDefinition(manifestV1),
+      owner_issuer: 'urn:sulla:desktop',
+      owner_subject: 'local-owner',
       definition: manifestV1,
     });
 
@@ -114,8 +126,48 @@ describe('PublishedWorkflowProjectionRepository', () => {
       use_case_file_id: FILE_ID,
       use_case_version_id: VERSION_V2,
       content_hash: hashRoutineDefinition(manifestV2),
+      owner_issuer: 'urn:sulla:desktop',
+      owner_subject: 'local-owner',
       definition: manifestV2,
     });
+  });
+
+  // Story: Jonathon's workflow projection preserves existing owner metadata on updates and accurately detects already-indexed production versions
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #4352 MF-7
+  // Catches: workflow re-projection overwriting non-null owner_issuer/owner_subject or misreporting whether a published routine version is already indexed
+  it('preserves existing owner metadata via COALESCE and detects indexed production versions with isVersionIndexed', async() => {
+    await db.query(
+      `INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind,user_edited,system,owner_issuer,owner_subject)
+       VALUES ('owned-flow','Owned Flow','Before','1.0.0','draft','{"nodes":[],"edges":[]}'::jsonb,FALSE,'user',FALSE,FALSE,'urn:sulla:cloud','owner-42')`,
+    );
+
+    const manifest = { id: 'owned-flow', name: 'Owned Flow v2', nodes: [{ id: 'n1' }], edges: [] };
+    await repository.upsert(client, {
+      slug: 'owned-flow',
+      name: 'Owned Flow v2',
+      description: 'After',
+      version: '2.0.0',
+      manifest,
+      fileId: FILE_ID,
+      versionId: VERSION_V1,
+    });
+
+    const row = (await db.query('SELECT owner_issuer,owner_subject,status,use_case_file_id,use_case_version_id FROM workflows WHERE id=$1', ['owned-flow'])).rows[0];
+    expect(row).toEqual({
+      owner_issuer: 'urn:sulla:cloud',
+      owner_subject: 'owner-42',
+      status: 'production',
+      use_case_file_id: FILE_ID,
+      use_case_version_id: VERSION_V1,
+    });
+
+    await expect(repository.isVersionIndexed('owned-flow', FILE_ID, VERSION_V1)).resolves.toBe(true);
+    await expect(repository.isVersionIndexed('owned-flow', FILE_ID, VERSION_V2)).resolves.toBe(false);
+    await expect(repository.isVersionIndexed('owned-flow', '00000000-0000-4000-8000-000000000099', VERSION_V1)).resolves.toBe(false);
+    await expect(repository.isVersionIndexed('missing-flow', FILE_ID, VERSION_V1)).resolves.toBe(false);
+
+    await db.query(`UPDATE workflows SET status='archive' WHERE id='owned-flow'`);
+    await expect(repository.isVersionIndexed('owned-flow', FILE_ID, VERSION_V1)).resolves.toBe(false);
   });
 
   // Story: Jonathon's locked system routines cannot be overwritten by a same-slug Files workflow publication

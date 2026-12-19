@@ -51,8 +51,15 @@ describe('ScheduledWorkflowFilesDependencyClassifier', () => {
     ['meta/exec default target with /mnt/sulla-files subpath', { toolName: 'meta/exec', defaults: { command: 'ls /mnt/sulla-files/Projects' } }],
     ['exec with explicit vm target and /mnt/sulla/files', { toolName: 'exec', target: 'vm', defaults: { command: 'cat "/mnt/sulla/files/report.md"' } }],
     ['defaults.target=vm with cmd field and assignment boundary', { toolName: 'meta/exec', defaults: { target: 'vm', cmd: 'DIR=/mnt/sulla-files; ls "$DIR"' } }],
+    ['defaults.cwd referencing /mnt/sulla-files', { toolName: 'meta/exec', defaults: { cwd: '/mnt/sulla-files/Projects', command: 'ls' } }],
+    ['defaults.target=null treated as legacy VM exec', { toolName: 'meta/exec', defaults: { target: null, command: 'cat /mnt/sulla-files/notes.md' } }],
+    ['config target=null treated as legacy VM exec', { toolName: 'meta/exec', target: null, defaults: { command: 'ls /mnt/sulla/files' } }],
     ['command array form referencing bare mount root', { toolName: 'meta/exec', defaults: { command: ['ls', '-la', '/mnt/sulla-files'] } }],
     ['glob suffix after mount root', { toolName: 'meta/exec', defaults: { command: 'ls /mnt/sulla-files*' } }],
+    ['input redirection boundary <', { toolName: 'meta/exec', defaults: { command: 'cat</mnt/sulla-files/in.txt' } }],
+    ['semicolon separator boundary ;', { toolName: 'meta/exec', defaults: { command: 'echo ok;/mnt/sulla-files/run.sh' } }],
+    ['pipe boundary |', { toolName: 'meta/exec', defaults: { command: 'echo ok|/mnt/sulla-files/filter.sh' } }],
+    ['ampersand boundary &', { toolName: 'meta/exec', defaults: { command: 'true&&/mnt/sulla-files/run.sh' } }],
   ])('detects Files dependency for %s', (_label, config) => {
     expect(classifier.requiresFilesMount(workflowWithNodeConfig(config))).toBe(true);
   });
@@ -133,6 +140,39 @@ describe('ScheduledDispatchReadiness', () => {
 
     await expect(readiness.waitUntilReady()).rejects.toBeInstanceOf(ScheduledDispatchReadinessError);
     expect(isReady.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  // Story: Timing out a Files readiness wait never emits an unhandled rejection when an in-flight probe settles afterward
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #4352 MF-5
+  // Catches: an expired readiness poll loop throwing after Promise.race settles and crashing the workflow manager with unhandledRejection
+  it('emits no unhandled rejection when an in-flight probe settles after timeout', async() => {
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason) };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let resolveProbe!: (ready: boolean) => void;
+      const isReady = vi.fn(() => new Promise<boolean>(resolve => { resolveProbe = resolve }));
+      let nowMs = 0;
+      const readiness = new ScheduledDispatchReadiness(
+        { isReady },
+        { maxWaitMs: 1_000, pollIntervalMs: 200, now: () => nowMs },
+      );
+
+      const waiting = readiness.waitUntilReady();
+      const caught = waiting.catch((error: unknown) => error);
+      nowMs = 1_500;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(caught).resolves.toBeInstanceOf(ScheduledDispatchReadinessError);
+
+      resolveProbe(false);
+      vi.useRealTimers();
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   // Story: Concurrent scheduled fires share one Files readiness wait instead of storming the probe
@@ -236,13 +276,15 @@ describe('DesktopFilesMountReadinessProbe', () => {
     vi.clearAllMocks();
   });
 
-  // Story: Desktop's fallback scheduler treats Files as ready when rollout is disabled, guest mount is unavailable, or the mount reports ready, and blocks otherwise
-  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #3844
-  // Catches: fallback scheduler blocking when rollout/guest mount isn't active or firing before an active mount is ready
+  // Story: Desktop's fallback scheduler only treats Files as ready when rollout is disabled or when guest mount is both available and ready
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #3844 & PR #4352 MF-6
+  // Catches: fallback scheduler bypassing readiness when rollout is enabled and guest mount is unavailable or not yet ready
   it.each([
     ['rollout disabled', false, true, false, true],
-    ['guest mount unavailable', true, false, false, true],
-    ['mount ready', true, true, true, true],
+    ['rollout disabled and guest mount unavailable', false, false, false, true],
+    ['rollout enabled, guest mount unavailable', true, false, false, false],
+    ['rollout enabled, guest mount unavailable even if status ready', true, false, true, false],
+    ['rollout enabled, guest mount available, mount ready', true, true, true, true],
     ['rollout enabled, guest mount available, mount not ready', true, true, false, false],
   ])('returns %s -> ready=%s', async(_label, rollout, guestAvailable, mountReady, expected) => {
     desktopMountMocks.rolloutRequested.mockReturnValue(rollout);

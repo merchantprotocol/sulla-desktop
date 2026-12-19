@@ -10,6 +10,9 @@ const mocks = vi.hoisted(() => ({
   findLatestByWorkflow: vi.fn(),
   findActiveByWorkflow: vi.fn(),
   executeRoutine: vi.fn(),
+  managerIsHealthy: vi.fn(),
+  managerRequest: vi.fn(),
+  managerLogFallback: vi.fn(),
 }));
 
 vi.mock('@pkg/agent/database/models/WorkflowModel', () => ({
@@ -27,8 +30,18 @@ vi.mock('@pkg/main/sullaRoutineTemplateEvents', () => ({
   executeRoutine: mocks.executeRoutine,
 }));
 
+vi.mock('@pkg/agent/services/WorkflowManagerClient', () => ({
+  WorkflowManagerClient: { SCHEDULE_CATCH_UP_TIMEOUT_MS: 45_000 },
+  getWorkflowManagerClient: () => ({
+    isHealthy: mocks.managerIsHealthy,
+    request: mocks.managerRequest,
+    logFallback: mocks.managerLogFallback,
+  }),
+}));
+
 import { ScheduledDispatchReadinessError } from '../../../../../../packages/workflow-engine/src/ScheduledDispatchReadiness.js';
-import { runCatchUpScan } from '@pkg/agent/tools/workflow/catch_up_schedules';
+import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
+import { CatchUpSchedulesWorker, runCatchUpScan } from '@pkg/agent/tools/workflow/catch_up_schedules';
 
 function makeScheduledWorkflow(id: string, name: string, command: string) {
   return {
@@ -73,6 +86,7 @@ describe('catch_up_schedules Files readiness gating', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   // Story: Jonathon's missed Files-dependent scheduled workflows defer cleanly without claiming a run when Files readiness times out, and readiness is checked at most once per scan while non-Files workflows still run
@@ -150,5 +164,40 @@ describe('catch_up_schedules Files readiness gating', () => {
       'wf-files-b',
       expect.stringContaining('2026-12-19T12:00:00.000Z'),
     );
+  });
+
+  // Story: Deferred workflow manager catch-up entries are counted in the missed/deferred summary with workflow name and node details
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #4352 catch-up cleanup
+  // Catches: deferred Files-dependent catch-up entries being omitted from missed/deferred summary counts or losing workflowName/nodeId context
+  it('counts deferred manager catch-up entries in missed and deferred summary totals', async() => {
+    vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
+    mocks.managerIsHealthy.mockResolvedValue(true);
+    mocks.managerRequest.mockResolvedValue({
+      results: [
+        {
+          workflowId: 'wf-files-deferred',
+          workflowName: 'Daily Files Summary',
+          nodeId: 'schedule-1',
+          expectedAt: '2026-12-19T12:00:00.000Z',
+          status: 'deferred',
+          reason: 'Sulla Files not ready after 30000ms',
+        },
+        {
+          workflowId: 'wf-plain-dispatched',
+          workflowName: 'Plain Check',
+          nodeId: 'schedule-2',
+          expectedAt: '2026-12-19T12:00:00.000Z',
+          status: 'dispatched',
+        },
+      ],
+    });
+
+    const worker = new CatchUpSchedulesWorker();
+    const response = await worker.call({});
+
+    expect(response.success).toBe(true);
+    expect(response.result).toContain('2 missed fire(s), 1 dispatched, 1 deferred.');
+    expect(response.result).toContain('Daily Files Summary (node schedule-1) — deferred: Sulla Files not ready after 30000ms');
+    expect(response.result).toContain('Plain Check (node schedule-2) — dispatched');
   });
 });

@@ -10,7 +10,7 @@ describe('WorkflowScheduleCronBuilder', () => {
   // Asked: 2026-12-14 · Source: scheduled approvals resume brief / PR #3815
   // Catches: intervals of one hour or longer being rejected or emitted as invalid minute-step cron
   it.each([
-    [60, 17, '17 */1 * * *'],
+    [60, 17, '17 * * * *'],
     [120, 17, '17 */2 * * *'],
     [720, 17, '17 */12 * * *'],
     [1440, 17, '17 0 * * *'],

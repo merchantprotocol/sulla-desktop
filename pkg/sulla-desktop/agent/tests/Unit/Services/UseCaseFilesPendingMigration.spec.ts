@@ -146,6 +146,7 @@ const SCHEMA = `
     status TEXT NOT NULL DEFAULT 'draft', definition JSONB NOT NULL DEFAULT '{}'::jsonb, enabled BOOLEAN NOT NULL DEFAULT TRUE,
     source_kind TEXT NOT NULL DEFAULT 'user', user_edited BOOLEAN NOT NULL DEFAULT FALSE,
     system BOOLEAN NOT NULL DEFAULT FALSE, content_hash TEXT, location TEXT NOT NULL DEFAULT 'desktop',
+    owner_issuer TEXT, owner_subject TEXT,
     use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
   CREATE TABLE function_definitions (slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
@@ -743,5 +744,60 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     expect(await agent()).toMatchObject({ enabled: true, use_case_file_id: FILE, use_case_version_id: V1 });
     expect(f.removalReads).toBe(1);
     expect(f.memory).toEqual(['list', 'skills-invalidate']);
+  });
+
+  // Story: Jonathon's paused Files-published workflow stays paused across rescans of the same published version and populates desktop owner metadata
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #4352 MF-7
+  // Catches: SullaUseCaseFiles re-upserting an already-indexed routine version and silently re-enabling a paused workflow
+  it('preserves a paused workflow across rescans of the same published version and populates owner metadata', async() => {
+    const schedule = { archiveWorkflow: vi.fn(async() => {}), refresh: vi.fn(async() => {}) };
+    const routineSlug = 'paused-routine';
+    publish(FILE, `Use Cases/workflows/${ routineSlug }/workflow.yaml`, V1,
+      'name: Paused routine\nversion: 1.0.0\nnodes: []\nedges: []\n');
+    const service = new SullaUseCaseFiles(files, undefined, undefined, undefined, undefined, schedule);
+
+    await service.scan();
+
+    expect((await f.db.query(
+      'SELECT status,enabled,owner_issuer,owner_subject,use_case_file_id,use_case_version_id FROM workflows WHERE id=$1',
+      [routineSlug],
+    )).rows[0]).toEqual({
+      status: 'production',
+      enabled: true,
+      owner_issuer: 'urn:sulla:desktop',
+      owner_subject: 'local-owner',
+      use_case_file_id: FILE,
+      use_case_version_id: V1,
+    });
+
+    await f.db.query('UPDATE workflows SET enabled=FALSE WHERE id=$1', [routineSlug]);
+    await service.scan();
+
+    expect((await f.db.query('SELECT status,enabled FROM workflows WHERE id=$1', [routineSlug])).rows[0])
+      .toEqual({ status: 'production', enabled: false });
+  });
+
+  // Story: A Files publish resync triggered while another scan is already running coalesces into a follow-up scan instead of being dropped
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #4352 MF-8
+  // Catches: concurrent SullaUseCaseFiles.scan() returning early and missing a newly published workflow until a later timer tick
+  it('coalesces a concurrent scan request so a workflow published mid-scan is projected before both callers resolve', async() => {
+    const schedule = { archiveWorkflow: vi.fn(async() => {}), refresh: vi.fn(async() => {}) };
+    publish(FILE, 'Use Cases/workflows/first-routine/workflow.yaml', V1,
+      'name: First routine\nversion: 1.0.0\nnodes: []\nedges: []\n');
+    const service = new SullaUseCaseFiles(files, undefined, undefined, undefined, undefined, schedule);
+    let secondScan: Promise<void> | undefined;
+    f.beforeTransaction = async() => {
+      f.beforeTransaction = undefined;
+      publish(OTHER, 'Use Cases/workflows/second-routine/workflow.yaml', OTHER_V,
+        'name: Second routine\nversion: 1.0.0\nnodes: []\nedges: []\n');
+      secondScan = service.scan();
+    };
+
+    await service.scan();
+    expect(secondScan).toBeDefined();
+    await secondScan;
+
+    const projectedIds = (await f.db.query('SELECT id FROM workflows ORDER BY id')).rows.map((r: any) => r.id);
+    expect(projectedIds).toEqual(['first-routine', 'second-routine']);
   });
 });

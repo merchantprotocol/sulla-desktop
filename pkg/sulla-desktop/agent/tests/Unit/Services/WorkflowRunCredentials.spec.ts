@@ -166,4 +166,41 @@ describe('workflow runner credentials', () => {
     expect(timeoutSpy).toHaveBeenNthCalledWith(1, 310_000);
     expect(timeoutSpy).toHaveBeenNthCalledWith(2, 340_000);
   });
+
+  // Story: Legacy workflow meta/exec calls with target: null normalize to VM exec so they still receive scoped runner credentials and pass Desktop's VM exec security gate
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #4351 MF-1
+  // Catches: target: null bypassing WorkflowVmExecTransport VM normalization or omitting the scoped runner credential on gateway forwarding
+  it('treats target: null as legacy guest exec in both transport policy and gateway forwarding', async() => {
+    const transport = new WorkflowVmExecTransport();
+    const plainNullPolicy = transport.requestPolicy('meta', 'exec', { target: null, command: 'printf ok', timeout: 300 }, 'gateway');
+    const wrappedNullPolicy = transport.requestPolicy('meta', 'exec', { params: { target: null, command: 'printf ok' } }, 'gateway');
+
+    expect(plainNullPolicy.isVmExec).toBe(true);
+    expect(plainNullPolicy.forwardedInput).toEqual({ target: 'vm', command: 'printf ok', timeout: 300 });
+    expect(wrappedNullPolicy.isVmExec).toBe(true);
+    expect(wrappedNullPolicy.forwardedInput).toEqual({ target: 'vm', command: 'printf ok' });
+
+    const identity: WorkflowRunnerIdentity = {
+      executionId: 'workflow-run-null-target', issuer: 'urn:sulla:desktop', subject: 'fixture-owner', authorityId: null, organizationId: null,
+    };
+    const signingKey = Buffer.alloc(32, 5);
+    const credentials = new WorkflowRunCredentials(new InMemoryWorkflowRunTokenRepository(identity), signingKey);
+    const runnerCredential = await credentials.issueRunnerCredential(identity.executionId);
+    let requestInit: RequestInit | undefined;
+    const gateway = new WorkflowToolGateway(credentials, 'http://tool-api.test', async(_input, init) => {
+      requestInit = init;
+      return Response.json({ accepted: true });
+    });
+    const issuedAtSeconds = 2_000_000_000;
+    vi.spyOn(Date, 'now').mockReturnValue(issuedAtSeconds * 1_000);
+
+    await gateway.forward(runnerCredential, 'meta', 'exec', { target: null, command: 'printf ok' });
+
+    const headers = new Headers(requestInit?.headers);
+    expect(headers.get('x-sulla-workflow-runner-credential')).toBe(runnerCredential);
+    expect(JSON.parse(String(requestInit?.body))).toEqual({ target: 'vm', command: 'printf ok' });
+    const bearer = headers.get('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
+    await expect(verifyCapabilityToken(bearer, signingKey, { category: 'meta', tool: 'exec' }))
+      .resolves.toMatchObject({ workflow_execution_id: identity.executionId, exp: issuedAtSeconds + 120 });
+  });
 });
