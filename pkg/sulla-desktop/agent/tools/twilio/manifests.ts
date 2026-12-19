@@ -421,7 +421,7 @@ export class TwilioToolManifestFactory {
         this.describe('list_messaging_services'),
         {
           pageSize:  PAGE_SIZE_FIELD,
-          pageUrl:   { type: 'string', optional: true, description: 'Next page URL on the account\'s official messaging*.twilio.com/v1/... host returned in meta.next_page_url.' },
+          pageUrl:   { type: 'string', optional: true, description: 'Next page URL on the account\'s official messaging*.twilio.com/v1/Services host returned in meta.next_page_url.' },
           pageToken: { type: 'string', optional: true, description: 'Opaque PageToken for messaging.twilio.com pagination.' },
         },
         'read',

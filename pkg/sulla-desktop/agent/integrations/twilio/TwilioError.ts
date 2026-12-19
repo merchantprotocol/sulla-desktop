@@ -7,8 +7,8 @@ import { VaultBrokerError } from '../../../vault-broker';
 
 const RETRY_AFTER_PATTERN = /^\d{1,15}$/;
 const SID_SECRET_PAIR_PATTERN = /\b(?:AC|SK)[0-9a-fA-F]{32}:[^\s'"\\]+/g;
-const BASIC_CREDENTIAL_PATTERN = /\bBasic\s+(?=[A-Za-z0-9+/=_-]*[0-9+/=])[A-Za-z0-9+/=_-]{12,}/gi;
-const BEARER_CREDENTIAL_PATTERN = /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+(?=[A-Za-z0-9._~+/=-]*(?:[0-9._~+/=-]|[a-z][A-Z]|[A-Z]{2,}[a-z]))[A-Za-z0-9._~+/=-]{16,}/g;
+const BASIC_CREDENTIAL_PATTERN = /\b[Bb][Aa][Ss][Ii][Cc]\s+(?=[A-Za-z0-9+/=_-]*(?:[0-9+/=_-]|[a-z][A-Z]|[A-Z]{2}[a-z]))[A-Za-z0-9+/=_-]{12,}/g;
+const BEARER_CREDENTIAL_PATTERN = /\b[Bb][Ee][Aa][Rr][Ee][Rr]\s+(?=[A-Za-z0-9._~+/=-]*(?:[0-9._~+/=-]|[a-z][A-Z]|[A-Z]{2}[a-z]))[A-Za-z0-9._~+/=-]{16,}/g;
 const SECRET_KEY_PATTERN = /\bSK[0-9a-fA-F]{32}\b/g;
 const HEX_TOKEN_PATTERN = /\b[0-9a-fA-F]{32}\b/g;
 
