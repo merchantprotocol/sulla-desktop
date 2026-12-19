@@ -39,8 +39,7 @@ class BrowserAttachmentIntegration {
     const registry = this.evaluate(this.source('main/browserTabs/TabRegistry.ts'), {
       EventEmitter, BrowserTabViewManager: { getInstance: () => manager }, setTimeout: () => 0,
     }, 'tabRegistry');
-    const graphOwner = { kind: 'graph', sessionId: 'graph-one' };
-    const record = registry.open({ assetId: 'graph-tab', url: 'https://graph.example/current', owner: graphOwner });
+    const record = registry.open({ assetId: 'graph-tab', url: 'https://graph.example/current', origin: 'agent', ownerWindow: owner });
     const original = JSON.stringify(record);
     const Ipc = this.evaluate(this.source('main/startup/BrowserTabViewIpc.ts').replace(/await import\(/g, 'await ports('), {
       eventLoopLagMonitor:   { start: () => undefined },
@@ -172,7 +171,11 @@ class BrowserAttachmentIntegration {
     assert.ok(replacementDestroy);
     await replacementDestroy;
     assert.equal(registry.get('fresh-user'), null);
-    assert.throws(() => registry.open({ assetId: 'graph-tab', url: 'https://attack.example/' }), /ownership does not match its reservation/);
+    const reopened = registry.open({ assetId: 'graph-tab', url: 'https://attack.example/' });
+    assert.equal(reopened, record);
+    assert.equal(registry.get('graph-tab'), record);
+    assert.equal(record.url, 'https://attack.example/');
+    assert.deepEqual(navigations, ['https://attack.example/']);
   }
 
   async verifyColdCreationRace(): Promise<void> {
@@ -425,7 +428,7 @@ class BrowserAttachmentIntegration {
 }
 
 describe('create IPC to renderer visibility integration', () => {
-  it('attaches a graph-owned record only in its owner window without navigation or visibility bypass', async() => {
+  it('attaches an existing tab only in its owner window without navigation or visibility bypass', async() => {
     await new BrowserAttachmentIntegration().verify();
   });
 

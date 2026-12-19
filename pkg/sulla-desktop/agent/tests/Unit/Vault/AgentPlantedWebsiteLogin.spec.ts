@@ -1537,9 +1537,9 @@ describe('human-owned website Login items', () => {
     const rowFor = (accountId: string) => store.rows.find(row => row.integration_ref === `website/${ accountId }`)!;
     const reseal = async(accountId: string, mutate: (item: any) => void) => {
       const row = rowFor(accountId);
-      const item = JSON.parse(await store.host.openItemText({ version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, store.userKey, { itemId: row.id, ownerId: OWNER_ID }));
+      const item = JSON.parse(await store.host.openItemText({ version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, store.userKey, { itemId: row.id, ownerId: OWNER_ID } as any));
       mutate(item);
-      const sealed = await store.host.sealItem(JSON.stringify(item), store.userKey, { itemId: row.id, ownerId: OWNER_ID });
+      const sealed = await store.host.sealItem(JSON.stringify(item), store.userKey, { itemId: row.id, ownerId: OWNER_ID } as any);
       row.ciphertext = sealed.ciphertext; row.encrypted_item_key = sealed.encryptedItemKey; row.agent_policy = item.agentPolicy;
     };
     await reseal('access-none-login', item => {

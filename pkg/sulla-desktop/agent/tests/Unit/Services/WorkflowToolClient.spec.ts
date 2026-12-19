@@ -10,11 +10,11 @@ afterEach(() => vi.unstubAllGlobals());
 afterAll(() => vi.unstubAllEnvs());
 
 describe('workflow tool category routing', () => {
-  it('routes bare Dreamer names to the memory tool category', async() => {
+  it('routes bare memory tool names to the memory tool category', async() => {
     const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ result: { outcome: 'completed' } }), { status: 200 }));
     vi.stubGlobal('fetch', fetch);
-    await expect(new Client('test-only-capability').call('dream_recent_memories', {})).resolves.toEqual({ outcome: 'completed' });
-    expect(new URL(fetch.mock.calls[0][0]).pathname).toBe('/internal/tools/memory/dream_recent_memories');
+    await expect(new Client('test-only-capability').call('recall_index_lookup', {})).resolves.toEqual({ outcome: 'completed' });
+    expect(new URL(fetch.mock.calls[0][0]).pathname).toBe('/internal/tools/memory/recall_index_lookup');
   });
   it('preserves qualified names, explicit categories and the unknown-tool default', async() => {
     const paths: string[] = [];
@@ -22,9 +22,9 @@ describe('workflow tool category routing', () => {
     const client = new Client('test-only-capability');
     await client.call('observation/write_file', {});
     await client.call('check_agent_jobs', {}, 'agents');
-    await client.call('dream_recent_memories', {}, 'meta');
+    await client.call('recall_index_lookup', {}, 'meta');
     await client.call('unknown_tool', {});
-    expect(paths).toEqual(['/internal/tools/observation/write_file', '/internal/tools/agents/check_agent_jobs', '/internal/tools/meta/dream_recent_memories', '/internal/tools/meta/unknown_tool']);
+    expect(paths).toEqual(['/internal/tools/observation/write_file', '/internal/tools/agents/check_agent_jobs', '/internal/tools/meta/recall_index_lookup', '/internal/tools/meta/unknown_tool']);
   });
   it('surfaces the validation message from a structured HTTP 400 rejection', async() => {
     const message = 'Input validation failed: missing workflow argument';
@@ -36,8 +36,8 @@ describe('workflow tool category routing', () => {
     // risk: permissions — the workflow tool client must not reject a valid tool call based on node declarations.
     const fetch = vi.fn().mockResolvedValue(Response.json({ result: { outcome: 'completed' } }, { status: 200 }));
     vi.stubGlobal('fetch', fetch);
-    await expect(new Client('test-only-capability').call('dream_recent_memories', {}, 'memory')).resolves.toEqual({ outcome: 'completed' });
-    expect(new URL(fetch.mock.calls[0][0]).pathname).toBe('/internal/tools/memory/dream_recent_memories');
+    await expect(new Client('test-only-capability').call('recall_index_lookup', {}, 'memory')).resolves.toEqual({ outcome: 'completed' });
+    expect(new URL(fetch.mock.calls[0][0]).pathname).toBe('/internal/tools/memory/recall_index_lookup');
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

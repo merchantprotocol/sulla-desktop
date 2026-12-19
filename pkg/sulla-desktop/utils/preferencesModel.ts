@@ -12,7 +12,7 @@
 export type PreferencesSectionId =
   'general' | 'appearance' |
   'models' | 'personality' | 'heartbeat' | 'voice' | 'workflows' | 'extensions' |
-  'account' | 'files' | 'security' | 'threat' |
+  'account' | 'remote' | 'files' | 'security' | 'threat' |
   'docker' |
   'advanced';
 
@@ -51,6 +51,7 @@ export const PREFERENCES_NAV: PreferencesNavGroup[] = [
     title: 'You',
     items: [
       { id: 'account', icon: 'user', label: 'Account & Cloud' },
+      { id: 'remote', icon: 'net', label: 'Tailscale Remote' },
       { id: 'files', icon: 'folder', label: 'Files & backups' },
       { id: 'security', icon: 'shield', label: 'Security' },
       { id: 'threat', icon: 'scan', label: 'Threat Protection' },
@@ -91,6 +92,9 @@ const LEGACY_SECTION_NAMES: Record<string, PreferencesSectionId> = {
   secretary:            'voice',
   'my account':         'account',
   cloud:                'account',
+  tailscale:            'remote',
+  'remote access':      'remote',
+  pwa:                  'remote',
   troubleshooting:      'advanced',
   diagnostics:          'advanced',
   privacy:              'security',

@@ -157,7 +157,10 @@ services:
       - "127.0.0.1:${SULLA_PORT_30120:-30120}:8080"
     volumes:
       - "/mnt/data/sulla/runtime/functions/catalog:/var/functions:ro"
-      - "/mnt/data/sulla/runtime/functions/invocations:/var/db-functions:ro"
+      # /install writes node_modules beside package.json in the temporary
+      # invocation directory. The caller removes that directory after the run;
+      # keep the published catalog read-only while allowing this runtime write.
+      - "/mnt/data/sulla/runtime/functions/invocations:/var/db-functions:rw"
       - "sulla_node_runtime_cache:/opt/sulla/cache/node_modules"
     restart: unless-stopped
     mem_limit: 768m

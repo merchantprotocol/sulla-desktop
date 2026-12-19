@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Real SQL on an in-process PostgreSQL (PGlite). The tables mirror the columns the conversations
-// store uses (migrations 0019, 0058, 0127, 0128); the store's own statements run unchanged.
+// store uses (migrations 0019, 0058, 0127, 0128, 0184); the store's own statements run unchanged.
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The restore scenarios below drive the real renderer chat; its IPC is never reached (the store is called directly).
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(() => Promise.resolve()), on: vi.fn(), removeListener: vi.fn() } }));
 
-import { loadThreadStateWith, saveThreadStateWith } from '@pkg/agent/database/models/ConversationThreadStore';
+import { loadThreadStateWith, saveThreadDeltaWith, saveThreadStateWith, type ChatThreadDelta } from '@pkg/agent/database/models/ConversationThreadStore';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { RestoringThreadPersister } from '@pkg/pages/chat/services/RestoringThreadPersister';
 import { ThreadDbRestore } from '@pkg/pages/chat/services/ThreadDbRestore';
@@ -25,14 +25,20 @@ const SCHEMA = `
     id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, title TEXT, status TEXT DEFAULT 'active',
     message_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now(), last_active_at TIMESTAMPTZ DEFAULT now(),
     pinned BOOLEAN DEFAULT FALSE, hidden BOOLEAN NOT NULL DEFAULT FALSE, source TEXT, last_message_preview TEXT,
-    deleted_at TIMESTAMPTZ, thread_state JSONB
+    deleted_at TIMESTAMPTZ, thread_state JSONB, contractor_id TEXT, unread_count INTEGER NOT NULL DEFAULT 0,
+    archived BOOLEAN NOT NULL DEFAULT FALSE, archived_at TIMESTAMPTZ, pinned_at TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
   CREATE TABLE conversation_messages (
     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation_history(id) ON DELETE CASCADE,
     seq BIGINT GENERATED ALWAYS AS IDENTITY, role TEXT NOT NULL, content TEXT, tool_calls JSONB, tool_call_id TEXT,
-    tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB
+    tool_name TEXT, tool_result JSONB, parts JSONB, model TEXT, status TEXT, routed_to TEXT, source TEXT, contractor_id TEXT,
+    meta JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB,
+    producer_id TEXT
   );
+  CREATE UNIQUE INDEX idx_conversation_messages_producer_id
+    ON conversation_messages (conversation_id, producer_id)
+    WHERE producer_id IS NOT NULL;
 `;
 
 let pg: PGlite;
@@ -96,20 +102,27 @@ function storedThread(id: string) {
 function restoringTab(id: string, deadlineMs = 60_000) {
   let writes: Promise<unknown> = Promise.resolve();
   const store = {
-    loadAsync: () => new Promise<ThreadState | null>(() => undefined),
+    loadPageAsync: (): ReturnType<ConstructorParameters<typeof ThreadDbRestore>[0]['store']['loadPageAsync']> => new Promise(() => undefined),
+    saveDelta: (delta: ChatThreadDelta, acknowledge: () => void) => {
+      const json = JSON.parse(JSON.stringify(delta));
+      writes = writes.then(async() => {
+        await db.transaction(client => saveThreadDeltaWith(client, id, json));
+        acknowledge();
+      });
+    },
     save:      (state: ThreadState) => {
       const json = JSON.parse(JSON.stringify(state));
       writes = writes.then(() => db.transaction(client => saveThreadStateWith(client, id, json)));
     },
     load: () => null, list: () => [], remove: () => undefined,
   };
-  const holder = new RestoringThreadPersister(store);
+  const holder = new RestoringThreadPersister(store as unknown as ConstructorParameters<typeof RestoringThreadPersister>[0]);
   const chat = new ChatController({ threadId: asThreadId(id), persister: holder });
-  const restore = new ThreadDbRestore({ id: asThreadId(id), chat, holder, store, adopt: state => chat.adoptRestoredState(state), linkTab: () => undefined, deadlineMs });
+  const restore = new ThreadDbRestore({ id: asThreadId(id), chat, holder, store: store as unknown as ConstructorParameters<typeof ThreadDbRestore>[0]['store'], adopt: state => chat.adoptRestoredState(state), linkTab: () => undefined, deadlineMs });
   // What the page does on its own during the read: a live reply arrives, the selector normalises the model.
   chat.appendMessage({ id: asMessageId('live'), kind: 'sulla', createdAt: 3, text: 'live' } as any);
   chat.switchModel({ id: '', name: 'Default', tier: 'hosted', ctx: '' });
-  return { chat, restore, written: () => writes };
+  return { chat, restore, written: () => { chat.flushPersistence(); return writes } };
 }
 
 describe('saves from a restore that never read the stored settings (real SQL)', () => {

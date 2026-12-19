@@ -303,4 +303,158 @@ describe('formatted replies stay in the chat transcript', () => {
       expect(controller.activeArtifact.value?.id).toBe('explicit-code');
     }
   });
+
+  it('auto-stacks prose-heavy markdown tables and preserves manual Table toggle across stream updates', async() => {
+    const proseTable = [
+      '| Area | Real Live Data? | Automated Tests? | Honest Confidence |',
+      '| --- | --- | --- | --- |',
+      '| Workers AI Vision (`Clef-Flash`) | **Limited**: tested live on `12` frames (`8/12` hit rate on full frames) before crop. | Yes (mocked scenarios) | **High** on clean slabs (~85%). |',
+    ].join('\n');
+
+    const chat = new SyntheticChat();
+    const transcript = chat.mount();
+    chat.send('assistant_message', { kind: 'streaming', content: proseTable });
+    await nextTick();
+
+    const block = transcript.element.querySelector('.sulla-tbl-block') as HTMLElement | null;
+    expect(block?.dataset.sullaTblMode).toBe('stacked');
+    const leadCell = block?.querySelector('tbody td.sulla-tbl-lead');
+    expect(leadCell?.textContent).toContain('Workers AI Vision');
+    const labeledCells = block?.querySelectorAll('tbody td:not(.sulla-tbl-lead)') ?? [];
+    expect(Array.from(labeledCells, cell => cell.getAttribute('data-col-label'))).toEqual([
+      'Real Live Data?',
+      'Automated Tests?',
+      'Honest Confidence',
+    ]);
+    expect(labeledCells[0]?.querySelector('.sulla-tbl-val strong')?.textContent).toBe('Limited');
+    expect(labeledCells[0]?.querySelector('.sulla-tbl-val code')?.textContent).toBe('12');
+
+    const tableButton = block?.querySelector('button.sulla-tbl-btn[data-sulla-mode="table"]') as HTMLButtonElement;
+    expect(tableButton.getAttribute('aria-pressed')).toBe('false');
+    tableButton.click();
+    expect(block?.dataset.sullaTblMode).toBe('table');
+    expect(tableButton.getAttribute('aria-pressed')).toBe('true');
+
+    // Re-rendering the reply with additional streamed text must preserve the manual Table toggle.
+    chat.send('assistant_message', { kind: 'streaming', content: `${ proseTable }\n\nDone.` });
+    await nextTick();
+    const updatedBlock = transcript.element.querySelector('.sulla-tbl-block') as HTMLElement | null;
+    expect(updatedBlock?.dataset.sullaTblMode).toBe('table');
+    expect(updatedBlock?.querySelector('button.sulla-tbl-btn[data-sulla-mode="table"]')?.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('keeps compact metric tables in scrollable table mode by default and allows switching to Stacked', async() => {
+    const metricTable = [
+      '| Suite | Checks | Duration | Status |',
+      '| --- | ---: | ---: | --- |',
+      '| Unit / UI | 379 | 4.2s | Passing |',
+      '| Worker API | 79 | 2.8s | Passing |',
+    ].join('\n');
+
+    const chat = new SyntheticChat();
+    const transcript = chat.mount();
+    chat.send('assistant_message', { kind: 'text', content: metricTable });
+    await nextTick();
+
+    const block = transcript.element.querySelector('.sulla-tbl-block') as HTMLElement | null;
+    expect(block?.dataset.sullaTblMode).toBe('table');
+    const scrollRegion = block?.querySelector('.sulla-tbl-scroll');
+    expect(scrollRegion?.getAttribute('role')).toBe('region');
+    expect(scrollRegion?.getAttribute('tabindex')).toBe('0');
+
+    const stackedButton = block?.querySelector('button.sulla-tbl-btn[data-sulla-mode="stacked"]') as HTMLButtonElement;
+    stackedButton.click();
+    expect(block?.dataset.sullaTblMode).toBe('stacked');
+    expect(stackedButton.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('adds a Copy button to fenced code blocks and copies the exact code text', async() => {
+    const writeText = vi.fn(async() => undefined);
+    const originalDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+
+    try {
+      const chat = new SyntheticChat();
+      const transcript = chat.mount();
+      chat.send('assistant_message', {
+        kind: 'text',
+        content: 'Run this:\n\n```bash\nwrangler deploy --env staging\necho done\n```',
+      });
+      await nextTick();
+
+      const block = transcript.element.querySelector('.sulla-code-block');
+      expect(block?.querySelector('.sulla-code-lang')?.textContent).toBe('bash');
+      expect(block?.querySelector('pre code')?.textContent).toBe('wrangler deploy --env staging\necho done\n');
+
+      const copyButton = block?.querySelector('button.sulla-code-copy') as HTMLButtonElement | null;
+      expect(copyButton?.textContent).toBe('Copy');
+      copyButton?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(writeText).toHaveBeenCalledWith('wrangler deploy --env staging\necho done');
+      expect(copyButton?.dataset.copied).toBe('true');
+      expect(copyButton?.textContent).toBe('Copied');
+    } finally {
+      if (originalDescriptor) Object.defineProperty(navigator, 'clipboard', originalDescriptor);
+      else Reflect.deleteProperty(navigator as unknown as Record<string, unknown>, 'clipboard');
+    }
+  });
+
+  it('adds a Copy button to standalone command paragraphs without affecting inline prose code', async() => {
+    const writeText = vi.fn(async() => undefined);
+    const originalDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+
+    try {
+      const chat = new SyntheticChat();
+      const transcript = chat.mount();
+      chat.send('assistant_message', {
+        kind: 'text',
+        content: 'Use `<html>` inline.\n\n`wrangler d1 execute app-db --remote`',
+      });
+      await nextTick();
+
+      const cmdBlocks = transcript.element.querySelectorAll('.sulla-cmd-block');
+      expect(cmdBlocks).toHaveLength(1);
+      expect(cmdBlocks[0].querySelector('p code')?.textContent).toBe('wrangler d1 execute app-db --remote');
+
+      const copyButton = cmdBlocks[0].querySelector('button.sulla-code-copy') as HTMLButtonElement | null;
+      copyButton?.click();
+      await Promise.resolve();
+
+      expect(writeText).toHaveBeenCalledOnce();
+      expect(writeText).toHaveBeenCalledWith('wrangler d1 execute app-db --remote');
+    } finally {
+      if (originalDescriptor) Object.defineProperty(navigator, 'clipboard', originalDescriptor);
+      else Reflect.deleteProperty(navigator as unknown as Record<string, unknown>, 'clipboard');
+    }
+  });
+
+  it('adds a Copy button to code blocks inside isolated HTML replies', async() => {
+    const writeText = vi.fn(async() => undefined);
+    const originalDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+
+    try {
+      const chat = new SyntheticChat();
+      const transcript = chat.mount();
+      chat.send('assistant_message', {
+        kind: 'text',
+        content: '<html><body><style>.box { color: inherit }</style><pre><code class="language-sh">curl -s https://example.test/health</code></pre></body></html>',
+      });
+      await nextTick();
+
+      const shadow = transcript.element.querySelector('.iso-host')?.shadowRoot;
+      const copyButton = shadow?.querySelector('.sulla-code-block button.sulla-code-copy') as HTMLButtonElement | null;
+      expect(shadow?.querySelector('.sulla-code-lang')?.textContent).toBe('sh');
+      copyButton?.click();
+      await Promise.resolve();
+
+      expect(writeText).toHaveBeenCalledWith('curl -s https://example.test/health');
+    } finally {
+      if (originalDescriptor) Object.defineProperty(navigator, 'clipboard', originalDescriptor);
+      else Reflect.deleteProperty(navigator as unknown as Record<string, unknown>, 'clipboard');
+    }
+  });
 });

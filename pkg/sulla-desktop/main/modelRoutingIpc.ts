@@ -76,6 +76,39 @@ export class ModelRoutingIpcController implements IpcController {
     return { ...editable, providers, recommended: this.deps.recommendedState(), catalog, classUsers: users, workers: await this.workers() };
   }
 
+  private validateRoutingPatch(patch: unknown): void {
+    if (!patch || typeof patch !== 'object') return;
+    const record = patch as Record<string, unknown>;
+    if (['workerBindings', 'workerInheritance'].some(key => Object.hasOwn(record, key))) {
+      throw new Error('Save an individual worker mapping through its dedicated control.');
+    }
+    if (record.classes && typeof record.classes === 'object' && !Array.isArray(record.classes)) {
+      for (const cls of Object.keys(record.classes as Record<string, unknown>)) {
+        if (!MODEL_CLASSES.includes(cls as ModelClass)) throw new Error(`Unknown model class: ${ cls }`);
+      }
+    } else if (record.classes !== undefined) {
+      throw new Error('Invalid classes payload');
+    }
+    if (record.followProviderOrder && typeof record.followProviderOrder === 'object' && !Array.isArray(record.followProviderOrder)) {
+      for (const [cls, value] of Object.entries(record.followProviderOrder as Record<string, unknown>)) {
+        if (!MODEL_CLASSES.includes(cls as ModelClass)) throw new Error(`Unknown model class: ${ cls }`);
+        if (typeof value !== 'boolean') throw new Error(`Invalid followProviderOrder value for ${ cls }`);
+      }
+    } else if (record.followProviderOrder !== undefined) {
+      throw new Error('Invalid followProviderOrder payload');
+    }
+  }
+
+  private validateResetTarget(target: unknown): void {
+    const record = target as { section?: unknown; class?: unknown } | null | undefined;
+    if (!record || !['agents', 'subconscious', 'classes'].includes(String(record.section))) {
+      throw new Error('Invalid model routing reset target');
+    }
+    if (record.class !== undefined && !MODEL_CLASSES.includes(record.class as ModelClass)) {
+      throw new Error(`Invalid model routing reset class: ${ String(record.class) }`);
+    }
+  }
+
   register(): void {
     // Restricted to the local app main frame, including its registered tab hosts.
     const requireWorkflowOwner = (event: Electron.IpcMainInvokeEvent) => {
@@ -120,7 +153,7 @@ export class ModelRoutingIpcController implements IpcController {
     this.ipc.removeHandler(MODEL_ROUTING_IPC.refresh);
     this.ipc.handle(MODEL_ROUTING_IPC.get, () => this.state());
     this.ipc.handle(MODEL_ROUTING_IPC.set, async(_event, patch) => {
-      if (patch && ['workerBindings', 'workerInheritance'].some(key => Object.hasOwn(patch, key))) throw new Error('Save an individual worker mapping through its dedicated control.');
+      this.validateRoutingPatch(patch);
       await this.deps.whenReady?.();
       await router.set(patch || {});
       this.deps.broadcast(MODEL_ROUTING_IPC.changed, undefined);
@@ -128,7 +161,7 @@ export class ModelRoutingIpcController implements IpcController {
       return this.state();
     });
     this.ipc.handle(MODEL_ROUTING_IPC.reset, async(_event, target) => {
-      if (!target || !['agents', 'subconscious', 'classes'].includes(target.section)) throw new Error('Invalid model routing reset target');
+      this.validateResetTarget(target);
       await this.deps.whenReady?.();
       await router.reset(target);
       this.deps.broadcast(MODEL_ROUTING_IPC.changed, undefined);
@@ -153,19 +186,34 @@ export class ModelRoutingIpcController implements IpcController {
       let next: { editToken: string; connections: Record<string, string>; candidates: any[]; modelTiers?: AgentModelTiers } | null = null;
       if (input.modelTiers !== undefined && input.candidates !== undefined) throw new Error('Supply model tiers or a flat model list, not both.');
       if (input.candidates !== null) {
-        if (!input.modelTiers && observed?.modelTiers && ((observed.modelTiers.allowLaunchOverride ?? 'any') !== 'any' || observed.modelTiers.crossCompanyFallback === false || observed.modelTiers.tiers.some((tier: any) => tier.candidates.length > 1))) {
-          throw new Error('This agent has custom tier policies. Save its full tiers to preserve them.');
-        }
         if (!input.modelTiers && (!Array.isArray(input.candidates) || !input.candidates.length || input.candidates.length > 10)) throw new Error('Choose one to ten worker models.');
-        const modelTiers = cleanAgentModelTiers(input.modelTiers ?? tiersFromCandidates(input.candidates));
+        const baseTiers = input.modelTiers ?? (() => {
+          const rebuilt = tiersFromCandidates(input.candidates, observed?.modelTiers?.preset);
+          if (!rebuilt || !observed?.modelTiers) return rebuilt;
+          return {
+            ...rebuilt,
+            ...(observed.modelTiers.allowLaunchOverride ? { allowLaunchOverride: observed.modelTiers.allowLaunchOverride } : {}),
+            ...(observed.modelTiers.crossCompanyFallback !== undefined ? { crossCompanyFallback: observed.modelTiers.crossCompanyFallback } : {}),
+          };
+        })();
+        const modelTiers = cleanAgentModelTiers(baseTiers);
         const candidates = tierEntries(modelTiers).map(entry => entry.candidate);
         const providers = await router.providerInfo();
-        for (const candidate of candidates) {
+        for (let index = 0; index < candidates.length; index++) {
+          const candidate = candidates[index];
           const provider = providers.find((item: any) => item.id === candidate.provider);
-          if (!provider?.connected || !supportsWorkerSubscription(candidate.provider)) throw new Error('Choose an existing connected Claude Code, Codex, or Grok OAuth subscription. Grok API-key billing is not supported for worker mappings.');
+          if (!provider?.connected || !supportsWorkerSubscription(candidate.provider)) throw new Error('Choose an existing connected Claude Code, Codex, Grok OAuth, or Google Antigravity subscription. Grok API-key billing is not supported for worker mappings.');
           const model = provider.models.find((item: any) => item.id === candidate.model);
-          if (!model || model.unverified) throw new Error('Model is not in the verified live catalog. Refresh models and choose an available version.');
-          if (candidate.effort !== undefined && !model.efforts?.some((level: any) => level.id === candidate.effort)) throw new Error('Choose an effort supported by this model.');
+          if (!model || model.unverified) {
+            throw new Error(index === 0
+              ? `${ candidate.provider }/${ candidate.model } is not in the verified live catalog. Refresh models and choose an available version.`
+              : `Fallback ${ index } (${ candidate.provider }/${ candidate.model }) is not in the verified live catalog. Remove or replace it under Fallback models and save again.`);
+          }
+          if (candidate.effort !== undefined && !model.efforts?.some((level: any) => level.id === candidate.effort)) {
+            throw new Error(index === 0
+              ? `Choose an effort supported by ${ candidate.provider }/${ candidate.model }.`
+              : `Fallback ${ index } (${ candidate.provider }/${ candidate.model }): choose an effort supported by this model.`);
+          }
         }
         const { workerModelRouting } = await import('../agent/services/WorkerModelRouting');
         const connections = await workerModelRouting.subscriptionConnections(candidates);

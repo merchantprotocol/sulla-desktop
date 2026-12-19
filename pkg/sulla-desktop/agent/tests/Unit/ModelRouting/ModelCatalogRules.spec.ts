@@ -13,7 +13,7 @@ vi.mock('../../../languagemodels/index', () => ({ PROVIDER_FACTORIES: { codex: {
 
 // Codex's live list as it reports it today, including its "Auto" mode entry first.
 const codex = [{ id: 'codex', label: 'Auto (CLI default)' }, { id: 'gpt-6-astra' }, { id: 'gpt-6.1-sol' }, { id: 'gpt-6-sol' }, { id: 'gpt-6-luna', label: 'GPT-6 Luna' }, { id: 'gpt-5.6-luna' }];
-const none = { frontier: [], standard: [], fast: [], coding: [], local: [] };
+const none = { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] };
 
 describe('model rules pick from the live list without knowing model names', () => {
   // risk: a rule that picks the CLI's "Auto" mode would silently hand model choice back to the CLI
@@ -85,7 +85,7 @@ describe('routing honors rules and the never-use list', () => {
     agentsList:          [{ provider: 'codex', class: 'coding', enabled: true }, { provider: 'grok', class: 'coding', enabled: true }],
     subconsciousList:    [],
     classes:             { ...none, coding: [{ provider: 'codex', model: 'gpt-6.1-sol' }, { provider: 'grok', model: 'grok-code' }], fast: [{ provider: 'codex', model: 'gpt-5.6-luna', rule: { kind: 'contains', text: 'luna' } }], frontier: [{ provider: 'codex', model: 'gpt-6-sol', effort: 'high' }], standard: [{ provider: 'codex', model: 'gpt-6-sol', effort: 'max' }] },
-    followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, local: true },
+    followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, subconscious: false, local: true },
     neverUse:            [{ provider: 'codex', model: 'gpt-6.1-sol', effort: 'any' }, { provider: 'codex', model: 'gpt-6-sol', effort: 'max' }],
   };
   const router = () => new ModelRouter(() => ({
@@ -109,10 +109,16 @@ describe('routing honors rules and the never-use list', () => {
     expect(first.model).toBe('gpt-6-luna');
   });
 
-  // risk: the effort the user set for a role must reach the run, but a never-use pair (GPT-6 Sol at Max) must never run
+  // Story: Jonathon's role effort reaches runs while never-use pairs are skipped and fall back to the next class
+  // Asked: 2026-12-17 · Source: Projects/sulla-desktop/SUBCONSCIOUS-MODEL-ROLE-BRIEF.md (AC-5, AC-7)
+  // Catches: running a never-use model/effort pair or refusing to fall back when a role only has blocked pairs
   it('carries a role entry\'s effort to the run, and skips an entry that matches a never-use pair', async() => {
     expect(await router().resolve('agents', { mode: 'class', class: 'frontier' })).toEqual([{ provider: 'codex', model: 'gpt-6-sol', effort: 'high' }]);
-    expect(await router().resolve('agents', { mode: 'class', class: 'standard' })).toEqual([]);
+    // Standard's only candidate (gpt-6-sol at max) is blocked, so per-class fallback falls through to Frontier (gpt-6-sol at high).
+    expect(await router().resolve('agents', { mode: 'class', class: 'standard' })).toEqual([{ provider: 'codex', model: 'gpt-6-sol', effort: 'high' }]);
+    // When the fallback class has no runnable candidates either, nothing runs.
+    const noFallback: EditableState = { ...structuredClone(saved), classes: { ...structuredClone(saved.classes), frontier: [] } };
+    expect(await router().resolve('agents', { mode: 'class', class: 'standard' }, noFallback)).toEqual([]);
   });
 
   // risk: a pair blocks only its own effort; the same model at another effort must still run
@@ -128,8 +134,8 @@ describe('routing honors rules and the never-use list', () => {
 describe('live provider snapshots', () => {
   const liveState: EditableState = {
     agentsList: [], subconsciousList: [],
-    classes: { frontier: [], standard: [], fast: [], coding: [], local: [] },
-    followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, local: true }, neverUse: [],
+    classes: { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] },
+    followProviderOrder: { frontier: true, standard: true, fast: true, coding: true, subconscious: false, local: true }, neverUse: [],
   };
   beforeEach(() => {
     vi.spyOn(SullaSettingsModel, 'get').mockImplementation((key: string, fallback: any) => Promise.resolve(key === 'modelRouting' ? structuredClone(liveState) : fallback));

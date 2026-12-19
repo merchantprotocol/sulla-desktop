@@ -39,7 +39,10 @@ export class AgentStateProjector {
     private readonly activity = new AgentTaskActivityProjector({ lastActivityAt: () => undefined }, clock, config.quietAfterMs ?? DEFAULT_CONFIG.quietAfterMs),
     private readonly runtime?: Pick<AgentRuntimeLiveness, 'alive'>,
     /** When this process started watching: activity before it (a restart) is unknown, not silence. */
-    private readonly observedSince: number = clock(),
+    // Only apply the restart grace when the composition root supplies the
+    // process's stable observation start. A projector created later must not
+    // make every older, inactive task look newly active.
+    private readonly observedSince: number = 0,
     private readonly launchCapabilities?: AgentLaunchCapabilityReader) { this.config = { ...DEFAULT_CONFIG, ...config }; }
 
   snapshot(): Promise<AgentStateSnapshot> {

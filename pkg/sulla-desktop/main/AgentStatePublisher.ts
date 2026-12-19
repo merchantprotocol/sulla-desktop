@@ -2,7 +2,9 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { BrowserWindow, ipcMain } from 'electron';
+import { ipcMain } from 'electron';
+
+import { InternalRendererBroadcaster } from './InternalRendererBroadcaster';
 
 import type { AgentStateProjector } from '@pkg/agent/app/Services/AgentStateProjector';
 import type { AgentStateService } from '@pkg/agent/app/Services/AgentStateService';
@@ -16,7 +18,7 @@ export interface AgentStateActivitySource {
   onChange(listener: (keys: readonly string[]) => void): () => void;
 }
 
-/** Coalesces authoritative snapshots and publishes them to every renderer. */
+/** Coalesces authoritative snapshots and publishes them to every Sulla renderer, including isolated chat tab hosts. */
 export class AgentStatePublisher {
   private static readonly liveStates: ReadonlySet<string> = new Set(['queued', 'working', 'parked', 'quiet', 'blocked']);
   private timer?: ReturnType<typeof setTimeout>;
@@ -33,7 +35,8 @@ export class AgentStatePublisher {
   private unsubscribeActivity?: () => void;
   constructor(private readonly states: AgentStateService, private readonly projector: AgentStateProjector, private readonly delayMs = 250,
     private readonly activity: AgentStateActivitySource = RunActivity, private readonly activityIntervalMs = 1_000,
-    private readonly diagnostics: ActivityDiagnosticPort = RunActivity.diagnostics) {}
+    private readonly diagnostics: ActivityDiagnosticPort = RunActivity.diagnostics,
+    private readonly renderers: InternalRendererBroadcaster = new InternalRendererBroadcaster()) {}
   register(): void {
     this.disposed = false;
     ipcMain.handle('agents:result-tracking', async(_event, ownerThread: string) => {
@@ -92,7 +95,8 @@ export class AgentStatePublisher {
       if (this.lastPushedSnapshot && AgentStateSnapshotRevisionOrder.compare(snapshot, this.lastPushedSnapshot) <= 0) return;
       // Finished rows stay in snapshots; only live ones are traced so cleared keys are not re-added.
       for (const row of snapshot.rows) if (AgentStatePublisher.liveStates.has(row.state)) this.diagnostics.publishRow(`${ row.jobId }#${ row.taskIndex }`, row.actionCount ?? 0, snapshot.version);
-      for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed()) window.webContents.send(AGENT_STATE_CHANGED_EVENT, snapshot);
+      // Shell windows and process-per-tab chat hosts both run an AgentStateClient.
+      this.renderers.send(AGENT_STATE_CHANGED_EVENT, snapshot);
       this.lastPushedSnapshot = snapshot;
     } finally {
       this.publishing = false;

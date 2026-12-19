@@ -15,6 +15,36 @@ import semver from 'semver';
 
 import { SnapshotDialog, SnapshotEvent } from '@pkg/main/snapshots/types';
 import type { ChatTabActivityArgs } from '@pkg/shared/ChatTabActivity';
+import type {
+  FilesAppChatEvent,
+  FilesAppChatHistoryRequest,
+  FilesAppChatHistoryResponse,
+  FilesAppChatSendRequest,
+  FilesAppChatSendResponse,
+  FilesAppChatStopRequest,
+  FilesAppChatStopResponse,
+  FilesAppCloseSessionRequest,
+  FilesAppCloseSessionResponse,
+  FilesAppFileChangedEvent,
+  FilesAppGrantRecord,
+  FilesAppGrantRequest,
+  FilesAppInspectRequest,
+  FilesAppInspectResult,
+  FilesAppListRequest,
+  FilesAppListResponse,
+  FilesAppOpenSessionRequest,
+  FilesAppReadRequest,
+  FilesAppReadResponse,
+  FilesAppResult,
+  FilesAppRevokeRequest,
+  FilesAppRevokeResponse,
+  FilesAppSessionInfo,
+  FilesAppSessionRevokedEvent,
+  FilesAppWatchRequest,
+  FilesAppWatchResponse,
+  FilesAppWriteRequest,
+  FilesAppWriteResponse,
+} from '@pkg/shared/filesAppBridge';
 import type { InlineBrowserBoundsRequest, InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import type { ModeRailTooltipRequest } from '@pkg/shared/ModeRailTooltip';
 import type { TabContextMenuRequest, TabGroupPopoverChange, TabGroupPopoverRequest, TabHoverRequest } from '@pkg/shared/TabStripPopup';
@@ -81,10 +111,13 @@ export interface SullaFileReference {
  * i.e. ipcRenderer.send() -> ipcMain.on().
  */
 export interface IpcMainEvents {
+  'remote-tabs:snapshot': (snapshot: import('@pkg/shared/remoteAccess').RemoteChatTabsSnapshot) => void;
+  'remote-tabs:command-result': (result: import('@pkg/shared/remoteAccess').RemoteTabCommandResult) => void;
   'mode-rail-tooltip:show': (request: ModeRailTooltipRequest) => void;
   'mode-rail-tooltip:hide': (requestId: string) => void;
   'internal-tab-view:owner-chat-ack': (acknowledgement: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationAcknowledgement) => void;
   'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
+  'internal-tab-view:open-timing': (tabId: string, mark: import('@pkg/shared/TabOpenTiming').TabOpenRendererMark, timestamp: number) => void;
   'internal-tab-view:update': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:descriptor': (tabId: string) => void;
   'tabs:drag-start': (payload: {
@@ -260,7 +293,11 @@ export interface IpcMainEvents {
   'tab-context-menu:show':    (payload: TabContextMenuRequest) => void;
   'tab-context-menu:hide':    (id: string) => void;
   'tab-hover:show':           (payload: TabHoverRequest) => void;
-  'tab-hover:hide':           (id: string) => void;
+  'tab-hover:hide':           (id: string, force?: boolean) => void;
+  'tab-hover:editing':        (id: string, editing: boolean) => void;
+  'tab-hover:rename':         (id: string, title: string) => void;
+  'tab-hover:resize':         (id: string, height: number) => void;
+  'tab-hover:dismiss':        (id: string) => void;
   'tab-context-menu:action':  (requestId: string, action: string) => void;
   'tab-context-menu:dismiss': (requestId: string) => void;
   'tab-group-popover:show':   (payload: TabGroupPopoverRequest) => void;
@@ -287,6 +324,16 @@ export interface IpcMainEvents {
  * invoke on the main process, i.e. ipcRenderer.invoke() -> ipcMain.handle()
  */
 export interface IpcMainInvokeEvents {
+  'remote-web:status': (options?: { probe?: boolean }) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:enable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:disable': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:recheck': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:update-config': (patch: Partial<import('@pkg/shared/remoteAccess').RemoteAccessConfig>) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:rotate-token': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:start-pairing': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:cancel-pairing': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:revoke-session': (sessionId: string) => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
+  'remote-web:revoke-all': () => import('@pkg/shared/remoteAccess').RemoteAccessStatus;
   // Inline browser session controls; main validates the session's window ownership.
   'inline-browser:list':          (rootThreadId: string) => InlineBrowserSessionSnapshot[];
   'inline-browser:take-control':  (sessionId: string) => void;
@@ -308,7 +355,7 @@ export interface IpcMainInvokeEvents {
   'chat-workflow:history': (threadId: string) => import('@pkg/shared/productOwnerWorkflow').WorkflowRunRow[];
   'chat-workflow:execution': (threadId: string, reference: { jobId: string; taskIndex: number } | null) => import('@pkg/shared/agentState/AgentModelStatus').AgentModelStatusValue[];
 
-  'remote-chat:connect': (bound?: boolean) => { accountId: string; workspaceId: string; deviceId: string; historyOnly: boolean } | null;
+  'remote-chat:connect': () => { accountId: string; workspaceId: string; deviceId: string } | null;
   'remote-chat:check-identity': () => void;
   'remote-chat:send': (frame: unknown) => boolean;
   'remote-chat:history': (thread: string, cursor: string, ids: string[], reconcileOnly: boolean) => unknown;
@@ -393,6 +440,11 @@ export interface IpcMainInvokeEvents {
   'chat-artifacts:list': (input: { threadId: string; includeClosed?: boolean }) => import('@pkg/shared/chatArtifacts').ChatArtifactRecord[] | null;
   'chat-artifacts:get': (input: { threadId: string; idOrName: string }) => import('@pkg/shared/chatArtifacts').ChatArtifactRecord;
   'chat-artifacts:open-file': (input: { threadId: string; fileId: string }) => import('@pkg/agent/services/ChatArtifactService').CreateArtifactResult;
+  'chat-artifacts:get-by-id': (input: { artifactId: string }) => {
+    threadId: string;
+    artifact: import('@pkg/shared/chatArtifacts').ChatArtifactRecord;
+    history:  any;
+  } | null;
   'chat-artifacts:save': (input: {
     threadId: string;
     idOrName: string;
@@ -493,21 +545,29 @@ export interface IpcMainInvokeEvents {
   'browser-tab-view:exec-js':       (tabId: string, code: string) => unknown;
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
   'internal-tab-view:open-owner-chat': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationInput) => import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationResult;
-  'internal-tab-view:activate': (tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown) => void;
+  'internal-tab-view:activate': (tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown, shellStart?: number) => void;
   'internal-tab-view:chrome-ready': () => void;
   'internal-tab-view:bounds': (tabId: string, bounds: Electron.Rectangle) => void;
   'internal-tab-view:visible': (tabId: string, visible: boolean) => void;
   'internal-tab-view:close': (tabId: string) => void;
   'internal-tab-view:reload': (tabId: string) => void;
+  'internal-tab-view:reload-document': (tabId: string, documentFile: { fileId: string; path?: string; collectionId?: string | null; reloadNonce?: number }) => void;
+  'internal-tab-view:rename': (tabId: string, title: string, conversationId?: string) => boolean;
   'browser-tab-view:reclaim-chrome-focus': () => boolean;
 
   // #region Bookmarks
-  'bookmarks:list':   () => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord[];
-  'bookmarks:create': (input: { kind: 'bookmark' | 'folder'; title?: string; url?: string; parentId?: string | null; tabId?: string }) => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord;
-  'bookmarks:update': (id: string, input: { title?: string; url?: string }) => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord | null;
-  'bookmarks:delete': (id: string) => boolean;
-  'bookmarks:move':   (id: string, parentId: string | null, index: number) => void;
-  'bookmarks:docker-links': () => import('@pkg/main/dockerLinks').DockerLinksResult;
+  'bookmarks:list':           () => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord[];
+  'bookmarks:create':         (input: { kind: 'bookmark' | 'folder'; title?: string; url?: string; parentId?: string | null; tabId?: string; pinned?: boolean; pinnedPosition?: number | null }) => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord;
+  'bookmarks:update':         (id: string, input: { title?: string; url?: string; pinned?: boolean; pinnedPosition?: number | null }) => import('@pkg/agent/database/models/BrowserBookmarkModel').BookmarkRecord | null;
+  'bookmarks:delete':         (id: string) => boolean;
+  'bookmarks:move':           (id: string, parentId: string | null, index: number) => void;
+  'bookmarks:reorder-pinned': (ids: string[]) => void;
+  'bookmarks:docker-links':   () => import('@pkg/main/dockerLinks').DockerLinksResult;
+  // #endregion
+
+  // #region Dashboard Actions
+  'dashboard-action:mark-ready':  () => void;
+  'dashboard-action:send-prompt': (payload: { action: 'send-prompt'; prompt: string; mode?: 'new-chat' | 'prefill' }) => { ok: boolean; reason?: string };
   // #endregion
   'browser-tab:exec-in-frame':      (code: string, targetUrl?: string) => unknown;
   'browser-tab:send-input-event':   (inputEvent: { key: string; type: 'keyDown' | 'keyUp' | 'char' }) => boolean;
@@ -556,8 +616,14 @@ export interface IpcMainInvokeEvents {
     clientId?:     string;
     clientSecret?: string;
     accountId?:    string;
+    accountLabel?: string;
     extraScopes?:  string[];
     firstRun?:     boolean;
+  }) => { success: boolean; error?: string };
+  /** Revoke OAuth tokens for a connected integration account in main and tear down provider session state */
+  'integration-oauth:revoke': (payload: {
+    integrationId: string;
+    accountId?:    string;
   }) => { success: boolean; error?: string };
 
   /** Sulla Cloud account auth (phone OTP / email / Apple) */
@@ -757,6 +823,8 @@ export interface IpcMainInvokeEvents {
   'files-storage-cleanup:plan': (input:{ targetIds:string[] }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupPlan;
   'files-storage-cleanup:confirm': (input:{ planId:string }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupReceipt;
   'agent-container-prune:status': () => import('@pkg/main/agentContainerPrune/AgentContainerPruneTypes').AgentContainerPruneStatus;
+  'training-logs:choose-folder': () => string | undefined;
+  'training-logs:folder-status': (directory?: string) => import('@pkg/agent/services/TrainingLogsFolderStatus').TrainingLogsFolderReport;
   'storage-retention:maintenance-status': () => import('@pkg/main/vmStorageRetention/VmStorageRetentionService').VmStorageMaintenanceStatus;
   'storage-retention:maintenance-update': (patch: Record<string, boolean | number>) => import('@pkg/main/vmStorageRetention/VmStorageRetentionService').VmStorageMaintenanceUpdateResult;
   'storage-retention:maintenance-run': (options?: { dryRun?: boolean }) => import('@pkg/main/vmStorageRetention/VmStorageRetentionTypes').VmStorageRetentionPassResult;
@@ -827,6 +895,23 @@ export interface IpcMainInvokeEvents {
   'files-experiment:revoke-native-source': (handle:string) => void;
   'files-experiment:publish-native-source': (input:{ handle:string; sourceRevision:string; fileId:string; versionId:string }) => { operationId:string; sourceRevision:string; contentHash:string };
 
+  // #region Files App Bridge
+  'files-app:chat-history':      (request: FilesAppChatHistoryRequest) => FilesAppResult<FilesAppChatHistoryResponse>;
+  'files-app:chat-send':         (request: FilesAppChatSendRequest) => FilesAppResult<FilesAppChatSendResponse>;
+  'files-app:chat-stop':         (request: FilesAppChatStopRequest) => FilesAppResult<FilesAppChatStopResponse>;
+  'files-app:close-session':     (request: FilesAppCloseSessionRequest) => FilesAppResult<FilesAppCloseSessionResponse>;
+  'files-app:deny':              (request: FilesAppGrantRequest) => FilesAppResult<FilesAppGrantRecord>;
+  'files-app:files-list':        (request: FilesAppListRequest) => FilesAppResult<FilesAppListResponse>;
+  'files-app:files-read':        (request: FilesAppReadRequest) => FilesAppResult<FilesAppReadResponse>;
+  'files-app:files-watch-start': (request: FilesAppWatchRequest) => FilesAppResult<FilesAppWatchResponse>;
+  'files-app:files-watch-stop':  (request: FilesAppWatchRequest) => FilesAppResult<FilesAppWatchResponse>;
+  'files-app:files-write':       (request: FilesAppWriteRequest) => FilesAppResult<FilesAppWriteResponse>;
+  'files-app:grant':             (request: FilesAppGrantRequest) => FilesAppResult<FilesAppGrantRecord>;
+  'files-app:inspect':           (request: FilesAppInspectRequest) => FilesAppResult<FilesAppInspectResult>;
+  'files-app:open-session':      (request: FilesAppOpenSessionRequest) => FilesAppResult<FilesAppSessionInfo>;
+  'files-app:revoke':            (request: FilesAppRevokeRequest) => FilesAppResult<FilesAppRevokeResponse>;
+  // #endregion
+
   'filesystem-get-root':        () => string;
   'filesystem-get-git-changes': (path: string) => Promise<{ status: string, file: string }[]>;
 
@@ -867,7 +952,7 @@ export interface IpcMainInvokeEvents {
   'model-defaults:reset': () => import('@pkg/agent/languagemodels/modelDefaultsTypes').ModelDefaultsState;
   'model-routing:preview': (input: import('@pkg/shared/modelLaunchPreview').AgentPreviewRequest) => import('@pkg/shared/modelLaunchPreview').ModelLaunchPreview;
   'model-routing:get':   () => import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState;
-  'model-routing:set':   (patch: Partial<Pick<import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState, 'agentsList' | 'subconsciousList' | 'classes' | 'followProviderOrder'>>) => import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState;
+  'model-routing:set':   (patch: Partial<Pick<import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState, 'agentsList' | 'subconsciousList' | 'classes' | 'followProviderOrder' | 'neverUse'>>) => import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState;
   'model-routing:reset': (target: { section: 'agents' | 'subconscious' | 'classes'; class?: import('@pkg/agent/languagemodels/modelRoutingTypes').ModelClass }) => import('@pkg/agent/languagemodels/modelRoutingTypes').ModelRoutingState;
   'agents-get-prompt-templates':   () => { soul: string; environment: string };
   'agents-delete':                 (agentId: string) => boolean;
@@ -1050,6 +1135,7 @@ export interface IpcMainInvokeEvents {
     name:              string;
     version:           string;
     alreadyInstalled?: boolean;
+    localEditKept?:    boolean;
     previousVersion?:  string;
     updated?:          boolean;
     warnings?:         string[];
@@ -1061,6 +1147,7 @@ export interface IpcMainInvokeEvents {
     name:              string;
     version:           string;
     alreadyInstalled?: boolean;
+    localEditKept?:    boolean;
     previousVersion?:  string;
     updated?:          boolean;
     warnings?:         string[];
@@ -1385,9 +1472,9 @@ export interface IpcMainInvokeEvents {
   // #endregion
 
   // #region Chat Messages (persistent storage with DB fallback)
-  'chat-messages:save':          (id: string, state: any) => { success: boolean; error?: string };
-  'chat-messages:load':          (id: string) => { success: boolean; data?: any; error?: string }; 'chat-messages:tool-payload': (input: { threadId: string; toolRunId: string }) => { success: boolean; data?: unknown; error?: string };
-  'chat-messages:load-before':   (input: { threadId: string; beforeMessageId: string; limit?: number }) => { success: boolean; data?: any[]; error?: string };
+  'chat-messages:save':          (id: string, delta: import('@pkg/agent/database/models/ConversationThreadStore').ChatThreadDelta) => { success: boolean; error?: string };
+  'chat-messages:load':          (id: string, options?: { full?: boolean }) => { success: boolean; data?: any; page?: { hasMore: boolean; cursor: string | null }; approxBytes?: number; error?: string }; 'chat-messages:tool-payload': (input: { threadId: string; toolRunId: string }) => { success: boolean; data?: unknown; error?: string };
+  'chat-messages:load-before':   (input: { threadId: string; cursor?: string; beforeMessageId?: string; limit?: number }) => { success: boolean; data?: any[]; hasMore?: boolean; cursor?: string | null; error?: string };
   'chat-messages:delete':        (id: string) => { success: boolean; error?: string };
   'chat-messages:delete-messages': (input: { threadId: string; messageIds: string[] }) => { success: boolean; error?: string };
   'chat-messages:message-count': (id: string) => { success: boolean; count: number; error?: string };
@@ -1460,6 +1547,8 @@ export interface IpcMainInvokeEvents {
  * process, i.e. webContents.send() -> ipcRenderer.on().
  */
 export interface IpcRendererEvents {
+  'remote-web:status-changed': (status: import('@pkg/shared/remoteAccess').RemoteAccessStatus) => void;
+  'remote-tabs:command': (command: import('@pkg/shared/remoteAccess').RemoteTabCommand) => void;
   'inline-browser:session-updated': (snapshot: InlineBrowserSessionSnapshot) => void;
   'remote-chat:frame': (frame: Record<string, unknown>) => void;
   'sulla:theme-changed': (theme: string) => void;
@@ -1470,6 +1559,8 @@ export interface IpcRendererEvents {
   'internal-tab-view:owner-chat-request': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationRequest) => void;
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
+  'internal-tab-view:rename': (tabId: string, title: string) => void;
+  'internal-tab-view:reload-document': (tabId: string, documentFile: { fileId: string; path?: string; collectionId?: string | null; reloadNonce?: number }) => void;
   'internal-tab-view:loaded': (tabId: string) => void;
   'conversation-servers:changed': (event: { channelId: string }) => void;
   'conversation-agent-dms:changed': (event: { dmId: string }) => void;
@@ -1491,6 +1582,11 @@ export interface IpcRendererEvents {
   'files-ui:changed': (change:{ collectionId:string; seq:string; paths:string[] }) => void;
   'files-ui:upload-progress': (progress: { current: number; total: number; name: string; percent: number; done: boolean }) => void;
   'files-ui:native-runtime-changed': (status: import('@pkg/utils/sullaFilesNativeSource').SullaFilesNativeRuntimeStatus) => void;
+  // #region Files App Bridge push events (main → renderer)
+  'files-app:chat-event':      (event: FilesAppChatEvent) => void;
+  'files-app:file-changed':    (event: FilesAppFileChangedEvent) => void;
+  'files-app:session-revoked': (event: FilesAppSessionRevokedEvent) => void;
+  // #endregion
   'capture-studio:recording-state': (status: { recording: boolean }) => void;
   'chat-artifacts:changed': (change: import('@pkg/shared/chatArtifacts').ChatArtifactChangedEvent) => void;
   'chat-pane:show': (event: import('@pkg/shared/chatPane').ChatPaneShowEvent) => void;
@@ -1513,6 +1609,9 @@ export interface IpcRendererEvents {
   'sulla-cloud-connection:status-changed': (status: Record<string, any>) => void;
   'tab-context-menu:closed':        (requestId: string) => void;
   'tab-context-menu:selected':      (requestId: string, action: string) => void;
+  'tab-hover:closed':               (payload: { id: string }) => void;
+  'tab-hover:editing-state':        (payload: { id: string; editing: boolean }) => void;
+  'tab-hover:renamed':              (requestId: string, tabId: string, title: string) => void;
   'tab-group-popover:data':         (payload: TabGroupPopoverRequest) => void;
   'tab-group-popover:changed':      (requestId: string, change: TabGroupPopoverChange) => void;
   'tab-group-popover:closed':       (requestId: string) => void;

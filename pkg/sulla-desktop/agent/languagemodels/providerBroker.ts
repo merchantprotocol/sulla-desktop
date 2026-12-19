@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '../../vault-broker';
+import { VaultBusyRetryPolicy } from '../../vault-broker/VaultBusyRetryPolicy';
 import { getIntegrationService } from '../services/IntegrationService';
 import { providerFailureFromHttp } from './failures';
 import { assertWorkerSubscription } from './workerSubscriptionGuard';
@@ -161,9 +162,13 @@ export async function providerFetch(
     injections:   options.injections ?? [{ field: 'api_key', target: 'header', name: 'authorization', scheme: 'Bearer' }],
     responseType: options.responseType ?? (options.streaming ? 'stream' : 'json'),
   });
-  if (options.streaming) return checked(await broker.executeStream(request, init.signal ?? undefined));
+  const signal = init.signal ?? undefined;
+  const busyRetry = new VaultBusyRetryPolicy();
+  if (options.streaming) {
+    return checked(await busyRetry.run(() => broker.executeStream(request, signal), signal));
+  }
 
-  const result = await broker.execute(request, init.signal ?? undefined);
+  const result = await busyRetry.run(() => broker.execute(request, signal), signal);
   const responseBody = options.responseType === 'base64' && typeof result.body === 'string'
     ? Buffer.from(result.body, 'base64')
     : result.body == null ? null : JSON.stringify(result.body);

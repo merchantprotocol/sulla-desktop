@@ -24,12 +24,12 @@ import type { AgentCliStallEvidence } from '../../../tools/agents/jobRegistry';
 // Lifecycle tests run in Node without an installed Electron application binary.
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
-const { wakeParkedAgent, steerOrchestratorMessageIfBusy } = vi.hoisted(() => ({
-  wakeParkedAgent: vi.fn(async() => undefined),
-  steerOrchestratorMessageIfBusy: vi.fn(() => false),
+const { wakeParkedAgentForMessage, steerOrchestratorMessageForMessageIfBusy } = vi.hoisted(() => ({
+  wakeParkedAgentForMessage:                vi.fn(async() => ({ disposition: 'woken_now' as const })),
+  steerOrchestratorMessageForMessageIfBusy: vi.fn(() => undefined),
 }));
 vi.mock('../../../services/BackendGraphWebSocketService', () => ({
-  getBackendGraphWebSocketService: () => ({ wakeParkedAgent, steerOrchestratorMessageIfBusy }),
+  getBackendGraphWebSocketService: () => ({ wakeParkedAgentForMessage, steerOrchestratorMessageForMessageIfBusy }),
 }));
 
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
@@ -115,7 +115,7 @@ dbDescribe('agent job lifecycle with real Postgres', () => {
     const response = await sendJobMessage({ jobId: job.jobId, message: 'continue the same goal' });
 
     expect(response.successBoolean).toBe(true);
-    expect(wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'thread-parked-message', 'continue the same goal', 'coding-manager', expect.objectContaining({ jobId: job.jobId, taskIndex: 0 }));
+    expect(wakeParkedAgentForMessage).toHaveBeenCalledWith('sulla-desktop', 'thread-parked-message', 'continue the same goal', 'coding-manager', expect.objectContaining({ jobId: job.jobId, taskIndex: 0 }));
     // Ack is written by dispatchToAgent's finally block, only once the woken
     // turn consumed the message — send_job_message itself must not have
     // marked it delivered. See ParkedManagerWakeLifecycle.spec.ts scenario (c)
@@ -357,6 +357,9 @@ dbDescribe('agent job lifecycle with real Postgres', () => {
     const created = await registry.createJob([{ agentId: 'codex-luna-worker', label: 'Parked original', prompt: 'Keep', status: 'queued', threadId: 'alias-parked' }], 'parent', 'alias-root');
     await database.query("UPDATE agent_jobs SET status='parked' WHERE job_id=$1", [created.jobId]);
     const before = await database.query('SELECT * FROM agent_jobs WHERE job_id=$1', [created.jobId]);
+    // The suite already applied every migration, so 0174 recorded its
+    // provenance and would no-op. Start from a database that predates 0174.
+    await database.query('DROP TABLE IF EXISTS agent_builtin_identity_0174_provenance');
 
     await postgresClient.transaction(up);
     const rows = await database.query('SELECT * FROM agent_definitions ORDER BY id');
@@ -369,7 +372,9 @@ dbDescribe('agent job lifecycle with real Postgres', () => {
     expect(await AgentDefinitionModel.findBySlug('codex-luna-worker')).toMatchObject({ id: 'quick-row', slug: 'quick-fixer' });
     expect(await AgentDefinitionModel.findBySlug('advisor')).toMatchObject({ name: 'Edited Advisor name', prompt_content: 'User prompt' });
     expect(await AgentDefinitionModel.findBySlug('builder')).toMatchObject({ id: 'my-builder', name: 'My Builder' });
-    expect(await AgentDefinitionModel.findBySlug('codex-sol-worker')).toMatchObject({ id: 'old-builder', name: 'Builder' });
+    // A custom agent owns `builder`, so the built-in keeps its slug and, since
+    // it was not renamed, its display name (5e2c473ca: names move with slugs).
+    expect(await AgentDefinitionModel.findBySlug('codex-sol-worker')).toMatchObject({ id: 'old-builder', slug: 'codex-sol-worker', name: 'Codex SOL Worker' });
     expect(await database.query("SELECT slug FROM agent_builtin_seed_ledger WHERE slug='lookup'")).toEqual([{ slug: 'lookup' }]);
     const settings = await database.query<{ property: string; value: string }>("SELECT property,value FROM sulla_settings WHERE property IN ('modelRouting','productOwnerWorkflow.qa.implementation') ORDER BY property");
     expect(JSON.parse(settings[0].value).workerBindings).toEqual({ 'quick-fixer': binding });

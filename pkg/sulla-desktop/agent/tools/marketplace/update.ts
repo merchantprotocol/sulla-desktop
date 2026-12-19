@@ -9,7 +9,7 @@ import { KINDS_HELP, normalizeKind } from './types';
 
 /**
  * Pull the latest version of an installed artifact from the marketplace,
- * replacing the local copy in place (rolled back if the update fails).
+ * while preserving local edits; ask the human before retrying with overwrite.
  */
 export class MarketplaceUpdateWorker extends BaseTool {
   name = '';
@@ -42,7 +42,15 @@ export class MarketplaceUpdateWorker extends BaseTool {
         return { successBoolean: true, responseString: `${ listing.name } is already up to date (v${ listing.version }) at ${ listing.installed.path }.` };
       }
 
-      const { result } = await client.install(kind, slug, { overwrite: true });
+      const { result } = await client.install(kind, slug, { overwrite: false });
+
+      if (result.localEditKept) {
+        const warning = result.warnings?.[0] ?? `Local edit kept for ${ listing.name }; the Marketplace update was not applied.`;
+        return {
+          successBoolean: true,
+          responseString: result.overwriteBlocked ? warning : `${ warning } Ask the human to confirm before retrying with overwrite:true.`,
+        };
+      }
 
       return {
         successBoolean: true,

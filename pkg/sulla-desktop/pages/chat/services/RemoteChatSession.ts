@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { computed, ref, watch, type Ref } from 'vue';
+import { MessageTimestampPolicy } from '@pkg/shared/MessageTimestampPolicy';
 
 import type { ChatController } from '../controller/ChatController';
 import type { Message } from '../models/Message';
@@ -11,13 +12,14 @@ import type { RecordedField } from '../models/LiveThreadEdits';
 import type { RemoteThreadBinding } from '../models/Thread';
 import { asMessageId, type MessageId } from '../types/chat';
 import { RemoteChatHistory } from './RemoteChatHistory';
+import { RemoteDeviceInventoryCache } from './RemoteDeviceInventoryCache';
 import type { PendingThreadRestore } from './ThreadDbRestore';
 import { RemoteUnsentMessages } from './RemoteUnsentMessages';
 
 type Frame = Record<string, unknown>;
-type Scope = { accountId: string; workspaceId: string; deviceId?: string; historyOnly?: boolean };
+type Scope = { accountId: string; workspaceId: string; deviceId?: string };
 export interface RemoteChatTransport {
-  connect(bound?: boolean): Promise<Scope | null>;
+  connect(): Promise<Scope | null>;
   send(frame: Frame): Promise<boolean>;
   listen(receive: (frame: Frame) => void): () => void;
   history: ConstructorParameters<typeof RemoteChatHistory>[0];
@@ -37,7 +39,6 @@ export class RemoteChatSession {
   readonly model = ref<RemoteModel>();
   readonly status = ref<State>('Offline');
   readonly note = ref('');
-  readonly available = ref(false);
   /** Shared with the controller so the transcript's typing bubble and the composer read one running source. */
   readonly running: Ref<boolean>;
   readonly bound = computed(() => this.chat.thread.value.remote);
@@ -65,10 +66,12 @@ export class RemoteChatSession {
   /** The bind a send in flight made, and what was recorded for the binding before it. */
   private tentative?: { pendingId: string; prior: RecordedField<'remote'> };
   private readonly unsent: RemoteUnsentMessages;
+  private readonly timestamps = new MessageTimestampPolicy();
 
   constructor(private readonly chat: ChatController, private readonly transport: RemoteChatTransport,
     private readonly acceptedDraft: (text: string) => void, private readonly active: () => boolean,
-    private readonly restore: PendingThreadRestore | null = null) {
+    private readonly restore: PendingThreadRestore | null = null,
+    private readonly inventoryCache: RemoteDeviceInventoryCache = new RemoteDeviceInventoryCache()) {
     this.history = new RemoteChatHistory((...args) => transport.history(...args));
     this.running = chat.remoteRunning;
     this.unsent = new RemoteUnsentMessages(chat);
@@ -90,7 +93,7 @@ export class RemoteChatSession {
       this.unsubscribe();
       clearTimeout(this.inventoryTimer);
       this.inventory = '';
-      this.offline(true);
+      this.offline(true, false);
       this.chat.remoteStop = undefined;
       this.chat.remoteResend = undefined;
       this.chat.remoteDraftSelected = false;
@@ -119,7 +122,7 @@ export class RemoteChatSession {
 
   async refresh(catchUp = false): Promise<void> {
     try {
-      const scope = await this.transport.connect(Boolean(this.bound.value && !this.bound.value.pending));
+      const scope = await this.transport.connect();
       if (this.disposed || !scope) return;
       this.ready(scope);
       const binding = this.bound.value;
@@ -132,19 +135,18 @@ export class RemoteChatSession {
   private ready(scope: Scope): void {
     const previous = this.inventoryScope;
     if (previous && (previous.accountId !== scope.accountId || previous.workspaceId !== scope.workspaceId
-        || previous.deviceId !== scope.deviceId || !!previous.historyOnly !== !!scope.historyOnly)) this.offline(true);
+        || previous.deviceId !== scope.deviceId)) this.offline(true, true);
     this.inventoryScope = this.scope = scope;
-    this.available.value = !scope.historyOnly;
-    if (!scope.historyOnly && this.active() && !this.inventory) {
+    if (this.active() && !this.inventory) {
       this.inventory = crypto.randomUUID();
       const requestId = this.inventory;
       this.inventoryRows = [];
-      const cached = this.pickerDevices.value.slice(0, 24).map(({ id, keyTag }) => ({ id, keyTag }));
+      const cached = this.mergedKnownDevices(scope).slice(0, 24).map(({ id, keyTag }) => ({ id, keyTag }));
       void this.send({ type: 'relay_inventory', requestId, cached });
       this.inventoryTimer = setTimeout(() => {
         if (this.inventory !== requestId) return;
         this.inventory = '';
-        this.applyInventory();
+        this.applyInventory(undefined, true);
       }, 8000);
     }
     const binding = this.bound.value;
@@ -153,15 +155,36 @@ export class RemoteChatSession {
       this.status.value = 'Access unavailable';
       return;
     }
-    if (binding.pending) { if (!scope.historyOnly) this.checkReceipt() }
+    if (binding.pending) this.checkReceipt();
     else this.subscribe(binding);
   }
 
-  private applyInventory(offline: unknown = []): void {
+  private mergedKnownDevices(scope: Scope | undefined): { id: string; name: string; keyTag?: string }[] {
+    const seen = new Set<string>();
+    const merged: { id: string; name: string; keyTag?: string }[] = [];
+    const persisted = scope ? this.inventoryCache.read(scope) : [];
+    for (const device of [...this.pickerDevices.value, ...persisted]) {
+      if (seen.has(device.id)) continue;
+      seen.add(device.id);
+      merged.push({ id: device.id, name: device.name, keyTag: device.keyTag });
+    }
+    return merged;
+  }
+
+  private applyInventory(offline: unknown = [], timedOut = false): void {
     const current = new Set(this.inventoryRows.map(device => device.id));
-    const previous = this.pickerDevices.value;
-    this.offlineDevices.value = Array.isArray(offline) ? previous.filter(device => !current.has(device.id) && offline.includes(device.id))
-      .map(({ id, name, keyTag }) => ({ id, name, keyTag, models: [] })) : [];
+    if (timedOut) {
+      this.offlineDevices.value = this.offlineDevices.value.filter(device => !current.has(device.id));
+    } else {
+      const pool = this.mergedKnownDevices(this.scope);
+      this.offlineDevices.value = Array.isArray(offline)
+        ? pool.filter(device => !current.has(device.id) && offline.includes(device.id))
+          .map(({ id, name, keyTag }) => ({ id, name, keyTag, models: [] }))
+        : [];
+      if (this.scope) {
+        this.inventoryCache.write(this.scope, [...this.inventoryRows, ...this.offlineDevices.value]);
+      }
+    }
     this.devices.value = this.inventoryRows;
     this.redactUnavailableSelection();
     const scope = this.scope;
@@ -215,13 +238,13 @@ export class RemoteChatSession {
     }
   }
 
-  private offline(invalidate = false): void {
+  private offline(invalidate = false, clearPersistedCache = false): void {
     this.unsubscribe(false);
+    if (clearPersistedCache && this.inventoryScope) this.inventoryCache.clear(this.inventoryScope);
     this.offlineDevices.value = invalidate ? [] : this.pickerDevices.value.map(({ id, name, keyTag }) => ({ id, name, keyTag, models: [] }));
     this.devices.value = [];
     if (invalidate) {
       this.inventoryScope = undefined;
-      this.available.value = false;
       this.redactUnavailableSelection();
     }
     this.chat.remoteDiscoveries.value = [];
@@ -249,7 +272,7 @@ export class RemoteChatSession {
     const status = this.status.value;
     const b = this.bound.value;
     const model = this.model.value;
-    return !!this.scope && !this.scope.historyOnly && !!model && !b?.pending && !this.routing && !this.running.value && (!b || (!!this.subscribed && status.startsWith('Connected')))
+    return !!this.scope && !!model && !b?.pending && !this.routing && !this.running.value && (!b || (!!this.subscribed && status.startsWith('Connected')))
       && this.models.value.some(candidate => candidate.providerId === model.providerId && candidate.modelId === model.modelId);
   }
 
@@ -376,11 +399,21 @@ export class RemoteChatSession {
       if (this.historyDirty) void this.catchUp(binding);
       return;
     }
-    const merged = new Map(result.messages.map(message => [String(message.id), message]));
+    const existingById = new Map(this.chat.messages.value.map(message => [String(message.id), message]));
+    const merged = new Map<string, Message>();
+    for (const message of result.messages) {
+      const id = String(message.id);
+      const existing = existingById.get(id);
+      merged.set(id, existing ? this.timestamps.keepDurableCreatedAt(message, existing) : message);
+    }
     const unconfirmed = new Set(this.bound.value?.unconfirmedMessageIds ?? []);
     for (const id of result.confirmed) unconfirmed.delete(id);
     for (const [id, message] of live) {
-      if (merged.has(id)) continue;
+      const existing = merged.get(id);
+      if (existing) {
+        merged.set(id, this.timestamps.keepDurableCreatedAt(existing, message));
+        continue;
+      }
       merged.set(id, message);
       unconfirmed.add(id);
     }
@@ -399,10 +432,10 @@ export class RemoteChatSession {
 
   private async receive(frame: Frame): Promise<void> {
     if (this.disposed) return;
-    if (frame.type === 'viewer_invalidated') { this.offline(true); return }
-    if (frame.type === 'viewer_disconnected') { this.offline(); return }
+    if (frame.type === 'viewer_invalidated') { this.offline(true, true); return }
+    if (frame.type === 'viewer_disconnected') { this.offline(false, false); return }
     if (frame.type === 'relay_device_ready' && typeof frame.accountId === 'string' && typeof frame.workspaceId === 'string') {
-      this.ready({ accountId: frame.accountId, workspaceId: frame.workspaceId, deviceId: typeof frame.deviceId === 'string' ? frame.deviceId : undefined, historyOnly: frame.historyOnly === true });
+      this.ready({ accountId: frame.accountId, workspaceId: frame.workspaceId, deviceId: typeof frame.deviceId === 'string' ? frame.deviceId : undefined });
       return;
     }
     if (this.inventory && frame.requestId === this.inventory) {
@@ -424,10 +457,14 @@ export class RemoteChatSession {
         const { pending, ...binding } = b;
         this.routing = false;
         const thread = this.chat.thread.value;
-        const accepted: Message = { kind: 'user', id: asMessageId(pending.id), text: pending.text, createdAt: Date.now() };
+        const serverTimestamp = this.frameTimestamp(frame);
+        const accepted: Message = { kind: 'user', id: asMessageId(pending.id), text: pending.text, createdAt: serverTimestamp };
         const unconfirmedMessageIds = [...new Set([...(binding.unconfirmedMessageIds ?? []), pending.id])];
-        this.chat.bindRemote({ ...binding, unconfirmedMessageIds },
-          thread.messages.some(message => message.id === pending.id) ? this.unsent.delivered(thread.messages, pending.id) : [...thread.messages, accepted]);
+        const nextMessages = thread.messages.some(message => message.id === pending.id)
+          ? this.unsent.delivered(thread.messages, pending.id).map(message =>
+            message.id === pending.id ? this.timestamps.keepDurableCreatedAt(message, accepted) : message)
+          : [...thread.messages, accepted];
+        this.chat.bindRemote({ ...binding, unconfirmedMessageIds }, nextMessages);
         this.chat.persistThread();
         if (this.chat.thread.value.title === 'New chat') {
           this.chat.renameThread(pending.text.trim().slice(0, 44));
@@ -462,18 +499,7 @@ export class RemoteChatSession {
       this.routing = false;
       if (frame.type === 'relay_subscribed') {
         this.subscribed = b.threadId;
-        if (frame.historyOnly === true && !this.scope.historyOnly) {
-          this.scope.historyOnly = true;
-          this.available.value = false;
-          this.inventory = '';
-          clearTimeout(this.inventoryTimer);
-          this.inventoryRows = [];
-          this.offlineDevices.value = [];
-          this.devices.value = [];
-          this.chat.remoteDiscoveries.value = [];
-          this.redactUnavailableSelection();
-        }
-        this.liveRun = frame.historyOnly !== true && typeof frame.clientRunId === 'string' ? frame.clientRunId : '';
+        this.liveRun = typeof frame.clientRunId === 'string' ? frame.clientRunId : '';
         this.running.value = !!this.liveRun;
         await this.catchUp(b);
       } else if (frame.type === 'error') {
@@ -491,11 +517,14 @@ export class RemoteChatSession {
     const stream = asMessageId(`relay-draft:${ this.liveRun }`);
     if (frame.type === 'chunk' && typeof frame.delta === 'string') {
       if (thread.messages.some(message => message.id === stream)) this.chat.updateMessage(stream, { text: frame.delta });
-      else this.chat.appendMessage({ kind: 'streaming', id: stream, text: frame.delta, createdAt: Date.now(), startedAt: Date.now() });
+      else {
+        const startedAt = this.frameTimestamp(frame);
+        this.chat.appendMessage({ kind: 'streaming', id: stream, text: frame.delta, createdAt: startedAt, startedAt });
+      }
     }
     if (['done', 'message'].includes(String(frame.type)) && typeof frame.id === 'string' && typeof frame.content === 'string' && frame.content) {
       this.chat.thread.value = { ...thread, messages: thread.messages.filter(message => message.id !== stream) };
-      this.committed({ kind: 'sulla', id: asMessageId(frame.id), text: frame.content, model: '', createdAt: Date.now() });
+      this.committed({ kind: 'sulla', id: asMessageId(frame.id), text: frame.content, model: '', createdAt: this.frameTimestamp(frame) });
     }
     if (frame.type === 'done' || frame.type === 'stopped') {
       this.liveRun = '';
@@ -504,5 +533,17 @@ export class RemoteChatSession {
       if (frame.outcome === 'failed') this.note.value = 'The remote run failed.';
       this.chat.persistThread();
     }
+  }
+
+  /** Prefer a finite positive server timestamp on the relay frame over local Date.now(). */
+  private frameTimestamp(frame: Frame): number {
+    for (const candidate of [frame.createdAt, frame.created_at, frame.timestamp]) {
+      if (this.timestamps.isValidTimestamp(candidate)) return candidate;
+      if (typeof candidate === 'string') {
+        const parsed = Date.parse(candidate);
+        if (this.timestamps.isValidTimestamp(parsed)) return parsed;
+      }
+    }
+    return Date.now();
   }
 }

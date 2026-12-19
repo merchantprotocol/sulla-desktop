@@ -85,6 +85,18 @@ export class UseCaseFilesMigrationRepository {
     if (!updated.length) throw new Error('the resumable Files export record changed before completion');
   }
 
+  /**
+   * Record a newer runtime row exported as a Files draft beside a stale published version. The
+   * completed entry names the published anchor version it answers, so restarts skip it until
+   * a different version is published; the runtime row is intentionally left unlinked.
+   */
+  async recordRuntimeDraftExport(packageKey: string, artifactHash: string, fileId: string, publishedVersionId: string): Promise<void> {
+    await this.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash,anchor_file_id,anchor_version_id,completed_at)
+      VALUES($1,$2,$3::uuid,$4::uuid,NOW())
+      ON CONFLICT(package_key) DO UPDATE SET artifact_hash=EXCLUDED.artifact_hash,anchor_file_id=EXCLUDED.anchor_file_id,
+        anchor_version_id=EXCLUDED.anchor_version_id,completed_at=NOW(),updated_at=NOW()`, [packageKey, artifactHash, fileId, publishedVersionId]);
+  }
+
   async hasIncompleteExport(packageKey: string): Promise<boolean> {
     const row = await this.db.queryOne<{ present: boolean }>(`SELECT TRUE AS present FROM use_case_files_export_ledger
       WHERE package_key=$1 AND completed_at IS NULL`, [packageKey]);

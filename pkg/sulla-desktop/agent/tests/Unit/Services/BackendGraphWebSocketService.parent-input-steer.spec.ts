@@ -9,6 +9,7 @@ vi.mock('../../../../utils/logging', () => ({ default: { perf: { log: () => unde
 vi.mock('../../../utils/agentLogger', () => ({ frontendGraphLogger: console }));
 vi.mock('../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: {
   jobs: { markTaskCompletionFirstDelivered: vi.fn(async() => undefined) },
+  service: { markTaskCompletionFirstDelivered: vi.fn(async() => undefined) },
   completionAcknowledgements: { acknowledge: vi.fn(async() => undefined), release: vi.fn(async() => undefined) },
 } }));
 vi.mock('../../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagingModel: {
@@ -30,6 +31,7 @@ async function activeService() {
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
   const key = 'sulla-desktop|parent-thread';
   service.activeAborts = new Map([[key, {}]]);
+  service.completionWakeFlights = new Map();
   service.activeCompletionConsumptions = new Map([[key, new CompletionConsumptionRecorder()]]);
   service.parentInputWaitRecorder = new ParentInputWaitRecorder({ log: () => undefined }, () => 1000);
   service.agentInbox = {

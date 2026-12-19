@@ -430,7 +430,8 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
         await model.save();
       }
       await this.cachePut(property, stringValue);
-      this.invalidateLocal(property);
+      const localValue = this.sanitizeSettingValue(property, this.castValue(stringValue, cast), value);
+      this.localCache.set(property, { value: localValue, expiresAt: Date.now() + this.localCacheTtlMs });
       return;
     }
 

@@ -12,7 +12,7 @@ import { ToolExecutor } from '../../../controllers/ToolExecutor';
 import { RunActivity } from '../../../services/RunActivity';
 import { ActivityDiagnosticLogger } from '../../../services/ActivityDiagnosticLogger';
 import { AgentStateClient, type AgentStateTransport, type AgentStateWindow } from '@pkg/services/agentState/AgentStateClient';
-import type { AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
+import { AGENT_STATE_CHANGED_EVENT, type AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 const { send, handle, removeHandler } = vi.hoisted(() => ({ send: vi.fn(), handle: vi.fn(), removeHandler: vi.fn() }));
 vi.mock('electron', () => ({
@@ -466,4 +466,25 @@ describe('AgentStatePublisher', () => {
     expect(record.mock.calls.map(call => [call[1], call[3]])).toEqual([['tool_end', 'native-1']]);
     record.mockRestore();
   });
+});
+
+// Story: Jonathon receives authoritative wake state inside isolated chat tabs so old status pop-ups and avatar blinks stay suppressed
+// Asked: 2026-12-10 · Source: wake-load epic S6 review brief, F1
+// Catches: AgentStatePublisher bypassing the all-internal-renderer broadcaster
+it('publishes snapshots through the internal renderer broadcaster', async() => {
+  const snapshot: AgentStateSnapshot = { version: 9, generatedAt: new Date(0).toISOString(), rows: [] };
+  const renderers = { send: vi.fn(() => 2) };
+  const publisher = new AgentStatePublisher(
+    { version: 9 } as any,
+    { snapshot: vi.fn().mockResolvedValue(snapshot) } as any,
+    0,
+    { onChange: () => () => undefined },
+    1_000,
+    { publishRow: vi.fn() } as any,
+    renderers as any,
+  );
+
+  await (publisher as any).publish();
+
+  expect(renderers.send).toHaveBeenCalledWith(AGENT_STATE_CHANGED_EVENT, snapshot);
 });

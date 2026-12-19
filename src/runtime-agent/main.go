@@ -18,7 +18,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,7 +122,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &agent{ctx: ctx, cancel: cancel, state: newStateStore(), subs: map[chan event]struct{}{}, units: map[string]*exec.Cmd{}}
 	if os.Getpid() == 1 {
-		go a.reapAdopted()
+		go newOrphanReaper(1, reapScans).run()
 	}
 	mustMount("proc", "/proc", "proc", 0, "")
 	setClockFromCmdline()
@@ -422,37 +421,6 @@ func (a *agent) watchResolver() {
 		case <-ticker.C:
 			a.healResolver(lookup)
 		}
-	}
-}
-
-func (a *agent) reapAdopted() {
-	for {
-		entries, _ := filepath.Glob("/proc/[0-9]*/stat")
-		for _, entry := range entries {
-			b, err := os.ReadFile(entry)
-			if err != nil {
-				continue
-			}
-			fields := strings.Fields(string(b))
-			if len(fields) < 4 || fields[3] != "1" {
-				continue
-			}
-			pid, _ := strconv.Atoi(filepath.Base(filepath.Dir(entry)))
-			a.unitsMu.Lock()
-			managed := false
-			for _, cmd := range a.units {
-				if cmd.Process != nil && cmd.Process.Pid == pid {
-					managed = true
-					break
-				}
-			}
-			a.unitsMu.Unlock()
-			if !managed {
-				var status syscall.WaitStatus
-				_, _ = syscall.Wait4(pid, &status, syscall.WNOHANG, nil)
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 

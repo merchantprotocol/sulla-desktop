@@ -45,6 +45,28 @@ export class BrokerAuditRecorder {
     });
   }
 
+  /** Successful Twilio credential use records only actors, item, operation, API origin, accountId, action and write flag. */
+  auditTwilioUse(
+    input: BrokerExecuteRequest,
+    item: ItemRow,
+    details: { accountId: string; action?: string; write: boolean },
+  ): void {
+    this.host.outboundAudit.record({
+      actorUserId: input.claims.sub,
+      podId: input.claims.pod_id,
+      agentId: input.claims.agent_id,
+      itemId: item.id,
+      operation: input.operation,
+      destination: new URL(input.url).origin,
+      blocked: false,
+      metadata: {
+        accountId: details.accountId,
+        ...(details.action ? { action: details.action } : {}),
+        write: details.write,
+      },
+    });
+  }
+
   async auditBrokerDenial(input: BrokerExecuteRequest, reason: string): Promise<void> {
     let destination: string | undefined;
     try {
@@ -54,7 +76,7 @@ export class BrokerAuditRecorder {
       // Invalid destinations are represented by the denial reason, never copied into audit metadata.
     }
     this.host.outboundAudit.record({
-      actorUserId: input.claims.sub, podId: input.claims.pod_id, agentId: input.claims.agent_id, operation: input.operation,
+      actorUserId: input.claims?.sub ?? '', podId: input.claims?.pod_id, agentId: input.claims?.agent_id, operation: input.operation,
       ...(input.operation === 'item.http' && UUID_PATTERN.test(input.ref?.itemId ?? '') ? { itemId: input.ref.itemId } : {}),
       ...(destination ? { destination } : {}),
       blocked: true, reason,

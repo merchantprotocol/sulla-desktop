@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { birchTeardownRegistry } from '../../integrations/oauth/birchTeardownRegistry';
 import { AgentAwarenessPolicy, type AgentAwarenessSetting } from '../../services/AgentAwarenessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 import { toolRegistry } from '../registry';
@@ -25,6 +26,7 @@ import { ToolSearchRanker } from './ToolSearchRanker';
  */
 
 const CATEGORY_TO_INTEGRATION: Record<string, string> = {
+  birch:    'birch',
   slack:    'slack',
   github:   'github',
   calendar: 'google-calendar',
@@ -80,6 +82,17 @@ export class BrowseToolsWorker extends BaseTool {
     this.credentials = deps.credentials ?? new IntegrationCredentialStatus(new LazyIntegrationIdSource());
     this.ranker = deps.ranker ?? new ToolSearchRanker();
     this.awareness = deps.awareness ?? new AgentAwarenessPolicy();
+    if (!deps.credentials) {
+      const credentialsRef = new WeakRef(this.credentials);
+      const unsubscribe = birchTeardownRegistry.register(() => {
+        const target = credentialsRef.deref();
+        if (target) {
+          target.invalidate();
+        } else {
+          unsubscribe();
+        }
+      });
+    }
   }
 
   /** Catalog entries this agent may run: agents with "Sees other agents" off never see launch tools. */

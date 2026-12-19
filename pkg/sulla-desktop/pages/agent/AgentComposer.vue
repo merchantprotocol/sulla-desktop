@@ -276,19 +276,38 @@
                   Loading models...
                 </div>
 
-                <button
+                <div
                   v-for="m in group.models"
                   :key="`${group.providerId}-${m.modelId}`"
-                  type="button"
-                  class="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-sm text-content hover:bg-surface-hover"
-                  @click="modelSelector.selectModel(m)"
+                  class="px-3 py-2 text-left text-sm text-content hover:bg-surface-hover"
                 >
-                  <span class="min-w-0 flex-1 truncate">{{ m.modelLabel }}</span>
-                  <span
-                    v-if="m.isActiveModel"
-                    class="shrink-0 text-xs font-semibold text-content-secondary"
-                  >Active</span>
-                </button>
+                  <button
+                    type="button"
+                    class="flex w-full items-center justify-between gap-3 text-left"
+                    @click="modelSelector.selectModel(m)"
+                  >
+                    <span class="min-w-0 flex-1 truncate">{{ m.modelLabel }}</span>
+                    <span
+                      v-if="m.isActiveModel"
+                      class="shrink-0 text-xs font-semibold text-content-secondary"
+                    >Active</span>
+                  </button>
+                  <div
+                    v-if="m.efforts?.length"
+                    class="mt-1 flex flex-wrap gap-1"
+                  >
+                    <button
+                      v-for="level in m.efforts"
+                      :key="`${group.providerId}-${m.modelId}-${level.id}`"
+                      type="button"
+                      class="rounded border border-edge px-1.5 py-0.5 text-[10px] text-content-secondary hover:bg-surface-active"
+                      :title="level.description || `${level.id} effort`"
+                      @click.stop="modelSelector.selectModel(m, level.id)"
+                    >
+                      {{ level.id }}
+                    </button>
+                  </div>
+                </div>
               </template>
             </div>
           </div>

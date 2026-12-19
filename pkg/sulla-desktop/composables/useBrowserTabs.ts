@@ -8,10 +8,11 @@ import { nextTick, reactive, readonly, ref, watch } from 'vue';
 import { TabCloseGuardRegistry } from './TabCloseGuardRegistry';
 import { TabGroupModel } from './TabGroupModel';
 import { TabStripLayoutRepository } from './TabStripLayoutRepository';
+import { WorkspaceTabLauncher } from './WorkspaceTabLauncher';
 import { shouldRunGc, shouldStartFresh, storageKey as makeStorageKey, WindowStorageMigrator, withHostedTab } from './windowStorage';
 
 import type { StudioSection } from '@pkg/components/routines/studioSections';
-import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
+import { WorkspaceTabRequestValidator, type WorkspaceChatPromptMode, type WorkspaceDocumentFile, type WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const tabCloseGuards = new TabCloseGuardRegistry();
@@ -57,7 +58,7 @@ export interface BrowserTab {
   /** Consumed by a Files tab after it mounts, so navigation is never timer-dependent. */
   filesNavigation?: FilesNavigationPayload;
   /** Files identity for a Paper tab. Content is always reloaded from Files. */
-  documentFile?: { fileId: string; path: string; collectionId?: string };
+  documentFile?: WorkspaceDocumentFile;
   /** Recipe rail identity used to refocus its single app tab. */
   recipeAppSlug?: string;
   /** Studio sidebar page a Workflows / Use Cases tab is showing. */
@@ -66,6 +67,8 @@ export interface BrowserTab {
   section?: string;
   /** Name the user gave the tab; shown instead of the page title, which keeps changing. */
   customTitle?: string;
+  /** Transient renderer timestamp for the first hosted-view activation; never persisted. */
+  openStartedAt?: number;
   /**
    * Last time something touched this tab (create, updateTab, URL/title/content
    * change from backend). Used for idle-close of agent tabs. Only populated
@@ -75,6 +78,10 @@ export interface BrowserTab {
   /** Durable launch metadata for a visible agent-owned chat thread. */
   /** Agent selected for a normal, empty chat opened from the agent editor. */
   initialAgentId?: string;
+  /** Transient prompt text launched into a new chat tab; never persisted. */
+  initialPrompt?: string;
+  /** Delivery mode for `initialPrompt` (`new-chat` or `prefill`); never persisted. */
+  initialPromptMode?: WorkspaceChatPromptMode;
   /** Super-admin remote support tab. The session id is opaque and all details are refreshed from Cloud. */
   supportSession?: { sessionId: string };
   /** Temporary dirty editor state carried only across an in-session transfer. */
@@ -101,7 +108,12 @@ export interface ClosedTab {
   closedAt: number;
 }
 
+const isTabHost = new URLSearchParams(window.location.search).get('tabHost') === '1';
 const windowKey = new URLSearchParams(window.location.search).get('windowKey') || 'main';
+class EmptyTabHostStorage {
+  getItem(_key: string): string | null { return null; }
+  setItem(_key: string, _value: string): void {}
+}
 let adoptPending = new URLSearchParams(window.location.search).get('adoptPending') === '1';
 let adoptFallback: ReturnType<typeof setTimeout> | null = null;
 let closingAfterTransfer = false;
@@ -149,9 +161,9 @@ function loadPersistedTabs(): BrowserTab[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    // Drop stale file-editor tabs — they reference absolute paths that may
-    // no longer be valid (moved, outside sandbox, etc). The file tree reopens them.
-    const noFileEditor = parsed.filter((t: any) => t?.mode !== 'file-editor').map(migrateLegacyMode);
+    // Drop stale file-editor tabs and ephemeral fallback document tabs (raw HTML
+    // content is never persisted, so restored document tabs would be empty).
+    const noFileEditor = parsed.filter((t: any) => t?.mode !== 'file-editor' && t?.mode !== 'document').map(migrateLegacyMode);
     // Dedupe by (url + mode) so a runaway "open same URL 500 times" loop
     // collapses to a single entry on restore.
     const seen = new Set<string>();
@@ -180,12 +192,15 @@ function loadPersistedTabs(): BrowserTab[] {
     return capped
       .filter((t: any) => !/^javascript:/i.test(t?.url || ''))
       .map((t: any) => {
-        const { content: _c, ...rest } = t;
+        const { content: _c, initialPrompt: _initialPrompt, initialPromptMode: _initialPromptMode, documentFile, ...rest } = t;
+        const cleanedDocumentFile = documentFile && typeof documentFile === 'object'
+          ? (({ reloadNonce: _reloadNonce, ...doc }) => doc)(documentFile)
+          : documentFile;
         const title = rest.mode === 'files' && (!rest.title || rest.title === 'New Tab' || rest.title === 'Files')
           ? 'File Manager'
           : rest.title;
 
-        return { ...rest, title, loading: false };
+        return { ...rest, ...(cleanedDocumentFile ? { documentFile: cleanedDocumentFile } : {}), title, loading: false };
       });
   } catch {
     return [];
@@ -201,6 +216,7 @@ function persistTabs(tabList: BrowserTab[]): void {
     // tabs reference absolute paths that may become stale across sessions.
     const persistable = tabList.filter(t =>
       t.mode !== 'file-editor' &&
+      t.mode !== 'document' &&
       (!t.assetId || t.mode === 'chat'),
     );
     const capped = persistable.length > MAX_RESTORED_TABS
@@ -211,7 +227,22 @@ function persistTabs(tabList: BrowserTab[]): void {
     // Never persist the content field — it holds raw HTML from document-mode
     // tabs. Persisting it is a persistent-XSS vector (HtmlMessageRenderer
     // executes script tags via shadow.innerHTML on restore).
-    const toStore = capped.map(({ assetId: _a, content: _c, transferState: _state, ...rest }) => rest);
+    // Strip transient reloadNonce/initialPrompt fields so reloads and prompts never replay on restart.
+    const toStore = capped.map(({
+      assetId: _a,
+      content: _c,
+      transferState: _state,
+      openStartedAt: _openStartedAt,
+      initialPrompt: _initialPrompt,
+      initialPromptMode: _initialPromptMode,
+      documentFile,
+      ...rest
+    }) => {
+      if (!documentFile) return rest;
+      const { reloadNonce: _reloadNonce, ...persistedDocumentFile } = documentFile;
+
+      return { ...rest, documentFile: persistedDocumentFile };
+    });
     const serialized = JSON.stringify(toStore);
     try {
       localStorage.setItem(STORAGE_KEY, serialized);
@@ -238,7 +269,7 @@ const MAX_AGENT_TABS = 10;
 const AGENT_TAB_IDLE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 const AGENT_TAB_CHECK_INTERVAL_MS = 60 * 1000;    // 1 minute
 
-const persistedTabs = shouldStartFresh(window.location.search, sessionStorage) ? [] : loadPersistedTabs();
+const persistedTabs = isTabHost || shouldStartFresh(window.location.search, sessionStorage) ? [] : loadPersistedTabs();
 // A tab host takes its own tab from the owner window (see withHostedTab).
 function hostedTabDescriptor(): { id: string | null; descriptor: unknown } {
   const query = new URLSearchParams(window.location.search);
@@ -371,6 +402,28 @@ try {
   (ipcRenderer as any).on('tabs:change', (_e: unknown, mainTabs: MainTabRecord[]) => {
     mirrorMainTabs(mainTabs);
   });
+
+  if (isTabHost) {
+    ipcRenderer.on('internal-tab-view:reload-document', (_e: unknown, tabId: string, documentFile: { fileId: string; path?: string; collectionId?: string | null; reloadNonce?: number }) => {
+      if (!tabId || !documentFile || typeof documentFile !== 'object' || typeof documentFile.fileId !== 'string') return;
+      const target = tabs.find(t => t.id === tabId);
+      if (!target || target.mode !== 'paper') return;
+      const nextPath = typeof documentFile.path === 'string' && documentFile.path
+        ? documentFile.path
+        : (target.documentFile?.path || '');
+      const nextCollectionId = documentFile.collectionId === null
+        ? undefined
+        : (typeof documentFile.collectionId === 'string' ? documentFile.collectionId : target.documentFile?.collectionId);
+      target.documentFile = {
+        fileId: documentFile.fileId,
+        path:   nextPath,
+        ...(nextCollectionId !== undefined ? { collectionId: nextCollectionId } : {}),
+        ...(typeof documentFile.reloadNonce === 'number' && Number.isFinite(documentFile.reloadNonce) ? { reloadNonce: documentFile.reloadNonce } : {}),
+      };
+      if (nextPath) target.title = nextPath.split('/').at(-1) || 'Paper';
+      target.lastAccessedAt = Date.now();
+    });
+  }
 } catch {
   // Non-Electron context (tests) — skip.
 }
@@ -405,7 +458,7 @@ function persistClosedTabs(list: ClosedTab[]): void {
   } catch { /* best-effort */ }
 }
 
-const closedTabs = reactive<ClosedTab[]>(loadClosedTabs());
+const closedTabs = reactive<ClosedTab[]>(isTabHost ? [] : loadClosedTabs());
 
 watch(closedTabs, (current) => {
   persistClosedTabs([...current]);
@@ -431,7 +484,7 @@ function persistTabOrder(order: string[]): void {
   } catch { /* best-effort */ }
 }
 
-const tabOrder = ref<string[]>(loadTabOrder());
+const tabOrder = ref<string[]>(isTabHost ? [] : loadTabOrder());
 
 watch(tabOrder, (current) => {
   persistTabOrder([...current]);
@@ -467,7 +520,7 @@ export function orderPinnedFirst(ids: string[], pinnedIds: readonly string[]): s
   ];
 }
 
-const pinnedTabIds = ref<string[]>(loadPinnedTabs());
+const pinnedTabIds = ref<string[]>(isTabHost ? [] : loadPinnedTabs());
 
 watch(pinnedTabIds, (current) => {
   persistPinnedTabs([...current]);
@@ -547,7 +600,7 @@ function closeTabInHistory(tabId: string): void {
 
 export function useBrowserTabs() {
   const tabStripLayoutStorageKey = storageKey('tab-strip-layout');
-  const tabStripLayoutRepository = new TabStripLayoutRepository(localStorage, tabStripLayoutStorageKey);
+  const tabStripLayoutRepository = new TabStripLayoutRepository(isTabHost ? new EmptyTabHostStorage() : localStorage, tabStripLayoutStorageKey);
   const tabGroupModel = new TabGroupModel(tabStripLayoutRepository);
   const orderTabIds = (ids: readonly string[], pins: readonly string[] = pinnedTabIds.value) =>
     tabGroupModel.orderTabIds(ids, pins);
@@ -578,7 +631,7 @@ export function useBrowserTabs() {
     'capture-studio':  'Capture Studio',
   };
 
-  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
+  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; initialPrompt?: string; initialPromptMode?: WorkspaceChatPromptMode; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
     const mode: BrowserTabMode = opts?.mode ?? (url === 'about:blank' ? 'welcome' : 'browser');
     const tab: BrowserTab = {
       id:             generateId(),
@@ -588,7 +641,10 @@ export function useBrowserTabs() {
       loading:        false,
       mode,
       lastAccessedAt: Date.now(),
+      ...(mode === 'chat' ? { openStartedAt: Date.now() } : {}),
       ...(opts?.initialAgentId ? { initialAgentId: opts.initialAgentId } : {}),
+      ...(opts?.initialPrompt ? { initialPrompt: opts.initialPrompt } : {}),
+      ...(opts?.initialPromptMode ? { initialPromptMode: opts.initialPromptMode } : {}),
       ...(opts?.agentChat ? { agentChat: opts.agentChat } : {}),
       ...(opts?.filesNavigation ? { filesNavigation: opts.filesNavigation } : {}),
       ...(opts?.documentFile ? { documentFile: opts.documentFile } : {}),
@@ -881,20 +937,29 @@ export function useBrowserTabs() {
 
 /** The shell owns the tab list, including tabs opened from an isolated renderer. */
 export async function openWorkspaceTab(request: WorkspaceTabRequest): Promise<void> {
+  const validated = WorkspaceTabRequestValidator.validate(request);
   if (!shouldPersistTabList(window.location.search)) {
-    await ipcRenderer.invoke('internal-tab-view:open-workspace-tab', request);
+    await ipcRenderer.invoke('internal-tab-view:open-workspace-tab', validated);
     return;
   }
-  if (request.mode === 'paper') {
-    openDocumentTab(request.documentFile);
-    return;
-  }
-  const tab = useBrowserTabs().createTab('about:blank', request);
-  window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
+  const store = useBrowserTabs();
+  const launcher = WorkspaceTabLauncher.shared(() => ({
+    getTabs:         () => tabs,
+    createTab:       (url, opts) => store.createTab(url, opts),
+    updateTab:       (id, updates) => store.updateTab(id, updates),
+    openDocumentTab: (doc, focus) => openDocumentTab(doc, focus),
+    focusTab:        (tabId) => {
+      try {
+        window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId } }));
+      } catch { /* non-browser context */ }
+    },
+    getArtifactById: artifactId => ipcRenderer.invoke('chat-artifacts:get-by-id', { artifactId }),
+  }));
+  await launcher.open(validated);
 }
 
 /** Open one durable Paper tab per Files identity and focus it. */
-export function openDocumentTab(documentFile: { fileId: string; path: string; collectionId?: string }, focus = true): BrowserTab {
+export function openDocumentTab(documentFile: WorkspaceDocumentFile, focus = true): BrowserTab {
   const { createTab } = useBrowserTabs();
   const existing = tabs.find(tab => tab.mode === 'paper' && tab.documentFile?.fileId === documentFile.fileId);
   const tab = existing ?? createTab('about:blank', {
@@ -903,10 +968,24 @@ export function openDocumentTab(documentFile: { fileId: string; path: string; co
     documentFile,
   });
 
-  if (existing && (existing.documentFile?.path !== documentFile.path || existing.documentFile?.collectionId !== documentFile.collectionId)) {
-    existing.documentFile = documentFile;
-    existing.title = documentFile.path.split('/').at(-1) || 'Paper';
-    existing.lastAccessedAt = Date.now();
+  if (existing) {
+    const docChanged = existing.documentFile?.path !== documentFile.path
+      || existing.documentFile?.collectionId !== documentFile.collectionId
+      || (documentFile.reloadNonce !== undefined && existing.documentFile?.reloadNonce !== documentFile.reloadNonce);
+    if (docChanged) {
+      const nextDoc: WorkspaceDocumentFile = {
+        ...existing.documentFile,
+        ...documentFile,
+      };
+      existing.documentFile = nextDoc;
+      existing.title = documentFile.path.split('/').at(-1) || 'Paper';
+      existing.lastAccessedAt = Date.now();
+      if (documentFile.reloadNonce !== undefined) {
+        try {
+          void Promise.resolve(ipcRenderer.invoke('internal-tab-view:reload-document', existing.id, nextDoc)).catch(() => undefined);
+        } catch { /* non-Electron context */ }
+      }
+    }
   }
   if (focus) {
     try {

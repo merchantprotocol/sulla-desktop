@@ -57,7 +57,6 @@ export class SystemAreaMirror {
       if (existing?.current_version_id && !existing.deleted_at && existing.manifest_hash === input.manifestHash) {
         return { id: existing.id, current_version_id: existing.current_version_id, unchanged: true };
       }
-      if (existing && !input.baseVersionId) throw new HttpError(428, 'An existing Files document requires the original base version');
       if (input.baseVersionId && (existing?.current_version_id !== input.baseVersionId || existing?.deleted_at))
         throw new HttpError(409, 'Files version changed while preparing the mirror');
       const inserted = await steps.insertVersion(client, existing ? { id: existing.id, current_version_id: existing.current_version_id } : undefined);

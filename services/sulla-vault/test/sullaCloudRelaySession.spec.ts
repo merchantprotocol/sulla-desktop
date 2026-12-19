@@ -13,7 +13,7 @@ import { SullaCloudRelaySession } from '../src/relays/SullaCloudRelaySession.js'
 import type { SullaCloudSocketFactory } from '../src/relays/RelayContracts.js';
 
 class SyntheticCloudSocket extends EventEmitter {
-  readyState = NodeWebSocket.OPEN;
+  readyState: number = NodeWebSocket.OPEN;
   bufferedAmount = 0;
 
   send(_data: string): void {}

@@ -36,21 +36,67 @@ export class SettingsUsageNormalizer implements UsageSourceNormalizer {
   }
 }
 export class MeterableUsageNormalizer implements UsageSourceNormalizer {
+  private static readonly providerAliases: Readonly<Record<string, string>> = Object.freeze({
+    'claude code': 'claude-code',
+    claudecode: 'claude-code',
+    'claude-code': 'claude-code',
+    'openai codex': 'codex',
+    codex: 'codex',
+    'google antigravity': 'antigravity',
+    antigravity: 'antigravity',
+    opencode: 'opencode',
+    'open code': 'opencode',
+    'cursor agent': 'cursor',
+    cursor: 'cursor',
+    grok: 'grok',
+    'grok (xai)': 'grok',
+    xai: 'grok',
+    openai: 'openai',
+    'openai api': 'openai',
+    anthropic: 'anthropic',
+    'anthropic api': 'anthropic',
+    google: 'google',
+    'google ai': 'google',
+    'google api': 'google',
+    kimi: 'kimi',
+    'kimi api': 'kimi',
+    nvidia: 'nvidia',
+    'nvidia api': 'nvidia',
+    alibaba: 'alibaba',
+    'alibaba api': 'alibaba',
+    cohere: 'cohere',
+    'cohere api': 'cohere',
+    deepseek: 'deepseek',
+    'deepseek api': 'deepseek',
+    arcee: 'arcee',
+    'arcee api': 'arcee',
+    custom: 'custom',
+    'custom api': 'custom',
+  });
+
   constructor(private readonly codec: UsageRecordCodec) {}
   supports(source: UsageSource): boolean {
     return source.kind === 'meterable';
   }
   async normalize(provider: UsageProviderDefinition, context: UsageSourceContext): Promise<NormalizedUsageRecord[]> {
     const source = provider.usageSource as Extract<UsageSource, { kind: 'meterable' }>;
+    const canonicalSourceId = this.canonicalProviderId(source.providerId);
     return context.meterable
-      .filter((record) => this.providerId(record) === source.providerId)
+      .filter((record) => this.providerId(record) === canonicalSourceId)
       .map((record) => this.convert(record, provider));
   }
+  canonicalProviderId(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    const normalized = trimmed.toLowerCase().replace(/\s+/g, ' ');
+    return MeterableUsageNormalizer.providerAliases[normalized] ?? normalized;
+  }
   providerId(record: MeterableUsageRow): string {
-    const metadata = record.metadata;
-    return typeof metadata.provider === 'string' && metadata.provider
+    const metadata = record.metadata ?? {};
+    const raw = typeof metadata.provider === 'string' && metadata.provider.trim()
       ? metadata.provider
       : record.source.replace(/^model:/, '');
+    return this.canonicalProviderId(raw);
   }
   convert(record: MeterableUsageRow, provider: UsageProviderDefinition): NormalizedUsageRecord {
     const metadata = record.metadata ?? {};

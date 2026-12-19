@@ -9,10 +9,10 @@
  * Main process owns the state; the renderer reads and writes it over IPC.
  */
 
-export type ModelClass = 'frontier' | 'standard' | 'fast' | 'coding' | 'local';
-export const MODEL_CLASSES: readonly ModelClass[] = ['frontier', 'standard', 'fast', 'coding', 'local'];
+export type ModelClass = 'frontier' | 'standard' | 'fast' | 'coding' | 'subconscious' | 'local';
+export const MODEL_CLASSES: readonly ModelClass[] = ['frontier', 'standard', 'fast', 'coding', 'subconscious', 'local'];
 
-/** One row of the Agents or Subconscious list: a provider used at one class. */
+/** Legacy row of the Agents or Subconscious list (retained for read-time migration). */
 export interface RoutingRow {
  provider: string; // provider id, e.g. 'claude-code', 'codex', 'anthropic', 'grok', 'ollama'
  class: ModelClass;
@@ -101,7 +101,7 @@ export interface ModelRoutingState extends EditableRoutingState {
 
 /** How an agent picks its model. Default is { mode: 'list' }. */
 export type AgentModelChoice =
- | { mode: 'list' } // walk the Agents list (Subconscious list for subconscious agents)
+  | { mode: 'list' } // walk the default role (Standard for agents, Subconscious for background tasks)
  | { mode: 'class'; class: ModelClass } // walk that class's model list across providers
  | { mode: 'pin'; provider: string; model: string; effort?: string }; // one exact model, no fallback
 

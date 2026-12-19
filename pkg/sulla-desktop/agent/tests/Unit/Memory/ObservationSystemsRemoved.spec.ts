@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 // Observation memory and identity observations are removed. The real tool registry, the real
 // pre-turn recall middleware and the real post-turn writer entry run here. Postgres is a recording
-// fake, the v7 subject-memory lookup and the v7 writer scheduler are the faked boundaries.
+// fake and the multi-domain recall port is the faked boundary.
 import '../../Support/TestHomeEnv';
 
 import { readFileSync } from 'node:fs';
@@ -14,10 +14,9 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as subconscious from '../../../middleware/SubconsciousMiddleware';
-import { v7MemoryScheduler } from '../../../memory/V7MemoryAgents';
 import { BaseNode } from '../../../nodes/BaseNode';
 import { toolRegistry } from '../../../tools/registry';
-import { MemorySyncV1 } from '../../../../main/cloud/memorySyncV1';
+import { MEMORY_CHAR_BUDGET, measureInjectedMemoryBlocks } from '../../../memory/MemoryBudget';
 
 import type { BaseThreadState, NodeResult } from '../../../nodes/Graph';
 
@@ -33,7 +32,7 @@ class RecordingPostgres {
   }
 }
 
-const f = vi.hoisted(() => ({ db: null as any, recallCalls: 0 }));
+const f = vi.hoisted(() => ({ db: null as any }));
 
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/agent/database/PostgresClient', () => ({
@@ -44,11 +43,7 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({
     queryWithResult: (sql: string) => f.db.queryWithResult(sql),
   },
 }));
-vi.mock('@pkg/agent/memory/V7SubjectMemory', () => ({
-  recallV7SubjectMemory: async() => { f.recallCalls++; return { text: BRAIN_PAGE, stats: { sections: { human: BRAIN_PAGE.length } } } },
-}));
 
-const BRAIN_PAGE = '## human.md\n- **DO** Keep the project moving.';
 const REMOVED_TOOLS = [
   'add_observational_memory', 'remove_observational_memory', 'search_observations', 'list_observations',
   'add_identity_observation', 'remove_identity_observation', 'search_identity_observations',
@@ -78,12 +73,11 @@ function completedTurn(): BaseThreadState {
 
 beforeEach(() => {
   f.db = new RecordingPostgres();
-  f.recallCalls = 0;
 });
 afterEach(() => { vi.restoreAllMocks() });
 
 describe('tool catalog after observation memory removal', () => {
-  it('registers none of the observation or identity-observation tools and still offers v7 memory tools', () => {
+  it('registers none of the observation or identity-observation tools and still offers the episodic memory tools', () => {
     // risk: an agent is still offered a tool that reads or writes a removed memory system
     const names = toolRegistry.getToolNames();
 
@@ -111,50 +105,82 @@ describe('tool catalog after observation memory removal', () => {
   });
 });
 
-describe('post-turn memory after observation memory removal', () => {
-  it('schedules only the v7 writer and writes neither observation table', () => {
-    // risk: a background writer keeps adding rows to a memory system the human removed
-    const submit = vi.spyOn(v7MemoryScheduler, 'submit').mockImplementation(() => undefined as any);
-
-    subconscious.runV7MemoryWriter(completedTurn(), { includeObservations: true });
-
-    expect(submit).toHaveBeenCalledTimes(1);
-    expect(submit.mock.calls[0][0]).toBe('observation-removal-turn');
-    expect(f.db.statements).toEqual([]);
-    expect(Object.keys(subconscious).filter(name => /observation/i.test(name) && name !== 'runSubconsciousMiddleware')).toEqual([]);
-  });
-});
-
-describe('cloud memory sync after observation memory removal', () => {
-  it('ignores pulled records and tombstones for both retained legacy tables', async() => {
-    // risk: a background sync path keeps writing or archiving rows in the removed systems
-    const sync = MemorySyncV1 as any;
-
-    await sync.apply({ table: 'observations', id: 'observations:old', generation: 1, value: { id: 'old' } });
-    await sync.apply({ table: 'identity_observations', id: 'identity_observations:old', generation: 1, value: { id: 'old' } });
-    await sync.tombstone('observations:old');
-    await sync.tombstone('identity_observations:old');
-
-    expect(f.db.observationStatements()).toEqual([]);
-    expect(f.db.statements).toEqual([]);
-  });
-});
-
 describe('memory recall after identity observation removal', () => {
-  it('recalls v7 subject memory into brain_memory without reading any observation table', async() => {
-    // risk: recall breaks, or silently keeps reading identity observations into the prompt
+  const rendered = '<memory domain="projects" id="synthetic-row"><statement>Synthetic release decision.</statement></memory>';
+  const ready = (text = rendered) => vi.fn(async (_query: string, renderedBudget: number) => ({
+    status: 'ready', memoryEvidence: [{ domain: 'projects' }], conversationEvidence: [],
+    rendered: text, renderedCharacters: text.length, renderedBudget, windowedDomains: [],
+  }) as any);
+  const voiceState = (text: string): BaseThreadState => {
     const state = completedTurn();
-    state.messages = [{ role: 'user', content: 'What did we decide about updates?' }] as any;
+    state.messages = [{ role: 'user', content: text }] as any;
     (state.metadata as any).agentId = 'conversationalist';
     (state.metadata as any).inputSource = 'voice';
+    return state;
+  };
 
-    await subconscious.runSubconsciousMiddleware(state, { includeObservations: true });
+  // Story: A chat turn gets recalled memory from the eight-domain store injected as <brain_memory>
+  // Asked: 2026-12-16 · Source: ACCEPTANCE-v7-code-removal.md story 1 (also stale memoryEngine='v7' must not matter)
+  // Catches: recall not running after v7 removal, or touching a removed legacy observation table
+  it('injects multi-domain recall into <brain_memory> without reading a removed legacy table', async() => {
+    const state = voiceState('What did we decide about updates?');
+    const retrieve = ready();
+
+    await subconscious.runSubconsciousMiddleware(state, {
+      includeObservations: true,
+      multiDomainMemoryRecall: { retrieve },
+      filesMemoryIndex: { readIndex: async () => null },
+    });
     const metadata = state.metadata as any;
 
-    expect(f.recallCalls).toBe(1);
-    expect(metadata.brainMemoryContext).toBe(BRAIN_PAGE);
+    expect(retrieve).toHaveBeenCalledWith(expect.stringContaining('What did we decide about updates?'), expect.any(Number), undefined);
+    expect(metadata.brainMemoryContext).toBe(`<multi_domain_memory>\n${ rendered }\n</multi_domain_memory>`);
+    expect(metadata.multiDomainMemoryStats).toMatchObject({ status: 'ready', evidenceCount: 1 });
     expect(Object.keys(metadata).filter(key => /observation|humanIdentity/i.test(key))).toEqual([]);
     expect(f.db.observationStatements()).toEqual([]);
-    expect(new ContextProbe().injected(state)).toBe(`<brain_memory>\n${ BRAIN_PAGE }\n</brain_memory>`);
+    expect(new ContextProbe().injected(state)).toBe(`<brain_memory>\n<multi_domain_memory>\n${ rendered }\n</multi_domain_memory>\n</brain_memory>`);
+  });
+
+  // Story: Recalled memory never overflows the shared injection budget
+  // Asked: 2026-12-16 · Source: ACCEPTANCE-v7-code-removal.md story 1
+  // Catches: a maximum-sized recall result exceeding the budget now that no legacy page shares it
+  it('reserves the wrapper so a full multi-domain result still fits the budget', async() => {
+    const state = voiceState('Show the synthetic project decision.');
+    const retrieve = vi.fn(async (_query: string, renderedBudget: number) => {
+      const text = 'x'.repeat(renderedBudget);
+      return { status: 'ready', memoryEvidence: [{ domain: 'projects' }], conversationEvidence: [],
+        rendered: text, renderedCharacters: text.length, renderedBudget, windowedDomains: [] } as any;
+    });
+
+    await subconscious.runSubconsciousMiddleware(state, {
+      includeObservations: true,
+      multiDomainMemoryRecall: { retrieve },
+      filesMemoryIndex: { readIndex: async () => null },
+    });
+
+    const wrapperCharacters = '<multi_domain_memory>\n'.length + '\n</multi_domain_memory>'.length;
+    const brainWrapperCharacters = measureInjectedMemoryBlocks('x') - 1;
+    const expectedRenderedBudget = MEMORY_CHAR_BUDGET - wrapperCharacters - brainWrapperCharacters;
+    expect(retrieve.mock.calls[0][1]).toBe(expectedRenderedBudget);
+    expect(measureInjectedMemoryBlocks(String((state.metadata as any).brainMemoryContext))).toBe(MEMORY_CHAR_BUDGET);
+    expect(new ContextProbe().injected(state)).toContain('x'.repeat(expectedRenderedBudget));
+  });
+
+  // Story: A failing memory lookup never blocks the chat turn
+  // Asked: 2026-12-16 · Source: ACCEPTANCE-v7-code-removal.md story 1 (chats don't wait on memory)
+  // Catches: a thrown recall error rejecting the middleware or injecting partial memory
+  it('continues the turn with no memory when recall throws', async() => {
+    const state = voiceState('Anything about updates?');
+    const retrieve = vi.fn(async () => { throw new Error('recall down') });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await subconscious.runSubconsciousMiddleware(state, {
+      includeObservations: true,
+      multiDomainMemoryRecall: { retrieve } as any,
+      filesMemoryIndex: { readIndex: async () => null },
+    });
+
+    expect((state.metadata as any).brainMemoryContext).toBe('');
+    expect((state.metadata as any).multiDomainMemoryStats).toMatchObject({ status: 'unavailable' });
   });
 });

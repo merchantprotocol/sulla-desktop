@@ -7,6 +7,8 @@ import { AgentInboxRenderer } from './AgentInboxRenderer';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
 import { LegacyRemoteA2aInboxTargetNormalizer } from './LegacyRemoteA2aInboxTargetNormalizer';
 import { type A2aInboundEnvelope, type RemoteA2aSkipNotice, type RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
+import { ConsumedInputRegistry } from './ConsumedInputRegistry';
+import { InputAcknowledgementRetrier } from './InputAcknowledgementRetrier';
 
 export type AgentMessageKind = 'human' | 'decision' | 'parent' | 'child' | 'peer' | 'contract' | 'blocker' | 'org';
 export type AgentInboxDeliveryReceipt = 'accepted' | 'deferred' | 'failed';
@@ -41,9 +43,19 @@ export interface AgentMessageEnvelope {
 export interface AgentInboxTarget { channel: string; threadId?: string; agentId?: string; jobId?: string; label?: string }
 export interface AgentInboxEntry { envelope: AgentMessageEnvelope; target: AgentInboxTarget; queuedAtMs?: number }
 export interface AgentInboxClaim { owner: string; target: AgentInboxTarget; entries: AgentInboxEntry[] }
+export interface AgentInboxClaimOptions {
+  /** Message IDs already deferred in this flush/wake pass so claim skips past them. */
+  excludeMessageIds?: readonly string[];
+  /** Restrict claim to parent lifecycle notices (`ids->>'parentLifecycleNotice' = 'true'`). */
+  lifecycleOnly?: boolean;
+  /** Restrict claim to rows whose kind is not in this list (e.g. ['human', 'decision']). */
+  excludeKinds?: readonly AgentMessageKind[];
+}
 export interface AgentInboxRepository {
+  /** Shared with the inbox service so consumed-but-unacked IDs are never woken again. */
+  readonly consumedInputRegistry?: ConsumedInputRegistry;
   enqueue(entry: AgentInboxEntry): Promise<boolean>;
-  claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim>;
+  claim(target: AgentInboxTarget, owner: string, options?: AgentInboxClaimOptions): Promise<AgentInboxClaim>;
   renew(claim: AgentInboxClaim): Promise<void>;
   acknowledge(claim: AgentInboxClaim): Promise<void>;
   acknowledgeIds(target: AgentInboxTarget, messageIds: string[]): Promise<void>;
@@ -51,6 +63,8 @@ export interface AgentInboxRepository {
   pendingTargets(): Promise<AgentInboxTarget[]>;
   /** Unread lifecycle rows only; used on system resume without replaying unrelated messages. */
   pendingLifecycleTargets?(): Promise<AgentInboxTarget[]>;
+  /** Check whether any unleased, undelivered row matching options remains for this target. */
+  hasPending?(target: AgentInboxTarget, options?: AgentInboxClaimOptions): Promise<boolean>;
   retargetClaimEntries?(claim: AgentInboxClaim, entries: AgentInboxEntry[]): Promise<void>;
 }
 export interface AgentInboxDeliveryPolicy {
@@ -69,6 +83,8 @@ class ImmediateAgentInboxScheduler implements AgentInboxScheduler {
 /** Durable, leased, deduplicated mailbox. It never interrupts an active receiver. */
 export class AgentInbox {
   private readonly renderer = new AgentInboxRenderer();
+  private readonly consumedInputs: ConsumedInputRegistry;
+  private readonly acknowledgementRetrier: InputAcknowledgementRetrier;
   constructor(
     private readonly repository: AgentInboxRepository,
     private readonly delivery: AgentInboxDeliveryPolicy,
@@ -77,7 +93,12 @@ export class AgentInbox {
     private readonly leaseRenewIntervalMs = 30_000,
     private readonly scheduler: AgentInboxScheduler = new ImmediateAgentInboxScheduler(),
     private readonly legacyRemoteA2aTargetNormalizer = new LegacyRemoteA2aInboxTargetNormalizer(),
-  ) {}
+    consumedInputRegistry?: ConsumedInputRegistry,
+    acknowledgementRetrier?: InputAcknowledgementRetrier,
+  ) {
+    this.consumedInputs = consumedInputRegistry ?? repository.consumedInputRegistry ?? new ConsumedInputRegistry();
+    this.acknowledgementRetrier = acknowledgementRetrier ?? new InputAcknowledgementRetrier();
+  }
 
   async receive(entry: AgentInboxEntry, options: AgentInboxReceiveOptions = {}): Promise<'duplicate' | 'queued' | 'delivered'> {
     const queuedEntry = entry.queuedAtMs === undefined ? { ...entry, queuedAtMs: Date.now() } : entry;
@@ -110,6 +131,8 @@ export class AgentInbox {
     if (!entries.length) return 'queued';
     const target = entries[0].target;
     if (entries.some(entry => !this.isSameTarget(entry.target, target))) throw new Error('A queued inbox batch must target one receiver.');
+    entries = await this.excludeConsumedEntries(target, entries);
+    if (!entries.length) return 'delivered';
     const hasParentLifecycleNotice = entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
     if (!await this.canWake(target, entries)) return 'queued';
     if (this.delivery.isRunning(target)) {
@@ -132,43 +155,85 @@ export class AgentInbox {
   /** Steer pending system messages into an already-running receiver after a parked parent resumes. */
   async wakePending(target: AgentInboxTarget, options: { lifecycleOnly?: boolean } = {}): Promise<number> {
     if (!this.delivery.isRunning(target)) return this.flush(target, true, options);
-    const claim = await this.repository.claim(target, randomUUID());
-    if (!claim.entries.length) return 0;
-    const wakeEntries: AgentInboxEntry[] = [];
-    const deferredEntries: AgentInboxEntry[] = [];
-    try {
-      for (const entry of claim.entries) {
-        if ((options.lifecycleOnly && entry.envelope.ids.parentLifecycleNotice !== true)
-          || entry.envelope.kind === 'human' || entry.envelope.kind === 'decision' || !target.threadId
-          || !await this.canWake(entry.target, [entry])) deferredEntries.push(entry);
-        else wakeEntries.push(entry);
+    if (!target.threadId) return 0;
+    const deferredMessageIds = new Set<string>();
+    const baseClaimOptions = {
+      ...(options.lifecycleOnly ? { lifecycleOnly: true } : {}),
+      excludeKinds: ['human', 'decision'] as const,
+    };
+    while (true) {
+      let claim = await this.claimWithOptions(target, this.buildClaimOptions(baseClaimOptions, deferredMessageIds));
+      if (!claim.entries.length) return 0;
+
+      const alreadyDeferred = claim.entries.filter(entry => deferredMessageIds.has(entry.envelope.ids.messageId));
+      if (alreadyDeferred.length) {
+        await this.repository.release({ ...claim, entries: alreadyDeferred });
+        const remaining = claim.entries.filter(entry => !deferredMessageIds.has(entry.envelope.ids.messageId));
+        if (!remaining.length) return 0;
+        claim = { ...claim, entries: remaining };
       }
-      if (deferredEntries.length) await this.repository.release({ ...claim, entries: deferredEntries });
-      if (!wakeEntries.length || !await this.canWake(target, wakeEntries)) {
-        if (wakeEntries.length) await this.repository.release({ ...claim, entries: wakeEntries });
+
+      const excludedConsumed = await this.excludeConsumedClaimEntries(claim);
+      claim = excludedConsumed.claim;
+      if (!claim.entries.length) {
+        if (this.recordDeferredIds(deferredMessageIds, excludedConsumed.consumedIds)) continue;
         return 0;
       }
-      const wakeClaim = { ...claim, entries: wakeEntries };
-      const receipt = await this.delivery.wake(target, this.render(wakeEntries), wakeEntries, { runGuardReserved: false });
-      if (receipt === 'accepted') {
-        await this.repository.acknowledge(wakeClaim);
-        return wakeEntries.length;
+
+      const wakeEntries: AgentInboxEntry[] = [];
+      const deferredEntries: AgentInboxEntry[] = [];
+      try {
+        for (const entry of claim.entries) {
+          if ((options.lifecycleOnly && entry.envelope.ids.parentLifecycleNotice !== true)
+            || entry.envelope.kind === 'human' || entry.envelope.kind === 'decision'
+            || !await this.canWake(entry.target, [entry])) deferredEntries.push(entry);
+          else wakeEntries.push(entry);
+        }
+        let learnedNewDeferral = false;
+        if (deferredEntries.length) {
+          await this.repository.release({ ...claim, entries: deferredEntries });
+          learnedNewDeferral = this.recordDeferredEntries(deferredMessageIds, deferredEntries) || learnedNewDeferral;
+        }
+        if (!wakeEntries.length || !await this.canWake(target, wakeEntries)) {
+          if (wakeEntries.length) {
+            await this.repository.release({ ...claim, entries: wakeEntries });
+            if (this.recordBoundaryDeferral(deferredMessageIds, wakeEntries, learnedNewDeferral)) continue;
+            return 0;
+          }
+          if (learnedNewDeferral) continue;
+          return 0;
+        }
+        const wakeClaim = { ...claim, entries: wakeEntries };
+        const receipt = await this.delivery.wake(target, this.render(wakeEntries), wakeEntries, { runGuardReserved: false });
+        if (receipt === 'accepted') {
+          if (!await this.acknowledgeClaim(wakeClaim)) return wakeEntries.length;
+          return wakeEntries.length;
+        }
+        if (receipt === 'failed') throw new Error('Agent inbox delivery failed while waking a resumed receiver.');
+        await this.repository.release(wakeClaim);
+        return 0;
+      } catch (error) {
+        // Include every row in the original lease; any subset already released
+        // or acknowledged is unaffected by this idempotent cleanup.
+        await this.repository.release(claim);
+        throw error;
       }
-      if (receipt === 'failed') throw new Error('Agent inbox delivery failed while waking a resumed receiver.');
-      await this.repository.release(wakeClaim);
-      return 0;
-    } catch (error) {
-      // Include every row in the original lease; any subset already released
-      // or acknowledged is unaffected by this idempotent cleanup.
-      await this.repository.release(claim);
-      throw error;
     }
   }
 
   /** Acknowledge only IDs whose active-run steer reached a provider boundary. */
+  isConsumed(messageId: string): Promise<boolean> { return this.consumedInputs.isConsumed(messageId); }
+
   async acknowledgeEntries(target: AgentInboxTarget, messageIds: string[]): Promise<void> {
     const uniqueIds = [...new Set(messageIds.filter(Boolean))];
-    if (uniqueIds.length) await this.repository.acknowledgeIds(target, uniqueIds);
+    if (!uniqueIds.length) return;
+    this.consumedInputs.recordConsumed(uniqueIds);
+    // This method is used from an active-run acknowledgement callback, whose
+    // caller owns the bounded retry loop. Keep this to one idempotent source
+    // write so nested retries cannot multiply the configured backoff.
+    await this.consumedInputs.persistConsumed(uniqueIds);
+    await this.repository.acknowledgeIds(target, uniqueIds);
+    await this.consumedInputs.recordAcknowledged(uniqueIds).catch(() => undefined);
   }
 
   /** Claims across processes and rechecks after each accepted turn so late arrivals cannot strand. */
@@ -179,21 +244,44 @@ export class AgentInbox {
     const reservation = this.runGuard.tryReserve(target);
     if (!reservation) return 0;
     let delivered = 0;
+    let deliveredTurns = 0;
     let hitCap = false;
+    const deferredMessageIds = new Set<string>();
     const deferredTargets: AgentInboxTarget[] = [];
     try {
-      for (let turn = 0; turn < this.maxDrainTurns; turn++) {
-        let claim = await this.repository.claim(target, randomUUID());
+      while (deliveredTurns < this.maxDrainTurns) {
+        let claim = await this.claimWithOptions(target, this.buildClaimOptions(options, deferredMessageIds));
         if (!claim.entries.length) break;
-        let deferredLifecycle = false;
+
+        // Guard against repositories that ignore optional excludeMessageIds:
+        // release already-deferred rows immediately so we never re-check or spin.
+        const alreadyDeferred = claim.entries.filter(entry => deferredMessageIds.has(entry.envelope.ids.messageId));
+        if (alreadyDeferred.length) {
+          await this.repository.release({ ...claim, entries: alreadyDeferred });
+          const remaining = claim.entries.filter(entry => !deferredMessageIds.has(entry.envelope.ids.messageId));
+          if (!remaining.length) break;
+          claim = { ...claim, entries: remaining };
+        }
+
+        const excludedConsumed = await this.excludeConsumedClaimEntries(claim);
+        claim = excludedConsumed.claim;
+        if (!claim.entries.length) {
+          if (this.recordDeferredIds(deferredMessageIds, excludedConsumed.consumedIds)) continue;
+          break;
+        }
+
+        let learnedNewDeferral = false;
         if (options.lifecycleOnly) {
           const lifecycleEntries = claim.entries.filter(entry => entry.envelope.ids.parentLifecycleNotice === true);
           const unrelatedEntries = claim.entries.filter(entry => entry.envelope.ids.parentLifecycleNotice !== true);
           if (unrelatedEntries.length) {
             await this.repository.release({ ...claim, entries: unrelatedEntries });
-            deferredLifecycle = true;
+            learnedNewDeferral = this.recordDeferredEntries(deferredMessageIds, unrelatedEntries) || learnedNewDeferral;
           }
-          if (!lifecycleEntries.length) break;
+          if (!lifecycleEntries.length) {
+            if (learnedNewDeferral) continue;
+            break;
+          }
           claim = { ...claim, entries: lifecycleEntries };
         }
         if (this.delivery.canWake) {
@@ -207,14 +295,23 @@ export class AgentInbox {
             }
             if (deferred.length) {
               await this.repository.release({ ...claim, entries: deferred });
-              deferredLifecycle = true;
+              learnedNewDeferral = this.recordDeferredEntries(deferredMessageIds, deferred) || learnedNewDeferral;
             }
-            if (!allowed.length) break;
-            if (deferredLifecycle) claim = { ...claim, entries: allowed };
+            if (!allowed.length) {
+              if (learnedNewDeferral) continue;
+              break;
+            }
+            if (deferred.length) claim = { ...claim, entries: allowed };
           } catch (error) {
             await this.repository.release(fullClaim);
             throw error;
           }
+        }
+        const postCanWakeConsumed = await this.excludeConsumedClaimEntries(claim);
+        claim = postCanWakeConsumed.claim;
+        if (!claim.entries.length) {
+          if (this.recordDeferredIds(deferredMessageIds, postCanWakeConsumed.consumedIds)) continue;
+          break;
         }
         const preparedEntries = claim.entries.map(entry => {
           const normalizedTarget = this.legacyRemoteA2aTargetNormalizer.normalize(entry.target, entry);
@@ -222,6 +319,8 @@ export class AgentInbox {
         });
         const retargetedEntries = preparedEntries.filter((entry, index) => entry !== claim.entries[index]);
         let receipt: AgentInboxDeliveryReceipt = 'failed';
+        let deferredAtBoundary = false;
+        let boundaryShouldContinue = false;
         let renewalFailure: unknown;
         let renewal = Promise.resolve();
         const renew = () => {
@@ -241,7 +340,11 @@ export class AgentInbox {
               if (receipt !== 'accepted') break;
               // Ack by this claim's lease, not receiver columns: NULL-thread rows
               // carry the claim's thread in memory and would never match.
-              await this.repository.acknowledge({ ...claim, entries: group.entries });
+              const acknowledged = await this.acknowledgeClaim({ ...claim, entries: group.entries });
+              if (!acknowledged) {
+                receipt = 'failed';
+                break;
+              }
             }
           } else {
             // Close the status-check-to-wake gap after the inbox claim and any
@@ -250,17 +353,25 @@ export class AgentInbox {
               clearInterval(renewalTimer);
               await renewal;
               await this.repository.release(claim);
-              break;
+              boundaryShouldContinue = this.recordBoundaryDeferral(deferredMessageIds, claim.entries, learnedNewDeferral);
+              deferredAtBoundary = true;
+            } else {
+              receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
             }
-            receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
           }
           clearInterval(renewalTimer);
           await renewal;
           if (renewalFailure) throw renewalFailure;
+          if (deferredAtBoundary) {
+            if (boundaryShouldContinue) continue;
+            break;
+          }
           if (receipt === 'accepted') {
-            await this.repository.acknowledge(claim);
+            const acknowledged = await this.acknowledgeClaim(claim);
             delivered += claim.entries.length;
-            hitCap = turn + 1 === this.maxDrainTurns;
+            deliveredTurns++;
+            hitCap = acknowledged && deliveredTurns === this.maxDrainTurns;
+            if (!acknowledged) break;
           } else {
             await this.repository.release(claim);
             if (receipt === 'failed' && throwOnFailedDelivery) throw new Error('Agent inbox delivery failed while flushing a queued receiver.');
@@ -272,7 +383,6 @@ export class AgentInbox {
           throw error;
         }
         if (receipt !== 'accepted') break;
-        if (deferredLifecycle) break;
       }
       return delivered;
     } finally {
@@ -282,8 +392,11 @@ export class AgentInbox {
       for (const deferred of deferredTargets) this.scheduler.schedule(() => { void this.flush(deferred).catch(() => undefined); });
       if (hitCap) {
         try {
-          const pendingTargets = await this.repository.pendingTargets();
-          if (pendingTargets.some(pending => this.isSameTarget(pending, target))) {
+          const claimOptions = this.buildClaimOptions(options, deferredMessageIds);
+          const hasMore = this.repository.hasPending
+            ? await this.repository.hasPending(target, claimOptions)
+            : (await this.repository.pendingTargets()).some(pending => this.isSameTarget(pending, target));
+          if (hasMore) {
             this.scheduler.schedule(() => { void this.flush(target, false, options); });
           }
         } catch {
@@ -291,6 +404,98 @@ export class AgentInbox {
         }
       }
     }
+  }
+
+  private async excludeConsumedEntries(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<AgentInboxEntry[]> {
+    const inputIds = [...new Set(entries.map(entry => entry.envelope.ids.messageId))];
+    const consumedIds = new Set(await this.consumedInputs.findConsumed(inputIds));
+    if (!consumedIds.size) return entries;
+    const ids = [...consumedIds];
+    const acknowledged = await this.acknowledgementRetrier.acknowledge(ids, async() => {
+      await this.consumedInputs.persistConsumed(ids);
+      await this.repository.acknowledgeIds(target, ids);
+    });
+    if (acknowledged) await this.consumedInputs.recordAcknowledged(ids).catch(() => undefined);
+    return entries.filter(entry => !consumedIds.has(entry.envelope.ids.messageId));
+  }
+
+  private claimWithOptions(target: AgentInboxTarget, claimOptions?: AgentInboxClaimOptions): Promise<AgentInboxClaim> {
+    return claimOptions
+      ? this.repository.claim(target, randomUUID(), claimOptions)
+      : this.repository.claim(target, randomUUID());
+  }
+
+  private buildClaimOptions(
+    options: { lifecycleOnly?: boolean; excludeKinds?: readonly AgentMessageKind[] },
+    deferredMessageIds: ReadonlySet<string>,
+  ): AgentInboxClaimOptions | undefined {
+    const excludeMessageIds = deferredMessageIds.size ? [...deferredMessageIds] : undefined;
+    const lifecycleOnly = options.lifecycleOnly === true ? true : undefined;
+    const excludeKinds = options.excludeKinds?.length ? options.excludeKinds : undefined;
+    if (!excludeMessageIds && !lifecycleOnly && !excludeKinds) return undefined;
+    return {
+      ...(excludeMessageIds ? { excludeMessageIds } : {}),
+      ...(lifecycleOnly ? { lifecycleOnly } : {}),
+      ...(excludeKinds ? { excludeKinds } : {}),
+    };
+  }
+
+  private recordBoundaryDeferral(
+    deferredMessageIds: Set<string>,
+    entries: readonly AgentInboxEntry[],
+    learnedNewDeferral: boolean,
+  ): boolean {
+    const lifecycleEntries = entries.filter(entry => entry.envelope.ids.parentLifecycleNotice === true);
+    if (lifecycleEntries.length) return this.recordDeferredEntries(deferredMessageIds, lifecycleEntries) || learnedNewDeferral;
+    if (entries.some(entry => entry.envelope.kind === 'org')) return false;
+    return this.recordDeferredEntries(deferredMessageIds, entries) || learnedNewDeferral;
+  }
+
+  private recordDeferredEntries(deferredMessageIds: Set<string>, entries: readonly AgentInboxEntry[]): boolean {
+    return this.recordDeferredIds(deferredMessageIds, entries.map(entry => entry.envelope.ids.messageId));
+  }
+
+  private recordDeferredIds(deferredMessageIds: Set<string>, messageIds: readonly string[]): boolean {
+    let added = false;
+    for (const id of messageIds) {
+      if (id && !deferredMessageIds.has(id)) {
+        deferredMessageIds.add(id);
+        added = true;
+      }
+    }
+    return added;
+  }
+
+  private async excludeConsumedClaimEntries(claim: AgentInboxClaim): Promise<{ claim: AgentInboxClaim; consumedIds: string[] }> {
+    const inputIds = [...new Set(claim.entries.map(entry => entry.envelope.ids.messageId))];
+    const consumedIds = new Set(await this.consumedInputs.findConsumed(inputIds));
+    if (!consumedIds.size) return { claim, consumedIds: [] };
+    const consumedEntries = claim.entries.filter(entry => consumedIds.has(entry.envelope.ids.messageId));
+    const ids = [...consumedIds];
+    const consumedClaim = { ...claim, entries: consumedEntries };
+    const acknowledged = await this.acknowledgementRetrier.acknowledge(ids, async() => {
+      await this.consumedInputs.persistConsumed(ids);
+      await this.repository.acknowledge(consumedClaim);
+    });
+    if (acknowledged) await this.consumedInputs.recordAcknowledged(ids).catch(() => undefined);
+    else await this.repository.release(consumedClaim).catch(() => undefined);
+    return {
+      claim: { ...claim, entries: claim.entries.filter(entry => !consumedIds.has(entry.envelope.ids.messageId)) },
+      consumedIds: ids,
+    };
+  }
+
+  private async acknowledgeClaim(claim: AgentInboxClaim): Promise<boolean> {
+    const inputIds = [...new Set(claim.entries.map(entry => entry.envelope.ids.messageId).filter(Boolean))];
+    if (!inputIds.length) return true;
+    this.consumedInputs.recordConsumed(inputIds);
+    const acknowledged = await this.acknowledgementRetrier.acknowledge(inputIds, async() => {
+      await this.consumedInputs.persistConsumed(inputIds);
+      await this.repository.acknowledge(claim);
+    });
+    if (acknowledged) await this.consumedInputs.recordAcknowledged(inputIds).catch(() => undefined);
+    else await this.repository.release(claim).catch(() => undefined);
+    return acknowledged;
   }
 
   /**

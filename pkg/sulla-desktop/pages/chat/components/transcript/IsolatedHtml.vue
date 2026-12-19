@@ -40,12 +40,14 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import DOMPurify from 'dompurify';
 import { ChatLinkTargetPolicy } from '../../messages/ChatLinkTargetPolicy';
+import { CopyableCodeBlockEnhancer } from './CopyableCodeBlockEnhancer';
 import { ShortCellMarker } from './ShortCellMarker';
 
 const props = defineProps<{ html: string }>();
 
 const hostEl = ref<HTMLDivElement | null>(null);
 const shortCellMarker = new ShortCellMarker();
+const codeBlockEnhancer = new CopyableCodeBlockEnhancer();
 const chatLinkTargetPolicy = new ChatLinkTargetPolicy();
 let shadow: ShadowRoot | null = null;
 let themeObserver: MutationObserver | null = null;
@@ -88,10 +90,23 @@ const BASE_STYLES = `
   ol { list-style-type: decimal; padding-inline-start: 1.5em; }
   ul { list-style-type: disc; padding-inline-start: 1.5em; }
   li { display: list-item; }
-  table { max-width: 100%; border-collapse: collapse; table-layout: auto; }
-  :is(th, td) { min-width: 0; vertical-align: top; word-break: normal; overflow-wrap: break-word; }
+  table { width: 100%; max-width: 100%; border-collapse: collapse; table-layout: auto; font-size: 13.5px; line-height: 1.5; text-align: left; }
+  :is(th, td) { min-width: 0; padding: 9px 12px; vertical-align: top; text-align: left; border-bottom: 1px solid var(--border); word-break: normal; overflow-wrap: break-word; }
+  thead th { font-size: 12px; font-weight: 600; background: var(--surface-1); border-bottom: 1px solid var(--border-default); white-space: nowrap; }
+  tbody tr:last-child :is(th, td) { border-bottom: 0; }
   .short-value-cell { white-space: nowrap; }
   :is(th[align="right"], td[align="right"]) { white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+  .sulla-code-block { margin: 12px 0 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); overflow: hidden; }
+  .sulla-code-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 34px; padding: 4px 10px 4px 14px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
+  .sulla-code-lang { font: 500 11.5px/1.2 var(--font-mono); color: color-mix(in srgb, var(--text) 62%, var(--surface-1)); text-transform: lowercase; }
+  .sulla-code-copy { appearance: none; display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-1); color: var(--text); font: 500 12px/1.2 var(--font-body); cursor: pointer; flex: 0 0 auto; }
+  .sulla-code-copy:hover { background: color-mix(in srgb, var(--accent, #4fc3f7) 12%, var(--surface-1)); border-color: var(--border-strong, var(--border)); }
+  .sulla-code-copy:focus-visible { outline: 2px solid var(--accent, #4fc3f7); outline-offset: 2px; }
+  .sulla-code-copy[data-copied="true"] { color: var(--success); border-color: color-mix(in srgb, var(--success) 40%, transparent); background: color-mix(in srgb, var(--success) 10%, var(--surface-1)); }
+  .sulla-code-block > pre { margin: 0; padding: 12px 14px; border: 0; border-radius: 0; background: transparent; color: var(--text); overflow-x: auto; font: 12px/1.7 var(--font-mono); }
+  .sulla-cmd-block { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0 14px; padding: 8px 10px 8px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); }
+  .sulla-cmd-block > p { margin: 0; min-width: 0; overflow-x: auto; }
+  .sulla-cmd-block > p > code { padding: 0; border: 0; background: transparent; color: var(--text); white-space: pre; }
 `;
 
 // Collected once per session — adopting the main document's sheets
@@ -186,12 +201,18 @@ function render(html: string): void {
   lastMarkup = markup;
   shadow.innerHTML = markup;
   shortCellMarker.mark(shadow);
+  codeBlockEnhancer.enhance(shadow);
   syncTheme();
+}
+
+function onShadowClick(event: Event): void {
+  codeBlockEnhancer.handleClick(event);
 }
 
 onMounted(() => {
   if (!hostEl.value) return;
   shadow = hostEl.value.attachShadow({ mode: 'open' });
+  shadow.addEventListener('click', onShadowClick);
   // Adopt all app stylesheets + our base layer. adoptedStyleSheets
   // is shared by reference, so N bubbles = 1 copy in memory.
   shadow.adoptedStyleSheets = [...collectDocumentSheets(), getBaseSheet()];
@@ -203,6 +224,8 @@ onMounted(() => {
 watch(() => props.html, (v) => render(v));
 
 onBeforeUnmount(() => {
+  shadow?.removeEventListener('click', onShadowClick);
+  codeBlockEnhancer.dispose();
   themeObserver?.disconnect();
   themeObserver = null;
   shadow = null;

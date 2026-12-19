@@ -21,20 +21,25 @@
  * loops the graph once more instead of ending the run on top of it.
  */
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
+import { CompletionKey } from '../app/Services/CompletionKey';
 import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
 import { ParentInputWaitRecorder, type ParentInputWaitBoundary, type ParentInputWaitRecord } from '../services/ParentInputWaitRecorder';
+import { parentInputWaitRecorderProvider } from '../services/ParentInputWaitRecorderProvider';
 
 /** Return true when the listener took ownership of delivering the steer. */
 export type SteerListener = (message: ChatMessage) => boolean;
 
 const listeners = new WeakMap<object, Set<SteerListener>>();
 const STEER_CONSUMED_CALLBACK = Symbol('steer-consumed-callback');
+const STEER_DELIVERED_CALLBACK = Symbol('steer-delivered-callback');
 const PARENT_INPUT_WAIT_RECORDER = Symbol('parent-input-wait-recorder');
 const STEER_CONSUMED_PROMISE = Symbol('steer-consumed-promise');
 
 export interface SteerInjectionOptions {
   /** Runtime-only callback; it is deliberately non-enumerable and never persisted with thread state. */
   onConsumed?: (message: ChatMessage, boundary: ParentInputWaitBoundary) => Promise<void> | void;
+  /** Runtime-only observer fired when steerPending flips true -> false. */
+  onDelivered?: (message: ChatMessage, boundary: ParentInputWaitBoundary) => void;
   /** Injected with the steer so the same recorder owns both defer and delivery events. */
   recorder?: ParentInputWaitRecorder;
 }
@@ -61,27 +66,41 @@ export function markSteerDelivered(message: ChatMessage, boundary: ParentInputWa
     meta.steerPending = false;
     meta.steerDeliveredAt = Date.now();
     const deliveredBoundary = meta.parentInputWaitBoundary === 'followup' ? 'followup' : boundary;
+    const onDelivered = (message as any)[STEER_DELIVERED_CALLBACK] as SteerInjectionOptions['onDelivered'] | undefined;
+    if (onDelivered) {
+      try { onDelivered(message, deliveredBoundary) } catch { /* observer cannot break delivery */ }
+    }
     const waits = Array.isArray(meta.parentInputWait) ? meta.parentInputWait as ParentInputWaitRecord[] : [];
     if (waits.length) {
-      const recorder = ((message as any)[PARENT_INPUT_WAIT_RECORDER] as ParentInputWaitRecorder | undefined) ?? new ParentInputWaitRecorder();
-      for (const wait of waits) recorder.delivered(wait, deliveredBoundary, meta.steerDeliveredAt);
+      const recorder = ((message as any)[PARENT_INPUT_WAIT_RECORDER] as ParentInputWaitRecorder | undefined) ?? parentInputWaitRecorderProvider.get();
+      for (const wait of waits) recorder.consumed(wait, deliveredBoundary, meta.steerDeliveredAt);
       const onConsumed = (message as any)[STEER_CONSUMED_CALLBACK] as SteerInjectionOptions['onConsumed'] | undefined;
       delete (message as any)[STEER_CONSUMED_CALLBACK];
       delete (message as any)[PARENT_INPUT_WAIT_RECORDER];
-      if (onConsumed) {
-        const settled = Promise.resolve().then(() => onConsumed(message, deliveredBoundary)).catch(error => {
-          console.warn('[steerChannel] parent input acknowledgement failed:', error?.name ?? 'unknown');
-        });
-        Object.defineProperty(message, STEER_CONSUMED_PROMISE, { value: settled, configurable: true });
-      }
+      // A callbackless completion wait is durable only if its completion payload survived the snapshot.
+      const completionEntries = Array.isArray(meta.completionEntries) ? meta.completionEntries : [];
+      const inputIds = waits.filter(wait => onConsumed || wait.kind !== 'completion'
+        || completionEntries.some((entry: any) => CompletionKey.of(entry) === wait.inputId)).map(wait => wait.inputId);
+      const acknowledgementRecorder = onConsumed ? recorder : parentInputWaitRecorderProvider.get();
+      const settled = acknowledgementRecorder.acknowledgeConsumed(inputIds, () => onConsumed
+        ? onConsumed(message, deliveredBoundary)
+        : acknowledgementRecorder.acknowledgeParentInputWaits(waits, meta)).then(() => undefined);
+      Object.defineProperty(message, STEER_CONSUMED_PROMISE, { value: settled, configurable: true });
     }
     if (!waits.length && typeof meta.jobMessageId === 'string' && typeof meta.jobMessageThreadId === 'string') {
-      void import('../database/models/AgentJobMessagingModel')
-        .then(({ AgentJobMessagingModel }) => AgentJobMessagingModel.markMessagesDelivered(
-          [meta.jobMessageId],
-          meta.jobMessageThreadId,
-        ))
-        .catch(err => console.warn('[steerChannel] could not mark job message delivered:', (err as Error).message));
+      const recorder = parentInputWaitRecorderProvider.get();
+      const inputId = meta.jobMessageId as string;
+      const now = Date.now();
+      const wait: ParentInputWaitRecord = {
+        kind: 'orchestrator',
+        threadId: String(meta.jobMessageThreadId),
+        inputId,
+        queuedAtMs: now,
+        deferredAtMs: now,
+      };
+      delete (message as any)[PARENT_INPUT_WAIT_RECORDER];
+      const settled = recorder.acknowledgeConsumed([inputId], () => recorder.acknowledgeParentInputWaits([wait])).then(() => undefined);
+      Object.defineProperty(message, STEER_CONSUMED_PROMISE, { value: settled, configurable: true });
     }
   }
 }
@@ -113,6 +132,7 @@ export function injectSteer(state: {
     state.metadata.reportingSteerRevision = (state.metadata.reportingSteerRevision ?? 0) + 1;
   }
   if (options.onConsumed) Object.defineProperty(message, STEER_CONSUMED_CALLBACK, { value: options.onConsumed, configurable: true });
+  if (options.onDelivered) Object.defineProperty(message, STEER_DELIVERED_CALLBACK, { value: options.onDelivered, configurable: true });
   if (options.recorder) Object.defineProperty(message, PARENT_INPUT_WAIT_RECORDER, { value: options.recorder, configurable: true });
   (message as any).metadata = { ...((message as any).metadata || {}), steerPending: true };
   DeferredStallInput.appendActionable(state, message);

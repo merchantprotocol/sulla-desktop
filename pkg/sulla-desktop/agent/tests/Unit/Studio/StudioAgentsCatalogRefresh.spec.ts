@@ -88,7 +88,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   f.agents = Array.from({ length: 15 }, (_, index) => agent(index + 1));
   f.agents.unshift({ ...agent(0), id: 'luna-id', slug: 'codex-luna-worker', name: 'Codex LUNA Worker', modelChoice: { mode: 'class', class: 'fast' } });
-  f.state = { workers: [], agentsList: [], classes: { fast: [], standard: [], frontier: [], coding: [], local: [] }, followProviderOrder: { fast: false }, neverUse: [],
+  f.state = { workers: [], agentsList: [], classes: { fast: [], standard: [], frontier: [], coding: [], subconscious: [], local: [] }, followProviderOrder: { fast: false }, neverUse: [],
     providers: [{ id: 'codex', name: 'OpenAI Codex', connected: true, models: [{ id: 'gpt-6-luna', label: 'GPT-6-Luna', efforts: [{ id: 'high' }, { id: 'max' }] }] }],
     workerBindings: { 'codex-luna-worker': { agentId: 'luna-id', revision: 4, editToken: 'old-token', candidates: [{ provider: 'codex', model: 'gpt-6-luna', effort: 'max' }] } } };
   f.calls = []; f.holdList = undefined; f.failList = false; f.holdExport = undefined; f.realHandler = false; f.listArgs = []; f.creates = []; f.updates = []; f.holdUpdate = undefined; f.holdCreate = undefined; f.holdWorkerSet = undefined; f.workerSets = [];

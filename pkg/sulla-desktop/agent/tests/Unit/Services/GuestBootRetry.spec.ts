@@ -20,6 +20,16 @@ describe('container secrets right after the VM starts', () => {
     expect(step).toHaveBeenCalledTimes(3);
   });
 
+  // risk: a dropped exec channel mid-chat surfaced as "Agent error: ... exited 255"
+  it('retries when the runtime reports that the guest connection closed', async() => {
+    const { retryWhileGuestStarting } = await import('../../../services/AgentContainerLauncher');
+    const dropped = Object.assign(new Error('dropped'), { exitCode: 255, stderr: 'sulla-runtime: guest connection closed' });
+    const step = vi.fn().mockRejectedValueOnce(dropped).mockResolvedValue('ok');
+
+    await expect(retryWhileGuestStarting(step, 5, 0, noSleep)).resolves.toBe('ok');
+    expect(step).toHaveBeenCalledTimes(2);
+  });
+
   it('does not retry a real failure inside the VM', async() => {
     const { retryWhileGuestStarting } = await import('../../../services/AgentContainerLauncher');
     const real = Object.assign(new Error('exited 73'), { exitCode: 73, stderr: '' });

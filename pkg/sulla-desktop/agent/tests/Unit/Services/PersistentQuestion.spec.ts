@@ -120,7 +120,7 @@ describe('persistent questions', () => {
   });
   it('routes the answer through the durable delivery path even without a live waiter', async() => {
     const f = fixture(); const first = await f.service.requestQuestion(input);
-    f.late.handle.mockImplementation(async(record: any, response: any) => {
+    (f.late.handle as any).mockImplementation(async(record: any, response: any) => {
       Object.assign(f.records[0], {
         status: 'answered', attention: 'answered', answerDelivery: 'queued',
         answers: response.answers, answeredBy: record.answeredBy,

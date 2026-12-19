@@ -67,7 +67,7 @@ const nextStamp = () => `2026-11-18T18:00:0${ ++f.stamp }.000Z`;
 beforeEach(() => {
   f.openTab.mockClear(); f.listDown = false; f.stamp = 0;
   f.agent = baseAgent();
-  f.routing = { workers: [{ id: 'agent-1', slug: 'reviewer' }], workerBindings: {}, providers: structuredClone(providers), agentsList: [], subconsciousList: [], classes: { frontier: [], standard: [], fast: [], coding: [], local: [] }, followProviderOrder: {}, neverUse: [] };
+  f.routing = { workers: [{ id: 'agent-1', slug: 'reviewer' }], workerBindings: {}, providers: structuredClone(providers), agentsList: [], subconsciousList: [], classes: { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] }, followProviderOrder: {}, neverUse: [] };
   f.invoke.mockReset();
   f.invoke.mockImplementation(async(name: string, ...args: any[]) => {
     await Promise.resolve();

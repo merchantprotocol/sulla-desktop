@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
+import type { AgentJobMessagingRepository } from '../../app/Repositories/AgentJobMessagingRepository';
 
 export interface AgentJobTaskTarget {
   jobId:          string;
@@ -55,13 +56,48 @@ export interface AgentJobTaskTelemetry {
 }
 
 export class AgentJobMessagingModel {
-  static readonly taskForThread = agentJobProvider.messaging.taskForThread.bind(agentJobProvider.messaging);
-  static readonly targetsForJob = agentJobProvider.messaging.targetsForJob.bind(agentJobProvider.messaging);
-  static readonly queueMessage = agentJobProvider.messaging.queueMessage.bind(agentJobProvider.messaging);
-  static readonly pendingMessagesForThread = agentJobProvider.messaging.pendingMessagesForThread.bind(agentJobProvider.messaging);
-  static readonly messagesForTask = agentJobProvider.messaging.messagesForTask.bind(agentJobProvider.messaging);
-  static readonly markMessagesDelivered = agentJobProvider.messaging.markMessagesDelivered.bind(agentJobProvider.messaging);
-  static readonly appendCheckin = agentJobProvider.messaging.appendCheckin.bind(agentJobProvider.messaging);
-  static readonly telemetryForJob = agentJobProvider.messaging.telemetryForJob.bind(agentJobProvider.messaging);
-  static readonly latestTelemetryForJobs = agentJobProvider.messaging.latestTelemetryForJobs.bind(agentJobProvider.messaging);
+  static readonly taskForThread = (
+    ...args: Parameters<AgentJobMessagingRepository['taskForThread']>
+  ): ReturnType<AgentJobMessagingRepository['taskForThread']> =>
+    agentJobProvider.messaging.taskForThread(...args);
+
+  static readonly targetsForJob = (
+    ...args: Parameters<AgentJobMessagingRepository['targetsForJob']>
+  ): ReturnType<AgentJobMessagingRepository['targetsForJob']> =>
+    agentJobProvider.messaging.targetsForJob(...args);
+
+  static readonly queueMessage = (
+    ...args: Parameters<AgentJobMessagingRepository['queueMessage']>
+  ): ReturnType<AgentJobMessagingRepository['queueMessage']> =>
+    agentJobProvider.messaging.queueMessage(...args);
+
+  static readonly pendingMessagesForThread = (
+    ...args: Parameters<AgentJobMessagingRepository['pendingMessagesForThread']>
+  ): ReturnType<AgentJobMessagingRepository['pendingMessagesForThread']> =>
+    agentJobProvider.messaging.pendingMessagesForThread(...args);
+
+  static readonly messagesForTask = (
+    ...args: Parameters<AgentJobMessagingRepository['messagesForTask']>
+  ): ReturnType<AgentJobMessagingRepository['messagesForTask']> =>
+    agentJobProvider.messaging.messagesForTask(...args);
+
+  static readonly markMessagesDelivered = (
+    ...args: Parameters<AgentJobMessagingRepository['markMessagesDelivered']>
+  ): ReturnType<AgentJobMessagingRepository['markMessagesDelivered']> =>
+    agentJobProvider.messaging.markMessagesDelivered(...args);
+
+  static readonly appendCheckin = (
+    ...args: Parameters<AgentJobMessagingRepository['appendCheckin']>
+  ): ReturnType<AgentJobMessagingRepository['appendCheckin']> =>
+    agentJobProvider.messaging.appendCheckin(...args);
+
+  static readonly telemetryForJob = (
+    ...args: Parameters<AgentJobMessagingRepository['telemetryForJob']>
+  ): ReturnType<AgentJobMessagingRepository['telemetryForJob']> =>
+    agentJobProvider.messaging.telemetryForJob(...args);
+
+  static readonly latestTelemetryForJobs = (
+    ...args: Parameters<AgentJobMessagingRepository['latestTelemetryForJobs']>
+  ): ReturnType<AgentJobMessagingRepository['latestTelemetryForJobs']> =>
+    agentJobProvider.messaging.latestTelemetryForJobs(...args);
 }

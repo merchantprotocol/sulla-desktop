@@ -12,7 +12,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
-import { createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
+import { createAgentContainerLifecycle, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
 import { agentContainerRuntimeRegistry, AgentContainerRuntimeRegistry, ContainerExecutionContextFactory } from '../../../services/AgentContainerRuntimeRegistry';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
 import { toolSessionOrigin } from '../../../services/ToolSessionOrigin';
@@ -32,7 +32,6 @@ import type { BaseThreadState } from '../../../nodes/Graph';
 
 const edges = vi.hoisted(() => ({
   spawn: vi.fn(),
-  waitForDiskFloor: vi.fn(),
   getApiToken: vi.fn(() => 'fixture-desktop'),
   getGuestRuntimeIdentity: vi.fn(async() => ({ uid: 1000, gid: 1000 })),
   createGuestRuntimeDirectory: vi.fn(async() => '/fixture/work'),
@@ -42,13 +41,19 @@ const edges = vi.hoisted(() => ({
   createProviderFiles: vi.fn(async() => ({ bindMount: 'fixture', dispose: async() => {} })),
 }));
 beforeEach(() => {
-  edges.waitForDiskFloor.mockReset();
   edges.createGuestRuntimeDirectory.mockImplementation(async() => fixtureWorkspace());
 });
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: edges.getApiToken }) }));
-vi.mock('../../../services/AgentLaunchDiskFloor', () => ({ waitForDiskFloor: edges.waitForDiskFloor }));
+// Admission itself is covered by WakeAdmission specs; these launches run on an awake host.
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
+  readiness: () => ({ ready: true }),
+  onHumanWakeEvidence: () => undefined,
+  admitStart: async(_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
+}) }));
+vi.mock('../../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: async() => true }) }));
+vi.mock('../../../services/AgentLaunchDiskPressureNotice', () => ({ AgentLaunchDiskPressureNotice: class { notice(): void {} } }));
 vi.mock('@pkg/backend/sullaServiceImages', () => ({ resolveSullaServiceImage: () => ({ image: 'fixture:v1' }), shouldRefreshSullaServiceImage: () => false }));
 vi.mock('@pkg/main/sullaFilesMountManager', () => ({ getSullaFilesMountManager: () => ({ guestMountAvailable: () => false }) }));
 vi.mock('@pkg/main/threat-proxy', () => ({ egressEnforced: async() => false, applyCurrentEgressPolicy: async() => {} }));
@@ -173,6 +178,7 @@ describe('session registration authority', () => {
 
   it('does not project graph-only restrictions onto an unrestricted container session', async() => {
     // risk: permissions — a graph-authored tool subset must not become the container's CLI capability limit.
+    const port = host['port']; host['port'] = 1;
     const registered = host.registerSession(state, 60_000, binding);
     const session = host.peekToolSession(registered.id)!;
     const server = host['buildMcpServer'](session);
@@ -184,7 +190,7 @@ describe('session registration authority', () => {
       const result = await client.listTools();
       expect(session.executionContext?.scopes).toEqual(['*']);
       expect(result.tools.map(tool => tool.name)).not.toContain('sulla_tool');
-    } finally { registered.revoke(); await client.close(); await server.close() }
+    } finally { registered.revoke(); await client.close(); await server.close(); host['port'] = port }
   });
 
   it('projects only an explicit custom-definition tool limit for a container', async() => {
@@ -193,6 +199,7 @@ describe('session registration authority', () => {
       ...state,
       metadata: { ...state.metadata, agent: { tools: ['files/search'] } },
     } as ContainerTransportThreadState;
+    const port = host['port']; host['port'] = 1;
     const registered = host.registerSession(definitionState, 60_000, binding);
     const session = host.peekToolSession(registered.id)!;
     const server = host['buildMcpServer'](session);
@@ -209,7 +216,7 @@ describe('session registration authority', () => {
         type: 'text', text: 'sulla_tool: "meta/ping" is not in this agent\'s configured tool surface. Allowed: files/search',
       }]);
       expect(createWorker).not.toHaveBeenCalled();
-    } finally { createWorker.mockRestore(); registered.revoke(); await client.close(); await server.close() }
+    } finally { createWorker.mockRestore(); registered.revoke(); await client.close(); await server.close(); host['port'] = port }
   });
 
   it('allows a host-local root and a live registered container rebind', async() => {
@@ -333,93 +340,39 @@ function guestLauncher(version: '1' | '2') {
 }
 
 describe('launcher compatibility', () => {
-  it.each([['persistent', createAgentContainerLifecycle], ['standalone', runAgentContainer]] as const)(
-    'creates a %s container on a v1-only image that can call Clerk', async(_kind, launch) => {
-      const { files, attached, detach, created } = guestLauncher('1');
-      const port = host['port']; host['port'] = 1;
-      let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
-      let standalone: ReturnType<typeof runAgentContainer> | undefined;
-      try {
-        const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
-        if (launch === createAgentContainerLifecycle) lifecycle = await createAgentContainerLifecycle(run);
-        else {
-          standalone = runAgentContainer(run);
-          await Promise.race([attached, standalone.then(() => { throw new Error('container exited before attachment'); })]);
-        }
-        expect(created()).toBe(true);
-        const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
-        expect(proof.tool_session_generation).toBeUndefined();
-        const caller = worker();
-        const bind = vi.spyOn(caller, 'bindClerkCaller');
-        await expect(resolver.bindForwarded(caller, 'clerk_get_user', files.get('SULLA_TOOL_SESSION'),
-          { ...proof, request_id: 'fixture' }, new AbortController().signal)).resolves.toBe(state);
-        expect(bind).toHaveBeenCalledOnce();
-      } finally {
-        detach();
-        try { await standalone; await lifecycle?.close() } finally {
-          host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
-        }
-      }
-    });
-});
-
-describe('launcher disk-floor ordering', () => {
-  it('does not acquire credentials, leases, workspaces, or an agent container while waiting, and aborts before provisioning', async() => {
-    const guest = guestLauncher('2');
-    const controller = new AbortController();
-    let release!: () => void;
-    const waiting = new Promise<void>(resolve => { release = resolve });
-    edges.waitForDiskFloor.mockClear();
-    edges.waitForDiskFloor.mockImplementationOnce(() => waiting);
-    edges.getApiToken.mockClear();
-    edges.getGuestRuntimeIdentity.mockClear();
-    edges.createGuestRuntimeDirectory.mockClear();
-    edges.seedContentAddressedDirectoryIntoGuest.mockClear();
-    edges.createProviderFiles.mockClear();
-    edges.spawn.mockClear();
-    const registerSession = vi.spyOn(host, 'registerSession');
-    const launching = createAgentContainerLifecycle({
-      kind: 'chat', jobId: 'disk-floor-wait', taskIndex: 0, state, provider: 'codex', signal: controller.signal,
-    } as never);
+  it('creates a persistent container on a v1-only image that can call Clerk', async() => {
+    const { files, detach, created } = guestLauncher('1');
+    const port = host['port']; host['port'] = 1;
+    let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
     try {
-      await vi.waitFor(() => expect(edges.waitForDiskFloor).toHaveBeenCalledTimes(1));
-      expect(edges.waitForDiskFloor).toHaveBeenCalledWith(controller.signal, expect.any(Function), expect.objectContaining({ execGuest: expect.any(Function) }));
-      expect(edges.getApiToken).not.toHaveBeenCalled();
-      expect(edges.getGuestRuntimeIdentity).not.toHaveBeenCalled();
-      expect(edges.createGuestRuntimeDirectory).not.toHaveBeenCalled();
-      expect(edges.seedContentAddressedDirectoryIntoGuest).not.toHaveBeenCalled();
-      expect(edges.createProviderFiles).not.toHaveBeenCalled();
-      expect(registerSession).not.toHaveBeenCalled();
-      expect(guest.created()).toBe(false);
-
-      const preflightCommands = edges.spawn.mock.calls.length;
-      controller.abort();
-      release();
-      await expect(launching).rejects.toMatchObject({ name: 'AbortError' });
-      expect(edges.spawn).toHaveBeenCalledTimes(preflightCommands);
-      expect(guest.created()).toBe(false);
+      const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
+      lifecycle = await createAgentContainerLifecycle(run);
+      expect(created()).toBe(true);
+      const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
+      expect(proof.tool_session_generation).toBeUndefined();
+      const caller = worker();
+      const bind = vi.spyOn(caller, 'bindClerkCaller');
+      await expect(resolver.bindForwarded(caller, 'clerk_get_user', files.get('SULLA_TOOL_SESSION'),
+        { ...proof, request_id: 'fixture' }, new AbortController().signal)).resolves.toBe(state);
+      expect(bind).toHaveBeenCalledOnce();
     } finally {
-      release();
-      registerSession.mockRestore();
-      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      detach();
+      try { await lifecycle?.close() } finally {
+        host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      }
     }
   });
 });
 
 describe('launcher default transport ownership', () => {
-  it.each(['persistent', 'standalone'] as const)('keeps the %s verified v2 default at launch and on real timer renewal', async kind => {
+  it('keeps the persistent verified v2 default at launch and on real timer renewal', async() => {
     const guest = guestLauncher('2');
     const port = host['port']; host['port'] = 1;
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
     let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
-    let standalone: ReturnType<typeof runAgentContainer> | undefined;
     try {
-      if (kind === 'persistent') lifecycle = await createAgentContainerLifecycle(run);
-      else {
-        standalone = runAgentContainer(run);
-        await Promise.race([guest.attached, standalone.then(() => { throw new Error('container exited before attachment') })]);
-      }
+      lifecycle = await createAgentContainerLifecycle(run);
       const id = guest.files.get('SULLA_TOOL_SESSION')!;
       const verified = () => verifyCapabilityToken(guest.files.get('SULLA_API_TOKEN'), key, { category: 'clerk', tool: 'clerk_get_user' });
       const first = await verified();
@@ -450,7 +403,7 @@ describe('launcher default transport ownership', () => {
       expect(host.peekToolSession(id)?.transportVersion).toBeUndefined();
     } finally {
       guest.detach();
-      try { await standalone; await lifecycle?.close() } finally {
+      try { await lifecycle?.close() } finally {
         host['port'] = port; vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
       }
     }

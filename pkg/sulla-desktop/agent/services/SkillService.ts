@@ -9,6 +9,7 @@ import path from 'node:path';
 import yaml from 'js-yaml';
 
 import type { SkillFile } from '../database/models/SkillDefinitionModel';
+import { SkillActivationPolicy } from './SkillActivationPolicy';
 
 export type SkillSource = 'database' | 'filesystem';
 
@@ -21,6 +22,10 @@ export interface SkillManifest {
   tags?:             string[];
   order?:            number | string;
   locked?:           boolean;
+  explicit_only?:    boolean;
+  explicitOnly?:     boolean;
+  auto_inject?:      boolean;
+  autoInject?:       boolean;
   author?:           string;
   created_at?:       string;
   updated_at?:       string;
@@ -48,10 +53,11 @@ export interface SkillSchema {
 }
 
 export interface SkillSummarySchema {
-  slug:        string;
-  name:        string;
-  triggers:    string[];
-  description: string;
+  slug:         string;
+  name:         string;
+  triggers:     string[];
+  description:  string;
+  explicitOnly: boolean;
 }
 
 export interface SkillLoadedResource {
@@ -66,12 +72,20 @@ export class SkillService {
   readonly document: string;
   /** Extra files of a database skill (relative path → content). */
   readonly files:    Record<string, SkillFile>;
+  private readonly activationPolicy: SkillActivationPolicy;
 
-  private constructor(source: SkillSource, manifest: SkillManifest, document: string, files: Record<string, SkillFile> = {}) {
+  private constructor(
+    source: SkillSource,
+    manifest: SkillManifest,
+    document: string,
+    files: Record<string, SkillFile> = {},
+    activationPolicy: SkillActivationPolicy = new SkillActivationPolicy(),
+  ) {
     this.source = source;
     this.manifest = manifest;
     this.document = document;
     this.files = files;
+    this.activationPolicy = activationPolicy;
   }
 
   static fromRaw(source: SkillSource, fallbackSlug: string, rawContent: string): SkillService | null {
@@ -120,6 +134,10 @@ export class SkillService {
     return this.manifest.title;
   }
 
+  get explicitOnly(): boolean {
+    return this.activationPolicy.isExplicitOnly(this.manifest);
+  }
+
   get resources(): SkillResource[] {
     const fromYamlBlock = this.extractResourcesYamlBlock(this.document);
     if (fromYamlBlock.length > 0) return fromYamlBlock;
@@ -152,6 +170,8 @@ export class SkillService {
   }
 
   get triggers(): string[] {
+    if (this.explicitOnly) return [];
+
     const out = new Set<string>();
     const doc = this.document;
 
@@ -233,10 +253,11 @@ export class SkillService {
 
   getSummarySchema(): SkillSummarySchema {
     return {
-      slug:        this.slug,
-      name:        this.name,
-      triggers:    this.triggers,
-      description: this.description,
+      slug:         this.slug,
+      name:         this.name,
+      triggers:     this.triggers,
+      description:  this.description,
+      explicitOnly: this.explicitOnly,
     };
   }
 

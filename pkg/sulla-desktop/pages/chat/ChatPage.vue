@@ -73,8 +73,8 @@
 
               <EmptyState
                 v-if="!hasTranscript"
-                :suggestions="suggestions"
-                @pick="onSuggestion"
+                :pills="startPagePills"
+                @pick="onStartPagePillPick"
               />
               <Transcript v-else :reporting-level="reportingLevel">
                 <!-- The worker chart lives inside the transcript's scroll area, sticky on the right. -->
@@ -136,7 +136,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, provide, ref, toRef, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, toRef, watch } from 'vue';
 
 import ChatArtifactPane   from './components/artifact/pane/ChatArtifactPane.vue';
 import ChatFilesDrawer    from './components/files/ChatFilesDrawer.vue';
@@ -153,9 +153,13 @@ import Composer          from './components/composer/Composer.vue';
 import WorkerChart       from './components/workerChart/WorkerChart.vue';
 import HistoryRail       from './components/history/HistoryRail.vue';
 import EmptyState        from './components/empty/EmptyState.vue';
+import { StartPagePillActionRouter } from './components/empty/StartPagePillActionRouter';
+import { StartPagePillResolver, type StartPagePill } from './components/empty/StartPagePillResolver';
+import { InitialPromptHandoff } from './services/InitialPromptHandoff';
 import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
 import SideDock          from './components/sidedock/SideDock.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
+import { TAB_OPEN_TELEMETRY_KEY } from '@pkg/entry/TabOpenTelemetryClient';
 import { ChatDecisions } from './composables/useChatDecisions';
 import { ChatDecisionScope } from './decisions/ChatDecisionScope';
 import { THREAD_AGENT_ACTIVITY_KEY, useThreadAgentActivity } from './composables/useThreadAgentActivity';
@@ -163,6 +167,7 @@ import type { ThreadAgentCard } from '@pkg/main/agentsIpc';
 import type { SubAgentConversationTarget } from './components/subagent/subAgentConversation';
 
 import { restoreChatFromHistory } from './services/historyRestore';
+import { HostedTabRenameBridge } from './services/HostedTabRenameBridge';
 import { CHAT_PANE_LOCAL_ARTIFACTS_KEY, ChatPaneLocalArtifactBridge } from './services/pane/ChatPaneLocalArtifactBridge';
 import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from './services/browser/InlineBrowserSessionStore';
 import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from './services/browser/ChatActionToastController';
@@ -192,10 +197,14 @@ import { useResizeSync }         from './composables/useResizeSync';
 import { ipcRenderer }           from '@pkg/utils/ipcRenderer';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 import { ShelfNotes } from './messages/shelfNote';
-import { useBrowserTabs }        from '@pkg/composables/useBrowserTabs';
+import { useBookmarks, type BookmarkRecord } from '@pkg/composables/useBookmarks';
+import { openWorkspaceTab, useBrowserTabs }  from '@pkg/composables/useBrowserTabs';
+import { supportsDocumentEditor }            from '@pkg/pages/files/editor/editorTypes';
+import type { WorkspaceChatPromptMode }      from '@pkg/shared/workspaceTabRequest';
 
 import type { ReportingLevel } from './models/ReportingLevel';
 import { TraceDisclosureController } from './components/transcript/traceDisclosure';
+import { TRANSCRIPT_SCROLL_MEMORY_KEY, TranscriptScrollMemory } from './components/transcript/TranscriptScrollMemory';
 import { ChatFilesDrawerState, TOGGLE_CHAT_FILES_EVENT } from './services/ChatFilesDrawerState';
 import { ChatDrawerState, type ChatDrawerTab } from './services/ChatDrawerState';
 import type { Artifact } from './models/Artifact';
@@ -234,6 +243,10 @@ const props = defineProps<{
    * brand-new thread, then reported consumed; a later human choice in the chat always wins.
    */
   handoffAgentId?:     string;
+  /** One-time prompt handed off when opening a chat tab from a dashboard or prompt bookmark. */
+  initialPrompt?:      string;
+  /** Delivery mode for `initialPrompt` (`new-chat` sends immediately; `prefill` drafts in composer). */
+  initialPromptMode?:  WorkspaceChatPromptMode;
   /** Contract metadata used to acknowledge and hydrate an agent-owned tab. */
   agentTabContractId?: string;
   agentTabThreadId?:   string;
@@ -255,6 +268,7 @@ let artifactOpenSequence = 0;
 const emit = defineEmits<{
   (e: 'navigate-url', url: string): void;
   (e: 'handoff-agent-consumed'): void;
+  (e: 'initial-prompt-consumed'): void;
 }>();
 
 // ─── Registry + controller (single-source-of-truth root) ─────────
@@ -309,21 +323,30 @@ let restoreId: ThreadId | null = null;
  * settings a person changed during the read (it records them at the human
  * action), so the selector only follows the merged thread's pin.
  */
-function adoptRestoredThread(state: ThreadState): void {
-  controller.adoptRestoredState(state);
+function adoptRestoredThread(state: ThreadState, page: { hasMore: boolean; cursor: string | null }): void {
+  controller.adoptRestoredState(state, page);
   restoreSelectorFromThread();
 }
 
+function restorePendingOutbox(id: ThreadId): void {
+  if (controller.thread.value.id !== id) return;
+  const outbox = persister.readOutbox(id);
+  const unresolvedIds = controller.restoreOutbox(outbox.messageIds, outbox.removedMessageIds, outbox.messages);
+  persister.dropUnresolvedOutboxMessages(id, unresolvedIds, outbox.messageVersions ?? {});
+}
+
 // Same bounded retry as ThreadDbRestore. A failure keeps the cached tail and the
-// tab pointer; nothing else in the open chat (run, queue, staging, model) is touched.
+// tab pointer; each read is limited to the newest page.
 async function mergeCanonicalHistoryFromDatabase(id: ThreadId): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const dbState = await persister.loadAsync(id, { preferDatabase: true });
-      if (dbState && controller.thread.value.id === id) controller.mergeCanonicalHistory(dbState.thread.messages);
+      const page = await persister.loadPageAsync(id, { preferDatabase: true });
+      if (page?.state && controller.thread.value.id === id) {
+        controller.mergeCanonicalHistory(page.state.thread.messages, page.page);
+      }
       return;
     } catch (e) {
-      console.error(`[ChatPage] full history read failed (attempt ${ attempt + 1 }):`, e);
+      console.error(`[ChatPage] history page read failed (attempt ${ attempt + 1 }):`, e);
       await new Promise(resolve => setTimeout(resolve, 2_000 * (attempt + 1)));
     }
   }
@@ -337,22 +360,49 @@ const restore = restoreId
     holder:  restoringPersister,
     store:   persister,
     adopt:   adoptRestoredThread,
+    onMissing: () => void reportMissingRestoredTranscript(restoreId!),
     linkTab: id => { if (props.tabId) persister.setTabThread(props.tabId, id) },
   })
   : null;
-void restore?.run();
+const restorePromise: Promise<void> = restore
+  ? restore.run().finally(() => restorePendingOutbox(restore.id))
+  : Promise.resolve();
+let resolveCanonicalMerge: (() => void) | undefined;
+const canonicalMergePromise: Promise<void> = cachedHistoryId
+  ? new Promise<void>(resolve => { resolveCanonicalMerge = resolve; })
+  : Promise.resolve();
+const awaitCanonicalRestoreReady = async(): Promise<void> => {
+  await Promise.all([restorePromise, canonicalMergePromise]);
+};
+let unmounted = false;
+onBeforeUnmount(() => {
+  unmounted = true;
+  resolveCanonicalMerge?.();
+});
 // Closing the tab or quitting mid-restore saves the live state instead of losing it.
 const flushRestore = (): void => restore?.flush();
 onMounted(() => window.addEventListener('beforeunload', flushRestore));
 onMounted(() => {
-  if (cachedHistoryId) void mergeCanonicalHistoryFromDatabase(cachedHistoryId);
+  if (cachedHistoryId) {
+    const id = cachedHistoryId;
+    void mergeCanonicalHistoryFromDatabase(id)
+      .finally(() => restorePendingOutbox(id))
+      .finally(() => resolveCanonicalMerge?.());
+  }
 });
 onMounted(async() => {
-  const threadId = controller.thread.value.backendThreadId;
+  // Wait for canonical DB restore/merge before checking backend run state so cached
+  // `running` tools aren't prematurely marked interrupted before DB `'ok'` arrives,
+  // and cache-miss restores run once `backendThreadId` is populated from the DB.
+  await awaitCanonicalRestoreReady();
+  if (unmounted) return;
+  const threadId = controller.thread.value.backendThreadId || adapter.backendThreadId;
   if (!threadId) return;
+  const expectedThreadId = controller.thread.value.id;
   try {
     const settlementCutoff = Date.now();
     const running = await ipcRenderer.invoke('chat:run-state', 'sulla-desktop', threadId);
+    if (unmounted || controller.thread.value.id !== expectedThreadId) return;
     if (running === false) {
       // This IPC asks the backend for the authoritative state of this thread;
       // local graphRunning alone starts false on every renderer load.
@@ -397,19 +447,19 @@ const modelSelector   = new AgentModelSelectorController({
   isRunning:   _modelIsRunning,
   modelName:   _modelName,
   modelMode:   _modelMode,
-  onSelectForChat: ({ providerId, modelId, agentId, label }) => {
+  onSelectForChat: ({ providerId, modelId, effort, agentId, label }) => {
     const known = findModel(modelId);
     const selected = modelId
       ? known ?? { id: modelId, name: label || modelId, tier: 'hosted' as const, ctx: '' }
       : { id: '', name: 'Default', tier: 'hosted' as const, ctx: '' };
-    controller.selectForChatByHuman(selected, providerId || null, agentId);
+    controller.selectForChatByHuman(selected, providerId || null, agentId, effort || null);
   },
 });
 controller.agentModelOf = agentId => modelSelector.agentOptions.value.find(agent => agent.slug === agentId)?.model;
 /** Point the selector at this chat's own saved pin (provider, exact model, agent). */
 function restoreSelectorFromThread(): void {
-  const { providerId, agentId } = controller.thread.value;
-  if (providerId || agentId) modelSelector.restoreForChat(providerId, controller.model.value.id, agentId);
+  const { providerId, agentId, effort } = controller.thread.value;
+  if (providerId || agentId) modelSelector.restoreForChat(providerId, controller.model.value.id, agentId, effort);
 }
 // Restore before the mirror below first runs, so it reads the chat's pin instead of
 // clearing controller.model; the selector keeps that pin when its settings load later.
@@ -448,6 +498,7 @@ const actionToasts = new ChatActionToastController();
 provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
 provide(CHAT_ACTION_TOAST_KEY, actionToasts);
 provide(ChatControllerKey, controller);
+provide(TRANSCRIPT_SCROLL_MEMORY_KEY, new TranscriptScrollMemory(window.localStorage));
 // The composer's remote session waits for this restore before it binds or sends.
 provide(PENDING_THREAD_RESTORE, restore);
 provide(ThreadRegistryKey, registry);
@@ -472,6 +523,7 @@ const adapter = new PersonaAdapter(controller, {
   supportSessionId:    props.supportSessionId,
   supportToolNames:    props.supportToolNames,
   supportSendBlocked:  props.supportSendBlocked,
+  awaitRestoreReady:   awaitCanonicalRestoreReady,
 });
 watch(() => [props.supportSessionId, props.supportToolNames, props.supportSendBlocked] as const, ([sessionId, names, blocked]) => {
   adapter.setSupportSessionContext(sessionId, names || [], blocked);
@@ -501,6 +553,7 @@ const agentStateClient = inject(AGENT_STATE_CLIENT_KEY);
 if (!agentStateClient) throw new Error('AgentStateClient is not provided');
 const threadAgentActivity = useThreadAgentActivity({
   snapshot: agentStateClient.snapshot,
+  baseline: agentStateClient.baseline,
   threadId: subAgentParentThreadId,
   decisions: chatDecisionStore.decisions,
   // The primary agent's own tool calls and steps come from this chat's transcript.
@@ -564,6 +617,12 @@ const hasTranscript = computed(() => adapter.hasSentMessage.value || controller.
   chatDecisionStore.decisions.value.some(record => record.kind === 'approval' && record.payload?.filesPublishRequestId &&
     ['pending', 'deferred'].includes(record.status) &&
     (record.conversationId === subAgentParentThreadId.value || record.relatedConversationIds?.includes(subAgentParentThreadId.value ?? '') === true)));
+const tabOpenTelemetry = inject(TAB_OPEN_TELEMETRY_KEY, null);
+onMounted(() => {
+  if (tabOpenTelemetry && typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => requestAnimationFrame(() => tabOpenTelemetry.mark('firstChatPaint')));
+  }
+});
 const historyOpen    = computed(() => controller.sidebar.value.historyOpen);
 const activeThreadId = computed(() => controller.thread.value.id);
 function availableDrawerWidth(): number {
@@ -629,6 +688,19 @@ const rehydratableThreadIds = computed<Set<ThreadId>>(() => {
   return s;
 });
 
+/**
+ * A restored tab whose thread is in neither the cache nor the DB is usually a
+ * blank new-chat tab that only left a pointer (relaunch or S3 remount). Only
+ * say the transcript is missing when something proves it once existed: this
+ * renderer cached it, or a History row still points at it.
+ */
+async function reportMissingRestoredTranscript(id: ThreadId): Promise<void> {
+  if (persister.isKnownThread(id)) return onArchivedClick(id);
+  if (!recentHistory.value.length) await loadRecentHistory();
+  const listed = recentHistory.value.some(h => h.thread_id === id || h.id === id);
+  if (listed) onArchivedClick(id);
+}
+
 function onArchivedClick(_id: ThreadId): void {
   // Neither this renderer nor the conversations DB backup holds the
   // transcript (e.g. cleared data) — say so instead of silently no-oping.
@@ -672,16 +744,57 @@ const allThreads = computed<Thread[]>(() => {
   return out.sort((a, b) => Number(pinnedIds.has(b.id)) - Number(pinnedIds.has(a.id)) || b.updatedAt - a.updatedAt);
 });
 
-const suggestions = Object.freeze([
-  'What\'s on my calendar today?',
-  'Summarize my unread emails',
-  'Help me draft an email',
-  'What should I focus on today?',
-]);
+const startPagePillResolver = new StartPagePillResolver();
+const startPagePillActionRouter = new StartPagePillActionRouter({
+  sendPrompt:           prompt => controller.send(prompt),
+  openWorkspaceTab:     request => openWorkspaceTab(request),
+  canOpenInEditor:      path => supportsDocumentEditor(path),
+  openWithFilesHandler: fileId => ipcRenderer.invoke('files-ui:open-file', { fileId }),
+});
+const bookmarks = useBookmarks();
+const startPagePills = computed<StartPagePill[]>(() => {
+  let pinned: readonly BookmarkRecord[] = [];
+  if (!bookmarks.records || Array.isArray(bookmarks.records.value)) {
+    try {
+      const value = bookmarks.pinnedBookmarks.value;
+      if (Array.isArray(value)) pinned = value;
+    } catch {
+      pinned = [];
+    }
+  }
 
-function onSuggestion(text: string): void {
-  controller.send(text);
+  return startPagePillResolver.resolve(pinned);
+});
+
+function onStartPagePillPick(pill: StartPagePill): void {
+  void startPagePillActionRouter.handle(pill).catch((error: unknown) => {
+    console.warn('[ChatPage] Could not activate start-page pill:', error);
+    actionToasts.show(`Could not open "${ pill.title }".`);
+  });
 }
+
+const initialPromptHandoff = new InitialPromptHandoff({
+  startedNewThread,
+  getMessageCount:   () => controller.thread.value.messages.length,
+  getThreadId:       () => controller.thread.value.id,
+  isUnmounted:       () => unmounted,
+  awaitRestoreReady: awaitCanonicalRestoreReady,
+  nextTick,
+  onConsumed:        () => emit('initial-prompt-consumed'),
+  sendPrompt:        prompt => controller.send(prompt),
+  dispatchDraft:     (threadId, text) => {
+    window.dispatchEvent(new CustomEvent('chat:draft', { detail: { threadId, text } }));
+  },
+});
+watch(
+  () => [props.initialPrompt, props.initialPromptMode] as const,
+  ([prompt, mode]) => {
+    void initialPromptHandoff.tryConsume(prompt, mode);
+  },
+);
+onMounted(() => {
+  void initialPromptHandoff.tryConsume(props.initialPrompt, props.initialPromptMode);
+});
 
 // Every conversation lives in its own tab: the page renders ONE controller
 // and the persona is bound to this tab's backend thread. Opening another
@@ -699,10 +812,8 @@ async function onActivate(id: ThreadId): Promise<void> {
   if (tabId) {
     restoreChatFromHistory({ id: tabId, type: 'chat', tab_id: tabId, thread_id: row ? row.thread_id : id, title });
   } else {
-    if (!persister.load(id) && !(await persister.loadAsync(id).catch(() => null))) {
-      onArchivedClick(id);
-      return;
-    }
+    // The new tab's ThreadDbRestore owns the single paged DB read. A
+    // preflight load here duplicated that read when the tab then mounted.
     const tab = createTab('about:blank', { mode: 'chat' });
     persister.setTabThread(tab.id, id);
     if (title) updateTab(tab.id, { title });
@@ -903,7 +1014,7 @@ function onNewChatEvent(): void {
 function onForkEvent(ev: Event): void {
   const detail = (ev as CustomEvent<{ fromId?: string }>).detail ?? {};
   const snapshot = controller.forkSnapshot(detail.fromId as any);
-  persister.save(snapshot);
+  persister.saveForkSnapshot(snapshot);
 }
 
 const { createTab, tabs, updateTab } = useBrowserTabs();
@@ -1037,16 +1148,26 @@ function startShelfResume(): void {
   }, 600);
 }
 
+const hostedTabRenameBridge = new HostedTabRenameBridge(props.tabId, ipcRenderer, {
+  getCurrentTitle: () => controller.thread.value.title,
+  renameByHuman:   title => controller.renameByHuman(title),
+  syncTabTitle:    title => {
+    if (props.tabId) updateTab(props.tabId, { title, customTitle: undefined });
+  },
+});
+
 onMounted(() => {
   startShelfResume();
   window.addEventListener('chat:new-chat',          onNewChatEvent);
   window.addEventListener('chat:fork',              onForkEvent);
   window.addEventListener(TOGGLE_CHAT_FILES_EVENT, onToggleChatFiles);
+  hostedTabRenameBridge.connect();
 });
 onBeforeUnmount(() => {
   window.removeEventListener('chat:new-chat',          onNewChatEvent);
   window.removeEventListener('chat:fork',              onForkEvent);
   window.removeEventListener(TOGGLE_CHAT_FILES_EVENT, onToggleChatFiles);
+  hostedTabRenameBridge.dispose();
 });
 </script>
 

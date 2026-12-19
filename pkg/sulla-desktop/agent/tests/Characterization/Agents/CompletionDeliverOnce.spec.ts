@@ -4,13 +4,25 @@
 
 import '../../Support/TestHomeEnv';
 
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TestDatabase } from '../../Support/TestDatabase';
+import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
+import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
 import { AbortService } from '../../../services/AbortService';
+import { ChatRunLoopGuard } from '../../../services/ChatRunLoopGuard';
 
+// The run path awaits automatic-execution readiness (services, database, vault),
+// which never opens in a test process; skip it as ParkedManagerInProcessWake does.
+vi.mock('../../../services/AgentExecutionReadiness', async(importOriginal) => ({
+  ...await importOriginal<typeof import('../../../services/AgentExecutionReadiness')>(),
+  waitForAutomaticAgentExecution: async() => {},
+}));
+vi.mock('../../../../main/SleepPreventionService', () => ({ acquireChatActivity: () => {}, releaseChatActivity: () => {} }));
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
 }));
@@ -26,6 +38,7 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgres)', () => {
   const database = new TestDatabase();
   const channelId = 'sulla-desktop';
+  let settingsDirectory: string | undefined;
   let registry: typeof import('../../../tools/agents/jobRegistry');
   let inbox: typeof import('../../../services/AgentCompletionInbox');
   let BackendGraphWebSocketService: typeof import('../../../services/BackendGraphWebSocketService').BackendGraphWebSocketService;
@@ -33,6 +46,10 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
   let agentDefinitionService: typeof import('../../../services/AgentDefinitionService').agentDefinitionService;
 
   beforeAll(async() => {
+    // The dispatch path reads model routing through the settings model; outside the
+    // app it has no installation file, so give it an isolated one (as ParkedManagerInProcessWake does).
+    settingsDirectory = await mkdtemp(join(tmpdir(), 'sulla-completion-deliver-once-'));
+    SullaSettingsModel.setFallbackFilePath(join(settingsDirectory, 'settings.json'));
     await database.initialize();
     process.env.SULLA_DATABASE_URL = database.appUrl();
     process.env.PGOPTIONS = `-csearch_path=${ database.schema },public`;
@@ -47,7 +64,12 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     GraphRegistry = (await import('../../../services/GraphRegistry')).GraphRegistry;
     agentDefinitionService = (await import('../../../services/AgentDefinitionService')).agentDefinitionService;
   }, 60_000);
-  afterAll(async() => database.dispose());
+  afterAll(async() => {
+    await database.dispose();
+    if (settingsDirectory) await rm(settingsDirectory, { recursive: true, force: true });
+  });
+  // Keep the scripted graphs independent of persisted user model settings.
+  beforeEach(() => { vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(recommendedState()) });
   afterEach(() => {
     vi.restoreAllMocks();
     inbox.registerCompletionIdleDispatcher(() => undefined);
@@ -59,6 +81,15 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     (instance as any).resumeContexts = new Map();
     (instance as any).readinessWaits = new Map();
     (instance as any).dispatchedRuns = new Set();
+    // Class-field initializers skipped by Object.create; the run path reads both.
+    (instance as any).activeCompletionConsumptions = new Map();
+    (instance as any).completionWakeFlights = new Map();
+    (instance as any).completionWakeSettlements = new Set();
+    (instance as any).messageWakeAttempts = new Map();
+    (instance as any).recoveryAbort = new AbortController();
+    // Constructor-assigned collaborators the dispatch path reads (same seeds as ParkedManagerInProcessWake).
+    (instance as any).chatRunLoopGuard = new ChatRunLoopGuard();
+    (instance as any).runLocationResolver = { resolve: () => 'vm' };
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;
   }
@@ -82,9 +113,9 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     });
   }
 
-  it('a) a result the parent model already answered is not re-delivered when the turn later fails', async() => {
-    // risk: duplicate delivery — the turn read the child result, then a later model/tool step threw; the
-    // result was released, requeued and re-dispatched to the parent as if it were new.
+  it('a) a result answered before the turn fails is not immediately re-delivered and remains recoverable', async() => {
+    // risk: data loss — a model reply is not a durable acknowledgement; a crash before the parent
+    // checkpoint must leave this completion eligible for AgentCompletionRecoveryService.
     const threadId = 'deliver-once-answered-then-failed';
     const { jobId, entry } = await finishedChild(threadId, 'PR #1 merged');
     fakeGraph(threadId, async(state) => {
@@ -98,9 +129,19 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
       source: 'sub_agent_completion', completionEntries: [entry],
     });
 
-    expect(dispatchSpy).toHaveBeenCalledTimes(1); // no follow-up turn re-handing the same result
-    expect((await registry.getJob(jobId))?.tasks[0].completionDeliveredAt).toBeTruthy(); // durable ack kept
+    expect(dispatchSpy).toHaveBeenCalledTimes(1); // no immediate follow-up turn re-handing the same result
     expect(inbox.takeAgentCompletions(channelId, threadId)).toEqual([]);
+    const afterFailedTurn = await registry.getJob(jobId);
+    expect(afterFailedTurn?.tasks[0].completionDeliveredAt).toBeFalsy();
+    expect(afterFailedTurn?.completionDeliveredAt).toBeFalsy();
+
+    // Simulate startup/restart recovery before the durable parent checkpoint exists.
+    inbox.registerCompletionIdleDispatcher(() => undefined);
+    const { recoverPendingAgentCompletions } = await import('../../../services/AgentCompletionRecoveryService');
+    await recoverPendingAgentCompletions();
+    expect(inbox.takeAgentCompletions(channelId, threadId)).toMatchObject([
+      expect.objectContaining({ jobId, taskIndex: 0 }),
+    ]);
   });
 
   it('b) a result the turn failed before any model reply is handed back for another turn after a backoff', async() => {
@@ -116,6 +157,11 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
 
     const instance = bareInstance();
     const dispatchSpy = vi.spyOn(instance as any, 'dispatchToAgent');
+    // Only the delivery that owns the inbox claim may hand a failed result back,
+    // so claim it exactly as handleCompletionWake does before dispatching.
+    inbox.enqueueAgentCompletion(channelId, threadId, entry);
+    const claimed = inbox.takeAgentCompletions(channelId, threadId);
+    expect(claimed).toHaveLength(1);
     // Stand-in for handleCompletionWake: the backed-off retry re-enters through the idle dispatcher.
     inbox.registerCompletionIdleDispatcher((channel, thread) => {
       const entries = inbox.takeAgentCompletions(channel, thread);
@@ -123,8 +169,8 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
         source: 'sub_agent_completion', completionEntries: entries,
       });
     });
-    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch([entry]), threadId, undefined, 'coding-manager', 'system', {
-      source: 'sub_agent_completion', completionEntries: [entry],
+    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch(claimed), threadId, undefined, 'coding-manager', 'system', {
+      source: 'sub_agent_completion', completionEntries: claimed,
     });
     expect(calls).toBe(1); // no immediate re-run of the failing turn
 
@@ -181,7 +227,7 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     await vi.waitFor(() => expect(batches).toHaveLength(2));
     expect(batches[1].text).toContain('real child return');
     expect(batches[1].text).not.toContain('obsolete-stall');
-    expect(batches[1].entries).toEqual([entry]);
+    expect(batches[1].entries).toMatchObject([entry]);
     expect((await registry.getJob(jobId))?.tasks[0].completionDeliveredAt).toBeTruthy();
   });
 

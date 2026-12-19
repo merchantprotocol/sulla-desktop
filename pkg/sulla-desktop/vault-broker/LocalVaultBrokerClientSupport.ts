@@ -11,6 +11,7 @@ import { VaultBrokerError } from './VaultBrokerError';
 /** Shared validation and error mapping for the container-backed broker client. */
 export class LocalVaultBrokerClientSupport {
   static claimsFromContext(ctx: ToolExecutionContext): BrokerClaims {
+    const onServer = ctx?.on_server === true || (typeof ctx?.iss === 'string' && ctx.iss.trim().length > 0 && ctx.iss !== 'sulla-desktop');
     return {
       sub:                    ctx?.sub ?? '',
       agent_id:               ctx?.agent_id ?? '',
@@ -19,11 +20,12 @@ export class LocalVaultBrokerClientSupport {
       thread_id:              ctx.thread_id,
       job_id:                 ctx.job_id,
       workflow_execution_id: ctx.workflow_execution_id,
+      ...(onServer ? { on_server: true } : {}),
       credential_scope:       ctx.credential_scope,
     };
   }
 
-  /** Agent metadata is restricted to website logins and the default Clerk account. */
+  /** Agent metadata is restricted to website logins, Twilio accounts, and the default Clerk account. */
   static agentMetadataRequest(
     ctx: ToolExecutionContext,
     integrationId: string,
@@ -42,7 +44,7 @@ export class LocalVaultBrokerClientSupport {
         Object.keys(scope).every(key => key === 'account_id') &&
         (!Object.hasOwn(scope, 'account_id') || (typeof scope.account_id === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(scope.account_id))));
     if (unbound &&
-        (integrationId === 'website' || (integrationId === 'clerk' && accountId === 'default'))) {
+        (integrationId === 'website' || integrationId === 'twilio' || (integrationId === 'clerk' && accountId === 'default'))) {
       const boundAccountId = scope?.account_id ?? accountId;
       claims.credential_scope = {
         integration_id: integrationId,

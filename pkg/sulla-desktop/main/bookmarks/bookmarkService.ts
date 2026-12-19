@@ -13,11 +13,11 @@
 
 import { EventEmitter } from 'events';
 
-import { BrowserWindow } from 'electron';
-
 import { BrowserBookmarkModel, MAX_FAVICON_BYTES, normalizeBookmarkUrl, type BookmarkRecord } from '@pkg/agent/database/models/BrowserBookmarkModel';
+import { InternalRendererBroadcaster } from '@pkg/main/InternalRendererBroadcaster';
 import { getBrowserSession } from '@pkg/main/browserTabs/browserSession';
 import { SullaFileBookmarkLink } from '@pkg/shared/sullaFileBookmark';
+import { SullaPromptBookmarkLink } from '@pkg/shared/sullaPromptBookmark';
 import Logging from '@pkg/utils/logging';
 
 const console = Logging.background;
@@ -59,17 +59,9 @@ class BookmarkEvents extends EventEmitter {
 
 export const bookmarkEvents = new BookmarkEvents();
 
-function isAppWindow(url: string): boolean {
-  return /^(file:|app:)/.test(url);
-}
-
 export function broadcastBookmarksChanged(): void {
   try {
-    for (const win of BrowserWindow.getAllWindows()) {
-      try {
-        if (!win.isDestroyed() && isAppWindow(win.webContents.getURL())) win.webContents.send('bookmarks:changed');
-      } catch { /* window closing */ }
-    }
+    new InternalRendererBroadcaster().send('bookmarks:changed');
   } catch { /* no windows (tests) */ }
 }
 
@@ -128,8 +120,8 @@ export async function fetchFaviconDataUrl(iconUrl: string, fetcher: (url: string
 }
 
 async function captureFavicon(bookmarkId: string, pageUrl: string, tabId?: string): Promise<void> {
-  // Inert references have no website to take an icon from: sulla-artifact: and sulla-file: (Files document, file icon).
-  if (pageUrl.startsWith('sulla-artifact:') || SullaFileBookmarkLink.isSullaFileUrl(pageUrl)) return;
+  // Inert references have no website to take an icon from: sulla-artifact:, sulla-file:, and sulla-prompt:.
+  if (pageUrl.startsWith('sulla-artifact:') || SullaFileBookmarkLink.isSullaFileUrl(pageUrl) || SullaPromptBookmarkLink.isPromptUrl(pageUrl)) return;
   const candidates: string[] = [];
   // Lazy import — the view manager pulls in window code that must not load
   // while sullaEvents is being initialised (same reason sulla.ts defers it).
@@ -158,14 +150,16 @@ async function captureFavicon(bookmarkId: string, pageUrl: string, tabId?: strin
 // ── Mutations ──
 
 export interface CreateInput {
-  kind:      'bookmark' | 'folder';
-  title?:    string;
-  url?:      string;
-  parentId?: string | null;
+  kind:            'bookmark' | 'folder';
+  title?:          string;
+  url?:            string;
+  parentId?:       string | null;
   /** Position among the new siblings; omitted = append. */
-  index?:    number;
+  index?:          number;
   /** Tab the page is open in, so its advertised favicon can be captured. */
-  tabId?:    string;
+  tabId?:          string;
+  pinned?:         boolean;
+  pinnedPosition?: number | null;
 }
 
 export const bookmarkService = {
@@ -183,12 +177,18 @@ export const bookmarkService = {
   },
 
   async create(input: CreateInput): Promise<BookmarkRecord> {
+    const kind = input.kind === 'folder' ? 'folder' : 'bookmark';
+    if (kind === 'folder' && (input.pinned === true || (input.pinnedPosition !== undefined && input.pinnedPosition !== null))) {
+      throw new Error('Folders cannot be pinned to the start page.');
+    }
     const parentId = input.parentId ?? null;
     let record = await BrowserBookmarkModel.create({
-      kind:  input.kind === 'folder' ? 'folder' : 'bookmark',
-      title: input.title,
-      url:   input.url,
+      kind,
+      title:          input.title,
+      url:            input.url,
       parentId,
+      pinned:         input.pinned,
+      pinnedPosition: input.pinnedPosition,
     });
 
     if (typeof input.index === 'number' && Number.isFinite(input.index)) {
@@ -199,7 +199,10 @@ export const bookmarkService = {
     broadcastBookmarksChanged();
     bookmarkEvents.emit('created', record);
 
-    if (record.kind === 'bookmark' && record.url && !record.url.startsWith('sulla-artifact:') && !SullaFileBookmarkLink.isSullaFileUrl(record.url)) {
+    if (record.kind === 'bookmark' && record.url
+        && !record.url.startsWith('sulla-artifact:')
+        && !SullaFileBookmarkLink.isSullaFileUrl(record.url)
+        && !SullaPromptBookmarkLink.isPromptUrl(record.url)) {
       captureFavicon(record.id, record.url, input.tabId)
         .catch(err => console.warn('[Bookmarks] favicon capture failed:', err));
     }
@@ -207,25 +210,59 @@ export const bookmarkService = {
     return record;
   },
 
-  async update(id: string, input: { title?: string; url?: string }): Promise<BookmarkRecord | null> {
+  async update(id: string, input: { title?: string; url?: string; pinned?: boolean; pinnedPosition?: number | null }): Promise<BookmarkRecord | null> {
     const before = await BrowserBookmarkModel.get(id);
     if (!before) return null;
     if (before.kind === 'folder' && input.url !== undefined) throw new Error("Can't set URL of a bookmark folder.");
+    if (before.kind === 'folder' && (input.pinned === true || (input.pinnedPosition !== undefined && input.pinnedPosition !== null))) {
+      throw new Error('Folders cannot be pinned to the start page.');
+    }
 
-    const record = await BrowserBookmarkModel.update(id, { title: input.title, url: input.url });
+    const record = await BrowserBookmarkModel.update(id, {
+      title:          input.title,
+      url:            input.url,
+      pinned:         input.pinned,
+      pinnedPosition: input.pinnedPosition,
+    });
     if (!record) return null;
 
     broadcastBookmarksChanged();
     if (record.title !== before.title || record.url !== before.url) bookmarkEvents.emit('changed', record);
 
     // Re-pointed to a different site — the old icon no longer applies.
-    if (record.url && before.url && normalizeBookmarkUrl(before.url) !== record.url &&
-        new URL(before.url).origin !== new URL(record.url).origin) {
-      await BrowserBookmarkModel.update(id, { favicon: null });
-      if (!record.url.startsWith('sulla-artifact:') && !SullaFileBookmarkLink.isSullaFileUrl(record.url)) captureFavicon(id, record.url).catch(() => {});
+    if (record.url && before.url) {
+      let beforeNormalized = before.url;
+      try {
+        beforeNormalized = normalizeBookmarkUrl(before.url);
+      } catch {
+        beforeNormalized = before.url;
+      }
+      if (beforeNormalized !== record.url) {
+        const beforeIsPrompt = SullaPromptBookmarkLink.isPromptUrl(beforeNormalized);
+        const afterIsPrompt = SullaPromptBookmarkLink.isPromptUrl(record.url);
+        let originChanged = beforeIsPrompt !== afterIsPrompt;
+        if (!beforeIsPrompt && !afterIsPrompt) {
+          try {
+            originChanged = new URL(beforeNormalized).origin !== new URL(record.url).origin;
+          } catch {
+            originChanged = true;
+          }
+        }
+        if (originChanged) {
+          await BrowserBookmarkModel.update(id, { favicon: null });
+          if (!record.url.startsWith('sulla-artifact:') && !SullaFileBookmarkLink.isSullaFileUrl(record.url) && !afterIsPrompt) {
+            captureFavicon(id, record.url).catch(() => {});
+          }
+        }
+      }
     }
 
     return record;
+  },
+
+  async reorderPinned(ids: string[]): Promise<void> {
+    await BrowserBookmarkModel.reorderPinned(ids);
+    broadcastBookmarksChanged();
   },
 
   /**

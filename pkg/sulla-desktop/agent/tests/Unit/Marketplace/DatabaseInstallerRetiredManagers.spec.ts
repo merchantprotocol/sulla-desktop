@@ -12,11 +12,13 @@ import { installPackageManifest, installStandaloneArtifact } from '../../../../m
 
 class MarketplaceDatabaseStub {
   readonly queries: string[] = [];
+  constructor(private readonly existing: Record<string, unknown> | null = null) {}
 
   async transaction<T>(callback: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = {
       query: async (query: string) => {
         this.queries.push(query);
+        if (query.includes('AS content_edited')) return { rows: this.existing ? [this.existing] : [], rowCount: this.existing ? 1 : 0 };
         return { rows: [], rowCount: 0 };
       },
     } as unknown as PoolClient;
@@ -38,6 +40,9 @@ function templateDetail(slug: string): MarketplaceTemplateDetail {
 afterEach(() => vi.restoreAllMocks());
 
 describe('marketplace retirement of long-tail Coding Managers', () => {
+  // Story: Jonathon cannot install retired Coding Manager identities from Marketplace.
+  // Asked: 2026-12-10 · Source: MARKETPLACE-INSTALL-IS-APPROVAL-BRIEF.md review fix R4
+  // Catches: a retired manager being written into the active agent catalog.
   it.each(retiredManagers)('skips standalone installs of %s before database writes', async(slug) => {
     // risk: agent custody — a marketplace package must not re-enable an archived manager.
     const database = new MarketplaceDatabaseStub();
@@ -54,6 +59,27 @@ describe('marketplace retirement of long-tail Coding Managers', () => {
     expect(result).toEqual({ installed: false, reason: 'retired Coding Manager agents are not installable' });
     expect(database.queries).toEqual([]);
     expect(log).toHaveBeenCalledWith(expect.stringContaining(`Skipping marketplace agent "${ slug }"`));
+  });
+
+
+  // Story: Jonathon's locally edited or built-in database artifact remains protected when Files has no copy.
+  // Asked: 2026-12-10 · Source: MARKETPLACE-INSTALL-IS-APPROVAL-BRIEF.md review fix R3
+  // Catches: overwrite replacing a user-authored or built-in row before it has Files history.
+  it.each([
+    ['locally edited', { source_kind: 'marketplace', content_edited: true, system_owned: false }],
+    ['built-in', { source_kind: 'builtin', content_edited: false, system_owned: true }],
+  ])('protects a %s DB-only agent even when overwrite is requested', async(_label, existing) => {
+    const database = new MarketplaceDatabaseStub(existing);
+    const result = await installStandaloneArtifact(
+      templateDetail('protected-agent'),
+      { manifest: agentManifest('protected-agent'), files: {} },
+      true,
+      database,
+      publisher,
+    );
+
+    expect(result).toEqual({ installed: false, reason: 'existing item was created or edited by the user' });
+    expect(database.queries.some(query => query.includes('INSERT INTO agent_definitions'))).toBe(false);
   });
 
   it('skips retired package entries and continues installing allowed agents', async() => {

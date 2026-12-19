@@ -41,8 +41,10 @@ describe('graph model resolution Stop propagation for worker routes', () => {
       return new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new DOMException('stopped', 'AbortError')), { once: true }));
     });
     const resolving = new RouteProbeNode().resolve(stateWith(run.handle));
-    await vi.waitFor(() => expect(received).toBe(run.signal));
+    await vi.waitFor(() => expect(received).toBeInstanceOf(AbortSignal));
+    expect(received?.aborted).toBe(false);
     run.stop();
+    expect(received?.aborted).toBe(true);
     await expect(resolving).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

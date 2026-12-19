@@ -86,13 +86,10 @@ export class AgentWriteRoutes {
           return { prior: { fileId: prior.file_id as string, versionId: prior.id as string } };
         }
       }
-      if (existing && expectedVersionId === undefined) {
-        throw new HttpError(428, 'An existing Files document requires expectedVersionId from the version being edited');
-      }
       if (expectedVersionId !== undefined && (!existing || existing.current_version_id !== expectedVersionId)) {
         throw new HttpError(409, `file version conflict; current version is ${ existing?.current_version_id ?? 'missing' }`);
       }
-      const file = await this.versions.insert(client, { collectionId: collection.id, fileId: existing?.id ?? requestedFileId, createFileId: Boolean(requestedFileId && !existing), versionId, path, mime, bytes, staged, actor, createdByType: 'agent-run', createdById: creatorId, message, baseVersionId: expectedVersionId });
+      const file = await this.versions.insert(client, { collectionId: collection.id, fileId: existing?.id ?? requestedFileId, createFileId: Boolean(requestedFileId && !existing), versionId, path, mime, bytes, staged, actor, createdByType: 'agent-run', createdById: creatorId, message, reviveTrashed: request.body.reviveTrashed === true, baseVersionId: expectedVersionId });
       await this.writes.clearDerivedSources(client, file.id);
       for (const sourceId of derived) { const source = await this.access.fileRow(sourceId, client); await this.writes.addDerivedSource(client, file.id, source.id, actor.jobId ?? actor.agentId!) }
       await this.audit.record(request, 'put', file, { threadId: actor.threadId, agentRunId: actor.jobId }, client);

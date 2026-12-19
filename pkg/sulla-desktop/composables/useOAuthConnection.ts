@@ -15,6 +15,7 @@ export interface OAuthStartOptions {
   integrationId?: string;
   oauthProviderId?: string;
   accountId?: string;
+  accountLabel?: string;
   clientId?: string;
   clientSecret?: string;
   extraScopes?: string[];
@@ -177,6 +178,7 @@ export function useOAuthConnection(providerId: string | (() => string), provider
           clientId:      options.clientId,
           clientSecret:  options.clientSecret,
           accountId:     options.accountId ?? 'oauth',
+          accountLabel:  options.accountLabel,
           extraScopes:   options.extraScopes,
           firstRun:      options.firstRun,
         });
