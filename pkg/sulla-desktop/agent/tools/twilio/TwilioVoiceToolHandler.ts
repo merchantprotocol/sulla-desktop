@@ -33,12 +33,12 @@ const SENSITIVE_OUTPUT_KEYS = Object.freeze([
   'xtwiliosignature',
 ] as const);
 
-const VOICE_OUTBOUND_TWO_SEGMENT_PATTERN = /(\/twilio\/voice\/outbound\/)([^/?#\s"'<>()[\]{},;]+)\/([^/?#\s"'<>()[\]{},;]+)/g;
-const VOICE_OUTBOUND_ONE_SEGMENT_PATTERN = /(\/twilio\/voice\/outbound\/)(?!\[REDACTED\])([^/?#\s"'<>()[\]{},;]+)/g;
-const VOICE_INBOUND_PATH_PATTERN = /(\/twilio\/voice\/inbound\/)([^/?#\s"'<>()[\]{},;]+)/g;
-const VOICE_STREAM_PATH_PATTERN = /(\/twilio\/voice\/stream\/)([^/?#\s"'<>()[\]{},;]+)/g;
-const VOICE_JSON_SECRET_PATTERN = /(["'])(voice_url|voiceUrl|stream_token|streamToken|webhook_token|webhookToken|outbound_nonce|outboundNonce|auth_token|authToken|authTokenForSignature|api_key_secret|apiKeySecret|x-twilio-signature|xTwilioSignature)\1(\s*:\s*)(["'])(?:\\.|(?!\4).)*\4/gi;
-const VOICE_KV_SECRET_PATTERN = /\b(voice_url|voiceUrl|stream_token|streamToken|webhook_token|webhookToken|outbound_nonce|outboundNonce|auth_token|authToken|authTokenForSignature|api_key_secret|apiKeySecret|x-twilio-signature|xTwilioSignature)(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;'"<>()[\]{}]+)/gi;
+const VOICE_OUTBOUND_TWO_SEGMENT_PATTERN = /((?:\/|%2f)twilio(?:\/|%2f)voice(?:\/|%2f)outbound(?:\/|%2f))((?:(?!%2f|%3f|%23|%26)[^/?#\s"'<>()[\]{},;&])+)((?:\/|%2f))((?:(?!%2f|%3f|%23|%26)[^/?#\s"'<>()[\]{},;&])+)/gi;
+const VOICE_OUTBOUND_ONE_SEGMENT_PATTERN = /((?:\/|%2f)twilio(?:\/|%2f)voice(?:\/|%2f)outbound(?:\/|%2f))(?!\[REDACTED\])((?:(?!%2f|%3f|%23|%26)[^/?#\s"'<>()[\]{},;&])+)/gi;
+const VOICE_INBOUND_PATH_PATTERN = /((?:\/|%2f)twilio(?:\/|%2f)voice(?:\/|%2f)inbound(?:\/|%2f))((?:(?!%2f|%3f|%23|%26)[^/?#\s"'<>()[\]{},;&])+)/gi;
+const VOICE_STREAM_PATH_PATTERN = /((?:\/|%2f)twilio(?:\/|%2f)voice(?:\/|%2f)stream(?:\/|%2f))((?:(?!%2f|%3f|%23|%26)[^/?#\s"'<>()[\]{},;&])+)/gi;
+const VOICE_JSON_SECRET_PATTERN = /(["'])(voice_url|voiceUrl|stream_token|streamToken|webhook_token|webhookToken|outbound_nonce|outboundNonce|auth_token|authToken|authTokenForSignature|api_key_secret|apiKeySecret|authorization|x-twilio-signature|xTwilioSignature)\1(\s*:\s*)(["'])(?:\\.|(?!\4).)*\4/gi;
+const VOICE_KV_SECRET_PATTERN = /\b(voice_url|voiceUrl|stream_token|streamToken|webhook_token|webhookToken|outbound_nonce|outboundNonce|auth_token|authToken|authTokenForSignature|api_key_secret|apiKeySecret|authorization|x-twilio-signature|xTwilioSignature)(\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;'"<>()[\]{}]+)/gi;
 const VOICE_AUTH_HEADER_PATTERN = /\b(authorization\s*:\s*)(?:basic|bearer)\s+[^\s,;'"<>]+/gi;
 
 const CANONICAL_TWILIO_FAILURE_CODES = Object.freeze([
@@ -65,6 +65,8 @@ export class TwilioVoiceBridgeUnavailableError extends TwilioError {
  * the decoupled `TwilioVoiceBridgePort` without importing Desktop main modules.
  */
 export class TwilioVoiceToolHandler {
+  static readonly PINNED_ALLOWED_CALLER_E164 = '+12063564014';
+
   static readonly VOICE_BRIDGE_ACTIONS = Object.freeze([
     'start_voice_bridge',
     'stop_voice_bridge',
@@ -89,6 +91,10 @@ export class TwilioVoiceToolHandler {
   async execute(action: string, input: Record<string, unknown>, caller: TwilioCaller): Promise<unknown> {
     const normalized = this.normalizeAction(action);
     const safeInput = input && typeof input === 'object' ? input : {};
+    const validRequestedAccountId = typeof safeInput.accountId === 'string' && TWILIO_ACCOUNT_ID_PATTERN.test(safeInput.accountId)
+      ? safeInput.accountId
+      : undefined;
+    const verifiedCaller = await this.enforceSessionFence(caller, validRequestedAccountId);
 
     if (normalized === 'make_call') {
       if (typeof safeInput.mode !== 'string' || safeInput.mode.trim().toLowerCase() !== 'interactive') {
@@ -102,8 +108,8 @@ export class TwilioVoiceToolHandler {
         throw new TwilioError(400, INTERACTIVE_MAKE_CALL_CONFLICT_MESSAGE);
       }
       const bridge = this.requireBridgePort();
-      const options = this.buildVoiceCallOptions(safeInput, caller, true);
-      const result = await bridge.startVoiceCall(options, caller);
+      const options = this.buildVoiceCallOptions(safeInput, verifiedCaller, true);
+      const result = await bridge.startVoiceCall(options, verifiedCaller);
       return TwilioVoiceToolHandler.sanitizeOutput(result);
     }
 
@@ -115,8 +121,8 @@ export class TwilioVoiceToolHandler {
 
     switch (normalized) {
     case 'start_voice_bridge': {
-      const options = this.buildStartBridgeOptions(safeInput, caller);
-      const status = await bridge.startBridge(options, caller);
+      const options = this.buildStartBridgeOptions(safeInput, verifiedCaller);
+      const status = await bridge.startBridge(options, verifiedCaller);
       return TwilioVoiceToolHandler.sanitizeOutput(status);
     }
     case 'stop_voice_bridge': {
@@ -129,8 +135,8 @@ export class TwilioVoiceToolHandler {
       return TwilioVoiceToolHandler.sanitizeOutput(status);
     }
     case 'start_voice_call': {
-      const options = this.buildVoiceCallOptions(safeInput, caller, false);
-      const result = await bridge.startVoiceCall(options, caller);
+      const options = this.buildVoiceCallOptions(safeInput, verifiedCaller, false);
+      const result = await bridge.startVoiceCall(options, verifiedCaller);
       return TwilioVoiceToolHandler.sanitizeOutput(result);
     }
     default:
@@ -139,15 +145,7 @@ export class TwilioVoiceToolHandler {
   }
 
   static sanitizeErrorMessage(message: string): string {
-    const redacted = message
-      .replace(VOICE_JSON_SECRET_PATTERN, '$1$2$1$3$4[REDACTED]$4')
-      .replace(VOICE_KV_SECRET_PATTERN, '$1$2[REDACTED]')
-      .replace(VOICE_AUTH_HEADER_PATTERN, '$1[REDACTED]')
-      .replace(VOICE_OUTBOUND_TWO_SEGMENT_PATTERN, '$1[REDACTED]/[REDACTED]')
-      .replace(VOICE_OUTBOUND_ONE_SEGMENT_PATTERN, '$1[REDACTED]')
-      .replace(VOICE_INBOUND_PATH_PATTERN, '$1[REDACTED]')
-      .replace(VOICE_STREAM_PATH_PATTERN, '$1[REDACTED]');
-    return TwilioError.sanitizeMessage(redacted);
+    return TwilioError.sanitizeMessage(TwilioVoiceToolHandler.redactInlineSecrets(message));
   }
 
   static mapFailure(error: unknown): TwilioError {
@@ -235,12 +233,41 @@ export class TwilioVoiceToolHandler {
   private static redactInlineSecrets(input: string): string {
     return input
       .replace(VOICE_JSON_SECRET_PATTERN, '$1$2$1$3$4[REDACTED]$4')
-      .replace(VOICE_KV_SECRET_PATTERN, '$1$2[REDACTED]')
       .replace(VOICE_AUTH_HEADER_PATTERN, '$1[REDACTED]')
-      .replace(VOICE_OUTBOUND_TWO_SEGMENT_PATTERN, '$1[REDACTED]/[REDACTED]')
+      .replace(VOICE_KV_SECRET_PATTERN, '$1$2[REDACTED]')
+      .replace(VOICE_OUTBOUND_TWO_SEGMENT_PATTERN, '$1[REDACTED]$3[REDACTED]')
       .replace(VOICE_OUTBOUND_ONE_SEGMENT_PATTERN, '$1[REDACTED]')
       .replace(VOICE_INBOUND_PATH_PATTERN, '$1[REDACTED]')
       .replace(VOICE_STREAM_PATH_PATTERN, '$1[REDACTED]');
+  }
+
+  private async enforceSessionFence(
+    caller: TwilioCaller,
+    requestedAccountId?: string,
+  ): Promise<TwilioCaller> {
+    let execution = caller?.execution;
+    if (caller?.revalidate) {
+      execution = await caller.revalidate();
+    }
+    if (!execution) {
+      throw new TwilioError(403, 'This Twilio call is missing a trusted agent context.');
+    }
+    const existing = execution.credential_scope;
+    if (
+      !execution.sub ||
+      !execution.agent_id?.trim() ||
+      !execution.pod_id?.trim() ||
+      typeof execution.exp !== 'number' ||
+      !Number.isFinite(execution.exp) ||
+      execution.exp <= Math.floor(Date.now() / 1_000) ||
+      (existing?.integration_id && existing.integration_id !== 'twilio') ||
+      (existing?.account_id && requestedAccountId && existing.account_id !== requestedAccountId) ||
+      existing?.item_id ||
+      existing?.repository
+    ) {
+      throw new TwilioError(403, 'This tool session is not authorized for Twilio.');
+    }
+    return execution === caller.execution ? caller : { ...caller, execution };
   }
 
   private normalizeAction(action: string): string {
@@ -263,6 +290,12 @@ export class TwilioVoiceToolHandler {
     const accountSid = this.optionalAccountSid(input.accountSid);
     const phoneNumberE164 = this.optionalString(input.phoneNumberE164, 'phoneNumberE164');
     const allowedCallerE164 = this.optionalString(input.allowedCallerE164, 'allowedCallerE164');
+    if (allowedCallerE164 !== undefined && allowedCallerE164 !== TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164) {
+      throw new TwilioError(
+        403,
+        `allowedCallerE164 is pinned to the authorized caller (${ TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164 }) and cannot be overridden.`,
+      );
+    }
     const threadId = this.resolveThreadId(input.threadId, caller);
     const agentId = this.optionalString(input.agentId, 'agentId');
     const voiceId = this.optionalString(input.voiceId, 'voiceId');
@@ -271,7 +304,7 @@ export class TwilioVoiceToolHandler {
       ...(accountId !== undefined ? { accountId } : {}),
       ...(accountSid !== undefined ? { accountSid } : {}),
       ...(phoneNumberE164 !== undefined ? { phoneNumberE164 } : {}),
-      ...(allowedCallerE164 !== undefined ? { allowedCallerE164 } : {}),
+      ...(allowedCallerE164 !== undefined ? { allowedCallerE164: TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164 } : {}),
       ...(threadId !== undefined ? { threadId } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
       ...(voiceId !== undefined ? { voiceId } : {}),
@@ -284,6 +317,12 @@ export class TwilioVoiceToolHandler {
     fromMakeCall: boolean,
   ): TwilioVoiceBridgePortCallStartOptions {
     const to = this.optionalString(input.to, 'to');
+    if (to !== undefined && to !== TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164) {
+      throw new TwilioError(
+        403,
+        `Outbound interactive voice calls are pinned to the authorized caller (${ TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164 }).`,
+      );
+    }
     const from = this.optionalString(input.from, 'from');
     const accountId = this.optionalAccountId(input.accountId);
     const threadId = this.resolveThreadId(input.threadId, caller);
@@ -296,7 +335,7 @@ export class TwilioVoiceToolHandler {
     const statusCallback = this.optionalString(input.statusCallback, 'statusCallback');
 
     return {
-      ...(to !== undefined ? { to } : {}),
+      ...(to !== undefined ? { to: TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164 } : {}),
       ...(from !== undefined ? { from } : {}),
       ...(accountId !== undefined ? { accountId } : {}),
       ...(threadId !== undefined ? { threadId } : {}),

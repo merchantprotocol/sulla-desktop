@@ -15,6 +15,7 @@ export interface TwilioVoiceSecurityGuardConfig {
   accountSid: string;
   phoneNumberE164: string;
   allowedCallerE164: string;
+  forwardToE164?: string;
   signatureVerifier: TwilioWebhookSignatureVerifier;
   webhookToken?: string;
   outboundNonceTtlMs?: number;
@@ -85,6 +86,7 @@ export class TwilioVoiceSecurityGuard {
   private readonly accountSid: string;
   private readonly phoneNumberE164: string;
   private readonly allowedCallerE164: string;
+  private readonly forwardToE164: string;
   private readonly signatureVerifier: TwilioWebhookSignatureVerifier;
   private readonly webhookToken: string;
   private readonly outboundNonceTtlMs: number;
@@ -105,6 +107,9 @@ export class TwilioVoiceSecurityGuard {
     if (!TwilioVoiceSecurityGuard.E164_RE.test(config.allowedCallerE164)) {
       throw new Error('Invalid pinned allowedCallerE164 format');
     }
+    if (config.forwardToE164 !== undefined && !TwilioVoiceSecurityGuard.E164_RE.test(config.forwardToE164)) {
+      throw new Error('Invalid pinned forwardToE164 format');
+    }
     if (!config.signatureVerifier) {
       throw new Error('signatureVerifier is required');
     }
@@ -121,6 +126,7 @@ export class TwilioVoiceSecurityGuard {
     this.accountSid = config.accountSid;
     this.phoneNumberE164 = config.phoneNumberE164;
     this.allowedCallerE164 = config.allowedCallerE164;
+    this.forwardToE164 = config.forwardToE164 ?? config.allowedCallerE164;
     this.signatureVerifier = config.signatureVerifier;
     this.outboundNonceTtlMs = outboundNonceTtlMs;
     this.streamTokenTtlMs = streamTokenTtlMs;
@@ -155,6 +161,10 @@ export class TwilioVoiceSecurityGuard {
 
   getAllowedCallerE164(): string {
     return this.allowedCallerE164;
+  }
+
+  getForwardToE164(): string {
+    return this.forwardToE164;
   }
 
   validateOutboundDestination(to: string): OutboundDestinationValidationResult {
@@ -285,7 +295,7 @@ export class TwilioVoiceSecurityGuard {
     return {
       ok: true,
       decision: 'forward',
-      forwardToE164: this.allowedCallerE164,
+      forwardToE164: this.forwardToE164,
     };
   }
 
@@ -453,11 +463,12 @@ export class TwilioVoiceSecurityGuard {
     return `TwilioVoiceSecurityGuard(accountSid=${ this.accountSid }, phoneNumberE164=${ this.phoneNumberE164 })`;
   }
 
-  toJSON(): { accountSid: string; phoneNumberE164: string; allowedCallerE164: string } {
+  toJSON(): { accountSid: string; phoneNumberE164: string; allowedCallerE164: string; forwardToE164: string } {
     return {
       accountSid: this.accountSid,
       phoneNumberE164: this.phoneNumberE164,
       allowedCallerE164: this.allowedCallerE164,
+      forwardToE164: this.forwardToE164,
     };
   }
 

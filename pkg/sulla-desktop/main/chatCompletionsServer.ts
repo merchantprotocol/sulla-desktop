@@ -603,11 +603,16 @@ export class ChatCompletionsServer {
         if (category === 'twilio') {
           // Twilio execution budget pauses while waiting on a human Decide card (HumanWaitAwareDeadline);
           // only the caller disconnecting or the tool's own work exhausting the budget cancels it.
+          const isInteractiveMakeCall =
+            toolName === 'twilio_make_call'
+            && typeof (args as { mode?: unknown } | null | undefined)?.mode === 'string'
+            && (args as { mode: string }).mode.trim().toLowerCase() === 'interactive';
           const twilioBudgetCapMs =
             toolName === 'twilio_list_usage'
             || toolName === 'twilio_download_recording'
             || toolName === 'twilio_start_voice_bridge'
             || toolName === 'twilio_start_voice_call'
+            || isInteractiveMakeCall
               ? 60_000
               : Math.max(TWILIO_DEADLINE_MS, 30_000);
           const executionBudgetMs = Math.min(requestedDeadlineMs, twilioBudgetCapMs);
