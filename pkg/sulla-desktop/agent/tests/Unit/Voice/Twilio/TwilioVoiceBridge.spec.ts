@@ -66,11 +66,11 @@ const CALL_SID_2 = 'CA22222222222222222222222222222222';
 const STREAM_SID = 'MZ11111111111111111111111111111111';
 const STREAM_SID_2 = 'MZ22222222222222222222222222222222';
 const BUSINESS_NUMBER = '+15550100200';
-const ALLOWED_CALLER = '+15550100100';
-const ALLOWED_CALLER_2 = '+15550100101';
-const OTHER_CALLER = '+15550100999';
+const CALLER_A = '+15550100100';
+const CALLER_B = '+15550100101';
+const CALLER_C = '+15550100199';
 const PUBLIC_ORIGIN = 'https://synthetic-bridge-loopback.trycloudflare.com';
-const CANONICAL_FORWARD = TwilioVoiceDefaults.buildForwardTwimletUrl(ALLOWED_CALLER);
+const CANONICAL_FORWARD = TwilioVoiceDefaults.buildForwardTwimletUrl(CALLER_A);
 
 function buildSyntheticWav(sampleRate: number, durationMs: number, amplitude = 8000): Buffer {
   const sampleCount = Math.max(1, Math.round((sampleRate * durationMs) / 1000));
@@ -170,7 +170,7 @@ class FakeMediaStreamSession {
       callSid: options.callSid ?? CALL_SID,
       accountSid: ACCOUNT_SID,
       direction: options.direction ?? 'inbound',
-      from: ALLOWED_CALLER,
+      from: CALLER_A,
       to: BUSINESS_NUMBER,
       ...(options.threadId ? { threadId: options.threadId } : {}),
       issuedAt: 1_700_000_000_000,
@@ -1099,8 +1099,7 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
             usable: true,
             account_sid: ACCOUNT_SID,
             default_from_number: BUSINESS_NUMBER,
-            voice_allowed_callers: [ALLOWED_CALLER],
-            voice_forward_to: ALLOWED_CALLER,
+            voice_forward_to: CALLER_A,
           },
           {
             accountId: 'secondary',
@@ -1109,7 +1108,6 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
             usable: true,
             account_sid: 'AC22222222222222222222222222222222',
             default_from_number: '+15550100299',
-            voice_allowed_callers: [ALLOWED_CALLER_2],
           },
         ],
       })),
@@ -1173,10 +1171,10 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     };
   }
 
-  // Story: Starting an outbound two-way voice call ensures the bridge is live, dials the Vault-configured allowed caller over a real loopback Media Stream, transcribes caller speech, speaks Sulla's reply back, supports barge-in, handles a second clean call, and restores voiceUrl on stop
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#2, #3, #4, #5, #6, #8)
-  // Catches: broken end-to-end wiring between TwilioVoiceBridgeService, TwilioVoiceHttpServer, TwilioMediaStreamSession, TwilioCallSessionController, and TwilioVoicePlaybackPacer
-  it('runs a full synthetic loopback two-way call (outbound webhook -> WS stream -> STT -> Chat -> Kokoro TTS -> barge-in -> clean 2nd call -> restore on stop)', async () => {
+  // Story: Starting an outbound two-way voice call ensures the bridge starts without voice_allowed_callers, dials any valid E.164 destination over loopback Media Streams, handles STT/Chat/TTS and a 2nd call, and restores voiceUrl on stop
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: bridge requiring voice_allowed_callers, leaking removed allow-list fields on status, or broken end-to-end wiring between TwilioVoiceBridgeService, TwilioVoiceHttpServer, TwilioMediaStreamSession, TwilioCallSessionController, and TwilioVoicePlaybackPacer
+  it('runs a full synthetic loopback two-way call without voice_allowed_callers (outbound webhook -> WS stream -> STT -> Chat -> Kokoro TTS -> clean 2nd call -> restore on stop)', async () => {
     const { api, updateCalls, makeCallInputs } = createMockTwilioApi();
     const tunnel = createFakeTunnelFactory();
     const restoreCaller = { id: 'fresh-restore-caller' };
@@ -1249,33 +1247,36 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     });
     activeServices.push(service);
 
-    // 1. Outbound call auto-starts bridge, pins Vault-configured single caller, and dials from Vault default_from_number.
+    // 1. Outbound call auto-starts bridge with zero voice_allowed_callers and dials any valid E.164 destination from Vault default_from_number.
     const caller = { id: 'tool-caller' };
-    const call1 = await service.startVoiceCall({ threadId: 'thread-live-1' }, caller);
+    const call1 = await service.startVoiceCall({ to: CALLER_C, threadId: 'thread-live-1' }, caller);
     expect(call1).toEqual({
       ok: true,
       callSid: CALL_SID,
       status: 'queued',
       from: BUSINESS_NUMBER,
-      to: ALLOWED_CALLER,
+      to: CALLER_C,
       threadId: 'thread-live-1',
       bridgeAutoStarted: true,
     });
     expect(tunnel.getStarts()).toBe(1);
-    expect(service.getStatus()).toMatchObject({
+    const status = service.getStatus();
+    expect(status).toMatchObject({
       running: true,
       state: 'running',
       phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallerE164: ALLOWED_CALLER,
+      forwardToE164: CALLER_A,
       voiceFallbackVerified: true,
       publicHost: 'synthetic-bridge-loopback.trycloudflare.com',
       modelsReady: { silero: true, smartTurn: true, whisper: true, kokoro: true },
     });
+    expect(status).not.toHaveProperty('allowedCallersE164');
+    expect(status).not.toHaveProperty('allowedCallerE164');
 
     // Status snapshot must NEVER leak raw webhookToken, outboundNonce, or voiceUrl.
     const outboundUrl = String(makeCallInputs[0].input.url);
     const parsedOutbound = new URL(outboundUrl);
-    const statusJson = JSON.stringify(service.getStatus());
+    const statusJson = JSON.stringify(status);
     expect(statusJson).not.toContain(parsedOutbound.pathname);
 
     // 2. Twilio POSTs to outbound webhook -> returns <Connect><Stream url="wss://.../twilio/voice/stream/<token>"/>
@@ -1284,7 +1285,7 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
       CallSid: CALL_SID,
       Direction: 'outbound-api',
       From: BUSINESS_NUMBER,
-      To: ALLOWED_CALLER,
+      To: CALLER_C,
     });
     expect(twimlResp.statusCode).toBe(200);
     const streamMatch = twimlResp.body.match(/url="wss:\/\/[^/]+(\/twilio\/voice\/stream\/[^"]+)"/);
@@ -1322,9 +1323,10 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     await waitForCondition(() => service.getStatus().activeCallsCount === 0);
     expect(sessionRuntimesDisposed).toBe(1);
 
-    // 4. Subsequent Call 2 works cleanly on the still-running bridge without re-starting tunnel.
-    const call2 = await service.startVoiceCall({ threadId: 'thread-live-2' }, caller);
+    // 4. Subsequent Call 2 dials another arbitrary valid E.164 destination cleanly without re-starting tunnel.
+    const call2 = await service.startVoiceCall({ to: CALLER_B, threadId: 'thread-live-2' }, caller);
     expect(call2.callSid).toBe(CALL_SID_2);
+    expect(call2.to).toBe(CALLER_B);
     expect(call2.bridgeAutoStarted).toBe(false);
     expect(tunnel.getStarts()).toBe(1);
 
@@ -1346,10 +1348,10 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     expect(tunnel.getStops()).toBe(1);
   });
 
-  // Story: Outbound voice calls enforce strict Vault-driven destination pinning, reject invalid/unapproved numbers before starting the bridge, serialize double start/stop, and recover cleanly from unexpected tunnel exit
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#3, #7, #8) & Epic F Option B
-  // Catches: dialing unauthorized numbers, double-start spawning two cloudflared tunnels, double-stop throwing, or failing to restore webhook when cloudflared dies
-  it('enforces outbound destination pinning before start, deduplicates double start/stop, and restores webhook on unexpected tunnel exit', async () => {
+  // Story: Outbound voice calls fail fast with HTTP 400 on missing/blank/invalid E.164 `to` before starting the bridge, serialize double start/stop, reject forwarding overrides with 403, and restore webhook on unexpected tunnel exit
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: starting cloudflared before validating `to`, double-start spawning two tunnels, allowing forwarding override args, double-stop throwing, or failing to restore webhook when cloudflared dies
+  it('fails fast 400 on missing/blank/invalid outbound to before start, deduplicates double start/stop, enforces 403 forwarding immutability, and restores webhook on unexpected tunnel exit', async () => {
     const { api, updateCalls } = createMockTwilioApi();
     const tunnel = createFakeTunnelFactory();
     const restoreCaller = { id: 'restore-on-crash' };
@@ -1380,11 +1382,11 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     });
     activeServices.push(service);
 
-    // Unapproved outbound destinations rejected BEFORE starting bridge/tunnel (403, no phone numbers echoed).
-    await expect(service.startVoiceCall({ to: OTHER_CALLER }, { id: 'c' }))
-      .rejects.toMatchObject({ statusCode: 403 });
-    await expect(service.startVoiceCall({ to: 'not-a-phone' }, { id: 'c' }))
-      .rejects.toMatchObject({ statusCode: 400 });
+    // Missing, blank, or invalid E.164 `to` fails fast with HTTP 400 BEFORE starting bridge/tunnel.
+    for (const invalidInput of [{}, { to: '' }, { to: '   ' }, { to: 'not-a-phone' }, { to: '5550100199' }]) {
+      await expect(service.startVoiceCall(invalidInput, { id: 'c' }))
+        .rejects.toMatchObject({ statusCode: 400 });
+    }
     expect(tunnel.getStarts()).toBe(0);
     expect(service.getStatus().running).toBe(false);
 
@@ -1398,14 +1400,14 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     expect(s2.boundThreadId).toBe('t-2');
     expect(tunnel.getStarts()).toBe(1);
 
-    // Conflicting accountId while running fails closed; policy override arguments fail closed with HTTP 403.
+    // Conflicting accountId while running fails closed; forwarding override arguments fail closed with HTTP 403.
     await expect(service.startBridge({ accountId: 'secondary' }, { id: 'c' }))
       .rejects.toThrow(/already running with a different configuration/i);
-    await expect(service.startBridge({ allowedCallerE164: OTHER_CALLER }, { id: 'c' }))
+    await expect(service.startBridge({ forwardToE164: CALLER_C }, { id: 'c' }))
       .rejects.toMatchObject({ statusCode: 403 });
 
     // Mismatched `from` number fails closed.
-    await expect(service.startVoiceCall({ from: '+15550100888' }, { id: 'c' }))
+    await expect(service.startVoiceCall({ to: CALLER_C, from: '+15550100888' }, { id: 'c' }))
       .rejects.toThrow(/does not match the armed bridge phone number/i);
 
     // Logs never contain authTokenForSignature or webhook path token.
@@ -1604,24 +1606,24 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     expect(updateCalls[updateCalls.length - 1].input.voiceUrl).toBe(CANONICAL_FORWARD);
   });
 
-  // ── Epic F Option B: Vault-driven policy, immutability, multi-caller, Case B redirect/reject/restore ──
-  // Story: Bridge fails closed 400 when voice_allowed_callers or phoneNumberE164/default_from_number is unset, enforces multi-caller pinning without echoing phone numbers, and rejects agent policy overrides with HTTP 403
-  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
-  // Catches: starting the bridge with no Vault allow-list, accepting agent policy override fields, echoing phone numbers in errors, or failing to resolve explicit phoneNumberE164 when default_from_number is omitted
-  it('enforces Vault fail-closed 400 when voice_allowed_callers or phone number is missing, multi-caller outbound rules, and HTTP 403 defense-in-depth policy immutability', async () => {
+  // ── Open Live Voice: zero allow-list startup, open outbound dialing, forwarding immutability, open inbound + Case A/B restore ──
+  // Story: Bridge starts without voice_allowed_callers using default_from_number or explicit phoneNumberE164, dials any valid E.164 destination, and blocks forwarding overrides with HTTP 403
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: requiring voice_allowed_callers on start, exposing removed allow-list status keys, accepting agent forwarding overrides, or failing to resolve explicit phoneNumberE164 when default_from_number is omitted
+  it('starts without voice_allowed_callers, enforces 400 when phone number is missing, dials any valid E.164 destination, and blocks forwarding overrides with 403', async () => {
     const tunnel = createFakeTunnelFactory();
     const fakeHttpServer: TwilioVoiceHttpServerPort = {
       start: vi.fn(async () => ({ host: '127.0.0.1', port: 43_215 })),
       stop: vi.fn(async () => undefined),
       setCanonicalPublicOrigin: vi.fn(),
       getCanonicalPublicHost: () => 'synthetic-bridge-loopback.trycloudflare.com',
-      getInboundWebhookUrl: () => `${ PUBLIC_ORIGIN }/twilio/voice/inbound/tok-optb`,
-      getOutboundWebhookUrl: nonce => `${ PUBLIC_ORIGIN }/twilio/voice/outbound/tok-optb/${ nonce }`,
+      getInboundWebhookUrl: () => `${ PUBLIC_ORIGIN }/twilio/voice/inbound/tok-open`,
+      getOutboundWebhookUrl: nonce => `${ PUBLIC_ORIGIN }/twilio/voice/outbound/tok-open/${ nonce }`,
       isRunning: () => true,
     };
 
-    // 1. Missing voice_allowed_callers -> fails closed 400 on both startBridge and startVoiceCall without starting tunnel.
-    const unsetApi = createMockTwilioApi({
+    // 1. Account with zero voice_allowed_callers and zero voice_forward_to starts cleanly using default_from_number.
+    const minimalApi = createMockTwilioApi({
       getConfig: vi.fn(async () => ({
         activeAccountId: 'acme',
         accounts: [{
@@ -1634,19 +1636,28 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
         }],
       })),
     });
-    const unsetService = new TwilioVoiceBridgeService({
-      twilioApi: unsetApi.api,
+    const minimalService = new TwilioVoiceBridgeService({
+      twilioApi: minimalApi.api,
       runtimeFactory: { createSessionRuntime: vi.fn() },
+      createRestoreCaller: vi.fn(async () => ({ id: 'restore' })),
       createTunnelSupervisor: tunnel.createTunnel,
       createHttpServer: () => fakeHttpServer,
     });
-    activeServices.push(unsetService);
+    activeServices.push(minimalService);
 
-    await expect(unsetService.startBridge({}, { id: 'c' })).rejects.toMatchObject({ statusCode: 400 });
-    await expect(unsetService.startVoiceCall({ to: ALLOWED_CALLER }, { id: 'c' })).rejects.toMatchObject({ statusCode: 400 });
-    expect(tunnel.getStarts()).toBe(0);
+    const minimalStatus = await minimalService.startBridge({}, { id: 'c' });
+    expect(minimalStatus.running).toBe(true);
+    expect(minimalStatus.phoneNumberE164).toBe(BUSINESS_NUMBER);
+    expect(minimalStatus).not.toHaveProperty('allowedCallersE164');
+    expect(minimalStatus).not.toHaveProperty('allowedCallerE164');
 
-    // 2. Missing default_from_number AND omitted phoneNumberE164 -> fails closed 400; explicit phoneNumberE164 succeeds!
+    // Open outbound dialing works for any valid E.164 number.
+    const callResult = await minimalService.startVoiceCall({ to: CALLER_C }, { id: 'c' });
+    expect(callResult).toMatchObject({ ok: true, to: CALLER_C, from: BUSINESS_NUMBER, bridgeAutoStarted: false });
+    await minimalService.stopBridge('done-minimal');
+
+    // 2. Missing default_from_number AND omitted phoneNumberE164 -> fails closed 400; explicit phoneNumberE164 succeeds without voice_allowed_callers.
+    const startsBeforeNoFrom = tunnel.getStarts();
     const noFromApi = createMockTwilioApi({
       getConfig: vi.fn(async () => ({
         activeAccountId: 'acme',
@@ -1656,7 +1667,6 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
           connected: true,
           usable: true,
           account_sid: ACCOUNT_SID,
-          voice_allowed_callers: [ALLOWED_CALLER],
         }],
       })),
     });
@@ -1670,88 +1680,111 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     activeServices.push(noFromService);
 
     await expect(noFromService.startBridge({}, { id: 'c' })).rejects.toMatchObject({ statusCode: 400 });
-    expect(tunnel.getStarts()).toBe(0);
+    expect(tunnel.getStarts()).toBe(startsBeforeNoFrom);
     const startedExplicit = await noFromService.startBridge({ phoneNumberE164: BUSINESS_NUMBER }, { id: 'c' });
     expect(startedExplicit.running).toBe(true);
     expect(startedExplicit.phoneNumberE164).toBe(BUSINESS_NUMBER);
-    await noFromService.stopBridge('done');
+    expect(startedExplicit).not.toHaveProperty('allowedCallersE164');
+    expect(startedExplicit).not.toHaveProperty('allowedCallerE164');
+    await noFromService.stopBridge('done-explicit');
 
-    // 3. Defense-in-depth HTTP 403 for EVERY forbidden policy override key in BOTH startBridge() and startVoiceCall().
-    const multiApi = createMockTwilioApi({
-      getConfig: vi.fn(async () => ({
-        activeAccountId: 'acme',
-        accounts: [{
-          accountId: 'acme',
-          active: true,
-          connected: true,
-          usable: true,
-          account_sid: ACCOUNT_SID,
-          default_from_number: BUSINESS_NUMBER,
-          voice_allowed_callers: [ALLOWED_CALLER, ALLOWED_CALLER_2],
-        }],
-      })),
-    });
-    const multiService = new TwilioVoiceBridgeService({
-      twilioApi: multiApi.api,
+    // 3. Defense-in-depth HTTP 403 for EVERY forbidden forwarding policy override key in BOTH startBridge() and startVoiceCall().
+    const policyApi = createMockTwilioApi();
+    const policyService = new TwilioVoiceBridgeService({
+      twilioApi: policyApi.api,
       runtimeFactory: { createSessionRuntime: vi.fn() },
       createRestoreCaller: vi.fn(async () => ({ id: 'restore' })),
       createTunnelSupervisor: tunnel.createTunnel,
       createHttpServer: () => fakeHttpServer,
     });
-    activeServices.push(multiService);
+    activeServices.push(policyService);
 
     const forbiddenOverrides: Array<Record<string, unknown>> = [
-      { allowedCallerE164: OTHER_CALLER },
-      { allowedCallersE164: [OTHER_CALLER] },
-      { allowedCallers: [OTHER_CALLER] },
-      { voiceAllowedCallers: OTHER_CALLER },
-      { voice_allowed_callers: OTHER_CALLER },
-      { forwardToE164: OTHER_CALLER },
-      { voiceForwardTo: OTHER_CALLER },
-      { voice_forward_to: OTHER_CALLER },
+      { forwardToE164: CALLER_C },
+      { voiceForwardTo: CALLER_C },
+      { voice_forward_to: CALLER_C },
     ];
     for (const override of forbiddenOverrides) {
-      await expect(multiService.startBridge(override as never, { id: 'c' }))
-        .rejects.toMatchObject({ statusCode: 403 });
-      await expect(multiService.startVoiceCall({ to: ALLOWED_CALLER, ...override } as never, { id: 'c' }))
-        .rejects.toMatchObject({ statusCode: 403 });
-    }
+      let startErr: (Error & { statusCode?: number }) | undefined;
+      try {
+        await policyService.startBridge(override as never, { id: 'c' });
+      } catch (e) {
+        startErr = e as Error & { statusCode?: number };
+      }
+      expect(startErr?.statusCode).toBe(403);
+      expect(startErr?.message).not.toContain(CALLER_C);
 
-    // 4. Multi-caller outbound rules: omitting `to` fails 400 (no phone numbers echoed), non-member fails 403 (no phone numbers echoed), member succeeds.
-    let multiOmitErr: Error & { statusCode?: number } | undefined;
-    try {
-      await multiService.startVoiceCall({}, { id: 'c' });
-    } catch (e) {
-      multiOmitErr = e as Error & { statusCode?: number };
+      let callErr: (Error & { statusCode?: number }) | undefined;
+      try {
+        await policyService.startVoiceCall({ to: CALLER_A, ...override } as never, { id: 'c' });
+      } catch (e) {
+        callErr = e as Error & { statusCode?: number };
+      }
+      expect(callErr?.statusCode).toBe(403);
+      expect(callErr?.message).not.toContain(CALLER_C);
     }
-    expect(multiOmitErr?.statusCode).toBe(400);
-    expect(multiOmitErr?.message).not.toContain(ALLOWED_CALLER);
-    expect(multiOmitErr?.message).not.toContain(ALLOWED_CALLER_2);
-
-    let multiForbiddenErr: Error & { statusCode?: number } | undefined;
-    try {
-      await multiService.startVoiceCall({ to: OTHER_CALLER }, { id: 'c' });
-    } catch (e) {
-      multiForbiddenErr = e as Error & { statusCode?: number };
-    }
-    expect(multiForbiddenErr?.statusCode).toBe(403);
-    expect(multiForbiddenErr?.message).not.toContain(OTHER_CALLER);
-    expect(multiForbiddenErr?.message).not.toContain(ALLOWED_CALLER);
-
-    const callToSecond = await multiService.startVoiceCall({ to: ALLOWED_CALLER_2 }, { id: 'c' });
-    expect(callToSecond).toMatchObject({ ok: true, to: ALLOWED_CALLER_2, from: BUSINESS_NUMBER });
-    expect(multiService.getStatus().allowedCallersE164).toEqual([ALLOWED_CALLER, ALLOWED_CALLER_2]);
-    expect(multiService.getStatus().allowedCallerE164).toBeUndefined();
   });
 
-  // Story: When voice_forward_to is blank (Case B), the bridge redirects non-allowed callers to pre-existing non-tunnel voiceUrl via <Redirect> (or rejects via <Say><Hangup/> when absent) and restores pre-existing webhooks verbatim on stop
-  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
-  // Catches: losing a customer's existing IVR/webhook when voice_forward_to is blank, or failing to clear stale tunnel URLs on stop
-  it('Case B (voice_forward_to blank) end-to-end: <Redirect> + verbatim restore when pre-existing webhook exists, and <Say><Hangup/> + clear stale tunnel URL when absent', async () => {
+  // Story: Any valid E.164 inbound caller routes directly to Sulla's Media Stream even when voice_forward_to or a pre-existing webhook URL is configured, while stopBridge restores Case A Twimlet fallback, Case B1 pre-existing webhook verbatim, or Case B2 empty URLs
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: forwarding/redirecting/rejecting live inbound callers when voice_forward_to or preservedVoiceUrl exists, or losing Case A/B webhook restoration on stop
+  it('routes any valid E.164 inbound caller to <Connect><Stream> across Case A (voice_forward_to), Case B1 (pre-existing webhook), and Case B2 (stale tunnel) while preserving stop restore', async () => {
     const tunnel = createFakeTunnelFactory();
     let boundPort = 0;
+    let liveInboundPath = '';
 
-    // B1: Pre-existing non-tunnel voiceUrl (GET) + voiceFallbackUrl (POST).
+    const createLoopbackHttpServer = (opts: ConstructorParameters<typeof TwilioVoiceHttpServer>[0]) => {
+      const real = new TwilioVoiceHttpServer(opts);
+      const origStart = real.start.bind(real);
+      real.start = async () => {
+        const addr = await origStart();
+        boundPort = addr.port;
+        return addr;
+      };
+      const origGetInbound = real.getInboundWebhookUrl.bind(real);
+      real.getInboundWebhookUrl = () => {
+        const url = origGetInbound();
+        liveInboundPath = new URL(url).pathname;
+        return url;
+      };
+      return real;
+    };
+
+    // Case A: voice_forward_to is configured — arbitrary valid E.164 inbound callers STILL stream directly to Sulla, and stop restores Twimlet fallback.
+    const caseA = createMockTwilioApi();
+    const svcA = new TwilioVoiceBridgeService({
+      twilioApi: caseA.api,
+      runtimeFactory: { createSessionRuntime: vi.fn() },
+      createRestoreCaller: vi.fn(async () => ({ id: 'restore-case-a' })),
+      createTunnelSupervisor: tunnel.createTunnel,
+      createHttpServer: createLoopbackHttpServer,
+    });
+    activeServices.push(svcA);
+
+    const statusA = await svcA.startBridge({}, { id: 'c' });
+    expect(statusA.voiceFallbackVerified).toBe(true);
+    expect(statusA.forwardToE164).toBe(CALLER_A);
+
+    const caseAInboundResp = await sendLoopbackPost(boundPort, liveInboundPath, {
+      AccountSid: ACCOUNT_SID,
+      CallSid: CALL_SID,
+      Direction: 'inbound',
+      From: CALLER_C,
+      To: BUSINESS_NUMBER,
+    });
+    expect(caseAInboundResp.statusCode).toBe(200);
+    expect(caseAInboundResp.body).toContain('<Connect><Stream');
+    expect(caseAInboundResp.body).not.toContain('<Dial');
+
+    const stopA = await svcA.stopBridge('done-a');
+    expect(stopA.voiceUrlRestored).toBe(true);
+    expect(caseA.updateCalls[caseA.updateCalls.length - 1].input).toMatchObject({
+      phoneNumberSid: PHONE_SID,
+      voiceUrl: CANONICAL_FORWARD,
+      voiceFallbackUrl: CANONICAL_FORWARD,
+    });
+
+    // Case B1: Pre-existing non-tunnel voiceUrl (GET) + voiceFallbackUrl (POST) and blank voice_forward_to -> arbitrary inbound callers stream directly to Sulla and stop restores verbatim.
     const b1 = createMockTwilioApi({
       getConfig: vi.fn(async () => ({
         activeAccountId: 'acme',
@@ -1762,7 +1795,6 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
           usable: true,
           account_sid: ACCOUNT_SID,
           default_from_number: BUSINESS_NUMBER,
-          voice_allowed_callers: [ALLOWED_CALLER, ALLOWED_CALLER_2],
         }],
       })),
       listNumbers: vi.fn(async () => ({
@@ -1786,56 +1818,32 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
       }),
     });
 
-    let liveInboundPath = '';
     const svc1 = new TwilioVoiceBridgeService({
       twilioApi: b1.api,
       runtimeFactory: { createSessionRuntime: vi.fn() },
       createRestoreCaller: vi.fn(async () => ({ id: 'restore-b1' })),
       createTunnelSupervisor: tunnel.createTunnel,
-      createHttpServer: (opts) => {
-        const real = new TwilioVoiceHttpServer(opts);
-        const origStart = real.start.bind(real);
-        real.start = async () => {
-          const addr = await origStart();
-          boundPort = addr.port;
-          return addr;
-        };
-        const origGetInbound = real.getInboundWebhookUrl.bind(real);
-        real.getInboundWebhookUrl = () => {
-          const url = origGetInbound();
-          liveInboundPath = new URL(url).pathname;
-          return url;
-        };
-        return real;
-      },
+      createHttpServer: createLoopbackHttpServer,
     });
     activeServices.push(svc1);
 
     await svc1.startBridge({}, { id: 'c' });
 
-    // Non-allowed caller gets <Redirect method="GET">https://pbx.example.test/ivr</Redirect>.
-    const redirectResp = await sendLoopbackPost(boundPort, liveInboundPath, {
-      AccountSid: ACCOUNT_SID,
-      CallSid: CALL_SID,
-      Direction: 'inbound',
-      From: OTHER_CALLER,
-      To: BUSINESS_NUMBER,
-    });
-    expect(redirectResp.statusCode).toBe(200);
-    expect(redirectResp.body).toBe(
-      '<?xml version="1.0" encoding="UTF-8"?><Response><Redirect method="GET">https://pbx.example.test/ivr</Redirect></Response>',
-    );
-
-    // Second allowed caller gets <Connect><Stream>.
-    const allowed2Resp = await sendLoopbackPost(boundPort, liveInboundPath, {
-      AccountSid: ACCOUNT_SID,
-      CallSid: CALL_SID_2,
-      Direction: 'inbound',
-      From: ALLOWED_CALLER_2,
-      To: BUSINESS_NUMBER,
-    });
-    expect(allowed2Resp.statusCode).toBe(200);
-    expect(allowed2Resp.body).toContain('<Connect><Stream');
+    for (const [callerNum, callSid] of [
+      [CALLER_C, CALL_SID],
+      [CALLER_B, CALL_SID_2],
+    ] as const) {
+      const resp = await sendLoopbackPost(boundPort, liveInboundPath, {
+        AccountSid: ACCOUNT_SID,
+        CallSid: callSid,
+        Direction: 'inbound',
+        From: callerNum,
+        To: BUSINESS_NUMBER,
+      });
+      expect(resp.statusCode).toBe(200);
+      expect(resp.body).toContain('<Connect><Stream');
+      expect(resp.body).not.toContain('<Redirect');
+    }
 
     // Stop restores BOTH voiceUrl and voiceFallbackUrl verbatim!
     const stop1 = await svc1.stopBridge('done-b1');
@@ -1848,7 +1856,7 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
       voiceFallbackMethod: 'POST',
     });
 
-    // B2: Stale *.trycloudflare.com voiceUrl and no voice_forward_to -> non-allowed caller gets <Say><Hangup/> and stop clears stale tunnel URLs to "".
+    // Case B2: Stale *.trycloudflare.com voiceUrl and no voice_forward_to -> inbound callers still stream directly to Sulla and stop clears stale tunnel URLs to "".
     const b2 = createMockTwilioApi({
       getConfig: vi.fn(async () => ({
         activeAccountId: 'acme',
@@ -1859,7 +1867,6 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
           usable: true,
           account_sid: ACCOUNT_SID,
           default_from_number: BUSINESS_NUMBER,
-          voice_allowed_callers: [ALLOWED_CALLER],
         }],
       })),
       listNumbers: vi.fn(async () => ({
@@ -1886,39 +1893,23 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
       runtimeFactory: { createSessionRuntime: vi.fn() },
       createRestoreCaller: vi.fn(async () => ({ id: 'restore-b2' })),
       createTunnelSupervisor: tunnel.createTunnel,
-      createHttpServer: (opts) => {
-        const real = new TwilioVoiceHttpServer(opts);
-        const origStart = real.start.bind(real);
-        real.start = async () => {
-          const addr = await origStart();
-          boundPort = addr.port;
-          return addr;
-        };
-        const origGetInbound = real.getInboundWebhookUrl.bind(real);
-        real.getInboundWebhookUrl = () => {
-          const url = origGetInbound();
-          liveInboundPath = new URL(url).pathname;
-          return url;
-        };
-        return real;
-      },
+      createHttpServer: createLoopbackHttpServer,
     });
     activeServices.push(svc2);
 
     const status2 = await svc2.startBridge({}, { id: 'c' });
     expect(status2.voiceFallbackVerified).toBe(false);
 
-    const rejectResp = await sendLoopbackPost(boundPort, liveInboundPath, {
+    const b2InboundResp = await sendLoopbackPost(boundPort, liveInboundPath, {
       AccountSid: ACCOUNT_SID,
       CallSid: CALL_SID,
       Direction: 'inbound',
-      From: OTHER_CALLER,
+      From: CALLER_C,
       To: BUSINESS_NUMBER,
     });
-    expect(rejectResp.statusCode).toBe(200);
-    expect(rejectResp.body).toBe(
-      '<?xml version="1.0" encoding="UTF-8"?><Response><Say>This line is not configured to accept calls from your number.</Say><Hangup/></Response>',
-    );
+    expect(b2InboundResp.statusCode).toBe(200);
+    expect(b2InboundResp.body).toContain('<Connect><Stream');
+    expect(b2InboundResp.body).not.toContain('<Hangup');
 
     const stop2 = await svc2.stopBridge('done-b2');
     expect(stop2.voiceUrlRestored).toBe(true);
@@ -1929,13 +1920,12 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     });
   });
 
-  // ── Honest Wave 2 Bug Probes (WAVE2-BUG-3) ─────────────────────────────────
-  // Story: Stopping the voice bridge clears cached caller pinning handles so subsequent outbound calls enforce the latest Vault voice_allowed_callers policy and cannot dial a revoked caller
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#3, #7, #8) & Epic F Option B
-  // Catches: clearRuntimeHandles() failing to clear allowedCallersE164 on stopBridge(), leaving stale caller pinning that dials a caller removed from Vault
-  it('resets allowedCallersE164 pinning on stopBridge() so subsequent outbound calls enforce updated Vault policy', async () => {
-    let vaultAllowedCallers = [ALLOWED_CALLER_2];
-    const { api } = createMockTwilioApi({
+  // Story: Stopping the voice bridge clears cached runtime handles so restarting re-reads updated Vault voice_forward_to fallback policy
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: clearRuntimeHandles() retaining stale forwardToE164 after stopBridge() and restoring the old forwarding number on the next run
+  it('clears cached forwardToE164 on stopBridge() so restarting applies updated Vault voice_forward_to', async () => {
+    let vaultForwardTo: string | undefined = CALLER_A;
+    const { api, updateCalls } = createMockTwilioApi({
       getConfig: vi.fn(async () => ({
         activeAccountId: 'acme',
         accounts: [{
@@ -1945,7 +1935,7 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
           usable: true,
           account_sid: ACCOUNT_SID,
           default_from_number: BUSINESS_NUMBER,
-          voice_allowed_callers: vaultAllowedCallers,
+          ...(vaultForwardTo ? { voice_forward_to: vaultForwardTo } : {}),
         }],
       })),
     });
@@ -1969,28 +1959,26 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     });
     activeServices.push(service);
 
-    // Start bridge with Vault policy allowing ALLOWED_CALLER_2, then stop it cleanly.
     await service.startBridge({}, { id: 'c1' });
-    await service.stopBridge('done-with-old-policy');
+    expect(service.getStatus().forwardToE164).toBe(CALLER_A);
+    await service.stopBridge('done-with-old-forward');
     expect(service.getStatus().running).toBe(false);
-    expect(service.getStatus().allowedCallersE164).toBeUndefined();
+    expect(service.getStatus().forwardToE164).toBeUndefined();
 
-    // Owner updates Vault voice_allowed_callers to ALLOWED_CALLER only.
-    vaultAllowedCallers = [ALLOWED_CALLER];
-
-    // After stop, outbound destination pinning MUST re-read Vault and reject the removed ALLOWED_CALLER_2!
-    await expect(service.startVoiceCall({ to: ALLOWED_CALLER_2 }, { id: 'c2' }))
-      .rejects.toMatchObject({ statusCode: 403 });
-
-    const callRes = await service.startVoiceCall({ to: ALLOWED_CALLER }, { id: 'c2' });
-    expect(callRes.ok).toBe(true);
-    expect(callRes.to).toBe(ALLOWED_CALLER);
+    // Owner updates Vault voice_forward_to to CALLER_B.
+    vaultForwardTo = CALLER_B;
+    await service.startBridge({}, { id: 'c2' });
+    expect(service.getStatus().forwardToE164).toBe(CALLER_B);
+    await service.stopBridge('done-with-new-forward');
+    expect(updateCalls[updateCalls.length - 1].input.voiceUrl).toBe(
+      TwilioVoiceDefaults.buildForwardTwimletUrl(CALLER_B),
+    );
   });
 
-  // Story: Outbound voice calls on an already-running bridge reject mismatched accountId before calling Twilio make_call
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#3, #7)
+  // Story: Outbound voice calls on an already-running bridge reject mismatched accountId with HTTP 409 before calling Twilio make_call
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
   // Catches: startVoiceCall() dialing via a different Twilio accountId whose AccountSid mismatches the running bridge's securityGuard (causing a paid call that fails 403 on answer)
-  it('rejects startVoiceCall() when accountId mismatches the already-running bridge account', async () => {
+  it('rejects startVoiceCall() with HTTP 409 when accountId mismatches the already-running bridge account', async () => {
     const { api, makeCallInputs } = createMockTwilioApi();
     const tunnel = createFakeTunnelFactory();
     const fakeHttpServer: TwilioVoiceHttpServerPort = {
@@ -2014,12 +2002,12 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
 
     await service.startBridge({ accountId: 'acme' }, { id: 'c1' });
 
-    await expect(service.startVoiceCall({ accountId: 'secondary' }, { id: 'c1' }))
-      .rejects.toThrow(/account/i);
+    await expect(service.startVoiceCall({ to: CALLER_C, accountId: 'secondary' }, { id: 'c1' }))
+      .rejects.toMatchObject({ statusCode: 409 });
     expect(makeCallInputs).toHaveLength(0);
   });
 
-  // ── Epic F Option B Opus Review Fixes (SF-1, SF-2, SF-3) ───────────────────
+  // ── Rollback, multi-account selection, and Vault voice_forward_to validation ──
   // Story: If armVoiceWebhook throws mid-arm after Step 1 mutated voiceFallbackUrl, startBridge rolls back by invoking restoreNumberWebhook to restore pre-existing webhooks cleanly
   // Asked: 2026-12-18 · Source: Epic F Option B Opus Review Fix SF-1 (PR #4310)
   // Catches: leaving a partially mutated voiceFallbackUrl stranded on the Twilio number when Step 2 (arming voiceUrl) throws during startBridge
@@ -2048,7 +2036,6 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
           usable: true,
           account_sid: ACCOUNT_SID,
           default_from_number: BUSINESS_NUMBER,
-          voice_allowed_callers: [ALLOWED_CALLER],
         }],
       })),
       listNumbers: vi.fn(async () => ({
@@ -2146,7 +2133,6 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
             usable: true,
             account_sid: ACCOUNT_SID,
             default_from_number: BUSINESS_NUMBER,
-            voice_allowed_callers: [ALLOWED_CALLER],
           },
           {
             accountId: 'workspace-b',
@@ -2155,7 +2141,6 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
             usable: true,
             account_sid: 'AC22222222222222222222222222222222',
             default_from_number: '+15550100201',
-            voice_allowed_callers: [ALLOWED_CALLER_2],
           },
         ],
       })),
@@ -2172,7 +2157,7 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
 
     await expect(service.startBridge({}, { id: 'c' }))
       .rejects.toMatchObject({ statusCode: 400 });
-    await expect(service.startVoiceCall({ to: ALLOWED_CALLER }, { id: 'c' }))
+    await expect(service.startVoiceCall({ to: CALLER_A }, { id: 'c' }))
       .rejects.toMatchObject({ statusCode: 400 });
     expect(tunnel.getStarts()).toBe(0);
     expect(updateCalls).toHaveLength(0);
@@ -2185,36 +2170,22 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     await service.stopBridge('done-sf2');
   });
 
-  // Story: startBridge fails closed with HTTP 400 when Vault voice_allowed_callers exceeds 25 entries or contains empty comma segments
-  // Asked: 2026-12-18 · Source: Epic F Option B Opus Review Fix SF-3 (PR #4310)
-  // Catches: TwilioVoiceBridgeService silently ignoring empty comma segments or accepting >25 callers out of parity with TwilioCredentialFormat
-  it('SF-3: fails closed with HTTP 400 on >25 voice_allowed_callers or empty comma segments without echoing phone numbers', async () => {
+  // Story: startBridge fails closed with HTTP 400 when Vault voice_forward_to is non-blank invalid E.164 without starting the tunnel or echoing the bad value
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: arming a Twilio webhook with an invalid voice_forward_to fallback target or echoing invalid phone numbers in errors
+  it('fails closed with HTTP 400 on invalid Vault voice_forward_to without starting tunnel or echoing phone numbers', async () => {
     const tunnel = createFakeTunnelFactory();
     const fakeHttpServer: TwilioVoiceHttpServerPort = {
       start: vi.fn(async () => ({ host: '127.0.0.1', port: 43_218 })),
       stop: vi.fn(async () => undefined),
       setCanonicalPublicOrigin: vi.fn(),
       getCanonicalPublicHost: () => 'synthetic-bridge-loopback.trycloudflare.com',
-      getInboundWebhookUrl: () => `${ PUBLIC_ORIGIN }/twilio/voice/inbound/tok-sf3`,
-      getOutboundWebhookUrl: nonce => `${ PUBLIC_ORIGIN }/twilio/voice/outbound/tok-sf3/${ nonce }`,
+      getInboundWebhookUrl: () => `${ PUBLIC_ORIGIN }/twilio/voice/inbound/tok-fwd`,
+      getOutboundWebhookUrl: nonce => `${ PUBLIC_ORIGIN }/twilio/voice/outbound/tok-fwd/${ nonce }`,
       isRunning: () => true,
     };
 
-    const twentySixCallers = Array.from(
-      { length: 26 },
-      (_, idx) => `+15550100${ String(idx + 1).padStart(3, '0') }`,
-    );
-
-    const invalidCases: Array<{ label: string; value: string | string[] }> = [
-      { label: '26-callers-array', value: twentySixCallers },
-      { label: '26-callers-csv', value: twentySixCallers.join(',') },
-      { label: 'double-comma-segment', value: '+15550100100,,+15550100101' },
-      { label: 'trailing-comma', value: '+15550100100,' },
-      { label: 'leading-comma', value: ',+15550100100' },
-      { label: 'empty-array-entry', value: ['+15550100100', '   '] },
-    ];
-
-    for (const testCase of invalidCases) {
+    for (const badForward of ['5550100100', '+15550100100,+15550100101', '+05550100100']) {
       const { api } = createMockTwilioApi({
         getConfig: vi.fn(async () => ({
           activeAccountId: 'acme',
@@ -2225,7 +2196,7 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
             usable: true,
             account_sid: ACCOUNT_SID,
             default_from_number: BUSINESS_NUMBER,
-            voice_allowed_callers: testCase.value as never,
+            voice_forward_to: badForward,
           }],
         })),
       });
@@ -2244,9 +2215,8 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
       } catch (err) {
         caught = err as Error & { statusCode?: number };
       }
-      expect(caught?.statusCode, testCase.label).toBe(400);
-      expect(caught?.message, `${ testCase.label } redaction`).not.toContain('+15550100100');
-      expect(caught?.message, `${ testCase.label } redaction`).not.toContain('+15550100001');
+      expect(caught?.statusCode, badForward).toBe(400);
+      expect(caught?.message, `${ badForward } redaction`).not.toContain('5550100100');
     }
 
     expect(tunnel.getStarts()).toBe(0);
