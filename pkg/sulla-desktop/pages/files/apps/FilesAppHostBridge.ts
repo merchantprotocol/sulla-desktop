@@ -50,8 +50,6 @@ export class FilesAppHostBridge {
     'INVALID_REQUEST',
     'INVALID_MANIFEST',
     'FORBIDDEN',
-    'NOT_GRANTED',
-    'MANIFEST_CHANGED',
     'PATH_DENIED',
     'NOT_FOUND',
     'VERSION_CONFLICT',
@@ -90,7 +88,7 @@ export class FilesAppHostBridge {
   }
 
   /**
-   * Attaches handshake and IPC push listeners for a granted session.
+   * Attaches handshake and IPC push listeners for an active Files App session.
    * Must be called BEFORE setting `frame.src = session.previewUrl` so the
    * window message listener is active before the guest iframe runs.
    */
