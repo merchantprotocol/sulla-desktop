@@ -136,6 +136,7 @@ import { getHumanPresenceTracker } from '@pkg/agent/services/HumanPresenceTracke
 import NoAiConnectedBanner from '@pkg/components/NoAiConnectedBanner.vue';
 import { isStudioSection, railSubTabFor } from '@pkg/components/routines/studioSections';
 import { useTheme } from '@pkg/composables/useTheme';
+import { InternalTabIpcSerializer } from '@pkg/composables/InternalTabIpcSerializer';
 import { TabGroupReveal } from '@pkg/composables/TabGroupReveal';
 import { WindowTabStripState, windowTabStripKey } from '@pkg/composables/WindowTabStripState';
 import { WorkspaceTabLauncher } from '@pkg/composables/WorkspaceTabLauncher';
@@ -337,13 +338,12 @@ function reloadInternalTab(tabId: string) {
   void ipcRenderer.invoke('internal-tab-view:reload' as any, tabId).catch(() => undefined);
 }
 const internalTabRoute = (id: string) => route.path === `/Browser/${ id }` && browserTabs.some(tab => tab.id === id && tab.mode !== 'browser');
+const internalTabIpcSerializer = new InternalTabIpcSerializer();
 // Sent with activation so a new tab's renderer knows its tab before the tab list is saved.
 function internalTabDescriptor(id: string): unknown {
   const tab = browserTabs.find(candidate => candidate.id === id);
   try {
-    if (!tab) return null;
-    const { openStartedAt: _openStartedAt, ...descriptor } = tab;
-    return JSON.parse(JSON.stringify(descriptor));
+    return tab ? internalTabIpcSerializer.serializeTabDescriptor(tab) : null;
   } catch { return null }
 }
 function internalTabActivationStartedAt(id: string): number | undefined {

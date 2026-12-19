@@ -451,6 +451,7 @@ import { isTabCloseable } from './tabStrip';
 
 import { getExtensionService } from '@pkg/agent';
 import WindowDragLogo from '@pkg/components/WindowDragLogo.vue';
+import { InternalTabIpcSerializer } from '@pkg/composables/InternalTabIpcSerializer';
 import { TabDragClickSuppression } from '@pkg/composables/TabDragClickSuppression';
 import { TabDragGeometry, type TabDragSlotRect } from '@pkg/composables/TabDragGeometry';
 import { TabGroupColorPalette } from '@pkg/composables/TabGroupColorPalette';
@@ -535,6 +536,7 @@ if (!injectedTabStrip) throw new Error('Window tab strip state is not provided')
 const windowTabStrip = injectedTabStrip;
 
 const extensionService = getExtensionService();
+const internalTabIpcSerializer = new InternalTabIpcSerializer();
 const router = useRouter();
 const {
   tabs: browserTabs, closedTabs, tabOrder, previewTabId, pinnedTabIds,
@@ -2209,10 +2211,10 @@ function reloadHeaderTab(browserId: string, tabRoute: string): void {
   }
 
   if (bt.mode === 'paper' && bt.documentFile) {
-    const nextDoc = {
+    const nextDoc = internalTabIpcSerializer.serializeDocumentFile({
       ...bt.documentFile,
       reloadNonce: (bt.documentFile.reloadNonce ?? 0) + 1,
-    };
+    });
 
     updateTab(bt.id, { documentFile: nextDoc });
     void Promise.resolve(ipcRenderer.invoke('internal-tab-view:reload-document', bt.id, nextDoc)).catch((err: unknown) => {

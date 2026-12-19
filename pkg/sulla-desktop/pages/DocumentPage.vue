@@ -54,7 +54,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
-import { useBrowserTabs, type BrowserTab } from '@pkg/composables/useBrowserTabs';
+import { openWorkspaceTab, useBrowserTabs, type BrowserTab } from '@pkg/composables/useBrowserTabs';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import { DesktopFilesDataSource } from './files/DesktopFilesDataSource';
@@ -79,7 +79,7 @@ const waiting = ref<'' | 'opening' | 'connecting'>('opening');
 const canBack = ref(false);
 const canForward = ref(false);
 
-const { createTab, tabs, updateTab } = useBrowserTabs();
+const { updateTab } = useBrowserTabs();
 
 let requestGeneration = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -249,23 +249,33 @@ function clearNotice(): void {
 }
 
 function openExternal(url: string): void {
-  if (!/^https?:\/\//i.test(url)) return;
-  const tab = createTab(url, { mode: 'browser', title: url });
-  window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
+  if (typeof url !== 'string' || !url.trim()) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+  const normalizedUrl = parsed.toString();
+  void openWorkspaceTab({ mode: 'browser', url: normalizedUrl, title: normalizedUrl })
+    .catch(error => console.warn('[DocumentPage] Could not open external link:', error));
 }
 
 function backToFiles(): void {
-  const currentPath = item.value?.path ?? props.documentFile.path;
+  const currentPath = (item.value?.path ?? props.documentFile.path ?? '').replace(/^\/+|\/+$/g, '');
   const slash = currentPath.lastIndexOf('/');
-  const filesNavigation = {
-    path: slash < 0 ? '' : currentPath.slice(0, slash),
-    section: 'files',
-    collectionId: activeCollectionId.value || props.documentFile.collectionId,
-  };
-  const existing = tabs.find(tab => tab.mode === 'files');
-  const tab = existing ?? createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation });
-  if (existing) updateTab(existing.id, { filesNavigation });
-  window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
+  const folderPath = slash < 0 ? '' : currentPath.slice(0, slash);
+  const collectionId = activeCollectionId.value || props.documentFile.collectionId;
+  void openWorkspaceTab({
+    mode: 'files',
+    title: 'File Manager',
+    filesNavigation: {
+      path: folderPath,
+      section: 'files',
+      ...(collectionId ? { collectionId } : {}),
+    },
+  }).catch(error => console.warn('[DocumentPage] Could not open File Manager tab:', error));
 }
 
 function onSaved(saved: FilesItem): void {
