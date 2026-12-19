@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   listener: undefined as any,
   message: undefined as any,
   window: undefined as any,
+  mirrorCalls: [] as any[],
 }));
 
 vi.mock('electron', () => ({
@@ -25,6 +26,7 @@ vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: () => nu
 import { FilesOpenWorker } from '../../../tools/files/open';
 import type { ToolResponse } from '../../../tools/base';
 import type { RecentFileOpenCoordinator } from '../../../tools/files/RecentFileOpenRegistry';
+import type { ChatPaneShowPort, ChatPaneShowRequest } from '@pkg/main/chatPane/ChatPaneContracts';
 import { ChatFileOpenAction } from '@pkg/pages/chat/components/files/ChatFileOpenAction';
 import { FilesBrowserOpenDecision } from '@pkg/pages/files/browser/FilesBrowserOpenDecision';
 import { FilesBrowserNavigation } from '@pkg/pages/files/browser/FilesBrowserNavigation';
@@ -36,11 +38,20 @@ class UncachedRecentFileOpenRegistry implements RecentFileOpenCoordinator {
   openOnce(_key:string, open:() => Promise<ToolResponse>):Promise<ToolResponse> { return open(); }
 }
 
+const testMirrorRouter: ChatPaneShowPort = {
+  async show(request: ChatPaneShowRequest) {
+    state.mirrorCalls.push(request);
+    return { status: 'shown', requestId: 'mirror-req', threadId: request.callerThreadId, tabIds: ['tab-1'], deduplicated: false };
+  },
+};
+
 class ResolvedFileOpenWorker extends FilesOpenWorker {
   protected override async resolvePath() {
     return { collectionId: 'collection-1', fileId: 'file-1', folderPath: 'Projects/sulla-desktop/qa-two-device/editor-repro', kind: 'file' as const };
   }
-  constructor() { super(undefined, undefined, undefined, new UncachedRecentFileOpenRegistry()); }
+  constructor() {
+    super(undefined, undefined, undefined, new UncachedRecentFileOpenRegistry(), undefined, undefined, undefined, async() => testMirrorRouter);
+  }
   execute(input: unknown) { return this._validatedCall(input); }
 }
 
@@ -48,6 +59,7 @@ describe('FilesOpenWorker', () => {
   beforeEach(() => {
     state.listener = undefined;
     state.message = undefined;
+    state.mirrorCalls = [];
     const webContents: any = {
       isLoading: () => false,
       once: vi.fn(),
@@ -100,19 +112,35 @@ describe('FilesOpenWorker', () => {
           const worker = new ResolvedFileOpenWorker();
           worker.setState({ metadata: { threadId: 'thread-1', desktopChatVisible: true } } as any);
           worker.sendChatMessage = vi.fn(async() => true);
+          const mirrorCountBefore = state.mirrorCalls.length;
           const response = await worker.execute({
             path: `/mnt/sulla-files/Projects/sulla-desktop/qa-two-device/editor-repro/${ path }`,
             ...(mode ? { mode } : {}), ...(placement ? { placement } : {}),
           });
+          const body = JSON.parse(response.responseString);
 
           if (placement === 'tab') {
             expect(state.message).toMatchObject({ command: 'open-files-item', mode: 'edit', path: expect.stringMatching(/\.html?$/) });
-            expect(JSON.parse(response.responseString)).toMatchObject({ opened: true, how: 'document-editor' });
+            expect(body).toMatchObject({ opened: true, how: 'document-editor' });
             expect(worker.sendChatMessage).not.toHaveBeenCalled();
+            expect(state.mirrorCalls).toHaveLength(mirrorCountBefore);
+          }
+          else if (placement === 'inline') {
+            expect(body).toMatchObject({ opened: true, placement: 'inline', path: expect.stringMatching(/\.html?$/) });
+            expect('mirroredToPane' in body).toBe(false);
+            expect('paneStatus' in body).toBe(false);
+            expect(worker.sendChatMessage).toHaveBeenCalledTimes(1);
+            expect(state.mirrorCalls).toHaveLength(mirrorCountBefore);
           }
           else {
-            expect(JSON.parse(response.responseString)).toMatchObject({ opened: true, placement: 'inline', path: expect.stringMatching(/\.html?$/) });
+            expect(body).toMatchObject({ opened: true, placement: 'inline', path: expect.stringMatching(/\.html?$/), mirroredToPane: true, paneStatus: 'shown' });
             expect(worker.sendChatMessage).toHaveBeenCalledTimes(1);
+            expect(state.mirrorCalls).toHaveLength(mirrorCountBefore + 1);
+            expect(state.mirrorCalls.at(-1)).toMatchObject({
+              callerThreadId: 'thread-1',
+              scope:          'own-thread',
+              item:           { kind: 'file', fileId: 'file-1', name: path },
+            });
           }
         }
       }

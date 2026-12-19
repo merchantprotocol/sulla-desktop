@@ -13,14 +13,20 @@ import { FilesOpenWorker } from '../../../tools/files/open';
 import { AgentFileOpenRoutePolicy } from '../../../tools/files/AgentFileOpenRoutePolicy';
 import { ToolSessionChatTransport } from '../../../tools/ToolSessionChatTransport';
 import { filesToolManifests } from '../../../tools/files/manifests';
+import type { ToolResponse } from '../../../tools/base';
+import type { RecentFileOpenCoordinator } from '../../../tools/files/RecentFileOpenRegistry';
 
 const openSchema = filesToolManifests.find(manifest => manifest.name === 'open')!.schemaDef;
+
+class UncachedRecentFileOpenRegistry implements RecentFileOpenCoordinator {
+  openOnce(_key: string, open: () => Promise<ToolResponse>): Promise<ToolResponse> { return open(); }
+}
 
 class InlineTestWorker extends FilesOpenWorker {
   protected override async resolvePath() {
     return { collectionId: 'collection-1', fileId: 'file-1', folderPath: 'Projects/example', kind: 'file' as const };
   }
-  constructor() { super(); this.schemaDef = openSchema; }
+  constructor() { super(undefined, undefined, undefined, new UncachedRecentFileOpenRegistry()); this.schemaDef = openSchema; }
   // Production input path: manifest defaults are applied before routing.
   async execute(input: any) { return this._validatedCall(this.parseInput(input)); }
 }
@@ -58,11 +64,14 @@ describe('files/open inline eligibility and trust', () => {
     expect(state.window.webContents.send).not.toHaveBeenCalled();
   });
 
-  it('the session transport is only attached to files/open', () => {
-    const transport = new ToolSessionChatTransport(async() => ({ send: async() => true }));
+  it('blocks non-allowlisted tools from sending generic chat or inline file messages through the session transport', async() => {
+    const bus = { send: vi.fn(async() => true) };
+    const transport = new ToolSessionChatTransport(async() => bus);
     const other: any = { name: 'search', metadata: { category: 'files' } };
     transport.attach(other, { metadata: { ...visibleMetadata } } as any);
-    expect(other.sendChatMessage).toBeUndefined();
+    await expect(other.sendChatMessage('progress note', 'progress')).resolves.toBe(false);
+    await expect(other.sendChatMessage('', 'inline_file_reference')).resolves.toBe(false);
+    expect(bus.send).not.toHaveBeenCalled();
   });
 
   it.each([
