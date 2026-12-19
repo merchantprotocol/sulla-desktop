@@ -5,14 +5,18 @@
 
 import { TwilioClient, type TwilioCaller } from '../../integrations/twilio/TwilioClient';
 import { BaseTool, type ToolResponse } from '../base';
+import { TwilioVoiceToolHandler } from './TwilioVoiceToolHandler';
 
-/** Tool worker executing all 28 twilio_* tools through the Vault-backed TwilioClient. */
+/** Tool worker executing all 32 twilio_* tools through the Vault-backed TwilioClient and live TwilioVoiceToolHandler. */
 export class TwilioWorker extends BaseTool {
   name = '';
   description = '';
   private twilioCaller?: TwilioCaller;
 
-  constructor(private readonly client: () => TwilioClient = () => TwilioClient.createDesktop()) {
+  constructor(
+    private readonly client: () => TwilioClient = () => TwilioClient.createDesktop(),
+    private readonly voiceHandler: TwilioVoiceToolHandler = new TwilioVoiceToolHandler(),
+  ) {
     super();
   }
 
@@ -26,6 +30,8 @@ export class TwilioWorker extends BaseTool {
   }
 
   protected async _validatedCall(input: Record<string, unknown>): Promise<ToolResponse> {
+    const action = this.name.replace(/^twilio_/, '');
+    const isVoiceAction = this.voiceHandler.handlesAction(action, input);
     try {
       const metadata = this.state?.metadata;
       const signals = Array.from(
@@ -34,7 +40,7 @@ export class TwilioWorker extends BaseTool {
             .filter((s): s is AbortSignal => Boolean(s)),
         ),
       );
-      const result = await this.client().named(this.name.replace(/^twilio_/, ''), input, {
+      const caller: TwilioCaller = {
         ...this.twilioCaller,
         execution:      this.executionContext,
         deadlineAt:     this.deadlineAt ?? this.twilioCaller?.deadlineAt,
@@ -42,10 +48,15 @@ export class TwilioWorker extends BaseTool {
         humanWaitScope: this.humanWaitScope ?? this.twilioCaller?.humanWaitScope,
         channel:        metadata?.wsChannel ?? this.twilioCaller?.channel,
         toolName:       this.name || this.twilioCaller?.toolName,
-      });
+      };
+      const result = isVoiceAction
+        ? await this.voiceHandler.execute(action, input, caller)
+        : await this.client().named(action, input, caller);
       return { successBoolean: true, responseString: JSON.stringify(result ?? null), result };
     } catch (error) {
-      const failure = TwilioClient.mapFailure(error);
+      const failure = isVoiceAction
+        ? TwilioVoiceToolHandler.mapFailure(error)
+        : TwilioClient.mapFailure(error);
       return {
         successBoolean: false,
         responseString: failure.message,
