@@ -158,19 +158,29 @@
   letter-spacing: .14em;
 }
 
-/* User bubble */
+/* User turn and bubble */
 .chat-turn.you {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   width: fit-content;
   max-width: 72%;
-  padding: 11px 16px;
-  border-radius: 18px 18px 6px 18px;
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--accent-hover) 35%, transparent);
   text-align: left;
 }
 .chat-turn.you > .chat-role { display: none; }
+.chat-turn.you .user-bubble {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+  padding: 11px 16px;
+  border-radius: 18px 18px 6px 18px;
+  /* Solid accent in every theme; no gradient on the human message. */
+  background: var(--accent);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 28%, transparent);
+  text-align: left;
+}
 .chat-turn.you .chat-body {
-  color: var(--text-primary);
+  color: var(--text-on-accent);
   font-family: var(--type-output-font, var(--font-body));
   font-size: var(--type-output-size, 14px);
   font-style: normal;
@@ -179,7 +189,7 @@
 .chat-turn.you .noir-time {
   display: block;
   margin-top: 4px;
-  color: var(--text-dim);
+  color: color-mix(in srgb, var(--text-on-accent) 70%, transparent);
   font: 10px var(--font-mono);
   text-align: right;
 }
@@ -189,14 +199,6 @@
   border-color: color-mix(in srgb, var(--border-default) 62.5%, transparent);
   background: color-mix(in srgb, var(--border-default) 31.25%, transparent);
 }
-
-.chat-turn.you {
-  /* Solid accent in every theme; no gradient on the human message. */
-  background: var(--accent);
-  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 28%, transparent);
-}
-.chat-turn.you .chat-body { color: var(--text-on-accent); }
-.chat-turn.you .noir-time { color: color-mix(in srgb, var(--text-on-accent) 70%, transparent); }
 
 /* Sulla turn header and prose */
 .chat-turn.sulla { display: flex; flex-direction: column; gap: 10px; }
