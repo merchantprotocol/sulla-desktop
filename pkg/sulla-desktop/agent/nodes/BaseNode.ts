@@ -1569,7 +1569,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       firstRunTrace('chat', 'provider call failed', { provider: failedFirst.provider, model: failedFirst.model, recoveryKind: lastRecovery.kind, error: redactLLMFailureMessage(err) });
       if (!recoveryPolicy.canAdvance(lastRecovery) && !lastRecovery.retryPrimary) throw err;
 
-      const isBackgroundTurn = state.metadata?.modelSlot === 'subconscious' || state.metadata?.silent === true;
+      const turnMeta = state.metadata as Record<string, unknown> | undefined;
+      const isBackgroundTurn = turnMeta?.modelSlot === 'subconscious' || turnMeta?.silent === true;
       for (let index = 0; index < candidates.length; index++) {
         const candidate = candidates[index];
         const gateBlocked = blockedProviders.has(candidate.provider.toLowerCase());
