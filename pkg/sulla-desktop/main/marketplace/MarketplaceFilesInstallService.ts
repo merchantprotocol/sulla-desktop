@@ -329,6 +329,14 @@ export class FilesBundlePayloadValidator {
     if (resolvedMode !== 'zip' && resolvedMode !== 'inline') {
       throw new Error(`Package files item "${ slug }" has invalid bundleMode "${ String(resolvedMode ?? '') }".`);
     }
+    if (packageBundleMode !== undefined && resolvedMode !== packageBundleMode) {
+      throw new Error(
+        `Package files item "${ slug }" bundleMode "${ resolvedMode }" does not match package bundleMode "${ packageBundleMode }".`,
+      );
+    }
+    if (resolvedMode === 'zip' && item.inlineFiles !== undefined) {
+      throw new Error(`Package files item "${ slug }" must not provide inlineFiles when bundleMode is "zip".`);
+    }
 
     const topSummary = FilesBundlePayloadValidator.asRecordOrNull(item.filesSummary);
     const manifestSummary = FilesBundlePayloadValidator.asRecordOrNull(manifestObj.filesSummary);
@@ -462,7 +470,7 @@ export class FilesBundlePayloadValidator {
     if (manifestBundleFiles && manifestBundleFiles.length > 0) {
       declaredCandidates.push({
         source:  'item.manifest.bundle.files',
-        entries: FilesBundlePayloadValidator.normalizeDeclaredEntries(slug, manifestBundleFiles),
+        entries: FilesBundlePayloadValidator.normalizeDeclaredEntries(slug, manifestBundleFiles, true),
       });
     }
 
@@ -555,18 +563,29 @@ export class FilesBundlePayloadValidator {
     };
   }
 
-  private static normalizeDeclaredEntries(slug: string, rawList: readonly unknown[]): FilesBundleManifestFile[] {
+  private static normalizeDeclaredEntries(
+    slug: string,
+    rawList: readonly unknown[],
+    allowSlugPrefix = false,
+  ): FilesBundleManifestFile[] {
+    const slugPrefix = `${ slug }/`;
+    const stripSlugPrefix = allowSlugPrefix && rawList.length > 0 && rawList.every((raw) => {
+      const rec = FilesBundlePayloadValidator.asRecordOrNull(raw);
+      return typeof rec?.path === 'string' && rec.path.startsWith(slugPrefix);
+    });
+
     return rawList.map((raw, index) => {
       const entry = FilesBundlePayloadValidator.asRecordOrNull(raw);
       if (!entry || typeof entry.path !== 'string') {
         throw new Error(`Package files item "${ slug }" declared file entry [${ index }] must be an object with a string path.`);
       }
+      const normalizedPath = stripSlugPrefix ? entry.path.slice(slugPrefix.length) : entry.path;
       const resolvedSize = FilesBundlePayloadValidator.resolveDeclaredSize(
         entry,
-        `Package files item "${ slug }" entry "${ entry.path }"`,
+        `Package files item "${ slug }" entry "${ normalizedPath }"`,
       );
       return {
-        path:      entry.path,
+        path:      normalizedPath,
         ...(resolvedSize !== undefined ? { size: resolvedSize } : {}),
         sha256:    typeof entry.sha256 === 'string' ? entry.sha256 : '',
         ...(typeof entry.mime === 'string' && entry.mime.trim() ? { mime: entry.mime.trim() } : {}),
@@ -581,13 +600,17 @@ export class FilesBundlePayloadValidator {
       if (!entry || typeof entry.path !== 'string') {
         throw new Error(`Package inline files item "${ slug }" entry [${ index }] must be an object with a string path.`);
       }
+      const encodingRaw = entry.encoding === undefined ? 'utf8' : entry.encoding;
+      if (encodingRaw !== 'utf8' && encodingRaw !== 'base64') {
+        throw new Error(`Inline file "${ entry.path }" in "${ slug }" has unsupported encoding "${ String(encodingRaw) }".`);
+      }
       const resolvedSize = FilesBundlePayloadValidator.resolveDeclaredSize(
         entry,
         `Inline file "${ entry.path }" in "${ slug }"`,
       );
       return {
         path:     entry.path,
-        encoding: entry.encoding as 'base64' | 'utf8',
+        encoding: encodingRaw,
         content:  typeof entry.content === 'string' ? entry.content : '',
         ...(resolvedSize !== undefined ? { size: resolvedSize } : {}),
         sha256:   typeof entry.sha256 === 'string' ? entry.sha256 : '',
