@@ -35,7 +35,7 @@ export const marketplaceToolManifests: ToolManifest[] = [
   },
   {
     name:        'download',
-    description: 'Install a marketplace listing using the same verified installer as the Marketplace tab. Packages install all embedded items (including Files bundles) in a coordinated two-phase transaction; standalone Files bundles require valid Ed25519 signatures and install into Dashboards/, Templates/, or Documents/ while preserving seedOnly files and requiring human approval before any Files App runs.',
+    description: 'Install a marketplace listing using the same verified installer as the Marketplace tab. Packages install all embedded items (including Files bundles) in a coordinated two-phase transaction; standalone Files bundles require valid Ed25519 signatures and install into Dashboards/, Templates/, or Documents/ while preserving seedOnly files.',
     category:    'marketplace',
     schemaDef:   {
       kind:      { type: 'string', description: KINDS_DESC },
@@ -48,7 +48,7 @@ export const marketplaceToolManifests: ToolManifest[] = [
   },
   {
     name:        'uninstall',
-    description: 'Uninstall an installed marketplace package or standalone Files bundle. By default (removeData: false) preserves seedOnly data files, locally modified files, and untracked user files; set removeData: true to also soft-delete tracked seedOnly data files to Sulla Files Trash. Always revokes any Files App trust grant.',
+    description: 'Uninstall an installed marketplace package or standalone Files bundle. By default (removeData: false) preserves seedOnly data files, locally modified files, and untracked user files; set removeData: true to also soft-delete tracked seedOnly data files to Sulla Files Trash.',
     category:    'marketplace',
     schemaDef:   {
       kind:       { type: 'string', description: 'Artifact kind to uninstall: package or files.' },

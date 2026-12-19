@@ -16,10 +16,8 @@ import {
 } from '@pkg/agent/database/repositories/InstalledFilesBundleRepository';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { FilesListingPager } from '@pkg/agent/files/FilesListingPager';
-import { FilesAppGrantStore } from '@pkg/main/filesApp/FilesAppGrantStore';
 import { FilesAppManifestParser } from '@pkg/main/filesApp/FilesAppManifestParser';
 import { getSullaFilesClient, type FilesRequestOptions, type SullaFilesClient } from '@pkg/main/sullaFilesClient';
-import paths from '@pkg/utils/paths';
 import Logging from '@pkg/utils/logging';
 
 import {
@@ -45,12 +43,6 @@ import {
 import type { MarketplaceTemplateDetail } from './client';
 
 const console = Logging.background;
-
-/**
- * Trust-boundary narrow interface: the installer may ONLY revoke grants.
- * It is structurally incapable of calling `grant()` or `deny()` (MF-8).
- */
-export type FilesAppGrantRevoker = Pick<FilesAppGrantStore, 'revoke'>;
 
 export interface SullaFilesInstallClientPort {
   request(endpoint: string, init?: RequestInit, options?: FilesRequestOptions): Promise<Response>;
@@ -140,7 +132,6 @@ export interface FilesBundleUninstallResult {
   targetPath:     string;
   removedPaths:   string[];
   preservedPaths: string[];
-  grantRevoked:   boolean;
 }
 
 export interface FilesBundleDiffResult {
@@ -240,29 +231,6 @@ const MIME_BY_EXTENSION: Readonly<Record<string, string>> = Object.freeze({
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
 });
-
-/** Resolves the Desktop FilesAppGrantStore file (`<userData>/files-app-grants.json`). */
-export class DefaultFilesAppGrantStoreFactory {
-  create(): FilesAppGrantRevoker | null {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const electron = require('electron') as { app?: { getPath?: (name: string) => string } };
-      const userData = electron?.app?.getPath?.('userData');
-      if (userData) {
-        return new FilesAppGrantStore(path.join(userData, 'files-app-grants.json'));
-      }
-    } catch {
-      // Headless or non-Electron context; fall back to paths.appHome.
-    }
-
-    const fallbackDir = process.env.SULLA_USER_DATA_DIR?.trim() || paths.appHome;
-    if (fallbackDir) {
-      return new FilesAppGrantStore(path.join(fallbackDir, 'files-app-grants.json'));
-    }
-
-    return null;
-  }
-}
 
 /**
  * Defense-in-depth validator and in-memory extractor for standalone `files`
@@ -1944,7 +1912,6 @@ export interface MarketplaceFilesInstallServiceDeps {
   storage?:           SullaFilesBundleStorageAdapter;
   repository?:        InstalledFilesBundleRepository;
   lockManager?:       KeyedLockManager;
-  grantStore?:        FilesAppGrantRevoker | null;
   signatureVerifier?: MarketplaceSignatureVerifier;
   payloadValidator?:  FilesBundlePayloadValidator;
   database?:          Pick<typeof postgresClient, 'transaction'>;
@@ -1959,8 +1926,6 @@ export interface MarketplaceFilesInstallServiceDeps {
  * Security invariants:
  * - Ed25519 signature verification is ALWAYS mandatory (`requireSignature: true`).
  * - Canonically sorted locks guard install, update, and uninstall.
- * - `FilesAppGrantStore.grant()` is NEVER called; fresh installs and uninstalls
- *   always revoke any stale trust grant (MF-8).
  * - `seedOnly` files are NEVER overwritten (even when `overwrite: true`), and
  *   409 creation races preserve existing files without adding them to rollback.
  * - `RollbackJournal` stays alive through Phase 3 post-commit hooks.
@@ -1969,7 +1934,6 @@ export class MarketplaceFilesInstallService {
   private readonly storage: SullaFilesBundleStorageAdapter;
   private readonly repository: InstalledFilesBundleRepository;
   private readonly lockManager: KeyedLockManager;
-  private readonly grantStore: FilesAppGrantRevoker | null;
   private readonly signatureVerifier: MarketplaceSignatureVerifier;
   private readonly payloadValidator: FilesBundlePayloadValidator;
   private readonly database: Pick<typeof postgresClient, 'transaction'>;
@@ -1978,7 +1942,6 @@ export class MarketplaceFilesInstallService {
     this.storage = deps.storage ?? new SullaFilesBundleStorageAdapter(deps.filesClient, deps.collectionId);
     this.repository = deps.repository ?? new InstalledFilesBundleRepository();
     this.lockManager = deps.lockManager ?? getMarketplaceKeyedLockManager();
-    this.grantStore = deps.grantStore !== undefined ? deps.grantStore : new DefaultFilesAppGrantStoreFactory().create();
     this.signatureVerifier = deps.signatureVerifier ?? new MarketplaceSignatureVerifier();
     this.payloadValidator = deps.payloadValidator ?? new FilesBundlePayloadValidator();
     this.database = deps.database ?? postgresClient;
@@ -2050,10 +2013,9 @@ export class MarketplaceFilesInstallService {
         throw err;
       }
 
-      // Phase 3: Post-commit (grant isolation + optional post-commit hooks)
+      // Phase 3: Post-commit (optional post-commit hooks)
       // Keep RollbackJournal alive through Phase 3!
       try {
-        this.applyPostCommitGrants([staged]);
         if (options.postCommitHook) {
           await options.postCommitHook();
         }
@@ -2171,23 +2133,6 @@ export class MarketplaceFilesInstallService {
       }, client);
 
       await this.repository.replaceEntries(staged.prepared.slug, staged.writtenEntries, client);
-    }
-  }
-
-  /**
-   * MF-8 grant isolation:
-   * - Fresh install: ALWAYS revoke any pre-existing grant for `(authorityId, collectionId, targetPath)`.
-   * - In-place update where `_sulla-app.yaml` was removed: revoke any prior grant.
-   * - In-place update where `_sulla-app.yaml` remains: preserve existing grant
-   *   (`FilesAppGrantStore` already pins `manifestSha256` and invalidates if changed).
-   * - NEVER calls `grant()` or `deny()`.
-   */
-  applyPostCommitGrants(stagedBundles: readonly StagedFilesBundleInstall[]): void {
-    if (!this.grantStore) return;
-    for (const staged of stagedBundles) {
-      if (!staged.isUpdate || !staged.prepared.isFilesApp) {
-        this.grantStore.revoke(staged.authorityId, staged.collectionId, staged.prepared.targetPath);
-      }
     }
   }
 
@@ -2369,7 +2314,7 @@ export class MarketplaceFilesInstallService {
 
   /**
    * Uninstalls a standalone installed `files` bundle under canonically sorted
-   * locks, respecting `removeData` semantics and revoking any Files App grant.
+   * locks, respecting `removeData` semantics.
    */
   async uninstallStandaloneFiles(
     slug: string,
@@ -2402,11 +2347,7 @@ export class MarketplaceFilesInstallService {
         await this.repository.deleteBySlug(slug, client);
       });
 
-      const grantRevoked = this.grantStore
-        ? this.grantStore.revoke(current.authorityId, current.collectionId, current.targetPath)
-        : false;
-
-      return { ...outcome, grantRevoked };
+      return outcome;
     });
   }
 
@@ -2429,10 +2370,7 @@ export class MarketplaceFilesInstallService {
       await this.storage.assertAuthorityUnchanged(bundle.authorityId);
       const entries = await this.repository.listEntries(bundle.slug);
       const outcome = await this.uninstallBundleFiles(bundle, entries, removeData);
-      const grantRevoked = this.grantStore
-        ? this.grantStore.revoke(bundle.authorityId, bundle.collectionId, bundle.targetPath)
-        : false;
-      results.push({ ...outcome, grantRevoked });
+      results.push(outcome);
     }
 
     return results;
@@ -2442,7 +2380,7 @@ export class MarketplaceFilesInstallService {
     bundle: InstalledFilesBundleRecord,
     entries: readonly InstalledFilesBundleEntryRecord[],
     removeData: boolean,
-  ): Promise<Omit<FilesBundleUninstallResult, 'grantRevoked'>> {
+  ): Promise<FilesBundleUninstallResult> {
     const liveFiles = await this.storage.listActiveFiles(bundle.collectionId, bundle.targetPath);
     const removedPaths: string[] = [];
     const preservedPaths: string[] = [];
