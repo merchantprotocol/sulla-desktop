@@ -596,9 +596,9 @@ async function removePackageItem(client: PoolClient, kind: InstallableKind, slug
  *   UPDATE on same slug), `installed_package_items` (including `'files'`),
  *   `installed_files_bundles` + `installed_files_bundle_entries`, and all companion
  *   agent/skill/routine/function/integration/recipe rows.
- * - Phase 3: keeps `RollbackJournal` alive through grant revocation, memory pack
- *   installs, and post-commit hooks; compensates both Sulla Files and Postgres on
- *   any failure (MF-6, MF-7, MF-8, CD-6).
+ * - Phase 3: keeps `RollbackJournal` alive through memory pack installs and
+ *   post-commit hooks; compensates both Sulla Files and Postgres on any failure
+ *   (MF-6, MF-7, CD-6).
  */
 export async function installPackageManifest(
   templateId: string,
@@ -736,13 +736,9 @@ export async function installPackageManifest(
       throw error;
     }
 
-    // Phase 3: Post-commit (grants, memory packs, optional hook) — RollbackJournal stays alive!
+    // Phase 3: Post-commit (memory packs, optional hook) — RollbackJournal stays alive!
     const installedMemoryPacks: string[] = [];
     try {
-      if (filesService && filesPhase1) {
-        filesService.applyPostCommitGrants(filesPhase1.staged);
-      }
-
       for (const item of txResult.installed.filter(entry => entry.kind === 'skill')) {
         const content = nonFilesItems.find(candidate => candidate.kind === 'skill' && candidate.slug === item.slug);
         if (content) {
@@ -917,7 +913,7 @@ export async function setPackageActive(slug: string, active: boolean, useCaseCha
       }
     }
     await postgresClient.transaction(async(client) => {
-      // kind === 'files' is intentionally a clean no-op here (Files Apps are governed by FilesAppGrantStore).
+      // kind === 'files' is intentionally a clean no-op here (Files bundles have no DB enabled flag).
       const statements: Partial<Record<InstallableKind, string>> = {
         agent:    `UPDATE agent_definitions SET enabled=$2,updated_at=now() WHERE slug=$1 AND source_kind='marketplace'`,
         skill:    `UPDATE skill_definitions SET enabled=$2,updated_at=now() WHERE slug=$1 AND source_kind='marketplace'`,
