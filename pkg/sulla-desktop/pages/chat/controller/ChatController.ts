@@ -251,6 +251,10 @@ export class ChatController {
   readonly hasQueue:       ComputedRef<boolean>;
   readonly activeArtifact: ComputedRef<Artifact | null>;
   readonly canSend:        ComputedRef<boolean>;
+  /** Monotonically changes whenever a fresh local run or thread replaces the current run. */
+  get runGeneration(): number { return this.runGenerationCounter; }
+  /** Wall-clock time of the latest local composer send; used to bridge renderer/backend admission. */
+  get lastLocalSendAt(): number { return this.lastLocalSendAtValue; }
 
   // Events
   private readonly bus = new EventBus<ChatEvent>();
@@ -288,8 +292,11 @@ export class ChatController {
   private stopHandler?:        (sendIds: string[]) => void;
   private cancelSendHandler?:  (sendIds: string[]) => void;
   private continueHandler?:    () => void;
+  private reconcileIdleHandler?: () => void;
   private queuedSendDispatch: Promise<void> | null = null;
   private readonly dispatchingQueuedIds = new Set<string>();
+  private runGenerationCounter = 0;
+  private lastLocalSendAtValue = 0;
 
   // Internal timers (voice interim, thinking tick, etc.) — kept as refs
   // on the instance so dispose() can clear them.
@@ -360,6 +367,7 @@ export class ChatController {
    * existing watchers or be notified separately.
    */
   newChat(): void {
+    this.runGenerationCounter++;
     // saveDelta writes its durable outbox synchronously before this reset clears
     // the in-memory dirty set. The old thread's outbox is intentionally retained.
     this.flushPersistence();
@@ -415,6 +423,9 @@ export class ChatController {
     }
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
+    // Invalidate in-flight reconciliation before local sends or delegated handlers begin.
+    this.runGenerationCounter++;
+    this.lastLocalSendAtValue = Date.now();
 
     // Delegation mode — the backend owns message creation & runState.
     // Clear local staging so the composer resets; everything else flows
@@ -662,10 +673,11 @@ export class ChatController {
   }
 
   /** Adapter hook — set after construction so backend stop/continue flow through. */
-  setRunHandlers(handlers: { onStop?: (sendIds: string[]) => void; onContinue?: () => void; onCancelSends?: (sendIds: string[]) => void }): void {
+  setRunHandlers(handlers: { onStop?: (sendIds: string[]) => void; onContinue?: () => void; onCancelSends?: (sendIds: string[]) => void; onReconcileIdle?: () => void }): void {
     this.stopHandler = handlers.onStop;
     this.continueHandler = handlers.onContinue;
     this.cancelSendHandler = handlers.onCancelSends;
+    this.reconcileIdleHandler = handlers.onReconcileIdle;
   }
 
   acknowledgeHumanSend(receipt: HumanSendReceipt): void {
@@ -1460,6 +1472,12 @@ export class ChatController {
     const from = this.runState.value;
     const to = nextRunState(from, ev);
     if (to === from) return;
+    const fromMessageId = 'messageId' in from ? from.messageId : undefined;
+    const toMessageId = 'messageId' in to ? to.messageId : undefined;
+    if ((isRunning(to) && !isRunning(from)) || (isRunning(to) && fromMessageId !== toMessageId) ||
+      ((to.phase === 'paused' || to.phase === 'error') && isRunning(from))) {
+      this.runGenerationCounter++;
+    }
     this.runState.value = to;
     this.bus.emit({ kind: 'runStateChanged', threadId: this.thread.value.id, from, to });
     if (!isRunning(to)) {
@@ -1494,7 +1512,24 @@ export class ChatController {
   restoreActiveRun(): void {
     if (this.isRunning.value) return;
     const lastMessage = this.thread.value.messages.at(-1);
-    this.transitionRun({ type: 'stream', messageId: lastMessage?.id ?? newMessageId() });
+    if (lastMessage?.kind === 'streaming') {
+      this.transitionRun({ type: 'stream', messageId: lastMessage.id });
+      return;
+    }
+    this.transitionRun({ type: 'think', messageId: lastMessage?.id ?? newMessageId() });
+  }
+
+  /** Apply backend-authoritative idle before settling running tool cards. */
+  reconcileIdleFromBackend(cutoff = Date.now(), tabId = this.tabId): void {
+    const wasRunning = this.isRunning.value;
+    if (wasRunning) this.transitionRun({ type: 'idle' });
+    this.reconcileIdleHandler?.();
+    this.settleInterruptedToolSteps(cutoff);
+    if (wasRunning && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sulla:chat-running', {
+        detail: { tabId, running: false },
+      }));
+    }
   }
 
   // ─── Serialization / hydration ──────────────────────────────────

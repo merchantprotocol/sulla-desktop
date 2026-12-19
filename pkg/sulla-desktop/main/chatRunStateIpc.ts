@@ -6,7 +6,9 @@
 import type { BackendGraphWebSocketService } from '@pkg/agent/services/BackendGraphWebSocketService';
 import type { IpcController, IpcRegistrar } from './ipc/IpcController';
 
-type ChatRunStateService = Pick<BackendGraphWebSocketService, 'hasActiveRun' | 'hasActiveRunOnAnotherChannel'>;
+type ChatRunStateService = Pick<BackendGraphWebSocketService, 'hasActiveRun' | 'hasActiveRunOnAnotherChannel'> & {
+  hasActiveOrPendingRun?: (channelId: string, threadId: string) => boolean;
+};
 type AgentSenderGuard = { isAgentWebContents(sender: any): boolean };
 
 /** Reports this thread's run state without assuming the renderer's channel owns its active run. */
@@ -23,8 +25,9 @@ export class ChatRunStateIpcController implements IpcController {
       if (!channelId || !threadId) return false;
 
       const service = await this.serviceFactory();
-      return service.hasActiveRun(channelId, threadId)
-        || service.hasActiveRunOnAnotherChannel(channelId, threadId);
+      return service.hasActiveOrPendingRun
+        ? service.hasActiveOrPendingRun(channelId, threadId)
+        : service.hasActiveRun(channelId, threadId) || service.hasActiveRunOnAnotherChannel(channelId, threadId);
     });
   }
 }

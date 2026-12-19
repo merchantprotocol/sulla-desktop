@@ -188,6 +188,7 @@ import { RestoringThreadPersister } from './services/RestoringThreadPersister';
 import { PENDING_THREAD_RESTORE, ThreadDbRestore } from './services/ThreadDbRestore';
 import { LocalStoragePersister } from './services/LocalStoragePersister';
 import { PersonaAdapter }        from './services/PersonaAdapter';
+import { CHAT_RUN_STATE_RECONCILER_KEY, ChatRunStateReconciler } from './services/ChatRunStateReconciler';
 
 import { useDragDrop }           from './composables/useDragDrop';
 import { useKeyboardShortcuts }  from './composables/useKeyboardShortcuts';
@@ -353,6 +354,7 @@ async function mergeCanonicalHistoryFromDatabase(id: ThreadId): Promise<void> {
 }
 
 const controller = initController();
+const runStateReconciler = new ChatRunStateReconciler(controller, ipcRenderer, props.tabId);
 const restore = restoreId
   ? new ThreadDbRestore({
     id:      restoreId,
@@ -390,32 +392,28 @@ onMounted(() => {
       .finally(() => resolveCanonicalMerge?.());
   }
 });
-onMounted(async() => {
-  // Wait for canonical DB restore/merge before checking backend run state so cached
-  // `running` tools aren't prematurely marked interrupted before DB `'ok'` arrives,
-  // and cache-miss restores run once `backendThreadId` is populated from the DB.
-  await awaitCanonicalRestoreReady();
-  if (unmounted) return;
-  const threadId = controller.thread.value.backendThreadId || adapter.backendThreadId;
-  if (!threadId) return;
-  const expectedThreadId = controller.thread.value.id;
-  try {
-    const settlementCutoff = Date.now();
-    const running = await ipcRenderer.invoke('chat:run-state', 'sulla-desktop', threadId);
-    if (unmounted || controller.thread.value.id !== expectedThreadId) return;
-    if (running === false) {
-      // This IPC asks the backend for the authoritative state of this thread;
-      // local graphRunning alone starts false on every renderer load.
-      if (controller.isRunning.value) return;
-      controller.settleInterruptedToolSteps(settlementCutoff);
-      return;
-    }
-    if (running !== true) return;
-    controller.restoreActiveRun();
-    window.dispatchEvent(new CustomEvent('sulla:chat-running', { detail: { tabId: props.tabId, running: true } }));
-  } catch (error) {
-    console.warn('[ChatPage] Could not restore live run state', error);
-  }
+function reconcileOnForeground(): void {
+  if (controller.isRunning.value && !controller.remoteRunning.value) void runStateReconciler.checkNow();
+}
+function reconcileOnVisible(): void {
+  if (document.visibilityState === 'visible') reconcileOnForeground();
+}
+onMounted(() => {
+  window.addEventListener('focus', reconcileOnForeground);
+  document.addEventListener('visibilitychange', reconcileOnVisible);
+  void (async() => {
+    // Wait for canonical DB restore/merge before checking backend run state so cached
+    // `running` tools aren't prematurely marked interrupted before DB `'ok'` arrives,
+    // and cache-miss restores run once `backendThreadId` is populated from the DB.
+    await awaitCanonicalRestoreReady();
+    if (unmounted) return;
+    await runStateReconciler.checkNow();
+  })();
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('focus', reconcileOnForeground);
+  document.removeEventListener('visibilitychange', reconcileOnVisible);
+  runStateReconciler.dispose();
 });
 if (props.initialAgentId && !controller.thread.value.agentId) {
   controller.selectForChat(controller.model.value, controller.thread.value.providerId ?? null, props.initialAgentId);
@@ -497,6 +495,7 @@ const browserSessions = createInlineBrowserSessionStore();
 const actionToasts = new ChatActionToastController();
 provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
 provide(CHAT_ACTION_TOAST_KEY, actionToasts);
+provide(CHAT_RUN_STATE_RECONCILER_KEY, runStateReconciler);
 provide(ChatControllerKey, controller);
 provide(TRANSCRIPT_SCROLL_MEMORY_KEY, new TranscriptScrollMemory(window.localStorage));
 // The composer's remote session waits for this restore before it binds or sends.
