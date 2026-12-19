@@ -70,6 +70,7 @@ export class FilesPublishDecisionApplier {
     private readonly reportFailure: (message: string, error?: unknown) => void,
     private readonly retry: FilesPublishRetryPolicy = new FilesPublishRetryPolicy(),
     private readonly batches?: { apply(id: string): Promise<void> },
+    private readonly resyncPublishedUseCases?: () => Promise<void>,
   ) {}
 
   start(): void {
@@ -156,6 +157,11 @@ export class FilesPublishDecisionApplier {
     const response = await this.post(client, record, 'approve');
     if (response.ok || await this.alreadyPublished(response)) {
       if (await this.saveOutcome(record.id, { state: 'published' })) this.handled.add(record.id);
+      try {
+        await this.resyncPublishedUseCases?.();
+      } catch (error) {
+        this.reportFailure('Files published the approved version, but the runtime projection refresh failed; the next scan will retry.', error);
+      }
       return { done: true };
     }
     if (this.isUncertain(response.status)) {
