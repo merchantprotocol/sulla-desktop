@@ -13,6 +13,7 @@ export const TWILIO_DEFAULT_HOST = 'api.twilio.com';
 export const TWILIO_ALLOWED_HOSTS = Object.freeze([
   'api.twilio.com',
   'messaging.twilio.com',
+  'monitor.twilio.com',
   'voice.twilio.com',
   'trusthub.twilio.com',
   'lookups.twilio.com',
@@ -29,7 +30,12 @@ export type TwilioHttpMethod = typeof TWILIO_HTTP_METHODS[number];
 export const TWILIO_RECORDING_FORMATS = Object.freeze(['mp3', 'wav'] as const);
 export type TwilioRecordingFormat = typeof TWILIO_RECORDING_FORMATS[number];
 
-export const TWILIO_EXTENDED_DEADLINE_ACTIONS = Object.freeze(['list_usage', 'download_recording'] as const);
+export const TWILIO_EXTENDED_DEADLINE_ACTIONS = Object.freeze([
+  'list_usage',
+  'download_recording',
+  'start_voice_bridge',
+  'start_voice_call',
+] as const);
 
 export const TWILIO_NUMBER_TYPES = Object.freeze(['Local', 'TollFree', 'Mobile'] as const);
 export type TwilioNumberType = typeof TWILIO_NUMBER_TYPES[number];
@@ -49,6 +55,8 @@ export type TwilioUsageSubresource = typeof TWILIO_USAGE_SUBRESOURCES[number];
 export const TWILIO_SUBACCOUNT_STATUSES = Object.freeze(['active', 'suspended', 'closed'] as const);
 export const TWILIO_CALL_UPDATE_STATUSES = Object.freeze(['canceled', 'completed'] as const);
 export const TWILIO_CALLBACK_METHODS = Object.freeze(['GET', 'POST'] as const);
+export const TWILIO_ALERT_LOG_LEVELS = Object.freeze(['error', 'warning', 'notice', 'debug'] as const);
+export type TwilioAlertLogLevel = typeof TWILIO_ALERT_LOG_LEVELS[number];
 
 export const TWILIO_ACCOUNT_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 export const TWILIO_ACTION_PATTERN = /^[a-z_]{1,64}$/;
@@ -124,10 +132,10 @@ const ENDPOINT_ENTRIES: Readonly<Record<string, TwilioEndpointDefinition>> = Obj
   }),
   list_alerts: Object.freeze({
     action:      'list_alerts',
-    description: 'List Twilio error and warning notifications on api.twilio.com (v2010 Notifications).',
+    description: 'List Twilio Monitor v1 Alerts on monitor.twilio.com/v1/Alerts with optional log level, date range, and pagination filters.',
     method:      'GET',
-    host:        'api.twilio.com',
-    scope:       'account',
+    host:        'monitor.twilio.com',
+    scope:       'v1',
   }),
   list_numbers: Object.freeze({
     action:      'list_numbers',
@@ -277,6 +285,7 @@ export class TwilioEndpoints {
   static readonly EXTENDED_DEADLINE_MS = TWILIO_EXTENDED_DEADLINE_MS;
   static readonly DEFAULT_HOST: TwilioAllowedHost = TWILIO_DEFAULT_HOST;
   static readonly ALLOWED_HOSTS = TWILIO_ALLOWED_HOSTS;
+  static readonly ALERT_LOG_LEVELS = TWILIO_ALERT_LOG_LEVELS;
   static readonly HOST_PATTERN = TWILIO_HOST_PATTERN;
   static readonly REGION_PATTERN = TWILIO_REGION_PATTERN;
   static readonly RECORDING_SID_PATTERN = TWILIO_RECORDING_SID_PATTERN;

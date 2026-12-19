@@ -14,12 +14,12 @@ import { SupportStateStore, type SupportAttachment, type SupportState } from '@p
 import { remoteSupportService } from '@pkg/main/supportRemote';
 import { registerGuestSupport, supportCloudRequest, supportWhoAmI } from '@pkg/main/support/supportCloud';
 import { SupportCommunityIpcController } from '@pkg/main/support/SupportCommunityIpcController';
+import { supportUpdateBridge } from '@pkg/main/support/SupportUpdateBridge';
 import paths from '@pkg/utils/paths';
 import { isAgentWebContents } from '@pkg/window/agentWindows';
+import { supportWindowHost } from '@pkg/window/SupportWindowHost';
 
 let registered = false;
-const windowApi = (): any => require('@pkg/window');
-const updateManager = require('@pkg/main/update/UpdateManager').updateManager as any;
 const allowedSources = new Set(['desktop', 'runtime', 'containers', 'ai']);
 const logTopics: Record<string, string[]> = {
   desktop: ['background.log', 'main.log', 'mainmenu.log'],
@@ -30,9 +30,9 @@ const logTopics: Record<string, string[]> = {
 
 function store() { return new SupportStateStore(app.getPath('userData')) }
 function authorize(event: IpcMainInvokeEvent) {
-  const { getWindow, webRoot }=windowApi(); const window = getWindow('support-center');
+  const window = supportWindowHost.getWindow('support-center');
   if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame ||
-      event.senderFrame?.url.split(/[?#]/)[0] !== `${ webRoot }/support.html`) {
+      event.senderFrame?.url.split(/[?#]/)[0] !== `${ supportWindowHost.webRoot }/support.html`) {
     throw new Error('Support requests must come from the Support window.');
   }
   return window;
@@ -114,8 +114,8 @@ function registerHandlers() {
   ipcMain.handle('support:state', (event) => { authorize(event); return store().read() });
   ipcMain.handle('support:cloud-status', async(event) => { authorize(event); try { return { ...await supportWhoAmI(), reachable:true } } catch(error:any) { if(error?.status===401)return { enrolled:false,guest:false,reachable:true }; return { enrolled:false,guest:false,reachable:false,error:"Can't reach Sulla support right now" } } });
   ipcMain.handle('support:register-guest', async(event,email:unknown) => { authorize(event); return registerGuestSupport(cleanText(email,254), require('node:os').hostname(), app.getVersion()) });
-  ipcMain.handle('support:update-status', (event) => { authorize(event); return updateManager.getState() });
-  ipcMain.handle('support:update-install', async(event) => { authorize(event); await updateManager.installUpdate() });
+  ipcMain.handle('support:update-status', (event) => { authorize(event); return supportUpdateBridge.getState() });
+  ipcMain.handle('support:update-install', async(event) => { authorize(event); await supportUpdateBridge.installUpdate() });
   ipcMain.handle('support:set-privacy', async(event, key: unknown, enabled: unknown) => {
     authorize(event); if (!['errorReports', 'metricsConsent', 'autoAttachLogs'].includes(String(key)) || typeof enabled !== 'boolean') throw new Error('Invalid privacy setting.');
     if (key === 'metricsConsent') await cloudRequest('/metrics-consent', { method: 'PUT', body: JSON.stringify({ agreed: enabled }) });
@@ -180,16 +180,15 @@ function registerHandlers() {
 export function initSupportCenterIpc() {
   if (ipcMain.listenerCount('support:open') > 0) return;
   ipcMain.on('support:open', (event, section: unknown) => {
-    const trusted = isAgentWebContents(event.sender) || event.sender === windowApi().getWindow('first-run')?.webContents;
+    const trusted = isAgentWebContents(event.sender) || event.sender === supportWindowHost.getWindow('first-run')?.webContents;
     if (trusted) openSupportCenter(typeof section === 'string' ? section : 'home');
   });
 }
 
 export function openSupportCenter(section = 'home') {
   registerHandlers();
-  const { createWindow, getWindow, webRoot }=windowApi();
-  const existing = getWindow('support-center');
-  const window = createWindow('support-center', `${ webRoot }/support.html#${ encodeURIComponent(section) }`, {
+  const existing = supportWindowHost.getWindow('support-center');
+  const window = supportWindowHost.createWindow('support-center', `${ supportWindowHost.webRoot }/support.html#${ encodeURIComponent(section) }`, {
     title: 'Sulla Support', width: 1120, height: 780, minWidth: 860, minHeight: 620,
     backgroundColor: '#f5f7fa', autoHideMenuBar: true,
     webPreferences: { nodeIntegration: true, contextIsolation: false, devTools: !app.isPackaged, webSecurity: true },

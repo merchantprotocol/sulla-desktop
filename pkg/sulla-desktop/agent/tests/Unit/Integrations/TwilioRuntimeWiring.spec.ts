@@ -30,7 +30,7 @@ import type { ToolExecutionContext } from '../../../tools/executionContext';
 import type { LoadedIntegration } from '../../../integrations/configApi/types';
 import type { Request, Response as ExpressResponse } from 'express';
 
-const EXPECTED_28_TWILIO_TOOLS = [
+const EXPECTED_32_TWILIO_TOOLS = [
   // Account Management (8)
   'twilio_get_config',
   'twilio_get_account',
@@ -47,8 +47,12 @@ const EXPECTED_28_TWILIO_TOOLS = [
   'twilio_buy_number',
   'twilio_update_number',
   'twilio_release_number',
-  // Voice (6)
+  // Voice (10)
   'twilio_make_call',
+  'twilio_start_voice_bridge',
+  'twilio_stop_voice_bridge',
+  'twilio_voice_bridge_status',
+  'twilio_start_voice_call',
   'twilio_list_calls',
   'twilio_get_call',
   'twilio_update_call',
@@ -70,6 +74,8 @@ const EXPECTED_28_TWILIO_TOOLS = [
 const EXTENDED_DEADLINE_TOOLS = new Set([
   'twilio_list_usage',
   'twilio_download_recording',
+  'twilio_start_voice_bridge',
+  'twilio_start_voice_call',
 ]);
 
 const CONFIRM_CAPABLE_TWILIO_TOOLS = [
@@ -115,14 +121,14 @@ function makeFakeExpressResponse() {
 }
 
 describe('Twilio ToolRegistry, allManifests & tool-placements.json parity', () => {
-  // Story: Agents discovering sulla meta/browse_tools for category "twilio" see all 28 desktop-local, relayable Twilio tools (including twilio_download_recording) with strict confirm: any schemas and 60s extended deadlines where needed
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 1, 4, 9)
-  // Catches: omitting Twilio manifests from allToolManifests/ToolRegistry, hard-blocking relayable execution, wrong deadlineMs on download_recording/list_usage, or allowing BaseTool boolean coercion on confirm
-  it('registers all 28 Twilio tools in allToolManifests and ToolRegistry with desktop-local, relayable: true, extended deadlines, and confirm:any metadata', async() => {
+  // Story: Agents discovering sulla meta/browse_tools for category "twilio" see all 32 desktop-local, relayable Twilio tools (including download_recording and Epic F voice bridge tools) with strict confirm: any schemas and 60s extended deadlines where needed
+  // Asked: 2026-12-17 & 2026-12-18 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 4, 9) & /mnt/sulla-files/Memory/sulla/twilio-voice-calls/BRIEF.md
+  // Catches: omitting Twilio manifests from allToolManifests/ToolRegistry, hard-blocking relayable execution, wrong deadlineMs on extended-deadline tools, or allowing BaseTool boolean coercion on confirm
+  it('registers all 32 Twilio tools in allToolManifests and ToolRegistry with desktop-local, relayable: true, extended deadlines, and confirm:any metadata', async() => {
     const manifestMap = new Map(
       allToolManifests.filter(m => m.category === 'twilio').map(m => [m.name, m]),
     );
-    expect([...manifestMap.keys()].sort()).toEqual([...EXPECTED_28_TWILIO_TOOLS].sort());
+    expect([...manifestMap.keys()].sort()).toEqual([...EXPECTED_32_TWILIO_TOOLS].sort());
 
     const registry = new ToolRegistry();
     registry.registerManifests(allToolManifests);
@@ -130,9 +136,9 @@ describe('Twilio ToolRegistry, allManifests & tool-placements.json parity', () =
     const twilioCategory = registry.getCategoriesWithDescriptions().find(c => c.category === 'twilio');
     expect(twilioCategory).toBeDefined();
     expect(twilioCategory!.description.toLowerCase()).toContain('twilio');
-    expect(registry.getToolNamesForCategory('twilio').sort()).toEqual([...EXPECTED_28_TWILIO_TOOLS].sort());
+    expect(registry.getToolNamesForCategory('twilio').sort()).toEqual([...EXPECTED_32_TWILIO_TOOLS].sort());
 
-    for (const toolName of EXPECTED_28_TWILIO_TOOLS) {
+    for (const toolName of EXPECTED_32_TWILIO_TOOLS) {
       const manifest = manifestMap.get(toolName)!;
       const expectedDeadline = EXTENDED_DEADLINE_TOOLS.has(toolName) ? TWILIO_EXTENDED_DEADLINE_MS : TWILIO_DEADLINE_MS;
       expect(manifest.executionTarget, toolName).toBe('desktop-local');
@@ -156,10 +162,10 @@ describe('Twilio ToolRegistry, allManifests & tool-placements.json parity', () =
     expect(typeof (worker as unknown as { bindTwilioCaller?: unknown }).bindTwilioCaller).toBe('function');
   });
 
-  // Story: resources/tool-placements.json and tool-placement-policy.json stay in exact 1:1 parity with all 28 Twilio tool manifests with relayable: true
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 1, 9)
+  // Story: resources/tool-placements.json and tool-placement-policy.json stay in exact 1:1 parity with all 32 Twilio tool manifests with relayable: true
+  // Asked: 2026-12-17 & 2026-12-18 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 9) & /mnt/sulla-files/Memory/sulla/twilio-voice-calls/BRIEF.md
   // Catches: drift between Twilio tool manifests, tool-placement-policy.json, and resources/tool-placements.json breaking relayability or placement checks
-  it('matches resources/tool-placements.json and tool-placement-policy.json 1:1 for all 28 Twilio tools with relayable: true', () => {
+  it('matches resources/tool-placements.json and tool-placement-policy.json 1:1 for all 32 Twilio tools with relayable: true', () => {
     const placementsDoc = JSON.parse(
       readFileSync(resolve(REPO_ROOT, 'resources/tool-placements.json'), 'utf8'),
     ) as { tools: Record<string, ToolPlacementRecord> };
@@ -178,7 +184,7 @@ describe('Twilio ToolRegistry, allManifests & tool-placements.json parity', () =
     const placementTwilioEntries = Object.entries(placementsDoc.tools)
       .filter(([, entry]) => entry.category === 'twilio');
     expect(placementTwilioEntries.map(([key]) => key).sort())
-      .toEqual(EXPECTED_28_TWILIO_TOOLS.map(name => `twilio/${ name }`).sort());
+      .toEqual(EXPECTED_32_TWILIO_TOOLS.map(name => `twilio/${ name }`).sort());
 
     for (const manifest of twilioToolManifests) {
       const entry = placementsDoc.tools[`twilio/${ manifest.name }`];

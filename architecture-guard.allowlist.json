@@ -2434,12 +2434,6 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
-    "scripts/check-support-standalone.mjs": {
-      "rules": {
-        "mutable-state": 5
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
-    },
     "scripts/gen-memory-seed-tool-skills.mjs": {
       "rules": {
         "mutable-state": 4
