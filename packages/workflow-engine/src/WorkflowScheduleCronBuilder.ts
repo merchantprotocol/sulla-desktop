@@ -42,9 +42,9 @@ export class WorkflowScheduleCronBuilder {
       }
 
       const hourStep = interval / 60;
-      return this.armed(hourStep === 24
-        ? `${ configuredMinute } 0 * * *`
-        : `${ configuredMinute } */${ hourStep } * * *`);
+      if (hourStep === 24) return this.armed(`${ configuredMinute } 0 * * *`);
+      if (hourStep === 1) return this.armed(`${ configuredMinute } * * * *`);
+      return this.armed(`${ configuredMinute } */${ hourStep } * * *`);
     }
 
     switch (frequency) {

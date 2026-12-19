@@ -6,7 +6,7 @@
 import parser from 'cron-parser';
 
 import { BaseTool, ToolResponse } from '../base';
-import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
+import { SCHEDULE_TRIGGER } from '../../../../../packages/workflow-engine/src/definition.js';
 import type { UnarmedSchedule } from '../../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
 import { ScheduledDispatchReadiness } from '../../../../../packages/workflow-engine/src/ScheduledDispatchReadiness.js';
 import { ScheduledWorkflowFilesDependencyClassifier } from '../../../../../packages/workflow-engine/src/ScheduledWorkflowFilesDependencyClassifier.js';
@@ -194,8 +194,11 @@ export class CatchUpSchedulesWorker extends BaseTool {
         const result = await manager.request<{ results: any[] }>(
           'POST', '/v1/schedules/catch-up', input, WorkflowManagerClient.SCHEDULE_CATCH_UP_TIMEOUT_MS,
         );
-        const missed = result.results.filter(item => item.status === 'missed' || item.status === 'dispatched');
+        const missed = result.results.filter(
+          item => item.status === 'missed' || item.status === 'dispatched' || item.status === 'deferred',
+        );
         const dispatched = result.results.filter(item => item.status === 'dispatched');
+        const deferred = result.results.filter(item => item.status === 'deferred');
         const lines = result.results.map(item => {
           const name = item.workflowName ?? item.workflowId;
           const node = item.nodeId ? ` (node ${ item.nodeId })` : '';
@@ -203,9 +206,10 @@ export class CatchUpSchedulesWorker extends BaseTool {
           const expectedAt = item.expectedAt ? ` (${ item.expectedAt })` : '';
           return `  • ${ name }${ node } — ${ item.status }${ reason }${ expectedAt }`;
         });
+        const deferredSummary = deferred.length ? `, ${ deferred.length } deferred` : '';
         return {
           successBoolean: true,
-          responseString: `Workflow manager catch-up: ${ missed.length } missed fire(s), ${ dispatched.length } dispatched.${ lines.length ? `\n${ lines.join('\n') }` : '' }`,
+          responseString: `Workflow manager catch-up: ${ missed.length } missed fire(s), ${ dispatched.length } dispatched${ deferredSummary }.${ lines.length ? `\n${ lines.join('\n') }` : '' }`,
         };
       }
       manager.logFallback('schedule catch-up');

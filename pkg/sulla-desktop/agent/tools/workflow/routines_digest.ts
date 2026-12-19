@@ -5,9 +5,12 @@
 
 import { RoutineReportRepository } from '../../app/Repositories/RoutineReportRepository';
 import { postgresClient } from '../../database/PostgresClient';
-import { WorkflowScheduleCronBuilder } from '../../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
+import {
+  WorkflowScheduleCronBuilder,
+  type UnarmedSchedule,
+} from '../../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
 import { BaseTool, ToolResponse } from '../base';
-import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
+import { SCHEDULE_TRIGGER } from '../../../../../packages/workflow-engine/src/definition.js';
 
 /**
  * renderReasons — normalize a Postgres text[] that the driver may hand back
@@ -39,13 +42,6 @@ export async function buildRoutinesDigest(): Promise<string> {
   return new RoutinesDigestBuilder(repository, scheduleScanner).build();
 }
 
-interface UnarmableSchedule {
-  workflowId:   string;
-  workflowName: string;
-  nodeId:       string;
-  reason:       string;
-}
-
 interface ProductionWorkflowRow {
   attributes?: {
     id?:        string;
@@ -61,9 +57,9 @@ class UnarmableScheduleScanner {
     private readonly cronBuilder: WorkflowScheduleCronBuilder,
   ) {}
 
-  async find(): Promise<UnarmableSchedule[]> {
+  async find(): Promise<UnarmedSchedule[]> {
     const rows = await this.listProductionWorkflows();
-    const unarmed: UnarmableSchedule[] = [];
+    const unarmed: UnarmedSchedule[] = [];
 
     for (const row of rows) {
       const attributes = row.attributes;

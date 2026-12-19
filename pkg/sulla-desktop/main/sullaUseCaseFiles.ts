@@ -91,6 +91,8 @@ export class SullaUseCaseFiles {
   private static readonly notifiedActivationFailures = new Set<string>();
   private timer?:NodeJS.Timeout;
   private running = false;
+  private activeScan: Promise<void> | null = null;
+  private rescanRequested = false;
   private lastSignature = '';
   private retryDelay = 2_000;
   private lastFailure = '';
@@ -107,7 +109,8 @@ export class SullaUseCaseFiles {
     private readonly renamedPublications = new RenamedAgentPublicationRepository(postgresClient),
     private readonly useCaseFilesState = new UseCaseFilesStateRepository(postgresClient),
     private readonly migrationRepository = new UseCaseFilesMigrationRepository(postgresClient),
-    private readonly workflowSchedule:UseCaseWorkflowScheduleRefresher = new UseCaseFilesWorkflowScheduleAdapter()) {
+    private readonly workflowSchedule:UseCaseWorkflowScheduleRefresher = new UseCaseFilesWorkflowScheduleAdapter(),
+    private readonly workflowProjection = new PublishedWorkflowProjectionRepository(postgresClient)) {
     this.migration = new UseCaseFilesMigrationService(this.useCaseFilesState, this.migrationRepository, {
       readVersion: (row, versionId) => this.content(row, versionId),
       ingestAndPublish: (collectionId, path, body) => this.ingestPublished(collectionId, path, body),
@@ -358,6 +361,8 @@ export class SullaUseCaseFiles {
         return false;
       }
       alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId;
+    } else if (kind === 'routine') {
+      alreadyIndexed = await this.workflowProjection.isVersionIndexed(slug, anchor.id, versionId);
     }
     if (alreadyIndexed) {
       // Re-scans of an already indexed version only re-check the skill memory pack; catalog refreshes
@@ -442,7 +447,7 @@ export class SullaUseCaseFiles {
       } else if (kind === 'routine') {
         if (!Array.isArray(manifest.nodes) || !Array.isArray(manifest.edges)) throw new Error(`workflows/${ slug } must contain nodes and edges arrays`);
         manifest.id = slug;
-        await new PublishedWorkflowProjectionRepository().upsert(client, {
+        await this.workflowProjection.upsert(client, {
           slug,
           name:        String(manifest.name ?? slug),
           description: String(manifest.description ?? ''),
@@ -869,9 +874,7 @@ export class SullaUseCaseFiles {
     console.info('[UseCases] scan ok: ' + (runtime.activated + definitions.activated) + ' activated');
   }
 
-  async scan():Promise<void> {
-    if (this.running) return;
-    this.running = true;
+  private async runSingleScan():Promise<void> {
     let enteredLock = false;
     try {
       await this.useCaseFilesState.withMigrationScanLock(async() => {
@@ -887,8 +890,43 @@ export class SullaUseCaseFiles {
       if (!enteredLock) await this.useCaseFilesState.recordScanError(this.errorMessage(error)).catch(() => undefined);
       throw error;
     } finally {
-      this.running = false;
       this.runtimeDraftSummary.endScan();
     }
+  }
+
+  private async runCoalescedScans():Promise<void> {
+    let lastError: unknown;
+    let hasError = false;
+    do {
+      this.rescanRequested = false;
+      hasError = false;
+      lastError = undefined;
+      try {
+        await this.runSingleScan();
+      } catch (error) {
+        hasError = true;
+        lastError = error;
+      }
+    } while (this.rescanRequested);
+    if (hasError) throw lastError;
+  }
+
+  async scan():Promise<void> {
+    if (this.running && this.activeScan) {
+      this.rescanRequested = true;
+      return this.activeScan;
+    }
+    this.running = true;
+    const scanPromise = (async() => {
+      try {
+        await this.runCoalescedScans();
+      } finally {
+        this.running = false;
+        this.activeScan = null;
+        this.rescanRequested = false;
+      }
+    })();
+    this.activeScan = scanPromise;
+    return scanPromise;
   }
 }

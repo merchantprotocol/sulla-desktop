@@ -26,10 +26,12 @@ export class ScheduledWorkflowFilesDependencyClassifier {
     const defaults = config.defaults && typeof config.defaults === 'object'
       ? config.defaults as Record<string, unknown>
       : {};
-    const target = Object.prototype.hasOwnProperty.call(defaults, 'target') ? defaults.target : config.target;
-    if (target !== undefined && (typeof target !== 'string' || target.trim() !== 'vm')) return false;
+    const target = defaults.target ?? config.target;
+    if (target !== undefined && target !== null && (typeof target !== 'string' || target.trim() !== 'vm')) return false;
 
-    return this.commandUsesFilesMount(defaults.command) || this.commandUsesFilesMount(defaults.cmd);
+    return this.commandUsesFilesMount(defaults.command)
+      || this.commandUsesFilesMount(defaults.cmd)
+      || this.commandUsesFilesMount(defaults.cwd);
   }
 
   private commandUsesFilesMount(value: unknown): boolean {
@@ -40,7 +42,7 @@ export class ScheduledWorkflowFilesDependencyClassifier {
         : '';
     if (!command) return false;
 
-    const beforeBoundaries = [' ', '\t', '\n', '\r', '"', "'", '`', '=', ':', '(', ',', '[', '{', '>'];
+    const beforeBoundaries = [' ', '\t', '\n', '\r', '"', "'", '`', '=', ':', '(', ',', '[', '{', '>', '<', ';', '|', '&'];
     const afterBoundaries = [' ', '\t', '\n', '\r', '"', "'", '`', ';', '|', '&', ')', ']', '}', ',', '>'];
     return this.mountRoots.some(root => {
       let index = command.indexOf(root);

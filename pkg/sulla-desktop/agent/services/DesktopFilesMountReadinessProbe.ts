@@ -12,6 +12,6 @@ export class DesktopFilesMountReadinessProbe implements ScheduledDispatchReadine
     const { sullaFilesNativeSourceRolloutRequested } = await import('@pkg/utils/sullaFilesNativeSource');
     const mountManager = getSullaFilesMountManager();
 
-    return !sullaFilesNativeSourceRolloutRequested() || !mountManager.guestMountAvailable() || mountManager.status().ready;
+    return !sullaFilesNativeSourceRolloutRequested() || (mountManager.guestMountAvailable() && mountManager.status().ready);
   }
 }
