@@ -73,6 +73,7 @@ vi.mock('@pkg/pages/files/editor/codeMirror', async(importOriginal) => {
 });
 
 import DocumentEditorShell from '@pkg/pages/files/editor/DocumentEditorShell.vue';
+import DocumentLoadingState from '@pkg/pages/files/editor/DocumentLoadingState.vue';
 import HtmlEditingArea from '@pkg/pages/files/editor/HtmlEditingArea.vue';
 import { DocumentErrorFormatter } from '@pkg/pages/files/editor/DocumentErrorFormatter';
 import { HtmlSourceEditorAdapter } from '@pkg/pages/files/editor/HtmlSourceEditorAdapter';
@@ -226,8 +227,19 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
     await flushPromises();
     await nextTick();
 
-    // Both detail and openHtmlPreview started in parallel while calm loading progress bar is shown.
-    expect(wrapper.find('[role="status"]').exists()).toBe(true);
+    // Both detail and openHtmlPreview started in parallel while unified DocumentLoadingState is shown with no editor-bar or legacy bars.
+    expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(true);
+    expect(wrapper.find('.document-loading-shell[role="status"][aria-live="polite"]').exists()).toBe(true);
+    const loadingCard = wrapper.find('.document-loading-card');
+    const loadingTrack = loadingCard.find('.document-loading-track[aria-hidden="true"]');
+    const loadingMsg = loadingCard.find('.document-loading-message');
+    expect(loadingTrack.exists()).toBe(true);
+    expect(wrapper.findAll('.document-loading-bar')).toHaveLength(1);
+    expect(loadingMsg.text()).toBe('Loading document…');
+    expect(Array.from(loadingCard.element.children).indexOf(loadingTrack.element))
+      .toBeLessThan(Array.from(loadingCard.element.children).indexOf(loadingMsg.element));
+    expect(wrapper.find('header.editor-bar').exists()).toBe(false);
+    expect(wrapper.find('.editor-loading-bar, .document-progress-bar, .editor-state').exists()).toBe(false);
     expect(dataSource.detail).toHaveBeenCalledTimes(1);
     expect(dataSource.openHtmlPreview).toHaveBeenCalledTimes(1);
     expect(dataSource.preview).not.toHaveBeenCalled();
@@ -238,6 +250,7 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
     await flushPromises();
     await nextTick();
 
+    expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(false);
     expect(wrapper.find('[role="status"]').exists()).toBe(false);
     const iframe = wrapper.element.querySelector('iframe');
     expect(iframe).not.toBeNull();
@@ -324,20 +337,27 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
     await flushPromises();
     await nextTick();
 
-    // Token granted in parallel was revoked on failure; error copy has IPC wrapper stripped.
+    // Token granted in parallel was revoked on failure; error copy uses shared DocumentLoadingState error variant alongside editor-bar.
     expect(dataSource.revokeHtmlPreview).toHaveBeenCalledWith('tok-1');
-    const alert = wrapper.find('[role="alert"]');
+    expect(wrapper.find('header.editor-bar').exists()).toBe(true);
+    const loadingError = wrapper.findComponent(DocumentLoadingState);
+    expect(loadingError.exists()).toBe(true);
+    expect(wrapper.find('.editor-error-state.document-loading-shell.is-error').exists()).toBe(true);
+    expect(wrapper.find('.document-loading-track, .document-loading-bar').exists()).toBe(false);
+    const alert = wrapper.find('.document-loading-card[role="alert"]');
     expect(alert.exists()).toBe(true);
-    expect(alert.text()).toContain('Temporarily unavailable');
+    expect(alert.find('.document-loading-message.is-error').text()).toContain('Temporarily unavailable');
     expect(alert.text()).not.toContain('Error invoking remote method');
 
-    const refreshBtn = alert.find('button');
+    const refreshBtn = alert.find('button.document-loading-refresh');
+    expect(refreshBtn.exists()).toBe(true);
     expect(refreshBtn.text().trim()).toBe('Refresh');
     shouldFail = false;
     await refreshBtn.trigger('click');
     await flushPromises();
     await nextTick();
 
+    expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(false);
     expect(wrapper.find('[role="alert"]').exists()).toBe(false);
     expect(wrapper.element.querySelector('iframe')).not.toBeNull();
   });
@@ -415,6 +435,52 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
     (wrapper.element.querySelector('#editTog') as HTMLButtonElement).click();
     await flushPromises();
     expect(dataSource.preview).toHaveBeenCalledWith('file_html_1', 'ver-2');
+  });
+
+  // Story: Non-HTML documents hide .editor-bar while loading and render the shared DocumentLoadingState so there is zero vertical jump on handoff from DocumentPage
+  // Asked: 2026-12-18 · Source: Sulla Desktop chat / Epic C Product Owner brief (Story 1, Story 2)
+  // Catches: .editor-bar rendering while Markdown/text is loading (causing a vertical jump) or duplicate/legacy progress-bar DOM
+  it('hides .editor-bar during Markdown loading, renders shared DocumentLoadingState, and reveals .editor-bar once loaded', async() => {
+    const mdItem = makeItem({ id: 'file_md_loading', path: 'Notes/handoff.md', mime: 'text/markdown' });
+    const detailGate = deferred<FilesDetail>();
+    const previewGate = deferred<{ data: Uint8Array; mime: string }>();
+
+    const dataSource = makeDataSource({
+      detail:  vi.fn(() => detailGate.promise),
+      preview: vi.fn(() => previewGate.promise as any),
+    });
+
+    const wrapper = mount(DocumentEditorShell, {
+      props:  { dataSource, item: mdItem, collectionId: 'col_1' },
+      global: { stubs: { ShareSheet: true } },
+    });
+    mounted.push(wrapper);
+    await flushPromises();
+    await nextTick();
+
+    // While loading === true, .editor-bar is hidden and shared DocumentLoadingState is mounted with a single progress bar above the message.
+    expect(wrapper.find('header.editor-bar').exists()).toBe(false);
+    expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(true);
+    expect(wrapper.find('.document-loading-shell[role="status"][aria-live="polite"]').exists()).toBe(true);
+    const card = wrapper.find('.document-loading-card');
+    const track = card.find('.document-loading-track[aria-hidden="true"]');
+    const message = card.find('.document-loading-message');
+    expect(track.exists()).toBe(true);
+    expect(wrapper.findAll('.document-loading-bar')).toHaveLength(1);
+    expect(message.text()).toBe('Loading document…');
+    expect(Array.from(card.element.children).indexOf(track.element))
+      .toBeLessThan(Array.from(card.element.children).indexOf(message.element));
+    expect(wrapper.find('.editor-loading-bar, .document-progress-bar, .editor-state').exists()).toBe(false);
+
+    detailGate.resolve(makeDetail('ver-1'));
+    previewGate.resolve({ data: new TextEncoder().encode('# Handoff\n\nReady'), mime: 'text/markdown' });
+    await flushPromises();
+    await nextTick();
+
+    // Once loaded, DocumentLoadingState unmounts and .editor-bar appears above the paper sheet.
+    expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(false);
+    expect(wrapper.find('header.editor-bar').exists()).toBe(true);
+    expect(wrapper.findComponent({ name: 'MarkdownEditingArea' }).exists()).toBe(true);
   });
 
   // Story: Non-HTML documents (Markdown/text) still load eagerly, connect live sync, and save cleanly via Cmd+S
