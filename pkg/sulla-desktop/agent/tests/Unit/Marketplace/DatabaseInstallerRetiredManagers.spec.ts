@@ -5,6 +5,14 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('electron', () => ({
+  default:       { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false } },
+  app:           { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  BrowserWindow: { getAllWindows: () => [] },
+  webContents:   { getAllWebContents: () => [] },
+  safeStorage:   {},
+}));
+
 import type { PoolClient } from 'pg';
 import type { MarketplaceTemplateDetail } from '@pkg/main/marketplace/client';
 

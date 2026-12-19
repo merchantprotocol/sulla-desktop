@@ -148,7 +148,7 @@ describe('FilesPreviewFolderIndexCache invalidation wiring across all mutating h
       sessionId:          'sess-1',
       ownerWebContentsId: 1,
       authorityId:        'auth-1',
-      grantId:            'grant-1',
+      scopeId:            'scope-1',
       collectionId:       COLLECTION,
       rootFolder:         'dash',
       activePage:         'index.html',

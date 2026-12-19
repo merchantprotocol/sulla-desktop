@@ -7,10 +7,18 @@ import { describe, expect, it, vi } from 'vitest';
 import { UseCaseChangeAnnouncer, type UseCaseChangeTransport } from '../../../useCases/UseCaseChangeBus';
 import type { UseCaseChangeEvent } from '../../../useCases/UseCaseSuggestionIndex';
 
+vi.mock('electron', () => ({
+  default:       { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false } },
+  app:           { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  BrowserWindow: { getAllWindows: () => [] },
+  webContents:   { getAllWebContents: () => [] },
+  safeStorage:   {},
+}));
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {} }));
 vi.mock('@pkg/agent/memory/MemoryPackLoader', () => ({ installMemoryPackForSkill: vi.fn(), uninstallPack: vi.fn() }));
 vi.mock('@pkg/agent/extensions/ExtensionLoader', () => ({ reloadExtensionHooks: vi.fn() }));
-vi.mock('@pkg/agent/integrations/packageLoader', () => ({
+vi.mock('@pkg/agent/integrations/packageLoader', async(importOriginal) => ({
+  ...(await importOriginal<typeof import('@pkg/agent/integrations/packageLoader')>()),
   IntegrationPackageLoader: class {}, integrationGrantStore: {}, resolveTrustedPublisherKeysPath: () => '', setIntegrationGrant: vi.fn(), trustedPublisherVerifier: vi.fn(),
 }));
 

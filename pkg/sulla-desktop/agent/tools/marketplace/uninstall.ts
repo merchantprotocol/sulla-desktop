@@ -10,7 +10,7 @@ import { normalizeKind } from './types';
 /**
  * Uninstall an installed marketplace `package` or standalone `files` bundle.
  * Respects `removeData` semantics (preserving `seedOnly` and untracked user
- * files by default) and revokes any Files App trust grant.
+ * files by default).
  */
 export class MarketplaceUninstallWorker extends BaseTool {
   name = '';
@@ -46,7 +46,6 @@ export class MarketplaceUninstallWorker extends BaseTool {
             removeData,
             removedPaths:   result.removedPaths,
             preservedPaths: result.preservedPaths,
-            grantRevoked:   result.grantRevoked,
           }),
         };
       }

@@ -16,7 +16,6 @@ import type {
   FilesAppChatStopRequest,
   FilesAppCloseSessionRequest,
   FilesAppFileChangedEvent,
-  FilesAppGrantRequest,
   FilesAppInspectRequest,
   FilesAppIpcInvokeChannel,
   FilesAppIpcRendererEvent,
@@ -24,7 +23,6 @@ import type {
   FilesAppOpenSessionRequest,
   FilesAppReadRequest,
   FilesAppResult,
-  FilesAppRevokeRequest,
   FilesAppSessionRevokedEvent,
   FilesAppWatchRequest,
   FilesAppWriteRequest,
@@ -44,7 +42,7 @@ interface WatchedSenderEntry {
 }
 
 /**
- * Registers the 14 app-only `files-app:*` IPC invoke handlers, enforces
+ * Registers the 11 app-only `files-app:*` IPC invoke handlers, enforces
  * trusted agent-window + main-frame `app:` origin checks on every call,
  * attaches ref-counted WebContents lifecycle teardown listeners, and forwards
  * bridge events strictly to the owning WebContents.
@@ -79,21 +77,6 @@ export class FilesAppIpcHandlers {
       registrar,
       'files-app:inspect',
       (_event, request) => this.bridge.inspect(request),
-    );
-    this.registerChannel<FilesAppGrantRequest>(
-      registrar,
-      'files-app:grant',
-      (_event, request) => this.bridge.grant(request),
-    );
-    this.registerChannel<FilesAppGrantRequest>(
-      registrar,
-      'files-app:deny',
-      (_event, request) => this.bridge.deny(request),
-    );
-    this.registerChannel<FilesAppRevokeRequest>(
-      registrar,
-      'files-app:revoke',
-      (_event, request) => this.bridge.revoke(request),
     );
     this.registerChannel<FilesAppOpenSessionRequest>(
       registrar,

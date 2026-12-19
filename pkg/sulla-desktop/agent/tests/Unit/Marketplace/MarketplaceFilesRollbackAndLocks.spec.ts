@@ -5,6 +5,14 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+vi.mock('electron', () => ({
+  default:       { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false } },
+  app:           { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  BrowserWindow: { getAllWindows: () => [] },
+  webContents:   { getAllWebContents: () => [] },
+  safeStorage:   {},
+}));
+
 import { KeyedLockManager } from '@pkg/main/marketplace/KeyedLockManager';
 import { MarketplaceFilesInstallService } from '@pkg/main/marketplace/MarketplaceFilesInstallService';
 import { installPackageManifest, type PackageManifest } from '@pkg/main/marketplace/databaseInstaller';
@@ -80,7 +88,6 @@ describe('Story D-6 · Atomic multi-item package rollback and deadlock-free lock
       filesClient: files,
       repository:  db.createRepository(),
       lockManager: new KeyedLockManager(),
-      grantStore:  null,
       database:    db,
     });
 
@@ -118,7 +125,6 @@ describe('Story D-6 · Atomic multi-item package rollback and deadlock-free lock
       filesClient: files,
       repository:  db.createRepository(),
       lockManager: new KeyedLockManager(),
-      grantStore:  null,
       database:    db,
     });
 
@@ -155,7 +161,6 @@ describe('Story D-6 · Atomic multi-item package rollback and deadlock-free lock
         filesClient: files,
         repository:  db.createRepository(),
         lockManager: new KeyedLockManager(),
-        grantStore:  null,
         database:    db,
       });
 
@@ -189,7 +194,6 @@ describe('Story D-6 · Atomic multi-item package rollback and deadlock-free lock
         filesClient: files,
         repository:  db.createRepository(),
         lockManager,
-        grantStore:  null,
         database:    db,
       });
 

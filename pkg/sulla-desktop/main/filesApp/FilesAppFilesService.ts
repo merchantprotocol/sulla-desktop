@@ -67,7 +67,7 @@ const DATA_EXTENSION_MIME: Readonly<Record<string, string>> = Object.freeze({
 
 /**
  * Folder-confined Sulla Files data access and dedicated change watcher for
- * approved Files Apps. Enforces extension allowlists, byte caps, optimistic
+ * Files Apps. Enforces extension allowlists, byte caps, optimistic
  * concurrency via PUT /v1/files/upload, and isolated per-collection feeds.
  */
 export class FilesAppFilesService {
@@ -194,7 +194,7 @@ export class FilesAppFilesService {
         return this.fail('TOO_LARGE', `File content exceeds maximum allowed size of ${ maxBytes } bytes.`);
       }
 
-      const rate = this.rateLimiter.checkWriteRate(session.grantId);
+      const rate = this.rateLimiter.checkWriteRate(session.scopeId);
 
       if (!rate.ok) {
         return {

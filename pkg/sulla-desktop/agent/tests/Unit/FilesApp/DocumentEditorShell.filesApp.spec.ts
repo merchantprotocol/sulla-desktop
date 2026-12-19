@@ -15,15 +15,33 @@ import type {
 } from '@pkg/shared/filesAppBridge';
 import type { FilesDataSource, FilesItem } from '@pkg/pages/files/types';
 
+const ipcListeners = new Map<string, Set<(event: unknown, payload: unknown) => void>>();
 const ipcInvokeMock = vi.fn();
-const ipcOnMock = vi.fn();
-const ipcRemoveListenerMock = vi.fn();
+const ipcOnMock = vi.fn((channel: string, listener: (event: unknown, payload: unknown) => void) => {
+  let set = ipcListeners.get(channel);
+
+  if (!set) {
+    set = new Set();
+    ipcListeners.set(channel, set);
+  }
+
+  set.add(listener);
+});
+const ipcRemoveListenerMock = vi.fn((channel: string, listener: (event: unknown, payload: unknown) => void) => {
+  ipcListeners.get(channel)?.delete(listener);
+});
+
+function emitIpcPush(channel: string, payload: unknown): void {
+  for (const listener of Array.from(ipcListeners.get(channel) ?? [])) {
+    listener({}, payload);
+  }
+}
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({
   ipcRenderer: {
     invoke:         (...args: unknown[]) => ipcInvokeMock(...args),
-    on:             (...args: unknown[]) => ipcOnMock(...args),
-    removeListener: (...args: unknown[]) => ipcRemoveListenerMock(...args),
+    on:             (channel: string, listener: (event: unknown, payload: unknown) => void) => ipcOnMock(channel, listener),
+    removeListener: (channel: string, listener: (event: unknown, payload: unknown) => void) => ipcRemoveListenerMock(channel, listener),
   },
 }));
 
@@ -129,7 +147,6 @@ function makeInspectResult(overrides: Partial<FilesAppInspectResult> = {}): File
     rootFolder:     'Projects/goal-journal',
     requestedPage:  'morning-report.html',
     pageAllowed:    true,
-    grantStatus:    'granted',
     manifestSha256: 'a'.repeat(64),
     agentAvailable: true,
     manifest:       makeManifest(),
@@ -140,7 +157,7 @@ function makeInspectResult(overrides: Partial<FilesAppInspectResult> = {}): File
 function makeSessionInfo(overrides: Partial<FilesAppSessionInfo> = {}): FilesAppSessionInfo {
   return {
     sessionId:      'sess_doc_1',
-    grantId:        'grant_goal_journal',
+    scopeId:        'scope_goal_journal',
     collectionId:   'col_home',
     rootFolder:     'Projects/goal-journal',
     activePage:     'morning-report.html',
@@ -172,9 +189,10 @@ describe('DocumentEditorShell (Files App navigation confinement)', () => {
 
   beforeEach(() => {
     capturedEditorProps = {};
+    ipcListeners.clear();
     ipcInvokeMock.mockReset();
-    ipcOnMock.mockReset();
-    ipcRemoveListenerMock.mockReset();
+    ipcOnMock.mockClear();
+    ipcRemoveListenerMock.mockClear();
   });
 
   afterEach(() => {
@@ -312,15 +330,15 @@ describe('DocumentEditorShell (Files App navigation confinement)', () => {
     await flushPromises();
   });
 
-  // Story: Untrusted read-only HTML files without a Files App session keep direct link navigation without calling files-app:open-session
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 1 untrusted HTML isolation)
+  // Story: Ordinary HTML files without a Files App manifest keep direct link navigation without calling files-app:open-session
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md (S4)
   // Catches: accidentally routing ordinary non-Files-App HTML preview navigation through filesAppIpc.openSession
-  it('emits navigate directly for untrusted HTML files when no Files App session is active', async () => {
+  it('emits navigate directly for ordinary HTML files when no Files App session is active', async () => {
     ipcInvokeMock.mockImplementation(async (channel: string) => {
       if (channel === 'files-app:inspect') {
         return {
           ok:   true,
-          data: makeInspectResult({ hasManifest: false, valid: false, pageAllowed: false, grantStatus: 'none' }),
+          data: makeInspectResult({ hasManifest: false, valid: false, pageAllowed: false }),
         };
       }
 
@@ -343,6 +361,107 @@ describe('DocumentEditorShell (Files App navigation confinement)', () => {
     expect(wrapper.emitted('navigate')).toEqual([['other.html']]);
 
     wrapper.unmount();
+    await flushPromises();
+  });
+
+  // Story: DocumentEditorShell mounts valid interactive Files Apps immediately with zero trust banner, recovers once on authority-changed, and falls back to read-only HTML preview on open failure or closed/shutdown
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md & ACCEPTANCE-files-app-permissions.md (S4, A1, A8)
+  // Catches: permission banner rendering, blank iframe after authority-changed revocation, unbounded retry loops, or missing regular HTML fallback when openSession fails
+  it('recovers once on authority-changed and falls back cleanly to regular HTML preview on closed/shutdown or openSession failure', async () => {
+    const session1 = makeSessionInfo({
+      sessionId:  'sess_doc_auth_1',
+      previewUrl: 'sulla-files-preview://11111111-1111-4111-8111-111111111111/morning-report.html',
+    });
+    const session2 = makeSessionInfo({
+      sessionId:  'sess_doc_auth_2',
+      previewUrl: 'sulla-files-preview://22222222-2222-4222-8222-222222222222/morning-report.html',
+    });
+    let openCount = 0;
+
+    ipcInvokeMock.mockImplementation(async (channel: string) => {
+      if (channel === 'files-app:inspect') return { ok: true, data: makeInspectResult() };
+      if (channel === 'files-app:open-session') {
+        openCount += 1;
+
+        return { ok: true, data: openCount === 1 ? session1 : session2 };
+      }
+      if (channel === 'files-app:close-session') return { ok: true, data: { closed: true } };
+
+      return { ok: true, data: {} };
+    });
+
+    const dataSource = makeDataSource();
+    const wrapper = mount(DocumentEditorShell, {
+      props: {
+        dataSource,
+        item:         makeHtmlItem(),
+        collectionId: 'col_home',
+      },
+    });
+
+    await flushPromises();
+    expect(capturedEditorProps.previewUrl).toBe(session1.previewUrl);
+    expect(capturedEditorProps.sandboxFlags).toBe('allow-scripts allow-forms allow-modals');
+    expect(ipcInvokeMock.mock.calls.map(([ch]) => ch)).toEqual(['files-app:inspect', 'files-app:open-session']);
+
+    // Attach host bridge so IPC session-revoked listener is active for session1.
+    const fakeIframe = {
+      contentWindow:       { postMessage: vi.fn() },
+      addEventListener:    vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLIFrameElement;
+
+    capturedEditorProps.onFrameRender?.({
+      frame:       fakeIframe,
+      useSavedUrl: true,
+      previewUrl:  session1.previewUrl,
+    });
+
+    // authority-changed triggers a single bounded recovery (re-inspect + fresh openSession).
+    emitIpcPush('files-app:session-revoked', { sessionId: session1.sessionId, reason: 'authority-changed' });
+    await flushPromises();
+
+    expect(openCount).toBe(2);
+    expect(capturedEditorProps.previewUrl).toBe(session2.previewUrl);
+
+    // Attach host bridge for session2, then emit 'closed' -> falls back to read-only regular HTML preview without reopening.
+    capturedEditorProps.onFrameRender?.({
+      frame:       fakeIframe,
+      useSavedUrl: true,
+      previewUrl:  session2.previewUrl,
+    });
+    emitIpcPush('files-app:session-revoked', { sessionId: session2.sessionId, reason: 'closed' });
+    await flushPromises();
+
+    expect(openCount).toBe(2);
+    expect(capturedEditorProps.previewUrl).toBe('sulla-files-preview://plain_tok/morning-report.html');
+    expect(capturedEditorProps.sandboxFlags).toBeUndefined();
+
+    wrapper.unmount();
+    await flushPromises();
+
+    // Also verify initial openSession failure falls back cleanly to regular read-only HTML preview.
+    ipcInvokeMock.mockReset();
+    ipcInvokeMock.mockImplementation(async (channel: string) => {
+      if (channel === 'files-app:inspect') return { ok: true, data: makeInspectResult() };
+      if (channel === 'files-app:open-session') return { ok: false, code: 'FORBIDDEN', error: 'Session cap reached.' };
+
+      return { ok: true, data: {} };
+    });
+
+    const fallbackWrapper = mount(DocumentEditorShell, {
+      props: {
+        dataSource:   makeDataSource(),
+        item:         makeHtmlItem(),
+        collectionId: 'col_home',
+      },
+    });
+
+    await flushPromises();
+    expect(capturedEditorProps.previewUrl).toBe('sulla-files-preview://plain_tok/morning-report.html');
+    expect(capturedEditorProps.sandboxFlags).toBeUndefined();
+
+    fallbackWrapper.unmount();
     await flushPromises();
   });
 });

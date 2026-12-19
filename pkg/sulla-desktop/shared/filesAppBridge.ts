@@ -29,16 +29,13 @@ export const FILES_APP_IPC_INVOKE_CHANNELS = [
   'files-app:chat-send',
   'files-app:chat-stop',
   'files-app:close-session',
-  'files-app:deny',
   'files-app:files-list',
   'files-app:files-read',
   'files-app:files-watch-start',
   'files-app:files-watch-stop',
   'files-app:files-write',
-  'files-app:grant',
   'files-app:inspect',
   'files-app:open-session',
-  'files-app:revoke',
 ] as const;
 
 export type FilesAppIpcInvokeChannel = typeof FILES_APP_IPC_INVOKE_CHANNELS[number];
@@ -55,8 +52,6 @@ export type FilesAppErrorCode =
   | 'INVALID_REQUEST'
   | 'INVALID_MANIFEST'
   | 'FORBIDDEN'
-  | 'NOT_GRANTED'
-  | 'MANIFEST_CHANGED'
   | 'PATH_DENIED'
   | 'NOT_FOUND'
   | 'VERSION_CONFLICT'
@@ -109,22 +104,6 @@ export interface FilesAppManifest {
   chat:         FilesAppChatConfig;
 }
 
-export type FilesAppGrantStatus = 'none' | 'granted' | 'denied' | 'manifest-changed';
-
-export type FilesAppGrantDecision = 'allow' | 'deny';
-
-export interface FilesAppGrantRecord {
-  grantId:        string;
-  authorityId:    string;
-  collectionId:   string;
-  rootFolder:     string;
-  manifestSha256: string;
-  decision:       FilesAppGrantDecision;
-  appName:        string;
-  grantedAt:      number;
-  updatedAt:      number;
-}
-
 export interface FilesAppInspectRequest {
   fileId: string;
 }
@@ -136,29 +115,12 @@ export interface FilesAppInspectResult {
   rootFolder:               string;
   requestedPage:            string;
   pageAllowed:              boolean;
-  grantStatus:              FilesAppGrantStatus;
-  grantId?:                 string;
   manifestSha256?:          string;
   manifest?:                FilesAppManifest;
   validationError?:         string;
   rootFolderRejectedReason?: string;
   agentAvailable?:          boolean;
   agentUnavailableReason?:  string;
-}
-
-export interface FilesAppGrantRequest {
-  collectionId:   string;
-  rootFolder:     string;
-  manifestSha256: string;
-}
-
-export interface FilesAppRevokeRequest {
-  collectionId: string;
-  rootFolder:   string;
-}
-
-export interface FilesAppRevokeResponse {
-  revoked: boolean;
 }
 
 export interface FilesAppOpenSessionRequest {
@@ -171,7 +133,7 @@ export interface FilesAppOpenSessionRequest {
 
 export interface FilesAppSessionInfo {
   sessionId:      string;
-  grantId:        string;
+  scopeId:        string;
   collectionId:   string;
   rootFolder:     string;
   activePage:     string;
@@ -307,7 +269,7 @@ export interface FilesAppFileChangedEvent {
 
 export interface FilesAppSessionRevokedEvent {
   sessionId: string;
-  reason:    'revoked' | 'manifest-changed' | 'authority-changed' | 'closed' | 'shutdown';
+  reason:    'authority-changed' | 'closed' | 'shutdown';
 }
 
 export type FilesAppHandshakeMessage =

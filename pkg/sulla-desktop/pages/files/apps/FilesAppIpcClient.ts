@@ -13,8 +13,6 @@ import type {
   FilesAppCloseSessionRequest,
   FilesAppCloseSessionResponse,
   FilesAppFileChangedEvent,
-  FilesAppGrantRecord,
-  FilesAppGrantRequest,
   FilesAppInspectRequest,
   FilesAppInspectResult,
   FilesAppIpcInvokeChannel,
@@ -25,8 +23,6 @@ import type {
   FilesAppReadRequest,
   FilesAppReadResponse,
   FilesAppResult,
-  FilesAppRevokeRequest,
-  FilesAppRevokeResponse,
   FilesAppSessionInfo,
   FilesAppSessionRevokedEvent,
   FilesAppWatchRequest,
@@ -69,18 +65,6 @@ export class FilesAppIpcClient {
   inspect(fileId: string): Promise<FilesAppResult<FilesAppInspectResult>> {
     const request: FilesAppInspectRequest = { fileId };
     return this.invokeResult<FilesAppInspectResult>('files-app:inspect', request);
-  }
-
-  grant(request: FilesAppGrantRequest): Promise<FilesAppResult<FilesAppGrantRecord>> {
-    return this.invokeResult<FilesAppGrantRecord>('files-app:grant', request);
-  }
-
-  deny(request: FilesAppGrantRequest): Promise<FilesAppResult<FilesAppGrantRecord>> {
-    return this.invokeResult<FilesAppGrantRecord>('files-app:deny', request);
-  }
-
-  revoke(request: FilesAppRevokeRequest): Promise<FilesAppResult<FilesAppRevokeResponse>> {
-    return this.invokeResult<FilesAppRevokeResponse>('files-app:revoke', request);
   }
 
   openSession(request: FilesAppOpenSessionRequest): Promise<FilesAppResult<FilesAppSessionInfo>> {

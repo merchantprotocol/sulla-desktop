@@ -210,7 +210,7 @@ const permissions = computed(() => {
         icon: 'files',
         title: `Files · ${ location }`,
         description: item.isFilesApp
-          ? 'Stored in Sulla Files. Files App permissions are approved on first open.'
+          ? 'Stored in Sulla Files. Opens as an interactive Files App.'
           : 'Stored in Sulla Files.',
       };
     }

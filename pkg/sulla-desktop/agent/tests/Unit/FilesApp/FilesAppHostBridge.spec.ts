@@ -58,7 +58,7 @@ function makeSessionInfo(overrides: Partial<FilesAppSessionInfo> = {}): FilesApp
 
   return {
     sessionId:      'sess_host_1',
-    grantId:        'grant_goal_journal',
+    scopeId:        'scope_goal_journal',
     collectionId:   'col_home',
     rootFolder:     'Projects/goal-journal',
     activePage:     'morning-report.html',
@@ -627,13 +627,13 @@ describe('FilesAppHostBridge', () => {
 
     fakeIpc.emitPush('files-app:session-revoked', {
       sessionId: session1.sessionId,
-      reason:    'revoked',
+      reason:    'authority-changed',
     });
 
     // Guest receives session-revoked push, in-flight RPC rejects with SESSION_EXPIRED, host cleans up all IPC listeners.
-    await expect(revokedInGuest).resolves.toEqual({ sessionId: session1.sessionId, reason: 'revoked' });
+    await expect(revokedInGuest).resolves.toEqual({ sessionId: session1.sessionId, reason: 'authority-changed' });
     await expect(inFlightRead).rejects.toMatchObject({ code: 'SESSION_EXPIRED' });
-    expect(revokedInHost).toEqual([{ sessionId: session1.sessionId, reason: 'revoked' }]);
+    expect(revokedInHost).toEqual([{ sessionId: session1.sessionId, reason: 'authority-changed' }]);
     expect(bridge.currentSessionId).toBeNull();
     expect(fakeIpc.pushListenerCount('files-app:chat-event')).toBe(0);
     expect(fakeIpc.pushListenerCount('files-app:file-changed')).toBe(0);

@@ -13,7 +13,7 @@ import type { FilesAppSessionInfo } from '@pkg/shared/filesAppBridge';
 function makeSessionInfo(overrides: Partial<FilesAppSessionInfo> = {}): FilesAppSessionInfo {
   return {
     sessionId:      'sess_nav_1',
-    grantId:        'grant_goal_journal',
+    scopeId:        'scope_goal_journal',
     collectionId:   'col_home',
     rootFolder:     'Projects/goal-journal',
     activePage:     'checkin.html',

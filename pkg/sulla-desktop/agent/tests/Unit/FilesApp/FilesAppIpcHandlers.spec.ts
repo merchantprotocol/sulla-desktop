@@ -62,9 +62,6 @@ function makeBridgeMock() {
     setEventSink: vi.fn((next: FilesAppBridgeEventSink) => { sink = next; }),
     countSessionsForWebContents: vi.fn((id: number) => sessionCounts.get(id) ?? 0),
     inspect:      vi.fn(async () => ({ ok: true, data: { hasManifest: true } })),
-    grant:        vi.fn(async () => ({ ok: true, data: { grantId: 'g1' } })),
-    deny:         vi.fn(async () => ({ ok: true, data: { grantId: 'g1' } })),
-    revoke:       vi.fn(async () => ({ ok: true, data: { revoked: true } })),
     openSession:  vi.fn(async (_req: unknown, ownerId: number) => {
       sessionCounts.set(ownerId, (sessionCounts.get(ownerId) ?? 0) + 1);
 
@@ -97,10 +94,10 @@ function makeBridgeMock() {
 }
 
 describe('FilesAppIpcHandlers', () => {
-  // Story: Every files-app:* IPC channel rejects untrusted windows, subframes, and non-app: origins so guest iframes or web views cannot invoke bridge IPC directly
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 5 trusted app-only IPC)
-  // Catches: guest preview frames, https:// origins, subframes, or non-agent windows reaching main-process Files App handlers
-  it('registers all 14 channels via handleSensitive when present and rejects untrusted senders, subframes, and non-app origins', async () => {
+  // Story: Every files-app:* IPC channel (11 channels, with grant/deny/revoke removed) rejects untrusted windows, subframes, and non-app: origins so guest iframes or web views cannot invoke bridge IPC directly
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md (S1, A6)
+  // Catches: guest preview frames, https:// origins, subframes, or non-agent windows reaching main-process Files App handlers, or removed permission IPC channels lingering
+  it('registers all 11 channels via handleSensitive when present and rejects untrusted senders, subframes, and non-app origins', async () => {
     const { bridge, spies } = makeBridgeMock();
     const trustedSender = makeWebContents(10, 'app://sulla/files');
     const untrustedSender = makeWebContents(20, 'app://sulla/files');
@@ -126,6 +123,7 @@ describe('FilesAppIpcHandlers', () => {
     handlers.register(registrar);
 
     expect(handleSpy).not.toHaveBeenCalled();
+    expect(registered.size).toBe(11);
     expect([...registered.keys()].sort()).toEqual([...FILES_APP_IPC_INVOKE_CHANNELS].sort());
 
     const subframeEvent = makeEvent(trustedSender, { url: 'app://sulla/subframe' });
@@ -243,8 +241,8 @@ describe('FilesAppIpcHandlers', () => {
 
     // Session revocation forwards to owning window and prunes listeners when session count drops to 0.
     sessionCounts.set(101, 0);
-    sink.onSessionRevoked?.(101, { sessionId: 'sess_101_1', reason: 'revoked' });
-    expect(wc1.send).toHaveBeenCalledWith('files-app:session-revoked', { sessionId: 'sess_101_1', reason: 'revoked' });
+    sink.onSessionRevoked?.(101, { sessionId: 'sess_101_1', reason: 'closed' });
+    expect(wc1.send).toHaveBeenCalledWith('files-app:session-revoked', { sessionId: 'sess_101_1', reason: 'closed' });
     expect(wc1.listenerCount('destroyed')).toBe(0);
 
     // Destroyed target WebContents is skipped safely without calling send().

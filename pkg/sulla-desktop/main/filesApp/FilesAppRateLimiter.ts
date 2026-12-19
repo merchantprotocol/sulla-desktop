@@ -20,14 +20,14 @@ export type FilesAppWriteRateResult =
 
 interface InFlightTurnLock {
   turnId:     string;
-  grantId:    string;
+  scopeId:    string;
   threadKey:  string;
   acquiredAt: number;
 }
 
 /**
  * Enforces sliding-window rate limits for Files App chat turns and file writes,
- * plus a single-in-flight-turn lock per (grantId, threadKey) with TTL auto-expiry.
+ * plus a single-in-flight-turn lock per (scopeId, threadKey) with TTL auto-expiry.
  */
 export class FilesAppRateLimiter {
   private readonly windowMs = 60_000;
@@ -41,12 +41,12 @@ export class FilesAppRateLimiter {
   ) {}
 
   tryAcquireChatTurn(
-    grantId: string,
+    scopeId: string,
     threadKey: string,
     limitPerMinute: number,
   ): FilesAppChatTurnAcquireResult {
     const nowMs = this.now();
-    const lockKey = this.buildLockKey(grantId, threadKey);
+    const lockKey = this.buildLockKey(scopeId, threadKey);
     const existingLock = this.inFlightTurns.get(lockKey);
 
     if (existingLock) {
@@ -67,10 +67,10 @@ export class FilesAppRateLimiter {
     const effectiveLimit = Math.min(Math.max(1, rawLimit), FILES_APP_MAX_TURNS_PER_MINUTE);
 
     const cutoff = nowMs - this.windowMs;
-    const recent = (this.chatTurnTimestamps.get(grantId) ?? []).filter((ts) => ts > cutoff);
+    const recent = (this.chatTurnTimestamps.get(scopeId) ?? []).filter((ts) => ts > cutoff);
 
     if (recent.length >= effectiveLimit) {
-      this.chatTurnTimestamps.set(grantId, recent);
+      this.chatTurnTimestamps.set(scopeId, recent);
       const retryAfterMs = Math.max(1, (recent[0] + this.windowMs) - nowMs);
 
       return {
@@ -82,13 +82,13 @@ export class FilesAppRateLimiter {
     }
 
     recent.push(nowMs);
-    this.chatTurnTimestamps.set(grantId, recent);
+    this.chatTurnTimestamps.set(scopeId, recent);
 
     const turnId = randomUUID();
 
     this.inFlightTurns.set(lockKey, {
       turnId,
-      grantId,
+      scopeId,
       threadKey,
       acquiredAt: nowMs,
     });
@@ -96,8 +96,8 @@ export class FilesAppRateLimiter {
     return { ok: true, turnId };
   }
 
-  releaseChatTurn(grantId: string, threadKey: string, turnId?: string): void {
-    const lockKey = this.buildLockKey(grantId, threadKey);
+  releaseChatTurn(scopeId: string, threadKey: string, turnId?: string): void {
+    const lockKey = this.buildLockKey(scopeId, threadKey);
     const existing = this.inFlightTurns.get(lockKey);
 
     if (!existing) {
@@ -111,8 +111,8 @@ export class FilesAppRateLimiter {
     this.inFlightTurns.delete(lockKey);
   }
 
-  isChatTurnInFlight(grantId: string, threadKey: string): boolean {
-    const lockKey = this.buildLockKey(grantId, threadKey);
+  isChatTurnInFlight(scopeId: string, threadKey: string): boolean {
+    const lockKey = this.buildLockKey(scopeId, threadKey);
     const existing = this.inFlightTurns.get(lockKey);
 
     if (!existing) {
@@ -129,7 +129,7 @@ export class FilesAppRateLimiter {
   }
 
   checkWriteRate(
-    grantId: string,
+    scopeId: string,
     limitPerMinute: number = FILES_APP_DEFAULT_WRITES_PER_MINUTE,
   ): FilesAppWriteRateResult {
     const nowMs = this.now();
@@ -139,10 +139,10 @@ export class FilesAppRateLimiter {
     const effectiveLimit = Math.max(1, rawLimit);
 
     const cutoff = nowMs - this.windowMs;
-    const recent = (this.writeTimestamps.get(grantId) ?? []).filter((ts) => ts > cutoff);
+    const recent = (this.writeTimestamps.get(scopeId) ?? []).filter((ts) => ts > cutoff);
 
     if (recent.length >= effectiveLimit) {
-      this.writeTimestamps.set(grantId, recent);
+      this.writeTimestamps.set(scopeId, recent);
       const retryAfterMs = Math.max(1, (recent[0] + this.windowMs) - nowMs);
 
       return {
@@ -154,17 +154,17 @@ export class FilesAppRateLimiter {
     }
 
     recent.push(nowMs);
-    this.writeTimestamps.set(grantId, recent);
+    this.writeTimestamps.set(scopeId, recent);
 
     return { ok: true };
   }
 
-  resetGrant(grantId: string): void {
-    this.chatTurnTimestamps.delete(grantId);
-    this.writeTimestamps.delete(grantId);
+  resetScope(scopeId: string): void {
+    this.chatTurnTimestamps.delete(scopeId);
+    this.writeTimestamps.delete(scopeId);
 
     for (const [lockKey, lock] of this.inFlightTurns.entries()) {
-      if (lock.grantId === grantId) {
+      if (lock.scopeId === scopeId) {
         this.inFlightTurns.delete(lockKey);
       }
     }
@@ -176,7 +176,7 @@ export class FilesAppRateLimiter {
     this.writeTimestamps.clear();
   }
 
-  private buildLockKey(grantId: string, threadKey: string): string {
-    return `${ grantId }:${ threadKey }`;
+  private buildLockKey(scopeId: string, threadKey: string): string {
+    return `${ scopeId }:${ threadKey }`;
   }
 }
