@@ -31,6 +31,8 @@ import {
   WorkflowScheduleCronBuilder,
   type ScheduleCronBuildResult,
 } from '../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
+import { ScheduledDispatchReadiness } from '../../../packages/workflow-engine/src/ScheduledDispatchReadiness.js';
+import { ScheduledWorkflowFilesDependencyClassifier } from '../../../packages/workflow-engine/src/ScheduledWorkflowFilesDependencyClassifier.js';
 import { workflowConcurrencyLimit } from '../../../packages/workflow-engine/src/workflowConcurrency.js';
 import { AbandonedRunReaper } from './AbandonedRunReaper.js';
 import { ProcessGuard } from './ProcessGuard.js';
@@ -41,6 +43,7 @@ import { MachineWorkflowAdmission } from './MachineWorkflowAdmission.js';
 import { WorkflowConcurrencyLimitError } from './WorkflowConcurrencyLimitError.js';
 import { PostgresWorkflowStartRepository, WorkflowStartAuthorization } from './WorkflowStartAuthorization.js';
 import { WorkflowToolGateway } from './WorkflowToolGateway.js';
+import { FilesGuestMountReadinessProbe } from './FilesGuestMountReadinessProbe.js';
 
 import type { WorkflowPlaybookState } from '../../../packages/workflow-engine/src/types.js';
 
@@ -52,6 +55,7 @@ const uiRoot = path.resolve(here, '../../../../ui');
 const launcher = createWorkflowLauncher();
 const jobs = new Map<string, { job: schedule.Job; identity: RequestIdentity }>();
 const launches = new Map<string, Promise<string>>();
+const scheduledDispatchReadiness = new ScheduledDispatchReadiness(new FilesGuestMountReadinessProbe());
 let schedulerLeader = false;
 const managerStartedAt = new Date();
 const guard = new ProcessGuard({ name: 'workflow-manager' }).catchCrashes();
@@ -300,7 +304,9 @@ async function refreshSchedules(visibleTo?: RequestIdentity): Promise<{ schedule
   const rows = scheduledWorkflows.rows;
   const armed: any[] = [];
   const unarmed: any[] = [];
+  const filesDependencyClassifier = new ScheduledWorkflowFilesDependencyClassifier();
   for (const workflow of rows) {
+    const workflowUsesFilesMount = filesDependencyClassifier.requiresFilesMount(workflow.definition);
     for (const node of workflow.definition?.nodes ?? []) {
       if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
       const cronResult = cronFor(node.data.config ?? {});
@@ -317,6 +323,7 @@ async function refreshSchedules(visibleTo?: RequestIdentity): Promise<{ schedule
         job = schedule.scheduleJob({ rule: cron, tz: timezone }, async(fireDate: Date) => {
           const triggerKey = `schedule:${ key }:${ fireDate.toISOString() }`;
           try {
+            if (workflowUsesFilesMount && config.filesGuestMount) await scheduledDispatchReadiness.waitUntilReady();
             await startRun({
               workflowId:               workflow.id,
               message:                  `Scheduled trigger ${ node.data.label ?? node.id }`,
@@ -352,8 +359,13 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
   )).rows;
   const results: any[] = [];
   const now = new Date();
+  const filesDependencyClassifier = new ScheduledWorkflowFilesDependencyClassifier();
+  let filesReadinessChecked = false;
+  let filesReadinessFailure: string | undefined;
+
   for (const workflow of rows) {
     try {
+      const workflowUsesFilesMount = filesDependencyClassifier.requiresFilesMount(workflow.definition);
       for (const node of workflow.definition?.nodes ?? []) {
         if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
         const cronResult = cronFor(node.data.config ?? {});
@@ -381,6 +393,23 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
         });
         else if (dryRun) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'missed' });
         else {
+          if (workflowUsesFilesMount && config.filesGuestMount && !filesReadinessChecked && !filesReadinessFailure) {
+            filesReadinessChecked = true;
+            try {
+              await scheduledDispatchReadiness.waitUntilReady();
+            } catch (error) {
+              filesReadinessFailure = error instanceof Error ? error.message : String(error);
+            }
+          }
+          if (workflowUsesFilesMount && config.filesGuestMount && filesReadinessFailure) {
+            results.push({
+              workflowId: workflow.id,
+              expectedAt: previous.toISOString(),
+              status: 'deferred',
+              reason: filesReadinessFailure,
+            });
+            continue;
+          }
           const started = await startRun({
             workflowId:               workflow.id,
             message:                  `Catch-up for ${ previous.toISOString() }`,
