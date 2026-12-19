@@ -7,6 +7,7 @@ import * as childProcess from 'child_process';
 import * as crypto from 'crypto';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
+import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
@@ -19,12 +20,14 @@ import { buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCom
 import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild } from './cliFaultRecovery';
 import { legacyProviderFailure } from './failures';
+import { InfrastructureFailure } from './providerRecovery';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { stageImagePaths, type ImageStager } from './providerImageStaging';
 import { providerSessionStore } from './providerSessionStore';
-import { bindCodexMcpSession, buildCodexMcpOverrides, CODEX_MCP_TOKEN_ENV } from './codexMcpConfig';
+import { bindCodexMcpSession, buildCodexMcpOverrides, CODEX_MCP_SESSION_TTL_MS, CODEX_MCP_TOKEN_ENV } from './codexMcpConfig';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
+import { agentContainerOwnershipGuard } from '../services/AgentContainerOwnership';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
 import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '../services/RunLivenessClock';
 import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
@@ -32,7 +35,7 @@ import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun } from './ModelCliErrorDiagnostics';
 import { CODEX_SAFE_DEFAULT_MODEL, CodexModelResolver } from './CodexModelResolver';
-import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
+import { codexSandboxArgs, CODEX_MCP_ONLY_CONFIG_OVERRIDES, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
 import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import { CodexTurnOutcome } from './codexTurnOutcome';
@@ -157,10 +160,19 @@ const STEER_RESUME_NOTE = '[Steering message] The user sent the message below wh
  */
 export class CodexService extends BaseLanguageModel {
   private readonly toolEventEmitter = new CodexToolEventEmitter();
+  private readonly spawnAdmission = new ModelCliStartAdmission();
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
   private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
   override managesOwnLoop(): boolean {
     return true;
+  }
+
+  override supportsContainerTransport(): boolean {
+    return true;
+  }
+
+  override requiredContainerBinary(): string | null {
+    return null;
   }
 
   // conversationId → codex thread_id — in-memory cache backed by Redis.
@@ -185,18 +197,21 @@ export class CodexService extends BaseLanguageModel {
     return `${ convId }@${ this.launchModel() }`;
   }
 
+  /**
+   * The durable store is authoritative: the container launcher drops a stored id when a
+   * container starts with an empty ~/.codex, and this long-lived service must not keep
+   * resuming that id from memory. The in-memory copy is only a fallback when the store
+   * is unavailable.
+   */
   private async getSession(convId: string): Promise<string | undefined> {
     const key = this.sessionKey(convId);
-    const cached = this.sessions.get(key);
-    if (cached) return cached;
     try {
       const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ key }`);
-      if (stored) {
-        this.sessions.set(key, stored);
-        return stored;
-      }
-    } catch { /* Redis unavailable — start fresh session */ }
-    return undefined;
+      if (stored) this.sessions.set(key, stored);
+      else this.sessions.delete(key);
+      return stored || undefined;
+    } catch { /* Durable store unavailable — fall back to this process's copy */ }
+    return this.sessions.get(key);
   }
 
   private async setSession(convId: string, sessionId: string): Promise<void> {
@@ -240,6 +255,7 @@ export class CodexService extends BaseLanguageModel {
     /** ContainerBrokerLease / PendingMemoryBridge capability, exported before `exec codex …`. Omitted for guest-auth-file. */
     environment?:          Readonly<Record<string, string>>;
     codexConfigOverrides?: readonly string[];
+    mcpOnlyTools?:         boolean;
   }): string[] {
     const shq = (s: string) => `'${ s.replace(/'/g, "'\\''") }'`;
 
@@ -279,6 +295,11 @@ export class CodexService extends BaseLanguageModel {
     for (const override of CODEX_MEMORY_CONFIG_OVERRIDES) {
       codexArgs.push('-c', shq(override));
     }
+    if (p.mcpOnlyTools) {
+      for (const override of CODEX_MCP_ONLY_CONFIG_OVERRIDES) {
+        codexArgs.push('-c', shq(override));
+      }
+    }
     codexArgs.push('-'); // read the prompt from stdin
 
     // `exec` replaces the inner sh with codex so there's no shell layer
@@ -306,6 +327,7 @@ export class CodexService extends BaseLanguageModel {
     instructionsPath?: string | null;
     environment?:      Readonly<Record<string, string>>;
     configOverrides?:  readonly string[];
+    mcpOnlyTools?:     boolean;
   }): { executable: string; args: string[]; env?: NodeJS.ProcessEnv } {
     const args = ['exec', '-c', 'shell_environment_policy.inherit=all'];
     if (p.existingSession) args.push('resume', p.existingSession);
@@ -316,6 +338,9 @@ export class CodexService extends BaseLanguageModel {
     args.push('--model', this.launchModel());
     if (this.effort) args.push('-c', `model_reasoning_effort=${ JSON.stringify(this.effort) }`);
     for (const override of CODEX_MEMORY_CONFIG_OVERRIDES) args.push('-c', override);
+    if (p.mcpOnlyTools) {
+      for (const override of CODEX_MCP_ONLY_CONFIG_OVERRIDES) args.push('-c', override);
+    }
     args.push('-');
 
     return { executable: 'codex', args, env: p.environment ? { ...p.environment } : undefined };
@@ -655,6 +680,7 @@ export class CodexService extends BaseLanguageModel {
     state: BaseThreadState | undefined,
     opts: { convId: string; isNewSession: boolean },
   ): Promise<{ prefix: string; stableHash: string }> {
+    if (state?.metadata?.mcpOnlyTools === true) return { prefix: '', stableHash: '' };
     const stableParts: string[] = [];
     const agentNetworkDirective = this.agentAwarenessPolicy.agentNetworkDirective(state?.metadata);
 
@@ -673,8 +699,9 @@ Rules that apply on every turn:
      the exact existing command.
   4. Sulla's knowledge about this environment (tools, workflows, functions,
      sub-agents, host/VM behavior, its own source repository) arrives through
-     memory recall: \`sulla.md\`, \`project-*.md\` subject pages and
-     \`skills.md\`. Read them before guessing.
+     memory recall: the \`<brain_memory>\` block from the eight-domain memory
+     store. Read it before guessing; search more with
+     \`sulla memory/search_domain_memory\`.
 - Scheduling → Sulla Workflows (\`sulla workflow/import_workflow\`), never CronCreate or cron
 - Git/GitHub → \`sulla github/git_push\` / \`sulla github/git_pull\`, never SSH or raw curl
 - Browser → \`sulla browser/tab\` with action \`upsert\` or \`remove\` only
@@ -699,7 +726,8 @@ Every time, in this order:
    confirmed by searching that no cataloged tool covers the job.
 2. NEED TO KNOW HOW SOMETHING WORKS — running sub-agents, scheduling, git, the
    browser, functions, workflows, any internal procedure — read
-   your recalled memory FIRST (\`skills.md\` and the subject pages). The
+   your recalled memory FIRST (the \`<brain_memory>\` block, then
+   \`sulla memory/search_domain_memory\`). The
    \`search\` tool also searches Sulla's shipped knowledge pack by default.
 
 This is a hard rule, not a suggestion: catalog and memory first, improvise last.
@@ -771,7 +799,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         agentId: resolveAgentIdentity(options.state?.metadata ?? {} as any),
       });
     mark('session');
+    // Refuse a foreign turn before transport.context() touches the other pod's bridge/Codex home.
+    agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
     const transport = getProviderExecutionTransport();
+    const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
+    if (mcpOnlyTools && transport.runtime === 'guest') {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     const initialTransportContext = await transport.context({
       provider:          'codex',
       model:             this.launchModel(),
@@ -779,6 +813,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       state:             options.state,
       providerSessionId: existingSession,
     });
+    if (mcpOnlyTools && initialTransportContext.runtime === 'guest') {
+      throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
+    }
     requireBrokeredContainerAuth(initialTransportContext);
     mark('initialContext');
     // Pick and validate exactly one execution auth before anything else is
@@ -854,11 +891,19 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const readOnly = !!(options.state?.metadata as any)?.verifierReadOnly;
 
     let mcpSession: RegisteredSession | null = null;
+    let mcpSessionPersistent = false;
     if (options.state) {
       try {
         const host = getMCPServerHost();
-        mcpSession = bindCodexMcpSession(host, options.state, null, currentAgentContainerRuntime());
-        if (mcpSession) log.log(`[CodexService] MCP session minted — url=${ mcpSession.url }`);
+        if (transport.runtime === 'container' && host.running && typeof host.acquireContainerSession === 'function') {
+          const acquired = host.acquireContainerSession(options.state, CODEX_MCP_SESSION_TTL_MS);
+          mcpSession = acquired.session;
+          mcpSessionPersistent = acquired.persistent;
+        } else {
+          // No explicit binding: the session factory reads the ambient runtime itself and guards its ownership.
+          mcpSession = bindCodexMcpSession(host, options.state, null, undefined);
+        }
+        if (mcpSession) log.log(`[CodexService] MCP session ${ mcpSessionPersistent ? 'bound' : 'minted' } — url=${ mcpSession.url }`);
       } catch (err) {
         log.log(`[CodexService] MCP session setup failed, continuing without sulla-native tools: ${ (err as Error)?.message ?? err }`);
       }
@@ -907,6 +952,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       pidFile,
       environment:          executionAuth?.environment,
       codexConfigOverrides: executionAuth?.codexConfigOverrides,
+      mcpOnlyTools,
     });
     const providerCommand = this.buildProviderCommand({
       existingSession,
@@ -914,26 +960,54 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       instructionsPath,
       environment:     { ...providerConfig?.environment, ...toolConfig?.environment },
       configOverrides: [...(providerConfig?.codexConfigOverrides ?? []), ...(toolConfig?.codexConfigOverrides ?? [])],
+      mcpOnlyTools,
     });
 
-    return await new Promise((resolve, reject) => {
-      let mcpCleaned = false;
-      const cleanupMcp = () => {
-        if (mcpCleaned) return;
-        mcpCleaned = true;
-        for (const ref of attachmentRefs.splice(0)) ref.dispose();
+    let mcpCleaned = false;
+    const cleanupMcp = (revokePersistent = false) => {
+      if (mcpCleaned) return;
+      mcpCleaned = true;
+      for (const ref of attachmentRefs.splice(0)) ref.dispose();
+      if (!mcpSessionPersistent || revokePersistent) {
         try { mcpSession?.revoke() } catch { /* already revoked */ }
-        executionAuth?.dispose();
-      };
-      if (options.signal?.aborted) {
-        cleanupMcp();
-        instructionsFile.dispose();
-        const error = new Error('Codex run aborted');
-        error.name = 'AbortError';
-        reject(error);
-        return;
       }
-      let spawnedAt = 0;
+      executionAuth?.dispose();
+    };
+    if (options.signal?.aborted) {
+      cleanupMcp(true);
+      instructionsFile.dispose();
+      const error = new Error('Codex run aborted');
+      error.name = 'AbortError';
+      throw error;
+    }
+    const spawnPriority = options.state?.metadata?.isSubAgent === false && messages.at(-1)?.metadata?.source === 'user'
+      ? 'human' : 'automatic';
+    let spawnedAt = 0;
+    let proc: childProcess.ChildProcessWithoutNullStreams;
+    try {
+      proc = await this.spawnAdmission.start(options.signal, spawnPriority, () => transport.spawn({
+        context: transportContext,
+        providerCommand,
+        ...(transportContext.runtime === 'guest'
+          ? {
+            guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
+          }
+          : {}),
+      }), (_process, startedAtMs) => {
+        spawnedAt = startedAtMs;
+        options.diagnosticRun?.processStarted();
+      });
+    } catch (error) {
+      cleanupMcp(true);
+      instructionsFile.dispose();
+      throw error;
+    }
+    proc.once('exit', () => instructionsFile.dispose());
+    if (transportContext.runtime === 'guest') {
+      proc.once('close', () => this.cleanupGuestCodexPluginTemp());
+    }
+
+    return await new Promise((resolve, reject) => {
       let initAt = 0;
       let firstStreamAt = 0;
       let firstContentAt = 0;
@@ -946,20 +1020,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const setupParts = Object.entries(marks).map(([key, ms]) => `${ key }Ms=${ ms }`).join(' ');
         perf.log(`[RunPhase] provider=codex convId=${ convId } setupMs=${ setupDoneAt - runPhaseStart } ${ setupParts } spawnMs=${ d(setupDoneAt, spawnedAt) } initMs=${ d(spawnedAt, initAt) } firstStreamMs=${ d(initAt || spawnedAt, firstStreamAt) } firstContentMs=${ d(firstStreamAt || initAt || spawnedAt, firstContentAt) } firstTextMs=${ d(firstContentAt || firstStreamAt || initAt || spawnedAt, firstTextAt) } totalToTextMs=${ d(runPhaseStart, firstTextAt) }`);
       };
-      const proc: childProcess.ChildProcessWithoutNullStreams = transport.spawn({
-        context: transportContext,
-        providerCommand,
-        ...(transportContext.runtime === 'guest'
-          ? {
-            guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
-          }
-          : {}),
-      });
-      proc.once('exit', () => instructionsFile.dispose());
-      if (transportContext.runtime === 'guest') {
-        proc.once('close', () => this.cleanupGuestCodexPluginTemp());
-      }
-
       // Feed the prompt through stdin instead of the command line. Guard
       // against EPIPE in case codex exits before we finish.
       proc.stdin.on('error', () => { /* EPIPE — codex already gone, non-fatal */ });
@@ -982,10 +1042,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const activityReporter = new ProviderToolActivityReporter(callbacks.onActivity);
       const emitActivity = (msg: string, reportingActivity?: 'status' | 'tool') => activityReporter.report(msg, reportingActivity);
 
-      proc.once('spawn', () => {
-        spawnedAt = Date.now();
-        emitActivity('Booting isolated environment…', 'status');
-      });
+      emitActivity('Booting isolated environment…', 'status');
 
       let stdoutBuffer = '';
       let stderrBuffer = '';
@@ -1057,7 +1114,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           proc.on('error', () => { /* late child error after forced teardown */ });
           proc.removeAllListeners('close');
           const persistenceError = await persistSession();
-          cleanupMcp();
+          cleanupMcp(true);
           reject(persistenceError ?? makeError());
         }, async(error) => {
           if (settled) return;
@@ -1066,7 +1123,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           closeSteering(true);
           options.signal?.removeEventListener('abort', onAbort);
           const persistenceError = await persistSession();
-          cleanupMcp();
+          cleanupMcp(true);
           reject(options.signal?.aborted ? makeError() : (persistenceError ?? error));
         }).catch(() => {});
       };
@@ -1112,7 +1169,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           ? `Codex stalled: no output for ${ quietTimeoutMinutes } minutes (rate-limited by OpenAI: ${ latestRateLimitReason })`
           : `Codex stalled: no output for ${ quietTimeoutMinutes } minutes`);
       const startStallWatchdog = () => {
-        options.diagnosticRun?.processStarted();
         liveness.start();
         stallEvidence.event('spawn');
         stallTimer = setInterval(() => {
@@ -1138,7 +1194,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               if (status === 'failed' || status === 'timed_out') log.warn(`[CodexService] CLI stall evidence was not persisted before teardown (${ status })`);
             })
             .finally(() => {
-              cleanupMcp();
+              cleanupMcp(true);
               log.warn(`[CodexService] Stall watchdog: no stream activity for ${ Math.round(silentMs / 1000) }s — killing codex (convId=${ convId })`);
               killSpawn();
               scheduleForcedSettlement(() => stallRecoveryPolicy.createFault(stallErrorMessage(), liveness.toolsInFlight, unresolvedTool));
@@ -1146,7 +1202,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             .catch(error => log.error('[CodexService] Stall teardown failed:', error));
         }, STALL_CHECK_MS);
       };
-      proc.once('spawn', startStallWatchdog);
+      startStallWatchdog();
 
       // ── Live steering ("Send now" while the turn runs) ─────────────
       // `codex exec` reads exactly one prompt, so a steer can't be written
@@ -1201,7 +1257,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const onAbort = () => {
         stopStallWatchdog();
         closeSteering(true);
-        cleanupMcp();
+        cleanupMcp(true);
         killSpawn();
         scheduleForcedSettlement(() => {
           const error = new Error('Codex run aborted');
@@ -1536,7 +1592,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // session must survive so the conversation resumes once codex is
         // re-provisioned).
         if (code === 127) {
-          import('./providerRecovery').then(({ InfrastructureFailure }) => reject(new InfrastructureFailure('codex CLI is not installed in the VM yet. Restart Sulla Desktop to re-provision, or run: npm install --prefix /mnt/data/npm-global -g @openai/codex')));
+          reject(new InfrastructureFailure('codex CLI is not installed in the VM yet. Restart Sulla Desktop to re-provision, or run: npm install --prefix /mnt/data/npm-global -g @openai/codex@0.177.4'));
           return;
         }
 

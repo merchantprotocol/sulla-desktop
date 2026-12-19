@@ -7,6 +7,7 @@ import { ChatHeartbeatBusyWatchdog } from './ChatHeartbeatBusyWatchdog';
 import { ChatHeartbeatExpiryService } from './ChatHeartbeatExpiryService';
 import { HeartbeatNoticeBuilder } from './HeartbeatNoticeBuilder';
 import { ChatHeartbeatRuntimeFactory } from './ChatHeartbeatRuntimeFactory';
+import { AmbientAgentScope } from './AmbientAgentScope';
 import {
   normalizeChatHeartbeatConfig,
   type ChatHeartbeatBeat,
@@ -92,7 +93,10 @@ export class ChatHeartbeatScheduler {
   constructor(private readonly deps: ChatHeartbeatSchedulerDeps,
     private readonly runtimeFactory: ChatHeartbeatRuntimeFactory = new ChatHeartbeatRuntimeFactory()) {
     this.now = deps.now ?? Date.now;
-    this.setTimer = deps.setTimer ?? setTimeout;
+    const baseSetTimer = deps.setTimer ?? setTimeout;
+    // Timers armed from inside a foreign turn must fire outside that turn's container/transport scope.
+    this.setTimer = ((handler: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) =>
+      baseSetTimer(() => AmbientAgentScope.exit(() => handler(...rest)), ms)) as unknown as typeof setTimeout;
     this.clearTimer = deps.clearTimer ?? clearTimeout;
     this.expiry = new ChatHeartbeatExpiryService({
       now: this.now, setTimer: this.setTimer, clearTimer: this.clearTimer,

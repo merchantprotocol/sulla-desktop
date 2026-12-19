@@ -11,11 +11,26 @@ import type { AgentContainerPruneLastResult } from './AgentContainerPruneTypes';
 
 export interface AgentContainerJobRegistryPort {
   getTaskState(jobId: string, taskIndex: number): Promise<AgentContainerJobState>;
+  /**
+   * Durable state of the delegated task that owns a thread (a spawned tab lead's
+   * `spawn-agent-*` thread). Absent = such containers stay job-state-unknown.
+   */
+  getTaskStateByThread?(threadId: string): Promise<AgentContainerJobState>;
 }
 
 /** Reads durable Postgres state; confirmed missing job rows stay distinct from lookup failures. */
 export class DurableAgentContainerJobRegistry implements AgentContainerJobRegistryPort {
-  constructor(private readonly jobs: Pick<AgentJobRepository, 'job'>) {}
+  constructor(private readonly jobs: Pick<AgentJobRepository, 'job'> & Partial<Pick<AgentJobRepository, 'findByTaskThread'>>) {}
+
+  async getTaskStateByThread(threadId: string): Promise<AgentContainerJobState> {
+    if (!this.jobs.findByTaskThread || !threadId) return { status: 'unknown' };
+    const job = await this.jobs.findByTaskThread(threadId);
+    if (!job) return { status: 'missing-job' };
+    const task = job.tasks.find(candidate => candidate.threadId === threadId);
+    if (!task || typeof job.status !== 'string' || typeof task.status !== 'string') return { status: 'unknown' };
+
+    return { status: 'found', jobStatus: job.status, taskStatus: task.status };
+  }
 
   async getTaskState(jobId: string, taskIndex: number): Promise<AgentContainerJobState> {
     const job = await this.jobs.job(jobId);

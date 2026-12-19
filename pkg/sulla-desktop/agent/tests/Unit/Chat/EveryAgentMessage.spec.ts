@@ -17,6 +17,7 @@ import { ContainerReplyStream, type ContainerRunOutcome } from '@pkg/agent/servi
 import { StreamSegmentPolicy } from '@pkg/agent/services/StreamSegmentPolicy';
 import * as toolStepRecorderModule from '@pkg/agent/services/ToolStepRecorder';
 import { BaseNode } from '@pkg/agent/nodes/BaseNode';
+import { OverheardTurnPolicy } from '@pkg/agent/utils/OverheardTurnPolicy';
 import { DetailedTraceProjection } from '@pkg/pages/chat/components/transcript/DetailedTraceProjection';
 import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
@@ -226,6 +227,7 @@ class TranscriptFixture {
     const node = Object.create(prototype) as any;
     node.id = 'fixture-agent';
     node.name = 'fixture-agent';
+    node.overheardPolicy = new OverheardTurnPolicy();
     node.getChatController = () => ({
       getMode: () => mode, buildContext: () => ({}), reset() {},
       processChunk: (token: string) => fixture.extractor ? fixture.extractor.processChunk(token, {}) : token, processComplete() {},
@@ -1311,4 +1313,82 @@ it('keeps a container reply in one bubble when an unrelated tool card seals it m
 
   expect(fixture.context.messages.filter(message => message.kind === 'streaming').map(message => message.content)).toEqual(['The job finished.']);
   expect(fixture.replyTexts()).toEqual(['The job finished.']);
+});
+
+// Story: Non-voice and heartbeat streaming turns that emit <overheard> unwrap the check-in text cleanly at segment close and persist it without duplication or raw tags
+// Asked: 2026-12-17 · Source: CHAT-HEARTBEAT-VISIBILITY-BRIEF.md (AC3, BK2)
+// Catches: streamed overheard-only heartbeat segments vanishing, multi-segment prose duplicating, or raw <overheard>/<AGENT_DONE> leaking into bubbles or persisted history
+it('unwraps streamed non-voice <overheard> segments cleanly and reconciles persisted reply content without duplication', async() => {
+  const fixture = new TranscriptFixture();
+  const rawAfterTool = '<overheard>All good after checking logs.</overheard><AGENT_DONE></AGENT_DONE>';
+  const fullRaw = `Checking logs...\n\n${ rawAfterTool }`;
+  const [reply] = await fixture.replayProviderCalls([{
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      callbacks.onToken('Checking logs...');
+      callbacks.onActivity('Running Read', 'tool');
+      callbacks.onToken('<overheard>All good ');
+      callbacks.onToken('after checking logs.</overheard><AGENT_DONE></AGENT_DONE>');
+      return { content: fullRaw, metadata: { model: 'fixture-model' } };
+    },
+  }]);
+
+  expect(reply.content).toBe('Checking logs...\n\nAll good after checking logs.<AGENT_DONE></AGENT_DONE>');
+  fixture.expectVisibleReplies(['Checking logs...', 'All good after checking logs.']);
+  const stored = fixture.lastStateMessages.filter(m => m.role === 'assistant').map(m => m.content);
+  expect(stored).toEqual(['Checking logs...\n\nAll good after checking logs.']);
+  expect(stored[0]).not.toMatch(/<overheard>|<AGENT_DONE>/i);
+});
+
+// Story: Consecutive identical heartbeat check-in replies across separate turns are both emitted and persisted through AgentNode.executeAgent
+// Asked: 2026-12-17 · Source: CHAT-HEARTBEAT-VISIBILITY-BRIEF.md (AC3, BK2)
+// Catches: AgentNode.executeAgent duplicate suppression dropping an identical check-in reply across a user-message turn boundary
+it('emits and persists consecutive identical non-streaming heartbeat replies across separate turns', async() => {
+  const fixture = new TranscriptFixture();
+  const node = (fixture as any).createNode(AgentNode.prototype, 'text');
+  node.currentNodeRunContext = { messages: [] };
+  node.normalizedChat = async(state: any) => {
+    const reply = { content: '<overheard>All good</overheard><AGENT_DONE></AGENT_DONE>', metadata: { model: 'fixture-model' } };
+    node.appendResponse(state, reply.content);
+    return reply;
+  };
+  node.processPendingToolCalls = async() => {};
+  node.logConversationMessage = () => {};
+
+  const state = {
+    metadata: { threadId: 'fixture-thread', wsChannel: 'fixture-agent', inputSource: 'system', source: 'agent_heartbeat' },
+    messages: [
+      { id: 'hb-1', role: 'user', content: 'Heartbeat 1', metadata: { source: 'agent_heartbeat' } },
+      { role: 'assistant', content: 'All good' },
+      { id: 'hb-2', role: 'user', content: 'Heartbeat 2', metadata: { source: 'agent_heartbeat' } },
+    ],
+  } as any;
+
+  await node.executeAgent('', state);
+
+  expect(fixture.emitted.filter(m => m.kind === 'text').map(m => m.content)).toEqual(['All good']);
+  expect(state.messages.filter((m: any) => m.role === 'assistant' && m.content === 'All good')).toHaveLength(2);
+});
+
+// Story: Voice-mode streaming and appendResponse keep <overheard> silent in UI while retaining private overheard history
+// Asked: 2026-12-17 · Source: CHAT-HEARTBEAT-VISIBILITY-BRIEF.md (AC4)
+// Catches: voice overheard turns emitting UI bubbles or losing private <overheard> context in persisted history
+it('keeps voice-mode <overheard> turns out of UI bubbles while preserving private context in state history', async() => {
+  const fixture = new TranscriptFixture();
+  const rawOverheard = '<overheard>Background chatter</overheard><AGENT_DONE>Silent summary</AGENT_DONE>';
+  const { reply, state, node } = await fixture.replayProvider({
+    getModel: () => 'fixture-model',
+    async chatStream(_messages, callbacks) {
+      callbacks.onToken(rawOverheard);
+      return { content: rawOverheard, metadata: { model: 'fixture-model' } };
+    },
+  }, 'voice');
+
+  state.metadata.inputSource = 'voice';
+  node.appendResponse(state, reply.content);
+
+  expect(fixture.replyTexts()).toEqual([]);
+  expect(fixture.emitted.filter(m => m.kind === 'streaming' || m.kind === 'text')).toHaveLength(0);
+  expect(state.messages).toHaveLength(1);
+  expect(state.messages[0].content).toBe(rawOverheard);
 });

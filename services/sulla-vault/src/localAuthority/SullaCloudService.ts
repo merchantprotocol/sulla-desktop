@@ -23,7 +23,7 @@ import { AgentMailboxCloudLane } from '../sullaCloudSession/AgentMailboxCloudLan
 import type { SullaCloudSessionManager } from '../sullaCloudSession/SullaCloudSessionManager.js';
 import { SullaCloudSessionManagerFactory } from '../sullaCloudSession/SullaCloudSessionManagerFactory.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { APPROVAL_TTL_MS, MAX_CREDENTIAL_BYTES, MAX_FILES_SYNC_UPLOAD_BYTES, MAX_REQUEST_BYTES, MAX_STREAM_BYTES } from './LocalAuthorityLimits.js';
+import { MAX_CREDENTIAL_BYTES, MAX_FILES_SYNC_UPLOAD_BYTES, MAX_REQUEST_BYTES, MAX_STREAM_BYTES, PENDING_APPROVAL_TTL_MS } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
@@ -280,7 +280,7 @@ export class SullaCloudService {
       const approval = request.approvalId ? this.host.approvals.get(request.approvalId) : undefined;
       if (!approval || approval.expiresAt <= Date.now() || approval.digest !== digest) {
         if (request.approvalId) this.host.approvals.delete(request.approvalId);
-        this.host.pendingApprovals.set(digest, Date.now() + APPROVAL_TTL_MS);
+        this.host.pendingApprovals.set(digest, Date.now() + PENDING_APPROVAL_TTL_MS);
         throw new LocalVaultError('approval_required', 428, digest);
       }
       this.host.approvals.delete(request.approvalId!);

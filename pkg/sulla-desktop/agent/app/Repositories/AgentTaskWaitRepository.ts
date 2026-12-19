@@ -6,6 +6,12 @@ import { randomUUID } from 'node:crypto';
 import type { PostgresClient } from '../../database/PostgresClient';
 
 export type AgentTaskWaitState = 'scheduled' | 'claimed' | 'cancelled' | 'consumed';
+
+export interface ScheduleAgentTaskWaitOptions {
+  /** Authoritative delay in milliseconds computed against PostgreSQL `now()` instead of host wall-clock time. */
+  delayMs?: number;
+}
+
 export interface AgentTaskWait {
   /** Stable identity for this specific wait, independent of a later wait by the same task. */
   waitId?: string;
@@ -15,40 +21,83 @@ export interface AgentTaskWait {
   reason: string;
   state: AgentTaskWaitState;
   claimedUntil?: Date | null;
+  /**
+   * Authoritative PostgreSQL `now()` captured in the same SQL statement as `wakeAt`/`claimedUntil`.
+   * Must never be retained on an object whose `wakeAt`/`claimedUntil` is replaced with a host timestamp.
+   */
+  readonly dbNow?: Date;
+  /**
+   * Authoritative milliseconds until `wakeAt` computed in the same SQL statement as `wakeAt`.
+   * Must never be retained on an object whose `wakeAt` is replaced with a host timestamp.
+   */
+  readonly remainingMs?: number;
+  /**
+   * Authoritative milliseconds until `claimedUntil` computed in the same SQL statement as `claimedUntil`.
+   * Must never be retained on an object whose `claimedUntil` is replaced with a host timestamp.
+   */
+  readonly claimedRemainingMs?: number;
 }
 
 export class AgentTaskWaitRepository {
   static readonly CLAIM_LEASE_MS = 5 * 60_000;
+  static readonly MAX_DELAY_MS = 10 * 365 * 24 * 60 * 60 * 1_000;
+  private static readonly WAIT_COLUMNS = `*,
+    now() AS db_now,
+    GREATEST(0, CEIL(EXTRACT(EPOCH FROM (wake_at - now())) * 1000))::bigint AS remaining_ms,
+    CASE WHEN claimed_until IS NULL THEN NULL ELSE GREATEST(0, CEIL(EXTRACT(EPOCH FROM (claimed_until - now())) * 1000))::bigint END AS claimed_remaining_ms`;
 
   constructor(private readonly database: PostgresClient, private readonly createWaitId: () => string = randomUUID) {}
 
+  private static normalizeDelayMs(delayMs?: number): number | null {
+    if (typeof delayMs !== 'number' || !Number.isFinite(delayMs) || delayMs <= 0) return null;
+    return Math.min(delayMs, AgentTaskWaitRepository.MAX_DELAY_MS);
+  }
+
+  private static nonNegativeNumber(value: unknown): number | undefined {
+    if (value == null) return undefined;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? Math.max(0, parsed) : undefined;
+  }
+
   private map(row: any): AgentTaskWait {
+    const parsedDbNow = row.db_now != null ? new Date(row.db_now) : undefined;
+    const dbNow = parsedDbNow && Number.isFinite(parsedDbNow.getTime()) ? parsedDbNow : undefined;
+    const remainingMs = AgentTaskWaitRepository.nonNegativeNumber(row.remaining_ms);
+    const claimedRemainingMs = AgentTaskWaitRepository.nonNegativeNumber(row.claimed_remaining_ms);
     return {
       waitId: String(row.wait_id),
       jobId: String(row.job_id), taskIndex: Number(row.task_index), wakeAt: new Date(row.wake_at), reason: String(row.reason), state: row.state,
       claimedUntil: row.claimed_until == null ? null : new Date(row.claimed_until),
+      ...(dbNow ? { dbNow } : {}),
+      ...(remainingMs !== undefined ? { remainingMs } : {}),
+      ...(claimedRemainingMs !== undefined ? { claimedRemainingMs } : {}),
     };
   }
 
-  async schedule(wait: AgentTaskWait): Promise<AgentTaskWait> {
+  async schedule(wait: AgentTaskWait, options?: ScheduleAgentTaskWaitOptions): Promise<AgentTaskWait> {
     const scheduled = { ...wait, waitId: wait.waitId ?? this.createWaitId(), state: 'scheduled' as const, claimedUntil: null };
-    const rows = await this.database.query<any>(`INSERT INTO agent_task_waits (wait_id, job_id, task_index, wake_at, reason, state, claimed_until) VALUES ($1,$2,$3,$4,$5,'scheduled',NULL)
+    const delayMs = AgentTaskWaitRepository.normalizeDelayMs(options?.delayMs);
+    const rows = await this.database.query<any>(`INSERT INTO agent_task_waits (wait_id, job_id, task_index, wake_at, reason, state, claimed_until)
+      VALUES ($1,$2,$3,COALESCE(now() + ($6::double precision * interval '1 millisecond'), $4::timestamptz),$5,'scheduled',NULL)
       ON CONFLICT (job_id, task_index) DO UPDATE SET wait_id=EXCLUDED.wait_id, wake_at=EXCLUDED.wake_at, reason=EXCLUDED.reason, state='scheduled', claimed_until=NULL, updated_at=now()
-      RETURNING *`, [scheduled.waitId, scheduled.jobId, scheduled.taskIndex, scheduled.wakeAt, scheduled.reason]);
+      RETURNING ${ AgentTaskWaitRepository.WAIT_COLUMNS }`, [scheduled.waitId, scheduled.jobId, scheduled.taskIndex, scheduled.wakeAt, scheduled.reason, delayMs]);
     return this.map(rows[0]);
   }
 
   async pending(jobId: string, taskIndex: number): Promise<AgentTaskWait | null> {
-    const rows = await this.database.query<any>(`SELECT * FROM agent_task_waits WHERE job_id=$1 AND task_index=$2 AND state='scheduled'`, [jobId, taskIndex]);
+    const rows = await this.database.query<any>(
+      `SELECT ${ AgentTaskWaitRepository.WAIT_COLUMNS } FROM agent_task_waits WHERE job_id=$1 AND task_index=$2 AND state='scheduled'`,
+      [jobId, taskIndex],
+    );
     return rows[0] ? this.map(rows[0]) : null;
   }
 
-  /** Move a still-scheduled wait's durable deadline forward after a host/DB clock disagreement. */
-  async deferScheduled(jobId: string, taskIndex: number, wakeAt: Date, waitId?: string): Promise<AgentTaskWait | null> {
-    const rows = await this.database.query<any>(`UPDATE agent_task_waits
-      SET wake_at=GREATEST(wake_at,$3), updated_at=now()
-      WHERE job_id=$1 AND task_index=$2 AND ($4::text IS NULL OR wait_id=$4) AND state='scheduled'
-      RETURNING *`, [jobId, taskIndex, wakeAt, waitId ?? null]);
+  /** Return the active scheduled or claimed wait row with authoritative database clock metadata. */
+  async current(jobId: string, taskIndex: number): Promise<AgentTaskWait | null> {
+    const rows = await this.database.query<any>(
+      `SELECT ${ AgentTaskWaitRepository.WAIT_COLUMNS } FROM agent_task_waits WHERE job_id=$1 AND task_index=$2 AND state IN ('scheduled', 'claimed')`,
+      [jobId, taskIndex],
+    );
     return rows[0] ? this.map(rows[0]) : null;
   }
 
@@ -57,14 +106,17 @@ export class AgentTaskWaitRepository {
       SET state='claimed', claimed_until=now() + ($3 * interval '1 millisecond'), updated_at=now()
       WHERE job_id=$1 AND task_index=$2 AND ($4::text IS NULL OR wait_id=$4) AND wake_at <= now()
         AND (state='scheduled' OR (state='claimed' AND claimed_until <= now()))
-      RETURNING *`, [jobId, taskIndex, AgentTaskWaitRepository.CLAIM_LEASE_MS, waitId ?? null]);
+      RETURNING ${ AgentTaskWaitRepository.WAIT_COLUMNS }`, [jobId, taskIndex, AgentTaskWaitRepository.CLAIM_LEASE_MS, waitId ?? null]);
     return rows[0] ? this.map(rows[0]) : null;
   }
 
   /** Hand a claimed wake that could not be delivered back to the schedule. Never revives a cancelled or replaced wait. */
-  async release(jobId: string, taskIndex: number, wakeAt: Date, claimedUntil: Date, waitId?: string): Promise<AgentTaskWait | null> {
-    const rows = await this.database.query<any>(`UPDATE agent_task_waits SET state='scheduled', wake_at=$3, claimed_until=NULL, updated_at=now()
-      WHERE job_id=$1 AND task_index=$2 AND ($5::text IS NULL OR wait_id=$5) AND state='claimed' AND claimed_until=$4 RETURNING *`, [jobId, taskIndex, wakeAt, claimedUntil, waitId ?? null]);
+  async release(jobId: string, taskIndex: number, wakeAt: Date, claimedUntil: Date, waitId?: string, delayMs?: number): Promise<AgentTaskWait | null> {
+    const normalizedDelayMs = AgentTaskWaitRepository.normalizeDelayMs(delayMs);
+    const rows = await this.database.query<any>(`UPDATE agent_task_waits
+      SET state='scheduled', wake_at=COALESCE(now() + ($6::double precision * interval '1 millisecond'), $3::timestamptz), claimed_until=NULL, updated_at=now()
+      WHERE job_id=$1 AND task_index=$2 AND ($5::text IS NULL OR wait_id=$5) AND state='claimed' AND claimed_until=$4
+      RETURNING ${ AgentTaskWaitRepository.WAIT_COLUMNS }`, [jobId, taskIndex, wakeAt, claimedUntil, waitId ?? null, normalizedDelayMs]);
     return rows[0] ? this.map(rows[0]) : null;
   }
 
@@ -95,7 +147,7 @@ export class AgentTaskWaitRepository {
   }
 
   async scheduled(): Promise<AgentTaskWait[]> {
-    return (await this.database.query<any>(`SELECT * FROM agent_task_waits
+    return (await this.database.query<any>(`SELECT ${ AgentTaskWaitRepository.WAIT_COLUMNS } FROM agent_task_waits
       WHERE state='scheduled' OR (state='claimed' AND claimed_until <= now()) ORDER BY wake_at`)).map(row => this.map(row));
   }
 }

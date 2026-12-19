@@ -17,6 +17,8 @@ export class LogFileRotator {
     private readonly fileSystem: typeof fs = fs,
     private readonly maxBackups = 5,
     private readonly maxBytes = 500 * 1024,
+    /** Active log basenames this rotator owns; others (e.g. S5 expiry-owned topics) are never touched. */
+    private readonly ownsLog: (activeName: string) => boolean = () => true,
   ) {}
 
   rotateDirectory(directory: string): void {
@@ -30,8 +32,8 @@ export class LogFileRotator {
 
     for (const name of names) {
       const backup = name.match(/^(.*)\.\d+\.log$/);
-      if (backup) knownTopics.add(path.join(directory, backup[1]));
-      if (!name.endsWith('.log') || /\.\d+\.log$/.test(name)) continue;
+      if (backup && this.ownsLog(`${ backup[1] }.log`)) knownTopics.add(path.join(directory, backup[1]));
+      if (!name.endsWith('.log') || /\.\d+\.log$/.test(name) || !this.ownsLog(name)) continue;
 
       const activePath = path.join(directory, name);
       const topic = activePath.slice(0, -4);
@@ -48,7 +50,7 @@ export class LogFileRotator {
     }
 
     for (const topic of knownTopics) {
-      if (activeTopics.has(topic)) continue;
+      if (activeTopics.has(topic) || !this.ownsLog(`${ path.basename(topic) }.log`)) continue;
       const lastWrittenStart = state.lastWrittenStart[topic] ?? start - 1;
       if (start - lastWrittenStart >= this.maxBackups) {
         this.deleteRotatedFiles(topic);

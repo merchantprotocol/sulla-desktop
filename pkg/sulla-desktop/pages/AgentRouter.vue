@@ -138,8 +138,9 @@ import { isStudioSection, railSubTabFor } from '@pkg/components/routines/studioS
 import { useTheme } from '@pkg/composables/useTheme';
 import { TabGroupReveal } from '@pkg/composables/TabGroupReveal';
 import { WindowTabStripState, windowTabStripKey } from '@pkg/composables/WindowTabStripState';
+import { WorkspaceTabLauncher } from '@pkg/composables/WorkspaceTabLauncher';
 import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
-import { openDocumentTab, openWorkspaceTab, orderPinnedFirst, useBrowserTabs, getPersistedActiveTabId, persistActiveTabId } from '@pkg/composables/useBrowserTabs';
+import { openDocumentTab, orderPinnedFirst, useBrowserTabs, getPersistedActiveTabId, persistActiveTabId } from '@pkg/composables/useBrowserTabs';
 import type { BrowserTab as BrowserTabDescriptor } from '@pkg/composables/useBrowserTabs';
 import { selectTabAfterRemoval } from '@pkg/composables/tabSelection';
 import { supportsDocumentEditor } from '@pkg/pages/files/editor/editorTypes';
@@ -147,9 +148,11 @@ import { BookmarksPaneOpener } from '@pkg/pages/BookmarksPaneOpener';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
 import { FilesOpenCommandHandler } from '@pkg/pages/files/FilesOpenCommandHandler';
 import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/useVaultUnlock';
+import { useRemoteChatTabsSync } from '@pkg/composables/useRemoteChatTabsSync';
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
 import { OwnerChatNavigationHandler, type OwnerChatNavigationIpc } from '@pkg/pages/chat/decisions/OwnerChatNavigationHandler';
 import { ChatFilesRailBridge } from '@pkg/pages/chat/services/ChatFilesDrawerState';
+import { HostedTabRenameBridge } from '@pkg/pages/chat/services/HostedTabRenameBridge';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const BrowserTab = lazyScreen(() => import('./BrowserTab.vue'), 'BrowserTab');
@@ -173,7 +176,7 @@ const ownerChatNavigation = new OwnerChatNavigationHandler(
   tabId => router.push(`/Browser/${ tabId }`).then(failure => !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)),
 );
 const filesOpenDestinationRouter = new FilesOpenDestinationRouter();
-const { tabs: browserTabs, tabOrder, pinnedTabIds, createTab, ensureOneTab, restoreClosedTab, updateTab, adoptTab, releaseTab } = useBrowserTabs();
+const { tabs: browserTabs, tabOrder, pinnedTabIds, createTab, closeTab, ensureOneTab, restoreClosedTab, updateTab, adoptTab, releaseTab } = useBrowserTabs();
 const filesOpenCommandHandler = new FilesOpenCommandHandler({
   hasWindow: () => typeof window !== 'undefined',
   openDocumentTab,
@@ -299,10 +302,20 @@ const internalTabObservers = new Map<string, ResizeObserver>();
 const crashedInternalTabIds = reactive(new Set<string>());
 function onInternalTabCrashed(_event: unknown, tabId: string) { crashedInternalTabIds.add(tabId); }
 function onInternalTabUpdated(_event: unknown, tabId: string, descriptor: BrowserTabDescriptor) {
-  if (descriptor?.id === tabId) updateTab(tabId, descriptor);
+  if (descriptor?.id !== tabId) return;
+  updateTab(tabId, HostedTabRenameBridge.ownerPatchForHostedUpdate(descriptor));
 }
+const workspaceTabLauncher = WorkspaceTabLauncher.shared(() => ({
+  getTabs:         () => browserTabs,
+  createTab,
+  updateTab,
+  openDocumentTab,
+  focusTab:        tabId => { void router.push(`/Browser/${ tabId }`); },
+  getArtifactById: artifactId => ipcRenderer.invoke('chat-artifacts:get-by-id', { artifactId }),
+  supportsDocumentEditor,
+}));
 function onWorkspaceTabRequested(_event: unknown, request: WorkspaceTabRequest) {
-  void openWorkspaceTab(request).catch(error => console.error('[AgentRouter] Could not open workspace tab', error));
+  void workspaceTabLauncher.open(request).catch(error => console.error('[AgentRouter] Could not open workspace tab', error));
 }
 function refreshInternalTabBounds(tabId: string): void {
   const element = internalTabElements.get(tabId);
@@ -324,7 +337,18 @@ const internalTabRoute = (id: string) => route.path === `/Browser/${ id }` && br
 // Sent with activation so a new tab's renderer knows its tab before the tab list is saved.
 function internalTabDescriptor(id: string): unknown {
   const tab = browserTabs.find(candidate => candidate.id === id);
-  try { return tab ? JSON.parse(JSON.stringify(tab)) : null } catch { return null }
+  try {
+    if (!tab) return null;
+    const { openStartedAt: _openStartedAt, ...descriptor } = tab;
+    return JSON.parse(JSON.stringify(descriptor));
+  } catch { return null }
+}
+function internalTabActivationStartedAt(id: string): number | undefined {
+  const tab = browserTabs.find(candidate => candidate.id === id);
+  if (!tab || tab.mode !== 'chat') return undefined;
+  const startedAt = tab?.openStartedAt ?? Date.now();
+  if (tab?.openStartedAt !== undefined) delete tab.openStartedAt;
+  return startedAt;
 }
 function internalTabBounds(element: HTMLElement) {
   const rect = element.getBoundingClientRect();
@@ -354,7 +378,7 @@ watch(() => route.path, async(path, previous) => {
   openedTabIds.add(id);
   await nextTick();
   const element = internalTabElements.get(id);
-  if (element) void ipcRenderer.invoke('internal-tab-view:activate' as any, id, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(id)).catch(() => undefined);
+  if (element) void ipcRenderer.invoke('internal-tab-view:activate' as any, id, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(id), internalTabActivationStartedAt(id)).catch(() => undefined);
 }, { immediate: true });
 watch(() => browserTabs.map(tab => tab.id).join(','), (joined, old) => {
   if (!processPerTab) return;
@@ -444,6 +468,18 @@ watch(visualTabOrderKey, () => {
 
   const nextId = selectTabAfterRemoval(previousOrder, activeId, remainingIds) ?? remainingIds[0];
   router.replace(`/Browser/${ nextId }`);
+});
+
+useRemoteChatTabsSync({
+  tabs:        browserTabs,
+  tabOrder,
+  pinnedTabIds,
+  route,
+  router,
+  createTab,
+  closeTab,
+  updateTab,
+  orderVisual: () => orderPinnedFirst(tabOrder.value, pinnedTabIds.value),
 });
 
 // ── Global ModeRail wiring ──
@@ -940,6 +976,7 @@ onMounted(async() => {
 });
 
 onUnmounted(() => {
+  WorkspaceTabLauncher.resetShared();
   legacyHiddenTabReleaser.dispose();
   window.removeEventListener(HiddenChatTabPageState.ACTIVITY_EVENT, onHiddenChatPageActivity);
   ownerChatNavigation.stop();

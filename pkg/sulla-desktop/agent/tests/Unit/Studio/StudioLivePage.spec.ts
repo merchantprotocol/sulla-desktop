@@ -40,8 +40,8 @@ class LivePageFixture {
   private version = 0;
   readonly client = new FakeAgentStateClient();
 
-  readonly firstEntry = { kind: 'assistant' as const, ts: '2026-11-05T01:00:00Z', text: 'Initial activity' };
-  readonly appendedEntry = { kind: 'tool' as const, ts: '2026-11-05T01:00:01Z', text: '{}', toolName: 'check_status' };
+  readonly firstEntry = { kind: 'assistant' as const, ts: '2026-11-05T01:00:00Z', text: 'Initial activity', key: 't:1' };
+  readonly appendedEntry = { kind: 'tool' as const, ts: '2026-11-05T01:00:01Z', text: '{}', toolName: 'check_status', key: 't:2' };
 
   readonly list: AgentsListResponse = {
     agents: [],
@@ -85,7 +85,7 @@ class LivePageFixture {
   }
 
   private detail(entries: AgentConversationDetail['entries']): AgentConversationDetail {
-    return { id: 'thread-1', channel: 'worker', title: 'Run', status: 'running', createdAt: '', lastActiveAt: '', entries, truncated: false, missingLog: false };
+    return { id: 'thread-1', channel: 'worker', title: 'Run', status: 'running', createdAt: '', lastActiveAt: '', entries, truncated: false };
   }
 }
 

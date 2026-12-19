@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => `/tmp/sulla-producer-logger-${ process.pid }` }));
@@ -8,15 +7,27 @@ vi.mock('../../../services/ConversationTitleService', () => ({ autoTitleAfterMes
 
 import { ConversationHistoryModel } from '../../../database/models/ConversationHistoryModel';
 import { SullaLogger, type ConversationEvent } from '../../../services/SullaLogger';
-import type { ConversationEventAppender } from '../../../services/ConversationEventAppender';
+import type { AgentTranscriptRuntimePort } from '../../../services/AgentTranscriptRuntime';
+import { AgentTranscriptWalletSeal, type SealedTranscriptEvent } from '../../../services/AgentTranscriptWalletSeal';
 import type { ProducerIdentity } from '../../../types/ProducerIdentity';
 
-class MemoryConversationAppender implements ConversationEventAppender {
-  readonly writes: Array<{ path: string; contents: string }> = [];
+class MemoryTranscriptRuntime implements AgentTranscriptRuntimePort {
+  readonly records: ConversationEvent[] = [];
+  private readonly walletSeal = new AgentTranscriptWalletSeal();
 
-  append(path: string, contents: string): void {
-    this.writes.push({ path, contents });
+  seal(threadId: string, event: Record<string, unknown>): SealedTranscriptEvent {
+    return this.walletSeal.seal(threadId, event);
   }
+
+  accept(_threadId: string, sealed: SealedTranscriptEvent): 'queued' | 'excluded' | 'refused' {
+    if (!sealed.event) return 'excluded';
+    this.records.push(sealed.event as ConversationEvent);
+    return 'queued';
+  }
+
+  async flushThread(): Promise<boolean> { return true }
+  forgetPromptState(): void {}
+  async backfill() { return { files: 0, lines: 0, inserted: 0, skipped: 0, malformed: 0, errors: 0 } }
 }
 
 const firstAttempt: ProducerIdentity = {
@@ -32,13 +43,12 @@ const secondAttempt: ProducerIdentity = {
 describe('SullaLogger producer metadata', () => {
   afterEach(() => {
     vi.restoreAllMocks();
-    fs.rmSync(`/tmp/sulla-producer-logger-${ process.pid }`, { recursive: true, force: true });
   });
 
-  it('writes producer ids and supersession metadata to JSONL without changing legacy message records or duplicating superseded content', () => {
+  it('writes producer ids and supersession metadata to the transcript without changing legacy message records or duplicating superseded content', () => {
     // risk: data attribution — logs must identify each retry attempt without changing old callers' record shape.
-    const appender = new MemoryConversationAppender();
-    const logger = new SullaLogger(appender);
+    const runtime = new MemoryTranscriptRuntime();
+    const logger = new SullaLogger(runtime);
     vi.spyOn(ConversationHistoryModel, 'updateActivity').mockResolvedValue(undefined);
 
     logger.logMessage('thread-producer-test', 'assistant', 'partial attempt content', {
@@ -58,9 +68,7 @@ describe('SullaLogger producer metadata', () => {
     logger.logMessage('thread-producer-test', 'user', 'input question', { inputProducerId: 'user:stable-id' });
     logger.logMessage('thread-producer-test', 'user', 'legacy question');
 
-    const records = appender.writes
-      .filter(write => write.path.endsWith('.jsonl'))
-      .map(write => JSON.parse(write.contents.trim()) as ConversationEvent);
+    const records = runtime.records;
     const messages = records.filter(record => record.type === 'message');
     const partial = messages.find(record => record.content === 'partial attempt content');
     const final = messages.find(record => record.content === 'final answer content');

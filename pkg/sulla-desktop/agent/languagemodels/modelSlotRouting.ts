@@ -9,7 +9,7 @@
  * Work-executing agents (workflow-node agents, spawned worker agents) must run on the PRIMARY model
  * chain so autonomous work quality matches interactive chat on every install,
  * regardless of local configuration (Jonathon directive 2026-09-01). The
- * subconscious slot is reserved for memory recall, V7 writer and summarizer agents.
+ * subconscious slot is reserved for memory recall, domain memory writers and summarizer agents.
  *
  * Resolution order:
  *   1. `metadata.modelSlot` — explicit graph-stamped slot, always wins.

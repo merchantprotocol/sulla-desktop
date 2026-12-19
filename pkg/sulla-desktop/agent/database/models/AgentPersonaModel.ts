@@ -80,11 +80,53 @@ export interface PersonaSidebarAsset {
   refKey?:    string;
 }
 
+/** Builds identically stamped optimistic local user messages for fresh sends and mid-run injections. */
+class LocalUserMessageFactory {
+  constructor(private readonly now: () => number = Date.now) {}
+
+  create(
+    channelId: string,
+    threadId: string | undefined,
+    content: string,
+    extraMetadata?: Record<string, unknown>,
+    humanSend?: HumanSendDispatch,
+  ): ChatMessage {
+    const enqueuedAt = humanSend?.enqueuedAtMs;
+    const createdAt = typeof enqueuedAt === 'number' && Number.isFinite(enqueuedAt) && enqueuedAt > 0
+      ? enqueuedAt
+      : this.now();
+    const attachments = extraMetadata?.attachments as Array<{ type?: string; source?: { data?: string; media_type?: string } }> | undefined;
+    const firstImage = attachments?.find(a => a?.type === 'image' && a?.source?.data);
+    const sendId = typeof humanSend?.sendId === 'string' && humanSend.sendId ? humanSend.sendId : undefined;
+    const message: ChatMessage = {
+      id:        sendId ? `user_${ sendId }` : `user_${ createdAt }_${ Math.random().toString(36).slice(2, 8) }`,
+      createdAt,
+      channelId,
+      threadId,
+      role:      'user',
+      content:   content || (firstImage ? '(image attached)' : '(attached)'),
+      ...(extraMetadata?.voiceIdentity ? { voiceIdentity: extraMetadata.voiceIdentity as ChatMessage['voiceIdentity'] } : {}),
+      ...(sendId ? { metadata: { inputProducerId: sendId, sendId } } : {}),
+    };
+    if (Array.isArray(extraMetadata?.fileReferences)) {
+      message.fileReferences = extraMetadata.fileReferences as ChatMessage['fileReferences'];
+    }
+    if (firstImage?.source?.data) {
+      message.image = {
+        dataUrl:     `data:${ firstImage.source.media_type };base64,${ firstImage.source.data }`,
+        contentType: firstImage.source.media_type,
+      };
+    }
+    return message;
+  }
+}
+
 export class AgentPersonaService {
   private readonly registry: AgentPersonaRegistry;
   private wsService = getWebSocketClientService();
   private readonly wsUnsub = new Map<string, () => void>();
   private readonly dispatcher = createMessageDispatcher();
+  private localUserMessageFactory?: LocalUserMessageFactory;
   private readonly sendRetryDelays = [250, 750, 1500];
 
   readonly messages:     ProducerAwareChatMessage[] = reactive([]);
@@ -195,6 +237,12 @@ export class AgentPersonaService {
     }
   }
 
+  /** Resolves the factory lazily so prototype-built instances (`Object.create`) work without running the constructor. */
+  private resolveLocalUserMessageFactory(): LocalUserMessageFactory {
+    this.localUserMessageFactory ??= new LocalUserMessageFactory();
+    return this.localUserMessageFactory;
+  }
+
   // Kept old signature for compatibility, but agentId is now ignored (service owns its channel)
   async addUserMessage(_agentId: string, content: string, metadata?: Record<string, unknown>, humanSend?: HumanSendDispatch): Promise<boolean> {
     return this._addUserMessage(content, metadata, humanSend);
@@ -213,23 +261,7 @@ export class AgentPersonaService {
     this.currentActivity.value = 'Thinking';
 
     // Build local message with optional image preview for the chat UI
-    const attachments = extraMetadata?.attachments as any[] | undefined;
-    const firstImage = attachments?.find((a: any) => a?.type === 'image' && a?.source?.data);
-    const localMessage: any = {
-      id:        humanSend ? `user_${ humanSend.sendId }` : `user_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`,
-      channelId: id,
-      threadId:  this.state.threadId,
-      role:      'user',
-      content:   content || (firstImage ? '(image attached)' : '(attached)'),
-      ...(extraMetadata?.voiceIdentity ? { voiceIdentity: extraMetadata.voiceIdentity } : {}),
-    };
-    if (Array.isArray(extraMetadata?.fileReferences)) localMessage.fileReferences = extraMetadata.fileReferences;
-    if (firstImage) {
-      localMessage.image = {
-        dataUrl:     `data:${ firstImage.source.media_type };base64,${ firstImage.source.data }`,
-        contentType: firstImage.source.media_type,
-      };
-    }
+    const localMessage = this.resolveLocalUserMessageFactory().create(id, this.state.threadId, content, extraMetadata, humanSend);
     this.appendOptimisticHumanMessage(localMessage, humanSend);
 
     this.registry.setLoading(id, true);
@@ -245,10 +277,13 @@ export class AgentPersonaService {
 
     if (!delivered) {
       console.warn(`[AgentPersonaService] Message delivery FAILED for channel="${ id }": ${ result.error }`);
+      if (humanSend) this.removeOptimisticHumanMessage(humanSend.sendId);
       this.registry.setLoading(id, false);
       this.graphRunning.value = false;
+      const failedAt = Date.now();
       this.messages.push({
-        id:        `sys_${ Date.now() }_delivery_fail`,
+        id:        `sys_${ failedAt }_delivery_fail`,
+        createdAt: failedAt,
         channelId: id,
         threadId:  this.state.threadId,
         role:      'system',
@@ -277,22 +312,7 @@ export class AgentPersonaService {
     console.log(`[AgentPersonaService] injectMessage() — channel="${ id }", threadId="${ this.state.threadId || '(none)' }"`);
 
     // Optimistic UI — push the user message locally so it appears in chat immediately
-    const attachments = extraMetadata?.attachments as any[] | undefined;
-    const firstImage = attachments?.find((a: any) => a?.type === 'image' && a?.source?.data);
-    const localMessage: any = {
-      id:        humanSend ? `user_${ humanSend.sendId }` : `user_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`,
-      channelId: id,
-      threadId:  this.state.threadId,
-      role:      'user',
-      content:   content || (firstImage ? '(image attached)' : '(attached)'),
-    };
-    if (firstImage) {
-      localMessage.image = {
-        dataUrl:     `data:${ firstImage.source.media_type };base64,${ firstImage.source.data }`,
-        contentType: firstImage.source.media_type,
-      };
-    }
-    if (Array.isArray(extraMetadata?.fileReferences)) localMessage.fileReferences = extraMetadata.fileReferences;
+    const localMessage = this.resolveLocalUserMessageFactory().create(id, this.state.threadId, content, extraMetadata, humanSend);
     this.appendOptimisticHumanMessage(localMessage, humanSend);
 
     // Send inject_message — backend will push to state.messages without calling graph.execute()
@@ -306,8 +326,10 @@ export class AgentPersonaService {
 
     if (!delivered) {
       console.warn(`[AgentPersonaService] Inject delivery FAILED for channel="${ id }": ${ result.error }`);
+      if (humanSend) this.removeOptimisticHumanMessage(humanSend.sendId);
+      const failedAt = Date.now();
       this.messages.push({
-        id: `sys_${ Date.now() }_delivery_fail`, channelId: id, threadId: this.state.threadId,
+        id: `sys_${ failedAt }_delivery_fail`, createdAt: failedAt, channelId: id, threadId: this.state.threadId,
         role: 'system', content: `Sulla couldn't send that message (${ result.error }). Please send it again.`,
       });
       this.markMessagesChanged();
@@ -449,8 +471,10 @@ export class AgentPersonaService {
       console.warn(`[AgentPersonaService] continue_run delivery failed for ${ id }`);
       this.registry.setLoading(id, false);
       this.graphRunning.value = false;
+      const failedAt = Date.now();
       this.messages.push({
-        id:        `sys_${ Date.now() }_delivery_fail`,
+        id:        `sys_${ failedAt }_delivery_fail`,
+        createdAt: failedAt,
         channelId: id,
         role:      'system',
         content:   'Could not resume the agent — the connection appears to be down. Please try again.',
@@ -594,6 +618,7 @@ export class AgentPersonaService {
           enqueuedAtMs: data.enqueuedAtMs,
           status: data.status,
           ...(data.path === 'injected' || data.path === 'queued' || data.path === 'sent_fresh' ? { path: data.path } : {}),
+          ...(typeof data.deliveredLive === 'boolean' ? { deliveredLive: data.deliveredLive } : {}),
         };
         for (const listener of this.humanSendReceiptListeners) listener(receipt);
       }

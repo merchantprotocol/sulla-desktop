@@ -19,7 +19,7 @@ vi.mock('@pkg/agent/app/Providers/AgentJobServiceProvider', () => ({ agentJobPro
 } }));
 vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({ modelRouter: {
   resolve:f.resolve, getEditableState:async() => ({ workerBindings:f.bindings, neverUse:[] }),
-  providerInfo:async() => [{ id:'codex', connected:true, models:[{ id:'listed', efforts:[{ id:'high' }] },{ id:'outside' }] }],
+  providerInfo:async() => [{ id:'codex', connected:true, models:[{ id:'listed', efforts:[{ id:'high' }] },{ id:'outside' },{ id:'gpt-6.3-astra', efforts:[{ id:'low' },{ id:'medium' },{ id:'high' },{ id:'xhigh' },{ id:'max' },{ id:'ultra' }] },{ id:'gpt-6.2-astra' },{ id:'gpt-6.2-sol' },{ id:'gpt-5.6-luna' },{ id:'codex' }] }],
 } }));
 vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService:() => ({ getActiveAccountId:async() => f.account }) }));
 vi.mock('@pkg/backend/providerCliUpdates', () => ({ captureProviderCliSnapshot:async() => undefined }));
@@ -90,6 +90,35 @@ describe('spawn_agent worker mapping identity', () => {
     expect(taskGraphAgentChannel(task, 'mapped-manager')).toBe('sulla-desktop');
   });
 
+  // Story: Jonathon can launch delegated Codex agents on GPT-6.3 Astra so the requested model actually runs
+  // Asked: 2026-12-14 · Source: Sulla chat and ACCEPTANCE A4
+  // Catches: the new model appearing in metadata but being rejected or silently replaced at spawn
+  it('launches an explicit GPT-6.3 Astra override unchanged', async() => {
+    const { worker, launch } = harness();
+    const result = await worker.call({ tasks: [{ prompt: 'synthetic work', model: 'gpt-6.3-astra', effort: 'ultra' }] });
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    const [task] = launch.mock.calls[0][0] as any[];
+    expect(task).toMatchObject({ model: 'gpt-6.3-astra', effort: 'ultra' });
+    expect((worker as any).modelDecisions.get(task)).toMatchObject({ step: 'override', requested: { provider: 'codex', model: 'gpt-6.3-astra', effort: 'ultra' } });
+  });
+
+  // Story: Jonathon keeps older and automatic Codex choices working while GPT-6.3 Astra is added
+  // Asked: 2026-12-14 · Source: Sulla chat and ACCEPTANCE A5
+  // Catches: catalog-policy changes that make a previously usable Codex choice fail at spawn
+  it.each(['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-5.6-luna'])('still launches the existing Codex choice %s', async model => {
+    const { worker, launch } = harness();
+    const result = await worker.call({ tasks: [{ prompt: 'synthetic work', model }] });
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    expect((launch.mock.calls[0][0] as any[])[0].model).toBe(model);
+  });
+
+  it('still launches Auto without forcing a model override', async() => {
+    const { worker, launch } = harness();
+    const result = await worker.call({ tasks: [{ prompt: 'synthetic work' }] });
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    expect((launch.mock.calls[0][0] as any[])[0].model).toBeUndefined();
+  });
+
   it('lets a pending mapping registration coexist with a valid explicit override', async() => {
     const { worker, launch, routeFor } = harness();
     const result = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'pending', model: 'gpt-6-luna' }] });
@@ -98,6 +127,9 @@ describe('spawn_agent worker mapping identity', () => {
     expect(routeFor((launch.mock.calls[0][0] as any[])[0])).toBeUndefined();
   });
 
+  // Story: Jonathon gets a clear failure for an unknown model override instead of an unintended fallback
+  // Asked: 2026-12-14 · Source: Sulla chat and ACCEPTANCE A6
+  // Catches: an unavailable override silently launching a saved/default model
   it.each([
     { provider: 'claude-code' },
     { model: 'unknown-model-id' },

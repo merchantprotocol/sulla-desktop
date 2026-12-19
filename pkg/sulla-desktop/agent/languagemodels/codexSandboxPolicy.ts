@@ -41,3 +41,22 @@ export const CODEX_MEMORY_CONFIG_OVERRIDES = [
   'memories.use_memories=false',
   'memories.dedicated_tools=false',
 ];
+
+/**
+ * Verified config overrides (pinned codex 0.177.4) applied when a turn is
+ * locked down to MCP-only tools (`metadata.mcpOnlyTools === true`). Keeps
+ * `--dangerously-bypass-approvals-and-sandbox` because the isolated non-root
+ * container is the sandbox, while disabling Codex's native shell/exec/image/
+ * browser/computer-use/sleep/web-search tool surfaces.
+ */
+export const CODEX_MCP_ONLY_CONFIG_OVERRIDES: readonly string[] = Object.freeze([
+  'features.shell_tool=false',
+  'features.unified_exec=false',
+  'features.view_image=false',
+  'features.browser_use=false',
+  'features.computer_use=false',
+  'features.in_app_browser=false',
+  'features.image_generation=false',
+  'features.sleep_tool=false',
+  'web_search="disabled"',
+]);

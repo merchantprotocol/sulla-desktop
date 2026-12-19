@@ -6,6 +6,27 @@
 import type { Integration } from '../types';
 
 export const nativePaidAdsIntegrations: Record<string, Integration> = {
+  birch: {
+    id:              'birch',
+    sort:            1,
+    paid:            true,
+    beta:            false,
+    comingSoon:      false,
+    connected:       false,
+    name:            'Birch',
+    description:     'Connect your Birch ad automation workspace to inspect and manage Meta, Google, TikTok, and Snapchat ad campaigns, rules, audiences, and performance reports.',
+    category:        'Paid Ads',
+    icon:            'birch.svg',
+    version:         '1.0.0',
+    lastUpdated:     '2026-12-17',
+    developer:       'Birch',
+    authType:        'oauth',
+    oauth:           true,
+    oauthProviderId: 'birch',
+    oauthScopes:     ['mcp_read', 'mcp_write'],
+    formGuide:       'Sign in with your Birch account in the browser and select the organization to connect. Add an optional label to connect multiple Birch organizations.',
+    properties:      [],
+  },
   google_ads: {
     id:          'google_ads',
     sort:        2,

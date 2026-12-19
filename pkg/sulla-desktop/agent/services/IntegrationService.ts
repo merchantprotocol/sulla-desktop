@@ -799,12 +799,13 @@ export class IntegrationService {
     accountId?: string,
     extraScopes?: string[],
     persist = true,
+    accountLabel?: string,
   ): Promise<import('../integrations/oauth/OAuthProvider').OAuthTokenSet> {
     const { getOAuthService } = await import('./OAuthService');
     const oauthService = getOAuthService();
     return oauthService.startFlow(
       integrationId, providerId, clientId, clientSecret,
-      accountId || DEFAULT_ACCOUNT_ID, extraScopes || [], persist,
+      accountId || DEFAULT_ACCOUNT_ID, extraScopes || [], persist, accountLabel,
     );
   }
 

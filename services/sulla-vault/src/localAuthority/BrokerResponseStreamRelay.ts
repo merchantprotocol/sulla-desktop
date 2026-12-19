@@ -16,6 +16,8 @@ export interface BrokerResponseStreamRelayOptions {
   status: number;
   headers: Record<string, string | string[]>;
   signal: AbortSignal;
+  beforeStart?(): void;
+  beforeChunk?(): void;
   beforeFinish?(): void;
   onStarted(): void;
 }
@@ -23,11 +25,12 @@ export interface BrokerResponseStreamRelayOptions {
 /** Relays every upstream response byte as it arrives, preserving downstream backpressure. */
 export class BrokerResponseStreamRelay {
   async pipe(options: BrokerResponseStreamRelayOptions): Promise<void> {
+    options.beforeStart?.();
     options.onStarted();
     options.sink.start(options.status, options.headers);
     const output = new Writable({
       highWaterMark: 16 * 1024,
-      write: (chunk: Buffer, _encoding, callback) => this.writeChunk(chunk, options.sink, options.signal, callback),
+      write: (chunk: Buffer, _encoding, callback) => this.writeChunk(chunk, options.sink, options.signal, options.beforeChunk, callback),
       final: callback => {
         try {
           options.beforeFinish?.();
@@ -42,10 +45,19 @@ export class BrokerResponseStreamRelay {
     await pipeline(options.response, output, { signal: options.signal });
   }
 
-  private writeChunk(chunk: Buffer, sink: BrokerStreamSink, signal: AbortSignal, done: (error?: Error | null) => void): void {
+  private writeChunk(
+    chunk: Buffer,
+    sink: BrokerStreamSink,
+    signal: AbortSignal,
+    beforeChunk: (() => void) | undefined,
+    done: (error?: Error | null) => void,
+  ): void {
     if (signal.aborted) { done(this.abortError()); return; }
     let accepted: boolean;
-    try { accepted = sink.write(chunk); }
+    try {
+      beforeChunk?.();
+      accepted = sink.write(chunk);
+    }
     catch (error) { done(error instanceof Error ? error : new Error('Client response stream failed')); return; }
     if (accepted) { done(); return; }
 

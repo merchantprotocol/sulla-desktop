@@ -175,4 +175,47 @@ dbDescribe('AgentTaskWaitRepository with real Postgres', () => {
     expect(await schedule({ jobId: job.jobId, taskIndex: 0, wakeAt: new Date(Date.now() + 60_000), reason: 'invalid wait', state: 'scheduled' })).toBe(false);
     expect(await repository.pending(job.jobId, 0)).toBeNull();
   });
+
+  // Story: Scheduled waits and released retries anchor wake_at to PostgreSQL now() via delayMs and expose DB clock metadata through current() vs pending()
+  // Asked: 2026-12-15 · Source: Projects/sulla-desktop/BUG-manager-double-resume.md (live acceptance failures on afec44f564)
+  // Catches: Postgres SQL computing host-skewed wake_at, missing dbNow/remainingMs/claimedRemainingMs, or current() missing claimed rows
+  it('anchors schedule/release via delayMs in PostgreSQL and differentiates current() from pending()', async() => {
+    const job = await registry.createJob([
+      { agentId: 'worker', label: 'skew-safe', prompt: 'wait', status: 'running', threadId: 'skew-safe-thread' },
+    ]);
+    // Pass a deliberately skewed host wakeAt (+1 hour), while delayMs is 30 seconds in DB time.
+    const skewedHostWakeAt = new Date(Date.now() + 3_600_000);
+    const scheduled = await repository.schedule(
+      { jobId: job.jobId, taskIndex: 0, wakeAt: skewedHostWakeAt, reason: 'db-anchored', state: 'scheduled' },
+      { delayMs: 30_000 },
+    );
+
+    expect(scheduled.dbNow).toBeInstanceOf(Date);
+    expect(scheduled.remainingMs).toBeGreaterThanOrEqual(25_000);
+    expect(scheduled.remainingMs).toBeLessThanOrEqual(31_000);
+    expect(scheduled.wakeAt.getTime() - scheduled.dbNow!.getTime()).toBeGreaterThanOrEqual(25_000);
+    expect(scheduled.wakeAt.getTime() - scheduled.dbNow!.getTime()).toBeLessThanOrEqual(31_000);
+    expect(scheduled.claimedRemainingMs).toBeUndefined();
+
+    // Advance DB deadline to due, claim, and verify current() sees claimed + claimedRemainingMs while pending() returns null.
+    await database.query(`UPDATE agent_task_waits SET wake_at=now() - interval '1 second' WHERE job_id=$1 AND task_index=0`, [job.jobId]);
+    const claimed = await repository.claim(job.jobId, 0, scheduled.waitId);
+    expect(claimed).not.toBeNull();
+    expect(claimed!.state).toBe('claimed');
+    expect(claimed!.dbNow).toBeInstanceOf(Date);
+    expect(claimed!.claimedRemainingMs).toBeGreaterThan(0);
+
+    const active = await repository.current(job.jobId, 0);
+    expect(active).toMatchObject({ waitId: scheduled.waitId, state: 'claimed' });
+    expect(active?.claimedRemainingMs).toBeGreaterThan(0);
+    expect(await repository.pending(job.jobId, 0)).toBeNull();
+
+    // release() with delayMs anchors retry wake_at to PostgreSQL now() rather than a skewed host retryAt.
+    const released = await repository.release(job.jobId, 0, skewedHostWakeAt, claimed!.claimedUntil!, scheduled.waitId, 15_000);
+    expect(released).not.toBeNull();
+    expect(released!.state).toBe('scheduled');
+    expect(released!.remainingMs).toBeGreaterThanOrEqual(10_000);
+    expect(released!.remainingMs).toBeLessThanOrEqual(16_000);
+    expect(await repository.cancel(job.jobId, 0, scheduled.waitId)).toBe(true);
+  });
 });

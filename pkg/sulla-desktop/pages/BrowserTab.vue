@@ -262,10 +262,13 @@
           :is-active="chatIsActive"
           :initial-agent-id="agentChat?.agentId"
           :handoff-agent-id="initialAgentId || undefined"
+          :initial-prompt="initialPrompt || undefined"
+          :initial-prompt-mode="initialPromptMode"
           :agent-tab-contract-id="agentChat?.contractId"
           :agent-tab-thread-id="agentChat?.threadId"
           @navigate-url="onNavigateUrl"
           @handoff-agent-consumed="updateTab(props.tabId, { initialAgentId: undefined })"
+          @initial-prompt-consumed="updateTab(props.tabId, { initialPrompt: undefined, initialPromptMode: undefined })"
         />
         <div v-else class="h-full w-full" aria-hidden="true" />
       </div>
@@ -506,6 +509,8 @@ const tabMode = computed<BrowserTabMode>(() => getTab(props.tabId)?.mode || 'wel
 const tabContent = computed(() => getTab(props.tabId)?.content || '');
 const agentChat = computed(() => getTab(props.tabId)?.agentChat);
 const initialAgentId = computed(() => getTab(props.tabId)?.initialAgentId || '');
+const initialPrompt = computed(() => getTab(props.tabId)?.initialPrompt || '');
+const initialPromptMode = computed(() => getTab(props.tabId)?.initialPromptMode);
 const chatPageContainer = ref<HTMLElement | null>(null);
 const internalTabVisible = ref(true);
 const documentVisible = ref(typeof document === 'undefined' || !document.hidden);

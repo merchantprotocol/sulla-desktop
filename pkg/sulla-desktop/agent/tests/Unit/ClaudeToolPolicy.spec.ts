@@ -44,4 +44,35 @@ describe('delegated Claude native-tool policy', () => {
     expect(denied).toEqual(expect.arrayContaining(SUPPORT_NATIVE_TOOL_DENYLIST.split(' ')));
     expect(denied).toContain('Bash');
   });
+
+  // Story: Domain memory writers and all subconscious agents lose Claude native actor tools (no Bash/Read/Write/Edit bypass)
+  // Asked: 2026-12-17 · Source: PR #4105 / 9dcc5f4e3 (Epic B: align domain memory writers with standard subconscious agents, Jonathon; supersedes PR #4057 Bash exception)
+  // Catches: any subconscious caller (including domain memory writers or legacy domainMemoryWriter metadata) regaining host shell or file-editing tools
+  it('denies native actor tools to all subconscious callers including domain memory writers', () => {
+    const callers: Record<string, unknown>[] = [
+      { modelSlot: 'subconscious' },
+      { modelSlot: 'subconscious', isSubAgent: true },
+      { modelSlot: 'subconscious', isSubAgent: true, mcpOnlyTools: true },
+      { modelSlot: 'subconscious', isSubAgent: true, domainMemoryWriter: true },
+      { modelSlot: 'subconscious', isSubAgent: true, domainMemoryWriter: false },
+      { modelSlot: 'subconscious', isSubAgent: true, domainMemoryWriter: 'true' },
+      { modelSlot: 'subconscious', isSubAgent: true, domainMemoryWriter: 1 },
+    ];
+    for (const metadata of callers) {
+      const denied = policy.disallowedToolsFor(metadata).split(' ');
+      expect(denied).toEqual(expect.arrayContaining(BASE_DISALLOWED_TOOLS.split(' ')));
+      expect(denied).toEqual(expect.arrayContaining(SUBCONSCIOUS_NATIVE_TOOL_DENYLIST.split(' ')));
+      for (const tool of ['Bash', 'Read', 'Write', 'Edit']) expect(denied).toContain(tool);
+    }
+  });
+
+  // Story: MCP-only locked-down turns lose all native CLI/shell/file/web tools regardless of model slot
+  // Asked: 2026-12-17 · Source: PR #4105 / 9dcc5f4e3 (Story B2 #4116 MCP-only lockdown, Jonathon)
+  // Catches: an mcpOnlyTools turn on a non-subconscious slot slipping through with Bash/Read/Write access
+  it('denies native actor tools whenever mcpOnlyTools is true', () => {
+    const denied = policy.disallowedToolsFor({ modelSlot: 'primary', isSubAgent: true, mcpOnlyTools: true }).split(' ');
+    expect(denied).toEqual(expect.arrayContaining(BASE_DISALLOWED_TOOLS.split(' ')));
+    expect(denied).toEqual(expect.arrayContaining(SUBCONSCIOUS_NATIVE_TOOL_DENYLIST.split(' ')));
+    for (const tool of ['Bash', 'Read', 'Write', 'Edit']) expect(denied).toContain(tool);
+  });
 });

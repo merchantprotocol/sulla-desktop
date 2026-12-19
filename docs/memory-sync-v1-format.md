@@ -1,5 +1,7 @@
 # Memory sync v1 plaintext and cryptographic format
 
+> **Status: Retired in Desktop** — `MemorySyncV1` has been removed from Sulla Desktop. This document is kept for reference because `services/sulla-vault` retains the `SVmemkey001` key-wrap primitive documented below.
+
 Memory sync is end-to-end encrypted. Sulla Cloud stores only opaque record envelopes, tombstones, generations, and a MAC'd head. It never receives the memory key or plaintext.
 
 ## Keys and envelopes

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import path from 'node:path';
+
 import { ipcMain as liveIpcMain, app, BrowserWindow, dialog, protocol, shell, webContents, type MessageBoxOptions, type OpenDialogOptions, type SaveDialogOptions, type WebContents } from 'electron';
 
 import { getIpcMainProxy } from './ipcMain';
@@ -20,6 +22,13 @@ import { getSullaFilesMountManager } from './sullaFilesMountManager';
 import { getSullaFileProvider } from './sullaFileProvider';
 import { FilesSyncV1 } from './cloud/filesSyncV1';
 import { createUseCaseSuggestionIpcRegistrar } from './useCaseSuggestionIpc';
+import {
+  FilesAppGrantStore,
+  FilesAppSessionRegistry,
+  getFilesAppTeardownBus,
+} from './filesApp';
+import { FilesAppBridgeService } from './filesApp/FilesAppBridgeService';
+import { FilesAppIpcHandlers } from './filesApp/FilesAppIpcHandlers';
 
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
@@ -61,6 +70,7 @@ export class SullaFilesIpcElectronRuntime {
   provider():SullaFilesIpcProvider {
     const logger = Logging.background;
     const ipcMain = getIpcMainProxy(logger);
+    const filesAppSessions = new FilesAppSessionRegistry();
 
     return new SullaFilesIpcProvider({
       ipc:        { handle: (channel, listener) => ipcMain.handle(channel as any, listener as any) },
@@ -77,6 +87,29 @@ export class SullaFilesIpcElectronRuntime {
         (channel, handler) => ipcMain.handle(channel, handler),
         watcher as Parameters<typeof createUseCaseSuggestionIpcRegistrar>[2],
       ).register(),
+      filesAppSessionLookup: filesAppSessions,
+      registerFilesApp: ({ api, previewTokens, rawIpc, desktop }) => {
+        const grantStore = new FilesAppGrantStore(path.join(desktop.userDataPath(), 'files-app-grants.json'));
+        const bridge = new FilesAppBridgeService({
+          api,
+          previewTokens,
+          grantStore,
+          sessions: filesAppSessions,
+        });
+        const handlers = new FilesAppIpcHandlers(bridge);
+
+        handlers.register(rawIpc);
+
+        const unsubscribeTeardown = getFilesAppTeardownBus().subscribe((reason) => {
+          bridge.teardownAll(reason);
+        });
+
+        desktop.onceWillQuit(() => {
+          unsubscribeTeardown();
+          handlers.dispose();
+          bridge.dispose();
+        });
+      },
     });
   }
 }

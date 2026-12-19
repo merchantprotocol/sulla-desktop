@@ -4,13 +4,19 @@
 
 import { randomUUID } from 'node:crypto';
 
-export interface FilesPreviewBinding { collectionId:string; rootFolder:string; rootDocument:string; expiresAt:number }
+export interface FilesPreviewBinding { collectionId:string; rootFolder:string; rootDocument:string; expiresAt:number; filesApp?:boolean }
 export class FilesPreviewTokenRegistry {
   private readonly bindings = new Map<string, FilesPreviewBinding>();
   constructor(private readonly now:() => number = () => Date.now(), private readonly ttlMs = 60 * 60_000) {}
-  issue(collectionId:string, rootFolder:string, rootDocument:string):string {
+  issue(collectionId:string, rootFolder:string, rootDocument:string, filesApp?:boolean):string {
     const token = randomUUID();
-    this.bindings.set(token, { collectionId, rootFolder, rootDocument, expiresAt:this.now() + this.ttlMs });
+    this.bindings.set(token, {
+      collectionId,
+      rootFolder,
+      rootDocument,
+      expiresAt: this.now() + this.ttlMs,
+      ...(filesApp ? { filesApp: true } : {}),
+    });
     return token;
   }
   resolve(token:string):FilesPreviewBinding | undefined {

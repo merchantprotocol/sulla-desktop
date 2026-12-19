@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
@@ -40,10 +41,16 @@ export class VmStorageRetentionStateStore {
     }
   }
 
-  async write(state: VmStorageRetentionState): Promise<void> {
-    const temp = `${ this.filePath }.${ process.pid }.tmp`;
+  async write(state: VmStorageRetentionState, shouldCommit: () => boolean = () => true): Promise<void> {
+    const temp = `${ this.filePath }.${ process.pid }.${ randomUUID() }.tmp`;
     await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    await fs.writeFile(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
-    await fs.rename(temp, this.filePath);
+    try {
+      await fs.writeFile(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
+      // Check immediately before dispatching rename so a superseded generation cannot publish stale memento state.
+      if (!shouldCommit()) return;
+      await fs.rename(temp, this.filePath);
+    } finally {
+      await fs.rm(temp, { force: true }).catch(() => undefined);
+    }
   }
 }

@@ -18,6 +18,7 @@ import { ProviderSessionStore } from '../../../languagemodels/providerSessionSto
 import {
   AgentProviderWorkspaceLayoutPolicy,
   AgentProviderWorkspaceResolver,
+  ContainerProviderSessionReset,
   GuestProviderWorkspaceMarkerStore,
   ProviderWorkspaceSessionDetector,
   type ProviderWorkspaceLayoutMarkerStore,
@@ -360,5 +361,52 @@ describe('stable agent provider workspace aliases', () => {
       .toThrow('identity hash is invalid');
     expect(() => resolver.resolve('agent', '/mnt/worktrees')).toThrow('private guest workspace root');
     expect(() => resolver.resolve('agent', `${ GUEST_CONVERSATIONS_ROOT }/../shared`)).toThrow('private guest workspace root');
+  });
+});
+
+describe('container-local provider session reset', () => {
+  it('drops every Codex model id and the container Antigravity id for the thread, keeping other threads and Claude', async() => {
+    // risk: availability — a fresh container's empty ~/.codex makes `exec resume <id>` fail in a way recovery may not catch
+    const privateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-session-reset-'));
+    const deleted: string[] = [];
+    const cache = { get: async() => null, set: async() => undefined, del: async(key: string) => { deleted.push(key) } };
+    const store = new ProviderSessionStore({ filePath: path.join(privateRoot, 'provider-sessions.json'), cache });
+    try {
+      await store.set('codex_session:thread-9@gpt-5.6-luna', 'luna-rollout');
+      await store.set('codex_session:thread-9@gpt-6.2-sol', 'sol-rollout');
+      await store.set('codex_session:thread-90@gpt-5.6-luna', 'other-thread');
+      await store.set('antigravity_session:container:hashed-thread-9', 'agy-conversation');
+      await store.set('claude_code_session:thread-9', 'claude-session');
+
+      const reset = new ContainerProviderSessionReset(store, async id => `hashed-${ id }`);
+      const removed = await reset.reset('thread-9', 'codex');
+
+      expect(await store.get('codex_session:thread-9@gpt-5.6-luna')).toBeUndefined();
+      expect(await store.get('codex_session:thread-9@gpt-6.2-sol')).toBeUndefined();
+      expect(await store.get('antigravity_session:container:hashed-thread-9')).toBeUndefined();
+      expect(await store.get('codex_session:thread-90@gpt-5.6-luna')).toBe('other-thread');
+      expect(await store.get('claude_code_session:thread-9')).toBe('claude-session');
+      expect(removed).toEqual(expect.arrayContaining([
+        'codex_session:thread-9@gpt-5.6-luna', 'codex_session:thread-9@gpt-6.2-sol', 'antigravity_session:container:hashed-thread-9',
+      ]));
+      // Cached copies go too, so a Redis hit cannot resurrect the dropped ids.
+      expect(deleted).toEqual(expect.arrayContaining(['codex_session:thread-9@gpt-6.2-sol', 'antigravity_session:container:hashed-thread-9']));
+    } finally {
+      fs.rmSync(privateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('still drops Codex ids when the Antigravity key cannot be derived, and ignores an empty thread id', async() => {
+    // risk: availability — one provider's profile failure must not leave another provider's stale id in place
+    const store = { delete: vi.fn(async(_key: string) => {}), deleteByPrefix: vi.fn(async(_prefix: string) => ['codex_session:thread-1@gpt-5.6-luna']) };
+    const reset = new ContainerProviderSessionReset(store, async() => { throw new Error('profile unavailable') });
+
+    await expect(reset.reset('thread-1')).resolves.toContain('codex_session:thread-1@gpt-5.6-luna');
+    expect(store.deleteByPrefix).toHaveBeenCalledExactlyOnceWith('codex_session:thread-1@');
+    expect(store.delete.mock.calls.map(call => call[0]).some(key => key.startsWith('antigravity_session:'))).toBe(false);
+
+    store.deleteByPrefix.mockClear();
+    await expect(reset.reset('')).resolves.toEqual([]);
+    expect(store.deleteByPrefix).not.toHaveBeenCalled();
   });
 });

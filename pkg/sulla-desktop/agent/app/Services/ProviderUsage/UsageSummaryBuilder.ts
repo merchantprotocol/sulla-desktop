@@ -31,9 +31,11 @@ export class UsageSummaryBuilder extends Service {
 
   async build(hours = 24, profileId = 'default', providerFilter?: string): Promise<UsageSummary> {
     const safeHours = Number.isFinite(hours) && hours > 0 ? Math.min(hours, 24 * 31) : 24;
-    const since = new Date(this.now().getTime() - safeHours * 60 * 60 * 1000);
+    const now = this.now();
+    const since = new Date(now.getTime() - safeHours * 60 * 60 * 1000);
+    const normalizedFilter = providerFilter ? this.meterable.canonicalProviderId(providerFilter) : undefined;
     const definitions = Object.values(this.providers).filter(
-      (provider) => !providerFilter || provider.id === providerFilter,
+      (provider) => !normalizedFilter || provider.id === normalizedFilter,
     );
     const meterableRows = await this.repository.meterableRecords(profileId, since).catch(() => []);
     const records = (
@@ -46,11 +48,14 @@ export class UsageSummaryBuilder extends Service {
         ),
       )
     ).flat();
-    if (!providerFilter) {
+    if (!normalizedFilter) {
       this.appendUnregisteredMeterableRecords(records, meterableRows);
+    } else if (definitions.length === 0) {
+      this.appendUnregisteredMeterableRecords(records, meterableRows, normalizedFilter);
     }
+    const generatedAt = now.toISOString();
     return {
-      generatedAt: this.now().toISOString(),
+      generatedAt,
       windowHours: safeHours,
       profileId,
       totals: this.aggregator.aggregate(records),
@@ -58,12 +63,14 @@ export class UsageSummaryBuilder extends Service {
       models: this.aggregator.models(records),
       daily: this.aggregator.daily(records, since),
       limits: await this.limits(definitions),
+      pricing: this.aggregator.pricingCoverage(records, generatedAt),
     };
   }
 
   private appendUnregisteredMeterableRecords(
     records: NormalizedUsageRecord[],
     meterableRows: MeterableUsageRow[],
+    onlyProviderId?: string,
   ): void {
     const registeredMeterableIds = new Set(
       Object.values(this.providers).flatMap((provider) =>
@@ -78,6 +85,9 @@ export class UsageSummaryBuilder extends Service {
     for (const row of meterableRows) {
       const id = this.meterable.providerId(row);
       if (!id || registeredMeterableIds.has(id) || dedicatedSourceIds.has(id)) {
+        continue;
+      }
+      if (onlyProviderId && id !== onlyProviderId) {
         continue;
       }
       records.push(

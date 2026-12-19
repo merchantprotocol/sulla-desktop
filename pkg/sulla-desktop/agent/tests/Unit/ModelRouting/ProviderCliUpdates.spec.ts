@@ -9,7 +9,9 @@ import {
 } from '@pkg/backend/providerCliUpdates';
 import { assertConfirmedCliUpdate, withConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), run: vi.fn(), cliStatus: vi.fn() }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), run: vi.fn(), cliStatus: vi.fn(), fenceRun: vi.fn() }));
+// The install joins the provider CLI cache lease fence; here it is a pass-through spy (no database).
+vi.mock('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime', () => ({ providerCliCacheRuntime: { fence: { run: mocks.fenceRun } } }));
 vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: mocks.get, set: mocks.set } }));
 vi.mock('@pkg/agent/tools/util/CommandRunner', () => ({ runCommand: mocks.run }));
 vi.mock('@pkg/agent/services/GuestRuntimeTransport', () => ({ getGuestRuntimeIdentity: () => ({ uid: 10001, gid: 10001 }) }));
@@ -29,6 +31,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.get.mockResolvedValue({});
   mocks.set.mockResolvedValue(undefined);
+  mocks.fenceRun.mockImplementation(async(operation: () => Promise<unknown>) => await operation());
   mocks.run.mockImplementation((_command: string, args: string[] = []) => {
     const selectedMount = args.find(argument => argument.includes('/opt/sulla-provider-clis/'));
     const version = selectedMount?.match(/\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?):\/opt/)?.[1];
@@ -122,6 +125,20 @@ describe('provider CLI inventory and confirmed versioned updates', () => {
     expect(options).toMatchObject({ runInGuest: true, timeoutMs: 240_000 });
     expect(mocks.set).toHaveBeenCalledWith('approvedProviderCliVersions', { codex: '0.162.1', 'claude-code': '2.2.0' }, 'json');
     expect(() => assertConfirmedCliUpdate()).toThrow();
+  });
+
+  // risk: data loss — a prune running between install and selection publish could delete the new CLI.
+  it('installs and publishes the new selection while holding the CLI cache lease', async() => {
+    let inFence = false;
+    const publishedInFence: boolean[] = [];
+    mocks.fenceRun.mockImplementation(async(operation: () => Promise<unknown>) => {
+      inFence = true;
+      try { return await operation() } finally { inFence = false }
+    });
+    mocks.set.mockImplementation(async() => { publishedInFence.push(inFence) });
+    await withConfirmedCliUpdate(() => installConfirmedProviderCli('claude-code', '2.2.0'));
+    expect(mocks.fenceRun).toHaveBeenCalledTimes(1);
+    expect(publishedInFence).toEqual([true]);
   });
 
   it('does not change the selected version when worker-UID smoke or saved settings validation fails', async() => {

@@ -9,10 +9,21 @@ import { PassThrough } from 'node:stream';
 
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
+vi.mock('electron', () => {
+  const electron = { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} };
+  return { ...electron, default: electron };
+});
+
+// CLI start admission (#3854) is covered by WakeAdmission specs; these turns run on an awake host.
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
+  readiness: () => ({ ready: true }),
+  onHumanWakeEvidence: () => undefined,
+  admitStart: (_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
+}) }));
 
 import { ClaudeAssistantMessageStream, ClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
 import { BaseNode } from '../../../nodes/BaseNode';
+import { OverheardTurnPolicy } from '../../../utils/OverheardTurnPolicy';
 import type { CliTranscriptLogger } from '../../../languagemodels/CliTranscriptRecorder';
 import type { ConversationEvent } from '../../../services/SullaLogger';
 import {
@@ -73,7 +84,6 @@ async function replayCapturedFixture(
   throughChatStream = false,
 ): Promise<{ tokens: string[]; text: string; records: FixtureTranscriptLogger['records'] }> {
   const fixture = readFileSync(new URL(`./fixtures/${ filename }`, import.meta.url), 'utf8').trim().split('\n');
-  const process = new FixtureCliProcess(fixture);
   const transcriptLogger = new FixtureTranscriptLogger();
   const configRef = 'synthetic-claude-fixture';
   const transport: ProviderExecutionTransport = {
@@ -96,7 +106,9 @@ async function replayCapturedFixture(
         },
       },
     }),
-    spawn: () => process as unknown as ReturnType<ProviderExecutionTransport['spawn']>,
+    // Construct the process when spawn() is called so its 'spawn' microtask fires
+    // after ModelCliStartAdmission attaches process.once('spawn', ...).
+    spawn: () => new FixtureCliProcess(fixture) as unknown as ReturnType<ProviderExecutionTransport['spawn']>,
     terminate: () => {},
   };
   const service = new ClaudeCodeService(undefined, undefined, undefined, undefined, undefined, transcriptLogger) as any;
@@ -130,6 +142,7 @@ async function replayCapturedFixture(
 function savedAssistantHistory(text: string): string[] {
   const node = Object.create(BaseNode.prototype) as any;
   node.id = 'synthetic-node';
+  node.overheardPolicy = new OverheardTurnPolicy();
   const state = { metadata: { threadId: 'synthetic-thread' }, messages: [] as { role: string; content: string }[] };
   node.appendResponse(state, text);
   return state.messages.filter(message => message.role === 'assistant').map(message => message.content);
@@ -269,5 +282,49 @@ describe('ClaudeCodeService assistant message stream reconciliation', () => {
 
     expect(tokens.join('')).toBe('Before\n\nAfter');
     expect(text).toBe('Before\n\nAfter');
+  });
+});
+
+
+describe('Claude Code 2.1.347 launch contract', () => {
+  // Story: Jonathon can still launch Claude Code after its CLI is upgraded
+  // Asked: 2026-12-14 · Source: Sulla chat and ACCEPTANCE A7
+  // Catches: Sulla emitting an obsolete or incomplete streaming argv that the upgraded CLI rejects
+  it('builds the supported non-interactive stream-json argument contract', () => {
+    const service = new ClaudeCodeService() as any;
+    const command = service.buildProviderCommand({
+      existingSession: 'synthetic-session',
+      mcpConfigPath: '/synthetic/mcp.json',
+      disallowedTools: 'AskUserQuestion,TaskCreate',
+      scopedSupport: false,
+      systemPromptPath: '/synthetic/system.md',
+    });
+    expect(command.executable).toBe('claude');
+    expect(command.env).toMatchObject({ CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1' });
+    expect(command.args).toEqual([
+      '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--dangerously-skip-permissions', '--disallowedTools', 'AskUserQuestion,TaskCreate',
+      '--input-format', 'stream-json', '--replay-user-messages',
+      '--settings', expect.any(String), '--resume', 'synthetic-session',
+      '--mcp-config', '/synthetic/mcp.json', '--append-system-prompt-file', '/synthetic/system.md',
+    ]);
+  });
+});
+
+describe('Claude Code launch inside the Sulla VM', () => {
+  // Story: Claude Code launched in the Sulla VM (which runs as root) is marked as sandboxed, so it accepts
+  //        --dangerously-skip-permissions instead of exiting 1 — the memory writers' Claude calls depend on this
+  // Asked: 2026-12-16 · Source: Jonathon via coding-manager brief for PR #4043 ("memory writers must succeed")
+  // Catches: the guest launch command missing IS_SANDBOX=1, so every VM Claude run dies with "cannot be used with root/sudo"
+  it('sets IS_SANDBOX=1 in the guest launch command but not the container argv', () => {
+    const service = new ClaudeCodeService() as any;
+    const guest: string = service.buildSpawnArgs({
+      oauthToken: 'synthetic-token', apiKey: '', mcpConfigPath: null, disallowedTools: '', scopedSupport: false, pidFile: '/tmp/synthetic.pid',
+    }).join(' ');
+    expect(guest).toMatch(/(^|\s)IS_SANDBOX=1(\s|$)/);
+    expect(guest).toContain('--dangerously-skip-permissions');
+
+    const container = service.buildProviderCommand({ mcpConfigPath: null, disallowedTools: '', scopedSupport: false });
+    expect(JSON.stringify([container.args, container.env])).not.toContain('IS_SANDBOX');
   });
 });

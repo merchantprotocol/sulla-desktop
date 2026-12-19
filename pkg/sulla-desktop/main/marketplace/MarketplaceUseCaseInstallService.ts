@@ -244,7 +244,7 @@ export class MarketplaceUseCaseInstallService {
     return results;
   }
 
-  /** Trashes only stale files still owned by this Marketplace install; Files keeps their old versions in history. */
+  /** Trashes stale files still owned by this Marketplace install, plus any Python bytecode; Files keeps their old versions in history. */
   private async removeStalePublishedFiles(
     kind: MarketplaceKind,
     slug: string,
@@ -256,7 +256,14 @@ export class MarketplaceUseCaseInstallService {
   ): Promise<string[]> {
     const retainedPaths: string[] = [];
     for (const row of existing.values()) {
-      if (!row.path || !row.path.startsWith(`${ folderPath }/`) || incoming.has(row.path) || !row.published_version_id || row.deleted_at != null) continue;
+      if (!row.path || !row.path.startsWith(`${ folderPath }/`) || incoming.has(row.path) || row.deleted_at != null) continue;
+
+      // Compiled Python bytecode is never user content and is never bundled, so it is trashed whatever its owner.
+      if (MarketplaceBundleFilePolicy.isGeneratedCacheFile(row.path.slice(folderPath.length + 1))) {
+        await this.trash(row, authorityId);
+        continue;
+      }
+      if (!row.published_version_id) continue;
 
       // Preserve a newer local draft unless the caller explicitly chose to overwrite this Use Case.
       const currentVersionId = row.current_version_id ?? row.published_version_id;
@@ -271,17 +278,22 @@ export class MarketplaceUseCaseInstallService {
         retainedPaths.push(row.path);
         continue;
       }
-      if (await this.files.currentAuthorityId() !== authorityId) {
-        throw new Error('Files account changed during Marketplace install; switch back to the original account before retrying.');
-      }
-      const response = await this.files.request(
-        `/v1/files/${ encodeURIComponent(row.id) }`,
-        { method: 'DELETE' },
-        this.agentAuthority(),
-      );
-      if (!response.ok) throw await this.failure(response, `Files could not remove obsolete Marketplace file ${ row.path }`);
+      await this.trash(row, authorityId);
     }
     return retainedPaths.sort((left, right) => left.localeCompare(right));
+  }
+
+  /** Soft-deletes through Files so Trash and Files history keep every version. */
+  private async trash(row: FilesRow, authorityId: string): Promise<void> {
+    if (await this.files.currentAuthorityId() !== authorityId) {
+      throw new Error('Files account changed during Marketplace install; switch back to the original account before retrying.');
+    }
+    const response = await this.files.request(
+      `/v1/files/${ encodeURIComponent(row.id) }`,
+      { method: 'DELETE' },
+      this.agentAuthority(),
+    );
+    if (!response.ok) throw await this.failure(response, `Files could not remove obsolete Marketplace file ${ row.path }`);
   }
 
   private async publish(write: UseCaseWriteResult, message: string, authorityId: string): Promise<void> {

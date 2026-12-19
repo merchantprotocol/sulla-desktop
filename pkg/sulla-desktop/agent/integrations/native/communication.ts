@@ -296,19 +296,155 @@ export const nativeSlackIntegration: Record<string, Integration> = {
     developer:   'Microsoft',
   },
   twilio: {
-    id:          'twilio',
-    sort:        7,
-    paid:        true,
-    beta:        false,
-    comingSoon:  false,
-    connected:   false,
-    name:        'Twilio',
-    description: 'Send SMS, make voice calls, and manage communication workflows via the Twilio API.',
-    category:    'Communication',
-    icon:        'twilio.svg',
-    version:     '1.0.0',
-    lastUpdated: '2026-02-28',
-    developer:   'Twilio',
+    id:                'twilio',
+    sort:              7,
+    paid:              true,
+    beta:              false,
+    comingSoon:        false,
+    connected:         false,
+    name:              'Twilio',
+    description:       'Send SMS and MMS messages, place and manage voice calls, inspect recordings, and configure phone numbers across one or more Twilio accounts via the Twilio REST API.',
+    category:          'Communication',
+    icon:              'twilio.svg',
+    version:           '1.0.0',
+    lastUpdated:       '2026-12-17 00:00:00',
+    developer:         'Twilio',
+    authType:          'credentials',
+    formGuide:         'Find your Account SID on the Twilio Console dashboard, then enter a Standard API Key SID + Secret (recommended) or your Auth Token.',
+    installationGuide: {
+      title:       'Twilio Account Setup Guide',
+      description: 'Connect a Twilio account using a Standard API Key (recommended) or Auth Token (2-3 minutes)',
+      steps:       [
+        {
+          title:   'Find Your Account SID',
+          content: `1. Sign in to https://console.twilio.com
+2. Open the main dashboard for the account or subaccount you want to connect
+3. Copy the "Account SID" (34 characters, starts with AC)`,
+        },
+        {
+          title:   'Create a Standard API Key (Recommended)',
+          content: `1. In Twilio Console, open Account → API keys & tokens
+2. Click "Create API key"
+3. Choose Region "United States (US1)" and Key type "Standard" (or "Main" to manage subaccounts)
+4. Copy both the API Key SID (starts with SK) and API Key Secret (shown only once)
+5. Alternatively, leave API Key fields blank and supply your account Auth Token instead`,
+        },
+        {
+          title:   'Set a Default From Number (Optional)',
+          content: `1. Go to Phone Numbers → Manage → Active numbers
+2. Copy the phone number in E.164 format (e.g. +15551234567)
+3. Enter it as your Default From Number so calls and SMS/MMS have a default sender`,
+        },
+        {
+          title:   'Manage Multiple Accounts',
+          content: `1. Use a clear Account Label (such as "production" or "main") for each Twilio account
+2. Switch the default account at any time from the "Your accounts" section
+3. When updating an existing account, leave API Key Secret and Auth Token blank to keep saved secrets`,
+        },
+      ],
+      importantNotes: [
+        'Standard API Keys are recommended over the account Auth Token because they take precedence and can be rotated or revoked independently',
+        'API Key Secret and Auth Token are stored masked in Sulla Vault and are hidden from agents under autofill and metadata access',
+        'Leave API Key Secret and Auth Token blank when updating an existing account to preserve the currently stored secrets',
+      ],
+    },
+    guideLinks: [
+      {
+        title:       'Twilio Console',
+        description: 'Manage your Twilio accounts, phone numbers, API keys, and logs',
+        url:         'https://console.twilio.com',
+      },
+      {
+        title:       'Twilio API Keys Documentation',
+        description: 'Learn how to create and manage Standard API Keys for Twilio REST API authentication',
+        url:         'https://www.twilio.com/docs/iam/api-keys',
+      },
+    ],
+    features: [
+      {
+        title:       'SMS & MMS Messaging',
+        description: 'Send, search, and inspect SMS and MMS messages across your Twilio phone numbers',
+      },
+      {
+        title:       'Programmable Voice',
+        description: 'Place outbound calls, review call logs, and retrieve call recordings via the Twilio API',
+      },
+      {
+        title:       'Phone Number Management',
+        description: 'Inspect active Twilio numbers and configure a default E.164 sender per account',
+      },
+      {
+        title:       'Multi-Account Vault Security',
+        description: 'Connect multiple Twilio accounts with masked secrets and per-account active selection',
+      },
+    ],
+    properties: [
+      {
+        key:         'account_sid',
+        title:       'Account SID',
+        hint:        '34-character Twilio Account SID from the Console dashboard (starts with AC).',
+        type:        'text',
+        required:    true,
+        placeholder: 'ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        validation:  {
+          pattern: '^AC[0-9a-fA-F]{32}$',
+        },
+      },
+      {
+        key:         'api_key_sid',
+        title:       'API Key SID',
+        hint:        'Recommended. Standard API Key SID (starts with SK); takes precedence over Auth Token when paired with API Key Secret.',
+        type:        'text',
+        required:    false,
+        placeholder: 'SKxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+        validation:  {
+          pattern: '^SK[0-9a-fA-F]{32}$',
+        },
+      },
+      {
+        key:         'api_key_secret',
+        title:       'API Key Secret',
+        hint:        'Masked secret paired with API Key SID. Leave blank when updating an existing account to keep the saved secret.',
+        type:        'password',
+        required:    false,
+        placeholder: '',
+      },
+      {
+        key:         'auth_token',
+        title:       'Auth Token',
+        hint:        'Optional fallback if not using an API Key. Masked secret; leave blank when updating an existing account to keep the saved token.',
+        type:        'password',
+        required:    false,
+        placeholder: '',
+      },
+      {
+        key:         'default_from_number',
+        title:       'Default From Number',
+        hint:        'Default E.164 Twilio phone number for outbound calls and SMS/MMS (e.g. +15551234567).',
+        type:        'text',
+        required:    false,
+        placeholder: '+15551234567',
+        validation:  {
+          pattern: '^\\+[1-9][0-9]{6,14}$',
+        },
+      },
+      {
+        key:         'friendly_name',
+        title:       'Friendly Name',
+        hint:        'Optional friendly display name for this Twilio account or subaccount.',
+        type:        'text',
+        required:    false,
+        placeholder: 'Production',
+      },
+      {
+        key:         'region',
+        title:       'Region',
+        hint:        'Twilio API region (defaults to us1; only us1 is supported in v1).',
+        type:        'text',
+        required:    false,
+        placeholder: 'us1',
+      },
+    ],
   },
   whatsapp: {
     id:          'whatsapp',

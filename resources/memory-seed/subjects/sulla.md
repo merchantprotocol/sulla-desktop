@@ -7,11 +7,11 @@ aliases: [Sulla Desktop, agent harness, environment, platform]
 ---
 
 ## Overview
-Sulla Desktop is an Electron application and agent harness. Its host process runs the UI and service orchestration. Worker agents do everyday work in their own containers; the Sulla VM and Mac host stay available when a task needs those locations. `/mnt/sulla-files` exposes the human's managed Files. The `sulla` CLI reaches built-in tools, integrations, and MCP servers. Subject memory recalls relevant rules, facts, skills, and history before a turn. Agents handle delegated work, workflows automate recurring work, and Files holds durable deliverables and project state. Related pages are `sulla-desktop`, `sulla-vm`, `sulla-files`, `sulla-memory`, `sulla-identity`, `sulla-projects`, and the tool, agent, workflow, function, and Use Case subjects.
+Sulla Desktop is an Electron application and agent harness. Its host process runs the UI and service orchestration. Worker agents do everyday work in their own containers; the Sulla VM and Mac host stay available when a task needs those locations. `/mnt/sulla-files` exposes the human's managed Files. The `sulla` CLI reaches built-in tools, integrations, and MCP servers. Domain memory recalls relevant facts, rules, and history into `<brain_memory>` before a turn. Agents handle delegated work, workflows automate recurring work, and Files holds durable deliverables and project state. Related pages are `sulla-desktop`, `sulla-vm`, `sulla-files`, `sulla-memory`, `sulla-identity`, `sulla-projects`, and the tool, agent, workflow, function, and Use Case subjects.
 
 ## Facts
 - Sulla Desktop has three main execution layers: the Electron main process, the Linux Sulla VM, and Vue renderer windows.
-- In v7 recall mode, environment knowledge belongs in recalled `sulla.md`, `project-<subject>.md`, and `skills.md` pages rather than duplicated system-prompt boilerplate.
+- Recalled memory arrives in the `<brain_memory>` block from the eight-domain memory store; search it with `memory/search_domain_memory` when recall did not surface something.
 - The Sulla CLI is `/usr/local/bin/sulla` in the VM and uses `sulla <category>/<tool> '<json>'` for built-in tools.
 - Integrations use `sulla <account_id>/<slug> '<json>'`; MCP tools use `sulla <account_id>/mcp/<tool> '<json>'`.
 

@@ -33,6 +33,14 @@ COPY package.json ./package.json
 # also run in this container, so give their guarded lookups an inert authority
 # instead of copying the Electron-only store (and its entire main-process graph).
 COPY services/sulla-tools/src/pendingCredentials.container.ts ./pkg/sulla-desktop/main/firstRun/pendingCredentials.ts
+# The training-logs preference reads Electron's settings.json through one module; give the
+# container an inert source (training logs stay off) instead of the main-process settings graph.
+COPY services/sulla-tools/src/trainingLogsSettingsSource.container.ts ./pkg/sulla-desktop/agent/services/trainingLogs/EngineTrainingLogsSettingsSource.ts
+# The transcript disk guard (loaded by the logger) uses these dependency-free backend helpers
+# for the Postgres volume name and df parsing; copy only them, not the backend graph.
+COPY pkg/sulla-desktop/backend/GuestServiceSecretInstallState.ts ./pkg/sulla-desktop/backend/GuestServiceSecretInstallState.ts
+COPY pkg/sulla-desktop/backend/Repositories/GuestSettingsSecretRepository.ts ./pkg/sulla-desktop/backend/Repositories/GuestSettingsSecretRepository.ts
+COPY pkg/sulla-desktop/backend/sullaRuntime/DataDiskHealthService.ts ./pkg/sulla-desktop/backend/sullaRuntime/DataDiskHealthService.ts
 COPY tsconfig.json ./tsconfig.json
 # Private checkouts can have owner-only permissions. Keep the copied files
 # root-owned while giving the runtime user read and directory traversal access.

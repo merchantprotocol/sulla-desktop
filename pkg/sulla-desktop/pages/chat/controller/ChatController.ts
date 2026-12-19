@@ -27,7 +27,7 @@ import { nextRunState, type RunEvent } from './runStateMachine';
 import { popoverClosed, defaultSlashCommands } from '../models/Command';
 import { idle as runIdle, isRunning } from '../models/RunState';
 import { emptyTokenUsage, type RemoteThreadBinding } from '../models/Thread';
-import { RestoredThreadMerger } from '../models/RestoredThreadMerger';
+import { CanonicalThreadReconciler } from '../models/CanonicalThreadReconciler';
 import { LiveThreadEdits, type RecordedField } from '../models/LiveThreadEdits';
 import { voiceIdle } from '../models/VoiceState';
 import { MessageWindow } from '../messages/MessageWindow';
@@ -44,7 +44,7 @@ import type {
   CitationMessage, MemoryMessage, ProactiveMessage, ErrorMessage,
   ModalState, ModelDescriptor, SidebarState, ConnectionState,
   PopoverState, SlashCommand, MentionTarget,
-  QueuedMessage,
+  QueuedMessage, QueuedDelivery,
   RunState,
   Thread, ThreadState, TokenUsage,
   VoiceState,
@@ -52,6 +52,8 @@ import type {
 
 import { type ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
 import { newHumanSendId, type HumanSendPath, type HumanSendReceipt, type HumanSendRoute } from '@pkg/shared/HumanSend';
+import { MessageEqualityComparator } from '@pkg/shared/MessageEqualityComparator';
+import { MessageTimestampPolicy } from '@pkg/shared/MessageTimestampPolicy';
 import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 
 // ─── Defaults ─────────────────────────────────────────────────────
@@ -103,6 +105,8 @@ export interface SendOptions {
   path?: HumanSendPath;
   enqueuedAtMs?: number;
   queueId?: string;
+  /** True when the human explicitly clicked Send now (▶) on a queued row. */
+  explicitSendNow?: boolean;
 }
 
 export type SendHandler = (
@@ -138,6 +142,10 @@ export interface ThreadPersister {
   save(state: ThreadState): void | Promise<void>;
   /** Save a bounded metadata/tail snapshot beside only explicitly dirty message ids. */
   saveDelta?(delta: ThreadSaveDelta, acknowledge: () => void): void | Promise<void>;
+  /** Refresh the bounded local cache without triggering a database write. */
+  refreshCache?(state: ThreadState): void;
+  /** Silently clear outbox message ids that reconciled to durable DB state. */
+  acknowledgeOutboxMessages?(id: ThreadId, messageIds: readonly string[]): void;
   /** Dispatch any coalesced save now (used when the renderer is being hidden or closed). */
   flushThread?(id: ThreadId): void | Promise<void>;
   load(id: ThreadId): ThreadState | null | Promise<ThreadState | null>;
@@ -183,6 +191,14 @@ export class ThreadDirtySet {
   }
 
   discardMessage(id: MessageId): void { this.messages.delete(id); }
+
+  discardMessages(ids: Iterable<string>): void {
+    for (const id of ids) this.messages.delete(id as MessageId);
+  }
+
+  dirtyMessageIds(): MessageId[] { return [...this.messages.keys()]; }
+
+  hasPendingChanges(): boolean { return this.messages.size > 0 || this.removals.size > 0; }
 
   clear(): void {
     this.messages.clear();
@@ -247,6 +263,9 @@ export class ChatController {
   private readonly removedBeforeMerge = new Set<MessageId>();
   /** Per-thread deltas stay dirty until the persister receives a successful DB acknowledgement. */
   private readonly dirtySet = new ThreadDirtySet();
+  private readonly timestamps = new MessageTimestampPolicy();
+  private readonly comparator = new MessageEqualityComparator();
+  private readonly reconciler = new CanonicalThreadReconciler(undefined, this.timestamps, this.comparator);
   private persistenceTimer: ReturnType<typeof setTimeout> | undefined;
   private isLoadingOlder = false;
   private historyCursor: string | null = null;
@@ -269,7 +288,7 @@ export class ChatController {
   private stopHandler?:        (sendIds: string[]) => void;
   private cancelSendHandler?:  (sendIds: string[]) => void;
   private continueHandler?:    () => void;
-  private queuedSendDispatch: Promise<void> = Promise.resolve();
+  private queuedSendDispatch: Promise<void> | null = null;
   private readonly dispatchingQueuedIds = new Set<string>();
 
   // Internal timers (voice interim, thinking tick, etc.) — kept as refs
@@ -315,7 +334,10 @@ export class ChatController {
     this.messages = computed(() => this.thread.value.messages.filter(message => message.superseded !== true));
     this.isRunning = computed(() => isRunning(this.runState.value));
     this.hasQueue = computed(() => this.queue.value.length > 0);
-    this.visibleQueue = computed(() => this.queue.value.filter(message => message.deliveryStatus === 'pending'));
+    // Idle sends are already shown as the optimistic bubble; only Send now rows stay visible while in flight.
+    this.visibleQueue = computed(() => this.queue.value.filter(message => message.deliveryStatus === 'pending'
+      || (message.deliveryStatus === 'delivering' && message.route === 'steer')
+      || (message.deliveryStatus === 'delivered' && isRunning(this.runState.value))));
     this.activeArtifact = computed(() => {
       const id = this.artifacts.value.activeId;
       return id ? (this.artifacts.value.list.find(a => a.id === id) ?? null) : null;
@@ -454,10 +476,32 @@ export class ChatController {
 
   canInjectQueuedMessage(id: QueuedId): boolean {
     const queued = this.queue.value.find(message => message.id === id);
-    if (!queued || queued.deliveryStatus === 'delivering') return false;
-    return !isRunning(this.runState.value) || !(
-      queued.attachments.length > 0 || queued.agentId || queued.useCaseIntent || queued.inputSource === 'voice'
-    );
+    if (!queued || queued.deliveryStatus !== 'pending') return false;
+    return this.injectBlockedReason(id) === null;
+  }
+
+  /** Why "Send now" can't run for this row right now, in words for the button tooltip; null when it can. */
+  injectBlockedReason(id: QueuedId): string | null {
+    const queued = this.queue.value.find(message => message.id === id);
+    if (!queued) return 'This message is no longer queued';
+    if (queued.deliveryStatus === 'delivering') return 'Already sending';
+    if (queued.deliveryStatus === 'delivered') return 'Already delivered';
+    if (!isRunning(this.runState.value)) return null;
+    if (queued.attachments.length > 0) return 'Messages with attachments can\'t be sent mid-run; it sends when the current run ends';
+    if (queued.agentId || queued.useCaseIntent) return 'Messages for another agent can\'t be sent mid-run; it sends when the current run ends';
+    if (queued.inputSource === 'voice') return 'Voice messages can\'t be sent mid-run; it sends when the current run ends';
+    return null;
+  }
+
+  /** What the queue row shows: waiting, sending, delivered to a running agent, or why it couldn't send. */
+  queuedDelivery(id: QueuedId): QueuedDelivery {
+    const queued = this.queue.value.find(message => message.id === id);
+    if (!queued) return { kind: 'waiting', label: 'Waiting' };
+    if (queued.deliveryStatus === 'delivering') return { kind: 'sending', label: 'Sending…' };
+    if (queued.deliveryStatus === 'delivered') return { kind: 'delivered', label: 'Delivered — the agent reads it at its next step' };
+    if (queued.deliveryError) return { kind: 'failed', label: `Couldn't send: ${ queued.deliveryError }` };
+    if (queued.cancelledByStop) return { kind: 'paused', label: 'Paused' };
+    return { kind: 'waiting', label: 'Waiting' };
   }
 
   queueMessage(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): QueuedMessage | undefined {
@@ -490,12 +534,17 @@ export class ChatController {
   injectQueuedMessage(id: QueuedId): void {
     const q = this.queue.value.find(m => m.id === id);
     if (!q || !this.canInjectQueuedMessage(id)) return;
+    if (this.dispatchingQueuedIds.has(String(id))) return;
     if (q.cancelledByStop) {
+      // A retry after stop or rejection needs a new sendId: the backend already holds the old id as cancelled or rejected.
       this.updateQueuedMessage(id, {
         sendId: newHumanSendId(),
         ...(q.coalescedSendIds?.length ? { coalescedSendIds: q.coalescedSendIds.map(() => newHumanSendId()) } : {}),
-        enqueuedAtMs: Date.now(), queuedAt: Date.now(), cancelledByStop: false,
+        enqueuedAtMs: Date.now(), queuedAt: Date.now(), cancelledByStop: false, deliveryError: undefined,
       });
+    } else if (q.deliveryError) {
+      // A thrown send failure never got a rejection receipt; reuse sendId so the optimistic bubble and backend dedupe stay aligned.
+      this.updateQueuedMessage(id, { deliveryError: undefined });
     }
 
     // If the graph is running AND an adapter has registered an inject
@@ -503,20 +552,23 @@ export class ChatController {
     // state.messages mid-run and picked up on the next iteration without
     // interrupting the current turn. Otherwise fall back to a normal
     // send (which starts a fresh run if the graph is idle, or — if
-    // something raced into running between the click and here — the
-    // send path will just re-queue it cleanly).
-    if (!this.remoteDraftSelected && !this.thread.value.remote && this.injectHandler && isRunning(this.runState.value)) {
+    // something raced into running between the click and here — steers live
+    // or re-queues cleanly). Both paths serialize through enqueueQueuedDispatch.
+    const running = isRunning(this.runState.value);
+    if (!this.remoteDraftSelected && !this.thread.value.remote && this.injectHandler && running) {
       this.autoTitleFromFirstUserMessage(q.text);
       this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route: 'steer' });
-      this.enqueueQueuedDispatch(id);
+      this.enqueueQueuedDispatch(id, true);
       return;
     }
-    this.dispatchQueuedMessage(id);
+    this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route: running ? 'steer' : 'idle' });
+    this.enqueueQueuedDispatch(id, true);
   }
 
   removeQueuedMessage(id: QueuedId): void {
     const removed = this.queue.value.find(message => message.id === id);
-    if (removed?.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
+    if (!removed || removed.deliveryStatus === 'delivered') return;
+    if (removed.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
     this.writeQueue(this.queue.value.filter(m => m.id !== id));
     this.persist();
   }
@@ -524,9 +576,9 @@ export class ChatController {
   moveQueuedMessage(id: QueuedId, direction: 'up' | 'down'): void {
     const arr = [...this.queue.value];
     const i = arr.findIndex(m => m.id === id);
-    if (i < 0) return;
+    if (i < 0 || arr[i].deliveryStatus === 'delivered') return;
     const j = direction === 'up' ? i - 1 : i + 1;
-    if (j < 0 || j >= arr.length) return;
+    if (j < 0 || j >= arr.length || arr[j].deliveryStatus === 'delivered') return;
     [arr[i], arr[j]] = [arr[j], arr[i]];
     this.writeQueue(arr);
     this.persist();
@@ -536,7 +588,7 @@ export class ChatController {
     const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering')
       .flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]);
     if (inFlight.length) this.cancelSendHandler?.(inFlight);
-    this.writeQueue([]);
+    this.writeQueue(this.queue.value.filter(message => message.deliveryStatus === 'delivered'));
     this.persist();
   }
 
@@ -555,7 +607,7 @@ export class ChatController {
       return false;
     });
     if (hasPendingGate) return;
-    const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop);
+    const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop && !message.deliveryError);
     const first = firstIndex >= 0 ? this.queue.value[firstIndex] : undefined;
     if (!first) return;
     if (first.inputSource === 'voice' && first.attachments.length === 0) {
@@ -565,7 +617,7 @@ export class ChatController {
       let index = firstIndex + 1;
       while (index < queue.length) {
         const next = queue[index];
-        if (next.deliveryStatus !== 'pending' || next.cancelledByStop || next.inputSource !== 'voice' || next.attachments.length > 0) break;
+        if (next.deliveryStatus !== 'pending' || next.cancelledByStop || next.deliveryError || next.inputSource !== 'voice' || next.attachments.length > 0) break;
         combined.push(next.text);
         coalescedSendIds.push(next.sendId, ...(next.coalescedSendIds ?? []));
         queue.splice(index, 1);
@@ -619,10 +671,15 @@ export class ChatController {
   acknowledgeHumanSend(receipt: HumanSendReceipt): void {
     const queued = this.queue.value.find(message => message.sendId === receipt.sendId);
     if (!queued) return;
-    if (receipt.status === 'accepted') {
+    if (receipt.status === 'accepted' && receipt.route === 'steer' && receipt.deliveredLive === false && isRunning(this.runState.value)) {
+      // The run holds it but the agent hasn't read it yet; keep the row so the human sees it landed.
+      this.updateQueuedMessage(queued.id, { deliveryStatus: 'delivered', deliveryError: undefined });
+    } else if (receipt.status === 'accepted') {
       this.writeQueue(this.queue.value.filter(message => message.sendId !== receipt.sendId));
     } else if (receipt.status === 'rejected' && receipt.route === 'new_turn') {
       this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', route: 'new_turn', cancelledByStop: false });
+    } else if (receipt.status === 'rejected') {
+      this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', cancelledByStop: true, deliveryError: 'the agent didn\'t accept it' });
     } else {
       this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', cancelledByStop: true });
     }
@@ -641,18 +698,24 @@ export class ChatController {
     this.persist();
   }
 
-  private enqueueQueuedDispatch(id: QueuedId): void {
+  private enqueueQueuedDispatch(id: QueuedId, explicitSendNow = false): void {
     const key = String(id);
     if (this.dispatchingQueuedIds.has(key)) return;
     this.dispatchingQueuedIds.add(key);
-    this.queuedSendDispatch = this.queuedSendDispatch.catch(() => undefined).then(() => this.dispatchQueuedMessage(id));
-    void this.queuedSendDispatch.then(
-      () => this.dispatchingQueuedIds.delete(key),
-      () => this.dispatchingQueuedIds.delete(key),
-    );
+    const run = (): Promise<void> => this.dispatchQueuedMessage(id, explicitSendNow).finally(() => {
+      this.dispatchingQueuedIds.delete(key);
+    });
+    const next = this.queuedSendDispatch
+      ? this.queuedSendDispatch.catch(() => undefined).then(run)
+      : run();
+    this.queuedSendDispatch = next;
+    const clear = () => {
+      if (this.queuedSendDispatch === next) this.queuedSendDispatch = null;
+    };
+    void next.then(clear, clear);
   }
 
-  private async dispatchQueuedMessage(id: QueuedId): Promise<void> {
+  private async dispatchQueuedMessage(id: QueuedId, explicitSendNow = false): Promise<void> {
     const queued = this.queue.value.find(message => message.id === id);
     if (!queued || queued.cancelledByStop) return;
     const running = isRunning(this.runState.value);
@@ -664,14 +727,18 @@ export class ChatController {
       path: route === 'steer' ? 'injected' : 'sent_fresh',
       enqueuedAtMs: queued.enqueuedAtMs,
       queueId: String(queued.id),
+      ...(explicitSendNow ? { explicitSendNow: true } : {}),
       ...(queued.inputSource ? { inputSource: queued.inputSource } : {}),
       ...(queued.voiceTurnId ? { voiceTurnId: queued.voiceTurnId } : {}),
       ...(queued.voiceIdentity ? { voiceIdentity: queued.voiceIdentity } : {}),
       ...(queued.useCaseIntent ? { useCaseIntent: queued.useCaseIntent } : {}),
       ...(queued.agentId ? { agentId: queued.agentId } : {}),
     };
-    if (running && (queued.attachments.length || queued.useCaseIntent || queued.agentId || queued.inputSource === 'voice')) return;
-    this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route });
+    if (running && (queued.attachments.length || queued.useCaseIntent || queued.agentId || queued.inputSource === 'voice')) {
+      if (queued.deliveryStatus === 'delivering') this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
+      return;
+    }
+    this.updateQueuedMessage(id, { deliveryStatus: 'delivering', route, deliveryError: undefined });
     try {
       if (running && this.injectHandler && !queued.useCaseIntent && !queued.agentId) {
         this.autoTitleFromFirstUserMessage(queued.text);
@@ -682,10 +749,19 @@ export class ChatController {
       } else {
         this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
       }
-    } catch {
+    } catch (error) {
+      // Never swallow a failed send: the row says why and offers Retry.
       const latest = this.queue.value.find(message => message.id === id);
-      if (latest && !latest.cancelledByStop) this.updateQueuedMessage(id, { deliveryStatus: 'pending' });
+      if (latest && !latest.cancelledByStop) this.updateQueuedMessage(id, { deliveryStatus: 'pending', deliveryError: this.shortSendError(error) });
     }
+  }
+
+  /** One short line for the queue row; full details stay in the console. */
+  private shortSendError(error: unknown): string {
+    console.warn('[ChatController] queued send failed:', error);
+    const text = (error instanceof Error ? error.message : typeof error === 'string' ? error : '').replace(/\s+/g, ' ').trim();
+    if (!text) return 'the agent didn\'t accept it';
+    return text.length > 80 ? `${ text.slice(0, 79) }…` : text;
   }
 
   // ─── Message CRUD ───────────────────────────────────────────────
@@ -751,15 +827,8 @@ export class ChatController {
 
   prependOlder(messages: Message[], page?: ThreadHistoryPage, cursorUsed = this.historyCursor !== null): void {
     const current = this.thread.value.messages;
-    const ids = new Set(current.map(message => message.id));
-    const producerKeys = new Set(current.map(message => this.producerKey(message)).filter((key): key is string => Boolean(key)));
-    const prefixed = messages.filter(message => {
-      const producerKey = this.producerKey(message);
-      if (ids.has(message.id) || (producerKey && producerKeys.has(producerKey))) return false;
-      ids.add(message.id);
-      if (producerKey) producerKeys.add(producerKey);
-      return true;
-    });
+    const { prefixed, filteredCurrent, replacedTailIds } = this.reconciler.reconcilePrependOlder(messages, current);
+    for (const id of replacedTailIds) this.dirtySet.discardMessage(id);
     // Preserve hasMore on a duplicate-only terminal cursor page; its advanced
     // cursor gets one final empty request to confirm exhaustion.
     const previousCursor = this.historyCursor;
@@ -775,9 +844,9 @@ export class ChatController {
         : page);
       if (duplicateOnlyTerminalCursorPage) this.pendingEmptyTerminalCursor = true;
     }
-    if (!prefixed.length) return;
-    this.olderPagesLoaded++;
-    this.thread.value = { ...this.thread.value, messages: [...prefixed, ...current], updatedAt: Date.now() };
+    if (!prefixed.length && !replacedTailIds.length) return;
+    if (prefixed.length > 0) this.olderPagesLoaded++;
+    this.thread.value = { ...this.thread.value, messages: [...prefixed, ...filteredCurrent] };
   }
 
   releaseOlderPages(): void {
@@ -888,7 +957,12 @@ export class ChatController {
     const next = [...this.thread.value.messages];
     next[idx] = { ...next[idx], ...patch } as Message;
     this.thread.value = { ...this.thread.value, messages: next, updatedAt: Date.now() };
-    this.markMessageDirty(next[idx]);
+    if (next[idx].id !== id) {
+      this.dirtySet.markMessageRemoved(id);
+      this.dirtySet.markMessageDirty(next[idx]);
+    } else {
+      this.markMessageDirty(next[idx]);
+    }
     this.bus.emit({ kind: 'messageUpdated', threadId: this.thread.value.id, messageId: id, patch });
     this.persist();
   }
@@ -1282,16 +1356,16 @@ export class ChatController {
     this.bus.emit({ kind: 'modelSwitched', threadId: this.thread.value.id, modelId: model.id });
   }
 
-  selectForChat(model: ModelDescriptor, providerId: string | null, agentId: string | null = null): void {
-    this.thread.value = { ...this.thread.value, providerId, agentId, updatedAt: Date.now() };
+  selectForChat(model: ModelDescriptor, providerId: string | null, agentId: string | null = null, effort: string | null = null): void {
+    this.thread.value = { ...this.thread.value, providerId, agentId, effort, updatedAt: Date.now() };
     this.switchModel(model);
     this.persist();
   }
 
   /** A person picked this model / provider / agent for the chat (never call it for system selections). */
-  selectForChatByHuman(model: ModelDescriptor, providerId: string | null, agentId: string | null = null): void {
-    this.liveEdits.record({ model, providerId, agentId });
-    this.selectForChat(model, providerId, agentId);
+  selectForChatByHuman(model: ModelDescriptor, providerId: string | null, agentId: string | null = null, effort: string | null = null): void {
+    this.liveEdits.record({ model, providerId, agentId, effort });
+    this.selectForChat(model, providerId, agentId, effort);
   }
 
   /** A person chose where this chat's runs execute. */
@@ -1310,14 +1384,19 @@ export class ChatController {
     this.liveEdits.record({ remote: remote ?? null });
     this.recordRemovals((remote?.removedFromCache ?? []) as MessageId[]);
     for (const id of remote?.removedFromCache ?? []) this.markMessageRemoved(id as MessageId);
+    let reconciledMessages: Message[] | undefined;
     if (messages) {
       const currentById = new Map(this.thread.value.messages.map(message => [String(message.id), message]));
-      for (const message of messages) {
+      reconciledMessages = messages.map(message => {
         const current = currentById.get(String(message.id));
-        if (!current || (current !== message && !this.sameMessage(current, message))) this.markMessageDirty(message);
-      }
+        const reconciled = current ? this.timestamps.keepDurableCreatedAt(message, current) : message;
+        if (!current || (current !== reconciled && !this.comparator.sameMessage(current, reconciled))) {
+          this.markMessageDirty(reconciled);
+        }
+        return reconciled;
+      });
     }
-    this.thread.value = { ...this.thread.value, remote, ...(messages ? { messages: [...messages] } : {}) };
+    this.thread.value = { ...this.thread.value, remote, ...(reconciledMessages ? { messages: reconciledMessages } : {}) };
   }
 
   /** What this chat has recorded for its remote binding; hand it to rollbackRemote to undo a tentative bind. */
@@ -1383,6 +1462,28 @@ export class ChatController {
     if (to === from) return;
     this.runState.value = to;
     this.bus.emit({ kind: 'runStateChanged', threadId: this.thread.value.id, from, to });
+    if (!isRunning(to)) {
+      const hasDelivered = this.queue.value.some(message => message.deliveryStatus === 'delivered');
+      const hasStuckDeliveringSteer = this.queue.value.some(
+        message => message.deliveryStatus === 'delivering'
+          && message.route === 'steer'
+          && !this.dispatchingQueuedIds.has(String(message.id)),
+      );
+      if (hasDelivered || hasStuckDeliveringSteer) {
+        // The run that held delivered steers is over; any non-active delivering steer
+        // whose receipt never arrived resets to pending (keeping sendId for backend dedupe).
+        this.writeQueue(this.queue.value
+          .filter(message => message.deliveryStatus !== 'delivered')
+          .map(message => (
+            message.deliveryStatus === 'delivering'
+            && message.route === 'steer'
+            && !this.dispatchingQueuedIds.has(String(message.id))
+              ? { ...message, deliveryStatus: 'pending' as const, deliveryError: 'delivery unconfirmed' }
+              : message
+          )));
+        this.persist();
+      }
+    }
     if (!isRunning(to) && this.queue.value.length > 0 && to.phase === 'idle') {
       // Drain the queue when idle.
       queueMicrotask(() => this.drainQueueIfIdle());
@@ -1410,18 +1511,12 @@ export class ChatController {
 
   /** Requeue durable outbox entries after database restore/merge has settled. */
   restoreOutbox(messageIds: readonly string[], removedMessageIds: readonly string[], messages: readonly Message[] = []): string[] {
-    const savedMessages = new Map(messages.map(message => [String(message.id), message]));
-    const cachedMessages = new Map(this.thread.value.messages.map(message => [String(message.id), message]));
-    const unresolvedMessageIds: string[] = [];
-    let restoredMessage = false;
-    for (const id of new Set(messageIds.map(String))) {
-      const message = savedMessages.get(id) ?? cachedMessages.get(id);
-      if (message) {
-        this.dirtySet.markMessageDirty(message);
-        restoredMessage = true;
-      } else {
-        unresolvedMessageIds.push(id);
-      }
+    const reconciled = this.reconciler.reconcileOutbox(messageIds, messages, this.thread.value.messages);
+    for (const message of reconciled.dirtyToUpsert) {
+      this.dirtySet.markMessageDirty(message);
+    }
+    if (reconciled.staleOutboxIds.length > 0) {
+      this.persister?.acknowledgeOutboxMessages?.(this.thread.value.id, reconciled.staleOutboxIds);
     }
     const removed = new Set(removedMessageIds.map(String));
     if (removed.size > 0) {
@@ -1432,8 +1527,23 @@ export class ChatController {
         this.thread.value = { ...this.thread.value, messages: messagesWithoutRemoved };
       }
     }
-    if (restoredMessage || removed.size > 0) this.persist();
-    return unresolvedMessageIds;
+    if (reconciled.dirtyToUpsert.length > 0 || removed.size > 0) this.persist();
+    return reconciled.unresolvedMessageIds;
+  }
+
+  /** Discard unreconciled pre-restore/cached dirty ids while preserving post-mount mutations. */
+  discardUnreconciledDirtyMessages(ids: ReadonlySet<string>): void {
+    this.dirtySet.discardMessages(ids);
+  }
+
+  /** True when the controller has unacknowledged dirty messages or removals. */
+  hasPendingDirtyChanges(): boolean {
+    return this.dirtySet.hasPendingChanges();
+  }
+
+  /** Message ids currently pending persistence (including writes still inside the debounce window). */
+  pendingDirtyMessageIds(): readonly MessageId[] {
+    return this.dirtySet.dirtyMessageIds();
   }
 
   // Every live write to queue / staged / artifacts goes through these, so an id the chat removes is
@@ -1484,85 +1594,33 @@ export class ChatController {
    */
   mergeCanonicalHistory(canonical: readonly Message[], page?: ThreadHistoryPage): void {
     const current = this.thread.value.messages;
-    const canonicalById = new Map(canonical.map(message => [message.id, message]));
-    const canonicalByProducer = new Map(canonical.flatMap(message => {
-      const key = this.producerKey(message);
-      return key ? [[key, message] as const] : [];
-    }));
-    const matchesCanonical = (message: Message): boolean => canonicalById.has(message.id)
-      || canonicalByProducer.has(this.producerKey(message) ?? '');
-    const oldestCanonical = canonical[0];
-    const firstCanonicalCurrentIndex = current.findIndex(matchesCanonical);
-    // A byte-bounded newest page can be shorter than the 60-row cache tail.
-    // Rows before its oldest boundary belong to the older-page query; keeping
-    // them after the canonical page would silently reorder the transcript.
-    const liveRows = page?.hasMore && oldestCanonical
-      ? current.filter((message, index) => {
-        if (matchesCanonical(message)) return true;
-        if (firstCanonicalCurrentIndex >= 0) return index >= firstCanonicalCurrentIndex;
-        if (message.createdAt !== oldestCanonical.createdAt) return message.createdAt > oldestCanonical.createdAt;
-        return this.thread.value.remote
-          ? String(message.id).localeCompare(String(oldestCanonical.id)) > 0
-          : false;
-      })
-      : current;
-    const preferredLive = liveRows.map(message => {
-      const durable = canonicalById.get(message.id) ?? canonicalByProducer.get(this.producerKey(message) ?? '');
-      return durable && this.preferDurableTerminalMessage(message, durable) ? durable : message;
+    const reconciled = this.reconciler.reconcileMessages({
+      canonical,
+      live: current,
+      removedBeforeMerge: this.removedBeforeMerge,
+      page,
+      isRemote: Boolean(this.thread.value.remote),
+      existingDirtyIds: this.dirtySet.dirtyMessageIds().map(String),
     });
-    // A cache tail can contain a just-appended message whose DB write was
-    // interrupted. Recover only rows newer than the database's newest row;
-    // older cache rows outside this page are already durable and must not be
-    // resent just because the first page omitted them.
-    const newestCanonicalAt = canonical.at(-1)?.createdAt;
-    let newestCanonicalCurrentIndex = -1;
-    for (let index = 0; index < liveRows.length; index++) {
-      const message = liveRows[index];
-      if (canonicalById.has(message.id) || canonicalByProducer.has(this.producerKey(message) ?? '')) newestCanonicalCurrentIndex = index;
-    }
-    let recoveredLocalTail = false;
-    for (let index = 0; index < liveRows.length; index++) {
-      const message = liveRows[index];
-      const durable = canonicalById.get(message.id) ?? canonicalByProducer.get(this.producerKey(message) ?? '');
-      if (durable) {
-        if (this.preferDurableTerminalMessage(message, durable)) continue;
-        if (message !== durable && !this.sameMessage(message, durable)) {
-          this.markMessageDirty(message);
-          recoveredLocalTail = true;
-        }
-        continue;
-      }
-      if (newestCanonicalAt === undefined || (newestCanonicalCurrentIndex >= 0
-        ? index > newestCanonicalCurrentIndex
-        : message.createdAt > newestCanonicalAt)) {
-        this.markMessageDirty(message);
-        recoveredLocalTail = true;
-      }
-    }
-    const byId = new RestoredThreadMerger(this.removedBeforeMerge).list(canonical, preferredLive);
-    const merged = this.mergeMessagesByProducerKey(byId, preferredLive);
+
+    for (const id of reconciled.idsToDiscardFromDirty) this.dirtySet.discardMessage(id);
+    for (const message of reconciled.dirtyToUpsert) this.markMessageDirty(message);
+
     if (page) {
       this.firstHistoryPage = { ...page };
       this.setHistoryPage(page);
-    }
-    else {
+    } else {
       // Legacy callers pass only an explicitly complete canonical list.
       this.firstHistoryPage = { hasMore: false, cursor: null };
       this.setHistoryPage({ hasMore: false, cursor: null });
       this.removedBeforeMerge.clear();
     }
-    if (merged.length !== current.length || !merged.every((message, index) => message === current[index])) {
-      this.thread.value = { ...this.thread.value, messages: merged };
-    }
-    if (recoveredLocalTail) this.persist();
-  }
 
-  private preferDurableTerminalMessage(live: Message, durable: Message): boolean {
-    if (live.kind === 'streaming' && durable.kind === 'sulla') return true;
-    // Only a durable success settles a live running card; a stored failure may be stale
-    // while the backend run is still live, and idle settling owns that case.
-    return live.kind === 'tool' && live.status === 'running'
-      && durable.kind === 'tool' && durable.status === 'ok';
+    if (reconciled.merged.length !== current.length || !reconciled.merged.every((message, index) => message === current[index])) {
+      this.thread.value = { ...this.thread.value, messages: reconciled.merged };
+    }
+    this.persister?.refreshCache?.(this.snapshotCacheTail());
+    if (reconciled.dirtyToUpsert.length > 0) this.persist();
   }
 
   /**
@@ -1621,15 +1679,22 @@ export class ChatController {
     const runState = this.runState.value;
     const snapshot = this.snapshot();
     const live = { ...snapshot, thread: { ...snapshot.thread, messages: this.thread.value.messages } };
-    const merged = new RestoredThreadMerger(this.removedBeforeMerge).state(state, live);
-    this.hydrate({
-      ...merged,
-      thread: { ...merged.thread, messages: this.mergeMessagesByProducerKey(merged.thread.messages, live.thread.messages) },
-    });
-    this.runState.value = runState;
     const historyPage = page ?? { hasMore: state.partialHistory === true, cursor: this.historyCursor };
+    const reconciled = this.reconciler.reconcileState(state, live, {
+      removedBeforeMerge: this.removedBeforeMerge,
+      page: historyPage,
+      isRemote: Boolean(state.thread.remote ?? live.thread.remote),
+      existingDirtyIds: this.dirtySet.dirtyMessageIds().map(String),
+    });
+
+    for (const id of reconciled.idsToDiscardFromDirty) this.dirtySet.discardMessage(id);
+    for (const message of reconciled.dirtyToUpsert) this.markMessageDirty(message);
+
+    this.hydrate(reconciled.state);
+    this.runState.value = runState;
     this.firstHistoryPage = { ...historyPage };
     this.setHistoryPage(historyPage);
+    this.persister?.refreshCache?.(this.snapshotCacheTail());
   }
 
   /** The store has no copy of this thread: what the chat holds is the whole thread, settings included. */
@@ -1682,49 +1747,9 @@ export class ChatController {
     this.bus.emit({ kind: 'threadHydrated', threadId: state.thread.id });
   }
 
-  /** Merge replayed/restored producer rows by logical segment identity, with live rows winning. */
+  /** Merge replayed/restored rows by logical identity, keeping earliest valid createdAt and highest attempt/disposition. */
   private mergeMessagesByProducerKey(messages: readonly Message[], preferred: readonly Message[]): Message[] {
-    const preferredByProducer = new Map<string, Message>();
-    const latestByProducer = new Map<string, Message>();
-    const preferredById = new Map<MessageId, Message>();
-    const latestById = new Map<MessageId, Message>();
-    for (const message of preferred) {
-      preferredById.set(message.id, message);
-      const key = this.producerKey(message);
-      if (key) preferredByProducer.set(key, message);
-    }
-    for (const message of messages) {
-      latestById.set(message.id, message);
-      const key = this.producerKey(message);
-      if (key) latestByProducer.set(key, message);
-    }
-
-    const result: Message[] = [];
-    const seenProducerKeys = new Set<string>();
-    const seenIds = new Set<MessageId>();
-    for (const message of messages) {
-      const key = this.producerKey(message);
-      if (key && seenProducerKeys.has(key)) continue;
-      const selected = key
-        ? preferredByProducer.get(key) ?? latestByProducer.get(key) ?? message
-        : preferredById.get(message.id) ?? latestById.get(message.id) ?? message;
-      if (key) seenProducerKeys.add(key);
-      if (seenIds.has(selected.id)) continue;
-      seenIds.add(selected.id);
-      result.push(selected);
-    }
-    return result;
-  }
-
-  private producerKey(message: Message): string | undefined {
-    const producer = message.producer;
-    if (!producer || producer.producerKind !== 'assistant_reply' || typeof producer.replyId !== 'string' ||
-      !producer.replyId || !Number.isInteger(producer.segment) || producer.segment < 0) return undefined;
-    if (message.superseded === true) {
-      if (!producer.runId || !Number.isInteger(producer.attempt) || !producer.streamId) return undefined;
-      return JSON.stringify(['superseded', producer.runId, producer.replyId, producer.attempt, producer.streamId, producer.segment]);
-    }
-    return JSON.stringify(['active', producer.replyId, producer.segment]);
+    return this.reconciler.deduplicateMessages(messages, preferred);
   }
 
   private restoreArtifacts(state: ThreadState): { list: Artifact[]; activeId: ArtifactId | null } {
@@ -1741,7 +1766,8 @@ export class ChatController {
   }
 
   private restoreQueuedMessages(queue: QueuedMessage[]): QueuedMessage[] {
-    return queue.map(message => ({
+    // A delivered steer is already in the backend run; restoring it as pending would send it twice.
+    return queue.filter(message => message.deliveryStatus !== 'delivered').map(message => ({
       ...message,
       sendId: message.sendId ?? newHumanSendId(),
       route: message.route ?? (message.useCaseIntent || message.agentId || message.inputSource === 'voice' ? 'new_turn' : 'steer'),
@@ -1756,31 +1782,6 @@ export class ChatController {
   // ─── Helpers ────────────────────────────────────────────────────
   private markMessageDirty(message: Message): void {
     this.dirtySet.markMessageDirty(message);
-  }
-
-  /** Compare one remote message at a time; never stringify a full thread for change detection. */
-  private sameMessage(left: Message, right: Message): boolean {
-    if (left === right) return true;
-    if (left.id !== right.id || left.kind !== right.kind || left.createdAt !== right.createdAt) return false;
-    const leftFields = left as unknown as Record<string, unknown>;
-    const rightFields = right as unknown as Record<string, unknown>;
-    const keys = Object.keys(leftFields);
-    if (keys.length !== Object.keys(rightFields).length) return false;
-    return keys.every(key => Object.hasOwn(rightFields, key) && this.sameRevisionValue(leftFields[key], rightFields[key], 2));
-  }
-
-  private sameRevisionValue(left: unknown, right: unknown, depth: number): boolean {
-    if (left === right) return true;
-    if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object' || depth <= 0) return false;
-    if (Array.isArray(left) || Array.isArray(right)) {
-      if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
-      return left.every((value, index) => this.sameRevisionValue(value, right[index], depth - 1));
-    }
-    const leftRecord = left as Record<string, unknown>;
-    const rightRecord = right as Record<string, unknown>;
-    const keys = Object.keys(leftRecord);
-    if (keys.length !== Object.keys(rightRecord).length) return false;
-    return keys.every(key => Object.hasOwn(rightRecord, key) && this.sameRevisionValue(leftRecord[key], rightRecord[key], depth - 1));
   }
 
   private markMessageRemoved(messageId: MessageId): void {
@@ -1849,6 +1850,10 @@ export class ChatController {
     const dirty = this.dirtySet.snapshot();
     const messages: Message[] = [];
     for (const message of dirty.messages) {
+      if (message.kind === 'tts' || message.kind === 'interim') {
+        this.dirtySet.discardMessage(message.id);
+        continue;
+      }
       if (this.thread.value.remote && message.kind === 'streaming' && message.superseded !== true) {
         this.dirtySet.discardMessage(message.id);
         continue;

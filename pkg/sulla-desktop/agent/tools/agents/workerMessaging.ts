@@ -68,7 +68,8 @@ export class WorkerTurnPromptBuilder {
 
   async build(state: any, basePrompt: string): Promise<PreparedWorkerTurnPrompt> {
     const metadata = state?.metadata;
-    if (!metadata?.isSubAgent) return new PreparedWorkerTurnPrompt(basePrompt, this.queue, '', []);
+    // Domain memory writers are sub-agents with no job: they check in and return nothing.
+    if (!metadata?.isSubAgent || metadata.omitWorkerGuidance === true) return new PreparedWorkerTurnPrompt(basePrompt, this.queue, '', []);
     const guidance = [CHECKIN_GUIDANCE, REVIEW_GUIDANCE, this.workerPrompt.build(metadata)];
     const threadId = typeof metadata.threadId === 'string' ? metadata.threadId : '';
     if (!threadId) return new PreparedWorkerTurnPrompt([...guidance, basePrompt].join('\n\n'), this.queue, '', []);

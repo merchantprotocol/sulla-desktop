@@ -48,6 +48,8 @@ export const releaseAgentCompletionClaim = (...args: Parameters<typeof agentComp
   agentCompletionProvider.inbox.releaseClaim(...args);
 export const takeAgentCompletions = (...args: Parameters<typeof agentCompletionProvider.inbox.take>) =>
   agentCompletionProvider.inbox.take(...args);
+export const hasQueuedAgentCompletions = (...args: Parameters<typeof agentCompletionProvider.inbox.hasQueued>) =>
+  agentCompletionProvider.inbox.hasQueued(...args);
 export const formatCompletionBatch = (...args: Parameters<typeof agentCompletionProvider.inbox.format>) =>
   agentCompletionProvider.inbox.format(...args);
 export const clearCompletionInboxes = () => agentCompletionProvider.dispose();

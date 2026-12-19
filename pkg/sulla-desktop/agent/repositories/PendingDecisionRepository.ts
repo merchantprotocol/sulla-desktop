@@ -6,6 +6,7 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 import { DecisionAnswerRepository, type DecisionQueryClient } from './DecisionAnswerRepository';
 import { DecisionExpiryRepository, type DecisionExpiryScope } from './DecisionExpiryRepository';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
+import { QuestionChatSyncRepository, type SettleQuestionInChatParams } from './QuestionChatSyncRepository';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
 
@@ -15,6 +16,7 @@ export class PendingDecisionRepository {
     private readonly transitions = new DecisionRouteTransitionSqlBuilder(),
     private readonly expiry = new DecisionExpiryRepository(client),
     private readonly answerPersistence = new DecisionAnswerRepository(client),
+    private readonly chatSync = new QuestionChatSyncRepository(client),
   ) {}
 
   async claimHolder(id: string, expectedHolderIndex: number, actor: DecisionTransitionActor, routePatch: DecisionRoutePatch): Promise<boolean> {
@@ -178,9 +180,16 @@ export class PendingDecisionRepository {
 
   async findConversation(conversationId: string, options: { allowHiddenPlaceholder?: boolean } = {}): Promise<{ id: string } | null> {
     const rows = await this.client.query<{ id: string }>(`SELECT id FROM conversation_history
-      WHERE type='chat' AND (thread_id=$1 OR id=$1) AND deleted_at IS NULL
-        AND (NOT COALESCE(hidden,FALSE) OR ($2::boolean AND hidden=TRUE AND source='thread-placeholder' AND id=$1 AND thread_id=$1))
-      ORDER BY (NOT COALESCE(hidden,FALSE)) DESC,(source IS DISTINCT FROM 'thread-placeholder') DESC,last_active_at DESC NULLS LAST
+      WHERE type='chat' AND deleted_at IS NULL
+        AND (
+          (NOT COALESCE(hidden,FALSE) AND (thread_id=$1 OR id=$1 OR thread_state->'thread'->>'backendThreadId'=$1))
+          OR ($2::boolean AND hidden=TRUE AND source='thread-placeholder' AND id=$1 AND thread_id=$1)
+        )
+      ORDER BY (NOT COALESCE(hidden,FALSE)) DESC,
+        COALESCE(id=$1 OR thread_id=$1,FALSE) DESC,
+        (source IS DISTINCT FROM 'thread-placeholder') DESC,
+        last_active_at DESC NULLS LAST,
+        id DESC
       LIMIT 1`, [conversationId, options.allowHiddenPlaceholder === true]);
     return rows[0] ?? null;
   }
@@ -311,6 +320,18 @@ export class PendingDecisionRepository {
 
   async markJobAnswerDelivered(id: string): Promise<boolean> {
     return this.answerPersistence.markJobAnswerDelivered(id);
+  }
+
+  async hasHumanReplyAfter(threadId: string, afterMs: number): Promise<boolean> {
+    return this.chatSync.hasHumanReplyAfter(threadId, afterMs);
+  }
+
+  async settleQuestionInChat(params: SettleQuestionInChatParams): Promise<DecisionRecord | undefined> {
+    return this.chatSync.settleQuestionInChat(params);
+  }
+
+  async findOpenPlainQuestionsBefore(conversationId: string, beforeCreatedAt: number, excludeId: string): Promise<DecisionRecord[]> {
+    return this.chatSync.findOpenPlainQuestionsBefore(conversationId, beforeCreatedAt, excludeId);
   }
 
   /** Files publish approvals outlive the app session that created them; every other approval is session-bound. */

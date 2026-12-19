@@ -289,9 +289,9 @@ const modelSelector = new AgentModelSelectorController({
   modelName,
   modelMode,
   isRunning,
-  onSelectForChat: ({ providerId, modelId, agentId }) => {
+  onSelectForChat: ({ providerId, modelId, effort, agentId }) => {
     chatSelection.value = providerId && modelId
-      ? { modelSelection: 'explicit', providerId, modelId, ...(agentId ? { agentId } : {}) }
+      ? { modelSelection: 'explicit', providerId, modelId, ...(effort ? { effort } : {}), ...(agentId ? { agentId } : {}) }
       : { modelSelection: 'default', ...(agentId ? { agentId } : {}) };
   },
 });
