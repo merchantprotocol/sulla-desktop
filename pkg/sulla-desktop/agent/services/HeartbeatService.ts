@@ -10,6 +10,8 @@ import { HeartbeatRunAuditModel } from '../database/models/HeartbeatRunAuditMode
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { runCommand } from '../tools/util/CommandRunner';
 
+import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
+
 // ── Event History Types ──
 
 export type HeartbeatEventType =
@@ -79,6 +81,12 @@ export function getHeartbeatService(): HeartbeatService {
 }
 
 export class HeartbeatService {
+  private readonly dockerEnv: SullaDockerEnvironment;
+
+  constructor(dockerEnv: SullaDockerEnvironment = new SullaDockerEnvironment()) {
+    this.dockerEnv = dockerEnv;
+  }
+
   private initialized = false;
   private schedulerId:  ReturnType<typeof setInterval> | null = null;
   private alignTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -287,13 +295,13 @@ export class HeartbeatService {
   }
 
   private async checkContainerHealth(): Promise<void> {
-    const listed = await runCommand('docker', ['ps', '-aq'], { timeoutMs: 15_000, maxOutputChars: 50_000 });
+    const listed = await runCommand('docker', ['ps', '-aq'], { timeoutMs: 15_000, maxOutputChars: 50_000, env: this.dockerEnv.buildEnv() });
     if (listed.exitCode !== 0) return;
 
     const ids = listed.stdout.split(/\s+/).map(value => value.trim()).filter(Boolean);
     const seen = new Set<string>();
     for (const id of ids) {
-      const inspected = await runCommand('docker', ['inspect', '--format', '{{json .}}', id], { timeoutMs: 15_000, maxOutputChars: 100_000 });
+      const inspected = await runCommand('docker', ['inspect', '--format', '{{json .}}', id], { timeoutMs: 15_000, maxOutputChars: 100_000, env: this.dockerEnv.buildEnv() });
       if (inspected.exitCode !== 0) continue;
       let container: any;
       try { container = JSON.parse(inspected.stdout.trim()); } catch { continue; }
@@ -312,7 +320,7 @@ export class HeartbeatService {
       const inStartupWindow = state.Health?.Status === 'starting' || withinStartGrace;
 
       if (state.OOMKilled || restartCount > 0 || restartIncreasing || state.Status === 'exited') {
-        const logs = await runCommand('docker', ['logs', '--tail', '40', name], { timeoutMs: 15_000, maxOutputChars: 30_000 });
+        const logs = await runCommand('docker', ['logs', '--tail', '40', name], { timeoutMs: 15_000, maxOutputChars: 30_000, env: this.dockerEnv.buildEnv() });
         const lines = `${ logs.stdout }\n${ logs.stderr }`.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
         const heapLine = [...lines].reverse().find(line => /(?:javascript\s+heap|heap)\s+out\s+of\s+memory|out\s+of\s+memory/i.test(line));
         if (heapLine) { heapError = true; lastError = heapLine; }

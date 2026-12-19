@@ -18,6 +18,8 @@ export interface CommandRunnerOptions {
   target?: 'vm';
   /** Override the canonical `paths.sullaRuntime` (rarely needed; tests/migrations only). */
   runtimePath?:    string;
+  /** Environment variables applied to host spawns only (ignored for VM/container targets). */
+  env?:            NodeJS.ProcessEnv;
 }
 
 export function commandExecutionTarget(hasContainerRuntime: boolean, runInGuest = false, target?: CommandRunnerOptions['target']): 'container' | 'vm' | 'host' {
@@ -45,6 +47,7 @@ function executeSpawn(
   command: string,
   args: string[],
   options: CommandRunnerOptions,
+  applyEnv = false,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const timeoutMs = options.timeoutMs ?? 30_000;
   const maxOutputChars = options.maxOutputChars ?? 200_000;
@@ -55,6 +58,7 @@ function executeSpawn(
       child = spawn(command, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: false,
+        ...(applyEnv && options.env ? { env: options.env } : {}),
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
@@ -173,5 +177,5 @@ export async function runCommand(
     finalArgs = ['-c', script];
   }
 
-  return executeSpawn(finalCommand, finalArgs, options);
+  return executeSpawn(finalCommand, finalArgs, options, true);
 }

@@ -210,6 +210,10 @@ if (agentTestConfig.test) {
     // Fast Document & Link Navigation (Epic C, N1-N13).
     'pkg/sulla-desktop/pages/files/DesktopFilesDataSource.resolveFile.spec.ts',
     'pkg/sulla-desktop/main/FilesPreviewFolderIndexCache.spec.ts',
+    // Pin extension & recipe Docker commands to Sulla VM (PR #4338).
+    'pkg/sulla-desktop/utils/SullaDockerEnvironment.spec.ts',
+    'pkg/sulla-desktop/main/extensions/recipeExtension.dockerEnv.spec.ts',
+    'pkg/sulla-desktop/main/sullaRecipeDockerEvents.spec.ts',
   ];
 }
 

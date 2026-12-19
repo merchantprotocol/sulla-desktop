@@ -22,6 +22,8 @@ import yaml from 'yaml';
 import { MCPClient } from './MCPClient';
 import { usesContainerVaultAuthority } from '../../../vault-broker';
 
+import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
+
 import type { MCPToolDefinition } from './MCPClient';
 
 const LOG = '[MCPSourceResolver]';
@@ -486,7 +488,7 @@ export function resolveEnvVars(
 /** Run the docker CLI without blocking the main thread; rejects on failure or after 5s. */
 function execDocker(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile('docker', args, { encoding: 'utf-8', timeout: 5000 }, (error, stdout) => {
+    execFile('docker', args, { encoding: 'utf-8', timeout: 5000, env: new SullaDockerEnvironment().buildEnv() }, (error, stdout) => {
       if (error) reject(error);
       else resolve(String(stdout));
     });
