@@ -1964,13 +1964,13 @@ export class BackendGraphWebSocketService {
     if (await this.delegatedCompletionHandoff.deliver(channelId, threadId, delegated?.state as any)) return;
     let entries = takeAgentCompletions(channelId, threadId);
     if (!entries.length) return;
+    let wakeEntries = entries;
     try {
       const terminal = await parkedAgentRehydrator.isTerminalDelegatedThread(threadId);
       // A human stop is final. Child results remain readable and durably
       // undelivered, but must never resurrect the stopped parent thread.
       // Only children explicitly detached onto a reused completed chat may wake it;
       // drop the in-memory claim for blocked entries so a later recovery enqueue is not discarded.
-      let wakeEntries = entries;
       let reusedCompletedOwnerAgentId = '';
       // Include arrivals that landed during async routing checks in this same
       // parent turn. Later arrivals set the flight's pending bit and drain next.
