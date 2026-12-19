@@ -34,6 +34,8 @@ export interface AgentStateRow extends ResultTracking {
  parentTaskIndex: number | null;
  /** The chat thread at the top of the tree (the orchestrator's chat). */
  rootThreadId: string | null;
+ /** Thread that launched this row when it has no Sulla job parent (provider-native sub-agents). */
+ parentThreadId?: string | null;
  /** This task's own thread, when it has one (tab or hidden graph). */
  threadId: string | null;
  /** 0 = launched directly from the root chat. */
@@ -107,6 +109,10 @@ export interface AgentActionResult {
   error?: string;
   snapshot?: AgentStateSnapshot;
 }
+
+/** Row-key prefix for provider-native sub-agents: read-only rows with no Sulla job behind them. */
+export const NATIVE_SUBAGENT_ROW_PREFIX = 'native-subagent:';
+export function isNativeSubagentRow(row: Pick<AgentStateRow, 'key'>): boolean { return typeof row?.key === 'string' && row.key.startsWith(NATIVE_SUBAGENT_ROW_PREFIX) }
 
 /** IPC channel names. */
 export const AGENT_STATE_SNAPSHOT_CHANNEL = 'agents:state-snapshot'; // invoke → AgentStateSnapshot

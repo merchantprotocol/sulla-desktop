@@ -46,6 +46,22 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(projection.decisionIds).toEqual(['current-decision']);
   });
 
+  it('keeps native sub-agent activity nested in the selected child worker and marks it non-openable', () => {
+    const factory = new RowFactory();
+    const worker = factory.create('worker:0', 'root', null, 'worker-thread');
+    const native = factory.create('native-call:0', 'root', 'worker:0');
+    native.parentThreadId = 'worker-thread';
+    native.canOpen = false;
+    native.canStop = false;
+    native.canMessage = false;
+    const presenter = new ThreadAgentActivityPresenter();
+    const projection = presenter.project(snapshot(1, [worker, native]), 'worker-thread', at);
+    const chart = new ThreadAgentActivityMapper().chartRoot(projection, 'worker-thread');
+
+    expect(chart?.children?.[0]).toMatchObject({ id: 'native-call:0', canOpen: false });
+    expect(projection.scope).toBe('child');
+  });
+
   it('limits an exact child-tab match to its descendants within the proven root', () => {
     // risk: cross-thread agent data disclosure
     const factory = new RowFactory();
