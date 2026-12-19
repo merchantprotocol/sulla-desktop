@@ -12,6 +12,7 @@ import yaml from 'yaml';
 
 import { isRetiredCodingManagerSlug } from '@pkg/agent/builtinAgents/index';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
+import { InstalledFilesBundleRepository } from '@pkg/agent/database/repositories/InstalledFilesBundleRepository';
 import { RedisUseCaseChangePublisherFactory } from '@pkg/agent/useCases/RedisUseCaseChangePublisherFactory';
 import type { UseCaseChangePublisher } from '@pkg/agent/useCases/UseCaseChangeBus';
 import type { UseCaseChange, UseCaseType } from '@pkg/agent/useCases/UseCaseSuggestionIndex';
@@ -23,7 +24,20 @@ import type { PoolClient } from 'pg';
 import { IntegrationPackageLoader, integrationGrantStore, resolveTrustedPublisherKeysPath, setIntegrationGrant, trustedPublisherVerifier } from '@pkg/agent/integrations/packageLoader';
 import type { IntegrationPackage, IntegrationSignatureVerifier } from '@pkg/agent/integrations/packageLoader';
 
-export type InstallableKind = 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe';
+import {
+  FilesBundlePolicyConstants,
+  type PackageFilesContentItem,
+} from './filesBundleTypes';
+import { getMarketplaceKeyedLockManager, KeyedLockManager } from './KeyedLockManager';
+import {
+  MarketplaceFilesInstallService,
+  RollbackJournal,
+  type PreparedFilesBundle,
+  type StagedFilesBundleInstall,
+} from './MarketplaceFilesInstallService';
+
+export type InstallableKind = 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files';
+export type DatabaseInstallableKind = Exclude<InstallableKind, 'files'>;
 
 /** Marketplace bundles never publish Python bytecode or its cache directory. */
 export class MarketplaceBundleFilePolicy {
@@ -51,15 +65,21 @@ class MarketplaceSuggestionChanges {
     }
   }
 
-  private typeFor(kind: InstallableKind): UseCaseType | undefined { return kind === 'routine' ? 'workflow' : kind === 'integration' ? undefined : kind }
+  private typeFor(kind: InstallableKind): UseCaseType | undefined {
+    if (kind === 'routine') return 'workflow';
+    if (kind === 'integration' || kind === 'files') return undefined;
+    return kind;
+  }
 }
 
-export interface PackageContent {
-  kind:     InstallableKind;
+export interface StandardPackageContent {
+  kind:     DatabaseInstallableKind;
   slug:     string;
   version?: string;
   manifest: Record<string, any>;
 }
+
+export type PackageContent = StandardPackageContent | PackageFilesContentItem;
 
 export interface PackageManifest {
   apiVersion:      'sulla/v1';
@@ -96,10 +116,57 @@ export interface PackageInstallResult {
   error?:    string;
 }
 
+export interface InstallPackageOptions {
+  overwrite?:           boolean;
+  update?:              boolean;
+  zipBuffer?:           Buffer;
+  filesInstallService?: MarketplaceFilesInstallService;
+  lockManager?:         KeyedLockManager;
+  postCommitHook?:      () => Promise<void>;
+}
+
+export interface UninstallPackageOptions {
+  filesInstallService?: MarketplaceFilesInstallService;
+  lockManager?:         KeyedLockManager;
+  filesRepository?:     InstalledFilesBundleRepository;
+}
+
+interface PreviousPackageSnapshot {
+  pkg: {
+    slug:        string;
+    template_id: string;
+    version:     string;
+    name:        string;
+    title:       string;
+    icon:        string;
+    manifest:    Record<string, unknown>;
+    installed_at?: string;
+  };
+  items: Array<{
+    kind:                  InstallableKind;
+    item_slug:             string;
+    installed_template_id: string;
+  }>;
+}
+
+const ALL_PACKAGE_ITEM_KINDS: readonly InstallableKind[] = [
+  'agent', 'skill', 'routine', 'function', 'integration', 'recipe', 'files',
+];
+
 function jsonObject(value: unknown): Record<string, any> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
 }
 
+export function isPackageFilesContentItem(item: PackageContent): item is PackageFilesContentItem {
+  return item.kind === 'files';
+}
+
+/** True if a raw package manifest contains at least one `kind: 'files'` content item. */
+export function packageHasFilesItems(value: unknown): boolean {
+  const manifest = jsonObject(value);
+  if (!Array.isArray(manifest.contents)) return false;
+  return manifest.contents.some((item: unknown) => jsonObject(item).kind === 'files');
+}
 
 const agentModelSlot = (tier: unknown, legacy: unknown): 'primary'|'secondary'|'subconscious' => {
   if (tier === 'primary' || tier === 'secondary' || tier === 'subconscious') return tier;
@@ -129,7 +196,7 @@ function stableHash(value: unknown): string {
 }
 
 function looksBinary(buffer: Buffer): boolean {
-  return buffer.includes(0) || buffer.toString('utf8').includes('�');
+  return buffer.includes(0) || buffer.toString('utf8').includes('\uFFFD');
 }
 
 /** Losslessly read an extracted bundle. The extraction layer has already rejected links and traversal. */
@@ -167,7 +234,7 @@ function embeddedFiles(manifest: Record<string, any>): Record<string, StoredFile
   return {};
 }
 
-function embeddedDefinition(content: PackageContent): { manifest: Record<string, any>; files: Record<string, StoredFile> } {
+function embeddedDefinition(content: StandardPackageContent): { manifest: Record<string, any>; files: Record<string, StoredFile> } {
   const envelope = jsonObject(content.manifest);
   const files = embeddedFiles(envelope);
   const direct = jsonObject(envelope.definition ?? envelope.manifest ?? envelope.specification);
@@ -189,7 +256,7 @@ function integrationManifestName(files: Record<string, StoredFile>): string | nu
   return Object.keys(files).find(name => /^[^/]+\.v\d+-auth\.yaml$/.test(name) && typeof files[name] === 'string') ?? null;
 }
 
-function packageContentToArtifact(content: PackageContent): { manifest: Record<string, any>; files: Record<string, StoredFile> } {
+function packageContentToArtifact(content: StandardPackageContent): { manifest: Record<string, any>; files: Record<string, StoredFile> } {
   const embedded = embeddedDefinition(content);
   if (Object.keys(embedded.files).length === 0) return embedded;
   switch (content.kind) {
@@ -208,7 +275,7 @@ function packageContentToArtifact(content: PackageContent): { manifest: Record<s
   }
 }
 
-export function bundleToArtifact(kind: InstallableKind, files: Record<string, StoredFile>, slug: string): { manifest: Record<string, any>; files: Record<string, StoredFile> } {
+export function bundleToArtifact(kind: DatabaseInstallableKind, files: Record<string, StoredFile>, slug: string): { manifest: Record<string, any>; files: Record<string, StoredFile> } {
   switch (kind) {
   case 'skill': return { manifest: {}, files };
   case 'routine': return { manifest: parseYamlFile(files, ['routine.yaml', 'workflow.yaml'], slug), files };
@@ -294,7 +361,7 @@ export interface MarketplaceArtifactState {
   systemOwned: boolean;
 }
 
-async function artifactExists(client: PoolClient, kind: InstallableKind, slug: string): Promise<MarketplaceArtifactState> {
+async function artifactExists(client: PoolClient, kind: DatabaseInstallableKind, slug: string): Promise<MarketplaceArtifactState> {
   const table = kind === 'routine' ? 'workflows' : kind === 'skill' ? 'skill_definitions' : kind === 'agent' ? 'agent_definitions' : `${ kind }_definitions`;
   const contentEdited = kind === 'skill'
     ? '(source_hash IS NOT NULL AND content_hash IS DISTINCT FROM source_hash)'
@@ -320,14 +387,14 @@ async function artifactExists(client: PoolClient, kind: InstallableKind, slug: s
 export class MarketplaceArtifactStateReader {
   constructor(private readonly database: Pick<typeof postgresClient, 'transaction'> = postgresClient) {}
 
-  read(kind: InstallableKind, slug: string): Promise<MarketplaceArtifactState> {
+  read(kind: DatabaseInstallableKind, slug: string): Promise<MarketplaceArtifactState> {
     return this.database.transaction(client => artifactExists(client, kind, slug));
   }
 }
 
 async function installArtifact(
   client: PoolClient,
-  input: { kind: InstallableKind; slug: string; version: string; manifest: Record<string, any>; files: Record<string, StoredFile>; templateId: string; author?: string | null },
+  input: { kind: DatabaseInstallableKind; slug: string; version: string; manifest: Record<string, any>; files: Record<string, StoredFile>; templateId: string; author?: string | null },
   overwrite: boolean,
 ): Promise<{ installed: boolean; reason?: string }> {
   const slug = safeSlug(input.slug);
@@ -442,11 +509,12 @@ export async function installStandaloneArtifact(
 ): Promise<{ installed: boolean; reason?: string }> {
   const changes = new MarketplaceSuggestionChanges(useCaseChanges);
   if (detail.kind === 'package') throw new Error('Packages must be installed with installPackageManifest');
+  if (detail.kind === 'files') throw new Error('Files bundles must be installed with MarketplaceFilesInstallService');
   if (detail.kind === 'integration' && isSignedIntegrationPackageManifest(artifact.manifest)) {
     return installIntegrationPackage(detail, artifact, trustedPublisherVerifier(publisherKeysPath()), database, overwrite);
   }
   const result = await database.transaction(client => installArtifact(client, {
-    kind:       detail.kind as InstallableKind,
+    kind:       detail.kind as DatabaseInstallableKind,
     slug:       detail.slug,
     version:    detail.version,
     manifest:   artifact.manifest,
@@ -502,105 +570,35 @@ export function validatePackageManifest(value: unknown): PackageManifest {
   if (!manifest.name || !manifest.title || !manifest.version) throw new Error('Package manifest requires slug, name, title, and version');
   if (!Array.isArray(manifest.contents) || manifest.contents.length === 0) throw new Error('Package manifest contents must be a non-empty array');
   for (const [index, item] of manifest.contents.entries()) {
-    if (!item || !['agent', 'skill', 'routine', 'function', 'integration', 'recipe'].includes(item.kind)) throw new Error(`Package item ${ index } has an invalid kind`);
+    if (!item || !ALL_PACKAGE_ITEM_KINDS.includes(item.kind)) throw new Error(`Package item ${ index } has an invalid kind`);
     safeSlug(item.slug, `package item ${ index } slug`);
     if (!item.manifest || typeof item.manifest !== 'object' || Array.isArray(item.manifest)) throw new Error(`Package item ${ index } manifest must be an object`);
+    if (item.kind === 'files') {
+      const filesItem = item as PackageFilesContentItem;
+      if (!FilesBundlePolicyConstants.isValidSlug(filesItem.slug)) {
+        throw new Error(`Package files item ${ index } slug "${ filesItem.slug }" is invalid`);
+      }
+      const targetPath = filesItem.targetPath ?? filesItem.filesSummary?.targetPath;
+      if (!targetPath || !FilesBundlePolicyConstants.isValidTargetPath(targetPath)) {
+        throw new Error(`Package files item ${ index } has invalid targetPath "${ String(targetPath ?? '') }"`);
+      }
+      if (filesItem.bundleMode !== 'zip' && filesItem.bundleMode !== 'inline') {
+        throw new Error(`Package files item ${ index } must declare bundleMode "zip" or "inline"`);
+      }
+    }
   }
   return manifest as PackageManifest;
 }
 
-/** The transaction boundary deliberately includes every item and the package receipt. */
-export async function installPackageManifest(
-  templateId: string,
-  value: unknown,
-  author?: string | null,
-  database: Pick<typeof postgresClient, 'transaction'> = postgresClient,
-  useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create(),
-): Promise<PackageInstallResult> {
-  const changes = new MarketplaceSuggestionChanges(useCaseChanges);
-  const manifest = validatePackageManifest(value);
-  const result = await database.transaction(async(client) => {
-    const duplicate = await client.query('SELECT slug FROM installed_packages WHERE slug = $1 OR template_id = $2', [manifest.slug, templateId]);
-    if (duplicate.rowCount) throw new Error(`Package "${ manifest.slug }" is already installed`);
-    const installed: PackageInstallResult['installed'] = [];
-    const skipped: PackageInstallResult['skipped'] = [];
-
-    for (const content of manifest.contents) {
-      const artifact = packageContentToArtifact(content);
-      const outcome = await installArtifact(client, {
-        kind:     content.kind,
-        slug:     content.slug,
-        version:  content.version ?? manifest.version,
-        manifest: artifact.manifest,
-        files:    artifact.files,
-        templateId,
-        author,
-      }, false);
-      if (!outcome.installed) {
-        skipped.push({ kind: content.kind, slug: content.slug, reason: outcome.reason ?? 'already present' });
-        continue;
-      }
-      installed.push({ kind: content.kind, slug: content.slug });
-      const disableStatements: Partial<Record<InstallableKind, string>> = {
-        agent: `UPDATE agent_definitions SET enabled=false WHERE slug=$1 AND source_kind='marketplace'`,
-        skill: `UPDATE skill_definitions SET enabled=false WHERE slug=$1 AND source_kind='marketplace'`,
-        routine: `UPDATE workflows SET enabled=false WHERE id=$1 AND source_kind='marketplace'`,
-        function: `UPDATE function_definitions SET enabled=false WHERE slug=$1 AND source_kind='marketplace'`,
-        recipe: `UPDATE recipe_definitions SET enabled=false WHERE slug=$1 AND source_kind='marketplace'`,
-      };
-      const disable = disableStatements[content.kind];
-      if (disable) await client.query(disable, [content.slug]);
-    }
-
-    const installedManifest = { ...manifest, active: false };
-    await client.query(`INSERT INTO installed_packages (slug,template_id,version,name,title,icon,manifest)
-      VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)`, [manifest.slug, templateId, manifest.version, manifest.name, manifest.title, manifest.icon ?? '', JSON.stringify(installedManifest)]);
-    for (const item of installed) {
-      await client.query(`INSERT INTO installed_package_items (package_slug,kind,item_slug,installed_template_id)
-        VALUES ($1,$2,$3,$4)`, [manifest.slug, item.kind, item.slug, templateId]);
-    }
-    return { installed, skipped };
-  });
-
-  try {
-    for (const item of result.installed.filter(item => item.kind === 'skill')) {
-      const content=manifest.contents.find(candidate=>candidate.kind==='skill'&&candidate.slug===item.slug);
-      if(content){const artifact=packageContentToArtifact(content);await installMarketplaceMemoryPack(item.slug,artifact.files,`marketplace:${ templateId }`);}
-    }
-  } catch(error) {
-    await uninstallPackage(manifest.slug, false, useCaseChanges).catch(() => undefined);
-    throw new Error(`Marketplace package ${ manifest.slug } was removed because a memory pack failed to install: ${ error instanceof Error ? error.message : String(error) }`);
+async function removePackageItem(client: PoolClient, kind: InstallableKind, slug: string, templateId: string, packageSlug?: string): Promise<boolean> {
+  if (kind === 'files') {
+    const result = await client.query(
+      'DELETE FROM installed_files_bundles WHERE slug = $1 AND ($2::text IS NULL OR package_slug = $2) RETURNING slug',
+      [slug, packageSlug ?? null],
+    );
+    return (result.rowCount ?? 0) > 0;
   }
-  await refreshRuntimeCatalogs(result.installed.map(item => item.kind));
-  changes.announce(result.installed, 'installed');
-
-  return { ok: true, package: { slug: manifest.slug, version: manifest.version }, ...result };
-}
-
-export interface InstalledPackageSummary {
-  slug: string; version: string; name: string; title: string; icon: string; installedAt: string;
-  manifest: PackageManifest; active: boolean; items: { kind: InstallableKind; slug: string }[];
-}
-
-export async function listInstalledPackages(): Promise<InstalledPackageSummary[]> {
-  const rows = await postgresClient.query(`SELECT p.*, COALESCE(jsonb_agg(jsonb_build_object('kind', i.kind, 'slug', i.item_slug) ORDER BY i.kind, i.item_slug) FILTER (WHERE i.item_slug IS NOT NULL), '[]'::jsonb) AS items
-    FROM installed_packages p LEFT JOIN installed_package_items i ON i.package_slug = p.slug
-    GROUP BY p.slug ORDER BY p.installed_at DESC`);
-  return rows.map((row: any) => ({
-    slug:        row.slug,
-    version:     row.version,
-    name:        row.name,
-    title:       row.title,
-    icon:        row.icon,
-    installedAt: row.installed_at instanceof Date ? row.installed_at.toISOString() : String(row.installed_at),
-    manifest:    row.manifest,
-    active:      row.manifest?.active !== false,
-    items:       (row.items ?? []).map((item: any) => ({ kind: item.kind, slug: item.slug })),
-  }));
-}
-
-async function removePackageItem(client: PoolClient, kind: InstallableKind, slug: string, templateId: string): Promise<boolean> {
-  const statements: Record<InstallableKind, string> = {
+  const statements: Record<DatabaseInstallableKind, string> = {
     function:    `DELETE FROM function_definitions WHERE slug=$1 AND source_kind='marketplace' AND user_edited=false AND marketplace_template_id=$2 RETURNING slug`,
     integration: `DELETE FROM integration_definitions WHERE slug=$1 AND source_kind='marketplace' AND user_edited=false AND marketplace_template_id=$2 RETURNING slug`,
     recipe:      `DELETE FROM recipe_definitions WHERE slug=$1 AND source_kind='marketplace' AND user_edited=false AND marketplace_template_id=$2 RETURNING slug`,
@@ -612,42 +610,381 @@ async function removePackageItem(client: PoolClient, kind: InstallableKind, slug
   return (result.rowCount ?? 0) > 0;
 }
 
-export async function uninstallPackage(slug: string, removeData = false, useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create()): Promise<{ ok: true; removed: { kind: InstallableKind; slug: string }[] }> {
-  const changes = new MarketplaceSuggestionChanges(useCaseChanges);
-  const recipeItems = await postgresClient.query(`SELECT i.item_slug
-    FROM installed_package_items i
-    JOIN installed_packages p ON p.slug=i.package_slug
-    JOIN recipe_definitions r ON r.slug=i.item_slug AND r.marketplace_template_id=p.template_id
-    WHERE i.package_slug=$1 AND i.kind='recipe'`, [slug]);
-  if (recipeItems.length > 0) {
-    const { stopStoredRecipe } = await import('@pkg/main/sullaRecipeDockerEvents');
-    for (const item of recipeItems) await stopStoredRecipe(String(item.item_slug), removeData);
+async function restorePackageSnapshotInTx(
+  client: PoolClient,
+  snapshot: PreviousPackageSnapshot,
+): Promise<void> {
+  const { pkg, items } = snapshot;
+  await client.query(`
+    INSERT INTO installed_packages (slug, template_id, version, name, title, icon, manifest)
+    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+    ON CONFLICT (slug) DO UPDATE SET
+      template_id = EXCLUDED.template_id,
+      version     = EXCLUDED.version,
+      name        = EXCLUDED.name,
+      title       = EXCLUDED.title,
+      icon        = EXCLUDED.icon,
+      manifest    = EXCLUDED.manifest
+  `, [pkg.slug, pkg.template_id, pkg.version, pkg.name, pkg.title, pkg.icon, JSON.stringify(pkg.manifest)]);
+
+  await client.query('DELETE FROM installed_package_items WHERE package_slug = $1', [pkg.slug]);
+  for (const item of items) {
+    await client.query(
+      `INSERT INTO installed_package_items (package_slug, kind, item_slug, installed_template_id)
+       VALUES ($1, $2, $3, $4)`,
+      [pkg.slug, item.kind, item.item_slug, item.installed_template_id],
+    );
   }
+}
 
-  const memoryPackSkills = await postgresClient.query<{slug:string}>(`SELECT s.slug FROM installed_package_items i JOIN installed_packages p ON p.slug=i.package_slug JOIN skill_definitions s ON s.slug=i.item_slug AND s.marketplace_template_id=p.template_id WHERE i.package_slug=$1 AND i.kind='skill' AND s.frontmatter->>'memory_pack'='true'`, [slug]);
+/**
+ * Installs or updates a package in a coordinated two-phase saga:
+ * - Phase 0/1: validates & writes any embedded `files` items to Sulla Files with
+ *   a shared `RollbackJournal`.
+ * - Phase 2: single Postgres transaction upserting `installed_packages` (in-place
+ *   UPDATE on same slug), `installed_package_items` (including `'files'`),
+ *   `installed_files_bundles` + `installed_files_bundle_entries`, and all companion
+ *   agent/skill/routine/function/integration/recipe rows.
+ * - Phase 3: keeps `RollbackJournal` alive through grant revocation, memory pack
+ *   installs, and post-commit hooks; compensates both Sulla Files and Postgres on
+ *   any failure (MF-6, MF-7, MF-8, CD-6).
+ */
+export async function installPackageManifest(
+  templateId: string,
+  value: unknown,
+  author?: string | null,
+  database: Pick<typeof postgresClient, 'transaction'> = postgresClient,
+  useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create(),
+  options: InstallPackageOptions = {},
+): Promise<PackageInstallResult> {
+  const changes = new MarketplaceSuggestionChanges(useCaseChanges);
+  const manifest = validatePackageManifest(value);
 
-  const result = await postgresClient.transaction(async(client) => {
-    const pkg = await client.query('SELECT template_id FROM installed_packages WHERE slug=$1 FOR UPDATE', [slug]);
-    if (!pkg.rowCount) {
-      const integrationPackages = await client.query('DELETE FROM integration_packages WHERE id=$1 RETURNING version', [slug]);
-      if (!integrationPackages.rowCount) throw new Error(`Package "${ slug }" is not installed`);
-      return { ok: true as const, removed: [{ kind: 'integration' as const, slug }], revokedVersions: integrationPackages.rows.map(row => String(row.version)) };
+  const filesItems = manifest.contents.filter(isPackageFilesContentItem);
+  const nonFilesItems = manifest.contents.filter(
+    (item): item is StandardPackageContent => !isPackageFilesContentItem(item),
+  );
+
+  const filesService = filesItems.length > 0
+    ? (options.filesInstallService ?? new MarketplaceFilesInstallService({ database }))
+    : null;
+  const lockManager = options.lockManager ?? getMarketplaceKeyedLockManager();
+
+  // Validate embedded files items in memory BEFORE acquiring locks or mutating anything.
+  const preparedFiles: PreparedFilesBundle[] = filesService
+    ? await filesService.preparePackageFilesItems(manifest.version, filesItems, options.zipBuffer)
+    : [];
+
+  const lockKeys = KeyedLockManager.buildLockKeys(
+    [manifest.slug, ...preparedFiles.map(b => b.slug)],
+    preparedFiles.map(b => b.targetPath),
+  );
+
+  return lockManager.withLocks(lockKeys, async () => {
+    const journal = new RollbackJournal();
+
+    // Phase 0 + Phase 1 for embedded Files items (runs before Postgres transaction)
+    let filesPhase1: { authorityId: string; collectionId: string; staged: StagedFilesBundleInstall[] } | null = null;
+    if (filesService && preparedFiles.length > 0) {
+      filesPhase1 = await filesService.executePackagePhase0And1(
+        manifest.slug,
+        templateId,
+        author ?? null,
+        preparedFiles,
+        options.overwrite === true,
+        journal,
+      );
     }
-    const templateId = String(pkg.rows[0].template_id);
-    const items = await client.query('SELECT kind,item_slug FROM installed_package_items WHERE package_slug=$1 ORDER BY installed_at DESC', [slug]);
-    const removed: { kind: InstallableKind; slug: string }[] = [];
-    for (const item of items.rows) {
-      if (await removePackageItem(client, item.kind as InstallableKind, item.item_slug, templateId)) removed.push({ kind: item.kind, slug: item.item_slug });
+
+    // Phase 2: Single Postgres Transaction
+    let txResult: {
+      installed:               PackageInstallResult['installed'];
+      skipped:                 PackageInstallResult['skipped'];
+      isUpdate:                boolean;
+      previousPackageSnapshot: PreviousPackageSnapshot | null;
+    };
+
+    try {
+      txResult = await database.transaction(async (client) => {
+        const duplicate = await client.query(
+          'SELECT slug, template_id, version, name, title, icon, manifest, installed_at FROM installed_packages WHERE slug = $1 OR template_id = $2',
+          [manifest.slug, templateId],
+        );
+
+        let isUpdate = false;
+        let previousPackageSnapshot: PreviousPackageSnapshot | null = null;
+
+        if (duplicate.rowCount && duplicate.rows[0]) {
+          const existingRow = duplicate.rows[0];
+          const existingSlug = String(existingRow.slug ?? '');
+          if (existingSlug && existingSlug !== manifest.slug) {
+            throw new Error(`Template "${ templateId }" is already installed under package "${ existingSlug }"`);
+          }
+          isUpdate = true;
+          const prevItemsRes = await client.query(
+            'SELECT kind, item_slug, installed_template_id FROM installed_package_items WHERE package_slug = $1',
+            [manifest.slug],
+          );
+          previousPackageSnapshot = {
+            pkg: {
+              slug:         String(existingRow.slug),
+              template_id:  String(existingRow.template_id),
+              version:      String(existingRow.version),
+              name:         String(existingRow.name),
+              title:        String(existingRow.title),
+              icon:         String(existingRow.icon ?? ''),
+              manifest:     jsonObject(existingRow.manifest),
+              installed_at: existingRow.installed_at instanceof Date
+                ? existingRow.installed_at.toISOString()
+                : typeof existingRow.installed_at === 'string'
+                  ? existingRow.installed_at
+                  : undefined,
+            },
+            items: (prevItemsRes.rows ?? []).map((row: any) => ({
+              kind:                  row.kind as InstallableKind,
+              item_slug:             String(row.item_slug),
+              installed_template_id: String(row.installed_template_id),
+            })),
+          };
+        }
+
+        const installed: PackageInstallResult['installed'] = [];
+        const skipped: PackageInstallResult['skipped'] = [];
+        const preserveActive = isUpdate && previousPackageSnapshot?.pkg.manifest?.active === true;
+
+        for (const content of nonFilesItems) {
+          const artifact = packageContentToArtifact(content);
+          const outcome = await installArtifact(client, {
+            kind:     content.kind,
+            slug:     content.slug,
+            version:  content.version ?? manifest.version,
+            manifest: artifact.manifest,
+            files:    artifact.files,
+            templateId,
+            author,
+          }, isUpdate || options.overwrite === true);
+          if (!outcome.installed) {
+            skipped.push({ kind: content.kind, slug: content.slug, reason: outcome.reason ?? 'already present' });
+            continue;
+          }
+          installed.push({ kind: content.kind, slug: content.slug });
+          if (!preserveActive) {
+            const disableStatements: Partial<Record<DatabaseInstallableKind, string>> = {
+              agent:    `UPDATE agent_definitions SET enabled=false WHERE slug=$1 AND source_kind='marketplace'`,
+              skill:    `UPDATE skill_definitions SET enabled=false WHERE slug=$1 AND source_kind='marketplace'`,
+              routine:  `UPDATE workflows SET enabled=false WHERE id=$1 AND source_kind='marketplace'`,
+              function: `UPDATE function_definitions SET enabled=false WHERE slug=$1 AND source_kind='marketplace'`,
+              recipe:   `UPDATE recipe_definitions SET enabled=false WHERE slug=$1 AND source_kind='marketplace'`,
+            };
+            const disable = disableStatements[content.kind];
+            if (disable) await client.query(disable, [content.slug]);
+          }
+        }
+
+        if (filesPhase1) {
+          for (const staged of filesPhase1.staged) {
+            installed.push({ kind: 'files', slug: staged.prepared.slug });
+          }
+        }
+
+        const installedManifest = { ...manifest, active: preserveActive };
+        await client.query(`
+          INSERT INTO installed_packages (slug, template_id, version, name, title, icon, manifest)
+          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+          ON CONFLICT (slug) DO UPDATE SET
+            template_id = EXCLUDED.template_id,
+            version     = EXCLUDED.version,
+            name        = EXCLUDED.name,
+            title       = EXCLUDED.title,
+            icon        = EXCLUDED.icon,
+            manifest    = EXCLUDED.manifest
+        `, [manifest.slug, templateId, manifest.version, manifest.name, manifest.title, manifest.icon ?? '', JSON.stringify(installedManifest)]);
+
+        if (isUpdate) {
+          await client.query('DELETE FROM installed_package_items WHERE package_slug = $1', [manifest.slug]);
+        }
+
+        for (const item of installed) {
+          await client.query(
+            `INSERT INTO installed_package_items (package_slug, kind, item_slug, installed_template_id)
+             VALUES ($1, $2, $3, $4)`,
+            [manifest.slug, item.kind, item.slug, templateId],
+          );
+        }
+
+        if (filesService && filesPhase1) {
+          await filesService.persistStagedBundlesInTransaction(filesPhase1.staged, client);
+        }
+
+        return { installed, skipped, isUpdate, previousPackageSnapshot };
+      });
+    } catch (error) {
+      if (filesService && filesPhase1) {
+        await filesService.rollbackFiles(journal, filesPhase1.authorityId);
+      }
+      throw error;
     }
-    await client.query('DELETE FROM installed_packages WHERE slug=$1', [slug]);
-    return { ok: true as const, removed, revokedVersions: [] as string[] };
+
+    // Phase 3: Post-commit (grants, memory packs, optional hook) — RollbackJournal stays alive!
+    const installedMemoryPacks: string[] = [];
+    try {
+      if (filesService && filesPhase1) {
+        filesService.applyPostCommitGrants(filesPhase1.staged);
+      }
+
+      for (const item of txResult.installed.filter(entry => entry.kind === 'skill')) {
+        const content = nonFilesItems.find(candidate => candidate.kind === 'skill' && candidate.slug === item.slug);
+        if (content) {
+          const artifact = packageContentToArtifact(content);
+          const didInstall = await installMarketplaceMemoryPack(item.slug, artifact.files, `marketplace:${ templateId }`);
+          if (didInstall) installedMemoryPacks.push(item.slug);
+        }
+      }
+
+      if (options.postCommitHook) {
+        await options.postCommitHook();
+      }
+    } catch (error) {
+      // Compensate memory packs installed in this Phase 3 attempt
+      for (const packSlug of installedMemoryPacks) {
+        await uninstallPack(packSlug).catch(() => false);
+      }
+
+      if (txResult.isUpdate && txResult.previousPackageSnapshot) {
+        // In-place update Phase 3 failure: rollback Sulla Files to v1 + restore prior Postgres rows!
+        const snapshot = txResult.previousPackageSnapshot;
+        if (filesService && filesPhase1) {
+          await filesService.rollbackFiles(journal, filesPhase1.authorityId);
+        }
+        await database.transaction(async (client) => {
+          await restorePackageSnapshotInTx(client, snapshot);
+          if (filesService && filesPhase1) {
+            const repo = new InstalledFilesBundleRepository();
+            for (const staged of filesPhase1.staged) {
+              if (staged.isUpdate && staged.previousSnapshot) {
+                await repo.restoreSnapshot(staged.previousSnapshot, client);
+              } else {
+                await repo.deleteBySlug(staged.prepared.slug, client);
+              }
+            }
+          }
+        }).catch((restoreErr) => {
+          console.error(`[marketplace] Phase 3 update DB restore failed for package "${ manifest.slug }":`, restoreErr);
+        });
+      } else {
+        // Fresh install Phase 3 failure: rollback Sulla Files (including newly created seedOnly, never pre-existing/409-raced seedOnly) + delete Postgres rows!
+        if (filesService && filesPhase1) {
+          await filesService.rollbackFiles(journal, filesPhase1.authorityId);
+        }
+        await database.transaction(async (client) => {
+          for (const item of txResult.installed) {
+            await removePackageItem(client, item.kind, item.slug, templateId, manifest.slug);
+          }
+          await client.query('DELETE FROM installed_packages WHERE slug = $1', [manifest.slug]);
+        }).catch((cleanupErr) => {
+          console.error(`[marketplace] Phase 3 fresh DB cleanup failed for package "${ manifest.slug }":`, cleanupErr);
+        });
+      }
+
+      throw new Error(`Marketplace package ${ manifest.slug } was removed because a post-commit step failed: ${ error instanceof Error ? error.message : String(error) }`);
+    }
+
+    await refreshRuntimeCatalogs(txResult.installed.map(item => item.kind));
+    changes.announce(txResult.installed, txResult.isUpdate ? 'updated' : 'installed');
+
+    return {
+      ok:        true,
+      package:   { slug: manifest.slug, version: manifest.version },
+      installed: txResult.installed,
+      skipped:   txResult.skipped,
+    };
   });
-  const removedSkills=new Set(result.removed.filter(item=>item.kind==='skill').map(item=>item.slug));
-  for(const pack of memoryPackSkills)if(removedSkills.has(String(pack.slug)))await uninstallPack(String(pack.slug));
-  for (const version of result.revokedVersions) await setIntegrationGrant(slug, version, [], false);
-  await refreshRuntimeCatalogs(result.removed.map(item => item.kind));
-  changes.announce(result.removed, 'deleted');
-  return { ok: result.ok, removed: result.removed };
+}
+
+export interface InstalledPackageSummary {
+  slug: string; templateId?: string; version: string; name: string; title: string; icon: string; installedAt: string;
+  manifest: PackageManifest; active: boolean; items: { kind: InstallableKind; slug: string }[];
+}
+
+export async function listInstalledPackages(): Promise<InstalledPackageSummary[]> {
+  const rows = await postgresClient.query(`SELECT p.*, COALESCE(jsonb_agg(jsonb_build_object('kind', i.kind, 'slug', i.item_slug) ORDER BY i.kind, i.item_slug) FILTER (WHERE i.item_slug IS NOT NULL), '[]'::jsonb) AS items
+    FROM installed_packages p LEFT JOIN installed_package_items i ON i.package_slug = p.slug
+    GROUP BY p.slug ORDER BY p.installed_at DESC`);
+  return rows.map((row: any) => ({
+    slug:        row.slug,
+    templateId:  row.template_id != null ? String(row.template_id) : undefined,
+    version:     row.version,
+    name:        row.name,
+    title:       row.title,
+    icon:        row.icon,
+    installedAt: row.installed_at instanceof Date ? row.installed_at.toISOString() : String(row.installed_at),
+    manifest:    row.manifest,
+    active:      row.manifest?.active !== false,
+    items:       (row.items ?? []).map((item: any) => ({ kind: item.kind, slug: item.slug })),
+  }));
+}
+
+export async function uninstallPackage(
+  slug: string,
+  removeData = false,
+  useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create(),
+  options: UninstallPackageOptions = {},
+): Promise<{ ok: true; removed: { kind: InstallableKind; slug: string }[] }> {
+  const changes = new MarketplaceSuggestionChanges(useCaseChanges);
+  const lockManager = options.lockManager ?? getMarketplaceKeyedLockManager();
+  const filesRepo = options.filesRepository ?? new InstalledFilesBundleRepository();
+
+  const preBundles = await filesRepo.listByPackageSlug(slug).catch(() => []);
+  const lockKeys = KeyedLockManager.buildLockKeys(
+    [slug, ...preBundles.map(b => b.slug)],
+    preBundles.map(b => b.targetPath),
+  );
+
+  return lockManager.withLocks(lockKeys, async () => {
+    const recipeItems = await postgresClient.query(`SELECT i.item_slug
+      FROM installed_package_items i
+      JOIN installed_packages p ON p.slug=i.package_slug
+      JOIN recipe_definitions r ON r.slug=i.item_slug AND r.marketplace_template_id=p.template_id
+      WHERE i.package_slug=$1 AND i.kind='recipe'`, [slug]);
+    if (recipeItems.length > 0) {
+      const { stopStoredRecipe } = await import('@pkg/main/sullaRecipeDockerEvents');
+      for (const item of recipeItems) await stopStoredRecipe(String(item.item_slug), removeData);
+    }
+
+    const memoryPackSkills = await postgresClient.query<{slug:string}>(`SELECT s.slug FROM installed_package_items i JOIN installed_packages p ON p.slug=i.package_slug JOIN skill_definitions s ON s.slug=i.item_slug AND s.marketplace_template_id=p.template_id WHERE i.package_slug=$1 AND i.kind='skill' AND s.frontmatter->>'memory_pack'='true'`, [slug]);
+
+    const bundles = await filesRepo.listByPackageSlug(slug).catch(() => []);
+    if (bundles.length > 0) {
+      const filesService = options.filesInstallService ?? new MarketplaceFilesInstallService();
+      await filesService.uninstallPackageBundles(slug, removeData);
+    }
+
+    const result = await postgresClient.transaction(async(client) => {
+      const pkg = await client.query('SELECT template_id FROM installed_packages WHERE slug=$1 FOR UPDATE', [slug]);
+      if (!pkg.rowCount) {
+        const integrationPackages = await client.query('DELETE FROM integration_packages WHERE id=$1 RETURNING version', [slug]);
+        if (!integrationPackages.rowCount) throw new Error(`Package "${ slug }" is not installed`);
+        return { ok: true as const, removed: [{ kind: 'integration' as const, slug }], revokedVersions: integrationPackages.rows.map(row => String(row.version)) };
+      }
+      const templateId = String(pkg.rows[0].template_id);
+      const items = await client.query('SELECT kind,item_slug FROM installed_package_items WHERE package_slug=$1 ORDER BY installed_at DESC', [slug]);
+      const removed: { kind: InstallableKind; slug: string }[] = [];
+      for (const item of items.rows) {
+        if (await removePackageItem(client, item.kind as InstallableKind, item.item_slug, templateId, slug)) {
+          removed.push({ kind: item.kind, slug: item.item_slug });
+        }
+      }
+      await client.query('DELETE FROM installed_packages WHERE slug=$1', [slug]);
+      return { ok: true as const, removed, revokedVersions: [] as string[] };
+    });
+
+    const removedSkills = new Set(result.removed.filter(item => item.kind === 'skill').map(item => item.slug));
+    for (const pack of memoryPackSkills) if (removedSkills.has(String(pack.slug))) await uninstallPack(String(pack.slug));
+    for (const version of result.revokedVersions) await setIntegrationGrant(slug, version, [], false);
+    await refreshRuntimeCatalogs(result.removed.map(item => item.kind));
+    changes.announce(result.removed, 'deleted');
+    return { ok: result.ok, removed: result.removed };
+  });
 }
 
 export async function setPackageActive(slug: string, active: boolean, useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create()): Promise<{ ok: true; active: boolean; recipes: string[] }> {
@@ -657,24 +994,29 @@ export async function setPackageActive(slug: string, active: boolean, useCaseCha
     WHERE i.package_slug=$1 ORDER BY i.kind,i.item_slug`, [slug]);
   if (!rows.length) throw new Error(`Package "${ slug }" is not installed`);
   const recipeSlugs = rows.filter((row: any) => row.kind === 'recipe').map((row: any) => String(row.item_slug));
-  const { startStoredRecipe, stopStoredRecipe } = await import('@pkg/main/sullaRecipeDockerEvents');
   const started: string[] = [];
+  let stopRecipeFn: ((recipeSlug: string) => Promise<unknown>) | null = null;
   try {
-    for (const recipeSlug of recipeSlugs) {
-      if (active) {
-        await startStoredRecipe(recipeSlug);
-        started.push(recipeSlug);
-      } else {
-        await stopStoredRecipe(recipeSlug);
+    if (recipeSlugs.length > 0) {
+      const { startStoredRecipe, stopStoredRecipe } = await import('@pkg/main/sullaRecipeDockerEvents');
+      stopRecipeFn = stopStoredRecipe;
+      for (const recipeSlug of recipeSlugs) {
+        if (active) {
+          await startStoredRecipe(recipeSlug);
+          started.push(recipeSlug);
+        } else {
+          await stopStoredRecipe(recipeSlug);
+        }
       }
     }
     await postgresClient.transaction(async(client) => {
+      // kind === 'files' is intentionally a clean no-op here (Files Apps are governed by FilesAppGrantStore).
       const statements: Partial<Record<InstallableKind, string>> = {
-        agent: `UPDATE agent_definitions SET enabled=$2,updated_at=now() WHERE slug=$1 AND source_kind='marketplace'`,
-        skill: `UPDATE skill_definitions SET enabled=$2,updated_at=now() WHERE slug=$1 AND source_kind='marketplace'`,
-        routine: `UPDATE workflows SET enabled=$2,updated_at=now() WHERE id=$1 AND source_kind='marketplace'`,
+        agent:    `UPDATE agent_definitions SET enabled=$2,updated_at=now() WHERE slug=$1 AND source_kind='marketplace'`,
+        skill:    `UPDATE skill_definitions SET enabled=$2,updated_at=now() WHERE slug=$1 AND source_kind='marketplace'`,
+        routine:  `UPDATE workflows SET enabled=$2,updated_at=now() WHERE id=$1 AND source_kind='marketplace'`,
         function: `UPDATE function_definitions SET enabled=$2,updated_at=now() WHERE slug=$1 AND source_kind='marketplace'`,
-        recipe: `UPDATE recipe_definitions SET enabled=$2,updated_at=now() WHERE slug=$1 AND source_kind='marketplace'`,
+        recipe:   `UPDATE recipe_definitions SET enabled=$2,updated_at=now() WHERE slug=$1 AND source_kind='marketplace'`,
       };
       for (const row of rows) {
         const statement = statements[row.kind as InstallableKind];
@@ -683,7 +1025,7 @@ export async function setPackageActive(slug: string, active: boolean, useCaseCha
       await client.query(`UPDATE installed_packages SET manifest=jsonb_set(manifest,'{active}',$2::jsonb,true) WHERE slug=$1`, [slug, JSON.stringify(active)]);
     });
   } catch (error) {
-    if (active) await Promise.allSettled(started.map(recipeSlug => stopStoredRecipe(recipeSlug)));
+    if (active && stopRecipeFn) await Promise.allSettled(started.map(recipeSlug => stopRecipeFn!(recipeSlug)));
     throw error;
   }
   await refreshRuntimeCatalogs(rows.map((row: any) => row.kind as InstallableKind));
@@ -703,6 +1045,7 @@ export async function listInstalledArtifacts(): Promise<InstalledArtifactRow[]> 
     UNION ALL SELECT marketplace_template_id, 'routine', id, name, COALESCE(version,'1.0.0'), updated_at, 'workflows' FROM workflows WHERE source_kind='marketplace'
     UNION ALL SELECT marketplace_template_id, 'skill', slug, title, COALESCE(marketplace_version,version,'1.0.0'), updated_at, 'skill_definitions' FROM skill_definitions WHERE source_kind='marketplace' AND deleted_at IS NULL
     UNION ALL SELECT marketplace_template_id, 'agent', slug, name, COALESCE(marketplace_version,version,'1.0.0'), updated_at, 'agent_definitions' FROM agent_definitions WHERE source_kind='marketplace' AND status <> 'archive'
+    UNION ALL SELECT template_id, 'files', slug, name, version, updated_at, target_path FROM installed_files_bundles
   `);
   return rows.filter((row: any) => row.template_id).map((row: any) => ({
     templateId:  row.template_id,
@@ -711,6 +1054,6 @@ export async function listInstalledArtifacts(): Promise<InstalledArtifactRow[]> 
     name:        row.name,
     version:     row.version,
     installedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at),
-    path:        `database:${ row.storage }/${ row.slug }`,
+    path:        row.kind === 'files' ? String(row.storage) : `database:${ row.storage }/${ row.slug }`,
   }));
 }

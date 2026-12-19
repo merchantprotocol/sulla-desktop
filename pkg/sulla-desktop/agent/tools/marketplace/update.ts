@@ -8,8 +8,9 @@ import { getMarketplaceClient } from './MarketplaceClient';
 import { KINDS_HELP, normalizeKind } from './types';
 
 /**
- * Pull the latest version of an installed artifact from the marketplace,
- * while preserving local edits; ask the human before retrying with overwrite.
+ * Pull the latest version of an installed artifact (including `files` bundles
+ * and `package`s) from the marketplace while preserving local edits and
+ * `seedOnly` files.
  */
 export class MarketplaceUpdateWorker extends BaseTool {
   name = '';
@@ -18,6 +19,7 @@ export class MarketplaceUpdateWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const kind = normalizeKind(input.kind);
     const slug = typeof input.slug === 'string' ? input.slug.trim() : '';
+    const overwrite = input.overwrite === true;
 
     if (!kind) {
       return { successBoolean: false, responseString: `Missing or invalid "kind". Must be one of: ${ KINDS_HELP }.` };
@@ -38,11 +40,11 @@ export class MarketplaceUpdateWorker extends BaseTool {
           responseString: `${ input.kind }/${ slug } isn't installed from the marketplace. Use \`sulla marketplace/download '{"kind":"${ input.kind }","slug":"${ slug }"}'\` instead.`,
         };
       }
-      if (listing.installed.templateId === listing.id && listing.installed.version === listing.version) {
+      if (!overwrite && listing.installed.templateId === listing.id && listing.installed.version === listing.version) {
         return { successBoolean: true, responseString: `${ listing.name } is already up to date (v${ listing.version }) at ${ listing.installed.path }.` };
       }
 
-      const { result } = await client.install(kind, slug, { overwrite: false });
+      const { result } = await client.install(kind, slug, { overwrite });
 
       if (result.localEditKept) {
         const warning = result.warnings?.[0] ?? `Local edit kept for ${ listing.name }; the Marketplace update was not applied.`;
