@@ -3,14 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { createHash } from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { FilesAppGrantStore } from '@pkg/main/filesApp/FilesAppGrantStore';
+vi.mock('electron', () => ({
+  default:       { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false } },
+  app:           { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  BrowserWindow: { getAllWindows: () => [] },
+  webContents:   { getAllWebContents: () => [] },
+  safeStorage:   {},
+}));
+
 import { KeyedLockManager } from '@pkg/main/marketplace/KeyedLockManager';
 import { MarketplaceFilesInstallService } from '@pkg/main/marketplace/MarketplaceFilesInstallService';
 
@@ -21,13 +23,8 @@ import {
   createTestSigningHarness,
 } from './MarketplaceFilesTestHarness';
 
-const tempDirs: string[] = [];
-
 afterEach(() => {
   vi.restoreAllMocks();
-  while (tempDirs.length > 0) {
-    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
-  }
 });
 
 const APP_YAML = [
@@ -48,16 +45,6 @@ const APP_YAML = [
   '',
 ].join('\n');
 
-function createGrantStoreWithSpies() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-grant-test-'));
-  tempDirs.push(dir);
-  const store = new FilesAppGrantStore(path.join(dir, 'files-app-grants.json'));
-  const grantSpy = vi.spyOn(store, 'grant');
-  const denySpy = vi.spyOn(store, 'deny');
-  const revokeSpy = vi.spyOn(store, 'revoke');
-  return { store, grantSpy, denySpy, revokeSpy };
-}
-
 describe('Story D-4 · seedOnly preservation across install, update/reinstall, and uninstall', () => {
   // Story: Fresh install creates seedOnly files when absent, preserves pre-existing seedOnly files untouched, and survives 409 creation races without clobbering.
   // Asked: 2026-12-18 · Source: MARKETPLACE-FILES-BRIEF.md & MARKETPLACE-FILES-ACCEPTANCE.md (D-4)
@@ -73,7 +60,6 @@ describe('Story D-4 · seedOnly preservation across install, update/reinstall, a
         filesClient:       files,
         repository:        db.createRepository(),
         lockManager:       new KeyedLockManager(),
-        grantStore:        null,
         signatureVerifier: signing.verifier,
         database:          db,
       });
@@ -104,7 +90,6 @@ describe('Story D-4 · seedOnly preservation across install, update/reinstall, a
         filesClient:       files,
         repository:        db.createRepository(),
         lockManager:       new KeyedLockManager(),
-        grantStore:        null,
         signatureVerifier: signing.verifier,
         database:          db,
       });
@@ -136,7 +121,6 @@ describe('Story D-4 · seedOnly preservation across install, update/reinstall, a
         filesClient:       files,
         repository:        db.createRepository(),
         lockManager:       new KeyedLockManager(),
-        grantStore:        null,
         signatureVerifier: signing.verifier,
         database:          db,
       });
@@ -168,7 +152,6 @@ describe('Story D-4 · seedOnly preservation across install, update/reinstall, a
       filesClient:       files,
       repository:        db.createRepository(),
       lockManager:       new KeyedLockManager(),
-      grantStore:        null,
       signatureVerifier: signing.verifier,
       database:          db,
     });
@@ -235,7 +218,6 @@ describe('Story D-4 · seedOnly preservation across install, update/reinstall, a
         filesClient:       files,
         repository:        db.createRepository(),
         lockManager:       new KeyedLockManager(),
-        grantStore:        null,
         signatureVerifier: signing.verifier,
         database:          db,
       });
@@ -271,7 +253,6 @@ describe('Story D-4 · seedOnly preservation across install, update/reinstall, a
         filesClient:       files,
         repository:        db.createRepository(),
         lockManager:       new KeyedLockManager(),
-        grantStore:        null,
         signatureVerifier: signing.verifier,
         database:          db,
       });
@@ -298,74 +279,70 @@ describe('Story D-4 · seedOnly preservation across install, update/reinstall, a
   });
 });
 
-describe('Story D-5 · Files App trust boundary and grant isolation', () => {
-  // Story: Installing a Marketplace Files App never pre-grants files.read, files.write, or chat.send permissions; fresh install and uninstall always revoke any grant.
-  // Asked: 2026-12-18 · Source: MARKETPLACE-FILES-BRIEF.md & MARKETPLACE-FILES-ACCEPTANCE.md (D-5, MF-8)
-  // Catches: Marketplace installer silently granting Files App permissions or leaving stale grants active across fresh install or uninstall.
-  it('calls grantStore.revoke() on fresh install and uninstall and NEVER calls grant() or deny()', async () => {
+describe('Story S5 · Marketplace Files App install, update, and uninstall decoupled from permissions', () => {
+  // Story: Installing, updating, and uninstalling a Marketplace Files App bundle succeeds cleanly with zero Files App permission wiring.
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md & ACCEPTANCE-files-app-permissions.md (S5, A7)
+  // Catches: Marketplace Files App install/update/uninstall depending on removed permission stores or returning stale permission metadata.
+  it('installs, updates, and uninstalls a Files App bundle cleanly without any permission store wiring', async () => {
     const signing = createTestSigningHarness();
     const files = new FakeSullaFilesServer();
     const db = new FakeMarketplacePostgres();
-    const { store, grantSpy, denySpy, revokeSpy } = createGrantStoreWithSpies();
-    const manifestSha = createHash('sha256').update(Buffer.from(APP_YAML, 'utf8')).digest('hex');
-
-    // Pre-seed a stale grant at the same path to prove fresh install actively revokes it.
-    store.grant({
-      authorityId:    files.authorityId,
-      collectionId:   files.collectionId,
-      rootFolder:     'Dashboards/daily-journal',
-      manifestSha256: manifestSha,
-      appName:        'Stale Prior App',
-    });
-    expect(store.inspectStatus(files.authorityId, files.collectionId, 'Dashboards/daily-journal', manifestSha)).toBe('granted');
-    grantSpy.mockClear();
 
     const service = new MarketplaceFilesInstallService({
       filesClient:       files,
       repository:        db.createRepository(),
       lockManager:       new KeyedLockManager(),
-      grantStore:        store,
       signatureVerifier: signing.verifier,
       database:          db,
     });
 
-    const bundle = await buildSignedStandaloneBundle({
+    const v1 = await buildSignedStandaloneBundle({
       slug:       'daily-journal',
       version:    '1.0.0',
       targetRoot: 'Dashboards',
       targetSlug: 'daily-journal',
-      files:      { '_sulla-app.yaml': APP_YAML, 'index.html': '<h1>Journal</h1>', 'journal.json': '{}' },
+      files:      { '_sulla-app.yaml': APP_YAML, 'index.html': '<h1>Journal v1</h1>', 'journal.json': '{}' },
       seedOnly:   ['journal.json'],
       hasApp:     true,
       signing,
     });
 
-    const installed = await service.installStandaloneFiles(bundle.detail, bundle.zipBuffer, {
-      downloadHeaders: bundle.headers,
+    const installed = await service.installStandaloneFiles(v1.detail, v1.zipBuffer, {
+      downloadHeaders: v1.headers,
     });
 
     expect(installed.isFilesApp).toBe(true);
-    expect(revokeSpy).toHaveBeenCalledWith(files.authorityId, files.collectionId, 'Dashboards/daily-journal');
-    expect(grantSpy).not.toHaveBeenCalled();
-    expect(denySpy).not.toHaveBeenCalled();
-    expect(store.inspectStatus(files.authorityId, files.collectionId, 'Dashboards/daily-journal', manifestSha)).toBe('none');
+    expect(installed.updated).toBe(false);
+    expect(files.readActiveText('Dashboards/daily-journal/_sulla-app.yaml')).toBe(APP_YAML);
 
-    // User later explicitly approves the app, then uninstalls it -> uninstall must revoke the grant.
-    store.grant({
-      authorityId:    files.authorityId,
-      collectionId:   files.collectionId,
-      rootFolder:     'Dashboards/daily-journal',
-      manifestSha256: manifestSha,
-      appName:        'Daily Journal',
+    const v2 = await buildSignedStandaloneBundle({
+      slug:       'daily-journal',
+      version:    '1.1.0',
+      targetRoot: 'Dashboards',
+      targetSlug: 'daily-journal',
+      files:      { '_sulla-app.yaml': APP_YAML, 'index.html': '<h1>Journal v2</h1>', 'journal.json': '{"v2":true}' },
+      seedOnly:   ['journal.json'],
+      hasApp:     true,
+      signing,
     });
-    expect(store.inspectStatus(files.authorityId, files.collectionId, 'Dashboards/daily-journal', manifestSha)).toBe('granted');
-    grantSpy.mockClear();
-    revokeSpy.mockClear();
+
+    const updated = await service.installStandaloneFiles(v2.detail, v2.zipBuffer, {
+      downloadHeaders: v2.headers,
+    });
+
+    expect(updated.isFilesApp).toBe(true);
+    expect(updated.updated).toBe(true);
+    expect(updated.seedOnlySkipped).toBe(1);
+    expect(files.readActiveText('Dashboards/daily-journal/index.html')).toBe('<h1>Journal v2</h1>');
+    expect(files.readActiveText('Dashboards/daily-journal/journal.json')).toBe('{}');
 
     const uninstalled = await service.uninstallStandaloneFiles('daily-journal');
-    expect(uninstalled.grantRevoked).toBe(true);
-    expect(revokeSpy).toHaveBeenCalledWith(files.authorityId, files.collectionId, 'Dashboards/daily-journal');
-    expect(grantSpy).not.toHaveBeenCalled();
-    expect(store.inspectStatus(files.authorityId, files.collectionId, 'Dashboards/daily-journal', manifestSha)).toBe('none');
+
+    expect(uninstalled).toEqual({
+      slug:           'daily-journal',
+      targetPath:     'Dashboards/daily-journal',
+      removedPaths:   ['_sulla-app.yaml', 'index.html'],
+      preservedPaths: ['journal.json'],
+    });
   });
 });

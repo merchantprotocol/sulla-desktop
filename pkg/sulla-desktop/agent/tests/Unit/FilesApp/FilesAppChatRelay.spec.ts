@@ -57,7 +57,7 @@ function makeSession(overrides: Partial<FilesAppSessionRecord> = {}): FilesAppSe
     sessionId:          'sess_chat_1',
     ownerWebContentsId: 101,
     authorityId:        'acct_alpha',
-    grantId:            'grant_goal_journal',
+    scopeId:            'scope_goal_journal',
     collectionId:       'col_home',
     rootFolder:         'Projects/goal-journal',
     manifestSha256:     'a'.repeat(64),
@@ -212,7 +212,7 @@ describe('FilesAppChatRelay', () => {
 
     expect(sentRes.ok).toBe(true);
     if (!sentRes.ok) return;
-    const expectedThreadId = 'files-app:grant_goal_journal:checkin';
+    const expectedThreadId = 'files-app:scope_goal_journal:checkin';
 
     expect(sentRes.data.threadId).toBe(expectedThreadId);
     expect(h.acquiredHolds).toEqual([`files-app:${ expectedThreadId }`]);
@@ -243,7 +243,7 @@ describe('FilesAppChatRelay', () => {
     h.deliver({ type: 'inline_file_reference', data: { thread_id: expectedThreadId, path: 'secret.md' } });
     h.deliver({ type: 'remote_a2a_card', data: { thread_id: expectedThreadId } });
     h.deliver({ type: 'assistant_message', data: { thread_id: 'main-chat-thread', kind: 'streaming', content: 'LEAK' } });
-    h.deliver({ type: 'assistant_message', data: { thread_id: 'files-app:other_grant:checkin', kind: 'streaming', content: 'OTHER' } });
+    h.deliver({ type: 'assistant_message', data: { thread_id: 'files-app:other_scope:checkin', kind: 'streaming', content: 'OTHER' } });
     h.deliver({ type: 'assistant_message', data: { thread_id: expectedThreadId, kind: 'tool', content: 'raw tool' } });
     h.deliver({ type: 'assistant_message', data: { thread_id: expectedThreadId, kind: 'system', content: 'sys' } });
     h.deliver({ type: 'assistant_message', data: { thread_id: expectedThreadId, kind: 'inline_file_reference', content: 'ref' } });
@@ -268,7 +268,7 @@ describe('FilesAppChatRelay', () => {
       { kind: 'done', content: 'Cut the fluff.' },
     ]);
     expect(h.releasedHolds).toEqual([`files-app:${ expectedThreadId }`]);
-    expect(h.rateLimiter.isChatTurnInFlight(session.grantId, 'checkin')).toBe(false);
+    expect(h.rateLimiter.isChatTurnInFlight(session.scopeId, 'checkin')).toBe(false);
   });
 
   // Story: Interactive tool approvals and questions are rejected in Files App chat with immediate stop_run so the agent cannot trap or escalate privileges
@@ -283,7 +283,7 @@ describe('FilesAppChatRelay', () => {
       const res = await h.relay.send(session, { threadKey: 'checkin', text: 'do risky thing' }, (ev) => events.push(ev));
 
       expect(res.ok).toBe(true);
-      const threadId = 'files-app:grant_goal_journal:checkin';
+      const threadId = 'files-app:scope_goal_journal:checkin';
 
       h.deliver({
         type: 'assistant_message',
@@ -303,7 +303,7 @@ describe('FilesAppChatRelay', () => {
         }),
       ]);
       expect(h.releasedHolds).toContain(`files-app:${ threadId }`);
-      expect(h.rateLimiter.isChatTurnInFlight(session.grantId, 'checkin')).toBe(false);
+      expect(h.rateLimiter.isChatTurnInFlight(session.scopeId, 'checkin')).toBe(false);
     }
   });
 
@@ -324,10 +324,10 @@ describe('FilesAppChatRelay', () => {
 
     expect(stopRes).toEqual({ ok: true, data: { stopped: true } });
     expect(h.sent.at(-1)).toMatchObject({
-      payload: { type: 'stop_run', data: { threadId: 'files-app:grant_goal_journal:checkin' } },
+      payload: { type: 'stop_run', data: { threadId: 'files-app:scope_goal_journal:checkin' } },
     });
-    expect(h.rateLimiter.isChatTurnInFlight(session.grantId, 'checkin')).toBe(false);
-    expect(h.releasedHolds).toContain('files-app:files-app:grant_goal_journal:checkin');
+    expect(h.rateLimiter.isChatTurnInFlight(session.scopeId, 'checkin')).toBe(false);
+    expect(h.releasedHolds).toContain('files-app:files-app:scope_goal_journal:checkin');
     expect(events.at(-1)).toEqual({
       sessionId: session.sessionId,
       threadKey: 'checkin',
@@ -340,32 +340,32 @@ describe('FilesAppChatRelay', () => {
     await h.relay.send(session, { threadKey: 'morning-report', text: 'go' }, (ev) => events.push(ev));
     h.deliver({
       type: 'transfer_data',
-      data: { threadId: 'files-app:grant_goal_journal:morning-report', content: 'graph_execution_aborted' },
+      data: { threadId: 'files-app:scope_goal_journal:morning-report', content: 'graph_execution_aborted' },
     });
     expect(events.at(-1)).toMatchObject({ threadKey: 'morning-report', kind: 'stopped' });
-    expect(h.rateLimiter.isChatTurnInFlight(session.grantId, 'morning-report')).toBe(false);
+    expect(h.rateLimiter.isChatTurnInFlight(session.scopeId, 'morning-report')).toBe(false);
 
     // 3. ws.send failure releases turn lock + sleep hold and returns INTERNAL_ERROR.
     h.wsSendImpl.mockRejectedValueOnce(new Error('socket closed'));
     const failedSend = await h.relay.send(session, { threadKey: 'checkin', text: 'retry' }, () => undefined);
 
     expect(failedSend).toMatchObject({ ok: false, code: 'INTERNAL_ERROR', error: 'socket closed' });
-    expect(h.rateLimiter.isChatTurnInFlight(session.grantId, 'checkin')).toBe(false);
+    expect(h.rateLimiter.isChatTurnInFlight(session.scopeId, 'checkin')).toBe(false);
 
     // 4. abortSessionTurns aborts only turns belonging to the revoked session.
-    const otherSession = makeSession({ sessionId: 'sess_chat_2', grantId: 'grant_other' });
+    const otherSession = makeSession({ sessionId: 'sess_chat_2', scopeId: 'scope_other' });
 
     await h.relay.send(session, { threadKey: 'checkin', text: 'turn A' }, () => undefined);
     await h.relay.send(otherSession, { threadKey: 'checkin', text: 'turn B' }, () => undefined);
     h.relay.abortSessionTurns(session.sessionId);
 
-    expect(h.rateLimiter.isChatTurnInFlight(session.grantId, 'checkin')).toBe(false);
-    expect(h.rateLimiter.isChatTurnInFlight(otherSession.grantId, 'checkin')).toBe(true);
+    expect(h.rateLimiter.isChatTurnInFlight(session.scopeId, 'checkin')).toBe(false);
+    expect(h.rateLimiter.isChatTurnInFlight(otherSession.scopeId, 'checkin')).toBe(true);
 
     // 5. dispose() aborts remaining turns, unsubscribes WS, and rejects future sends with SESSION_EXPIRED.
     h.relay.dispose();
     expect(h.unsubscribed).toHaveBeenCalledTimes(1);
-    expect(h.rateLimiter.isChatTurnInFlight(otherSession.grantId, 'checkin')).toBe(false);
+    expect(h.rateLimiter.isChatTurnInFlight(otherSession.scopeId, 'checkin')).toBe(false);
     await expect(h.relay.send(session, { threadKey: 'checkin', text: 'after dispose' }, () => undefined)).resolves.toMatchObject({
       ok:   false,
       code: 'SESSION_EXPIRED',
@@ -394,14 +394,14 @@ describe('FilesAppChatRelay', () => {
     clockMs += 2_000;
     h.deliver({
       type: 'assistant_message',
-      data: { thread_id: 'files-app:grant_goal_journal:checkin', kind: 'text', content: 'Fresh live reply' },
+      data: { thread_id: 'files-app:scope_goal_journal:checkin', kind: 'text', content: 'Fresh live reply' },
     });
 
     const hist = await h.relay.history(session, 'checkin', 50);
 
     expect(hist.ok).toBe(true);
     if (!hist.ok) return;
-    expect(hist.data.threadId).toBe('files-app:grant_goal_journal:checkin');
+    expect(hist.data.threadId).toBe('files-app:scope_goal_journal:checkin');
     expect(hist.data.messages.map((m) => ({ role: m.role, content: m.content }))).toEqual([
       { role: 'user', content: 'Old message' },
       { role: 'assistant', content: 'Old reply' },
@@ -452,18 +452,18 @@ describe('FilesAppChatRelay', () => {
       ok:   false,
       code: 'SESSION_EXPIRED',
     });
-    expect(h.rateLimiter.isChatTurnInFlight(session.grantId, 'checkin')).toBe(false);
+    expect(h.rateLimiter.isChatTurnInFlight(session.scopeId, 'checkin')).toBe(false);
     expect(h.acquiredHolds).toHaveLength(0);
     expect(h.sent).toHaveLength(0);
   });
 
-  // Story: Persisted user messages strip the injected `[Files App Context]` suffix so history stays clean and deduplicates against live turns, and grant/global buffer clears purge cached turns
+  // Story: Persisted user messages strip the injected `[Files App Context]` suffix so history stays clean and deduplicates against live turns, and scope/global buffer clears purge cached turns
   // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 4 clean history & buffer clearing, SHOULD-1)
-  // Catches: raw JSON context blocks leaking into chat history, duplicate user turns when context is attached, or stale live buffers surviving revoke/clear
-  it('strips [Files App Context] suffixes in both DefaultChatHistoryPort and sanitizeMessages, deduplicates live turns, and supports clearGrantBuffers/clearAllBuffers', async () => {
+  // Catches: raw JSON context blocks leaking into chat history, duplicate user turns when context is attached, or stale live buffers surviving clear
+  it('strips [Files App Context] suffixes in both DefaultChatHistoryPort and sanitizeMessages, deduplicates live turns, and supports clearScopeBuffers/clearAllBuffers', async () => {
     let clockMs = 1_765_200_000_000;
     const session = makeSession();
-    const otherGrantSession = makeSession({ sessionId: 'sess_chat_other', grantId: 'grant_other_app' });
+    const otherScopeSession = makeSession({ sessionId: 'sess_chat_other', scopeId: 'scope_other_app' });
 
     // 1. DefaultChatHistoryPort strips `\n\n[Files App Context]\n...` on user messages (string & text-block arrays) while leaving assistant text intact.
     loadThreadStateMock.mockResolvedValueOnce({
@@ -532,24 +532,24 @@ describe('FilesAppChatRelay', () => {
     });
 
     await h.relay.send(session, { threadKey: 'checkin', text: 'Check in now', context: { day: 4 } }, () => undefined);
-    await h.relay.send(otherGrantSession, { threadKey: 'checkin', text: 'Other grant msg' }, () => undefined);
+    await h.relay.send(otherScopeSession, { threadKey: 'checkin', text: 'Other scope msg' }, () => undefined);
 
     const sanitizedHist = await h.relay.history(session, 'checkin', 50);
 
     expect(sanitizedHist.ok && sanitizedHist.data.messages.map((m) => m.content)).toEqual(['Check in now']);
 
-    // 3. clearGrantBuffers clears only the target grant's live buffers while preserving other grants; clearAllBuffers clears everything.
+    // 3. clearScopeBuffers clears only the target scope's live buffers while preserving other scopes; clearAllBuffers clears everything.
     (h.historyStore.loadThreadMessages as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-    h.relay.clearGrantBuffers(session.grantId);
+    h.relay.clearScopeBuffers(session.scopeId);
 
-    const afterGrantClear = await h.relay.history(session, 'checkin', 50);
-    const otherStillPresent = await h.relay.history(otherGrantSession, 'checkin', 50);
+    const afterScopeClear = await h.relay.history(session, 'checkin', 50);
+    const otherStillPresent = await h.relay.history(otherScopeSession, 'checkin', 50);
 
-    expect(afterGrantClear.ok && afterGrantClear.data.messages).toEqual([]);
-    expect(otherStillPresent.ok && otherStillPresent.data.messages.map((m) => m.content)).toEqual(['Other grant msg']);
+    expect(afterScopeClear.ok && afterScopeClear.data.messages).toEqual([]);
+    expect(otherStillPresent.ok && otherStillPresent.data.messages.map((m) => m.content)).toEqual(['Other scope msg']);
 
     h.relay.clearAllBuffers();
-    const afterAllClear = await h.relay.history(otherGrantSession, 'checkin', 50);
+    const afterAllClear = await h.relay.history(otherScopeSession, 'checkin', 50);
 
     expect(afterAllClear.ok && afterAllClear.data.messages).toEqual([]);
   });
