@@ -10,6 +10,14 @@ import path from 'node:path';
 import * as yauzl from 'yauzl';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('electron', () => ({
+  default:       { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false } },
+  app:           { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  BrowserWindow: { getAllWindows: () => [] },
+  webContents:   { getAllWebContents: () => [] },
+  safeStorage:   {},
+}));
+
 import { FilesBundleValidator } from '@pkg/main/marketplace/FilesBundleValidator';
 import {
   FilesFolderPublishService,
