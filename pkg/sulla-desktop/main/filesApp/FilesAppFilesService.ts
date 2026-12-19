@@ -194,7 +194,7 @@ export class FilesAppFilesService {
         return this.fail('TOO_LARGE', `File content exceeds maximum allowed size of ${ maxBytes } bytes.`);
       }
 
-      const rate = this.rateLimiter.checkWriteRate(session.grantId);
+      const rate = this.rateLimiter.checkWriteRate(session.scopeId);
 
       if (!rate.ok) {
         return {

@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import path from 'node:path';
-
 import { ipcMain as liveIpcMain, app, BrowserWindow, dialog, protocol, shell, webContents, type MessageBoxOptions, type OpenDialogOptions, type SaveDialogOptions, type WebContents } from 'electron';
 
 import { getIpcMainProxy } from './ipcMain';
@@ -23,7 +21,6 @@ import { getSullaFileProvider } from './sullaFileProvider';
 import { FilesSyncV1 } from './cloud/filesSyncV1';
 import { createUseCaseSuggestionIpcRegistrar } from './useCaseSuggestionIpc';
 import {
-  FilesAppGrantStore,
   FilesAppSessionRegistry,
   getFilesAppTeardownBus,
 } from './filesApp';
@@ -89,12 +86,10 @@ export class SullaFilesIpcElectronRuntime {
       ).register(),
       filesAppSessionLookup: filesAppSessions,
       registerFilesApp: ({ api, previewTokens, previewFolderCache, rawIpc, desktop }) => {
-        const grantStore = new FilesAppGrantStore(path.join(desktop.userDataPath(), 'files-app-grants.json'));
         const bridge = new FilesAppBridgeService({
           api,
           previewTokens,
           previewFolderCache,
-          grantStore,
           sessions: filesAppSessions,
         });
         const handlers = new FilesAppIpcHandlers(bridge);
