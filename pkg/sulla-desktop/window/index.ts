@@ -431,6 +431,10 @@ export function openUrlInApp(url: string, options: { agentOrigin?: boolean; owne
     }
     return;
   }
+  if (options.ownerWindow && !options.ownerWindow.isDestroyed() && !options.ownerWindow.webContents.isDestroyed()) {
+    options.ownerWindow.webContents.send('agent-command', { command: 'open-url', url });
+    return;
+  }
   sendToMain({ command: 'open-url', url });
 }
 
