@@ -15,6 +15,7 @@ import {
 } from './antigravityCliConfig';
 import { antigravityConversationKey } from './antigravityProfile';
 import { antigravityToolProtocol } from './antigravityToolProtocol';
+import { CandidateIncompatible } from './failures';
 import { InfrastructureFailure } from './providerRecovery';
 import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
 import { agentContainerOwnerStamp } from '../services/AgentContainerOwnership';
@@ -117,7 +118,7 @@ export class AntigravityService extends CliAgentService {
         : isDesktopAntigravityThread(metadata) && agentContainerRuntimeRegistry.ownsCurrentDesktopChat(metadata.threadId)
     );
     if (!authorized) {
-      throw new InfrastructureFailure('Google Antigravity requires an active Sulla Desktop chat or agent container.');
+      throw new CandidateIncompatible('antigravity', 'runtime_unavailable', 'Google Antigravity requires an active Sulla Desktop chat or agent container.');
     }
     const quota = await this.quotaGate.check('antigravity', options.state);
     if (quota.decision.blocked) {

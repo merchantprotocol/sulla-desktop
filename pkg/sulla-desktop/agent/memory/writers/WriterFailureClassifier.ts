@@ -5,6 +5,7 @@
 import {
   AuthExpired,
   AuthRevoked,
+  CandidateIncompatible,
   CliExhausted,
   ModelUnavailable,
   ProviderFailure,
@@ -105,6 +106,12 @@ export class WriterFailureClassifier implements WriterFailureClassifierPort {
   }
 
   private isDirectOutageError(error: object): boolean {
+    if (error instanceof CandidateIncompatible) {
+      // An input-size rejection after exhausting candidates is thread-scoped
+      // (the thread's payload did not fit); a runtime-unavailable error means
+      // no candidate had an active runtime and should not park healthy threads.
+      return error.reason === 'runtime_unavailable';
+    }
     if (error instanceof InfrastructureFailure) return true;
     if (this.isOutageProviderFailure(error)) return true;
 

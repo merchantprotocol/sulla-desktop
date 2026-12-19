@@ -31,6 +31,8 @@ export interface DomainMemoryWriterOptions {
   /** First retry delay after a failed batch; doubles up to maxBackoffMs. */
   backoffMs: number;
   maxBackoffMs: number;
+  /** Optional symmetric jitter fraction (0..0.5) applied to batch retry backoff to avoid lockstep retries across the eight writers. */
+  backoffJitterRatio: number;
   /** First delay before a thread with no readable material (or a failed read) is offered again; doubles per attempt. */
   noMaterialBackoffMs: number;
   /** Longest such delay. A new turn on the thread clears the delay. */
@@ -45,6 +47,7 @@ export const DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS: Readonly<DomainMemoryWriterOp
   maxMessagesPerRange: 200,
   backoffMs:           30_000,
   maxBackoffMs:        10 * 60_000,
+  backoffJitterRatio:  0,
   noMaterialBackoffMs:    60_000,
   noMaterialMaxBackoffMs: 6 * 60 * 60_000,
   noMaterialMaxPostpones: 20,
@@ -162,6 +165,7 @@ export class DomainMemoryWriter {
     private readonly gate: WriterEnabledGate = new AlwaysEnabledWriterGate(),
     private readonly writes: DomainMemoryWriteOutcomeSource = new DomainMemoryWriteLedger(),
     private readonly failureClassifier: WriterFailureClassifierPort = new WriterFailureClassifier(),
+    private readonly random: () => number = Math.random,
   ) {
     this.options = { ...DEFAULT_DOMAIN_MEMORY_WRITER_OPTIONS, ...options };
   }
@@ -419,19 +423,21 @@ export class DomainMemoryWriter {
           if (!ranges) empty.push({ conversationId: conversation.conversationId, source: conversation.source ?? 'conversation', bookmarkSeq });
           break;
         }
-        const fromSeq = messages[0].seq;
-        const toSeq = messages[messages.length - 1].seq;
+        const fitted = this.formatter.fitPrefix(messages, {
+          domain: this.domain, threadId, conversationId: conversation.conversationId, agentId: conversation.agentId, bookmarkSeq,
+        });
+        const page = fitted.messages;
+        if (!page.length) break;
+        const fromSeq = page[0].seq;
+        const toSeq = page[page.length - 1].seq;
 
-        if (!this.formatter.isEmpty(messages)) {
+        if (fitted.formatted !== null) {
           if (!this.stopped && !(await this.gate.isEnabled())) {
             this.activeRun?.abort();
             return { kind: 'disabled', ranges };
           }
-          const userMessage = this.formatter.format(messages, {
-            domain: this.domain, threadId, conversationId: conversation.conversationId, agentId: conversation.agentId, bookmarkSeq, fromSeq, toSeq,
-          });
           const writeCursor = this.writes.cursor();
-          const result = await this.runModel(userMessage);
+          const result = await this.runModel(fitted.formatted);
           if (!result.completed) throw new Error(`${ DomainMemoryWriter.OWN_ERROR_PREFIX } ${ this.domain } ended without a reply`);
           this.checkWrites(writeCursor, threadId, conversation.conversationId, fromSeq, toSeq);
           // The run is finished, so its writes are committed: only now may the bookmark move.
@@ -442,7 +448,11 @@ export class DomainMemoryWriter {
         }
         ranges++;
         this.counters.ranges++;
-        if (messages.length < this.options.maxMessagesPerRange) break;
+        // Only stop paging when every fetched row was consumed AND the fetch
+        // itself returned fewer rows than maxMessagesPerRange. If fitPrefix
+        // split a large range for byte safety, keep paging from the new bookmark.
+        const consumedAllFetched = page.length >= messages.length;
+        if (consumedAllFetched && messages.length < this.options.maxMessagesPerRange) break;
       }
     }
     if (ranges) return { kind: 'reviewed', ranges };
@@ -554,9 +564,16 @@ export class DomainMemoryWriter {
     }
   }
 
-  /** The backoff the next fail() will set: doubles per consecutive failed batch, capped. */
+  /** The backoff the next fail() will set: doubles per consecutive failed batch, capped, with optional jitter. */
   private nextBackoffMs(): number {
-    return Math.min(this.options.maxBackoffMs, this.options.backoffMs * 2 ** Math.min(30, this.consecutiveFailures));
+    const base = Math.min(this.options.maxBackoffMs, this.options.backoffMs * 2 ** Math.min(30, this.consecutiveFailures));
+    const jitter = Number.isFinite(this.options.backoffJitterRatio)
+      ? Math.max(0, Math.min(0.5, this.options.backoffJitterRatio))
+      : 0;
+    if (jitter === 0) return base;
+    const sample = Math.max(0, Math.min(1, this.random()));
+    const factor = 1 - jitter + sample * jitter * 2;
+    return Math.min(this.options.maxBackoffMs, Math.max(0, Math.round(base * factor)));
   }
 
   private fail(batchId: string | null, error: unknown): void {

@@ -1569,6 +1569,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       firstRunTrace('chat', 'provider call failed', { provider: failedFirst.provider, model: failedFirst.model, recoveryKind: lastRecovery.kind, error: redactLLMFailureMessage(err) });
       if (!recoveryPolicy.canAdvance(lastRecovery) && !lastRecovery.retryPrimary) throw err;
 
+      const isBackgroundTurn = state.metadata?.modelSlot === 'subconscious' || state.metadata?.silent === true;
       for (let index = 0; index < candidates.length; index++) {
         const candidate = candidates[index];
         const gateBlocked = blockedProviders.has(candidate.provider.toLowerCase());
@@ -1586,8 +1587,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         }
         // The primary's initial call happened above. Every fallback candidate starts fresh;
         // its own error (never the preceding provider's) decides whether it gets two retries.
+        // Background turns (subconscious / silent) skip same-provider retries on rate_limit
+        // so they advance straight to fallback instead of amplifying an RPM storm.
         let recovery = index === 0 ? lastRecovery : undefined;
-        const attempts = gateBlocked ? 0 : index === 0 ? recoveryPolicy.additionalAttempts(recovery!) : 3;
+        const skipBackgroundRateRetry = isBackgroundTurn && recovery?.kind === 'rate_limit';
+        const attempts = gateBlocked
+          ? 0
+          : index === 0
+            ? (skipBackgroundRateRetry ? 0 : recoveryPolicy.additionalAttempts(recovery!))
+            : 3;
 
         for (let attempt = 0; attempt < attempts; attempt++) {
           try {
@@ -1657,7 +1665,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
             lastErr = candidateError;
             lastRecovery = recovery;
             firstRunTrace('chat', 'provider candidate failed', { provider: candidate.provider, model: candidate.model, attempt: attempt + 1, recoveryKind: recovery.kind, error: redactLLMFailureMessage(candidateError) });
-            if (!recovery.retryPrimary) break;
+            if (!recovery.retryPrimary || (isBackgroundTurn && recovery.kind === 'rate_limit')) break;
           }
         }
 

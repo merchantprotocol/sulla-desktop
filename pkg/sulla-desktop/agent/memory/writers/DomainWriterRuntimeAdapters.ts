@@ -10,6 +10,7 @@ import {
 } from '../../tools/domainmemory/DomainMemoryToolCatalog';
 import type { BaseThreadState, Graph } from '../../nodes/Graph';
 import type { DomainMemoryWriterDefinitionConfigPort } from './DomainMemoryWriterDefinitionConfig';
+import type { DomainWriterRunPacer } from './DomainWriterRunPacer';
 import type {
   DomainWriterGraphRunner,
   DomainWriterRunRequest,
@@ -51,6 +52,8 @@ export interface GraphRegistryDomainWriterRunnerOptions {
   readonly containerManager?: WriterContainerTurnRunner;
   readonly createWriter?:     DomainWriterGraphCreator;
   readonly exitAmbientScope?: <T>(action: () => T) => T;
+  /** Optional shared concurrency + start-spacing pacer across the eight singleton writers. */
+  readonly pacer?:            DomainWriterRunPacer;
 }
 
 /**
@@ -81,6 +84,7 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
   private containerManager?: WriterContainerTurnRunner;
   private readonly createWriter?: DomainWriterGraphCreator;
   private readonly exitAmbientScope?: <T>(action: () => T) => T;
+  private readonly pacer?: DomainWriterRunPacer;
 
   constructor(
     optionsOrMaxIterations: GraphRegistryDomainWriterRunnerOptions | number = {},
@@ -99,17 +103,21 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
       this.containerManager = optionsOrMaxIterations.containerManager;
       this.createWriter = optionsOrMaxIterations.createWriter;
       this.exitAmbientScope = optionsOrMaxIterations.exitAmbientScope;
+      this.pacer = optionsOrMaxIterations.pacer;
     }
   }
 
   /** Writers are global: a run never inherits a chat's container runtime or provider transport. */
   async run(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
+    const execute = () => this.pacer
+      ? this.pacer.run(request.signal, () => this.runOutsideAnyTurn(request), `memory writer run for ${ request.domain } was stopped`)
+      : this.runOutsideAnyTurn(request);
     if (this.exitAmbientScope) {
-      return this.exitAmbientScope(() => this.runOutsideAnyTurn(request));
+      return this.exitAmbientScope(execute);
     }
     const { AmbientAgentScope } = await import('../../services/AmbientAgentScope');
 
-    return AmbientAgentScope.exit(() => this.runOutsideAnyTurn(request));
+    return AmbientAgentScope.exit(execute);
   }
 
   private async runOutsideAnyTurn(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {

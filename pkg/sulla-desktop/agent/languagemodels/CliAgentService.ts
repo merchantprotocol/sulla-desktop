@@ -18,6 +18,7 @@ import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type Stre
 import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
+import { CandidateIncompatible } from './failures';
 import { InfrastructureFailure } from './providerRecovery';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun, type ModelCliId, type ModelCliProviderEvidence } from './ModelCliErrorDiagnostics';
 import { truncateToolPayload } from './cliTranscriptToolPayload';
@@ -426,7 +427,11 @@ export class CliAgentService extends BaseLanguageModel {
     }
     const prompt = format(preparedWorkerPrompt.prompt);
     if (maxPromptBytes && Buffer.byteLength(encode(preparedWorkerPrompt.prompt), 'utf8') > maxPromptBytes) {
-      throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
+      throw new CandidateIncompatible(
+        this.spec.id,
+        'input_limit',
+        `${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`,
+      );
     }
     const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
     const transport = this.spec.containerProvider && this.spec.containerBinary ? getProviderExecutionTransport() : null;
