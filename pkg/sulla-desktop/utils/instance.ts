@@ -12,8 +12,8 @@ export const TEST_PORT_OFFSET = 10_000;
 
 /** Keeps host child processes on the selected instance's runtime sockets. */
 export class InstanceEnvironmentConfigurator {
-  runtimeDirectory(): string {
-    const instance = requestedInstance();
+  runtimeDirectory(env: NodeJS.ProcessEnv = process.env): string {
+    const instance = requestedInstance(env);
     return path.join(os.homedir(), 'Library', 'Application Support', instance ? `Sulla-${ instance }` : 'Sulla', 'runtime');
   }
 
@@ -27,8 +27,8 @@ export class InstanceEnvironmentConfigurator {
 export const TEST_AUTOPILOT_MODES = ['mac-only', 'cloud-fake'] as const;
 export type TestAutopilotMode = typeof TEST_AUTOPILOT_MODES[number];
 
-export function requestedInstance(): string {
-  return process.env.SULLA_INSTANCE?.trim() || '';
+export function requestedInstance(env: NodeJS.ProcessEnv = process.env): string {
+  return env.SULLA_INSTANCE?.trim() || '';
 }
 
 export function isFirstRunTestInstance(): boolean {
