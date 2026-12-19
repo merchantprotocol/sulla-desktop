@@ -5,6 +5,7 @@
 
 import { nextTick, reactive, readonly, ref, watch } from 'vue';
 
+import { InternalTabIpcSerializer } from './InternalTabIpcSerializer';
 import { TabCloseGuardRegistry } from './TabCloseGuardRegistry';
 import { TabGroupModel } from './TabGroupModel';
 import { TabStripLayoutRepository } from './TabStripLayoutRepository';
@@ -16,6 +17,7 @@ import { WorkspaceTabRequestValidator, type WorkspaceChatPromptMode, type Worksp
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const tabCloseGuards = new TabCloseGuardRegistry();
+const internalTabIpcSerializer = new InternalTabIpcSerializer();
 
 export function registerBrowserTabCloseGuard(tabId: string, guard: () => Promise<boolean>): () => void {
   return tabCloseGuards.register(tabId, guard);
@@ -318,11 +320,16 @@ function flushPersistTabs(): void {
     clearTimeout(persistTimer);
     persistTimer = null;
   }
-  const tabHostId = new URLSearchParams(window.location.search).get('tabId');
+  const query = new URLSearchParams(window.location.search);
+  const tabHostId = query.get('tabHost') === '1' ? query.get('tabId') : null;
   if (shouldPersistTabList(window.location.search)) persistTabs([...tabs]);
   if (tabHostId) {
     const tab = tabs.find(candidate => candidate.id === tabHostId);
-    if (tab) ipcRenderer.send('internal-tab-view:update' as any, tab.id, { ...tab });
+    if (tab) {
+      try {
+        ipcRenderer.send('internal-tab-view:update' as any, tab.id, internalTabIpcSerializer.serializeTabDescriptor(tab));
+      } catch { /* non-Electron context */ }
+    }
   }
 }
 
@@ -414,11 +421,20 @@ try {
       const nextCollectionId = documentFile.collectionId === null
         ? undefined
         : (typeof documentFile.collectionId === 'string' ? documentFile.collectionId : target.documentFile?.collectionId);
+      const incomingNonce = typeof documentFile.reloadNonce === 'number' && Number.isFinite(documentFile.reloadNonce)
+        ? documentFile.reloadNonce
+        : undefined;
+      const currentNonce = typeof target.documentFile?.reloadNonce === 'number' && Number.isFinite(target.documentFile.reloadNonce)
+        ? target.documentFile.reloadNonce
+        : undefined;
+      const nextNonce = incomingNonce !== undefined
+        ? (currentNonce !== undefined && incomingNonce <= currentNonce ? currentNonce + 1 : incomingNonce)
+        : currentNonce;
       target.documentFile = {
         fileId: documentFile.fileId,
         path:   nextPath,
         ...(nextCollectionId !== undefined ? { collectionId: nextCollectionId } : {}),
-        ...(typeof documentFile.reloadNonce === 'number' && Number.isFinite(documentFile.reloadNonce) ? { reloadNonce: documentFile.reloadNonce } : {}),
+        ...(nextNonce !== undefined ? { reloadNonce: nextNonce } : {}),
       };
       if (nextPath) target.title = nextPath.split('/').at(-1) || 'Paper';
       target.lastAccessedAt = Date.now();
@@ -961,26 +977,30 @@ export async function openWorkspaceTab(request: WorkspaceTabRequest): Promise<vo
 /** Open one durable Paper tab per Files identity and focus it. */
 export function openDocumentTab(documentFile: WorkspaceDocumentFile, focus = true): BrowserTab {
   const { createTab } = useBrowserTabs();
-  const existing = tabs.find(tab => tab.mode === 'paper' && tab.documentFile?.fileId === documentFile.fileId);
+  const plainInput = internalTabIpcSerializer.serializeDocumentFile(documentFile);
+  const existing = tabs.find(tab => tab.mode === 'paper' && tab.documentFile?.fileId === plainInput.fileId);
   const tab = existing ?? createTab('about:blank', {
-    mode: 'paper',
-    title: documentFile.path.split('/').at(-1) || 'Paper',
-    documentFile,
+    mode:         'paper',
+    title:        plainInput.path.split('/').at(-1) || 'Paper',
+    documentFile: plainInput,
   });
 
   if (existing) {
-    const docChanged = existing.documentFile?.path !== documentFile.path
-      || existing.documentFile?.collectionId !== documentFile.collectionId
-      || (documentFile.reloadNonce !== undefined && existing.documentFile?.reloadNonce !== documentFile.reloadNonce);
+    const existingPlain = existing.documentFile
+      ? internalTabIpcSerializer.serializeDocumentFile(existing.documentFile)
+      : undefined;
+    const docChanged = existingPlain?.path !== plainInput.path
+      || (plainInput.collectionId !== undefined && existingPlain?.collectionId !== plainInput.collectionId)
+      || (plainInput.reloadNonce !== undefined && existingPlain?.reloadNonce !== plainInput.reloadNonce);
     if (docChanged) {
-      const nextDoc: WorkspaceDocumentFile = {
-        ...existing.documentFile,
-        ...documentFile,
-      };
+      const nextDoc = internalTabIpcSerializer.serializeDocumentFile({
+        ...(existingPlain ?? {}),
+        ...plainInput,
+      });
       existing.documentFile = nextDoc;
-      existing.title = documentFile.path.split('/').at(-1) || 'Paper';
+      existing.title = nextDoc.path.split('/').at(-1) || 'Paper';
       existing.lastAccessedAt = Date.now();
-      if (documentFile.reloadNonce !== undefined) {
+      if (plainInput.reloadNonce !== undefined) {
         try {
           void Promise.resolve(ipcRenderer.invoke('internal-tab-view:reload-document', existing.id, nextDoc)).catch(() => undefined);
         } catch { /* non-Electron context */ }
