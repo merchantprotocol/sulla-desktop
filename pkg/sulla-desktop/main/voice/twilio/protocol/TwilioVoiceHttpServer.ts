@@ -421,6 +421,18 @@ export class TwilioVoiceHttpServer {
           return;
         }
 
+        if (auth.decision === 'redirect') {
+          const xml = this.twimlBuilder.buildRedirect(auth.redirectUrl, auth.redirectMethod);
+          this.sendXml(res, 200, xml);
+          return;
+        }
+
+        if (auth.decision === 'reject') {
+          const xml = this.twimlBuilder.buildReject();
+          this.sendXml(res, 200, xml);
+          return;
+        }
+
         const streamWssUrl = this.buildStreamWssUrl(auth.streamToken);
         const xml = this.twimlBuilder.buildConnectStream({
           streamWssUrl,

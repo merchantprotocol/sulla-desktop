@@ -19,7 +19,20 @@ import {
 
 const VOICE_BRIDGE_UNAVAILABLE_MESSAGE = 'Twilio live voice bridge is not initialized on this Desktop instance.';
 const INTERACTIVE_MAKE_CALL_CONFLICT_MESSAGE = 'make_call with mode="interactive" cannot be combined with url, twiml, or applicationSid.';
+const VOICE_POLICY_IMMUTABLE_MESSAGE = 'Voice caller allow-list and forwarding settings are configured owner-only in Integrations -> Twilio and cannot be overridden via tool arguments.';
+const E164_PATTERN = /^\+[1-9]\d{6,14}$/;
 const MAX_CALL_TIMEOUT_SECONDS = 600;
+
+const FORBIDDEN_VOICE_POLICY_OVERRIDE_KEYS = Object.freeze([
+  'allowedCallerE164',
+  'allowedCallersE164',
+  'allowedCallers',
+  'voiceAllowedCallers',
+  'voice_allowed_callers',
+  'forwardToE164',
+  'voiceForwardTo',
+  'voice_forward_to',
+] as const);
 
 const SENSITIVE_OUTPUT_KEYS = Object.freeze([
   'voiceurl',
@@ -65,8 +78,6 @@ export class TwilioVoiceBridgeUnavailableError extends TwilioError {
  * the decoupled `TwilioVoiceBridgePort` without importing Desktop main modules.
  */
 export class TwilioVoiceToolHandler {
-  static readonly PINNED_ALLOWED_CALLER_E164 = '+12063564014';
-
   static readonly VOICE_BRIDGE_ACTIONS = Object.freeze([
     'start_voice_bridge',
     'stop_voice_bridge',
@@ -286,16 +297,10 @@ export class TwilioVoiceToolHandler {
     input: Record<string, unknown>,
     caller: TwilioCaller,
   ): TwilioVoiceBridgePortStartOptions {
+    this.assertNoPolicyOverrides(input);
     const accountId = this.optionalAccountId(input.accountId);
     const accountSid = this.optionalAccountSid(input.accountSid);
     const phoneNumberE164 = this.optionalString(input.phoneNumberE164, 'phoneNumberE164');
-    const allowedCallerE164 = this.optionalString(input.allowedCallerE164, 'allowedCallerE164');
-    if (allowedCallerE164 !== undefined && allowedCallerE164 !== TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164) {
-      throw new TwilioError(
-        403,
-        `allowedCallerE164 is pinned to the authorized caller (${ TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164 }) and cannot be overridden.`,
-      );
-    }
     const threadId = this.resolveThreadId(input.threadId, caller);
     const agentId = this.optionalString(input.agentId, 'agentId');
     const voiceId = this.optionalString(input.voiceId, 'voiceId');
@@ -304,7 +309,6 @@ export class TwilioVoiceToolHandler {
       ...(accountId !== undefined ? { accountId } : {}),
       ...(accountSid !== undefined ? { accountSid } : {}),
       ...(phoneNumberE164 !== undefined ? { phoneNumberE164 } : {}),
-      ...(allowedCallerE164 !== undefined ? { allowedCallerE164: TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164 } : {}),
       ...(threadId !== undefined ? { threadId } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
       ...(voiceId !== undefined ? { voiceId } : {}),
@@ -316,12 +320,10 @@ export class TwilioVoiceToolHandler {
     caller: TwilioCaller,
     fromMakeCall: boolean,
   ): TwilioVoiceBridgePortCallStartOptions {
+    this.assertNoPolicyOverrides(input);
     const to = this.optionalString(input.to, 'to');
-    if (to !== undefined && to !== TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164) {
-      throw new TwilioError(
-        403,
-        `Outbound interactive voice calls are pinned to the authorized caller (${ TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164 }).`,
-      );
+    if (to !== undefined && !E164_PATTERN.test(to)) {
+      throw new TwilioError(400, 'Twilio to must be a valid E.164 phone number.');
     }
     const from = this.optionalString(input.from, 'from');
     const accountId = this.optionalAccountId(input.accountId);
@@ -335,7 +337,7 @@ export class TwilioVoiceToolHandler {
     const statusCallback = this.optionalString(input.statusCallback, 'statusCallback');
 
     return {
-      ...(to !== undefined ? { to: TwilioVoiceToolHandler.PINNED_ALLOWED_CALLER_E164 } : {}),
+      ...(to !== undefined ? { to } : {}),
       ...(from !== undefined ? { from } : {}),
       ...(accountId !== undefined ? { accountId } : {}),
       ...(threadId !== undefined ? { threadId } : {}),
@@ -343,6 +345,14 @@ export class TwilioVoiceToolHandler {
       ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
       ...(statusCallback !== undefined ? { statusCallback } : {}),
     };
+  }
+
+  private assertNoPolicyOverrides(input: Record<string, unknown>): void {
+    for (const key of FORBIDDEN_VOICE_POLICY_OVERRIDE_KEYS) {
+      if (this.hasPresentValue(input[key])) {
+        throw new TwilioError(403, VOICE_POLICY_IMMUTABLE_MESSAGE);
+      }
+    }
   }
 
   private resolveThreadId(raw: unknown, caller: TwilioCaller): string | undefined {

@@ -15,10 +15,9 @@ import type { VoiceLogger } from '../../engine/VoiceEngines';
 import voiceModelManifest from '../../models/voice-model-manifest.json';
 import { TwilioVoiceBridgeProviderRegistry } from '../lifecycle/TwilioVoiceBridgeProviderRegistry';
 import { TwilioVoiceShutdownRegistry } from '../lifecycle/TwilioVoiceShutdownRegistry';
-import {
-  TwilioVoiceDefaults,
-  type TwilioVoiceBridgeModelsReady,
-  type TwilioVoiceLogger,
+import type {
+  TwilioVoiceBridgeModelsReady,
+  TwilioVoiceLogger,
 } from '../TwilioVoiceTypes';
 import { TwilioChatTurnRunner } from './TwilioChatTurnRunner';
 import type { TwilioPlaybackTtsPort } from './TwilioVoicePlaybackPacer';
@@ -540,8 +539,6 @@ export class TwilioVoiceBridgeBootstrap {
       twilioApi,
       runtimeFactory,
       createRestoreCaller,
-      pinnedAllowedCallerE164: TwilioVoiceDefaults.DEFAULT_ALLOWED_CALLER_E164,
-      pinnedForwardToE164: TwilioVoiceDefaults.DEFAULT_ALLOWED_CALLER_E164,
       shutdownRegistry: this.options.shutdownRegistry ?? TwilioVoiceShutdownRegistry.getInstance(),
       restoreTimeoutMs,
       logger: this.options.logger,

@@ -14,8 +14,10 @@ import {
 export interface TwilioVoiceSecurityGuardConfig {
   accountSid: string;
   phoneNumberE164: string;
-  allowedCallerE164: string;
+  allowedCallersE164: readonly string[];
   forwardToE164?: string;
+  preservedVoiceUrl?: string;
+  preservedVoiceMethod?: 'GET' | 'POST';
   signatureVerifier: TwilioWebhookSignatureVerifier;
   webhookToken?: string;
   outboundNonceTtlMs?: number;
@@ -43,6 +45,8 @@ export interface InboundWebhookAuthInput {
 export type InboundWebhookAuthResult =
   | { ok: true; decision: 'stream'; streamToken: string; binding: TwilioStreamTokenBinding }
   | { ok: true; decision: 'forward'; forwardToE164: string }
+  | { ok: true; decision: 'redirect'; redirectUrl: string; redirectMethod: 'GET' | 'POST' }
+  | { ok: true; decision: 'reject' }
   | { ok: false; statusCode: 401 | 403; reason: string };
 
 export interface OutboundWebhookAuthInput {
@@ -67,26 +71,34 @@ export type StreamStartVerifyResult =
 
 interface OutboundNonceRecord {
   nonce: string;
+  targetToE164: string;
   threadId?: string;
   issuedAt: number;
   expiresAt: number;
 }
 
 /**
- * Enforces fail-closed webhook authentication, outbound destination pinning,
- * single-use expiring outbound nonces, single-use CallSid-bound WebSocket
- * stream tokens, and Twilio Media Streams `start` frame binding checks.
+ * Enforces fail-closed webhook authentication, Vault-driven caller allow-list
+ * enforcement, single-use target-bound expiring outbound nonces, single-use
+ * CallSid-bound WebSocket stream tokens, and Twilio Media Streams `start` frame
+ * binding checks.
  */
 export class TwilioVoiceSecurityGuard {
   private static readonly ACCOUNT_SID_RE = /^AC[0-9a-fA-F]{32}$/;
   private static readonly CALL_SID_RE = /^CA[0-9a-fA-F]{32}$/;
   private static readonly E164_RE = /^\+[1-9]\d{6,14}$/;
   private static readonly URL_SAFE_TOKEN_RE = /^[A-Za-z0-9_-]+$/;
+  private static readonly TWILIO_VOICE_PATH_RE = /\/twilio\/voice\/(?:inbound|outbound|stream)/i;
+  private static readonly TRYCLOUDFLARE_HOST = 'trycloudflare.com';
+  private static readonly TRYCLOUDFLARE_DOMAIN_SUFFIX = '.trycloudflare.com';
 
   private readonly accountSid: string;
   private readonly phoneNumberE164: string;
-  private readonly allowedCallerE164: string;
-  private readonly forwardToE164: string;
+  private readonly allowedCallersE164: readonly string[];
+  private readonly allowedCallersSet: ReadonlySet<string>;
+  private readonly forwardToE164?: string;
+  private readonly preservedVoiceUrl?: string;
+  private readonly preservedVoiceMethod: 'GET' | 'POST';
   private readonly signatureVerifier: TwilioWebhookSignatureVerifier;
   private readonly webhookToken: string;
   private readonly outboundNonceTtlMs: number;
@@ -102,13 +114,25 @@ export class TwilioVoiceSecurityGuard {
       throw new Error('Invalid Twilio AccountSid format');
     }
     if (!TwilioVoiceSecurityGuard.E164_RE.test(config.phoneNumberE164)) {
-      throw new Error('Invalid pinned Twilio phoneNumberE164 format');
+      throw new Error('Invalid Twilio phoneNumberE164 format');
     }
-    if (!TwilioVoiceSecurityGuard.E164_RE.test(config.allowedCallerE164)) {
-      throw new Error('Invalid pinned allowedCallerE164 format');
+    const normalizedCallers = TwilioVoiceSecurityGuard.normalizeAllowedCallers(config.allowedCallersE164);
+    if (normalizedCallers.length === 0) {
+      throw new Error('allowedCallersE164 must contain at least one valid E.164 phone number');
     }
-    if (config.forwardToE164 !== undefined && !TwilioVoiceSecurityGuard.E164_RE.test(config.forwardToE164)) {
-      throw new Error('Invalid pinned forwardToE164 format');
+    let normalizedForwardTo: string | undefined;
+    if (config.forwardToE164 !== undefined) {
+      if (typeof config.forwardToE164 !== 'string' || !TwilioVoiceSecurityGuard.E164_RE.test(config.forwardToE164)) {
+        throw new Error('Invalid forwardToE164 format');
+      }
+      normalizedForwardTo = config.forwardToE164;
+    }
+    const preservedVoiceUrl = config.preservedVoiceUrl !== undefined
+      ? TwilioVoiceSecurityGuard.validatePreservedVoiceUrl(config.preservedVoiceUrl)
+      : undefined;
+    const preservedVoiceMethod = config.preservedVoiceMethod ?? 'POST';
+    if (preservedVoiceMethod !== 'GET' && preservedVoiceMethod !== 'POST') {
+      throw new Error('preservedVoiceMethod must be GET or POST');
     }
     if (!config.signatureVerifier) {
       throw new Error('signatureVerifier is required');
@@ -125,8 +149,11 @@ export class TwilioVoiceSecurityGuard {
 
     this.accountSid = config.accountSid;
     this.phoneNumberE164 = config.phoneNumberE164;
-    this.allowedCallerE164 = config.allowedCallerE164;
-    this.forwardToE164 = config.forwardToE164 ?? config.allowedCallerE164;
+    this.allowedCallersE164 = Object.freeze(normalizedCallers);
+    this.allowedCallersSet = new Set(normalizedCallers);
+    this.forwardToE164 = normalizedForwardTo;
+    this.preservedVoiceUrl = preservedVoiceUrl;
+    this.preservedVoiceMethod = preservedVoiceMethod;
     this.signatureVerifier = config.signatureVerifier;
     this.outboundNonceTtlMs = outboundNonceTtlMs;
     this.streamTokenTtlMs = streamTokenTtlMs;
@@ -159,16 +186,50 @@ export class TwilioVoiceSecurityGuard {
     return this.phoneNumberE164;
   }
 
-  getAllowedCallerE164(): string {
-    return this.allowedCallerE164;
+  getAllowedCallersE164(): readonly string[] {
+    return this.allowedCallersE164;
   }
 
-  getForwardToE164(): string {
+  getAllowedCallerE164(): string | undefined {
+    return this.allowedCallersE164.length === 1 ? this.allowedCallersE164[0] : undefined;
+  }
+
+  getForwardToE164(): string | undefined {
     return this.forwardToE164;
   }
 
-  validateOutboundDestination(to: string): OutboundDestinationValidationResult {
-    const normalized = typeof to === 'string' ? to.trim() : '';
+  getPreservedVoiceUrl(): string | undefined {
+    return this.preservedVoiceUrl;
+  }
+
+  getPreservedVoiceMethod(): 'GET' | 'POST' {
+    return this.preservedVoiceMethod;
+  }
+
+  validateOutboundDestination(to?: string): OutboundDestinationValidationResult {
+    if (to === undefined || (typeof to === 'string' && to.trim().length === 0)) {
+      if (this.allowedCallersE164.length === 1) {
+        return {
+          ok: true,
+          normalizedTo: this.allowedCallersE164[0],
+        };
+      }
+      return {
+        ok: false,
+        statusCode: 400,
+        reason: 'Multiple authorized voice callers are configured; specify "to" matching one of the configured voice_allowed_callers in Integrations -> Twilio.',
+      };
+    }
+
+    if (typeof to !== 'string') {
+      return {
+        ok: false,
+        statusCode: 400,
+        reason: 'Outbound destination must be a valid E.164 phone number',
+      };
+    }
+
+    const normalized = to.trim();
     if (!TwilioVoiceSecurityGuard.E164_RE.test(normalized)) {
       return {
         ok: false,
@@ -177,11 +238,11 @@ export class TwilioVoiceSecurityGuard {
       };
     }
 
-    if (normalized !== this.allowedCallerE164) {
+    if (!this.allowedCallersSet.has(normalized)) {
       return {
         ok: false,
         statusCode: 403,
-        reason: 'Outbound destination is not authorized for the pinned caller',
+        reason: 'Outbound interactive voice call destination is not permitted by this Twilio account\'s voice_allowed_callers policy in Integrations -> Twilio.',
       };
     }
 
@@ -191,7 +252,21 @@ export class TwilioVoiceSecurityGuard {
     };
   }
 
-  issueOutboundNonce(options?: { threadId?: string }): IssuedOutboundNonce {
+  issueOutboundNonce(targetToE164: string, threadId?: string): IssuedOutboundNonce {
+    const normalizedTarget = typeof targetToE164 === 'string' ? targetToE164.trim() : '';
+    if (!TwilioVoiceSecurityGuard.E164_RE.test(normalizedTarget)) {
+      const err = new Error('Outbound destination must be a valid E.164 phone number') as Error & { statusCode: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!this.allowedCallersSet.has(normalizedTarget)) {
+      const err = new Error(
+        'Outbound interactive voice call destination is not permitted by this Twilio account\'s voice_allowed_callers policy in Integrations -> Twilio.',
+      ) as Error & { statusCode: number };
+      err.statusCode = 403;
+      throw err;
+    }
+
     const currentTime = this.now();
     this.pruneExpiredOutboundNonces(currentTime);
 
@@ -200,7 +275,8 @@ export class TwilioVoiceSecurityGuard {
 
     this.outboundNonces.set(nonce, {
       nonce,
-      threadId: options?.threadId,
+      targetToE164: normalizedTarget,
+      threadId,
       issuedAt: currentTime,
       expiresAt,
     });
@@ -275,7 +351,7 @@ export class TwilioVoiceSecurityGuard {
       };
     }
 
-    if (from === this.allowedCallerE164) {
+    if (this.allowedCallersSet.has(from)) {
       const { streamToken, binding } = this.issueStreamToken({
         callSid: params.CallSid,
         accountSid: params.AccountSid,
@@ -292,10 +368,26 @@ export class TwilioVoiceSecurityGuard {
       };
     }
 
+    if (this.forwardToE164 !== undefined) {
+      return {
+        ok: true,
+        decision: 'forward',
+        forwardToE164: this.forwardToE164,
+      };
+    }
+
+    if (this.preservedVoiceUrl !== undefined) {
+      return {
+        ok: true,
+        decision: 'redirect',
+        redirectUrl: this.preservedVoiceUrl,
+        redirectMethod: this.preservedVoiceMethod,
+      };
+    }
+
     return {
       ok: true,
-      decision: 'forward',
-      forwardToE164: this.forwardToE164,
+      decision: 'reject',
     };
   }
 
@@ -357,11 +449,11 @@ export class TwilioVoiceSecurityGuard {
       };
     }
 
-    if (params.To !== this.allowedCallerE164) {
+    if (params.To !== consumedNonce.targetToE164 || !this.allowedCallersSet.has(params.To)) {
       return {
         ok: false,
         statusCode: 403,
-        reason: 'Outbound webhook To number does not match pinned allowed caller',
+        reason: 'Outbound webhook To number does not match authorized nonce target',
       };
     }
 
@@ -463,13 +555,66 @@ export class TwilioVoiceSecurityGuard {
     return `TwilioVoiceSecurityGuard(accountSid=${ this.accountSid }, phoneNumberE164=${ this.phoneNumberE164 })`;
   }
 
-  toJSON(): { accountSid: string; phoneNumberE164: string; allowedCallerE164: string; forwardToE164: string } {
+  toJSON(): {
+    accountSid: string;
+    phoneNumberE164: string;
+    allowedCallersE164: string[];
+    forwardToE164?: string;
+  } {
     return {
       accountSid: this.accountSid,
       phoneNumberE164: this.phoneNumberE164,
-      allowedCallerE164: this.allowedCallerE164,
-      forwardToE164: this.forwardToE164,
+      allowedCallersE164: [...this.allowedCallersE164],
+      ...(this.forwardToE164 !== undefined ? { forwardToE164: this.forwardToE164 } : {}),
     };
+  }
+
+  private static normalizeAllowedCallers(rawCallers: readonly string[]): string[] {
+    if (!Array.isArray(rawCallers) || rawCallers.length === 0) {
+      throw new Error('allowedCallersE164 must be a non-empty array of valid E.164 phone numbers');
+    }
+
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of rawCallers) {
+      if (typeof entry !== 'string') {
+        throw new Error('Invalid E.164 phone number in allowedCallersE164');
+      }
+      const trimmed = entry.trim();
+      if (!TwilioVoiceSecurityGuard.E164_RE.test(trimmed)) {
+        throw new Error('Invalid E.164 phone number in allowedCallersE164');
+      }
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        deduped.push(trimmed);
+      }
+    }
+    return deduped;
+  }
+
+  private static validatePreservedVoiceUrl(rawUrl: string): string {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+      throw new Error('preservedVoiceUrl must be a non-empty http:// or https:// URL');
+    }
+    const trimmed = rawUrl.trim();
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error('preservedVoiceUrl must be a valid http:// or https:// URL');
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      throw new Error('preservedVoiceUrl must use the http: or https: protocol with a valid host');
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === TwilioVoiceSecurityGuard.TRYCLOUDFLARE_HOST ||
+      host.endsWith(TwilioVoiceSecurityGuard.TRYCLOUDFLARE_DOMAIN_SUFFIX) ||
+      TwilioVoiceSecurityGuard.TWILIO_VOICE_PATH_RE.test(parsed.pathname)
+    ) {
+      throw new Error('preservedVoiceUrl must not point to a tunnel or Twilio voice bridge webhook');
+    }
+    return trimmed;
   }
 
   private consumeOutboundNonce(nonce: string): OutboundNonceRecord | null {

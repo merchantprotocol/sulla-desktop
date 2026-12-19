@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { TwilioVoiceDefaults } from '../TwilioVoiceTypes';
+
 const DEFAULT_RESTORE_TIMEOUT_MS = 5_000;
 const TRYCLOUDFLARE_DOMAIN_SUFFIX = '.trycloudflare.com';
 const TRYCLOUDFLARE_HOST = 'trycloudflare.com';
@@ -10,6 +12,7 @@ const URL_IN_TEXT_PATTERN = /https?:\/\/[^\s'"<>]+/gi;
 const ENCODED_URL_IN_TEXT_PATTERN = /https?%3a%2f%2f[^\s'"<>&,;]+/gi;
 const VOICE_URL_PARAM_PATTERN = /\b(VoiceUrl|VoiceFallbackUrl|voice_url|voice_fallback_url)=([^\s&'"<>]+)/gi;
 const TWILIO_VOICE_PATH_PATTERN = /\/twilio\/voice\/(?:inbound|outbound|stream)\//i;
+const TWILIO_VOICE_ROUTE_PATTERN = /\/twilio\/voice\/(?:inbound|outbound|stream)/i;
 const RAW_TWILIO_VOICE_PATH_TOKEN_PATTERN = /(\/twilio\/voice\/(?:inbound|outbound|stream)\/)(?!\[REDACTED\])([^\s/?#'"<>()[\]{},;]+)(?:\/([^\s/?#'"<>()[\]{},;]+))?/gi;
 const ENCODED_TWILIO_VOICE_PATH_TOKEN_PATTERN = /(%2ftwilio%2fvoice%2f(?:inbound|outbound|stream)%2f)(?!\[REDACTED\])([^\s&'"<>()[\]{},;]+)/gi;
 const SECRET_PARAM_PATTERN = /\b(token|secret|auth|key|signature|sig|password|bearer)=([^&\s'"]+)/gi;
@@ -43,9 +46,19 @@ export interface TwilioWebhookGuardLogger {
 export interface TwilioNumberWebhookGuardOptions {
   twilioApi:            TwilioNumberApiAdapter;
   createRestoreCaller?: (accountId: string | undefined, signal?: AbortSignal) => Promise<unknown>;
+  forwardToE164?:       string;
   canonicalForwardUrl?: string;
   restoreTimeoutMs?:    number;
   logger?:              TwilioWebhookGuardLogger;
+}
+
+export interface TwilioNumberWebhookSnapshot {
+  readonly nonTunnelVoiceUrl?: string;
+  readonly nonTunnelVoiceMethod: 'GET' | 'POST';
+  readonly nonTunnelVoiceFallbackUrl?: string;
+  readonly nonTunnelVoiceFallbackMethod: 'GET' | 'POST';
+  readonly hadStaleTunnelVoiceUrl: boolean;
+  readonly hadStaleTunnelFallbackUrl: boolean;
 }
 
 export interface ResolvePhoneNumberSidInput {
@@ -55,9 +68,10 @@ export interface ResolvePhoneNumberSidInput {
 }
 
 export interface ResolvedPhoneNumber {
-  phoneNumberSid: string;
-  accountSid:     string;
-  phoneNumber:    string;
+  phoneNumberSid:  string;
+  accountSid:      string;
+  phoneNumber:     string;
+  existingWebhook: TwilioNumberWebhookSnapshot;
 }
 
 export interface ArmVoiceWebhookInput {
@@ -65,6 +79,8 @@ export interface ArmVoiceWebhookInput {
   phoneNumberSid:        string;
   liveInboundWebhookUrl: string;
   caller:                unknown;
+  existingWebhook?:      TwilioNumberWebhookSnapshot;
+  forwardToE164?:        string;
 }
 
 export interface ArmVoiceWebhookResult {
@@ -72,40 +88,49 @@ export interface ArmVoiceWebhookResult {
   voiceFallbackVerified: boolean;
 }
 
-export interface RestoreToForwardUrlInput {
-  accountId?:     string;
-  phoneNumberSid: string;
-  caller?:        unknown;
-  reason?:        string;
-  reuseCaller?:   boolean;
+export interface RestoreNumberWebhookInput {
+  accountId?:       string;
+  phoneNumberSid:   string;
+  caller?:          unknown;
+  reason?:          string;
+  reuseCaller?:     boolean;
+  existingWebhook?: TwilioNumberWebhookSnapshot;
+  forwardToE164?:   string;
 }
 
-export interface RestoreToForwardUrlResult {
+export interface RestoreNumberWebhookResult {
   restored: boolean;
   error?:   string;
 }
 
+export type RestoreToForwardUrlInput = RestoreNumberWebhookInput;
+export type RestoreToForwardUrlResult = RestoreNumberWebhookResult;
+
 /**
- * Guards a live Twilio phone number so its `voice_fallback_url` is always
- * verified against a canonical non-tunnel forward URL before `voiceUrl` is
- * pointed at a tunnel, and restores both webhooks with a fresh caller on exit.
+ * Guards a live Twilio phone number so its pre-existing non-tunnel webhook
+ * configuration (and/or dynamic Vault `voice_forward_to` Twimlet fallback) is
+ * safely verified before `voiceUrl` is pointed at a live tunnel, and restores
+ * both webhooks with a fresh bounded-timeout caller on disarm or shutdown.
  */
 export class TwilioNumberWebhookGuard {
-  public static readonly CANONICAL_FORWARD_TWIMLET_URL =
-    'https://twimlets.com/forward?PhoneNumber=%2B12063564014&Timeout=30';
-
   private readonly twilioApi: TwilioNumberApiAdapter;
   private readonly createRestoreCaller?: (accountId: string | undefined, signal?: AbortSignal) => Promise<unknown>;
-  private readonly canonicalForwardUrl: string;
+  private readonly dynamicForwardUrl?: string;
   private readonly restoreTimeoutMs: number;
   private readonly logger: TwilioWebhookGuardLogger;
+  private readonly snapshotsBySid = new Map<string, TwilioNumberWebhookSnapshot>();
 
   constructor(options: TwilioNumberWebhookGuardOptions) {
     this.twilioApi = options.twilioApi;
     this.createRestoreCaller = options.createRestoreCaller;
-    this.canonicalForwardUrl = TwilioNumberWebhookGuard.validateCanonicalForwardUrl(
-      options.canonicalForwardUrl ?? TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL,
-    );
+    if (options.forwardToE164 !== undefined) {
+      this.dynamicForwardUrl = TwilioVoiceDefaults.buildForwardTwimletUrl(
+        options.forwardToE164,
+        TwilioVoiceDefaults.DEFAULT_FORWARD_TIMEOUT_SECONDS,
+      );
+    } else if (options.canonicalForwardUrl !== undefined) {
+      this.dynamicForwardUrl = TwilioNumberWebhookGuard.validateCanonicalForwardUrl(options.canonicalForwardUrl);
+    }
     this.restoreTimeoutMs = TwilioNumberWebhookGuard.normalizePositiveMs(
       options.restoreTimeoutMs,
       DEFAULT_RESTORE_TIMEOUT_MS,
@@ -114,12 +139,17 @@ export class TwilioNumberWebhookGuard {
     this.logger = options.logger ?? {};
   }
 
-  getCanonicalForwardUrl(): string {
-    return this.canonicalForwardUrl;
+  getCanonicalForwardUrl(): string | undefined {
+    return this.dynamicForwardUrl;
+  }
+
+  getForwardUrl(): string | undefined {
+    return this.dynamicForwardUrl;
   }
 
   /**
-   * Resolves the exact Twilio IncomingPhoneNumber SID (`PN...`) matching `phoneNumberE164`.
+   * Resolves the exact Twilio IncomingPhoneNumber SID (`PN...`) matching `phoneNumberE164`
+   * and captures a snapshot of its pre-existing non-tunnel voice webhooks.
    * Throws if the number is missing or matches multiple records.
    */
   async resolvePhoneNumberSid(input: ResolvePhoneNumberSidInput): Promise<ResolvedPhoneNumber> {
@@ -160,84 +190,163 @@ export class TwilioNumberWebhookGuard {
     }
 
     const match = matches[0];
+    const phoneNumberSid = match.sid as string;
+    const existingWebhook = TwilioNumberWebhookGuard.snapshotFromPhoneNumberRecord(match);
+    this.snapshotsBySid.set(phoneNumberSid, existingWebhook);
+
     return {
-      phoneNumberSid: match.sid as string,
-      accountSid:     typeof match.account_sid === 'string' ? match.account_sid : '',
-      phoneNumber:    match.phone_number as string,
+      phoneNumberSid,
+      accountSid: typeof match.account_sid === 'string' ? match.account_sid : '',
+      phoneNumber: match.phone_number as string,
+      existingWebhook,
     };
   }
 
   /**
-   * Two-step fail-safe arming sequence:
-   * 1. Sets `voiceFallbackUrl` to the canonical forward URL and verifies Twilio's response echoes it.
-   * 2. Only after fallback verification succeeds, points `voiceUrl` at the live inbound webhook URL.
+   * Fail-safe arming sequence:
+   * - Case A (`voice_forward_to` / `dynamicForwardUrl` configured): sets & verifies
+   *   `voiceFallbackUrl = dynamicForwardUrl` (`GET`) before pointing `voiceUrl` at the live tunnel.
+   * - Case B (no `voice_forward_to`): preserves pre-existing non-tunnel `voiceFallbackUrl` verbatim;
+   *   if absent but a pre-existing non-tunnel `voiceUrl` exists, temporarily arms & verifies it as
+   *   `voiceFallbackUrl` before pointing `voiceUrl` at the live tunnel; otherwise arms `voiceUrl`
+   *   without overwriting fallback (`voiceFallbackVerified = false`).
    * Never logs or returns `liveInboundWebhookUrl` or Twilio's raw `voice_url`.
    */
   async armVoiceWebhook(input: ArmVoiceWebhookInput): Promise<ArmVoiceWebhookResult> {
     const phoneNumberSid = TwilioNumberWebhookGuard.requirePhoneNumberSid(input.phoneNumberSid);
     const liveUrl = TwilioNumberWebhookGuard.validateLiveInboundUrl(input.liveInboundWebhookUrl);
+    if (input.existingWebhook) {
+      this.snapshotsBySid.set(phoneNumberSid, input.existingWebhook);
+    }
+    const snapshot = input.existingWebhook ?? this.snapshotsBySid.get(phoneNumberSid) ?? TwilioNumberWebhookGuard.emptySnapshot();
+    const dynamicForwardUrl = this.resolveForwardUrl(input.forwardToE164);
 
-    let fallbackResponse: unknown;
-    try {
-      fallbackResponse = await this.twilioApi.updateNumber(
-        {
-          accountId:           input.accountId,
-          phoneNumberSid,
-          voiceFallbackUrl:    this.canonicalForwardUrl,
-          voiceFallbackMethod: 'POST',
-        },
-        input.caller,
+    if (dynamicForwardUrl !== undefined) {
+      let fallbackResponse: unknown;
+      try {
+        fallbackResponse = await this.twilioApi.updateNumber(
+          {
+            accountId:           input.accountId,
+            phoneNumberSid,
+            voiceFallbackUrl:    dynamicForwardUrl,
+            voiceFallbackMethod: 'GET',
+          },
+          input.caller,
+        );
+      } catch (error) {
+        const safeMessage = this.sanitizeErrorMessage(error, liveUrl);
+        throw new Error(`Failed to set voiceFallbackUrl on ${ phoneNumberSid }: ${ safeMessage }`);
+      }
+
+      const fallbackRecord = TwilioNumberWebhookGuard.asRecord(fallbackResponse);
+      const verifiedFallbackUrl = TwilioNumberWebhookGuard.firstString(
+        fallbackRecord?.voice_fallback_url,
+        fallbackRecord?.voiceFallbackUrl,
       );
-    } catch (error) {
-      const safeMessage = this.sanitizeErrorMessage(error, liveUrl);
-      throw new Error(`Failed to set voiceFallbackUrl on ${ phoneNumberSid }: ${ safeMessage }`);
+
+      if (verifiedFallbackUrl !== dynamicForwardUrl) {
+        throw new Error(
+          `Refusing to arm voiceUrl for ${ phoneNumberSid }: Twilio did not confirm voice_fallback_url matches configured forward URL.`,
+        );
+      }
+
+      try {
+        await this.twilioApi.updateNumber(
+          {
+            accountId:           input.accountId,
+            phoneNumberSid,
+            voiceUrl:            liveUrl,
+            voiceMethod:         'POST',
+            voiceFallbackUrl:    dynamicForwardUrl,
+            voiceFallbackMethod: 'GET',
+          },
+          input.caller,
+        );
+      } catch (error) {
+        const safeMessage = this.sanitizeErrorMessage(error, liveUrl);
+        throw new Error(`Failed to arm voiceUrl on ${ phoneNumberSid } (voiceFallbackUrl remains armed): ${ safeMessage }`);
+      }
+
+      this.logger.info?.('[TwilioNumberWebhookGuard] Armed voice webhook with verified forward fallback', {
+        phoneNumberSid,
+        voiceFallbackVerified: true,
+      });
+
+      return {
+        phoneNumberSid,
+        voiceFallbackVerified: true,
+      };
     }
 
-    const fallbackRecord = TwilioNumberWebhookGuard.asRecord(fallbackResponse);
-    const verifiedFallbackUrl = typeof fallbackRecord?.voice_fallback_url === 'string'
-      ? fallbackRecord.voice_fallback_url
-      : undefined;
+    // Case B: no voice_forward_to configured in Vault.
+    let voiceFallbackVerified = false;
+    if (snapshot.nonTunnelVoiceFallbackUrl !== undefined) {
+      // Preserve existing non-tunnel voiceFallbackUrl untouched.
+      voiceFallbackVerified = true;
+    } else if (snapshot.nonTunnelVoiceUrl !== undefined) {
+      let fallbackResponse: unknown;
+      try {
+        fallbackResponse = await this.twilioApi.updateNumber(
+          {
+            accountId:           input.accountId,
+            phoneNumberSid,
+            voiceFallbackUrl:    snapshot.nonTunnelVoiceUrl,
+            voiceFallbackMethod: snapshot.nonTunnelVoiceMethod,
+          },
+          input.caller,
+        );
+      } catch (error) {
+        const safeMessage = this.sanitizeErrorMessage(error, liveUrl);
+        throw new Error(`Failed to set safety-net voiceFallbackUrl on ${ phoneNumberSid }: ${ safeMessage }`);
+      }
 
-    if (verifiedFallbackUrl !== this.canonicalForwardUrl) {
-      throw new Error(
-        `Refusing to arm voiceUrl for ${ phoneNumberSid }: Twilio did not confirm voice_fallback_url matches canonical forward URL.`,
+      const fallbackRecord = TwilioNumberWebhookGuard.asRecord(fallbackResponse);
+      const verifiedFallbackUrl = TwilioNumberWebhookGuard.firstString(
+        fallbackRecord?.voice_fallback_url,
+        fallbackRecord?.voiceFallbackUrl,
       );
+
+      if (verifiedFallbackUrl !== snapshot.nonTunnelVoiceUrl) {
+        throw new Error(
+          `Refusing to arm voiceUrl for ${ phoneNumberSid }: Twilio did not confirm voice_fallback_url matches pre-existing non-tunnel voiceUrl.`,
+        );
+      }
+      voiceFallbackVerified = true;
     }
 
     try {
       await this.twilioApi.updateNumber(
         {
-          accountId:           input.accountId,
+          accountId:   input.accountId,
           phoneNumberSid,
-          voiceUrl:            liveUrl,
-          voiceMethod:         'POST',
-          voiceFallbackUrl:    this.canonicalForwardUrl,
-          voiceFallbackMethod: 'POST',
+          voiceUrl:    liveUrl,
+          voiceMethod: 'POST',
         },
         input.caller,
       );
     } catch (error) {
       const safeMessage = this.sanitizeErrorMessage(error, liveUrl);
-      throw new Error(`Failed to arm voiceUrl on ${ phoneNumberSid } (voiceFallbackUrl remains armed): ${ safeMessage }`);
+      throw new Error(`Failed to arm voiceUrl on ${ phoneNumberSid }: ${ safeMessage }`);
     }
 
-    this.logger.info?.('[TwilioNumberWebhookGuard] Armed voice webhook with verified fallback', {
+    this.logger.info?.('[TwilioNumberWebhookGuard] Armed voice webhook', {
       phoneNumberSid,
-      voiceFallbackVerified: true,
+      voiceFallbackVerified,
     });
 
     return {
       phoneNumberSid,
-      voiceFallbackVerified: true,
+      voiceFallbackVerified,
     };
   }
 
   /**
-   * Restores both `voiceUrl` and `voiceFallbackUrl` to `canonicalForwardUrl`.
+   * Restores the phone number's `voiceUrl` and `voiceFallbackUrl` according to
+   * the captured non-tunnel snapshot and optional Vault `voice_forward_to` URL.
    * Always mints a fresh bounded-timeout caller via `createRestoreCaller` when
    * configured (unless caller reuse was explicitly requested), and never throws.
    */
-  async restoreToForwardUrl(input: RestoreToForwardUrlInput): Promise<RestoreToForwardUrlResult> {
+  async restoreNumberWebhook(input: RestoreNumberWebhookInput): Promise<RestoreNumberWebhookResult> {
     if (typeof input.phoneNumberSid !== 'string' || !input.phoneNumberSid.startsWith('PN')) {
       return {
         restored: false,
@@ -265,7 +374,7 @@ export class TwilioNumberWebhookGuard {
         timeoutPromise,
       ]);
       if (result.restored) {
-        this.logger.info?.('[TwilioNumberWebhookGuard] Restored voice webhook to canonical forward URL', {
+        this.logger.info?.('[TwilioNumberWebhookGuard] Restored Twilio number voice webhook', {
           phoneNumberSid: input.phoneNumberSid,
           ...(input.reason ? { reason: input.reason } : {}),
         });
@@ -295,10 +404,17 @@ export class TwilioNumberWebhookGuard {
     }
   }
 
+  /**
+   * Alias for `restoreNumberWebhook` preserved for call-site compatibility.
+   */
+  async restoreToForwardUrl(input: RestoreToForwardUrlInput): Promise<RestoreToForwardUrlResult> {
+    return this.restoreNumberWebhook(input);
+  }
+
   private async executeRestore(
-    input: RestoreToForwardUrlInput,
+    input: RestoreNumberWebhookInput,
     signal: AbortSignal,
-  ): Promise<RestoreToForwardUrlResult> {
+  ): Promise<RestoreNumberWebhookResult> {
     let caller: unknown;
     const shouldReusePassedCaller = input.reuseCaller === true && input.caller !== undefined;
 
@@ -320,35 +436,72 @@ export class TwilioNumberWebhookGuard {
       };
     }
 
+    const snapshot = input.existingWebhook ?? this.snapshotsBySid.get(input.phoneNumberSid) ?? TwilioNumberWebhookGuard.emptySnapshot();
+    const dynamicForwardUrl = this.resolveForwardUrl(input.forwardToE164);
+
+    let targetVoiceUrl: string;
+    let targetVoiceMethod: 'GET' | 'POST';
+    let targetVoiceFallbackUrl: string;
+    let targetVoiceFallbackMethod: 'GET' | 'POST';
+
+    if (dynamicForwardUrl !== undefined) {
+      targetVoiceUrl = snapshot.nonTunnelVoiceUrl ?? dynamicForwardUrl;
+      targetVoiceMethod = snapshot.nonTunnelVoiceUrl !== undefined ? snapshot.nonTunnelVoiceMethod : 'GET';
+      targetVoiceFallbackUrl = snapshot.nonTunnelVoiceFallbackUrl ?? dynamicForwardUrl;
+      targetVoiceFallbackMethod = snapshot.nonTunnelVoiceFallbackUrl !== undefined
+        ? snapshot.nonTunnelVoiceFallbackMethod
+        : 'GET';
+    } else {
+      targetVoiceUrl = snapshot.nonTunnelVoiceUrl ?? '';
+      targetVoiceMethod = snapshot.nonTunnelVoiceMethod;
+      targetVoiceFallbackUrl = snapshot.nonTunnelVoiceFallbackUrl ?? '';
+      targetVoiceFallbackMethod = snapshot.nonTunnelVoiceFallbackMethod;
+    }
+
     const response = await this.twilioApi.updateNumber(
       {
         accountId:           input.accountId,
         phoneNumberSid:      input.phoneNumberSid,
-        voiceUrl:            this.canonicalForwardUrl,
-        voiceMethod:         'POST',
-        voiceFallbackUrl:    this.canonicalForwardUrl,
-        voiceFallbackMethod: 'POST',
+        voiceUrl:            targetVoiceUrl,
+        voiceMethod:         targetVoiceMethod,
+        voiceFallbackUrl:    targetVoiceFallbackUrl,
+        voiceFallbackMethod: targetVoiceFallbackMethod,
       },
       caller,
     );
 
     const record = TwilioNumberWebhookGuard.asRecord(response);
     if (record) {
-      if (typeof record.voice_url === 'string' && record.voice_url !== this.canonicalForwardUrl) {
+      const returnedVoiceUrl = TwilioNumberWebhookGuard.firstString(record.voice_url, record.voiceUrl);
+      if (returnedVoiceUrl !== undefined && returnedVoiceUrl !== targetVoiceUrl) {
         return {
           restored: false,
-          error:    'Twilio response did not confirm voice_url matches canonical forward URL.',
+          error:    'Twilio response did not confirm voice_url matches expected restore target.',
         };
       }
-      if (typeof record.voice_fallback_url === 'string' && record.voice_fallback_url !== this.canonicalForwardUrl) {
+      const returnedFallbackUrl = TwilioNumberWebhookGuard.firstString(
+        record.voice_fallback_url,
+        record.voiceFallbackUrl,
+      );
+      if (returnedFallbackUrl !== undefined && returnedFallbackUrl !== targetVoiceFallbackUrl) {
         return {
           restored: false,
-          error:    'Twilio response did not confirm voice_fallback_url matches canonical forward URL.',
+          error:    'Twilio response did not confirm voice_fallback_url matches expected restore target.',
         };
       }
     }
 
     return { restored: true };
+  }
+
+  private resolveForwardUrl(forwardToE164?: string): string | undefined {
+    if (forwardToE164 !== undefined) {
+      return TwilioVoiceDefaults.buildForwardTwimletUrl(
+        forwardToE164,
+        TwilioVoiceDefaults.DEFAULT_FORWARD_TIMEOUT_SECONDS,
+      );
+    }
+    return this.dynamicForwardUrl;
   }
 
   private sanitizeErrorMessage(error: unknown, redactExactUrl?: string): string {
@@ -516,8 +669,13 @@ export class TwilioNumberWebhookGuard {
       throw new Error('canonicalForwardUrl must use the https: protocol.');
     }
     const host = parsed.hostname.toLowerCase();
-    if (!host || host === TRYCLOUDFLARE_HOST || host.endsWith(TRYCLOUDFLARE_DOMAIN_SUFFIX)) {
-      throw new Error('canonicalForwardUrl must not point to a *.trycloudflare.com tunnel host.');
+    if (
+      !host ||
+      host === TRYCLOUDFLARE_HOST ||
+      host.endsWith(TRYCLOUDFLARE_DOMAIN_SUFFIX) ||
+      TWILIO_VOICE_ROUTE_PATTERN.test(parsed.pathname)
+    ) {
+      throw new Error('canonicalForwardUrl must not point to a *.trycloudflare.com tunnel host or Twilio voice bridge webhook.');
     }
     return trimmed;
   }
@@ -559,5 +717,89 @@ export class TwilioNumberWebhookGuard {
       throw new RangeError(`${ name } must be a positive finite number.`);
     }
     return value;
+  }
+
+  private static emptySnapshot(): TwilioNumberWebhookSnapshot {
+    return {
+      nonTunnelVoiceMethod: 'POST',
+      nonTunnelVoiceFallbackMethod: 'POST',
+      hadStaleTunnelVoiceUrl: false,
+      hadStaleTunnelFallbackUrl: false,
+    };
+  }
+
+  private static snapshotFromPhoneNumberRecord(record: Record<string, unknown>): TwilioNumberWebhookSnapshot {
+    const rawVoiceUrl = TwilioNumberWebhookGuard.firstString(record.voice_url, record.voiceUrl);
+    const rawVoiceMethod = TwilioNumberWebhookGuard.firstString(record.voice_method, record.voiceMethod);
+    const rawFallbackUrl = TwilioNumberWebhookGuard.firstString(
+      record.voice_fallback_url,
+      record.voiceFallbackUrl,
+    );
+    const rawFallbackMethod = TwilioNumberWebhookGuard.firstString(
+      record.voice_fallback_method,
+      record.voiceFallbackMethod,
+    );
+
+    const voiceClassification = TwilioNumberWebhookGuard.classifyExistingWebhookUrl(rawVoiceUrl);
+    const fallbackClassification = TwilioNumberWebhookGuard.classifyExistingWebhookUrl(rawFallbackUrl);
+
+    return {
+      ...(voiceClassification.nonTunnelUrl !== undefined
+        ? { nonTunnelVoiceUrl: voiceClassification.nonTunnelUrl }
+        : {}),
+      nonTunnelVoiceMethod: TwilioNumberWebhookGuard.normalizeHttpMethod(rawVoiceMethod),
+      ...(fallbackClassification.nonTunnelUrl !== undefined
+        ? { nonTunnelVoiceFallbackUrl: fallbackClassification.nonTunnelUrl }
+        : {}),
+      nonTunnelVoiceFallbackMethod: TwilioNumberWebhookGuard.normalizeHttpMethod(rawFallbackMethod),
+      hadStaleTunnelVoiceUrl: voiceClassification.isStaleTunnel,
+      hadStaleTunnelFallbackUrl: fallbackClassification.isStaleTunnel,
+    };
+  }
+
+  private static classifyExistingWebhookUrl(
+    rawUrl: string | undefined,
+  ): { nonTunnelUrl?: string; isStaleTunnel: boolean } {
+    if (typeof rawUrl !== 'string') {
+      return { isStaleTunnel: false };
+    }
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+      return { isStaleTunnel: false };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { isStaleTunnel: false };
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return { isStaleTunnel: false };
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isTunnel =
+      host === TRYCLOUDFLARE_HOST ||
+      host.endsWith(TRYCLOUDFLARE_DOMAIN_SUFFIX) ||
+      TWILIO_VOICE_ROUTE_PATTERN.test(parsed.pathname);
+    if (isTunnel) {
+      return { isStaleTunnel: true };
+    }
+    return { nonTunnelUrl: trimmed, isStaleTunnel: false };
+  }
+
+  private static normalizeHttpMethod(rawMethod: string | undefined): 'GET' | 'POST' {
+    if (typeof rawMethod === 'string' && rawMethod.trim().toUpperCase() === 'GET') {
+      return 'GET';
+    }
+    return 'POST';
+  }
+
+  private static firstString(...values: unknown[]): string | undefined {
+    for (const value of values) {
+      if (typeof value === 'string') {
+        return value;
+      }
+    }
+    return undefined;
   }
 }

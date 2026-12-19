@@ -13,6 +13,7 @@ import {
   TwilioNumberWebhookGuard,
   type TwilioNumberApiAdapter,
   type TwilioNumberWebhookGuardOptions,
+  type TwilioNumberWebhookSnapshot,
 } from '../lifecycle/TwilioNumberWebhookGuard';
 import {
   TwilioTunnelSupervisor,
@@ -31,21 +32,20 @@ import {
 import { TwilioVoiceSecurityGuard } from '../protocol/TwilioVoiceSecurityGuard';
 import { TwilioVoiceTokenRedactor } from '../protocol/TwilioVoiceTokenRedactor';
 import { TwilioVoiceTwimlBuilder } from '../protocol/TwilioVoiceTwimlBuilder';
-import {
-  TwilioVoiceDefaults,
-  type TwilioMediaFrameEvent,
-  type TwilioMediaMarkEvent,
-  type TwilioMediaStartEvent,
-  type TwilioVoiceBridgeControlPort,
-  type TwilioVoiceBridgeModelsReady,
-  type TwilioVoiceBridgeStartOptions,
-  type TwilioVoiceBridgeState,
-  type TwilioVoiceBridgeStatus,
-  type TwilioVoiceBridgeStopResult,
-  type TwilioVoiceCallStartOptions,
-  type TwilioVoiceCallStartResult,
-  type TwilioVoiceLogger,
-  type TwilioWebhookSignatureVerifier,
+import type {
+  TwilioMediaFrameEvent,
+  TwilioMediaMarkEvent,
+  TwilioMediaStartEvent,
+  TwilioVoiceBridgeControlPort,
+  TwilioVoiceBridgeModelsReady,
+  TwilioVoiceBridgeStartOptions,
+  TwilioVoiceBridgeState,
+  TwilioVoiceBridgeStatus,
+  TwilioVoiceBridgeStopResult,
+  TwilioVoiceCallStartOptions,
+  TwilioVoiceCallStartResult,
+  TwilioVoiceLogger,
+  TwilioWebhookSignatureVerifier,
 } from '../TwilioVoiceTypes';
 import {
   TwilioCallSessionController,
@@ -60,6 +60,26 @@ import {
 
 const E164_PATTERN = /^\+[1-9]\d{6,14}$/;
 const ACCOUNT_SID_PATTERN = /^AC[0-9a-fA-F]{32}$/;
+const FORBIDDEN_POLICY_OVERRIDE_KEYS = Object.freeze([
+  'allowedCallerE164',
+  'allowedCallersE164',
+  'allowedCallers',
+  'voiceAllowedCallers',
+  'voice_allowed_callers',
+  'forwardToE164',
+  'voiceForwardTo',
+  'voice_forward_to',
+] as const);
+const VOICE_POLICY_IMMUTABLE_MESSAGE =
+  'Voice caller allow-list and forwarding settings are configured owner-only in Integrations -> Twilio and cannot be overridden via tool arguments.';
+const MISSING_ALLOWED_CALLERS_MESSAGE =
+  'No authorized voice callers configured for this Twilio account. Set voice_allowed_callers in Integrations -> Twilio before starting the live voice bridge or placing an interactive voice call.';
+const MULTIPLE_ALLOWED_CALLERS_TO_REQUIRED_MESSAGE =
+  'Multiple authorized voice callers are configured; specify "to" matching one of the configured voice_allowed_callers in Integrations -> Twilio.';
+const OUTBOUND_DESTINATION_FORBIDDEN_MESSAGE =
+  'Outbound interactive voice call destination is not permitted by this Twilio account\'s voice_allowed_callers policy in Integrations -> Twilio.';
+const MISSING_PHONE_NUMBER_MESSAGE =
+  'No valid Twilio phone number configured for the live voice bridge. Configure default_from_number in Integrations -> Twilio or provide a valid E.164 phoneNumberE164.';
 
 export interface TwilioBridgeAccountSummary {
   accountId: string;
@@ -69,6 +89,8 @@ export interface TwilioBridgeAccountSummary {
   account_sid?: string;
   default_from_number?: string;
   has_auth_token?: boolean;
+  voice_allowed_callers?: readonly string[] | string;
+  voice_forward_to?: string;
 }
 
 export interface TwilioBridgeConfigResponse {
@@ -140,10 +162,7 @@ export interface TwilioVoiceBridgeServiceOptions {
     account: TwilioBridgeAccountSummary | undefined,
     authTokenForSignature?: string,
   ) => TwilioWebhookSignatureVerifier;
-  pinnedAllowedCallerE164?: string;
-  pinnedForwardToE164?: string;
   shutdownRegistry?: TwilioVoiceShutdownRegistry;
-  canonicalForwardUrl?: string;
   restoreTimeoutMs?: number;
   logger?: TwilioVoiceLogger;
   now?: () => number;
@@ -179,10 +198,7 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
     account: TwilioBridgeAccountSummary | undefined,
     authTokenForSignature?: string,
   ) => TwilioWebhookSignatureVerifier;
-  private readonly pinnedAllowedCallerE164?: string;
-  private readonly pinnedForwardToE164: string;
   private readonly shutdownRegistry: TwilioVoiceShutdownRegistry;
-  private readonly canonicalForwardUrl: string;
   private readonly restoreTimeoutMs?: number;
   private readonly rawLogger: TwilioVoiceLogger;
   private readonly now: () => number;
@@ -196,7 +212,9 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
   private accountSid?: string;
   private phoneNumberE164?: string;
   private phoneNumberSid?: string;
-  private allowedCallerE164?: string;
+  private allowedCallersE164?: string[];
+  private forwardToE164?: string;
+  private existingWebhookSnapshot?: TwilioNumberWebhookSnapshot;
   private boundThreadId?: string;
   private defaultAgentId?: string;
   private voiceId?: string;
@@ -221,21 +239,6 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
   private activeSessionGeneration = 0;
 
   constructor(options: TwilioVoiceBridgeServiceOptions) {
-    let pinnedAllowedCallerE164: string | undefined;
-    if (options.pinnedAllowedCallerE164 !== undefined) {
-      const trimmed = options.pinnedAllowedCallerE164.trim();
-      if (!E164_PATTERN.test(trimmed)) {
-        throw new Error('Invalid pinnedAllowedCallerE164 format');
-      }
-      pinnedAllowedCallerE164 = trimmed;
-    }
-    const pinnedForwardToE164 = options.pinnedForwardToE164 !== undefined
-      ? options.pinnedForwardToE164.trim()
-      : TwilioVoiceDefaults.DEFAULT_ALLOWED_CALLER_E164;
-    if (!E164_PATTERN.test(pinnedForwardToE164)) {
-      throw new Error('Invalid pinnedForwardToE164 format');
-    }
-
     this.twilioApi = options.twilioApi;
     this.runtimeFactory = options.runtimeFactory;
     this.createRestoreCaller = options.createRestoreCaller;
@@ -243,10 +246,7 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
     this.createHttpServer = options.createHttpServer ?? (serverOpts => new TwilioVoiceHttpServer(serverOpts));
     this.createWebhookGuard = options.createWebhookGuard ?? (guardOpts => new TwilioNumberWebhookGuard(guardOpts));
     this.createSignatureVerifier = options.createSignatureVerifier;
-    this.pinnedAllowedCallerE164 = pinnedAllowedCallerE164;
-    this.pinnedForwardToE164 = pinnedForwardToE164;
     this.shutdownRegistry = options.shutdownRegistry ?? TwilioVoiceShutdownRegistry.getInstance();
-    this.canonicalForwardUrl = options.canonicalForwardUrl ?? TwilioVoiceDefaults.CANONICAL_FORWARD_TWIMLET_URL;
     this.restoreTimeoutMs = options.restoreTimeoutMs;
     this.rawLogger = options.logger ?? {};
     this.now = options.now ?? (() => Date.now());
@@ -273,7 +273,13 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       ...(this.accountId ? { accountId: this.accountId } : {}),
       ...(this.accountSid ? { accountSid: this.accountSid } : {}),
       ...(this.phoneNumberE164 ? { phoneNumberE164: this.phoneNumberE164 } : {}),
-      ...(this.allowedCallerE164 ? { allowedCallerE164: this.allowedCallerE164 } : {}),
+      ...(this.allowedCallersE164 && this.allowedCallersE164.length > 0
+        ? { allowedCallersE164: [...this.allowedCallersE164] }
+        : {}),
+      ...(this.allowedCallersE164 && this.allowedCallersE164.length === 1
+        ? { allowedCallerE164: this.allowedCallersE164[0] }
+        : {}),
+      ...(this.forwardToE164 ? { forwardToE164: this.forwardToE164 } : {}),
       ...(this.boundThreadId ? { boundThreadId: this.boundThreadId } : {}),
       ...(this.publicHost ? { publicHost: this.publicHost } : {}),
       voiceFallbackVerified: this.voiceFallbackVerified,
@@ -288,41 +294,71 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
 
   async startVoiceCall(options: TwilioVoiceCallStartOptions, caller: unknown): Promise<TwilioVoiceCallStartResult> {
     const opts = options ?? {};
-    const expectedAllowedCaller =
-      this.pinnedAllowedCallerE164 ??
-      (this.state === 'running' && this.allowedCallerE164
-        ? this.allowedCallerE164
-        : TwilioVoiceDefaults.DEFAULT_ALLOWED_CALLER_E164);
+    TwilioVoiceBridgeService.rejectPolicyOverrideArgs(opts);
+
+    if (opts.to !== undefined && opts.to !== null && typeof opts.to !== 'string') {
+      throw TwilioVoiceBridgeService.createStatusError(400, 'Outbound destination must be a valid E.164 phone number');
+    }
     const requestedTo = typeof opts.to === 'string' && opts.to.trim()
       ? opts.to.trim()
-      : expectedAllowedCaller;
-
-    if (!E164_PATTERN.test(requestedTo)) {
-      throw new Error('Outbound destination must be a valid E.164 phone number');
+      : undefined;
+    if (requestedTo !== undefined && !E164_PATTERN.test(requestedTo)) {
+      throw TwilioVoiceBridgeService.createStatusError(400, 'Outbound destination must be a valid E.164 phone number');
     }
 
-    if (
-      requestedTo !== expectedAllowedCaller ||
-      (this.state === 'running' && this.allowedCallerE164 && requestedTo !== this.allowedCallerE164)
-    ) {
-      const err = new Error('Outbound destination is not authorized for the pinned caller') as Error & { statusCode: number };
-      err.statusCode = 403;
-      throw err;
+    if (opts.from !== undefined && opts.from !== null && typeof opts.from !== 'string') {
+      throw TwilioVoiceBridgeService.createStatusError(400, 'Outbound call "from" must be a valid E.164 phone number');
+    }
+    const requestedFrom = typeof opts.from === 'string' && opts.from.trim()
+      ? opts.from.trim()
+      : undefined;
+    if (requestedFrom !== undefined && !E164_PATTERN.test(requestedFrom)) {
+      throw TwilioVoiceBridgeService.createStatusError(400, 'Outbound call "from" must be a valid E.164 phone number');
     }
 
     const requestedAccountId = typeof opts.accountId === 'string' && opts.accountId.trim()
       ? opts.accountId.trim()
       : undefined;
     if (this.state === 'running' && requestedAccountId && this.accountId && requestedAccountId !== this.accountId) {
-      throw new Error('Outbound call accountId does not match the armed bridge account; stop the bridge first.');
+      throw TwilioVoiceBridgeService.createStatusError(
+        409,
+        'Outbound call accountId does not match the armed bridge account; stop the bridge first.',
+      );
+    }
+    if (this.state === 'running' && requestedFrom && this.phoneNumberE164 && requestedFrom !== this.phoneNumberE164) {
+      throw TwilioVoiceBridgeService.createStatusError(
+        400,
+        'Outbound call "from" number does not match the armed bridge phone number',
+      );
     }
 
     let bridgeAutoStarted = false;
-    if (this.state !== 'running') {
+    if (this.state === 'running' && this.securityGuard) {
+      const precheck = this.securityGuard.validateOutboundDestination(requestedTo);
+      if (!precheck.ok) {
+        throw TwilioVoiceBridgeService.createStatusError(precheck.statusCode, precheck.reason);
+      }
+    } else {
+      // Fail closed against Vault policy BEFORE spinning up the bridge or tunnel.
+      const config = await this.twilioApi.getConfig(requestedAccountId, caller);
+      const selectedAccount = TwilioVoiceBridgeService.selectAccount(config, requestedAccountId);
+      const allowedCallersE164 = TwilioVoiceBridgeService.normalizeAllowedCallers(
+        selectedAccount?.voice_allowed_callers,
+      );
+      if (allowedCallersE164.length === 0) {
+        throw TwilioVoiceBridgeService.createStatusError(400, MISSING_ALLOWED_CALLERS_MESSAGE);
+      }
+      if (requestedTo === undefined) {
+        if (allowedCallersE164.length > 1) {
+          throw TwilioVoiceBridgeService.createStatusError(400, MULTIPLE_ALLOWED_CALLERS_TO_REQUIRED_MESSAGE);
+        }
+      } else if (!allowedCallersE164.includes(requestedTo)) {
+        throw TwilioVoiceBridgeService.createStatusError(403, OUTBOUND_DESTINATION_FORBIDDEN_MESSAGE);
+      }
+
       await this.startBridge({
         accountId: requestedAccountId,
-        phoneNumberE164: opts.from,
-        allowedCallerE164: expectedAllowedCaller,
+        phoneNumberE164: requestedFrom,
         threadId: opts.threadId,
         agentId: opts.agentId,
       }, caller);
@@ -337,17 +373,23 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
     }
 
     if (requestedAccountId && this.accountId && requestedAccountId !== this.accountId) {
-      throw new Error('Outbound call accountId does not match the armed bridge account; stop the bridge first.');
+      throw TwilioVoiceBridgeService.createStatusError(
+        409,
+        'Outbound call accountId does not match the armed bridge account; stop the bridge first.',
+      );
     }
 
     const validation = securityGuard.validateOutboundDestination(requestedTo);
     if (!validation.ok) {
-      throw new Error(validation.reason);
+      throw TwilioVoiceBridgeService.createStatusError(validation.statusCode, validation.reason);
     }
 
-    const from = typeof opts.from === 'string' && opts.from.trim() ? opts.from.trim() : pinnedFrom;
+    const from = requestedFrom ?? pinnedFrom;
     if (from !== pinnedFrom) {
-      throw new Error('Outbound call "from" number does not match the armed bridge phone number');
+      throw TwilioVoiceBridgeService.createStatusError(
+        400,
+        'Outbound call "from" number does not match the armed bridge phone number',
+      );
     }
 
     const threadId = typeof opts.threadId === 'string' && opts.threadId.trim()
@@ -357,7 +399,7 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       this.defaultAgentId = opts.agentId.trim();
     }
 
-    const { nonce } = securityGuard.issueOutboundNonce({ threadId });
+    const { nonce } = securityGuard.issueOutboundNonce(validation.normalizedTo, threadId);
     this.trackOutboundNonceSecret(nonce);
     const outboundWebhookUrl = httpServer.getOutboundWebhookUrl(nonce);
 
@@ -376,7 +418,11 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
         caller,
       );
     } catch (err) {
-      throw new Error(this.redactor.redactError(err));
+      const safeMessage = this.redactor.redactError(err);
+      const statusCode = TwilioVoiceBridgeService.extractStatusCode(err);
+      throw statusCode !== undefined
+        ? TwilioVoiceBridgeService.createStatusError(statusCode, safeMessage)
+        : new Error(safeMessage);
     }
 
     const record = TwilioVoiceBridgeService.asRecord(callResponse);
@@ -401,27 +447,18 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
     options: TwilioVoiceBridgeStartOptions,
     caller: unknown,
   ): Promise<TwilioVoiceBridgeStatus> {
-    const requestedAllowedCaller = options.allowedCallerE164?.trim();
-    if (
-      this.pinnedAllowedCallerE164 !== undefined &&
-      requestedAllowedCaller &&
-      requestedAllowedCaller !== this.pinnedAllowedCallerE164
-    ) {
-      const err = new Error('allowedCallerE164 does not match the pinned authorized caller.') as Error & { statusCode: number };
-      err.statusCode = 403;
-      throw err;
+    TwilioVoiceBridgeService.rejectPolicyOverrideArgs(options);
+
+    const requestedAccountId = options.accountId?.trim() || undefined;
+    const explicitPhoneNumber = options.phoneNumberE164?.trim() || undefined;
+    if (explicitPhoneNumber !== undefined && !E164_PATTERN.test(explicitPhoneNumber)) {
+      throw TwilioVoiceBridgeService.createStatusError(400, MISSING_PHONE_NUMBER_MESSAGE);
     }
 
-    const phoneNumberE164 = options.phoneNumberE164?.trim() || TwilioVoiceDefaults.DEFAULT_BUSINESS_NUMBER_E164;
-    const allowedCallerE164 =
-      this.pinnedAllowedCallerE164 ?? (requestedAllowedCaller || TwilioVoiceDefaults.DEFAULT_ALLOWED_CALLER_E164);
-    const requestedAccountId = options.accountId?.trim() || undefined;
-
     if (this.state === 'running') {
-      const sameNumber = this.phoneNumberE164 === phoneNumberE164;
-      const sameAllowed = this.allowedCallerE164 === allowedCallerE164;
+      const sameNumber = !explicitPhoneNumber || this.phoneNumberE164 === explicitPhoneNumber;
       const sameAccount = !requestedAccountId || this.accountId === requestedAccountId;
-      if (sameNumber && sameAllowed && sameAccount) {
+      if (sameNumber && sameAccount) {
         if (options.threadId?.trim()) {
           this.boundThreadId = options.threadId.trim();
         }
@@ -457,6 +494,8 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
     let webhookGuard: TwilioNumberWebhookGuard | null = null;
     let resolvedPhoneNumberSid: string | undefined;
     let resolvedAccountId: string | undefined;
+    let resolvedExistingWebhook: TwilioNumberWebhookSnapshot | undefined;
+    let resolvedForwardToE164: string | undefined;
     let webhookArmed = false;
 
     try {
@@ -464,12 +503,28 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       const selectedAccount = TwilioVoiceBridgeService.selectAccount(config, requestedAccountId);
       resolvedAccountId = selectedAccount?.accountId ?? requestedAccountId;
 
+      const allowedCallersE164 = TwilioVoiceBridgeService.normalizeAllowedCallers(
+        selectedAccount?.voice_allowed_callers,
+      );
+      if (allowedCallersE164.length === 0) {
+        throw TwilioVoiceBridgeService.createStatusError(400, MISSING_ALLOWED_CALLERS_MESSAGE);
+      }
+
+      resolvedForwardToE164 = TwilioVoiceBridgeService.normalizeOptionalForwardTo(
+        selectedAccount?.voice_forward_to,
+      );
+
+      const phoneNumberE164 = explicitPhoneNumber ?? selectedAccount?.default_from_number?.trim() ?? '';
+      if (!phoneNumberE164 || !E164_PATTERN.test(phoneNumberE164)) {
+        throw TwilioVoiceBridgeService.createStatusError(400, MISSING_PHONE_NUMBER_MESSAGE);
+      }
+
       const candidateAccountSid = options.accountSid?.trim() || selectedAccount?.account_sid?.trim() || '';
 
       webhookGuard = this.createWebhookGuard({
         twilioApi: this.twilioApi,
         createRestoreCaller: this.createRestoreCaller,
-        canonicalForwardUrl: this.canonicalForwardUrl,
+        ...(resolvedForwardToE164 !== undefined ? { forwardToE164: resolvedForwardToE164 } : {}),
         restoreTimeoutMs: this.restoreTimeoutMs,
         logger: safeLogger,
       });
@@ -480,6 +535,7 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
         caller,
       });
       resolvedPhoneNumberSid = resolvedNumber.phoneNumberSid;
+      resolvedExistingWebhook = resolvedNumber.existingWebhook;
 
       const accountSid = candidateAccountSid || resolvedNumber.accountSid;
       if (!ACCOUNT_SID_PATTERN.test(accountSid)) {
@@ -501,8 +557,14 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       const securityGuard = new TwilioVoiceSecurityGuard({
         accountSid,
         phoneNumberE164,
-        allowedCallerE164,
-        forwardToE164: this.pinnedForwardToE164,
+        allowedCallersE164,
+        ...(resolvedForwardToE164 !== undefined ? { forwardToE164: resolvedForwardToE164 } : {}),
+        ...(resolvedExistingWebhook.nonTunnelVoiceUrl !== undefined
+          ? {
+            preservedVoiceUrl: resolvedExistingWebhook.nonTunnelVoiceUrl,
+            preservedVoiceMethod: resolvedExistingWebhook.nonTunnelVoiceMethod,
+          }
+          : {}),
         signatureVerifier,
       });
       redactor.registerSecret(securityGuard.getWebhookToken());
@@ -532,6 +594,8 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
         phoneNumberSid: resolvedPhoneNumberSid,
         liveInboundWebhookUrl: httpServer.getInboundWebhookUrl(),
         caller,
+        existingWebhook: resolvedExistingWebhook,
+        ...(resolvedForwardToE164 !== undefined ? { forwardToE164: resolvedForwardToE164 } : {}),
       });
       webhookArmed = true;
 
@@ -541,7 +605,9 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       this.accountSid = accountSid;
       this.phoneNumberE164 = phoneNumberE164;
       this.phoneNumberSid = resolvedPhoneNumberSid;
-      this.allowedCallerE164 = allowedCallerE164;
+      this.allowedCallersE164 = [...allowedCallersE164];
+      this.forwardToE164 = resolvedForwardToE164;
+      this.existingWebhookSnapshot = resolvedExistingWebhook;
       this.boundThreadId = options.threadId?.trim() || this.createThreadId();
       this.defaultAgentId = options.agentId?.trim() || undefined;
       this.voiceId = options.voiceId?.trim() || undefined;
@@ -574,12 +640,14 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       return this.getStatus();
     } catch (err) {
       if (webhookArmed && webhookGuard && resolvedPhoneNumberSid) {
-        await webhookGuard.restoreToForwardUrl({
+        await webhookGuard.restoreNumberWebhook({
           accountId: resolvedAccountId,
           phoneNumberSid: resolvedPhoneNumberSid,
           caller,
           reuseCaller: true,
           reason: 'bridge-start-rollback',
+          existingWebhook: resolvedExistingWebhook,
+          ...(resolvedForwardToE164 !== undefined ? { forwardToE164: resolvedForwardToE164 } : {}),
         }).catch(() => undefined);
       }
 
@@ -595,7 +663,10 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       const safeError = redactor.redactError(err);
       this.lastError = safeError;
       safeLogger.error?.('[TwilioVoiceBridgeService] Failed to start voice bridge', { error: safeError });
-      throw new Error(safeError);
+      const statusCode = TwilioVoiceBridgeService.extractStatusCode(err);
+      throw statusCode !== undefined
+        ? TwilioVoiceBridgeService.createStatusError(statusCode, safeError)
+        : new Error(safeError);
     }
   }
 
@@ -640,10 +711,12 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       }
 
       if (webhookGuard && phoneNumberSid && this.webhookNeedsRestore) {
-        const restoreResult = await webhookGuard.restoreToForwardUrl({
+        const restoreResult = await webhookGuard.restoreNumberWebhook({
           accountId,
           phoneNumberSid,
           reason: reason ?? 'bridge-stop',
+          existingWebhook: this.existingWebhookSnapshot,
+          ...(this.forwardToE164 !== undefined ? { forwardToE164: this.forwardToE164 } : {}),
         });
         voiceUrlRestored = restoreResult.restored;
         if (restoreResult.restored) {
@@ -727,10 +800,12 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       await this.closeActiveCall('Tunnel exited unexpectedly');
 
       if (this.webhookGuard && this.phoneNumberSid && this.webhookNeedsRestore) {
-        const restoreResult = await this.webhookGuard.restoreToForwardUrl({
+        const restoreResult = await this.webhookGuard.restoreNumberWebhook({
           accountId: this.accountId,
           phoneNumberSid: this.phoneNumberSid,
           reason: `tunnel-unexpected-exit: ${ safeReason }`,
+          existingWebhook: this.existingWebhookSnapshot,
+          ...(this.forwardToE164 !== undefined ? { forwardToE164: this.forwardToE164 } : {}),
         });
         if (restoreResult.restored) {
           this.webhookNeedsRestore = false;
@@ -954,7 +1029,9 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
     this.accountSid = undefined;
     this.phoneNumberE164 = undefined;
     this.phoneNumberSid = undefined;
-    this.allowedCallerE164 = undefined;
+    this.allowedCallersE164 = undefined;
+    this.forwardToE164 = undefined;
+    this.existingWebhookSnapshot = undefined;
     this.boundThreadId = undefined;
     this.defaultAgentId = undefined;
     this.voiceId = undefined;
@@ -997,6 +1074,108 @@ export class TwilioVoiceBridgeService implements TwilioVoiceBridgeControlPort {
       if (byActiveId) return byActiveId;
     }
     return accounts.find(acc => acc.active) ?? accounts.find(acc => acc.usable) ?? accounts[0];
+  }
+
+  private static rejectPolicyOverrideArgs(rawOptions: unknown): void {
+    const record = TwilioVoiceBridgeService.asRecord(rawOptions);
+    if (!record) {
+      return;
+    }
+    for (const key of FORBIDDEN_POLICY_OVERRIDE_KEYS) {
+      const value = record[key];
+      if (value === undefined || value === null) {
+        continue;
+      }
+      if (typeof value === 'string' && value.trim().length === 0) {
+        continue;
+      }
+      throw TwilioVoiceBridgeService.createStatusError(403, VOICE_POLICY_IMMUTABLE_MESSAGE);
+    }
+  }
+
+  private static normalizeAllowedCallers(raw: readonly string[] | string | undefined): string[] {
+    if (raw === undefined || raw === null) {
+      return [];
+    }
+
+    let rawItems: unknown[];
+    if (typeof raw === 'string') {
+      rawItems = raw.split(',');
+    } else if (Array.isArray(raw)) {
+      rawItems = [...raw];
+    } else {
+      throw TwilioVoiceBridgeService.createStatusError(
+        400,
+        'Invalid voice_allowed_callers configuration in Integrations -> Twilio.',
+      );
+    }
+
+    const normalized: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of rawItems) {
+      if (typeof entry !== 'string') {
+        throw TwilioVoiceBridgeService.createStatusError(
+          400,
+          'Invalid E.164 phone number in Twilio account voice_allowed_callers configuration in Integrations -> Twilio.',
+        );
+      }
+      const trimmed = entry.trim();
+      if (!trimmed) {
+        continue;
+      }
+      if (!E164_PATTERN.test(trimmed)) {
+        throw TwilioVoiceBridgeService.createStatusError(
+          400,
+          'Invalid E.164 phone number in Twilio account voice_allowed_callers configuration in Integrations -> Twilio.',
+        );
+      }
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        normalized.push(trimmed);
+      }
+    }
+    return normalized;
+  }
+
+  private static normalizeOptionalForwardTo(raw: string | undefined): string | undefined {
+    if (raw === undefined || raw === null) {
+      return undefined;
+    }
+    if (typeof raw !== 'string') {
+      throw TwilioVoiceBridgeService.createStatusError(
+        400,
+        'Invalid voice_forward_to configuration in Integrations -> Twilio.',
+      );
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    if (!E164_PATTERN.test(trimmed)) {
+      throw TwilioVoiceBridgeService.createStatusError(
+        400,
+        'Invalid E.164 phone number in Twilio account voice_forward_to configuration in Integrations -> Twilio.',
+      );
+    }
+    return trimmed;
+  }
+
+  private static createStatusError(statusCode: number, message: string): Error & { statusCode: number } {
+    const err = new Error(message) as Error & { statusCode: number };
+    err.statusCode = statusCode;
+    return err;
+  }
+
+  private static extractStatusCode(error: unknown): number | undefined {
+    if (!error || typeof error !== 'object') {
+      return undefined;
+    }
+    const candidate = (error as { statusCode?: unknown; status?: unknown }).statusCode
+      ?? (error as { status?: unknown }).status;
+    if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 400 && candidate <= 599) {
+      return candidate;
+    }
+    return undefined;
   }
 
   private static asRecord(value: unknown): Record<string, unknown> | null {
