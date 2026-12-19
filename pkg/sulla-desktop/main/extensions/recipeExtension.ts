@@ -20,6 +20,7 @@ import {
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import mainEvents from '@pkg/main/mainEvents';
+import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
 import { spawnFile } from '@pkg/utils/childProcess';
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
@@ -52,6 +53,7 @@ export class RecipeExtensionImpl implements Extension {
     slug: string,
     version: string,
     private readonly catalogEntry: MarketplaceEntry,
+    private readonly dockerEnv: SullaDockerEnvironment = new SullaDockerEnvironment(),
   ) {
     this.id = slug;
     // YAML parses unquoted versions like 2026.04 as numbers; fs.writeFile
@@ -981,21 +983,12 @@ export class RecipeExtensionImpl implements Extension {
   }
 
   /**
-   * Build a spawn environment with PATH augmented to include directories where
-   * the docker CLI is likely to live.  On macOS, Electron apps launched from
-   * the Dock inherit a minimal PATH that often lacks /usr/local/bin and
-   * ~/.sulla-desktop-data/bin, causing "command not found" (exit 127) for docker commands.
+   * Build a spawn environment pinned to Sulla's Docker engine with PATH
+   * augmented so bundled docker/compose binaries resolve reliably even when
+   * launched from the macOS Dock with a minimal PATH.
    */
   protected get spawnEnv(): Record<string, string> {
-    const extraDirs = [
-      paths.integration,                                  // ~/.sulla-desktop-data/bin
-      path.join(paths.resources, process.platform, 'bin'), // bundled binaries
-      '/usr/local/bin',                                   // common on macOS
-    ];
-    const existing = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
-    const combined = [...new Set([...existing, ...extraDirs])];
-
-    return { ...process.env as Record<string, string>, PATH: combined.join(path.delimiter) };
+    return this.dockerEnv.buildEnv();
   }
 
   /** Stable Compose identity for recipes installed after project-name persistence was added. */
@@ -1066,7 +1059,7 @@ export class RecipeExtensionImpl implements Extension {
   }
 
   protected get composeSpawnEnv(): Record<string, string> {
-    return { ...this.spawnEnv, COMPOSE_PROJECT_NAME: this.composeProjectName };
+    return this.dockerEnv.buildEnv({ COMPOSE_PROJECT_NAME: this.composeProjectName });
   }
 
   /**

@@ -33,8 +33,8 @@ import yaml from 'yaml';
 
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import { rewriteRecipeCompose, type RecipeVolumeSeed } from '@pkg/main/marketplace/recipeRuntime';
+import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
 import Logging from '@pkg/utils/logging';
-import paths from '@pkg/utils/paths';
 
 const console = Logging.background;
 const ipcMainProxy = getIpcMainProxy(console);
@@ -109,14 +109,9 @@ function withProject(args: string[], slug: string): string[] {
   return ['--project-name', `sulla-${ slug }`, ...args];
 }
 
-/** Augmented PATH that includes common Docker binary locations. */
+/** Environment pinned to Sulla's Docker engine with bundled CLI paths. */
 export function dockerEnv(): Record<string, string> {
-  const extra = ['/usr/local/bin', '/usr/bin', '/opt/homebrew/bin', '/opt/homebrew/sbin', paths.integration].join(path.delimiter);
-
-  return {
-    ...process.env as Record<string, string>,
-    PATH: `${ process.env.PATH ?? '' }${ path.delimiter }${ extra }`,
-  };
+  return new SullaDockerEnvironment().buildEnv();
 }
 
 /** Run a short docker compose command and return stdout. */

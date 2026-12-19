@@ -101,6 +101,7 @@ import { hookSullaEnd, sullaEnd, onMainProxyLoad } from '@pkg/sulla';
 import { initSecretaryModeStateIpc } from '@pkg/main/secretaryModeState';
 import { initSullaEvents } from '@pkg/main/sullaEvents';
 import { initChromeApiIpc } from '@pkg/main/chromeApi';
+import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
 import { spawnFile } from '@pkg/utils/childProcess';
 import getCommandLineArgs from '@pkg/utils/commandLine';
 import dockerDirManager from '@pkg/utils/dockerDirManager';
@@ -1493,14 +1494,15 @@ Electron.app.on('before-quit', async(event) => {
     await withTimeout('docker-containers-stop', phaseTimeout(45_000, 10_000), (async() => {
       try {
         const run = util.promisify(execFile);
-        const { stdout } = await run('docker', ['ps', '-q'], { timeout: 5_000 });
+        const env = new SullaDockerEnvironment().buildEnv();
+        const { stdout } = await run('docker', ['ps', '-q'], { timeout: 5_000, env });
         const ids = stdout.trim();
 
         if (ids) {
           const containerIds = ids.split('\n').filter(Boolean);
 
           sullaLog({ topic: 'shutdown', level: 'info', message: `Gracefully stopping ${ containerIds.length } container(s) with 30s timeout` });
-          await run('docker', ['stop', '-t', '30', ...containerIds], { timeout: phaseTimeout(40_000, 9_000) });
+          await run('docker', ['stop', '-t', '30', ...containerIds], { timeout: phaseTimeout(40_000, 9_000), env });
           sullaLog({ topic: 'shutdown', level: 'info', message: 'All containers stopped gracefully' });
         }
       } catch (err: any) {

@@ -319,6 +319,11 @@ export class MobyClient implements ContainerEngineClient {
         PATH:        `${ process.env.PATH }${ path.delimiter }${ dirsToAdd.join(path.delimiter) }`,
       },
     });
+    delete opts.env.DOCKER_CONTEXT;
+    if (this.endpoint.startsWith('unix://')) {
+      delete opts.env.DOCKER_TLS_VERIFY;
+      delete opts.env.DOCKER_CERT_PATH;
+    }
 
     // Due to TypeScript reasons, we have to make each branch separately.
     switch (stdio) {
