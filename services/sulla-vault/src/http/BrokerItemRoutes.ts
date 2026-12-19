@@ -7,6 +7,8 @@ import type express from 'express';
 
 import type { BrokerClaims } from '../contracts.js';
 import type { LocalVaultAuthority } from '../localAuthority.js';
+import { LocalVaultError } from '../localAuthority/LocalVaultError.js';
+import { SealedIntegrationPolicy } from '../localAuthority/SealedIntegrationPolicy.js';
 import type { VaultRequestInput } from './VaultRequestInput.js';
 
 /** Service-authenticated broker routes: approvals, status, agent vault items and integration accounts. */
@@ -64,6 +66,21 @@ export class BrokerItemRoutes {
         body.accountId === undefined ? undefined : requiredString(body.accountId, 'accountId'),
       ));
     });
+    app.post('/v1/broker/integrations/:integrationId/presence', async(request, response) => {
+      const identity = serviceIdentity(request);
+      const body = requiredObject(request.body, 'body');
+      const claims = requiredObject(body.claims, 'claims') as unknown as BrokerClaims;
+      const excludedPropertyNames = this.parseExcludedPropertyNames(body.excludedPropertyNames);
+      const integrationId = this.rawPresenceIntegrationSegment(request) ?? requiredString(request.params.integrationId, 'integrationId');
+      response.json(await localAuthority.integrationPresenceForAgent(
+        identity.serviceId,
+        identity.token,
+        claims,
+        integrationId,
+        requiredString(body.accountId, 'accountId'),
+        excludedPropertyNames,
+      ));
+    });
     app.post('/v1/broker/website-login/fill-action', async(request, response) => {
       const identity = serviceIdentity(request);
       response.json(await localAuthority.prepareWebsiteLoginFill(identity.serviceId, identity.token, {
@@ -94,5 +111,22 @@ export class BrokerItemRoutes {
         identity.serviceId, identity.token, requiredString(request.params.integrationId, 'integrationId'), request.body,
       ));
     });
+  }
+
+  private rawPresenceIntegrationSegment(request: express.Request): string | undefined {
+    const rawPath = typeof request.originalUrl === 'string' && request.originalUrl
+      ? request.originalUrl.split('?')[0]
+      : typeof request.url === 'string' ? request.url.split('?')[0] : '';
+    const match = /^\/v1\/broker\/integrations\/([^/]+)\/presence\/?$/.exec(rawPath);
+    return match?.[1];
+  }
+
+  private parseExcludedPropertyNames(raw: unknown): string[] | undefined {
+    if (raw === undefined) return undefined;
+    if (!Array.isArray(raw) || raw.length > 512 ||
+        raw.some(name => typeof name !== 'string' || !SealedIntegrationPolicy.IDENTIFIER_PATTERN.test(name))) {
+      throw new LocalVaultError('invalid_operation', 400, 'Excluded property names are invalid.');
+    }
+    return raw as string[];
   }
 }
