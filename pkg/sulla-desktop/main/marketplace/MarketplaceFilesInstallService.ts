@@ -26,10 +26,12 @@ import {
   FilesBundlePolicyConstants,
   type FilesBundleManifestFile,
   type FilesInstallOptions,
+  type FilesSummary,
   type FilesTargetRoot,
   type FilesUninstallOptions,
   type InstalledFilesBundleEntryRecord,
   type InstalledFilesBundleRecord,
+  type PackageBundleMode,
   type PackageFilesContentItem,
   type PackageFilesInlineEntry,
   type StandaloneFilesManifest,
@@ -188,6 +190,20 @@ interface BundleInstallPlan {
   warnings:         string[];
 }
 
+export interface NormalizedPackageFilesItem {
+  slug:          string;
+  version?:      string;
+  bundleMode:    PackageBundleMode;
+  targetRoot:    FilesTargetRoot;
+  targetSlug:    string;
+  targetPath:    string;
+  filesSummary:  Partial<FilesSummary>;
+  zipPrefix?:    string;
+  declaredFiles: FilesBundleManifestFile[] | null;
+  inlineFiles:   PackageFilesInlineEntry[] | null;
+  manifest:      Record<string, unknown>;
+}
+
 const CONTROL_OR_BIDI_RE = /[\u0000-\u001F\u007F-\u009F\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]/;
 const DRIVE_PREFIX_RE = /^[A-Za-z]:/;
 const URL_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
@@ -200,7 +216,6 @@ const ZIP_GP_ENCRYPTED = 0x0001;
 const ZIP_GP_STRONG_ENCRYPTED = 0x0040;
 const EOCD_SIGNATURE = 0x06054b50;
 const ZIP64_LOCATOR_SIGNATURE = 0x07064b50;
-const ALLOWED_PACKAGE_ROOT_FILES = new Set(['package.json', 'README.md']);
 
 const MIME_BY_EXTENSION: Readonly<Record<string, string>> = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -255,9 +270,437 @@ export class DefaultFilesAppGrantStoreFactory {
  * (CD-1, CD-4, MF-5).
  */
 export class FilesBundlePayloadValidator {
+  private static readonly ALLOWED_PACKAGE_ROOT_FILES: readonly string[] = Object.freeze([
+    'package.json',
+    'README.md',
+  ]);
+
   constructor(
     private readonly manifestParser: FilesAppManifestParser = new FilesAppManifestParser(),
   ) {}
+
+  static resolveDeclaredSize(
+    entry: { size?: unknown; sizeBytes?: unknown },
+    label: string,
+  ): number | undefined {
+    const hasSize = typeof entry.size === 'number';
+    const hasSizeBytes = typeof entry.sizeBytes === 'number';
+    if (hasSize && hasSizeBytes && entry.size !== entry.sizeBytes) {
+      throw new Error(
+        `${ label } has conflicting size (${ entry.size }) and sizeBytes (${ entry.sizeBytes }).`,
+      );
+    }
+    if (hasSizeBytes) return entry.sizeBytes as number;
+    if (hasSize) return entry.size as number;
+
+    return undefined;
+  }
+
+  /**
+   * Normalizes a package `kind: 'files'` content item across both Desktop
+   * top-level schema and Cloud `item.manifest`-nested schema (plus optional
+   * package-root `bundleMode` fallback), rejecting any contradictions when
+   * fields are provided in multiple locations.
+   */
+  static normalizePackageFilesItem(
+    rawItem: PackageFilesContentItem | Record<string, unknown>,
+    packageBundleMode?: PackageBundleMode,
+  ): NormalizedPackageFilesItem {
+    const item = (rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem))
+      ? rawItem as Record<string, unknown>
+      : {};
+    const slug = typeof item.slug === 'string' ? item.slug.trim() : '';
+    if (!FilesBundlePolicyConstants.isValidSlug(slug)) {
+      throw new Error(`Package files item has invalid slug "${ String(item.slug ?? '') }".`);
+    }
+
+    const manifestObj = (item.manifest && typeof item.manifest === 'object' && !Array.isArray(item.manifest))
+      ? item.manifest as Record<string, unknown>
+      : {};
+
+    const topMode = typeof item.bundleMode === 'string' ? item.bundleMode.trim() : undefined;
+    const manifestMode = typeof manifestObj.bundleMode === 'string' ? manifestObj.bundleMode.trim() : undefined;
+    if (topMode !== undefined && manifestMode !== undefined && topMode !== manifestMode) {
+      throw new Error(
+        `Package files item "${ slug }" has conflicting bundleMode ("${ topMode }") and manifest.bundleMode ("${ manifestMode }").`,
+      );
+    }
+    const resolvedMode = topMode ?? manifestMode ?? packageBundleMode;
+    if (resolvedMode !== 'zip' && resolvedMode !== 'inline') {
+      throw new Error(`Package files item "${ slug }" has invalid bundleMode "${ String(resolvedMode ?? '') }".`);
+    }
+
+    const topSummary = FilesBundlePayloadValidator.asRecordOrNull(item.filesSummary);
+    const manifestSummary = FilesBundlePayloadValidator.asRecordOrNull(manifestObj.filesSummary);
+    const filesSummary = FilesBundlePayloadValidator.mergeFilesSummaries(slug, topSummary, manifestSummary);
+
+    const targetPath = FilesBundlePayloadValidator.pickConsistentString(
+      slug,
+      'targetPath',
+      [item.targetPath, manifestObj.targetPath, filesSummary.targetPath],
+    );
+    const targetRootRaw = FilesBundlePayloadValidator.pickConsistentString(
+      slug,
+      'targetRoot',
+      [item.targetRoot, manifestObj.targetRoot, filesSummary.targetRoot],
+    );
+    const targetSlugRaw = FilesBundlePayloadValidator.pickConsistentString(
+      slug,
+      'targetSlug',
+      [item.targetSlug, manifestObj.targetSlug, filesSummary.targetSlug],
+    );
+
+    const resolvedTargetPath = targetPath ?? (targetRootRaw && targetSlugRaw ? `${ targetRootRaw }/${ targetSlugRaw }` : '');
+    if (!resolvedTargetPath || !FilesBundlePolicyConstants.isValidTargetPath(resolvedTargetPath)) {
+      throw new Error(
+        `Package files item "${ slug }" has invalid targetPath "${ String(resolvedTargetPath) }". Must match ^(Dashboards|Templates|Documents)/<kebab-slug> (1-64 chars).`,
+      );
+    }
+    const parsedTarget = FilesBundlePolicyConstants.parseTargetPath(resolvedTargetPath)!;
+    if (targetRootRaw && targetRootRaw !== parsedTarget.targetRoot) {
+      throw new Error(
+        `Package files item "${ slug }" targetRoot "${ targetRootRaw }" does not match targetPath "${ resolvedTargetPath }".`,
+      );
+    }
+    if (targetSlugRaw && targetSlugRaw !== parsedTarget.targetSlug) {
+      throw new Error(
+        `Package files item "${ slug }" targetSlug "${ targetSlugRaw }" does not match targetPath "${ resolvedTargetPath }".`,
+      );
+    }
+
+    const normalizePrefix = (value: string) => (value.endsWith('/') ? value : `${ value }/`);
+    const rawPrefixes = [item.zipPrefix, item.bundlePrefix, manifestObj.zipPrefix, manifestObj.bundlePrefix]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map(v => normalizePrefix(v.trim()));
+    const distinctPrefixes = [...new Set(rawPrefixes)];
+    if (distinctPrefixes.length > 1) {
+      throw new Error(
+        `Package files item "${ slug }" has conflicting zip/bundle prefixes: ${ distinctPrefixes.map(p => `"${ p }"`).join(' vs ') }.`,
+      );
+    }
+
+    const canonicalPrefix = FilesBundlePolicyConstants.packageFilesZipEntryPath(slug, '');
+    let zipPrefix: string | undefined;
+    if (resolvedMode === 'zip') {
+      const chosen = distinctPrefixes[0] ?? canonicalPrefix;
+      if (chosen !== canonicalPrefix) {
+        throw new Error(
+          `Package files item "${ slug }" zip prefix "${ chosen }" must be canonical "${ canonicalPrefix }" (CD-1/CD-3).`,
+        );
+      }
+      zipPrefix = canonicalPrefix;
+    } else if (distinctPrefixes.length === 1) {
+      zipPrefix = distinctPrefixes[0];
+    }
+
+    const topFiles = Array.isArray(item.files) ? item.files : null;
+    const manifestFiles = Array.isArray(manifestObj.files) ? manifestObj.files : null;
+    const manifestBundleObj = FilesBundlePayloadValidator.asRecordOrNull(manifestObj.bundle);
+    const manifestBundleFiles = Array.isArray(manifestBundleObj?.files) ? manifestBundleObj.files as unknown[] : null;
+    const topInlineFiles = Array.isArray(item.inlineFiles) ? item.inlineFiles : null;
+    const manifestInlineFiles = Array.isArray(manifestObj.inlineFiles) ? manifestObj.inlineFiles : null;
+
+    const isInlineEntryList = (list: unknown[] | null): boolean =>
+      Boolean(
+        list &&
+        list.length > 0 &&
+        list.every(entry => Boolean(
+          entry &&
+          typeof entry === 'object' &&
+          !Array.isArray(entry) &&
+          ('encoding' in entry || 'content' in entry),
+        )),
+      );
+
+    let inlineFiles: PackageFilesInlineEntry[] | null = null;
+    if (resolvedMode === 'inline') {
+      const inlineCandidates: Array<{ source: string; entries: PackageFilesInlineEntry[] }> = [];
+      if (topInlineFiles) {
+        inlineCandidates.push({
+          source:  'item.inlineFiles',
+          entries: FilesBundlePayloadValidator.normalizeInlineEntries(slug, topInlineFiles),
+        });
+      }
+      if (manifestInlineFiles) {
+        inlineCandidates.push({
+          source:  'item.manifest.inlineFiles',
+          entries: FilesBundlePayloadValidator.normalizeInlineEntries(slug, manifestInlineFiles),
+        });
+      }
+      if (isInlineEntryList(manifestFiles)) {
+        inlineCandidates.push({
+          source:  'item.manifest.files',
+          entries: FilesBundlePayloadValidator.normalizeInlineEntries(slug, manifestFiles!),
+        });
+      }
+      if (isInlineEntryList(topFiles)) {
+        inlineCandidates.push({
+          source:  'item.files',
+          entries: FilesBundlePayloadValidator.normalizeInlineEntries(slug, topFiles!),
+        });
+      }
+
+      if (inlineCandidates.length > 1) {
+        FilesBundlePayloadValidator.assertInlineListsConsistent(slug, inlineCandidates);
+      }
+      inlineFiles = inlineCandidates[0]?.entries ?? null;
+    }
+
+    const declaredCandidates: Array<{ source: string; entries: FilesBundleManifestFile[] }> = [];
+    if (topFiles && topFiles.length > 0) {
+      declaredCandidates.push({
+        source:  'item.files',
+        entries: FilesBundlePayloadValidator.normalizeDeclaredEntries(slug, topFiles),
+      });
+    }
+    if (manifestFiles && manifestFiles.length > 0) {
+      declaredCandidates.push({
+        source:  'item.manifest.files',
+        entries: FilesBundlePayloadValidator.normalizeDeclaredEntries(slug, manifestFiles),
+      });
+    }
+    if (manifestBundleFiles && manifestBundleFiles.length > 0) {
+      declaredCandidates.push({
+        source:  'item.manifest.bundle.files',
+        entries: FilesBundlePayloadValidator.normalizeDeclaredEntries(slug, manifestBundleFiles),
+      });
+    }
+
+    if (declaredCandidates.length > 1) {
+      FilesBundlePayloadValidator.assertDeclaredListsConsistent(slug, declaredCandidates);
+    }
+
+    const mergedDeclared = declaredCandidates.length > 0
+      ? FilesBundlePayloadValidator.mergeDeclaredLists(declaredCandidates.map(c => c.entries))
+      : null;
+
+    const version = typeof item.version === 'string' && item.version.trim()
+      ? item.version.trim()
+      : undefined;
+
+    return {
+      slug,
+      version,
+      bundleMode:    resolvedMode,
+      targetRoot:    parsedTarget.targetRoot,
+      targetSlug:    parsedTarget.targetSlug,
+      targetPath:    resolvedTargetPath,
+      filesSummary:  {
+        ...filesSummary,
+        targetRoot: parsedTarget.targetRoot,
+        targetSlug: parsedTarget.targetSlug,
+        targetPath: resolvedTargetPath,
+      },
+      zipPrefix,
+      declaredFiles: mergedDeclared,
+      inlineFiles,
+      manifest:      manifestObj,
+    };
+  }
+
+  private static asRecordOrNull(value: unknown): Record<string, unknown> | null {
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : null;
+  }
+
+  private static pickConsistentString(
+    slug: string,
+    field: string,
+    values: readonly unknown[],
+  ): string | undefined {
+    const cleaned = values
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map(v => v.trim());
+    const distinct = [...new Set(cleaned)];
+    if (distinct.length > 1) {
+      throw new Error(
+        `Package files item "${ slug }" has conflicting ${ field } values: ${ distinct.map(v => `"${ v }"`).join(' vs ') }.`,
+      );
+    }
+    return distinct[0];
+  }
+
+  private static mergeFilesSummaries(
+    slug: string,
+    topSummary: Record<string, unknown> | null,
+    manifestSummary: Record<string, unknown> | null,
+  ): Partial<FilesSummary> {
+    if (!topSummary && !manifestSummary) return {};
+    if (!topSummary) return manifestSummary as Partial<FilesSummary>;
+    if (!manifestSummary) return topSummary as Partial<FilesSummary>;
+
+    for (const key of ['targetPath', 'targetRoot', 'targetSlug', 'fileCount', 'totalBytes', 'hasAppManifest'] as const) {
+      const a = topSummary[key];
+      const b = manifestSummary[key];
+      if (a !== undefined && b !== undefined && a !== b) {
+        throw new Error(
+          `Package files item "${ slug }" has conflicting filesSummary.${ key } (${ String(a) } vs ${ String(b) }).`,
+        );
+      }
+    }
+
+    if (Array.isArray(topSummary.seedOnly) && Array.isArray(manifestSummary.seedOnly)) {
+      const norm = (arr: unknown[]) => [...new Set(arr.filter((v): v is string => typeof v === 'string').map(v => v.trim()).filter(Boolean))].sort();
+      const a = norm(topSummary.seedOnly);
+      const b = norm(manifestSummary.seedOnly);
+      if (a.length !== b.length || a.some((val, idx) => val !== b[idx])) {
+        throw new Error(`Package files item "${ slug }" has conflicting filesSummary.seedOnly arrays.`);
+      }
+    }
+
+    return {
+      ...(manifestSummary as Partial<FilesSummary>),
+      ...(topSummary as Partial<FilesSummary>),
+    };
+  }
+
+  private static normalizeDeclaredEntries(slug: string, rawList: readonly unknown[]): FilesBundleManifestFile[] {
+    return rawList.map((raw, index) => {
+      const entry = FilesBundlePayloadValidator.asRecordOrNull(raw);
+      if (!entry || typeof entry.path !== 'string') {
+        throw new Error(`Package files item "${ slug }" declared file entry [${ index }] must be an object with a string path.`);
+      }
+      const resolvedSize = FilesBundlePayloadValidator.resolveDeclaredSize(
+        entry,
+        `Package files item "${ slug }" entry "${ entry.path }"`,
+      );
+      return {
+        path:      entry.path,
+        ...(resolvedSize !== undefined ? { size: resolvedSize } : {}),
+        sha256:    typeof entry.sha256 === 'string' ? entry.sha256 : '',
+        ...(typeof entry.mime === 'string' && entry.mime.trim() ? { mime: entry.mime.trim() } : {}),
+        ...(entry.seedOnly === true ? { seedOnly: true } : {}),
+      };
+    });
+  }
+
+  private static normalizeInlineEntries(slug: string, rawList: readonly unknown[]): PackageFilesInlineEntry[] {
+    return rawList.map((raw, index) => {
+      const entry = FilesBundlePayloadValidator.asRecordOrNull(raw);
+      if (!entry || typeof entry.path !== 'string') {
+        throw new Error(`Package inline files item "${ slug }" entry [${ index }] must be an object with a string path.`);
+      }
+      const resolvedSize = FilesBundlePayloadValidator.resolveDeclaredSize(
+        entry,
+        `Inline file "${ entry.path }" in "${ slug }"`,
+      );
+      return {
+        path:     entry.path,
+        encoding: entry.encoding as 'base64' | 'utf8',
+        content:  typeof entry.content === 'string' ? entry.content : '',
+        ...(resolvedSize !== undefined ? { size: resolvedSize } : {}),
+        sha256:   typeof entry.sha256 === 'string' ? entry.sha256 : '',
+        ...(typeof entry.mime === 'string' && entry.mime.trim() ? { mime: entry.mime.trim() } : {}),
+        ...(entry.seedOnly === true ? { seedOnly: true } : {}),
+      };
+    });
+  }
+
+  private static assertDeclaredListsConsistent(
+    slug: string,
+    lists: readonly { source: string; entries: FilesBundleManifestFile[] }[],
+  ): void {
+    const baseline = lists[0];
+    const toMap = (entries: readonly FilesBundleManifestFile[]) =>
+      new Map(entries.map(e => [e.path, e] as const));
+    const baseMap = toMap(baseline.entries);
+
+    for (let i = 1; i < lists.length; i++) {
+      const other = lists[i];
+      const otherMap = toMap(other.entries);
+      if (other.entries.length !== baseline.entries.length || otherMap.size !== baseMap.size) {
+        throw new Error(
+          `Package files item "${ slug }" has conflicting file lists between ${ baseline.source } and ${ other.source }.`,
+        );
+      }
+      for (const [filePath, baseEntry] of baseMap.entries()) {
+        const otherEntry = otherMap.get(filePath);
+        if (!otherEntry) {
+          throw new Error(
+            `Package files item "${ slug }" file "${ filePath }" in ${ baseline.source } is missing from ${ other.source }.`,
+          );
+        }
+        if (
+          baseEntry.size !== undefined &&
+          otherEntry.size !== undefined &&
+          baseEntry.size !== otherEntry.size
+        ) {
+          throw new Error(
+            `Package files item "${ slug }" file "${ filePath }" size mismatch between ${ baseline.source } (${ baseEntry.size }) and ${ other.source } (${ otherEntry.size }).`,
+          );
+        }
+        if (baseEntry.sha256.trim().toLowerCase() !== otherEntry.sha256.trim().toLowerCase()) {
+          throw new Error(
+            `Package files item "${ slug }" file "${ filePath }" SHA-256 mismatch between ${ baseline.source } and ${ other.source }.`,
+          );
+        }
+        if ((baseEntry.seedOnly === true) !== (otherEntry.seedOnly === true)) {
+          throw new Error(
+            `Package files item "${ slug }" file "${ filePath }" seedOnly mismatch between ${ baseline.source } and ${ other.source }.`,
+          );
+        }
+        if (baseEntry.mime && otherEntry.mime && baseEntry.mime !== otherEntry.mime) {
+          throw new Error(
+            `Package files item "${ slug }" file "${ filePath }" mime mismatch between ${ baseline.source } and ${ other.source }.`,
+          );
+        }
+      }
+    }
+  }
+
+  private static mergeDeclaredLists(lists: readonly FilesBundleManifestFile[][]): FilesBundleManifestFile[] {
+    const merged = new Map<string, FilesBundleManifestFile>();
+    for (const list of lists) {
+      for (const entry of list) {
+        const existing = merged.get(entry.path);
+        if (!existing) {
+          merged.set(entry.path, { ...entry });
+        } else {
+          merged.set(entry.path, {
+            ...existing,
+            size:     existing.size ?? entry.size,
+            mime:     existing.mime ?? entry.mime,
+            seedOnly: existing.seedOnly === true || entry.seedOnly === true ? true : undefined,
+          });
+        }
+      }
+    }
+    return [...merged.values()];
+  }
+
+  private static assertInlineListsConsistent(
+    slug: string,
+    lists: readonly { source: string; entries: PackageFilesInlineEntry[] }[],
+  ): void {
+    const baseline = lists[0];
+    const baseMap = new Map(baseline.entries.map(e => [e.path, e] as const));
+
+    for (let i = 1; i < lists.length; i++) {
+      const other = lists[i];
+      const otherMap = new Map(other.entries.map(e => [e.path, e] as const));
+      if (other.entries.length !== baseline.entries.length || otherMap.size !== baseMap.size) {
+        throw new Error(
+          `Package inline files item "${ slug }" has conflicting inline file lists between ${ baseline.source } and ${ other.source }.`,
+        );
+      }
+      for (const [filePath, baseEntry] of baseMap.entries()) {
+        const otherEntry = otherMap.get(filePath);
+        if (
+          !otherEntry ||
+          baseEntry.encoding !== otherEntry.encoding ||
+          baseEntry.content !== otherEntry.content ||
+          baseEntry.size !== otherEntry.size ||
+          baseEntry.sha256.trim().toLowerCase() !== otherEntry.sha256.trim().toLowerCase() ||
+          (baseEntry.seedOnly === true) !== (otherEntry.seedOnly === true)
+        ) {
+          throw new Error(
+            `Package inline files item "${ slug }" file "${ filePath }" conflicts between ${ baseline.source } and ${ other.source }.`,
+          );
+        }
+      }
+    }
+  }
 
   static sha256Hex(buffer: Buffer): string {
     return createHash('sha256').update(buffer).digest('hex');
@@ -339,7 +782,9 @@ export class FilesBundlePayloadValidator {
       throw new Error(`Bundle file path exceeds max depth (${ limits.maxPathDepth }): "${ relativePath }"`);
     }
 
-    for (const segment of segments) {
+    for (let index = 0; index < segments.length; index++) {
+      const segment = segments[index];
+      const isLeaf = index === segments.length - 1;
       if (!segment) {
         throw new Error(`Bundle file path contains an empty segment: "${ relativePath }"`);
       }
@@ -350,7 +795,10 @@ export class FilesBundlePayloadValidator {
         throw new Error(`Bundle file path contains traversal segment: "${ relativePath }"`);
       }
       if (segment.startsWith('.')) {
-        throw new Error(`Bundle file path contains dot-hidden segment: "${ relativePath }"`);
+        const isAllowedEnvTemplate = isLeaf && FilesBundlePolicyConstants.isAllowedEnvTemplate(segment);
+        if (!isAllowedEnvTemplate) {
+          throw new Error(`Bundle file path contains dot-hidden segment: "${ relativePath }"`);
+        }
       }
       if (segment.trim() !== segment) {
         throw new Error(`Bundle file path segment has leading/trailing whitespace: "${ relativePath }"`);
@@ -363,8 +811,14 @@ export class FilesBundlePayloadValidator {
       }
     }
 
-    if (segments.length > 1 && segments[segments.length - 1].toLowerCase() === '_sulla-app.yaml') {
-      throw new Error('"_sulla-app.yaml" is only allowed at the root of a Files bundle.');
+    const leaf = segments[segments.length - 1];
+    if (leaf.toLowerCase() === '_sulla-app.yaml' && relativePath !== '_sulla-app.yaml') {
+      throw new Error('"_sulla-app.yaml" is only allowed at the root of a Files bundle with exact lowercase filename.');
+    }
+
+    const prohibitedReason = FilesBundlePolicyConstants.prohibitedPathReason(relativePath);
+    if (prohibitedReason) {
+      throw new Error(`Bundle file path "${ relativePath }" is forbidden: ${ prohibitedReason }.`);
     }
 
     return relativePath;
@@ -575,8 +1029,28 @@ export class FilesBundlePayloadValidator {
       extracted.set(rel, content);
     }
 
-    const seedOnlySet = this.collectSeedOnlySet(summary.seedOnly, declaredFiles);
-    const validatedFiles = this.verifyDeclaredParity(extracted, declaredFiles, seedOnlySet);
+    const normalizedDeclaredFiles: FilesBundleManifestFile[] = declaredFiles.map((declared) => {
+      const rawPath = typeof declared?.path === 'string' ? declared.path : '';
+      if (!rawPath.startsWith(expectedPrefix)) {
+        throw new Error(
+          `Standalone Files manifest bundle.files entry "${ rawPath }" must start with "${ expectedPrefix }" (CD-1).`,
+        );
+      }
+      const rel = rawPath.slice(expectedPrefix.length);
+      const resolvedSize = FilesBundlePayloadValidator.resolveDeclaredSize(
+        declared,
+        `Declared file "${ rawPath }"`,
+      );
+      return {
+        ...declared,
+        path:      rel,
+        size:      resolvedSize,
+        sizeBytes: undefined,
+      };
+    });
+
+    const seedOnlySet = this.collectSeedOnlySet(summary.seedOnly, normalizedDeclaredFiles);
+    const validatedFiles = this.verifyDeclaredParity(extracted, normalizedDeclaredFiles, seedOnlySet);
     const totalBytes = validatedFiles.reduce((acc, f) => acc + f.size, 0);
 
     if (typeof summary.fileCount === 'number' && summary.fileCount !== validatedFiles.length) {
@@ -619,49 +1093,35 @@ export class FilesBundlePayloadValidator {
     packageVersion: string,
     items: readonly PackageFilesContentItem[],
     zipBuffer?: Buffer,
+    packageBundleMode?: PackageBundleMode,
   ): Promise<PreparedFilesBundle[]> {
     if (items.length === 0) return [];
 
     const limits = FilesBundlePolicyConstants.FILES_BUNDLE_LIMITS;
     const seenTargetPaths = new Set<string>();
     const seenSlugs = new Set<string>();
-    const zipItems: Array<{ item: PackageFilesContentItem; prefix: string }> = [];
-    const inlineItems: PackageFilesContentItem[] = [];
+    const normalizedItems: NormalizedPackageFilesItem[] = [];
+    const zipItems: Array<{ item: NormalizedPackageFilesItem; prefix: string }> = [];
+    const inlineItems: NormalizedPackageFilesItem[] = [];
 
-    for (const item of items) {
-      if (!FilesBundlePolicyConstants.isValidSlug(item.slug)) {
-        throw new Error(`Package files item has invalid slug "${ item.slug }".`);
+    for (const rawItem of items) {
+      const normalized = FilesBundlePayloadValidator.normalizePackageFilesItem(rawItem, packageBundleMode);
+      if (seenSlugs.has(normalized.slug)) {
+        throw new Error(`Package contains duplicate files item slug "${ normalized.slug }".`);
       }
-      if (seenSlugs.has(item.slug)) {
-        throw new Error(`Package contains duplicate files item slug "${ item.slug }".`);
-      }
-      seenSlugs.add(item.slug);
+      seenSlugs.add(normalized.slug);
 
-      const targetPath = item.targetPath ?? item.filesSummary?.targetPath;
-      const { targetRoot, targetSlug } = this.validateTargetPath(targetPath);
-      if (item.targetRoot && item.targetRoot !== targetRoot) {
-        throw new Error(`Package files item "${ item.slug }" targetRoot "${ item.targetRoot }" does not match targetPath "${ targetPath }".`);
-      }
-      if (item.targetSlug && item.targetSlug !== targetSlug) {
-        throw new Error(`Package files item "${ item.slug }" targetSlug "${ item.targetSlug }" does not match targetPath "${ targetPath }".`);
-      }
-      if (item.filesSummary?.targetPath && item.filesSummary.targetPath !== targetPath) {
-        throw new Error(`Package files item "${ item.slug }" filesSummary.targetPath does not match item.targetPath.`);
-      }
-
-      const lowerTarget = targetPath.toLowerCase();
+      const lowerTarget = normalized.targetPath.toLowerCase();
       if (seenTargetPaths.has(lowerTarget)) {
-        throw new Error(`Package contains duplicate Files targetPath "${ targetPath }".`);
+        throw new Error(`Package contains duplicate Files targetPath "${ normalized.targetPath }".`);
       }
       seenTargetPaths.add(lowerTarget);
 
-      if (item.bundleMode === 'zip') {
-        const prefix = this.resolveCanonicalPackagePrefix(item);
-        zipItems.push({ item, prefix });
-      } else if (item.bundleMode === 'inline') {
-        inlineItems.push(item);
+      normalizedItems.push(normalized);
+      if (normalized.bundleMode === 'zip') {
+        zipItems.push({ item: normalized, prefix: normalized.zipPrefix! });
       } else {
-        throw new Error(`Package files item "${ item.slug }" has invalid bundleMode "${ String((item as any).bundleMode) }".`);
+        inlineItems.push(normalized);
       }
     }
 
@@ -688,7 +1148,7 @@ export class FilesBundlePayloadValidator {
       }
 
       for (const [entryPath, content] of zipEntries.entries()) {
-        if (ALLOWED_PACKAGE_ROOT_FILES.has(entryPath)) {
+        if (FilesBundlePayloadValidator.ALLOWED_PACKAGE_ROOT_FILES.includes(entryPath)) {
           continue;
         }
         const matched = zipItems.find(({ prefix }) => entryPath.startsWith(prefix));
@@ -701,9 +1161,12 @@ export class FilesBundlePayloadValidator {
       }
 
       for (const { item } of zipItems) {
-        const declaredFiles = this.resolveDeclaredFiles(item);
+        const declaredFiles = item.declaredFiles;
+        if (!declaredFiles || declaredFiles.length === 0) {
+          throw new Error(`Package files item "${ item.slug }" must declare a non-empty manifest file list.`);
+        }
         const extracted = buckets.get(item.slug)!;
-        const seedOnlySet = this.collectSeedOnlySet(item.filesSummary?.seedOnly, declaredFiles);
+        const seedOnlySet = this.collectSeedOnlySet(item.filesSummary.seedOnly, declaredFiles);
         const validatedFiles = this.verifyDeclaredParity(extracted, declaredFiles, seedOnlySet);
         const prepared = this.buildPreparedPackageItem(item, packageVersion, validatedFiles);
         preparedBySlug.set(item.slug, prepared);
@@ -717,7 +1180,7 @@ export class FilesBundlePayloadValidator {
       for (const item of inlineItems) {
         const rawEntries = item.inlineFiles;
         if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
-          throw new Error(`Inline package files item "${ item.slug }" must provide a non-empty inlineFiles array.`);
+          throw new Error(`Inline package files item "${ item.slug }" must provide a non-empty inlineFiles or manifest.files array.`);
         }
         if (rawEntries.length > limits.maxInlineFilesPerItem) {
           throw new Error(`Inline package files item "${ item.slug }" exceeds ${ limits.maxInlineFilesPerItem } files.`);
@@ -734,6 +1197,10 @@ export class FilesBundlePayloadValidator {
         for (const entry of rawEntries) {
           this.validateRelativePath(entry.path);
           const buf = this.decodeInlineEntry(item.slug, entry);
+          const expectedSize = FilesBundlePayloadValidator.resolveDeclaredSize(
+            entry,
+            `Inline file "${ entry.path }" in "${ item.slug }"`,
+          );
           itemDecodedBytes += buf.byteLength;
           totalInlineDecodedBytes += buf.byteLength;
           if (itemDecodedBytes > limits.maxInlineDecodedBytesPerItem) {
@@ -742,8 +1209,8 @@ export class FilesBundlePayloadValidator {
           if (totalInlineDecodedBytes > limits.maxInlineTotalDecodedBytes) {
             throw new Error(`Package inline files exceed total decoded cap of ${ limits.maxInlineTotalDecodedBytes } bytes.`);
           }
-          if (buf.byteLength !== entry.size) {
-            throw new Error(`Inline file "${ entry.path }" in "${ item.slug }" size mismatch (expected ${ entry.size }, got ${ buf.byteLength }).`);
+          if (expectedSize === undefined || buf.byteLength !== expectedSize) {
+            throw new Error(`Inline file "${ entry.path }" in "${ item.slug }" size mismatch (expected ${ String(expectedSize) }, got ${ buf.byteLength }).`);
           }
           const actualSha = FilesBundlePayloadValidator.sha256Hex(buf);
           if (actualSha !== String(entry.sha256 ?? '').toLowerCase()) {
@@ -755,61 +1222,22 @@ export class FilesBundlePayloadValidator {
           decodedMap.set(entry.path, buf);
           inlineDeclared.push({
             path:     entry.path,
-            size:     entry.size,
+            size:     expectedSize,
             sha256:   entry.sha256,
             mime:     entry.mime,
             seedOnly: entry.seedOnly,
           });
         }
 
-        const manifestDeclared = this.tryResolveDeclaredFiles(item) ?? inlineDeclared;
-        const seedOnlySet = this.collectSeedOnlySet(item.filesSummary?.seedOnly, [...manifestDeclared, ...inlineDeclared]);
+        const manifestDeclared = item.declaredFiles ?? inlineDeclared;
+        const seedOnlySet = this.collectSeedOnlySet(item.filesSummary.seedOnly, [...manifestDeclared, ...inlineDeclared]);
         const validatedFiles = this.verifyDeclaredParity(decodedMap, manifestDeclared, seedOnlySet);
         const prepared = this.buildPreparedPackageItem(item, packageVersion, validatedFiles);
         preparedBySlug.set(item.slug, prepared);
       }
     }
 
-    return items.map(item => preparedBySlug.get(item.slug)!);
-  }
-
-  private resolveCanonicalPackagePrefix(item: PackageFilesContentItem): string {
-    const canonical = FilesBundlePolicyConstants.packageFilesZipEntryPath(item.slug, '');
-    const manifestObj = (item.manifest && typeof item.manifest === 'object') ? item.manifest as Record<string, unknown> : {};
-    const manifestPrefix = typeof manifestObj.bundlePrefix === 'string' ? manifestObj.bundlePrefix.trim() : '';
-    const itemPrefix = typeof item.zipPrefix === 'string' ? item.zipPrefix.trim() : '';
-
-    const normalize = (value: string) => (value.endsWith('/') ? value : `${ value }/`);
-
-    if (itemPrefix && manifestPrefix && normalize(itemPrefix) !== normalize(manifestPrefix)) {
-      throw new Error(`Package files item "${ item.slug }" has conflicting zipPrefix ("${ itemPrefix }") and manifest.bundlePrefix ("${ manifestPrefix }").`);
-    }
-
-    const chosen = itemPrefix ? normalize(itemPrefix) : manifestPrefix ? normalize(manifestPrefix) : canonical;
-    if (chosen !== canonical) {
-      throw new Error(`Package files item "${ item.slug }" zip prefix "${ chosen }" must be canonical "${ canonical }" (CD-1/CD-3).`);
-    }
-
-    return canonical;
-  }
-
-  private resolveDeclaredFiles(item: PackageFilesContentItem): FilesBundleManifestFile[] {
-    const declared = this.tryResolveDeclaredFiles(item);
-    if (!declared || declared.length === 0) {
-      throw new Error(`Package files item "${ item.slug }" must declare a non-empty manifest file list.`);
-    }
-    return declared;
-  }
-
-  private tryResolveDeclaredFiles(item: PackageFilesContentItem): FilesBundleManifestFile[] | null {
-    if (Array.isArray(item.files) && item.files.length > 0) {
-      return item.files;
-    }
-    const manifestObj = item.manifest as Partial<StandaloneFilesManifest> | undefined;
-    if (Array.isArray(manifestObj?.bundle?.files) && manifestObj.bundle.files.length > 0) {
-      return manifestObj.bundle.files;
-    }
-    return null;
+    return normalizedItems.map(item => preparedBySlug.get(item.slug)!);
   }
 
   private decodeInlineEntry(slug: string, entry: PackageFilesInlineEntry): Buffer {
@@ -827,16 +1255,25 @@ export class FilesBundlePayloadValidator {
     declaredFiles: readonly FilesBundleManifestFile[],
   ): Set<string> {
     const seedOnly = new Set<string>();
+    const addSeedPath = (rawPath: string) => {
+      const validated = this.validateRelativePath(rawPath);
+      const leaf = path.posix.basename(validated);
+      if (FilesBundlePolicyConstants.isReservedAppMetadataFilename(leaf)) {
+        throw new Error(`Reserved metadata file "${ validated }" cannot be marked seedOnly.`);
+      }
+      seedOnly.add(validated);
+    };
+
     if (Array.isArray(summarySeedOnly)) {
       for (const raw of summarySeedOnly) {
         if (typeof raw === 'string' && raw.trim()) {
-          seedOnly.add(this.validateRelativePath(raw.trim()));
+          addSeedPath(raw.trim());
         }
       }
     }
     for (const file of declaredFiles) {
       if (file.seedOnly === true) {
-        seedOnly.add(this.validateRelativePath(file.path));
+        addSeedPath(file.path);
       }
     }
     return seedOnly;
@@ -893,8 +1330,12 @@ export class FilesBundlePayloadValidator {
       if (buf.byteLength > limits.maxSingleFileBytes) {
         throw new Error(`File "${ rel }" exceeds max single file size (${ limits.maxSingleFileBytes } bytes).`);
       }
-      if (typeof declared.size === 'number' && buf.byteLength !== declared.size) {
-        throw new Error(`File "${ rel }" size mismatch: manifest declares ${ declared.size } bytes, payload has ${ buf.byteLength } bytes.`);
+      const declaredSize = FilesBundlePayloadValidator.resolveDeclaredSize(
+        declared,
+        `File "${ rel }"`,
+      );
+      if (declaredSize !== undefined && buf.byteLength !== declaredSize) {
+        throw new Error(`File "${ rel }" size mismatch: manifest declares ${ declaredSize } bytes, payload has ${ buf.byteLength } bytes.`);
       }
       const actualSha = FilesBundlePayloadValidator.sha256Hex(buf);
       const expectedSha = typeof declared.sha256 === 'string' ? declared.sha256.trim().toLowerCase() : '';
@@ -970,34 +1411,32 @@ export class FilesBundlePayloadValidator {
   }
 
   private buildPreparedPackageItem(
-    item: PackageFilesContentItem,
+    item: NormalizedPackageFilesItem,
     packageVersion: string,
     validatedFiles: ValidatedBundleFile[],
   ): PreparedFilesBundle {
-    const targetPath = item.targetPath ?? item.filesSummary.targetPath;
+    const targetPath = item.targetPath;
     const { targetRoot, targetSlug } = this.validateTargetPath(targetPath);
     const totalBytes = validatedFiles.reduce((acc, f) => acc + f.size, 0);
 
-    if (typeof item.filesSummary?.fileCount === 'number' && item.filesSummary.fileCount !== validatedFiles.length) {
+    if (typeof item.filesSummary.fileCount === 'number' && item.filesSummary.fileCount !== validatedFiles.length) {
       throw new Error(`Package files item "${ item.slug }" fileCount mismatch.`);
     }
-    if (typeof item.filesSummary?.totalBytes === 'number' && item.filesSummary.totalBytes !== totalBytes) {
+    if (typeof item.filesSummary.totalBytes === 'number' && item.filesSummary.totalBytes !== totalBytes) {
       throw new Error(`Package files item "${ item.slug }" totalBytes mismatch.`);
     }
 
     const appCheck = this.validateFilesAppIfPresent(
       validatedFiles,
       targetPath,
-      item.filesSummary?.hasAppManifest === true,
+      item.filesSummary.hasAppManifest === true,
     );
 
-    const manifestObj = (item.manifest && typeof item.manifest === 'object')
-      ? item.manifest as Record<string, unknown>
-      : {};
+    const manifestObj = item.manifest;
     const metadata = (manifestObj.metadata && typeof manifestObj.metadata === 'object')
       ? manifestObj.metadata as Record<string, unknown>
       : {};
-    const name = String(metadata.name ?? metadata.title ?? item.filesSummary?.app?.name ?? item.slug);
+    const name = String(metadata.name ?? metadata.title ?? item.filesSummary.app?.name ?? item.slug);
     const version = String(item.version ?? metadata.version ?? packageVersion);
 
     return {
@@ -1231,6 +1670,36 @@ export class SullaFilesBundleStorageAdapter {
     }
   }
 
+  async createFileIfAbsent(
+    collectionId: string,
+    fullPath: string,
+    bytes: Buffer,
+    mime: string,
+  ): Promise<
+    | { ok: true; fileId: string; versionId: string }
+    | { ok: false; conflict: true; status: 409; message: string; currentVersionId?: string; fileId?: string }
+  > {
+    const query = new URLSearchParams({
+      collectionId,
+      path: fullPath,
+    });
+
+    const response = await this.client.request(
+      `/v1/files/import?${ query.toString() }`,
+      {
+        method:  'PUT',
+        headers: {
+          'content-type':           mime,
+          'x-sulla-expected-bytes': String(bytes.byteLength),
+        },
+        body: bytes as unknown as BodyInit,
+      },
+      SullaFilesBundleStorageAdapter.DESKTOP_AUTHORITY,
+    );
+
+    return this.parseFileWriteResponse(response, fullPath, 'import');
+  }
+
   async uploadFile(
     collectionId: string,
     fullPath: string,
@@ -1259,13 +1728,24 @@ export class SullaFilesBundleStorageAdapter {
       SullaFilesBundleStorageAdapter.DESKTOP_AUTHORITY,
     );
 
+    return this.parseFileWriteResponse(response, fullPath, 'upload');
+  }
+
+  private async parseFileWriteResponse(
+    response: Response,
+    fullPath: string,
+    operation: 'import' | 'upload',
+  ): Promise<
+    | { ok: true; fileId: string; versionId: string }
+    | { ok: false; conflict: true; status: 409; message: string; currentVersionId?: string; fileId?: string }
+  > {
     if (response.status === 409) {
       const body = await response.json().catch(() => ({})) as Record<string, unknown>;
       return {
         ok:               false,
         conflict:         true,
         status:           409,
-        message:          String(body.error ?? body.message ?? `Version conflict uploading "${ fullPath }"`),
+        message:          String(body.error ?? body.message ?? `Conflict during ${ operation } for "${ fullPath }"`),
         currentVersionId: typeof body.currentVersionId === 'string'
           ? body.currentVersionId
           : typeof body.current_version_id === 'string'
@@ -1280,7 +1760,7 @@ export class SullaFilesBundleStorageAdapter {
     }
 
     if (!response.ok) {
-      const msg = await this.readErrorMessage(response, `Failed to upload "${ fullPath }"`);
+      const msg = await this.readErrorMessage(response, `Failed to ${ operation } "${ fullPath }"`);
       throw new Error(msg);
     }
 
@@ -1299,7 +1779,7 @@ export class SullaFilesBundleStorageAdapter {
       '',
     );
     if (!fileId || !versionId) {
-      throw new Error(`Sulla Files upload did not return fileId/versionId for "${ fullPath }".`);
+      throw new Error(`Sulla Files ${ operation } did not return fileId/versionId for "${ fullPath }".`);
     }
 
     return { ok: true, fileId, versionId };
@@ -1333,11 +1813,29 @@ export class SullaFilesBundleStorageAdapter {
   }
 
   /**
-   * Soft-deletes a file and purges its Trash tombstone so a subsequent retry of
-   * a failed install never collides with a leftover trashed entry.
+   * Soft-deletes a file, approves disposal review under desktop authority, and
+   * purges its Trash tombstone so a subsequent retry or reinstall never
+   * collides with a leftover trashed entry.
    */
   async deleteAndPurgeFile(collectionId: string, fileId: string, filePath: string): Promise<void> {
     await this.softDeleteFile(fileId);
+
+    const disposalResponse = await this.client.request(
+      `/v1/files/${ encodeURIComponent(fileId) }/disposal-review`,
+      {
+        method: 'POST',
+        body:   JSON.stringify({ decision: 'approve' }),
+      },
+      SullaFilesBundleStorageAdapter.DESKTOP_AUTHORITY,
+    );
+    if (disposalResponse.status === 404) {
+      return;
+    }
+    if (!disposalResponse.ok) {
+      const msg = await this.readErrorMessage(disposalResponse, `Disposal review approval failed for "${ filePath }"`);
+      console.warn(`[marketplace-files] ${ msg }`);
+      return;
+    }
 
     const trashItem = await this.findTrashedFile(collectionId, fileId, filePath);
     if (!trashItem?.id || !trashItem.revision || !trashItem.currentTombstone) {
@@ -1403,10 +1901,11 @@ export class SullaFilesBundleStorageAdapter {
     const rows = await response.json().catch(() => []) as TrashItemRow[];
     if (!Array.isArray(rows)) return null;
 
-    return rows.find(item =>
-      (item.kind === undefined || item.kind === 'file') &&
-      (item.id === fileId || item.path === filePath),
-    ) ?? null;
+    return (
+      rows.find(item => (item.kind === undefined || item.kind === 'file') && item.id === fileId) ??
+      rows.find(item => (item.kind === undefined || item.kind === 'file') && item.path === filePath) ??
+      null
+    );
   }
 
   private async readErrorMessage(response: Response, fallback: string): Promise<string> {
@@ -1571,8 +2070,9 @@ export class MarketplaceFilesInstallService {
     packageVersion: string,
     items: readonly PackageFilesContentItem[],
     zipBuffer?: Buffer,
+    packageBundleMode?: PackageBundleMode,
   ): Promise<PreparedFilesBundle[]> {
-    return this.payloadValidator.validatePackageFilesItems(packageVersion, items, zipBuffer);
+    return this.payloadValidator.validatePackageFilesItems(packageVersion, items, zipBuffer, packageBundleMode);
   }
 
   /**
@@ -1870,6 +2370,8 @@ export class MarketplaceFilesInstallService {
         );
       }
 
+      await this.storage.assertAuthorityUnchanged(current.authorityId);
+
       const entries = await this.repository.listEntries(slug);
       const outcome = await this.uninstallBundleFiles(current, entries, options.removeData === true);
 
@@ -1894,9 +2396,14 @@ export class MarketplaceFilesInstallService {
     removeData: boolean,
   ): Promise<FilesBundleUninstallResult[]> {
     const bundles = await this.repository.listByPackageSlug(packageSlug);
+    for (const bundle of bundles) {
+      await this.storage.assertAuthorityUnchanged(bundle.authorityId);
+    }
+
     const results: FilesBundleUninstallResult[] = [];
 
     for (const bundle of bundles) {
+      await this.storage.assertAuthorityUnchanged(bundle.authorityId);
       const entries = await this.repository.listEntries(bundle.slug);
       const outcome = await this.uninstallBundleFiles(bundle, entries, removeData);
       const grantRevoked = this.grantStore
@@ -1935,14 +2442,15 @@ export class MarketplaceFilesInstallService {
         continue;
       }
 
-      // Non-seed tracked file: only soft-delete if live version or SHA-256 still matches installed copy.
+      // Non-seed tracked file: only remove if live version or SHA-256 still matches installed copy.
+      // Purge after disposal review so a subsequent reinstall never collides (409) with trashed non-seed paths.
       const unchanged = await this.isLiveFileUnchanged(live, entry);
       if (!unchanged) {
         preservedPaths.push(entry.relativePath);
         continue;
       }
 
-      await this.storage.softDeleteFile(live.id);
+      await this.storage.deleteAndPurgeFile(bundle.collectionId, live.id, fullPath);
       removedPaths.push(entry.relativePath);
     }
 
@@ -2153,7 +2661,7 @@ export class MarketplaceFilesInstallService {
 
       case 'create_seedOnly': {
         const fullPath = `${ prepared.targetPath }/${ action.file.relativePath }`;
-        const upload = await this.storage.uploadFile(
+        const upload = await this.storage.createFileIfAbsent(
           collectionId,
           fullPath,
           action.file.content,
@@ -2192,7 +2700,7 @@ export class MarketplaceFilesInstallService {
 
       case 'create': {
         const fullPath = `${ prepared.targetPath }/${ action.file.relativePath }`;
-        const upload = await this.storage.uploadFile(
+        const upload = await this.storage.createFileIfAbsent(
           collectionId,
           fullPath,
           action.file.content,

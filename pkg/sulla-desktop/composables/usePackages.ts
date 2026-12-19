@@ -13,6 +13,7 @@
  *   loadDetail(id)    → marketplace-detail (manifest carries description_md + contents)
  *   loadInstalled()   → packages:list-installed
  *   install(id)       → packages:install { templateId }  (all-or-nothing)
+ *   update(slug, id)  → packages:update { slug, templateId } (in-place atomic update)
  *   uninstall(slug)   → packages:uninstall { slug }
  *
  * Package fields (title, line, topic, icon, app, ...) are read from the
@@ -117,6 +118,19 @@ export const packagesIpc = {
   async install(templateId: string): Promise<PackageInstallResult> {
     try {
       return await invoke('packages:install', { templateId });
+    } catch (err) {
+      if (isMissingHandler(err)) return { ok: false, error: NOT_AVAILABLE }; // STUB BOUNDARY
+
+      throw err;
+    }
+  },
+  async update(slug: string, templateId: string, overwrite?: boolean): Promise<PackageInstallResult> {
+    try {
+      return await invoke('packages:update', {
+        slug,
+        templateId,
+        ...(overwrite !== undefined ? { overwrite } : {}),
+      });
     } catch (err) {
       if (isMissingHandler(err)) return { ok: false, error: NOT_AVAILABLE }; // STUB BOUNDARY
 

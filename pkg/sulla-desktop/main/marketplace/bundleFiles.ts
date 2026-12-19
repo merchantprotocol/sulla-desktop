@@ -14,29 +14,37 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-const EXCLUDED_DIRS = new Set([
-  '.git', '.hg', '.svn', 'node_modules', '__pycache__', '.venv', 'venv',
-  '.pytest_cache', '.mypy_cache', '.idea', '.vscode',
-]);
-
-const EXCLUDED_FILES = new Set([
-  '.DS_Store', 'Thumbs.db', '.marketplace.json', '.npmrc', '.pypirc', '.netrc',
-  'id_rsa', 'id_ed25519',
-]);
-
 class BundleFilePolicy {
+  private static readonly EXCLUDED_DIRS_LOWER: readonly string[] = Object.freeze([
+    '.git', '.hg', '.svn', 'node_modules', '__pycache__', '.venv', 'venv',
+    '.pytest_cache', '.mypy_cache', '.idea', '.vscode',
+  ]);
+  private static readonly EXCLUDED_FILES_LOWER: readonly string[] = Object.freeze([
+    '.ds_store', 'thumbs.db', '.marketplace.json', '.npmrc', '.pypirc', '.netrc',
+    'id_rsa', 'id_ed25519',
+  ]);
   private static readonly DOT_ENV_RE = /^\.env(\..+)?$/;
   private static readonly ALLOWED_ENV_TEMPLATE_RE = /^\.env\.(example|sample|template)$/;
-  private static readonly SENSITIVE_EXT_RE = /\.(pem|key|p12|pfx|db|sqlite|sqlite3)$/i;
+  private static readonly SENSITIVE_EXT_RE = /\.(pem|key|p12|pfx)$/i;
+  private static readonly DB_SIDECAR_RE = /\.db(?:-(?:wal|shm|journal))?$/i;
+  private static readonly SQLITE_SIDECAR_RE = /\.sqlite[^/]*$/i;
   private static readonly SSH_KEY_PREFIX_RE = /^(?:id_rsa|id_ed25519)/i;
 
   isExcluded(name: string, isDir: boolean): boolean {
-    if (isDir) return EXCLUDED_DIRS.has(name);
-    if (EXCLUDED_FILES.has(name)) return true;
+    const lower = name.toLowerCase();
+
+    if (isDir) return BundleFilePolicy.EXCLUDED_DIRS_LOWER.includes(lower);
+    if (BundleFilePolicy.EXCLUDED_FILES_LOWER.includes(lower)) return true;
     // .env, .env.local, .env.production … but keep documented templates.
-    if (BundleFilePolicy.DOT_ENV_RE.test(name) && !BundleFilePolicy.ALLOWED_ENV_TEMPLATE_RE.test(name)) return true;
-    if (BundleFilePolicy.SENSITIVE_EXT_RE.test(name)) return true;
-    if (BundleFilePolicy.SSH_KEY_PREFIX_RE.test(name)) return true;
+    if (BundleFilePolicy.DOT_ENV_RE.test(lower) && !BundleFilePolicy.ALLOWED_ENV_TEMPLATE_RE.test(name)) return true;
+    if (
+      BundleFilePolicy.SENSITIVE_EXT_RE.test(lower) ||
+      BundleFilePolicy.DB_SIDECAR_RE.test(lower) ||
+      BundleFilePolicy.SQLITE_SIDECAR_RE.test(lower)
+    ) {
+      return true;
+    }
+    if (BundleFilePolicy.SSH_KEY_PREFIX_RE.test(lower)) return true;
 
     return false;
   }

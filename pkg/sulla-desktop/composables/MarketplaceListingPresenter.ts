@@ -103,8 +103,9 @@ export class MarketplaceListingPresenter {
     const isFilesKind = r.kind === 'files' || String(m.kind ?? '').toLowerCase() === 'files';
 
     const targetPath = MarketplaceListingPresenter.pickTargetPath(candidates);
+    const slugPrefixes = MarketplaceListingPresenter.collectSlugPrefixes(candidates, m, targetPath);
     const fileCount = MarketplaceListingPresenter.pickFileCount(candidates, m, hasExplicitSummary || isFilesKind);
-    const seedOnly = MarketplaceListingPresenter.pickSeedOnly(candidates, m, hasExplicitSummary || isFilesKind);
+    const seedOnly = MarketplaceListingPresenter.pickSeedOnly(candidates, m, hasExplicitSummary || isFilesKind, slugPrefixes);
     const isFilesApp = candidates.some(c => c.hasAppManifest === true || c.isFilesApp === true);
     const appEntry = MarketplaceListingPresenter.pickAppEntry(candidates);
 
@@ -161,17 +162,55 @@ export class MarketplaceListingPresenter {
     return null;
   }
 
+  private static collectSlugPrefixes(
+    candidates: Record<string, unknown>[],
+    manifest: Record<string, unknown>,
+    targetPath: string,
+  ): string[] {
+    const prefixes = new Set<string>();
+    const metadata = MarketplaceListingPresenter.asRecord(manifest.metadata);
+    const metaSlug = MarketplaceListingPresenter.nonEmptyString(metadata.slug);
+    if (metaSlug) prefixes.add(`${ metaSlug }/`);
+
+    for (const c of candidates) {
+      const targetSlug = MarketplaceListingPresenter.nonEmptyString(c.targetSlug);
+      if (targetSlug) prefixes.add(`${ targetSlug }/`);
+      const slug = MarketplaceListingPresenter.nonEmptyString(c.slug);
+      if (slug) prefixes.add(`${ slug }/`);
+    }
+
+    const parts = targetPath.split('/').filter(Boolean);
+    if (parts.length >= 2) {
+      prefixes.add(`${ parts[parts.length - 1] }/`);
+    }
+
+    return [...prefixes];
+  }
+
+  private static normalizeSeedOnlyPath(rawPath: string, slugPrefixes: readonly string[]): string {
+    let clean = rawPath.trim().replace(/^\.?\//, '');
+    for (const prefix of slugPrefixes) {
+      if (clean.startsWith(prefix)) {
+        clean = clean.slice(prefix.length);
+        break;
+      }
+    }
+
+    return clean;
+  }
+
   private static pickSeedOnly(
     candidates: Record<string, unknown>[],
     manifest: Record<string, unknown>,
     allowBundleFallback: boolean,
+    slugPrefixes: readonly string[] = [],
   ): string[] {
     const paths = new Set<string>();
     for (const c of candidates) {
       if (Array.isArray(c.seedOnly)) {
         for (const entry of c.seedOnly) {
           const clean = MarketplaceListingPresenter.nonEmptyString(entry);
-          if (clean) paths.add(clean);
+          if (clean) paths.add(MarketplaceListingPresenter.normalizeSeedOnlyPath(clean, slugPrefixes));
         }
       }
     }
@@ -180,8 +219,10 @@ export class MarketplaceListingPresenter {
       if (Array.isArray(bundle.files)) {
         for (const file of bundle.files) {
           const rec = MarketplaceListingPresenter.asRecord(file);
-          const path = MarketplaceListingPresenter.nonEmptyString(rec.path);
-          if (rec.seedOnly === true && path) paths.add(path);
+          const filePath = MarketplaceListingPresenter.nonEmptyString(rec.path);
+          if (rec.seedOnly === true && filePath) {
+            paths.add(MarketplaceListingPresenter.normalizeSeedOnlyPath(filePath, slugPrefixes));
+          }
         }
       }
     }
