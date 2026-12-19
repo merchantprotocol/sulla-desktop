@@ -512,6 +512,54 @@ describe('InternalTabViewManager', () => {
     expect(owner.webContents.send).toHaveBeenCalledOnce();
   });
 
+  // Story: Back to Files from an isolated Paper tab forwards validated folder navigation to the owning shell while rejecting traversal paths
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N8)
+  // Catches: section: files folder navigation being blocked by IPC validation, leaking to another window, or accepting traversal/control-char paths
+  it('forwards validated section: files folder navigation from an isolated Paper tab only to its owner and rejects invalid paths', () => {
+    const owner = ownerWindow(915);
+    const other = ownerWindow(916);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 800, height: 600 };
+    instance.activate(owner, 'paper-nav', 'main', bounds, { mode: 'paper' });
+    instance.activate(other, 'paper-other', 'other', bounds, { mode: 'paper' });
+    const paperWc = instance.tabs.get('paper-nav').view.webContents;
+
+    instance.openWorkspaceTab(paperWc, {
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: 'Reports/Sub', section: 'files', collectionId: 'col_1' },
+    });
+    instance.openWorkspaceTab(paperWc, {
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: '', section: 'files' },
+    });
+
+    expect(owner.webContents.send).toHaveBeenNthCalledWith(1, 'internal-tab-view:open-workspace-tab', {
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: 'Reports/Sub', section: 'files', collectionId: 'col_1' },
+    });
+    expect(owner.webContents.send).toHaveBeenNthCalledWith(2, 'internal-tab-view:open-workspace-tab', {
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: '', section: 'files' },
+    });
+    expect(other.webContents.send).not.toHaveBeenCalled();
+
+    expect(() => instance.openWorkspaceTab(paperWc, {
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: '../etc', section: 'files' },
+    })).toThrow('Invalid Files reference');
+    expect(() => instance.openWorkspaceTab(paperWc, {
+      mode:            'files',
+      title:           'File Manager',
+      filesNavigation: { path: 'Reports', section: 'files', versionId: 'v1' },
+    })).toThrow('Invalid Files reference');
+    expect(owner.webContents.send).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps hosted chat activity with its current owner and clears it on renderer loss', () => {
     const owner = ownerWindow(14);
     const other = ownerWindow(15);
@@ -1427,5 +1475,100 @@ describe('InternalTabViewManager · Start-Page Pills routing, B4 fresh reload & 
     owner.isDestroyed = () => true;
     instance.reload(owner, 'bg-chat');
     expect(bgChat.view).toBe(prevView);
+  });
+
+  // Story: Stale lower or omitted reloadNonce on activate() or notifyTabUpdate() never regresses stored reloadNonce or triggers a spurious reload
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N11, N12)
+  // Catches: activate() firing spurious reload-document on a stale lower nonce, or notifyTabUpdate()/activate() regressing reloadNonce back to undefined or a smaller number
+  it('preserves monotonic reloadNonce across activate() and notifyTabUpdate() and uses strict > reload check on activate()', () => {
+    const owner = ownerWindow(917);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 900, height: 640 };
+
+    instance.markChromeReady(owner);
+    instance.activate(owner, 'paper-mono-sync', 'main', bounds, {
+      id:           'paper-mono-sync',
+      mode:         'paper',
+      title:        'kpi.html',
+      documentFile: { fileId: 'file-m2', path: 'Reports/kpi.html', collectionId: 'col-1', reloadNonce: 5 },
+    });
+
+    const tab = instance.tabs.get('paper-mono-sync');
+    const viewSend = tab.view.webContents.send;
+    viewSend.mockClear();
+    owner.webContents.send.mockClear();
+
+    // 1. activate() with stale lower nonce (3 < 5): no spurious reload-document, stored nonce stays 5.
+    instance.activate(owner, 'paper-mono-sync', 'main', bounds, {
+      id:           'paper-mono-sync',
+      mode:         'paper',
+      title:        'kpi.html',
+      documentFile: { fileId: 'file-m2', path: 'Reports/kpi.html', collectionId: 'col-1', reloadNonce: 3 },
+    });
+    expect(viewSend).not.toHaveBeenCalledWith('internal-tab-view:reload-document', expect.anything(), expect.anything());
+    expect(tab.descriptor.documentFile.reloadNonce).toBe(5);
+
+    // 2. activate() with omitted nonce: no spurious reload-document, stored nonce stays 5.
+    instance.activate(owner, 'paper-mono-sync', 'main', bounds, {
+      id:           'paper-mono-sync',
+      mode:         'paper',
+      title:        'kpi.html',
+      documentFile: { fileId: 'file-m2', path: 'Reports/kpi.html', collectionId: 'col-1' },
+    });
+    expect(viewSend).not.toHaveBeenCalledWith('internal-tab-view:reload-document', expect.anything(), expect.anything());
+    expect(tab.descriptor.documentFile.reloadNonce).toBe(5);
+
+    // 3. notifyTabUpdate() with omitted nonce (e.g. relative nav flush) preserves reloadNonce 5 on both tab.descriptor and owner IPC.
+    instance.notifyTabUpdate(tab.view.webContents, 'paper-mono-sync', {
+      id:           'paper-mono-sync',
+      mode:         'paper',
+      title:        'details.html',
+      documentFile: { fileId: 'file-m3', path: 'Reports/details.html', collectionId: 'col-1' },
+    });
+    expect(tab.descriptor.documentFile).toEqual({
+      fileId:       'file-m3',
+      path:         'Reports/details.html',
+      collectionId: 'col-1',
+      reloadNonce:  5,
+    });
+    expect(owner.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:updated', 'paper-mono-sync', expect.objectContaining({
+      title:        'details.html',
+      documentFile: { fileId: 'file-m3', path: 'Reports/details.html', collectionId: 'col-1', reloadNonce: 5 },
+    }));
+
+    // 4. notifyTabUpdate() with stale lower nonce (2 < 5) still preserves 5.
+    instance.notifyTabUpdate(tab.view.webContents, 'paper-mono-sync', {
+      id:           'paper-mono-sync',
+      mode:         'paper',
+      title:        'details.html',
+      documentFile: { fileId: 'file-m3', path: 'Reports/details.html', collectionId: 'col-1', reloadNonce: 2 },
+    });
+    expect(tab.descriptor.documentFile.reloadNonce).toBe(5);
+    expect(owner.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:updated', 'paper-mono-sync', expect.objectContaining({
+      documentFile: expect.objectContaining({ reloadNonce: 5 }),
+    }));
+
+    // 5. notifyTabUpdate() with higher nonce (8 >= 5) advances to 8, and activate() with higher nonce (9 > 8) pushes reload-document.
+    instance.notifyTabUpdate(tab.view.webContents, 'paper-mono-sync', {
+      id:           'paper-mono-sync',
+      mode:         'paper',
+      title:        'details.html',
+      documentFile: { fileId: 'file-m3', path: 'Reports/details.html', collectionId: 'col-1', reloadNonce: 8 },
+    });
+    expect(tab.descriptor.documentFile.reloadNonce).toBe(8);
+
+    instance.activate(owner, 'paper-mono-sync', 'main', bounds, {
+      id:           'paper-mono-sync',
+      mode:         'paper',
+      title:        'details.html',
+      documentFile: { fileId: 'file-m3', path: 'Reports/details.html', collectionId: 'col-1', reloadNonce: 9 },
+    });
+    expect(viewSend).toHaveBeenCalledWith('internal-tab-view:reload-document', 'paper-mono-sync', {
+      fileId:       'file-m3',
+      path:         'Reports/details.html',
+      collectionId: 'col-1',
+      reloadNonce:  9,
+    });
+    expect(tab.descriptor.documentFile.reloadNonce).toBe(9);
   });
 });
