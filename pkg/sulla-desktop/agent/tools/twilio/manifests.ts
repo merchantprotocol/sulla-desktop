@@ -57,6 +57,8 @@ const NUMBER_WEBHOOK_FIELDS: Readonly<InputSchemaDef> = Object.freeze({
   friendlyName:        { type: 'string', optional: true, description: 'Human-readable label for the phone number.' },
   voiceUrl:            { type: 'string', optional: true, description: 'Webhook URL Twilio requests for incoming voice calls.' },
   voiceMethod:         { type: 'enum', enum: [...TWILIO_CALLBACK_METHODS], optional: true, description: 'HTTP method for voiceUrl (GET or POST).' },
+  voiceFallbackUrl:    { type: 'string', optional: true, description: 'Fallback webhook URL Twilio requests if voiceUrl fails or times out.' },
+  voiceFallbackMethod: { type: 'enum', enum: [...TWILIO_CALLBACK_METHODS], optional: true, description: 'HTTP method for voiceFallbackUrl (GET or POST).' },
   smsUrl:              { type: 'string', optional: true, description: 'Webhook URL Twilio requests for incoming SMS/MMS.' },
   smsMethod:           { type: 'enum', enum: [...TWILIO_CALLBACK_METHODS], optional: true, description: 'HTTP method for smsUrl (GET or POST).' },
   statusCallback:      { type: 'string', optional: true, description: 'Webhook URL for status callback events.' },
@@ -75,7 +77,7 @@ const TWIML_APP_FIELDS: Readonly<InputSchemaDef> = Object.freeze({
 
 const loader = () => import('./TwilioWorker');
 
-/** Builds the 28 Twilio tool manifests using template-literal names for bundled-tools parity compliance. */
+/** Builds the 32 Twilio tool manifests using template-literal names for bundled-tools parity compliance. */
 export class TwilioToolManifestFactory {
   private readonly endpoints = new TwilioEndpoints();
 
@@ -249,7 +251,7 @@ export class TwilioToolManifestFactory {
         true,
       ),
 
-      // Voice (6)
+      // Voice (10)
       this.create(
         'make_call',
         this.describe('make_call'),
@@ -265,10 +267,60 @@ export class TwilioToolManifestFactory {
           record:              { type: 'boolean', optional: true, description: 'Whether to record the call.' },
           machineDetection:    { type: 'string', optional: true, description: 'Answering machine detection mode (Enable or DetectMessageEnd).' },
           timeout:             { type: 'number', optional: true, description: 'Ring timeout in seconds (1–600).' },
+          mode:                { type: 'enum', enum: ['one_way', 'interactive'], optional: true, description: "Call mode: 'one_way' (default standard Twilio url/twiml/applicationSid call) or 'interactive' (live two-way voice bridge call)." },
+          threadId:            { type: 'string', optional: true, description: 'Chat thread ID to bind when mode is interactive (defaults to current thread).' },
+          agentId:             { type: 'string', optional: true, description: 'Agent ID to use for new threads when mode is interactive.' },
           subaccountSid:       SUBACCOUNT_SID_FIELD,
         },
         'execute',
         'irreversible',
+      ),
+      this.create(
+        'start_voice_bridge',
+        'Start Sulla Desktop\'s live two-way Twilio phone call voice bridge (dedicated local tunnel, webhook fallback handling, and inbound caller routing). Authorized callers (voice_allowed_callers) and optional fallback forwarding (voice_forward_to) are read owner-only from Integrations -> Twilio and cannot be overridden via tool arguments. Outputs are strictly non-secret and never expose raw webhook/stream tokens or voiceUrl.',
+        {
+          accountSid:      { type: 'string', optional: true, description: 'Optional Twilio Account SID (AC...) to target.' },
+          phoneNumberE164: { type: 'string', optional: true, description: 'Optional Twilio E.164 phone number to bind for live voice calls (defaults to the account\'s default_from_number in Integrations -> Twilio).' },
+          threadId:        { type: 'string', optional: true, description: 'Optional Sulla chat thread ID to bind to voice calls (defaults to current thread).' },
+          agentId:         { type: 'string', optional: true, description: 'Optional agent ID to use for new threads created by voice calls.' },
+          voiceId:         { type: 'string', optional: true, description: 'Optional Kokoro TTS voice ID for spoken replies.' },
+        },
+        'execute',
+        'write',
+        false,
+        TWILIO_EXTENDED_DEADLINE_MS,
+      ),
+      this.create(
+        'stop_voice_bridge',
+        'Stop the live Twilio voice bridge, terminate cloudflared, close active calls, and restore the number\'s pre-existing non-tunnel voiceUrl (or configured voice_forward_to Twimlet fallback).',
+        {
+          reason: { type: 'string', optional: true, description: 'Optional reason for stopping the live Twilio voice bridge.' },
+        },
+        'execute',
+        'write',
+      ),
+      this.create(
+        'voice_bridge_status',
+        'Return the current non-secret status of the live Twilio voice bridge (running/state, active call, public host, verified fallback, and model readiness). Never exposes raw webhook/stream tokens or voiceUrl.',
+        {},
+        'read',
+        'read',
+      ),
+      this.create(
+        'start_voice_call',
+        'Ensure the live Twilio voice bridge is running and place an outbound two-way voice call to an authorized caller in the Twilio account\'s voice_allowed_callers configured in Integrations -> Twilio (auto-selected when exactly one caller is configured; required when multiple callers are configured), connected to the bound Sulla chat thread. Never exposes raw webhook/stream tokens or voiceUrl.',
+        {
+          to:             { type: 'string', optional: true, description: 'Destination E.164 phone number; must be in the Twilio account\'s voice_allowed_callers in Integrations -> Twilio (auto-selected when exactly one caller is configured; required when multiple are configured).' },
+          from:           { type: 'string', optional: true, description: 'Caller ID E.164 phone number (defaults to the bridge or account default_from_number).' },
+          threadId:       { type: 'string', optional: true, description: 'Chat thread ID to bind to the live voice call (defaults to current thread).' },
+          agentId:        { type: 'string', optional: true, description: 'Agent ID to use for new threads if needed.' },
+          timeoutSeconds: { type: 'number', optional: true, description: 'Ring timeout in seconds (1–600).' },
+          statusCallback: { type: 'string', optional: true, description: 'Optional webhook URL for Twilio call progress events.' },
+        },
+        'execute',
+        'irreversible',
+        false,
+        TWILIO_EXTENDED_DEADLINE_MS,
       ),
       this.create(
         'list_calls',

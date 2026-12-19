@@ -65,7 +65,7 @@ const TRUSTED_CONTEXT: ToolExecutionContext = {
   credential_scope: { integration_id: 'twilio' },
 } as ToolExecutionContext;
 
-const EXPECTED_28_TOOLS = [
+const EXPECTED_32_TOOLS = [
   // Account Management (8)
   'twilio_get_config',
   'twilio_get_account',
@@ -82,8 +82,12 @@ const EXPECTED_28_TOOLS = [
   'twilio_buy_number',
   'twilio_update_number',
   'twilio_release_number',
-  // Voice (6)
+  // Voice (10)
   'twilio_make_call',
+  'twilio_start_voice_bridge',
+  'twilio_stop_voice_bridge',
+  'twilio_voice_bridge_status',
+  'twilio_start_voice_call',
   'twilio_list_calls',
   'twilio_get_call',
   'twilio_update_call',
@@ -105,6 +109,8 @@ const EXPECTED_28_TOOLS = [
 const EXTENDED_DEADLINE_TOOLS = new Set([
   'twilio_list_usage',
   'twilio_download_recording',
+  'twilio_start_voice_bridge',
+  'twilio_start_voice_call',
 ]);
 
 const RECORDING_SID = 'RE11111111111111111111111111111111';
@@ -220,13 +226,13 @@ function createClientFixture(options: {
 }
 
 describe('Twilio tool manifests', () => {
-  // Story: All 28 requested Twilio CLI tools (including download_recording) are declared as desktop-local, relayable manifests with 60s extended deadlines where needed and raw 'any' confirm fields
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Criteria 1, 3, 4, 9)
-  // Catches: missing/renamed Twilio tools, marking Twilio non-relayable, wrong deadlineMs on download_recording/list_usage, or declaring confirm as 'boolean'
-  it('declares all 28 expected twilio_* tools with desktop-local placement, relayable: true, proper deadlines, and raw any confirm fields', () => {
+  // Story: All 32 requested Twilio CLI tools (including download_recording and Epic F live voice bridge tools) are declared as desktop-local, relayable manifests with 60s extended deadlines where needed and raw 'any' confirm fields
+  // Asked: 2026-12-17 & 2026-12-18 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criteria 1, 3, 4, 9) & /mnt/sulla-files/Memory/sulla/twilio-voice-calls/BRIEF.md
+  // Catches: missing/renamed Twilio tools, marking Twilio non-relayable, wrong deadlineMs on download_recording/list_usage/start_voice_bridge/start_voice_call, or declaring confirm as 'boolean'
+  it('declares all 32 expected twilio_* tools with desktop-local placement, relayable: true, proper deadlines, and raw any confirm fields', () => {
     const names = twilioToolManifests.map(manifest => manifest.name);
-    expect(names).toEqual([...EXPECTED_28_TOOLS]);
-    expect(new Set(names).size).toBe(28);
+    expect(names).toEqual([...EXPECTED_32_TOOLS]);
+    expect(new Set(names).size).toBe(32);
 
     for (const manifest of twilioToolManifests) {
       const expectedDeadline = EXTENDED_DEADLINE_TOOLS.has(manifest.name)
@@ -306,6 +312,64 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
     await expect(f.client.named('list_numbers', { accountId: 'missing-account' }, f.caller))
       .rejects.toMatchObject({ status: 404 });
     expect(f.requests).toHaveLength(3);
+  });
+
+  // Story: TwilioClient.getConfig() projects read-only voice_allowed_callers (deduped array) and voice_forward_to from Vault metadata and omits them when blank or invalid
+  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
+  // Catches: TwilioClient.getConfig() dropping voice_allowed_callers/voice_forward_to or exposing invalid/unparsed values to TwilioVoiceBridgeService
+  it('projects read-only voice_allowed_callers array and voice_forward_to in getConfig() and omits blank or invalid entries', async () => {
+    const f = createClientFixture({
+      metadata: () => ({
+        integrationId: 'twilio',
+        activeAccountId: 'configured',
+        accounts: [
+          {
+            accountId: 'configured',
+            label: 'Configured Voice',
+            connected: true,
+            credentialRequired: true,
+            active: true,
+            revision: 1,
+            properties: {
+              account_sid: ALPHA_SID,
+              default_from_number: '+15550100200',
+              voice_allowed_callers: ' +15550100100 , +15550100101 , +15550100100 ',
+              voice_forward_to: ' +15550100100 ',
+              region: 'us1',
+              has_api_key: 'true',
+              has_auth_token: 'false',
+              usable: 'true',
+            },
+          },
+          {
+            accountId: 'invalid-and-blank',
+            label: 'Invalid Voice',
+            connected: true,
+            credentialRequired: true,
+            active: false,
+            revision: 1,
+            properties: {
+              account_sid: BETA_SID,
+              voice_allowed_callers: '+15550100100,bad-num',
+              voice_forward_to: '   ',
+              region: 'us1',
+              has_api_key: 'false',
+              has_auth_token: 'true',
+              usable: 'true',
+            },
+          },
+        ],
+      }),
+    });
+
+    const config = await f.client.getConfig(f.caller);
+    const configured = config.accounts.find(a => a.accountId === 'configured')!;
+    const invalidAndBlank = config.accounts.find(a => a.accountId === 'invalid-and-blank')!;
+
+    expect(configured.voice_allowed_callers).toEqual(['+15550100100', '+15550100101']);
+    expect(configured.voice_forward_to).toBe('+15550100100');
+    expect(invalidAndBlank).not.toHaveProperty('voice_allowed_callers');
+    expect(invalidAndBlank).not.toHaveProperty('voice_forward_to');
   });
 
   // Story: make_call and send_message default From to the account's default_from_number when omitted, honor messagingServiceSid, and reject missing senders with 400
@@ -1377,5 +1441,37 @@ describe('Twilio Integrations Settings catalog and integration.yaml manifest', (
     expect(byKey.get('auth_token')).toMatchObject({ type: 'password', required: false });
     expect(byKey.get('region')).toMatchObject({ type: 'text', required: false });
     expect(byKey.get('default_from_number')).toMatchObject({ type: 'text', required: false });
+
+    // Option B parity: both integration.yaml and communication.ts expose voice_allowed_callers and voice_forward_to beside default_from_number with matching validation patterns.
+    const yamlKeys = parsed.properties.map(p => p.key);
+    const catalogKeys = (nativeSlackIntegration.twilio.properties ?? []).map(p => p.key);
+    expect(yamlKeys.indexOf('voice_allowed_callers')).toBe(yamlKeys.indexOf('default_from_number') + 1);
+    expect(yamlKeys.indexOf('voice_forward_to')).toBe(yamlKeys.indexOf('voice_allowed_callers') + 1);
+    expect(catalogKeys.indexOf('voice_allowed_callers')).toBe(catalogKeys.indexOf('default_from_number') + 1);
+    expect(catalogKeys.indexOf('voice_forward_to')).toBe(catalogKeys.indexOf('voice_allowed_callers') + 1);
+
+    const catalogProp = (key: string) => nativeSlackIntegration.twilio.properties?.find(f => f.key === key);
+    for (const key of ['voice_allowed_callers', 'voice_forward_to'] as const) {
+      expect(byKey.get(key)).toMatchObject({ type: 'text', required: false });
+      expect(catalogProp(key)).toMatchObject({ type: 'text', required: false });
+      expect(byKey.get(key)!.validation?.pattern).toBe(catalogProp(key)!.validation?.pattern);
+    }
+
+    const allowedCallersRe = new RegExp(byKey.get('voice_allowed_callers')!.validation!.pattern!);
+    expect(allowedCallersRe.test('+15550100100')).toBe(true);
+    expect(allowedCallersRe.test(' +15550100100 , +15550100101 ')).toBe(true);
+    expect(allowedCallersRe.test('+15550100100,')).toBe(false);
+    expect(allowedCallersRe.test('5550100100')).toBe(false);
+
+    const forwardToRe = new RegExp(byKey.get('voice_forward_to')!.validation!.pattern!);
+    const catalogForwardToRe = new RegExp(catalogProp('voice_forward_to')!.validation!.pattern!);
+    for (const re of [forwardToRe, catalogForwardToRe]) {
+      expect(re.test('+15550100100')).toBe(true);
+      expect(re.test(' +15550100100 ')).toBe(true);
+      expect(re.test('\t+15550100100\n')).toBe(true);
+      expect(re.test('5550100100')).toBe(false);
+      expect(re.test(' 5550100100 ')).toBe(false);
+      expect(re.test('+15550100100,+15550100101')).toBe(false);
+    }
   });
 });

@@ -49,6 +49,17 @@ export class SullaShutdown {
       console.warn('[sullaEnd] Terminal server stop failed:', err);
     }
 
+    // Restore armed Twilio voice webhooks and stop any dedicated live-voice
+    // tunnel BEFORE ServiceLifecycleManager locks the Vault (idempotent if
+    // before-quit already ran TwilioVoiceShutdownRegistry.shutdownAll).
+    try {
+      const { TwilioVoiceShutdownRegistry } = await import('@pkg/main/voice/twilio/lifecycle');
+
+      await TwilioVoiceShutdownRegistry.shutdownAll(5_000);
+    } catch (err) {
+      console.warn('[sullaEnd] Twilio voice bridge shutdown failed:', err);
+    }
+
     await lifecycle.stopAll(mode);
 
     // Force-close connection clients if they're still alive.
