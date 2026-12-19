@@ -10,10 +10,19 @@
  * the marketplace API treats them uniformly via `<kind>/<slug>` addressing.
  */
 
-import { MARKETPLACE_KINDS, normalizeMarketplaceKind } from '@pkg/composables/marketplaceKinds';
+import {
+  MARKETPLACE_KINDS,
+  normalizeMarketplaceKind,
+  type MarketplaceKind,
+} from '@pkg/composables/marketplaceKinds';
 
-export const ARTIFACT_KINDS = ['skill', 'function', 'workflow', 'agent', 'recipe', 'integration'] as const;
+export type { MarketplaceKind };
+
+export const ARTIFACT_KINDS = ['skill', 'function', 'workflow', 'agent', 'recipe', 'integration', 'files'] as const;
 export type ArtifactKind = typeof ARTIFACT_KINDS[number];
+
+export const SEARCHABLE_KINDS = ['package', ...ARTIFACT_KINDS] as const;
+export type SearchableKind = typeof SEARCHABLE_KINDS[number];
 
 export interface ArtifactLayout {
   /**
@@ -69,40 +78,47 @@ export const KIND_LAYOUTS: Record<ArtifactKind, ArtifactLayout> = {
     /** e.g. `activecampaign.v3-auth.yaml`, `github.v4-auth.yaml` */
     manifestPattern: /^[a-z0-9][a-z0-9-]*\.v\d+-auth\.yaml$/,
   },
+  files: {
+    manifest:   '_sulla-app.yaml',
+    bundle:     'multi',
+    companions: ['_folder-metadata.yaml', 'index.html', 'README.md'],
+  },
 };
 
 export function isArtifactKind(value: unknown): value is ArtifactKind {
   return typeof value === 'string' && (ARTIFACT_KINDS as readonly string[]).includes(value);
 }
 
+export function isSearchableKind(value: unknown): value is SearchableKind {
+  return typeof value === 'string' && (SEARCHABLE_KINDS as readonly string[]).includes(value);
+}
+
 export const KINDS_HELP = `workflow, ${ MARKETPLACE_KINDS.filter(k => k.kind !== 'routine').map(k => k.kind).join(', ') }`;
 
 /**
- * Normalize user/agent input to an ArtifactKind. The marketplace and the
- * rest of the app call workflows "routine"; accept both spellings.
+ * Normalize user/agent input to a SearchableKind (`ArtifactKind | 'package'`).
+ * The marketplace and the rest of the app call workflows "routine"; accept both spellings.
  */
-export function normalizeKind(raw: unknown): ArtifactKind | null {
+export function normalizeKind(raw: unknown): SearchableKind | null {
   const normalized = normalizeMarketplaceKind(raw);
   const k = normalized === 'routine' ? 'workflow' : normalized;
 
-  return isArtifactKind(k) ? k : null;
+  return isSearchableKind(k) ? k : null;
 }
 
-export type MarketplaceKind = 'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
-
-/** Marketplace kind for an artifact kind. */
-export function toMarketplaceKind(kind: ArtifactKind): MarketplaceKind | null {
+/** Marketplace kind for an artifact or searchable kind. */
+export function toMarketplaceKind(kind: SearchableKind): MarketplaceKind | null {
   if (kind === 'workflow') return 'routine';
 
   return kind;
 }
 
-export function fromMarketplaceKind(kind: string): ArtifactKind {
-  return kind === 'routine' ? 'workflow' : (kind as ArtifactKind);
+export function fromMarketplaceKind(kind: string): SearchableKind {
+  return kind === 'routine' ? 'workflow' : (kind as SearchableKind);
 }
 
 export interface ArtifactSummary {
-  kind:         ArtifactKind;
+  kind:         SearchableKind;
   slug:         string;
   name?:        string;
   version?:     string;
