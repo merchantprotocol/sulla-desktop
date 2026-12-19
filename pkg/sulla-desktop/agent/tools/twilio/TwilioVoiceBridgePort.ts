@@ -19,8 +19,6 @@ export interface TwilioVoiceBridgePortStartOptions {
   accountSid?: string;
   phoneNumberE164?: string;
   /** Forbidden owner-only Vault policy override; rejected with HTTP 403 if supplied. */
-  allowedCallerE164?: string;
-  /** Forbidden owner-only Vault policy override; rejected with HTTP 403 if supplied. */
   forwardToE164?: string;
   threadId?: string;
   agentId?: string;
@@ -38,8 +36,6 @@ export interface TwilioVoiceBridgePortStatus {
   accountId?: string;
   accountSid?: string;
   phoneNumberE164?: string;
-  allowedCallersE164?: string[];
-  allowedCallerE164?: string;
   forwardToE164?: string;
   boundThreadId?: string;
   publicHost?: string;

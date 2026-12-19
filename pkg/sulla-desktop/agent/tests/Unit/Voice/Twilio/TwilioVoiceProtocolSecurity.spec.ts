@@ -29,9 +29,9 @@ const CALL_SID = 'CA11111111111111111111111111111111';
 const OTHER_CALL_SID = 'CA22222222222222222222222222222222';
 const STREAM_SID = 'MZ11111111111111111111111111111111';
 const BUSINESS_NUMBER = '+15550100200';
-const ALLOWED_CALLER = '+15550100100';
-const ALLOWED_CALLER_2 = '+15550100101';
-const OTHER_CALLER = '+15550100999';
+const CALLER_A = '+15550100100';
+const CALLER_B = '+15550100101';
+const CALLER_C = '+15550100199';
 const PUBLIC_ORIGIN = 'https://synthetic-voice-test.trycloudflare.com';
 const AUTH_TOKEN = 'synthetic-twilio-auth-token-0123456789abcdef';
 
@@ -165,9 +165,9 @@ describe('Epic F Story 1 & 7 — TwilioVoiceTwimlBuilder', () => {
     expect(connectXml).toContain('<Parameter name="note" value="&lt;script&gt;&amp;&quot;&apos;&lt;/script&gt;"/>');
     expect(connectXml).not.toContain('CA00000000000000000000000000000000');
 
-    const forwardXml = builder.buildForwardDial(ALLOWED_CALLER);
+    const forwardXml = builder.buildForwardDial(CALLER_A);
     expect(forwardXml).toBe(
-      `<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="30">${ ALLOWED_CALLER }</Dial></Response>`,
+      `<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="30">${ CALLER_A }</Dial></Response>`,
     );
 
     // Rejects insecure schemes, malformed CallSids, and XML-injection phone numbers.
@@ -182,8 +182,8 @@ describe('Epic F Story 1 & 7 — TwilioVoiceTwimlBuilder', () => {
       direction: 'inbound',
     })).toThrow(/CallSid/);
     expect(() => builder.buildForwardDial('+15550100100</Dial><Redirect>https://evil.test</Redirect>')).toThrow(/E\.164/);
-    expect(() => builder.buildForwardDial(ALLOWED_CALLER, 0)).toThrow(/timeoutSeconds/);
-    expect(() => builder.buildForwardDial(ALLOWED_CALLER, 601)).toThrow(/timeoutSeconds/);
+    expect(() => builder.buildForwardDial(CALLER_A, 0)).toThrow(/timeoutSeconds/);
+    expect(() => builder.buildForwardDial(CALLER_A, 601)).toThrow(/timeoutSeconds/);
 
     // buildRedirect escapes XML, respects GET/POST, and rejects tunnel or voice bridge URLs.
     expect(builder.buildRedirect('https://pbx.example.test/ivr?a=1&b="2"', 'GET')).toBe(
@@ -214,14 +214,14 @@ describe('Epic F Story 7 — HmacTwilioSignatureVerifier', () => {
     expect(verifier.isConfigured()).toBe(true);
 
     const url = `${ PUBLIC_ORIGIN }/twilio/voice/inbound/path-token-123`;
-    const params = { To: BUSINESS_NUMBER, From: ALLOWED_CALLER, AccountSid: ACCOUNT_SID, CallSid: CALL_SID };
+    const params = { To: BUSINESS_NUMBER, From: CALLER_A, AccountSid: ACCOUNT_SID, CallSid: CALL_SID };
     const validSig = computeTwilioSignature(AUTH_TOKEN, url, params);
 
     expect(verifier.verify({ url, params, signatureHeader: validSig })).toBe(true);
     expect(verifier.verify({ url, params, signatureHeader: undefined })).toBe(false);
     expect(verifier.verify({ url, params, signatureHeader: '' })).toBe(false);
     expect(verifier.verify({ url, params, signatureHeader: `${ validSig }X` })).toBe(false);
-    expect(verifier.verify({ url, params: { ...params, From: OTHER_CALLER }, signatureHeader: validSig })).toBe(false);
+    expect(verifier.verify({ url, params: { ...params, From: CALLER_C }, signatureHeader: validSig })).toBe(false);
     expect(verifier.verify({ url: url.replace('https://', 'http://'), params, signatureHeader: validSig })).toBe(false);
 
     // Must never leak Auth Token in string/JSON representations.
@@ -236,47 +236,28 @@ describe('Epic F Story 7 — HmacTwilioSignatureVerifier', () => {
 });
 
 describe('Epic F Story 1 & 7 — TwilioVoiceSecurityGuard', () => {
-  // Story: Only authorized callers in voice_allowed_callers get Media Streams while non-allowed callers forward/redirect/reject safely, and tampered/replayed/expired/swapped tokens fail closed
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#1, #7) & Epic F Option B
-  // Catches: unknown callers accessing Media Streams, weak path tokens, swapped outbound To targets, or replayed/expired nonces and stream tokens succeeding
-  it('enforces high-entropy path token, multi-caller inbound routing, target-bound single-use expiring outbound nonces, and CallSid-bound stream tokens', async () => {
+  // Story: Any valid E.164 inbound caller or outbound target streams live voice while transport/protocol authentication, target-pinned single-use nonces, and CallSid-bound stream tokens fail closed
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: allow-list regressions blocking valid E.164 callers/targets, weak path tokens, bad AccountSid/To/CallSid/From/signature accepted, swapped outbound To targets, or replayed/expired nonces and stream tokens succeeding
+  it('routes any valid E.164 inbound caller and outbound target to live Media Streams while enforcing path token, HMAC, target-pinned nonces, and CallSid-bound stream tokens', async () => {
     let clock = 1_700_000_000_000;
     const verifier = new HmacTwilioSignatureVerifier(AUTH_TOKEN);
 
-    // Fail-closed constructor: empty allowedCallersE164 or tunnel preservedVoiceUrl rejected.
+    // Fail-closed constructor: invalid AccountSid or invalid business phoneNumberE164 rejected.
+    expect(() => new TwilioVoiceSecurityGuard({
+      accountSid: 'BAD_SID',
+      phoneNumberE164: BUSINESS_NUMBER,
+      signatureVerifier: verifier,
+    })).toThrow(/AccountSid/);
     expect(() => new TwilioVoiceSecurityGuard({
       accountSid: ACCOUNT_SID,
-      phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [],
+      phoneNumberE164: '5550100200',
       signatureVerifier: verifier,
-    })).toThrow(/non-empty/);
-    expect(() => new TwilioVoiceSecurityGuard({
-      accountSid: ACCOUNT_SID,
-      phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [ALLOWED_CALLER],
-      preservedVoiceUrl: 'https://stale.trycloudflare.com/voice',
-      signatureVerifier: verifier,
-    })).toThrow(/tunnel|webhook/i);
-    expect(() => new TwilioVoiceSecurityGuard({
-      accountSid: ACCOUNT_SID,
-      phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [ALLOWED_CALLER],
-      preservedVoiceUrl: 'https://abc.trycloudflare.com./hook',
-      signatureVerifier: verifier,
-    })).toThrow(/tunnel|webhook/i);
-    expect(() => new TwilioVoiceSecurityGuard({
-      accountSid: ACCOUNT_SID,
-      phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [ALLOWED_CALLER],
-      preservedVoiceUrl: 'https://trycloudflare.com./hook',
-      signatureVerifier: verifier,
-    })).toThrow(/tunnel|webhook/i);
+    })).toThrow(/phoneNumberE164/);
 
     const guard = new TwilioVoiceSecurityGuard({
       accountSid: ACCOUNT_SID,
       phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [ALLOWED_CALLER, ALLOWED_CALLER_2],
-      forwardToE164: ALLOWED_CALLER,
       signatureVerifier: verifier,
       outboundNonceTtlMs: 5_000,
       streamTokenTtlMs: 3_000,
@@ -290,88 +271,101 @@ describe('Epic F Story 1 & 7 — TwilioVoiceSecurityGuard', () => {
     expect(JSON.stringify(guard)).not.toContain(pathToken);
 
     const inboundUrl = `${ PUBLIC_ORIGIN }/twilio/voice/inbound/${ pathToken }`;
-    const allowedParams = {
+    const baseInboundParams = {
       AccountSid: ACCOUNT_SID,
       To: BUSINESS_NUMBER,
-      From: ALLOWED_CALLER,
+      From: CALLER_A,
       CallSid: CALL_SID,
       Direction: 'inbound',
     };
 
-    // Every caller in allowedCallersE164 gets a stream token bound to exact CallSid & AccountSid.
-    const allowedAuth = await guard.authorizeInboundWebhook({
+    // Any valid E.164 inbound caller gets a stream token bound to exact CallSid & AccountSid.
+    const authA = await guard.authorizeInboundWebhook({
       pathToken,
       canonicalUrl: inboundUrl,
-      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, allowedParams),
-      params: allowedParams,
+      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, baseInboundParams),
+      params: baseInboundParams,
     });
-    expect(allowedAuth.ok).toBe(true);
-    if (!allowedAuth.ok || allowedAuth.decision !== 'stream') throw new Error('expected stream decision');
-    expect(allowedAuth.binding.callSid).toBe(CALL_SID);
-    expect(allowedAuth.binding.accountSid).toBe(ACCOUNT_SID);
+    expect(authA.ok).toBe(true);
+    if (!authA.ok) throw new Error('expected stream decision');
+    expect(authA.decision).toBe('stream');
+    expect(authA.binding.callSid).toBe(CALL_SID);
+    expect(authA.binding.accountSid).toBe(ACCOUNT_SID);
+    expect(authA.binding.from).toBe(CALLER_A);
 
-    const allowedParams2 = { ...allowedParams, From: ALLOWED_CALLER_2, CallSid: OTHER_CALL_SID };
-    const allowedAuth2 = await guard.authorizeInboundWebhook({
-      pathToken,
-      canonicalUrl: inboundUrl,
-      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, allowedParams2),
-      params: allowedParams2,
-    });
-    expect(allowedAuth2.ok).toBe(true);
-    if (!allowedAuth2.ok || allowedAuth2.decision !== 'stream') throw new Error('expected stream decision for 2nd allowed caller');
-    expect(allowedAuth2.binding.from).toBe(ALLOWED_CALLER_2);
+    for (const [callerNum, sid] of [
+      [CALLER_B, OTHER_CALL_SID],
+      [CALLER_C, CALL_SID],
+    ] as const) {
+      const params = { ...baseInboundParams, From: callerNum, CallSid: sid };
+      const auth = await guard.authorizeInboundWebhook({
+        pathToken,
+        canonicalUrl: inboundUrl,
+        signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, params),
+        params,
+      });
+      expect(auth.ok).toBe(true);
+      if (!auth.ok) throw new Error(`expected stream decision for ${ callerNum }`);
+      expect(auth.decision).toBe('stream');
+      expect(auth.binding.from).toBe(callerNum);
+      expect(auth.binding.callSid).toBe(sid);
+    }
 
     // Stream token works once before expiry; replay fails closed (403).
     clock += 2_999;
-    const consumed = guard.consumeStreamToken(allowedAuth.streamToken);
+    const consumed = guard.consumeStreamToken(authA.streamToken);
     expect(consumed.ok).toBe(true);
-    const replayed = guard.consumeStreamToken(allowedAuth.streamToken);
+    const replayed = guard.consumeStreamToken(authA.streamToken);
     expect(replayed).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
 
     // Expired stream token fails closed at exact TTL boundary.
     const expiringAuth = await guard.authorizeInboundWebhook({
       pathToken,
       canonicalUrl: inboundUrl,
-      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, allowedParams),
-      params: allowedParams,
+      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, baseInboundParams),
+      params: baseInboundParams,
     });
-    if (!expiringAuth.ok || expiringAuth.decision !== 'stream') throw new Error('expected stream decision');
+    if (!expiringAuth.ok) throw new Error('expected stream decision');
     clock += 3_000;
     expect(guard.consumeStreamToken(expiringAuth.streamToken)).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
 
-    // Any non-allowed caller forwards to configured voice_forward_to (never streams).
-    const otherParams = { ...allowedParams, From: OTHER_CALLER };
-    const forwardAuth = await guard.authorizeInboundWebhook({
-      pathToken,
-      canonicalUrl: inboundUrl,
-      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, otherParams),
-      params: otherParams,
-    });
-    expect(forwardAuth).toEqual({ ok: true, decision: 'forward', forwardToE164: ALLOWED_CALLER });
-
-    // Break-it checks: wrong path token, invalid signature, mismatched AccountSid, wrong To, missing From, outbound direction on inbound.
-    const wrongPath = await guard.authorizeInboundWebhook({
+    // Break-it checks: wrong path token, invalid signature, mismatched AccountSid, wrong To, invalid CallSid, missing/non-E.164 From, outbound direction on inbound.
+    expect(await guard.authorizeInboundWebhook({
       pathToken: 'wrong-path-token',
       canonicalUrl: inboundUrl,
-      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, allowedParams),
-      params: allowedParams,
-    });
-    expect(wrongPath).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
+      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, baseInboundParams),
+      params: baseInboundParams,
+    })).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
 
-    const badSig = await guard.authorizeInboundWebhook({
+    expect(await guard.authorizeInboundWebhook({
       pathToken,
       canonicalUrl: inboundUrl,
       signatureHeader: 'invalid-signature',
-      params: allowedParams,
-    });
-    expect(badSig).toEqual(expect.objectContaining({ ok: false, statusCode: 401 }));
+      params: baseInboundParams,
+    })).toEqual(expect.objectContaining({ ok: false, statusCode: 401 }));
 
-    const badAccount = { ...allowedParams, AccountSid: OTHER_ACCOUNT_SID };
+    const badAccount = { ...baseInboundParams, AccountSid: OTHER_ACCOUNT_SID };
     expect(await guard.authorizeInboundWebhook({
       pathToken,
       canonicalUrl: inboundUrl,
       signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, badAccount),
       params: badAccount,
+    })).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
+
+    const wrongTo = { ...baseInboundParams, To: '+15550100299' };
+    expect(await guard.authorizeInboundWebhook({
+      pathToken,
+      canonicalUrl: inboundUrl,
+      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, wrongTo),
+      params: wrongTo,
+    })).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
+
+    const badCallSid = { ...baseInboundParams, CallSid: 'BAD_CALL_SID' };
+    expect(await guard.authorizeInboundWebhook({
+      pathToken,
+      canonicalUrl: inboundUrl,
+      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, badCallSid),
+      params: badCallSid,
     })).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
 
     const missingFrom = { AccountSid: ACCOUNT_SID, To: BUSINESS_NUMBER, CallSid: CALL_SID, Direction: 'inbound' };
@@ -382,7 +376,15 @@ describe('Epic F Story 1 & 7 — TwilioVoiceSecurityGuard', () => {
       params: missingFrom,
     })).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
 
-    const wrongDirection = { ...allowedParams, Direction: 'outbound-api' };
+    const nonE164From = { ...baseInboundParams, From: 'anonymous' };
+    expect(await guard.authorizeInboundWebhook({
+      pathToken,
+      canonicalUrl: inboundUrl,
+      signatureHeader: computeTwilioSignature(AUTH_TOKEN, inboundUrl, nonE164From),
+      params: nonE164From,
+    })).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
+
+    const wrongDirection = { ...baseInboundParams, Direction: 'outbound-api' };
     expect(await guard.authorizeInboundWebhook({
       pathToken,
       canonicalUrl: inboundUrl,
@@ -390,41 +392,32 @@ describe('Epic F Story 1 & 7 — TwilioVoiceSecurityGuard', () => {
       params: wrongDirection,
     })).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
 
-    // Multi-caller outbound destination validation: omitting `to` fails 400 (no phone numbers echoed); non-member fails 403 (no phone numbers echoed).
-    const omittedMulti = guard.validateOutboundDestination(undefined);
-    expect(omittedMulti).toEqual(expect.objectContaining({ ok: false, statusCode: 400 }));
-    if (!omittedMulti.ok) {
-      expect(omittedMulti.reason).not.toContain(ALLOWED_CALLER);
-      expect(omittedMulti.reason).not.toContain(ALLOWED_CALLER_2);
+    // Outbound destination validation: missing, blank, or non-E.164 fails 400; any valid E.164 succeeds.
+    for (const invalidTo of [undefined, '', '   ', 'not-a-phone', '5550100100', '+05550100100']) {
+      expect(guard.validateOutboundDestination(invalidTo)).toEqual(expect.objectContaining({ ok: false, statusCode: 400 }));
+    }
+    expect(guard.validateOutboundDestination(CALLER_A)).toEqual({ ok: true, normalizedTo: CALLER_A });
+    expect(guard.validateOutboundDestination(CALLER_C)).toEqual({ ok: true, normalizedTo: CALLER_C });
+    expect(guard.validateOutboundDestination(`  ${ CALLER_B }  `)).toEqual({ ok: true, normalizedTo: CALLER_B });
+
+    // issueOutboundNonce rejects missing/invalid E.164 with statusCode 400.
+    expect(() => guard.issueOutboundNonce('')).toThrow(/E\.164/);
+    expect(() => guard.issueOutboundNonce('not-a-phone')).toThrow(/E\.164/);
+    try {
+      guard.issueOutboundNonce('5550100199');
+      throw new Error('expected issueOutboundNonce to throw');
+    } catch (err) {
+      expect((err as { statusCode?: number }).statusCode).toBe(400);
     }
 
-    const forbiddenDest = guard.validateOutboundDestination(OTHER_CALLER);
-    expect(forbiddenDest).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
-    if (!forbiddenDest.ok) {
-      expect(forbiddenDest.reason).not.toContain(OTHER_CALLER);
-      expect(forbiddenDest.reason).not.toContain(ALLOWED_CALLER);
-    }
-    expect(guard.validateOutboundDestination(ALLOWED_CALLER)).toEqual({ ok: true, normalizedTo: ALLOWED_CALLER });
-    expect(guard.validateOutboundDestination(ALLOWED_CALLER_2)).toEqual({ ok: true, normalizedTo: ALLOWED_CALLER_2 });
-    expect(guard.validateOutboundDestination('not-a-phone')).toEqual(expect.objectContaining({ ok: false, statusCode: 400 }));
-
-    // Single-caller guard auto-selects when `to` is omitted.
-    const singleGuard = new TwilioVoiceSecurityGuard({
-      accountSid: ACCOUNT_SID,
-      phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [ALLOWED_CALLER],
-      signatureVerifier: verifier,
-    });
-    expect(singleGuard.validateOutboundDestination(undefined)).toEqual({ ok: true, normalizedTo: ALLOWED_CALLER });
-
-    // Outbound nonce bound to exact targetToE164: swapping params.To even to another allowed caller MUST fail closed 403!
-    const { nonce: swappedNonce } = guard.issueOutboundNonce(ALLOWED_CALLER, 'thread-swap-test');
+    // Outbound nonce stays bound to exact targetToE164: swapping params.To even to another valid E.164 MUST fail closed 403.
+    const { nonce: swappedNonce } = guard.issueOutboundNonce(CALLER_C, 'thread-swap-test');
     const swappedUrl = `${ PUBLIC_ORIGIN }/twilio/voice/outbound/${ pathToken }/${ swappedNonce }`;
     const swappedParams = {
       AccountSid: ACCOUNT_SID,
       Direction: 'outbound-api',
       From: BUSINESS_NUMBER,
-      To: ALLOWED_CALLER_2, // valid allowed caller, but NOT the nonce's targetToE164!
+      To: CALLER_B,
       CallSid: CALL_SID,
     };
     expect(await guard.authorizeOutboundWebhook({
@@ -435,13 +428,13 @@ describe('Epic F Story 1 & 7 — TwilioVoiceSecurityGuard', () => {
       params: swappedParams,
     })).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
 
-    const { nonce } = guard.issueOutboundNonce(ALLOWED_CALLER, 'thread-voice-1');
+    const { nonce } = guard.issueOutboundNonce(CALLER_C, 'thread-voice-1');
     const outboundUrl = `${ PUBLIC_ORIGIN }/twilio/voice/outbound/${ pathToken }/${ nonce }`;
     const outboundParams = {
       AccountSid: ACCOUNT_SID,
       Direction: 'outbound-api',
       From: BUSINESS_NUMBER,
-      To: ALLOWED_CALLER,
+      To: CALLER_C,
       CallSid: CALL_SID,
     };
     const outboundAuth = await guard.authorizeOutboundWebhook({
@@ -454,6 +447,7 @@ describe('Epic F Story 1 & 7 — TwilioVoiceSecurityGuard', () => {
     expect(outboundAuth.ok).toBe(true);
     if (!outboundAuth.ok) throw new Error('expected outbound stream');
     expect(outboundAuth.binding.threadId).toBe('thread-voice-1');
+    expect(outboundAuth.binding.to).toBe(CALLER_C);
 
     // Replaying the same outbound nonce fails closed.
     const replayOutbound = await guard.authorizeOutboundWebhook({
@@ -466,7 +460,7 @@ describe('Epic F Story 1 & 7 — TwilioVoiceSecurityGuard', () => {
     expect(replayOutbound).toEqual(expect.objectContaining({ ok: false, statusCode: 403 }));
 
     // Expired outbound nonce fails closed.
-    const expiredNonce = guard.issueOutboundNonce(ALLOWED_CALLER);
+    const expiredNonce = guard.issueOutboundNonce(CALLER_C);
     clock += 5_000;
     const expiredOutboundUrl = `${ PUBLIC_ORIGIN }/twilio/voice/outbound/${ pathToken }/${ expiredNonce.nonce }`;
     expect(await guard.authorizeOutboundWebhook({
@@ -481,55 +475,6 @@ describe('Epic F Story 1 & 7 — TwilioVoiceSecurityGuard', () => {
     expect(guard.verifyStreamStart(outboundAuth.binding, { accountSid: ACCOUNT_SID, callSid: CALL_SID })).toEqual({ ok: true });
     expect(guard.verifyStreamStart(outboundAuth.binding, { accountSid: OTHER_ACCOUNT_SID, callSid: CALL_SID }).ok).toBe(false);
     expect(guard.verifyStreamStart(outboundAuth.binding, { accountSid: ACCOUNT_SID, callSid: OTHER_CALL_SID }).ok).toBe(false);
-  });
-
-  // Story: When voice_forward_to is blank (Case B), non-allowed inbound callers redirect to the preserved non-tunnel voiceUrl or politely hang up if none existed
-  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
-  // Catches: silently streaming unknown callers or crashing when voice_forward_to is unset
-  it('Case B (no voice_forward_to): redirects non-allowed callers to preservedVoiceUrl when present or rejects when absent', async () => {
-    const verifier = new HmacTwilioSignatureVerifier(AUTH_TOKEN);
-    const otherParams = {
-      AccountSid: ACCOUNT_SID,
-      To: BUSINESS_NUMBER,
-      From: OTHER_CALLER,
-      CallSid: CALL_SID,
-      Direction: 'inbound',
-    };
-
-    const redirectGuard = new TwilioVoiceSecurityGuard({
-      accountSid: ACCOUNT_SID,
-      phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [ALLOWED_CALLER],
-      preservedVoiceUrl: 'https://pbx.example.test/ivr',
-      preservedVoiceMethod: 'GET',
-      signatureVerifier: verifier,
-    });
-    const rUrl = `${ PUBLIC_ORIGIN }/twilio/voice/inbound/${ redirectGuard.getWebhookToken() }`;
-    expect(await redirectGuard.authorizeInboundWebhook({
-      pathToken: redirectGuard.getWebhookToken(),
-      canonicalUrl: rUrl,
-      signatureHeader: computeTwilioSignature(AUTH_TOKEN, rUrl, otherParams),
-      params: otherParams,
-    })).toEqual({
-      ok: true,
-      decision: 'redirect',
-      redirectUrl: 'https://pbx.example.test/ivr',
-      redirectMethod: 'GET',
-    });
-
-    const rejectGuard = new TwilioVoiceSecurityGuard({
-      accountSid: ACCOUNT_SID,
-      phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [ALLOWED_CALLER],
-      signatureVerifier: verifier,
-    });
-    const jUrl = `${ PUBLIC_ORIGIN }/twilio/voice/inbound/${ rejectGuard.getWebhookToken() }`;
-    expect(await rejectGuard.authorizeInboundWebhook({
-      pathToken: rejectGuard.getWebhookToken(),
-      canonicalUrl: jUrl,
-      signatureHeader: computeTwilioSignature(AUTH_TOKEN, jUrl, otherParams),
-      params: otherParams,
-    })).toEqual({ ok: true, decision: 'reject' });
   });
 });
 
@@ -596,20 +541,11 @@ describe('Epic F Story 1, 7 & 8a — TwilioVoiceHttpServer & TwilioMediaStreamSe
     authToken?: string | null;
     startTimeoutMs?: number;
     maxBodyBytes?: number;
-    forwardToE164?: string | null;
-    preservedVoiceUrl?: string;
-    preservedVoiceMethod?: 'GET' | 'POST';
   }) {
     const verifier = new HmacTwilioSignatureVerifier(options?.authToken ?? AUTH_TOKEN);
-    const resolvedForwardTo = options?.forwardToE164 === undefined ? ALLOWED_CALLER : (options.forwardToE164 ?? undefined);
     const guard = new TwilioVoiceSecurityGuard({
       accountSid: ACCOUNT_SID,
       phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [ALLOWED_CALLER, ALLOWED_CALLER_2],
-      ...(resolvedForwardTo !== undefined ? { forwardToE164: resolvedForwardTo } : {}),
-      ...(options?.preservedVoiceUrl !== undefined
-        ? { preservedVoiceUrl: options.preservedVoiceUrl, preservedVoiceMethod: options.preservedVoiceMethod ?? 'POST' }
-        : {}),
       signatureVerifier: verifier,
     });
     const twimlBuilder = new TwilioVoiceTwimlBuilder();
@@ -626,16 +562,14 @@ describe('Epic F Story 1, 7 & 8a — TwilioVoiceHttpServer & TwilioMediaStreamSe
     return { guard, server, sessions };
   }
 
-  // Story: The voice HTTP/WS server binds strictly to loopback and ignores spoofed Host/X-Forwarded headers
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#1, #7)
-  // Catches: binding on 0.0.0.0 LAN interfaces or trusting attacker-controlled Host/X-Forwarded headers in TwiML/signature checks
-  it('refuses non-loopback host binding and routes inbound allowed caller to Media Streams while forwarding other callers', async () => {
+  // Story: The voice HTTP/WS server binds strictly to loopback, ignores spoofed Host/X-Forwarded headers, and streams any valid E.164 inbound caller over Media Streams
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: binding on 0.0.0.0 LAN interfaces, trusting attacker-controlled Host/X-Forwarded headers in TwiML/signature checks, or rejecting/forwarding valid E.164 inbound callers
+  it('refuses non-loopback host binding and routes any valid E.164 inbound caller directly to Media Streams', async () => {
     const verifier = new HmacTwilioSignatureVerifier(AUTH_TOKEN);
     const guardForReject = new TwilioVoiceSecurityGuard({
       accountSid: ACCOUNT_SID,
       phoneNumberE164: BUSINESS_NUMBER,
-      allowedCallersE164: [ALLOWED_CALLER],
-      forwardToE164: ALLOWED_CALLER,
       signatureVerifier: verifier,
     });
     expect(() => new TwilioVoiceHttpServer({
@@ -654,15 +588,15 @@ describe('Epic F Story 1, 7 & 8a — TwilioVoiceHttpServer & TwilioMediaStreamSe
     const inboundPath = `/twilio/voice/inbound/${ pathToken }`;
     const canonicalUrl = `${ PUBLIC_ORIGIN }${ inboundPath }`;
 
-    // 1) Other business caller forwards to configured voice_forward_to even with spoofed Host/X-Forwarded headers.
-    const otherParams = {
+    // 1) Any valid E.164 caller (including previously non-allowlisted CALLER_C) receives <Connect><Stream> with pinned PUBLIC_ORIGIN even with spoofed Host/X-Forwarded headers.
+    const callerCParams = {
       AccountSid: ACCOUNT_SID,
       To: BUSINESS_NUMBER,
-      From: OTHER_CALLER,
-      CallSid: CALL_SID,
+      From: CALLER_C,
+      CallSid: OTHER_CALL_SID,
       Direction: 'inbound',
     };
-    const otherRes = await sendLoopbackHttpRequest({
+    const callerCRes = await sendLoopbackHttpRequest({
       port: addr.port,
       method: 'POST',
       path: inboundPath,
@@ -671,18 +605,24 @@ describe('Epic F Story 1, 7 & 8a — TwilioVoiceHttpServer & TwilioMediaStreamSe
         'Host': 'evil.attacker.invalid',
         'X-Forwarded-Host': 'evil.attacker.invalid',
         'X-Forwarded-Proto': 'http',
-        'X-Twilio-Signature': computeTwilioSignature(AUTH_TOKEN, canonicalUrl, otherParams),
+        'X-Twilio-Signature': computeTwilioSignature(AUTH_TOKEN, canonicalUrl, callerCParams),
       },
-      body: encodeForm(otherParams),
+      body: encodeForm(callerCParams),
     });
-    expect(otherRes.statusCode).toBe(200);
-    expect(otherRes.headers['content-type']).toContain('text/xml');
-    expect(otherRes.body).toBe(
-      `<?xml version="1.0" encoding="UTF-8"?><Response><Dial timeout="30">${ ALLOWED_CALLER }</Dial></Response>`,
-    );
+    expect(callerCRes.statusCode).toBe(200);
+    expect(callerCRes.headers['content-type']).toContain('text/xml');
+    expect(callerCRes.body).toContain('<Connect><Stream url="wss://synthetic-voice-test.trycloudflare.com/twilio/voice/stream/');
+    expect(callerCRes.body).not.toContain('<Dial');
+    expect(callerCRes.body).not.toContain('<Redirect');
 
-    // 2) Allowed caller receives <Connect><Stream> with pinned PUBLIC_ORIGIN (ignoring spoofed Host) and connects over WS.
-    const allowedParams = { ...otherParams, From: ALLOWED_CALLER };
+    // 2) Another valid E.164 caller receives <Connect><Stream> and connects over WS with full Twilio Media Streams framing.
+    const callerAParams = {
+      AccountSid: ACCOUNT_SID,
+      To: BUSINESS_NUMBER,
+      From: CALLER_A,
+      CallSid: CALL_SID,
+      Direction: 'inbound',
+    };
     const allowedRes = await sendLoopbackHttpRequest({
       port: addr.port,
       method: 'POST',
@@ -691,9 +631,9 @@ describe('Epic F Story 1, 7 & 8a — TwilioVoiceHttpServer & TwilioMediaStreamSe
         'Content-Type': 'application/x-www-form-urlencoded',
         'Host': 'evil.attacker.invalid',
         'X-Forwarded-Host': 'evil.attacker.invalid',
-        'X-Twilio-Signature': computeTwilioSignature(AUTH_TOKEN, canonicalUrl, allowedParams),
+        'X-Twilio-Signature': computeTwilioSignature(AUTH_TOKEN, canonicalUrl, callerAParams),
       },
-      body: encodeForm(allowedParams),
+      body: encodeForm(callerAParams),
     });
     expect(allowedRes.statusCode).toBe(200);
     const streamMatch = /<Stream url="wss:\/\/synthetic-voice-test\.trycloudflare\.com\/twilio\/voice\/stream\/([^"]+)"/.exec(allowedRes.body);
@@ -839,13 +779,13 @@ describe('Epic F Story 1, 7 & 8a — TwilioVoiceHttpServer & TwilioMediaStreamSe
         'Content-Type': 'application/x-www-form-urlencoded',
         'X-Twilio-Signature': 'forged-signature',
       },
-      body: encodeForm({ AccountSid: ACCOUNT_SID, To: BUSINESS_NUMBER, From: ALLOWED_CALLER, CallSid: CALL_SID }),
+      body: encodeForm({ AccountSid: ACCOUNT_SID, To: BUSINESS_NUMBER, From: CALLER_A, CallSid: CALL_SID }),
     });
     expect(badSigRes.statusCode).toBe(401);
 
     // Helper to mint a fresh stream token via valid inbound webhook.
     const mintStreamToken = async (): Promise<string> => {
-      const params = { AccountSid: ACCOUNT_SID, To: BUSINESS_NUMBER, From: ALLOWED_CALLER, CallSid: CALL_SID, Direction: 'inbound' };
+      const params = { AccountSid: ACCOUNT_SID, To: BUSINESS_NUMBER, From: CALLER_A, CallSid: CALL_SID, Direction: 'inbound' };
       const res = await sendLoopbackHttpRequest({
         port: addr.port,
         method: 'POST',
@@ -894,21 +834,21 @@ describe('Epic F Story 1, 7 & 8a — TwilioVoiceHttpServer & TwilioMediaStreamSe
     expect(server.isRunning()).toBe(false);
   });
 
-  // Story: Outbound voice webhook requires both path token and single-use outbound nonce, returns <Connect><Stream>, and rejects replays
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#3, #7)
-  // Catches: replayed outbound webhook URLs opening unauthorized Media Streams or missing nonce enforcement on HTTP endpoint
-  it('authorizes outbound webhook once per nonce over HTTP and rejects replayed outbound nonces with 403', async () => {
+  // Story: Outbound voice webhook requires both path token and single-use target-pinned outbound nonce, returns <Connect><Stream> for any valid E.164 target, and rejects replays
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: replayed outbound webhook URLs opening unauthorized Media Streams, blocking arbitrary valid E.164 destinations, or missing nonce enforcement on HTTP endpoint
+  it('authorizes outbound webhook once per nonce over HTTP for any valid E.164 destination and rejects replayed outbound nonces with 403', async () => {
     const { guard, server, sessions } = createLoopbackStack();
     const addr = await server.start();
 
-    const { nonce } = guard.issueOutboundNonce(ALLOWED_CALLER, 'thread-out-1');
+    const { nonce } = guard.issueOutboundNonce(CALLER_C, 'thread-out-1');
     const outboundUrl = server.getOutboundWebhookUrl(nonce);
     const outboundPath = new URL(outboundUrl).pathname;
     const outboundParams = {
       AccountSid: ACCOUNT_SID,
       Direction: 'outbound-api',
       From: BUSINESS_NUMBER,
-      To: ALLOWED_CALLER,
+      To: CALLER_C,
       CallSid: CALL_SID,
     };
     const sig = computeTwilioSignature(AUTH_TOKEN, outboundUrl, outboundParams);
@@ -931,6 +871,7 @@ describe('Epic F Story 1, 7 & 8a — TwilioVoiceHttpServer & TwilioMediaStreamSe
     await waitForWsOpen(ws);
     expect(sessions).toHaveLength(1);
     expect(sessions[0].getBinding().threadId).toBe('thread-out-1');
+    expect(sessions[0].getBinding().to).toBe(CALLER_C);
     ws.close(1000);
     await waitForWsClose(ws);
 
@@ -946,59 +887,6 @@ describe('Epic F Story 1, 7 & 8a — TwilioVoiceHttpServer & TwilioMediaStreamSe
       body: encodeForm(outboundParams),
     });
     expect(replayRes.statusCode).toBe(403);
-  });
-
-  // Story: Over live loopback HTTP when voice_forward_to is blank (Case B), non-allowed inbound callers receive <Redirect> to preservedVoiceUrl or polite <Say><Hangup/> when absent
-  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
-  // Catches: TwilioVoiceHttpServer failing to serialize redirect or reject TwiML decisions over HTTP
-  it('returns <Redirect> or <Say><Hangup/> TwiML over HTTP for non-allowed inbound callers when voice_forward_to is blank', async () => {
-    const otherParams = {
-      AccountSid: ACCOUNT_SID,
-      To: BUSINESS_NUMBER,
-      From: OTHER_CALLER,
-      CallSid: CALL_SID,
-      Direction: 'inbound',
-    };
-
-    const redirectStack = createLoopbackStack({
-      forwardToE164: null,
-      preservedVoiceUrl: 'https://pbx.example.test/ivr',
-      preservedVoiceMethod: 'GET',
-    });
-    const redirectAddr = await redirectStack.server.start();
-    const redirectPath = `/twilio/voice/inbound/${ redirectStack.guard.getWebhookToken() }`;
-    const redirectRes = await sendLoopbackHttpRequest({
-      port: redirectAddr.port,
-      method: 'POST',
-      path: redirectPath,
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'X-Twilio-Signature': computeTwilioSignature(AUTH_TOKEN, `${ PUBLIC_ORIGIN }${ redirectPath }`, otherParams),
-      },
-      body: encodeForm(otherParams),
-    });
-    expect(redirectRes.statusCode).toBe(200);
-    expect(redirectRes.body).toBe(
-      '<?xml version="1.0" encoding="UTF-8"?><Response><Redirect method="GET">https://pbx.example.test/ivr</Redirect></Response>',
-    );
-
-    const rejectStack = createLoopbackStack({ forwardToE164: null });
-    const rejectAddr = await rejectStack.server.start();
-    const rejectPath = `/twilio/voice/inbound/${ rejectStack.guard.getWebhookToken() }`;
-    const rejectRes = await sendLoopbackHttpRequest({
-      port: rejectAddr.port,
-      method: 'POST',
-      path: rejectPath,
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'X-Twilio-Signature': computeTwilioSignature(AUTH_TOKEN, `${ PUBLIC_ORIGIN }${ rejectPath }`, otherParams),
-      },
-      body: encodeForm(otherParams),
-    });
-    expect(rejectRes.statusCode).toBe(200);
-    expect(rejectRes.body).toBe(
-      '<?xml version="1.0" encoding="UTF-8"?><Response><Say>This line is not configured to accept calls from your number.</Say><Hangup/></Response>',
-    );
   });
 
   // Story: Concurrent double start() calls on TwilioVoiceHttpServer deduplicate cleanly without leaking an orphaned listening socket

@@ -34,7 +34,8 @@ const ACCOUNT_SID = 'AC11111111111111111111111111111111';
 const CALL_SID = 'CA11111111111111111111111111111111';
 const FAKE_KEY_SID = `SK${ 'ab'.repeat(16) }`;
 const BUSINESS_NUMBER = '+15550100200';
-const ALLOWED_CALLER = '+15550100100';
+const SYNTHETIC_DEST_A = '+15550100100';
+const SYNTHETIC_DEST_B = '+15550100199';
 
 function makeValidExecutionContext(overrides: Partial<ToolExecutionContext> = {}): ToolExecutionContext {
   const nowSec = Math.floor(Date.now() / 1_000);
@@ -72,9 +73,7 @@ function makeFakeBridgePort(overrides: Partial<TwilioVoiceBridgePort> = {}): {
     accountId: 'acme',
     accountSid: ACCOUNT_SID,
     phoneNumberE164: BUSINESS_NUMBER,
-    allowedCallersE164: [ALLOWED_CALLER],
-    allowedCallerE164: ALLOWED_CALLER,
-    forwardToE164: ALLOWED_CALLER,
+    forwardToE164: SYNTHETIC_DEST_A,
     boundThreadId: 'thread-from-caller',
     publicHost: 'synthetic-tunnel.trycloudflare.com',
     voiceFallbackVerified: true,
@@ -106,7 +105,7 @@ function makeFakeBridgePort(overrides: Partial<TwilioVoiceBridgePort> = {}): {
         callSid: CALL_SID,
         status: 'queued',
         from: options.from ?? BUSINESS_NUMBER,
-        to: options.to ?? ALLOWED_CALLER,
+        to: options.to ?? SYNTHETIC_DEST_A,
         threadId: options.threadId ?? 'thread-from-caller',
         bridgeAutoStarted: false,
       };
@@ -188,7 +187,15 @@ describe('Epic F Story F — Voice tool manifests, 60s deadlines, and decoupled 
     });
 
     expect(byName.get('twilio_start_voice_bridge')?.schemaDef).not.toHaveProperty('allowedCallerE164');
+    expect(byName.get('twilio_start_voice_bridge')?.schemaDef).not.toHaveProperty('allowedCallersE164');
+    expect(byName.get('twilio_start_voice_bridge')?.schemaDef).not.toHaveProperty('voice_allowed_callers');
     expect(byName.get('twilio_start_voice_bridge')?.schemaDef).not.toHaveProperty('forwardToE164');
+    expect(byName.get('twilio_start_voice_bridge')?.schemaDef).not.toHaveProperty('voice_forward_to');
+
+    // Story (2026-12-19 · Remove Allowed-Callers Restriction): start_voice_call requires destination `to`.
+    const startVoiceCallSchema = byName.get('twilio_start_voice_call')!.schemaDef;
+    expect(startVoiceCallSchema.to).toMatchObject({ type: 'string' });
+    expect(startVoiceCallSchema.to.optional).toBeFalsy();
 
     const makeCall = byName.get('twilio_make_call')!;
     expect(makeCall.schemaDef.mode).toMatchObject({
@@ -200,10 +207,10 @@ describe('Epic F Story F — Voice tool manifests, 60s deadlines, and decoupled 
     expect(makeCall.schemaDef.agentId).toMatchObject({ type: 'string', optional: true });
   });
 
-  // Story: Voice CLI tools fail closed with 503 when the Desktop live voice bridge port has not been registered
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#7)
-  // Catches: null dereference crashes or silent success when Desktop main did not register TwilioVoiceBridgePort
-  it('fails closed with 503 TwilioVoiceBridgeUnavailableError when no bridge port is registered', async () => {
+  // Story: Voice CLI tools fail closed with 503 when the Desktop live voice bridge port has not been registered, even before validating call arguments
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: null dereference crashes, silent success, or returning 400 instead of 503 when Desktop main did not register TwilioVoiceBridgePort
+  it('fails closed with 503 TwilioVoiceBridgeUnavailableError when no bridge port is registered (before validating to)', async () => {
     expect(TwilioVoiceBridgePortRegistry.get()).toBeNull();
     const handler = new TwilioVoiceToolHandler();
     const caller: TwilioCaller = { execution: makeValidExecutionContext() };
@@ -215,7 +222,11 @@ describe('Epic F Story F — Voice tool manifests, 60s deadlines, and decoupled 
         .rejects.toMatchObject({ status: 503 });
     }
 
-    await expect(handler.execute('make_call', { mode: 'interactive', to: ALLOWED_CALLER }, caller))
+    await expect(handler.execute('start_voice_call', { to: 'not-e164' }, caller))
+      .rejects.toMatchObject({ status: 503 });
+    await expect(handler.execute('make_call', { mode: 'interactive' }, caller))
+      .rejects.toMatchObject({ status: 503 });
+    await expect(handler.execute('make_call', { mode: 'interactive', to: SYNTHETIC_DEST_B }, caller))
       .rejects.toMatchObject({ status: 503 });
   });
 });
@@ -224,10 +235,10 @@ describe('Epic F Story F — Voice tool manifests, 60s deadlines, and decoupled 
 // 2. TwilioVoiceToolHandler Routing, Validation & Redaction (Stories 3, 7b)
 // ═════════════════════════════════════════════════════════════════════════════
 describe('Epic F Story 3 & 7b — TwilioVoiceToolHandler routing, validation, and secret redaction', () => {
-  // Story: TwilioVoiceToolHandler routes voice tools and interactive make_call to TwilioVoiceBridgePort, enforces parameter validation, and blocks conflicting one-way TwiML params on interactive calls
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#3, #7)
-  // Catches: routing one-way make_call to the voice bridge, allowing url/twiml/applicationSid on interactive calls, dropping caller thread_id fallback, or accepting out-of-range timeouts
-  it('routes interactive make_call and voice actions, inherits caller thread_id, and rejects conflicting or invalid inputs', async () => {
+  // Story: TwilioVoiceToolHandler dials any valid E.164 destination via start_voice_call and interactive make_call, requires valid E.164 to with HTTP 400 fail-fast, and blocks conflicting one-way TwiML params
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: allow-list regressions blocking arbitrary valid E.164 destinations, omitting E.164 validation on missing/blank/invalid to, routing one-way make_call to the voice bridge, or accepting out-of-range timeouts
+  it('routes interactive make_call and voice actions for any valid E.164 destination, inherits caller thread_id, and rejects missing/invalid to or conflicting inputs with 400', async () => {
     const { port, startCalls, stopCalls, callStartCalls } = makeFakeBridgePort();
     const handler = new TwilioVoiceToolHandler(() => port);
     const caller: TwilioCaller = { execution: makeValidExecutionContext({ thread_id: 'thread-auto-99' }) };
@@ -251,29 +262,44 @@ describe('Epic F Story 3 & 7b — TwilioVoiceToolHandler routing, validation, an
     await handler.execute('stop_voice_bridge', { reason: 'done talking' }, caller);
     expect(stopCalls).toEqual(['done talking']);
 
-    // start_voice_call passes explicit timeoutSeconds & explicit threadId.
-    await handler.execute('start_voice_call', { to: ALLOWED_CALLER, threadId: 'explicit-thread', timeoutSeconds: 45 }, caller);
+    // start_voice_call accepts any valid E.164 destination with explicit timeoutSeconds & threadId.
+    await handler.execute('start_voice_call', { to: SYNTHETIC_DEST_B, threadId: 'explicit-thread', timeoutSeconds: 45 }, caller);
     expect(callStartCalls[0].options).toMatchObject({
-      to: ALLOWED_CALLER,
+      to: SYNTHETIC_DEST_B,
       threadId: 'explicit-thread',
       timeoutSeconds: 45,
     });
 
-    // make_call mode:"interactive" maps `timeout` -> `timeoutSeconds` and inherits caller thread_id.
-    await handler.execute('make_call', { mode: 'interactive', to: ALLOWED_CALLER, timeout: 30 }, caller);
+    // make_call mode:"interactive" accepts any valid E.164 destination, maps `timeout` -> `timeoutSeconds`, and inherits caller thread_id.
+    await handler.execute('make_call', { mode: 'interactive', to: SYNTHETIC_DEST_A, timeout: 30 }, caller);
     expect(callStartCalls[1].options).toMatchObject({
-      to: ALLOWED_CALLER,
+      to: SYNTHETIC_DEST_A,
       threadId: 'thread-auto-99',
       timeoutSeconds: 30,
     });
 
     // Conflicting one-way params on interactive make_call must fail 400.
     for (const conflict of [
-      { mode: 'interactive', to: ALLOWED_CALLER, url: 'https://example.invalid/twiml' },
-      { mode: 'interactive', to: ALLOWED_CALLER, twiml: '<Response><Say>Hi</Say></Response>' },
-      { mode: 'interactive', to: ALLOWED_CALLER, applicationSid: 'AP11111111111111111111111111111111' },
+      { mode: 'interactive', to: SYNTHETIC_DEST_A, url: 'https://example.invalid/twiml' },
+      { mode: 'interactive', to: SYNTHETIC_DEST_A, twiml: '<Response><Say>Hi</Say></Response>' },
+      { mode: 'interactive', to: SYNTHETIC_DEST_A, applicationSid: 'AP11111111111111111111111111111111' },
     ]) {
       await expect(handler.execute('make_call', conflict, caller))
+        .rejects.toMatchObject({ status: 400 });
+    }
+
+    // Missing, blank, or invalid E.164 `to` fails fast with HTTP 400 for both start_voice_call and interactive make_call.
+    for (const invalidToInput of [
+      {},
+      { to: '' },
+      { to: '   ' },
+      { to: '5550100100' },
+      { to: '+05550100100' },
+      { to: 'not-a-phone' },
+    ]) {
+      await expect(handler.execute('start_voice_call', invalidToInput, caller))
+        .rejects.toMatchObject({ status: 400 });
+      await expect(handler.execute('make_call', { mode: 'interactive', ...invalidToInput }, caller))
         .rejects.toMatchObject({ status: 400 });
     }
 
@@ -282,40 +308,34 @@ describe('Epic F Story 3 & 7b — TwilioVoiceToolHandler routing, validation, an
       .rejects.toMatchObject({ status: 400 });
     await expect(handler.execute('start_voice_bridge', { accountSid: 'ACshort' }, caller))
       .rejects.toMatchObject({ status: 400 });
-    await expect(handler.execute('start_voice_call', { timeoutSeconds: 0 }, caller))
+    await expect(handler.execute('start_voice_call', { to: SYNTHETIC_DEST_A, timeoutSeconds: 0 }, caller))
       .rejects.toMatchObject({ status: 400 });
-    await expect(handler.execute('start_voice_call', { timeoutSeconds: 601 }, caller))
+    await expect(handler.execute('start_voice_call', { to: SYNTHETIC_DEST_A, timeoutSeconds: 601 }, caller))
       .rejects.toMatchObject({ status: 400 });
-    await expect(handler.execute('make_call', { mode: 'one_way', to: ALLOWED_CALLER }, caller))
+    await expect(handler.execute('make_call', { mode: 'one_way', to: SYNTHETIC_DEST_A }, caller))
       .rejects.toMatchObject({ status: 400 });
-    await expect(handler.execute('start_voice_call', { to: '5550100100' }, caller))
-      .rejects.toMatchObject({ status: 400 });
+    expect(callStartCalls).toHaveLength(2);
   });
 
-  // Story: Agents cannot override owner-only Vault voice_allowed_callers or voice_forward_to settings through CLI tool arguments
-  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
-  // Catches: an agent widening caller allow-list or hijacking forwarding destination via start_voice_bridge, start_voice_call, or interactive make_call arguments
-  it('rejects all forbidden voice policy override fields with HTTP 403 across start_voice_bridge, start_voice_call, and interactive make_call without echoing phone numbers', async () => {
+  // Story: Agents cannot override owner-only Vault voice_forward_to settings through CLI tool arguments
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: an agent hijacking forwarding destination via start_voice_bridge, start_voice_call, or interactive make_call arguments
+  it('rejects all forbidden forwarding policy override fields with HTTP 403 across start_voice_bridge, start_voice_call, and interactive make_call without echoing phone numbers', async () => {
     const { port, startCalls, callStartCalls } = makeFakeBridgePort();
     const handler = new TwilioVoiceToolHandler(() => port);
     const caller: TwilioCaller = { execution: makeValidExecutionContext() };
 
     const forbiddenPayloads: Array<Record<string, unknown>> = [
-      { allowedCallerE164: '+15550100199' },
-      { allowedCallersE164: ['+15550100199'] },
-      { allowedCallers: ['+15550100199'] },
-      { voiceAllowedCallers: '+15550100199' },
-      { voice_allowed_callers: '+15550100199' },
-      { forwardToE164: '+15550100199' },
-      { voiceForwardTo: '+15550100199' },
-      { voice_forward_to: '+15550100199' },
+      { forwardToE164: SYNTHETIC_DEST_B },
+      { voiceForwardTo: SYNTHETIC_DEST_B },
+      { voice_forward_to: SYNTHETIC_DEST_B },
     ];
 
     for (const override of forbiddenPayloads) {
       for (const [action, base] of [
         ['start_voice_bridge', {}],
-        ['start_voice_call', { to: ALLOWED_CALLER }],
-        ['make_call', { mode: 'interactive', to: ALLOWED_CALLER }],
+        ['start_voice_call', { to: SYNTHETIC_DEST_A }],
+        ['make_call', { mode: 'interactive', to: SYNTHETIC_DEST_A }],
       ] as const) {
         let caught: TwilioError | undefined;
         try {
@@ -325,8 +345,8 @@ describe('Epic F Story 3 & 7b — TwilioVoiceToolHandler routing, validation, an
         }
         expect(caught, `${ action } with ${ Object.keys(override).join(',') }`).toBeInstanceOf(TwilioError);
         expect(caught?.status).toBe(403);
-        expect(caught?.message).not.toContain('+15550100199');
-        expect(caught?.message).not.toContain(ALLOWED_CALLER);
+        expect(caught?.message).not.toContain(SYNTHETIC_DEST_B);
+        expect(caught?.message).not.toContain(SYNTHETIC_DEST_A);
       }
     }
 
@@ -456,10 +476,11 @@ describe('Epic F Story 3 & 7b — TwilioWorker dispatch and Vault session fencin
       // Interactive make_call routes to voice bridge, NOT TwilioClient.named().
       const interactiveWorker = makeTwilioWorker('twilio_make_call', fakeClient, handler, caller);
       interactiveWorker.approvalSignal = approvalAbort.signal;
-      const interactiveRes = await interactiveWorker.call({ mode: 'interactive', to: ALLOWED_CALLER });
+      const interactiveRes = await interactiveWorker.call({ mode: 'interactive', to: SYNTHETIC_DEST_B });
       expect(interactiveRes.success).toBe(true);
       expect(clientNamed).not.toHaveBeenCalled();
       expect(callStartCalls).toHaveLength(1);
+      expect(callStartCalls[0].options.to).toBe(SYNTHETIC_DEST_B);
       const passedCaller = callStartCalls[0].caller as TwilioCaller;
       expect(passedCaller.signal?.aborted).toBe(false);
       callerAbort.abort();
@@ -471,7 +492,7 @@ describe('Epic F Story 3 & 7b — TwilioWorker dispatch and Vault session fencin
       });
       const oneWayRes = await oneWayWorker.call({
         mode: 'one_way',
-        to: ALLOWED_CALLER,
+        to: SYNTHETIC_DEST_A,
         twiml: '<Response><Say>Ping</Say></Response>',
       });
       expect(oneWayRes.success).toBe(true);
@@ -553,10 +574,10 @@ describe('Epic F Story 3 & 7b — TwilioWorker dispatch and Vault session fencin
     }
   });
 
-  // Story: Invoking TwilioWorker.call() through real manifest schemas with undeclared voice policy override keys (direct, JSON string, or nested input wrapper) fails closed with HTTP 403 and never invokes the voice bridge
-  // Asked: 2026-12-18 · Source: Epic F Option B Opus Review Fix MF-1 (PR #4310)
-  // Catches: BaseTool.parseInput() silently stripping undeclared policy override keys so TwilioVoiceToolHandler never sees them and proceeds to start the bridge or place a call
-  it('MF-1: rejects undeclared policy override keys with HTTP 403 through real TwilioWorker.call() for direct objects, JSON strings, and nested input wrappers', async () => {
+  // Story: Invoking TwilioWorker.call() through real manifest schemas with undeclared forwarding policy override keys (direct, JSON string, or nested input wrapper) fails closed with HTTP 403 and never invokes the voice bridge
+  // Asked: 2026-12-19 · Source: Feature Brief: Remove Allowed-Callers Restriction from Twilio Live Two-Way Voice
+  // Catches: BaseTool.parseInput() silently stripping undeclared forwarding override keys so TwilioVoiceToolHandler never sees them and proceeds to start the bridge or place a call
+  it('MF-1: rejects undeclared forwarding override keys with HTTP 403 through real TwilioWorker.call() for direct objects, JSON strings, and nested input wrappers', async () => {
     const savedDecisionPort = toolDecisionPort.resolve();
     toolDecisionPort.register({
       request: () => Promise.reject(new Error('unexpected approval request')),
@@ -571,22 +592,21 @@ describe('Epic F Story 3 & 7b — TwilioWorker dispatch and Vault session fencin
       const caller: TwilioCaller = { execution: makeValidExecutionContext() };
 
       const forbiddenKeys = [
-        'allowedCallerE164',
         'forwardToE164',
-        'voice_allowed_callers',
+        'voiceForwardTo',
         'voice_forward_to',
       ] as const;
 
       const targets: Array<{ toolName: string; baseInput: Record<string, unknown> }> = [
         { toolName: 'twilio_start_voice_bridge', baseInput: {} },
-        { toolName: 'twilio_start_voice_call', baseInput: { to: ALLOWED_CALLER } },
-        { toolName: 'twilio_make_call', baseInput: { mode: 'interactive', to: ALLOWED_CALLER } },
+        { toolName: 'twilio_start_voice_call', baseInput: { to: SYNTHETIC_DEST_A } },
+        { toolName: 'twilio_make_call', baseInput: { mode: 'interactive', to: SYNTHETIC_DEST_A } },
       ];
 
       for (const { toolName, baseInput } of targets) {
         const worker = makeTwilioWorker(toolName, fakeClient, handler, caller);
         for (const key of forbiddenKeys) {
-          const payloadObj = { ...baseInput, [key]: '+15550100199' };
+          const payloadObj = { ...baseInput, [key]: SYNTHETIC_DEST_B };
           const shapes: Array<{ label: string; raw: unknown }> = [
             { label: 'direct-object', raw: payloadObj },
             { label: 'json-string', raw: JSON.stringify(payloadObj) },
@@ -598,7 +618,7 @@ describe('Epic F Story 3 & 7b — TwilioWorker dispatch and Vault session fencin
             const res = await worker.call(raw);
             expect(res.success, `${ toolName } ${ key } (${ label })`).toBe(false);
             expect((res as { status?: number }).status, `${ toolName } ${ key } (${ label }) status`).toBe(403);
-            expect(String(res.result ?? ''), `${ toolName } ${ key } (${ label }) redaction`).not.toContain('+15550100199');
+            expect(String(res.result ?? ''), `${ toolName } ${ key } (${ label }) redaction`).not.toContain(SYNTHETIC_DEST_B);
           }
         }
       }
