@@ -12,10 +12,11 @@ export const MARKETPLACE_KINDS = [
   { kind: 'function', aliases: [], label: 'Functions', singular: 'Function', icon: 'ƒ', color: '#4fb39a', desktopOnly: true, cloudInstallable: false },
   { kind: 'integration', aliases: [], label: 'Integrations', singular: 'Integration', icon: '🔌', color: '#d0708a', desktopOnly: true, cloudInstallable: false },
   { kind: 'recipe', aliases: [], label: 'Recipes', singular: 'Recipe', icon: '📦', color: '#8a94a6', desktopOnly: true, cloudInstallable: false },
+  { kind: 'files', aliases: ['file', 'files-app'], label: 'Files', singular: 'Files', icon: '📁', color: '#3ea89f', desktopOnly: true, cloudInstallable: false },
 ] as const;
 
 export type MarketplaceKind = typeof MARKETPLACE_KINDS[number]['kind'];
-export type MarketplaceKindInput = MarketplaceKind | 'workflow';
+export type MarketplaceKindInput = MarketplaceKind | typeof MARKETPLACE_KINDS[number]['aliases'][number];
 
 export const MARKETPLACE_KIND_OPTIONS = [
   { value: 'all', label: 'All', icon: '', color: '' },
@@ -23,10 +24,24 @@ export const MARKETPLACE_KIND_OPTIONS = [
 ] as const;
 
 export function normalizeMarketplaceKind(value: unknown): MarketplaceKind | null {
-  const raw = typeof value === 'string' ? value.trim().toLowerCase().replace(/s$/, '') : '';
-  if (raw === 'workflow' || raw === 'routine') return 'routine';
+  if (typeof value !== 'string') return null;
+  const raw = value.trim().toLowerCase();
+  if (!raw) return null;
 
-  return MARKETPLACE_KINDS.find(entry => entry.kind === raw)?.kind ?? null;
+  const exactMatch = MARKETPLACE_KINDS.find(
+    entry => entry.kind === raw || (entry.aliases as readonly string[]).includes(raw),
+  );
+  if (exactMatch) return exactMatch.kind;
+
+  if (raw.endsWith('s')) {
+    const singular = raw.slice(0, -1);
+    const pluralMatch = MARKETPLACE_KINDS.find(
+      entry => entry.kind === singular || (entry.aliases as readonly string[]).includes(singular),
+    );
+    if (pluralMatch) return pluralMatch.kind;
+  }
+
+  return null;
 }
 
 export function marketplaceKindInfo(value: unknown) {

@@ -25,7 +25,7 @@
       class="signin-gate"
     >
       <SullaCloudCard
-        rationale="You need a Sulla Cloud account to install workflows, agents, skills, functions, integrations, and recipes from the marketplace — and to publish your own."
+        rationale="You need a Sulla Cloud account to install workflows, agents, skills, functions, integrations, recipes, and files from the marketplace — and to publish your own."
         @signed-in="onSignedIn"
         @signed-out="onSignedOut"
       />
@@ -143,7 +143,7 @@
             Signed-in browse — installs land in your Library.
           </p>
           <p v-else>
-            Every workflow, agent, skill, function, integration, and recipe you've submitted.
+            Every workflow, agent, skill, function, integration, recipe, and files bundle you've submitted.
             Status updates arrive from the reviewers.
           </p>
         </div>
@@ -320,6 +320,10 @@
                   :class="`kind-${s.kind}`"
                   :style="{ '--kind-color': marketplaceKindInfo(s.kind)?.color }"
                 >{{ kindLabel(s.kind) }}</span>
+                <span
+                  v-if="isFilesAppSubmission(s)"
+                  class="files-app-pill"
+                >Files App</span>
                 <span class="sub-name">{{ s.name }}</span>
                 <span class="sub-version">v{{ s.version }}</span>
               </div>
@@ -416,9 +420,11 @@ import MarketplaceResultsView from '@pkg/components/routines/MarketplaceResultsV
 import MarketplaceSearchBar from '@pkg/components/routines/MarketplaceSearchBar.vue';
 import { MarketplaceSearchController } from '@pkg/components/routines/MarketplaceSearchController';
 import MarketplaceStrip from '@pkg/components/routines/MarketplaceStrip.vue';
+import { MarketplaceListingPresenter } from '@pkg/composables/MarketplaceListingPresenter';
 import { MarketplaceListingRepository } from '@pkg/composables/MarketplaceListingRepository';
 import { MarketplaceSearchService, type MarketplaceSearchState, type MarketplaceFacet } from '@pkg/composables/MarketplaceSearchService';
 import { MARKETPLACE_KIND_OPTIONS, marketplaceKindInfo, marketplaceKindLabel, type MarketplaceKind } from '@pkg/composables/marketplaceKinds';
+import type { FilesSummary } from '@pkg/main/marketplace/filesBundleTypes';
 import type { KindFilter, MarketplaceSort } from '@pkg/composables/useMarketplace';
 import { useMarketplace } from '@pkg/composables/useMarketplace';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -446,7 +452,7 @@ const STATUS_LABELS: Record<'pending' | 'approved' | 'rejected', string> = {
 
 interface SubmissionRow {
   id:              string;
-  kind:            'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+  kind:            MarketplaceKind;
   slug:            string;
   name:            string;
   description?:    string | null;
@@ -458,7 +464,13 @@ interface SubmissionRow {
   reviewed_at?:    string | null;
   created_at:      string;
   updated_at:      string;
+  filesSummary?:   FilesSummary | null;
+  files?:          FilesSummary | null;
+  hasAppManifest?: boolean;
+  isFilesApp?:     boolean;
 }
+
+const isFilesAppSubmission = (row: SubmissionRow) => MarketplaceListingPresenter.isFilesApp(row as unknown as Record<string, unknown>);
 
 const mp = useMarketplace();
 const listingRepository = new MarketplaceListingRepository({
@@ -1110,6 +1122,17 @@ function formatRelative(iso: string): string {
   color: var(--text-primary);
   background: color-mix(in srgb, var(--kind-color, var(--bg-surface)) 58%, transparent);
 }
+.files-app-pill {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #3ea89f 45%, transparent);
+  color: #3ea89f;
+  background: color-mix(in srgb, #3ea89f 14%, transparent);
+}
 
 .sub-desc {
   margin-top: 6px;
@@ -1278,6 +1301,11 @@ function formatRelative(iso: string): string {
   height: 6px;
   background: var(--accent);
   box-shadow: 0 0 7px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+.rail-item.kind-files .dot {
+  background: var(--kind-color, #3ea89f);
+  box-shadow: 0 0 7px color-mix(in srgb, var(--kind-color, #3ea89f) 50%, transparent);
 }
 
 .rail-footer {

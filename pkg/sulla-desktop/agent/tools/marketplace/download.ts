@@ -13,12 +13,11 @@ export class MarketplaceDownloadWorker extends FilesTool {
   description = '';
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const rawKind = typeof input.kind === 'string' ? input.kind.trim().toLowerCase() : '';
     const kind = normalizeKind(input.kind);
     const slug = typeof input.slug === 'string' ? input.slug.trim() : '';
     const overwrite = input.overwrite === true;
 
-    if (!kind && rawKind !== 'package') {
+    if (!kind) {
       return { successBoolean: false, responseString: `Missing or invalid "kind". Must be one of: ${ KINDS_HELP }.` };
     }
     if (!slug) {
@@ -26,7 +25,7 @@ export class MarketplaceDownloadWorker extends FilesTool {
     }
 
     try {
-      if (rawKind === 'package') {
+      if (kind === 'package') {
         const { findTemplateBySlug } = await import('@pkg/main/marketplace/client');
         const { installTemplate } = await import('@pkg/main/marketplace/install');
         const listing = await findTemplateBySlug('package', slug);
@@ -37,23 +36,41 @@ export class MarketplaceDownloadWorker extends FilesTool {
           responseString: `Installed package ${ listing.name } v${ result.version } in Postgres.${ result.warnings?.length ? `\n${ result.warnings.join('\n') }` : '' }`,
         };
       }
-      const listing = await getMarketplaceClient().resolve(kind!, slug);
+
+      const listing = await getMarketplaceClient().resolve(kind, slug);
       if (!listing) return { successBoolean: false, responseString: `No approved Marketplace listing for ${ kind }/${ slug }.` };
       const { installTemplate } = await import('@pkg/main/marketplace/install');
       const installed = await installTemplate(listing.id, { overwrite });
+
+      if (kind === 'files') {
+        return {
+          successBoolean: true,
+          responseString: JSON.stringify({
+            status:          installed.updated ? 'updated' : 'installed',
+            kind:            'files',
+            slug:            installed.slug,
+            version:         installed.version,
+            path:            installed.path,
+            ...(installed.previousVersion ? { previousVersion: installed.previousVersion } : {}),
+            ...(installed.warnings?.length ? { warnings: installed.warnings } : {}),
+          }),
+        };
+      }
+
       if (installed.localEditKept) {
         const warning = installed.warnings?.[0] ?? `Local edit kept for ${ kind } ${ slug }; the Marketplace version was not applied.`;
         return { successBoolean: true, responseString: installed.overwriteBlocked ? warning : `${ warning } Ask the human to confirm before retrying with overwrite:true.` };
       }
+
       const type = installed.kind === 'routine' ? 'workflows' : `${ installed.kind }s`;
       return {
         successBoolean: true,
         responseString: JSON.stringify({
-          status: installed.alreadyInstalled ? 'already-installed' : 'published',
+          status:  installed.alreadyInstalled ? 'already-installed' : 'published',
           type,
-          slug: installed.slug,
+          slug:    installed.slug,
           version: installed.version,
-          path: installed.path,
+          path:    installed.path,
           ...(installed.warnings?.length ? { warnings: installed.warnings } : {}),
         }),
       };

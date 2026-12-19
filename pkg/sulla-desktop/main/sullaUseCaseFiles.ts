@@ -20,7 +20,7 @@ import { UseCaseFilesMigrationRepository } from '@pkg/agent/database/repositorie
 import { isRetiredCodingManagerSlug, RETIRED_CODING_MANAGER_SLUGS } from '@pkg/agent/builtinAgents/index';
 import { hashSkillContent, parseSkillMarkdown, splitSkillMarkdown } from '@pkg/agent/services/SkillDefinitionService';
 import { installMemoryPackForSkill, listPacks, uninstallPack } from '@pkg/agent/memory/MemoryPackLoader';
-import { bundleToArtifact, refreshRuntimeCatalogs, type InstallableKind } from '@pkg/main/marketplace/databaseInstaller';
+import { bundleToArtifact, refreshRuntimeCatalogs, type DatabaseInstallableKind } from '@pkg/main/marketplace/databaseInstaller';
 import Logging from '@pkg/utils/logging';
 
 import type { StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactModel';
@@ -59,7 +59,7 @@ export function activePublishedVersion(row:FilesRow):string | null {
   return row.published_version_id ?? row.publishedVersionId ?? null;
 }
 
-const kindFor = (type:UseCaseType):InstallableKind => type === 'agents' ? 'agent' : type === 'skills' ? 'skill' : type === 'workflows' ? 'routine' : type.slice(0, -1) as InstallableKind;
+const kindFor = (type:UseCaseType):DatabaseInstallableKind => type === 'agents' ? 'agent' : type === 'skills' ? 'skill' : type === 'workflows' ? 'routine' : type.slice(0, -1) as DatabaseInstallableKind;
 const text = (file:StoredFile):string => typeof file === 'string' ? file : Buffer.from(file.content, 'base64').toString('utf8');
 const stored = (value:Buffer):StoredFile => value.includes(0) || value.toString('utf8').includes('\uFFFD') ? { encoding:'base64', content:value.toString('base64') } : value.toString('utf8');
 const json = (value:unknown) => JSON.stringify(value);
@@ -510,7 +510,7 @@ export class SullaUseCaseFiles {
     return true;
   }
 
-  private async afterPublishedActivation(kind:InstallableKind, slug:string, files:Record<string,StoredFile>):Promise<void> {
+  private async afterPublishedActivation(kind:DatabaseInstallableKind, slug:string, files:Record<string,StoredFile>):Promise<void> {
     if (kind === 'skill') {
       const parsed = this.publishedSkillDocument.parse(files, slug);
       await installMemoryPackForSkill(slug, parsed?.content.frontmatter, files);

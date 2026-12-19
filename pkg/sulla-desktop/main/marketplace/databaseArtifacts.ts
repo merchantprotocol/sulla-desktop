@@ -14,6 +14,10 @@ import { renderSkillMarkdown } from '@pkg/agent/services/SkillDefinitionService'
 import { rewriteRecipeCompose } from '@pkg/main/marketplace/recipeRuntime';
 
 import type { InstallableKind, PackageContent } from './databaseInstaller';
+import type { PackageFilesContentItem } from './filesBundleTypes';
+
+export type PublishablePackageItemKind = InstallableKind | 'files';
+export type PublishablePackageContent = PackageContent | PackageFilesContentItem;
 
 export interface DatabaseArtifact {
   kind:        InstallableKind;
@@ -26,6 +30,9 @@ export interface DatabaseArtifact {
 }
 
 export async function readDatabaseArtifact(kind: InstallableKind, slug: string): Promise<DatabaseArtifact> {
+  if ((kind as string) === 'files') {
+    throw new Error('Files bundles live in Sulla Files rather than Postgres artifact tables; use FilesFolderPublishService.');
+  }
   if (kind === 'agent') {
     const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
     const row = await agentDefinitionService.findBySlug(slug);

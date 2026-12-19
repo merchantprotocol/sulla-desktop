@@ -21,6 +21,10 @@
             class="kind-badge"
             :class="`kind-${row.kind}`"
           >{{ kindLabel }}</span>
+          <span
+            v-if="filesSummary?.isFilesApp"
+            class="chip files-app-chip"
+          >Files App</span>
           <span class="chip">v{{ row.version }}</span>
           <span
             v-if="row.featured"
@@ -454,7 +458,10 @@
               <span
                 class="file"
                 :class="fileClass(f.path)"
-              >{{ f.path }}</span>
+              >{{ f.path }}<span
+                v-if="isSeedOnlyFile(f)"
+                class="seed-only-badge"
+              >seed-only</span></span>
               <span class="size">{{ formatBytes(f.size) }}</span>
             </div>
           </div>
@@ -654,6 +661,7 @@ const workflowDependencies = computed(() => {
 });
 
 const agentSummary = computed<any>(() => (props.manifest as any)?.agentSummary ?? null);
+const filesSummary = computed(() => MarketplaceListingPresenter.extractFilesSummary(props.row, props.manifest));
 
 const summaryItems = computed<SummaryItem[]>(() => {
   const items: SummaryItem[] = [];
@@ -691,6 +699,25 @@ const summaryItems = computed<SummaryItem[]>(() => {
     if (typeof s.extension === 'string') items.push({ label: 'Extension', value: s.extension });
     if (typeof s.image === 'string') items.push({ label: 'Image', value: s.image });
   }
+  if (filesSummary.value) {
+    const s = filesSummary.value;
+    if (s.targetPath) {
+      const targetDisplay = s.targetPath.endsWith('/') ? s.targetPath : `${ s.targetPath }/`;
+      items.push({ label: 'Target folder', value: targetDisplay });
+    }
+    if (typeof s.fileCount === 'number') {
+      items.push({ label: 'Files', value: `${ s.fileCount } ${ s.fileCount === 1 ? 'file' : 'files' }` });
+    }
+    if (s.isFilesApp && s.appEntry) {
+      items.push({ label: 'Files App entry', value: s.appEntry });
+    }
+    if (s.seedOnly.length > 0) {
+      items.push({
+        label: 'Seed-only files',
+        value: `${ s.seedOnly.length } (preserved on update/uninstall unless data deleted)`,
+      });
+    }
+  }
 
   return items;
 });
@@ -710,7 +737,7 @@ const installButtonLabel = computed(() => {
 interface Manifest {
   metadata?: { media?: { screenshots?: { url: string; caption?: string }[] }; changelog?: string };
   previews?: { readme?: string; readmeUpdatedAt?: string; coreDoc?: string };
-  bundle?:   { files?: { path: string; size: number }[]; totalSize?: number };
+  bundle?:   { files?: { path: string; size: number; seedOnly?: boolean }[]; totalSize?: number };
 }
 
 const manifest = computed<Manifest>(() => (props.manifest ?? {}) as Manifest);
@@ -742,11 +769,27 @@ const coreDocLabel = computed(() => {
   case 'skill': return 'SKILL.md';
   case 'function': return 'function.yaml';
   case 'recipe': return 'compose.yaml';
+  case 'files': return filesSummary.value?.isFilesApp ? '_sulla-app.yaml' : 'README.md';
   default: return 'routine.yaml';
   }
 });
 
 const bundleFiles = computed(() => manifest.value.bundle?.files ?? []);
+const bundleSlugPrefixes = computed(() => {
+  const targetParts = (filesSummary.value?.targetPath ?? '').split('/').filter(Boolean);
+  const candidates = [
+    manifest.value.metadata?.slug,
+    props.row.slug,
+    targetParts.length >= 2 ? targetParts[targetParts.length - 1] : '',
+  ];
+
+  return [...new Set(
+    candidates
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      .map(value => `${ value.trim() }/`),
+  )];
+});
+const seedOnlyPathSet = computed(() => new Set((filesSummary.value?.seedOnly ?? []).map(normalizeBundlePath)));
 const bundleTotalLabel = computed(() => {
   const total = manifest.value.bundle?.totalSize ??
     bundleFiles.value.reduce((acc, f) => acc + (f.size || 0), 0);
@@ -754,10 +797,27 @@ const bundleTotalLabel = computed(() => {
   return total > 0 ? formatBytes(total) : '—';
 });
 
+function normalizeBundlePath(path: string): string {
+  let clean = path.replace(/^\.?\//, '');
+  for (const prefix of bundleSlugPrefixes.value) {
+    if (clean.startsWith(prefix)) {
+      clean = clean.slice(prefix.length);
+      break;
+    }
+  }
+
+  return clean;
+}
+
+function isSeedOnlyFile(file: { path: string; seedOnly?: boolean }): boolean {
+  return file.seedOnly === true || seedOnlyPathSet.value.has(normalizeBundlePath(file.path));
+}
+
 function fileClass(path: string): string {
   const lower = path.toLowerCase();
   if (lower.endsWith('routine.yaml') || lower.endsWith('skill.md') ||
-      lower.endsWith('function.yaml') || lower.endsWith('compose.yaml')) return 'core';
+      lower.endsWith('function.yaml') || lower.endsWith('compose.yaml') ||
+      lower.endsWith('_sulla-app.yaml') || lower.endsWith('_sulla-app.yml')) return 'core';
   if (lower.endsWith('readme.md')) return 'readme';
 
   return '';
@@ -1163,6 +1223,20 @@ h1 {
 .tree-row .file { color: var(--steel-100); word-break: break-all; }
 .tree-row .file.core   { color: var(--accent); }
 .tree-row .file.readme { color: var(--accent); }
+.seed-only-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  color: var(--steel-400, var(--text-dim));
+  background: color-mix(in srgb, var(--bg-surface) 70%, transparent);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
 .tree-row .size {
   color: var(--steel-400);
   font-size: 11px;
@@ -1279,6 +1353,11 @@ h1 {
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--border-subtle) 4%, transparent), 0 18px 38px var(--border-subtle);
 }
 
+.right.kind-files {
+  border-color: color-mix(in srgb, var(--kind-color, #3ea89f) 34%, transparent);
+  background: linear-gradient(145deg, color-mix(in srgb, var(--kind-color, #3ea89f) 28%, transparent), color-mix(in srgb, var(--kind-color, #3ea89f) 8%, transparent));
+}
+
 .hero-placeholder {
   font-family: var(--font-display), Georgia, serif;
   color: var(--text-primary);
@@ -1328,6 +1407,13 @@ h1 {
   border-color: color-mix(in srgb, var(--accent-hover) 24%, transparent);
   color: var(--accent-hover);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.kind-badge.kind-files,
+.chip.files-app-chip {
+  border-color: color-mix(in srgb, var(--kind-color, #3ea89f) 45%, transparent);
+  color: var(--kind-color, #3ea89f);
+  background: color-mix(in srgb, var(--kind-color, #3ea89f) 14%, transparent);
 }
 
 .panel,

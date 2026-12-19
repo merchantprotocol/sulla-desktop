@@ -5,7 +5,7 @@
 
 import { BaseTool, ToolResponse } from '../base';
 import { getMarketplaceClient, MarketplaceListing } from './MarketplaceClient';
-import { KINDS_HELP, normalizeKind } from './types';
+import { KINDS_HELP, normalizeKind, type SearchableKind } from './types';
 import { marketplaceKindLabel } from '@pkg/composables/marketplaceKinds';
 
 export function formatListingLine(r: MarketplaceListing): string {
@@ -15,9 +15,11 @@ export function formatListingLine(r: MarketplaceListing): string {
     : '';
   const by = r.author ? ` by ${ r.author }` : '';
   const memoryPack = r.memoryPack ? ' [memory pack]' : '';
+  const filesAppBadge = r.kind === 'files' && r.filesSummary?.hasAppManifest ? ' [Files App]' : '';
+  const targetNote = r.kind === 'files' && r.filesSummary?.targetPath ? ` · ${ r.filesSummary.targetPath }` : '';
   const desc = r.description ? `\n     ${ r.description.slice(0, 200) }${ r.description.length > 200 ? '…' : '' }` : '';
 
-  return `- ${ kind } · ${ r.slug } v${ r.version } — ${ r.name }${ memoryPack }${ by } · ${ r.downloads } downloads${ installed }${ desc }`;
+  return `- ${ kind } · ${ r.slug } v${ r.version } — ${ r.name }${ memoryPack }${ filesAppBadge }${ by } · ${ r.downloads } downloads${ targetNote }${ installed }${ desc }`;
 }
 
 export class MarketplaceSearchWorker extends BaseTool {
@@ -26,24 +28,28 @@ export class MarketplaceSearchWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const kindRaw = typeof input.kind === 'string' ? input.kind.trim() : '';
-    const kind = kindRaw ? normalizeKind(kindRaw) : null;
+    const kind: SearchableKind | null = kindRaw ? normalizeKind(kindRaw) : null;
     if (kindRaw && !kind) {
       return { successBoolean: false, responseString: `Invalid kind "${ kindRaw }". Must be one of: ${ KINDS_HELP }.` };
     }
+
     const kindsRaw: unknown[] = Array.isArray(input.kinds)
       ? input.kinds
-      : typeof input.kinds === 'string' ? input.kinds.split(',') : [];
+      : typeof input.kinds === 'string'
+        ? input.kinds.split(',').map((s: string) => s.trim()).filter(Boolean)
+        : [];
     const kinds = kindsRaw.map(normalizeKind);
     if (kinds.some(value => value === null)) {
       const invalid = kindsRaw.filter((_value, index) => !kinds[index]);
 
       return { successBoolean: false, responseString: `Invalid kinds: ${ invalid.join(', ') }. Must be one of: ${ KINDS_HELP }.` };
     }
+
     try {
       const { listings, total } = await getMarketplaceClient().search({
         query:    typeof input.query === 'string' ? input.query : undefined,
         kind:     kind ?? undefined,
-        kinds:    kinds.length > 0 ? kinds as NonNullable<typeof kind>[] : undefined,
+        kinds:    kinds.length > 0 ? kinds as SearchableKind[] : undefined,
         category: typeof input.category === 'string' ? input.category : undefined,
         limit:    typeof input.limit === 'number' ? input.limit : 25,
       });
