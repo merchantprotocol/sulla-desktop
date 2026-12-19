@@ -224,11 +224,11 @@ export class InternalTabViewManager {
     const nextDocumentFile = descriptor !== undefined ? this.extractDocumentFile(descriptor) : null;
     const shouldPushDocumentReload = !!nextDocumentFile
       && typeof nextDocumentFile.reloadNonce === 'number'
-      && nextDocumentFile.reloadNonce !== previousDocumentFile?.reloadNonce
+      && (previousDocumentFile?.reloadNonce === undefined || nextDocumentFile.reloadNonce > previousDocumentFile.reloadNonce)
       && !!tab.view
       && !tab.view.webContents.isDestroyed()
       && !tab.crashed;
-    if (descriptor !== undefined) tab.descriptor = descriptor;
+    if (descriptor !== undefined) tab.descriptor = this.preserveMonotonicReloadNonce(tab.descriptor, descriptor);
     if (shouldPushDocumentReload && tab.view && nextDocumentFile) {
       tab.view.webContents.send('internal-tab-view:reload-document', tabId, nextDocumentFile);
     }
@@ -451,14 +451,15 @@ export class InternalTabViewManager {
     const tab = this.tabs.get(tabId);
     if (tab && tab.view?.webContents === sender && !tab.owner.isDestroyed()) {
       const wasReleasableChat = this.isReleasableChatTab(tab);
-      tab.descriptor = descriptor;
+      const normalizedDescriptor = this.preserveMonotonicReloadNonce(tab.descriptor, descriptor);
+      tab.descriptor = normalizedDescriptor;
       // Never toggle throttling on a hidden or detached view (electron#52844).
       if (wasReleasableChat && !this.isReleasableChatTab(tab) && tab.view && tab.visible && tab.attached) {
         tab.view.webContents.setBackgroundThrottling(true);
       }
       if (!this.isReleasableChatTab(tab)) this.hiddenTabReleaser.forget(tabId);
       else if (!tab.visible) this.hiddenTabReleaser.hide(tabId);
-      tab.owner.webContents.send('internal-tab-view:updated', tabId, descriptor);
+      tab.owner.webContents.send('internal-tab-view:updated', tabId, normalizedDescriptor);
     }
   }
 
@@ -518,6 +519,33 @@ export class InternalTabViewManager {
     if (tab.visible && this.chromeReadyOwners.has(owner.id)) {
       this.attach(tab);
     }
+  }
+
+  private preserveMonotonicReloadNonce(previousDescriptor: unknown, incomingDescriptor: unknown): unknown {
+    const prevDoc = this.extractDocumentFile(previousDescriptor);
+    const nextDoc = this.extractDocumentFile(incomingDescriptor);
+    if (!prevDoc || typeof prevDoc.reloadNonce !== 'number' || !nextDoc) {
+      return incomingDescriptor;
+    }
+    if (typeof nextDoc.reloadNonce === 'number' && nextDoc.reloadNonce >= prevDoc.reloadNonce) {
+      return incomingDescriptor;
+    }
+    if (!incomingDescriptor || typeof incomingDescriptor !== 'object') {
+      return incomingDescriptor;
+    }
+    const incomingRecord = incomingDescriptor as Record<string, unknown>;
+    const rawDoc = incomingRecord.documentFile;
+    if (!rawDoc || typeof rawDoc !== 'object') {
+      return incomingDescriptor;
+    }
+
+    return {
+      ...incomingRecord,
+      documentFile: {
+        ...(rawDoc as Record<string, unknown>),
+        reloadNonce: prevDoc.reloadNonce,
+      },
+    };
   }
 
   private extractDocumentFile(descriptor: unknown): { fileId: string; path?: string; collectionId?: string | null; reloadNonce?: number } | null {

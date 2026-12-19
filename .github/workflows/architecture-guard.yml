@@ -45,6 +45,10 @@ jobs:
         run: node scripts/check-bundled-vault-image-freshness.mjs --registry
       - name: Bundled sulla-vault image freshness tests
         run: node --test scripts/check-bundled-vault-image-freshness.test.mjs
+      - name: Support standalone import policy
+        run: node scripts/check-support-standalone.mjs
+      - name: Support standalone import policy tests
+        run: node --test scripts/check-support-standalone.test.mjs
       - name: Fetch PR base (allowlist may only shrink)
         if: github.event_name == 'pull_request'
         run: git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"

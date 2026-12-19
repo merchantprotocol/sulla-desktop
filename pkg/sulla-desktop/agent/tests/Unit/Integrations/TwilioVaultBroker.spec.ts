@@ -648,7 +648,7 @@ describe('Vault TwilioAuthority broker execution', () => {
     const authority = new TwilioAuthority(host.asHost(), async() => {}, () => MOCK_NOW);
 
     const allowedUrls = [
-      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Notifications.json`,
+      `https://api.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json`,
       `https://api.ie1.twilio.com/2010-04-01/Accounts/${ ALPHA_SID }/Messages.json`,
       'https://messaging.twilio.com/v1/Services',
       'https://messaging.au1.twilio.com/v1/Services',
@@ -657,6 +657,7 @@ describe('Vault TwilioAuthority broker execution', () => {
       'https://lookups.twilio.com/v2/PhoneNumbers/+15551234567',
       'https://lookups.de1.twilio.com/v2/PhoneNumbers/%2B15551234567',
       'https://monitor.twilio.com/v1/Alerts',
+      'https://monitor.ie1.twilio.com/v1/Alerts',
       'https://studio.twilio.com/v2/Flows',
       'https://verify.twilio.com/v2/Services',
       'https://conversations.twilio.com/v1/Conversations',

@@ -31,6 +31,8 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
 
 import DocumentPage from '@pkg/pages/DocumentPage.vue';
 import { DesktopFilesDataSource } from '@pkg/pages/files/DesktopFilesDataSource';
+import { DocumentTabLoader } from '@pkg/pages/files/DocumentTabLoader';
+import DocumentLoadingState from '@pkg/pages/files/editor/DocumentLoadingState.vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const COLLECTION = 'collection-home';
@@ -74,6 +76,11 @@ function open(fileId: string, path: string, collectionId: string | undefined = C
         ...(reloadNonce !== undefined ? { reloadNonce } : {}),
       },
     },
+    global: {
+      stubs: {
+        DocumentLoadingState: false,
+      },
+    },
   });
   mounted.push(wrapper);
   return wrapper;
@@ -102,7 +109,18 @@ describe('opening a saved document in the Paper tab (direct load)', () => {
     f.metadata.set('audit-report', () => pendingMetadata.promise);
 
     const wrapper = open('audit-report', 'Reports/Frontend/frontend-safety-audit.md');
-    expect(wrapper.find('[role="status"]').exists()).toBe(true);
+    expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(true);
+    expect(wrapper.find('.document-loading-shell[role="status"][aria-live="polite"]').exists()).toBe(true);
+    const card = wrapper.find('.document-loading-card');
+    const track = card.find('.document-loading-track[aria-hidden="true"]');
+    const message = card.find('.document-loading-message');
+    expect(track.exists()).toBe(true);
+    expect(wrapper.findAll('.document-loading-bar')).toHaveLength(1);
+    expect(message.text()).toBe('Loading document…');
+    expect(Array.from(card.element.children).indexOf(track.element))
+      .toBeLessThan(Array.from(card.element.children).indexOf(message.element));
+    expect(wrapper.find('.document-loading-refresh').exists()).toBe(false);
+    expect(wrapper.find('.document-progress-bar, .editor-loading-bar, .document-state-card').exists()).toBe(false);
     expect(wrapper.text()).not.toContain('This file is no longer available');
     expect(shown(wrapper)).toBeNull();
 
@@ -110,6 +128,7 @@ describe('opening a saved document in the Paper tab (direct load)', () => {
     await flushPromises();
 
     expect(loadSpy).not.toHaveBeenCalled();
+    expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(false);
     expect(shown(wrapper)).toMatchObject({ id: 'audit-report', path: 'Reports/Frontend/frontend-safety-audit.md' });
     expect(wrapper.text()).not.toContain('This file is no longer available');
   });
@@ -214,7 +233,11 @@ describe('opening a restored document while Files is still starting (boot pollin
 
     const wrapper = open('audit-report', NESTED);
     await flushPromises();
+    expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(true);
     expect(status(wrapper).exists()).toBe(true);
+    expect(wrapper.findAll('.document-loading-bar')).toHaveLength(1);
+    expect(wrapper.find('.document-loading-message').text()).toBe('Starting Sulla Files…');
+    expect(wrapper.find('.document-progress-bar, .editor-loading-bar').exists()).toBe(false);
     expect(wrapper.text()).not.toContain('Error invoking remote method');
     expect(wrapper.text()).not.toContain('superseded');
     expect(wrapper.text()).not.toContain('shutting down');
@@ -295,7 +318,11 @@ describe('opening a restored document while Files is still starting (boot pollin
     arrange();
     const wrapper = open('audit-report', 'Reports/a.md');
     await flushPromises();
-    expect(wrapper.text()).toContain('This file is no longer available');
+    expect(wrapper.findComponent(DocumentLoadingState).exists()).toBe(true);
+    expect(wrapper.find('.document-loading-shell.is-error').exists()).toBe(true);
+    expect(wrapper.find('.document-loading-card[role="alert"]').exists()).toBe(true);
+    expect(wrapper.find('.document-loading-track, .document-loading-bar').exists()).toBe(false);
+    expect(wrapper.find('.document-loading-message.is-error').text()).toContain('This file is no longer available');
     expect(status(wrapper).exists()).toBe(false);
     expect(refreshButton(wrapper)?.attributes('type')).toBe('button');
 
@@ -382,5 +409,45 @@ describe('opening a restored document while Files is still starting (boot pollin
     wrapper.unmount();
     await vi.advanceTimersByTimeAsync(120_000);
     expect(collectionsCallCount()).toBe(1);
+  });
+
+  // Story: DocumentTabLoader classifies FILES_LOCKED and Files service identity unavailable as transient startup errors so Paper tabs recover automatically, while keeping 401/403/404 permanent fail-fast
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N11, N12)
+  // Catches: FILES_LOCKED or Files service identity unavailable during app boot permanently failing a Paper tab instead of polling, or 401/403/404 errors being misclassified as transient
+  it('classifies FILES_LOCKED and Files service identity unavailable as transient while keeping 401/403/404 permanent fail-fast', async() => {
+    const loader = new DocumentTabLoader(ipcRenderer);
+
+    expect(loader.isTransientStartupError(new Error('FILES_LOCKED'))).toBe(true);
+    expect(loader.isTransientStartupError(new Error("Error invoking remote method 'sulla-files:collections': Error: FILES_LOCKED: unlock required"))).toBe(true);
+    expect(loader.isTransientStartupError(new Error('Files service identity unavailable'))).toBe(true);
+    expect(loader.isTransientStartupError(new Error("Error invoking remote method 'sulla-files:metadata': Error: Files service identity unavailable"))).toBe(true);
+
+    expect(loader.isTransientStartupError(Object.assign(new Error('FILES_LOCKED'), { status: 401 }))).toBe(false);
+    expect(loader.isTransientStartupError(Object.assign(new Error('Files service identity unavailable'), { status: 403 }))).toBe(false);
+    expect(loader.isTransientStartupError(Object.assign(new Error('not found'), { status: 404 }))).toBe(false);
+    expect(loader.isTransientStartupError(new Error('401 Unauthorized'))).toBe(false);
+    expect(loader.isTransientStartupError(new Error('403 Forbidden'))).toBe(false);
+    expect(loader.isTransientStartupError(new Error('404 Not Found'))).toBe(false);
+
+    // End-to-end boot recovery through DocumentPage when collections/metadata hit FILES_LOCKED then identity unavailable.
+    let attempt = 0;
+    f.collections = () => {
+      attempt += 1;
+      if (attempt === 1) return Promise.reject(new Error("Error invoking remote method 'sulla-files:collections': Error: FILES_LOCKED"));
+      if (attempt === 2) return Promise.reject(new Error("Error invoking remote method 'sulla-files:collections': Error: Files service identity unavailable"));
+      return Promise.resolve([{ id: COLLECTION, name: 'Home' }]);
+    };
+    f.metadata.set('audit-report', () => Promise.resolve(record('audit-report', NESTED)));
+
+    const wrapper = open('audit-report', NESTED);
+    await flushPromises();
+    expect(status(wrapper).exists()).toBe(true);
+    expect(shown(wrapper)).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushPromises();
+    expect(collectionsCallCount()).toBe(3);
+    expect(shown(wrapper)).toMatchObject({ id: 'audit-report', path: NESTED });
+    expect(status(wrapper).exists()).toBe(false);
   });
 });

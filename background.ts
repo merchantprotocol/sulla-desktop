@@ -19,6 +19,8 @@ import '@pkg/main/sullaFilesTls';
 import '@pkg/main/firstRun/firstRunTrace';
 // Side effect: hands tool calls the real approval inbox. Without it, base.ts refuses approval-gated tools.
 import '@pkg/main/toolDecisionPortRegistration';
+// Side effect: wires main-app Support Center bridges before any early startup code can mint a device ID.
+import '@pkg/main/SupportMainAppWiring';
 
 import { execFile } from 'child_process';
 import fs from 'fs';

@@ -67,6 +67,7 @@ vi.mock('@pkg/pages/files/editor/DocumentEditorShell.vue', async() => {
 });
 
 import { useBrowserTabs } from '@pkg/composables/useBrowserTabs';
+import { WorkspaceTabLauncher } from '@pkg/composables/WorkspaceTabLauncher';
 import DocumentPage from '@pkg/pages/DocumentPage.vue';
 import { DesktopFilesDataSource } from '@pkg/pages/files/DesktopFilesDataSource';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -116,6 +117,8 @@ beforeEach(() => {
 afterEach(() => {
   mounted.splice(0).forEach(w => w.unmount());
   for (const tab of [...store.tabs]) store.releaseTab(tab.id);
+  WorkspaceTabLauncher.resetShared();
+  window.history.replaceState({}, '', '/');
   vi.restoreAllMocks();
 });
 
@@ -358,10 +361,122 @@ describe('DocumentPage single-pass direct load, relative link navigation, Back/F
       expect(navigateEvents).toHaveLength(0);
 
       shell().vm.$emit('openExternal', 'https://sulladesktop.com/docs');
+      await flushPromises();
       expect(navigateEvents).toHaveLength(1);
       const browserTab = store.tabs.find(t => t.id === navigateEvents[0]);
       expect(browserTab?.mode).toBe('browser');
       expect(browserTab?.url).toBe('https://sulladesktop.com/docs');
+    } finally {
+      window.removeEventListener('sulla:navigate-tab', onNav);
+    }
+  });
+
+  // Story: External http(s) links and Back to Files inside an isolated Paper tab forward through internal-tab-view:open-workspace-tab while rejecting unsafe schemes, and still work locally in the main window
+  // Asked: 2026-12-18 · Source: FAST-DOCUMENT-NAVIGATION-BRIEF.md / ACCEPTANCE-fast-document-navigation.md (N8)
+  // Catches: external links or Back to Files opening dead local tabs inside an isolated tabHost=1 renderer, or unsafe schemes (javascript:, data:, file:, ftp:, sulla-file:, app:) leaking to open-workspace-tab
+  it('forwards external http(s) links and backToFiles via open-workspace-tab when isolated (tabHost=1) and handles both locally in the main window', async() => {
+    const nestedPage = htmlRecord('file-nested', 'Reports/Sub/summary.html', COL_A);
+    const rootPage = htmlRecord('file-root', 'notes.html', COL_A);
+    harness.metadata.set('file-nested', () => Promise.resolve(nestedPage));
+    harness.metadata.set('file-root', () => Promise.resolve(rootPage));
+
+    // 1. Isolated Paper tab (tabHost=1): openExternal and backToFiles forward over IPC to host owner.
+    window.history.replaceState({}, '', '/?tabHost=1&tabId=paper-iso-n8');
+    const isolatedTab = store.createTab('about:blank', {
+      mode:         'paper',
+      title:        'summary.html',
+      documentFile: { fileId: 'file-nested', path: 'Reports/Sub/summary.html', collectionId: COL_A },
+    });
+    const wrapper = mount(DocumentPage, {
+      props: { tabId: isolatedTab.id, documentFile: { ...isolatedTab.documentFile! } },
+    });
+    mounted.push(wrapper);
+    await flushPromises();
+
+    vi.mocked(ipcRenderer.invoke).mockClear();
+    const tabCountBefore = store.tabs.length;
+    const shell = () => wrapper.findComponent({ name: 'DocumentEditorShell' });
+
+    // Unsafe and malformed schemes must be rejected with zero IPC calls.
+    for (const badUrl of [
+      '',
+      '   ',
+      'not a url',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'ftp://example.com/archive.zip',
+      'sulla-file://file_1?path=index.html',
+      'app://./index.html',
+    ]) {
+      shell().vm.$emit('openExternal', badUrl);
+    }
+    await flushPromises();
+    expect(vi.mocked(ipcRenderer.invoke)).not.toHaveBeenCalled();
+
+    // Valid https:// and http:// links forward cleanly to host owner window.
+    shell().vm.$emit('openExternal', '  https://sulladesktop.com/guide?ref=paper  ');
+    shell().vm.$emit('openExternal', 'http://localhost:30201/status');
+    await flushPromises();
+
+    const workspaceCalls = () => vi.mocked(ipcRenderer.invoke).mock.calls.filter(([ch]) => ch === 'internal-tab-view:open-workspace-tab');
+    expect(workspaceCalls()).toEqual([
+      ['internal-tab-view:open-workspace-tab', {
+        mode:  'browser',
+        url:   'https://sulladesktop.com/guide?ref=paper',
+        title: 'https://sulladesktop.com/guide?ref=paper',
+      }],
+      ['internal-tab-view:open-workspace-tab', {
+        mode:  'browser',
+        url:   'http://localhost:30201/status',
+        title: 'http://localhost:30201/status',
+      }],
+    ]);
+    expect(store.tabs).toHaveLength(tabCountBefore);
+
+    // backToFiles() on a nested document forwards parent folder path + section: 'files' + collectionId.
+    shell().vm.$emit('back');
+    await flushPromises();
+    expect(workspaceCalls().at(-1)).toEqual([
+      'internal-tab-view:open-workspace-tab',
+      {
+        mode:            'files',
+        title:           'File Manager',
+        filesNavigation: { path: 'Reports/Sub', section: 'files', collectionId: COL_A },
+      },
+    ]);
+
+    // backToFiles() on a root document forwards empty root path ''.
+    await wrapper.setProps({ documentFile: { fileId: 'file-root', path: 'notes.html', collectionId: COL_A } });
+    await flushPromises();
+    vi.mocked(ipcRenderer.invoke).mockClear();
+    shell().vm.$emit('back');
+    await flushPromises();
+    expect(workspaceCalls()).toEqual([
+      ['internal-tab-view:open-workspace-tab', {
+        mode:            'files',
+        title:           'File Manager',
+        filesNavigation: { path: '', section: 'files', collectionId: COL_A },
+      }],
+    ]);
+
+    // 2. Main window (no tabHost=1): backToFiles opens a local files tab with folder navigation.
+    window.history.replaceState({}, '', '/');
+    const navigateEvents: string[] = [];
+    const onNav = (ev: Event) => navigateEvents.push((ev as CustomEvent<{ tabId: string }>).detail.tabId);
+    window.addEventListener('sulla:navigate-tab', onNav);
+    try {
+      await wrapper.setProps({ documentFile: { fileId: 'file-nested', path: 'Reports/Sub/summary.html', collectionId: COL_A } });
+      await flushPromises();
+      vi.mocked(ipcRenderer.invoke).mockClear();
+
+      shell().vm.$emit('back');
+      await flushPromises();
+      expect(workspaceCalls()).toHaveLength(0);
+      expect(navigateEvents).toHaveLength(1);
+      const filesTab = store.tabs.find(t => t.id === navigateEvents[0]);
+      expect(filesTab?.mode).toBe('files');
+      expect(filesTab?.filesNavigation).toEqual({ path: 'Reports/Sub', section: 'files', collectionId: COL_A });
     } finally {
       window.removeEventListener('sulla:navigate-tab', onNav);
     }

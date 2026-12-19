@@ -28,8 +28,10 @@ import type { SharesService } from '../shares.js';
 import type { Store } from '../store.js';
 import type pg from 'pg';
 
-// Someone is waiting on their phone or in a browser for this answer.
-const POLL_INTERVAL_MS = 4_000;
+// Poll every 30s while idle; shift to 4s active burst for 2 minutes after seeing work.
+export const IDLE_POLL_INTERVAL_MS = 30_000;
+export const ACTIVE_POLL_INTERVAL_MS = 4_000;
+export const ACTIVE_BURST_WINDOW_MS = 120_000;
 const MAX_REQUESTS_PER_TICK = 20;
 export const CONTENT_REQUEST_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -45,10 +47,13 @@ function localFileId(catalogId: string): string | null {
 class RequestRefused extends Error {}
 
 export class DesktopRequestSyncService {
-  private timer: ReturnType<typeof setInterval> | null = null;
-  private readonly broker?: FilesCloudBroker;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private readonly broker?: Pick<FilesCloudBroker, 'execute'>;
   private readonly cloudDeviceId?: string;
   private ticking = false;
+  private stopped = true;
+  private activeUntil = 0;
+  private generation = 0;
 
   constructor(
     private readonly db: pg.Pool,
@@ -56,31 +61,56 @@ export class DesktopRequestSyncService {
     private readonly store: Store,
     private readonly shares: SharesService,
     private readonly catalog: Pick<PgCloudCatalogRepository, 'visibleFile'> = new PgCloudCatalogRepository(db),
+    broker?: Pick<FilesCloudBroker, 'execute'>,
+    cloudDeviceId?: string,
   ) {
-    this.cloudDeviceId = process.env.SULLA_FILES_CLOUD_DEVICE_ID?.trim() || undefined;
-    this.broker = config.mode === 'desktop' && config.vaultBrokerServiceToken && this.cloudDeviceId ? new FilesCloudBroker(config) : undefined;
+    this.cloudDeviceId = (cloudDeviceId ?? process.env.SULLA_FILES_CLOUD_DEVICE_ID)?.trim() || undefined;
+    this.broker = broker ?? (config.mode === 'desktop' && config.vaultBrokerServiceToken && this.cloudDeviceId ? new FilesCloudBroker(config) : undefined);
   }
 
   start(): void {
-    if (this.timer || !this.broker) return;
-    this.timer = setInterval(() => { this.tick().catch(() => undefined) }, POLL_INTERVAL_MS);
-    this.timer.unref?.();
-    this.tick().catch(() => undefined);
+    if (!this.stopped || !this.broker) return;
+    this.stopped = false;
+    this.activeUntil = 0;
+    this.generation += 1;
+    void this.tick().catch(() => undefined);
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    this.stopped = true;
+    this.activeUntil = 0;
+    this.generation += 1;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private scheduleNext(delayMs: number): void {
+    if (this.stopped) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (this.stopped) return;
+      void this.tick().catch(() => undefined);
+    }, delayMs);
+    this.timer.unref?.();
   }
 
   private async tick(): Promise<void> {
-    if (!this.broker || this.ticking) return;
+    if (!this.broker || this.ticking || this.stopped) return;
     this.ticking = true;
+    const runGeneration = this.generation;
     try {
       const result = await this.cloud(`/cloud-files/v1/catalog/${ encodeURIComponent(this.cloudDeviceId as string) }/desktop-requests`, 'GET');
+      if (this.stopped || this.generation !== runGeneration) return;
       const requests = result && typeof result === 'object' && Array.isArray((result as { requests?: unknown }).requests)
         ? (result as { requests: PendingRequest[] }).requests : [];
+      if (requests.length > 0) {
+        this.activeUntil = Date.now() + ACTIVE_BURST_WINDOW_MS;
+      }
       for (const request of requests.slice(0, MAX_REQUESTS_PER_TICK)) {
+        if (this.stopped || this.generation !== runGeneration) break;
         try {
           if (request.kind === 'content') await this.fulfillContent(request);
           else await this.fulfillLink(request);
@@ -92,6 +122,10 @@ export class DesktopRequestSyncService {
       // Signed out or offline — the next tick retries; nothing to report locally.
     } finally {
       this.ticking = false;
+      if (!this.stopped && !this.timer) {
+        const nextDelay = this.generation !== runGeneration ? 0 : (Date.now() < this.activeUntil ? ACTIVE_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS);
+        this.scheduleNext(nextDelay);
+      }
     }
   }
 
