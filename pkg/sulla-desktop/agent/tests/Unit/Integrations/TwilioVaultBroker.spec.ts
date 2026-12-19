@@ -19,7 +19,9 @@ import {
   PENDING_APPROVAL_TTL_MS,
 } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityLimits.js';
 import { LocalVaultError } from '../../../../../../services/sulla-vault/src/localAuthority/LocalVaultError.js';
+import { TwilioAccountMetadata } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioAccountMetadata.js';
 import { TwilioAuthority } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioAuthority.js';
+import { TwilioCredentialFormat } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioCredentialFormat.js';
 import { TwilioHostPolicy } from '../../../../../../services/sulla-vault/src/localAuthority/TwilioHostPolicy.js';
 import { TrustedIntegrationOrigins } from '../../../../../../services/sulla-vault/src/operationPolicies/TrustedIntegrationOrigins.js';
 
@@ -1675,5 +1677,179 @@ describe('Vault TwilioAuthority broker execution', () => {
     );
     expect(result.status).toBe(200);
     expect(host.upstream.requests).toHaveLength(1);
+  });
+});
+
+describe('Epic F Option B — Vault Twilio voice_allowed_callers & voice_forward_to validation, import normalization, and metadata projection', () => {
+  // Story: TwilioCredentialFormat validates and normalizes voice_allowed_callers (1..25 deduped E.164s) and optional voice_forward_to without ever echoing phone numbers in validation errors
+  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
+  // Catches: malformed caller allow-lists saved to Vault, duplicate callers not deduped in order, >25 callers accepted, trailing commas accepted, or phone numbers echoed in error messages
+  it('validates and normalizes voice_allowed_callers and voice_forward_to cleanly in TwilioCredentialFormat without echoing phone numbers', () => {
+    const fmt = new TwilioCredentialFormat();
+
+    // Single E.164
+    expect(fmt.parseAllowedCallers('+15550100100')).toEqual(['+15550100100']);
+    expect(fmt.normalizeAllowedCallers('  +15550100100  ')).toBe('+15550100100');
+
+    // Comma-separated multi E.164 with whitespace and duplicates -> trimmed & deduped preserving insertion order.
+    expect(fmt.parseAllowedCallers(' +15550100101 , +15550100100, +15550100101 , +15550100102 ')).toEqual([
+      '+15550100101',
+      '+15550100100',
+      '+15550100102',
+    ]);
+    expect(fmt.normalizeAllowedCallers(' +15550100101 , +15550100100, +15550100101 ')).toBe(
+      '+15550100101,+15550100100',
+    );
+
+    // Empty / whitespace clears cleanly.
+    expect(fmt.parseAllowedCallers('')).toEqual([]);
+    expect(fmt.parseAllowedCallers('   ')).toEqual([]);
+    expect(fmt.normalizeAllowedCallers('   ')).toBeUndefined();
+    expect(fmt.isAllowedCallersList('')).toBe(true);
+    expect(fmt.isAllowedCallersList('   ')).toBe(true);
+
+    // Exactly 25 unique E.164 numbers accepted; 26 unique rejected.
+    const callers25 = Array.from({ length: 25 }, (_, i) => `+15550100${ String(100 + i) }`);
+    expect(fmt.parseAllowedCallers(callers25.join(','))).toHaveLength(25);
+    expect(fmt.parseAllowedCallers([...callers25, '+15550100999'].join(','))).toBeNull();
+
+    // Invalid segments and trailing commas rejected.
+    expect(fmt.parseAllowedCallers('+15550100100,')).toBeNull();
+    expect(fmt.parseAllowedCallers(',+15550100100')).toBeNull();
+    expect(fmt.parseAllowedCallers('+15550100100,5550100101')).toBeNull();
+    expect(fmt.parseAllowedCallers('+15550100100,,+15550100101')).toBeNull();
+
+    // validateImportValues rejects invalid voice_allowed_callers (invalid segment, trailing comma, >25) WITHOUT echoing phone numbers.
+    const validBase = { account_sid: ALPHA_SID, auth_token: ALPHA_AUTH_TOKEN };
+    for (const badCallers of [
+      '+15550100100,not-a-phone',
+      '+15550100100,',
+      [...callers25, '+15550100999'].join(','),
+    ]) {
+      let caught: LocalVaultError | undefined;
+      try {
+        fmt.validateImportValues({ ...validBase, voice_allowed_callers: badCallers });
+      } catch (err) {
+        caught = err as LocalVaultError;
+      }
+      expect(caught).toMatchObject({ code: 'invalid_operation', status: 400 });
+      expect(caught?.message).not.toContain('+15550100100');
+      expect(caught?.message).not.toContain('+15550100999');
+      expect(caught?.message).not.toContain('not-a-phone');
+    }
+
+    // voice_forward_to valid E.164, empty/whitespace clears, invalid rejected WITHOUT echoing phone numbers.
+    expect(() => fmt.validateImportValues({ ...validBase, voice_forward_to: ' +15550100100 ' })).not.toThrow();
+    expect(() => fmt.validateImportValues({ ...validBase, voice_forward_to: '' })).not.toThrow();
+    expect(() => fmt.validateImportValues({ ...validBase, voice_forward_to: '   ' })).not.toThrow();
+    let badForwardErr: LocalVaultError | undefined;
+    try {
+      fmt.validateImportValues({ ...validBase, voice_forward_to: '555-0100-199' });
+    } catch (err) {
+      badForwardErr = err as LocalVaultError;
+    }
+    expect(badForwardErr).toMatchObject({ code: 'invalid_operation', status: 400 });
+    expect(badForwardErr?.message).not.toContain('555-0100-199');
+
+    // normalizeImportValues trims, dedupes preserving order, and clears whitespace-only values to empty string.
+    expect(fmt.normalizeImportValues({
+      voice_allowed_callers: ' +15550100101 , +15550100100 , +15550100101 ',
+      voice_forward_to: ' +15550100100 ',
+    })).toEqual({
+      voice_allowed_callers: '+15550100101,+15550100100',
+      voice_forward_to: '+15550100100',
+    });
+    expect(fmt.normalizeImportValues({
+      voice_allowed_callers: '   ',
+      voice_forward_to: '   ',
+    })).toEqual({
+      voice_allowed_callers: '',
+      voice_forward_to: '',
+    });
+  });
+
+  // Story: IntegrationAccountService normalizes Twilio voice config on import/update and TwilioAccountMetadata projects voice_allowed_callers and voice_forward_to as non-secret fields (omitted when blank or invalid)
+  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
+  // Catches: persisting unnormalized caller lists, failing to clear whitespace voice fields on update, or leaking invalid/blank voice fields in sealed metadata projection
+  it('normalizes voice_allowed_callers and voice_forward_to on IntegrationAccountService import and projects them cleanly via TwilioAccountMetadata', async () => {
+    const host = new SyntheticTwilioVaultHost([]);
+    const service = new IntegrationAccountService(host.asHost());
+
+    // 1. Create account with unnormalized multi-caller list + whitespace-padded voice_forward_to.
+    await service.importDesktopIntegrationAccount(DESKTOP_ID, DESKTOP_TOKEN, 'twilio', {
+      accountId: 'voice-acct',
+      label: 'Voice Account',
+      values: {
+        account_sid: ALPHA_SID,
+        auth_token: ALPHA_AUTH_TOKEN,
+        default_from_number: '+15550100200',
+        voice_allowed_callers: ' +15550100101 , +15550100100, +15550100101 ',
+        voice_forward_to: ' +15550100100 ',
+      },
+      connected: true,
+      active: true,
+    });
+    expect(host.sealedItems).toHaveLength(1);
+    const createdPlaintext = JSON.parse(host.sealedItems[0].text) as {
+      integration: { properties: Record<string, string> };
+    };
+    expect(createdPlaintext.integration.properties.voice_allowed_callers).toBe('+15550100101,+15550100100');
+    expect(createdPlaintext.integration.properties.voice_forward_to).toBe('+15550100100');
+
+    // 2. Update existing account clearing both fields via whitespace-only strings.
+    const existingAccount = makeAccount('voice-acct', {
+      account_sid: ALPHA_SID,
+      auth_token: ALPHA_AUTH_TOKEN,
+      default_from_number: '+15550100200',
+      voice_allowed_callers: '+15550100101,+15550100100',
+      voice_forward_to: '+15550100100',
+    });
+    host.accounts.set('voice-acct', existingAccount);
+    await service.importDesktopIntegrationAccount(DESKTOP_ID, DESKTOP_TOKEN, 'twilio', {
+      accountId: 'voice-acct',
+      values: {
+        voice_allowed_callers: '   ',
+        voice_forward_to: '   ',
+      },
+      connected: true,
+    });
+    const updatedPlaintext = JSON.parse(host.sealedItems[1].text) as {
+      integration: { properties: Record<string, string> };
+    };
+    expect(updatedPlaintext.integration.properties.voice_allowed_callers).toBe('');
+    expect(updatedPlaintext.integration.properties.voice_forward_to).toBe('');
+
+    // 3. TwilioAccountMetadata.projectAccount projects valid non-secret voice fields and omits blank/invalid ones.
+    const projector = new TwilioAccountMetadata();
+    const validAccount = makeAccount('valid-voice', {
+      account_sid: ALPHA_SID,
+      auth_token: ALPHA_AUTH_TOKEN,
+      default_from_number: '+15550100200',
+      voice_allowed_callers: ' +15550100100 , +15550100101 , +15550100100 ',
+      voice_forward_to: ' +15550100100 ',
+    });
+    const projectedValid = projector.projectAccount({
+      item: validAccount.item,
+      plaintext: validAccount.plaintext as never,
+      accountId: 'valid-voice',
+      activeAccountId: 'valid-voice',
+    });
+    expect(projectedValid?.properties.voice_allowed_callers).toBe('+15550100100,+15550100101');
+    expect(projectedValid?.properties.voice_forward_to).toBe('+15550100100');
+    expect(projectedValid?.properties).not.toHaveProperty('auth_token');
+
+    const blankAndInvalidAccount = makeAccount('blank-voice', {
+      account_sid: ALPHA_SID,
+      auth_token: ALPHA_AUTH_TOKEN,
+      voice_allowed_callers: '   ',
+      voice_forward_to: 'not-e164',
+    });
+    const projectedBlank = projector.projectAccount({
+      item: blankAndInvalidAccount.item,
+      plaintext: blankAndInvalidAccount.plaintext as never,
+      accountId: 'blank-voice',
+    });
+    expect(projectedBlank?.properties).not.toHaveProperty('voice_allowed_callers');
+    expect(projectedBlank?.properties).not.toHaveProperty('voice_forward_to');
   });
 });

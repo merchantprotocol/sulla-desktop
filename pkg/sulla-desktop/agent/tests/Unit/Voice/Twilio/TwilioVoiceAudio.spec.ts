@@ -91,7 +91,7 @@ function computeRms(pcm: Int16Array, skipEdges = 0): number {
 }
 
 describe('Epic F Story 4a & 5a — G711MulawCodec', () => {
-  // Story: Jonathon hears clear telephony audio and Sulla receives accurate inbound speech via G.711 mu-law
+  // Story: The caller hears clear telephony audio and Sulla receives accurate inbound speech via G.711 mu-law
   // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#4, #5)
   // Catches: inverted bit polarity, wrong silence byte, or broken mu-law quantization corrupting phone audio
   it('roundtrips all 256 mu-law codewords, maps silence 0xff <-> 0, and clips PCM extremes cleanly', () => {
@@ -130,7 +130,7 @@ describe('Epic F Story 4a & 5a — G711MulawCodec', () => {
 });
 
 describe('Epic F Story 4a & 5a — PcmResampler', () => {
-  // Story: Jonathon's 8 kHz phone speech upsamples smoothly across 20 ms RTP frames to 16 kHz Float32 for Whisper/Silero
+  // Story: Inbound 8 kHz phone speech upsamples smoothly across 20 ms RTP frames to 16 kHz Float32 for Whisper/Silero
   // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#4)
   // Catches: click/discontinuity glitches at 20 ms frame boundaries or leaked state after reset
   it('statefully upsamples 8 kHz Int16 to 16 kHz Float32 across frame boundaries and resets cleanly', () => {
@@ -248,7 +248,7 @@ describe('Epic F Story 4a & 5a — PcmResampler', () => {
 describe('Epic F Story 4a — SileroFrameBuffer', () => {
   // Story: Inbound 20 ms Twilio speech chunks (320 samples @ 16 kHz) frame into exact 512-sample Silero VAD frames with chronological pre-roll
   // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#4)
-  // Catches: mis-sized VAD frames crashing ONNX Silero or scrambled/clipped pre-roll losing Jonathon's opening syllables
+  // Catches: mis-sized VAD frames crashing ONNX Silero or scrambled/clipped pre-roll losing the caller's opening syllables
   it('accumulates 320-sample chunks into exact 512-sample frames, wraps pre-roll chronologically, and flushes/resets cleanly', () => {
     const buffer = new SileroFrameBuffer({ preRollFrames: 3 });
 

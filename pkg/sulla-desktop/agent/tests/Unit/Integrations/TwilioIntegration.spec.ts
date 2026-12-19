@@ -292,6 +292,64 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
     expect(f.requests).toHaveLength(3);
   });
 
+  // Story: TwilioClient.getConfig() projects read-only voice_allowed_callers (deduped array) and voice_forward_to from Vault metadata and omits them when blank or invalid
+  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
+  // Catches: TwilioClient.getConfig() dropping voice_allowed_callers/voice_forward_to or exposing invalid/unparsed values to TwilioVoiceBridgeService
+  it('projects read-only voice_allowed_callers array and voice_forward_to in getConfig() and omits blank or invalid entries', async () => {
+    const f = createClientFixture({
+      metadata: () => ({
+        integrationId: 'twilio',
+        activeAccountId: 'configured',
+        accounts: [
+          {
+            accountId: 'configured',
+            label: 'Configured Voice',
+            connected: true,
+            credentialRequired: true,
+            active: true,
+            revision: 1,
+            properties: {
+              account_sid: ALPHA_SID,
+              default_from_number: '+15550100200',
+              voice_allowed_callers: ' +15550100100 , +15550100101 , +15550100100 ',
+              voice_forward_to: ' +15550100100 ',
+              region: 'us1',
+              has_api_key: 'true',
+              has_auth_token: 'false',
+              usable: 'true',
+            },
+          },
+          {
+            accountId: 'invalid-and-blank',
+            label: 'Invalid Voice',
+            connected: true,
+            credentialRequired: true,
+            active: false,
+            revision: 1,
+            properties: {
+              account_sid: BETA_SID,
+              voice_allowed_callers: '+15550100100,bad-num',
+              voice_forward_to: '   ',
+              region: 'us1',
+              has_api_key: 'false',
+              has_auth_token: 'true',
+              usable: 'true',
+            },
+          },
+        ],
+      }),
+    });
+
+    const config = await f.client.getConfig(f.caller);
+    const configured = config.accounts.find(a => a.accountId === 'configured')!;
+    const invalidAndBlank = config.accounts.find(a => a.accountId === 'invalid-and-blank')!;
+
+    expect(configured.voice_allowed_callers).toEqual(['+15550100100', '+15550100101']);
+    expect(configured.voice_forward_to).toBe('+15550100100');
+    expect(invalidAndBlank).not.toHaveProperty('voice_allowed_callers');
+    expect(invalidAndBlank).not.toHaveProperty('voice_forward_to');
+  });
+
   // Story: make_call and send_message default From to the account's default_from_number when omitted, honor messagingServiceSid, and reject missing senders with 400
   // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 5)
   // Catches: failing outbound calls/messages when default_from_number is configured, overriding MessagingServiceSid with From, or dispatching without any sender
@@ -1078,5 +1136,30 @@ describe('Twilio Integrations Settings catalog and integration.yaml manifest', (
     expect(byKey.get('auth_token')).toMatchObject({ type: 'password', required: false });
     expect(byKey.get('region')).toMatchObject({ type: 'text', required: false });
     expect(byKey.get('default_from_number')).toMatchObject({ type: 'text', required: false });
+
+    // Option B parity: both integration.yaml and communication.ts expose voice_allowed_callers and voice_forward_to beside default_from_number with matching validation patterns.
+    const yamlKeys = parsed.properties.map(p => p.key);
+    const catalogKeys = (nativeSlackIntegration.twilio.properties ?? []).map(p => p.key);
+    expect(yamlKeys.indexOf('voice_allowed_callers')).toBe(yamlKeys.indexOf('default_from_number') + 1);
+    expect(yamlKeys.indexOf('voice_forward_to')).toBe(yamlKeys.indexOf('voice_allowed_callers') + 1);
+    expect(catalogKeys.indexOf('voice_allowed_callers')).toBe(catalogKeys.indexOf('default_from_number') + 1);
+    expect(catalogKeys.indexOf('voice_forward_to')).toBe(catalogKeys.indexOf('voice_allowed_callers') + 1);
+
+    const catalogProp = (key: string) => nativeSlackIntegration.twilio.properties?.find(f => f.key === key);
+    for (const key of ['voice_allowed_callers', 'voice_forward_to'] as const) {
+      expect(byKey.get(key)).toMatchObject({ type: 'text', required: false });
+      expect(catalogProp(key)).toMatchObject({ type: 'text', required: false });
+      expect(byKey.get(key)!.validation?.pattern).toBe(catalogProp(key)!.validation?.pattern);
+    }
+
+    const allowedCallersRe = new RegExp(byKey.get('voice_allowed_callers')!.validation!.pattern!);
+    expect(allowedCallersRe.test('+15550100100')).toBe(true);
+    expect(allowedCallersRe.test(' +15550100100 , +15550100101 ')).toBe(true);
+    expect(allowedCallersRe.test('+15550100100,')).toBe(false);
+    expect(allowedCallersRe.test('5550100100')).toBe(false);
+
+    const forwardToRe = new RegExp(byKey.get('voice_forward_to')!.validation!.pattern!);
+    expect(forwardToRe.test('+15550100100')).toBe(true);
+    expect(forwardToRe.test('5550100100')).toBe(false);
   });
 });

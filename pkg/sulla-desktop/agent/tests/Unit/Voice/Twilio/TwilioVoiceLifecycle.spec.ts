@@ -26,10 +26,13 @@ import {
   TwilioVoiceShutdownRegistry,
   type TwilioNumberApiAdapter,
 } from '@pkg/main/voice/twilio/lifecycle';
+import { TwilioVoiceDefaults } from '@pkg/main/voice/twilio/TwilioVoiceTypes';
 
 const ACCOUNT_SID = 'AC11111111111111111111111111111111';
 const PHONE_SID = 'PN55555555555555555555555555555555';
-const BUSINESS_NUMBER = '+12084284430';
+const BUSINESS_NUMBER = '+15550100200';
+const FORWARD_TO_NUMBER = '+15550100100';
+const DYNAMIC_FORWARD_URL = TwilioVoiceDefaults.buildForwardTwimletUrl(FORWARD_TO_NUMBER);
 const LIVE_INBOUND_URL = 'https://synthetic-tunnel.trycloudflare.com/twilio/voice/inbound/secretPathToken9876543210';
 
 class FakeChildProcess extends EventEmitter {
@@ -70,31 +73,65 @@ afterEach(() => {
   TwilioVoiceBridgeProviderRegistry.clear();
 });
 
+describe('Epic F Option B — TwilioVoiceDefaults dynamic forward Twimlet builder', () => {
+  // Story: Voice defaults contain zero hardcoded personal phone numbers and build dynamic forward Twimlet URLs strictly from validated E.164 inputs
+  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
+  // Catches: hardcoded personal phone defaults re-entering product code or malformed E.164/timeout producing broken Twimlet URLs
+  it('builds dynamic forward Twimlet URLs from E.164 numbers, rejects invalid inputs, and exposes no hardcoded phone defaults', () => {
+    expect('DEFAULT_ALLOWED_CALLER_E164' in TwilioVoiceDefaults).toBe(false);
+    expect('DEFAULT_BUSINESS_NUMBER_E164' in TwilioVoiceDefaults).toBe(false);
+
+    expect(TwilioVoiceDefaults.buildForwardTwimletUrl('+15550100100')).toBe(
+      'https://twimlets.com/forward?PhoneNumber=%2B15550100100&Timeout=30',
+    );
+    expect(TwilioVoiceDefaults.buildForwardTwimletUrl('+15550100101', 45)).toBe(
+      'https://twimlets.com/forward?PhoneNumber=%2B15550100101&Timeout=45',
+    );
+
+    expect(() => TwilioVoiceDefaults.buildForwardTwimletUrl('5550100100')).toThrow(/E\.164/);
+    expect(() => TwilioVoiceDefaults.buildForwardTwimletUrl('+15550100100', 0)).toThrow(/timeoutSeconds/);
+    expect(() => TwilioVoiceDefaults.buildForwardTwimletUrl('+15550100100', 601)).toThrow(/timeoutSeconds/);
+    expect(() => TwilioVoiceDefaults.buildForwardTwimletUrl('+15550100100', 15.5)).toThrow(/timeoutSeconds/);
+  });
+});
+
 describe('Epic F Story 2 & 8a — TwilioNumberWebhookGuard', () => {
-  // Story: Starting the voice bridge sets and verifies voiceFallbackUrl BEFORE changing voiceUrl, and stopping restores both via a fresh caller
-  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#2)
-  // Catches: pointing voiceUrl at a tunnel without a verified business forwarding fallback, or failing to restore voiceUrl on stop/quit
-  it('resolves unique PN SID, verifies voiceFallbackUrl before arming voiceUrl, and restores with a fresh caller', async () => {
+  // Story: When voice_forward_to is configured (Case A), starting the bridge verifies the dynamic forward Twimlet voiceFallbackUrl (GET) BEFORE arming voiceUrl, and stopping restores pre-existing non-tunnel voiceUrl or dynamic forward Twimlet via a fresh caller
+  // Asked: 2026-12-18 · Source: /mnt/sulla-files/Memory/sulla/twilio-voice-calls/ACCEPTANCE.md (#2) & Epic F Option B
+  // Catches: pointing voiceUrl at a tunnel without a verified forward fallback, using wrong HTTP method, or failing to restore voiceUrl cleanly on stop/quit
+  it('Case A (voice_forward_to configured): verifies dynamic forward Twimlet (GET) before arming voiceUrl and restores with a fresh caller', async () => {
     const updateCalls: Array<{ input: Record<string, unknown>; caller: unknown }> = [];
     const api: TwilioNumberApiAdapter = {
       listNumbers: vi.fn(async () => ({
         incoming_phone_numbers: [
-          { sid: PHONE_SID, account_sid: ACCOUNT_SID, phone_number: BUSINESS_NUMBER },
+          {
+            sid: PHONE_SID,
+            account_sid: ACCOUNT_SID,
+            phone_number: BUSINESS_NUMBER,
+            voice_url: 'https://stale-old.trycloudflare.com/twilio/voice/inbound/oldtok',
+            voice_method: 'POST',
+            voice_fallback_url: '',
+            voice_fallback_method: 'POST',
+          },
         ],
       })),
       updateNumber: vi.fn(async (input, caller) => {
         updateCalls.push({ input: { ...input }, caller });
         return {
           sid: input.phoneNumberSid,
-          voice_url: input.voiceUrl ?? TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL,
-          voice_fallback_url: input.voiceFallbackUrl ?? TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL,
+          voice_url: input.voiceUrl ?? DYNAMIC_FORWARD_URL,
+          voice_fallback_url: input.voiceFallbackUrl ?? DYNAMIC_FORWARD_URL,
         };
       }),
     };
 
     const freshRestoreCaller = { id: 'fresh-restore-caller' };
     const createRestoreCaller = vi.fn(async () => freshRestoreCaller);
-    const guard = new TwilioNumberWebhookGuard({ twilioApi: api, createRestoreCaller });
+    const guard = new TwilioNumberWebhookGuard({
+      twilioApi: api,
+      createRestoreCaller,
+      forwardToE164: FORWARD_TO_NUMBER,
+    });
 
     const originalCaller = { id: 'session-caller' };
     const resolved = await guard.resolvePhoneNumberSid({
@@ -106,6 +143,12 @@ describe('Epic F Story 2 & 8a — TwilioNumberWebhookGuard', () => {
       phoneNumberSid: PHONE_SID,
       accountSid: ACCOUNT_SID,
       phoneNumber: BUSINESS_NUMBER,
+      existingWebhook: {
+        nonTunnelVoiceMethod: 'POST',
+        nonTunnelVoiceFallbackMethod: 'POST',
+        hadStaleTunnelVoiceUrl: true,
+        hadStaleTunnelFallbackUrl: false,
+      },
     });
 
     const armed = await guard.armVoiceWebhook({
@@ -116,20 +159,21 @@ describe('Epic F Story 2 & 8a — TwilioNumberWebhookGuard', () => {
     });
     expect(armed).toEqual({ phoneNumberSid: PHONE_SID, voiceFallbackVerified: true });
 
-    // Strict two-step order: step 1 sets ONLY voiceFallbackUrl; step 2 sets voiceUrl AFTER fallback verification.
+    // Strict two-step order: step 1 sets ONLY voiceFallbackUrl (GET); step 2 sets voiceUrl AFTER fallback verification.
     expect(updateCalls).toHaveLength(2);
     expect(updateCalls[0].input).toEqual({
       accountId: 'acc-1',
       phoneNumberSid: PHONE_SID,
-      voiceFallbackUrl: TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL,
-      voiceFallbackMethod: 'POST',
+      voiceFallbackUrl: DYNAMIC_FORWARD_URL,
+      voiceFallbackMethod: 'GET',
     });
     expect(updateCalls[0].input.voiceUrl).toBeUndefined();
     expect(updateCalls[1].input.voiceUrl).toBe(LIVE_INBOUND_URL);
-    expect(updateCalls[1].input.voiceFallbackUrl).toBe(TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL);
+    expect(updateCalls[1].input.voiceFallbackUrl).toBe(DYNAMIC_FORWARD_URL);
+    expect(updateCalls[1].input.voiceFallbackMethod).toBe('GET');
 
-    // Restore mints a fresh caller (ignoring stale session caller) and restores both voiceUrl and voiceFallbackUrl.
-    const restored = await guard.restoreToForwardUrl({
+    // Restore mints a fresh caller (ignoring stale session caller) and restores stale/blank URLs to dynamic forward Twimlet (GET).
+    const restored = await guard.restoreNumberWebhook({
       accountId: 'acc-1',
       phoneNumberSid: PHONE_SID,
       caller: originalCaller,
@@ -141,10 +185,185 @@ describe('Epic F Story 2 & 8a — TwilioNumberWebhookGuard', () => {
     expect(updateCalls[2].input).toEqual({
       accountId: 'acc-1',
       phoneNumberSid: PHONE_SID,
-      voiceUrl: TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL,
+      voiceUrl: DYNAMIC_FORWARD_URL,
+      voiceMethod: 'GET',
+      voiceFallbackUrl: DYNAMIC_FORWARD_URL,
+      voiceFallbackMethod: 'GET',
+    });
+
+    // When a pre-existing non-tunnel voiceUrl was captured in Case A, restore preserves that non-tunnel voiceUrl verbatim!
+    const preExistingRestore = await guard.restoreNumberWebhook({
+      accountId: 'acc-1',
+      phoneNumberSid: PHONE_SID,
+      caller: originalCaller,
+      existingWebhook: {
+        nonTunnelVoiceUrl: 'https://pbx.example.test/voice',
+        nonTunnelVoiceMethod: 'POST',
+        nonTunnelVoiceFallbackMethod: 'POST',
+        hadStaleTunnelVoiceUrl: false,
+        hadStaleTunnelFallbackUrl: false,
+      },
+    });
+    expect(preExistingRestore).toEqual({ restored: true });
+    expect(updateCalls[3].input).toEqual({
+      accountId: 'acc-1',
+      phoneNumberSid: PHONE_SID,
+      voiceUrl: 'https://pbx.example.test/voice',
       voiceMethod: 'POST',
-      voiceFallbackUrl: TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL,
+      voiceFallbackUrl: DYNAMIC_FORWARD_URL,
+      voiceFallbackMethod: 'GET',
+    });
+  });
+
+  // Story: When voice_forward_to is blank (Case B), the webhook guard snapshots pre-existing non-tunnel webhooks, preserves them safely, clears stale tunnel URLs to "", and restores verbatim on stop/quit
+  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
+  // Catches: overwriting an existing business webhook when voice_forward_to is blank, leaving stale trycloudflare URLs armed on stop, or failing to temporarily backstop voiceFallbackUrl with pre-existing voiceUrl
+  it('Case B (voice_forward_to blank): preserves existing non-tunnel webhooks verbatim and clears stale tunnel URLs to empty string on restore', async () => {
+    // Subcase B1: Both non-tunnel voiceUrl and voiceFallbackUrl exist -> fallback preserved untouched, both restored verbatim.
+    const b1Updates: Array<Record<string, unknown>> = [];
+    const b1Api: TwilioNumberApiAdapter = {
+      listNumbers: vi.fn(async () => ({
+        incoming_phone_numbers: [{
+          sid: PHONE_SID,
+          account_sid: ACCOUNT_SID,
+          phone_number: BUSINESS_NUMBER,
+          voice_url: 'https://pbx.example.test/inbound',
+          voice_method: 'GET',
+          voice_fallback_url: 'https://pbx.example.test/fallback',
+          voice_fallback_method: 'POST',
+        }],
+      })),
+      updateNumber: vi.fn(async (input) => {
+        b1Updates.push({ ...input });
+        return {
+          sid: input.phoneNumberSid,
+          voice_url: input.voiceUrl ?? 'https://pbx.example.test/inbound',
+          voice_fallback_url: input.voiceFallbackUrl ?? 'https://pbx.example.test/fallback',
+        };
+      }),
+    };
+    const b1Guard = new TwilioNumberWebhookGuard({ twilioApi: b1Api });
+    const b1Resolved = await b1Guard.resolvePhoneNumberSid({ phoneNumberE164: BUSINESS_NUMBER, caller: {} });
+    expect(b1Resolved.existingWebhook).toEqual({
+      nonTunnelVoiceUrl: 'https://pbx.example.test/inbound',
+      nonTunnelVoiceMethod: 'GET',
+      nonTunnelVoiceFallbackUrl: 'https://pbx.example.test/fallback',
+      nonTunnelVoiceFallbackMethod: 'POST',
+      hadStaleTunnelVoiceUrl: false,
+      hadStaleTunnelFallbackUrl: false,
+    });
+
+    const b1Armed = await b1Guard.armVoiceWebhook({
+      phoneNumberSid: PHONE_SID,
+      liveInboundWebhookUrl: LIVE_INBOUND_URL,
+      caller: {},
+    });
+    expect(b1Armed).toEqual({ phoneNumberSid: PHONE_SID, voiceFallbackVerified: true });
+    expect(b1Updates).toHaveLength(1);
+    expect(b1Updates[0]).toEqual({
+      accountId: undefined,
+      phoneNumberSid: PHONE_SID,
+      voiceUrl: LIVE_INBOUND_URL,
+      voiceMethod: 'POST',
+    });
+
+    const b1Restored = await b1Guard.restoreNumberWebhook({ phoneNumberSid: PHONE_SID, caller: {} });
+    expect(b1Restored).toEqual({ restored: true });
+    expect(b1Updates[1]).toEqual({
+      accountId: undefined,
+      phoneNumberSid: PHONE_SID,
+      voiceUrl: 'https://pbx.example.test/inbound',
+      voiceMethod: 'GET',
+      voiceFallbackUrl: 'https://pbx.example.test/fallback',
       voiceFallbackMethod: 'POST',
+    });
+
+    // Subcase B2: Pre-existing non-tunnel voiceUrl with blank fallback -> temporarily verifies it as voiceFallbackUrl, then restores voiceUrl and clears fallback to "".
+    const b2Updates: Array<Record<string, unknown>> = [];
+    const b2Api: TwilioNumberApiAdapter = {
+      listNumbers: vi.fn(async () => ({
+        incoming_phone_numbers: [{
+          sid: PHONE_SID,
+          account_sid: ACCOUNT_SID,
+          phone_number: BUSINESS_NUMBER,
+          voice_url: 'https://pbx.example.test/only-voice',
+          voice_method: 'GET',
+          voice_fallback_url: '',
+        }],
+      })),
+      updateNumber: vi.fn(async (input) => {
+        b2Updates.push({ ...input });
+        return {
+          sid: input.phoneNumberSid,
+          voice_url: input.voiceUrl ?? '',
+          voice_fallback_url: input.voiceFallbackUrl ?? '',
+        };
+      }),
+    };
+    const b2Guard = new TwilioNumberWebhookGuard({ twilioApi: b2Api });
+    await b2Guard.resolvePhoneNumberSid({ phoneNumberE164: BUSINESS_NUMBER, caller: {} });
+    const b2Armed = await b2Guard.armVoiceWebhook({
+      phoneNumberSid: PHONE_SID,
+      liveInboundWebhookUrl: LIVE_INBOUND_URL,
+      caller: {},
+    });
+    expect(b2Armed).toEqual({ phoneNumberSid: PHONE_SID, voiceFallbackVerified: true });
+    expect(b2Updates).toHaveLength(2);
+    expect(b2Updates[0]).toMatchObject({
+      voiceFallbackUrl: 'https://pbx.example.test/only-voice',
+      voiceFallbackMethod: 'GET',
+    });
+    expect(b2Updates[1]).toMatchObject({ voiceUrl: LIVE_INBOUND_URL, voiceMethod: 'POST' });
+
+    const b2Restored = await b2Guard.restoreNumberWebhook({ phoneNumberSid: PHONE_SID, caller: {} });
+    expect(b2Restored).toEqual({ restored: true });
+    expect(b2Updates[2]).toMatchObject({
+      voiceUrl: 'https://pbx.example.test/only-voice',
+      voiceMethod: 'GET',
+      voiceFallbackUrl: '',
+      voiceFallbackMethod: 'POST',
+    });
+
+    // Subcase B3: Stale *.trycloudflare.com URLs with no voice_forward_to -> arms voiceUrl (voiceFallbackVerified: false) and clears stale tunnel URLs to "" on restore.
+    const b3Updates: Array<Record<string, unknown>> = [];
+    const b3Api: TwilioNumberApiAdapter = {
+      listNumbers: vi.fn(async () => ({
+        incoming_phone_numbers: [{
+          sid: PHONE_SID,
+          account_sid: ACCOUNT_SID,
+          phone_number: BUSINESS_NUMBER,
+          voice_url: 'https://old-tunnel.trycloudflare.com/twilio/voice/inbound/stale1',
+          voice_fallback_url: 'https://old-tunnel.trycloudflare.com/fallback',
+        }],
+      })),
+      updateNumber: vi.fn(async (input) => {
+        b3Updates.push({ ...input });
+        return {
+          sid: input.phoneNumberSid,
+          voice_url: input.voiceUrl ?? '',
+          voice_fallback_url: input.voiceFallbackUrl ?? '',
+        };
+      }),
+    };
+    const b3Guard = new TwilioNumberWebhookGuard({ twilioApi: b3Api });
+    const b3Resolved = await b3Guard.resolvePhoneNumberSid({ phoneNumberE164: BUSINESS_NUMBER, caller: {} });
+    expect(b3Resolved.existingWebhook.hadStaleTunnelVoiceUrl).toBe(true);
+    expect(b3Resolved.existingWebhook.hadStaleTunnelFallbackUrl).toBe(true);
+    expect(b3Resolved.existingWebhook.nonTunnelVoiceUrl).toBeUndefined();
+
+    const b3Armed = await b3Guard.armVoiceWebhook({
+      phoneNumberSid: PHONE_SID,
+      liveInboundWebhookUrl: LIVE_INBOUND_URL,
+      caller: {},
+    });
+    expect(b3Armed).toEqual({ phoneNumberSid: PHONE_SID, voiceFallbackVerified: false });
+    expect(b3Updates).toHaveLength(1);
+
+    const b3Restored = await b3Guard.restoreNumberWebhook({ phoneNumberSid: PHONE_SID, caller: {} });
+    expect(b3Restored).toEqual({ restored: true });
+    expect(b3Updates[1]).toMatchObject({
+      voiceUrl: '',
+      voiceFallbackUrl: '',
     });
   });
 
@@ -166,17 +385,25 @@ describe('Epic F Story 2 & 8a — TwilioNumberWebhookGuard', () => {
       updateNumber,
     };
 
-    // Rejects trycloudflare or http:// canonicalForwardUrl.
+    // Rejects trycloudflare, /twilio/voice/... webhook paths, or http:// canonicalForwardUrl.
     expect(() => new TwilioNumberWebhookGuard({
       twilioApi: api,
       canonicalForwardUrl: 'https://ephemeral.trycloudflare.com/forward',
     })).toThrow(/trycloudflare/);
     expect(() => new TwilioNumberWebhookGuard({
       twilioApi: api,
+      canonicalForwardUrl: 'https://example.test/twilio/voice/inbound/tok',
+    })).toThrow(/Twilio voice bridge webhook/);
+    expect(() => new TwilioNumberWebhookGuard({
+      twilioApi: api,
       canonicalForwardUrl: 'http://twimlets.com/forward',
     })).toThrow(/https:/);
 
-    const guard = new TwilioNumberWebhookGuard({ twilioApi: api, restoreTimeoutMs: 40 });
+    const guard = new TwilioNumberWebhookGuard({
+      twilioApi: api,
+      forwardToE164: FORWARD_TO_NUMBER,
+      restoreTimeoutMs: 40,
+    });
 
     // Refuses ambiguous duplicate phone number records.
     await expect(guard.resolvePhoneNumberSid({ phoneNumberE164: BUSINESS_NUMBER, caller: {} })).rejects.toThrow(/Multiple/);
@@ -196,6 +423,7 @@ describe('Epic F Story 2 & 8a — TwilioNumberWebhookGuard', () => {
     };
     const timeoutGuard = new TwilioNumberWebhookGuard({
       twilioApi: hangingApi,
+      forwardToE164: FORWARD_TO_NUMBER,
       restoreTimeoutMs: 30,
     });
     const timedOutResult = await timeoutGuard.restoreToForwardUrl({
@@ -216,13 +444,13 @@ describe('Epic F Story 2 & 8a — TwilioNumberWebhookGuard', () => {
       updateNumber: vi.fn(async () => {
         callCount += 1;
         if (callCount === 1) {
-          return { sid: PHONE_SID, voice_fallback_url: TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL };
+          return { sid: PHONE_SID, voice_fallback_url: DYNAMIC_FORWARD_URL };
         }
         throw new Error(`Twilio 400 rejected VoiceUrl=${ encodeURIComponent(LIVE_INBOUND_URL) }`);
       }),
     };
 
-    const guard = new TwilioNumberWebhookGuard({ twilioApi: api });
+    const guard = new TwilioNumberWebhookGuard({ twilioApi: api, forwardToE164: FORWARD_TO_NUMBER });
     let caughtMessage = '';
     try {
       await guard.armVoiceWebhook({
@@ -255,13 +483,13 @@ describe('Epic F Story 2 — TwilioClient & manifests voiceFallbackUrl support',
       activeAccountId: 'twilio-acc-1',
       accounts: [{
         accountId: 'twilio-acc-1',
-        displayName: 'Praxeic',
+        displayName: 'Acme',
         credentialRequired: true,
         active: true,
         revision: 1,
         properties: {
           account_sid: ACCOUNT_SID,
-          friendly_name: 'Praxeic',
+          friendly_name: 'Acme',
           default_from: BUSINESS_NUMBER,
           region: 'us1',
           has_api_key: 'true',
@@ -277,8 +505,8 @@ describe('Epic F Story 2 — TwilioClient & manifests voiceFallbackUrl support',
         headers: { 'content-type': 'application/json' },
         body: {
           sid: PHONE_SID,
-          voice_fallback_url: TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL,
-          voice_fallback_method: 'POST',
+          voice_fallback_url: DYNAMIC_FORWARD_URL,
+          voice_fallback_method: 'GET',
         },
       };
     });
@@ -311,20 +539,20 @@ describe('Epic F Story 2 — TwilioClient & manifests voiceFallbackUrl support',
     await client.named('update_number', {
       accountId: 'twilio-acc-1',
       phoneNumberSid: PHONE_SID,
-      voiceFallbackUrl: TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL,
-      voiceFallbackMethod: 'post',
+      voiceFallbackUrl: DYNAMIC_FORWARD_URL,
+      voiceFallbackMethod: 'get',
     }, caller);
 
     expect(executedRequests).toHaveLength(1);
     const body = executedRequests[0].body as Record<string, string> | string | undefined;
     if (typeof body === 'string') {
       const sentParams = new URLSearchParams(body);
-      expect(sentParams.get('VoiceFallbackUrl')).toBe(TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL);
-      expect(sentParams.get('VoiceFallbackMethod')).toBe('POST');
+      expect(sentParams.get('VoiceFallbackUrl')).toBe(DYNAMIC_FORWARD_URL);
+      expect(sentParams.get('VoiceFallbackMethod')).toBe('GET');
     } else {
       expect(body).toEqual(expect.objectContaining({
-        VoiceFallbackUrl: TwilioNumberWebhookGuard.CANONICAL_FORWARD_TWIMLET_URL,
-        VoiceFallbackMethod: 'POST',
+        VoiceFallbackUrl: DYNAMIC_FORWARD_URL,
+        VoiceFallbackMethod: 'GET',
       }));
     }
 

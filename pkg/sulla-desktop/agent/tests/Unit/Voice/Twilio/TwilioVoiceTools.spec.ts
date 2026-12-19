@@ -33,8 +33,8 @@ import { VaultBrokerError } from '@pkg/vault-broker';
 const ACCOUNT_SID = 'AC11111111111111111111111111111111';
 const CALL_SID = 'CA11111111111111111111111111111111';
 const FAKE_KEY_SID = `SK${ 'ab'.repeat(16) }`;
-const BUSINESS_NUMBER = '+12084284430';
-const ALLOWED_CALLER = '+12063564014';
+const BUSINESS_NUMBER = '+15550100200';
+const ALLOWED_CALLER = '+15550100100';
 
 function makeValidExecutionContext(overrides: Partial<ToolExecutionContext> = {}): ToolExecutionContext {
   const nowSec = Math.floor(Date.now() / 1_000);
@@ -69,10 +69,12 @@ function makeFakeBridgePort(overrides: Partial<TwilioVoiceBridgePort> = {}): {
   const defaultStatus: TwilioVoiceBridgePortStatus = {
     running: true,
     state: 'running',
-    accountId: 'praxeic',
+    accountId: 'acme',
     accountSid: ACCOUNT_SID,
     phoneNumberE164: BUSINESS_NUMBER,
+    allowedCallersE164: [ALLOWED_CALLER],
     allowedCallerE164: ALLOWED_CALLER,
+    forwardToE164: ALLOWED_CALLER,
     boundThreadId: 'thread-from-caller',
     publicHost: 'synthetic-tunnel.trycloudflare.com',
     voiceFallbackVerified: true,
@@ -185,6 +187,9 @@ describe('Epic F Story F — Voice tool manifests, 60s deadlines, and decoupled 
       deadlineMs: TWILIO_EXTENDED_DEADLINE_MS,
     });
 
+    expect(byName.get('twilio_start_voice_bridge')?.schemaDef).not.toHaveProperty('allowedCallerE164');
+    expect(byName.get('twilio_start_voice_bridge')?.schemaDef).not.toHaveProperty('forwardToE164');
+
     const makeCall = byName.get('twilio_make_call')!;
     expect(makeCall.schemaDef.mode).toMatchObject({
       type: 'enum',
@@ -235,9 +240,9 @@ describe('Epic F Story 3 & 7b — TwilioVoiceToolHandler routing, validation, an
     expect(handler.handlesAction('list_calls', {})).toBe(false);
 
     // start_voice_bridge inherits thread_id from caller execution when omitted.
-    await handler.execute('twilio_start_voice_bridge', { accountId: 'praxeic', accountSid: ACCOUNT_SID }, caller);
+    await handler.execute('twilio_start_voice_bridge', { accountId: 'acme', accountSid: ACCOUNT_SID }, caller);
     expect(startCalls[0].options).toMatchObject({
-      accountId: 'praxeic',
+      accountId: 'acme',
       accountSid: ACCOUNT_SID,
       threadId: 'thread-auto-99',
     });
@@ -283,6 +288,50 @@ describe('Epic F Story 3 & 7b — TwilioVoiceToolHandler routing, validation, an
       .rejects.toMatchObject({ status: 400 });
     await expect(handler.execute('make_call', { mode: 'one_way', to: ALLOWED_CALLER }, caller))
       .rejects.toMatchObject({ status: 400 });
+    await expect(handler.execute('start_voice_call', { to: '5550100100' }, caller))
+      .rejects.toMatchObject({ status: 400 });
+  });
+
+  // Story: Agents cannot override owner-only Vault voice_allowed_callers or voice_forward_to settings through CLI tool arguments
+  // Asked: 2026-12-18 · Source: Epic F Option B Vault-driven voice policy
+  // Catches: an agent widening caller allow-list or hijacking forwarding destination via start_voice_bridge, start_voice_call, or interactive make_call arguments
+  it('rejects all forbidden voice policy override fields with HTTP 403 across start_voice_bridge, start_voice_call, and interactive make_call without echoing phone numbers', async () => {
+    const { port, startCalls, callStartCalls } = makeFakeBridgePort();
+    const handler = new TwilioVoiceToolHandler(() => port);
+    const caller: TwilioCaller = { execution: makeValidExecutionContext() };
+
+    const forbiddenPayloads: Array<Record<string, unknown>> = [
+      { allowedCallerE164: '+15550100199' },
+      { allowedCallersE164: ['+15550100199'] },
+      { allowedCallers: ['+15550100199'] },
+      { voiceAllowedCallers: '+15550100199' },
+      { voice_allowed_callers: '+15550100199' },
+      { forwardToE164: '+15550100199' },
+      { voiceForwardTo: '+15550100199' },
+      { voice_forward_to: '+15550100199' },
+    ];
+
+    for (const override of forbiddenPayloads) {
+      for (const [action, base] of [
+        ['start_voice_bridge', {}],
+        ['start_voice_call', { to: ALLOWED_CALLER }],
+        ['make_call', { mode: 'interactive', to: ALLOWED_CALLER }],
+      ] as const) {
+        let caught: TwilioError | undefined;
+        try {
+          await handler.execute(action, { ...base, ...override }, caller);
+        } catch (err) {
+          caught = err as TwilioError;
+        }
+        expect(caught, `${ action } with ${ Object.keys(override).join(',') }`).toBeInstanceOf(TwilioError);
+        expect(caught?.status).toBe(403);
+        expect(caught?.message).not.toContain('+15550100199');
+        expect(caught?.message).not.toContain(ALLOWED_CALLER);
+      }
+    }
+
+    expect(startCalls).toHaveLength(0);
+    expect(callStartCalls).toHaveLength(0);
   });
 
   // Story: CLI voice tool outputs and mapped errors strip sensitive keys and redact webhook/stream/outbound tokens, Authorization headers, and API key SIDs
