@@ -38,7 +38,14 @@ interface StoredFileRecord {
   currentVersionId: string;
   versions:         Map<string, StoredFileVersion>;
   deletedAt:        string | null;
+  disposalStatus:   'none' | 'pending' | 'approved';
   trashRevision:    string;
+}
+
+export interface RecordedFilesRequest {
+  method:   string;
+  pathname: string;
+  endpoint: string;
 }
 
 /**
@@ -50,6 +57,7 @@ export class FakeSullaFilesServer implements SullaFilesInstallClientPort {
   authorityId = 'auth-user-1';
   readonly collectionId = 'col-primary';
   readonly folders = new Set<string>();
+  readonly requestLog: RecordedFilesRequest[] = [];
   private readonly filesById = new Map<string, StoredFileRecord>();
   private nextId = 1;
   private nextVersion = 1;
@@ -84,6 +92,7 @@ export class FakeSullaFilesServer implements SullaFilesInstallClientPort {
       currentVersionId: versionId,
       versions:         new Map([[versionId, { versionId, content: buf, mime }]]),
       deletedAt:        null,
+      disposalStatus:   'none',
       trashRevision:    `rev-${ this.nextVersion++ }`,
     };
     this.filesById.set(fileId, record);
@@ -126,6 +135,7 @@ export class FakeSullaFilesServer implements SullaFilesInstallClientPort {
     const method = (init.method ?? 'GET').toUpperCase();
     const url = new URL(`http://sulla-files.local${ endpoint }`);
     const pathname = url.pathname;
+    this.requestLog.push({ method, pathname, endpoint });
 
     // GET /v1/files?collectionId=...&path=...&trash=false
     if (method === 'GET' && pathname === '/v1/files') {
@@ -173,6 +183,54 @@ export class FakeSullaFilesServer implements SullaFilesInstallClientPort {
         return this.jsonResponse({ error: 'Folder not found' }, 404);
       }
       return this.jsonResponse({ deleted: true }, 200);
+    }
+
+    // PUT /v1/files/import?collectionId=...&path=... (create-if-absent atomic upload, DR-4 / DR-10)
+    if (method === 'PUT' && pathname === '/v1/files/import') {
+      const fullPath = url.searchParams.get('path') ?? '';
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      const mime = headers['content-type'] ?? headers['Content-Type'] ?? 'application/octet-stream';
+      const bodyBuf = Buffer.isBuffer(init.body)
+        ? Buffer.from(init.body)
+        : init.body instanceof Uint8Array
+          ? Buffer.from(init.body)
+          : Buffer.from(String(init.body ?? ''), 'utf8');
+
+      if (this.failUploadOnPath.has(fullPath)) {
+        return this.jsonResponse({ error: `Injected upload failure for ${ fullPath }` }, 500);
+      }
+
+      // Simulate concurrent creation race before this atomic create lands.
+      const racedBytes = this.raceOnCreate.get(fullPath);
+      if (racedBytes) {
+        this.raceOnCreate.delete(fullPath);
+        const raced = this.seedFile(fullPath, racedBytes, mime);
+        return this.jsonResponse({
+          error:            'File already exists (concurrent 409 race)',
+          id:               raced.fileId,
+          currentVersionId: raced.versionId,
+        }, 409);
+      }
+
+      const existing = this.findActiveByPath(fullPath);
+      if (existing) {
+        return this.jsonResponse({
+          error:            'File already exists',
+          id:               existing.id,
+          currentVersionId: existing.currentVersionId,
+        }, 409);
+      }
+
+      const trashed = this.findTrashedByPath(fullPath);
+      if (trashed) {
+        return this.jsonResponse({
+          error: 'Trashed file still exists at target path; purge before recreating',
+          id:    trashed.id,
+        }, 409);
+      }
+
+      const created = this.seedFile(fullPath, bodyBuf, mime);
+      return this.jsonResponse({ id: created.fileId, current_version_id: created.versionId }, 201);
     }
 
     // PUT /v1/files/upload?collectionId=...&path=...&baseVersionId=...
@@ -252,12 +310,26 @@ export class FakeSullaFilesServer implements SullaFilesInstallClientPort {
       return this.jsonResponse({ id: rec.id, current_version_id: rec.currentVersionId }, 200);
     }
 
+    // POST /v1/files/:id/disposal-review (approve disposal before trash purge, DR-3 / DR-10)
+    const disposalMatch = pathname.match(/^\/v1\/files\/([^/]+)\/disposal-review$/);
+    if (method === 'POST' && disposalMatch) {
+      const rec = this.filesById.get(decodeURIComponent(disposalMatch[1]));
+      if (!rec) return this.jsonResponse({ error: 'Not found' }, 404);
+      const body = JSON.parse(String(init.body ?? '{}')) as { decision?: string };
+      if (body.decision !== 'approve') {
+        return this.jsonResponse({ error: `Unsupported disposal decision "${ String(body.decision ?? '') }"` }, 400);
+      }
+      rec.disposalStatus = 'approved';
+      return this.jsonResponse({ id: rec.id, disposal_status: 'approved' }, 200);
+    }
+
     // DELETE /v1/files/:id (soft delete -> Trash)
     const delMatch = pathname.match(/^\/v1\/files\/([^/]+)$/);
     if (method === 'DELETE' && delMatch) {
       const rec = this.filesById.get(decodeURIComponent(delMatch[1]));
       if (!rec || rec.deletedAt !== null) return this.jsonResponse({ error: 'Not found' }, 404);
       rec.deletedAt = new Date().toISOString();
+      rec.disposalStatus = 'pending';
       rec.trashRevision = `rev-${ this.nextVersion++ }`;
       return this.jsonResponse({ deleted: true }, 200);
     }
@@ -276,11 +348,16 @@ export class FakeSullaFilesServer implements SullaFilesInstallClientPort {
       return this.jsonResponse(trashed, 200);
     }
 
-    // DELETE /v1/trash/:id/purge
+    // DELETE /v1/trash/:id/purge (requires prior disposal-review approval, DR-3 / DR-10)
     const purgeMatch = pathname.match(/^\/v1\/trash\/([^/]+)\/purge$/);
     if (method === 'DELETE' && purgeMatch) {
       const id = decodeURIComponent(purgeMatch[1]);
-      if (!this.filesById.delete(id)) return this.jsonResponse({ error: 'Not found' }, 404);
+      const rec = this.filesById.get(id);
+      if (!rec || rec.deletedAt === null) return this.jsonResponse({ error: 'Not found' }, 404);
+      if (rec.disposalStatus !== 'approved') {
+        return this.jsonResponse({ error: 'Disposal review must be approved before purging from Trash' }, 409);
+      }
+      this.filesById.delete(id);
       return this.jsonResponse({ purged: true }, 200);
     }
 
@@ -291,6 +368,7 @@ export class FakeSullaFilesServer implements SullaFilesInstallClientPort {
       const rec = this.filesById.get(id);
       if (!rec || rec.deletedAt === null) return this.jsonResponse({ error: 'Not found' }, 404);
       rec.deletedAt = null;
+      rec.disposalStatus = 'none';
       return this.jsonResponse({ restored: true }, 200);
     }
 
@@ -300,6 +378,13 @@ export class FakeSullaFilesServer implements SullaFilesInstallClientPort {
   private findActiveByPath(fullPath: string): StoredFileRecord | undefined {
     for (const rec of this.filesById.values()) {
       if (rec.deletedAt === null && rec.path === fullPath) return rec;
+    }
+    return undefined;
+  }
+
+  private findTrashedByPath(fullPath: string): StoredFileRecord | undefined {
+    for (const rec of this.filesById.values()) {
+      if (rec.deletedAt !== null && rec.path === fullPath) return rec;
     }
     return undefined;
   }
@@ -610,9 +695,10 @@ export async function buildSignedStandaloneBundle(params: {
   for (const [relPath, text] of Object.entries(params.files).sort(([a], [b]) => a.localeCompare(b))) {
     const buf = Buffer.from(text, 'utf8');
     totalBytes += buf.byteLength;
-    zipEntries[`${ params.slug }/${ relPath }`] = buf;
+    const prefixedPath = `${ params.slug }/${ relPath }`;
+    zipEntries[prefixedPath] = buf;
     bundleFiles.push({
-      path:   relPath,
+      path:   prefixedPath,
       size:   buf.byteLength,
       sha256: createHash('sha256').update(buf).digest('hex'),
       ...(seedSet.has(relPath) ? { seedOnly: true } : {}),
