@@ -25,30 +25,19 @@
       <button type="button" aria-label="Dismiss notice" @click.stop="clearNotice">×</button>
     </div>
   </template>
-  <div v-else-if="waiting" class="document-state-shell" role="status" aria-live="polite">
-    <div class="document-state-card">
-      <div class="document-progress-track" aria-hidden="true">
-        <div class="document-progress-bar" />
-      </div>
-      <p class="document-state-message">
-        {{ waiting === 'connecting' ? 'Starting Sulla Files…' : 'Loading document…' }}
-      </p>
-      <button
-        v-if="waiting === 'connecting'"
-        type="button"
-        class="document-refresh"
-        @click="refresh"
-      >
-        Refresh
-      </button>
-    </div>
-  </div>
-  <div v-else class="document-state-shell">
-    <div class="document-state-card" role="alert">
-      <p class="document-state-message">{{ loadError || 'This file is no longer available' }}</p>
-      <button type="button" class="document-refresh" @click="refresh">Refresh</button>
-    </div>
-  </div>
+  <DocumentLoadingState
+    v-else-if="waiting"
+    :message="waiting === 'connecting' ? 'Starting Sulla Files…' : 'Loading document…'"
+    :show-refresh="waiting === 'connecting'"
+    @refresh="refresh"
+  />
+  <DocumentLoadingState
+    v-else
+    variant="error"
+    :message="loadError || 'This file is no longer available'"
+    show-refresh
+    @refresh="refresh"
+  />
 </template>
 
 <script setup lang="ts">
@@ -60,6 +49,7 @@ import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { DesktopFilesDataSource } from './files/DesktopFilesDataSource';
 import { DocumentTabLoader } from './files/DocumentTabLoader';
 import DocumentEditorShell from './files/editor/DocumentEditorShell.vue';
+import DocumentLoadingState from './files/editor/DocumentLoadingState.vue';
 import { HtmlNavigation, type HtmlNavigationSnapshot } from './files/editor/htmlNavigation';
 import type { FilesItem } from './files/types';
 
@@ -324,84 +314,6 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.document-state-shell {
-  display: grid;
-  place-items: center;
-  height: 100%;
-  padding: 24px;
-  box-sizing: border-box;
-  background: var(--bg-page, var(--surface-1));
-  color: var(--text-primary, var(--text));
-  font: 14px/1.5 var(--font-body);
-}
-
-.document-state-card {
-  display: grid;
-  justify-items: center;
-  gap: 14px;
-  width: min(360px, 100%);
-  padding: 24px 28px;
-  border: 1px solid var(--border-default, var(--border));
-  border-radius: 12px;
-  background: var(--bg-surface, var(--surface-2));
-  text-align: center;
-}
-
-.document-progress-track {
-  position: relative;
-  width: 100%;
-  height: 4px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--border-default, var(--border)) 55%, transparent);
-}
-
-.document-progress-bar {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 42%;
-  border-radius: 999px;
-  background: var(--accent, var(--accent-primary));
-  animation: document-progress-slide 1.4s ease-in-out infinite;
-}
-
-@keyframes document-progress-slide {
-  0% {
-    transform: translateX(-110%);
-  }
-  100% {
-    transform: translateX(250%);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .document-progress-bar {
-    width: 100%;
-    opacity: 0.45;
-    animation: none;
-  }
-}
-
-.document-state-message {
-  margin: 0;
-  color: var(--text-muted, var(--text-secondary));
-  font-size: 14px;
-}
-
-.document-refresh {
-  padding: 6px 14px;
-  border: 1px solid var(--border-default, var(--border));
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text-primary, var(--text));
-  font: inherit;
-  cursor: pointer;
-}
-
-.document-refresh:hover {
-  background: var(--bg-hover, var(--bg-surface-hover, transparent));
-}
-
 .document-notice {
   position: fixed;
   z-index: 20;
