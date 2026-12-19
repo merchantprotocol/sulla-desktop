@@ -896,8 +896,12 @@ export class ChatCompletionsServer {
       isTrustedUser:      'untrusted',
     });
 
+    const hadDirectApiTurn = Object.prototype.hasOwnProperty.call(state.metadata, 'directApiTurn');
+    const previousDirectApiTurn = state.metadata.directApiTurn;
+
     try {
       state.metadata.wsChannel = agentId;
+      state.metadata.directApiTurn = true;
       (state.metadata as any).desktopChatVisible = false;
 
       // Append new user messages
@@ -937,6 +941,8 @@ export class ChatCompletionsServer {
       console.error('[ChatCompletionsAPI] Error processing user input:', err);
       return `Error: ${ err.message || String(err) }`;
     } finally {
+      if (hadDirectApiTurn) state.metadata.directApiTurn = previousDirectApiTurn;
+      else delete state.metadata.directApiTurn;
       // Park the graph so it won't re-enter on its own
       state.metadata.waitingForUser = true;
       state.metadata.cycleComplete = true;

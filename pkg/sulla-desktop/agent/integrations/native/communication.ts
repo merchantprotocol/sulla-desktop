@@ -429,20 +429,9 @@ export const nativeSlackIntegration: Record<string, Integration> = {
         },
       },
       {
-        key:         'voice_allowed_callers',
-        title:       'Allowed Voice Callers',
-        hint:        'Only these E.164 phone numbers are authorized for live two-way voice calls with Sulla (comma-separated, up to 25; owner-only Vault config that agents cannot widen or override). Leave blank to disallow live voice callers.',
-        type:        'text',
-        required:    false,
-        placeholder: '+15550100100,+15550100101',
-        validation:  {
-          pattern: '^\\s*\\+[1-9][0-9]{6,14}(?:\\s*,\\s*\\+[1-9][0-9]{6,14})*\\s*$',
-        },
-      },
-      {
         key:         'voice_forward_to',
         title:       'Voice Fallback Forward Number',
-        hint:        'Optional E.164 fallback forwarding phone number. Non-allowed inbound callers forward here and Twilio voiceFallbackUrl uses it as a safety net (leave blank to preserve the Twilio number\'s existing webhook).',
+        hint:        'Optional E.164 fallback forwarding phone number used when the live voice bridge is stopped or unavailable (restore target and Twilio voiceFallbackUrl safety net). Leave blank to preserve the Twilio number\'s existing webhook.',
         type:        'text',
         required:    false,
         placeholder: '+15550100100',

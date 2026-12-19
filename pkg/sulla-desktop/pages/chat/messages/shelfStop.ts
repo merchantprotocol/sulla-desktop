@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { AgentActionResult, AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
+import { isNativeSubagentRow, type AgentActionResult, type AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 export const SHELF_PAUSE_MESSAGE = 'This thread is being shelved. Push all work in progress to its branch, start no new merges, deploys or migrations, report your exact state with return_result, then stop.';
 const LIVE: readonly AgentStateRow['state'][] = ['queued', 'working', 'parked', 'quiet', 'blocked'];
@@ -24,7 +24,8 @@ export interface ShelfStopResult {
   stopped:  string[];
 }
 
-function isLive(row: AgentStateRow): boolean { return LIVE.includes(row.state) }
+// Native sub-agent rows cannot be stopped or messaged; they settle when their parent provider turn ends.
+function isLive(row: AgentStateRow): boolean { return LIVE.includes(row.state) && !isNativeSubagentRow(row) }
 
 /**
  * Ask every live agent to save and report, wait up to `timeoutMs` for them to

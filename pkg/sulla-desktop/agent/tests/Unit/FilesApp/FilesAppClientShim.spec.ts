@@ -385,10 +385,10 @@ describe('FilesAppClientShim', () => {
     sandbox.sullaApp.onRevoked((ev: unknown) => revokedEvents.push(ev));
     const pendingNav = sandbox.sullaApp.navigate('checkin.html');
 
-    port.deliver({ event: 'session-revoked', payload: { sessionId: 's1', reason: 'revoked' } });
+    port.deliver({ event: 'session-revoked', payload: { sessionId: 's1', reason: 'authority-changed' } });
 
     expect(port.closed).toBe(true);
-    expect(revokedEvents).toEqual([{ sessionId: 's1', reason: 'revoked' }]);
+    expect(revokedEvents).toEqual([{ sessionId: 's1', reason: 'authority-changed' }]);
     await expect(pendingNav).rejects.toMatchObject({ code: 'SESSION_EXPIRED' });
     await expect(sandbox.sullaApp.files.list()).rejects.toMatchObject({ code: 'SESSION_EXPIRED' });
   });

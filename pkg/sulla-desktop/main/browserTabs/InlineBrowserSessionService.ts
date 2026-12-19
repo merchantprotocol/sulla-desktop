@@ -11,14 +11,13 @@ import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { GuestBridge } from './GuestBridge';
 import { InlineBrowserOwnerWindowResolver } from './InlineBrowserOwnerWindowResolver';
 import type { TabCaller } from './TabCaller';
-import { tabRegistry } from './TabRegistry';
 import { decisionService } from '@pkg/agent/services/DecisionService';
 import type { DecisionService } from '@pkg/agent/services/DecisionService';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { InlineBrowserSessionSnapshot, InlineBrowserStatus } from '@pkg/shared/inlineBrowser';
 import type { InlineBrowserHumanInputSink, InlineBrowserViewSource } from './InlineBrowserPorts';
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
-import { getWindow } from '@pkg/window';
+import { getWindow, openUrlInApp } from '@pkg/window';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 export const HUMAN_CLOSED_BROWSER_MESSAGE = 'The human closed the browser card.';
@@ -67,6 +66,8 @@ class AgentJobInlineBrowserLifecycle implements InlineBrowserJobLifecyclePort {
   }
 }
 
+export type InlineBrowserTabOpener = (url: string, ownerWindow: BrowserWindow | null) => void;
+
 interface SessionState extends InlineBrowserSessionRecord {
   ownerKey: string;
   assetKey: string;
@@ -75,7 +76,6 @@ interface SessionState extends InlineBrowserSessionRecord {
   ownerWindowRef: BrowserWindow | null;
   closedMessageDelivered?: boolean;
   failedUrl?: string;
-  openInTabId?: string;
   needsYouDecisionId?: string;
 }
 
@@ -121,6 +121,7 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     private readonly now: () => number = Date.now,
     private readonly createId: () => string = randomUUID,
     lifecycle: InlineBrowserJobLifecyclePort = new AgentJobInlineBrowserLifecycle(),
+    private readonly openUrlTab: InlineBrowserTabOpener = (url, ownerWindow) => openUrlInApp(url, { ownerWindow }),
   ) {
     this.stopDecisionListener = decisions.subscribe?.(decision => this.onDecisionChanged(decision)) ?? (() => undefined);
     this.stopJobListener = lifecycle.subscribe(job => this.closeFinishedJobSessions(job));
@@ -380,18 +381,12 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
   async openInTab(sessionId: string): Promise<{ tabId: string } | null> {
     const record = this.sessions.get(sessionId);
     if (!record || record.snapshot.status === 'closed') return null;
-    if (record.openInTabId && tabRegistry.get(record.openInTabId)) return { tabId: record.openInTabId };
     const tabId = `inline_tab_${ this.createId() }`;
     const ownerWindow = this.views.ownerWindow(sessionId);
-    tabRegistry.open({
-      assetId: tabId,
-      url: record.snapshot.url,
-      title: record.snapshot.title,
-      origin: 'user',
-      ownerWindow: ownerWindow ?? undefined,
-      active: false,
-    });
-    record.openInTabId = tabId;
+    // Route through the shell window's normal user-tab command so the renderer tab
+    // strip actually creates and activates a real browser tab (TabRegistry only
+    // mirrors origin:'agent' tabs into the tab strip).
+    this.openUrlTab(record.snapshot.url, ownerWindow);
     record.snapshot.placement = 'tab';
     this.publish(record);
     return { tabId };

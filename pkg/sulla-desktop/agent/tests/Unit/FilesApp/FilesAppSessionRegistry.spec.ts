@@ -2,17 +2,13 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
-  FilesAppGrantStore,
   FilesAppManifestParser,
   FilesAppPathPolicy,
   FilesAppRateLimiter,
+  FilesAppScopeIdResolver,
   FilesAppSessionRegistry,
   type FilesAppCreateSessionInput,
 } from '@pkg/main/filesApp';
@@ -50,7 +46,7 @@ function makeSessionInput(overrides: Partial<FilesAppCreateSessionInput> = {}): 
   return {
     ownerWebContentsId: 101,
     authorityId:        'acct_alpha',
-    grantId:            'grant_goal_journal',
+    scopeId:            'scope_goal_journal',
     collectionId:       'col_home',
     rootFolder:         'Projects/goal-journal',
     manifestSha256:     'a'.repeat(64),
@@ -149,9 +145,9 @@ describe('FilesAppSessionRegistry', () => {
     expect(registry.getByPreviewToken('tok_cap_atomic_replace')).toBe(atomicReplacement);
   });
 
-  // Story: Revoking a grant, closing a tab/window, switching accounts, or locking the vault tears down matching sessions and runs every cleanup hook safely
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md (Epic A instant revocation & cleanup)
-  // Catches: orphaned file watchers or live bridge sessions surviving grant revocation, tab unmount, account switch, or a throwing cleanup hook
+  // Story: Closing a tab/window, switching accounts, or shutting down tears down matching sessions and runs every cleanup hook safely
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md (S1, S4)
+  // Catches: orphaned file watchers or live bridge sessions surviving tab unmount, account switch, shutdown, or a throwing cleanup hook
   it('runs all cleanup hooks safely on close and scoped revocations even when a hook throws or re-enters', () => {
     const registry = new FilesAppSessionRegistry();
 
@@ -196,29 +192,27 @@ describe('FilesAppSessionRegistry', () => {
       // Re-entrant close must be a safe no-op because session is already removed before cleanups execute.
       expect(registry.close(s1.sessionId)).toBeNull();
     })).toBe(true);
-    expect(registry.addCleanup(s3.sessionId, () => events.push('s3-cleaned'))).toBe(true);
     expect(registry.addCleanup(s2.sessionId, () => events.push('s2-cleaned'))).toBe(true);
+    expect(registry.addCleanup(s3.sessionId, () => events.push('s3-cleaned'))).toBe(true);
     expect(registry.addCleanup(s4.sessionId, () => events.push('s4-cleaned'))).toBe(true);
 
-    // Revoking grant for (acct_a, col_1, Projects/goal-journal) tears down s1 and s3 only.
-    const byGrant = registry.revokeByGrant('acct_a', 'col_1', 'Projects/goal-journal');
-    expect(byGrant.map((r) => r.sessionId).sort()).toEqual([s1.sessionId, s3.sessionId].sort());
-    expect(events).toEqual(['s1-throws', 's1-reentrant', 's3-cleaned']);
-    expect(registry.getOwned(s1.sessionId, 10)).toBeNull();
-    expect(registry.getOwned(s3.sessionId, 20)).toBeNull();
-    expect(registry.getOwned(s2.sessionId, 10)).toBe(s2);
+    // Closing window 10 tears down s1 and s2 only, running every hook even after s1's first hook throws.
+    const byWc = registry.revokeByWebContents(10);
+    expect(byWc.map((r) => r.sessionId).sort()).toEqual([s1.sessionId, s2.sessionId].sort());
+    expect(events).toEqual(['s1-throws', 's1-reentrant', 's2-cleaned']);
+    expect(registry.listByWebContents(10)).toEqual([]);
+    expect(registry.getOwned(s3.sessionId, 20)).toBe(s3);
     expect(registry.getOwned(s4.sessionId, 30)).toBe(s4);
 
-    // Closing window 10 tears down s2 only.
-    const byWc = registry.revokeByWebContents(10);
-    expect(byWc.map((r) => r.sessionId)).toEqual([s2.sessionId]);
-    expect(events).toContain('s2-cleaned');
-    expect(registry.listByWebContents(10)).toEqual([]);
+    // Switching/locking authority acct_a tears down s3 only.
+    const byAuthA = registry.revokeByAuthority('acct_a');
+    expect(byAuthA.map((r) => r.sessionId)).toEqual([s3.sessionId]);
+    expect(events).toContain('s3-cleaned');
     expect(registry.getOwned(s4.sessionId, 30)).toBe(s4);
 
     // Switching/locking authority acct_b tears down s4.
-    const byAuth = registry.revokeByAuthority('acct_b');
-    expect(byAuth.map((r) => r.sessionId)).toEqual([s4.sessionId]);
+    const byAuthB = registry.revokeByAuthority('acct_b');
+    expect(byAuthB.map((r) => r.sessionId)).toEqual([s4.sessionId]);
     expect(events).toContain('s4-cleaned');
     expect(registry.listAll()).toEqual([]);
 
@@ -231,25 +225,15 @@ describe('FilesAppSessionRegistry', () => {
     expect(hook).toHaveBeenCalledTimes(1);
   });
 
-  describe('Story 1 core modules end-to-end trust, multi-page, and revocation lifecycle', () => {
-    let tempDir: string;
-
-    beforeEach(() => {
-      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-files-app-e2e-core-'));
-    });
-
-    afterEach(() => {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    });
-
-    // Story: Goal Journal Morning Report and Check-In Funnel share one grant and folder storage, and revoking the grant immediately invalidates trust, active sessions, and in-flight locks
-    // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md (Outcomes #1-#4 & Epic A)
-    // Catches: contract drift between manifest parsing, path confinement, persistent grants, rate limiting, and session teardown
-    it('coordinates manifest parsing, shared multi-page trust, path confinement, rate limiting, and instant revocation', () => {
-      let nowMs = 1_765_200_000_000;
+  describe('Core modules end-to-end scope, multi-page, and teardown lifecycle', () => {
+    // Story: Goal Journal Morning Report and Check-In Funnel share one deterministic scopeId and folder storage without any grant store, and authority teardown cleanly invalidates sessions and locks
+    // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md (S1, S3)
+    // Catches: contract drift between manifest parsing, path confinement, deterministic scope resolution, rate limiting, and session teardown
+    it('coordinates manifest parsing, shared multi-page scopeId, path confinement, rate limiting, and authority teardown', () => {
+      const nowMs = 1_765_200_000_000;
       const pathPolicy = new FilesAppPathPolicy();
       const parser = new FilesAppManifestParser(pathPolicy);
-      const grantStore = new FilesAppGrantStore(path.join(tempDir, 'grants.json'), () => nowMs, pathPolicy);
+      const scopeIdResolver = new FilesAppScopeIdResolver(pathPolicy);
       const rateLimiter = new FilesAppRateLimiter(() => nowMs);
       const sessions = new FilesAppSessionRegistry(() => nowMs);
 
@@ -274,19 +258,11 @@ describe('FilesAppSessionRegistry', () => {
       expect(parsed.ok).toBe(true);
       if (!parsed.ok) return;
 
-      // 1. Deny-by-default before approval.
-      expect(grantStore.inspectStatus('acct_jonathon', 'col_home', rootFolder, parsed.manifestSha256)).toBe('none');
+      // 1. Deterministic scopeId requires zero grant store state.
+      const scopeId = scopeIdResolver.resolve('acct_jonathon', 'col_home', rootFolder);
+      expect(scopeId).toMatch(/^[a-f0-9]{16}$/);
 
-      // 2. Human grants trust once for the folder + manifest hash.
-      const grant = grantStore.grant({
-        authorityId:    'acct_jonathon',
-        collectionId:   'col_home',
-        rootFolder,
-        manifestSha256: parsed.manifestSha256,
-        appName:        parsed.manifest.name,
-      });
-
-      // 3. Both Morning Report and Check-In Funnel pages resolve under the shared grant and share journal.json.
+      // 2. Both Morning Report and Check-In Funnel pages resolve under the shared scopeId and share journal.json.
       const morningPage = pathPolicy.resolveAllowedPage(rootFolder, 'morning-report.html', parsed.manifest.allowedPages);
       const checkinPage = pathPolicy.resolveAllowedPage(rootFolder, 'checkin.html', parsed.manifest.allowedPages);
       const journalWrite = pathPolicy.resolveDataPath(rootFolder, 'journal.json', 'write', parsed.manifest.files.write);
@@ -297,11 +273,11 @@ describe('FilesAppSessionRegistry', () => {
 
       const morningSession = sessions.create({
         ownerWebContentsId: 501,
-        authorityId:        grant.authorityId,
-        grantId:            grant.grantId,
-        collectionId:       grant.collectionId,
-        rootFolder:         grant.rootFolder,
-        manifestSha256:     grant.manifestSha256,
+        authorityId:        'acct_jonathon',
+        scopeId,
+        collectionId:       'col_home',
+        rootFolder,
+        manifestSha256:     parsed.manifestSha256,
         manifest:           parsed.manifest,
         activePage:         'morning-report.html',
         resolvedFileId:     'file_morning',
@@ -309,30 +285,28 @@ describe('FilesAppSessionRegistry', () => {
       });
       const checkinSession = sessions.create({
         ownerWebContentsId: 501,
-        authorityId:        grant.authorityId,
-        grantId:            grant.grantId,
-        collectionId:       grant.collectionId,
-        rootFolder:         grant.rootFolder,
-        manifestSha256:     grant.manifestSha256,
+        authorityId:        'acct_jonathon',
+        scopeId,
+        collectionId:       'col_home',
+        rootFolder,
+        manifestSha256:     parsed.manifestSha256,
         manifest:           parsed.manifest,
         activePage:         'checkin.html',
         resolvedFileId:     'file_checkin',
         previewToken:       'tok_checkin',
       });
 
-      const turn = rateLimiter.tryAcquireChatTurn(grant.grantId, 'checkin', parsed.manifest.chat.maxTurnsPerMinute);
+      const turn = rateLimiter.tryAcquireChatTurn(scopeId, 'checkin', parsed.manifest.chat.maxTurnsPerMinute);
       expect(turn.ok).toBe(true);
 
-      // 4. Instant revocation removes stored trust, tears down both page sessions, and resets grant locks.
-      expect(grantStore.revoke(grant.authorityId, grant.collectionId, grant.rootFolder)).toBe(true);
-      const tornDown = sessions.revokeByGrant(grant.authorityId, grant.collectionId, grant.rootFolder);
-      rateLimiter.resetGrant(grant.grantId);
+      // 3. Authority teardown tears down both page sessions and resetScope clears rate-limiter locks.
+      const tornDown = sessions.revokeByAuthority('acct_jonathon');
+      rateLimiter.resetScope(scopeId);
 
-      expect(grantStore.inspectStatus(grant.authorityId, grant.collectionId, grant.rootFolder, parsed.manifestSha256)).toBe('none');
       expect(tornDown.map((s) => s.sessionId).sort()).toEqual([morningSession.sessionId, checkinSession.sessionId].sort());
       expect(sessions.getOwned(morningSession.sessionId, 501)).toBeNull();
       expect(sessions.getOwned(checkinSession.sessionId, 501)).toBeNull();
-      expect(rateLimiter.isChatTurnInFlight(grant.grantId, 'checkin')).toBe(false);
+      expect(rateLimiter.isChatTurnInFlight(scopeId, 'checkin')).toBe(false);
     });
   });
 });

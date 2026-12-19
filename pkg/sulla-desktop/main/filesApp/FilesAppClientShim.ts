@@ -18,7 +18,7 @@ const VALID_PREVIEW_TOKEN_RE = /^[A-Za-z0-9-]+$/;
 
 /**
  * Generates strict per-token Content-Security-Policy headers and the frozen
- * `window.sullaApp` MessageChannel client shim injected into approved Files App
+ * `window.sullaApp` MessageChannel client shim injected into Files App
  * HTML entry/page documents.
  */
 export class FilesAppClientShim {

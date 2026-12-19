@@ -5,18 +5,6 @@
 -->
 <template>
   <div class="files-app-frame">
-    <FilesAppTrustBanner
-      :inspect="inspect"
-      :chat-busy="chatBusy"
-      :page-updated="pageUpdated"
-      :busy="busy"
-      :error="sessionError"
-      @allow="emit('allow')"
-      @deny="emit('deny')"
-      @revoke="emit('revoke')"
-      @stop-chat="stopChat"
-      @reload-page="reloadCurrentSession"
-    />
     <iframe
       ref="iframeRef"
       class="files-app-frame__iframe"
@@ -30,36 +18,33 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 
-import type { FilesAppInspectResult, FilesAppSessionInfo, FilesAppSessionRevokedEvent } from '@pkg/shared/filesAppBridge';
+import type {
+  FilesAppErrorCode,
+  FilesAppInspectResult,
+  FilesAppSessionInfo,
+  FilesAppSessionRevokedEvent,
+} from '@pkg/shared/filesAppBridge';
 
 import { FilesAppHostBridge } from './FilesAppHostBridge';
 import type { FilesAppIpcClient } from './FilesAppIpcClient';
 import { FilesAppNavigationError, FilesAppPageNavigator } from './FilesAppPageNavigator';
-import FilesAppTrustBanner from './FilesAppTrustBanner.vue';
 
 const props = defineProps<{
-  fileId:       string;
-  inspect:      FilesAppInspectResult;
-  ipc:          FilesAppIpcClient;
-  pageUpdated?: boolean;
+  fileId:  string;
+  inspect: FilesAppInspectResult;
+  ipc:     FilesAppIpcClient;
 }>();
 
 const emit = defineEmits<{
-  allow:             [];
-  deny:              [];
-  revoke:            [];
-  'reload-page':     [];
   'open-external':   [href: string];
   navigated:         [target: { fileId: string; name: string; path: string }];
-  'session-revoked': [reason: string];
+  'session-revoked': [reason: FilesAppSessionRevokedEvent['reason']];
+  'open-failed':     [detail: { code: FilesAppErrorCode; error: string }];
 }>();
 
 const iframeRef = ref<HTMLIFrameElement | null>(null);
 const activeSession = shallowRef<FilesAppSessionInfo | null>(null);
 const activePreviewUrl = ref('');
-const chatBusy = ref(false);
-const busy = ref(false);
-const sessionError = ref('');
 let openSequence = 0;
 let disposed = false;
 
@@ -68,9 +53,8 @@ const frameTitle = computed(() => props.inspect.manifest?.name || 'Sulla Files A
 const pageNavigator = new FilesAppPageNavigator();
 
 const bridge = new FilesAppHostBridge(props.ipc, {
-  onNavigate:           page => navigateToPage(page),
-  onRevoked:            event => handleSessionRevoked(event),
-  onChatActivityChange: inFlight => { chatBusy.value = inFlight; },
+  onNavigate: page => navigateToPage(page),
+  onRevoked:  event => handleSessionRevoked(event),
 });
 
 async function activateSession(session: FilesAppSessionInfo, fallbackSuffix = ''): Promise<void> {
@@ -78,7 +62,10 @@ async function activateSession(session: FilesAppSessionInfo, fallbackSuffix = ''
     await nextTick();
   }
   const frame = iframeRef.value;
-  if (!frame || disposed) return;
+  if (!frame || disposed) {
+    void props.ipc.closeSession({ sessionId: session.sessionId });
+    return;
+  }
 
   const targetUrl = pageNavigator.withPreservedQueryHash(session, fallbackSuffix);
   const previousUrl = activePreviewUrl.value;
@@ -93,33 +80,30 @@ async function activateSession(session: FilesAppSessionInfo, fallbackSuffix = ''
 
 async function openForFile(fileId: string): Promise<void> {
   const seq = ++openSequence;
-  busy.value = true;
-  sessionError.value = '';
   const previousSessionId = activeSession.value?.sessionId;
-  try {
-    const result = await props.ipc.openSession({
-      fileId,
-      ...(previousSessionId ? { previousSessionId } : {}),
-    });
-    if (disposed || seq !== openSequence) {
-      if (result.ok) {
-        void props.ipc.closeSession({ sessionId: result.data.sessionId });
-      }
-      return;
+  const result = await props.ipc.openSession({
+    fileId,
+    ...(previousSessionId ? { previousSessionId } : {}),
+  });
+  if (disposed || seq !== openSequence) {
+    if (result.ok) {
+      void props.ipc.closeSession({ sessionId: result.data.sessionId });
     }
-    if (!result.ok) {
-      await bridge.detach({ closeRemoteSession: false });
-      activeSession.value = null;
-      activePreviewUrl.value = '';
-      sessionError.value = result.error;
-      return;
-    }
-    await activateSession(result.data);
-  } finally {
-    if (!disposed && seq === openSequence) {
-      busy.value = false;
-    }
+    return;
   }
+  if (!result.ok) {
+    const attachedSessionId = bridge.currentSessionId;
+    await bridge.detach({ closeRemoteSession: true });
+    if (previousSessionId && attachedSessionId !== previousSessionId) {
+      void props.ipc.closeSession({ sessionId: previousSessionId });
+    }
+    if (disposed || seq !== openSequence) return;
+    activeSession.value = null;
+    activePreviewUrl.value = '';
+    emit('open-failed', { code: result.code, error: result.error });
+    return;
+  }
+  await activateSession(result.data);
 }
 
 async function navigateToPage(rawPage: string): Promise<void> {
@@ -131,41 +115,32 @@ async function navigateToPage(rawPage: string): Promise<void> {
   const { suffix } = pageNavigator.splitPageAndSuffix(resolvedPage);
   const seq = ++openSequence;
 
-  busy.value = true;
-  sessionError.value = '';
-  try {
-    const result = await props.ipc.openSession({
-      collectionId,
-      rootFolder,
-      page: resolvedPage,
-      ...(current ? { previousSessionId: current.sessionId } : {}),
-    });
-    if (disposed || seq !== openSequence) {
-      if (result.ok) {
-        void props.ipc.closeSession({ sessionId: result.data.sessionId });
-      }
-      return;
+  const result = await props.ipc.openSession({
+    collectionId,
+    rootFolder,
+    page: resolvedPage,
+    ...(current ? { previousSessionId: current.sessionId } : {}),
+  });
+  if (disposed || seq !== openSequence) {
+    if (result.ok) {
+      void props.ipc.closeSession({ sessionId: result.data.sessionId });
     }
-    if (!result.ok) {
-      sessionError.value = result.error;
-      throw new FilesAppNavigationError(result.code, result.error);
-    }
-    const nextSession = result.data;
-    await activateSession(nextSession, suffix);
-    const name = nextSession.activePage.split('/').at(-1) || nextSession.activePage;
-    const path = nextSession.rootFolder
-      ? `${ nextSession.rootFolder }/${ nextSession.activePage }`
-      : nextSession.activePage;
-    emit('navigated', {
-      fileId: nextSession.resolvedFileId,
-      name,
-      path,
-    });
-  } finally {
-    if (!disposed && seq === openSequence) {
-      busy.value = false;
-    }
+    return;
   }
+  if (!result.ok) {
+    throw new FilesAppNavigationError(result.code, result.error);
+  }
+  const nextSession = result.data;
+  await activateSession(nextSession, suffix);
+  const name = nextSession.activePage.split('/').at(-1) || nextSession.activePage;
+  const path = nextSession.rootFolder
+    ? `${ nextSession.rootFolder }/${ nextSession.activePage }`
+    : nextSession.activePage;
+  emit('navigated', {
+    fileId: nextSession.resolvedFileId,
+    name,
+    path,
+  });
 }
 
 function handleWindowMessage(event: MessageEvent): void {
@@ -186,18 +161,7 @@ function handleWindowMessage(event: MessageEvent): void {
 function handleSessionRevoked(event: FilesAppSessionRevokedEvent): void {
   activeSession.value = null;
   activePreviewUrl.value = '';
-  chatBusy.value = false;
   emit('session-revoked', event.reason);
-}
-
-function reloadCurrentSession(): void {
-  emit('reload-page');
-  const targetFileId = activeSession.value?.resolvedFileId || props.fileId;
-  void openForFile(targetFileId);
-}
-
-async function stopChat(): Promise<void> {
-  await bridge.stopActiveChats();
 }
 
 watch(
@@ -239,6 +203,7 @@ onBeforeUnmount(() => {
 .files-app-frame__iframe {
   flex: 1 1 0;
   width: 100%;
+  height: 100%;
   min-height: 0;
   border: 0;
   background: #fff;

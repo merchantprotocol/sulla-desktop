@@ -42,7 +42,7 @@ export class MarketplaceInfoWorker extends BaseTool {
           filesLines.push(`Files: ${ filesSummary.fileCount } (${ Number(filesSummary.totalBytes ?? 0) } bytes)`);
         }
         if (filesSummary.hasAppManifest === true) {
-          filesLines.push('Files App: yes (requires explicit human trust approval on first open)');
+          filesLines.push('Files App: yes');
         }
         if (Array.isArray(filesSummary.seedOnly) && filesSummary.seedOnly.length > 0) {
           filesLines.push(`Seed-only data files: ${ filesSummary.seedOnly.join(', ') }`);

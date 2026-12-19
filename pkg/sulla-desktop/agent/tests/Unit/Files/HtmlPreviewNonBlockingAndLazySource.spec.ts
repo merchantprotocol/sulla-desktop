@@ -589,7 +589,6 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
               rootFolder:     'Apps/a',
               requestedPage:  'index.html',
               pageAllowed:    true,
-              grantStatus:    'granted',
               manifestSha256: 'a'.repeat(64),
               agentAvailable: true,
               manifest:       { version: 1, name: 'App A', entry: 'index.html', pages: [], allowedPages: ['index.html'] },
@@ -603,7 +602,7 @@ describe('DocumentEditorShell · parallel non-blocking HTML preview, lazy source
           ok:   true,
           data: {
             sessionId:      'sess_a',
-            grantId:        'grant_a',
+            scopeId:        'scope_a',
             collectionId:   'col_1',
             rootFolder:     'Apps/a',
             activePage:     'index.html',

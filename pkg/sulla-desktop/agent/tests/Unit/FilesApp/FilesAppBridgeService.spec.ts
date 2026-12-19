@@ -2,11 +2,10 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import fs from 'node:fs';
-import os from 'node:os';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   app:             { on: vi.fn(), getPath: vi.fn(() => '/tmp') },
@@ -31,9 +30,9 @@ import {
   type FilesAppSleepHoldPort,
 } from '@pkg/main/filesApp/FilesAppChatRelay';
 import { FilesAppFilesService } from '@pkg/main/filesApp/FilesAppFilesService';
-import { FilesAppGrantStore } from '@pkg/main/filesApp/FilesAppGrantStore';
 import { FilesAppPathPolicy } from '@pkg/main/filesApp/FilesAppPathPolicy';
 import { FilesAppRateLimiter } from '@pkg/main/filesApp/FilesAppRateLimiter';
+import { FilesAppScopeIdResolver } from '@pkg/main/filesApp/FilesAppScopeIdResolver';
 import { FilesAppSessionRegistry } from '@pkg/main/filesApp/FilesAppSessionRegistry';
 import { FilesAppTeardownBus, getFilesAppTeardownBus } from '@pkg/main/filesApp/FilesAppTeardownBus';
 import type { SullaFilesIpcApi } from '@pkg/main/SullaFilesIpcSupport';
@@ -66,7 +65,9 @@ chat:
   maxMessageBytes: 32768
 `;
 
-const MODIFIED_MANIFEST_YAML = VALID_MANIFEST_YAML.replace('maxTurnsPerMinute: 6', 'maxTurnsPerMinute: 8');
+const MODIFIED_MANIFEST_YAML = VALID_MANIFEST_YAML
+  .replace('Morning report and check-in funnel', 'Updated description live edit')
+  .replace('maxTurnsPerMinute: 6', 'maxTurnsPerMinute: 8');
 
 interface MockRepoState {
   authority:     string | null;
@@ -77,15 +78,8 @@ interface MockRepoState {
 }
 
 describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
-  let tempDir: string;
-
-  beforeEach(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'files-app-bridge-svc-'));
-  });
-
   afterEach(() => {
     getFilesAppTeardownBus().clear();
-    fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
   function createHarness(initial: Partial<MockRepoState> = {}) {
@@ -167,14 +161,15 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
     } as unknown as SullaFilesIpcApi;
 
     const previewTokens = new FilesPreviewTokenRegistry();
-    const grantStore = new FilesAppGrantStore(path.join(tempDir, 'grants.json'));
+    const pathPolicy = new FilesAppPathPolicy();
+    const scopeIdResolver = new FilesAppScopeIdResolver(pathPolicy);
     const sessions = new FilesAppSessionRegistry();
     const rateLimiter = new FilesAppRateLimiter();
     const stopWatchSpy = vi.fn();
     const startWatchSpy = vi.fn();
     const filesService = new FilesAppFilesService(
       api,
-      new FilesAppPathPolicy(),
+      pathPolicy,
       rateLimiter,
       () => ({ start: startWatchSpy, stop: stopWatchSpy }),
     );
@@ -209,7 +204,8 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
     const bridge = new FilesAppBridgeService({
       api,
       previewTokens,
-      grantStore,
+      pathPolicy,
+      scopeIdResolver,
       sessions,
       rateLimiter,
       filesService,
@@ -222,7 +218,7 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
       state,
       bridge,
       previewTokens,
-      grantStore,
+      scopeIdResolver,
       sessions,
       rateLimiter,
       filesService,
@@ -237,7 +233,7 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
   }
 
   // Story: Vault lock and cloud sign-out broadcast through FilesAppTeardownBus and normalize vault-locked to authority-changed
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 teardown bus)
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md (S4)
   // Catches: throwing teardown listener blocking other listeners, or vault-locked failing to map to authority-changed
   it('maps vault-locked to authority-changed and isolates listener exceptions in FilesAppTeardownBus', () => {
     const bus = new FilesAppTeardownBus();
@@ -245,7 +241,8 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
 
     expect(FilesAppTeardownBus.toSessionRevokeReason('vault-locked')).toBe('authority-changed');
     expect(FilesAppTeardownBus.toSessionRevokeReason('authority-changed')).toBe('authority-changed');
-    expect(FilesAppTeardownBus.toSessionRevokeReason('revoked')).toBe('revoked');
+    expect(FilesAppTeardownBus.toSessionRevokeReason('closed')).toBe('closed');
+    expect(FilesAppTeardownBus.toSessionRevokeReason('shutdown')).toBe('shutdown');
 
     bus.subscribe(() => {
       throw new Error('observer crash');
@@ -260,9 +257,9 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
     expect(received).toEqual(['vault-locked', 'authority-changed']);
   });
 
-  // Story: Inspecting an HTML file reports valid manifest, allowed pages, agent availability, and rejects collection-root or Use Cases folders
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 manifest inspect)
-  // Catches: granting apps in collection root or Use Cases, misreporting pageAllowed/agentAvailable, or ignoring invalid/missing manifests
+  // Story: Inspecting an HTML file reports valid manifest, allowed pages, agent availability, and rejects collection-root or Use Cases folders with no permission state
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md (S1, A6)
+  // Catches: allowing apps in collection root or Use Cases, misreporting pageAllowed/agentAvailable, or ignoring invalid/missing manifests
   it('inspects valid, invalid, missing, and disallowed-root HTML files accurately', async () => {
     const h = createHarness();
 
@@ -271,7 +268,7 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
 
     expect(rootRes).toMatchObject({
       ok:   true,
-      data: { hasManifest: false, valid: false, pageAllowed: false, grantStatus: 'none' },
+      data: { hasManifest: false, valid: false, pageAllowed: false },
     });
     expect(rootRes.ok && rootRes.data.rootFolderRejectedReason).toBeTruthy();
 
@@ -292,7 +289,6 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
         rootFolder:     'Projects/goal-journal',
         requestedPage:  'morning-report.html',
         pageAllowed:    true,
-        grantStatus:    'none',
         agentAvailable: true,
       },
     });
@@ -321,7 +317,7 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
 
     expect(invalidRes).toMatchObject({
       ok:   true,
-      data: { hasManifest: true, valid: false, grantStatus: 'none' },
+      data: { hasManifest: true, valid: false },
     });
     expect(invalidRes.ok && invalidRes.data.validationError).toBeTruthy();
 
@@ -331,7 +327,7 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
 
     expect(missingRes).toMatchObject({
       ok:   true,
-      data: { hasManifest: false, valid: false, grantStatus: 'none' },
+      data: { hasManifest: false, valid: false },
     });
 
     // Upstream FilesApiError HTTP statuses map accurately (404 -> NOT_FOUND, 403 -> FORBIDDEN, 413 -> TOO_LARGE).
@@ -347,41 +343,17 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
     await expect(h.bridge.inspect({ fileId: 'f_413' })).resolves.toMatchObject({ ok: false, code: 'TOO_LARGE' });
   });
 
-  // Story: Users grant, navigate across allowed pages with atomic previousSessionId handoff, and revoke apps with instant token/watch/chat teardown
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Stories 2 & 5 full grant/session/revoke lifecycle)
-  // Catches: opening ungranted sessions, stale hash grant acceptance, leaked preview tokens on navigation/revoke, or cross-window session hijacking
-  it('enforces hash-pinned grant/deny/revoke, atomic page navigation, cross-window isolation, and manifest-change invalidation', async () => {
+  // Story: Opening a valid interactive Files App succeeds immediately on first open without any prior approval, preserves deterministic SHA-256 scopeId for chat history, and reloads seamlessly after live _sulla-app.yaml edits
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md & ACCEPTANCE-files-app-permissions.md (S1, S2, S3, A1, A2, A3)
+  // Catches: first-open session blocked for missing approval, live manifest edits blocked for hash mismatch, scopeId drift breaking chat history, leaked tokens on navigation, or cross-window session hijacking
+  it('opens sessions immediately without prior approval, preserves deterministic scopeId across live _sulla-app.yaml edits, and enforces page allowlist and cross-window isolation', async () => {
     const h = createHarness();
+    const expectedScopeId = createHash('sha256')
+      .update('acct_alpha\0col_home\0Projects/goal-journal')
+      .digest('hex')
+      .slice(0, 16);
 
-    const inspected = await h.bridge.inspect({ fileId: 'f_morning' });
-
-    expect(inspected.ok).toBe(true);
-    if (!inspected.ok || !inspected.data.manifestSha256) return;
-    const sha = inspected.data.manifestSha256;
-
-    // Opening before grant fails with NOT_GRANTED.
-    await expect(h.bridge.openSession({ fileId: 'f_morning' }, 101)).resolves.toMatchObject({
-      ok:   false,
-      code: 'NOT_GRANTED',
-    });
-
-    // Granting with a mismatched manifestSha256 fails with MANIFEST_CHANGED.
-    await expect(h.bridge.grant({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: 'f'.repeat(64),
-    })).resolves.toMatchObject({ ok: false, code: 'MANIFEST_CHANGED' });
-
-    // Grant with matching SHA succeeds.
-    const granted = await h.bridge.grant({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: sha,
-    });
-
-    expect(granted.ok).toBe(true);
-
-    // Open session on morning-report.html?day=1#top for WebContents 101.
+    // S1 · First open succeeds immediately with zero approval step and emits exact SHA-256 scopeId.
     const sess1 = await h.bridge.openSession({
       collectionId: 'col_home',
       rootFolder:   'Projects/goal-journal',
@@ -390,6 +362,7 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
 
     expect(sess1.ok).toBe(true);
     if (!sess1.ok) return;
+    expect(sess1.data.scopeId).toBe(expectedScopeId);
     expect(sess1.data.activePage).toBe('morning-report.html');
     expect(sess1.data.previewUrl).toMatch(/^sulla-files-preview:\/\/[A-Za-z0-9-]+\/morning-report\.html\?day=1#top$/);
     expect(sess1.data.query).toBe('?day=1');
@@ -413,12 +386,21 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
     });
     expect(h.bridge.closeSession({ sessionId: sess1.data.sessionId }, 202)).toEqual({ ok: true, data: { closed: false } });
 
-    // Owning window can read files, start watch, and send chat.
+    // Owning window can read files, start watch, and send chat immediately on first open; chat routes to files-app:<scopeId>:<threadKey>.
     const readRes = await h.bridge.readFile({ sessionId: sess1.data.sessionId, path: 'goals.json' }, 101);
 
     expect(readRes).toMatchObject({ ok: true, data: { path: 'goals.json', content: '{"day":1}' } });
     await expect(h.bridge.startWatch({ sessionId: sess1.data.sessionId }, 101)).resolves.toEqual({ ok: true, data: { watching: true } });
-    await expect(h.bridge.sendChat({ sessionId: sess1.data.sessionId, threadKey: 'checkin', text: 'ready' }, 101)).resolves.toMatchObject({ ok: true });
+
+    const chatRes = await h.bridge.sendChat({ sessionId: sess1.data.sessionId, threadKey: 'checkin', text: 'ready' }, 101);
+
+    expect(chatRes).toMatchObject({
+      ok:   true,
+      data: {
+        threadKey: 'checkin',
+        threadId:  `files-app:${ expectedScopeId }:checkin`,
+      },
+    });
 
     // Multi-page navigation with previousSessionId atomically closes sess1 (revoking token1, stopping watch, aborting chat).
     const sess2 = await h.bridge.openSession({
@@ -430,88 +412,46 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
 
     expect(sess2.ok).toBe(true);
     if (!sess2.ok) return;
+    expect(sess2.data.scopeId).toBe(expectedScopeId);
     expect(h.sessions.getOwned(sess1.data.sessionId, 101)).toBeNull();
     expect(h.previewTokens.resolve(token1)).toBeUndefined();
     expect(h.stopWatchSpy).toHaveBeenCalledTimes(1);
     expect(h.wsSent.some((p) => p.type === 'stop_run')).toBe(true);
 
-    // Modifying manifest invalidates the grant and revokes active sessions on next openSession with reason 'manifest-changed'.
+    // S2 · Editing _sulla-app.yaml live and reopening immediately succeeds with updated manifest, new manifestSha256, and identical scopeId.
     h.state.manifestYaml = MODIFIED_MANIFEST_YAML;
-    const reopened = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
+    const reopened = await h.bridge.openSession({
+      fileId:            'f_morning',
+      previousSessionId: sess2.data.sessionId,
+    }, 101);
 
-    expect(reopened).toMatchObject({ ok: false, code: 'MANIFEST_CHANGED' });
-    expect(h.revokedEvents).toContainEqual({
-      ownerId: 101,
-      event:   { sessionId: sess2.data.sessionId, reason: 'manifest-changed' },
+    expect(reopened.ok).toBe(true);
+    if (!reopened.ok) return;
+    expect(reopened.data.scopeId).toBe(expectedScopeId);
+    expect(reopened.data.manifest.description).toBe('Updated description live edit');
+    expect(reopened.data.manifest.chat.maxTurnsPerMinute).toBe(8);
+    expect(reopened.data.manifestSha256).not.toBe(sess1.data.manifestSha256);
+
+    // Existing chat history remains accessible under the unchanged deterministic scopeId after manifest edit.
+    const histAfterEdit = await h.bridge.chatHistory({ sessionId: reopened.data.sessionId, threadKey: 'checkin' }, 101);
+
+    expect(histAfterEdit).toMatchObject({
+      ok:   true,
+      data: {
+        threadKey: 'checkin',
+        threadId:  `files-app:${ expectedScopeId }:checkin`,
+      },
     });
 
-    // Re-grant modified manifest, open a session, and revoke(): instantly invalidates session + token + emits 'revoked'.
-    const reInspected = await h.bridge.inspect({ fileId: 'f_morning' });
-
-    expect(reInspected.ok && reInspected.data.grantStatus).toBe('manifest-changed');
-    if (!reInspected.ok || !reInspected.data.manifestSha256) return;
-    await h.bridge.grant({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: reInspected.data.manifestSha256,
-    });
-    const sess3 = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
-
-    expect(sess3.ok).toBe(true);
-    if (!sess3.ok) return;
-    const token3 = new URL(sess3.data.previewUrl).hostname;
-
-    const revRes = await h.bridge.revoke({ collectionId: 'col_home', rootFolder: 'Projects/goal-journal' });
-
-    expect(revRes).toEqual({ ok: true, data: { revoked: true } });
-    expect(h.previewTokens.resolve(token3)).toBeUndefined();
-    expect(h.revokedEvents).toContainEqual({
-      ownerId: 101,
-      event:   { sessionId: sess3.data.sessionId, reason: 'revoked' },
-    });
-
-    // deny() after a grant revokes active sessions and blocks opening new sessions with NOT_GRANTED.
-    await h.bridge.grant({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: reInspected.data.manifestSha256,
-    });
-    const sess4 = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
-
-    expect(sess4.ok).toBe(true);
-    if (!sess4.ok) return;
-    const denyRes = await h.bridge.deny({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: reInspected.data.manifestSha256,
-    });
-
-    expect(denyRes.ok && denyRes.data.decision).toBe('deny');
-    expect(h.sessions.getOwned(sess4.data.sessionId, 101)).toBeNull();
-    expect(h.revokedEvents).toContainEqual({
-      ownerId: 101,
-      event:   { sessionId: sess4.data.sessionId, reason: 'revoked' },
-    });
-    await expect(h.bridge.openSession({ fileId: 'f_morning' }, 101)).resolves.toMatchObject({
-      ok:   false,
-      code: 'NOT_GRANTED',
-    });
+    h.bridge.dispose();
   });
 
-  // Story: Authority changes, vault locks, and WebContents teardown immediately revoke affected sessions and prevent further RPCs
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 authority & teardown safety)
-  // Catches: sessions surviving account switch, cloud sign-out, vault lock, or window close
-  it('revokes sessions on authority change, vault-locked teardownAll, and per-WebContents teardown', async () => {
+  // Story: Authority changes, vault locks, shutdown, and WebContents teardown immediately revoke affected sessions, clear live chat buffers on teardownAll, and prevent further RPCs
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md (S4)
+  // Catches: sessions surviving account switch, cloud sign-out, vault lock, or window close, or chat buffers leaking across teardownAll
+  it('revokes sessions on authority change, vault-locked teardownAll, and per-WebContents teardown, and clears buffers on teardownAll', async () => {
     const h = createHarness();
-    const inspected = await h.bridge.inspect({ fileId: 'f_morning' });
-
-    expect(inspected.ok).toBe(true);
-    if (!inspected.ok || !inspected.data.manifestSha256) return;
-    await h.bridge.grant({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: inspected.data.manifestSha256,
-    });
+    const clearAllSpy = vi.spyOn(h.chatRelay, 'clearAllBuffers');
 
     const sessWin1 = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
     const sessWin2 = await h.bridge.openSession({ fileId: 'f_checkin' }, 202);
@@ -539,7 +479,7 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
       event:   { sessionId: sessWin2.data.sessionId, reason: 'authority-changed' },
     });
 
-    // Vault lock teardownAll('vault-locked') revokes all active sessions and emits mapped 'authority-changed' reason.
+    // Vault lock teardownAll('vault-locked') revokes all active sessions, clears buffers, and emits mapped 'authority-changed' reason.
     h.state.authority = 'acct_alpha';
     const sessWin3 = await h.bridge.openSession({ fileId: 'f_morning' }, 303);
 
@@ -549,6 +489,7 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
 
     h.bridge.teardownAll('vault-locked');
     expect(h.previewTokens.resolve(token3)).toBeUndefined();
+    expect(clearAllSpy).toHaveBeenCalledTimes(1);
     expect(h.revokedEvents).toContainEqual({
       ownerId: 303,
       event:   { sessionId: sessWin3.data.sessionId, reason: 'authority-changed' },
@@ -557,120 +498,11 @@ describe('FilesAppTeardownBus & FilesAppBridgeService', () => {
     h.bridge.dispose();
   });
 
-  // Story: Re-approving a modified manifest immediately revokes stale sessions with manifest-changed, resets rate limits, and clears cached chat buffers; owned-session RPCs also fail closed if the stored grant is no longer granted
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 manifest re-approval & live grant check, MUST-3 & SHOULD-1)
-  // Catches: stale sessions staying live after manifest re-approval, rate limiters or chat buffers surviving manifest change/revoke/deny/teardownAll, or RPCs continuing after an out-of-band grant revocation
-  it('revokes stale sessions and clears chat buffers on manifest re-approval, enforces live grant status in resolveOwnedSession, and clears buffers on revoke/deny/teardownAll', async () => {
-    const h = createHarness();
-    const clearGrantSpy = vi.spyOn(h.chatRelay, 'clearGrantBuffers');
-    const clearAllSpy = vi.spyOn(h.chatRelay, 'clearAllBuffers');
-    const resetGrantSpy = vi.spyOn(h.rateLimiter, 'resetGrant');
-
-    const inspected1 = await h.bridge.inspect({ fileId: 'f_morning' });
-
-    expect(inspected1.ok).toBe(true);
-    if (!inspected1.ok || !inspected1.data.manifestSha256) return;
-
-    const grant1 = await h.bridge.grant({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: inspected1.data.manifestSha256,
-    });
-
-    expect(grant1.ok).toBe(true);
-    if (!grant1.ok) return;
-
-    const sessOld = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
-
-    expect(sessOld.ok).toBe(true);
-    if (!sessOld.ok) return;
-    const oldToken = new URL(sessOld.data.previewUrl).hostname;
-
-    await h.bridge.sendChat({ sessionId: sessOld.data.sessionId, threadKey: 'checkin', text: 'before manifest change' }, 101);
-
-    // Manifest changes on disk; user re-approves directly with the new SHA while sessOld is still open.
-    h.state.manifestYaml = MODIFIED_MANIFEST_YAML;
-    const inspected2 = await h.bridge.inspect({ fileId: 'f_morning' });
-
-    expect(inspected2.ok).toBe(true);
-    if (!inspected2.ok || !inspected2.data.manifestSha256) return;
-
-    const grant2 = await h.bridge.grant({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: inspected2.data.manifestSha256,
-    });
-
-    expect(grant2.ok).toBe(true);
-    expect(h.sessions.getOwned(sessOld.data.sessionId, 101)).toBeNull();
-    expect(h.previewTokens.resolve(oldToken)).toBeUndefined();
-    expect(h.revokedEvents).toContainEqual({
-      ownerId: 101,
-      event:   { sessionId: sessOld.data.sessionId, reason: 'manifest-changed' },
-    });
-    expect(resetGrantSpy).toHaveBeenCalledWith(grant1.data.grantId);
-    expect(clearGrantSpy).toHaveBeenCalledWith(grant1.data.grantId);
-
-    // Opening a new session sees an empty live chat buffer (cleared by manifest-changed allow).
-    const sessNew = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
-
-    expect(sessNew.ok).toBe(true);
-    if (!sessNew.ok) return;
-    const histAfterReapprove = await h.bridge.chatHistory({ sessionId: sessNew.data.sessionId, threadKey: 'checkin' }, 101);
-
-    expect(histAfterReapprove.ok && histAfterReapprove.data.messages).toEqual([]);
-
-    // Out-of-band grant revocation in grantStore causes resolveOwnedSession to fail closed with SESSION_EXPIRED and revoke the session.
-    h.grantStore.revoke('acct_alpha', 'col_home', 'Projects/goal-journal');
-    const readAfterOutOfBandRevoke = await h.bridge.readFile({ sessionId: sessNew.data.sessionId, path: 'goals.json' }, 101);
-
-    expect(readAfterOutOfBandRevoke).toMatchObject({ ok: false, code: 'SESSION_EXPIRED' });
-    expect(h.sessions.getOwned(sessNew.data.sessionId, 101)).toBeNull();
-    expect(h.revokedEvents).toContainEqual({
-      ownerId: 101,
-      event:   { sessionId: sessNew.data.sessionId, reason: 'revoked' },
-    });
-
-    // Re-grant, verify deny(), revoke(), and teardownAll() all clear chat buffers (SHOULD-1).
-    await h.bridge.grant({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: inspected2.data.manifestSha256,
-    });
-    clearGrantSpy.mockClear();
-    await h.bridge.deny({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: inspected2.data.manifestSha256,
-    });
-    expect(clearGrantSpy).toHaveBeenCalledWith(grant1.data.grantId);
-
-    clearGrantSpy.mockClear();
-    await h.bridge.revoke({ collectionId: 'col_home', rootFolder: 'Projects/goal-journal' });
-    expect(clearGrantSpy).toHaveBeenCalledWith(grant1.data.grantId);
-
-    h.bridge.teardownAll('shutdown');
-    expect(clearAllSpy).toHaveBeenCalledTimes(1);
-
-    h.bridge.dispose();
-  });
-
-  // Story: Revoking or closing a session while startWatch() awaits authority verification never leaks a live file watcher
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 & 3 async revocation race in startWatch, MUST-4)
-  // Catches: file watcher started for a session that was closed/revoked during await resolveAuthorityId()
+  // Story: Closing a session while startWatch() awaits authority verification never leaks a live file watcher
+  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 2 & 3 async close race in startWatch, MUST-4)
+  // Catches: file watcher started for a session that was closed during await resolveAuthorityId()
   it('prevents watcher leaks in startWatch when session is closed while awaiting resolveAuthorityId()', async () => {
     const h = createHarness();
-    const inspected = await h.bridge.inspect({ fileId: 'f_morning' });
-
-    expect(inspected.ok).toBe(true);
-    if (!inspected.ok || !inspected.data.manifestSha256) return;
-
-    await h.bridge.grant({
-      collectionId:   'col_home',
-      rootFolder:     'Projects/goal-journal',
-      manifestSha256: inspected.data.manifestSha256,
-    });
-
     const sess = await h.bridge.openSession({ fileId: 'f_morning' }, 101);
 
     expect(sess.ok).toBe(true);

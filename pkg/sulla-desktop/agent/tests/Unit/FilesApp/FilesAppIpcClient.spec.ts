@@ -87,21 +87,21 @@ describe('FilesAppIpcClient', () => {
     }).not.toThrow();
   });
 
-  // Story: All 14 typed invoke channels forward exact request payloads and normalize malformed or rejected IPC responses
-  // Asked: 2026-12-17 · Source: Projects/goal-journal/PROJECT.md & ACCEPTANCE.md (Story 5 typed IPC surface)
-  // Catches: miswired channel names, unhandled IPC rejections, or unvalidated response payloads crashing the renderer
-  it('dispatches all 14 invoke methods to the expected files-app:* channels and normalizes errors/malformed replies', async () => {
+  // Story: All 11 typed invoke channels forward exact request payloads (with grant/deny/revoke removed) and normalize malformed or rejected IPC responses
+  // Asked: 2026-12-18 · Source: Memory/sulla/files-app-permissions/FILES-APP-PERMISSIONS-BRIEF.md (S1, A6)
+  // Catches: miswired channel names, leftover grant/deny/revoke methods, unhandled IPC rejections, or unvalidated response payloads crashing the renderer
+  it('dispatches all 11 invoke methods to the expected files-app:* channels, omits grant/deny/revoke, and normalizes errors/malformed replies', async () => {
     const fake = makeFakeTransport();
     const client = new FilesAppIpcClient(fake.transport);
 
     expect(client.isAvailable()).toBe(true);
+    expect((client as unknown as Record<string, unknown>).grant).toBeUndefined();
+    expect((client as unknown as Record<string, unknown>).deny).toBeUndefined();
+    expect((client as unknown as Record<string, unknown>).revoke).toBeUndefined();
     fake.invoke.mockImplementation(async (channel) => ({ ok: true, data: { channel } }));
 
     const invocations: [string, unknown, Promise<unknown>][] = [
       ['files-app:inspect', { fileId: 'f1' }, client.inspect('f1')],
-      ['files-app:grant', { collectionId: 'c1', rootFolder: 'Projects/a', manifestSha256: 'a'.repeat(64) }, client.grant({ collectionId: 'c1', rootFolder: 'Projects/a', manifestSha256: 'a'.repeat(64) })],
-      ['files-app:deny', { collectionId: 'c1', rootFolder: 'Projects/a', manifestSha256: 'a'.repeat(64) }, client.deny({ collectionId: 'c1', rootFolder: 'Projects/a', manifestSha256: 'a'.repeat(64) })],
-      ['files-app:revoke', { collectionId: 'c1', rootFolder: 'Projects/a' }, client.revoke({ collectionId: 'c1', rootFolder: 'Projects/a' })],
       ['files-app:open-session', { fileId: 'f1' }, client.openSession({ fileId: 'f1' })],
       ['files-app:close-session', { sessionId: 's1' }, client.closeSession({ sessionId: 's1' })],
       ['files-app:files-read', { sessionId: 's1', path: 'goals.json' }, client.filesRead({ sessionId: 's1', path: 'goals.json' })],
@@ -179,7 +179,7 @@ describe('FilesAppIpcClient', () => {
     fake.emit('files-app:chat-event', null);
     fake.emit('files-app:chat-event', { sessionId: 'sess_B', threadKey: 'checkin', kind: 'delta', content: 'other', timestamp: 1 });
     fake.emit('files-app:file-changed', { sessionId: 'sess_B', paths: ['other.json'], timestamp: 1 });
-    fake.emit('files-app:session-revoked', { sessionId: 'sess_B', reason: 'revoked' });
+    fake.emit('files-app:session-revoked', { sessionId: 'sess_B', reason: 'closed' });
 
     expect(chatA).toHaveLength(0);
     expect(fileA).toHaveLength(0);

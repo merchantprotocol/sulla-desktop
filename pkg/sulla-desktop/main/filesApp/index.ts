@@ -33,10 +33,6 @@ export {
   type FilesAppChangeFeedHandle,
   type FilesAppFileChangedCallback,
 } from './FilesAppFilesService';
-export {
-  FilesAppGrantStore,
-  type FilesAppGrantMutationInput,
-} from './FilesAppGrantStore';
 export type {
   FilesAppIpcHandlers,
   FilesAppIpcHandlersDependencies,
@@ -59,6 +55,7 @@ export {
   type FilesAppChatTurnAcquireResult,
   type FilesAppWriteRateResult,
 } from './FilesAppRateLimiter';
+export { FilesAppScopeIdResolver } from './FilesAppScopeIdResolver';
 export {
   FilesAppSessionRegistry,
   type FilesAppCreateSessionInput,
