@@ -49,14 +49,19 @@ export interface PackageRow {
 }
 
 export interface PackageContentItem {
-  kind:    string;
-  slug:    string;
-  name:    string;
-  version: string;
+  kind:        string;
+  slug:        string;
+  name:        string;
+  version:     string;
   description: string;
-  required: boolean;
-  containers: string[];
-  dataVolume: string;
+  required:    boolean;
+  containers:  string[];
+  dataVolume:  string;
+  targetPath?: string;
+  seedOnly?:   string[];
+  isFilesApp?: boolean;
+  fileCount?:  number;
+  appEntry?:   string;
 }
 
 export interface PackageDetail {
