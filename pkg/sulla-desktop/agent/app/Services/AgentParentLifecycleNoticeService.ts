@@ -17,11 +17,14 @@ export class AgentParentLifecycleNoticeService {
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly deliveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly retryCounts = new Map<string, number>();
-  private readonly staleness = new AgentParentLifecycleStalenessPolicy();
   private stopped = true;
 
-  constructor(private readonly states: AgentStateService, private readonly inbox: Inbox,
-    private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly states: AgentStateService,
+    private readonly inbox: Inbox,
+    private readonly now: () => number = Date.now,
+    private readonly staleness: AgentParentLifecycleStalenessPolicy = new AgentParentLifecycleStalenessPolicy(),
+  ) {}
 
   start(): void {
     if (this.unsubscribe) return;
