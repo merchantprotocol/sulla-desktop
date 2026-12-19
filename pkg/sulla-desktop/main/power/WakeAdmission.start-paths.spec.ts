@@ -168,7 +168,7 @@ const KNOWN_SITES:KnownSite[] = [
   // Reviewed spawns that never start a model turn, or are human-initiated.
   { kind: 'model-cli-spawn', file: 'agent/languagemodels/CliAgentService.ts', match: /const killer = childProcess\.spawn/, boundary: 'allowlisted', reason: 'Signals an already-admitted CLI; starts no model.' },
   { kind: 'model-cli-spawn', file: 'agent/languagemodels/CodexService.ts', match: /const janitor = childProcess\.spawn/, boundary: 'allowlisted', reason: 'Stale provider-process cleanup; starts no model.' },
-  { kind: 'model-cli-spawn', file: 'agent/languagemodels/AntigravityProviderBridge.ts', match: /childProcess\.spawn\(paths\.sullaRuntime, \['exec', '--', 'sh', '-c', script\]/, boundary: 'allowlisted', reason: 'Guest OAuth token read; starts no model.' },
+  { kind: 'model-cli-spawn', file: 'agent/languagemodels/AntigravityDirectAuthService.ts', match: /childProcess\.spawn\(paths\.sullaRuntime, \['exec', '--', 'sh', '-c', script, 'sulla-antigravity-auth', \.\.\.args\]/, boundary: 'allowlisted', reason: 'Guest OAuth token sync/purge; starts no model.' },
   { kind: 'model-cli-spawn', file: 'agent/languagemodels/claudeCliModelDiscovery.ts', match: /spawn\('claude'/, boundary: 'allowlisted', reason: 'Model-list discovery, human/settings-triggered (likely dead code).' },
   { kind: 'model-cli-spawn', file: 'agent/util/codexAuthFile.ts', match: /execFile\(paths\.sullaRuntime/, boundary: 'allowlisted', reason: 'Codex auth-file staging in the guest; starts no model.' },
   { kind: 'model-cli-spawn', file: 'backend/guestClis.ts', match: /childProcess\.spawn\(paths\.sullaRuntime, \['exec', '--', 'sh', '-lc', script\]/, boundary: 'allowlisted', reason: 'Provider CLI install/version check; starts no model turn.' },

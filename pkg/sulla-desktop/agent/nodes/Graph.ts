@@ -198,6 +198,8 @@ export interface BaseThreadState {
     isTrustedUser?:      'trusted' | 'untrusted' | 'verify';
     /** Whether the user can see browser panels in the UI */
     userVisibleBrowser?: boolean;
+    /** True while executing a direct HTTP/Tasker completions API turn. */
+    directApiTurn?:      boolean;
     /** Opt a scheduled graph into Sulla's graph-bound in-app browser controller. */
     graphNativeBrowserController?: boolean;
 

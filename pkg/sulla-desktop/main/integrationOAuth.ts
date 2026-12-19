@@ -357,6 +357,10 @@ function registerAntigravityLogin(): void {
     const unlock = acquireAntigravityProfileChange();
     try {
       await rotateAntigravityProfile();
+      const { AntigravityDirectAuthService } = await import('@pkg/agent/languagemodels/AntigravityDirectAuthService');
+      await new AntigravityDirectAuthService().purgeAllContainerTokens().catch(error => {
+        console.warn(`${ LOG_PREFIX } Failed to purge Antigravity container tokens on disconnect:`, error);
+      });
       const { runCommand } = await import('@pkg/agent/tools/util/CommandRunner');
       const result = await runCommand(antigravityGuestCommand('acp', '--sandbox'), [], {
         runInGuest: true,
@@ -409,6 +413,10 @@ function registerAntigravityLogin(): void {
       ]);
       if (active !== session) throw new Error('Antigravity sign-in was canceled.');
       await rotateAntigravityProfile();
+      const { AntigravityDirectAuthService } = await import('@pkg/agent/languagemodels/AntigravityDirectAuthService');
+      await new AntigravityDirectAuthService().purgeAllContainerTokens().catch(error => {
+        console.warn(`${ LOG_PREFIX } Failed to purge Antigravity container tokens on sign-in:`, error);
+      });
       if (active !== session) throw new Error('Antigravity sign-in was canceled.');
       const terminal = spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', antigravityGuestCommand('acp', '--login')], {
         name: 'xterm-256color',
