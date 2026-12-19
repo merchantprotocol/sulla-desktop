@@ -775,6 +775,20 @@ const coreDocLabel = computed(() => {
 });
 
 const bundleFiles = computed(() => manifest.value.bundle?.files ?? []);
+const bundleSlugPrefixes = computed(() => {
+  const targetParts = (filesSummary.value?.targetPath ?? '').split('/').filter(Boolean);
+  const candidates = [
+    manifest.value.metadata?.slug,
+    props.row.slug,
+    targetParts.length >= 2 ? targetParts[targetParts.length - 1] : '',
+  ];
+
+  return [...new Set(
+    candidates
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+      .map(value => `${ value.trim() }/`),
+  )];
+});
 const seedOnlyPathSet = computed(() => new Set((filesSummary.value?.seedOnly ?? []).map(normalizeBundlePath)));
 const bundleTotalLabel = computed(() => {
   const total = manifest.value.bundle?.totalSize ??
@@ -784,7 +798,15 @@ const bundleTotalLabel = computed(() => {
 });
 
 function normalizeBundlePath(path: string): string {
-  return path.replace(/^\.?\//, '');
+  let clean = path.replace(/^\.?\//, '');
+  for (const prefix of bundleSlugPrefixes.value) {
+    if (clean.startsWith(prefix)) {
+      clean = clean.slice(prefix.length);
+      break;
+    }
+  }
+
+  return clean;
 }
 
 function isSeedOnlyFile(file: { path: string; seedOnly?: boolean }): boolean {

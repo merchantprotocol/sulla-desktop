@@ -108,7 +108,6 @@ export class FilesBundleValidator {
   private static readonly WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
   private static readonly URL_SCHEME_RE = /^[a-z][a-z\d+.-]*:/i;
   private static readonly PERCENT_ENCODED_TRAVERSAL_RE = /%(?:25)*(?:2e|2f|5c|00)/i;
-  private static readonly ALLOWED_ENV_TEMPLATE_RE = /^\.env\.(?:example|sample|template)$/;
   private static readonly MAX_GLOB_SEGMENTS = 32;
 
   constructor(
@@ -261,7 +260,7 @@ export class FilesBundleValidator {
       }
 
       if (segment.startsWith('.')) {
-        const isAllowedEnvTemplate = isLeaf && FilesBundleValidator.ALLOWED_ENV_TEMPLATE_RE.test(segment);
+        const isAllowedEnvTemplate = isLeaf && FilesBundlePolicyConstants.isAllowedEnvTemplate(segment);
 
         if (!isAllowedEnvTemplate) {
           return { ok: false, error: `Hidden dot-prefixed path segment is not allowed: "${ relativePath }"` };
@@ -271,6 +270,19 @@ export class FilesBundleValidator {
 
     if (path.posix.normalize(relativePath) !== relativePath) {
       return { ok: false, error: `Bundle file path must be normalized: "${ relativePath }"` };
+    }
+
+    const prohibitedReason = FilesBundlePolicyConstants.prohibitedPathReason(relativePath);
+    if (prohibitedReason) {
+      return { ok: false, error: `Bundle file path "${ relativePath }" is forbidden: ${ prohibitedReason }.` };
+    }
+
+    const leafLower = segments[segments.length - 1].toLowerCase();
+    if (leafLower === '_sulla-app.yml') {
+      return { ok: false, error: `"${ relativePath }" is forbidden; Files App manifests must use "_sulla-app.yaml" (never "_sulla-app.yml").` };
+    }
+    if (leafLower === '_sulla-app.yaml' && relativePath !== '_sulla-app.yaml') {
+      return { ok: false, error: `"${ relativePath }" is invalid; "_sulla-app.yaml" is only allowed at the bundle root with exact lowercase filename.` };
     }
 
     return { ok: true };
@@ -408,8 +420,8 @@ export class FilesBundleValidator {
         continue;
       }
 
-      if (entry.relativePath.toLowerCase() === '_sulla-app.yaml' && entry.relativePath !== '_sulla-app.yaml') {
-        errors.push(`"${ entry.relativePath }" must use exact lowercase filename "_sulla-app.yaml".`);
+      if (basenameLower === '_sulla-app.yaml' && entry.relativePath !== '_sulla-app.yaml') {
+        errors.push(`"${ entry.relativePath }" is invalid; "_sulla-app.yaml" is only allowed at the bundle root with exact lowercase filename.`);
         continue;
       }
 

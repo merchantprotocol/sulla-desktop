@@ -65,14 +65,25 @@ export class FilesPublishSanitizer {
 
   private static readonly AUTO_EXCLUDED_EXTENSIONS_LOWER: readonly string[] = Object.freeze([
     '.db',
+    '.db-wal',
+    '.db-shm',
+    '.db-journal',
     '.sqlite',
+    '.sqlite-wal',
+    '.sqlite-shm',
+    '.sqlite-journal',
     '.sqlite3',
+    '.sqlite3-wal',
+    '.sqlite3-shm',
+    '.sqlite3-journal',
     '.pem',
     '.key',
     '.p12',
     '.pfx',
   ]);
 
+  private static readonly DB_SIDECAR_RE = /\.db(?:-(?:wal|shm|journal))?$/i;
+  private static readonly SQLITE_SIDECAR_RE = /\.sqlite[^/]*$/i;
   private static readonly ALLOWED_ENV_TEMPLATE_RE = /^\.env\.(?:example|sample|template)$/;
   private static readonly DOT_ENV_RE = /^\.env(?:\..+)?$/;
   private static readonly SSH_KEY_BASENAME_RE = /^(?:id_rsa|id_ed25519)/i;
@@ -98,9 +109,9 @@ export class FilesPublishSanitizer {
     '.template',
   ]);
 
-  /** Linear-time media/font data URI matcher skipped during base64 scanning. */
+  /** Linear-time media/font data URI matcher skipped during base64 scanning (image/svg+xml is never skipped). */
   private static readonly MEDIA_OR_FONT_DATA_URI_RE =
-    /data:(?:(?:image|font|audio|video)\/[a-z0-9.+-]{1,64}|application\/(?:x-)?font-[a-z0-9.+-]{1,64})(?:;[a-z0-9=._-]{1,64}){0,4};base64,[A-Za-z0-9+/=]+/gi;
+    /data:(?:(?:image\/(?!svg\+xml)|(?:font|audio|video)\/)[a-z0-9.+-]{1,64}|application\/(?:x-)?font-[a-z0-9.+-]{1,64})(?:;[a-z0-9=._-]{1,64}){0,4};base64,[A-Za-z0-9+/=]+/gi;
 
   /** Linear-time candidate base64 token extractor (minimum 16 chars -> >= 12 decoded bytes). */
   private static readonly BASE64_CANDIDATE_RE = /[A-Za-z0-9+/]{16,}={0,2}/g;
@@ -164,7 +175,7 @@ export class FilesPublishSanitizer {
     {
       rule:    'local_home_path',
       reason:  'contains a local user home directory path',
-      pattern: /(?:\/Users\/[^/\s"'`<>]+\/|\/home\/[^/\s"'`<>]+\/|\b[A-Za-z]:\\{1,2}Users\\{1,2}[^\\\s"'`<>]+\\{1,2})/,
+      pattern: /(?:[Ff][Ii][Ll][Ee]:\/\/\/(?:Users|home)\/[^/\s"'`<>]+|\/Users\/[^/\s"'`<>]+\/|\/home\/[^/\s"'`<>]+\/|\b[A-Za-z]:\\{1,2}Users\\{1,2}[^\\\s"'`<>]+\\{1,2})/,
     },
   ]);
 
@@ -181,7 +192,7 @@ export class FilesPublishSanitizer {
     const segments = normalized.split('/');
 
     for (let index = 0; index < segments.length - 1; index++) {
-      if (FilesPublishSanitizer.AUTO_EXCLUDED_DIRS.includes(segments[index])) {
+      if (FilesPublishSanitizer.AUTO_EXCLUDED_DIRS.includes(segments[index].toLowerCase())) {
         return true;
       }
     }
@@ -189,7 +200,7 @@ export class FilesPublishSanitizer {
     const basename = segments[segments.length - 1];
     const basenameLower = basename.toLowerCase();
 
-    if (FilesPublishSanitizer.AUTO_EXCLUDED_DIRS.includes(basename)) {
+    if (FilesPublishSanitizer.AUTO_EXCLUDED_DIRS.includes(basenameLower)) {
       return true;
     }
 
@@ -197,11 +208,15 @@ export class FilesPublishSanitizer {
       return true;
     }
 
-    if (FilesPublishSanitizer.DOT_ENV_RE.test(basename) && !FilesPublishSanitizer.ALLOWED_ENV_TEMPLATE_RE.test(basename)) {
+    if (FilesPublishSanitizer.DOT_ENV_RE.test(basenameLower) && !FilesPublishSanitizer.ALLOWED_ENV_TEMPLATE_RE.test(basename)) {
       return true;
     }
 
-    if (FilesPublishSanitizer.SSH_KEY_BASENAME_RE.test(basename)) {
+    if (FilesPublishSanitizer.SSH_KEY_BASENAME_RE.test(basenameLower)) {
+      return true;
+    }
+
+    if (FilesPublishSanitizer.DB_SIDECAR_RE.test(basenameLower) || FilesPublishSanitizer.SQLITE_SIDECAR_RE.test(basenameLower)) {
       return true;
     }
 

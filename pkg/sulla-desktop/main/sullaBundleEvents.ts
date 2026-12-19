@@ -7,7 +7,8 @@
 import type { IpcController, IpcRegistrar } from './ipc/IpcController';
 import type { MarketplaceKind } from './marketplace/client';
 
-type PublishOverrides = { name?: string; description?: string; version?: string; tags?: string[] };
+import type { PublishOverrides } from './marketplace/publish';
+
 type InstallOptions = { overwrite?: boolean; replaces?: string };
 
 export interface BundleMarketplacePort {

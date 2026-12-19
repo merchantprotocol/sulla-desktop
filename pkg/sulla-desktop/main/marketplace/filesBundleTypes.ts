@@ -72,6 +72,22 @@ export class FilesBundlePolicyConstants {
   /** CD-1: Canonical zip-backed package path prefix (`files/<itemSlug>/<relPath>`). */
   static readonly PACKAGE_FILES_ZIP_PREFIX = 'files/' as const;
 
+  static readonly ALLOWED_ENV_TEMPLATE_RE: RegExp = /^\.env\.(?:example|sample|template)$/;
+  static readonly DOT_ENV_RE: RegExp = /^\.env(?:\..+)?$/;
+  static readonly PROHIBITED_DIRS_LOWER: readonly string[] = Object.freeze([
+    '.git',
+    'node_modules',
+  ]);
+  static readonly PROHIBITED_BASENAMES_LOWER: readonly string[] = Object.freeze([
+    'data.json',
+    '.ds_store',
+    'thumbs.db',
+  ]);
+  static readonly PROHIBITED_SENSITIVE_EXT_RE: RegExp = /\.(?:pem|key|p12|pfx)$/i;
+  static readonly PROHIBITED_DB_EXT_RE: RegExp = /\.db(?:-(?:wal|shm|journal))?$/i;
+  static readonly PROHIBITED_SQLITE_EXT_RE: RegExp = /\.sqlite[^/]*$/i;
+  static readonly PROHIBITED_SSH_KEY_RE: RegExp = /^(?:id_rsa|id_ed25519)/i;
+
   private constructor() {}
 
   static isAllowedTargetRoot(value: unknown): value is FilesTargetRoot {
@@ -93,6 +109,55 @@ export class FilesBundlePolicyConstants {
 
   static isReservedAppMetadataFile(filename: string): filename is ReservedAppMetadataFile {
     return (FilesBundlePolicyConstants.RESERVED_APP_METADATA_FILES as readonly string[]).includes(filename);
+  }
+
+  static isReservedAppMetadataFilename(filename: string): boolean {
+    const lower = filename.toLowerCase();
+
+    return (FilesBundlePolicyConstants.RESERVED_APP_METADATA_FILES as readonly string[]).some(
+      reserved => reserved.toLowerCase() === lower,
+    );
+  }
+
+  static isAllowedEnvTemplate(leafSegment: string): boolean {
+    return FilesBundlePolicyConstants.ALLOWED_ENV_TEMPLATE_RE.test(leafSegment);
+  }
+
+  static prohibitedPathReason(relativePath: string): string | null {
+    const segments = relativePath.split('/');
+    for (const segment of segments) {
+      const lower = segment.toLowerCase();
+      if (FilesBundlePolicyConstants.PROHIBITED_DIRS_LOWER.includes(lower)) {
+        return `prohibited directory "${ segment }" is not allowed in Files bundles`;
+      }
+    }
+
+    const leaf = segments[segments.length - 1] ?? '';
+    const leafLower = leaf.toLowerCase();
+
+    if (FilesBundlePolicyConstants.PROHIBITED_BASENAMES_LOWER.includes(leafLower)) {
+      return `prohibited file "${ leaf }" is not allowed in Files bundles`;
+    }
+    if (
+      FilesBundlePolicyConstants.DOT_ENV_RE.test(leafLower) &&
+      !FilesBundlePolicyConstants.ALLOWED_ENV_TEMPLATE_RE.test(leaf)
+    ) {
+      return `environment file "${ leaf }" is not allowed in Files bundles (only .env.example, .env.sample, .env.template are permitted)`;
+    }
+    if (FilesBundlePolicyConstants.PROHIBITED_DB_EXT_RE.test(leafLower)) {
+      return `database file "${ leaf }" is not allowed in Files bundles`;
+    }
+    if (FilesBundlePolicyConstants.PROHIBITED_SQLITE_EXT_RE.test(leafLower)) {
+      return `SQLite file "${ leaf }" is not allowed in Files bundles`;
+    }
+    if (FilesBundlePolicyConstants.PROHIBITED_SENSITIVE_EXT_RE.test(leafLower)) {
+      return `sensitive key/certificate file "${ leaf }" is not allowed in Files bundles`;
+    }
+    if (FilesBundlePolicyConstants.PROHIBITED_SSH_KEY_RE.test(leafLower)) {
+      return `SSH key file "${ leaf }" is not allowed in Files bundles`;
+    }
+
+    return null;
   }
 
   static parseTargetPath(targetPath: string): { targetRoot: FilesTargetRoot; targetSlug: string } | null {
@@ -147,11 +212,12 @@ export interface FilesSummary {
 }
 
 export interface FilesBundleManifestFile {
-  path:      string;
-  size:      number;
-  sha256:    string;
-  mime?:     string;
-  seedOnly?: boolean;
+  path:       string;
+  size?:      number;
+  sizeBytes?: number;
+  sha256:     string;
+  mime?:      string;
+  seedOnly?:  boolean;
 }
 
 export interface FilesManifestMetadata {
@@ -206,29 +272,31 @@ export interface StandaloneFilesManifest {
 export type PackageBundleMode = 'zip' | 'inline';
 
 export interface PackageFilesInlineEntry {
-  path:      string;
-  encoding:  'base64' | 'utf8';
-  content:   string;
-  size:      number;
-  sha256:    string;
-  mime?:     string;
-  seedOnly?: boolean;
+  path:       string;
+  encoding:   'base64' | 'utf8';
+  content:    string;
+  size?:      number;
+  sizeBytes?: number;
+  sha256:     string;
+  mime?:      string;
+  seedOnly?:  boolean;
 }
 
 /** CD-3: Package `contents[]` item contract for bundled Files / Files Apps. */
 export interface PackageFilesContentItem {
-  kind:         'files';
-  slug:         string;
-  version?:     string;
-  bundleMode:   PackageBundleMode;
-  targetRoot:   FilesTargetRoot;
-  targetSlug:   string;
-  targetPath:   string;
-  filesSummary: FilesSummary;
-  manifest:     StandaloneFilesManifest | Record<string, unknown>;
-  zipPrefix?:   string;
-  files?:       FilesBundleManifestFile[];
-  inlineFiles?: PackageFilesInlineEntry[];
+  kind:          'files';
+  slug:          string;
+  version?:      string;
+  bundleMode?:   PackageBundleMode;
+  targetRoot?:   FilesTargetRoot;
+  targetSlug?:   string;
+  targetPath?:   string;
+  filesSummary?: FilesSummary;
+  manifest:      StandaloneFilesManifest | Record<string, unknown>;
+  zipPrefix?:    string;
+  bundlePrefix?: string;
+  files?:        FilesBundleManifestFile[];
+  inlineFiles?:  PackageFilesInlineEntry[];
 }
 
 /** Database row projection for `installed_files_bundles` (migration 0206). */

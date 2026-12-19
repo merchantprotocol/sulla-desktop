@@ -1083,7 +1083,17 @@ export interface IpcMainInvokeEvents {
     kind:         'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration' | 'files';
     slug?:        string;
     extensionId?: string;
-    overrides?:   { name?: string; description?: string; version?: string; tags?: string[] };
+    overrides?:   {
+      name?:         string;
+      description?:  string;
+      version?:      string;
+      tags?:         string[];
+      targetPath?:   string;
+      sourcePath?:   string;
+      collectionId?: string;
+      seedOnly?:     readonly string[];
+      exclude?:      readonly string[];
+    };
   }) => {
     templateId:    string;
     slug:          string;

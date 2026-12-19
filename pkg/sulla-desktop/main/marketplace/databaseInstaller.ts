@@ -13,6 +13,10 @@ import yaml from 'yaml';
 import { isRetiredCodingManagerSlug } from '@pkg/agent/builtinAgents/index';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { InstalledFilesBundleRepository } from '@pkg/agent/database/repositories/InstalledFilesBundleRepository';
+import {
+  InstalledPackageRepository,
+  type PreviousPackageSnapshot,
+} from '@pkg/agent/database/repositories/InstalledPackageRepository';
 import { RedisUseCaseChangePublisherFactory } from '@pkg/agent/useCases/RedisUseCaseChangePublisherFactory';
 import type { UseCaseChangePublisher } from '@pkg/agent/useCases/UseCaseChangeBus';
 import type { UseCaseChange, UseCaseType } from '@pkg/agent/useCases/UseCaseSuggestionIndex';
@@ -25,11 +29,12 @@ import { IntegrationPackageLoader, integrationGrantStore, resolveTrustedPublishe
 import type { IntegrationPackage, IntegrationSignatureVerifier } from '@pkg/agent/integrations/packageLoader';
 
 import {
-  FilesBundlePolicyConstants,
+  type PackageBundleMode,
   type PackageFilesContentItem,
 } from './filesBundleTypes';
 import { getMarketplaceKeyedLockManager, KeyedLockManager } from './KeyedLockManager';
 import {
+  FilesBundlePayloadValidator,
   MarketplaceFilesInstallService,
   RollbackJournal,
   type PreparedFilesBundle,
@@ -93,6 +98,7 @@ export interface PackageManifest {
   icon?:           string;
   app?:            'none' | 'dashboard' | 'app';
   where?:          'both' | 'desktop';
+  bundleMode?:     PackageBundleMode;
   version:         string;
   description_md?: string;
   contents:        PackageContent[];
@@ -129,24 +135,6 @@ export interface UninstallPackageOptions {
   filesInstallService?: MarketplaceFilesInstallService;
   lockManager?:         KeyedLockManager;
   filesRepository?:     InstalledFilesBundleRepository;
-}
-
-interface PreviousPackageSnapshot {
-  pkg: {
-    slug:        string;
-    template_id: string;
-    version:     string;
-    name:        string;
-    title:       string;
-    icon:        string;
-    manifest:    Record<string, unknown>;
-    installed_at?: string;
-  };
-  items: Array<{
-    kind:                  InstallableKind;
-    item_slug:             string;
-    installed_template_id: string;
-  }>;
 }
 
 const ALL_PACKAGE_ITEM_KINDS: readonly InstallableKind[] = [
@@ -574,17 +562,10 @@ export function validatePackageManifest(value: unknown): PackageManifest {
     safeSlug(item.slug, `package item ${ index } slug`);
     if (!item.manifest || typeof item.manifest !== 'object' || Array.isArray(item.manifest)) throw new Error(`Package item ${ index } manifest must be an object`);
     if (item.kind === 'files') {
-      const filesItem = item as PackageFilesContentItem;
-      if (!FilesBundlePolicyConstants.isValidSlug(filesItem.slug)) {
-        throw new Error(`Package files item ${ index } slug "${ filesItem.slug }" is invalid`);
-      }
-      const targetPath = filesItem.targetPath ?? filesItem.filesSummary?.targetPath;
-      if (!targetPath || !FilesBundlePolicyConstants.isValidTargetPath(targetPath)) {
-        throw new Error(`Package files item ${ index } has invalid targetPath "${ String(targetPath ?? '') }"`);
-      }
-      if (filesItem.bundleMode !== 'zip' && filesItem.bundleMode !== 'inline') {
-        throw new Error(`Package files item ${ index } must declare bundleMode "zip" or "inline"`);
-      }
+      FilesBundlePayloadValidator.normalizePackageFilesItem(
+        item as PackageFilesContentItem,
+        manifest.bundleMode,
+      );
     }
   }
   return manifest as PackageManifest;
@@ -592,11 +573,8 @@ export function validatePackageManifest(value: unknown): PackageManifest {
 
 async function removePackageItem(client: PoolClient, kind: InstallableKind, slug: string, templateId: string, packageSlug?: string): Promise<boolean> {
   if (kind === 'files') {
-    const result = await client.query(
-      'DELETE FROM installed_files_bundles WHERE slug = $1 AND ($2::text IS NULL OR package_slug = $2) RETURNING slug',
-      [slug, packageSlug ?? null],
-    );
-    return (result.rowCount ?? 0) > 0;
+    const packageRepo = new InstalledPackageRepository();
+    return packageRepo.deleteFilesBundleRow(slug, packageSlug ?? null, client);
   }
   const statements: Record<DatabaseInstallableKind, string> = {
     function:    `DELETE FROM function_definitions WHERE slug=$1 AND source_kind='marketplace' AND user_edited=false AND marketplace_template_id=$2 RETURNING slug`,
@@ -608,33 +586,6 @@ async function removePackageItem(client: PoolClient, kind: InstallableKind, slug
   };
   const result = await client.query(statements[kind], [slug, templateId]);
   return (result.rowCount ?? 0) > 0;
-}
-
-async function restorePackageSnapshotInTx(
-  client: PoolClient,
-  snapshot: PreviousPackageSnapshot,
-): Promise<void> {
-  const { pkg, items } = snapshot;
-  await client.query(`
-    INSERT INTO installed_packages (slug, template_id, version, name, title, icon, manifest)
-    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-    ON CONFLICT (slug) DO UPDATE SET
-      template_id = EXCLUDED.template_id,
-      version     = EXCLUDED.version,
-      name        = EXCLUDED.name,
-      title       = EXCLUDED.title,
-      icon        = EXCLUDED.icon,
-      manifest    = EXCLUDED.manifest
-  `, [pkg.slug, pkg.template_id, pkg.version, pkg.name, pkg.title, pkg.icon, JSON.stringify(pkg.manifest)]);
-
-  await client.query('DELETE FROM installed_package_items WHERE package_slug = $1', [pkg.slug]);
-  for (const item of items) {
-    await client.query(
-      `INSERT INTO installed_package_items (package_slug, kind, item_slug, installed_template_id)
-       VALUES ($1, $2, $3, $4)`,
-      [pkg.slug, item.kind, item.item_slug, item.installed_template_id],
-    );
-  }
 }
 
 /**
@@ -668,11 +619,12 @@ export async function installPackageManifest(
   const filesService = filesItems.length > 0
     ? (options.filesInstallService ?? new MarketplaceFilesInstallService({ database }))
     : null;
+  const packageRepo = new InstalledPackageRepository();
   const lockManager = options.lockManager ?? getMarketplaceKeyedLockManager();
 
   // Validate embedded files items in memory BEFORE acquiring locks or mutating anything.
   const preparedFiles: PreparedFilesBundle[] = filesService
-    ? await filesService.preparePackageFilesItems(manifest.version, filesItems, options.zipBuffer)
+    ? await filesService.preparePackageFilesItems(manifest.version, filesItems, options.zipBuffer, manifest.bundleMode)
     : [];
 
   const lockKeys = KeyedLockManager.buildLockKeys(
@@ -706,46 +658,17 @@ export async function installPackageManifest(
 
     try {
       txResult = await database.transaction(async (client) => {
-        const duplicate = await client.query(
-          'SELECT slug, template_id, version, name, title, icon, manifest, installed_at FROM installed_packages WHERE slug = $1 OR template_id = $2',
-          [manifest.slug, templateId],
-        );
+        const existingRow = await packageRepo.findBySlugOrTemplate(manifest.slug, templateId, client);
 
         let isUpdate = false;
         let previousPackageSnapshot: PreviousPackageSnapshot | null = null;
 
-        if (duplicate.rowCount && duplicate.rows[0]) {
-          const existingRow = duplicate.rows[0];
-          const existingSlug = String(existingRow.slug ?? '');
-          if (existingSlug && existingSlug !== manifest.slug) {
-            throw new Error(`Template "${ templateId }" is already installed under package "${ existingSlug }"`);
+        if (existingRow) {
+          if (existingRow.slug && existingRow.slug !== manifest.slug) {
+            throw new Error(`Template "${ templateId }" is already installed under package "${ existingRow.slug }"`);
           }
           isUpdate = true;
-          const prevItemsRes = await client.query(
-            'SELECT kind, item_slug, installed_template_id FROM installed_package_items WHERE package_slug = $1',
-            [manifest.slug],
-          );
-          previousPackageSnapshot = {
-            pkg: {
-              slug:         String(existingRow.slug),
-              template_id:  String(existingRow.template_id),
-              version:      String(existingRow.version),
-              name:         String(existingRow.name),
-              title:        String(existingRow.title),
-              icon:         String(existingRow.icon ?? ''),
-              manifest:     jsonObject(existingRow.manifest),
-              installed_at: existingRow.installed_at instanceof Date
-                ? existingRow.installed_at.toISOString()
-                : typeof existingRow.installed_at === 'string'
-                  ? existingRow.installed_at
-                  : undefined,
-            },
-            items: (prevItemsRes.rows ?? []).map((row: any) => ({
-              kind:                  row.kind as InstallableKind,
-              item_slug:             String(row.item_slug),
-              installed_template_id: String(row.installed_template_id),
-            })),
-          };
+          previousPackageSnapshot = await packageRepo.captureSnapshotForExisting(existingRow, client);
         }
 
         const installed: PackageInstallResult['installed'] = [];
@@ -788,29 +711,17 @@ export async function installPackageManifest(
         }
 
         const installedManifest = { ...manifest, active: preserveActive };
-        await client.query(`
-          INSERT INTO installed_packages (slug, template_id, version, name, title, icon, manifest)
-          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-          ON CONFLICT (slug) DO UPDATE SET
-            template_id = EXCLUDED.template_id,
-            version     = EXCLUDED.version,
-            name        = EXCLUDED.name,
-            title       = EXCLUDED.title,
-            icon        = EXCLUDED.icon,
-            manifest    = EXCLUDED.manifest
-        `, [manifest.slug, templateId, manifest.version, manifest.name, manifest.title, manifest.icon ?? '', JSON.stringify(installedManifest)]);
+        await packageRepo.upsertPackage({
+          slug:       manifest.slug,
+          templateId,
+          version:    manifest.version,
+          name:       manifest.name,
+          title:      manifest.title,
+          icon:       manifest.icon ?? '',
+          manifest:   installedManifest,
+        }, client);
 
-        if (isUpdate) {
-          await client.query('DELETE FROM installed_package_items WHERE package_slug = $1', [manifest.slug]);
-        }
-
-        for (const item of installed) {
-          await client.query(
-            `INSERT INTO installed_package_items (package_slug, kind, item_slug, installed_template_id)
-             VALUES ($1, $2, $3, $4)`,
-            [manifest.slug, item.kind, item.slug, templateId],
-          );
-        }
+        await packageRepo.replaceItems(manifest.slug, installed, templateId, isUpdate, client);
 
         if (filesService && filesPhase1) {
           await filesService.persistStagedBundlesInTransaction(filesPhase1.staged, client);
@@ -857,16 +768,14 @@ export async function installPackageManifest(
           await filesService.rollbackFiles(journal, filesPhase1.authorityId);
         }
         await database.transaction(async (client) => {
-          await restorePackageSnapshotInTx(client, snapshot);
+          await packageRepo.restoreSnapshot(snapshot, client);
           if (filesService && filesPhase1) {
-            const repo = new InstalledFilesBundleRepository();
-            for (const staged of filesPhase1.staged) {
-              if (staged.isUpdate && staged.previousSnapshot) {
-                await repo.restoreSnapshot(staged.previousSnapshot, client);
-              } else {
-                await repo.deleteBySlug(staged.prepared.slug, client);
-              }
-            }
+            await filesService.compensatePhase3Failure(
+              filesPhase1.staged,
+              new RollbackJournal(),
+              filesPhase1.authorityId,
+              client,
+            );
           }
         }).catch((restoreErr) => {
           console.error(`[marketplace] Phase 3 update DB restore failed for package "${ manifest.slug }":`, restoreErr);
@@ -880,7 +789,7 @@ export async function installPackageManifest(
           for (const item of txResult.installed) {
             await removePackageItem(client, item.kind, item.slug, templateId, manifest.slug);
           }
-          await client.query('DELETE FROM installed_packages WHERE slug = $1', [manifest.slug]);
+          await packageRepo.deletePackage(manifest.slug, client);
         }).catch((cleanupErr) => {
           console.error(`[marketplace] Phase 3 fresh DB cleanup failed for package "${ manifest.slug }":`, cleanupErr);
         });
@@ -907,9 +816,7 @@ export interface InstalledPackageSummary {
 }
 
 export async function listInstalledPackages(): Promise<InstalledPackageSummary[]> {
-  const rows = await postgresClient.query(`SELECT p.*, COALESCE(jsonb_agg(jsonb_build_object('kind', i.kind, 'slug', i.item_slug) ORDER BY i.kind, i.item_slug) FILTER (WHERE i.item_slug IS NOT NULL), '[]'::jsonb) AS items
-    FROM installed_packages p LEFT JOIN installed_package_items i ON i.package_slug = p.slug
-    GROUP BY p.slug ORDER BY p.installed_at DESC`);
+  const rows = await new InstalledPackageRepository().listInstalledPackages();
   return rows.map((row: any) => ({
     slug:        row.slug,
     templateId:  row.template_id != null ? String(row.template_id) : undefined,
