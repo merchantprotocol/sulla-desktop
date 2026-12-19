@@ -8,6 +8,7 @@ import {
   type WorkflowRunnerIdentity,
 } from '../../../../../../services/sulla-workflows/src/WorkflowRunCredentials.js';
 import { WorkflowToolGateway } from '../../../../../../services/sulla-workflows/src/WorkflowToolGateway.js';
+import { WorkflowVmExecTransport } from '../../../../../../services/sulla-workflows/src/WorkflowVmExecTransport.js';
 
 class InMemoryWorkflowRunTokenRepository implements WorkflowRunTokenRepository {
   private readonly records = new Map<string, { identity: WorkflowRunnerIdentity; active: boolean }>();
@@ -144,5 +145,25 @@ describe('workflow runner credentials', () => {
 
     await expect(gateway.forward(runnerCredential, 'meta', 'exec', { target: 'vm', command: 'true' })).resolves.toBeNull();
     expect(request).not.toHaveBeenCalled();
+  });
+
+  // Story: Jonathon's long-running VM workflow exec commands preserve their configured deadline across both HTTP hops without timing out early
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #3843 & PR #3848
+  // Catches: runner or gateway HTTP timeouts cutting off a long VM exec command before its configured timeout plus headroom, or omitting target='vm' on legacy guest exec
+  it('extends both gateway and runner HTTP deadlines for long VM exec calls and normalizes legacy guest exec target', () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const transport = new WorkflowVmExecTransport();
+
+    const gatewayPolicy = transport.requestPolicy('meta', 'exec', { command: 'long-job', timeout: 300 }, 'gateway');
+    const runnerPolicy = transport.requestPolicy('meta', 'exec', { command: 'long-job', timeout: 300 }, 'runner');
+    const nonVmPolicy = transport.requestPolicy('meta', 'exec', { target: 'host', command: 'echo hi', timeout: 300 }, 'gateway');
+
+    expect(gatewayPolicy.isVmExec).toBe(true);
+    expect(gatewayPolicy.forwardedInput).toEqual({ command: 'long-job', timeout: 300, target: 'vm' });
+    expect(runnerPolicy.isVmExec).toBe(true);
+    expect(nonVmPolicy.isVmExec).toBe(false);
+    expect(nonVmPolicy.fetchOptions).toBeUndefined();
+    expect(timeoutSpy).toHaveBeenNthCalledWith(1, 310_000);
+    expect(timeoutSpy).toHaveBeenNthCalledWith(2, 340_000);
   });
 });

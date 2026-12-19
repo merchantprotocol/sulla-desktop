@@ -144,7 +144,8 @@ const SCHEMA = `
   CREATE TABLE workflows (
     id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', version TEXT,
     status TEXT NOT NULL DEFAULT 'draft', definition JSONB NOT NULL DEFAULT '{}'::jsonb, enabled BOOLEAN NOT NULL DEFAULT TRUE,
-    source_kind TEXT NOT NULL DEFAULT 'user', location TEXT NOT NULL DEFAULT 'desktop',
+    source_kind TEXT NOT NULL DEFAULT 'user', user_edited BOOLEAN NOT NULL DEFAULT FALSE,
+    system BOOLEAN NOT NULL DEFAULT FALSE, content_hash TEXT, location TEXT NOT NULL DEFAULT 'desktop',
     use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
   CREATE TABLE function_definitions (slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
