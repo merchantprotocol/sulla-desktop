@@ -11,6 +11,8 @@ export interface LifecycleJobLookup {
 
 /** Determines whether a parent lifecycle notice has already been superseded by newer child state. */
 export class AgentParentLifecycleStalenessPolicy {
+  private static readonly NON_NEGATIVE_INTEGER = /^\d+$/;
+
   constructor(private readonly jobs?: LifecycleJobLookup) {}
 
   isNoticeObsolete(
@@ -20,33 +22,50 @@ export class AgentParentLifecycleStalenessPolicy {
     noticeGeneration?: number,
   ): boolean {
     if (!job) return true;
-    if (taskIndex === undefined || !job.tasks[taskIndex]) return true;
+    if (typeof taskIndex !== 'number' || !Number.isInteger(taskIndex) || taskIndex < 0) return false;
     const task = job.tasks[taskIndex];
-    if (task.status === 'completed' || (task.status === 'error' && task.completion?.status === 'completed') || Boolean(task.completionDeliveredAt)) return true;
+    if (!task) return true;
+    if (task.status === 'completed' || (task.status === 'error' && task.completion?.status === 'completed')) return true;
     if (noticeGeneration !== undefined && (task.generation ?? 1) > noticeGeneration) return true;
+    const lifecycleOwnsStoppedNotice = noticeState === 'stopped' && task.parentLifecycleWakeOwner === 'lifecycle';
+    if (Boolean(task.completionDeliveredAt) && !lifecycleOwnsStoppedNotice) return true;
     if (noticeState && ['parked', 'blocked', 'paused'].includes(noticeState)) return String(task.status) !== noticeState;
     if (noticeState && ['stopped', 'failed', 'lost'].includes(noticeState)) return ['running', 'queued'].includes(String(task.status));
     return false;
   }
 
   async isInboxEntryObsolete(entry: AgentInboxEntry): Promise<boolean> {
+    if (entry.envelope.kind !== 'parent') return false;
     if (entry.envelope.ids.parentLifecycleNotice !== true) return false;
-    const jobId = entry.envelope.ids.jobId;
+    const jobId = typeof entry.envelope.ids.jobId === 'string' ? entry.envelope.ids.jobId.trim() : '';
     if (!jobId || !this.jobs) return false;
+    const taskIndex = this.parseTaskIndex(entry.envelope.ids.taskIndex);
+    if (taskIndex === undefined) return false;
     const stateMatch = /entered the ([a-z-]+) state\./.exec(entry.envelope.body);
     const genMatch = /generation:\s*(\d+)/.exec(entry.envelope.body);
-    const taskIndex = typeof entry.envelope.ids.taskIndex === 'number' ? entry.envelope.ids.taskIndex : undefined;
+    const noticeGeneration = genMatch ? Number(genMatch[1]) : undefined;
     try {
       const job = await this.jobs.job(jobId);
       return this.isNoticeObsolete(
         job,
         taskIndex,
         stateMatch?.[1],
-        genMatch ? Number(genMatch[1]) : undefined,
+        noticeGeneration !== undefined && Number.isSafeInteger(noticeGeneration) ? noticeGeneration : undefined,
       );
     } catch {
       // Fail open on transient lookup failures so live notices are never silently discarded.
       return false;
     }
+  }
+
+  private parseTaskIndex(raw: unknown): number | undefined {
+    if (typeof raw === 'number') {
+      return Number.isInteger(raw) && raw >= 0 ? raw : undefined;
+    }
+    if (typeof raw === 'string' && AgentParentLifecycleStalenessPolicy.NON_NEGATIVE_INTEGER.test(raw)) {
+      const parsed = Number(raw);
+      return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+    }
+    return undefined;
   }
 }

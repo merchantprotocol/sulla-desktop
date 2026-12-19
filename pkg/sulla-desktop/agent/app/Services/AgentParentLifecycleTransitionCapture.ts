@@ -7,6 +7,8 @@ import type { AgentJob, AgentJobTask, AgentParentLifecycleNotice } from '../../t
 
 /** Atomically turns a real child-state transition into a content-safe parent outbox notice. */
 export class AgentParentLifecycleTransitionCapture {
+  private static readonly LIVE_CHILDREN_WAIT_REASON = /^empty wake turn; parked with ([1-9]\d*) live children$/;
+
   constructor(private readonly clock: () => number = Date.now, private readonly idGenerator: () => string = randomUUID) {}
 
   capture(current: AgentJob, next: AgentJob): AgentJob {
@@ -21,7 +23,6 @@ export class AgentParentLifecycleTransitionCapture {
         || task.completion || task.completionDeliveredAt || next.results[taskIndex]) return task;
 
       const notice = this.parentLifecycleNotice(task, channel, threadId);
-      if (!notice) return task;
       captured = true;
       return {
         ...task,
@@ -40,22 +41,36 @@ export class AgentParentLifecycleTransitionCapture {
       // Routine self-waking parks (timed wait or waiting on live children) are owned by
       // AgentWakeScheduler / child completions / StrandedManagerDetector; alerting the parent
       // on every park creates noisy wake backlogs whenever the parent is waiting on a decision.
-      if (typeof task.wakeAt === 'number' && Number.isFinite(task.wakeAt)) return false;
-      if (/^empty wake turn; parked with (\d+) live children$/.test(task.waitReason ?? '') || (job.waitingOnChildren ?? 0) > 0) return false;
+      if (this.hasFutureScheduledWake(task)) return false;
+      if (this.isWaitingOnLiveChildren(task, job)) return false;
       return true;
     }
     return !['queued', 'running'].includes(task.status);
   }
 
+  private hasFutureScheduledWake(task: AgentJobTask): boolean {
+    return typeof task.wakeAt === 'number' && Number.isFinite(task.wakeAt) && task.wakeAt > this.clock();
+  }
+
+  private isWaitingOnLiveChildren(task: AgentJobTask, job: AgentJob): boolean {
+    if (AgentParentLifecycleTransitionCapture.LIVE_CHILDREN_WAIT_REASON.test(task.waitReason ?? '')) return true;
+    if (task.waitingOnChildren !== undefined) {
+      return typeof task.waitingOnChildren === 'number' && Number.isFinite(task.waitingOnChildren) && task.waitingOnChildren > 0;
+    }
+    return job.tasks.length === 1
+      && typeof job.waitingOnChildren === 'number'
+      && Number.isFinite(job.waitingOnChildren)
+      && job.waitingOnChildren > 0;
+  }
+
   private parentLifecycleNotice(task: AgentJobTask, channel: string, threadId: string): AgentParentLifecycleNotice {
     const status = String(task.status);
     const state = this.safeLifecycleState(status);
-    const reason = this.lifecycleReason(state, task);
+    const reason = this.lifecycleReason(state);
     const deliverAfter = state === 'stopped' ? undefined
       : state === 'failed' || task.returnedAt ? this.clock() + 250 : undefined;
     return {
-      id: this.idGenerator(), channel, threadId, state, reason: reason.code,
-      ...(reason.dependency ? { dependency: reason.dependency } : {}),
+      id: this.idGenerator(), channel, threadId, state, reason,
       generation: task.generation ?? 1,
       createdAt: this.clock(),
       ...(deliverAfter !== undefined ? { deliverAfter } : {}),
@@ -68,15 +83,7 @@ export class AgentParentLifecycleTransitionCapture {
     return 'unknown';
   }
 
-  private lifecycleReason(state: AgentParentLifecycleNotice['state'], task: AgentJobTask): {
-    code: AgentParentLifecycleNotice['reason']; dependency?: AgentParentLifecycleNotice['dependency'];
-  } {
-    if (state === 'parked') {
-      const childWait = /^empty wake turn; parked with (\d+) live children$/.exec(task.waitReason ?? '');
-      if (childWait) return { code: 'waiting-on-children', dependency: { kind: 'live-children', count: Number(childWait[1]) } };
-      if (typeof task.wakeAt === 'number' && Number.isFinite(task.wakeAt)) return { code: 'scheduled-wait' };
-      return { code: 'unknown' };
-    }
-    return { code: state === 'unknown' ? 'unknown' : state };
+  private lifecycleReason(state: AgentParentLifecycleNotice['state']): AgentParentLifecycleNotice['reason'] {
+    return state === 'parked' || state === 'unknown' ? 'unknown' : state;
   }
 }
