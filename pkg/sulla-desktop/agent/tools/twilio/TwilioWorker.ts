@@ -75,17 +75,19 @@ export class TwilioWorker extends BaseTool {
   }
 
   private normalizeListAlertsInput(source: Record<string, unknown>): Record<string, unknown> {
-    if (!Object.hasOwn(source, 'logLevel') || typeof source.logLevel !== 'string') {
-      return source;
+    const projected: Record<string, unknown> = {};
+    for (const key of Object.keys(this.schemaDef)) {
+      if (!Object.hasOwn(source, key) || source[key] === undefined) continue;
+      if (key === 'logLevel' && typeof source[key] === 'string') {
+        const normalized = source[key].trim().toLowerCase();
+        projected[key] = (TWILIO_ALERT_LOG_LEVELS as readonly string[]).includes(normalized)
+          ? normalized
+          : source[key];
+      } else {
+        projected[key] = source[key];
+      }
     }
-    const normalized = source.logLevel.trim().toLowerCase();
-    if (!(TWILIO_ALERT_LOG_LEVELS as readonly string[]).includes(normalized) || normalized === source.logLevel) {
-      return source;
-    }
-    return {
-      ...source,
-      logLevel: normalized,
-    };
+    return projected;
   }
 
   private forwardListAlertsLegacyKeys(source: Record<string, unknown>, parsed: Record<string, unknown>): void {
