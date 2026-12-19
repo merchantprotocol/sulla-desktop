@@ -363,4 +363,63 @@ describe('TwilioRawRequestEnvelope', () => {
       'messaging.twilio.com',
     )).toThrowError(TwilioError);
   });
+
+  // Story: Path-scoped versioned pageUrl validation pins Monitor v1 Alerts to /v1/Alerts and Messaging Services to /v1/Services on their exact host
+  // Asked: 2026-12-18 · Source: Epic D ACCEPTANCE.md Criterion 6 & Epic D-Fix 3 brief
+  // Catches: following untrusted pageUrl links to other /v1/ endpoints (/v1/Events, /v1/Services, /v1/AlphaSenders), wrong hosts, embedded credentials, custom ports, or traversal paths
+  it('enforces exact requiredPath on validateVersionedPageUrl for Monitor v1 Alerts and Messaging Services', () => {
+    const validAlerts = envelope.validateVersionedPageUrl(
+      'https://monitor.twilio.com/v1/Alerts?PageSize=20&Page=1&PageToken=PT123',
+      'monitor.twilio.com',
+      '/v1/Alerts',
+    );
+    expect(validAlerts.href).toBe('https://monitor.twilio.com/v1/Alerts?PageSize=20&Page=1&PageToken=PT123');
+
+    const validRegionalAlerts = envelope.validateVersionedPageUrl(
+      'https://monitor.ie1.twilio.com/v1/Alerts?Page=1&PageToken=PT456',
+      'monitor.ie1.twilio.com',
+      '/v1/Alerts',
+    );
+    expect(validRegionalAlerts.origin).toBe('https://monitor.ie1.twilio.com');
+    expect(validRegionalAlerts.pathname).toBe('/v1/Alerts');
+
+    const badAlertPageUrls = [
+      'https://monitor.twilio.com/v1/Events?Page=1',
+      'https://monitor.twilio.com/v1/Services?Page=1',
+      'https://monitor.twilio.com/v1/Alerts/NO11111111111111111111111111111111',
+      'https://monitor.twilio.com/v1/Alerts/?Page=1',
+      'https://api.twilio.com/v1/Alerts?Page=1',
+      'https://monitor.ie1.twilio.com/v1/Alerts?Page=1',
+      'https://user:pass@monitor.twilio.com/v1/Alerts?Page=1',
+      'https://monitor.twilio.com:443/v1/Alerts?Page=1',
+      'https://monitor.twilio.com/v1/Alerts/../Events?Page=1',
+      'https://monitor.twilio.com/v1/%2e%2e/v1/Alerts?Page=1',
+      'https://monitor.twilio.com/v1/Alerts?Page=1#frag',
+      'https://monitor.twilio.com/v1/Alerts?_method=DELETE',
+    ];
+    for (const badUrl of badAlertPageUrls) {
+      expect(
+        () => envelope.validateVersionedPageUrl(badUrl, 'monitor.twilio.com', '/v1/Alerts'),
+        `alerts pageUrl=${ badUrl }`,
+      ).toThrowError(TwilioError);
+    }
+
+    const validServices = envelope.validateVersionedPageUrl(
+      'https://messaging.twilio.com/v1/Services?PageSize=10&Page=1',
+      'messaging.twilio.com',
+      '/v1/Services',
+    );
+    expect(validServices.href).toBe('https://messaging.twilio.com/v1/Services?PageSize=10&Page=1');
+
+    for (const badServicesUrl of [
+      'https://messaging.twilio.com/v1/Alerts?Page=1',
+      'https://messaging.twilio.com/v1/AlphaSenders?Page=1',
+      'https://messaging.twilio.com/v1/Services/MG11111111111111111111111111111111',
+    ]) {
+      expect(
+        () => envelope.validateVersionedPageUrl(badServicesUrl, 'messaging.twilio.com', '/v1/Services'),
+        `services pageUrl=${ badServicesUrl }`,
+      ).toThrowError(TwilioError);
+    }
+  });
 });
