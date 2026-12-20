@@ -14,7 +14,7 @@ import { NATIVE_SOURCE_MAX_PAGES, NATIVE_SOURCE_PAGE_SIZE, requestHeaders, type 
 
 export class SullaFilesWatcherRequestService {
   constructor(
-    private readonly ensureUnlocked:() => Promise<void>,
+    private readonly ensureUnlocked:(force?: boolean) => Promise<void>,
     private readonly appUnlocked:() => Promise<boolean>,
     private readonly isStopped:() => boolean,
   ) {}
@@ -41,7 +41,7 @@ export class SullaFilesWatcherRequestService {
     if (!await this.isLockedResponse(response)) return response;
     // A restart between the health check and request is safe to retry once:
     // locked services reject requests before executing any operation.
-    await this.ensureUnlocked();
+    await this.ensureUnlocked(true);
     return this.rawLocalRequest(endpoint, init);
   }
 
@@ -116,7 +116,7 @@ export class SullaFilesWatcherRequestService {
     const response = await send();
     if (response.status !== 401 && !await this.isLockedResponse(response)) return response;
     await response.body?.cancel();
-    await this.ensureUnlocked();
+    await this.ensureUnlocked(true);
     principalId = await this.localPrincipalId();
     return send();
   }
@@ -136,7 +136,7 @@ export class SullaFilesWatcherRequestService {
     const response = await send();
     if (response.status !== 401 && !await this.isLockedResponse(response)) return response;
     await response.body?.cancel();
-    await this.ensureUnlocked();
+    await this.ensureUnlocked(true);
     principalId = await this.localPrincipalId();
     return send();
   }
@@ -154,7 +154,7 @@ export class SullaFilesWatcherRequestService {
     const response = await send();
     if (response.status !== 401 && !await this.isLockedResponse(response)) return response;
     await response.body?.cancel();
-    await this.ensureUnlocked();
+    await this.ensureUnlocked(true);
     principalId = await this.localPrincipalId();
     return send();
   }

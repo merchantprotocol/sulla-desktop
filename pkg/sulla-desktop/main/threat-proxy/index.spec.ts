@@ -219,6 +219,9 @@ describe('threat proxy watcher', () => {
     const mod = await loadProxy();
     const guest = fakeGuest();
     await startEnforced(mod, guest);
+    const probeCalls = guest.executor.execCommand.mock.calls.filter((call: any[]) => call[4] === 'threat-proxy-watch');
+    expect(probeCalls.length).toBeGreaterThan(0);
+    expect(probeCalls.every((call: any[]) => call[0]?.quiet === true)).toBe(true);
     guest.state.probe = () => { throw new Error('exec failed'); };
     await tick();
     expect(mod.getStatus()).toMatchObject({ state: 'failing-open', failOpenTransitions24h: 1 });

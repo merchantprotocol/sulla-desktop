@@ -127,4 +127,46 @@ describe('SullaFilesWatcher unlock generation', () => {
     await expect((watcher as any).ensureUnlockedForRequest()).rejects.toThrow('Files unlock was superseded');
     expect((watcher as any).ensureUnlocked).toHaveBeenCalledTimes(9);
   });
+
+  it('reuses a fresh unlocked cache within TTL and bypasses it on force, expiry, or generation bump', async() => {
+    // risk: availability & perf — per-request /healthz + revalidation storms must stop while forced/expired/rotated checks still re-verify immediately.
+    vi.useFakeTimers();
+    try {
+      const watcher = Object.create(SullaFilesWatcher.prototype) as SullaFilesWatcher;
+      let calls = 0;
+      (watcher as any).lockGeneration = 1;
+      (watcher as any).unlockPermitted = true;
+      (watcher as any).stopped = false;
+      (watcher as any).performEnsureUnlocked = vi.fn(async(generation:number) => {
+        calls += 1;
+        (watcher as any).unlockedCache = { generation, expiresAt: Date.now() + 10_000 };
+      });
+
+      await (watcher as any).ensureUnlocked();
+      await (watcher as any).ensureUnlocked();
+      await (watcher as any).ensureUnlocked();
+      expect(calls).toBe(1);
+
+      // Forced retry (401 / FILES_LOCKED) always bypasses the cache.
+      await (watcher as any).ensureUnlocked(true);
+      expect(calls).toBe(2);
+
+      // Still cached within the new 10s TTL.
+      await vi.advanceTimersByTimeAsync(9_999);
+      await (watcher as any).ensureUnlocked();
+      expect(calls).toBe(2);
+
+      // TTL expiry re-runs performEnsureUnlocked().
+      await vi.advanceTimersByTimeAsync(1);
+      await (watcher as any).ensureUnlocked();
+      expect(calls).toBe(3);
+
+      // A generation bump invalidates the cached generation immediately.
+      (watcher as any).lockGeneration = 2;
+      await (watcher as any).ensureUnlocked();
+      expect(calls).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
