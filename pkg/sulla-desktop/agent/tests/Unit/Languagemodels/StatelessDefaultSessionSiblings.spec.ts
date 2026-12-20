@@ -11,7 +11,7 @@ const sessionStore = vi.hoisted(() => ({
   delete: vi.fn<(_key: string) => Promise<void>>(async() => undefined),
 }));
 
-vi.mock('@pkg/agent/languagemodels/ProviderSessionStore', () => ({
+vi.mock('@pkg/agent/languagemodels/providerSessionStore', () => ({
   providerSessionStore: sessionStore,
 }));
 
