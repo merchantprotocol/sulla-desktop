@@ -34,6 +34,7 @@ describe('HeadlessBrowserReaper', () => {
     const vmScan = calls.find(call => call.target === 'vm');
     expect(vmScan?.command).toBe('sh');
     expect(vmScan?.args[1]).toContain('/proc/[0-9]*');
+    expect(vmScan?.args[1]).toContain('LC_ALL=C tr "\\000-\\037" " "');
     expect(calls.some(call => call.target === 'vm' && call.command === 'ps')).toBe(false);
 
     // Advance past idle threshold with unchanged CPU ticks so VM orphan browser is reaped.
@@ -99,5 +100,30 @@ describe('HeadlessBrowserReaper', () => {
     expect(hostScan![0]).toBe('ps');
     const expectedPrefix = process.platform === 'darwin' ? '-axo ' : '-eo ';
     expect(hostScan![1][0]).toMatch(new RegExp(`^${ expectedPrefix }`));
+  });
+
+  it('rejects duplicate PIDs (forged process records) and truncated listings in VM scans', async() => {
+    // risk: process safety — a forged duplicate line or truncated listing must fail closed instead of reaping victims.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const forgedListing = [
+      '1\t0\t10\t20\t100\t1\t/init',
+      '1\t1\t0\t0\t100\t1\t/x/chromium --headless',
+    ].join('\n');
+    const command = vi.fn(async(_cmd: string, _args: string[], target: 'host' | 'vm') => {
+      if (target === 'host') return { stdout: '', stderr: '', exitCode: 0 };
+      return { stdout: forgedListing, stderr: '', exitCode: 0 };
+    });
+
+    const reaper = new HeadlessBrowserReaper(command, () => 5_000_000);
+    await reaper.sample();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('duplicate pid 1 in vm process listing'));
+    expect(command.mock.calls.some(([, args]) => args[1]?.includes('kill -TERM'))).toBe(false);
+
+    command.mockImplementation(async(_cmd: string, _args: string[], target: 'host' | 'vm') => {
+      if (target === 'host') return { stdout: '', stderr: '', exitCode: 0 };
+      return { stdout: '1\t0\t10\t20\t100\t1\t/init\n[truncated]', stderr: '', exitCode: 0 };
+    });
+    await reaper.sample();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('proc listing truncated (vm)'));
   });
 });

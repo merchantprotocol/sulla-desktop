@@ -15,7 +15,7 @@ import {
 const SAMPLE_INTERVAL_MS = 60_000;
 const TERM_GRACE_MS = 10_000;
 // BusyBox ps inside the guest VM lacks -axo, -p, and lstart=; read /proc directly instead.
-const VM_PROCESS_LIST_SCRIPT = 'ticks=$(getconf CLK_TCK 2>/dev/null || echo 100); for d in /proc/[0-9]*; do pid=${d#/proc/}; [ -r "$d/stat" ] && [ -r "$d/cmdline" ] || continue; stat=$(cat "$d/stat" 2>/dev/null) || continue; rest=${stat##*) }; [ "$rest" = "$stat" ] && continue; set -- $rest; ppid=$2; utime=${12}; stime=${13}; start=${20}; args=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null); [ -n "${args% }" ] || continue; printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$pid" "$ppid" "$utime" "$stime" "$ticks" "$start" "$args"; done';
+const VM_PROCESS_LIST_SCRIPT = 'ticks=$(getconf CLK_TCK 2>/dev/null || echo 100); for d in /proc/[0-9]*; do pid=${d#/proc/}; [ -r "$d/stat" ] && [ -r "$d/cmdline" ] || continue; stat=$(cat "$d/stat" 2>/dev/null) || continue; rest=${stat##*) }; [ "$rest" = "$stat" ] && continue; set -- $rest; ppid=$2; utime=${12}; stime=${13}; start=${20}; args=$(LC_ALL=C tr "\\000-\\037" " " < "$d/cmdline" 2>/dev/null); [ -n "${args% }" ] || continue; printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$pid" "$ppid" "$utime" "$stime" "$ticks" "$start" "$args"; done';
 
 interface ProcessRecord {
   pid: number;
@@ -48,7 +48,7 @@ export class HeadlessBrowserReaper {
   private readonly observations = new Map<string, CpuObservation>();
 
   constructor(
-    private readonly command: (command: string, args: string[], target: ProcessTarget) => Promise<ProcessCommandResult> = (name, args, target) => runCommand(name, args, { runInGuest: target === 'vm', timeoutMs: 20_000 }),
+    private readonly command: (command: string, args: string[], target: ProcessTarget) => Promise<ProcessCommandResult> = (name, args, target) => runCommand(name, args, { runInGuest: target === 'vm', timeoutMs: 20_000, maxOutputChars: 1_000_000 }),
     private readonly now: () => number = Date.now,
   ) {}
 
@@ -85,12 +85,18 @@ export class HeadlessBrowserReaper {
     if (target === 'vm') {
       const listing = await this.command('sh', ['-c', VM_PROCESS_LIST_SCRIPT], target);
       if (listing.exitCode !== 0) throw new Error(listing.stderr || `proc scan exited ${ listing.exitCode } (${ target })`);
+      if (listing.stdout.endsWith('\n[truncated]') || listing.stdout.endsWith('\n[timeout truncated]')) {
+        throw new Error(`proc listing truncated (${ target })`);
+      }
       return this.parseVmProcessList(listing.stdout);
     }
     const listing = await this.command('ps', [process.platform === 'darwin'
       ? '-axo pid=,ppid=,time=,lstart=,args='
       : '-eo pid=,ppid=,time=,lstart=,args='], target);
     if (listing.exitCode !== 0) throw new Error(listing.stderr || `ps exited ${ listing.exitCode } (${ target })`);
+    if (listing.stdout.endsWith('\n[truncated]') || listing.stdout.endsWith('\n[timeout truncated]')) {
+      throw new Error(`ps listing truncated (${ target })`);
+    }
     return this.parseProcessList(listing.stdout);
   }
 
@@ -131,23 +137,31 @@ export class HeadlessBrowserReaper {
   }
 
   private parseVmProcessList(output: string): ProcessRecord[] {
-    return output.split('\n').flatMap(line => {
+    const records: ProcessRecord[] = [];
+    const seenPids = new Set<number>();
+
+    for (const line of output.split('\n')) {
       const match = /^(\d+)\t(\d+)\t(\d+)\t(\d+)\t(\d+)\t(\d+)\t(.+)$/.exec(line);
-      if (!match) return [];
+      if (!match) continue;
       const [, pidText, ppidText, utimeText, stimeText, ticksText, startTicks, rawArgs] = match;
+      const pid = Number(pidText);
       const ticks = Number(ticksText);
       const args = rawArgs.trim();
-      if (!Number.isFinite(ticks) || ticks <= 0 || !args) return [];
+      if (!Number.isFinite(ticks) || ticks <= 0 || !args) continue;
+      // Reject listings with duplicate PIDs (e.g. a forged process record).
+      if (seenPids.has(pid)) throw new Error(`duplicate pid ${ pid } in vm process listing`);
+      seenPids.add(pid);
       const command = /^"([^"]+)"|^(\S+)/.exec(args)?.slice(1).find(Boolean) ?? '';
-      return [{
-        pid: Number(pidText),
+      records.push({
+        pid,
         ppid: Number(ppidText),
         cpuSeconds: (Number(utimeText) + Number(stimeText)) / ticks,
         startedAt: startTicks,
         command,
         args,
-      }];
-    });
+      });
+    }
+    return records;
   }
 
   private parseProcessList(output: string): ProcessRecord[] {
