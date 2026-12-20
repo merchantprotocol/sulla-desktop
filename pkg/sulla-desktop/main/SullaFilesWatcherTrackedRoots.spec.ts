@@ -1,0 +1,220 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const settingsStore = vi.hoisted(() => new Map<string, unknown>());
+const settingsSet = vi.hoisted(() => vi.fn(async(key:string, value:unknown) => {
+  settingsStore.set(key, value);
+}));
+const settingsGet = vi.hoisted(() => vi.fn(async(key:string, fallback:unknown) => {
+  return settingsStore.has(key) ? settingsStore.get(key) : fallback;
+}));
+
+vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({
+  SullaSettingsModel: {
+    get: settingsGet,
+    set: settingsSet,
+  },
+}));
+vi.mock('@pkg/utils/logging', () => ({
+  default: {
+    background: {
+      warn:  vi.fn(),
+      debug: vi.fn(),
+      info:  vi.fn(),
+      error: vi.fn(),
+    },
+  },
+}));
+
+import { SullaFilesWatcherTrackedRoots } from './SullaFilesWatcherTrackedRoots';
+
+interface RecordedScanState {
+  state:        'scanning' | 'idle' | 'error';
+  pendingFiles: number;
+  lastError?:   string;
+}
+
+describe('SullaFilesWatcherTrackedRoots scan resilience', () => {
+  let tempRoot:string;
+
+  beforeEach(() => {
+    settingsStore.clear();
+    settingsSet.mockClear();
+    settingsGet.mockClear();
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-tracked-roots-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  function createHarness(uploadHandler:(relative:string) => Response | Promise<Response>) {
+    const scanStates:RecordedScanState[] = [];
+    const uploadedPaths:string[] = [];
+    const refreshFinderBadges = vi.fn().mockResolvedValue(undefined);
+    const requestFiles = vi.fn(async(endpoint:string) => {
+      if (endpoint.startsWith('/v1/files?')) {
+        return new Response(JSON.stringify([]), {
+          status:  200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const parsed = new URL(endpoint, 'http://local');
+      const relative = parsed.searchParams.get('path') ?? '';
+
+      uploadedPaths.push(relative);
+      return uploadHandler(relative);
+    });
+    const rawLocalRequest = vi.fn(async(endpoint:string, init?:RequestInit) => {
+      if (endpoint.endsWith('/scan-state') && typeof init?.body === 'string') {
+        scanStates.push(JSON.parse(init.body) as RecordedScanState);
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status:  200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    const watcher = new SullaFilesWatcherTrackedRoots({
+      filesRequests: { rawLocalRequest } as any,
+      rootStatuses:  vi.fn().mockResolvedValue([{
+        id:           'root-1',
+        name:         'Root 1',
+        collectionId: 'col-1',
+        paused:       false,
+        exclusions:   [],
+      }]),
+      requestFiles,
+      refreshFinderBadges,
+      clearBadge: vi.fn(),
+    });
+
+    return { watcher, scanStates, uploadedPaths, refreshFinderBadges, requestFiles };
+  }
+
+  function okUpload(versionId:string):Response {
+    return new Response(JSON.stringify({ current_version_id: versionId }), {
+      status:  200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+
+  it('isolates per-file 428 errors with response body, persists uploaded fingerprints, and reports error instead of idle', async() => {
+    fs.writeFileSync(path.join(tempRoot, 'a.txt'), 'alpha');
+    fs.writeFileSync(path.join(tempRoot, 'b.txt'), 'bravo');
+    fs.writeFileSync(path.join(tempRoot, 'c.txt'), 'charlie');
+
+    const { watcher, scanStates, uploadedPaths, refreshFinderBadges } = createHarness((relative) => {
+      if (relative === 'b.txt') {
+        return new Response('{"error":"precondition_required","detail":"baseVersionId mismatch"}', { status: 428 });
+      }
+      return okUpload(`v-${ relative }`);
+    });
+
+    await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+
+    expect(uploadedPaths.sort()).toEqual(['a.txt', 'b.txt', 'c.txt']);
+    expect(settingsSet).toHaveBeenCalledTimes(1);
+    const persisted = settingsStore.get('sullaFilesRootFingerprints') as Record<string, string>;
+
+    expect(Object.keys(persisted).sort()).toEqual(['root-1:a.txt', 'root-1:c.txt']);
+    expect(refreshFinderBadges).toHaveBeenCalledTimes(1);
+
+    const terminal = scanStates[scanStates.length - 1];
+
+    expect(terminal.state).toBe('error');
+    expect(terminal.lastError).toContain('428');
+    expect(terminal.lastError).toContain('baseVersionId mismatch');
+  });
+
+  it('skips unchanged failed files via negative cache, retries on change, and clears deleted entries', async() => {
+    fs.writeFileSync(path.join(tempRoot, 'a.txt'), 'alpha');
+    fs.writeFileSync(path.join(tempRoot, 'b.txt'), 'bravo');
+
+    let failB = true;
+    let failGone = true;
+    const { watcher, scanStates, uploadedPaths } = createHarness((relative) => {
+      if ((relative === 'b.txt' && failB) || (relative === 'gone.txt' && failGone)) {
+        return new Response('conflict detail', { status: 428 });
+      }
+      return okUpload(`v-${ relative }`);
+    });
+
+    await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+    expect(uploadedPaths.sort()).toEqual(['a.txt', 'b.txt']);
+    expect(scanStates[scanStates.length - 1].state).toBe('error');
+
+    // Second scan with b.txt unchanged must not re-upload b.txt, while still reporting error.
+    uploadedPaths.length = 0;
+    await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+    expect(uploadedPaths).not.toContain('b.txt');
+    expect(scanStates[scanStates.length - 1].state).toBe('error');
+    expect(scanStates[scanStates.length - 1].lastError).toContain('conflict detail');
+
+    // Updating b.txt invalidates its cached failure stamp and retries cleanly to idle.
+    failB = false;
+    uploadedPaths.length = 0;
+    fs.writeFileSync(path.join(tempRoot, 'b.txt'), 'bravo updated');
+    await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+    expect(uploadedPaths).toContain('b.txt');
+    expect(scanStates[scanStates.length - 1].state).toBe('idle');
+    const persisted = settingsStore.get('sullaFilesRootFingerprints') as Record<string, string>;
+
+    expect(persisted['root-1:b.txt']).toBeTruthy();
+
+    // Deleting a cached-failure file prunes it so subsequent scans return idle.
+    fs.writeFileSync(path.join(tempRoot, 'gone.txt'), 'temp');
+    failGone = true;
+    await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+    expect((watcher as any).failedFileStamps.has('root-1:gone.txt')).toBe(true);
+    expect(scanStates[scanStates.length - 1].state).toBe('error');
+    fs.unlinkSync(path.join(tempRoot, 'gone.txt'));
+    await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+    expect((watcher as any).failedFileStamps.has('root-1:gone.txt')).toBe(false);
+    expect(scanStates[scanStates.length - 1].state).toBe('idle');
+  });
+
+  it('aborts immediately on systemic 503 while still persisting earlier uploaded fingerprints', async() => {
+    fs.writeFileSync(path.join(tempRoot, '01-a.txt'), 'alpha');
+    fs.writeFileSync(path.join(tempRoot, '02-b.txt'), 'bravo');
+    fs.writeFileSync(path.join(tempRoot, '03-c.txt'), 'charlie');
+
+    const { watcher, scanStates, uploadedPaths } = createHarness((relative) => {
+      if (relative === '02-b.txt') {
+        return new Response('FILES_LOCKED', { status: 503 });
+      }
+      return okUpload(`v-${ relative }`);
+    });
+
+    await expect((watcher as any).scanBrokeredRootNow('root-1', tempRoot)).rejects.toThrow('503');
+    expect(uploadedPaths).toContain('01-a.txt');
+    expect(uploadedPaths).toContain('02-b.txt');
+    expect(uploadedPaths).not.toContain('03-c.txt');
+    expect(settingsSet).toHaveBeenCalledTimes(1);
+    const persisted = settingsStore.get('sullaFilesRootFingerprints') as Record<string, string>;
+
+    expect(Object.keys(persisted)).toEqual(['root-1:01-a.txt']);
+    expect(scanStates[scanStates.length - 1].state).toBe('error');
+    expect(scanStates[scanStates.length - 1].lastError).toContain('FILES_LOCKED');
+  });
+
+  it('aborts after 25 consecutive per-file failures', async() => {
+    for (let index = 0; index < 30; index++) {
+      const padded = String(index).padStart(2, '0');
+
+      fs.writeFileSync(path.join(tempRoot, `file-${ padded }.txt`), `content-${ padded }`);
+    }
+
+    const { watcher, uploadedPaths } = createHarness(() => new Response('locked version', { status: 428 }));
+
+    await expect((watcher as any).scanBrokeredRootNow('root-1', tempRoot)).rejects.toThrow('25 consecutive file failures');
+    expect(uploadedPaths).toHaveLength(25);
+  });
+});
