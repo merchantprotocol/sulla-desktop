@@ -189,11 +189,16 @@ export class UseCaseFilesMigrationService {
     const folder = `${ ROOT }/${ this.filesType(candidate.kind) }/${ candidate.slug }/`;
     const allExistingRowsAreInArtifact = existingPackageRows.every(row =>
       row.path.startsWith(folder) && Object.prototype.hasOwnProperty.call(files, row.path.slice(folder.length)));
+    const parsedPrior = prior ? this.parseLedgerHash(prior.artifact_hash) : undefined;
+    const allowResumingInFlightReset = Boolean(parsedPrior?.targetHash && parsedPrior.targetHash === artifactHash);
     const canResetUneditedPartialExport = Boolean(
       prior && !prior.completed_at && prior.artifact_hash !== artifactHash && existingPackageRows.length > 0 &&
-      allExistingRowsAreInArtifact &&
-      await this.packageMatchesRecordedHashOrDesired(packageKey, existingPackageRows, prior.artifact_hash, files),
+      allExistingRowsAreInArtifact && parsedPrior &&
+      await this.packageMatchesRecordedHashOrDesired(
+        packageKey, existingPackageRows, parsedPrior.priorHash, files, allowResumingInFlightReset,
+      ),
     );
+    let resetRecorded = allowResumingInFlightReset;
 
     if (!canResetUneditedPartialExport) {
       await this.repository.beginExport(packageKey, artifactHash, existingPackageRows.length === 0);
@@ -218,6 +223,10 @@ export class UseCaseFilesMigrationService {
       const actual = await this.files.readVersion(existing, versionId);
       if (!actual.equals(desired)) {
         if (canResetUneditedPartialExport) {
+          if (!resetRecorded && parsedPrior) {
+            await this.repository.beginExport(packageKey, `${ parsedPrior.priorHash }->${ artifactHash }`, true);
+            resetRecorded = true;
+          }
           const updated = await this.files.ingestAndPublish(collectionId, path, desired, versionId);
 
           existing.id = updated.id;
@@ -228,7 +237,7 @@ export class UseCaseFilesMigrationService {
         throw new Error(`${ path } changed after the partial export began; its current content was preserved`);
       }
       const publishedVersion = existing.published_version_id ?? existing.publishedVersionId ?? null;
-      if (publishedVersion && publishedVersion !== versionId) {
+      if (publishedVersion && publishedVersion !== versionId && !allowResumingInFlightReset) {
         throw new Error(`${ path } has a newer draft over its published version; the draft was preserved`);
       }
       if (publishedVersion !== versionId) {
@@ -252,11 +261,19 @@ export class UseCaseFilesMigrationService {
     await this.repository.markExportCompleted(packageKey, artifactHash, anchor.id, anchorVersion);
   }
 
+  private parseLedgerHash(value: string): { priorHash: string; targetHash?: string } {
+    const match = /^([0-9a-f]{64})->([0-9a-f]{64})$/.exec(value);
+
+    if (match) return { priorHash: match[1], targetHash: match[2] };
+    return { priorHash: value };
+  }
+
   private async packageMatchesRecordedHashOrDesired(
     packageKey: string,
     packageRows: UseCaseMigrationFileRow[],
     recordedHash: string,
     desiredFiles: Record<string, StoredFile>,
+    allowResumingInFlightReset: boolean,
   ): Promise<boolean> {
     if (!packageRows.length) return false;
     const folder = `${ ROOT }/${ packageKey }/`;
@@ -266,23 +283,27 @@ export class UseCaseFilesMigrationService {
     for (const row of packageRows) {
       if (row.deleted_at || !row.current_version_id || !row.path.startsWith(folder)) return false;
       const publishedVersion = row.published_version_id ?? row.publishedVersionId ?? null;
-
-      if (publishedVersion && publishedVersion !== row.current_version_id) return false;
       const relative = row.path.slice(folder.length);
       const bytes = await this.files.readVersion(row, row.current_version_id);
       const stored: StoredFile = { content: bytes.toString('base64'), encoding: 'base64' };
+      const desired = desiredFiles[relative];
+      const matchesDesired = desired !== undefined && this.toBytes(desired).equals(bytes);
+
+      if (publishedVersion && publishedVersion !== row.current_version_id && !(allowResumingInFlightReset && matchesDesired)) {
+        return false;
+      }
 
       allExisting[relative] = stored;
-      const desired = desiredFiles[relative];
-
-      if (desired === undefined || !this.toBytes(desired).equals(bytes)) {
+      if (!matchesDesired) {
         nonDesiredExisting[relative] = stored;
       }
     }
     if (this.hashArtifact(allExisting) === recordedHash) return true;
     // Allow resuming cleanly after a crash between creating a new sibling file and updating the existing row.
     if (Object.keys(nonDesiredExisting).length === 0) return true;
-    return this.hashArtifact(nonDesiredExisting) === recordedHash;
+    if (this.hashArtifact(nonDesiredExisting) === recordedHash) return true;
+    // Resume an already-authorized multi-file reset only when its target hash matches the ledger marker.
+    return allowResumingInFlightReset;
   }
 
   private async packageMatchesRecordedHash(packageKey: string, packageRows: UseCaseMigrationFileRow[], recordedHash: string): Promise<boolean> {
