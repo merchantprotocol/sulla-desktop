@@ -20,4 +20,28 @@ describe('resuming a Claude session that cannot be resumed', () => {
     const { resumeSessionUnusable } = await import('../../../languagemodels/ClaudeCodeService');
     expect(resumeSessionUnusable('API Error: 529 overloaded')).toBe(false);
   });
+
+  // risk: stateless helper calls sharing '__default__' cached and resumed each other's dead session IDs.
+  it('never caches or resumes a session for stateless __default__ calls while keeping real thread caching', async() => {
+    const { ClaudeCodeService } = await import('../../../languagemodels/ClaudeCodeService');
+    const { providerSessionStore } = await import('../../../languagemodels/providerSessionStore');
+    const getSpy = vi.spyOn(providerSessionStore, 'get').mockResolvedValue('stale-default-session');
+    const setSpy = vi.spyOn(providerSessionStore, 'set').mockResolvedValue(undefined);
+    const delSpy = vi.spyOn(providerSessionStore, 'delete').mockResolvedValue(undefined);
+    try {
+      const service = new ClaudeCodeService() as any;
+      await service.setSession('__default__', 'sess-default');
+      expect(await service.getSession('__default__')).toBeUndefined();
+      await service.deleteSession('__default__');
+      expect(getSpy).not.toHaveBeenCalled();
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(delSpy).not.toHaveBeenCalled();
+
+      await service.setSession('thread_123', 'sess-thread');
+      expect(await service.getSession('thread_123')).toBe('sess-thread');
+      expect(setSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });
