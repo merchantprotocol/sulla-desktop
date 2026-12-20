@@ -217,4 +217,148 @@ describe('SullaFilesWatcherTrackedRoots scan resilience', () => {
     await expect((watcher as any).scanBrokeredRootNow('root-1', tempRoot)).rejects.toThrow('25 consecutive file failures');
     expect(uploadedPaths).toHaveLength(25);
   });
+
+  it('isolates subdirectory readdir ENOENT and EACCES without aborting sibling files', async() => {
+    const vanishDir = path.join(tempRoot, 'vanish');
+    const lockedDir = path.join(tempRoot, 'locked');
+
+    fs.mkdirSync(vanishDir);
+    fs.mkdirSync(lockedDir);
+    fs.writeFileSync(path.join(tempRoot, 'ok.txt'), 'ok');
+
+    const realReaddir = fs.promises.readdir.bind(fs.promises);
+    const readdirSpy = vi.spyOn(fs.promises, 'readdir').mockImplementation((async(dirPath: fs.PathLike, options: unknown) => {
+      if (String(dirPath) === vanishDir) {
+        const err = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+
+        throw err;
+      }
+      if (String(dirPath) === lockedDir) {
+        const err = Object.assign(new Error('EACCES'), { code: 'EACCES' });
+
+        throw err;
+      }
+      return realReaddir(dirPath, options as any);
+    }) as any);
+
+    try {
+      const { watcher, scanStates, uploadedPaths } = createHarness(relative => okUpload(`v-${ relative }`));
+
+      await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+
+      expect(uploadedPaths).toEqual(['ok.txt']);
+      expect(scanStates[scanStates.length - 1].state).toBe('error');
+      expect(scanStates[scanStates.length - 1].lastError).toContain('Could not read directory locked (EACCES)');
+    } finally {
+      readdirSpy.mockRestore();
+    }
+  });
+
+  it('skips stat ENOENT cleanly and isolates readFile EACCES without aborting sibling files', async() => {
+    const vanished = path.join(tempRoot, 'a-vanished.txt');
+    const unreadable = path.join(tempRoot, 'b-unreadable.txt');
+
+    fs.writeFileSync(vanished, 'temp');
+    fs.writeFileSync(unreadable, 'secret');
+    fs.writeFileSync(path.join(tempRoot, 'c-ok.txt'), 'good');
+
+    const realStat = fs.promises.stat.bind(fs.promises);
+    const statSpy = vi.spyOn(fs.promises, 'stat').mockImplementation(async(target) => {
+      if (String(target) === vanished) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return realStat(target);
+    });
+    const realReadFile = fs.promises.readFile.bind(fs.promises);
+    const readSpy = vi.spyOn(fs.promises, 'readFile').mockImplementation(async(target, ...rest) => {
+      if (String(target) === unreadable) {
+        throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      }
+      return realReadFile(target, ...(rest as []));
+    });
+
+    try {
+      const { watcher, scanStates, uploadedPaths } = createHarness(relative => okUpload(`v-${ relative }`));
+
+      await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+
+      expect(uploadedPaths).toEqual(['c-ok.txt']);
+      expect(scanStates[scanStates.length - 1].state).toBe('error');
+      expect(scanStates[scanStates.length - 1].lastError).toContain('Could not read b-unreadable.txt (EACCES)');
+    } finally {
+      statSpy.mockRestore();
+      readSpy.mockRestore();
+    }
+  });
+
+  it('isolates files over the 2 GB limit without aborting sibling files', async() => {
+    const huge = path.join(tempRoot, 'a-huge.bin');
+
+    fs.writeFileSync(huge, 'tiny-placeholder');
+    fs.writeFileSync(path.join(tempRoot, 'b-ok.txt'), 'small');
+
+    const realStat = fs.promises.stat.bind(fs.promises);
+    const statSpy = vi.spyOn(fs.promises, 'stat').mockImplementation(async(target) => {
+      const st = await realStat(target);
+
+      if (String(target) === huge) {
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { size: 2 * 1024 * 1024 * 1024 + 1 });
+      }
+      return st;
+    });
+
+    try {
+      const { watcher, scanStates, uploadedPaths } = createHarness(relative => okUpload(`v-${ relative }`));
+
+      await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+
+      expect(uploadedPaths).toEqual(['b-ok.txt']);
+      expect(scanStates[scanStates.length - 1].state).toBe('error');
+      expect(scanStates[scanStates.length - 1].lastError).toContain('exceeds the 2 GB tracked-file limit');
+    } finally {
+      statSpy.mockRestore();
+    }
+  });
+
+  it('isolates version-mismatch conflicts without aborting sibling files', async() => {
+    fs.writeFileSync(path.join(tempRoot, 'a-conflict.txt'), 'local');
+    fs.writeFileSync(path.join(tempRoot, 'b-ok.txt'), 'ok');
+
+    const refreshFinderBadges = vi.fn().mockResolvedValue(undefined);
+    const scanStates:RecordedScanState[] = [];
+    const uploadedPaths:string[] = [];
+    const requestFiles = vi.fn(async(endpoint:string) => {
+      if (endpoint.startsWith('/v1/files?')) {
+        return new Response(JSON.stringify([{ path: 'a-conflict.txt', size: 5, current_version_id: 'remote-v99' }]), {
+          status:  200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const relative = new URL(endpoint, 'http://local').searchParams.get('path') ?? '';
+
+      uploadedPaths.push(relative);
+      return okUpload(`v-${ relative }`);
+    });
+    const rawLocalRequest = vi.fn(async(endpoint:string, init?:RequestInit) => {
+      if (endpoint.endsWith('/scan-state') && typeof init?.body === 'string') {
+        scanStates.push(JSON.parse(init.body) as RecordedScanState);
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const watcher = new SullaFilesWatcherTrackedRoots({
+      filesRequests: { rawLocalRequest } as any,
+      rootStatuses:  vi.fn().mockResolvedValue([{
+        id: 'root-1', name: 'Root 1', collectionId: 'col-1', paused: false, exclusions: [],
+      }]),
+      requestFiles,
+      refreshFinderBadges,
+      clearBadge: vi.fn(),
+    });
+
+    await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+
+    expect(uploadedPaths).toEqual(['b-ok.txt']);
+    expect(scanStates[scanStates.length - 1].state).toBe('error');
+    expect(scanStates[scanStates.length - 1].lastError).toContain('no matching previously synced version');
+  });
 });

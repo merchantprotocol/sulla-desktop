@@ -157,7 +157,25 @@ export class SullaFilesWatcherTrackedRoots {
         for (const file of rows) current.set(file.path, file);
       }
       const walk = async(directory:string):Promise<void> => {
-        for (const entry of await fs.promises.readdir(directory, { withFileTypes:true })) {
+        let entries:fs.Dirent[];
+
+        try {
+          entries = await fs.promises.readdir(directory, { withFileTypes:true });
+        } catch (error) {
+          const code = SullaFilesWatcherTrackedRoots.fsErrorCode(error);
+
+          if (directory !== rootPath && code === 'ENOENT') return;
+          if (directory !== rootPath && (code === 'EACCES' || code === 'EPERM')) {
+            const relativeDir = path.relative(rootPath, directory).split(path.sep).join('/');
+            const key = `${ id }:${ relativeDir }`;
+
+            seenKeys.add(key);
+            recordFileFailure(key, 'unreadable-dir', `Could not read directory ${ relativeDir } (${ code })`);
+            return;
+          }
+          throw error;
+        }
+        for (const entry of entries) {
           const absolute = path.join(directory, entry.name);
           const relative = path.relative(rootPath, absolute).split(path.sep).join('/');
           if (ignored(relative, DEFAULT_IGNORES) || ignored(relative, root.exclusions) || isSensitiveTrackedPath(relative)) continue;
