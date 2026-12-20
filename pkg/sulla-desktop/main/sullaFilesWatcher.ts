@@ -198,8 +198,8 @@ export class SullaFilesWatcher {
 
   /** Re-bootstrap promptly after the supervisor restarts Files without relocking the app vault. */
   async recoverAfterContainerRestart():Promise<void> {
-    if (this.filesRecoveryRun) return this.filesRecoveryRun;
     this.unlockedCache = undefined;
+    if (this.filesRecoveryRun) return this.filesRecoveryRun;
     this.startup.filesLocked();
     const run = (async() => {
       if (!await this.appUnlocked() || this.stopped) return;
@@ -218,7 +218,10 @@ export class SullaFilesWatcher {
       return current.promise.catch(() => undefined).then(() => this.ensureUnlocked(force));
     }
     if (!force && this.unlockedCache && this.unlockedCache.generation === generation && this.unlockPermitted && !this.stopped && Date.now() < this.unlockedCache.expiresAt) {
-      return Promise.resolve();
+      return this.requireAppUnlocked().catch((error) => {
+        this.unlockedCache = undefined;
+        throw error;
+      });
     }
     if (force) this.unlockedCache = undefined;
     const promise = this.performEnsureUnlocked(generation).finally(() => {

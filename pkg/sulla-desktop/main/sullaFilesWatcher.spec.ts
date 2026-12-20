@@ -137,6 +137,7 @@ describe('SullaFilesWatcher unlock generation', () => {
       (watcher as any).lockGeneration = 1;
       (watcher as any).unlockPermitted = true;
       (watcher as any).stopped = false;
+      (watcher as any).requireAppUnlocked = vi.fn().mockResolvedValue(undefined);
       (watcher as any).performEnsureUnlocked = vi.fn(async(generation:number) => {
         calls += 1;
         (watcher as any).unlockedCache = { generation, expiresAt: Date.now() + 10_000 };
@@ -168,5 +169,83 @@ describe('SullaFilesWatcher unlock generation', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('fails closed on cache hit and clears unlockedCache when the app vault locks out-of-band', async() => {
+    const watcher = Object.create(SullaFilesWatcher.prototype) as SullaFilesWatcher;
+    let calls = 0;
+
+    (watcher as any).lockGeneration = 1;
+    (watcher as any).unlockPermitted = true;
+    (watcher as any).stopped = false;
+    (watcher as any).appUnlocked = vi.fn().mockResolvedValue(false);
+    (watcher as any).unlockedCache = { generation: 1, expiresAt: Date.now() + 10_000 };
+    (watcher as any).performEnsureUnlocked = vi.fn(async(generation:number) => {
+      calls += 1;
+      (watcher as any).unlockedCache = { generation, expiresAt: Date.now() + 10_000 };
+    });
+
+    await expect((watcher as any).ensureUnlocked()).rejects.toThrow('Files is locked with the application');
+    expect((watcher as any).unlockedCache).toBeUndefined();
+    expect(calls).toBe(0);
+
+    (watcher as any).appUnlocked = vi.fn().mockResolvedValue(true);
+    await (watcher as any).ensureUnlocked();
+    expect(calls).toBe(1);
+  });
+
+  it('invalidates unlockedCache in recoverAfterContainerRestart even when a recovery run is already in flight', async() => {
+    const watcher = Object.create(SullaFilesWatcher.prototype) as SullaFilesWatcher;
+    let resolveInFlight:() => void = () => undefined;
+    const inFlight = new Promise<void>((resolve) => { resolveInFlight = resolve });
+    const filesLocked = vi.fn();
+
+    (watcher as any).filesRecoveryRun = inFlight;
+    (watcher as any).startup = { filesLocked };
+    (watcher as any).unlockedCache = { generation: 1, expiresAt: Date.now() + 10_000 };
+
+    const returned = watcher.recoverAfterContainerRestart();
+    let settled = false;
+
+    void returned.then(() => { settled = true });
+    await Promise.resolve();
+
+    expect((watcher as any).unlockedCache).toBeUndefined();
+    expect(filesLocked).not.toHaveBeenCalled();
+    expect((watcher as any).filesRecoveryRun).toBe(inFlight);
+    expect(settled).toBe(false);
+    resolveInFlight();
+    await returned;
+    expect(settled).toBe(true);
+  });
+
+  it('clears unlockedCache in lockService and shutdown', async() => {
+    const { getSullaFilesMountManager } = await import('./sullaFilesMountManager');
+
+    vi.mocked(getSullaFilesMountManager).mockReturnValue({ stop: vi.fn().mockResolvedValue(undefined) } as any);
+
+    const watcher = Object.create(SullaFilesWatcher.prototype) as SullaFilesWatcher;
+
+    (watcher as any).unlockRetryEpoch = 0;
+    (watcher as any).lockGeneration = 1;
+    (watcher as any).unlockPermitted = true;
+    (watcher as any).stopped = false;
+    (watcher as any).unlockedCache = { generation: 1, expiresAt: Date.now() + 10_000 };
+    (watcher as any).useCases = { stop: vi.fn() };
+    (watcher as any).startup = { vaultLocked: vi.fn() };
+    (watcher as any).nativeBroker = { suspendAndDrain: vi.fn().mockResolvedValue(undefined) };
+    (watcher as any).filesRequests = { rawLocalRequest: vi.fn().mockResolvedValue({ ok: true }) };
+    (watcher as any).bootstrap = { settled: vi.fn().mockResolvedValue(undefined) };
+    (watcher as any).suggestionRoot = { stop: vi.fn() };
+    (watcher as any).trackedRoots = { shutdown: vi.fn() };
+    (watcher as any).operations = { stop: vi.fn() };
+
+    await watcher.lockService();
+    expect((watcher as any).unlockedCache).toBeUndefined();
+
+    (watcher as any).unlockedCache = { generation: 2, expiresAt: Date.now() + 10_000 };
+    (watcher as any).lockService = vi.fn().mockResolvedValue(undefined);
+    await watcher.shutdown();
+    expect((watcher as any).unlockedCache).toBeUndefined();
   });
 });
