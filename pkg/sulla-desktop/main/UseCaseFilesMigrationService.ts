@@ -59,6 +59,12 @@ class DatabaseArtifactReader implements ArtifactReader {
   }
 }
 
+interface ParsedLedgerHash {
+  priorHash: string;
+  targetHash?: string;
+  fileHashes?: Record<string, string>;
+}
+
 /** Completes the one-time migration without moving Files-owned content or rewriting DB rows. */
 export class UseCaseFilesMigrationService {
   constructor(
@@ -190,12 +196,13 @@ export class UseCaseFilesMigrationService {
     const allExistingRowsAreInArtifact = existingPackageRows.every(row =>
       row.path.startsWith(folder) && Object.prototype.hasOwnProperty.call(files, row.path.slice(folder.length)));
     const parsedPrior = prior ? this.parseLedgerHash(prior.artifact_hash) : undefined;
-    const allowResumingInFlightReset = Boolean(parsedPrior?.targetHash && parsedPrior.targetHash === artifactHash);
+    const allowResumingInFlightReset = Boolean(parsedPrior?.targetHash && parsedPrior.targetHash === artifactHash && parsedPrior.fileHashes);
+    const observedFileHashes: Record<string, string> = {};
     const canResetUneditedPartialExport = Boolean(
       prior && !prior.completed_at && prior.artifact_hash !== artifactHash && existingPackageRows.length > 0 &&
       allExistingRowsAreInArtifact && parsedPrior &&
       await this.packageMatchesRecordedHashOrDesired(
-        packageKey, existingPackageRows, parsedPrior.priorHash, files, allowResumingInFlightReset,
+        packageKey, existingPackageRows, parsedPrior, files, allowResumingInFlightReset, observedFileHashes,
       ),
     );
     let resetRecorded = allowResumingInFlightReset;
@@ -224,7 +231,9 @@ export class UseCaseFilesMigrationService {
       if (!actual.equals(desired)) {
         if (canResetUneditedPartialExport) {
           if (!resetRecorded && parsedPrior) {
-            await this.repository.beginExport(packageKey, `${ parsedPrior.priorHash }->${ artifactHash }`, true);
+            const marker = this.formatResetMarker(parsedPrior.priorHash, artifactHash, observedFileHashes);
+
+            await this.repository.beginExport(packageKey, marker, true);
             resetRecorded = true;
           }
           const updated = await this.files.ingestAndPublish(collectionId, path, desired, versionId);
@@ -261,19 +270,44 @@ export class UseCaseFilesMigrationService {
     await this.repository.markExportCompleted(packageKey, artifactHash, anchor.id, anchorVersion);
   }
 
-  private parseLedgerHash(value: string): { priorHash: string; targetHash?: string } {
-    const match = /^([0-9a-f]{64})->([0-9a-f]{64})$/.exec(value);
+  private parseLedgerHash(value: string): ParsedLedgerHash {
+    if (value.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(value) as { v?: unknown; prior?: unknown; target?: unknown; files?: unknown };
+        const isHex64 = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 
-    if (match) return { priorHash: match[1], targetHash: match[2] };
+        if (parsed?.v === 1 && isHex64(parsed.prior) && isHex64(parsed.target) && parsed.files && typeof parsed.files === 'object' && !Array.isArray(parsed.files)) {
+          const fileHashes: Record<string, string> = {};
+
+          for (const [name, digest] of Object.entries(parsed.files as Record<string, unknown>)) {
+            if (!isHex64(digest)) return { priorHash: value };
+            fileHashes[name] = digest;
+          }
+          return { priorHash: parsed.prior, targetHash: parsed.target, fileHashes };
+        }
+      } catch {
+        // Fall through to treat as an opaque hash string (fails closed).
+      }
+    }
     return { priorHash: value };
+  }
+
+  private formatResetMarker(priorHash: string, targetHash: string, fileHashes: Record<string, string>): string {
+    const sorted: Record<string, string> = {};
+
+    for (const key of Object.keys(fileHashes).sort((a, b) => a.localeCompare(b))) {
+      sorted[key] = fileHashes[key];
+    }
+    return JSON.stringify({ v: 1, prior: priorHash, target: targetHash, files: sorted });
   }
 
   private async packageMatchesRecordedHashOrDesired(
     packageKey: string,
     packageRows: UseCaseMigrationFileRow[],
-    recordedHash: string,
+    parsedPrior: ParsedLedgerHash,
     desiredFiles: Record<string, StoredFile>,
     allowResumingInFlightReset: boolean,
+    observedFileHashes: Record<string, string>,
   ): Promise<boolean> {
     if (!packageRows.length) return false;
     const folder = `${ ROOT }/${ packageKey }/`;
@@ -293,17 +327,25 @@ export class UseCaseFilesMigrationService {
         return false;
       }
 
+      observedFileHashes[relative] = crypto.createHash('sha256').update(bytes).digest('hex');
       allExisting[relative] = stored;
       if (!matchesDesired) {
         nonDesiredExisting[relative] = stored;
       }
     }
-    if (this.hashArtifact(allExisting) === recordedHash) return true;
+    if (allowResumingInFlightReset && parsedPrior.fileHashes) {
+      // Every not-yet-rewritten row must still match its exact recorded pre-reset digest.
+      for (const relative of Object.keys(nonDesiredExisting)) {
+        const expected = parsedPrior.fileHashes[relative];
+
+        if (!expected || observedFileHashes[relative] !== expected) return false;
+      }
+      return true;
+    }
+    if (this.hashArtifact(allExisting) === parsedPrior.priorHash) return true;
     // Allow resuming cleanly after a crash between creating a new sibling file and updating the existing row.
     if (Object.keys(nonDesiredExisting).length === 0) return true;
-    if (this.hashArtifact(nonDesiredExisting) === recordedHash) return true;
-    // Resume an already-authorized multi-file reset only when its target hash matches the ledger marker.
-    return allowResumingInFlightReset;
+    return this.hashArtifact(nonDesiredExisting) === parsedPrior.priorHash;
   }
 
   private async packageMatchesRecordedHash(packageKey: string, packageRows: UseCaseMigrationFileRow[], recordedHash: string): Promise<boolean> {
