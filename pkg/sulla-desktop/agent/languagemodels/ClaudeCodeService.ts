@@ -314,18 +314,21 @@ export class ClaudeCodeService extends BaseLanguageModel {
   private static readonly STATELESS_CONVERSATION_ID = '__default__';
   private readonly STABLE_CTX_KEY = 'claude_code_stable_ctx_hash';
 
+  /**
+   * The durable store is authoritative: container idle teardown or reset drops
+   * stored session ids when an ephemeral container home disappears, and this
+   * long-lived service must not keep resuming that id from memory. The in-memory
+   * copy is only a fallback when the store is unavailable.
+   */
   private async getSession(convId: string): Promise<string | undefined> {
     if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return undefined;
-    const cached = this.sessions.get(convId);
-    if (cached) return cached;
     try {
       const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ convId }`);
-      if (stored) {
-        this.sessions.set(convId, stored);
-        return stored;
-      }
-    } catch { /* Redis unavailable — start fresh session */ }
-    return undefined;
+      if (stored) this.sessions.set(convId, stored);
+      else this.sessions.delete(convId);
+      return stored || undefined;
+    } catch { /* Durable store unavailable — fall back to this process's copy */ }
+    return this.sessions.get(convId);
   }
 
   private async setSession(convId: string, sessionId: string): Promise<void> {
