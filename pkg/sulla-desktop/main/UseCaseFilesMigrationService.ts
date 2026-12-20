@@ -30,9 +30,9 @@ export interface UseCaseMigrationFileRow {
 
 export interface UseCaseMigrationFilesGateway {
   readVersion(row: UseCaseMigrationFileRow, versionId: string): Promise<Buffer>;
-  ingestAndPublish(collectionId: string, path: string, body: Buffer): Promise<UseCaseMigrationFileRow>;
+  ingestAndPublish(collectionId: string, path: string, body: Buffer, baseVersionId?: string): Promise<UseCaseMigrationFileRow>;
   /** Write a new current (draft) version; the published version is left untouched. */
-  ingestDraft(collectionId: string, path: string, body: Buffer): Promise<void>;
+  ingestDraft(collectionId: string, path: string, body: Buffer, baseVersionId?: string): Promise<void>;
   publishVersion(fileId: string, versionId: string): Promise<void>;
 }
 
@@ -163,7 +163,7 @@ export class UseCaseFilesMigrationService {
       const desired = Buffer.from(content);
       const existing = input.packageRows.find(row => row.path === path && !row.deleted_at);
       if (existing?.current_version_id && (await this.files.readVersion(existing, existing.current_version_id)).equals(desired)) continue;
-      await this.files.ingestDraft(collectionId, path, desired);
+      await this.files.ingestDraft(collectionId, path, desired, existing?.current_version_id ?? undefined);
       wrote = true;
     }
     await this.repository.recordRuntimeDraftExport(this.packageKey('agent', input.slug), this.hashArtifact(files),
@@ -192,10 +192,12 @@ export class UseCaseFilesMigrationService {
     const canResetUneditedPartialExport = Boolean(
       prior && !prior.completed_at && prior.artifact_hash !== artifactHash && existingPackageRows.length > 0 &&
       allExistingRowsAreInArtifact &&
-      await this.packageMatchesRecordedHash(packageKey, existingPackageRows, prior.artifact_hash),
+      await this.packageMatchesRecordedHashOrDesired(packageKey, existingPackageRows, prior.artifact_hash, files),
     );
 
-    await this.repository.beginExport(packageKey, artifactHash, existingPackageRows.length === 0 || canResetUneditedPartialExport);
+    if (!canResetUneditedPartialExport) {
+      await this.repository.beginExport(packageKey, artifactHash, existingPackageRows.length === 0);
+    }
     const anchorName = this.anchorName(artifact.kind, files);
     const orderedEntries = fileEntries.sort(([left], [right]) => left === anchorName ? 1 : right === anchorName ? -1 : left.localeCompare(right));
 
@@ -216,7 +218,7 @@ export class UseCaseFilesMigrationService {
       const actual = await this.files.readVersion(existing, versionId);
       if (!actual.equals(desired)) {
         if (canResetUneditedPartialExport) {
-          const updated = await this.files.ingestAndPublish(collectionId, path, desired);
+          const updated = await this.files.ingestAndPublish(collectionId, path, desired, versionId);
 
           existing.id = updated.id;
           existing.current_version_id = updated.current_version_id;
@@ -242,8 +244,45 @@ export class UseCaseFilesMigrationService {
       throw new Error(`the published package is missing its exact ${ anchorName } anchor`);
     }
 
+    if (canResetUneditedPartialExport) {
+      await this.repository.beginExport(packageKey, artifactHash, true);
+    }
+
     await this.repository.linkExportedVersion(candidate.kind, candidate.slug, candidate.updated_at, anchor.id, anchorVersion);
     await this.repository.markExportCompleted(packageKey, artifactHash, anchor.id, anchorVersion);
+  }
+
+  private async packageMatchesRecordedHashOrDesired(
+    packageKey: string,
+    packageRows: UseCaseMigrationFileRow[],
+    recordedHash: string,
+    desiredFiles: Record<string, StoredFile>,
+  ): Promise<boolean> {
+    if (!packageRows.length) return false;
+    const folder = `${ ROOT }/${ packageKey }/`;
+    const allExisting: Record<string, StoredFile> = {};
+    const nonDesiredExisting: Record<string, StoredFile> = {};
+
+    for (const row of packageRows) {
+      if (row.deleted_at || !row.current_version_id || !row.path.startsWith(folder)) return false;
+      const publishedVersion = row.published_version_id ?? row.publishedVersionId ?? null;
+
+      if (publishedVersion && publishedVersion !== row.current_version_id) return false;
+      const relative = row.path.slice(folder.length);
+      const bytes = await this.files.readVersion(row, row.current_version_id);
+      const stored: StoredFile = { content: bytes.toString('base64'), encoding: 'base64' };
+
+      allExisting[relative] = stored;
+      const desired = desiredFiles[relative];
+
+      if (desired === undefined || !this.toBytes(desired).equals(bytes)) {
+        nonDesiredExisting[relative] = stored;
+      }
+    }
+    if (this.hashArtifact(allExisting) === recordedHash) return true;
+    // Allow resuming cleanly after a crash between creating a new sibling file and updating the existing row.
+    if (Object.keys(nonDesiredExisting).length === 0) return true;
+    return this.hashArtifact(nonDesiredExisting) === recordedHash;
   }
 
   private async packageMatchesRecordedHash(packageKey: string, packageRows: UseCaseMigrationFileRow[], recordedHash: string): Promise<boolean> {

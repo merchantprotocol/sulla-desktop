@@ -201,6 +201,26 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
   if (endpoint.startsWith('/v1/local/system-areas/ingest?')) {
     const url = new URL(endpoint, 'http://files.local');
     const path = url.searchParams.get('path') ?? '';
+    const existing = rows.find(row => row.path === path && !row.deleted_at);
+    const headers = init.headers as Record<string, string> | undefined;
+    const baseVersionId = headers?.['x-sulla-files-base-version'];
+
+    if (existing) {
+      if (!baseVersionId || baseVersionId !== existing.current_version_id) {
+        return Response.json({ error: 'An existing Files document requires baseVersionId from the version being edited' }, { status: 428 });
+      }
+      if (f.failNextPublish) {
+        f.failNextPublish = false;
+        return Response.json({ error: 'synthetic ingest failure' }, { status: 503 });
+      }
+      const versionId = nextUuid();
+      const body = Buffer.from(new Uint8Array(init.body as ArrayBuffer)).toString('utf8');
+
+      existing.current_version_id = versionId;
+      existing.published_version_id = null;
+      contents.set(`${ existing.id }:${ versionId }`, body);
+      return Response.json({ id: existing.id, current_version_id: versionId });
+    }
     const id = nextUuid();
     const versionId = nextUuid();
     const body = Buffer.from(new Uint8Array(init.body as ArrayBuffer)).toString('utf8');
@@ -759,18 +779,26 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
       VALUES ('changed-partial','Updated flow','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(newDefinition)]);
     publish(FILE, 'Use Cases/workflows/changed-partial/routine.yaml', V1, oldRoutineYaml);
+    const oldHash = hashFiles({ 'routine.yaml': oldRoutineYaml });
+
     await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
-      VALUES ('workflows/changed-partial',$1)`, [hashFiles({ 'routine.yaml': oldRoutineYaml })]);
+      VALUES ('workflows/changed-partial',$1)`, [oldHash]);
+
+    // First attempt fails transiently during ingest: ledger hash must stay untouched so retry succeeds.
+    f.failNextPublish = true;
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/changed-partial:');
+    expect((await f.db.query(`SELECT artifact_hash,completed_at FROM use_case_files_export_ledger WHERE package_key='workflows/changed-partial'`)).rows[0])
+      .toEqual({ artifact_hash: oldHash, completed_at: null });
 
     await new SullaUseCaseFiles(files).scan();
 
     const completed = (await f.db.query(`SELECT completed_at,anchor_file_id,anchor_version_id FROM use_case_files_export_ledger WHERE package_key='workflows/changed-partial'`)).rows[0];
 
     expect(completed.completed_at).not.toBeNull();
-    expect(completed.anchor_file_id).toBeTruthy();
+    expect(completed.anchor_file_id).toBe(FILE);
     const updatedWf = (await f.db.query(`SELECT use_case_file_id,use_case_version_id FROM workflows WHERE id='changed-partial'`)).rows[0];
 
-    expect(updatedWf.use_case_file_id).toBe(completed.anchor_file_id);
+    expect(updatedWf.use_case_file_id).toBe(FILE);
     expect(updatedWf.use_case_version_id).toBe(completed.anchor_version_id);
     expect((await f.db.query('SELECT initial_export_completed_at FROM use_case_files_state')).rows[0].initial_export_completed_at).not.toBeNull();
 
