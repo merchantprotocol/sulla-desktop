@@ -34,7 +34,7 @@ vi.mock('@pkg/utils/logging', () => ({
   },
 }));
 
-import { SullaFilesWatcherTrackedRoots } from './SullaFilesWatcherTrackedRoots';
+import { SullaFilesWatcherTrackedRoots } from '@pkg/main/SullaFilesWatcherTrackedRoots';
 
 interface RecordedScanState {
   state:        'scanning' | 'idle' | 'error';
