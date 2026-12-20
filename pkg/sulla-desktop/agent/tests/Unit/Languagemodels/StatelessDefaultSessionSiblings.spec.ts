@@ -15,6 +15,15 @@ vi.mock('@pkg/agent/languagemodels/ProviderSessionStore', () => ({
   providerSessionStore: sessionStore,
 }));
 
+vi.mock('electron', () => ({
+  app:         { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  safeStorage: { isEncryptionAvailable: () => false },
+  default:     {
+    app:         { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+    safeStorage: { isEncryptionAvailable: () => false },
+  },
+}));
+
 import { CliAgentService } from '@pkg/agent/languagemodels/CliAgentService';
 import { CodexService } from '@pkg/agent/languagemodels/CodexService';
 
