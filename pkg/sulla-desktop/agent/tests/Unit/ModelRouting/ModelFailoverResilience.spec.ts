@@ -60,7 +60,9 @@ class FakeProvider {
 }
 
 class TestChatController {
-  getMode(): string { return 'text'; }
+  private mode = 'text';
+  setMode(mode: string): void { this.mode = mode; }
+  getMode(): string { return this.mode; }
   buildContext(): Record<string, never> { return {}; }
   reset(): void {}
   processChunk(token: string): string { return token; }
@@ -256,6 +258,39 @@ describe('Model failover resilience (P0)', () => {
     expect(reply.content).toBe('Background fallback succeeded immediately');
     expect(grok.calls).toBe(1); // Skipped the 2 same-provider RPM retries
     expect(claude.calls).toBe(1);
+  });
+
+  it('keeps primary rate_limit retries for silent turns outside the subconscious slot', async() => {
+    const seenAttempts: number[] = [];
+    const grok = new FakeProvider('grok', 'grok-4.7', async(attempt) => {
+      seenAttempts.push(attempt);
+      if (attempt < 3) {
+        throw new Error(
+          'HTTP 429: {"code":"resource-exhausted","error":"Too many requests. Requests per Minute (actual/limit): 22/21."}',
+        );
+      }
+      return {
+        content:  'Recovered on primary retry',
+        metadata: { tokens_used: 10, time_spent: 2, model: 'grok-4.7' },
+      };
+    });
+    const claude = new FakeProvider('claude-code', 'claude-haiku-4-5', async() => ({
+      content:  'Should not fall back while primary still has retries',
+      metadata: { tokens_used: 10, time_spent: 2, model: 'claude-haiku-4-5' },
+    }));
+    providerMocks.services.set('grok', grok);
+    providerMocks.services.set('claude-code', claude);
+
+    const node = new FailoverProbeNode(grok, [
+      { provider: 'grok', model: 'grok-4.7' },
+      { provider: 'claude-code', model: 'claude-haiku-4-5' },
+    ]);
+
+    const reply = await node.invokeTurn({ silent: true });
+    expect(reply.content).toBe('Recovered on primary retry');
+    expect(seenAttempts).toEqual([1, 2, 3]);
+    expect(grok.calls).toBe(3); // Initial + 2 retries
+    expect(claude.calls).toBe(0);
   });
 
   it('clears stale provider backoff when ModelProviderService signals an account change', async() => {

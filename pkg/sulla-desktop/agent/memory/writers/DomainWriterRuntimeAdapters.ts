@@ -109,15 +109,12 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
 
   /** Writers are global: a run never inherits a chat's container runtime or provider transport. */
   async run(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
-    const execute = () => this.pacer
-      ? this.pacer.run(request.signal, () => this.runOutsideAnyTurn(request), `memory writer run for ${ request.domain } was stopped`)
-      : this.runOutsideAnyTurn(request);
     if (this.exitAmbientScope) {
-      return this.exitAmbientScope(execute);
+      return this.exitAmbientScope(() => this.runOutsideAnyTurn(request));
     }
     const { AmbientAgentScope } = await import('../../services/AmbientAgentScope');
 
-    return AmbientAgentScope.exit(execute);
+    return AmbientAgentScope.exit(() => this.runOutsideAnyTurn(request));
   }
 
   private async runOutsideAnyTurn(request: DomainWriterRunRequest): Promise<DomainWriterRunResult> {
@@ -136,58 +133,66 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
     }, this.runTimeoutMs);
 
     try {
-      const allowedTools = DomainMemoryToolCatalog.intersectAllowed(request.tools);
-      const { graph, state } = await Promise.race([
-        this.createWriterGraph({
-          domain:       request.domain,
-          threadId:     request.threadId,
-          systemPrompt: request.systemPrompt,
-          userMessage:  request.userMessage,
-          allowedTools,
-          abort,
-        }),
-        aborted,
-      ]);
-
-      // Resolve Subconscious candidates against `state` so TurnProviderResolver
-      // memoizes the exact candidate resolution reused by graph.execute().
-      const policy = await this.resolveRuntimePolicy();
-      const decision = await Promise.race([policy.decide(state), aborted]);
-      if (abort.signal.aborted) throw new Error(reason);
-
-      let finished: BaseThreadState | undefined;
-      if (decision.mode === 'unsupported-cli') {
-        throw new InfrastructureFailure(decision.reason);
-      } else if (decision.mode === 'api') {
-        finished = await Promise.race([
-          graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
+      const execute = async(): Promise<DomainWriterRunResult> => {
+        const allowedTools = DomainMemoryToolCatalog.intersectAllowed(request.tools);
+        const { graph, state } = await Promise.race([
+          this.createWriterGraph({
+            domain:       request.domain,
+            threadId:     request.threadId,
+            systemPrompt: request.systemPrompt,
+            userMessage:  request.userMessage,
+            allowedTools,
+            abort,
+          }),
           aborted,
         ]);
-      } else {
-        const containerManager = await this.resolveContainerManager();
-        finished = await Promise.race([
-          containerManager.runInContainer(
-            {
-              threadId:         request.threadId,
-              provider:         decision.triggeringProvider,
-              requiredBinaries: decision.requiredBinaries,
-              signal:           abort.signal,
-            },
-            () => graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
-          ),
-          aborted,
-        ]);
-      }
 
-      // A run that resolved after its abort is not trusted as reviewed.
-      if (abort.signal.aborted) throw new Error(reason);
-      const metadata = (finished?.metadata ?? state.metadata) as Record<string, unknown>;
-      const messages = (finished?.messages ?? state.messages) as Array<{ role?: string; content?: unknown }>;
+        // Resolve Subconscious candidates against `state` so TurnProviderResolver
+        // memoizes the exact candidate resolution reused by graph.execute().
+        const policy = await this.resolveRuntimePolicy();
+        const decision = await Promise.race([policy.decide(state), aborted]);
+        if (abort.signal.aborted) throw new Error(reason);
 
-      return {
-        completed:         messages.some(message => message?.role === 'assistant' && typeof message.content === 'string' && message.content.trim() !== ''),
-        providerCompacted: typeof metadata.cliCompactedAt === 'number',
+        let finished: BaseThreadState | undefined;
+        if (decision.mode === 'unsupported-cli') {
+          throw new InfrastructureFailure(decision.reason);
+        } else if (decision.mode === 'api') {
+          finished = await Promise.race([
+            graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
+            aborted,
+          ]);
+        } else {
+          const containerManager = await this.resolveContainerManager();
+          finished = await Promise.race([
+            containerManager.runInContainer(
+              {
+                threadId:         request.threadId,
+                provider:         decision.triggeringProvider,
+                requiredBinaries: decision.requiredBinaries,
+                signal:           abort.signal,
+              },
+              () => graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
+            ),
+            aborted,
+          ]);
+        }
+
+        // A run that resolved after its abort is not trusted as reviewed.
+        if (abort.signal.aborted) throw new Error(reason);
+        const metadata = (finished?.metadata ?? state.metadata) as Record<string, unknown>;
+        const messages = (finished?.messages ?? state.messages) as Array<{ role?: string; content?: unknown }>;
+
+        return {
+          completed:         messages.some(message => message?.role === 'assistant' && typeof message.content === 'string' && message.content.trim() !== ''),
+          providerCompacted: typeof metadata.cliCompactedAt === 'number',
+        };
       };
+
+      // Bound any pacer queue wait inside the same runTimeoutMs deadline so
+      // queued domains can never hold an inbox batch lease past its timeout.
+      return this.pacer
+        ? await this.pacer.run(abort.signal, execute, () => reason)
+        : await execute();
     } finally {
       this.timers.clear(timer);
       request.signal?.removeEventListener('abort', onStop);

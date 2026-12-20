@@ -1570,7 +1570,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       if (!recoveryPolicy.canAdvance(lastRecovery) && !lastRecovery.retryPrimary) throw err;
 
       const turnMeta = state.metadata as Record<string, unknown> | undefined;
-      const isBackgroundTurn = turnMeta?.modelSlot === 'subconscious' || turnMeta?.silent === true;
+      const isBackgroundTurn = turnMeta?.modelSlot === 'subconscious';
       for (let index = 0; index < candidates.length; index++) {
         const candidate = candidates[index];
         const gateBlocked = blockedProviders.has(candidate.provider.toLowerCase());
@@ -1588,7 +1588,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         }
         // The primary's initial call happened above. Every fallback candidate starts fresh;
         // its own error (never the preceding provider's) decides whether it gets two retries.
-        // Background turns (subconscious / silent) skip same-provider retries on rate_limit
+        // Background subconscious turns skip same-provider retries on rate_limit
         // so they advance straight to fallback instead of amplifying an RPM storm.
         let recovery = index === 0 ? lastRecovery : undefined;
         const skipBackgroundRateRetry = isBackgroundTurn && recovery?.kind === 'rate_limit';

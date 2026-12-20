@@ -56,6 +56,20 @@ describe('legacyProviderFailure', () => {
     expect(legacyProviderFailure('grok', new Error('HTTP 503: {"error":"upstream busy"}'))).toBeInstanceOf(Transient);
   });
 
+  it('keeps HTTP 401 as AuthExpired even when body mentions quota text, and ignores non-HTTP numeric status', () => {
+    // risk: HTTP 401 leaking into failover-eligible QuotaExceeded, or status: 0 disabling HTTP prefix parsing
+    const authWithQuotaText = new Error('HTTP 401: {"error":"session limit or quota auth check failed"}');
+    const authFailure = legacyProviderFailure('grok', authWithQuotaText);
+    expect(authFailure).toBeInstanceOf(AuthExpired);
+    expect(authFailure.status).toBe(401);
+    expect(classifyLLMFailure(authWithQuotaText).fallbackAllowed).toBe(false);
+
+    const nonHttpStatus = Object.assign(new Error('HTTP 429: Too many requests'), { status: 0 });
+    const rateFailure = legacyProviderFailure('grok', nonHttpStatus);
+    expect(rateFailure).toBeInstanceOf(RateLimited);
+    expect(rateFailure.status).toBe(429);
+  });
+
   it('classifies CandidateIncompatible as fallback-allowed without primary retries unless unsafeToFallback is set', () => {
     const inputLimit = new CandidateIncompatible(
       'antigravity',

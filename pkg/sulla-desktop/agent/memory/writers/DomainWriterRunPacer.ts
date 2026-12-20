@@ -15,10 +15,11 @@ export interface DomainWriterRunPacerOptions {
 }
 
 interface QueuedWaiter {
-  readonly resolve: (release: () => void) => void;
-  readonly reject:  (error: Error) => void;
-  readonly signal?: AbortSignal;
-  readonly onAbort?: () => void;
+  readonly resolve:             (release: () => void) => void;
+  readonly reject:              (error: Error) => void;
+  readonly resolveAbortMessage: () => string;
+  readonly signal?:             AbortSignal;
+  readonly onAbort?:            () => void;
 }
 
 /**
@@ -57,8 +58,13 @@ export class DomainWriterRunPacer {
   }
 
   /** Run `action` under the shared concurrency and start-spacing bounds. */
-  async run<T>(signal: AbortSignal | undefined, action: () => Promise<T>, abortMessage = 'memory writer run was stopped'): Promise<T> {
-    const release = await this.acquire(signal, abortMessage);
+  async run<T>(
+    signal: AbortSignal | undefined,
+    action: () => Promise<T>,
+    abortMessage: string | (() => string) = 'memory writer run was stopped',
+  ): Promise<T> {
+    const resolveAbortMessage = () => (typeof abortMessage === 'function' ? abortMessage() : abortMessage);
+    const release = await this.acquire(signal, resolveAbortMessage);
     try {
       return await action();
     } finally {
@@ -66,14 +72,15 @@ export class DomainWriterRunPacer {
     }
   }
 
-  private acquire(signal: AbortSignal | undefined, abortMessage: string): Promise<() => void> {
+  private acquire(signal: AbortSignal | undefined, resolveAbortMessage: () => string): Promise<() => void> {
     if (signal?.aborted) {
-      return Promise.reject(new Error(abortMessage));
+      return Promise.reject(new Error(resolveAbortMessage()));
     }
     return new Promise<() => void>((resolve, reject) => {
       const waiter: QueuedWaiter = {
         resolve,
         reject,
+        resolveAbortMessage,
         signal,
         onAbort: signal
           ? () => {
@@ -83,7 +90,7 @@ export class DomainWriterRunPacer {
               this.timers.clear(this.spacingTimer);
               this.spacingTimer = null;
             }
-            reject(new Error(abortMessage));
+            reject(new Error(resolveAbortMessage()));
           }
           : undefined,
       };
@@ -110,7 +117,10 @@ export class DomainWriterRunPacer {
       if (next.signal && next.onAbort) {
         next.signal.removeEventListener('abort', next.onAbort);
       }
-      if (next.signal?.aborted) continue;
+      if (next.signal?.aborted) {
+        next.reject(new Error(next.resolveAbortMessage()));
+        continue;
+      }
 
       this.active++;
       this.lastStartAt = this.now();

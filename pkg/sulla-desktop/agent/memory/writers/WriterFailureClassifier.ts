@@ -107,10 +107,11 @@ export class WriterFailureClassifier implements WriterFailureClassifierPort {
 
   private isDirectOutageError(error: object): boolean {
     if (error instanceof CandidateIncompatible) {
-      // An input-size rejection after exhausting candidates is thread-scoped
-      // (the thread's payload did not fit); a runtime-unavailable error means
-      // no candidate had an active runtime and should not park healthy threads.
-      return error.reason === 'runtime_unavailable';
+      // With encoded-byte range budgeting (fitPrefix) and candidate failover
+      // already breaking input-limit loops, any remaining CandidateIncompatible
+      // (e.g. accumulated writer session context or missing runtime container)
+      // must never burn thread attempts and silently park threads unreviewed.
+      return true;
     }
     if (error instanceof InfrastructureFailure) return true;
     if (this.isOutageProviderFailure(error)) return true;

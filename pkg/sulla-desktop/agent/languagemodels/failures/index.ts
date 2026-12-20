@@ -289,9 +289,10 @@ export function legacyProviderFailure(providerId: string, value: unknown, option
   const rawMessage = value instanceof Error ? value.message : String(value ?? '');
   const message = rawMessage.toLowerCase();
   const coded = value as { code?: unknown; status?: unknown } | null;
-  const httpStatus = options?.status
-    ?? (typeof coded?.status === 'number' && Number.isInteger(coded.status) ? coded.status : undefined)
-    ?? extractLeadingHttpStatus(rawMessage);
+  const codedStatus = typeof coded?.status === 'number' && Number.isInteger(coded.status) && coded.status >= 100 && coded.status <= 599
+    ? coded.status
+    : undefined;
+  const httpStatus = options?.status ?? codedStatus ?? extractLeadingHttpStatus(rawMessage);
   const resolvedOptions: ProviderFailureOptions = {
     ...options,
     ...(httpStatus !== undefined ? { status: httpStatus } : {}),
@@ -313,6 +314,9 @@ export function legacyProviderFailure(providerId: string, value: unknown, option
   if (message.includes('provider bridge request denied')) return make(Unknown);
   // Generic forbidden/access-denied transport text is not proof that credentials were revoked.
   if (/(?:oauth|credential|token|access) (?:was |has been )?revoked|revoked (?:oauth|credential|token|access)/.test(message)) return make(AuthRevoked);
+  // Explicit HTTP 401 is always an auth failure and must never leak into
+  // failover-eligible quota classification if the body mentions quota/limit text.
+  if (httpStatus === 401) return make(AuthExpired);
   // Check quota exhaustion before rate limits: providers such as Grok report
   // free/plan usage exhaustion on HTTP 429 (`subscription:free-usage-exhausted`),
   // while short-window RPM caps return HTTP 429 (`resource-exhausted`).
@@ -323,8 +327,7 @@ export function legacyProviderFailure(providerId: string, value: unknown, option
     return make(QuotaExceeded);
   }
   if (
-    httpStatus === 401
-    || /unauthorized|invalid api key|expired token|not logged in|sign.?in required/.test(message)
+    /unauthorized|invalid api key|expired token|not logged in|sign.?in required/.test(message)
     || (httpStatus === undefined && /\b401\b/.test(message))
   ) {
     return make(AuthExpired);

@@ -11,6 +11,7 @@ import { MemoryWriterInboxWakeHub } from '../../../memory/writerInbox/MemoryWrit
 import { DomainMemoryWriter } from '../../../memory/writers/DomainMemoryWriter';
 import { DomainWriterMaterialFormatter } from '../../../memory/writers/DomainWriterMaterialFormatter';
 import { DomainWriterRunPacer } from '../../../memory/writers/DomainWriterRunPacer';
+import { GraphRegistryDomainWriterRunner } from '../../../memory/writers/DomainWriterRuntimeAdapters';
 import { DomainWriterSession } from '../../../memory/writers/DomainWriterSession';
 import { WriterFailureClassifier } from '../../../memory/writers/WriterFailureClassifier';
 
@@ -51,9 +52,9 @@ class ManualTimers implements WriterTimerPort {
 }
 
 describe('Domain writer P0 resilience', () => {
-  it('treats input_limit CandidateIncompatible as thread-scoped and runtime_unavailable as an outage', () => {
+  it('treats both input_limit and runtime_unavailable CandidateIncompatible as outages so threads are never silently parked', () => {
     const classifier = new WriterFailureClassifier();
-    expect(classifier.isOutageError(new CandidateIncompatible('antigravity', 'input_limit', 'input too large'))).toBe(false);
+    expect(classifier.isOutageError(new CandidateIncompatible('antigravity', 'input_limit', 'input too large'))).toBe(true);
     expect(classifier.isOutageError(new CandidateIncompatible('antigravity', 'runtime_unavailable', 'container required'))).toBe(true);
   });
 
@@ -286,5 +287,41 @@ describe('Domain writer P0 resilience', () => {
     expect(await p4).toBe(4);
     expect(pacer.activeCount).toBe(0);
     expect(pacer.queuedCount).toBe(0);
+  });
+
+  it('bounds pacer queue wait within GraphRegistryDomainWriterRunner runTimeoutMs', async() => {
+    const timers = new ManualTimers();
+    const pacer = new DomainWriterRunPacer({ maxConcurrentRuns: 1, minStartIntervalMs: 0, timers });
+    let releaseBlocker!: () => void;
+    const blocker = pacer.run(undefined, () => new Promise<void>(resolve => { releaseBlocker = resolve; }));
+
+    const runner = new GraphRegistryDomainWriterRunner({
+      runTimeoutMs:     50,
+      timers,
+      pacer,
+      exitAmbientScope: action => action(),
+      createWriter:     async() => { throw new Error('must not start while queued past deadline'); },
+    });
+
+    const queuedRun = runner.run({
+      domain:       'projects',
+      threadId:     'memory-writer:projects:1',
+      systemPrompt: 'system',
+      userMessage:  'user',
+      tools:        [],
+    });
+
+    await Promise.resolve();
+    expect(pacer.activeCount).toBe(1);
+    expect(pacer.queuedCount).toBe(1);
+
+    // Fire the runTimeoutMs timer while queued behind the active holder.
+    expect(timers.flushNext()).toBe(true);
+    await expect(queuedRun).rejects.toThrow('memory writer run for projects timed out after 50ms');
+    expect(pacer.queuedCount).toBe(0);
+
+    releaseBlocker();
+    await blocker;
+    expect(pacer.activeCount).toBe(0);
   });
 });
