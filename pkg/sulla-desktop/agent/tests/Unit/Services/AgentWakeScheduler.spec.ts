@@ -71,7 +71,7 @@ describe('AgentWakeScheduler', () => {
     const wake = vi.fn(async() => undefined);
     const scheduler = new AgentWakeScheduler(repository as any, wake, now);
     await scheduler.start();
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(AgentWakeScheduler.RESWEEP_INTERVAL_MS * 2);
     expect(wake).toHaveBeenCalledTimes(1);
     expect(repository.row('job-1', 0)?.claimedUntil).toBeNull();
     scheduler.stop();
@@ -172,7 +172,7 @@ describe('AgentWakeScheduler', () => {
     now += AgentWakeScheduler.RETRY_DELAY_MS;
     await vi.advanceTimersByTimeAsync(AgentWakeScheduler.RETRY_DELAY_MS);
     expect(wake).toHaveBeenCalledTimes(2);
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(AgentWakeScheduler.RESWEEP_INTERVAL_MS * 2);
     expect(wake).toHaveBeenCalledTimes(2);
     scheduler.stop();
     vi.useRealTimers();
@@ -222,5 +222,115 @@ describe('AgentWakeScheduler', () => {
     expect(repository.row('job-1', 0)?.state).toBe('scheduled');
     scheduler.stop();
     vi.useRealTimers();
+  });
+
+  it('retries cleanly when claim() throws a transient error before taking ownership', async() => {
+    // risk: a transient DB error inside claim() drops the wake timer and strands the parked wait
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let now = 2;
+    const clock = () => now;
+    const repository = new MemoryWaitRepository(wait('job-claim-err'), clock);
+    const originalClaim = repository.claim.bind(repository);
+    let claimCalls = 0;
+    repository.claim = async(jobId: string, taskIndex: number) => {
+      claimCalls++;
+      if (claimCalls === 1) throw new Error('connection reset');
+      return originalClaim(jobId, taskIndex);
+    };
+    const wake = vi.fn(async() => true);
+    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
+    try {
+      await scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(claimCalls).toBe(1);
+      expect(wake).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalled();
+
+      now += AgentWakeScheduler.RETRY_DELAY_MS;
+      await vi.advanceTimersByTimeAsync(AgentWakeScheduler.RETRY_DELAY_MS);
+      expect(claimCalls).toBe(2);
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(repository.row('job-claim-err', 0)?.claimedUntil).toBeNull();
+    } finally {
+      scheduler.stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers a wait stranded across restart with an active claim lease via periodic resweep', async() => {
+    // risk: a wait claimed right before restart is absent from scheduled() at boot and stays stranded after lease expiry
+    vi.useFakeTimers();
+    let now = 1_000;
+    const clock = () => now;
+    const leasedUntil = new Date(now + 15_000);
+    const repository = new MemoryWaitRepository(
+      wait('job-stranded', new Date(1), { state: 'claimed', claimedUntil: leasedUntil }),
+      clock,
+    );
+    const wake = vi.fn(async() => true);
+    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
+    try {
+      await scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wake).not.toHaveBeenCalled();
+
+      now = leasedUntil.getTime() + 1;
+      await vi.advanceTimersByTimeAsync(AgentWakeScheduler.RESWEEP_INTERVAL_MS);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(repository.row('job-stranded', 0)?.claimedUntil).toBeNull();
+    } finally {
+      scheduler.stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not disrupt or duplicate an in-flight delivery when periodic resweep runs', async() => {
+    // risk: calling schedule() on an active delivery would bump deliveryGenerations and orphan or duplicate the wake
+    vi.useFakeTimers();
+    let now = 2;
+    const clock = () => now;
+    const row = wait('job-inflight', new Date(1));
+    const repository = new MemoryWaitRepository(row, clock);
+    const originalScheduled = repository.scheduled.bind(repository);
+    let sweepSawRow = false;
+    let firstStart = true;
+    repository.scheduled = async() => {
+      if (firstStart) {
+        firstStart = false;
+        return originalScheduled();
+      }
+      sweepSawRow = true;
+      return [row];
+    };
+
+    let resolveWake!: (value: boolean) => void;
+    const wake = vi.fn(() => new Promise<boolean>(resolve => {
+      resolveWake = resolve;
+    }));
+    const completeSpy = vi.spyOn(repository, 'completeClaim');
+    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
+    try {
+      await scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wake).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(AgentWakeScheduler.RESWEEP_INTERVAL_MS);
+      expect(sweepSawRow).toBe(true);
+      expect(wake).toHaveBeenCalledTimes(1);
+
+      resolveWake(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(completeSpy).toHaveBeenCalledTimes(1);
+      expect(repository.row('job-inflight', 0)?.claimedUntil).toBeNull();
+    } finally {
+      scheduler.stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 });
