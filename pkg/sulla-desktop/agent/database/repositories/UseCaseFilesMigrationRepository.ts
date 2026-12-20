@@ -67,7 +67,7 @@ export class UseCaseFilesMigrationRepository {
     const source = EXPORT_TABLES[kind];
     const linked = await this.db.query<{ id: string }>(`UPDATE ${ source.table }
       SET use_case_file_id=$2::uuid,use_case_version_id=$3::uuid
-      WHERE ${ source.column }=$1 AND updated_at=$4
+      WHERE ${ source.column }=$1 AND date_trunc('milliseconds', updated_at) = date_trunc('milliseconds', $4::timestamptz)
         AND (use_case_file_id IS NULL OR (use_case_file_id=$2::uuid AND (use_case_version_id IS NULL OR use_case_version_id=$3::uuid)))
       RETURNING ${ source.column } AS id`, [slug, fileId, versionId, expectedUpdatedAt]);
     if (linked.length) return;
