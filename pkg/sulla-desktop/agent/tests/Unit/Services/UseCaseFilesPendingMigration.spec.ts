@@ -743,4 +743,98 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     expect(f.removalReads).toBe(1);
     expect(f.memory).toEqual(['list', 'skills-invalidate']);
   });
+
+  it('recovers an unedited partial export whose DB row changed, while failing closed on a user-edited partial export', async() => {
+    const hashFiles = (entries: Record<string, string>) => {
+      const h = createHash('sha256');
+
+      for (const [name, content] of Object.entries(entries).sort(([a], [b]) => a.localeCompare(b))) {
+        h.update(name).update('\0').update(Buffer.from(content)).update('\0');
+      }
+      return h.digest('hex');
+    };
+    const oldRoutineYaml = 'name: Old flow\nversion: 1.0.0\nnodes: []\nedges: []\n';
+    const newDefinition = { name: 'Updated flow', description: 'Updated', version: '2.0.0', nodes: [], edges: [] };
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('changed-partial','Updated flow','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(newDefinition)]);
+    publish(FILE, 'Use Cases/workflows/changed-partial/routine.yaml', V1, oldRoutineYaml);
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/changed-partial',$1)`, [hashFiles({ 'routine.yaml': oldRoutineYaml })]);
+
+    await new SullaUseCaseFiles(files).scan();
+
+    const completed = (await f.db.query(`SELECT completed_at,anchor_file_id,anchor_version_id FROM use_case_files_export_ledger WHERE package_key='workflows/changed-partial'`)).rows[0];
+
+    expect(completed.completed_at).not.toBeNull();
+    expect(completed.anchor_file_id).toBeTruthy();
+    const updatedWf = (await f.db.query(`SELECT use_case_file_id,use_case_version_id FROM workflows WHERE id='changed-partial'`)).rows[0];
+
+    expect(updatedWf.use_case_file_id).toBe(completed.anchor_file_id);
+    expect(updatedWf.use_case_version_id).toBe(completed.anchor_version_id);
+    expect((await f.db.query('SELECT initial_export_completed_at FROM use_case_files_state')).rows[0].initial_export_completed_at).not.toBeNull();
+
+    // Now test a user-edited partial export (Files content does NOT match ledger hash): must fail closed.
+    await f.db.query(`UPDATE use_case_files_state SET initial_export_completed_at=NULL`);
+    const otherDef = { name: 'Edited flow', description: 'Updated', version: '2.0.0', nodes: [], edges: [] };
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('edited-partial','Edited flow','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(otherDef)]);
+    publish(OTHER, 'Use Cases/workflows/edited-partial/routine.yaml', OTHER_V, 'name: User edited\nversion: 9.9.9\nnodes: []\nedges: []\n');
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/edited-partial',$1)`, [hashFiles({ 'routine.yaml': oldRoutineYaml })]);
+
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/edited-partial:');
+  });
+
+  it('anchors an ineligible archived workflow partial export when Files is unedited and never resurrects it', async() => {
+    const hashFiles = (entries: Record<string, string>) => {
+      const h = createHash('sha256');
+
+      for (const [name, content] of Object.entries(entries).sort(([a], [b]) => a.localeCompare(b))) {
+        h.update(name).update('\0').update(Buffer.from(content)).update('\0');
+      }
+      return h.digest('hex');
+    };
+    const yamlBody = 'name: Dreamer\nversion: 1.0.0\nnodes: []\nedges: []\n';
+
+    await f.db.query(`INSERT INTO workflows(id,name,version,status,definition,enabled,source_kind)
+      VALUES ('core-routine-dreamer','Dreamer','1.0.0','archive','{"nodes":[],"edges":[]}',FALSE,'user')`);
+    publish(FILE, 'Use Cases/workflows/core-routine-dreamer/routine.yaml', V1, yamlBody);
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/core-routine-dreamer',$1)`, [hashFiles({ 'routine.yaml': yamlBody })]);
+
+    await new SullaUseCaseFiles(files).scan();
+
+    const ledgerRow = (await f.db.query(`SELECT completed_at,anchor_file_id,anchor_version_id FROM use_case_files_export_ledger WHERE package_key='workflows/core-routine-dreamer'`)).rows[0];
+
+    expect(ledgerRow.completed_at).not.toBeNull();
+    expect(ledgerRow.anchor_file_id).toBe(FILE);
+    expect(ledgerRow.anchor_version_id).toBe(V1);
+
+    // Subsequent scan sees completed ledger anchor and does NOT resurrect the archived workflow.
+    await new SullaUseCaseFiles(files).scan();
+    const wf = (await f.db.query(`SELECT status,enabled FROM workflows WHERE id='core-routine-dreamer'`)).rows[0];
+
+    expect(wf).toEqual({ status: 'archive', enabled: false });
+  });
+
+  it('fails closed on an ineligible partial export whose Files copy was edited by a user', async() => {
+    const hashFiles = (entries: Record<string, string>) => {
+      const h = createHash('sha256');
+
+      for (const [name, content] of Object.entries(entries).sort(([a], [b]) => a.localeCompare(b))) {
+        h.update(name).update('\0').update(Buffer.from(content)).update('\0');
+      }
+      return h.digest('hex');
+    };
+
+    await f.db.query(`INSERT INTO workflows(id,name,version,status,definition,enabled,source_kind)
+      VALUES ('archived-edited','Archived Edited','1.0.0','archive','{"nodes":[],"edges":[]}',FALSE,'user')`);
+    publish(FILE, 'Use Cases/workflows/archived-edited/routine.yaml', V1, 'name: Human edited\nversion: 2.0.0\nnodes: []\nedges: []\n');
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/archived-edited',$1)`, [hashFiles({ 'routine.yaml': 'name: Original export\nversion: 1.0.0\nnodes: []\nedges: []\n' })]);
+
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/archived-edited: the database row for its partial export is no longer eligible');
+  });
 });
