@@ -53,6 +53,7 @@ import { GuestClockSyncCoordinator, RuntimeCommandGuestClockPort } from './sulla
 import { guestUserFor, NativeRuntime, SullaRuntimeShare, SullaRuntimeStartError } from './sullaRuntime/NativeRuntime';
 import { SullaRuntimePortForwarder } from './sullaRuntime/portForwarder';
 import { FilesCloudIdentityProjection } from './sullaRuntime/FilesCloudIdentityProjection';
+import { GuestSullaCliInstaller } from './sullaRuntime/GuestSullaCliInstaller';
 import { GuestTlsIdentityProvisioner } from './sullaRuntime/GuestTlsIdentityProvisioner';
 import { HostServiceIdentityStore } from './sullaRuntime/HostServiceIdentityStore';
 import { ManagedContainerHealthWatcher } from './sullaRuntime/ManagedContainerHealthWatcher';
@@ -598,10 +599,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     await this.runtimeCommand(['copy', `guest:${ vmPath }`, hostPath]);
   }
 
-  /**
-   * Write the host-side API token and the guest's /etc/sulla-env. The runtime
-   * guest has no Node.js, so the in-guest sulla CLI and daemon are not installed.
-   */
+  /** Write the host-side API token and the guest's `/etc/sulla-env`. */
   protected async writeGuestSullaEnv() {
     // --- Ensure the host-side API token file exists (independent of VM state) ---
     const crypto = await import('node:crypto');
@@ -634,6 +632,16 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     console.log('[sulla-runtime] wrote /etc/sulla-env');
   }
 
+  /** Install the bundled POSIX CLI in the guest; bounded, logged and never throws. */
+  private installGuestSullaCli(): Promise<boolean> {
+    return new GuestSullaCliInstaller({
+      sourcePath: path.join(paths.resources, 'darwin', 'bin', 'sulla'),
+      guest:      {
+        exec:   (...command) => this.execCommand({ root: true }, ...command),
+        copyIn: async(hostPath, guestPath) => { await this.runtimeCommand(['copy', hostPath, `guest:${ guestPath }`]); },
+      },
+    }).installBestEffort();
+  }
 
   async start(config_: BackendSettings): Promise<void> {
     Electron.powerMonitor.removeListener('resume', this.handleHostResume);
@@ -845,6 +853,9 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     this.#sullaRuntimeForwarder.start();
 
     await this.progressTracker.action('Writing sulla environment', 50, this.writeGuestSullaEnv());
+    // Best effort and off the critical path: a failed or slow CLI install is
+    // logged by the installer and must never block or abort Desktop start.
+    void this.installGuestSullaCli();
     // Bounded twice: the probe stops polling at the deadline, and a single
     // `docker system info` that hangs on a wedged socket cannot hold it either.
     let dockerApiTimer: NodeJS.Timeout | undefined;

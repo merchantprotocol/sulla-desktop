@@ -15,8 +15,16 @@
 
 import schedule from 'node-schedule';
 
-import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
+import { SCHEDULE_TRIGGER } from '../../../../packages/workflow-engine/src/definition.js';
 import Logging from '@pkg/utils/logging';
+import {
+  WorkflowScheduleCronBuilder,
+  type ScheduleCronBuildResult,
+  type UnarmedSchedule,
+} from '../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
+import { ScheduledDispatchReadiness } from '../../../../packages/workflow-engine/src/ScheduledDispatchReadiness.js';
+import { ScheduledWorkflowFilesDependencyClassifier } from '../../../../packages/workflow-engine/src/ScheduledWorkflowFilesDependencyClassifier.js';
+import { DesktopFilesMountReadinessProbe } from './DesktopFilesMountReadinessProbe';
 
 // Persisted logger: with plain console, cron fires and scheduled-run failures
 // never reached a log file, so a routine that silently stopped running (e.g.
@@ -56,8 +64,8 @@ interface ProductionRow {
 // ── Cron builder ──
 
 /**
- * Convert user-friendly schedule config into a cron expression.
- *   every-minutes → *\/N * * * *
+ * Convert user-friendly schedule config into a cron expression or an actionable failure.
+ *   every-minutes → *\/N * * * * (sub-hour), or M *\/H * * * (hour-aligned)
  *   hourly        → M * * * *
  *   daily         → M H * * *
  *   weekly        → M H * * D
@@ -66,35 +74,8 @@ interface ProductionRow {
  * Exported so tools that reason about schedules (e.g. catch_up_schedules)
  * derive the exact same cron the scheduler arms — one source of truth.
  */
-export function buildCronExpression(config: Record<string, unknown>): string | null {
-  const freq = (config.frequency as string) || 'daily';
-  const minute = Number(config.minute ?? 0);
-  const hour = Number(config.hour ?? 9);
-
-  switch (freq) {
-  case 'every-minutes': {
-    const interval = Number(config.intervalMinutes ?? 15);
-    if (interval <= 0 || interval > 59) return null;
-
-    return `*/${ interval } * * * *`;
-  }
-  case 'hourly':
-    return `${ minute } * * * *`;
-  case 'daily':
-    return `${ minute } ${ hour } * * *`;
-  case 'weekly': {
-    const dow = Number(config.dayOfWeek ?? 1);
-
-    return `${ minute } ${ hour } * * ${ dow }`;
-  }
-  case 'monthly': {
-    const dom = Number(config.dayOfMonth ?? 1);
-
-    return `${ minute } ${ hour } ${ dom } * *`;
-  }
-  default:
-    return null;
-  }
+export function buildCronExpression(config: Record<string, unknown>): ScheduleCronBuildResult {
+  return new WorkflowScheduleCronBuilder().build(config);
 }
 
 // ── Singleton ──
@@ -113,18 +94,29 @@ export function getWorkflowSchedulerService(): WorkflowSchedulerService {
 export class WorkflowSchedulerService {
   private initialized = false;
   private scheduledJobs = new Map<string, ScheduledWorkflowJob>();
+  private unarmedSchedules: UnarmedSchedule[] = [];
   private containerOwned = false;
   private recoveryMonitor: ReturnType<typeof setInterval> | null = null;
+  private filesMountChangeCleanup?: () => void;
+  private filesMountCatchUp?: Promise<void>;
+  private filesMountCatchUpQueued = false;
+  private readonly filesDependencyClassifier = new ScheduledWorkflowFilesDependencyClassifier();
+  private readonly scheduledDispatchReadiness = new ScheduledDispatchReadiness(
+    new DesktopFilesMountReadinessProbe(),
+  );
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
 
     this.initialized = true;
+    const initialFilesStatus = await this.readFilesMountStatus();
     await this.refresh();
     if (this.containerOwned) {
       try {
-        const { getWorkflowManagerClient } = await import('./WorkflowManagerClient');
-        await getWorkflowManagerClient().request('POST', '/v1/schedules/catch-up', {});
+        const { getWorkflowManagerClient, WorkflowManagerClient } = await import('./WorkflowManagerClient');
+        await getWorkflowManagerClient().request(
+          'POST', '/v1/schedules/catch-up', {}, WorkflowManagerClient.SCHEDULE_CATCH_UP_TIMEOUT_MS,
+        );
       } catch (err) {
         this.cancelAll();
         console.error('[WorkflowSchedulerService] Workflow manager refused catch-up; schedules remain fail-closed:', err);
@@ -132,6 +124,7 @@ export class WorkflowSchedulerService {
     } else {
       await this.catchUpMissedFires();
     }
+    await this.bindFilesMountReadyCatchUp(initialFilesStatus);
     this.recoveryMonitor = setInterval(() => void this.takeContainerOwnershipIfHealthy(), 5_000);
     this.recoveryMonitor.unref();
   }
@@ -154,7 +147,7 @@ export class WorkflowSchedulerService {
   private async catchUpMissedFires(): Promise<void> {
     try {
       const { runCatchUpScan } = await import('@pkg/agent/tools/workflow/catch_up_schedules');
-      const { missedCount, dispatchedCount } = await runCatchUpScan({});
+      const { missedCount, dispatchedCount } = await runCatchUpScan({}, this.scheduledDispatchReadiness);
 
       if (missedCount === 0) {
         console.log('[WorkflowSchedulerService] Catch-up scan: no missed fires');
@@ -164,6 +157,62 @@ export class WorkflowSchedulerService {
     } catch (err) {
       console.warn('[WorkflowSchedulerService] Catch-up scan failed (schedules still armed):', err);
     }
+  }
+
+  private async readFilesMountStatus(): Promise<{ ready: boolean; generation?: number }> {
+    try {
+      const { getSullaFilesMountManager } = await import('@pkg/main/sullaFilesMountManager');
+      const status = getSullaFilesMountManager().status();
+      return { ready: status.ready === true, generation: status.generation };
+    } catch {
+      return { ready: false };
+    }
+  }
+
+  private async bindFilesMountReadyCatchUp(initialStatus: { ready: boolean; generation?: number }): Promise<void> {
+    try {
+      const { getSullaFilesMountManager } = await import('@pkg/main/sullaFilesMountManager');
+      const mountManager = getSullaFilesMountManager();
+      let wasReady = initialStatus.ready;
+      const onChanged = (status: { ready: boolean }): void => {
+        if (!status.ready) {
+          wasReady = false;
+          return;
+        }
+        if (wasReady) return;
+        wasReady = true;
+        this.requestFilesMountCatchUp();
+      };
+
+      mountManager.on('changed', onChanged);
+      this.filesMountChangeCleanup = () => mountManager.off('changed', onChanged);
+      const currentStatus = mountManager.status();
+      if (initialStatus.ready && currentStatus.ready && currentStatus.generation !== initialStatus.generation) {
+        wasReady = false;
+      }
+      onChanged(currentStatus);
+    } catch (error) {
+      console.warn('[WorkflowSchedulerService] Could not attach Files-ready schedule recovery:', error);
+    }
+  }
+
+  private requestFilesMountCatchUp(): void {
+    this.filesMountCatchUpQueued = true;
+    if (this.filesMountCatchUp) return;
+
+    const pending = (async() => {
+      while (this.filesMountCatchUpQueued) {
+        this.filesMountCatchUpQueued = false;
+        await this.resumeCatchUp();
+      }
+    })();
+    this.filesMountCatchUp = pending;
+    void pending.catch(err => {
+      console.warn('[WorkflowSchedulerService] Files-ready schedule catch-up failed:', err);
+    }).finally(() => {
+      if (this.filesMountCatchUp === pending) this.filesMountCatchUp = undefined;
+      if (this.filesMountCatchUpQueued) this.requestFilesMountCatchUp();
+    });
   }
 
   /**
@@ -176,7 +225,8 @@ export class WorkflowSchedulerService {
     try {
       if (await manager.isHealthy(true)) {
         this.cancelAll();
-        await manager.request('POST', '/v1/schedules/refresh', {});
+        const result = await manager.request<{ unarmed?: UnarmedSchedule[] }>('POST', '/v1/schedules/refresh', {});
+        this.unarmedSchedules = result.unarmed ?? [];
         this.containerOwned = true;
         console.log('[WorkflowSchedulerService] Workflow manager is healthy; in-process scheduling is disabled');
         return;
@@ -207,8 +257,10 @@ export class WorkflowSchedulerService {
     await this.refresh();
     if (this.containerOwned) {
       try {
-        const { getWorkflowManagerClient } = await import('./WorkflowManagerClient');
-        await getWorkflowManagerClient().request('POST', '/v1/schedules/catch-up', {});
+        const { getWorkflowManagerClient, WorkflowManagerClient } = await import('./WorkflowManagerClient');
+        await getWorkflowManagerClient().request(
+          'POST', '/v1/schedules/catch-up', {}, WorkflowManagerClient.SCHEDULE_CATCH_UP_TIMEOUT_MS,
+        );
       } catch (err) {
         this.cancelAll();
         console.error('[WorkflowSchedulerService] Workflow manager refused resume catch-up; schedules remain fail-closed:', err);
@@ -223,6 +275,9 @@ export class WorkflowSchedulerService {
    */
   shutdown(): void {
     this.cancelAll();
+    this.filesMountChangeCleanup?.();
+    this.filesMountChangeCleanup = undefined;
+    this.filesMountCatchUpQueued = false;
     if (this.recoveryMonitor) clearInterval(this.recoveryMonitor);
     this.recoveryMonitor = null;
     this.initialized = false;
@@ -251,6 +306,10 @@ export class WorkflowSchedulerService {
     }));
   }
 
+  getUnarmedSchedules(): UnarmedSchedule[] {
+    return this.unarmedSchedules.map(scheduleInfo => ({ ...scheduleInfo }));
+  }
+
   // ── Private ──
 
   private async enableFallback(operation: string, err?: unknown): Promise<void> {
@@ -272,8 +331,9 @@ export class WorkflowSchedulerService {
     const manager = getWorkflowManagerClient();
     if (!await manager.isHealthy(true)) return false;
     try {
-      await manager.request('POST', '/v1/schedules/refresh', {});
+      const result = await manager.request<{ unarmed?: UnarmedSchedule[] }>('POST', '/v1/schedules/refresh', {});
       this.cancelAll();
+      this.unarmedSchedules = result?.unarmed ?? [];
       this.containerOwned = true;
       console.log('[WorkflowSchedulerService] Workflow manager recovered; transferred schedule ownership and disabled in-process jobs');
       return true;
@@ -295,6 +355,7 @@ export class WorkflowSchedulerService {
    * sullaRoutineTemplateEvents.ts.
    */
   private async scanAndSchedule(): Promise<void> {
+    this.unarmedSchedules = [];
     this.cancelAll();
 
     let rows: ProductionRow[] = [];
@@ -314,11 +375,12 @@ export class WorkflowSchedulerService {
 
       const { id, name } = row.attributes;
       const definition = row.attributes.definition || {};
+      const workflowUsesFilesMount = this.filesDependencyClassifier.requiresFilesMount(definition);
       const nodes = Array.isArray((definition as any).nodes) ? (definition as any).nodes as ScheduleNode[] : [];
 
       for (const node of nodes) {
         if (node?.data?.category !== SCHEDULE_TRIGGER.category || node?.data?.subtype !== SCHEDULE_TRIGGER.subtype) continue;
-        if (this.registerScheduleNode(id, name, node)) count++;
+        if (this.registerScheduleNode(id, name, node, workflowUsesFilesMount)) count++;
       }
     }
 
@@ -329,47 +391,57 @@ export class WorkflowSchedulerService {
     workflowId:   string,
     workflowName: string,
     node:         ScheduleNode,
+    workflowUsesFilesMount: boolean,
   ): boolean {
     const config = node.data?.config || {};
-    const cronExpression = buildCronExpression(config);
+    const cronResult = buildCronExpression(config);
 
-    if (!cronExpression) {
-      console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — could not build cron from config`);
+    if (!cronResult.ok) {
+      this.recordUnarmedSchedule(workflowId, workflowName, node.id, cronResult.reason);
       return false;
     }
+    const cronExpression = cronResult.cronExpression;
 
     const timezone = (config.timezone as string || '').trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
     const jobKey = `${ workflowId }:${ node.id }`;
 
-    const job = schedule.scheduleJob(
-      { rule: cronExpression, tz: timezone },
-      async() => {
-        console.log(`[WorkflowSchedulerService] Cron fired for workflow "${ workflowName }" (node ${ node.id })`);
-        try {
-          const { getModelProviderService } = await import('./ModelProviderService');
-          if (!getModelProviderService().getPrimaryProvider().trim()) {
-            console.log(`[WorkflowSchedulerService] Skipped scheduled run of "${ workflowName }": no AI provider is connected`);
-            return;
+    let job: schedule.Job | null;
+    try {
+      job = schedule.scheduleJob(
+        { rule: cronExpression, tz: timezone },
+        async() => {
+          console.log(`[WorkflowSchedulerService] Cron fired for workflow "${ workflowName }" (node ${ node.id })`);
+          try {
+            const { getModelProviderService } = await import('./ModelProviderService');
+            if (!getModelProviderService().getPrimaryProvider().trim()) {
+              console.log(`[WorkflowSchedulerService] Skipped scheduled run of "${ workflowName }": no AI provider is connected`);
+              return;
+            }
+            if (await this.takeContainerOwnershipIfHealthy()) {
+              console.log(`[WorkflowSchedulerService] Skipped local fire for "${ workflowName }" because the manager owns schedules`);
+              return;
+            }
+            if (workflowUsesFilesMount) await this.scheduledDispatchReadiness.waitUntilReady();
+            // Dynamic import — avoids a hard cycle between the scheduler
+            // (agent-layer) and the routine execution helper (main-layer).
+            const { executeRoutine } = await import('@pkg/main/sullaRoutineTemplateEvents');
+            const result = await executeRoutine(workflowId, `Scheduled trigger fired for routine ${ workflowName }`);
+            if (result?.skipped) {
+              console.log(`[WorkflowSchedulerService] Scheduled run of "${ workflowName }" skipped: ${ result.skipped }`);
+            }
+          } catch (err) {
+            console.error(`[WorkflowSchedulerService] Failed to execute scheduled routine "${ workflowName }":`, err);
           }
-          if (await this.takeContainerOwnershipIfHealthy()) {
-            console.log(`[WorkflowSchedulerService] Skipped local fire for "${ workflowName }" because the manager owns schedules`);
-            return;
-          }
-          // Dynamic import — avoids a hard cycle between the scheduler
-          // (agent-layer) and the routine execution helper (main-layer).
-          const { executeRoutine } = await import('@pkg/main/sullaRoutineTemplateEvents');
-          const result = await executeRoutine(workflowId, `Scheduled trigger fired for routine ${ workflowName }`);
-          if (result?.skipped) {
-            console.log(`[WorkflowSchedulerService] Scheduled run of "${ workflowName }" skipped: ${ result.skipped }`);
-          }
-        } catch (err) {
-          console.error(`[WorkflowSchedulerService] Failed to execute scheduled routine "${ workflowName }":`, err);
-        }
-      },
-    );
+        },
+      );
+    } catch (error) {
+      const reason = `scheduler rejected cron "${ cronExpression }" for timezone "${ timezone }": ${ error instanceof Error ? error.message : String(error) }`;
+      this.recordUnarmedSchedule(workflowId, workflowName, node.id, reason);
+      return false;
+    }
 
     if (!job) {
-      console.warn(`[WorkflowSchedulerService] Invalid cron "${ cronExpression }" for "${ workflowName }"`);
+      this.recordUnarmedSchedule(workflowId, workflowName, node.id, `scheduler rejected cron "${ cronExpression }" for timezone "${ timezone }"`);
       return false;
     }
 
@@ -394,5 +466,10 @@ export class WorkflowSchedulerService {
       console.log(`[WorkflowSchedulerService] Cancelled job: ${ key }`);
     }
     this.scheduledJobs.clear();
+  }
+
+  private recordUnarmedSchedule(workflowId: string, workflowName: string, nodeId: string, reason: string): void {
+    this.unarmedSchedules.push({ workflowId, workflowName, nodeId, reason });
+    console.error(`[WorkflowSchedulerService] Could not arm schedule workflow ${ workflowId } "${ workflowName }" node ${ nodeId }: ${ reason }`);
   }
 }

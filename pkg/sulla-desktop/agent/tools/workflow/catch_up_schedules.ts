@@ -6,7 +6,11 @@
 import parser from 'cron-parser';
 
 import { BaseTool, ToolResponse } from '../base';
-import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
+import { SCHEDULE_TRIGGER } from '../../../../../packages/workflow-engine/src/definition.js';
+import type { UnarmedSchedule } from '../../../../../packages/workflow-engine/src/WorkflowScheduleCronBuilder.js';
+import { ScheduledDispatchReadiness } from '../../../../../packages/workflow-engine/src/ScheduledDispatchReadiness.js';
+import { ScheduledWorkflowFilesDependencyClassifier } from '../../../../../packages/workflow-engine/src/ScheduledWorkflowFilesDependencyClassifier.js';
+import { DesktopFilesMountReadinessProbe } from '../../services/DesktopFilesMountReadinessProbe';
 
 /**
  * catch_up_schedules — detect and recover missed scheduled fires.
@@ -27,6 +31,7 @@ export interface CatchUpScanResult {
   lines:           string[];
   missedCount:     number;
   dispatchedCount: number;
+  unarmed:         UnarmedSchedule[];
 }
 
 /**
@@ -40,6 +45,7 @@ export interface CatchUpScanResult {
  */
 export async function runCatchUpScan(
   input: { dryRun?: boolean; lookbackDays?: number } = {},
+  scheduledDispatchReadiness = new ScheduledDispatchReadiness(new DesktopFilesMountReadinessProbe()),
 ): Promise<CatchUpScanResult> {
   const dryRun = input.dryRun === true;
   const lookbackDays = Math.min(Math.max(Number(input.lookbackDays ?? 7), 1), 31);
@@ -60,27 +66,35 @@ export async function runCatchUpScan(
   const { buildCronExpression } = await import('../../services/WorkflowSchedulerService');
 
   const rows: any[] = await WorkflowModel.listByStatus('production');
+  const filesDependencyClassifier = new ScheduledWorkflowFilesDependencyClassifier();
 
   const lines: string[] = [];
+  const unarmed: UnarmedSchedule[] = [];
   let missedCount = 0;
   let dispatchedCount = 0;
+  let filesReadinessChecked = false;
+  let filesReadinessFailure: string | undefined;
 
   for (const row of rows) {
     if (row.attributes.enabled === false) continue;
 
     const { id, name } = row.attributes;
     const definition = row.attributes.definition || {};
+    const workflowUsesFilesMount = filesDependencyClassifier.requiresFilesMount(definition);
     const nodes = Array.isArray((definition as any).nodes) ? (definition as any).nodes : [];
 
     for (const node of nodes) {
       if (node?.data?.category !== SCHEDULE_TRIGGER.category || node?.data?.subtype !== SCHEDULE_TRIGGER.subtype) continue;
 
       const config = node.data?.config || {};
-      const cron = buildCronExpression(config);
-      if (!cron) {
-        lines.push(`  • ${ name } — SKIP: could not build cron from schedule config`);
+      const cronResult = buildCronExpression(config);
+      if (!cronResult.ok) {
+        const unarmedSchedule = { workflowId: id, workflowName: name, nodeId: node.id, reason: cronResult.reason };
+        unarmed.push(unarmedSchedule);
+        lines.push(`  • NOT armed: ${ name } — ${ cronResult.reason } (node ${ node.id })`);
         continue;
       }
+      const cron = cronResult.cronExpression;
       const tz = (config.timezone as string || '').trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
 
       let prevFire: Date;
@@ -118,6 +132,19 @@ export async function runCatchUpScan(
         continue;
       }
 
+      if (workflowUsesFilesMount && !filesReadinessChecked && !filesReadinessFailure) {
+        filesReadinessChecked = true;
+        try {
+          await scheduledDispatchReadiness.waitUntilReady();
+        } catch (error) {
+          filesReadinessFailure = error instanceof Error ? error.message : String(error);
+        }
+      }
+      if (workflowUsesFilesMount && filesReadinessFailure) {
+        lines.push(`  • ${ name } — MISSED ${ prevFire.toISOString() } but dispatch deferred: ${ filesReadinessFailure }`);
+        continue;
+      }
+
       try {
         // Same admission path as cron/manual. It returns once the graph is
         // launched, or immediately after a deterministic no-work decision.
@@ -139,7 +166,7 @@ export async function runCatchUpScan(
     }
   }
 
-  return { lines, missedCount, dispatchedCount };
+  return { lines, missedCount, dispatchedCount, unarmed };
 }
 
 export class CatchUpSchedulesWorker extends BaseTool {
@@ -161,15 +188,28 @@ export class CatchUpSchedulesWorker extends BaseTool {
 
   protected async _validatedCall(input: { dryRun?: boolean; lookbackDays?: number }): Promise<ToolResponse> {
     try {
-      const { getWorkflowManagerClient } = await import('../../services/WorkflowManagerClient');
+      const { getWorkflowManagerClient, WorkflowManagerClient } = await import('../../services/WorkflowManagerClient');
       const manager = getWorkflowManagerClient();
       if (await manager.isHealthy(true)) {
-        const result = await manager.request<{ results: any[] }>('POST', '/v1/schedules/catch-up', input);
-        const missed = result.results.filter(item => item.status === 'missed' || item.status === 'dispatched');
+        const result = await manager.request<{ results: any[] }>(
+          'POST', '/v1/schedules/catch-up', input, WorkflowManagerClient.SCHEDULE_CATCH_UP_TIMEOUT_MS,
+        );
+        const missed = result.results.filter(
+          item => item.status === 'missed' || item.status === 'dispatched' || item.status === 'deferred',
+        );
         const dispatched = result.results.filter(item => item.status === 'dispatched');
+        const deferred = result.results.filter(item => item.status === 'deferred');
+        const lines = result.results.map(item => {
+          const name = item.workflowName ?? item.workflowId;
+          const node = item.nodeId ? ` (node ${ item.nodeId })` : '';
+          const reason = item.reason || item.error ? `: ${ item.reason ?? item.error }` : '';
+          const expectedAt = item.expectedAt ? ` (${ item.expectedAt })` : '';
+          return `  • ${ name }${ node } — ${ item.status }${ reason }${ expectedAt }`;
+        });
+        const deferredSummary = deferred.length ? `, ${ deferred.length } deferred` : '';
         return {
           successBoolean: true,
-          responseString: `Workflow manager catch-up: ${ missed.length } missed fire(s), ${ dispatched.length } dispatched.\n${ result.results.map(item => `  • ${ item.workflowId } — ${ item.status }${ item.reason || item.error ? `: ${ item.reason ?? item.error }` : '' } (${ item.expectedAt })`).join('\n') }`,
+          responseString: `Workflow manager catch-up: ${ missed.length } missed fire(s), ${ dispatched.length } dispatched${ deferredSummary }.${ lines.length ? `\n${ lines.join('\n') }` : '' }`,
         };
       }
       manager.logFallback('schedule catch-up');
