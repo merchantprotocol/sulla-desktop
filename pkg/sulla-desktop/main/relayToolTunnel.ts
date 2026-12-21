@@ -23,15 +23,53 @@ import { usesContainerVaultAuthority, configuredVaultBrokerProvider } from '@pkg
 
 const console = Logging.background;
 
+export type RelayToolExecutionTransport = 'cloud' | 'local';
+
+export interface RelayToolRegistryExecuteContext extends RelayToolExecuteContext {
+  readonly transportOrigin?: RelayToolExecutionTransport;
+}
+
 export async function executeThroughRegistry(
   ctx: RelayedToolExecutionContext,
   category: string,
   toolName: string,
   args: unknown,
   signal: AbortSignal,
-  context?: RelayToolExecuteContext,
+  context?: RelayToolRegistryExecuteContext,
 ): Promise<RelayToolResult> {
   const sanitizedCtx = RelayTwilioExecutionGuard.stripSmuggledSessionId(ctx);
+  if (category === 'integration_proxy' && toolName === 'request') {
+    // Derive `on_server` strictly from verified relay/caller transport identity —
+    // never trust or copy an unsigned `on_server` field from the request payload.
+    const transportOnServer = context?.transportOrigin === 'cloud'
+      ? true
+      : context?.transportOrigin === 'local'
+        ? false
+        : undefined;
+    const verifiedCaller: RelayedToolExecutionContext = { ...sanitizedCtx };
+    delete verifiedCaller.on_server;
+
+    const outcome = await getChatCompletionsServer().getIntegrationProxyExecutionHandler().executeForwarded({
+      rawArgs:           args,
+      rawCallerContext:  verifiedCaller,
+      callerKind:        'relay',
+      transportOnServer,
+      fallbackRequestId: verifiedCaller.request_id,
+      dispatchSignal:    signal,
+      humanWaitScope:    context?.humanWaitScope,
+    });
+    if (outcome.ok) {
+      return { success: true, result: outcome.result };
+    }
+    return {
+      success: false,
+      error:   {
+        code:    outcome.errorCode ?? 'proxy_failed',
+        message: outcome.errorMessage ?? 'Generic integration proxy failed',
+        details: { httpStatus: outcome.status },
+      },
+    };
+  }
   // Relay requests carry an explicit category capability. Resolve within that
   // category only so a same-named tool in another category can never execute.
   const resolvedName = toolRegistry.resolveRegisteredName(category, toolName);
@@ -159,7 +197,7 @@ export function startRelayToolTunnel(): RelayToolTunnel | null {
       toolName,
       args,
       signal,
-      { localToolSession: undefined, humanWaitScope: context?.humanWaitScope },
+      { localToolSession: undefined, humanWaitScope: context?.humanWaitScope, transportOrigin: 'cloud' },
     ),
     operationTypes: (_category, name) => {
       const registered = toolRegistry.resolveRegisteredName(_category, name);
@@ -210,6 +248,7 @@ export async function startLocalToolTunnel(): Promise<RelayToolTunnel> {
       {
         ...(context?.localToolSession !== undefined ? { localToolSession: context.localToolSession } : {}),
         ...(context?.humanWaitScope ? { humanWaitScope: context.humanWaitScope } : {}),
+        transportOrigin: 'local',
       },
     ),
     operationTypes: (category, name) => {

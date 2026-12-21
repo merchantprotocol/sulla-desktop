@@ -461,7 +461,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
         { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
       const formatBreak = stderr || stdout ? '\n' : '';
 
-      console.log(`> ${ label }${ formatBreak }${ stderr }${ stdout }`);
+      if (!options.quiet) console.log(`> ${ label }${ formatBreak }${ stderr }${ stdout }`);
 
       if (options.capture) {
         return stdout;

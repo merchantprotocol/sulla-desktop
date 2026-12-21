@@ -189,6 +189,8 @@ export interface VMBackend extends EventEmitter<BackendEvents> {
 export type execOptions = childProcess.CommonOptions & {
   /** Expect the command to fail; do not log on error.  Exceptions are still thrown. */
   expectFailure?: boolean;
+  /** Suppress routine command-and-stdout logging on success; errors still log unless expectFailure is set. */
+  quiet?:         boolean;
   /** A custom log stream to write to; must have a file descriptor. */
   logStream?:     stream.Writable;
   /**

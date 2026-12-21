@@ -103,6 +103,10 @@ export class UseCaseFilesMigrationRepository {
     return row?.present === true;
   }
 
+  async deleteIncompleteExport(packageKey: string): Promise<void> {
+    await this.db.query(`DELETE FROM use_case_files_export_ledger WHERE package_key=$1 AND completed_at IS NULL`, [packageKey]);
+  }
+
   async isExportedVersion(packageKey: string, fileId: string, versionId: string): Promise<boolean> {
     const row = await this.db.queryOne<{ present: boolean }>(`SELECT TRUE AS present FROM use_case_files_export_ledger
       WHERE package_key=$1 AND completed_at IS NOT NULL AND anchor_file_id=$2::uuid AND anchor_version_id=$3::uuid`, [packageKey, fileId, versionId]);
