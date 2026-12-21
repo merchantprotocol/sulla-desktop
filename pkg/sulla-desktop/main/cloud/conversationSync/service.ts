@@ -53,9 +53,10 @@ export class ConversationSyncServiceImpl {
   // back off instead of repeating the call (and a stack trace) for every link.
   private readonly linkBackoff = new CloudCallBackoff('conversation linking', console);
   private readonly resultsBackoff = new CloudCallBackoff('Cloud results pull', console);
+  private readonly skippedSummaryByLink = new Map<string, string>();
 
   start() { if (this.timer) return; this.loadKeys(); this.timer=setInterval(()=>this.syncNow().catch(e=>console.warn('[ConversationSync] sync failed:',e)),ConversationSyncServiceImpl.POLL_INTERVAL_MS); void this.syncNow().catch(() => undefined); }
-  stop() { if(this.timer) clearInterval(this.timer); this.timer=null; if(this.linkRetryTimer)clearTimeout(this.linkRetryTimer);this.linkRetryTimer=null; }
+  stop() { if(this.timer) clearInterval(this.timer); this.timer=null; if(this.linkRetryTimer)clearTimeout(this.linkRetryTimer);this.linkRetryTimer=null;this.skippedSummaryByLink.clear(); }
   setDispatcher(fn:Dispatch) { this.dispatcher=fn; }
 
   // ── Keys (OS-sealed, never uploaded) ─────────────────────────
@@ -218,9 +219,10 @@ export class ConversationSyncServiceImpl {
     const payload=await r.json() as any;
     for(const link of (payload.data?.conversations??[]) as Link[]){await this.unlink(link.id,true);this.linked.delete(link.remote_conversation_id)}
     this.historyLinked=false;
+    this.skippedSummaryByLink.clear();
     try{this.saveKeys()}catch{/* OS storage unavailable; links are already gone in Cloud */}
   }
-  async unlink(linkId:string,deleteCloudCopy=false){const r=await cloudRequest('DELETE',`/cloud-chat-links/${encodeURIComponent(linkId)}?deleteCloudCopy=${deleteCloudCopy}`);if(!r.ok)throw new Error(`Unlink failed (${r.status})`)}
+  async unlink(linkId:string,deleteCloudCopy=false){const r=await cloudRequest('DELETE',`/cloud-chat-links/${encodeURIComponent(linkId)}?deleteCloudCopy=${deleteCloudCopy}`);if(!r.ok)throw new Error(`Unlink failed (${r.status})`);this.skippedSummaryByLink.delete(linkId);}
 
   // ── Sync ─────────────────────────────────────────────────────
   private historyLinked=false;
@@ -235,7 +237,9 @@ export class ConversationSyncServiceImpl {
     this.historyLinked=await this.linkConversations(true,this.historyLinked?50:2000);
     const r=await cloudRequest('GET','/cloud-chat-links?includeCounts=0');if(!r.ok)return;
     const payload=await r.json() as any;
+    const activeLinkIds=new Set<string>();
     for(const link of (payload.data?.conversations??[]) as Link[]){
+      activeLinkIds.add(link.id);
       const conv=link.remote_conversation_id;
       const shouldPullCloudResults = link.has_pending_cloud_results !== 0 && link.has_pending_cloud_results !== false;
       if(link.privacy_mode==='encrypted_bodies'&&shouldPullCloudResults&&this.resultsBackoff.canAttempt()) await this.pullCloudResults(link).catch(err=>{
@@ -244,13 +248,32 @@ export class ConversationSyncServiceImpl {
       });
       let before:string|number|undefined;const pending:any[]=[];
       do{const rows=await ConversationMessagesModel.list(conv,{limit:250,beforeSeq:before,includeDeleted:true});pending.unshift(...rows.filter(m=>Number(m.seq)>Number(link.upload_cursor)));before=rows.length===250&&Number(rows[0].seq)>Number(link.upload_cursor)?rows[0].seq:undefined}while(before);
+      const skippedByReason=new Map<string, number>();
+      let pushAborted=false;
       for(let i=0;i<pending.length;i+=100){
         const built=await Promise.all(pending.slice(i,i+100).map(m=>safeDelta(m,link.privacy_mode,async body=>this.encrypt(conv,m.role,m.id,body))));
         const prepared=this.deltaValidator.prepare(built.filter((item):item is SafeDelta=>item!==null));
-        for(const skip of prepared.skipped) console.warn(`[ConversationSync] skipped message ${skip.id} (${skip.reason})`);
+        for(const skip of prepared.skipped){
+          skippedByReason.set(skip.reason,(skippedByReason.get(skip.reason)??0)+1);
+        }
         if(!prepared.items.length)continue;
-        if(!await this.pushDeltas(link,prepared.items))break;
+        if(!await this.pushDeltas(link,prepared.items)){pushAborted=true;break;}
       }
+      if(skippedByReason.size>0){
+        const entries=[...skippedByReason.entries()].sort(([a],[b])=>a.localeCompare(b));
+        const total=entries.reduce((sum,[,count])=>sum+count,0);
+        const summary=entries.map(([reason,count])=>`${reason}=${count}`).join(', ');
+        const signature=`${total}:${summary}`;
+        if(this.skippedSummaryByLink.get(link.id)!==signature){
+          this.skippedSummaryByLink.set(link.id,signature);
+          console.warn(`[ConversationSync] skipped ${total} message(s) for ${link.id} (${summary})`);
+        }
+      } else if(!pushAborted){
+        this.skippedSummaryByLink.delete(link.id);
+      }
+    }
+    for(const trackedLinkId of this.skippedSummaryByLink.keys()){
+      if(!activeLinkIds.has(trackedLinkId))this.skippedSummaryByLink.delete(trackedLinkId);
     }
   }
   /**
