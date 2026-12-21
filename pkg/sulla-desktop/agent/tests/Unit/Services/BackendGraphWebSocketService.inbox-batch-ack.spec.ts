@@ -39,7 +39,7 @@ describe('BackendGraphWebSocketService wakeInboxBatch', () => {
 
     service.agentInbox = {
       render: (batch: AgentInboxEntry[]) => batch.map(item => item.envelope.body).join('\n'),
-      acknowledgeEntries: vi.fn(async(_target: unknown, ids: string[]) => { acknowledged.push(...ids); }),
+      acknowledgeEntries: vi.fn(async() => { throw new Error('wakeInboxBatch must settle through AgentInbox, not acknowledge directly'); }),
     };
     service.canWakeParentLifecycleNotice = vi.fn(async() => true);
     service.parentLifecycleStaleness = new AgentParentLifecycleStalenessPolicy({
@@ -56,7 +56,14 @@ describe('BackendGraphWebSocketService wakeInboxBatch', () => {
       return id === 'm2' ? 'deferred' : 'accepted';
     });
 
-    const receipt = await service.wakeInboxBatch(target, 'batch', entries, { runGuardReserved: true });
+    const receipt = await service.wakeInboxBatch(target, 'batch', entries, {
+      runGuardReserved: true,
+      // AgentInbox's claim session owns acknowledgement; it settles accepted and obsolete rows.
+      settleEntry: async(entry: AgentInboxEntry, outcome: string) => {
+        if (outcome === 'accepted' || outcome === 'obsolete') acknowledged.push(entry.envelope.ids.messageId);
+        return true;
+      },
+    });
 
     expect(receipt).toBe('deferred');
     expect(dispatched).toEqual(['m1', 'm2']);
@@ -77,7 +84,7 @@ describe('BackendGraphWebSocketService wakeInboxBatch', () => {
 
     service.agentInbox = {
       render: (batch: AgentInboxEntry[]) => batch.map(item => item.envelope.body).join('\n'),
-      acknowledgeEntries: vi.fn(async(_target: unknown, ids: string[]) => { acknowledged.push(...ids); }),
+      acknowledgeEntries: vi.fn(async() => { throw new Error('wakeInboxBatch must settle through AgentInbox, not acknowledge directly'); }),
     };
     service.canWakeParentLifecycleNotice = vi.fn(async() => true);
     service.parentLifecycleStaleness = new AgentParentLifecycleStalenessPolicy({
@@ -95,7 +102,14 @@ describe('BackendGraphWebSocketService wakeInboxBatch', () => {
       return 'accepted';
     });
 
-    const receipt = await service.wakeInboxBatch(target, 'batch', entries, { runGuardReserved: true });
+    const receipt = await service.wakeInboxBatch(target, 'batch', entries, {
+      runGuardReserved: true,
+      // AgentInbox's claim session owns acknowledgement; it settles accepted and obsolete rows.
+      settleEntry: async(entry: AgentInboxEntry, outcome: string) => {
+        if (outcome === 'accepted' || outcome === 'obsolete') acknowledged.push(entry.envelope.ids.messageId);
+        return true;
+      },
+    });
 
     expect(receipt).toBe('accepted');
     expect(dispatched).toEqual(['m-live']);
