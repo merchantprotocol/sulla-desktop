@@ -279,6 +279,39 @@ describe('InlineFileCard', () => {
     expect(card.emitted('download')?.[0]?.[0]).toEqual(expectedReference);
     wrapper.unmount();
   });
+
+  // Story: Inline file cards expose a Side pane action when a pane is available and distinguish HTML cards from non-HTML cards
+  // Asked: 2026-12-19 · Source: Desktop HTML Mockup Inline + Single-Pane Mirror spec (Epic PR #4343)
+  // Catches: missing or broken Side pane promotion action, leaking Side pane button when no pane exists, or missing HTML card modifier
+  it('renders the Side pane action only when canOpenInPane is true, emits open-in-pane, and marks HTML cards with inline-file-card--html', async() => {
+    const withoutPane = mount(InlineFileCard, { props: { file: htmlFile } });
+    expect(withoutPane.find('[title="Show in side pane"]').exists()).toBe(false);
+    expect(withoutPane.get('article.inline-file-card').classes()).toContain('inline-file-card--html');
+    withoutPane.unmount();
+
+    const withPane = mount(InlineFileCard, { props: { file: htmlFile, canOpenInPane: true } });
+    const sidePaneButton = withPane.get('[aria-label="Show sample-preview.html in side pane"]');
+    await sidePaneButton.trigger('click');
+    expect(withPane.emitted('open-in-pane')?.[0]?.[0]).toEqual(actionReference);
+    withPane.unmount();
+
+    const nonHtmlFile: InlineFileCardViewModel = {
+      fileId: 'fixture-md-file',
+      name:   'notes.md',
+      path:   'Projects/synthetic/notes.md',
+      status: 'ready',
+      preview: { kind: 'custom' },
+    };
+    const nonHtmlCard = mount(InlineFileCard, { props: { file: nonHtmlFile, canOpenInPane: true } });
+    expect(nonHtmlCard.get('article.inline-file-card').classes()).not.toContain('inline-file-card--html');
+    await nonHtmlCard.get('[aria-label="Show notes.md in side pane"]').trigger('click');
+    expect(nonHtmlCard.emitted('open-in-pane')?.[0]?.[0]).toEqual({
+      fileId: nonHtmlFile.fileId,
+      name:   nonHtmlFile.name,
+      path:   nonHtmlFile.path,
+    });
+    nonHtmlCard.unmount();
+  });
 });
 
 describe('InlineImagePreviewSource', () => {
