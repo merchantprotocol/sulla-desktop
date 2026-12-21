@@ -205,7 +205,12 @@ export class CodexService extends BaseLanguageModel {
    * resuming that id from memory. The in-memory copy is only a fallback when the store
    * is unavailable.
    */
+  private isStatelessConversation(convId: string): boolean {
+    return convId === '__default__';
+  }
+
   private async getSession(convId: string): Promise<string | undefined> {
+    if (this.isStatelessConversation(convId)) return undefined;
     const key = this.sessionKey(convId);
     try {
       const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ key }`);
@@ -217,6 +222,7 @@ export class CodexService extends BaseLanguageModel {
   }
 
   private async setSession(convId: string, sessionId: string): Promise<void> {
+    if (this.isStatelessConversation(convId)) return;
     const key = this.sessionKey(convId);
     this.sessions.set(key, sessionId);
     try {
@@ -225,6 +231,7 @@ export class CodexService extends BaseLanguageModel {
   }
 
   private async deleteSession(convId: string): Promise<void> {
+    if (this.isStatelessConversation(convId)) return;
     const key = this.sessionKey(convId);
     this.sessions.delete(key);
     this.recallDedupe.reset(convId);
