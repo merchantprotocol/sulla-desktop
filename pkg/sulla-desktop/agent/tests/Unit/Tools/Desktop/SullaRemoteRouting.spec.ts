@@ -167,6 +167,33 @@ class SullaRemoteRoutingHarness {
     }
   }
 
+  async workflowRunWithManagerUrl(managerUrl: string): Promise<{ code: number; stderr: string; contactedCurl: boolean }> {
+    this.directory = await mkdtemp(path.join(os.tmpdir(), 'sulla-routing-'));
+    const contacted = path.join(this.directory, 'contacted');
+    const curl = path.join(this.directory, 'curl');
+    await writeFile(curl, `#!/bin/sh\ntouch '${ contacted }'\nexit 0\n`, { mode: 0o755 });
+    const child = spawn('sh', ['resources/darwin/bin/sulla', 'meta/exec', '{}'], {
+      cwd: process.cwd(),
+      env: {
+        PATH: `${ this.directory }:${ process.env.PATH }`,
+        HOME: this.directory,
+        SULLA_WORKFLOW_RUN_TOKEN: 'a'.repeat(43),
+        SULLA_WORKFLOW_MANAGER_URL: managerUrl,
+      },
+    });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += String(chunk) });
+    child.stdin.end();
+    const [code] = await once(child, 'close');
+    let contactedCurl = true;
+    try {
+      await readFile(contacted);
+    } catch {
+      contactedCurl = false;
+    }
+    return { code: Number(code), stderr, contactedCurl };
+  }
+
   async localDesktop(pid: number, listenerPid: number, explicitToken?: string): Promise<void> {
     this.directory = await mkdtemp(path.join(os.tmpdir(), 'sulla-routing-'));
     const capture = path.join(this.directory, 'contacted');
@@ -281,5 +308,24 @@ describe('agent-side sulla remote routing', () => {
 
     expect(result.body).toBe(payload);
     expect(result.authorization).toBe(`Bearer ${ 'a'.repeat(43) }`);
+  });
+
+  // Story: Workflow-run CLI refuses non-loopback, userinfo, path-injected, or out-of-range manager URLs before invoking curl so run tokens cannot be exfiltrated
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #4351 MF-4
+  // Catches: malformed SULLA_WORKFLOW_MANAGER_URL values passing loopback validation and sending the workflow bearer token to an unintended destination
+  it.each([
+    ['userinfo smuggling', 'http://127.0.0.1:8080@evil.invalid'],
+    ['trailing path injection', 'http://127.0.0.1:8080/extra'],
+    ['port zero', 'http://127.0.0.1:0'],
+    ['leading zero port', 'http://127.0.0.1:08080'],
+    ['port above 65535', 'http://127.0.0.1:65536'],
+    ['non-http scheme', 'https://127.0.0.1:8080'],
+    ['non-loopback host', 'http://192.0.2.10:8080'],
+  ])('rejects invalid workflow manager URL (%s) with exit code 77 without invoking curl', async(_label, managerUrl) => {
+    const result = await harness.workflowRunWithManagerUrl(managerUrl);
+
+    expect(result.code).toBe(77);
+    expect(result.contactedCurl).toBe(false);
+    expect(result.stderr).toMatch(/loopback/i);
   });
 });
