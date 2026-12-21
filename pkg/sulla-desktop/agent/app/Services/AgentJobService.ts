@@ -35,7 +35,7 @@ async updateJobTask(jobId: string, index: number, patch: Partial<AgentJobTask>):
     // Runner bookkeeping precedes recordTaskCompletion; don't expose a terminal rollup before its diagnostics exist.
     const { status: pendingStatus, ...nonStatusPatch } = protectedPatch;
     const nextPatch = pendingStatus === 'completed' || pendingStatus === 'error' ? nonStatusPatch : protectedPatch;
-    const resumingParked = job.tasks[index].status === 'parked' && nextPatch.status === 'running';
+    const resumingParked = job.tasks[index].status === 'parked' && pendingStatus === 'running';
     const tasks = job.tasks.map((task, taskIndex) => {
       if (taskIndex !== index) return task;
       const updated: AgentJobTask = { ...task, ...nextPatch };
