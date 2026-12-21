@@ -143,7 +143,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     const siblingBarrier = new Promise<void>(resolve => { releaseSibling = resolve; });
     const wakeHints: string[] = [];
     inbox.registerCompletionIdleDispatcher((channel, threadId) => wakeHints.push(`${ channel }/${ threadId }`));
-    const returnCall = new ReturnResultHarness().runHarness('immediate-first-thread', { result: { accepted: 'first-result' } });
+    const returnCall = new ReturnResultHarness().runHarness('immediate-first-thread', { status: 'completed', summary: 'first done', output: { accepted: 'first-result' } });
     // Model the runner's post-return cleanup and the sibling execution with explicit
     // barriers: neither lifecycle can settle before the parent receipt assertions.
     const runner = (async() => { await returnCall; await runnerBarrier; runnerSettled = true; })();
@@ -158,12 +158,12 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
       expect(wakeHints).toEqual(['sulla-desktop/immediate-parent-thread']);
       expect(queued).toHaveLength(1);
       expect(queued[0]).toMatchObject({ jobId: job.jobId, taskIndex: 0, acceptedResult: true });
-      expect(queued[0].results[0].result).toEqual({ accepted: 'first-result' });
+      expect(queued[0].results[0].result).toEqual({ status: 'completed', summary: 'first done', output: { accepted: 'first-result' } });
       expect(runnerSettled).toBe(false);
       expect(siblingSettled).toBe(false);
       expect(persisted?.tasks.map(task => task.status)).toEqual(['running', 'running']);
       expect(persisted?.tasks[0].completion).toBeUndefined();
-      expect(persisted?.tasks[0].acceptedResult?.result).toEqual({ accepted: 'first-result' });
+      expect(persisted?.tasks[0].acceptedResult?.result).toEqual({ status: 'completed', summary: 'first done', output: { accepted: 'first-result' } });
     } finally {
       // The barriers are released only after the parent receipt assertions above.
       releaseRunner();
@@ -179,7 +179,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
       { agentId: 'codex-sol-worker', label: 'second', prompt: 'second', status: 'queued', threadId: 'sequential-second-thread' },
     ], 'sulla-desktop', 'sequential-parent-thread');
 
-    const returned = await new ReturnResultHarness().runHarness('sequential-first-thread', { result: { accepted: 'first' } });
+    const returned = await new ReturnResultHarness().runHarness('sequential-first-thread', { status: 'completed', summary: 'first done', output: { accepted: 'first' } });
     const queued = inbox.takeAgentCompletions('sulla-desktop', 'sequential-parent-thread');
     const persisted = await registry.getJob(job.jobId);
 
@@ -196,14 +196,14 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
       { agentId: 'codex-sol-worker', label: 'tab worker', prompt: 'return', status: 'running', threadId: 'immediate-tab-thread' },
     ], 'sulla-desktop', 'immediate-tab-parent', { visibility: 'tab' });
 
-    const returned = await new ReturnContractAliasHarness().runHarness('immediate-tab-thread', { result: { accepted: true } });
+    const returned = await new ReturnContractAliasHarness().runHarness('immediate-tab-thread', { status: 'completed', summary: 'tab done', output: { accepted: true } });
     const queued = inbox.takeAgentCompletions('sulla-desktop', 'immediate-tab-parent');
     const settled = await registry.getJob(tab.jobId);
 
     expect(returned.successBoolean).toBe(true);
     expect(queued).toHaveLength(1);
     expect(queued[0]).toMatchObject({ jobId: tab.jobId, taskIndex: 0, acceptedResult: true });
-    expect(queued[0].results[0].result).toEqual({ accepted: true });
+    expect(queued[0].results[0].result).toEqual({ status: 'completed', summary: 'tab done', output: { accepted: true } });
     expect(settled?.status).toBe('completed');
   });
 
@@ -232,7 +232,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     const job = await registry.createJob([
       { agentId: 'codex-sol-worker', label: 'recovered', prompt: 'work', status: 'running', threadId: 'accepted-recovery-thread' },
     ], 'recovery-parent', 'accepted-recovery-parent-thread');
-    const returned = await new ReturnResultHarness().runHarness('accepted-recovery-thread', { result: { winner: 'accepted' } });
+    const returned = await new ReturnResultHarness().runHarness('accepted-recovery-thread', { status: 'completed', summary: 'winner done', output: { winner: 'accepted' } });
     expect(returned.successBoolean).toBe(true);
     expect(inbox.takeAgentCompletions('recovery-parent', 'accepted-recovery-parent-thread')).toHaveLength(1);
     expect(await registry.stopJobTask(job.jobId, 0, StopPrincipal.human(), 'runner stopped after return')).toBe('stopped');
@@ -244,12 +244,12 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     const replayed = inbox.takeAgentCompletions('recovery-parent', 'accepted-recovery-parent-thread');
     expect(replayed).toHaveLength(1);
     expect(replayed[0]).toMatchObject({ jobId: job.jobId, taskIndex: 0, acceptedResult: true });
-    expect(replayed[0].results[0].result).toEqual({ winner: 'accepted' });
+    expect(replayed[0].results[0].result).toEqual({ status: 'completed', summary: 'winner done', output: { winner: 'accepted' } });
 
     const lateFailure = { label: 'recovered', status: 'error' as const, output: 'runner failed after return', threadId: 'accepted-recovery-thread' };
     await registry.completeJob(job.jobId, [lateFailure]);
     await jobDelivery.deliverJobCompletion(await registry.getJob(job.jobId) as any, [lateFailure]);
-    expect((await registry.getJob(job.jobId))?.results[0].result).toEqual({ winner: 'accepted' });
+    expect((await registry.getJob(job.jobId))?.results[0].result).toEqual({ status: 'completed', summary: 'winner done', output: { winner: 'accepted' } });
     expect(inbox.takeAgentCompletions('recovery-parent', 'accepted-recovery-parent-thread')).toEqual([]);
   });
 
