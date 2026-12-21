@@ -150,4 +150,13 @@ export class AgentTaskWaitRepository {
     return (await this.database.query<any>(`SELECT ${ AgentTaskWaitRepository.WAIT_COLUMNS } FROM agent_task_waits
       WHERE state='scheduled' OR (state='claimed' AND claimed_until <= now()) ORDER BY wake_at`)).map(row => this.map(row));
   }
+
+  /**
+   * Claimed waits whose lease is still in the future. Used once at startup to recover
+   * claims left by a previous process that scheduled() skips until the lease expires.
+   */
+  async leasedClaims(): Promise<AgentTaskWait[]> {
+    return (await this.database.query<any>(`SELECT ${ AgentTaskWaitRepository.WAIT_COLUMNS } FROM agent_task_waits
+      WHERE state='claimed' AND claimed_until > now() ORDER BY claimed_until`)).map(row => this.map(row));
+  }
 }

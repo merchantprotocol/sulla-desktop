@@ -31,7 +31,6 @@ interface InFlightDelivery {
  */
 export class AgentWakeScheduler {
   static readonly RETRY_DELAY_MS = 30_000;
-  static readonly RESWEEP_INTERVAL_MS = 60_000;
   static readonly SKEW_CUSHION_MS = WakeClockSkewPolicy.DEFAULT_SKEW_CUSHION_MS;
   private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
@@ -44,8 +43,6 @@ export class AgentWakeScheduler {
   private started = false;
   private stopping = new AbortController();
   private starting?: Promise<void>;
-  private resweepTimer?: ReturnType<typeof setInterval>;
-  private resweepInFlight?: Promise<void>;
 
   constructor(
     private readonly waits: AgentTaskWaitRepository,
@@ -57,7 +54,6 @@ export class AgentWakeScheduler {
       WakeClockSkewPolicy.DEFAULT_EARLY_BACKOFF_BASE_MS,
       AgentWakeScheduler.RETRY_DELAY_MS,
     ),
-    private readonly resweepIntervalMs = AgentWakeScheduler.RESWEEP_INTERVAL_MS,
   ) {}
 
   async start(): Promise<void> {
@@ -65,18 +61,17 @@ export class AgentWakeScheduler {
     if (this.stopping.signal.aborted) this.stopping = new AbortController();
     if (this.starting) return this.starting;
     this.starting = (async() => {
-      const waits = await this.waits.scheduled();
+      const [waits, leasedClaims] = await Promise.all([
+        this.waits.scheduled(),
+        this.waits.leasedClaims?.() ?? Promise.resolve([] as AgentTaskWait[]),
+      ]);
       if (this.stopping.signal.aborted) return;
       for (const wait of waits) this.schedule(wait);
+      // Restart-only recovery: a claim left by the previous process still has a future
+      // lease, so scheduled() skips it. Arm one one-shot timer per wait at its lease
+      // expiry (plus skew cushion); no periodic sweep is needed.
+      for (const claimed of leasedClaims) this.watchInheritedClaim(claimed);
       this.started = true;
-      if (this.resweepTimer) clearInterval(this.resweepTimer);
-      this.resweepTimer = undefined;
-      if (!this.stopping.signal.aborted && this.resweepIntervalMs > 0) {
-        this.resweepTimer = setInterval(() => {
-          void this.resweep();
-        }, this.resweepIntervalMs);
-        this.resweepTimer.unref?.();
-      }
     })().finally(() => { this.starting = undefined });
     return this.starting;
   }
@@ -84,8 +79,6 @@ export class AgentWakeScheduler {
   stop(): void {
     this.stopping.abort();
     this.started = false;
-    if (this.resweepTimer) clearInterval(this.resweepTimer);
-    this.resweepTimer = undefined;
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.leaseTimerOwners.clear();
@@ -168,27 +161,17 @@ export class AgentWakeScheduler {
     this.clearTimer(key);
   }
 
-  private resweep(): Promise<void> {
-    if (!this.started || this.stopping.signal.aborted) return Promise.resolve();
-    if (this.resweepInFlight) return this.resweepInFlight;
-    const stopSignal = this.stopping.signal;
-    this.resweepInFlight = (async() => {
-      try {
-        const waits = await this.waits.scheduled();
-        if (stopSignal.aborted || this.stopping.signal !== stopSignal || !this.started) return;
-        for (const wait of waits) {
-          const key = this.taskKey(wait.jobId, wait.taskIndex);
-          const deliveryKey = wait.waitId ?? key;
-          if (this.timers.has(key) || this.deliveriesInFlight.has(deliveryKey) || this.deliveriesInFlight.has(key)) {
-            continue;
-          }
-          this.schedule(wait);
-        }
-      } catch (error) {
-        console.warn('[AgentWakeScheduler] Periodic resweep failed:', error);
-      }
-    })().finally(() => { this.resweepInFlight = undefined });
-    return this.resweepInFlight;
+  /**
+   * Arm a one-shot lease-expiry timer for a claim inherited from a previous process.
+   * The timer fires the wait once its lease lapses; deliver() then reclaims it.
+   */
+  private watchInheritedClaim(claimed: AgentTaskWait): void {
+    if (this.stopping.signal.aborted || claimed.state !== 'claimed') return;
+    const key = this.taskKey(claimed.jobId, claimed.taskIndex);
+    if (this.timers.has(key)) return;
+    // Start a delivery generation, as schedule() does, so deliver()'s generation guards match.
+    this.bumpDeliveryGeneration(key);
+    this.watchClaimLease(claimed, key, claimed.claimedUntil);
   }
 
   private async fire(wait: AgentTaskWait, reclaimedLeaseExpiresAtMs?: number): Promise<void> {
