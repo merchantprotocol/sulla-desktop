@@ -153,6 +153,8 @@ export interface AgentJobTask extends ResultTracking {
   stopReason?: string;
   /** Durable leaf-worker wait details while status is parked. */
   waitReason?: string;
+  /** Number of open direct child tasks this task was waiting on when parked. */
+  waitingOnChildren?: number;
   /** Atomic, per-transition outbox; cleared only after the durable parent inbox accepts the notice. */
   parentLifecycleNotices?: AgentParentLifecycleNotice[];
   /** A stopped-task lifecycle notice owns the parent wake; late results remain persisted but do not notify twice. */
