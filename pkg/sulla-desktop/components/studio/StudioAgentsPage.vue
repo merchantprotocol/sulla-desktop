@@ -35,7 +35,7 @@
       </template>
       <template v-else>
         <button class="back" @click="closeDetail">‹ Agents</button>
-        <div class="card hero"><span class="fi blue big">◉</span><div><h1>{{ form.name || 'New agent' }}</h1><p>{{ form.description || 'Configure a custom agent.' }}</p><div class="meta"><span>{{ editorSummary }}</span><span>{{ activeSkills.length }} skills</span><span>{{ form.enabled ? 'Enabled' : 'Disabled for new work' }}</span><span>{{ active.id ? sourceLabel(active.sourceKind) : 'You' }}</span></div></div><div class="acts"><button v-if="active.id" class="btn" :disabled="!canTry" :title="tryHint" @click="tryAgent">Try</button><button class="btn pri" :disabled="saving" @click="save">{{ saving ? 'Saving…' : 'Save' }}</button></div></div>
+        <div class="card hero"><span class="fi blue big">◉</span><div><h1>{{ form.name || 'New agent' }}</h1><p>{{ form.description || 'Configure a custom agent.' }}</p><div class="meta"><span>{{ editorSummary }}</span><span>{{ activeSkills.length }} skills</span><span>{{ form.enabled ? 'Enabled' : 'Disabled for new work' }}</span><span>{{ active.id ? sourceLabel(active.sourceKind) : 'You' }}</span></div></div><div class="acts"><button v-if="active.id" class="btn" :disabled="!canTry" :title="tryHint" @click="tryAgent">Try</button><button class="btn" :class="{ pri: !isSavedState, 'save-idle': isSavedState }" :disabled="saving || isSavedState" @click="save">{{ saveLabel }}</button></div></div>
         <div v-if="detailMessage" class="banner" :class="{ error: detailError }"><div>{{ detailMessage }}</div></div>
         <div class="dgrid"><div>
           <div class="tabs"><button :class="{ on: tab === 'profile' }" @click="tab = 'profile'">Profile</button><button :class="{ on: tab === 'routing' }" @click="tab = 'routing'">Routing</button><button :class="{ on: tab === 'prompt' }" @click="tab = 'prompt'">Prompt</button><button :class="{ on: tab === 'capabilities' }" @click="tab = 'capabilities'">Capabilities</button></div>
@@ -140,8 +140,11 @@ const routingDraft = computed<AgentEditorRoutingFields>({
   set: value => Object.assign(form, { ...value, canCall: [...value.canCall] }),
 });
 const openedEditorSnapshot = ref('');
+const savedCleanly = ref(false);
 const currentEditorSnapshot = computed(() => editorDraftSignature(form, editorChoice.value, editorFallbacks.value));
 const hasUnsavedEdits = computed(() => !!active.value?.id && currentEditorSnapshot.value !== openedEditorSnapshot.value);
+const isSavedState = computed(() => !saving.value && savedCleanly.value && !detailError.value && !!active.value?.id && !hasUnsavedEdits.value);
+const saveLabel = computed(() => (saving.value ? 'Saving…' : isSavedState.value ? 'Saved' : 'Save'));
 const canTry = computed(() => !!active.value?.id && form.enabled && !hasUnsavedEdits.value && !saving.value);
 const tryHint = computed(() => {
   if (!active.value?.id) return 'Save this definition before trying it.';
@@ -243,6 +246,7 @@ function openAgent(agent: Agent) {
   routingPendingEditor = routing.value ? 0 : editorGeneration; openedModelDraft = modelDraft();
   Object.assign(form, editorFormFromAgent(agent));
   openedEditorSnapshot.value = editorDraftSignature(form, editorChoice.value, editorFallbacks.value);
+  savedCleanly.value = false;
   tab.value = 'profile'; detailMessage.value = '';
 }
 /** First model settings for an editor opened without them: show the saved model unless the model was already edited. Profile and prompt drafts are never touched. */
@@ -275,6 +279,7 @@ function newAgent() {
   Object.assign(form, emptyAgentEditorForm());
   editorChoice.value = { mode: 'list' }; editorBase.value = { mode: 'list' }; editorFallbacks.value = []; modelConfiguration.value = undefined;
   openedEditorSnapshot.value = editorDraftSignature(form, editorChoice.value, editorFallbacks.value);
+  savedCleanly.value = false;
   tab.value = 'profile'; detailMessage.value = '';
 }
 const MODEL_SETTINGS_UNAVAILABLE = 'Model settings for this agent could not be loaded, so nothing was saved. Your edits are kept; Save again when model settings are available.';
@@ -377,6 +382,7 @@ async function save() {
     if (!isOriginEditor()) return;
     // Reopen only from a fresh readback, and only if nothing was edited while saving; otherwise keep the open form.
     const saved = fresh && draft() === submitted ? agents.value.find(a => a.slug === origin.slug) : undefined; if (saved) openAgent(saved);
+    savedCleanly.value = Boolean(fresh && !hasUnsavedEdits.value);
     const coercedClass = choice.mode === 'pin' && !modelSaved && !routing.value?.workerBindings?.[origin.slug] && saved?.modelChoice?.mode === 'class'
       ? CLASS_LABELS[saved.modelChoice.class]
       : null;
@@ -405,4 +411,5 @@ useDatabaseAvailableReload(load, 'StudioAgentsPage');
 .seg-tabs button { position: relative; z-index: 1; padding: 5px 14px; border: 0; border-radius: 7px; background: transparent; color: var(--uc-muted); font: inherit; cursor: pointer; transition: color 160ms ease; }
 .seg-tabs button.on { color: var(--uc-text); font-weight: 500; }
 .seg-tabs i { position: absolute; top: 3px; bottom: 3px; left: 0; border-radius: 7px; background: var(--uc-card); box-shadow: var(--uc-shadow), inset 0 0 0 1px var(--uc-line); transition: transform 240ms cubic-bezier(.22, 1, .36, 1), width 240ms cubic-bezier(.22, 1, .36, 1); }
+.btn.save-idle:disabled { cursor: default; }
 </style>
