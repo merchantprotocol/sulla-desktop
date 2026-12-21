@@ -47,6 +47,7 @@ import { RecallDedupe } from '../utils/recallDedupe';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { markSteerDelivered, markSteerPending, onSteer } from '../utils/steerChannel';
 import { UsageRecorder } from './UsageRecorder';
+import { CodexUsageAccounting, type CodexUsage } from './CodexUsageAccounting';
 import { CliTranscriptRecorder, type CliTranscriptLogger } from './CliTranscriptRecorder';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -162,6 +163,7 @@ export class CodexService extends BaseLanguageModel {
   private readonly toolEventEmitter = new CodexToolEventEmitter();
   private readonly spawnAdmission = new ModelCliStartAdmission();
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
+  private readonly usageAccounting = new CodexUsageAccounting(providerSessionStore);
   private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
   override managesOwnLoop(): boolean {
     return true;
@@ -769,7 +771,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       onVaultPodId?: (podId?: string) => void;
     },
     retryWithoutSession = false,
-  ): Promise<{ text: string; usage?: any }> {
+  ): Promise<{ text: string; usage?: CodexUsage }> {
     if (options.state?.metadata?.supportSessionId) {
       throw new Error('Codex native tools are unavailable in remote support chat. Select a provider with scoped support tools.');
     }
@@ -1054,7 +1056,23 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       let latestRateLimitReason: string | undefined;
       let unsubscribeProviderBridgeRetryStatus = () => {};
       let unsubscribeProviderBridgeDiagnosticEvidence = () => {};
-      let lastUsage: any = null;
+      let usageSnapshot: CodexUsage | undefined;
+      let sawModernCompletion = false;
+      const recordRunUsage = async(): Promise<CodexUsage | undefined> => {
+        const usage = await this.usageAccounting.consume(convId, capturedSessionId, Boolean(existingSession), usageSnapshot);
+        if (!usage) return undefined;
+        this.usageRecorder.recordCodex(usage, {
+          runId:      options.state?.metadata?.runId,
+          convId,
+          threadId:   task?.threadId ?? options.state?.metadata?.threadId ?? convId,
+          sessionId:  capturedSessionId,
+          model:      this.launchModel() || this.getModel(),
+          effort:     this.getEffort(),
+          sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
+        });
+        recordCliUsage('codex', { ...usage, model: this.launchModel() || this.getModel() }).catch(() => { /* ignore */ });
+        return usage;
+      };
       let sawTerminalResult = false;
       // Whole-loop liveness: stdout/stderr, every JSONL event, tool start and
       // result, and provider stream chunks relayed by the bridge (reasoning
@@ -1383,18 +1401,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             assistantMessages.finishPendingMessage();
             sawTerminalResult = true;
             outcome.recordCompletion();
-            // Keep the last snapshot for the usage registry; Codex can emit
-            // several cumulative usage events (one per model call) per run.
-            lastUsage = parsed.usage;
-            this.usageRecorder.recordCodex(lastUsage, {
-              runId:      options.state?.metadata?.runId,
-              convId,
-              threadId:   task?.threadId ?? options.state?.metadata?.threadId ?? convId,
-              sessionId:  capturedSessionId ?? existingSession,
-              model:      this.launchModel() || this.getModel(),
-              effort:     this.getEffort(),
-              sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
-            });
+            // Codex exec 0.170 emits thread totals even on turn.completed.
+            const totals = this.usageAccounting.snapshot(parsed.usage);
+            if (totals && totals.input_tokens + totals.output_tokens > 0) usageSnapshot = totals;
+            sawModernCompletion = true;
             return;
           }
           if (parsed.type === 'turn.failed') {
@@ -1439,8 +1449,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           break;
         }
         case 'token_count':
-          // Cumulative running total — keep the latest, record once on close.
-          lastUsage = msg.info?.total_token_usage ?? msg.info;
+          // Legacy last_token_usage is one model response, not a full turn.
+          // Use only the explicitly named cumulative snapshot, once per run.
+          if (!sawModernCompletion) {
+            const totals = this.usageAccounting.snapshot(msg.info?.total_token_usage);
+            if (totals && totals.input_tokens + totals.output_tokens > 0) usageSnapshot = totals;
+          }
           break;
         case 'task_complete':
           sawTerminalResult = true;
@@ -1548,7 +1562,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         if (steered.length && interruptSent && capturedSessionId && !options.signal?.aborted) {
           this.setSession(convId, capturedSessionId).catch(() => {});
           this.lastStableContextHash.set(convId, stableHash);
-          if (lastUsage) recordUsage(lastUsage, this.getModel()).catch(() => { /* ignore */ });
+          const leadUsage = await recordRunUsage();
           const lead = assistantMessages.text.trim() ? `${ assistantMessages.text }\n\n` : '';
           if (lead) {
             try { callbacks.onToken?.('\n\n') } catch { /* ignore */ }
@@ -1560,7 +1574,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           const systemMessages = messages.filter(m => m.role === 'system');
           const steerTurn: ChatMessage[] = [...systemMessages, { role: 'user', content: STEER_RESUME_NOTE } as ChatMessage, ...steered];
           this.runCodex(steerTurn, callbacks, options).then(
-            r => resolve({ text: `${ lead }${ r.text }`, usage: r.usage }),
+            r => resolve({ text: `${ lead }${ r.text }`, usage: this.usageAccounting.combine(leadUsage, r.usage) }),
             reject,
           );
           return;
@@ -1662,37 +1676,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         }
 
         // Success: commit the stable-context hash (the context was actually
-        // delivered) and record this run's final usage snapshot.
+        // delivered) and record only the delta of this run's final snapshot.
         this.lastStableContextHash.set(convId, stableHash);
-        if (lastUsage) {
-          recordUsage(lastUsage, this.getModel()).catch(() => { /* ignore */ });
-        }
+        const usage = await recordRunUsage();
 
         log.log(`[CodexService] runCodex ok: ${ assistantMessages.text.length } chars, session=${ capturedSessionId ?? '(none)' }`);
-        resolve({ text: assistantMessages.text, usage: lastUsage });
+        resolve({ text: assistantMessages.text, usage });
       });
     });
   }
-}
-
-// ─────────────────────────────────────────────────────────────
-// Usage capture
-// ─────────────────────────────────────────────────────────────
-
-/**
- * Append a single usage sample from codex's turn.completed / token_count
- * events to the shared provider usage registry.
- */
-async function recordUsage(usage: any, model: string): Promise<void> {
-  if (!usage || typeof usage !== 'object') return;
-  await recordCliUsage('codex', {
-    input_tokens:        typeof usage.input_tokens === 'number' ? usage.input_tokens : undefined,
-    output_tokens:       typeof usage.output_tokens === 'number' ? usage.output_tokens : undefined,
-    cached_input_tokens: typeof usage.cached_input_tokens === 'number'
-      ? usage.cached_input_tokens
-      : typeof usage.input_tokens_details?.cached_tokens === 'number' ? usage.input_tokens_details.cached_tokens : undefined,
-    model,
-  });
 }
 
 // ─────────────────────────────────────────────────────────────
