@@ -22,8 +22,14 @@ export interface SullaFilesTrackedRoot {
 }
 
 export class SullaFilesWatcherTrackedRoots {
+  private static readonly MAX_CONSECUTIVE_FILE_FAILURES = 25;
+  private static readonly PER_FILE_HTTP_STATUSES = new Set([400, 409, 412, 413, 422, 428]);
+  private static readonly MAX_ERROR_BODY_CHARS = 240;
+  private static readonly MAX_TRACKED_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+
   private readonly watchers = new Map<string, fs.FSWatcher>();
   private readonly fingerprints = new Map<string, string>();
+  private readonly failedFileStamps = new Map<string, { stamp:string; reason:string }>();
   private readonly scans = new Map<string, Promise<void>>();
   private readonly queuedRescans = new Set<string>();
   private fingerprintsLoaded = false;
@@ -69,6 +75,7 @@ export class SullaFilesWatcherTrackedRoots {
   async forgetRoot(id:string):Promise<void> {
     this.watchers.get(id)?.close();
     this.watchers.delete(id);
+    this.clearFailedFiles(id);
     this.context.clearBadge(id);
     const { getSullaFilesRootRegistry } = await import('./sullaFilesRootRegistry');
     await this.configureFinderRoots((await getSullaFilesRootRegistry().stored()).filter(root => root.id !== id).map(root => root.path));
@@ -77,6 +84,21 @@ export class SullaFilesWatcherTrackedRoots {
   shutdown():void {
     for (const watcher of this.watchers.values()) watcher.close();
     this.watchers.clear();
+    this.failedFileStamps.clear();
+  }
+
+  private clearFailedFiles(id:string):void {
+    const prefix = `${ id }:`;
+
+    for (const key of this.failedFileStamps.keys()) {
+      if (key.startsWith(prefix)) this.failedFileStamps.delete(key);
+    }
+  }
+
+  private static fsErrorCode(error:unknown):string | undefined {
+    return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : undefined;
   }
 
   private scanBrokeredRoot(id:string, rootPath:string):Promise<void> {
@@ -100,6 +122,24 @@ export class SullaFilesWatcherTrackedRoots {
       });
       if (!response.ok) throw new Error(`Files scan state failed (${ response.status })`);
     };
+    let fingerprintsDirty = false;
+    const persistFingerprints = async():Promise<void> => {
+      if (!fingerprintsDirty) return;
+      await SullaSettingsModel.set('sullaFilesRootFingerprints', Object.fromEntries(this.fingerprints), 'json');
+      fingerprintsDirty = false;
+    };
+    const failures:string[] = [];
+    const seenKeys = new Set<string>();
+    let consecutiveFailures = 0;
+    const recordFileFailure = (key:string, stamp:string, reason:string):void => {
+      failures.push(reason);
+      this.failedFileStamps.set(key, { stamp, reason });
+      consecutiveFailures += 1;
+      console.warn(`[SullaFiles] tracked root ${ id } file failed: ${ reason }`);
+      if (consecutiveFailures >= SullaFilesWatcherTrackedRoots.MAX_CONSECUTIVE_FILE_FAILURES) {
+        throw new Error(`Tracked folder scan aborted after ${ consecutiveFailures } consecutive file failures (last: ${ reason })`);
+      }
+    };
     try {
       await state('scanning');
       let count = 0;
@@ -117,7 +157,25 @@ export class SullaFilesWatcherTrackedRoots {
         for (const file of rows) current.set(file.path, file);
       }
       const walk = async(directory:string):Promise<void> => {
-        for (const entry of await fs.promises.readdir(directory, { withFileTypes:true })) {
+        let entries:fs.Dirent[];
+
+        try {
+          entries = await fs.promises.readdir(directory, { withFileTypes:true });
+        } catch (error) {
+          const code = SullaFilesWatcherTrackedRoots.fsErrorCode(error);
+
+          if (directory !== rootPath && code === 'ENOENT') return;
+          if (directory !== rootPath && (code === 'EACCES' || code === 'EPERM')) {
+            const relativeDir = path.relative(rootPath, directory).split(path.sep).join('/');
+            const key = `${ id }:${ relativeDir }`;
+
+            seenKeys.add(key);
+            recordFileFailure(key, 'unreadable-dir', `Could not read directory ${ relativeDir } (${ code })`);
+            return;
+          }
+          throw error;
+        }
+        for (const entry of entries) {
           const absolute = path.join(directory, entry.name);
           const relative = path.relative(rootPath, absolute).split(path.sep).join('/');
           if (ignored(relative, DEFAULT_IGNORES) || ignored(relative, root.exclusions) || isSensitiveTrackedPath(relative)) continue;
@@ -126,40 +184,113 @@ export class SullaFilesWatcherTrackedRoots {
           if (!entry.isFile()) continue;
           if (++count > 100_000) throw new Error('Tracked folder exceeds the 100,000-file safety limit');
           if (count % 25 === 0) await state('scanning', count);
-          const stat = await fs.promises.stat(absolute);
-          if (stat.size > 2 * 1024 * 1024 * 1024) throw new Error(`${ relative } exceeds the 2 GB tracked-file limit`);
           const key = `${ id }:${ relative }`;
+          let stat:fs.Stats;
+
+          try {
+            stat = await fs.promises.stat(absolute);
+          } catch (error) {
+            const code = SullaFilesWatcherTrackedRoots.fsErrorCode(error);
+
+            if (code === 'ENOENT') continue;
+            if (code === 'EACCES' || code === 'EPERM') {
+              seenKeys.add(key);
+              recordFileFailure(key, 'unreadable', `Could not stat ${ relative } (${ code })`);
+              continue;
+            }
+            throw error;
+          }
+          seenKeys.add(key);
           const stamp = `${ stat.size }:${ stat.mtimeMs }`;
+          const cachedFailure = this.failedFileStamps.get(key);
+
+          if (cachedFailure?.stamp === stamp) {
+            failures.push(cachedFailure.reason);
+            continue;
+          }
+          if (cachedFailure && cachedFailure.stamp !== stamp) this.failedFileStamps.delete(key);
+          if (stat.size > SullaFilesWatcherTrackedRoots.MAX_TRACKED_FILE_BYTES) {
+            recordFileFailure(key, stamp, `${ relative } exceeds the 2 GB tracked-file limit`);
+            continue;
+          }
           const previous = this.fingerprints.get(key);
           const baseVersionId = previous?.split(':')[3];
           const remote = current.get(relative);
-          if (previous?.startsWith(`${ stamp }:`) && Number(remote?.size) === stat.size) continue;
-          const bytes = await fs.promises.readFile(absolute);
+          if (previous?.startsWith(`${ stamp }:`) && Number(remote?.size) === stat.size) {
+            consecutiveFailures = 0;
+            continue;
+          }
+          let bytes:Awaited<ReturnType<typeof fs.promises.readFile>>;
+
+          try {
+            bytes = await fs.promises.readFile(absolute);
+          } catch (error) {
+            const code = SullaFilesWatcherTrackedRoots.fsErrorCode(error);
+
+            if (code === 'ENOENT') continue;
+            if (code === 'EACCES' || code === 'EPERM') {
+              recordFileFailure(key, stamp, `Could not read ${ relative } (${ code })`);
+              continue;
+            }
+            throw error;
+          }
           const fingerprint = `${ stamp }:${ crypto.createHash('sha256').update(bytes).digest('hex') }`;
           if (previous?.split(':')[2] === fingerprint.split(':').pop() && Number(remote?.size) === stat.size) {
             this.fingerprints.set(key, baseVersionId ? `${ fingerprint }:${ baseVersionId }` : fingerprint);
+            fingerprintsDirty = true;
+            consecutiveFailures = 0;
             continue;
           }
-          if (remote && (!baseVersionId || remote.current_version_id !== baseVersionId))
-            throw new Error(`Could not index ${ relative }: Files has no matching previously synced version; save a copy or reconcile the two versions`);
+          if (remote && (!baseVersionId || remote.current_version_id !== baseVersionId)) {
+            recordFileFailure(key, stamp, `Could not index ${ relative }: Files has no matching previously synced version; save a copy or reconcile the two versions`);
+            continue;
+          }
           const base = remote && baseVersionId ? `&baseVersionId=${ encodeURIComponent(baseVersionId) }` : '';
           const response = await this.context.requestFiles(`/v1/files/upload?collectionId=${ encodeURIComponent(root.collectionId) }&path=${ encodeURIComponent(relative) }${ base }`, {
             method:'PUT', headers:{ 'content-type': trackedMime(relative) }, body:bytes,
           });
-          if (!response.ok) throw new Error(`Could not index ${ relative } (${ response.status })`);
+          if (!response.ok) {
+            const rawBody = await response.text().catch(() => '');
+            const snippet = rawBody.replace(/\s+/g, ' ').trim().slice(0, SullaFilesWatcherTrackedRoots.MAX_ERROR_BODY_CHARS);
+            const message = `Could not index ${ relative } (${ response.status })${ snippet ? `: ${ snippet }` : '' }`;
+
+            if (SullaFilesWatcherTrackedRoots.PER_FILE_HTTP_STATUSES.has(response.status)) {
+              recordFileFailure(key, stamp, message);
+              continue;
+            }
+            throw new Error(message);
+          }
           const saved = await response.json() as { current_version_id:string };
           this.fingerprints.set(key, `${ fingerprint }:${ saved.current_version_id }`);
+          fingerprintsDirty = true;
+          this.failedFileStamps.delete(key);
+          consecutiveFailures = 0;
           current.set(relative, { size: stat.size, ...saved });
         }
       };
       await walk(rootPath);
-      await SullaSettingsModel.set('sullaFilesRootFingerprints', Object.fromEntries(this.fingerprints), 'json');
-      await state('idle', 0);
+      const prefix = `${ id }:`;
+
+      for (const key of this.failedFileStamps.keys()) {
+        if (key.startsWith(prefix) && !seenKeys.has(key)) this.failedFileStamps.delete(key);
+      }
+      await persistFingerprints();
+      if (failures.length > 0) {
+        const summary = failures.length === 1
+          ? failures[0]
+          : `${ failures.length } files failed to index (first: ${ failures[0] })`;
+
+        await state('error', 0, summary);
+      } else {
+        await state('idle', 0);
+      }
       await this.context.refreshFinderBadges();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       await state('error', 0, message).catch(() => undefined);
       throw error;
+    } finally {
+      await persistFingerprints().catch(persistError => console.warn(`[SullaFiles] failed to persist tracked root ${ id } fingerprints:`, persistError));
     }
   }
 }

@@ -311,22 +311,28 @@ export class ClaudeCodeService extends BaseLanguageModel {
    * stamped into any conversation on this install. Subconscious output is not
    * part of this tier; it travels only in the synthetic assistant message.
    */
+  private static readonly STATELESS_CONVERSATION_ID = '__default__';
   private readonly STABLE_CTX_KEY = 'claude_code_stable_ctx_hash';
 
+  /**
+   * The durable store is authoritative: container idle teardown or reset drops
+   * stored session ids when an ephemeral container home disappears, and this
+   * long-lived service must not keep resuming that id from memory. The in-memory
+   * copy is only a fallback when the store is unavailable.
+   */
   private async getSession(convId: string): Promise<string | undefined> {
-    const cached = this.sessions.get(convId);
-    if (cached) return cached;
+    if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return undefined;
     try {
       const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ convId }`);
-      if (stored) {
-        this.sessions.set(convId, stored);
-        return stored;
-      }
-    } catch { /* Redis unavailable — start fresh session */ }
-    return undefined;
+      if (stored) this.sessions.set(convId, stored);
+      else this.sessions.delete(convId);
+      return stored || undefined;
+    } catch { /* Durable store unavailable — fall back to this process's copy */ }
+    return this.sessions.get(convId);
   }
 
   private async setSession(convId: string, sessionId: string): Promise<void> {
+    if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return;
     this.sessions.set(convId, sessionId);
     try {
       await providerSessionStore.set(`${ this.SESSION_KEY_PREFIX }${ convId }`, sessionId);
@@ -334,6 +340,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
   }
 
   private async deleteSession(convId: string): Promise<void> {
+    if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return;
     this.sessions.delete(convId);
     this.recallDedupe.reset(convId);
     try {
@@ -962,7 +969,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const runPhaseMarks: Record<string, number> = {};
     let lastSetupMark = runPhaseStart;
     const markPhase = (name: string) => { const now = Date.now(); runPhaseMarks[name] = now - lastSetupMark; lastSetupMark = now };
-    const convId = options.conversationId ?? '__default__';
+    const convId = options.conversationId ?? ClaudeCodeService.STATELESS_CONVERSATION_ID;
     // Signal immediately, before credential/config/file setup starts.
     try { callbacks.onActivity?.('Preparing your turn…', 'status') } catch { /* renderer unavailable */ }
     // A process still held open for this conversation's background tasks

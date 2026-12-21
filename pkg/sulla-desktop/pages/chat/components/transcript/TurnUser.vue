@@ -20,35 +20,37 @@
     @contextmenu.prevent="onContextMenu"
   >
     <span class="chat-role">You · {{ timeLabel }}</span>
-    <div
-      v-if="msg.attachments?.length"
-      class="attachments"
-    >
-      <ChatAttachmentChip
-        v-for="att in msg.attachments"
-        :key="att.id"
-        :attachment="att"
-      />
-    </div>
-
-    <div class="body-wrap">
+    <div class="user-bubble">
       <div
-        class="chat-body"
-        :class="{ 'is-editing': editing }"
+        v-if="msg.attachments?.length"
+        class="attachments"
       >
-        <span
-          v-if="reply"
-          class="reply-quote"
-        >{{ reply.quote }}</span>{{ reply ? reply.body : msg.text }}
+        <ChatAttachmentChip
+          v-for="att in msg.attachments"
+          :key="att.id"
+          :attachment="att"
+        />
       </div>
-      <small class="noir-time">{{ timeLabel }}</small>
-      <EditOverlay
-        v-if="editing"
-        :message-id="msg.id"
-        :initial-text="msg.text"
-        @save="onSaveEdit"
-        @cancel="editing = false"
-      />
+
+      <div class="body-wrap">
+        <div
+          class="chat-body"
+          :class="{ 'is-editing': editing }"
+        >
+          <span
+            v-if="reply"
+            class="reply-quote"
+          >{{ reply.quote }}</span>{{ reply ? reply.body : msg.text }}
+        </div>
+        <small class="noir-time">{{ timeLabel }}</small>
+        <EditOverlay
+          v-if="editing"
+          :message-id="msg.id"
+          :initial-text="msg.text"
+          @save="onSaveEdit"
+          @cancel="editing = false"
+        />
+      </div>
     </div>
 
     <!-- A remote message the device hasn't received (see RemoteUnsentMessages): it stays here until sent. -->
@@ -130,6 +132,16 @@ function onNewChat(): void {
 </script>
 
 <style scoped>
+.chat-turn.you {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+.user-bubble {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+}
 .body-wrap {
   position: relative;
 }

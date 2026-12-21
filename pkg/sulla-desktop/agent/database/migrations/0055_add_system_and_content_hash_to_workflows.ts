@@ -16,10 +16,9 @@
  *                     to mutate a row where system = true (the boot seeder is
  *                     the only writer, via an internal actor flag). The `enabled`
  *                     flag stays user-writable so a core routine can be paused.
- *   - `content_hash`  sha-256 of the seeded routine definition + its notes only
- *                     (not sibling files). The seeder recomputes it each boot; a
- *                     mismatch means the live definition drifted from the bundle,
- *                     and the seeder silently re-seeds from the bundle.
+ *   - `content_hash`  sha-256 of the canonical workflow definition. The seeder
+ *                     uses it to detect core-routine drift; the Files projector
+ *                     stores the currently approved manifest hash for linked rows.
  *
  * Both default to the non-core case so every existing row is untouched.
  */

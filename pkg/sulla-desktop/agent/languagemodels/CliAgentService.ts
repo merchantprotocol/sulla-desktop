@@ -354,7 +354,12 @@ export class CliAgentService extends BaseLanguageModel {
    * keep resuming that id from memory. The in-memory copy is only a fallback when the
    * store is unavailable.
    */
+  private isStatelessConversation(conversationId: string): boolean {
+    return conversationId === '__default__';
+  }
+
   private async getSession(conversationId: string): Promise<string | undefined> {
+    if (this.isStatelessConversation(conversationId)) return undefined;
     try {
       const stored = await providerSessionStore.get(`${ this.spec.id }_session:${ conversationId }`);
       if (stored) this.sessions.set(conversationId, stored);
@@ -365,11 +370,13 @@ export class CliAgentService extends BaseLanguageModel {
   }
 
   private async setSession(conversationId: string, sessionId: string): Promise<void> {
+    if (this.isStatelessConversation(conversationId)) return;
     this.sessions.set(conversationId, sessionId);
     try { await providerSessionStore.set(`${ this.spec.id }_session:${ conversationId }`, sessionId) } catch { /* memory-only fallback */ }
   }
 
   private async deleteSession(conversationId: string): Promise<void> {
+    if (this.isStatelessConversation(conversationId)) return;
     this.sessions.delete(conversationId);
     try { await providerSessionStore.delete(`${ this.spec.id }_session:${ conversationId }`) } catch { /* non-fatal */ }
   }

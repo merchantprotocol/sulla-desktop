@@ -76,3 +76,97 @@ describe('provider session lifetimes', () => {
     }
   });
 });
+
+describe('provider session durable checkpoint updates', () => {
+  it('persists file-only values via updateDurable without touching cache and skips writes on undefined', async() => {
+    // risk: durable accounting watermarks must never read stale Redis values or rewrite the file on replay/no-op.
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'provider-session-durable-'));
+    try {
+      const filePath = path.join(directory, 'sessions.json');
+      const cache = new SessionCacheFixture();
+      const now = 1_700_000_000_000;
+      const store = new ProviderSessionStore({ filePath, cache, now: () => now });
+
+      // No-op on missing file must not create the file.
+      await store.updateDurable('codex_usage_checkpoint:conv-1/sess-1', (prev) => {
+        expect(prev).toBeUndefined();
+        return undefined;
+      });
+      await expect(fs.access(filePath)).rejects.toThrow();
+
+      // Real durable write persists to disk and never writes to Redis cache.
+      await store.updateDurable('codex_usage_checkpoint:conv-1/sess-1', (prev) => {
+        expect(prev).toBeUndefined();
+        return '{"input_tokens":100,"output_tokens":20}';
+      });
+      expect(cache.ttls).toEqual({});
+
+      // Fresh instance reads the persisted durable value from disk and skips rewriting on undefined.
+      const fixedTime = new Date(1_600_000_000_000);
+      await fs.utimes(filePath, fixedTime, fixedTime);
+      const beforeStat = await fs.stat(filePath);
+      const beforeContents = await fs.readFile(filePath, 'utf8');
+      const reloaded = new ProviderSessionStore({ filePath, cache, now: () => now });
+      let seenPrevious: string | undefined;
+      await reloaded.updateDurable('codex_usage_checkpoint:conv-1/sess-1', (prev) => {
+        seenPrevious = prev;
+        return undefined;
+      });
+      const afterStat = await fs.stat(filePath);
+      expect(seenPrevious).toBe('{"input_tokens":100,"output_tokens":20}');
+      expect(afterStat.ino).toBe(beforeStat.ino);
+      expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+      expect(await fs.readFile(filePath, 'utf8')).toBe(beforeContents);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('prunes expired durable entries before callback and applies ephemeral TTL to subconscious checkpoints', async() => {
+    // risk: expired or subconscious usage checkpoints must age out cleanly rather than piling up or feeding stale baselines.
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'provider-session-ttl-'));
+    try {
+      const filePath = path.join(directory, 'sessions.json');
+      const cache = new SessionCacheFixture();
+      let now = 1_700_000_000_000;
+      const store = new ProviderSessionStore({
+        filePath,
+        cache,
+        ttlSeconds: 7 * 24 * 60 * 60,
+        ephemeralTtlSeconds: 60 * 60,
+        now: () => now,
+      });
+
+      const subKey = 'codex_usage_checkpoint:subconscious_run-42/sess-sub';
+      const regularKey = 'codex_usage_checkpoint:conv-regular/sess-reg';
+      await store.updateDurable(subKey, () => '{"input_tokens":50,"output_tokens":10}');
+      await store.updateDurable(regularKey, () => '{"input_tokens":80,"output_tokens":15}');
+
+      // Advance 1 hour + 1 ms: subconscious checkpoint expires while ordinary conversation checkpoint survives.
+      now += 60 * 60 * 1_000 + 1;
+      let subSeen: string | undefined = 'sentinel';
+      let regSeen: string | undefined = 'sentinel';
+      await store.updateDurable(subKey, (prev) => {
+        subSeen = prev;
+        return undefined;
+      });
+      await store.updateDurable(regularKey, (prev) => {
+        regSeen = prev;
+        return undefined;
+      });
+      expect(subSeen).toBeUndefined();
+      expect(regSeen).toBe('{"input_tokens":80,"output_tokens":15}');
+
+      // Advance past 7 days: ordinary checkpoint is also pruned before callback.
+      now += 7 * 24 * 60 * 60 * 1_000;
+      let regExpired: string | undefined = 'sentinel';
+      await store.updateDurable(regularKey, (prev) => {
+        regExpired = prev;
+        return undefined;
+      });
+      expect(regExpired).toBeUndefined();
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+});

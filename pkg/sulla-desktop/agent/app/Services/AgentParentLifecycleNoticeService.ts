@@ -4,6 +4,7 @@
 
 import type { AgentJob, AgentParentLifecycleNotice } from '../../tools/agents/jobRegistry';
 import type { AgentInbox, AgentInboxEntry, AgentInboxTarget } from '../../services/AgentInbox';
+import { AgentParentLifecycleStalenessPolicy } from './AgentParentLifecycleStalenessPolicy';
 import type { AgentStateService } from './AgentStateService';
 
 type Inbox = Pick<AgentInbox, 'queue' | 'wakePending'> & Partial<Pick<AgentInbox, 'replayLifecyclePending'>>;
@@ -18,8 +19,12 @@ export class AgentParentLifecycleNoticeService {
   private readonly retryCounts = new Map<string, number>();
   private stopped = true;
 
-  constructor(private readonly states: AgentStateService, private readonly inbox: Inbox,
-    private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly states: AgentStateService,
+    private readonly inbox: Inbox,
+    private readonly now: () => number = Date.now,
+    private readonly staleness: AgentParentLifecycleStalenessPolicy = new AgentParentLifecycleStalenessPolicy(),
+  ) {}
 
   start(): void {
     if (this.unsubscribe) return;
@@ -88,7 +93,8 @@ export class AgentParentLifecycleNoticeService {
           earliestFutureNotice = Math.min(earliestFutureNotice ?? notice.deliverAfter, notice.deliverAfter);
           continue;
         }
-        if (this.completionOwnsTerminalNotice(job, taskIndex, notice)) {
+        if (this.completionOwnsTerminalNotice(job, taskIndex, notice)
+          || this.staleness.isNoticeObsolete(job, taskIndex, notice.state, notice.generation)) {
           await this.acknowledge(jobId, taskIndex, notice.id);
           continue;
         }

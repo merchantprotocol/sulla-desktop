@@ -62,7 +62,7 @@ import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { agentRestartResumePacket } from './AgentRestartResumePacket';
 import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
-import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget, type RemoteA2aStopEnvelope } from './AgentInbox';
+import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxEntryDeliveryOutcome, type AgentInboxRepository, type AgentInboxTarget, type AgentInboxWakeContext, type RemoteA2aStopEnvelope } from './AgentInbox';
 import type { A2aInboundEnvelope, AgentDmScope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
 import { AmbiguousAgentInboxTargetError, NoAgentInboxTargetError, DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
@@ -78,6 +78,7 @@ import type { ParentInputWaitRecorder, ParentInputWaitKind, ParentInputWaitRecor
 import { parentInputWaitRecorderProvider as sharedParentInputWaitRecorderProvider, type ParentInputWaitRecorderProvider } from './ParentInputWaitRecorderProvider';
 import type { ConsumedInputRegistry } from './ConsumedInputRegistry';
 import { AgentParentLifecycleNoticeService } from '../app/Services/AgentParentLifecycleNoticeService';
+import { AgentParentLifecycleStalenessPolicy } from '../app/Services/AgentParentLifecycleStalenessPolicy';
 import { AgentParentLifecycleWakePolicy } from '../app/Services/AgentParentLifecycleWakePolicy';
 import { SupportSessionPolicy } from './SupportSessionPolicy';
 import { DecisionAnswerDelivery, type DecisionAnswerDeliveryInput } from './DecisionAnswerDelivery';
@@ -306,6 +307,7 @@ export class BackendGraphWebSocketService {
   private readonly parentInputWaitRecorder: ParentInputWaitRecorder;
   private readonly consumedInputRegistry?: ConsumedInputRegistry;
   private readonly parentLifecycleNotices: AgentParentLifecycleNoticeService;
+  private readonly parentLifecycleStaleness: AgentParentLifecycleStalenessPolicy;
   private readonly parentLifecycleWakePolicy: AgentParentLifecycleWakePolicy;
   private readonly decisionAnswerTaskPolicy = new AgentJobTaskStatusPolicy();
   private readonly activeCompletionConsumptions = new Map<string, CompletionConsumptionRecorder>();
@@ -1311,6 +1313,7 @@ export class BackendGraphWebSocketService {
     this.parentLifecycleWakePolicy = new AgentParentLifecycleWakePolicy(agentJobProvider.jobs, {
       hasPendingDecision: threadId => this.hasPendingDecision(threadId),
     });
+    this.parentLifecycleStaleness = new AgentParentLifecycleStalenessPolicy(agentJobProvider.states);
     this.inboxRunGuard = dependencies.inboxRunGuard ?? new ReceiverRunGuard();
     this.inboxReceiverResolver = dependencies.inboxReceiverResolver ?? new DurableAgentInboxReceiverResolver(
       agentJobProvider.jobs,
@@ -1320,6 +1323,7 @@ export class BackendGraphWebSocketService {
       isRunning: target => this.inboxRunGuard.isActive(target) || this.inboxThread(target) !== undefined,
       wake: async(target, batch, entries, context) => this.wakeInbox(target, batch, entries, context),
       canWake: (target, entries) => this.canWakeParentLifecycleNotice(target, entries),
+      isObsolete: (_target, entry) => this.parentLifecycleStaleness.isInboxEntryObsolete(entry),
     }, this.inboxRunGuard);
     this.parentLifecycleNotices = new AgentParentLifecycleNoticeService(agentJobProvider.states, this.agentInbox);
     const orgSession = new DesktopOrgCloudSession();
@@ -1647,21 +1651,8 @@ export class BackendGraphWebSocketService {
     }
   }
 
-  private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
-    // Revalidate after the inbox claim and immediately before graph delivery;
-    // the parent may have been explicitly stopped while the row was queued.
-    if (!await this.canWakeParentLifecycleNotice(target, entries)) return 'deferred';
-    if (entries.some(entry => entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip)) {
-      for (const entry of entries) {
-        const remote = entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip;
-        const receipt = remote
-          ? await this.wakeRemoteA2aEntry(target, entry, context?.runGuardReserved === true)
-          : await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry], context);
-        if (receipt === 'accepted') await this.agentInbox.acknowledgeEntries(target, [entry.envelope.ids.messageId]);
-        if (receipt !== 'accepted') return receipt;
-      }
-      return 'accepted';
-    }
+  private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: AgentInboxWakeContext): Promise<AgentInboxDeliveryReceipt> {
+    if (!entries.length) return 'accepted';
     return this.wakeInboxBatch(target, batch, entries, context);
   }
 
@@ -1675,12 +1666,12 @@ export class BackendGraphWebSocketService {
 
   /** Respect an explicitly paused/stopped direct parent while keeping its durable inbox unread. */
   private async canWakeParentLifecycleNotice(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<boolean> {
-    if (!entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true)) return true;
+    if (!entries.some(entry => entry.envelope.ids?.parentLifecycleNotice === true)) return true;
     if (!target.threadId) return false;
     return this.parentLifecycleWakePolicy.canWake(target.threadId);
   }
 
-  private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry, runGuardReserved: boolean): Promise<AgentInboxDeliveryReceipt> {
+  private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry, runGuardReserved: boolean): Promise<AgentInboxEntryDeliveryOutcome> {
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = threadId ? GraphRegistry.get(threadId)?.state : undefined;
     const activeThreadRun = !!threadId && (this.hasActiveRun(target.channel, threadId)
@@ -1708,7 +1699,7 @@ export class BackendGraphWebSocketService {
         [],
         new Map([[inboxMessageId, entry.queuedAtMs ?? Date.now()]]),
       );
-      return injected ? 'deferred' : 'failed';
+      return injected ? 'steered' : 'failed';
     }
     // AgentInbox.flush owns this reservation while calling wake; only an
     // independently active reservation should defer an otherwise idle wake.
@@ -1725,47 +1716,76 @@ export class BackendGraphWebSocketService {
     );
   }
 
-  private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
-    if (entries.length > 1) {
-      // Each durable inbox row starts its own graph input, independent of its batch position.
-      let aggregate: AgentInboxDeliveryReceipt = 'accepted';
-      for (const entry of entries) {
-        const receipt = await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry], context);
-        if (receipt === 'failed') return receipt;
-        if (receipt === 'deferred') aggregate = 'deferred';
+  private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: AgentInboxWakeContext): Promise<AgentInboxDeliveryReceipt> {
+    // Each durable inbox row starts its own graph input, independent of its batch position.
+    // Report each entry's outcome to AgentInbox's claim session instead of acknowledging
+    // directly so AgentInbox owns single retried ack, live-claim lease renewal, and counts.
+    // Continue across active-run 'steered' entries so sibling entries are not truncated or
+    // head-of-line starved; stop immediately on idle/policy/busy 'deferred' or 'failed'.
+    let steeredAny = false;
+    for (const entry of entries) {
+      const rendered = entries.length === 1 ? batch : this.agentInbox.render([entry]);
+      const outcome = await this.dispatchSingleInboxEntry(target, rendered, entry, context);
+      if (outcome === 'accepted' || outcome === 'obsolete') {
+        const settled = context?.settleEntry ? await context.settleEntry(entry, outcome) : true;
+        if (!settled) return 'failed';
+        continue;
       }
-      return aggregate;
-    }
-    const human = entries.every(entry => entry.envelope.kind === 'human');
-    const decisionAnswers = entries.filter(entry => entry.envelope.kind === 'human'
-      && DecisionAnswerDelivery.decisionIdFromOutboxId(entry.envelope.ids?.messageId));
-    if (decisionAnswers.length && entries.length > 1) {
-      // One answer owns one ordinary user turn and one deterministic transcript id. Do not
-      // merge several decision claims into one message keyed only to the first answer.
-      for (const entry of entries) {
-        const receipt = await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry]);
-        if (receipt !== 'accepted') return receipt;
+      if (outcome === 'steered') {
+        steeredAny = true;
+        const settled = context?.settleEntry ? await context.settleEntry(entry, 'steered') : true;
+        if (!settled) return 'failed';
+        continue;
       }
-      return 'accepted';
+      await context?.settleEntry?.(entry, outcome);
+      return outcome;
     }
+    return steeredAny ? 'deferred' : 'accepted';
+  }
+
+  private async dispatchSingleInboxEntry(
+    target: AgentInboxTarget,
+    rendered: string,
+    entry: AgentInboxEntry,
+    context?: AgentInboxWakeContext,
+  ): Promise<AgentInboxEntryDeliveryOutcome> {
+    if (this.parentLifecycleStaleness && await this.parentLifecycleStaleness.isInboxEntryObsolete(entry)) {
+      return 'obsolete';
+    }
+    // Revalidate immediately before graph delivery; the parent may have been
+    // explicitly paused or stopped while the row was queued or mid-batch.
+    if (!await this.canWakeParentLifecycleNotice(target, [entry])) return 'deferred';
+    if (entry.envelope.ids?.remoteA2a || entry.envelope.ids?.remoteA2aStop || entry.envelope.ids?.remoteA2aSkip) {
+      return this.wakeRemoteA2aEntry(target, entry, context?.runGuardReserved === true);
+    }
+    return this.wakeStandardInboxEntry(target, rendered, entry, context);
+  }
+
+  private async wakeStandardInboxEntry(
+    target: AgentInboxTarget,
+    rendered: string,
+    entry: AgentInboxEntry,
+    context?: AgentInboxWakeContext,
+  ): Promise<AgentInboxEntryDeliveryOutcome> {
+    const human = entry.envelope.kind === 'human';
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = target.threadId ? GraphRegistry.get(target.threadId)?.state : undefined;
     const activeThreadRun = !!target.threadId && (this.hasActiveRun(target.channel, target.threadId)
       || BackendGraphWebSocketService.runnerOwnsThread(target.threadId, targetState));
-    const steerEntries = entries.filter(entry => entry.envelope.kind !== 'human' && entry.envelope.kind !== 'decision');
-    const lifecycleNotice = steerEntries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
-    if (activeThreadRun && steerEntries.length) {
+    const steerable = entry.envelope.kind !== 'human' && entry.envelope.kind !== 'decision';
+    const lifecycleNotice = steerable && entry.envelope.ids?.parentLifecycleNotice === true;
+    if (activeThreadRun && steerable) {
       if (lifecycleNotice && target.threadId) await this.cancelLifecycleParentWait(target.threadId);
-      const inboxMessageId = steerEntries[0].envelope.ids.messageId;
+      const inboxMessageId = entry.envelope.ids.messageId;
       const inboxMessageIds = [inboxMessageId];
-      const queuedAtById = new Map<string, number>([[inboxMessageId, steerEntries[0].queuedAtMs ?? Date.now()]]);
-      const injected = await this.injectActiveParentInput(target.channel, target.threadId!, 'agent_inbox', this.agentInbox.render(steerEntries), {
+      const queuedAtById = new Map<string, number>([[inboxMessageId, entry.queuedAtMs ?? Date.now()]]);
+      const injected = await this.injectActiveParentInput(target.channel, target.threadId!, 'agent_inbox', rendered, {
         source: 'agent_inbox',
         inputSource: 'system',
         inputProducerId: InputProducerId.agentInbox(inboxMessageId),
         inboxMessageIds,
-        inboxMessageKinds: steerEntries.map(entry => entry.envelope.kind),
-        relayed: steerEntries[0].envelope.ids.relayed === true,
+        inboxMessageKinds: [entry.envelope.kind],
+        relayed: entry.envelope.ids.relayed === true,
       }, inboxMessageIds, [], queuedAtById);
       const hasLiveWaiter = target.threadId ? agentJobLifecycle.hasLiveWaiter(target.threadId) : false;
       if (lifecycleNotice && target.threadId && (hasLiveWaiter
@@ -1775,23 +1795,23 @@ export class BackendGraphWebSocketService {
         // runner's waiter; starting a second graph would orphan its own loop.
         agentJobLifecycle.wake(target.threadId);
       }
-      // Deferred is intentionally not acknowledged: the provider-boundary
-      // callback owns that transition, while Stop falls back to the durable row.
-      return 'deferred';
+      // Active-run steering is intentionally not acknowledged now: the
+      // provider-boundary callback owns that transition, while Stop falls back
+      // to the durable row. Return 'steered' when injected so sibling steer
+      // entries in the same batch are also steered rather than truncated.
+      return injected ? 'steered' : 'deferred';
     }
     // AgentInbox.flush may pass its synchronous reservation through; a different active
     // reservation still defers non-human delivery, while direct human input keeps main's path.
     if (this.inboxThread(target) || (!human && this.inboxRunGuard?.isActive(target) && context?.runGuardReserved !== true)
       || (human && target.threadId && this.decisionThreadOwned(target.channel, target.threadId))) return 'deferred';
     if (lifecycleNotice && threadId) await this.cancelLifecycleParentWait(threadId);
-    const decisionId = entries.length === 1
-      ? DecisionAnswerDelivery.decisionIdFromOutboxId(entries[0].envelope.ids?.messageId)
-      : undefined;
+    const decisionId = DecisionAnswerDelivery.decisionIdFromOutboxId(entry.envelope.ids?.messageId);
     const humanDecisionId = human ? decisionId : undefined;
-    const decisionInput = decisionId ? entries[0] : undefined;
-    const decisionInputs = entries.flatMap(entry => DecisionAnswerDelivery.decisionIdFromOutboxId(entry.envelope.ids?.messageId)
+    const decisionInput = decisionId ? entry : undefined;
+    const decisionInputs = decisionId
       ? [{ id: entry.envelope.ids.messageId, attempt: String((entry.envelope.ids as any).answerAttempt ?? ''), body: entry.envelope.body }]
-      : []);
+      : [];
     if (humanDecisionId && decisionInput && threadId) {
       const allowed = await this.decisionAnswerAdmitsOrdinaryInput(target.channel, threadId, humanDecisionId);
       if (!allowed) {
@@ -1804,7 +1824,7 @@ export class BackendGraphWebSocketService {
     try {
       let receiverAgentId = target.agentId;
       if (human) {
-        const recordedIdentity = entries[0]?.target?.agentId;
+        const recordedIdentity = entry.target?.agentId;
         // On the shared desktop channel the recorded receiver may be only the transport default
         // (conversation_history.agent_id); an exact agent saved on the thread is the real role.
         const recordedSharedDefault = target.channel === SULLA_DESKTOP_CHANNEL_ID && recordedIdentity === SULLA_DESKTOP_CHANNEL_ID;
@@ -1821,20 +1841,20 @@ export class BackendGraphWebSocketService {
       return await this.dispatchToAgent(
         target.channel,
         target.channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
-        batch,
+        rendered,
         threadId,
         undefined,
         receiverAgentId,
         human ? 'keyboard' : 'system',
         {
           source: 'agent_inbox', workerMappingNewHumanTurn: human,
-          inputProducerId: InputProducerId.agentInbox(entries[0].envelope.ids.messageId),
-          inboxMessageIds: [entries[0].envelope.ids.messageId],
-          inboxMessageKinds: entries.map(entry => entry.envelope.kind),
-          relayed: entries[0].envelope.ids.relayed === true,
+          inputProducerId: InputProducerId.agentInbox(entry.envelope.ids.messageId),
+          inboxMessageIds: [entry.envelope.ids.messageId],
+          inboxMessageKinds: [entry.envelope.kind],
+          relayed: entry.envelope.ids.relayed === true,
           ...(humanDecisionId ? { humanSend: {
             sendId: DecisionAnswerDelivery.sendId(humanDecisionId), route: 'idle', path: 'sent_fresh',
-            enqueuedAtMs: entries[0].queuedAtMs ?? Date.now(),
+            enqueuedAtMs: entry.queuedAtMs ?? Date.now(),
           } satisfies HumanSendDispatch } : {}),
         },
         decisionInputs,

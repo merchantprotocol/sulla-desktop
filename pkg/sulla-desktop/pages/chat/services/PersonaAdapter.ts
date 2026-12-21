@@ -23,6 +23,7 @@ import { watch, type ComputedRef, type WatchStopHandle } from 'vue';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
 import { newHumanSendId, type HumanSendDispatch, type HumanSendPath } from '@pkg/shared/HumanSend';
 import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
+import { CloudSyncMessageId } from '@pkg/shared/CloudSyncMessageId';
 
 import { StreamUpdateScheduler } from './StreamUpdateScheduler';
 import { OptimisticSendFeedback } from './OptimisticSendFeedback';
@@ -1159,7 +1160,7 @@ export class PersonaAdapter {
         const text = snapshotContentToString(raw.content);
         if (!text.trim()) return;
         const kind = raw.role === 'user' ? 'user' : 'sulla';
-        const id = asMessageId(String(raw.id || `agent-tab-snapshot-${ contractId }-${ index }`));
+        const id = asMessageId(String(raw.id || CloudSyncMessageId.agentTabSnapshotId(contractId, index)));
         const signature = `${ kind }|${ text }`;
         if (existingIds.has(String(id)) || existingSignatures.has(signature)) return;
         existingIds.add(String(id));

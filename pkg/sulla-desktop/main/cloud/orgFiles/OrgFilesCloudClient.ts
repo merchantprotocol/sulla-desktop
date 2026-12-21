@@ -8,7 +8,17 @@ import { cloudRequest } from '../cloudFetch';
 export type OrgFilesCloudTransport = (method: string, path: string, body?: unknown) => Promise<unknown>;
 
 export class OrgFilesCloudError extends Error {
-  constructor(readonly status: number) { super(`Org Files Cloud request failed (${status})`); }
+  constructor(
+    readonly status: number,
+    readonly method?: string,
+    readonly path?: string,
+    readonly responseBody?: string,
+  ) {
+    const target = method && path ? ` ${ method } ${ path }` : '';
+    const detail = responseBody ? `: ${ responseBody }` : '';
+
+    super(`Org Files Cloud request failed (${ status })${ target }${ detail }`);
+  }
 }
 
 export class OrgFilesCloudClient {
@@ -88,8 +98,14 @@ export class OrgFilesCloudClient {
       headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const value = await response.json().catch(() => ({}));
-    if (!response.ok) throw new OrgFilesCloudError(response.status);
-    return value;
+    const text = await response.text().catch(() => '');
+
+    if (!response.ok) {
+      const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 240);
+
+      throw new OrgFilesCloudError(response.status, method, path, snippet || undefined);
+    }
+    if (!text) return {};
+    try { return JSON.parse(text); } catch { return {}; }
   }
 }

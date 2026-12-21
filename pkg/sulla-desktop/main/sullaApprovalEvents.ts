@@ -70,6 +70,7 @@ export function initSullaApprovalEvents(): void {
     },
     (message, error) => error === undefined ? console.error(message) : console.error(message, error),
     undefined, batches,
+    () => getSullaFilesWatcher().resyncPublishedUseCases(),
   );
   filePublishApplier.start();
   // Both listeners must be subscribed before the first sweep: an approval that expired while the
