@@ -21,6 +21,11 @@ class MemoryWaitRepository {
       (wait.state === 'claimed' && wait.claimedUntil != null && wait.claimedUntil.getTime() <= this.now()));
   }
 
+  async leasedClaims(): Promise<AgentTaskWait[]> {
+    return Array.from(this.waits.values()).filter(wait => wait.state === 'claimed' &&
+      wait.claimedUntil != null && wait.claimedUntil.getTime() > this.now());
+  }
+
   async claim(jobId: string, taskIndex: number): Promise<AgentTaskWait | null> {
     const key = this.key(jobId, taskIndex);
     const wait = this.waits.get(key);
@@ -222,5 +227,131 @@ describe('AgentWakeScheduler', () => {
     expect(repository.row('job-1', 0)?.state).toBe('scheduled');
     scheduler.stop();
     vi.useRealTimers();
+  });
+
+  it('retries cleanly when claim() throws a transient error before taking ownership', async() => {
+    // risk: a transient DB error inside claim() drops the wake timer and strands the parked wait
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let now = 2;
+    const clock = () => now;
+    const repository = new MemoryWaitRepository(wait('job-claim-err'), clock);
+    const originalClaim = repository.claim.bind(repository);
+    let claimCalls = 0;
+    repository.claim = async(jobId: string, taskIndex: number) => {
+      claimCalls++;
+      if (claimCalls === 1) throw new Error('connection reset');
+      return originalClaim(jobId, taskIndex);
+    };
+    const wake = vi.fn(async() => true);
+    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
+    try {
+      await scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(claimCalls).toBe(1);
+      expect(wake).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalled();
+
+      now += AgentWakeScheduler.RETRY_DELAY_MS;
+      await vi.advanceTimersByTimeAsync(AgentWakeScheduler.RETRY_DELAY_MS);
+      expect(claimCalls).toBe(2);
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(repository.row('job-claim-err', 0)?.claimedUntil).toBeNull();
+    } finally {
+      scheduler.stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('wakes a wait inherited across restart with a future claim lease once the lease expires, without polling', async() => {
+    // risk: a wait claimed right before restart is absent from scheduled() at boot and stays stranded after lease expiry
+    vi.useFakeTimers();
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    let now = 1_000;
+    const clock = () => now;
+    const leasedUntil = new Date(now + 15_000);
+    const repository = new MemoryWaitRepository(
+      wait('job-stranded', new Date(1), { state: 'claimed', claimedUntil: leasedUntil }),
+      clock,
+    );
+    const scheduledSpy = vi.spyOn(repository, 'scheduled');
+    const leasedSpy = vi.spyOn(repository, 'leasedClaims');
+    const wake = vi.fn(async() => true);
+    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
+    try {
+      await scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wake).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(1);
+
+      now = leasedUntil.getTime() + 1;
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(repository.row('job-stranded', 0)?.claimedUntil).toBeNull();
+
+      await vi.runAllTimersAsync();
+      expect(wake).toHaveBeenCalledTimes(1);
+      expect(scheduledSpy).toHaveBeenCalledTimes(1);
+      expect(leasedSpy).toHaveBeenCalledTimes(1);
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+    } finally {
+      scheduler.stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('never creates an interval timer across start, delivery and stop', async() => {
+    // risk: a periodic poll reintroduced for a restart-only bug wastes work forever
+    vi.useFakeTimers();
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    let now = 2;
+    const clock = () => now;
+    const repository = new MemoryWaitRepository([
+      wait('job-due', new Date(1)),
+      wait('job-leased', new Date(1), { state: 'claimed', claimedUntil: new Date(now + 5_000) }),
+    ], clock);
+    const wake = vi.fn(async() => true);
+    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
+    try {
+      await scheduler.start();
+      now += 5_001;
+      await vi.advanceTimersByTimeAsync(5_001);
+      await vi.runAllTimersAsync();
+      expect(wake).toHaveBeenCalledTimes(2);
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      scheduler.stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('stop() clears one-shot lease timers armed for inherited claims', async() => {
+    // risk: a stopped scheduler still fires inherited-claim timers and wakes agents during shutdown
+    vi.useFakeTimers();
+    let now = 1_000;
+    const clock = () => now;
+    const repository = new MemoryWaitRepository([
+      wait('job-a', new Date(1), { state: 'claimed', claimedUntil: new Date(now + 10_000) }),
+      wait('job-b', new Date(1), { state: 'claimed', claimedUntil: new Date(now + 20_000) }),
+    ], clock);
+    const wake = vi.fn(async() => true);
+    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
+    try {
+      await scheduler.start();
+      expect(vi.getTimerCount()).toBe(2);
+      scheduler.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      now += 30_000;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(wake).not.toHaveBeenCalled();
+    } finally {
+      scheduler.stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 });

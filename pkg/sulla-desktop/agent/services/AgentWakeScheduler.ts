@@ -61,9 +61,16 @@ export class AgentWakeScheduler {
     if (this.stopping.signal.aborted) this.stopping = new AbortController();
     if (this.starting) return this.starting;
     this.starting = (async() => {
-      const waits = await this.waits.scheduled();
+      const [waits, leasedClaims] = await Promise.all([
+        this.waits.scheduled(),
+        this.waits.leasedClaims?.() ?? Promise.resolve([] as AgentTaskWait[]),
+      ]);
       if (this.stopping.signal.aborted) return;
       for (const wait of waits) this.schedule(wait);
+      // Restart-only recovery: a claim left by the previous process still has a future
+      // lease, so scheduled() skips it. Arm one one-shot timer per wait at its lease
+      // expiry (plus skew cushion); no periodic sweep is needed.
+      for (const claimed of leasedClaims) this.watchInheritedClaim(claimed);
       this.started = true;
     })().finally(() => { this.starting = undefined });
     return this.starting;
@@ -154,6 +161,19 @@ export class AgentWakeScheduler {
     this.clearTimer(key);
   }
 
+  /**
+   * Arm a one-shot lease-expiry timer for a claim inherited from a previous process.
+   * The timer fires the wait once its lease lapses; deliver() then reclaims it.
+   */
+  private watchInheritedClaim(claimed: AgentTaskWait): void {
+    if (this.stopping.signal.aborted || claimed.state !== 'claimed') return;
+    const key = this.taskKey(claimed.jobId, claimed.taskIndex);
+    if (this.timers.has(key)) return;
+    // Start a delivery generation, as schedule() does, so deliver()'s generation guards match.
+    this.bumpDeliveryGeneration(key);
+    this.watchClaimLease(claimed, key, claimed.claimedUntil);
+  }
+
   private async fire(wait: AgentTaskWait, reclaimedLeaseExpiresAtMs?: number): Promise<void> {
     const { jobId, taskIndex } = wait;
     const key = this.taskKey(jobId, taskIndex);
@@ -178,6 +198,16 @@ export class AgentWakeScheduler {
     let tookOwnership = false;
     try {
       tookOwnership = await this.deliver(wait, key, generation, inFlight, reclaimedLeaseExpiresAtMs);
+    } catch (error) {
+      console.warn(`[AgentWakeScheduler] Delivery for ${ key } failed:`, error);
+      if (
+        !inFlight.tookOwnership &&
+        !this.stopping.signal.aborted &&
+        this.deliveryGenerations.get(key) === generation &&
+        !this.timers.has(key)
+      ) {
+        this.armLocalRetry(wait, key, AgentWakeScheduler.RETRY_DELAY_MS, reclaimedLeaseExpiresAtMs);
+      }
     } finally {
       inFlight.active = false;
       if (this.deliveriesInFlight.get(deliveryKey)?.token === inFlight.token) {
