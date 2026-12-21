@@ -263,7 +263,9 @@ describe('integration proxy caller: agent_capability mode', () => {
       sub: 's', agent_id: 'a', pod_id: 'p', scopes: ['integration_proxy/request'],
       credential_scope: { integration_id: 'slack', account_id: 'team-a' },
     } as never, deriveCapabilitySigningKey('another-installation-token-0123456789abcdef0123456789'));
-    const tampered = capability().replace(/.$/, c => (c === 'A' ? 'B' : 'A'));
+    const valid = capability();
+    const at = valid.length - 8; // mid-signature char: the final base64url char can carry unused padding bits
+    const tampered = valid.slice(0, at) + (valid[at] === 'A' ? 'B' : 'A') + valid.slice(at + 1);
 
     expect((await rejection(build().authenticateHttpRequest(request(bearer(wrongScope)), TARGET))).statusCode).toBe(403);
     expect((await rejection(build().authenticateHttpRequest(request(bearer(foreign)), TARGET))).statusCode).toBe(401);
@@ -295,8 +297,9 @@ describe('integration proxy caller: local_installation_cli mode', () => {
   });
 
   it('rejects the installation token from a non-loopback or unknown peer', async() => {
-    for (const socket of [{ remoteAddress: '10.0.0.5' }, { remoteAddress: '192.168.1.20' }, { remoteAddress: undefined }, undefined]) {
-      const error = await rejection(build().authenticateHttpRequest(request(bearer(INSTALL_TOKEN), socket), TARGET));
+    for (const socket of [{ remoteAddress: '10.0.0.5' }, { remoteAddress: '192.168.1.20' }, { remoteAddress: undefined }, null]) {
+      const req = socket === null ? { ...request(bearer(INSTALL_TOKEN)), socket: undefined } : request(bearer(INSTALL_TOKEN), socket);
+      const error = await rejection(build().authenticateHttpRequest(req, TARGET));
       expect(error).toMatchObject({ statusCode: 403, code: 'local_cli_loopback_required' });
     }
   });
