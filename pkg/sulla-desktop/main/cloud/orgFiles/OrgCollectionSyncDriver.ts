@@ -11,9 +11,15 @@ export interface OrgCollectionSyncLogger { warn(message: string, error?: unknown
 
 /** Reconciles the signed-in user's Cloud org collections with local Files. */
 export class OrgCollectionSyncDriver {
+  private static readonly NON_RETRYABLE_CLIENT_STATUSES = new Set([400, 403, 409, 422]);
+  private static readonly BACKOFF_BASE_MS = 60_000;
+  private static readonly BACKOFF_MAX_MS = 15 * 60_000;
+
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
   private running: Promise<void> | null = null;
+  private readonly orgBackoff = new Map<string, { attempts: number; nextAttemptAt: number; lastSignature: string }>();
+  private readonly lastWrapWarning = new Map<string, string>();
 
   constructor(
     private readonly memberships: Pick<OrgMembershipDirectory, 'refresh'>,
@@ -22,6 +28,7 @@ export class OrgCollectionSyncDriver {
     private readonly files: Pick<OrgFilesFilesClient, 'list' | 'enroll' | 'updateLevel' | 'unenroll' | 'pushRoot' | 'enableSync'>,
     private readonly logger: OrgCollectionSyncLogger = console,
     private readonly intervalMs = 60_000,
+    private readonly now: () => number = () => Date.now(),
   ) {}
 
   start(): void { this.stopped = false; this.schedule(0); }
@@ -46,20 +53,56 @@ export class OrgCollectionSyncDriver {
     const completedOrgs = new Set<string>();
     const memberOrgs = new Set(organizations.map(org => org.orgId));
     for (const org of organizations) {
+      const backoff = this.orgBackoff.get(org.orgId);
+
+      if (backoff && this.now() < backoff.nextAttemptAt) continue;
       try {
         await this.keyring.ensureRecipientKey(org.orgId);
-        try { await this.keyring.wrapPendingMembers(org.orgId); }
-        catch (error) {
+        try {
+          await this.keyring.wrapPendingMembers(org.orgId);
+          this.lastWrapWarning.delete(org.orgId);
+        } catch (error) {
+          const signature = this.errorSignature(error);
+
           if (this.isNotAllowed(error)) {
-            this.logger.warn(`[OrgCollectionSyncDriver] Cloud does not allow pending-member wraps for ${org.orgId}`);
+            if (this.lastWrapWarning.get(org.orgId) !== signature) {
+              this.lastWrapWarning.set(org.orgId, signature);
+              this.logger.warn(`[OrgCollectionSyncDriver] Cloud does not allow pending-member wraps for ${org.orgId}`);
+            }
+          } else if (this.isClientError(error)) {
+            if (this.lastWrapWarning.get(org.orgId) !== signature) {
+              this.lastWrapWarning.set(org.orgId, signature);
+              this.logger.warn(`[OrgCollectionSyncDriver] Pending-member wraps failed for ${org.orgId}; continuing collection sync`, error);
+            }
           } else {
             throw error;
           }
         }
         const remote = await this.cloud.collections(org.orgId);
+        this.orgBackoff.delete(org.orgId);
         completedOrgs.add(org.orgId);
         for (const row of remote.collections) await this.syncCollection(org, row, localById, found);
-      } catch (error) { this.logger.warn(`[OrgCollectionSyncDriver] Org ${org.orgId} sync failed`, error); }
+      } catch (error) {
+        const status = this.httpStatus(error);
+        const signature = this.errorSignature(error);
+
+        if (status !== undefined && OrgCollectionSyncDriver.NON_RETRYABLE_CLIENT_STATUSES.has(status)) {
+          const prev = this.orgBackoff.get(org.orgId);
+          const attempts = (prev?.attempts ?? 0) + 1;
+          const delay = Math.min(
+            OrgCollectionSyncDriver.BACKOFF_MAX_MS,
+            OrgCollectionSyncDriver.BACKOFF_BASE_MS * Math.pow(2, attempts - 1),
+          );
+
+          this.orgBackoff.set(org.orgId, { attempts, nextAttemptAt: this.now() + delay, lastSignature: signature });
+          if (prev?.lastSignature !== signature) {
+            this.logger.warn(`[OrgCollectionSyncDriver] Org ${org.orgId} sync failed`, error);
+          }
+        } else {
+          this.orgBackoff.delete(org.orgId);
+          this.logger.warn(`[OrgCollectionSyncDriver] Org ${org.orgId} sync failed`, error);
+        }
+      }
     }
     for (const entry of local) {
       if (!found.has(entry.id) && (!memberOrgs.has(entry.orgId) || completedOrgs.has(entry.orgId))) {
@@ -93,8 +136,25 @@ export class OrgCollectionSyncDriver {
     } catch (error) { this.logger.warn(`[OrgCollectionSyncDriver] Collection ${collection.collectionId} sync failed`, error); }
   }
 
+  private httpStatus(error: unknown): number | undefined {
+    if (!error || typeof error !== 'object' || !('status' in error)) return undefined;
+    const status = Number((error as { status: unknown }).status);
+
+    return Number.isFinite(status) ? status : undefined;
+  }
+
+  private isClientError(error: unknown): boolean {
+    const status = this.httpStatus(error);
+
+    return status !== undefined && status >= 400 && status < 500;
+  }
+
+  private errorSignature(error: unknown): string {
+    return `${ this.httpStatus(error) ?? 'err' }:${ error instanceof Error ? error.message : String(error) }`;
+  }
+
   private isNotAllowed(error: unknown): boolean {
-    return !!error && typeof error === 'object' && 'status' in error && Number((error as { status: unknown }).status) === 404;
+    return this.httpStatus(error) === 404;
   }
 
   private schedule(delay: number): void {
