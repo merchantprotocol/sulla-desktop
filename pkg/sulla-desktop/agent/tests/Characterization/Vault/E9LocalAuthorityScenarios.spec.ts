@@ -691,3 +691,4 @@ describe.sequential('E9 LocalVaultAuthority scenarios (legacy == current)', () =
   }, SLOW);
 
 });
+// baseline probe for #4355 (not for merge)

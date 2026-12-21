@@ -283,3 +283,4 @@ describe('E9 localAuthority gates that need no database (legacy == current)', ()
 class DualTokens {
   static jwt(payload: Record<string, unknown>): string { return E9DualRun.jwt(payload) }
 }
+// baseline probe for #4355 (not for merge)

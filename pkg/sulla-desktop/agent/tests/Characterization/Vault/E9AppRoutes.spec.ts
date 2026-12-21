@@ -215,3 +215,4 @@ describe('E9 app.ts characterization: HTTP behaviour', () => {
     await equivalence.compare(routeCase);
   });
 });
+// baseline probe for #4355 (not for merge)

@@ -358,3 +358,4 @@ describe('Adopt zeroes every unwrapped key copy', () => {
     expect(fx.state.pendingVaultEnrollments.size).toBe(0);
   });
 });
+// baseline probe for #4355 (not for merge)

@@ -115,3 +115,4 @@ describe('Cloud account password rewrap', () => {
     expect(fixture.repositories.activateWrites).toHaveLength(0);
   });
 });
+// baseline probe for #4355 (not for merge)

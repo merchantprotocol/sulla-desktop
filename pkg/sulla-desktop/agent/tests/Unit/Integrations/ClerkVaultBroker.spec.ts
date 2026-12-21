@@ -214,3 +214,4 @@ describe('Vault Clerk broker execution', () => {
     expect(host.upstream.requests).toHaveLength(0);
   });
 });
+// baseline probe for #4355 (not for merge)

@@ -288,3 +288,4 @@ describe('Bitwarden export crypto composition', () => {
     expect(Buffer.from(new NativeBitwardenCryptoPrimitives(reference).argon2id13(password, salt, 2, 256, parallelism)).toString('hex')).toBe(Buffer.from(expected).toString('hex'));
   });
 });
+// baseline probe for #4355 (not for merge)
