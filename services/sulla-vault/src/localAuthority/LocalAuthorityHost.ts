@@ -19,6 +19,7 @@ import type { VaultConfig } from '../config.js';
 import type {
   BrokerClaims,
   BrokerIntegrationMetadataResponse,
+  BrokerIntegrationPresenceResponse,
   LocalVaultState,
 } from '../contracts.js';
 import type { Database, Queryable } from '../db.js';
@@ -128,6 +129,7 @@ export interface LocalAuthoritySeam {
   requireBrokerIdentity(callerId: string, token: string | undefined): void;
   integrationMetadata(callerId: string, token: string | undefined, integrationId: string, accountFilter?: string): Promise<BrokerIntegrationMetadataResponse>;
   integrationMetadataForAgent(callerId: string, token: string | undefined, claims: BrokerClaims | undefined, integrationId: string, accountId?: string): Promise<BrokerIntegrationMetadataResponse>;
+  integrationPresenceForAgent(callerId: string, token: string | undefined, claims: BrokerClaims | undefined, integrationId: string, accountId: string, excludedPropertyNames?: readonly string[]): Promise<BrokerIntegrationPresenceResponse>;
   isSetupRequired(): Promise<boolean>;
   validateHumanSession(sessionId: string | undefined, csrf?: string): HumanSession;
   unlockWithPassword(password: string): Promise<{ state: LocalVaultState; cacheUpdateRequired: boolean }>;
