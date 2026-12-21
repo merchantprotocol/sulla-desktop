@@ -21,6 +21,9 @@ vi.mock('../../../services/BackendGraphWebSocketService', () => ({
   getBackendGraphWebSocketService: () => ({ wakeParkedAgentForMessage, steerOrchestratorMessageForMessageIfBusy }),
 }));
 
+// Tab settlement confirms the tab through the Electron-bound opener, which cannot load in CI.
+vi.mock('../../../services/AgentTabOpener', () => ({ confirmAgentTabReturn: vi.fn() }));
+
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
   runHarness(input: unknown) { return this._validatedCall(input); }
 }

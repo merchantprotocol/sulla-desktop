@@ -480,8 +480,8 @@ describe('ConversationSyncServiceImpl aggregated skip logging', () => {
     service!.wrapKey('conv-2', testPublicJwk);
     const warn = vi.mocked(Logging.background.warn);
 
-    mocks.messagesList.mockImplementation(async (convId: string) => [
-      makeMessage({ id: `ws_streaming_%5B${ convId }%5D`, seq: '2', conversation_id: convId }),
+    mocks.messagesList.mockImplementation(async (convId?: string) => [
+      makeMessage({ id: `ws_streaming_%5B${ convId ?? '' }%5D`, seq: '2', conversation_id: convId ?? '' }),
     ]);
 
     mockLinks([
