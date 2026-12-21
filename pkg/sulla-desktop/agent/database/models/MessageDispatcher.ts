@@ -27,6 +27,7 @@ import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
 import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
+import { CloudSyncMessageId } from '@pkg/shared/CloudSyncMessageId';
 import type { ProducerIdentity, ReplyAttemptSupersededEventPayload } from '@pkg/agent/types/ProducerIdentity';
 
 import type { ChatMessage, AgentPersonaRegistry, RemoteA2aMessageMetadata } from '../registry/AgentPersonaRegistry';
@@ -54,7 +55,7 @@ function chatEventMessageId(_ctx: DispatchContext, agentId: string, threadId: st
     }
     eventId = `missing_${ (hash >>> 0).toString(36) }_${ (secondaryHash >>> 0).toString(36) }`;
   }
-  return `ws_${ kind }_${ encodeURIComponent(JSON.stringify([agentId, threadId, eventId])) }`;
+  return CloudSyncMessageId.wsEventId(kind, [agentId, threadId, eventId]);
 }
 
 function appendThinkingMessage(
@@ -211,9 +212,9 @@ class ProducerIdentityReconciler {
   }
 
   messageId(agentId: string, threadId: string, producer: ProducerIdentity): string {
-    return `ws_streaming_${ encodeURIComponent(JSON.stringify([
-      agentId, threadId, producer.replyId, producer.runId, producer.attempt, producer.streamId, producer.segment,
-    ])) }`;
+    return CloudSyncMessageId.wsEventId('streaming', [
+      'producer', agentId, threadId, producer.replyId, producer.runId, producer.attempt, producer.streamId, producer.segment,
+    ]);
   }
 
   insertAtLogicalPosition(messages: ProducerAwareChatMessage[], message: ProducerAwareChatMessage): void {
@@ -1125,7 +1126,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       ? producerIdentity.messageId(agentId, msgThreadId, producer)
       : replySegment === undefined
         ? chatEventMessageId(ctx, agentId, msgThreadId, msg, 'streaming')
-        : `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, replyStreamId, replySegment])) }`;
+        : CloudSyncMessageId.wsEventId('streaming', ['segment', agentId, msgThreadId, replyStreamId, replySegment]);
     const message: ProducerAwareChatMessage = {
       id,
       ...creationTime,
