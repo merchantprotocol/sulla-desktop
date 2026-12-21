@@ -257,11 +257,19 @@ export class IntegrationProxyCallerAuthenticator {
     target: ValidatedIntegrationProxyTarget,
   ): Promise<AuthenticatedIntegrationProxyCaller> {
     const session = this.ports.sessions.getToolSession(sessionToken);
-    const sessionContext = this.requireLiveSessionContext(session);
 
     if (!bearer) {
       throw new IntegrationProxyAuthError(401, 'missing_bearer', 'Generic integration proxy requires an authenticated bearer token');
     }
+
+    if (this.isHostLocalSession(session)) {
+      if (!matchesInstallation && !this.timingSafeEqual(bearer, sessionToken)) {
+        throw new IntegrationProxyAuthError(401, 'invalid_session_binding', 'Host-local tool sessions require the installation token or the session token');
+      }
+      return this.hostLocalSessionCaller(session!, requestId);
+    }
+
+    const sessionContext = this.requireLiveSessionContext(session);
 
     let effectiveContext: ToolExecutionContext;
     if (matchesInstallation || this.timingSafeEqual(bearer, sessionToken)) {
@@ -313,6 +321,9 @@ export class IntegrationProxyCallerAuthenticator {
     requestId: string,
     target: ValidatedIntegrationProxyTarget,
   ): Promise<AuthenticatedIntegrationProxyCaller> {
+    if (this.isHostLocalSession(session)) {
+      return this.hostLocalSessionCaller(session, requestId);
+    }
     const sessionContext = this.requireLiveSessionContext(session);
     if (sessionContext.credential_scope !== undefined) {
       this.assertExactCredentialScope(sessionContext.credential_scope, target);
@@ -405,6 +416,39 @@ export class IntegrationProxyCallerAuthenticator {
       callerKind: 'local_installation_cli',
       requestId,
       wsChannel:  'sulla-desktop',
+    };
+  }
+
+  /**
+   * A live desktop-root (`clerk === 'local'`) session with no container binding: host graphs whose
+   * Codex/Claude Code runs outside an agent container. Same authority ClerkToolSessionResolver honours.
+   * Container (`ordinary`) sessions never take this path and stay on the strict context check.
+   */
+  private isHostLocalSession(session: ToolSession | null): boolean {
+    return Boolean(
+      session
+      && session.clerk === 'local'
+      && !session.executionContext
+      && session.expiresAt > this.now(),
+    );
+  }
+
+  /**
+   * Host-local session caller: no executionContext, so the broker issues the local default identity
+   * (never a synthetic agent_id). Ask-first routing comes from the session's own graph metadata.
+   */
+  private hostLocalSessionCaller(session: ToolSession, requestId: string): AuthenticatedIntegrationProxyCaller {
+    const metadata = session.state?.metadata as { threadId?: unknown } | undefined;
+    const threadId = typeof metadata?.threadId === 'string' && metadata.threadId.trim()
+      ? metadata.threadId.trim()
+      : undefined;
+    return {
+      mode:       'agent_session',
+      callerKind: 'agent_session',
+      requestId,
+      threadId,
+      wsChannel:  this.resolveSessionWsChannel(session, threadId),
+      session,
     };
   }
 
