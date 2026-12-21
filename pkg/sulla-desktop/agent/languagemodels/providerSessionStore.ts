@@ -101,6 +101,19 @@ export class ProviderSessionStore {
     ]);
   }
 
+  /**
+   * Compare and update a file-only value under the provider session mutation
+   * queue. Accounting watermarks must not read stale values from the cache.
+   */
+  async updateDurable(key: string, update: (previous: string | undefined) => string | undefined): Promise<void> {
+    await this.mutate((entries, now) => {
+      const value = update(entries[key]?.sessionId);
+      if (value === undefined) return false;
+      entries[key] = { sessionId: value, updatedAt: now, expiresAt: now + this.ttlFor(key) * 1_000 };
+      return true;
+    });
+  }
+
   private ttlFor(key: string): number {
     return isEphemeralSessionKey(key) ? this.ephemeralTtlSeconds : this.ttlSeconds;
   }
@@ -183,7 +196,7 @@ export class ProviderSessionStore {
     }
   }
 
-  private async mutate(change: (entries: Record<string, SessionEntry>) => void): Promise<void> {
+  private async mutate(change: (entries: Record<string, SessionEntry>, now: number) => void | boolean): Promise<void> {
     const operation = mutationQueue.then(async() => {
       const file = await this.readFile();
       const now = this.now();
@@ -194,7 +207,7 @@ export class ProviderSessionStore {
         // 7-day expiry; age them out by their last update instead.
         else if (isEphemeralSessionKey(key) && entry.updatedAt + this.ephemeralTtlSeconds * 1_000 <= now) delete file.entries[key];
       }
-      change(file.entries);
+      if (change(file.entries, now) === false) return;
 
       const newest = Object.entries(file.entries)
         .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)

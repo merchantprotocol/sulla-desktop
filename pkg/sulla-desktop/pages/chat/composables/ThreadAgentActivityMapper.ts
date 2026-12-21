@@ -279,6 +279,7 @@ export class ThreadAgentActivityMapper {
         return Number.isFinite(sample.at) && sample.count > 0 ? [{ timestamp: sample.at, value: sample.count }] : [];
       }),
       children: node.children.map(child => this.chartNode(child)),
+      canOpen: row.canOpen,
     };
   }
 

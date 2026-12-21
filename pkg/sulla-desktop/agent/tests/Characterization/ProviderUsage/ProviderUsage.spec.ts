@@ -57,7 +57,7 @@ describe('provider usage characterization', () => {
       providerId: 'codex',
       capturedAt: '2026-11-04T06:00:00.000Z',
       windows: [
-        { id: 'primary_window', label: 'Primary', usedPercent: 25, resetsAt: '2026-11-04T10:00:00.000Z', windowMinutes: undefined },
+        { id: 'primary_window', label: '5-hour', usedPercent: 25, resetsAt: '2026-11-04T10:00:00.000Z', windowMinutes: undefined },
         { id: 'secondary', label: 'Weekly', usedPercent: 60, resetsAt: undefined, windowMinutes: 10_080 },
       ],
     });

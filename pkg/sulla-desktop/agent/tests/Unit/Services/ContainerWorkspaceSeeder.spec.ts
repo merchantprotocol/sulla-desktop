@@ -41,6 +41,10 @@ class WorkspaceSeedRuntimeFixture {
       this.removedTemporaryDirectories.push(args[args.length - 1]);
       return '';
     }
+    if (args.includes('sulla-workspace-preserved-directory')) {
+      this.events.push('preserved-directory');
+      return '';
+    }
     if (args.includes('sulla-workspace-directory')) {
       this.events.push('directory-owner');
       return '';
@@ -277,5 +281,28 @@ describe('ContainerWorkspaceSeeder', () => {
 
     expect(fixture.events).toContain('seed-install');
     expect(start).toHaveBeenCalledOnce();
+  });
+
+  it('ensures the resolved workspace alias exists inside a retained container without re-seeding', async() => {
+    const fixture = new WorkspaceSeedRuntimeFixture();
+    const start = vi.fn(async() => { fixture.events.push('start') });
+    const seeder = new ContainerWorkspaceSeeder(fixture.guest as any, vi.fn() as any, vi.fn() as any);
+
+    await seeder.startWithSeed(
+      'retained-container',
+      '/workspace/sulla-agents/ac4cb9c88f5330770887c7f3',
+      identity,
+      start,
+      undefined,
+      undefined,
+      'chat-thread',
+      true,
+      '/mnt/data/sulla/runtime/conversations/8b2a1ad04234cfc252d29d8a682bb725/workspace',
+    );
+
+    expect(fixture.events).toEqual(['start', 'preserved-directory']);
+    const callArgs = fixture.guest.mock.calls[0]?.[0] as string[];
+    expect(callArgs).toContain('/workspace/sulla-agents/ac4cb9c88f5330770887c7f3');
+    expect(callArgs).toContain('/mnt/data/sulla/runtime/conversations/8b2a1ad04234cfc252d29d8a682bb725/workspace');
   });
 });

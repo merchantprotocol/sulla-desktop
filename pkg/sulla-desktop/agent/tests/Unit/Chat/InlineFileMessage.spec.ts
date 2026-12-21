@@ -5,6 +5,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
+import { shallowRef } from 'vue';
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn() } }));
 vi.mock('@pkg/composables/useBrowserTabs', () => ({ openWorkspaceTab: vi.fn() }));
@@ -21,6 +22,10 @@ import { INLINE_HTML_PREVIEW_PARTITION } from '@pkg/shared/inlineHtmlPreview';
 import { SullaFilesIpcMediaService } from '@pkg/main/SullaFilesIpcMediaService';
 import { SullaFilesIpcPreviewReadService } from '@pkg/main/SullaFilesIpcPreviewReadService';
 import { SullaFilesIpcUploadHandlers } from '@pkg/main/SullaFilesIpcUploadHandlers';
+import { ChatPaneController, type ChatPaneShowOutcome } from '@pkg/pages/chat/services/pane/ChatPaneController';
+import { CHAT_PANE_CONTROLLER_KEY, type ChatPaneHandle } from '@pkg/pages/chat/services/pane/ChatPaneInjection';
+import { ChatPaneStateStore } from '@pkg/pages/chat/services/pane/ChatPaneStateStore';
+import type { ChatPaneShowEvent } from '@pkg/shared/chatPane';
 import InlineFileCard from '../../../../pages/chat/components/files/InlineFileCard.vue';
 import InlineFileMessage from '../../../../pages/chat/components/files/InlineFileMessage.vue';
 
@@ -191,6 +196,101 @@ describe('InlineFileMessage media previews', () => {
 
     expect(wrapper.findComponent(InlineFileCard).props('file')).toMatchObject({ status:'access-denied' });
     expect(invoke).not.toHaveBeenCalledWith('files-ui:media-url', expect.anything());
+    wrapper.unmount();
+  });
+});
+
+describe('InlineFileMessage Side pane promotion', () => {
+  // Story: Clicking Side pane on an inline file card opens the file in the real ChatPaneController as a user action, including reopening after the human closed the pane and repeated clicks
+  // Asked: 2026-12-19 · Source: Desktop HTML Mockup Inline + Single-Pane Mirror spec (Epic PR #4343)
+  // Catches: Side pane button failing to open a real ChatPaneController, using origin:"agent" (blocked by userClosed), reusing requestId (duplicate suppression), or showing when no pane is provided
+  it('promotes the file into a real ChatPaneController with origin user, reopens after userClosed, and mints a fresh requestId on repeat clicks', async() => {
+    const invoke = ipcRenderer.invoke as any;
+    invoke.mockReset();
+    invoke.mockImplementation(async(channel: string) => {
+      if (channel === 'sulla-files:preview-read') {
+        return {
+          state: 'ready', kind: 'html', content: source, truncated: false,
+          document: { id: 'file-id', path: 'Projects/synthetic/page.html', name: 'page.html', mime: 'text/html', size: source.length, currentVersionId: 'version-id' },
+        };
+      }
+      if (channel === 'files:preview:open') return { token: 'fixture-token', url: assetBaseUrl };
+      if (channel === 'files:preview:revoke' || channel === 'sulla-files:preview-read-cancel') return undefined;
+      throw new Error(`Unexpected IPC channel: ${ channel }`);
+    });
+
+    // Without CHAT_PANE_CONTROLLER_KEY, no Side pane button is shown.
+    const withoutPane = mount(InlineFileMessage, {
+      props: { reference: { fileId: 'file-id', collectionId: 'collection-id', toolCallId: 'tool-call-id', threadId: 'thread-1' } },
+    });
+    await flushPromises();
+    expect(withoutPane.find('[aria-label="Show page.html in side pane"]').exists()).toBe(false);
+    withoutPane.unmount();
+
+    // With a real ChatPaneController provided via CHAT_PANE_CONTROLLER_KEY:
+    const controller = new ChatPaneController('thread-1', new ChatPaneStateStore(null));
+    const events: ChatPaneShowEvent[] = [];
+    const outcomes: ChatPaneShowOutcome[] = [];
+    const paneHandle: ChatPaneHandle = {
+      controller: shallowRef(controller),
+      show:       async(event: ChatPaneShowEvent) => {
+        events.push(event);
+        const outcome = controller.apply(event);
+        outcomes.push(outcome);
+        return outcome;
+      },
+    };
+
+    // Simulate user previously closing the pane (userClosed: true).
+    controller.close();
+    expect(controller.snapshot().userClosed).toBe(true);
+    expect(controller.snapshot().open).toBe(false);
+
+    const wrapper = mount(InlineFileMessage, {
+      props:  { reference: { fileId: 'file-id', collectionId: 'collection-id', toolCallId: 'tool-call-id', threadId: 'thread-1' } },
+      global: { provide: { [CHAT_PANE_CONTROLLER_KEY as symbol]: paneHandle } },
+    });
+    await flushPromises();
+
+    const sidePaneButton = wrapper.get('[aria-label="Show page.html in side pane"]');
+
+    // Click 1: reopens despite userClosed === true.
+    await sidePaneButton.trigger('click');
+    await flushPromises();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      threadId: 'thread-1',
+      origin:   'user',
+      item:     { kind: 'file', fileId: 'file-id', path: 'Projects/synthetic/page.html', name: 'page.html' },
+    });
+    expect(typeof events[0].requestId).toBe('string');
+    expect(events[0].requestId.length).toBeGreaterThan(0);
+    expect(Number.isNaN(Date.parse(events[0].shownAt))).toBe(false);
+    expect(outcomes[0]).toBe('shown');
+    expect(controller.snapshot()).toMatchObject({
+      open:       true,
+      userClosed: false,
+      item:       { kind: 'file', fileId: 'file-id', path: 'Projects/synthetic/page.html', name: 'page.html' },
+    });
+
+    // Click 2 while already open: fresh requestId (not 'duplicate').
+    await sidePaneButton.trigger('click');
+    await flushPromises();
+    expect(events).toHaveLength(2);
+    expect(events[1].requestId).not.toBe(events[0].requestId);
+    expect(outcomes[1]).toBe('unchanged');
+
+    // Close again and click 3: reopens cleanly with another fresh requestId.
+    controller.close();
+    expect(controller.snapshot().open).toBe(false);
+    await sidePaneButton.trigger('click');
+    await flushPromises();
+    expect(events).toHaveLength(3);
+    expect(events[2].requestId).not.toBe(events[1].requestId);
+    expect(outcomes[2]).toBe('shown');
+    expect(controller.snapshot().open).toBe(true);
+    expect(controller.snapshot().userClosed).toBe(false);
+
     wrapper.unmount();
   });
 });

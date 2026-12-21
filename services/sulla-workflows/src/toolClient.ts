@@ -5,8 +5,11 @@
 
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { fetch as undiciFetch } from 'undici';
+
 import { config } from './config.js';
 import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
+import { WorkflowVmExecTransport } from './WorkflowVmExecTransport.js';
 
 function unwrap(value: any): any {
   let current = value;
@@ -24,19 +27,26 @@ function unwrap(value: any): any {
 }
 
 export class WorkflowToolClient {
-  constructor(private readonly token: string) {}
+  constructor(
+    private readonly token: string,
+    private readonly request: typeof fetch = undiciFetch as unknown as typeof fetch,
+    private readonly vmExecTransport: WorkflowVmExecTransport = new WorkflowVmExecTransport(),
+  ) {}
 
   async call(tool: string, input: Record<string, unknown>, category?: string): Promise<any> {
     const slash = tool.indexOf('/');
     const resolvedCategory = slash > 0 ? tool.slice(0, slash) : category ?? META_TOOL_CATEGORIES[tool] ?? 'meta';
     const resolvedTool = slash > 0 ? tool.slice(slash + 1) : tool;
-    const response = await fetch(`${ config.managerUrl }/internal/tools/${ encodeURIComponent(resolvedCategory) }/${ encodeURIComponent(resolvedTool) }`, {
+    const requestPolicy = this.vmExecTransport.requestPolicy(resolvedCategory, resolvedTool, input, 'runner');
+    const response = await this.request(`${ config.managerUrl }/internal/tools/${ encodeURIComponent(resolvedCategory) }/${ encodeURIComponent(resolvedTool) }`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${ this.token }`,
       },
-      body: JSON.stringify(input),
+      body: JSON.stringify(requestPolicy.forwardedInput),
+      // The signal remains active through response.json(), covering both headers and body.
+      ...(requestPolicy.fetchOptions ?? {}),
     });
     const json = await response.json().catch(() => response.ok ? { error: `non-JSON response (${ response.status })` } : null);
     if (!response.ok) {

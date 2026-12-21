@@ -956,8 +956,12 @@ export class ChatCompletionsServer {
       isTrustedUser:      'untrusted',
     });
 
+    const hadDirectApiTurn = Object.prototype.hasOwnProperty.call(state.metadata, 'directApiTurn');
+    const previousDirectApiTurn = state.metadata.directApiTurn;
+
     try {
       state.metadata.wsChannel = agentId;
+      state.metadata.directApiTurn = true;
       (state.metadata as any).desktopChatVisible = false;
 
       // Append new user messages
@@ -997,6 +1001,8 @@ export class ChatCompletionsServer {
       console.error('[ChatCompletionsAPI] Error processing user input:', err);
       return `Error: ${ err.message || String(err) }`;
     } finally {
+      if (hadDirectApiTurn) state.metadata.directApiTurn = previousDirectApiTurn;
+      else delete state.metadata.directApiTurn;
       // Park the graph so it won't re-enter on its own
       state.metadata.waitingForUser = true;
       state.metadata.cycleComplete = true;
@@ -1777,6 +1783,22 @@ export class ChatCompletionsServer {
         let executionContext = bearerContext && sessionContext
           ? { ...bearerContext, credential_scope: narrowCredentialScope(sessionContext.credential_scope, bearerContext.credential_scope) }
           : bearerContext ?? sessionContext;
+
+        const workflowRunnerCredential = req.header('X-Sulla-Workflow-Runner-Credential');
+        const workflowExecutionId = executionContext?.workflow_execution_id;
+        const isWorkflowCapability = executionContext?.iss === 'sulla-workflow-manager';
+        const isWorkflowRunCapability = isWorkflowCapability && typeof workflowExecutionId === 'string' &&
+          executionContext.agent_id === `workflow:${ workflowExecutionId }` &&
+          req.header('X-Sulla-Workflow-Execution') === workflowExecutionId;
+        const isWorkflowExec = isWorkflowCapability && canonicalCategory === 'meta' && toolName === 'exec';
+        const isWorkflowVmExec = isWorkflowRunCapability && isWorkflowExec && params.target === 'vm';
+        if (workflowRunnerCredential !== undefined || isWorkflowExec) {
+          const bindWorkflowRunnerCredential = (tool as { bindWorkflowRunnerCredential?: (credential: string) => void }).bindWorkflowRunnerCredential;
+          if (!isWorkflowVmExec || !/^[A-Za-z0-9_-]{43}$/.test(workflowRunnerCredential ?? '') || typeof bindWorkflowRunnerCredential !== 'function') {
+            return res.status(403).json({ success: false, error: 'Workflow runner credential is not valid for this VM exec call' });
+          }
+          bindWorkflowRunnerCredential.call(tool, workflowRunnerCredential!);
+        }
 
         // GitHub sessions must retain a verified execution identity; never
         // substitute request-controlled arguments or a generic Desktop caller.

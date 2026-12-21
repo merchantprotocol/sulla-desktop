@@ -9,7 +9,6 @@ import { getProviderExecutionTransport } from './ProviderExecutionTransport';
 import {
   ANTIGRAVITY_COMMAND,
   ANTIGRAVITY_CONTAINER_BIN,
-  ANTIGRAVITY_CONTAINER_GEMINI_DIR,
   ANTIGRAVITY_MODEL,
   isDesktopAntigravityThread,
   withAntigravityProfile,
@@ -25,12 +24,7 @@ import type { ChatMessage, StreamCallbacks } from './BaseLanguageModel';
 
 function antigravityArgs({ existingSession, model, effort, mcpSession, containerRuntime, allowNativeContainerTools }: CliAgentRunContext): string[] {
   if (containerRuntime) {
-    const args = [
-      'acp',
-      '--gemini-dir', ANTIGRAVITY_CONTAINER_GEMINI_DIR,
-      '--cloud_code_endpoint', containerRuntime.bridgeBaseUrl,
-      '--disable-telemetry',
-    ];
+    const args = ['acp'];
     if (allowNativeContainerTools === false) args.push('--include-default-customizations=false');
     return args;
   }
@@ -117,7 +111,7 @@ export class AntigravityService extends CliAgentService {
     if (metadata?.mcpOnlyTools === true && !isContainer) {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
     }
-    const authorized = Boolean(metadata?.threadId) && (
+    const authorized = Boolean(metadata?.threadId) && !metadata?.directApiTurn && (
       isContainer
         ? agentContainerRuntimeRegistry.ownsCurrentContainer(metadata.threadId, agentContainerOwnerStamp.ownerOf(metadata))
         : isDesktopAntigravityThread(metadata) && agentContainerRuntimeRegistry.ownsCurrentDesktopChat(metadata.threadId)
@@ -133,15 +127,18 @@ export class AntigravityService extends CliAgentService {
       this.quotaGate.logRefusal(quota.decision, source, line => console.warn(line));
       throw this.quotaGate.refusal(quota.decision);
     }
-    // Container runs execute `agy acp` inside the isolated agent container using
-    // an opaque bridge capability; the real Google OAuth token stays on the host/VM.
+    // Container runs execute unmodified `agy acp` inside the isolated agent container,
+    // talking directly to Google with native OAuth refresh (no bridge or endpoint override).
     try {
       const result = await withAntigravityProfile(async() => {
         const baseKey = await antigravityConversationKey(metadata.threadId);
         const conversationId = isContainer
           ? `container:${ baseKey }`
           : baseKey;
-        return super.chatStream(messages, callbacks, { ...options, conversationId });
+        const effectiveMessages = isContainer
+          ? this.withContainerOrchestrationNotice(messages)
+          : messages;
+        return super.chatStream(effectiveMessages, callbacks, { ...options, conversationId });
       });
       this.quotaGate.recordSuccess('antigravity', quota.accountKey);
       return result;
@@ -149,6 +146,22 @@ export class AntigravityService extends CliAgentService {
       this.quotaGate.recordFailure('antigravity', quota.accountKey, error);
       throw error;
     }
+  }
+
+  /**
+   * agy 1.5.x executes built-in `invoke_subagent` without an ACP permission prompt.
+   * Reinforce in container runs that delegation, questions, and scheduling must use
+   * Sulla's durable `sulla-native` MCP / `sulla` CLI tools instead of built-in agy tools.
+   */
+  private withContainerOrchestrationNotice(messages: ChatMessage[]): ChatMessage[] {
+    const notice = 'Never invoke built-in Antigravity orchestration tools (invoke_subagent, define_subagent, manage_subagents, send_message, swarm, schedule, ask_question); always use Sulla\'s `sulla-native` MCP tools or `sulla` CLI (`spawn_agent`, `ask_user_question`, `report_progress`, `return_result`) so Sulla tracks the work.';
+    const idx = messages.findIndex(message => message.role === 'system' && typeof message.content === 'string');
+    if (idx < 0) return [{ role: 'system', content: notice }, ...messages];
+    const current = messages[idx];
+    if (typeof current.content === 'string' && current.content.includes('Never invoke built-in Antigravity orchestration tools')) {
+      return messages;
+    }
+    return messages.map((message, i) => i === idx ? { ...message, content: `${ message.content }\n\n${ notice }` } : message);
   }
 }
 
