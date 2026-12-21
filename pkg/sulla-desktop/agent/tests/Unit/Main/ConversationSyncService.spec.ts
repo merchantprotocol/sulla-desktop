@@ -37,7 +37,7 @@ const mocks = vi.hoisted(() => ({
   })),
   getDesktopDeviceId: vi.fn(async () => 'desktop-device-1'),
   historyGetRecent:   vi.fn(async () => [] as Array<{ id: string; title?: string }>),
-  messagesList:       vi.fn(async () => [] as ConversationMessageRecord[]),
+  messagesList:       vi.fn(async (_convId?: string) => [] as ConversationMessageRecord[]),
   messagesAppend:     vi.fn(async () => {}),
   messagesAppendMany: vi.fn(async () => {}),
   queryOne:           vi.fn(async () => null),
@@ -480,8 +480,8 @@ describe('ConversationSyncServiceImpl aggregated skip logging', () => {
     service!.wrapKey('conv-2', testPublicJwk);
     const warn = vi.mocked(Logging.background.warn);
 
-    mocks.messagesList.mockImplementation(async (convId: string) => [
-      makeMessage({ id: `ws_streaming_%5B${ convId }%5D`, seq: '2', conversation_id: convId }),
+    mocks.messagesList.mockImplementation(async (convId?: string) => [
+      makeMessage({ id: `ws_streaming_%5B${ convId ?? '' }%5D`, seq: '2', conversation_id: convId ?? '' }),
     ]);
 
     mockLinks([

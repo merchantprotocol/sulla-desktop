@@ -319,7 +319,7 @@ describe('TwilioClient multi-account routing, sender defaults, and confirm safet
   // Catches: TwilioClient.getConfig() exposing removed voice_allowed_callers or dropping default_from_number/voice_forward_to for accounts with legacy Vault properties
   it('ignores legacy Vault voice_allowed_callers in getConfig() while preserving default_from_number and valid voice_forward_to', async () => {
     const f = createClientFixture({
-      metadata: () => ({
+      metadata: (): any => ({
         integrationId: 'twilio',
         activeAccountId: 'configured',
         accounts: [
