@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import yaml from 'yaml';
 
 const f = vi.hoisted(() => ({
   db: undefined as any,
@@ -22,6 +23,8 @@ const f = vi.hoisted(() => ({
   scanLockHeld: false,
   fileSequence: 10,
   failNextPublish: false,
+  failIngestPath: undefined as string | undefined,
+  failPublishPath: undefined as string | undefined,
   blockListing: false,
   listingStarted: undefined as undefined | (() => void),
   releaseListing: undefined as undefined | (() => void),
@@ -203,6 +206,30 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
   if (endpoint.startsWith('/v1/local/system-areas/ingest?')) {
     const url = new URL(endpoint, 'http://files.local');
     const path = url.searchParams.get('path') ?? '';
+    const existing = rows.find(row => row.path === path && !row.deleted_at);
+    const headers = init.headers as Record<string, string> | undefined;
+    const baseVersionId = headers?.['x-sulla-files-base-version'];
+
+    if (existing) {
+      if (!baseVersionId || baseVersionId !== existing.current_version_id) {
+        return Response.json({ error: 'An existing Files document requires baseVersionId from the version being edited' }, { status: 428 });
+      }
+      if (f.failIngestPath && path.endsWith(f.failIngestPath)) {
+        f.failIngestPath = undefined;
+        return Response.json({ error: 'synthetic ingest failure' }, { status: 503 });
+      }
+      if (f.failNextPublish) {
+        f.failNextPublish = false;
+        return Response.json({ error: 'synthetic ingest failure' }, { status: 503 });
+      }
+      const versionId = nextUuid();
+      const body = Buffer.from(new Uint8Array(init.body as ArrayBuffer)).toString('utf8');
+
+      existing.current_version_id = versionId;
+      // Preserve existing.published_version_id to match real sulla-files semantics.
+      contents.set(`${ existing.id }:${ versionId }`, body);
+      return Response.json({ id: existing.id, current_version_id: versionId });
+    }
     const id = nextUuid();
     const versionId = nextUuid();
     const body = Buffer.from(new Uint8Array(init.body as ArrayBuffer)).toString('utf8');
@@ -212,12 +239,16 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
   }
   const publication = /^\/v1\/files\/([^/]+)\/versions\/([^/]+)\/publish$/.exec(endpoint);
   if (publication) {
+    const [, fileId, versionId] = publication;
+    const file = rows.find(row => row.id === fileId);
+    if (f.failPublishPath && file?.path.endsWith(f.failPublishPath)) {
+      f.failPublishPath = undefined;
+      return new Response(JSON.stringify({ error: 'synthetic Files publish failure' }), { status: 503 });
+    }
     if (f.failNextPublish) {
       f.failNextPublish = false;
       return new Response(JSON.stringify({ error: 'synthetic Files publish failure' }), { status: 503 });
     }
-    const [, fileId, versionId] = publication;
-    const file = rows.find(row => row.id === fileId);
     if (!file || file.current_version_id !== versionId) return new Response('', { status: 404 });
     file.published_version_id = versionId;
     return Response.json({ ok: true });
@@ -227,6 +258,24 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
   if (endpoint === '/v1/local/system-areas/audit') return Response.json({ ok: true });
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
 }
+
+const sha256Hex = (content: string) => createHash('sha256').update(Buffer.from(content)).digest('hex');
+const hashFiles = (entries: Record<string, string>) => {
+  const h = createHash('sha256');
+
+  for (const [name, content] of Object.entries(entries).sort(([a], [b]) => a.localeCompare(b))) {
+    h.update(name).update('\0').update(Buffer.from(content)).update('\0');
+  }
+  return h.digest('hex');
+};
+const resetMarker = (prior: string, target: string, filesMap: Record<string, string>) => {
+  const sorted: Record<string, string> = {};
+
+  for (const name of Object.keys(filesMap).sort((a, b) => a.localeCompare(b))) {
+    sorted[name] = sha256Hex(filesMap[name]);
+  }
+  return JSON.stringify({ v: 1, prior, target, files: sorted });
+};
 
 const ROOT_PATH = `Use Cases/agents/${ SLUG }/agent.yaml`;
 const JSON_ROOT_PATH = `Use Cases/agents/${ SLUG }/agent.json`;
@@ -263,6 +312,7 @@ beforeEach(async() => {
   vi.mocked(Logging.background.info).mockClear();
   f.owned.clear(); f.routes = []; f.removed = []; f.memory = []; f.exportReads = 0; f.removalReads = 0; f.beforeTransaction = undefined;
   f.listingFailure = false; f.partialListing = false; f.scanLockHeld = false; f.fileSequence = 10; f.failNextPublish = false;
+  f.failIngestPath = undefined; f.failPublishPath = undefined;
   f.blockListing = false; f.listingStarted = undefined; f.releaseListing = undefined;
 });
 
@@ -744,6 +794,281 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     expect(await agent()).toMatchObject({ enabled: true, use_case_file_id: FILE, use_case_version_id: V1 });
     expect(f.removalReads).toBe(1);
     expect(f.memory).toEqual(['list', 'skills-invalidate']);
+  });
+
+  it('recovers an unedited partial export whose DB row changed, while failing closed on a user-edited partial export', async() => {
+    const oldRoutineYaml = 'name: Old flow\nversion: 1.0.0\nnodes: []\nedges: []\n';
+    const newDefinition = { name: 'Updated flow', description: 'Updated', version: '2.0.0', nodes: [], edges: [] };
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('changed-partial','Updated flow','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(newDefinition)]);
+    publish(FILE, 'Use Cases/workflows/changed-partial/routine.yaml', V1, oldRoutineYaml);
+    const oldHash = hashFiles({ 'routine.yaml': oldRoutineYaml });
+
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/changed-partial',$1)`, [oldHash]);
+
+    // First attempt fails transiently while publishing the new sibling file: ledger hash stays oldHash because no existing file was rewritten yet.
+    const dbDef = (await f.db.query(`SELECT definition FROM workflows WHERE id='changed-partial'`)).rows[0].definition;
+    const newHash = hashFiles({ 'routine.yaml': yaml.stringify(dbDef), 'support.txt': 'legacy support' });
+    f.failNextPublish = true;
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/changed-partial:');
+    expect((await f.db.query(`SELECT artifact_hash,completed_at FROM use_case_files_export_ledger WHERE package_key='workflows/changed-partial'`)).rows[0])
+      .toEqual({ artifact_hash: oldHash, completed_at: null });
+
+    await new SullaUseCaseFiles(files).scan();
+
+    const completed = (await f.db.query(`SELECT artifact_hash,completed_at,anchor_file_id,anchor_version_id FROM use_case_files_export_ledger WHERE package_key='workflows/changed-partial'`)).rows[0];
+
+    expect(completed.artifact_hash).toBe(newHash);
+    expect(completed.completed_at).not.toBeNull();
+    expect(completed.anchor_file_id).toBe(FILE);
+    const updatedWf = (await f.db.query(`SELECT use_case_file_id,use_case_version_id FROM workflows WHERE id='changed-partial'`)).rows[0];
+
+    expect(updatedWf.use_case_file_id).toBe(FILE);
+    expect(updatedWf.use_case_version_id).toBe(completed.anchor_version_id);
+    expect((await f.db.query('SELECT initial_export_completed_at FROM use_case_files_state')).rows[0].initial_export_completed_at).not.toBeNull();
+
+    // Now test a user-edited partial export (Files content does NOT match ledger hash): must fail closed.
+    await f.db.query(`UPDATE use_case_files_state SET initial_export_completed_at=NULL`);
+    const otherDef = { name: 'Edited flow', description: 'Updated', version: '2.0.0', nodes: [], edges: [] };
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('edited-partial','Edited flow','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(otherDef)]);
+    publish(OTHER, 'Use Cases/workflows/edited-partial/routine.yaml', OTHER_V, 'name: User edited\nversion: 9.9.9\nnodes: []\nedges: []\n');
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/edited-partial',$1)`, [hashFiles({ 'routine.yaml': oldRoutineYaml })]);
+
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/edited-partial:');
+  });
+
+  it('anchors an ineligible archived workflow partial export when Files is unedited and never resurrects it', async() => {
+    const yamlBody = 'name: Dreamer\nversion: 1.0.0\nnodes: []\nedges: []\n';
+
+    await f.db.query(`INSERT INTO workflows(id,name,version,status,definition,enabled,source_kind)
+      VALUES ('core-routine-dreamer','Dreamer','1.0.0','archive','{"nodes":[],"edges":[]}',FALSE,'user')`);
+    publish(FILE, 'Use Cases/workflows/core-routine-dreamer/routine.yaml', V1, yamlBody);
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/core-routine-dreamer',$1)`, [hashFiles({ 'routine.yaml': yamlBody })]);
+
+    await new SullaUseCaseFiles(files).scan();
+
+    const ledgerRow = (await f.db.query(`SELECT completed_at,anchor_file_id,anchor_version_id FROM use_case_files_export_ledger WHERE package_key='workflows/core-routine-dreamer'`)).rows[0];
+
+    expect(ledgerRow.completed_at).not.toBeNull();
+    expect(ledgerRow.anchor_file_id).toBe(FILE);
+    expect(ledgerRow.anchor_version_id).toBe(V1);
+
+    // Subsequent scan sees completed ledger anchor and does NOT resurrect the archived workflow.
+    await new SullaUseCaseFiles(files).scan();
+    const wf = (await f.db.query(`SELECT status,enabled FROM workflows WHERE id='core-routine-dreamer'`)).rows[0];
+
+    expect(wf).toEqual({ status: 'archive', enabled: false });
+  });
+
+  it('fails closed on an ineligible partial export whose Files copy was edited by a user', async() => {
+    await f.db.query(`INSERT INTO workflows(id,name,version,status,definition,enabled,source_kind)
+      VALUES ('archived-edited','Archived Edited','1.0.0','archive','{"nodes":[],"edges":[]}',FALSE,'user')`);
+    publish(FILE, 'Use Cases/workflows/archived-edited/routine.yaml', V1, 'name: Human edited\nversion: 2.0.0\nnodes: []\nedges: []\n');
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/archived-edited',$1)`, [hashFiles({ 'routine.yaml': 'name: Original export\nversion: 1.0.0\nnodes: []\nedges: []\n' })]);
+
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/archived-edited: the database row for its partial export is no longer eligible');
+  });
+
+  // risk: data-integrity — an interrupted publish after ingest during a reset must finish publishing on retry without mistaking our own draft for a user edit.
+  it('resumes a publish-after-ingest failure during an authorized partial-export reset', async() => {
+    const oldRoutineYaml = 'name: Old flow\nversion: 1.0.0\nnodes: []\nedges: []\n';
+    const newDefinition = { name: 'Updated flow', description: 'Updated', version: '2.0.0', nodes: [], edges: [] };
+    const oldHash = hashFiles({ 'routine.yaml': oldRoutineYaml });
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('publish-after-ingest','Updated flow','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(newDefinition)]);
+    const dbDef = (await f.db.query(`SELECT definition FROM workflows WHERE id='publish-after-ingest'`)).rows[0].definition;
+    const newHash = hashFiles({ 'routine.yaml': yaml.stringify(dbDef), 'support.txt': 'legacy support' });
+    publish(FILE, 'Use Cases/workflows/publish-after-ingest/routine.yaml', V1, oldRoutineYaml);
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/publish-after-ingest',$1)`, [oldHash]);
+
+    f.failPublishPath = 'workflows/publish-after-ingest/routine.yaml';
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/publish-after-ingest:');
+    const routineRow = rows.find(row => row.path.endsWith('/routine.yaml'))!;
+    const expectedMarker = resetMarker(oldHash, newHash, { 'routine.yaml': oldRoutineYaml });
+
+    expect(routineRow.published_version_id).toBe(V1);
+    expect(routineRow.current_version_id).not.toBe(V1);
+    expect((await f.db.query(`SELECT artifact_hash,completed_at FROM use_case_files_export_ledger WHERE package_key='workflows/publish-after-ingest'`)).rows[0])
+      .toEqual({ artifact_hash: expectedMarker, completed_at: null });
+
+    await new SullaUseCaseFiles(files).scan();
+
+    expect(routineRow.published_version_id).toBe(routineRow.current_version_id);
+    const completed = (await f.db.query(`SELECT artifact_hash,completed_at,anchor_file_id,anchor_version_id FROM use_case_files_export_ledger WHERE package_key='workflows/publish-after-ingest'`)).rows[0];
+
+    expect(completed).toMatchObject({ artifact_hash: newHash, anchor_file_id: FILE, anchor_version_id: routineRow.current_version_id });
+    expect(completed.completed_at).not.toBeNull();
+  });
+
+  // risk: data-integrity — a pre-existing draft over a published version must fail closed even if its bytes happen to match desired.
+  it.each([
+    ['different bytes', 'name: User draft\nversion: 9.9.9\nnodes: []\nedges: []\n'],
+    ['bytes matching desired', null],
+  ])('fails closed on a pre-existing user draft with %s before a reset begins', async(_label, draftBody) => {
+    const oldRoutineYaml = 'name: Old flow\nversion: 1.0.0\nnodes: []\nedges: []\n';
+    const newDefinition = { name: 'Updated flow', description: 'Updated', version: '2.0.0', nodes: [], edges: [] };
+    const oldHash = hashFiles({ 'routine.yaml': oldRoutineYaml });
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('preexisting-draft','Updated flow','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(newDefinition)]);
+    const dbDef = (await f.db.query(`SELECT definition FROM workflows WHERE id='preexisting-draft'`)).rows[0].definition;
+    publish(FILE, 'Use Cases/workflows/preexisting-draft/routine.yaml', V1, oldRoutineYaml);
+    addNewerDraft(FILE, 'Use Cases/workflows/preexisting-draft/routine.yaml', V2, draftBody ?? yaml.stringify(dbDef));
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/preexisting-draft',$1)`, [oldHash]);
+
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/preexisting-draft:');
+    expect(rows.find(row => row.path.endsWith('/routine.yaml'))).toMatchObject({ current_version_id: V2, published_version_id: V1 });
+    expect((await f.db.query(`SELECT artifact_hash,completed_at FROM use_case_files_export_ledger WHERE package_key='workflows/preexisting-draft'`)).rows[0])
+      .toEqual({ artifact_hash: oldHash, completed_at: null });
+  });
+
+  // risk: data-integrity — a multi-file partial export reset interrupted after file #1 must resume cleanly on retry.
+  it('resumes a multi-file partial-export reset interrupted after the first existing file is rewritten', async() => {
+    const oldRoutineYaml = 'name: Old multi\nversion: 1.0.0\nnodes: []\nedges: []\n';
+    const oldSupport = 'old support';
+    const newDefinition = { name: 'New multi', description: 'Updated', version: '2.0.0', nodes: [], edges: [] };
+    const oldHash = hashFiles({ 'routine.yaml': oldRoutineYaml, 'support.txt': oldSupport });
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('multi-reset','New multi','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(newDefinition)]);
+    const dbDef = (await f.db.query(`SELECT definition FROM workflows WHERE id='multi-reset'`)).rows[0].definition;
+    const newYaml = yaml.stringify(dbDef);
+    const newHash = hashFiles({ 'routine.yaml': newYaml, 'support.txt': 'legacy support' });
+    publish(FILE, 'Use Cases/workflows/multi-reset/routine.yaml', V1, oldRoutineYaml);
+    publish(OTHER, 'Use Cases/workflows/multi-reset/support.txt', OTHER_V, oldSupport);
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/multi-reset',$1)`, [oldHash]);
+
+    f.failIngestPath = 'workflows/multi-reset/routine.yaml';
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/multi-reset:');
+    const supportAfterFail = rows.find(row => row.path.endsWith('/support.txt'))!;
+    const routineAfterFail = rows.find(row => row.path.endsWith('/routine.yaml'))!;
+    const expectedMarker = resetMarker(oldHash, newHash, { 'routine.yaml': oldRoutineYaml, 'support.txt': oldSupport });
+
+    expect(contents.get(`${ supportAfterFail.id }:${ supportAfterFail.current_version_id }`)).toBe('legacy support');
+    expect(contents.get(`${ routineAfterFail.id }:${ routineAfterFail.current_version_id }`)).toBe(oldRoutineYaml);
+    expect((await f.db.query(`SELECT artifact_hash,completed_at FROM use_case_files_export_ledger WHERE package_key='workflows/multi-reset'`)).rows[0])
+      .toEqual({ artifact_hash: expectedMarker, completed_at: null });
+
+    await new SullaUseCaseFiles(files).scan();
+
+    const completed = (await f.db.query(`SELECT artifact_hash,completed_at,anchor_file_id,anchor_version_id FROM use_case_files_export_ledger WHERE package_key='workflows/multi-reset'`)).rows[0];
+
+    expect(completed.artifact_hash).toBe(newHash);
+    expect(completed.completed_at).not.toBeNull();
+    expect(completed.anchor_file_id).toBe(FILE);
+    expect(supportAfterFail.published_version_id).toBe(supportAfterFail.current_version_id);
+    expect(routineAfterFail.published_version_id).toBe(routineAfterFail.current_version_id);
+    expect(contents.get(`${ routineAfterFail.id }:${ routineAfterFail.current_version_id }`)).toBe(newYaml);
+  });
+
+  // risk: data-integrity — a published user edit on an un-rewritten sibling mid-reset must fail closed and preserve that edit.
+  it('fails closed when a user edits and publishes an un-rewritten sibling file mid-reset', async() => {
+    const oldRoutineYaml = 'name: Old multi\nversion: 1.0.0\nnodes: []\nedges: []\n';
+    const oldSupport = 'old support';
+    const userEditedYaml = 'name: User published edit\nversion: 9.9.9\nnodes: []\nedges: []\n';
+    const newDefinition = { name: 'New multi', description: 'Updated', version: '2.0.0', nodes: [], edges: [] };
+    const oldHash = hashFiles({ 'routine.yaml': oldRoutineYaml, 'support.txt': oldSupport });
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('multi-reset-user-edit','New multi','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(newDefinition)]);
+    const dbDef = (await f.db.query(`SELECT definition FROM workflows WHERE id='multi-reset-user-edit'`)).rows[0].definition;
+    const newHash = hashFiles({ 'routine.yaml': yaml.stringify(dbDef), 'support.txt': 'legacy support' });
+    publish(FILE, 'Use Cases/workflows/multi-reset-user-edit/routine.yaml', V1, oldRoutineYaml);
+    publish(OTHER, 'Use Cases/workflows/multi-reset-user-edit/support.txt', OTHER_V, oldSupport);
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/multi-reset-user-edit',$1)`, [oldHash]);
+
+    f.failIngestPath = 'workflows/multi-reset-user-edit/routine.yaml';
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/multi-reset-user-edit:');
+    const expectedMarker = resetMarker(oldHash, newHash, { 'routine.yaml': oldRoutineYaml, 'support.txt': oldSupport });
+
+    // User edits and publishes routine.yaml before the retry scan runs.
+    publish(FILE, 'Use Cases/workflows/multi-reset-user-edit/routine.yaml', V2, userEditedYaml);
+
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('the database package changed after its partial Files export began');
+    const routineRow = rows.find(row => row.path.endsWith('/routine.yaml'))!;
+
+    expect(routineRow).toMatchObject({ current_version_id: V2, published_version_id: V2 });
+    expect(contents.get(`${ routineRow.id }:${ routineRow.current_version_id }`)).toBe(userEditedYaml);
+    expect((await f.db.query(`SELECT artifact_hash,completed_at FROM use_case_files_export_ledger WHERE package_key='workflows/multi-reset-user-edit'`)).rows[0])
+      .toEqual({ artifact_hash: expectedMarker, completed_at: null });
+  });
+
+  // risk: data-integrity — a user draft with different bytes on an un-rewritten sibling mid-reset must fail closed and preserve that draft.
+  it('fails closed when a user creates a differing draft on an un-rewritten sibling file mid-reset', async() => {
+    const oldRoutineYaml = 'name: Old multi\nversion: 1.0.0\nnodes: []\nedges: []\n';
+    const oldSupport = 'old support';
+    const userDraftYaml = 'name: User draft mid-reset\nversion: 8.8.8\nnodes: []\nedges: []\n';
+    const newDefinition = { name: 'New multi', description: 'Updated', version: '2.0.0', nodes: [], edges: [] };
+    const oldHash = hashFiles({ 'routine.yaml': oldRoutineYaml, 'support.txt': oldSupport });
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('multi-reset-user-draft','New multi','Updated','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(newDefinition)]);
+    const dbDef = (await f.db.query(`SELECT definition FROM workflows WHERE id='multi-reset-user-draft'`)).rows[0].definition;
+    const newHash = hashFiles({ 'routine.yaml': yaml.stringify(dbDef), 'support.txt': 'legacy support' });
+    publish(FILE, 'Use Cases/workflows/multi-reset-user-draft/routine.yaml', V1, oldRoutineYaml);
+    publish(OTHER, 'Use Cases/workflows/multi-reset-user-draft/support.txt', OTHER_V, oldSupport);
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/multi-reset-user-draft',$1)`, [oldHash]);
+
+    f.failIngestPath = 'workflows/multi-reset-user-draft/routine.yaml';
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/multi-reset-user-draft:');
+    const expectedMarker = resetMarker(oldHash, newHash, { 'routine.yaml': oldRoutineYaml, 'support.txt': oldSupport });
+
+    addNewerDraft(FILE, 'Use Cases/workflows/multi-reset-user-draft/routine.yaml', V2, userDraftYaml);
+
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('the database package changed after its partial Files export began');
+    const routineRow = rows.find(row => row.path.endsWith('/routine.yaml'))!;
+
+    expect(routineRow).toMatchObject({ current_version_id: V2, published_version_id: V1 });
+    expect(contents.get(`${ routineRow.id }:${ routineRow.current_version_id }`)).toBe(userDraftYaml);
+    expect((await f.db.query(`SELECT artifact_hash,completed_at FROM use_case_files_export_ledger WHERE package_key='workflows/multi-reset-user-draft'`)).rows[0])
+      .toEqual({ artifact_hash: expectedMarker, completed_at: null });
+  });
+
+  // risk: data-integrity — if the DB changes again to a third version mid-reset, the scanner must fail closed instead of overwriting.
+  it('fails closed when the database changes to a third hash after a multi-file reset started', async() => {
+    const oldRoutineYaml = 'name: Old multi\nversion: 1.0.0\nnodes: []\nedges: []\n';
+    const oldSupport = 'old support';
+    const secondDefinition = { name: 'Second multi', description: 'Second', version: '2.0.0', nodes: [], edges: [] };
+    const thirdDefinition = { name: 'Third multi', description: 'Third', version: '3.0.0', nodes: [], edges: [] };
+    const oldHash = hashFiles({ 'routine.yaml': oldRoutineYaml, 'support.txt': oldSupport });
+
+    await f.db.query(`INSERT INTO workflows(id,name,description,version,status,definition,enabled,source_kind)
+      VALUES ('multi-reset-drift','Second multi','Second','2.0.0','production',$1,TRUE,'user')`, [JSON.stringify(secondDefinition)]);
+    const dbDef = (await f.db.query(`SELECT definition FROM workflows WHERE id='multi-reset-drift'`)).rows[0].definition;
+    const secondHash = hashFiles({ 'routine.yaml': yaml.stringify(dbDef), 'support.txt': 'legacy support' });
+    publish(FILE, 'Use Cases/workflows/multi-reset-drift/routine.yaml', V1, oldRoutineYaml);
+    publish(OTHER, 'Use Cases/workflows/multi-reset-drift/support.txt', OTHER_V, oldSupport);
+    await f.db.query(`INSERT INTO use_case_files_export_ledger(package_key,artifact_hash)
+      VALUES ('workflows/multi-reset-drift',$1)`, [oldHash]);
+
+    f.failIngestPath = 'workflows/multi-reset-drift/routine.yaml';
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('workflows/multi-reset-drift:');
+    const expectedMarker = resetMarker(oldHash, secondHash, { 'routine.yaml': oldRoutineYaml, 'support.txt': oldSupport });
+
+    expect((await f.db.query(`SELECT artifact_hash,completed_at FROM use_case_files_export_ledger WHERE package_key='workflows/multi-reset-drift'`)).rows[0])
+      .toEqual({ artifact_hash: expectedMarker, completed_at: null });
+
+    await f.db.query(`UPDATE workflows SET name='Third multi',version='3.0.0',definition=$1 WHERE id='multi-reset-drift'`, [JSON.stringify(thirdDefinition)]);
+
+    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('the database package changed after its partial Files export began');
+    const routineRow = rows.find(row => row.path.endsWith('/routine.yaml'))!;
+
+    expect(contents.get(`${ routineRow.id }:${ routineRow.current_version_id }`)).toBe(oldRoutineYaml);
+    expect((await f.db.query(`SELECT artifact_hash,completed_at FROM use_case_files_export_ledger WHERE package_key='workflows/multi-reset-drift'`)).rows[0])
+      .toEqual({ artifact_hash: expectedMarker, completed_at: null });
   });
 
   // Story: Jonathon's paused Files-published workflow stays paused across rescans of the same published version and populates desktop owner metadata

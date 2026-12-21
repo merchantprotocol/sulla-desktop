@@ -113,8 +113,8 @@ export class SullaUseCaseFiles {
     private readonly workflowProjection = new PublishedWorkflowProjectionRepository(postgresClient)) {
     this.migration = new UseCaseFilesMigrationService(this.useCaseFilesState, this.migrationRepository, {
       readVersion: (row, versionId) => this.content(row, versionId),
-      ingestAndPublish: (collectionId, path, body) => this.ingestPublished(collectionId, path, body),
-      ingestDraft: async(collectionId, path, body) => { await this.ingestDraft(collectionId, path, body) },
+      ingestAndPublish: (collectionId, path, body, baseVersionId) => this.ingestPublished(collectionId, path, body, baseVersionId),
+      ingestDraft: async(collectionId, path, body, baseVersionId) => { await this.ingestDraft(collectionId, path, body, baseVersionId) },
       publishVersion: (fileId, versionId) => this.publishVersion(fileId, versionId),
     });
   }
@@ -209,19 +209,24 @@ export class SullaUseCaseFiles {
     console.info(`[UseCases] ${ outcome } ${ key }: ${ reason }${ anchor ? ` (file ${ anchor.id }, version ${ versionId ?? 'unpublished' })` : '' }`);
   }
 
-  private async ingestPublished(collectionId:string, path:string, body:Buffer):Promise<FilesRow> {
-    const row = await this.ingestDraft(collectionId, path, body);
+  private async ingestPublished(collectionId:string, path:string, body:Buffer, baseVersionId?:string):Promise<FilesRow> {
+    const row = await this.ingestDraft(collectionId, path, body, baseVersionId);
     await this.publishVersion(row.id, row.current_version_id);
     return { ...row, path, published_version_id:row.current_version_id };
   }
 
   /** Mirror bytes as the file's new current version; its published version is unchanged. */
-  private async ingestDraft(collectionId:string, path:string, body:Buffer):Promise<{ id:string; current_version_id:string }> {
+  private async ingestDraft(collectionId:string, path:string, body:Buffer, baseVersionId?:string):Promise<{ id:string; current_version_id:string }> {
     const hash = crypto.createHash('sha256').update(body).digest('hex');
     const query = new URLSearchParams({ collectionId, path });
     const payload = new ArrayBuffer(body.byteLength); new Uint8Array(payload).set(body);
     const endpoint = '/v1/local/system-areas/ingest?' + query;
-    const ingested = await this.requestFiles(endpoint, { method:'PUT', headers:{ 'content-type':'application/octet-stream', 'x-sulla-source-hash':hash }, body:payload });
+    const headers:Record<string, string> = {
+      'content-type': 'application/octet-stream',
+      'x-sulla-source-hash': hash,
+      ...(baseVersionId ? { 'x-sulla-files-base-version': baseVersionId } : {}),
+    };
+    const ingested = await this.requestFiles(endpoint, { method:'PUT', headers, body:payload });
     if (!ingested.ok) throw new Error('Files request ' + endpoint + ' failed (' + ingested.status + ')');
     return await ingested.json() as { id:string; current_version_id:string };
   }
