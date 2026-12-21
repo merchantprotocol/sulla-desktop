@@ -1788,7 +1788,7 @@ export class ChatCompletionsServer {
         const workflowExecutionId = executionContext?.workflow_execution_id;
         const isWorkflowCapability = executionContext?.iss === 'sulla-workflow-manager';
         const isWorkflowRunCapability = isWorkflowCapability && typeof workflowExecutionId === 'string' &&
-          executionContext.agent_id === `workflow:${ workflowExecutionId }` &&
+          executionContext?.agent_id === `workflow:${ workflowExecutionId }` &&
           req.header('X-Sulla-Workflow-Execution') === workflowExecutionId;
         const isWorkflowExec = isWorkflowCapability && canonicalCategory === 'meta' && toolName === 'exec';
         const isWorkflowVmExec = isWorkflowRunCapability && isWorkflowExec && params.target === 'vm';
