@@ -230,9 +230,6 @@ export class ToolCallSearchRepository {
   /** Most Claude calls paired with their results in one statement. */
   private static readonly MAX_PAIRED_CALLS = 500;
 
-  /** Most recent task threads inspected for legacy/null-agent transcript rows on an agent-scoped scan. */
-  private static readonly AGENT_TASK_THREAD_CAP = 200;
-
   /** Lower-cased shell tool names whose command text can invoke `sulla <tool>`. */
   private static readonly SHELL_TOOL_NAMES: readonly string[] = [
     'bash',
@@ -1030,23 +1027,13 @@ export class ToolCallSearchRepository {
     if (scope.agent) {
       const agent = p.add(scope.agent);
       const remaining = this.transcriptRemainingFilters(scope, p, 'agent');
-      const taskExclusions = this.taskThreadExclusions(scope, p);
-      return this.scopedTwoLegScan({
+      const taskExclusions = this.taskThreadExclusions(scope, p, 't');
+      return this.scopedAgentScan({
         columns,
         eventType,
-        leg1Where:      `agent_id = ${ agent }`,
-        leg2Disjoint:   `(agent_id IS NULL OR agent_id <> ${ agent })`,
-        taskThreadsSql: `
-          SELECT thread_id AS tid
-          FROM (
-            SELECT DISTINCT ON (thread_id) thread_id, job_id
-            FROM agent_job_tasks
-            WHERE agent_id = ${ agent } AND thread_id IS NOT NULL ${ taskExclusions }
-            ORDER BY thread_id, job_id DESC
-          ) t
-          ORDER BY job_id DESC
-          LIMIT ${ ToolCallSearchRepository.AGENT_TASK_THREAD_CAP }`,
+        agent,
         remaining,
+        taskExclusions,
         keyset,
         extraWhere,
         limitParam,
@@ -1063,7 +1050,7 @@ export class ToolCallSearchRepository {
   }
 
   /**
-   * Two-leg index-aligned scan for `jobId` or `agent` scope: Leg 1 reads rows
+   * Two-leg index-aligned scan for `jobId` scope: Leg 1 reads rows
    * stamped with the scope key; Leg 2 walks distinct task threads from
    * `agent_job_tasks` for strictly disjoint legacy/untagged rows bounded by
    * Leg 1's oldest `(at, id)` when Leg 1 filled the chunk, so older task
@@ -1124,11 +1111,79 @@ export class ToolCallSearchRepository {
       LIMIT ${ limitParam }::int`;
   }
 
-  /** Exclusion predicates applied to `agent_job_tasks` before deduplicating or capping task threads. */
-  private taskThreadExclusions(scope: ToolCallSearchScope, p: SqlParameterList): string {
+  /**
+   * Agent scan for stamped rows plus a legacy leg driven by the agent's task
+   * threads. Each task thread gets an index-backed, keyset-bounded transcript
+   * probe, so sparse or no-match agents never walk unrelated agents' global
+   * event-time rows. The task membership scan is ordered by the partial
+   * (agent_id, thread_id, job_id DESC) index; each per-thread probe is capped
+   * at the chunk size before candidates are merged in global event order.
+   */
+  private scopedAgentScan(params: {
+    columns:        string;
+    eventType:      TranscriptScanOptions['eventType'];
+    agent:          string;
+    remaining:      string;
+    taskExclusions: string;
+    keyset:         string;
+    extraWhere:     string;
+    limitParam:     string;
+  }): string {
+    const { columns, eventType, agent, remaining, taskExclusions, keyset, extraWhere, limitParam } = params;
+    return `
+      WITH leg1 AS MATERIALIZED (
+        SELECT ${ columns }
+        FROM agent_transcript_messages
+        WHERE agent_id = ${ agent } AND event_type = '${ eventType }' ${ remaining } ${ keyset } ${ extraWhere }
+        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+        LIMIT ${ limitParam }::int
+      ),
+      floor AS MATERIALIZED (
+        SELECT
+          COALESCE(b.at, '-infinity'::timestamptz) AS min_at,
+          COALESCE(b.id, '-9223372036854775808'::bigint) AS min_id
+        FROM (SELECT (SELECT count(*) FROM leg1) >= ${ limitParam }::int AS full) s
+        LEFT JOIN LATERAL (
+          SELECT at, id FROM leg1 WHERE s.full ORDER BY at ASC, id ASC LIMIT 1
+        ) b ON TRUE
+      )
+      SELECT *
+      FROM (
+        (SELECT * FROM leg1)
+        UNION ALL
+        (
+          SELECT legacy.*
+          FROM (
+            SELECT DISTINCT ON (t.thread_id) t.thread_id AS tid
+            FROM agent_job_tasks t
+            WHERE t.agent_id = ${ agent }
+              AND t.thread_id IS NOT NULL ${ taskExclusions }
+            ORDER BY t.thread_id, t.job_id DESC
+          ) task_threads
+          CROSS JOIN floor
+          CROSS JOIN LATERAL (
+            SELECT ${ columns }
+            FROM agent_transcript_messages
+            WHERE thread_id = task_threads.tid
+              AND event_type = '${ eventType }'
+              AND (agent_id IS NULL OR agent_id <> ${ agent })
+              AND (COALESCE(event_at, ingested_at), id) > (floor.min_at, floor.min_id)
+              ${ remaining } ${ keyset } ${ extraWhere }
+            ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+            LIMIT ${ limitParam }::int
+          ) legacy
+        )
+      ) u
+      ORDER BY u.at DESC, u.id DESC
+      LIMIT ${ limitParam }::int`;
+  }
+
+  /** Exclusion predicates applied to task mappings before legacy-thread membership is accepted. */
+  private taskThreadExclusions(scope: ToolCallSearchScope, p: SqlParameterList, alias = ''): string {
     const parts: string[] = [];
-    if (scope.excludeThreadIds?.length) parts.push(`NOT (thread_id = ANY(${ p.add([...scope.excludeThreadIds]) }::text[]))`);
-    if (scope.excludeJobIds?.length) parts.push(`NOT (job_id = ANY(${ p.add([...scope.excludeJobIds]) }::text[]))`);
+    const prefix = alias ? `${ alias }.` : '';
+    if (scope.excludeThreadIds?.length) parts.push(`NOT (${ prefix }thread_id = ANY(${ p.add([...scope.excludeThreadIds]) }::text[]))`);
+    if (scope.excludeJobIds?.length) parts.push(`NOT (${ prefix }job_id = ANY(${ p.add([...scope.excludeJobIds]) }::text[]))`);
     return parts.map(part => `AND ${ part }`).join(' ');
   }
 
