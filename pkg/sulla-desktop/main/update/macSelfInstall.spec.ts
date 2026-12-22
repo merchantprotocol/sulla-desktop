@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -233,7 +233,7 @@ describe('macOS installer shell helper', () => {
 
       expect(log).toContain('main process exited while child helper processes remained; continuing process-tree shutdown');
       expect(log).toContain(`sent SIGKILL to process ${ childPid }`);
-      expect(log).toContain('old application process tree exited after graceful shutdown/forced termination');
+      expect(log).toContain('old application process tree exited after forced termination');
     } finally {
       if (main.exitCode === null && main.signalCode === null) main.kill('SIGKILL');
       await mainExit;
@@ -270,5 +270,35 @@ describe('stale update stage cleanup', () => {
     await cleanStaleStages(appParent);
 
     expect(fs.readdirSync(appParent)).toEqual(['Sulla Desktop.app']);
+  });
+});
+
+describe('MAC_INSTALL_SCRIPT bash 3.2 compatibility', () => {
+  // macOS /bin/sh is bash 3.2. It misparses a case pattern ")" inside a
+  // multi-line $( ... ), which broke the helper on a real Mac while Linux shells
+  // parsed it fine. Keep case statements out of command substitutions.
+  it('has no case statement inside a multi-line command substitution', () => {
+    const offenders: string[] = [];
+    let depth = 0;
+
+    MAC_INSTALL_SCRIPT.split('\n').forEach((line, index) => {
+      if (depth > 0 && /\bcase\b/.test(line)) offenders.push(`${ index + 1 }: ${ line.trim() }`);
+      if (/\$\([^)]*$/.test(line)) depth += 1;
+      else if (depth > 0 && /^\s*\w*\)/.test(line)) depth -= 1;
+    });
+
+    expect(offenders).toEqual([]);
+  });
+
+  it('parses with /bin/sh -n', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-install-parse-'));
+    const file = path.join(dir, 'install.sh');
+
+    fs.writeFileSync(file, MAC_INSTALL_SCRIPT);
+    const result = spawnSync('/bin/sh', ['-n', file], { encoding: 'utf8' });
+
+    fs.rmSync(dir, { recursive: true, force: true });
+    expect(result.stderr).toBe('');
+    expect(result.status).toBe(0);
   });
 });
