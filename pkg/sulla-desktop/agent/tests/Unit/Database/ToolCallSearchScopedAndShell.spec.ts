@@ -12,7 +12,7 @@
 // - S12: index-aligned scoped transcript scans (threadIds, jobId, agent, combined),
 //   wallet seal (S7) and exclusions (S13) under scoped scans, scopedTwoLegScan() materialized Leg 1 floor bound +
 //   sparse agent fallback + contiguous keyset pagination (MF2), jobId Leg 2 disjointness (SF3),
-//   pre-LIMIT 200 taskThreadExclusions (SF4), exhausted cursors (key === null), short-term and indexed message queries,
+//   index-backed legacy-agent task-thread membership + exclusions (SF4), exhausted cursors (key === null), short-term and indexed message queries,
 //   migration 0201 up/down/idempotency/repair + INCLUDE (thread_id) (SF5),
 //   and real-Postgres EXPLAIN query-plan proof including Leg 2 floor Index Cond pushdown.
 
@@ -25,6 +25,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { migrationsRegistry } from '@pkg/agent/database/migrations';
 import { up as createAgentTranscriptTables } from '@pkg/agent/database/migrations/0183_agent_transcript_messages';
 import { AgentTranscriptScopedSearchIndexes } from '@pkg/agent/database/migrations/0201_agent_transcript_scoped_search_indexes';
+import { AgentTaskAgentThreadSearchIndex } from '@pkg/agent/database/migrations/0207_agent_task_agent_thread_search_index';
 import { ToolCallSearchRepository, type ToolCallScanCursor, type ToolCallSearchScope } from '@pkg/agent/database/models/ToolCallSearchRepository';
 import { ToolCallSearchService, type ToolCallSearchResult } from '@pkg/agent/services/ToolCallSearchService';
 
@@ -785,10 +786,10 @@ describe('S12: scoped scans, #4084 MF2/SF3/SF4, wallet seal, exclusions, exhaust
     expect(jobWalk.seenCallIds).toEqual(expectedJobOrder.map(r => r.id));
   });
 
-  // Story: Excluding threads or jobs on an agent-scoped search filters agent_job_tasks BEFORE the 200-thread cap so older non-excluded task threads are still found
+  // Story: Agent-scoped legacy rows are found beyond the former 200-thread cap while excluding task threads/jobs before membership is evaluated
   // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12; #4084 SF4)
-  // Catches: 200+ excluded task threads consuming the AGENT_TASK_THREAD_CAP (200) slots and hiding surviving non-excluded legacy task threads
-  it('applies excludeThreadIds and excludeJobIds to agent_job_tasks before LIMIT 200 (SF4)', async() => {
+  // Catches: legacy thread caps hiding older task threads or excluded task mappings leaking their transcript rows
+  it('finds legacy agent rows beyond the old 200-thread cap and applies thread/job exclusions (SF4)', async() => {
     const excludedJobs: string[] = [];
     const excludedThreads: string[] = [];
     for (let i = 1; i <= 201; i += 1) {
@@ -879,7 +880,7 @@ describe('S12: scoped scans, #4084 MF2/SF3/SF4, wallet seal, exclusions, exhaust
   });
 });
 
-describe('S12: migration 0201 lifecycle (SF5) and real-Postgres EXPLAIN query plans', () => {
+describe('S12: search-index migration lifecycle and real-Postgres EXPLAIN query plans', () => {
   // Story: Migration 0201 is registered non-transactionally with unique ledger name, includes thread_id on idx_agent_job_tasks_agent_job (SF5), applies and rolls back cleanly without touching data, repairs invalid remnants and releases its advisory lock on error
   // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12; #4084 SF5)
   // Catches: migration 0201 wrapped in a transaction, duplicate migration names, missing INCLUDE (thread_id) covering column, broken CONCURRENTLY DDL, non-idempotent up/down, or leaked advisory locks
@@ -956,6 +957,36 @@ describe('S12: migration 0201 lifecycle (SF5) and real-Postgres EXPLAIN query pl
     expect(queries.at(-1)).toContain('pg_advisory_unlock');
   });
 
+  // Story: 0207 covers the distinct task-thread ordering used to find legacy/null-agent rows without sorting every task for a high-volume agent.
+  // Catches: the new migration being transactional/unregistered, a missing ordered key, or a broken/non-idempotent concurrent rollback.
+  it('registers and idempotently applies and reverses the agent/thread/job search index (S12 legacy-agent path)', async() => {
+    const migrationNames = migrationsRegistry.map(m => m.name);
+    expect(new Set(migrationNames).size).toBe(migrationNames.length);
+    const entry = migrationsRegistry.find(m => m.name === '0207_agent_task_agent_thread_search_index');
+    expect(entry).toBeDefined();
+    expect('transactional' in entry! && entry.transactional).toBe(false);
+
+    const listIndex = () => db.query<{ name: string; valid: boolean; def: string }>(`
+      SELECT c.relname AS name,
+             (i.indisvalid AND i.indisready AND i.indislive) AS valid,
+             pg_get_indexdef(i.indexrelid) AS def
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE c.relname = 'idx_agent_job_tasks_agent_thread_job'
+    `);
+
+    await db.withClient(client => AgentTaskAgentThreadSearchIndex.up(client));
+    await db.withClient(client => AgentTaskAgentThreadSearchIndex.up(client));
+    const [index] = await listIndex();
+    expect(index).toMatchObject({ name: 'idx_agent_job_tasks_agent_thread_job', valid: true });
+    expect(index.def).toMatch(/\(agent_id, thread_id, job_id DESC\)/i);
+    expect(index.def).toMatch(/WHERE \(agent_id IS NOT NULL\) AND \(thread_id IS NOT NULL\)/i);
+
+    await db.withClient(client => AgentTaskAgentThreadSearchIndex.down(client));
+    await db.withClient(client => AgentTaskAgentThreadSearchIndex.down(client));
+    expect(await listIndex()).toEqual([]);
+  });
+
   // Story: Scoped jobId, threadIds and agent transcript scans use index-aligned scans (0192 + 0201) with Leg 2 floor Index Cond pushdown rather than full-table sequential scans
   // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12; #4084 MF2, SF3, SF5)
   // Catches: scoped transcript scan SQL drifting off the partial B-tree indexes, losing Leg 2 floor Index Cond pushdown, or falling back to unindexed Seq Scan on agent_transcript_messages
@@ -968,7 +999,11 @@ describe('S12: migration 0201 lifecycle (SF5) and real-Postgres EXPLAIN query pl
 
       INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label) VALUES
         ('job-plan-target', 0, 'thread-plan-job-task', 'agent-other', 'Target job task'),
-        ('job-plan-agent-legacy', 0, 'thread-plan-agent-legacy', 'agent-plan-target', 'Target agent legacy task');
+        ('task-plan-agent-0000', 0, 'thread-plan-agent-legacy', 'agent-plan-target', 'Target agent legacy task');
+
+      INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
+      SELECT 'task-plan-agent-' || lpad(g::text, 4, '0'), 0, 'thread-plan-agent-noise-' || g, 'agent-plan-target', 'Target-agent task ' || g
+      FROM generate_series(1, 500) g;
 
       INSERT INTO agent_transcript_messages
         (thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role, job_id, agent_id, provider, raw_event, raw_line)
@@ -1001,11 +1036,14 @@ describe('S12: migration 0201 lifecycle (SF5) and real-Postgres EXPLAIN query pl
         ('thread-plan-job-direct', 'f', 90002, 'x', '2026-12-15T12:01:00Z', 'tool_call', NULL, 'job-plan-target', 'agent-noise-1', 'test',
          '{"type":"tool_call","toolName":"exec","toolCallId":"plan-j1","args":{"command":"echo target-job"},"result":{"success":true}}'::jsonb, ''),
         ('thread-plan-agent-direct', 'f', 90003, 'x', '2026-12-15T12:02:00Z', 'tool_call', NULL, 'job-noise-2', 'agent-plan-target', 'test',
-         '{"type":"tool_call","toolName":"exec","toolCallId":"plan-a1","args":{"command":"echo target-agent"},"result":{"success":true}}'::jsonb, '');
+         '{"type":"tool_call","toolName":"exec","toolCallId":"plan-a1","args":{"command":"echo target-agent"},"result":{"success":true}}'::jsonb, ''),
+        ('thread-plan-agent-legacy', 'f', 90004, 'x', '2026-12-15T12:03:00Z', 'tool_call', NULL, NULL, NULL, 'test',
+         '{"type":"tool_call","toolName":"exec","toolCallId":"plan-al1","args":{"command":"echo legacy-agent"},"result":{"success":true}}'::jsonb, '');
 
       ANALYZE agent_transcript_messages;
       ANALYZE agent_job_tasks;
     `);
+    await db.withClient(client => AgentTaskAgentThreadSearchIndex.up(client));
 
     const extractCtePlan = (plan: string, cteName: string): string => {
       const lines = plan.split('\n');
@@ -1066,16 +1104,27 @@ describe('S12: migration 0201 lifecycle (SF5) and real-Postgres EXPLAIN query pl
     );
 
     const agentResult = await explainTranscriptScan({ terms: [], agent: 'agent-plan-target' });
-    expect(agentResult.callIds).toEqual(['plan-a1']);
+    expect(agentResult.callIds).toEqual(['plan-al1', 'plan-a1']);
     assertScanCtesIndexed(
       agentResult.plan,
       [
         'idx_agent_transcript_agent_type_time',
-        'idx_agent_job_tasks_agent_job',
-        'idx_agent_transcript_thread_type_time',
+        'idx_agent_transcript_type_time',
+        'idx_agent_job_tasks_agent_thread_job',
       ],
       { expectFloorIndexCond: true },
     );
+
+    const unwindowedAgentSearch = await new ToolCallSearchService(createRepository()).searchInput(
+      { agent: 'agent-plan-target', tool: 'exec', limit: 3 },
+      { includeMessages: false },
+    );
+    expect(unwindowedAgentSearch.ok).toBe(true);
+    if (unwindowedAgentSearch.ok) {
+      expect(unwindowedAgentSearch.result.notes).toEqual([]);
+      expect(unwindowedAgentSearch.result.callTotalIsMinimum).toBe(false);
+      expect(unwindowedAgentSearch.result.calls.map(row => row.callId)).toEqual(['plan-al1', 'plan-a1']);
+    }
 
     // Also verify windowed scoped scan keeps index-aligned plan + floor Index Cond pushdown
     const windowedJobResult = await explainTranscriptScan({
