@@ -82,6 +82,27 @@ async function endedPid(command: string, args: string[] = []): Promise<number> {
   return child.pid!;
 }
 
+async function spawnMainWithStubbornChild(): Promise<{ main: ChildProcess; childPid: number }> {
+  const main = spawn(process.execPath, ['-e', [
+    'const { spawn } = require("node:child_process");',
+    'const child = spawn(process.execPath, ["-e", "process.on(\\\"SIGTERM\\\", () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });',
+    'console.log(child.pid);',
+    'setInterval(() => {}, 1000);',
+  ].join(' ')], { stdio: ['ignore', 'pipe', 'ignore'] });
+  main.stdout?.setEncoding('utf8');
+  const childPid = await new Promise<number>((resolve, reject) => {
+    let output = '';
+
+    main.once('error', reject);
+    main.stdout?.on('data', (chunk: string) => {
+      output += chunk;
+      if (output.includes('\n')) resolve(Number(output.trim()));
+    });
+  });
+
+  return { main, childPid };
+}
+
 async function runInstaller(fixture: ReturnType<typeof makeFixture>, oldPid: number, openMode: 'healthy' | 'never'): Promise<number | null> {
   const stubs = path.join(fixture.root, 'stubs');
   const child = spawn('/bin/sh', [
@@ -180,6 +201,29 @@ describe('macOS installer shell helper', () => {
       if (stubborn.exitCode === null && stubborn.signalCode === null) stubborn.kill('SIGKILL');
       await stubbornExit;
       try { process.kill(stubbornChildPid, 'SIGKILL') } catch { /* already exited with its parent */ }
+    }
+  });
+
+  // risk: child-process recovery — terminating the Electron main PID must not leave helpers alive or block the whole-bundle swap.
+  it('force-kills child helpers that survive after the old main process exits', async() => {
+    const fixture = makeFixture('healthy');
+    const { main, childPid } = await spawnMainWithStubbornChild();
+    const mainExit = new Promise<void>(resolve => main.once('exit', () => resolve()));
+
+    try {
+      const code = await runInstaller(fixture, main.pid!, 'healthy');
+
+      expect(code).toBe(0);
+      expect(fs.readFileSync(path.join(fixture.appPath, 'version'), 'utf8')).toBe(targetVersion);
+      const log = fs.readFileSync(fixture.logPath, 'utf8');
+
+      expect(log).toContain('main process exited while child helper processes remained; continuing process-tree shutdown');
+      expect(log).toContain(`sent SIGKILL to process ${ childPid }`);
+      expect(log).toContain('old application process tree exited after graceful shutdown/forced termination');
+    } finally {
+      if (main.exitCode === null && main.signalCode === null) main.kill('SIGKILL');
+      await mainExit;
+      try { process.kill(childPid, 'SIGKILL') } catch { /* already exited with its parent */ }
     }
   });
 });

@@ -160,9 +160,18 @@ collect_process_tree() {
 }
 tree_is_running() {
   for tree_pid in $1; do
-    if kill -0 "$tree_pid" 2>/dev/null; then return 0; fi
+    if kill -0 "$tree_pid" 2>/dev/null; then
+      process_state=$(ps -o stat= -p "$tree_pid" 2>/dev/null | tr -d ' ')
+      case "$process_state" in *Z*) ;; *) return 0;; esac
+    fi
   done
   return 1
+}
+remember_old_process_tree() {
+  current_tree=$(collect_process_tree "$pid")
+  for seen_pid in $current_tree; do
+    case " $old_tree_seen " in *" $seen_pid "*) ;; *) old_tree_seen="$old_tree_seen $seen_pid";; esac
+  done
 }
 signal_process_tree() {
   signal="$1"
@@ -245,29 +254,38 @@ rm -f "$0"
 rmdir "$helper_dir" 2>/dev/null || true
 note "installer helper started for pid $pid; target version $target_version"
 count=0
+old_tree_seen=""
 while kill -0 "$pid" 2>/dev/null; do
+  remember_old_process_tree
   if [ "$count" -ge "$old_process_wait" ]; then break; fi
   sleep 1
   count=$((count + 1))
 done
 if kill -0 "$pid" 2>/dev/null; then
   note "main process still running after \${old_process_wait}s; sending SIGTERM to its process tree"
-  old_tree=$(collect_process_tree "$pid")
-  signal_process_tree TERM "$old_tree"
-  wait_for_tree_exit "$old_tree" "$old_process_term_grace"
-  if tree_is_running "$old_tree"; then
-    note "old application process tree survived SIGTERM; sending SIGKILL"
-    signal_process_tree KILL "$old_tree"
-    wait_for_tree_exit "$old_tree" 30
+else
+  note "main process exited after \${count}s of graceful shutdown"
+fi
+if tree_is_running "$old_tree_seen"; then
+  if ! kill -0 "$pid" 2>/dev/null; then
+    note "main process exited with child helper processes still running; sending SIGTERM to the remaining process tree"
   fi
-  if tree_is_running "$old_tree"; then
+  signal_process_tree TERM "$old_tree_seen"
+  wait_for_tree_exit "$old_tree_seen" "$old_process_term_grace"
+  if ! kill -0 "$pid" 2>/dev/null && tree_is_running "$old_tree_seen"; then
+    note "main process exited while child helper processes remained; continuing process-tree shutdown"
+  fi
+  if tree_is_running "$old_tree_seen"; then
+    note "old application process tree survived SIGTERM; sending SIGKILL"
+    signal_process_tree KILL "$old_tree_seen"
+    wait_for_tree_exit "$old_tree_seen" 30
+  fi
+  if tree_is_running "$old_tree_seen"; then
     note "old application process tree remains alive after SIGKILL; refusing to swap a live bundle"
     write_failure_record "The old application could not be stopped safely before update installation."
     exit 1
   fi
-  note "old application process tree exited after forced termination"
-else
-  note "application process exited cleanly"
+  note "old application process tree exited after graceful shutdown/forced termination"
 fi
 note "removing stale rollback bundle"
 rm -rf "$previous"

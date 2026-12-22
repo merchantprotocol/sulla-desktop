@@ -33,8 +33,8 @@ const STOP_TIMEOUT_MS = 82_000;
 let activeRuntime: NativeRuntime | undefined;
 
 /** Force down the runtime process Desktop owns before a hard-deadline relaunch. */
-export async function forceStopOwnedSullaRuntime(): Promise<void> {
-  await activeRuntime?.forceStop();
+export function forceStopOwnedSullaRuntime(): void {
+  activeRuntime?.forceStopImmediately();
 }
 
 /** PID of the foreground runtime child that owns the guest VM, when running. */
@@ -285,6 +285,20 @@ export class NativeRuntime {
       child.kill('SIGKILL');
       await this.#exited!;
     }
+    this.#release();
+  }
+
+  /** Last-resort synchronous stop used when Desktop must exit at its deadline. */
+  forceStopImmediately(): void {
+    const child = this.#child;
+
+    if (!child || !this.running) {
+      this.#release();
+
+      return;
+    }
+    this.#stopping = true;
+    child.kill('SIGKILL');
     this.#release();
   }
 
