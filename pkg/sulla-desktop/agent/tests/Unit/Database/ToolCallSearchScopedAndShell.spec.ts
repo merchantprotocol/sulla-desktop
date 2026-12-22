@@ -1024,11 +1024,11 @@ describe('S12: search-index migration lifecycle and real-Postgres EXPLAIN query 
   // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12; #4084 MF2, SF3, SF5)
   // Catches: scoped transcript scan SQL drifting off the partial B-tree indexes, losing Leg 2 floor Index Cond pushdown, or falling back to unindexed Seq Scan on agent_transcript_messages
   it('plans scoped threadIds, jobId and agent transcript scans using index-aligned scans with floor Index Cond pushdown and zero Seq Scan on agent_transcript_messages', async() => {
-    // Seed 4,000 noise rows across 100 threads/jobs/agents and 1,000 task rows so Postgres naturally prefers index plans.
+    // Seed 4,000 transcript rows and 20,000 task mappings, so the agent's 500 task threads are selective enough for Postgres to use the task-thread index.
     await db.exec(`
       INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
-      SELECT 'job-noise-' || (g % 250), g / 250, 'thread-noise-' || (g % 100), 'agent-noise-' || (g % 100), 'Noise task ' || repeat('n', 80) || g
-      FROM generate_series(1, 1000) g;
+      SELECT 'job-noise-' || (g % 250), g / 250, 'thread-noise-' || (g % 1000), 'agent-noise-' || (g % 1000), 'Noise task ' || repeat('n', 80) || g
+      FROM generate_series(1, 20000) g;
 
       INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label) VALUES
         ('job-plan-target', 0, 'thread-plan-job-task', 'agent-other', 'Target job task'),
@@ -1140,9 +1140,7 @@ describe('S12: search-index migration lifecycle and real-Postgres EXPLAIN query 
     expect(agentResult.callIds).toEqual(['plan-al1', 'plan-a1']);
     assertScanCtesIndexed(
       agentResult.plan,
-      // The task-thread lookup on agent_job_tasks is planner-dependent on tiny fixtures (a
-      // Seq Scan is cheaper there), so only the transcript legs are asserted index-backed.
-      ['idx_agent_transcript_agent_type_time', 'idx_agent_transcript_thread_type_time'],
+      ['idx_agent_transcript_agent_type_time', 'idx_agent_transcript_thread_type_time', 'idx_agent_job_tasks_agent_thread_job'],
       { expectFloorIndexCond: true },
     );
 
