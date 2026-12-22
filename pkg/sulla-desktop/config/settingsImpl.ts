@@ -503,6 +503,13 @@ export const updateTable: Record<number, (settings: any, locked : boolean) => vo
     _.unset(settings, 'portForwarding');
     _.unset(settings, 'experimental.kubernetes');
   },
+  19: (settings) => {
+    // Automatic installation is separate from automatic checking/downloading
+    // and stays opt-in for users upgrading from settings v19 or earlier.
+    if (!_.has(settings, 'application.updater.autoInstall')) {
+      _.set(settings, 'application.updater.autoInstall', false);
+    }
+  },
 };
 
 function migrateSettingsToCurrentVersion(settings: Record<string, any>): Settings {

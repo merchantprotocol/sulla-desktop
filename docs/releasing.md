@@ -132,10 +132,38 @@ test Mac has relaunched successfully.
    PY
    ```
 
-   `application.updater.enabled` controls automatic checking, download,
-   installation and restart. Keep it enabled in Settings (on by default for a
-   normal packaged Mac release; CI/local builds may disable updates). When
-   disabled, a downloaded update waits for the user to click Install & Restart.
+   Automatic checking and downloading are controlled by
+   `application.updater.enabled`; automatic installation/restart is a separate,
+   default-off preference named `application.updater.autoInstall`. Before the
+   test, quit Sulla Desktop and set both values to `true` in
+   `~/Library/Preferences/sulla-desktop/settings.json`. This preserves all
+   other settings and creates the minimal file if needed:
+
+   ```bash
+   SETTINGS="$HOME/Library/Preferences/sulla-desktop/settings.json"
+   python3 - "$SETTINGS" <<'PY'
+   import json, os, sys
+
+   path = sys.argv[1]
+   try:
+       with open(path, encoding="utf-8") as file:
+           settings = json.load(file)
+   except FileNotFoundError:
+       settings = {"version": 20}
+   updater = settings.setdefault("application", {}).setdefault("updater", {})
+   updater.update({"enabled": True, "autoInstall": True})
+   os.makedirs(os.path.dirname(path), exist_ok=True)
+   with open(path, "w", encoding="utf-8") as file:
+       json.dump(settings, file, indent=2)
+       file.write("\n")
+   PY
+   ```
+
+   Then set `channel` to `nightly` and `pinnedVersion` to `$VERSION` in the
+   `update-channel.json` file shown above. The app checks/downloads the
+   pinned build, but waits to install until no agent graph/run, live agent job,
+   readiness wait, or chat stream is active. If busy, it logs a deferred reason
+   and retries every three minutes; no click is needed once the app is idle.
    A pinned nightly explicitly selects the
    versioned `nightly-mac.yml`, so it also works from a `-dev` or older
    prerelease app instead of looking for that app's derived feed name.
@@ -143,9 +171,10 @@ test Mac has relaunched successfully.
    After the app restarts, confirm its version is `${VERSION}` and inspect
    `~/Library/Logs/sulla-desktop/update-install.log`: the latest run should end
    with `new application opened successfully` and `installation complete`.
-   The app's `update-channel.json` should have no `pendingInstall` and should
-   show `lastUpdateResult.status` as `completed` with `newVersion` equal to the
-   staged version.
+   In `~/sulla/logs/update.log`, confirm the previous process logged
+   `[update] auto-install starting ${VERSION}`. The app's `update-channel.json`
+   should have no `pendingInstall` and should show `lastUpdateResult.status` as
+   `completed` with `newVersion` equal to the staged version.
 
 3. **Promote the verified version.** Only after those checks pass, dispatch
    Update feed from `main`. `rehash=false` reuses the staged version manifest;

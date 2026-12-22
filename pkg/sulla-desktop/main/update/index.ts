@@ -23,6 +23,8 @@ import semver from 'semver';
 import yaml from 'yaml';
 
 import { UpdateCheckSchedule } from './UpdateCheckSchedule';
+import { MainProcessUpdateInstallSafety } from './MainProcessUpdateInstallSafety';
+import { UpdateAutoInstallCoordinator } from './UpdateAutoInstallCoordinator';
 import { updateEvents, updateManager } from './UpdateManager';
 import { readUpdateChannelState, recordPendingUpdate, recordUpdateFailure } from './channelState';
 import { launchMacInstaller, stageMacUpdate, type StagedMacUpdate } from './macSelfInstall';
@@ -62,6 +64,13 @@ let autoUpdater: AppUpdater | undefined;
 /** When we should check for updates next, and whether automatic checks are on. */
 const checkSchedule = new UpdateCheckSchedule();
 checkSchedule.setIntervalMs(DEFAULT_UPDATE_INTERVAL);
+const updateInstallSafety = new MainProcessUpdateInstallSafety();
+const autoInstallCoordinator = new UpdateAutoInstallCoordinator({
+  isEnabled: () => getSettings().application.updater.autoInstall,
+  getBusyReason: () => updateInstallSafety.getBusyReason(),
+  install: () => installQueuedUpdate(),
+  logger: console,
+});
 
 let macStagingPromise: Promise<StagedMacUpdate> | undefined;
 
@@ -178,11 +187,9 @@ function stageVerifiedMacUpdate(zipPath: string, targetVersion: string): Promise
   return macStagingPromise;
 }
 
-/** Install a checksum-verified update automatically when the existing updater setting permits it. */
-function installAutomaticallyWhenEnabled(): void {
-  if (!getSettings().application.updater.enabled) return;
-
-  installQueuedUpdate().catch(error => console.error('[update] automatic install request failed', error));
+/** Queue a checksum-verified download for safe-moment automatic installation when opted in. */
+function scheduleAutomaticInstall(version: string): void {
+  void autoInstallCoordinator.onVerifiedUpdateDownloaded(version);
 }
 
 /**
@@ -312,7 +319,7 @@ async function getUpdater(): Promise<AppUpdater | undefined> {
       updateState.downloaded = true;
       window.send('update-state', updateState);
       updateEvents.emit('raw-state', updateState);
-      installAutomaticallyWhenEnabled();
+      scheduleAutomaticInstall(info.version);
       return;
     }
 
@@ -337,7 +344,7 @@ async function getUpdater(): Promise<AppUpdater | undefined> {
       updateState.error = undefined;
       window.send('update-state', updateState);
       updateEvents.emit('raw-state', updateState);
-      installAutomaticallyWhenEnabled();
+      scheduleAutomaticInstall(info.version);
     }).catch(() => {
       state = State.ERROR;
       macStagingPromise = undefined;
@@ -348,6 +355,7 @@ async function getUpdater(): Promise<AppUpdater | undefined> {
 }
 
 mainEvent.on('settings-update', (settings: Settings) => {
+  void autoInstallCoordinator.onSettingsChanged();
   const enabled = settings.application.updater.enabled;
 
   checkSchedule.autoChecks = enabled;
@@ -374,6 +382,7 @@ mainEvent.on('settings-update', (settings: Settings) => {
 /** Drop the cached updater so a changed channel/feed takes effect immediately. */
 export function reconfigureUpdater(): void {
   checkSchedule.cancel();
+  autoInstallCoordinator.cancelPendingUpdate();
   autoUpdater?.removeAllListeners();
   autoUpdater = undefined;
   macStagingPromise = undefined;
@@ -388,8 +397,9 @@ export function reconfigureUpdater(): void {
 
 /**
  * Set up the updater and, when enabled, start checking for updates.
- * When application.updater.enabled is true, a verified update installs and
- * restarts automatically. Otherwise installQueuedUpdate remains a user action.
+ * application.updater.enabled controls checking and downloading. A verified
+ * update installs and restarts automatically only when application.updater.autoInstall
+ * is true and the main-process work guard reports a safe idle moment.
  *
  * @param enabled Whether updates are enabled
  * @returns Whether the update is being installed (always false).

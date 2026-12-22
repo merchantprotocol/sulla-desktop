@@ -253,6 +253,28 @@ class ChatHeartbeatTurnGate {
 type DispatchToAgentArgs = [channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void];
 
 export class BackendGraphWebSocketService {
+  /**
+   * Update-install safety probe. It reads existing ownership signals without
+   * constructing the lazy WebSocket service: active graph runs cover streaming
+   * chats, readiness waits cover admitted-but-not-started runs, relay runs cover
+   * remote streaming, and runner claims cover agent jobs between turns.
+   */
+  static getUpdateInstallBlockReason(): string | undefined {
+    const service = backendGraphWebSocketServiceInstance;
+
+    if (service && (service.activeAborts.size || service.relayRuns.size)) {
+      return 'an agent graph/run or chat stream is active';
+    }
+    if (service && [...service.readinessWaits.values()].some(waiters => waiters.size > 0)) {
+      return 'an agent run is waiting for readiness';
+    }
+    if (agentJobLifecycle.hasActiveRunner()) {
+      return 'an agent job is running or waiting';
+    }
+
+    return undefined;
+  }
+
   private readonly orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
   private readonly runLocationResolver = new AgentRunLocationResolver();
   /** Remembers the default Sulla chat so inbound Agent DMs to Sulla land in a tab the human has open. */

@@ -15,7 +15,7 @@
         v-if="updatePossible"
         v-model:value="updatesEnabled"
         class="updatesEnabled"
-        label="Check for and install updates automatically"
+        label="Check for updates automatically"
         :is-locked="autoUpdateLocked"
       />
     </div>

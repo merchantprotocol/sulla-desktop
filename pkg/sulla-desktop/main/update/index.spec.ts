@@ -10,6 +10,7 @@ const updaterHarness = vi.hoisted(() => ({
   currentVersion: '1.0.0',
   platform: 'linux',
   channelState: { channel: 'lts' as 'lts' | 'nightly', pinnedVersion: undefined as string | undefined },
+  updaterEnabled: true,
   autoInstallEnabled: true,
   recordPendingUpdate: vi.fn(),
   requestUpdateRestart: vi.fn(),
@@ -109,7 +110,13 @@ vi.mock('./macSelfInstall', () => ({
 }));
 
 vi.mock('@pkg/config/settingsImpl', () => ({
-  getSettings: () => ({ application: { updater: { enabled: updaterHarness.autoInstallEnabled } } }),
+  getSettings: () => ({ application: { updater: { enabled: updaterHarness.updaterEnabled, autoInstall: updaterHarness.autoInstallEnabled } } }),
+}));
+
+vi.mock('./MainProcessUpdateInstallSafety', () => ({
+  MainProcessUpdateInstallSafety: class {
+    getBusyReason(): undefined { return undefined }
+  },
 }));
 
 vi.mock('@pkg/main/mainEvents', async() => {
@@ -146,6 +153,7 @@ describe('updater retry control flow', () => {
     updaterHarness.currentVersion = '1.0.0';
     updaterHarness.platform = 'linux';
     updaterHarness.channelState = { channel: 'lts', pinnedVersion: undefined };
+    updaterHarness.updaterEnabled = true;
     updaterHarness.autoInstallEnabled = true;
     updaterHarness.recordPendingUpdate.mockReset();
     updaterHarness.requestUpdateRestart.mockReset();
@@ -364,17 +372,17 @@ describe('updater retry control flow', () => {
     expect(updater.allowDowngrade).toBe(true);
   });
 
-  // risk: unattended update install — a checksum-verified download must be installed/restarted when the existing auto-update setting is enabled.
-  it('installs and requests restart after a verified download when automatic updates are enabled', async() => {
+  // risk: unattended update install — only the separate autoInstall preference may request a restart after verification.
+  it('installs and requests restart after a verified download when autoInstall is enabled', async() => {
     await expect(setupUpdate!(true)).resolves.toBe(false);
     updaterHarness.instances[0]!.emit('update-downloaded', { version: '2.0.0' });
 
-    expect(updaterHarness.recordPendingUpdate).toHaveBeenCalledWith('2.0.0');
+    await vi.waitFor(() => expect(updaterHarness.recordPendingUpdate).toHaveBeenCalledWith('2.0.0'));
     expect(updaterHarness.requestUpdateRestart).toHaveBeenCalledWith(expect.any(Function), true);
   });
 
-  // risk: user preference — disabling application.updater.enabled must keep a manually downloaded update from restarting the app automatically.
-  it('does not auto-install a downloaded update when automatic updates are disabled', async() => {
+  // risk: user preference — autoInstall defaults off independently of automatic checks and downloads.
+  it('does not auto-install a downloaded update when autoInstall is disabled', async() => {
     updaterHarness.autoInstallEnabled = false;
     await expect(setupUpdate!(true)).resolves.toBe(false);
     updaterHarness.instances[0]!.emit('update-downloaded', { version: '2.0.0' });
@@ -383,8 +391,18 @@ describe('updater retry control flow', () => {
     expect(updaterHarness.requestUpdateRestart).not.toHaveBeenCalled();
   });
 
-  // risk: macOS updater handoff — automatic install must wait for the staged app and use the rollback-safe installer before relaunch.
-  it('stages and hands off a Mac update without an install click when automatic updates are enabled', async() => {
+  // risk: setting separation — disabling periodic checks must not override an explicit autoInstall choice for a manually checked update.
+  it('keeps autoInstall independent from the automatic-check setting', async() => {
+    updaterHarness.updaterEnabled = false;
+    await expect(setupUpdate!(false)).resolves.toBe(false);
+    updaterHarness.instances[0]!.emit('update-downloaded', { version: '2.0.0' });
+
+    await vi.waitFor(() => expect(updaterHarness.recordPendingUpdate).toHaveBeenCalledWith('2.0.0'));
+    expect(updaterHarness.requestUpdateRestart).toHaveBeenCalledWith(expect.any(Function), true);
+  });
+
+  // risk: macOS updater handoff — autoInstall must wait for the staged app and use the rollback-safe installer before relaunch.
+  it('stages and hands off a Mac update without an install click when autoInstall is enabled', async() => {
     updaterHarness.platform = 'darwin';
     await expect(setupUpdate!(true)).resolves.toBe(false);
     updaterHarness.instances[0]!.emit('update-downloaded', { version: '2.0.0', downloadedFile: '/tmp/update.zip' });
