@@ -85,6 +85,12 @@ public nightly channel. A pinned test Mac then checks and installs that exact
 version through the same app updater used in production. Promote only after the
 test Mac has relaunched successfully.
 
+The **Nightly stage** workflow (`nightly-stage.yaml`) does step 1 every night
+at 09:00 UTC (1 AM Pacific). It skips nights when `main` hasn't changed since
+the last successful Package run, picks the next free `<next-patch>-nightly.<YYYYMMDD>.<N>`
+version, and dispatches Package with `publish_channel=nightly-staged`. Run it by
+hand (with `force` if needed) to stage an extra build.
+
 1. **Stage the signed build.** Choose a fresh nightly version and dispatch the
    Package workflow from `main`. `nightly_version` is required, and the build
    must target both Mac architectures:
@@ -106,13 +112,13 @@ test Mac has relaunched successfully.
 
 2. **Pin the test Mac to the staged version.** Quit Sulla Desktop first. On
    macOS, the state file is
-   `~/Library/Application Support/Sulla Desktop/update-channel.json`. Preserve
+   `~/Library/Application Support/sulla-desktop/electron/update-channel.json`. Preserve
    its other fields and set `channel` to `nightly` plus `pinnedVersion` to the
    exact version (without the leading `v`). For example:
 
    ```bash
    VERSION=1.8.3-nightly.20261222.1
-   STATE="$HOME/Library/Application Support/Sulla Desktop/update-channel.json"
+   STATE="$HOME/Library/Application Support/sulla-desktop/electron/update-channel.json"
    python3 - "$STATE" "$VERSION" <<'PY'
    import json, os, sys
    from datetime import datetime, timezone
@@ -194,7 +200,7 @@ test Mac has relaunched successfully.
    nightly feed:
 
    ```bash
-   STATE="$HOME/Library/Application Support/Sulla Desktop/update-channel.json"
+   STATE="$HOME/Library/Application Support/sulla-desktop/electron/update-channel.json"
    python3 - "$STATE" <<'PY'
    import json, sys
    from datetime import datetime, timezone

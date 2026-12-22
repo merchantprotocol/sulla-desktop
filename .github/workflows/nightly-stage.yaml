@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Nightly stage
+
+# Each night, stage a signed nightly build of main (publish_channel=nightly-staged).
+# Staging uploads releases/v<version>/ only; it never touches channels/*.
+# The build reaches users only after it is checked on a real Mac and promoted
+# with update-feed.yaml (channel=nightly). See docs/releasing.md.
+
+on:
+  schedule:
+  # 09:00 UTC = 1 AM Pacific (PST), so the staged build is ready to verify in the morning.
+  - cron: '0 9 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Stage even if main has not changed since the last staged nightly'
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: nightly-stage
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: main
+    - name: Choose version and dispatch Package
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FORCE: ${{ inputs.force || 'false' }}
+        RELEASES_BASE_URL: https://releases.sulladesktop.com
+      run: |
+        set -euo pipefail
+        head_sha=$(git rev-parse HEAD)
+
+        # Skip when the newest staged or published nightly was built from this same commit.
+        last_sha=$(gh run list -w package.yaml -e workflow_dispatch -s success -L 20 \
+          --json headSha,displayTitle -q '.[0].headSha // ""')
+        if [[ "$FORCE" != "true" && "$last_sha" == "$head_sha" ]]; then
+          echo "main ($head_sha) has not changed since the last successful package run; skipping."
+          exit 0
+        fi
+
+        # Nightlies are prereleases of the next patch after package.json's version.
+        base=$(node -p "require('./package.json').version")
+        IFS=. read -r major minor patch <<<"${base%%-*}"
+        next="$major.$minor.$((patch + 1))"
+        day=$(date -u +%Y%m%d)
+
+        # Use the first free build number for today.
+        n=1
+        while curl -fsS -o /dev/null "$RELEASES_BASE_URL/releases/v$next-nightly.$day.$n/latest-mac.yml"; do
+          n=$((n + 1))
+        done
+        version="$next-nightly.$day.$n"
+
+        echo "Staging $version from $head_sha"
+        gh workflow run package.yaml --ref main \
+          -f publish_channel=nightly-staged \
+          -f nightly_version="$version" \
+          -f arch=all
+        echo "### Staged nightly dispatched: \`$version\` from \`${head_sha:0:9}\`" >> "$GITHUB_STEP_SUMMARY"
