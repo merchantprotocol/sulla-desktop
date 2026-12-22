@@ -111,7 +111,7 @@ export function recordUpdateSuccess(targetVersion: string = app.getVersion(), pl
 
   const markerPath = versionMarkerPath(targetVersion, 'ok');
   const temporaryMarkerPath = `${ markerPath }.${ process.pid }.tmp`;
-  const next: UpdateChannelState = {
+  const completedPendingState: UpdateChannelState = {
     ...state,
     lastUpdateResult: {
       previousVersion: pending.previousVersion,
@@ -122,23 +122,31 @@ export function recordUpdateSuccess(targetVersion: string = app.getVersion(), pl
     },
   };
 
-  delete next.pendingInstall;
-  if (next.blockedAutoInstallVersion && (targetVersion === next.blockedAutoInstallVersion || semver.gt(targetVersion, next.blockedAutoInstallVersion))) {
-    delete next.blockedAutoInstallVersion;
+  if (completedPendingState.blockedAutoInstallVersion && (targetVersion === completedPendingState.blockedAutoInstallVersion || semver.gt(targetVersion, completedPendingState.blockedAutoInstallVersion))) {
+    delete completedPendingState.blockedAutoInstallVersion;
   }
+  const next: UpdateChannelState = { ...completedPendingState };
 
   // Stage the marker first, persist the result, then publish the marker. The
   // helper can only discard rollback after both durable steps have succeeded.
   fs.mkdirSync(path.dirname(markerPath), { recursive: true });
   fs.writeFileSync(temporaryMarkerPath, `${ new Date().toISOString() }\n`, { mode: 0o600 });
+  let markerPublished = false;
   try {
-    writeUpdateChannelState(next);
+    // Keep pendingInstall until the marker is published. If the new process
+    // dies between these writes, the rollback record can still replace this
+    // provisional success with an accurate failure result.
+    writeUpdateChannelState(completedPendingState);
     fs.renameSync(temporaryMarkerPath, markerPath);
+    markerPublished = true;
+    delete next.pendingInstall;
+    writeUpdateChannelState(next);
   } catch (error) {
     fs.rmSync(temporaryMarkerPath, { force: true });
-    // If publishing the marker failed after the state write, restore the
-    // pending state so the helper's timeout can still record a rollback.
-    if (!next.pendingInstall) writeUpdateChannelState(state);
+    // If publishing failed before the final marker, restore the prior state so
+    // the helper's timeout can still record a rollback. After publication the
+    // durable result remains successful even if pruning pendingInstall fails.
+    if (!markerPublished) writeUpdateChannelState(state);
     throw error;
   }
 
