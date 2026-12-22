@@ -1003,6 +1003,8 @@ describe('S12: search-index migration lifecycle and real-Postgres EXPLAIN query 
       FROM pg_index i
       JOIN pg_class c ON c.oid = i.indexrelid
       WHERE c.relname = 'idx_agent_job_tasks_agent_thread_job'
+        -- Specs run in per-worker schemas; only this schema's table counts.
+        AND i.indrelid = 'agent_job_tasks'::regclass
     `);
 
     await db.withClient(client => AgentTaskAgentThreadSearchIndex.up(client));
