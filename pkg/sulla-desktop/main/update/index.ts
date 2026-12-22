@@ -19,6 +19,7 @@ import {
   AppImageUpdater, MacUpdater, AppUpdater, ProgressInfo, UpdateInfo,
 } from 'electron-updater';
 import { ElectronAppAdapter } from 'electron-updater/out/ElectronAppAdapter';
+import semver from 'semver';
 import yaml from 'yaml';
 
 import { UpdateCheckSchedule } from './UpdateCheckSchedule';
@@ -27,6 +28,7 @@ import { readUpdateChannelState, recordPendingUpdate, recordUpdateFailure } from
 import { launchMacInstaller, stageMacUpdate, type StagedMacUpdate } from './macSelfInstall';
 
 import { Settings } from '@pkg/config/settings';
+import { getSettings } from '@pkg/config/settingsImpl';
 import mainEvent from '@pkg/main/mainEvents';
 import { isRestartRequested, requestUpdateRestart } from '@pkg/main/restartCoordinator';
 import Logging from '@pkg/utils/logging';
@@ -176,6 +178,13 @@ function stageVerifiedMacUpdate(zipPath: string, targetVersion: string): Promise
   return macStagingPromise;
 }
 
+/** Install a checksum-verified update automatically when the existing updater setting permits it. */
+function installAutomaticallyWhenEnabled(): void {
+  if (!getSettings().application.updater.enabled) return;
+
+  installQueuedUpdate().catch(error => console.error('[update] automatic install request failed', error));
+}
+
 /**
  * Update info from the feed. The generic provider sends plain UpdateInfo; the
  * optional fields stay so the renderer's update views keep their shape.
@@ -214,7 +223,17 @@ async function getUpdater(): Promise<AppUpdater | undefined> {
       : channelState.channel === 'nightly'
         ? new URL('../nightly/', configured).toString()
         : configured.toString();
-    const options: GenericServerOptions = { ...parsed, url: feedUrl };
+    const pinnedChannel = channelState.pinnedVersion
+      ? semver.prerelease(channelState.pinnedVersion)?.[0] === 'nightly' ? 'nightly' : 'latest'
+      : undefined;
+    const options: GenericServerOptions = {
+      ...parsed,
+      url: feedUrl,
+      // electron-updater normally derives its feed filename from the installed
+      // version (-dev, -rc, etc.). A pinned nightly uses the staged version's
+      // nightly-mac.yml regardless of the current prerelease.
+      ...(pinnedChannel ? { channel: pinnedChannel } : {}),
+    };
 
     switch (os.platform()) {
     case 'darwin':
@@ -293,6 +312,7 @@ async function getUpdater(): Promise<AppUpdater | undefined> {
       updateState.downloaded = true;
       window.send('update-state', updateState);
       updateEvents.emit('raw-state', updateState);
+      installAutomaticallyWhenEnabled();
       return;
     }
 
@@ -317,6 +337,7 @@ async function getUpdater(): Promise<AppUpdater | undefined> {
       updateState.error = undefined;
       window.send('update-state', updateState);
       updateEvents.emit('raw-state', updateState);
+      installAutomaticallyWhenEnabled();
     }).catch(() => {
       state = State.ERROR;
       macStagingPromise = undefined;
@@ -367,7 +388,8 @@ export function reconfigureUpdater(): void {
 
 /**
  * Set up the updater and, when enabled, start checking for updates.
- * Installing a downloaded update is always the user's call (installQueuedUpdate).
+ * When application.updater.enabled is true, a verified update installs and
+ * restarts automatically. Otherwise installQueuedUpdate remains a user action.
  *
  * @param enabled Whether updates are enabled
  * @returns Whether the update is being installed (always false).

@@ -201,11 +201,11 @@ onBeforeUnmount(() => ipcRenderer.removeListener('updater:state', onState));
           Check now
         </button>
       </template>
-      <PrefRow title="Check for updates automatically">
+      <PrefRow title="Check for and install updates automatically">
         <PrefToggle
           :model-value="get('application.updater.enabled')"
           :disabled="isLocked('application.updater.enabled')"
-          label="Check for updates automatically"
+          label="Check for and install updates automatically"
           @update:model-value="set('application.updater.enabled', $event)"
         />
       </PrefRow>

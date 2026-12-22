@@ -13,8 +13,10 @@ GitHub Releases still carry the tag and the release notes, but no zips.
 | `releases/v<version>/Sulla-Desktop-<version>-<arch>-mac.zip.blockmap` | immutable | Block map for electron-updater's differential download. |
 | `releases/v<version>/latest.json` | `public, max-age=300` | Manifest for this version (see below). |
 | `releases/v<version>/latest-mac.yml` | `public, max-age=300` | electron-updater feed for this version, without release notes. |
+| `releases/v<version>/nightly-mac.yml` | `public, max-age=300` | Nightly-named feed for prerelease apps that derive their feed filename from `-nightly`. |
 | `channels/latest/latest.json` | `no-cache` | Manifest of the current release. The website and installers read this. |
 | `channels/latest/latest-mac.yml` | `no-cache` | The update feed the app reads. |
+| `channels/nightly/{latest.json,latest-mac.yml,nightly-mac.yml}` | `no-cache` | Rolling nightly channel files. |
 
 A versioned zip URL never changes content. The upload refuses to overwrite one
 with different bytes (it compares sha512 first), so to fix a bad build, bump the
@@ -75,6 +77,110 @@ release is idempotent, and feed promotion accepts the same version without
 replacing a newer one. Until the final publish job succeeds, nothing users see
 changes. Installed apps pick the new version up
 on their next check (every 6 hours, or **Check for updates**).
+
+## Daily nightly: stage, verify, promote
+
+Nightlies can be uploaded to their immutable version folder without moving the
+public nightly channel. A pinned test Mac then checks and installs that exact
+version through the same app updater used in production. Promote only after the
+test Mac has relaunched successfully.
+
+1. **Stage the signed build.** Choose a fresh nightly version and dispatch the
+   Package workflow from `main`. `nightly_version` is required, and the build
+   must target both Mac architectures:
+
+   ```bash
+   VERSION=1.8.3-nightly.20261222.1
+   gh workflow run package.yaml --ref main \
+     -f publish_channel=nightly-staged \
+     -f nightly_version="$VERSION"
+   ```
+
+   Staged files are under
+   `https://releases.sulladesktop.com/releases/v${VERSION}/`, including
+   `latest.json`, `latest-mac.yml`, `nightly-mac.yml`, the signed Mac zips and
+   their blockmaps. The staged feed is
+   `https://releases.sulladesktop.com/releases/v${VERSION}/latest-mac.yml`.
+   The workflow passes the release freeze, signing, notarization and public
+   artifact verification gates, but does not write anything under `channels/`.
+
+2. **Pin the test Mac to the staged version.** Quit Sulla Desktop first. On
+   macOS, the state file is
+   `~/Library/Application Support/Sulla Desktop/update-channel.json`. Preserve
+   its other fields and set `channel` to `nightly` plus `pinnedVersion` to the
+   exact version (without the leading `v`). For example:
+
+   ```bash
+   VERSION=1.8.3-nightly.20261222.1
+   STATE="$HOME/Library/Application Support/Sulla Desktop/update-channel.json"
+   python3 - "$STATE" "$VERSION" <<'PY'
+   import json, os, sys
+   from datetime import datetime, timezone
+
+   path, version = sys.argv[1:]
+   try:
+       with open(path, encoding="utf-8") as file:
+           state = json.load(file)
+   except FileNotFoundError:
+       state = {"version": 1, "channel": "lts", "setBy": "user"}
+   state.update({"version": 1, "channel": "nightly", "pinnedVersion": version,
+                 "setBy": "user", "setAt": datetime.now(timezone.utc).isoformat()})
+   os.makedirs(os.path.dirname(path), exist_ok=True)
+   with open(path, "w", encoding="utf-8") as file:
+       json.dump(state, file, indent=2)
+       file.write("\n")
+   PY
+   ```
+
+   `application.updater.enabled` controls automatic checking, download,
+   installation and restart. Keep it enabled in Settings (on by default for a
+   normal packaged Mac release; CI/local builds may disable updates). When
+   disabled, a downloaded update waits for the user to click Install & Restart.
+   A pinned nightly explicitly selects the
+   versioned `nightly-mac.yml`, so it also works from a `-dev` or older
+   prerelease app instead of looking for that app's derived feed name.
+
+   After the app restarts, confirm its version is `${VERSION}` and inspect
+   `~/Library/Logs/sulla-desktop/update-install.log`: the latest run should end
+   with `new application opened successfully` and `installation complete`.
+   The app's `update-channel.json` should have no `pendingInstall` and should
+   show `lastUpdateResult.status` as `completed` with `newVersion` equal to the
+   staged version.
+
+3. **Promote the verified version.** Only after those checks pass, dispatch
+   Update feed from `main`. `rehash=false` reuses the staged version manifest;
+   the workflow accepts a missing GitHub Release and writes the channel
+   manifest before both nightly feeds:
+
+   ```bash
+   VERSION=1.8.3-nightly.20261222.1
+   gh workflow run update-feed.yaml --ref main \
+     -f tag="v${VERSION}" \
+     -f channel=nightly \
+     -f rehash=false
+   ```
+
+4. **Unpin the test Mac.** Quit Sulla Desktop and remove `pinnedVersion` from
+   the same file. Keep `channel` as `nightly` to return to the public rolling
+   nightly feed:
+
+   ```bash
+   STATE="$HOME/Library/Application Support/Sulla Desktop/update-channel.json"
+   python3 - "$STATE" <<'PY'
+   import json, sys
+   from datetime import datetime, timezone
+
+   path = sys.argv[1]
+   with open(path, encoding="utf-8") as file:
+       state = json.load(file)
+   state.pop("pinnedVersion", None)
+   state.update({"channel": "nightly", "setBy": "user",
+                 "setAt": datetime.now(timezone.utc).isoformat()})
+   with open(path, "w", encoding="utf-8") as file:
+       json.dump(state, file, indent=2)
+       file.write("\n")
+   PY
+   ```
 
 ### By hand
 
