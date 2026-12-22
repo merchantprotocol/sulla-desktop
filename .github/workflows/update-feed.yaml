@@ -3,13 +3,15 @@ name: Update feed
 
 # Promotes a release to the update channel in the releases bucket
 # (https://releases.sulladesktop.com, see docs/releasing.md):
-#   channels/latest/latest.json     LTS manifest for the website and installers
-#   channels/latest/latest-mac.yml  LTS electron-updater feed
+#   channels/latest/*                LTS manifest and electron-updater feed
+#   channels/nightly/*               rolling nightly manifest and feeds
 #
 # Runs when a release is published. The Package workflow already uploaded the
 # zips and releases/v<version>/latest.json; this job checks every zip is there
 # with the right size, adds the release notes, and writes the channel files,
-# the feed last, so the app never sees a feed that points at a missing file.
+# the manifest first and feeds last, so the app never sees a feed that points at
+# a missing file. Manual nightly promotion can use the staged manifest without
+# requiring a GitHub Release to exist.
 #
 # Run it by hand to re-promote a version (for example to roll back) or to
 # rebuild the manifest from zips already in the bucket: "rehash" downloads
@@ -163,6 +165,11 @@ jobs:
         set -euo pipefail
         node scripts/release/publish-to-releases.mjs feed/channel/latest.json channels/${CHANNEL}/latest.json --cache-control no-cache
         node scripts/release/publish-to-releases.mjs feed/channel/latest-mac.yml channels/${CHANNEL}/latest-mac.yml --cache-control no-cache
+        if [[ "$CHANNEL" == "nightly" ]]; then
+          # -nightly apps derive their feed filename from their app version.
+          # Keep it as the final write just like latest-mac.yml.
+          node scripts/release/publish-to-releases.mjs feed/channel/latest-mac.yml channels/nightly/nightly-mac.yml --cache-control no-cache
+        fi
         echo "Promoted ${TAG}: ${RELEASES_BASE_URL%/}/channels/${CHANNEL}/latest-mac.yml"
     - name: Verify the live feed and downloaded zips
       run: |
@@ -172,16 +179,21 @@ jobs:
           -o feed/live.json "$base/channels/${CHANNEL}/latest.json?verify=${GITHUB_RUN_ID}"
         curl -fsSL --retry 5 --retry-all-errors -H 'Cache-Control: no-cache' \
           -o feed/live.yml "$base/channels/${CHANNEL}/latest-mac.yml?verify=${GITHUB_RUN_ID}"
-        TAG="$TAG" node - <<'NODE'
+        if [[ "$CHANNEL" == "nightly" ]]; then
+          curl -fsSL --retry 5 --retry-all-errors -H 'Cache-Control: no-cache' \
+            -o feed/live-nightly.yml "$base/channels/nightly/nightly-mac.yml?verify=${GITHUB_RUN_ID}"
+        fi
+        TAG="$TAG" CHANNEL="$CHANNEL" node - <<'NODE'
         const fs = require('fs');
         const manifest = JSON.parse(fs.readFileSync('feed/live.json', 'utf8'));
-        const feed = fs.readFileSync('feed/live.yml', 'utf8');
+        const feeds = [fs.readFileSync('feed/live.yml', 'utf8')];
+        if (process.env.CHANNEL === 'nightly') feeds.push(fs.readFileSync('feed/live-nightly.yml', 'utf8'));
         if (manifest.tag !== process.env.TAG || manifest.version !== process.env.TAG.replace(/^v/, '')) {
           throw new Error(`Live manifest is ${manifest.tag}/${manifest.version}, expected ${process.env.TAG}`);
         }
         for (const file of Object.values(manifest.files || {})) {
-          if (!feed.includes(file.url) || !feed.includes(file.sha512)) {
-            throw new Error(`Live feed does not contain ${file.name} with its sha512`);
+          if (!feeds.every(feed => feed.includes(file.url) && feed.includes(file.sha512))) {
+            throw new Error(`Live channel feed(s) do not contain ${file.name} with its sha512`);
           }
         }
         NODE

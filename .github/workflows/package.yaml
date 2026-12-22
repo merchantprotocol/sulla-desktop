@@ -8,16 +8,17 @@ on:
   push:
     tags:
     - 'v*'
-  # Manual dispatch can build artifacts only, or publish a signed nightly.
+  # Manual dispatch can build artifacts only, stage a signed nightly, or
+  # publish a signed nightly directly to its public channel.
   workflow_dispatch:
     inputs:
       publish_channel:
         description: 'Where to publish this build'
         type: choice
-        options: [artifacts-only, nightly]
+        options: [artifacts-only, nightly-staged, nightly]
         default: artifacts-only
       nightly_version:
-        description: 'Exact nightly semver, e.g. 1.7.6-nightly.20261102.1 (required for nightly)'
+        description: 'Exact nightly semver, e.g. 1.7.6-nightly.20261102.1 (required for nightly and nightly-staged)'
         type: string
         required: false
       arch:
@@ -26,7 +27,7 @@ on:
         options: [all, x86_64, aarch64]
         default: all
       version_override:
-        description: 'Optional clean semver X.Y.Z for artifacts-only builds (never used for tags or nightly)'
+        description: 'Optional clean semver X.Y.Z for artifacts-only builds (never used for tags or staged/public nightlies)'
         type: string
         required: false
         default: ''
@@ -60,6 +61,7 @@ jobs:
         PACKAGE_REF_TYPE: ${{ github.ref_type }}
         EVENT_NAME: ${{ github.event_name }}
         PUBLISH_CHANNEL: ${{ inputs.publish_channel }}
+        NIGHTLY_VERSION: ${{ inputs.nightly_version }}
         ARCH_INPUT: ${{ inputs.arch }}
         VERSION_OVERRIDE: ${{ inputs.version_override }}
         MANUAL_UPLOAD_KEY: ${{ inputs.manual_upload_key }}
@@ -96,9 +98,19 @@ jobs:
             ;;
         esac
 
-        if [[ "$EVENT_NAME" == "workflow_dispatch" && "$PUBLISH_CHANNEL" == "nightly" && "$ARCH" != "all" ]]; then
-          echo "::error::nightly builds require arch=all"
-          exit 1
+        if [[ "$EVENT_NAME" == "workflow_dispatch" && "$PUBLISH_CHANNEL" =~ ^nightly(-staged)?$ ]]; then
+          if [[ "$ARCH" != "all" ]]; then
+            echo "::error::nightly builds require arch=all"
+            exit 1
+          fi
+          if [[ -z "$NIGHTLY_VERSION" ]]; then
+            echo "::error::nightly_version is required for publish_channel=$PUBLISH_CHANNEL."
+            exit 1
+          fi
+          if [[ ! "$NIGHTLY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]; then
+            echo "::error::nightly_version must be a nightly semver such as 1.7.6-nightly.20261102.1."
+            exit 1
+          fi
         fi
 
         if [[ -n "$VERSION_OVERRIDE" ]]; then
@@ -139,7 +151,8 @@ jobs:
         echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
 
   # Release freeze. While `.release-freeze` exists on main, no tag build and no
-  # nightly may run: the gate fails before anything is built, signed or published.
+  # nightly (staged or public) may run: the gate fails before anything is built,
+  # signed or published.
   # Artifacts-only dispatch builds are not releases and still run. To lift the
   # freeze, delete `.release-freeze` from main (docs/releasing.md).
   freeze-gate:
@@ -154,7 +167,7 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
-        IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') || inputs.publish_channel == 'nightly' }}
+        IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') || inputs.publish_channel == 'nightly' || inputs.publish_channel == 'nightly-staged' }}
       run: |
         set -uo pipefail
         if [[ "$IS_RELEASE" != "true" ]]; then echo "Not a release build; freeze does not apply."; exit 0; fi
@@ -203,7 +216,7 @@ jobs:
         set -euo pipefail
         if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
           VERSION="${GITHUB_REF_NAME#v}"
-        elif [[ "$PUBLISH_CHANNEL" == "nightly" ]]; then
+        elif [[ "$PUBLISH_CHANNEL" == "nightly" || "$PUBLISH_CHANNEL" == "nightly-staged" ]]; then
           VERSION="$NIGHTLY_VERSION"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]; then
             echo "::error::nightly_version must look like 1.7.6-nightly.YYYYMMDD.N"
@@ -353,7 +366,7 @@ jobs:
   release:
     name: Publish release files
     needs: [ref-guard, package]
-    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_channel == 'nightly'
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_channel == 'nightly' || inputs.publish_channel == 'nightly-staged'
     runs-on: ubuntu-latest
     # Two ~2.9 GB zips: artifact download, upload in 64 MiB parts and a
     # public HEAD check. Generous, but bounded well under the 6 h job limit.
@@ -430,16 +443,24 @@ jobs:
           node scripts/release/publish-to-releases.mjs "feed/$name" "releases/v${version}/$name" \
             --cache-control 'public, max-age=300'
         done
+        if [[ "${{ inputs.publish_channel }}" == "nightly" || "${{ inputs.publish_channel }}" == "nightly-staged" ]]; then
+          # A pinned prerelease may be running a different channel (for
+          # example, the test Mac is on -dev). Keep a nightly-named copy in the
+          # version folder so both the explicit nightly channel and the pinned
+          # feed can resolve the same verified artifacts.
+          node scripts/release/publish-to-releases.mjs feed/latest-mac.yml "releases/v${version}/nightly-mac.yml" --cache-control 'public, max-age=300'
+        fi
         if [[ "${{ inputs.publish_channel }}" == "nightly" ]]; then
           # Publish the manifest first and electron-updater feed last, so clients
           # never see a feed whose immutable release files are incomplete.
           node scripts/release/publish-to-releases.mjs feed/latest.json channels/nightly/latest.json --cache-control no-cache
           node scripts/release/publish-to-releases.mjs feed/latest-mac.yml channels/nightly/latest-mac.yml --cache-control no-cache
           # electron-updater on a -nightly build derives its channel from the version and
-          # requests nightly-mac.yml, so publish the same feed under that name too.
-          node scripts/release/publish-to-releases.mjs feed/latest-mac.yml "releases/v${version}/nightly-mac.yml" --cache-control 'public, max-age=300'
+          # requests nightly-mac.yml, so publish that public feed too.
           node scripts/release/publish-to-releases.mjs feed/latest-mac.yml channels/nightly/nightly-mac.yml --cache-control no-cache
           echo "Published nightly ${version}: ${RELEASES_BASE_URL%/}/channels/nightly/latest-mac.yml"
+        elif [[ "${{ inputs.publish_channel }}" == "nightly-staged" ]]; then
+          echo "Staged nightly ${version}: ${RELEASES_BASE_URL%/}/releases/v${version}/latest-mac.yml"
         fi
     - name: Write release notes header
       if: startsWith(github.ref, 'refs/tags/')

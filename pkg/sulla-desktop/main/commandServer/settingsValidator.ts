@@ -99,8 +99,8 @@ export default class SettingsValidator {
         },
         pathManagementStrategy: this.checkMac(this.checkEnum(...Object.values(PathManagementStrategy))),
         telemetry:              { enabled: this.checkBoolean },
-        /** Whether we should check for updates and apply them. */
-        updater:                { enabled: this.checkBoolean },
+        /** Whether we should check for and download updates. */
+        updater:                { enabled: this.checkBoolean, autoInstall: this.checkBoolean },
         autoStart:              this.checkBoolean,
         startInBackground:      this.checkBoolean,
         hideNotificationIcon:   this.checkBoolean,

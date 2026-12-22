@@ -6,6 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const updaterHarness = vi.hoisted(() => ({
   instances: [] as Array<{ emit: (event: string, ...args: unknown[]) => boolean }>,
+  options: [] as unknown[],
+  currentVersion: '1.0.0',
+  platform: 'linux',
+  channelState: { channel: 'lts' as 'lts' | 'nightly', pinnedVersion: undefined as string | undefined },
+  updaterEnabled: true,
+  autoInstallEnabled: true,
+  recordPendingUpdate: vi.fn(),
+  requestUpdateRestart: vi.fn(),
+  launchMacInstaller: vi.fn().mockResolvedValue(undefined),
+  stageMacUpdate: vi.fn().mockResolvedValue({ appPath: '/Applications/Sulla Desktop.app', stagedAppPath: '/tmp/Sulla Desktop.app', stageDir: '/tmp/stage' }),
   checkForUpdates: vi.fn(),
   resolveCheck: undefined as ((result: unknown) => void) | undefined,
   settingsEvents: undefined as {
@@ -18,13 +28,13 @@ const timerHarness = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => {
-  const app = { getVersion: () => '1.0.0', isPackaged: true };
+  const app = { getVersion: () => updaterHarness.currentVersion, isPackaged: true };
   const ipcMain = { on: vi.fn(), handle: vi.fn() };
 
   return { default: { app, ipcMain } };
 });
 
-vi.mock('os', () => ({ default: { platform: () => 'linux' } }));
+vi.mock('os', () => ({ default: { platform: () => updaterHarness.platform } }));
 
 vi.mock('timers', () => ({
   default: {
@@ -52,6 +62,7 @@ vi.mock('electron-updater', async() => {
 
     constructor(_options: unknown) {
       super();
+      updaterHarness.options.push(_options);
       updaterHarness.instances.push(this as unknown as { emit: (event: string, ...args: unknown[]) => boolean });
     }
 
@@ -88,14 +99,24 @@ vi.mock('./UpdateManager', async() => {
 });
 
 vi.mock('./channelState', () => ({
-  readUpdateChannelState: () => ({ channel: 'lts' }),
-  recordPendingUpdate: vi.fn(),
+  readUpdateChannelState: () => updaterHarness.channelState,
+  recordPendingUpdate: updaterHarness.recordPendingUpdate,
   recordUpdateFailure: vi.fn(() => ({ lastUpdateResult: undefined })),
 }));
 
 vi.mock('./macSelfInstall', () => ({
-  launchMacInstaller: vi.fn(),
-  stageMacUpdate: vi.fn(),
+  launchMacInstaller: updaterHarness.launchMacInstaller,
+  stageMacUpdate: updaterHarness.stageMacUpdate,
+}));
+
+vi.mock('@pkg/config/settingsImpl', () => ({
+  getSettings: () => ({ application: { updater: { enabled: updaterHarness.updaterEnabled, autoInstall: updaterHarness.autoInstallEnabled } } }),
+}));
+
+vi.mock('./MainProcessUpdateInstallSafety', () => ({
+  MainProcessUpdateInstallSafety: class {
+    getBusyReason(): undefined { return undefined }
+  },
 }));
 
 vi.mock('@pkg/main/mainEvents', async() => {
@@ -109,7 +130,7 @@ vi.mock('@pkg/main/mainEvents', async() => {
 
 vi.mock('@pkg/main/restartCoordinator', () => ({
   isRestartRequested: () => false,
-  requestUpdateRestart: vi.fn(),
+  requestUpdateRestart: updaterHarness.requestUpdateRestart,
 }));
 
 vi.mock('@pkg/utils/logging', () => ({
@@ -128,6 +149,16 @@ describe('updater retry control flow', () => {
   beforeEach(async() => {
     vi.resetModules();
     updaterHarness.instances.length = 0;
+    updaterHarness.options.length = 0;
+    updaterHarness.currentVersion = '1.0.0';
+    updaterHarness.platform = 'linux';
+    updaterHarness.channelState = { channel: 'lts', pinnedVersion: undefined };
+    updaterHarness.updaterEnabled = true;
+    updaterHarness.autoInstallEnabled = true;
+    updaterHarness.recordPendingUpdate.mockReset();
+    updaterHarness.requestUpdateRestart.mockReset();
+    updaterHarness.launchMacInstaller.mockReset().mockResolvedValue(undefined);
+    updaterHarness.stageMacUpdate.mockReset().mockResolvedValue({ appPath: '/Applications/Sulla Desktop.app', stagedAppPath: '/tmp/Sulla Desktop.app', stageDir: '/tmp/stage' });
     updaterHarness.checkForUpdates.mockReset().mockResolvedValue({ updateInfo: { version: '2.0.0' } });
     updaterHarness.resolveCheck = undefined;
     timerHarness.entries.length = 0;
@@ -324,6 +355,63 @@ describe('updater retry control flow', () => {
     await expect(setupUpdate!(true)).resolves.toBe(false);
     expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(1);
     expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
+  });
+
+  // risk: staged nightly discovery — a -dev build must read the pinned nightly feed, not dev-mac.yml or the public channel.
+  it('uses the pinned version folder and nightly feed even from a dev prerelease', async() => {
+    updaterHarness.currentVersion = '1.8.2-dev.c1b2e46b9';
+    updaterHarness.channelState = { channel: 'lts', pinnedVersion: '1.8.3-nightly.20261222.1' };
+
+    await expect(setupUpdate!(false)).resolves.toBe(false);
+
+    const options = updaterHarness.options[0] as { url: string; channel?: string };
+    const updater = updaterHarness.instances[0] as unknown as { allowDowngrade: boolean };
+
+    expect(options.url).toContain('/releases/v1.8.3-nightly.20261222.1/');
+    expect(options.channel).toBe('nightly');
+    expect(updater.allowDowngrade).toBe(true);
+  });
+
+  // risk: unattended update install — only the separate autoInstall preference may request a restart after verification.
+  it('installs and requests restart after a verified download when autoInstall is enabled', async() => {
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    updaterHarness.instances[0]!.emit('update-downloaded', { version: '2.0.0' });
+
+    await vi.waitFor(() => expect(updaterHarness.recordPendingUpdate).toHaveBeenCalledWith('2.0.0'));
+    expect(updaterHarness.requestUpdateRestart).toHaveBeenCalledWith(expect.any(Function), true);
+  });
+
+  // risk: user preference — autoInstall defaults off independently of automatic checks and downloads.
+  it('does not auto-install a downloaded update when autoInstall is disabled', async() => {
+    updaterHarness.autoInstallEnabled = false;
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    updaterHarness.instances[0]!.emit('update-downloaded', { version: '2.0.0' });
+
+    expect(updaterHarness.recordPendingUpdate).not.toHaveBeenCalled();
+    expect(updaterHarness.requestUpdateRestart).not.toHaveBeenCalled();
+  });
+
+  // risk: setting separation — disabling periodic checks must not override an explicit autoInstall choice for a manually checked update.
+  it('keeps autoInstall independent from the automatic-check setting', async() => {
+    updaterHarness.updaterEnabled = false;
+    await expect(setupUpdate!(false)).resolves.toBe(false);
+    updaterHarness.instances[0]!.emit('update-downloaded', { version: '2.0.0' });
+
+    await vi.waitFor(() => expect(updaterHarness.recordPendingUpdate).toHaveBeenCalledWith('2.0.0'));
+    expect(updaterHarness.requestUpdateRestart).toHaveBeenCalledWith(expect.any(Function), true);
+  });
+
+  // risk: macOS updater handoff — autoInstall must wait for the staged app and use the rollback-safe installer before relaunch.
+  it('stages and hands off a Mac update without an install click when autoInstall is enabled', async() => {
+    updaterHarness.platform = 'darwin';
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    updaterHarness.instances[0]!.emit('update-downloaded', { version: '2.0.0', downloadedFile: '/tmp/update.zip' });
+
+    await vi.waitFor(() => expect(updaterHarness.recordPendingUpdate).toHaveBeenCalledWith('2.0.0'));
+
+    expect(updaterHarness.stageMacUpdate).toHaveBeenCalledWith('/tmp/update.zip', '2.0.0');
+    expect(updaterHarness.launchMacInstaller).toHaveBeenCalledWith({ appPath: '/Applications/Sulla Desktop.app', stagedAppPath: '/tmp/Sulla Desktop.app', stageDir: '/tmp/stage' });
+    expect(updaterHarness.requestUpdateRestart).toHaveBeenCalledWith(expect.any(Function), false);
   });
 
   // risk: update configuration — a failed configuration must not start repeated checks when settings are toggled.
