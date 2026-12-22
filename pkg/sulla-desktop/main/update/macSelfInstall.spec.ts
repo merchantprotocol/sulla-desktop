@@ -7,7 +7,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { MAC_INSTALL_SCRIPT } from './macSelfInstall';
+import { MAC_INSTALL_SCRIPT, cleanStaleStages } from './macSelfInstall';
 
 vi.mock('electron', () => ({ default: { app: { getPath: () => '' } }, app: { getPath: () => '' } }));
 
@@ -239,5 +239,21 @@ describe('macOS installer shell helper', () => {
       await mainExit;
       try { process.kill(childPid, 'SIGKILL') } catch { /* already exited with its parent */ }
     }
+  });
+});
+
+describe('stale update stage cleanup', () => {
+  // risk: update availability — one leftover stage with an app.asar blocked every later macOS update (ENOTEMPTY).
+  it('removes leftover stages that contain an app.asar and keeps the installed app', async() => {
+    const appParent = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-stale-stage-'));
+    tempDirs.push(appParent);
+    const resources = path.join(appParent, '.sulla-update-1.7.7-nightly.20261102.10', 'Sulla Desktop.app', 'Contents', 'Resources');
+    fs.mkdirSync(resources, { recursive: true });
+    fs.writeFileSync(path.join(resources, 'app.asar'), 'asar');
+    fs.mkdirSync(path.join(appParent, 'Sulla Desktop.app'));
+
+    await cleanStaleStages(appParent);
+
+    expect(fs.readdirSync(appParent)).toEqual(['Sulla Desktop.app']);
   });
 });

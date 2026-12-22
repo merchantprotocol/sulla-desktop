@@ -64,12 +64,28 @@ async function teamIdentifier(appPath: string): Promise<string> {
   return match[1].trim();
 }
 
-async function cleanStaleStages(appParent: string): Promise<void> {
-  const entries = await fs.promises.readdir(appParent, { withFileTypes: true });
+/**
+ * Remove a staged update tree with /bin/rm instead of Node's fs.
+ *
+ * Electron patches fs so `.asar` files look like directories. A recursive
+ * fs.rm of a staged bundle then tries to descend into Contents/Resources/app.asar
+ * and fails with ENOTEMPTY, leaving the stage behind and blocking every later
+ * update. /bin/rm sees app.asar as the plain file it is.
+ */
+export async function removeStageTree(target: string): Promise<void> {
+  await run('/bin/rm', ['-rf', '--', target]);
+}
 
-  await Promise.all(entries
+/** Remove leftover `.sulla-update-*` stages. A stage that can't be removed is logged, never fatal. */
+export async function cleanStaleStages(appParent: string): Promise<void> {
+  const entries = await fs.promises.readdir(appParent, { withFileTypes: true });
+  const results = await Promise.allSettled(entries
     .filter(entry => entry.isDirectory() && entry.name.startsWith('.sulla-update-'))
-    .map(entry => fs.promises.rm(path.join(appParent, entry.name), { recursive: true, force: true })));
+    .map(entry => removeStageTree(path.join(appParent, entry.name))));
+
+  for (const result of results) {
+    if (result.status === 'rejected') console.warn('[update] could not remove stale update stage:', result.reason);
+  }
 }
 
 /** Extract and authenticate a checksum-verified electron-updater artifact. */
@@ -121,7 +137,7 @@ export async function stageMacUpdate(zipPath: string, targetVersion: string): Pr
 
     return { appPath, stagedAppPath, stageDir };
   } catch (error) {
-    await fs.promises.rm(stageDir, { recursive: true, force: true });
+    await removeStageTree(stageDir).catch(cleanupError => console.warn('[update] could not remove failed update stage:', cleanupError));
     throw error;
   }
 }
