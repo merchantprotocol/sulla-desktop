@@ -7,7 +7,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { MAC_INSTALL_SCRIPT } from './macSelfInstall';
+import { MAC_INSTALL_SCRIPT, cleanStaleStages } from './macSelfInstall';
 
 vi.mock('electron', () => ({ default: { app: { getPath: () => '' } }, app: { getPath: () => '' } }));
 
@@ -239,5 +239,36 @@ describe('macOS installer shell helper', () => {
       await mainExit;
       try { process.kill(childPid, 'SIGKILL') } catch { /* already exited with its parent */ }
     }
+  });
+});
+
+describe('macOS installer quarantine step', () => {
+  // risk: update availability — a read-only bundled file made xattr fail, rolling back and retrying every few minutes.
+  it('continues to the health check when xattr cannot clear every file', async() => {
+    const fixture = makeFixture('healthy');
+    fs.writeFileSync(path.join(fixture.root, 'stubs', 'xattr'), '#!/bin/sh\necho "xattr: [Errno 13] Permission denied" >&2\nexit 1\n', { mode: 0o700 });
+    const code = await runInstaller(fixture, await endedPid('/bin/sh', ['-c', 'exit 0']), 'healthy');
+    const log = fs.readFileSync(fixture.logPath, 'utf8');
+
+    expect(code).toBe(0);
+    expect(log).toContain('could not clear quarantine from every file');
+    expect(log).toContain('installation complete for 2.0.0');
+    expect(log).not.toContain('restoring previous application bundle');
+  });
+});
+
+describe('stale update stage cleanup', () => {
+  // risk: update availability — one leftover stage with an app.asar blocked every later macOS update (ENOTEMPTY).
+  it('removes leftover stages that contain an app.asar and keeps the installed app', async() => {
+    const appParent = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-stale-stage-'));
+    tempDirs.push(appParent);
+    const resources = path.join(appParent, '.sulla-update-1.7.7-nightly.20261102.10', 'Sulla Desktop.app', 'Contents', 'Resources');
+    fs.mkdirSync(resources, { recursive: true });
+    fs.writeFileSync(path.join(resources, 'app.asar'), 'asar');
+    fs.mkdirSync(path.join(appParent, 'Sulla Desktop.app'));
+
+    await cleanStaleStages(appParent);
+
+    expect(fs.readdirSync(appParent)).toEqual(['Sulla Desktop.app']);
   });
 });

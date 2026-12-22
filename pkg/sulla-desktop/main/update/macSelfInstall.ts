@@ -64,12 +64,28 @@ async function teamIdentifier(appPath: string): Promise<string> {
   return match[1].trim();
 }
 
-async function cleanStaleStages(appParent: string): Promise<void> {
-  const entries = await fs.promises.readdir(appParent, { withFileTypes: true });
+/**
+ * Remove a staged update tree with /bin/rm instead of Node's fs.
+ *
+ * Electron patches fs so `.asar` files look like directories. A recursive
+ * fs.rm of a staged bundle then tries to descend into Contents/Resources/app.asar
+ * and fails with ENOTEMPTY, leaving the stage behind and blocking every later
+ * update. /bin/rm sees app.asar as the plain file it is.
+ */
+export async function removeStageTree(target: string): Promise<void> {
+  await run('/bin/rm', ['-rf', '--', target]);
+}
 
-  await Promise.all(entries
+/** Remove leftover `.sulla-update-*` stages. A stage that can't be removed is logged, never fatal. */
+export async function cleanStaleStages(appParent: string): Promise<void> {
+  const entries = await fs.promises.readdir(appParent, { withFileTypes: true });
+  const results = await Promise.allSettled(entries
     .filter(entry => entry.isDirectory() && entry.name.startsWith('.sulla-update-'))
-    .map(entry => fs.promises.rm(path.join(appParent, entry.name), { recursive: true, force: true })));
+    .map(entry => removeStageTree(path.join(appParent, entry.name))));
+
+  for (const result of results) {
+    if (result.status === 'rejected') console.warn('[update] could not remove stale update stage:', result.reason);
+  }
 }
 
 /** Extract and authenticate a checksum-verified electron-updater artifact. */
@@ -121,7 +137,7 @@ export async function stageMacUpdate(zipPath: string, targetVersion: string): Pr
 
     return { appPath, stagedAppPath, stageDir };
   } catch (error) {
-    await fs.promises.rm(stageDir, { recursive: true, force: true });
+    await removeStageTree(stageDir).catch(cleanupError => console.warn('[update] could not remove failed update stage:', cleanupError));
     throw error;
   }
 }
@@ -316,7 +332,11 @@ fi
 note "installing staged application bundle"
 if ! mv "$staged" "$app"; then restore "The installer could not move the staged application bundle into place."; fi
 note "clearing quarantine attribute"
-if ! xattr -dr com.apple.quarantine "$app"; then restore "The installer could not clear quarantine from the staged application."; fi
+# Best effort: read-only files in the bundle (mode 0444, e.g. bundled models)
+# make xattr -dr fail with EACCES even when they carry no quarantine flag.
+# The bundle is already signature-verified, and the health gate below rolls
+# back a launch that fails, so a quarantine failure must not abort the install.
+if ! xattr -dr com.apple.quarantine "$app" ; then note "warning: could not clear quarantine from every file; continuing to the launch health check"; fi
 rm -f "$health_marker" "$failure_marker"
 launch_attempt=0
 launch_started=0
