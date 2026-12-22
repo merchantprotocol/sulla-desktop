@@ -11,7 +11,8 @@
 //   extractShellCommandFromJsonb() (MF1), negative false-positive rejection, failedOnly, and regex metacharacters.
 // - S12: index-aligned scoped transcript scans (threadIds, jobId, agent, combined),
 //   wallet seal (S7) and exclusions (S13) under scoped scans, scopedTwoLegScan() materialized Leg 1 floor bound +
-//   sparse agent fallback + contiguous keyset pagination (MF2), jobId Leg 2 disjointness (SF3),
+//   scopedAgentScan() task-driven legacy probes across dense/sparse/no-match agents + contiguous keyset pagination (MF2),
+//   jobId Leg 2 disjointness (SF3),
 //   index-backed legacy-agent task-thread membership + exclusions (SF4), exhausted cursors (key === null), short-term and indexed message queries,
 //   migration 0201 up/down/idempotency/repair + INCLUDE (thread_id) (SF5),
 //   and real-Postgres EXPLAIN query-plan proof including Leg 2 floor Index Cond pushdown.
@@ -708,10 +709,10 @@ describe('S12: scoped scans, #4084 MF2/SF3/SF4, wallet seal, exclusions, exhaust
   // Story: Scoped two-leg scans bound Leg 2 by Leg 1's materialized floor, fall back to -infinity for sparse agents (< limit), keep jobId Leg 2 disjoint without DISTINCT ON, and paginate contiguously with zero overlap or dropped rows
   // Asked: 2026-12-15 · Source: CONVERSATION-SEARCH-TOOL-CALLS-BRIEF.md & ACCEPTANCE-conversation-search-tool-calls.md (Epic A, S12; #4084 MF2, SF3)
   // Catches: floor bound dropping older legacy rows on later pages or sparse agents, Leg 2 duplicating stamped rows after DISTINCT ON removal, or keyset pagination overlapping/skipping rows
-  it('paginates scopedTwoLegScan contiguously across floor bounds, sparse agents (< limit), and disjoint jobId legs with zero overlap or duplication', async() => {
+  it('paginates scoped agent and job scans contiguously for dense/sparse agents with zero overlap or duplication', async() => {
     const repo = createRepository();
 
-    // --- 1. Agent scope (MF2): interleaved stamped + legacy rows across multiple keyset pages ---
+    // --- 1. Dense agent (MF2): interleaved stamped + legacy rows across multiple keyset pages. ---
     await db.query(`INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label) VALUES
       ('job-pag-1', 0, 't-pag-task-a', 'agent-pag', 'Pag task A'),
       ('job-pag-2', 0, 't-pag-task-b', 'agent-pag', 'Pag task B')`);
@@ -755,9 +756,21 @@ describe('S12: scoped scans, #4084 MF2/SF3/SF4, wallet seal, exclusions, exhaust
     expect(agentWalk.pages).toBeGreaterThanOrEqual(3);
     expect(agentWalk.seenCallIds).toEqual(expectedAgentOrder.map(r => r.id));
 
-    // --- 2. Sparse agent (< limit) fallback (MF2): 1 stamped row + 2 older legacy rows must all return on page 1 ---
+    // --- 2. Sparse agent (MF2): unrelated newer/older events must not lengthen its legacy lookup. ---
     await db.query(`INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
       VALUES ('job-sparse', 0, 't-sparse-task', 'agent-sparse', 'Sparse task')`);
+    await db.exec(`
+      INSERT INTO agent_transcript_messages
+        (thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role, job_id, agent_id, provider, raw_event, raw_line)
+      SELECT
+        't-sparse-noise-' || g, 'sparse-noise-' || g, g, 'sparse-noise-' || g,
+        CASE WHEN g <= 500 THEN '2026-12-12T00:00:00Z'::timestamptz + (g || ' seconds')::interval
+             ELSE '2026-12-10T00:00:00Z'::timestamptz + (g || ' seconds')::interval END,
+        'tool_call', NULL, NULL, 'agent-other', 'test',
+        jsonb_build_object('type', 'tool_call', 'toolName', 'exec', 'toolCallId', 'sparse-noise-' || g,
+          'args', jsonb_build_object('command', 'echo unrelated'), 'result', jsonb_build_object('success', true)), ''
+      FROM generate_series(1, 1000) g;
+    `);
     await insertToolCall('t-sparse-direct', { id: 'sp-3', args: { command: 'echo sp-3' }, result: { success: true }, at: at(11, 10), agent: 'agent-sparse' });
     await insertToolCall('t-sparse-task', { id: 'sp-2', args: { command: 'echo sp-2' }, result: { success: true }, at: at(11, 5), agent: null });
     await insertToolCall('t-sparse-task', { id: 'sp-1', args: { command: 'echo sp-1' }, result: { success: true }, at: at(11, 2), agent: null });
@@ -766,7 +779,14 @@ describe('S12: scoped scans, #4084 MF2/SF3/SF4, wallet seal, exclusions, exhaust
     expect(sparsePage.rows.map(r => r.callId)).toEqual(['sp-3', 'sp-2', 'sp-1']);
     expect(sparsePage.exhausted).toBe(true);
 
-    // --- 3. jobId Leg 2 disjointness (job_id IS NULL OR job_id <> $job) + floor bound + pagination (SF3) ---
+    // --- 3. No-match agent: its own task thread is probed; unrelated global rows do not become scan work. ---
+    await db.query(`INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
+      VALUES ('job-no-match', 0, 't-no-match-empty', 'agent-no-match', 'No matching transcript')`);
+    const noMatchPage = await repo.searchTranscriptCalls({ terms: [], agent: 'agent-no-match' }, { chunkRows: 5 });
+    expect(noMatchPage.rows).toEqual([]);
+    expect(noMatchPage.exhausted).toBe(true);
+
+    // --- 4. jobId Leg 2 disjointness (job_id IS NULL OR job_id <> $job) + floor bound + pagination (SF3) ---
     await db.query(`INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
       VALUES ('job-disjoint', 0, 't-jd-0', 'agent-jd', 'Disjoint task')`);
     const expectedJobOrder = [
@@ -1109,7 +1129,7 @@ describe('S12: search-index migration lifecycle and real-Postgres EXPLAIN query 
       agentResult.plan,
       [
         'idx_agent_transcript_agent_type_time',
-        'idx_agent_transcript_type_time',
+        'idx_agent_transcript_thread_type_time',
         'idx_agent_job_tasks_agent_thread_job',
       ],
       { expectFloorIndexCond: true },

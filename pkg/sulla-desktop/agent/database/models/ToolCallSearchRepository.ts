@@ -1112,11 +1112,12 @@ export class ToolCallSearchRepository {
   }
 
   /**
-   * Agent scan for stamped rows plus a bounded, keyset-paginated legacy leg.
-   * The legacy leg walks the event-time index in result order and checks task
-   * ownership through the (agent_id, thread_id, job_id) task index. This avoids
-   * sorting/capping a fixed set of task threads, which both missed older
-   * legacy threads and repeated hundreds of per-thread probes on every page.
+   * Agent scan for stamped rows plus a legacy leg driven by the agent's task
+   * threads. Each task thread gets an index-backed, keyset-bounded transcript
+   * probe, so sparse or no-match agents never walk unrelated agents' global
+   * event-time rows. The task membership scan is ordered by the partial
+   * (agent_id, thread_id, job_id DESC) index; each per-thread probe is capped
+   * at the chunk size before candidates are merged in global event order.
    */
   private scopedAgentScan(params: {
     columns:        string;
@@ -1151,21 +1152,26 @@ export class ToolCallSearchRepository {
         (SELECT * FROM leg1)
         UNION ALL
         (
-          SELECT m.*
-          FROM agent_transcript_messages m
+          SELECT legacy.*
+          FROM (
+            SELECT DISTINCT ON (t.thread_id) t.thread_id AS tid
+            FROM agent_job_tasks t
+            WHERE t.agent_id = ${ agent }
+              AND t.thread_id IS NOT NULL ${ taskExclusions }
+            ORDER BY t.thread_id, t.job_id DESC
+          ) task_threads
           CROSS JOIN floor
-          WHERE m.event_type = '${ eventType }'
-            AND (m.agent_id IS NULL OR m.agent_id <> ${ agent })
-            AND EXISTS (
-              SELECT 1
-              FROM agent_job_tasks t
-              WHERE t.agent_id = ${ agent }
-                AND t.thread_id = m.thread_id ${ taskExclusions }
-            )
-            AND (COALESCE(m.event_at, m.ingested_at), m.id) > (floor.min_at, floor.min_id)
-            ${ remaining } ${ keyset } ${ extraWhere }
-          ORDER BY COALESCE(m.event_at, m.ingested_at) DESC, m.id DESC
-          LIMIT ${ limitParam }::int
+          CROSS JOIN LATERAL (
+            SELECT ${ columns }
+            FROM agent_transcript_messages
+            WHERE thread_id = task_threads.tid
+              AND event_type = '${ eventType }'
+              AND (agent_id IS NULL OR agent_id <> ${ agent })
+              AND (COALESCE(event_at, ingested_at), id) > (floor.min_at, floor.min_id)
+              ${ remaining } ${ keyset } ${ extraWhere }
+            ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC
+            LIMIT ${ limitParam }::int
+          ) legacy
         )
       ) u
       ORDER BY u.at DESC, u.id DESC
