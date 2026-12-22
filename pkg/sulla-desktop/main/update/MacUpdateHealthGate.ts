@@ -20,8 +20,11 @@ export interface MacUpdateHealthGateOptions {
 /** Publishes the update health handshake only after the real core-services readiness event. */
 export class MacUpdateHealthGate {
   private listening = false;
+  private readonly options: MacUpdateHealthGateOptions;
 
-  constructor(private readonly options: MacUpdateHealthGateOptions) {}
+  constructor(options: MacUpdateHealthGateOptions) {
+    this.options = options;
+  }
 
   start(): void {
     if (this.listening || this.options.platform() !== 'darwin') return;
