@@ -126,48 +126,199 @@ export async function stageMacUpdate(zipPath: string, targetVersion: string): Pr
   }
 }
 
-const INSTALL_SCRIPT = `#!/bin/sh
+export const MAC_INSTALL_SCRIPT = `#!/bin/sh
 pid="$1"
 app="$2"
 staged="$3"
 log="$4"
+health_dir="$5"
+target_version="$6"
+OLD_PROCESS_WAIT_SECONDS=60
+OLD_PROCESS_TERM_GRACE_SECONDS=15
+HEALTH_TIMEOUT_SECONDS=600
+NEW_APP_STARTUP_GRACE_SECONDS=15
+MAX_NEW_APP_LAUNCH_ATTEMPTS=3
+old_process_wait="\${7:-$OLD_PROCESS_WAIT_SECONDS}"
+old_process_term_grace="\${8:-$OLD_PROCESS_TERM_GRACE_SECONDS}"
+health_timeout="\${9:-$HEALTH_TIMEOUT_SECONDS}"
+launch_grace="\${10:-$NEW_APP_STARTUP_GRACE_SECONDS}"
+max_launch_attempts="\${11:-$MAX_NEW_APP_LAUNCH_ATTEMPTS}"
 stage_dir=$(dirname "$staged")
 helper_dir=$(dirname "$0")
-previous=$(dirname "$app")/.Sulla\\ Desktop.app.previous
+previous="$(dirname "$app")/.Sulla Desktop.app.previous"
+safe_version=$(printf '%s' "$target_version" | tr -c 'A-Za-z0-9.+-' '_')
+health_marker="$health_dir/$safe_version.ok"
+failure_marker="$health_dir/$safe_version.failed"
 mkdir -p "$(dirname "$log")"
 exec >>"$log" 2>&1
 timestamp() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 note() { echo "$(timestamp) $*"; }
+collect_process_tree() {
+  if [ "$1" = "$$" ]; then return; fi
+  for child_pid in $(pgrep -P "$1" 2>/dev/null); do collect_process_tree "$child_pid"; done
+  printf '%s\n' "$1"
+}
+tree_is_running() {
+  for tree_pid in $1; do
+    if kill -0 "$tree_pid" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+signal_process_tree() {
+  signal="$1"
+  tree="$2"
+  for tree_pid in $tree; do
+    if kill -0 "$tree_pid" 2>/dev/null; then
+      kill -"$signal" "$tree_pid" 2>/dev/null || true
+      note "sent SIG$signal to process $tree_pid"
+    fi
+  done
+}
+wait_for_tree_exit() {
+  tree="$1"
+  wait_seconds="$2"
+  waited=0
+  while tree_is_running "$tree" && [ "$waited" -lt "$wait_seconds" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+bundle_process_tree() {
+  bundle_prefix="$1/Contents/MacOS/"
+  bundle_pids=$(ps -axo pid=,command= 2>/dev/null | while read -r process_pid process_command; do
+    case "$process_command" in "$bundle_prefix"*) printf '%s\n' "$process_pid";; esac
+  done)
+  for bundle_pid in $bundle_pids; do collect_process_tree "$bundle_pid"; done
+}
+terminate_bundle_processes() {
+  tree=$(bundle_process_tree "$1")
+  if [ -z "$tree" ]; then return; fi
+  note "terminating failed application process tree"
+  signal_process_tree TERM "$tree"
+  wait_for_tree_exit "$tree" "$old_process_term_grace"
+  if tree_is_running "$tree"; then
+    note "failed application process tree survived SIGTERM; sending SIGKILL"
+    signal_process_tree KILL "$tree"
+    wait_for_tree_exit "$tree" 10
+  fi
+}
+write_failure_record() {
+  failure_message="$1"
+  mkdir -p "$health_dir"
+  failure_temporary="$failure_marker.$$"
+  if printf '%s\n' "$failure_message" >"$failure_temporary" && mv "$failure_temporary" "$failure_marker"; then
+    note "wrote rollback failure record for version $target_version"
+    return 0
+  fi
+  rm -f "$failure_temporary"
+  note "could not persist rollback failure record for version $target_version"
+  return 1
+}
 restore() {
-  note "restoring previous application bundle"
-  rm -rf "$app"
-  if mv "$previous" "$app"; then open "$app" || true; fi
+  failure_message="$1"
+  note "rolling back update to $target_version: $failure_message"
+  terminate_bundle_processes "$app"
+  if [ -d "$previous" ]; then
+    note "removing failed application bundle"
+    rm -rf "$app"
+    note "restoring previous application bundle"
+    if ! mv "$previous" "$app"; then
+      note "failed to restore previous application bundle"
+      write_failure_record "$failure_message"
+      exit 1
+    fi
+  elif [ ! -d "$app" ]; then
+    note "rollback bundle is missing; no application bundle can be restored"
+    write_failure_record "$failure_message"
+    exit 1
+  else
+    note "previous bundle was not moved; current application bundle remains in place"
+  fi
+  write_failure_record "$failure_message"
+  note "relaunching restored application with open -n"
+  if ! open -n "$app"; then note "restored application relaunch failed"; fi
+  rm -rf "$stage_dir"
+  note "rollback finished; restored application remains available"
+  exit 1
 }
 rm -f "$0"
 rmdir "$helper_dir" 2>/dev/null || true
-note "installer helper started for pid $pid"
+note "installer helper started for pid $pid; target version $target_version"
 count=0
 while kill -0 "$pid" 2>/dev/null; do
-  if [ "$count" -ge 900 ]; then note "app still running after 15 minutes; leaving it as is"; exit 1; fi
+  if [ "$count" -ge "$old_process_wait" ]; then break; fi
   sleep 1
   count=$((count + 1))
 done
-note "application process exited"
+if kill -0 "$pid" 2>/dev/null; then
+  note "main process still running after \${old_process_wait}s; sending SIGTERM to its process tree"
+  old_tree=$(collect_process_tree "$pid")
+  signal_process_tree TERM "$old_tree"
+  wait_for_tree_exit "$old_tree" "$old_process_term_grace"
+  if tree_is_running "$old_tree"; then
+    note "old application process tree survived SIGTERM; sending SIGKILL"
+    signal_process_tree KILL "$old_tree"
+    wait_for_tree_exit "$old_tree" 30
+  fi
+  if tree_is_running "$old_tree"; then
+    note "old application process tree remains alive after SIGKILL; refusing to swap a live bundle"
+    write_failure_record "The old application could not be stopped safely before update installation."
+    exit 1
+  fi
+  note "old application process tree exited after forced termination"
+else
+  note "application process exited cleanly"
+fi
 note "removing stale rollback bundle"
 rm -rf "$previous"
 note "preserving current application bundle"
-if ! mv "$app" "$previous"; then note "failed to preserve current application bundle"; exit 1; fi
+if ! mv "$app" "$previous"; then
+  note "failed to preserve current application bundle"
+  write_failure_record "The installer could not preserve the previous application bundle."
+  exit 1
+fi
 note "installing staged application bundle"
-if ! mv "$staged" "$app"; then note "failed to install staged bundle"; mv "$previous" "$app" || true; open "$app" || true; exit 1; fi
+if ! mv "$staged" "$app"; then restore "The installer could not move the staged application bundle into place."; fi
 note "clearing quarantine attribute"
-if ! /usr/bin/xattr -dr com.apple.quarantine "$app"; then note "failed to clear quarantine attribute"; restore; exit 1; fi
-note "opening new application"
-if ! open "$app"; then note "new application failed to open"; restore; exit 1; fi
-note "new application opened successfully"
-note "removing rollback bundle and staging directory"
-rm -rf "$previous"
-rmdir "$stage_dir" 2>/dev/null || true
-note "installation complete"
+if ! xattr -dr com.apple.quarantine "$app"; then restore "The installer could not clear quarantine from the staged application."; fi
+rm -f "$health_marker" "$failure_marker"
+launch_attempt=0
+launch_started=0
+launch_had_process=0
+launch_new_app() {
+  launch_attempt=$((launch_attempt + 1))
+  launch_started=0
+  launch_had_process=0
+  note "opening new application with open -n (attempt $launch_attempt of $max_launch_attempts)"
+  open -n "$app"
+}
+if ! launch_new_app; then note "open -n failed to launch the new application"; fi
+elapsed=0
+while [ "$elapsed" -lt "$health_timeout" ]; do
+  if [ -f "$health_marker" ]; then
+    note "new application reported healthy after managed services readiness"
+    note "removing rollback bundle and staging directory"
+    rm -rf "$previous"
+    rmdir "$stage_dir" 2>/dev/null || true
+    note "installation complete for $target_version"
+    exit 0
+  fi
+  new_processes=$(bundle_process_tree "$app")
+  if [ -n "$new_processes" ]; then
+    launch_had_process=1
+  elif [ "$launch_had_process" -eq 1 ] || [ "$launch_started" -ge "$launch_grace" ]; then
+    note "new application process exited before health marker on attempt $launch_attempt"
+    if [ "$launch_attempt" -ge "$max_launch_attempts" ]; then
+      restore "The new application process repeatedly exited before core services became ready."
+    fi
+    if ! launch_new_app; then note "open -n failed to relaunch the new application"; fi
+  else
+    launch_started=$((launch_started + 1))
+  fi
+  sleep 1
+  elapsed=$((elapsed + 1))
+done
+restore "The new application did not report core-services health within \${health_timeout}s."
 exit 0
 `;
 
@@ -177,9 +328,12 @@ export async function launchMacInstaller(update: StagedMacUpdate): Promise<void>
   const scriptPath = path.join(helperDir, 'install.sh');
   const logPath = path.join(Electron.app.getPath('home'), 'Library', 'Logs', 'sulla-desktop', 'update-install.log');
 
-  await fs.promises.writeFile(scriptPath, INSTALL_SCRIPT, { mode: 0o700 });
+  const healthDir = path.join(Electron.app.getPath('userData'), 'update-health');
+
+  await fs.promises.writeFile(scriptPath, MAC_INSTALL_SCRIPT, { mode: 0o700 });
   await new Promise<void>((resolve, reject) => {
-    const child = spawn('/bin/sh', [scriptPath, String(process.pid), update.appPath, update.stagedAppPath, logPath], {
+    const targetVersion = path.basename(update.stageDir).replace(/^\.sulla-update-/, '');
+    const child = spawn('/bin/sh', [scriptPath, String(process.pid), update.appPath, update.stagedAppPath, logPath, healthDir, targetVersion], {
       detached: true,
       stdio:    'ignore',
     });

@@ -26,7 +26,8 @@ import { UpdateCheckSchedule } from './UpdateCheckSchedule';
 import { MainProcessUpdateInstallSafety } from './MainProcessUpdateInstallSafety';
 import { UpdateAutoInstallCoordinator } from './UpdateAutoInstallCoordinator';
 import { updateEvents, updateManager } from './UpdateManager';
-import { readUpdateChannelState, recordPendingUpdate, recordUpdateFailure } from './channelState';
+import { readUpdateChannelState, recordPendingUpdate, recordUpdateFailure, recordUpdateSuccess, shouldAutoInstallVersion } from './channelState';
+import { MacUpdateHealthGate } from './MacUpdateHealthGate';
 import { launchMacInstaller, stageMacUpdate, type StagedMacUpdate } from './macSelfInstall';
 
 import { Settings } from '@pkg/config/settings';
@@ -37,6 +38,14 @@ import Logging from '@pkg/utils/logging';
 import * as window from '@pkg/window';
 
 const console = Logging.update;
+
+new MacUpdateHealthGate({
+  platform: () => os.platform(),
+  events: mainEvent,
+  recordHealthyUpdate: () => recordUpdateSuccess(),
+  onHealthyUpdate: result => updateEvents.emit('install-succeeded', result),
+  logger: console,
+}).start();
 
 /** State describes how for into start up we are. */
 enum State {
@@ -189,6 +198,10 @@ function stageVerifiedMacUpdate(zipPath: string, targetVersion: string): Promise
 
 /** Queue a checksum-verified download for safe-moment automatic installation when opted in. */
 function scheduleAutomaticInstall(version: string): void {
+  if (!shouldAutoInstallVersion(version)) {
+    console.warn(`[update] automatic install suppressed for rolled-back version ${ version }`);
+    return;
+  }
   void autoInstallCoordinator.onVerifiedUpdateDownloaded(version);
 }
 
