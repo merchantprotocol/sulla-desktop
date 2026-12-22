@@ -85,7 +85,7 @@ import { ImageEventHandler } from '@pkg/main/imageEvents';
 import { IpcRegistrationGate } from '@pkg/main/ipcRegistrationGate';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import mainEvents from '@pkg/main/mainEvents';
-import { completeRestart, isRestartRequested, restartKind } from '@pkg/main/restartCoordinator';
+import { completeRestart, isRestartRequested, restartKind, shouldHoldQuitForFirstRun } from '@pkg/main/restartCoordinator';
 import { acquireSingleInstanceLock } from '@pkg/main/restartMarker';
 import buildApplicationMenu, { sendAgentCommand } from '@pkg/main/mainmenu';
 import setupNetworking from '@pkg/main/networking';
@@ -1318,7 +1318,7 @@ Electron.app.on('before-quit', async(event) => {
   }
   // Quitting on Finishing drops sign-ins held only in memory: the wizard
   // asks first and quits again itself if the owner confirms.
-  if (!isRestartRequested() && window.holdQuitForFirstRun()) {
+  if (shouldHoldQuitForFirstRun(() => window.holdQuitForFirstRun())) {
     console.log('[Shutdown] before-quit: held while the first-run wizard asks to confirm');
     event.preventDefault();
 

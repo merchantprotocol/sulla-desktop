@@ -158,9 +158,23 @@ collect_process_tree() {
   for child_pid in $(pgrep -P "$1" 2>/dev/null); do collect_process_tree "$child_pid"; done
   printf '%s\n' "$1"
 }
+process_identity() {
+  # PIDs can be recycled during the grace window; key each signal to process start and command.
+  process_details=$(ps -p "$1" -o lstart= -o command= 2>/dev/null)
+  if [ -z "$process_details" ]; then return; fi
+  printf '%s\n' "$process_details" | cksum | awk '{ print $1 ":" $2 }'
+}
+snapshot_process_tree() {
+  for candidate_pid in $1; do
+    candidate_identity=$(process_identity "$candidate_pid")
+    if [ -n "$candidate_identity" ]; then printf '%s@%s\n' "$candidate_pid" "$candidate_identity"; fi
+  done
+}
 tree_is_running() {
-  for tree_pid in $1; do
-    if kill -0 "$tree_pid" 2>/dev/null; then
+  for process_entry in $1; do
+    tree_pid=\${process_entry%%@*}
+    expected_identity=\${process_entry#*@}
+    if [ "$expected_identity" = "$(process_identity "$tree_pid")" ] && kill -0 "$tree_pid" 2>/dev/null; then
       process_state=$(ps -o stat= -p "$tree_pid" 2>/dev/null | tr -d ' ')
       case "$process_state" in *Z*) ;; *) return 0;; esac
     fi
@@ -168,16 +182,18 @@ tree_is_running() {
   return 1
 }
 remember_old_process_tree() {
-  current_tree=$(collect_process_tree "$pid")
-  for seen_pid in $current_tree; do
-    case " $old_tree_seen " in *" $seen_pid "*) ;; *) old_tree_seen="$old_tree_seen $seen_pid";; esac
+  current_tree=$(snapshot_process_tree "$(collect_process_tree "$pid")")
+  for process_entry in $current_tree; do
+    case " $old_tree_seen " in *" $process_entry "*) ;; *) old_tree_seen="$old_tree_seen $process_entry";; esac
   done
 }
 signal_process_tree() {
   signal="$1"
   tree="$2"
-  for tree_pid in $tree; do
-    if kill -0 "$tree_pid" 2>/dev/null; then
+  for process_entry in $tree; do
+    tree_pid=\${process_entry%%@*}
+    expected_identity=\${process_entry#*@}
+    if [ "$expected_identity" = "$(process_identity "$tree_pid")" ] && kill -0 "$tree_pid" 2>/dev/null; then
       kill -"$signal" "$tree_pid" 2>/dev/null || true
       note "sent SIG$signal to process $tree_pid"
     fi
@@ -197,7 +213,9 @@ bundle_process_tree() {
   bundle_pids=$(ps -axo pid=,command= 2>/dev/null | while read -r process_pid process_command; do
     case "$process_command" in "$bundle_prefix"*) printf '%s\n' "$process_pid";; esac
   done)
-  for bundle_pid in $bundle_pids; do collect_process_tree "$bundle_pid"; done
+  tree=""
+  for bundle_pid in $bundle_pids; do tree="$tree $(collect_process_tree "$bundle_pid")"; done
+  snapshot_process_tree "$tree"
 }
 terminate_bundle_processes() {
   tree=$(bundle_process_tree "$1")

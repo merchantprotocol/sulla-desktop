@@ -68,6 +68,20 @@ function makeFixture(openMode: 'healthy' | 'never'): {
     'fi',
     '',
   ].join('\n'), { mode: 0o700 });
+  fs.writeFileSync(path.join(stubs, 'ps'), [
+    '#!/bin/sh',
+    'if [ ! -d /proc ]; then exec /bin/ps "$@"; fi',
+    'if [ "$1" = -axo ]; then',
+    '  for stat_file in /proc/[0-9]*/stat; do process_pid=$(basename "$(dirname "$stat_file")"); command_line=$(tr "\\000" " " <"/proc/$process_pid/cmdline" 2>/dev/null); printf "%s %s\\n" "$process_pid" "$command_line"; done',
+    '  exit 0',
+    'fi',
+    'process_pid=""; stat_only=0',
+    'while [ "$#" -gt 0 ]; do case "$1" in -p) shift; process_pid="$1";; -o) shift; [ "$1" = stat= ] && stat_only=1;; esac; shift; done',
+    '[ -n "$process_pid" ] || exit 1',
+    'stat_line=$(cat "/proc/$process_pid/stat" 2>/dev/null) || exit 1',
+    'if [ "$stat_only" -eq 1 ]; then printf "%s\\n" "$stat_line" | awk \'{ print $3 }\'; else start_time=$(printf "%s\\n" "$stat_line" | awk \'{ print $22 }\'); command_line=$(tr "\\000" " " <"/proc/$process_pid/cmdline" 2>/dev/null); printf "%s %s\\n" "$start_time" "$command_line"; fi',
+    '',
+  ].join('\n'), { mode: 0o700 });
 
   return { root, appPath, stagedPath, healthDir, logPath, openTrace, helperPath };
 }
