@@ -332,7 +332,11 @@ fi
 note "installing staged application bundle"
 if ! mv "$staged" "$app"; then restore "The installer could not move the staged application bundle into place."; fi
 note "clearing quarantine attribute"
-if ! xattr -dr com.apple.quarantine "$app"; then restore "The installer could not clear quarantine from the staged application."; fi
+# Best effort: read-only files in the bundle (mode 0444, e.g. bundled models)
+# make xattr -dr fail with EACCES even when they carry no quarantine flag.
+# The bundle is already signature-verified, and the health gate below rolls
+# back a launch that fails, so a quarantine failure must not abort the install.
+if ! xattr -dr com.apple.quarantine "$app" ; then note "warning: could not clear quarantine from every file; continuing to the launch health check"; fi
 rm -f "$health_marker" "$failure_marker"
 launch_attempt=0
 launch_started=0

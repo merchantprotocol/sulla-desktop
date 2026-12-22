@@ -242,6 +242,21 @@ describe('macOS installer shell helper', () => {
   });
 });
 
+describe('macOS installer quarantine step', () => {
+  // risk: update availability — a read-only bundled file made xattr fail, rolling back and retrying every few minutes.
+  it('continues to the health check when xattr cannot clear every file', async() => {
+    const fixture = makeFixture('healthy');
+    fs.writeFileSync(path.join(fixture.root, 'stubs', 'xattr'), '#!/bin/sh\necho "xattr: [Errno 13] Permission denied" >&2\nexit 1\n', { mode: 0o700 });
+    const code = await runInstaller(fixture, await endedPid('/bin/sh', ['-c', 'exit 0']), 'healthy');
+    const log = fs.readFileSync(fixture.logPath, 'utf8');
+
+    expect(code).toBe(0);
+    expect(log).toContain('could not clear quarantine from every file');
+    expect(log).toContain('installation complete for 2.0.0');
+    expect(log).not.toContain('restoring previous application bundle');
+  });
+});
+
 describe('stale update stage cleanup', () => {
   // risk: update availability — one leftover stage with an app.asar blocked every later macOS update (ENOTEMPTY).
   it('removes leftover stages that contain an app.asar and keeps the installed app', async() => {
