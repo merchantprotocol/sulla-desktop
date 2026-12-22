@@ -778,6 +778,16 @@ describe('S12: scoped scans, #4084 MF2/SF3/SF4, wallet seal, exclusions, exhaust
     const sparsePage = await repo.searchTranscriptCalls({ terms: [], agent: 'agent-sparse' }, { chunkRows: 5 });
     expect(sparsePage.rows.map(r => r.callId)).toEqual(['sp-3', 'sp-2', 'sp-1']);
     expect(sparsePage.exhausted).toBe(true);
+    const sparseUnwindowed = await new ToolCallSearchService(createRepository()).searchInput(
+      { agent: 'agent-sparse', tool: 'exec', limit: 5 },
+      { includeMessages: false },
+    );
+    expect(sparseUnwindowed.ok).toBe(true);
+    if (sparseUnwindowed.ok) {
+      expect(sparseUnwindowed.result.notes).toEqual([]);
+      expect(sparseUnwindowed.result.callTotalIsMinimum).toBe(false);
+      expect(sparseUnwindowed.result.calls.map(row => row.callId)).toEqual(['sp-3', 'sp-2', 'sp-1']);
+    }
 
     // --- 3. No-match agent: its own task thread is probed; unrelated global rows do not become scan work. ---
     await db.query(`INSERT INTO agent_job_tasks (job_id, task_index, thread_id, agent_id, label)
