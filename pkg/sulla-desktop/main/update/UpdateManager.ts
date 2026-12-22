@@ -24,7 +24,7 @@ import { EventEmitter } from 'events';
 import { app, ipcMain } from 'electron';
 
 import type { UpdateState as RawUpdateState } from './index';
-import { reconcileCompletedUpdate, setUpdateChannel, type UpdateChannel, type UpdateChannelSetter, type UpdateChannelState } from './channelState';
+import { reconcileCompletedUpdate, reconcileInstallerFailure, setUpdateChannel, type UpdateChannel, type UpdateChannelSetter, type UpdateChannelState } from './channelState';
 
 import Logging from '@pkg/utils/logging';
 import * as window from '@pkg/window';
@@ -123,6 +123,7 @@ class UpdateManager extends EventEmitter {
 
   constructor() {
     super();
+    reconcileInstallerFailure();
     const channelState = reconcileCompletedUpdate();
     this.state.channel = channelState.channel;
     this.state.pinnedVersion = channelState.pinnedVersion;
@@ -174,6 +175,10 @@ class UpdateManager extends EventEmitter {
         error: result?.error || 'Squirrel could not stage the update.',
         lastUpdateResult: result,
       });
+    });
+
+    updateEvents.on('install-succeeded', (result: UpdateChannelState['lastUpdateResult']) => {
+      this.setState({ error: undefined, lastUpdateResult: result });
     });
 
     // Register IPC handlers eagerly so any early window open can query state

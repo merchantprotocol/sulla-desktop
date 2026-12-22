@@ -85,7 +85,7 @@ import { ImageEventHandler } from '@pkg/main/imageEvents';
 import { IpcRegistrationGate } from '@pkg/main/ipcRegistrationGate';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import mainEvents from '@pkg/main/mainEvents';
-import { completeRestart, isRestartRequested, restartKind } from '@pkg/main/restartCoordinator';
+import { completeRestart, isRestartRequested, restartKind, shouldHoldQuitForFirstRun } from '@pkg/main/restartCoordinator';
 import { acquireSingleInstanceLock } from '@pkg/main/restartMarker';
 import buildApplicationMenu, { sendAgentCommand } from '@pkg/main/mainmenu';
 import setupNetworking from '@pkg/main/networking';
@@ -1318,16 +1318,26 @@ Electron.app.on('before-quit', async(event) => {
   }
   // Quitting on Finishing drops sign-ins held only in memory: the wizard
   // asks first and quits again itself if the owner confirms.
-  if (!isRestartRequested() && window.holdQuitForFirstRun()) {
+  if (shouldHoldQuitForFirstRun(() => window.holdQuitForFirstRun())) {
     console.log('[Shutdown] before-quit: held while the first-run wizard asks to confirm');
     event.preventDefault();
 
     return;
   }
   shuttingDown = true;
+  const shutdownStartedAt = Date.now();
+  let shutdownDeadlineReached = false;
+  const logShutdownPhase = (label: string, startedAt: number, result: string = 'ok') => {
+    const message = `phase=${ label } ms=${ Date.now() - startedAt } result=${ result }`;
+
+    console.log(`[Shutdown] ${ message }`);
+    sullaLog({ topic: 'shutdown', level: result === 'ok' ? 'info' : 'warn', message });
+  };
   event.preventDefault();
   // Remove native page surfaces immediately so each agent renderer can paint
   // the original StartupOverlay in shutdown mode during the slower phases.
+  const overlayStartedAt = Date.now();
+  let overlayResult = 'ok';
   const agentWindows = window.getAgentWindows();
   for (const agentWindow of agentWindows) {
     if (agentWindow.isDestroyed()) continue;
@@ -1337,34 +1347,65 @@ Electron.app.on('before-quit', async(event) => {
       }
       agentWindow.webContents.send('app:shutting-down');
     } catch (error) {
+      overlayResult = 'partial';
       console.warn(`[Shutdown] Could not prepare shutdown overlay for agent window ${ agentWindow.id }:`, error);
     }
   }
+  logShutdownPhase('agent-window-overlays', overlayStartedAt, overlayResult);
+  const internalTabsStartedAt = Date.now();
+  console.log('[Shutdown] phase=internal-tab-views.beginShutdown status=starting');
   void import('@pkg/window/internalTabViewManager')
-    .then(({ InternalTabViewManager }) => InternalTabViewManager.getInstance().beginShutdown())
-    .catch(error => console.warn('[Shutdown] Internal tab view shutdown gate failed:', error));
+    .then(({ InternalTabViewManager }) => {
+      InternalTabViewManager.getInstance().beginShutdown();
+      logShutdownPhase('internal-tab-views.beginShutdown', internalTabsStartedAt);
+    })
+    .catch(error => {
+      console.warn('[Shutdown] Internal tab view shutdown gate failed:', error);
+      logShutdownPhase('internal-tab-views.beginShutdown', internalTabsStartedAt, 'error');
+    });
+  const browserTabsStartedAt = Date.now();
+  console.log('[Shutdown] phase=browser-tab-views.beginShutdown status=starting');
   void import('@pkg/window/browserTabViewManager')
-    .then(({ BrowserTabViewManager }) => BrowserTabViewManager.getInstance().beginShutdown())
-    .catch(error => console.warn('[Shutdown] Browser tab view shutdown gate failed:', error));
+    .then(({ BrowserTabViewManager }) => {
+      BrowserTabViewManager.getInstance().beginShutdown();
+      logShutdownPhase('browser-tab-views.beginShutdown', browserTabsStartedAt);
+    })
+    .catch(error => {
+      console.warn('[Shutdown] Browser tab view shutdown gate failed:', error);
+      logShutdownPhase('browser-tab-views.beginShutdown', browserTabsStartedAt, 'error');
+    });
+  const readinessStartedAt = Date.now();
   agentExecutionReadiness.close();
+  logShutdownPhase('agent-execution-readiness.close', readinessStartedAt);
   const agentDrain = import('@pkg/agent/services/BackendGraphWebSocketService').then(({ drainAgentExecution }) => drainAgentExecution());
   console.log('[Shutdown] before-quit: preventDefault called, closing HTTP servers');
 
-  // ── Safety-net: force-exit if graceful shutdown exceeds 90 seconds ──
-  // Increased from 30s to 90s to allow database containers (MySQL, Postgres)
-  // enough time to flush buffers and shut down cleanly.
-  const SHUTDOWN_DEADLINE_MS = 90_000;
+  // ── Safety-net: force-exit if graceful shutdown exceeds 60 seconds ──
+  // The detached macOS installer has its own process-tree stop/kill sequence;
+  // never let this deadline await VM teardown and strand the update handoff.
+  const SHUTDOWN_DEADLINE_MS = 60_000;
   const forceExitTimer = setTimeout(() => {
-    void (async() => {
-      sullaLog({ topic: 'shutdown', level: 'error', message: `Graceful shutdown exceeded ${ SHUTDOWN_DEADLINE_MS / 1000 }s — force-exiting` });
-      console.error(`[Shutdown] Graceful shutdown exceeded ${ SHUTDOWN_DEADLINE_MS / 1000 }s — force-exiting`);
-      if (isRestartRequested()) {
-        gone = true;
-        console.error('[Restart] Hard shutdown deadline reached; terminating the owned runtime before restart handoff');
-        await forceStopOwnedSullaRuntime().catch(error => console.error('[Restart] Forced runtime stop failed', error));
-        completeRestart();
-      } else process.exit(1);
-    })();
+    shutdownDeadlineReached = true;
+    const deadlineMessage = `Graceful shutdown exceeded ${ SHUTDOWN_DEADLINE_MS / 1000 }s — force-exiting`;
+
+    sullaLog({ topic: 'shutdown', level: 'error', message: deadlineMessage });
+    console.error(`[Shutdown] ${ deadlineMessage }`);
+    logShutdownPhase('graceful-total', shutdownStartedAt, 'deadline');
+    if (isRestartRequested()) {
+      gone = true;
+      console.error('[Restart] Hard shutdown deadline reached; terminating the owned runtime before restart handoff');
+      const runtimeStopStartedAt = Date.now();
+      try {
+        forceStopOwnedSullaRuntime();
+        logShutdownPhase('runtime.force-stop.deadline', runtimeStopStartedAt);
+      } catch (error) {
+        console.error('[Restart] Forced runtime stop failed', error);
+        logShutdownPhase('runtime.force-stop.deadline', runtimeStopStartedAt, 'error');
+      }
+      // The synchronous SIGKILL above cannot be delayed by runtime teardown;
+      // update handoff now reaches app.exit instead of waiting on a promise.
+      completeRestart();
+    } else process.exit(1);
   }, SHUTDOWN_DEADLINE_MS);
 
   // Keep this referenced: otherwise the safety deadline cannot rescue a process
@@ -1406,7 +1447,7 @@ Electron.app.on('before-quit', async(event) => {
   if (isRestartRequested()) {
     console.log(`[Restart] Graceful shutdown started for ${ restartKind() } restart`);
   }
-  // Restart phases are budgeted to finish before the 90s overall deadline.
+  // Restart phases are budgeted to finish before the 60s overall deadline.
   const restart = isRestartRequested();
   const phaseTimeout = (quitMs: number, restartMs: number) => restart ? restartMs : quitMs;
 
@@ -1531,6 +1572,7 @@ Electron.app.on('before-quit', async(event) => {
     handleFailure(ex);
   } finally {
     gone = true;
+    if (!shutdownDeadlineReached) logShutdownPhase('graceful-total', shutdownStartedAt);
     sullaLog({ topic: 'shutdown', level: 'info', message: 'Calling app.quit()' });
     if (process.env['APPIMAGE']) {
       await integrationManager.removeSymlinksOnly();

@@ -102,6 +102,7 @@ vi.mock('./channelState', () => ({
   readUpdateChannelState: () => updaterHarness.channelState,
   recordPendingUpdate: updaterHarness.recordPendingUpdate,
   recordUpdateFailure: vi.fn(() => ({ lastUpdateResult: undefined })),
+  shouldAutoInstallVersion: vi.fn(() => true),
 }));
 
 vi.mock('./macSelfInstall', () => ({
