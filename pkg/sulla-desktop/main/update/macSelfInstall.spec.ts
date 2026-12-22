@@ -58,6 +58,16 @@ function makeFixture(openMode: 'healthy' | 'never'): {
     'exit 0',
     '',
   ].join('\n'), { mode: 0o700 });
+  fs.writeFileSync(path.join(stubs, 'pgrep'), [
+    '#!/bin/sh',
+    '[ "$1" = "-P" ] || exit 2',
+    'if [ -d /proc ]; then',
+    '  for stat_file in /proc/[0-9]*/stat; do parent_pid=$(awk \'{ print $4 }\' "$stat_file" 2>/dev/null); if [ "$parent_pid" = "$2" ]; then child_pid=$(basename "$(dirname "$stat_file")"); printf "%s\\n" "$child_pid"; fi; done',
+    'else',
+    '  exec /usr/bin/pgrep -P "$2"',
+    'fi',
+    '',
+  ].join('\n'), { mode: 0o700 });
 
   return { root, appPath, stagedPath, healthDir, logPath, openTrace, helperPath };
 }
@@ -136,7 +146,23 @@ describe('macOS installer shell helper', () => {
   // risk: restart recovery — an old main process that ignores SIGTERM must receive SIGKILL before the bundle swap continues.
   it('force-kills an old process after its grace period and then continues installation', async() => {
     const fixture = makeFixture('healthy');
-    const stubborn: ChildProcess = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const stubborn: ChildProcess = spawn(process.execPath, ['-e', [
+      'const { spawn } = require("node:child_process");',
+      'const child = spawn(process.execPath, ["-e", "process.on(\\\"SIGTERM\\\", () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });',
+      'console.log(child.pid);',
+      'process.on("SIGTERM", () => {});',
+      'setInterval(() => {}, 1000);',
+    ].join(' ')], { stdio: ['ignore', 'pipe', 'ignore'] });
+    stubborn.stdout?.setEncoding('utf8');
+    const stubbornChildPid = await new Promise<number>((resolve, reject) => {
+      let output = '';
+
+      stubborn.once('error', reject);
+      stubborn.stdout?.on('data', (chunk: string) => {
+        output += chunk;
+        if (output.includes('\n')) resolve(Number(output.trim()));
+      });
+    });
     const stubbornExit = new Promise<void>(resolve => stubborn.once('exit', () => resolve()));
 
     try {
@@ -149,9 +175,11 @@ describe('macOS installer shell helper', () => {
       expect(log).toContain('sending SIGTERM to its process tree');
       expect(log).toContain('old application process tree survived SIGTERM; sending SIGKILL');
       expect(log).toContain('old application process tree exited after forced termination');
+      expect(log.split('sent SIGKILL to process').length - 1).toBeGreaterThanOrEqual(2);
     } finally {
       if (stubborn.exitCode === null && stubborn.signalCode === null) stubborn.kill('SIGKILL');
       await stubbornExit;
+      try { process.kill(stubbornChildPid, 'SIGKILL') } catch { /* already exited with its parent */ }
     }
   });
 });
