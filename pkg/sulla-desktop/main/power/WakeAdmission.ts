@@ -327,9 +327,11 @@ export class WakeAdmission {
     } else {
       const now = this.readClock();
       const firstUnavailableAtMs = item.memoryProbeUnavailableSinceMs ?? now;
+      const consecutiveFailures = (item.memoryProbeUnavailableFailures ?? 0) + 1;
       item.memoryProbeUnavailableSinceMs = firstUnavailableAtMs;
+      item.memoryProbeUnavailableFailures = consecutiveFailures;
       const unavailableDurationMs = Math.max(0, now - firstUnavailableAtMs);
-      this.warnForUnavailableMemory(result.reason, unavailableDurationMs);
+      this.warnForUnavailableMemory(result.reason, unavailableDurationMs, consecutiveFailures);
     }
 
     if (!admitted) {
@@ -500,15 +502,17 @@ export class WakeAdmission {
 
   private resetMemoryUnavailableTracking(item: WakeAdmissionQueuedLaunch): void {
     item.memoryProbeUnavailableSinceMs = undefined;
+    item.memoryProbeUnavailableFailures = 0;
     this.memoryUnavailableWarningLogged = false;
   }
 
-  private warnForUnavailableMemory(reason: string, durationMs: number): void {
+  private warnForUnavailableMemory(reason: string, durationMs: number, consecutiveFailures: number): void {
     if (durationMs < WakeAdmission.MEMORY_UNREADABLE_WARNING_AFTER_MS || this.memoryUnavailableWarningLogged) return;
     this.memoryUnavailableWarningLogged = true;
     this.logger.warn('Wake admission is waiting after continuous unreadable VM memory probes.', {
       reason,
       unavailableDurationMs: durationMs,
+      consecutiveFailures,
     });
   }
 
