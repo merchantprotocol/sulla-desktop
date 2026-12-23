@@ -33,6 +33,8 @@ export interface SimulatedWeekOptions {
   staleGap?: { startsAtHour: number; durationHours: number };
   midWeekReset?: { atHour: number; usedAfterResetPct: number };
   costRangePct?: readonly [number, number];
+  initialResetInHours?: number;
+  simulationHours?: number;
 }
 
 export interface SimulatedWeekResult {
@@ -84,7 +86,7 @@ export function simulateQuotaWeek(options: SimulatedWeekOptions): SimulatedWeekR
   const [minimumCost, maximumCost] = options.costRangePct ?? [0.1, 0.6];
   let rawUsed = options.initialUsedPct ?? 0;
   let observedUsed = quantize(rawUsed);
-  let resetAtMinute = WEEK_MINUTES;
+  let resetAtMinute = options.initialResetInHours === undefined ? WEEK_MINUTES : options.initialResetInHours * 60;
   let nextRunAtMinute = 0;
   let capturedAtMinute = 0;
   let lastDecision: PlantDecision = { mode: 'steady', intervalMinutes: 30, workSize: 1 };
@@ -93,9 +95,11 @@ export function simulateQuotaWeek(options: SimulatedWeekOptions): SimulatedWeekR
   let pausedEarlyWakeCount = 0;
   let resetCount = 0;
   const decisions: SimulatedWeekResult['decisions'] = [];
-  const simulationEndMinute = options.midWeekReset
-    ? options.midWeekReset.atHour * 60 + WEEK_MINUTES
-    : WEEK_MINUTES;
+  const simulationEndMinute = options.simulationHours !== undefined
+    ? options.simulationHours * 60
+    : options.midWeekReset
+      ? options.midWeekReset.atHour * 60 + WEEK_MINUTES
+      : WEEK_MINUTES;
 
   for (let minute = 0; minute < simulationEndMinute; minute += FIVE_MINUTES) {
     rawUsed += humanUsageAtMinute(options.profile, minute % WEEK_MINUTES) * FIVE_MINUTES;

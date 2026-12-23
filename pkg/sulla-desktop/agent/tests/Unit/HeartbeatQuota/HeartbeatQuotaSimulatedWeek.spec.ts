@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { HeartbeatQuotaPacer, type HeartbeatQuotaPaceSnapshot } from '../../../services/heartbeat-pacing/HeartbeatQuotaPacer';
 import { canReachTarget, simulateQuotaWeek, type HumanUsageProfile, type PlantDecisionInput, type SimulatedWeekOptions } from '../../Support/HeartbeatQuota/SimulatedWeekPlant';
 
-function run(profile: HumanUsageProfile, extras: Partial<SimulatedWeekOptions> = {}) {
+function run(profile: HumanUsageProfile, extras: Partial<SimulatedWeekOptions> & { freshnessMinutes?: number; fiveHourUsedPct?: number } = {}) {
   let nowMs = 0;
   let burn: number | null = null;
   let previousSnapshot: HeartbeatQuotaPaceSnapshot | null = null;
@@ -20,7 +20,7 @@ function run(profile: HumanUsageProfile, extras: Partial<SimulatedWeekOptions> =
       nowMs = input.now.getTime();
       const snapshot = input.snapshot;
       const age = snapshot ? nowMs - Date.parse(snapshot.capturedAt) : Infinity;
-      const dataState = !snapshot ? 'missing' : age > 6 * 3_600_000 ? 'stale' : 'fresh';
+      const dataState = !snapshot ? 'missing' : age > (extras.freshnessMinutes ?? 360) * 60_000 ? 'stale' : 'fresh';
       const decision = pacer.decide({
         providerId: 'codex', dataState, baseIntervalMinutes: 30,
         currentIntervalMinutes: input.lastDecision.intervalMinutes,
@@ -28,7 +28,7 @@ function run(profile: HumanUsageProfile, extras: Partial<SimulatedWeekOptions> =
         previousBurnEstimate: burn, previousSnapshot, pauseUntil, holdUntil,
         lastRunStartedAtMs: nowMs,
         weeklyWindow: snapshot ? { id: 'secondary', usedPercent: snapshot.usedPct, resetsAt: snapshot.resetsAt, windowMinutes: snapshot.windowMinutes, capturedAt: snapshot.capturedAt, source: snapshot.source } : null,
-        fiveHourWindow: snapshot ? { id: 'primary', usedPercent: Math.min(snapshot.usedPct, 70), resetsAt: new Date(nowMs + 5 * 3_600_000).toISOString(), windowMinutes: 300, capturedAt: snapshot.capturedAt, source: snapshot.source } : null,
+        fiveHourWindow: snapshot ? { id: 'primary', usedPercent: extras.fiveHourUsedPct ?? Math.min(snapshot.usedPct, 70), resetsAt: new Date(nowMs + 5 * 3_600_000).toISOString(), windowMinutes: 300, capturedAt: snapshot.capturedAt, source: snapshot.source } : null,
       });
       burn = decision.burnEstimate;
       previousSnapshot = decision.nextSnapshot;
@@ -74,4 +74,22 @@ describe('Heartbeat quota pacing simulated week', () => {
     expect(result.pausedEarlyWakeCount).toBeGreaterThan(0);
     expect(result.decisions.every(decision => decision.mode === 'pause')).toBe(true);
   });
+
+  // Story: Jonathon's Heartbeat paces to the weekly quota and never goes above 95% when Claude's short-window reading goes stale between runs
+  // Asked: 2026-12-22 · Source: Epic C Feature Brief, Opus must-fix
+  // Catches: an idle-human stale short-window snapshot releasing a hold and allowing weekly usage above 95%
+  it('keeps a Claude-like stale short-window week at or below 95%', () => {
+    const result = run('light', {
+      initialUsedPct: 94,
+      initialResetInHours: 20,
+      simulationHours: 20,
+      freshnessMinutes: 30,
+      fiveHourUsedPct: 45,
+      costRangePct: [0.1, 0.1],
+    }).result;
+    expect(result.maximumUsedPct).toBeLessThanOrEqual(95);
+    expect(result.finalUsedPct).toBeGreaterThanOrEqual(85);
+    expect(result.finalUsedPct).toBeLessThanOrEqual(95);
+  });
+
 });
