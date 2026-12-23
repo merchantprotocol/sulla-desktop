@@ -68,7 +68,7 @@ import { turnProviderResolver } from './TurnProviderResolver';
 import { TurnOutputCounter } from '../services/TurnOutputCounter';
 import { turnProviderMemo } from './turnProviderMemo';
 import { templateSnapshotCache } from './TemplateSnapshotCache';
-import { LoopProviderResolution } from './LoopProviderResolution';
+import { LoopProviderResolution, LoopProviderResolutionError } from './LoopProviderResolution';
 import type { WebSocketMessageHandler } from '../services/WebSocketClientService';
 import type { ToolResult, ThreadState } from '../types';
 import type { ProducerIdentity, ReplyAttemptSupersededEvent } from '../types/ProducerIdentity';
