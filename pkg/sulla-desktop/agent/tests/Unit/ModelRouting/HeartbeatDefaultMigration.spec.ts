@@ -24,7 +24,7 @@ describe('Heartbeat default migration', () => {
     expect(await migration.migrate(old)).toBeNull();
     expect(writes).toEqual([]);
     seeded = true;
-    expect(await migration.migrate(old)).toMatchObject({ heartbeat: { kind: 'agent', agentId: 'heartbeat' } });
+    expect(await migration.migrate(old)).toMatchObject({ heartbeat: { agentId: 'heartbeat', modelChoice: { mode: 'list' } } });
     expect(await migration.migrate(old)).toBeNull();
 
     values.delete('modelDefaultsHeartbeatMigratedV1');
