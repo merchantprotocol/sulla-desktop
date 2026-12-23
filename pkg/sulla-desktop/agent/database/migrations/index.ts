@@ -197,6 +197,7 @@ import { AddPinnedBrowserBookmarksMigration } from './0205_add_pinned_browser_bo
 import { AddMarketplaceFilesSupportMigration } from './0206_add_marketplace_files_support';
 import { AgentTaskAgentThreadSearchIndex } from './0207_agent_task_agent_thread_search_index';
 import { AgentTranscriptStorageDeltasMigration } from './0208_agent_transcript_storage_deltas';
+import { HeartbeatQuotaPacingMigration } from './0210_heartbeat_quota_pacing';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -389,4 +390,5 @@ export const migrationsRegistry = [
   { name: '0206_add_marketplace_files_support', up: AddMarketplaceFilesSupportMigration.up, down: AddMarketplaceFilesSupportMigration.down },
   { name: '0207_agent_task_agent_thread_search_index', up: AgentTaskAgentThreadSearchIndex.up, down: AgentTaskAgentThreadSearchIndex.down, transactional: false },
   { name: '0208_agent_transcript_storage_deltas', up: AgentTranscriptStorageDeltasMigration.up, down: AgentTranscriptStorageDeltasMigration.down },
+  { name: '0210_heartbeat_quota_pacing', up: HeartbeatQuotaPacingMigration.up, down: HeartbeatQuotaPacingMigration.down },
 ] as const;
