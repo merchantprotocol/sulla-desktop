@@ -27,6 +27,7 @@ export class UseCaseFilesStateRepository {
   /** Run one scan while holding a session advisory lock across Files I/O and DB projection. */
   async withMigrationScanLock(work: () => Promise<void>): Promise<boolean> {
     const client = await this.db.getClient();
+    if (process.env.SULLA_DATABASE_POOL_MAX === '2') console.warn(`[pool-diag] use-case-lock-checkout pid=${ (client as UseCaseFilesStateLockClient & { processID?:number }).processID ?? '-' }`);
     let acquired = false;
     let operationError: unknown;
     let unlockError: unknown;
@@ -51,6 +52,7 @@ export class UseCaseFilesStateRepository {
       // A package/projection error does not poison the lock session. Destroy it only when lock
       // acquisition or release itself was uncertain, so ordinary retries do not drain the pool.
       const releaseError = unlockError ?? (acquired ? undefined : operationError);
+      if (process.env.SULLA_DATABASE_POOL_MAX === '2') console.warn(`[pool-diag] use-case-lock-release pid=${ (client as UseCaseFilesStateLockClient & { processID?:number }).processID ?? '-' } acquired=${ acquired } operationError=${ operationError instanceof Error ? operationError.message : '-' } unlockError=${ unlockError instanceof Error ? unlockError.message : '-' }`);
       client.release(releaseError instanceof Error ? releaseError : undefined);
     }
 

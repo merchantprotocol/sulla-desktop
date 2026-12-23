@@ -91,6 +91,14 @@ export class PostgresClient {
   private readonly socketOutage = new DatabaseOutageState();
   private classifier: DatabaseUnavailableClassifier | null = null;
 
+  /** Temporary CI evidence for the documented two-client Use Case activation pool. */
+  private logPoolDiagnostic(event: string, client?: PoolClient, stack?: string): void {
+    if (process.env.SULLA_DATABASE_POOL_MAX !== '2') return;
+    const pool = this.pool;
+    if (!pool) return;
+    console.warn(`[pool-diag] ${ event } total=${ pool.totalCount } idle=${ pool.idleCount } waiting=${ pool.waitingCount } pid=${ client?.processID ?? '-' }${ stack ? ` call=${ stack }` : '' }`);
+  }
+
   /** Host port the pool connects to (honours SULLA_DATABASE_URL). */
   get databasePort(): number | undefined {
     const url = process.env.SULLA_DATABASE_URL;
@@ -232,6 +240,8 @@ export class PostgresClient {
     const timeoutMs = poolConnectTimeoutMs(pool);
     const windowMs = acquisitionRetryWindowMs(timeoutMs);
     const startedAt = monotonicNow();
+    const caller = new Error().stack?.split('\n').slice(2, 7).join(' <- ');
+    this.logPoolDiagnostic('checkout-request', undefined, caller);
     let attempt = 0;
     let lastError: unknown;
     while (monotonicNow() - startedAt <= windowMs) {
@@ -241,6 +251,7 @@ export class PostgresClient {
       if (remainingMs < timeoutMs) break;
       try {
         const client = signal ? await this.connectWithSignal(pool, signal) : await pool.connect();
+        this.logPoolDiagnostic('checkout-acquired', client, caller);
         this.connected = true;
         const downForMs = this.socketOutage.markAvailable();
         if (downForMs !== null) {
@@ -252,6 +263,7 @@ export class PostgresClient {
         }
         return client;
       } catch (error) {
+        this.logPoolDiagnostic(`checkout-failed:${ error instanceof Error ? error.message : String(error) }`, undefined, caller);
         if (signal?.aborted) throw this.abortError(signal);
         if (isPoolCapacityWait(error)) {
           // Ordinary capacity surfaces once and never marks the pool disconnected.
@@ -361,6 +373,7 @@ export class PostgresClient {
     const abort = (): void => {
       if (released) return;
       released = true;
+      this.logPoolDiagnostic('query-abort-release', client);
       client.release(true);
     };
     signal?.addEventListener('abort', abort, { once: true });
@@ -380,6 +393,7 @@ export class PostgresClient {
           throw error;
         } finally {
           released = true;
+          this.logPoolDiagnostic('query-release', client);
           client.release(releaseError);
         }
       }
@@ -429,6 +443,7 @@ export class PostgresClient {
       signal?.removeEventListener('abort', abort);
       if (!released) {
         released = true;
+        this.logPoolDiagnostic('transaction-release', client);
         client.release();
       }
     }
