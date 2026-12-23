@@ -448,6 +448,8 @@ export class Graph<TState = BaseThreadState> {
       convLogger.logGraphStarted(convId, agentName, {
         agentId: meta.wsChannel,
         channel: meta.wsChannel,
+        heartbeatRun: meta.heartbeatRun,
+        heartbeatLineage: meta.heartbeatLineage,
         graphOrigin: {
           delegated: Boolean(meta.isSubAgent || meta.delegatedJobId),
           builtin: meta.agent?.definitionBuiltin,

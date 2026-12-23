@@ -149,9 +149,9 @@ export class AgentTranscriptDirectWriter {
    * Accepts one sealed event for the thread's transcript (see
    * TranscriptAcceptOutcome). Never throws and never waits.
    */
-  accept(threadId: string, sealed: SealedTranscriptEvent): TranscriptAcceptOutcome {
+  accept(threadId: string, sealed: SealedTranscriptEvent, tags: readonly string[] = []): TranscriptAcceptOutcome {
     try {
-      const encoded = this.encoder.encode(threadId, sealed);
+      const encoded = this.encoder.encode(threadId, sealed, tags);
       const lane = this.lane(threadId);
       lane.skippedWallet += encoded.excluded;
       // A fully excluded event stores nothing; its skip count is saved with the thread's next insert.

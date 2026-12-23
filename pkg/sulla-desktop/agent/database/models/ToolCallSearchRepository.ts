@@ -19,6 +19,7 @@ export interface ToolCallSearchScope {
   before?:            Date;
   agent?:             string;
   jobId?:             string;
+  tag?:               string;
   /** Thread / conversation ids of the one conversation to search (already expanded to related ids). */
   threadIds?:         readonly string[];
   excludeThreadIds?:  readonly string[];
@@ -41,6 +42,7 @@ export interface ToolCallRow {
   at:         string | null;
   toolName:   string | null;
   callId:     string | null;
+  tags:       string[];
   argsText:   string | null;
   argsLength: number;
   hasResult:  boolean;
@@ -102,6 +104,7 @@ export interface MessageSearchRow {
   /** Indexes into `messageTerms` that this message contains. */
   matchedTerms: number[];
   snippet:  string;
+  tags:     string[];
 }
 
 export interface MessageSearchPage {
@@ -185,7 +188,7 @@ interface RawCallRow {
   shape: ToolCallShape | null; row_id: string; thread_id: string; conversation_id: string | null; job_id: string | null;
   agent_id: string | null; provider: string | null; at: Date | string | null; tool_name: string | null; call_id: string | null;
   args_text: string | null; args_len: number | string | null; has_result: boolean; result_text: string | null;
-  result_len: number | string | null; outcome: unknown; storage: unknown; match_total: number | string | null;
+  result_len: number | string | null; outcome: unknown; storage: unknown; tags: string[] | null; match_total: number | string | null;
   [stat: string]: unknown;
 }
 
@@ -292,7 +295,7 @@ export class ToolCallSearchRepository {
     const rows = await this.read<RawCallRow>(`
       WITH tc_scan AS (
         ${ this.transcriptScanQuery({
-          columns:   'id, thread_id, job_id, agent_id, provider, COALESCE(event_at, ingested_at) AS at, raw_event',
+          columns:   'id, thread_id, job_id, agent_id, provider, tags, COALESCE(event_at, ingested_at) AS at, raw_event',
           eventType: 'tool_call',
           scope,
           p,
@@ -306,12 +309,12 @@ export class ToolCallSearchRepository {
                r.raw_event->'args' AS args_json, (r.raw_event->'result') IS NOT NULL AS has_result,
                ${ this.textOf("r.raw_event->'result'") } AS result_full,
                CASE WHEN jsonb_typeof(r.raw_event->'result') = 'object' THEN r.raw_event->'result' END AS outcome,
-               r.raw_event->'_transcript_storage' AS storage
+               r.raw_event->'_transcript_storage' AS storage, r.tags
         FROM tc_scan r
       ),
       cli_scan AS (
         ${ this.transcriptScanQuery({
-          columns:   "id, thread_id, job_id, agent_id, raw_event->>'provider' AS provider, COALESCE(event_at, ingested_at) AS at, raw_event->'event' AS ev",
+          columns:   "id, thread_id, job_id, agent_id, raw_event->>'provider' AS provider, tags, COALESCE(event_at, ingested_at) AS at, raw_event->'event' AS ev",
           eventType: 'cli_event',
           scope,
           p,
@@ -322,7 +325,7 @@ export class ToolCallSearchRepository {
       cli AS (
         SELECT 'claude_cli'::text AS shape, r.id::text || ':' || block.ordinality AS row_id, r.thread_id, NULL::text AS conversation_id,
                r.job_id, r.agent_id, r.provider, r.at, block.value->>'name' AS tool_name, block.value->>'id' AS call_id,
-               block.value->'input' AS args_json, FALSE AS has_result, NULL::text AS result_full, NULL::jsonb AS outcome, NULL::jsonb AS storage
+               block.value->'input' AS args_json, FALSE AS has_result, NULL::text AS result_full, NULL::jsonb AS outcome, NULL::jsonb AS storage, r.tags
         FROM cli_scan r
         CROSS JOIN LATERAL jsonb_array_elements(
           CASE WHEN jsonb_typeof(r.ev->'message'->'content') = 'array' THEN r.ev->'message'->'content' ELSE '[]'::jsonb END
@@ -343,7 +346,7 @@ export class ToolCallSearchRepository {
                r.ev->>'type' = 'item.completed',
                CASE WHEN r.ev->>'type' = 'item.completed' THEN ${ this.textOf("COALESCE(r.ev->'item'->'result', r.ev->'item'->'aggregated_output', r.ev->'item'->'output', r.ev->'item'->'error')") } END,
                jsonb_strip_nulls(jsonb_build_object('status', r.ev->'item'->'status', 'exit_code', r.ev->'item'->'exit_code', 'error', r.ev->'item'->'error')),
-               NULL::jsonb
+               NULL::jsonb, r.tags
         FROM cli_scan r
         WHERE r.ev->>'type' IN ('item.started', 'item.completed')
           AND r.ev->'item'->>'type' IN ('command_execution', 'mcp_tool_call', 'function_call', 'web_search', 'file_change')
@@ -351,7 +354,7 @@ export class ToolCallSearchRepository {
       ),
       llm_scan AS (
         ${ this.transcriptScanQuery({
-          columns:   "id, thread_id, job_id, agent_id, provider, COALESCE(event_at, ingested_at) AS at, CASE WHEN raw_event->>'direction' = 'response' THEN raw_event->'toolCalls' END AS calls",
+          columns:   "id, thread_id, job_id, agent_id, provider, tags, COALESCE(event_at, ingested_at) AS at, CASE WHEN raw_event->>'direction' = 'response' THEN raw_event->'toolCalls' END AS calls",
           eventType: 'llm_call',
           scope,
           p,
@@ -363,7 +366,7 @@ export class ToolCallSearchRepository {
         SELECT 'llm_call'::text AS shape, r.id::text || ':' || c.ordinality AS row_id, r.thread_id, NULL::text AS conversation_id,
                r.job_id, r.agent_id, r.provider, r.at, c.value->>'name' AS tool_name, c.value->>'id' AS call_id,
                COALESCE(c.value->'args', c.value->'arguments', c.value->'input') AS args_json, FALSE AS has_result,
-               NULL::text AS result_full, NULL::jsonb AS outcome, NULL::jsonb AS storage
+               NULL::text AS result_full, NULL::jsonb AS outcome, NULL::jsonb AS storage, r.tags
         FROM llm_scan r
         CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.calls) = 'array' THEN r.calls ELSE '[]'::jsonb END)
           WITH ORDINALITY AS c(value, ordinality)
@@ -414,7 +417,7 @@ export class ToolCallSearchRepository {
     const messageWindow = this.chatMessageWindow(scope, p);
     const from = this.keyset(options.cursor, p, 'ch.last_active_at', 'ch.id', 'text');
     const conversationCap = p.add(conversations);
-    const perConversation = p.add(this.limits.chatRowsPerConversation);
+    const perConversation = scope.tag ? '' : p.add(this.limits.chatRowsPerConversation);
     const filters = (alias: string) => `${ this.callFilters(scope, p, alias) } AND ${ this.walletIdSeal(alias, 'chat') } AND ${ this.noTranscriptTwin(alias) }`;
 
     const rows = await this.read<RawCallRow>(`
@@ -433,11 +436,11 @@ export class ToolCallSearchRepository {
           SELECT m.id FROM conversation_messages m
           WHERE m.conversation_id = c.id AND m.deleted_at IS NULL AND m.tool_name IS NOT NULL ${ messageWindow }
           ORDER BY m.created_at DESC, m.seq DESC
-          LIMIT ${ perConversation }::int
+          ${ scope.tag ? '' : `LIMIT ${ perConversation }::int` }
         ) k
       ),
       chat_rows AS (
-        SELECT k.conversation_id, k.thread_id, k.transcript_thread, k.agent_id, m.id, m.created_at AS at, m.tool_name, m.tool_call_id, m.tool_result, m.content,
+        SELECT k.conversation_id, k.thread_id, k.transcript_thread, k.agent_id, m.id, m.created_at AS at, m.tool_name, m.tool_call_id, m.tool_result, m.content, m.tags,
                call.value AS call_json
         FROM chat_keys k
         JOIN conversation_messages m ON m.id = k.message_id
@@ -465,7 +468,7 @@ export class ToolCallSearchRepository {
                     ELSE r.content IS NOT NULL END AS has_result,
                COALESCE(${ this.textOf("r.tool_result->'output'") }, ${ this.textOf("r.tool_result->'error'") }, r.content) AS result_full,
                CASE WHEN jsonb_typeof(r.tool_result) = 'object' THEN r.tool_result END AS outcome,
-               NULL::jsonb AS storage
+               NULL::jsonb AS storage, r.tags
         FROM chat_rows r
         WHERE NOT (concat_ws(' ', r.call_json::text, r.tool_result::text, r.content) ~* ${ wallet })
       )
@@ -531,14 +534,16 @@ export class ToolCallSearchRepository {
    * candidates, so a common word can't turn the index lookup into a read of
    * most of the table. A shorter term can't use the indexes, so the search then reads
    * only the newest `messageScanRows` transcript messages and the newest
-   * `messageScanConversations` chat conversations. Each row reports which
-   * terms it contains so callers can rank by matched-term count.
+   * `messageScanConversations` chat conversations. Tag-scoped searches use the
+   * tag index directly and do not use those recency caps. Each row reports
+   * which terms it contains so callers can rank by matched-term count.
    */
   async searchMessages(scope: ToolCallSearchScope, walletPattern: string, options: { snippetRadius?: number; timeoutMs?: number } = {}): Promise<MessageSearchPage> {
     const terms = scope.messageTerms ?? [];
-    if (terms.length === 0) return { rows: [], capped: false, scanCapped: false };
+    const tagOnly = terms.length === 0 && Boolean(scope.tag);
+    if (terms.length === 0 && !tagOnly) return { rows: [], capped: false, scanCapped: false };
     const p = new SqlParameterList();
-    const first = p.add(terms[0]);
+    const first = terms.length > 0 ? p.add(terms[0]) : '';
     const radius = p.add(options.snippetRadius ?? 160);
     const wallet = p.add(walletPattern);
     const fetch = p.add(this.limits.fetchRows);
@@ -546,22 +551,24 @@ export class ToolCallSearchRepository {
     const messageWindow = this.chatMessageWindow(scope, p);
     const candidates = this.indexCandidateTerms(terms);
     const indexed = candidates.length > 0;
-    const chatScanRows = indexed ? p.add(this.limits.messageScanRows) : '';
-    const scanConversations = indexed ? '' : p.add(this.limits.messageScanConversations);
+    const tagScoped = Boolean(scope.tag);
+    const chatScanRows = indexed && !tagScoped ? p.add(this.limits.messageScanRows) : '';
+    const scanConversations = indexed || tagScoped ? '' : p.add(this.limits.messageScanConversations);
     const transcriptAny = indexed ? `AND (${ candidates.map(term => this.termMatch(term, p, "(raw_event->>'content')")).join(' OR ') })` : '';
     const chatAny = indexed ? `AND (${ candidates.map(term => this.termMatch(term, p, 'm.content')).join(' OR ') })` : '';
-    const transcriptMatch = this.termMatches(terms, p, 'r.content');
-    const chatMatch = this.termMatches(terms, p, 'r.content');
-    const chatSource = indexed
+    const transcriptMatch = tagOnly ? 'ARRAY[]::int[]' : this.termMatches(terms, p, 'r.content');
+    const chatMatch = tagOnly ? 'ARRAY[]::int[]' : this.termMatches(terms, p, 'r.content');
+    const transcriptSnippet = tagOnly ? `left(r.content, ${ radius }::int * 2)` : `substr(r.content, GREATEST(1, strpos(lower(r.content), ${ first }) - ${ radius }::int), ${ radius }::int * 2)`;
+    const chatSnippet = tagOnly ? `left(r.content, ${ radius }::int * 2)` : `substr(r.content, GREATEST(1, strpos(lower(r.content), ${ first }) - ${ radius }::int), ${ radius }::int * 2)`;
+    const chatSource = indexed || tagScoped
       ? `
       chat_messages AS (
-        SELECT m.conversation_id, COALESCE(ch.thread_id, m.conversation_id) AS thread_id, m.role, m.created_at AS at, m.seq, m.content
+        SELECT m.conversation_id, COALESCE(ch.thread_id, m.conversation_id) AS thread_id, m.role, m.created_at AS at, m.seq, m.content, m.tags
         FROM conversation_messages m
         JOIN conversation_history ch ON ch.id = m.conversation_id
         WHERE m.deleted_at IS NULL AND m.tool_name IS NULL ${ chatAny } ${ messageWindow }
           AND ch.deleted_at IS NULL ${ conversationScope }
-        ORDER BY m.created_at DESC, m.seq DESC
-        LIMIT ${ chatScanRows }::int
+        ${ tagScoped ? '' : `ORDER BY m.created_at DESC, m.seq DESC LIMIT ${ chatScanRows }::int` }
       )`
       : `
       chat_scan AS (
@@ -572,10 +579,10 @@ export class ToolCallSearchRepository {
         LIMIT ${ scanConversations }::int
       ),
       chat_messages AS (
-        SELECT c.id AS conversation_id, COALESCE(c.thread_id, c.id) AS thread_id, m.role, m.created_at AS at, m.seq, m.content
+        SELECT c.id AS conversation_id, COALESCE(c.thread_id, c.id) AS thread_id, m.role, m.created_at AS at, m.seq, m.content, m.tags
         FROM chat_scan c
         CROSS JOIN LATERAL (
-          SELECT m.role, m.created_at, m.seq, m.content FROM conversation_messages m
+          SELECT m.role, m.created_at, m.seq, m.content, m.tags FROM conversation_messages m
           WHERE m.conversation_id = c.id AND m.deleted_at IS NULL AND m.tool_name IS NULL ${ messageWindow }
           ORDER BY m.created_at DESC, m.seq DESC
           LIMIT 200
@@ -583,35 +590,35 @@ export class ToolCallSearchRepository {
       )`;
     const rows = await this.read<{
       source: 'transcript' | 'chat' | null; thread_id: string; conversation_id: string | null; role: string | null;
-      at: Date | string | null; matched: number[] | null; snippet: string | null; transcript_scanned: number | string; chat_scanned: number | string;
+      at: Date | string | null; matched: number[] | null; snippet: string | null; tags: string[] | null; transcript_scanned: number | string; chat_scanned: number | string;
     }>(`
       WITH transcript_scan AS (
         ${ this.transcriptScanQuery({
-          columns:    "thread_id, role, COALESCE(event_at, ingested_at) AS at, id, raw_event->>'content' AS content",
+          columns:    "thread_id, role, tags, COALESCE(event_at, ingested_at) AS at, id, raw_event->>'content' AS content",
           eventType:  'message',
           scope,
           p,
-          limit:      this.limits.messageScanRows,
+          limit:      tagScoped ? 0 : this.limits.messageScanRows,
           extraWhere: transcriptAny,
         }) }
       ),${ chatSource }
       SELECT u.*, s.*
       FROM (SELECT (SELECT count(*) FROM transcript_scan)::int AS transcript_scanned,
-                   (SELECT count(*) FROM ${ indexed ? 'chat_messages' : 'chat_scan' })::int AS chat_scanned) s
+                   (SELECT count(*) FROM ${ indexed || tagScoped ? 'chat_messages' : 'chat_scan' })::int AS chat_scanned) s
       LEFT JOIN (
-        (SELECT 'transcript'::text AS source, r.thread_id, NULL::text AS conversation_id, r.role, r.at, x.matched,
-                substr(r.content, GREATEST(1, strpos(lower(r.content), ${ first }) - ${ radius }::int), ${ radius }::int * 2) AS snippet
+        (SELECT 'transcript'::text AS source, r.thread_id, NULL::text AS conversation_id, r.role, r.at, x.matched, r.tags,
+                ${ transcriptSnippet } AS snippet
          FROM transcript_scan r
          CROSS JOIN LATERAL (SELECT ${ transcriptMatch } AS matched) x
-         WHERE cardinality(x.matched) > 0 AND NOT (r.content ~* ${ wallet })
+         WHERE ${ tagOnly ? 'TRUE' : 'cardinality(x.matched) > 0' } AND NOT (r.content ~* ${ wallet })
          ORDER BY r.at DESC, r.id DESC
          LIMIT ${ fetch }::int + 1)
         UNION ALL
-        (SELECT 'chat'::text, r.thread_id, r.conversation_id, r.role, r.at, x.matched,
-                substr(r.content, GREATEST(1, strpos(lower(r.content), ${ first }) - ${ radius }::int), ${ radius }::int * 2)
+        (SELECT 'chat'::text, r.thread_id, r.conversation_id, r.role, r.at, x.matched, r.tags,
+                ${ chatSnippet }
          FROM chat_messages r
          CROSS JOIN LATERAL (SELECT ${ chatMatch } AS matched) x
-         WHERE cardinality(x.matched) > 0 AND NOT (r.content ~* ${ wallet })
+         WHERE ${ tagOnly ? 'TRUE' : 'cardinality(x.matched) > 0' } AND NOT (r.content ~* ${ wallet })
          ORDER BY r.at DESC, r.seq DESC
          LIMIT ${ fetch }::int + 1)
       ) u ON TRUE
@@ -622,8 +629,8 @@ export class ToolCallSearchRepository {
       || matched.filter(row => row.source === 'chat').length > this.limits.fetchRows;
     return {
       capped,
-      scanCapped: Number(stats?.transcript_scanned ?? 0) >= this.limits.messageScanRows
-        || Number(stats?.chat_scanned ?? 0) >= (indexed ? this.limits.messageScanRows : this.limits.messageScanConversations),
+      scanCapped: !tagScoped && (Number(stats?.transcript_scanned ?? 0) >= this.limits.messageScanRows
+        || Number(stats?.chat_scanned ?? 0) >= (indexed ? this.limits.messageScanRows : this.limits.messageScanConversations)),
       rows: matched.map(row => ({
         source:         row.source as 'transcript' | 'chat',
         threadId:       row.thread_id,
@@ -632,6 +639,7 @@ export class ToolCallSearchRepository {
         at:             this.iso(row.at),
         matchedTerms:   (row.matched ?? []).map(Number),
         snippet:        row.snippet ?? '',
+        tags:           row.tags ?? [],
       })),
     };
   }
@@ -776,7 +784,7 @@ export class ToolCallSearchRepository {
   /** The projected, filtered, newest-first rows of one branch, with its in-chunk match count. */
   private project(branch: string, argsCap: string, resultCap: string, fetch: string, filters: (alias: string) => string): string {
     return `
-      SELECT b.shape, b.row_id, b.thread_id, b.conversation_id, b.job_id, b.agent_id, b.provider, b.at, b.tool_name, b.call_id,
+      SELECT b.shape, b.row_id, b.thread_id, b.conversation_id, b.job_id, b.agent_id, b.provider, b.at, b.tool_name, b.call_id, b.tags,
              left(b.args_full, ${ argsCap }::int) AS args_text, length(b.args_full) AS args_len,
              b.has_result, left(b.result_full, ${ resultCap }::int) AS result_text, length(b.result_full) AS result_len,
              b.outcome, b.storage, count(*) OVER () AS match_total
@@ -948,6 +956,14 @@ export class ToolCallSearchRepository {
   private chatConversationScope(scope: ToolCallSearchScope, p: SqlParameterList): string {
     const parts: string[] = [];
     if (scope.since) parts.push(`ch.last_active_at >= ${ p.add(scope.since.toISOString()) }::timestamptz`);
+    if (scope.tag) {
+      const tag = p.add(scope.tag);
+      parts.push(`(ch.tags @> ARRAY[${ tag }]::text[] OR EXISTS (
+        SELECT 1 FROM conversation_messages tagged_message
+        WHERE tagged_message.conversation_id = ch.id AND tagged_message.deleted_at IS NULL
+          AND tagged_message.tags @> ARRAY[${ tag }]::text[]
+      ))`);
+    }
     if (scope.threadIds?.length) {
       const ids = p.add(this.idSet(scope.threadIds));
       parts.push(`(ch.id = ANY(${ ids }::text[]) OR ch.thread_id = ANY(${ ids }::text[]))`);
@@ -970,6 +986,7 @@ export class ToolCallSearchRepository {
     const parts: string[] = [];
     if (scope.since) parts.push(`m.created_at >= ${ p.add(scope.since.toISOString()) }::timestamptz`);
     if (scope.before) parts.push(`m.created_at < ${ p.add(scope.before.toISOString()) }::timestamptz`);
+    if (scope.tag) parts.push(`m.tags @> ARRAY[${ p.add(scope.tag) }]::text[]`);
     return parts.map(part => `AND ${ part }`).join(' ');
   }
 
@@ -982,6 +999,17 @@ export class ToolCallSearchRepository {
     const { columns, eventType, scope, p, limit, key, extraWhere = '' } = options;
     if (key === null) {
       return `SELECT ${ columns } FROM agent_transcript_messages WHERE FALSE`;
+    }
+
+    // A tag index is selective enough to scan all tagged messages; applying a
+    // newest-N limit here would make a tag-only search miss older run rows.
+    if (limit <= 0) {
+      const remaining = this.transcriptRemainingFilters(scope, p);
+      return `
+        SELECT ${ columns }
+        FROM agent_transcript_messages
+        WHERE event_type = '${ eventType }' ${ remaining } ${ extraWhere }
+        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC`;
     }
 
     const limitParam = p.add(limit);
@@ -1209,6 +1237,7 @@ export class ToolCallSearchRepository {
     }
     if (scope.excludeThreadIds?.length) parts.push(`NOT (thread_id = ANY(${ p.add([...scope.excludeThreadIds]) }::text[]))`);
     if (scope.excludeJobIds?.length) parts.push(`(job_id IS NULL OR NOT (job_id = ANY(${ p.add([...scope.excludeJobIds]) }::text[])))`);
+    if (scope.tag) parts.push(`tags @> ARRAY[${ p.add(scope.tag) }]::text[]`);
     return parts.map(part => `AND ${ part }`).join(' ');
   }
 
@@ -1222,6 +1251,7 @@ export class ToolCallSearchRepository {
     if (scope.tool) parts.push(this.toolPredicate(scope.tool, p, alias));
     // A Claude cli call's outcome is in a later tool_result block of the same thread.
     if (scope.failedOnly) parts.push(`(${ this.failedPredicate(`${ alias }.outcome`) } OR (${ alias }.shape = 'claude_cli' AND ${ this.claudeErrorResult(alias) }))`);
+    if (scope.tag) parts.push(`${ alias }.tags @> ARRAY[${ p.add(scope.tag) }]::text[]`);
     return parts.join(' AND ');
   }
 
@@ -1359,6 +1389,7 @@ export class ToolCallSearchRepository {
       resultLength:   Number(row.result_len ?? 0),
       outcome:        row.outcome ?? null,
       storage,
+      tags:           row.tags ?? [],
     };
   }
 
