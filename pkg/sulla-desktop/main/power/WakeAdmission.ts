@@ -9,6 +9,7 @@ import {
   type WakeAdmissionLogger,
   type WakeAdmissionMemoryProbe,
   type WakeAdmissionMemoryReadResult,
+  type WakeAdmissionMemoryWaitReason,
   type WakeAdmissionPowerState,
   type WakeAdmissionReadiness,
   type WakeAdmissionRequest,
@@ -21,6 +22,7 @@ import {
 
 export class WakeAdmission {
   private static readonly MEMORY_RETRY_MS = 2_000;
+  private static readonly MEMORY_UNREADABLE_WARNING_AFTER_MS = 10_000;
   private static readonly MAX_MEMORY_AGE_MS = 5_000;
   private readonly maxPhysicalLaunches: number;
   private readonly maxWakeStartsPerWindow: number;
@@ -49,8 +51,9 @@ export class WakeAdmission {
   private memoryProbeItem: WakeAdmissionQueuedLaunch | null = null;
   private memoryWaitHead: WakeAdmissionQueuedLaunch | null = null;
   private memoryRetryItem: WakeAdmissionQueuedLaunch | null = null;
-  private memoryUnavailableHead: WakeAdmissionQueuedLaunch | null = null;
-  private lastMemoryUnavailableWarningAtMs = Number.NEGATIVE_INFINITY;
+  private unreadableSinceMs: number | undefined;
+  private unreadableFailures = 0;
+  private unreadableWarningLogged = false;
   private memoryRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private wakeWindowTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -110,7 +113,7 @@ export class WakeAdmission {
       }
       this.queue.push(item);
       this.queue.sort((left, right) => Number(right.priority === 'human') - Number(left.priority === 'human') || left.sequence - right.sequence);
-      this.syncMemoryUnavailableHead(this.queue[0] ?? null);
+      this.syncMemoryWaitHead(this.queue[0] ?? null);
       if (now < this.protectionUntilMs) this.protectedThroughSequence = item.sequence;
       if (item.signal.aborted) this.cancelQueued(item);
       this.requestPump();
@@ -126,10 +129,12 @@ export class WakeAdmission {
     const now = this.readClock();
     this.pruneWakeStarts(now);
     const head = this.queue[0];
+    const waitingFor = this.blockedReason(head, now);
     const maintenance = this.maintenanceDeferral();
     return {
       ...this.readiness(),
-      waitingFor: this.blockedReason(head, now),
+      waitingFor,
+      memoryWaitReason: waitingFor === 'memory' && this.memoryWaitHead === head ? head?.memoryWaitReason : undefined,
       activeLaunches: this.activeLaunches,
       maxPhysicalLaunches: this.maxPhysicalLaunches,
       queuedLaunches: this.queue.length,
@@ -152,8 +157,7 @@ export class WakeAdmission {
 
   onSuspend(): void {
     this.powerState = 'suspended';
-    const head = this.queue[0];
-    if (head) this.resetMemoryUnavailableTracking(head);
+    this.invalidateMemoryProbeStateForPowerEvent();
     this.clearWakeWindowTimer();
     this.clearMemoryRetryTimer();
     this.requestPump();
@@ -162,8 +166,7 @@ export class WakeAdmission {
   onDarkWake(): void {
     if (this.powerState !== 'dark-wake') this.darkWakeSinceMs = this.readClock();
     this.powerState = 'dark-wake';
-    const head = this.queue[0];
-    if (head) this.resetMemoryUnavailableTracking(head);
+    this.invalidateMemoryProbeStateForPowerEvent();
     this.clearWakeWindowTimer();
     this.clearMemoryRetryTimer();
     this.requestPump();
@@ -171,8 +174,7 @@ export class WakeAdmission {
 
   onResume(): void {
     this.powerState = 'awake';
-    const head = this.queue[0];
-    if (head) this.resetMemoryUnavailableTracking(head);
+    this.invalidateMemoryProbeStateForPowerEvent();
     this.protectedThroughSequence = Math.max(this.protectedThroughSequence, this.nextSequence);
     this.extendProtection(this.wakeProtectionMs);
     this.requestPump();
@@ -213,7 +215,7 @@ export class WakeAdmission {
       this.clearMemoryWait(item);
       item.reject(this.abortError());
     }
-    this.syncMemoryUnavailableHead(null);
+    this.syncMemoryWaitHead(null);
     for (const item of this.activeItems) {
       if (item.holdTimer !== undefined) {
         this.timers.clearTimeout(item.holdTimer);
@@ -229,7 +231,7 @@ export class WakeAdmission {
     while (this.queue.length > 0) {
       const next = this.queue[0];
       if (!next) return;
-      this.syncMemoryUnavailableHead(next);
+      this.syncMemoryWaitHead(next);
       if (this.powerState !== 'awake') return;
       if (next.signal.aborted) {
         this.cancelQueued(next);
@@ -249,7 +251,7 @@ export class WakeAdmission {
       }
       this.beginLaunch(next);
     }
-    this.syncMemoryUnavailableHead(null);
+    this.syncMemoryWaitHead(null);
   }
 
   private checkMemoryBeforeStart(item: WakeAdmissionQueuedLaunch): void {
@@ -315,38 +317,30 @@ export class WakeAdmission {
     }
 
     let admitted = false;
-    let knownLowMemory = item.memoryProbeLastAvailableBytes !== undefined &&
-      item.memoryProbeLastAvailableBytes < WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
-    if (result.status === 'available') {
-      item.memoryProbeLastAvailableBytes = result.availableBytes;
-      knownLowMemory = result.availableBytes < WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
-      this.resetMemoryUnavailableTracking(item);
-      admitted = result.availableBytes >= WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
-    } else if (knownLowMemory) {
-      // A failed follow-up probe cannot overturn a known below-floor reading.
-      // Keep this head blocked until a fresh available reading clears the low-memory state.
-      this.resetMemoryUnavailableTracking(item);
-    } else if (result.reason === 'backend_not_started' || result.reason === 'not_applicable') {
-      this.resetMemoryUnavailableTracking(item);
+    if (result.status === 'unavailable' && (result.reason === 'backend_not_started' || result.reason === 'not_applicable')) {
+      // No owned VM is available to protect, even if an earlier reading was low.
+      this.resetUnreadableMemoryTracking();
       admitted = true;
+    } else if (result.status === 'available') {
+      this.resetUnreadableMemoryTracking();
+      admitted = result.availableBytes >= WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
     } else {
       const now = this.readClock();
-      const firstUnavailableAtMs = item.memoryProbeUnavailableSinceMs ?? now;
-      const consecutiveFailures = (item.memoryProbeUnavailableFailures ?? 0) + 1;
-      item.memoryProbeUnavailableSinceMs = firstUnavailableAtMs;
-      item.memoryProbeUnavailableFailures = consecutiveFailures;
+      const firstUnavailableAtMs = this.unreadableSinceMs ?? now;
+      const consecutiveFailures = this.unreadableFailures + 1;
+      this.unreadableSinceMs = firstUnavailableAtMs;
+      this.unreadableFailures = consecutiveFailures;
       const unavailableDurationMs = Math.max(0, now - firstUnavailableAtMs);
-      admitted = consecutiveFailures >= WAKE_ADMISSION_DEFAULTS.memoryProbeUnavailableFailureLimit ||
-        unavailableDurationMs >= WAKE_ADMISSION_DEFAULTS.memoryProbeUnavailableWaitMs;
-      if (admitted) this.warnForUnavailableMemory(result.reason, unavailableDurationMs, consecutiveFailures, now);
+      this.warnForUnavailableMemory(result.reason, unavailableDurationMs, consecutiveFailures);
     }
 
     if (!admitted) {
-      if (result.status === 'available' || knownLowMemory) {
+      if (result.status === 'available') {
         this.memoryWaitHead = item;
-        this.setMemoryWait(item, true);
+        this.setMemoryWait(item, true, 'memory_low');
       } else {
-        this.clearMemoryWait(item);
+        this.memoryWaitHead = item;
+        this.setMemoryWait(item, true, 'memory_unreadable');
       }
       if (!this.disposed && item.state === 'queued' && this.queue[0] === item) this.scheduleMemoryRetry(item);
       return;
@@ -387,7 +381,7 @@ export class WakeAdmission {
     this.detachAbortListener(item);
     item.state = 'starting';
     this.clearMemoryWait(item);
-    this.syncMemoryUnavailableHead(this.queue[0] ?? null);
+    this.syncMemoryWaitHead(this.queue[0] ?? null);
     item.slotHeld = true;
     this.activeItems.add(item);
     this.activeLaunches += 1;
@@ -458,7 +452,7 @@ export class WakeAdmission {
     item.state = 'cancelled';
     this.detachAbortListener(item);
     this.clearMemoryWait(item);
-    this.syncMemoryUnavailableHead(this.queue[0] ?? null);
+    this.syncMemoryWaitHead(this.queue[0] ?? null);
     item.reject(this.abortError());
     if (this.queue.length === 0) this.clearWakeWindowTimer();
     this.requestPump();
@@ -470,11 +464,17 @@ export class WakeAdmission {
     item.abortListener = undefined;
   }
 
-  private setMemoryWait(item: WakeAdmissionQueuedLaunch, waiting: boolean): void {
-    if (item.memoryWaitNotified === waiting) return;
+  private setMemoryWait(
+    item: WakeAdmissionQueuedLaunch,
+    waiting: boolean,
+    reason?: WakeAdmissionMemoryWaitReason,
+  ): void {
+    const reasonChanged = waiting && item.memoryWaitNotified && item.memoryWaitReason !== reason;
+    if (item.memoryWaitNotified === waiting && !reasonChanged) return;
     item.memoryWaitNotified = waiting;
+    item.memoryWaitReason = waiting ? reason : undefined;
     try {
-      item.onMemoryWait?.(waiting);
+      item.onMemoryWait?.(waiting, item.memoryWaitReason);
     } catch {
       // A notice observer must never affect admission or cancellation.
     }
@@ -486,33 +486,29 @@ export class WakeAdmission {
     if (this.memoryRetryItem === item) this.clearMemoryRetryTimer();
   }
 
-  private syncMemoryUnavailableHead(item: WakeAdmissionQueuedLaunch | null): void {
-    if (this.memoryUnavailableHead === item) return;
-    if (this.memoryUnavailableHead) {
-      this.resetMemoryUnavailableTracking(this.memoryUnavailableHead);
-      this.memoryUnavailableHead.memoryProbeLastAvailableBytes = undefined;
-      this.clearMemoryWait(this.memoryUnavailableHead);
-    }
-    this.memoryUnavailableHead = item;
-    if (item) {
-      this.resetMemoryUnavailableTracking(item);
-      item.memoryProbeLastAvailableBytes = undefined;
-    }
+  private syncMemoryWaitHead(item: WakeAdmissionQueuedLaunch | null): void {
+    if (!item) this.resetUnreadableMemoryTracking();
+    if (this.memoryWaitHead && this.memoryWaitHead !== item) this.clearMemoryWait(this.memoryWaitHead);
   }
 
-  private resetMemoryUnavailableTracking(item: WakeAdmissionQueuedLaunch): void {
-    item.memoryProbeUnavailableSinceMs = undefined;
-    item.memoryProbeUnavailableFailures = 0;
+  private resetUnreadableMemoryTracking(): void {
+    this.unreadableSinceMs = undefined;
+    this.unreadableFailures = 0;
+    this.unreadableWarningLogged = false;
   }
 
-  private warnForUnavailableMemory(reason: string, durationMs: number, consecutiveFailures: number, now: number): void {
-    if (now - this.lastMemoryUnavailableWarningAtMs < WAKE_ADMISSION_DEFAULTS.memoryProbeUnavailableWaitMs) return;
-    this.lastMemoryUnavailableWarningAtMs = now;
-    this.logger.warn('Wake admission is admitting after bounded unavailable VM memory probes.', {
+  private warnForUnavailableMemory(reason: string, durationMs: number, consecutiveFailures: number): void {
+    if (durationMs < WakeAdmission.MEMORY_UNREADABLE_WARNING_AFTER_MS || this.unreadableWarningLogged) return;
+    this.unreadableWarningLogged = true;
+    this.logger.warn('Wake admission is waiting after continuous unreadable VM memory probes.', {
       reason,
       unavailableDurationMs: durationMs,
       consecutiveFailures,
     });
+  }
+
+  private invalidateMemoryProbeStateForPowerEvent(): void {
+    this.resetUnreadableMemoryTracking();
   }
 
   private extendProtection(durationMs: number): void { this.protectionUntilMs = Math.max(this.protectionUntilMs, this.readClock() + durationMs) }
