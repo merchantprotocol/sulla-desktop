@@ -4,6 +4,19 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { postgresClient } from '../PostgresClient';
+import type { AgentModelChoice } from '../../languagemodels/modelRoutingTypes';
+
+export interface HeartbeatRunProvenance {
+  assignedAgentId: string | null;
+  ranAsAgentId: string;
+  fellBack: boolean;
+  fallbackReason?: string;
+  modelChoice?: AgentModelChoice;
+  startedAt: string;
+  /** Filled by BaseNode after its provider/model route has been resolved. */
+  resolvedProvider?: string | null;
+  resolvedModel?: string | null;
+}
 
 export interface HeartbeatRunAuditInput {
   runId:                     string;
@@ -22,6 +35,7 @@ export interface HeartbeatRunAuditInput {
   selectedTaskStatus?:       string | null;
   selectedTaskAssignee?:     string | null;
   selectedTaskLastMovedAt?:  string | Date | null;
+  heartbeatRun?:             HeartbeatRunProvenance | null;
 }
 
 /**
@@ -60,10 +74,14 @@ export class HeartbeatRunAuditModel {
         selected_task_status         TEXT,
         selected_task_assignee       TEXT,
         selected_task_last_moved_at  TIMESTAMPTZ,
+        heartbeat_run                JSONB,
         created_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
+    // Existing installations already have this table; add the JSON audit column
+    // without a numbered SQL migration because the payload is additive metadata.
+    await postgresClient.query('ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS heartbeat_run JSONB');
     await postgresClient.query(`
       CREATE INDEX IF NOT EXISTS idx_heartbeat_run_audit_started_at
         ON heartbeat_run_audit (started_at DESC)
@@ -89,14 +107,14 @@ export class HeartbeatRunAuditModel {
            status, status_note, blocker_reason, error, cycle_count,
            selected_project_id, selected_epic_id, selected_task_id,
            selected_task_status, selected_task_assignee,
-           selected_task_last_moved_at
+           selected_task_last_moved_at, heartbeat_run
          )
          VALUES (
            $1, $2, $3, $4, $5,
            $6, $7, $8, $9, $10,
            $11, $12, $13,
            $14, $15,
-           $16
+           $16, $17
          )
          ON CONFLICT (run_id) DO UPDATE SET
            completed_at = EXCLUDED.completed_at,
@@ -113,6 +131,7 @@ export class HeartbeatRunAuditModel {
            selected_task_status = EXCLUDED.selected_task_status,
            selected_task_assignee = EXCLUDED.selected_task_assignee,
            selected_task_last_moved_at = EXCLUDED.selected_task_last_moved_at,
+           heartbeat_run = COALESCE(EXCLUDED.heartbeat_run, heartbeat_run),
            updated_at = NOW()`,
         [
           input.runId,
@@ -131,6 +150,7 @@ export class HeartbeatRunAuditModel {
           input.selectedTaskStatus ?? null,
           input.selectedTaskAssignee ?? null,
           toAuditTimestamp(input.selectedTaskLastMovedAt),
+          input.heartbeatRun ?? null,
         ],
       );
     } catch (err) {

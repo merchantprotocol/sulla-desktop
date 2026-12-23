@@ -6,7 +6,7 @@
 // HeartbeatService.ts
 
 import { startCaffeinate, stopCaffeinate, scheduleWake } from '../../main/SleepPreventionService';
-import { HeartbeatRunAuditModel } from '../database/models/HeartbeatRunAuditModel';
+import { HeartbeatRunAuditModel, type HeartbeatRunProvenance } from '../database/models/HeartbeatRunAuditModel';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { runCommand } from '../tools/util/CommandRunner';
 
@@ -439,6 +439,7 @@ export class HeartbeatService {
         statusNote:    agentMeta.status_note || null,
         blockerReason: agentMeta.blocker_reason || null,
         cycleCount:    loopCount,
+        heartbeatRun:  (state.metadata as any).heartbeatRun ?? null,
         ...projectsAudit,
       });
       this.recordEvent('heartbeat_completed', `Completed in ${ Math.round(durationMs / 1000) }s — ${ loopCount } cycles, status: ${ status }`, {
@@ -518,6 +519,7 @@ export class HeartbeatService {
     blockerReason?: string | null;
     error?: string | null;
     cycleCount?: number | null;
+    heartbeatRun?: HeartbeatRunProvenance | null;
   } & HeartbeatProjectsAudit): Promise<void> {
     await HeartbeatRunAuditModel.record(input);
   }
