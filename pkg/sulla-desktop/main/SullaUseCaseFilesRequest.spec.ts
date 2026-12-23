@@ -61,10 +61,17 @@ describe('SullaUseCaseFilesRequest', () => {
     scanner.stop();
   });
 
-  it('retries a failed scheduled scan after local Files credentials become available and records the successful scan', async() => {
+  // Story: Startup reconciliation retries a Files 401, then stops full-scanning after recovery
+  // Asked: 2026-12-23 · Source: PR #4411 A12 scenario 2
+  // Catches: one boot-time Files outage permanently preventing activation or leaving a periodic full scan behind
+  it('retries startup reconciliation after local Files credentials become available and stops after success', async() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
     // risk: published Use Cases never activate because one boot-time 401 permanently prevents indexing
     let serviceCredential:string | undefined;
     const ordinary = vi.fn(async(endpoint:string) => {
+      if (endpoint.includes('/journal?') && endpoint.includes('head=true')) return new Response(JSON.stringify({ seq:'0', paths:[], fileIds:[], more:false }), { status:200 });
+      if (endpoint.includes('/journal?')) return new Promise<Response>(() => undefined);
       if (endpoint.startsWith('/v1/files?')) return new Response(JSON.stringify([{ id:'agent-manifest', path:'Use Cases/agents/old-agent/agent.json', published_version_id:'v1' }]), { status:200 });
       if (endpoint.includes('/preview?')) return new Response('{}', { status:200 });
       throw new Error(`Unexpected ordinary Files request: ${ endpoint }`);
@@ -75,13 +82,19 @@ describe('SullaUseCaseFilesRequest', () => {
     const transport = new SullaUseCaseFilesRequest(ordinary, local);
     const scanner = new SullaUseCaseFiles((endpoint, init) => transport.send(endpoint, init));
 
-    await (scanner as any).runScheduledScan();
-    expect(db.query).toHaveBeenCalledWith(expect.stringContaining('SET last_error=$1'), ['Files request /v1/local/system-areas failed (401)']);
-
-    serviceCredential = 'available-after-vault-unlock';
-    await (scanner as any).runScheduledScan();
-
-    expect(db.query.mock.calls.some(([sql]) => String(sql).includes('SET last_scan_at=NOW(),last_error=NULL'))).toBe(true);
-    scanner.stop();
+    try {
+      scanner.start();
+      await vi.waitFor(() => expect(local).toHaveBeenCalledTimes(1));
+      serviceCredential = 'available-after-vault-unlock';
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.waitFor(() => expect(db.query.mock.calls.some(([sql]) => String(sql).includes('SET last_scan_at=NOW(),last_error=NULL'))).toBe(true));
+      const successfulScans = db.query.mock.calls.filter(([sql]) => String(sql).includes('SET last_scan_at=NOW(),last_error=NULL')).length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(db.query.mock.calls.filter(([sql]) => String(sql).includes('SET last_scan_at=NOW(),last_error=NULL'))).toHaveLength(successfulScans);
+    } finally {
+      scanner.stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 });
