@@ -61,7 +61,8 @@ export class StartupPendingChatTurnRecoveryService {
   private readonly pollIntervalMs: number;
 
   constructor(
-    private readonly turns: Pick<PendingChatTurnRepository, 'findDeadOwned' | 'settleDeadOwned'>,
+    private readonly turns: Pick<PendingChatTurnRepository, 'findDeadOwned' | 'settleDeadOwned'>
+      & Partial<Pick<PendingChatTurnRepository, 'hasLiveOwned'>>,
     private readonly runtimeId: string,
     private readonly proofs: PendingChatTurnProofReader,
     options: StartupPendingChatTurnRecoveryOptions = {},
@@ -118,6 +119,9 @@ export class StartupPendingChatTurnRecoveryService {
         await this.sweepOnce();
         attempt = 0;
         this.firstSweepResolve?.();
+        if (!this.turns.hasLiveOwned) return;
+        const hasLiveOwner = await this.turns.hasLiveOwned(this.runtimeId);
+        if (!hasLiveOwner) return;
         await this.wait(this.nextPollDelay(), this.controller.signal);
       } catch (error) {
         if (this.controller.signal.aborted) return;
