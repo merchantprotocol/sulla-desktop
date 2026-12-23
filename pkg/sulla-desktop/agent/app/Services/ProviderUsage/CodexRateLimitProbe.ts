@@ -108,7 +108,7 @@ export class CodexRateLimitProbe {
       const launch = await this.launch(transport, context, conversationId);
       auth = launch.auth;
       pidFile = launch.pidFile;
-      process = await this.admission.start(undefined, 'automatic', () => transport.spawn(launch.request));
+      process = await this.admission.start(AbortSignal.timeout(this.timeoutMs), 'automatic', () => transport.spawn(launch.request));
       session = new CodexAppServerStdioSession(process);
       const response = await Promise.race([
         this.readRateLimits(session),

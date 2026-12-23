@@ -90,12 +90,14 @@ export class HeartbeatQuotaPacer {
       // Do not carry it across a reset: the old window no longer says anything
       // about usage in the new one.
       const staleWeeklyReset = weekly?.resetsAt ? Date.parse(weekly.resetsAt) : Number.NaN;
-      const sameLiveWeeklyWindow = dataState === 'stale' && !!weekly && !!fiveHour &&
-        !!input.previousSnapshot && input.previousSnapshot.resetsAt === weekly.resetsAt && staleWeeklyReset > nowMs;
-      if (sameLiveWeeklyWindow && weekly && fiveHour) {
+      // A weekly reset still ahead of now proves the reading belongs to the
+      // current window, so no saved anchor or 5-hour reading is required.
+      const sameLiveWeeklyWindow = dataState === 'stale' && !!weekly && staleWeeklyReset > nowMs;
+      if (sameLiveWeeklyWindow && weekly) {
         const staleWeeklyUsed = this.clamp(weekly.usedPercent, 0, 100);
-        const staleFiveHourUsed = this.clamp(fiveHour.usedPercent, 0, 100);
-        const staleWeeklyNote = `Stale weekly reading ${ this.percent(staleWeeklyUsed) }% (captured ${ weekly.capturedAt }); stale 5-hour reading ${ this.percent(staleFiveHourUsed) }% (captured ${ fiveHour.capturedAt })`;
+        const staleFiveHourUsed = fiveHour ? this.clamp(fiveHour.usedPercent, 0, 100) : null;
+        const staleWeeklyNote = `Stale weekly reading ${ this.percent(staleWeeklyUsed) }% (captured ${ weekly.capturedAt }); ` +
+          (fiveHour && staleFiveHourUsed !== null ? `stale 5-hour reading ${ this.percent(staleFiveHourUsed) }% (captured ${ fiveHour.capturedAt })` : 'no 5-hour reading');
         const weeklyUsedAtLeastTarget = staleWeeklyUsed >= this.target(input.budgetPace) * 100;
         const weeklyRunReserveAtGuard = staleWeeklyUsed + 2.4 >= 95;
 
@@ -107,8 +109,8 @@ export class HeartbeatQuotaPacer {
             input.previousBurnEstimate, this.iso(staleWeeklyReset + 60_000), input.previousSnapshot);
         }
 
-        const staleFiveHourReset = Date.parse(fiveHour.resetsAt!);
-        if (staleFiveHourUsed >= 90 && staleFiveHourReset > nowMs) {
+        const staleFiveHourReset = fiveHour?.resetsAt ? Date.parse(fiveHour.resetsAt) : Number.NaN;
+        if (staleFiveHourUsed !== null && staleFiveHourUsed >= 90 && staleFiveHourReset > nowMs) {
           const staleFiveHourHoldUntil = this.iso(staleFiveHourReset);
           return this.makeDecision(input, nowMs, decidedAt, 'hold',
             `${ staleWeeklyNote }; the stale 5-hour reading meets the 90% guard, so hold until its reset at ${ staleFiveHourHoldUntil }.`,
@@ -129,10 +131,10 @@ export class HeartbeatQuotaPacer {
         }
 
         const intervalMinutes = Math.max(baseInterval, currentInterval);
-        const estimatedWindows = [weekly, fiveHour].filter(window => window.source === 'estimated').map(window => window.id).join(', ');
+        const estimatedWindows = [weekly, fiveHour].filter(window => window?.source === 'estimated').map(window => window?.id).join(', ');
         const sourceNote = estimatedWindows ? ` Estimated quota source: ${ estimatedWindows }.` : '';
         return this.makeDecision(input, nowMs, decidedAt, 'steady',
-          `${ staleWeeklyNote }; both stale readings are below the pause and hold guards; steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`,
+          `${ staleWeeklyNote }; stale readings are below the pause and hold guards; steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`,
           intervalMinutes, 1, staleWeeklyUsed, null, null, 'stale', null, null, weekly.capturedAt,
           input.previousBurnEstimate, undefined, input.previousSnapshot);
       }
