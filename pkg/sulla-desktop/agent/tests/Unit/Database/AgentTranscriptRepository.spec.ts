@@ -347,6 +347,7 @@ it('uses and decrements drifted stored counters when reconciliation is disabled'
     messages: [message(0, { type: 'message', content: 'eligible old row' })],
   });
   await db.exec("UPDATE agent_transcript_messages SET ingested_at = now() - interval '8 days'");
+  await repository.getStorageStats();
   const before = (await db.query<{ live_bytes: string; live_rows: string }>(
     'SELECT live_bytes::text AS live_bytes, live_rows::text AS live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1',
   )).rows[0];
