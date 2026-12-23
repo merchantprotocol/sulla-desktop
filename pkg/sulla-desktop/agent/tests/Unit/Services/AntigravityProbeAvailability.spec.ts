@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({
   runCommand: vi.fn(),
@@ -62,6 +62,27 @@ describe('Antigravity CLI probe transient timeout handling', () => {
     }];
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // Story: Jonathon keeps Google Antigravity selectable when one status probe times out or the VM is busy
+  // Asked: 2026-12-23 · Source: Preferences provider availability chat, acceptance P5
+  // Catches: a transient Antigravity probe replacing its last confirmed signed-in status
+  it('keeps the last confirmed Antigravity sign-in after a later timeout', async () => {
+    vi.useFakeTimers();
+    f.runCommand
+      .mockResolvedValueOnce({ exitCode: 0, stdout: '1.5.29', stderr: '' })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: '--input-format --output-format', stderr: '' })
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'gemini-4-neon\n', stderr: '' })
+      .mockResolvedValueOnce({ exitCode: -1, stdout: '', stderr: '[timeout] killed' });
+
+    expect(await getCliStatus('antigravity')).toMatchObject({ installed: true, authenticated: true });
+    vi.advanceTimersByTime(45_001);
+    expect(await getCliStatus('antigravity')).toMatchObject({ installed: true, authenticated: true });
+    expect(f.runCommand).toHaveBeenCalledTimes(4);
+  });
+
   it('distinguishes transient VM timeouts from real non-zero sign-out failures', () => {
     expect(isTransientCliProbeFailure({ exitCode: -1, stdout: '', stderr: '[timeout] Command timed out after 10000 ms (killed).' })).toBe(true);
     expect(isTransientCliProbeFailure({ exitCode: 1, stdout: '', stderr: 'limactl: guest agent unavailable' })).toBe(true);
@@ -74,11 +95,15 @@ describe('Antigravity CLI probe transient timeout handling', () => {
     f.runCommand.mockResolvedValueOnce({ exitCode: -1, stdout: '', stderr: '[timeout] killed' });
     expect(await getCliStatus('antigravity')).toMatchObject({ installed: false, unavailable: true });
 
+    clearAntigravityStatus();
+
     // 2. Timeout on --help
     f.runCommand
       .mockResolvedValueOnce({ exitCode: 0, stdout: '1.5.29', stderr: '' })
       .mockResolvedValueOnce({ exitCode: -1, stdout: '', stderr: '[timeout] killed' });
     expect(await getCliStatus('antigravity')).toMatchObject({ installed: true, authenticated: false, unavailable: true });
+
+    clearAntigravityStatus();
 
     // 3. Timeout on models
     f.runCommand
@@ -86,6 +111,8 @@ describe('Antigravity CLI probe transient timeout handling', () => {
       .mockResolvedValueOnce({ exitCode: 0, stdout: '--input-format --output-format', stderr: '' })
       .mockResolvedValueOnce({ exitCode: -1, stdout: '', stderr: '[timeout] killed' });
     expect(await getCliStatus('antigravity')).toMatchObject({ installed: true, authenticated: false, unavailable: true });
+
+    clearAntigravityStatus();
 
     // 4. Subsequent healthy probe succeeds cleanly (no poisoned cache)
     f.runCommand
