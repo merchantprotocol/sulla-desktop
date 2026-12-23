@@ -18,6 +18,7 @@ import { SullaFilesNativeBroker } from './sullaFilesNativeBroker';
 import { getSullaFilesSourceGateway, lockSullaFilesSourceGateway, unlockSullaFilesSourceGateway } from './sullaFilesSourceGateway';
 import { FINDER_BADGE_MIN_INTERVAL_MS } from './sullaFinderBadges';
 import { SullaUseCaseFiles } from './sullaUseCaseFiles';
+import { UseCasePackageIdentity } from './UseCasePackageActivationRetrier';
 import { UseCaseFilesWorkflowScheduleAdapter } from './UseCaseFilesWorkflowScheduleAdapter';
 import { SullaUseCaseFilesRequest } from './SullaUseCaseFilesRequest';
 import { UseCaseSuggestionCompositionRoot } from '@pkg/agent/useCases/UseCaseSuggestionCompositionRoot';
@@ -433,6 +434,7 @@ export class SullaFilesWatcher {
     requestFiles: (endpoint, init) => this.requestFiles(endpoint, init),
     refreshFinderBadges: () => this.operations.refreshFinderBadges(),
     clearBadge: id => this.operations.clearBadge(id),
+    onUseCasePackageChanged: (collectionId, identity) => this.useCases.activatePackageFromFilesChange(collectionId, identity),
   });
 
   async enrollRoot(root:SullaFilesTrackedRoot):Promise<SullaFilesRootStatus> { return this.trackedRoots.enrollRoot(root) }
@@ -442,7 +444,10 @@ export class SullaFilesWatcher {
   async setPaused(paused:boolean):Promise<SullaFilesStatus> { return this.operations.setPaused(paused) }
   async rootStatuses():Promise<SullaFilesRootStatus[]> { return this.operations.rootStatuses() }
   async configureRoot(id:string, input:{ paused?:boolean; syncMode?:'local' | 'server'; exclusions?:string[] }):Promise<SullaFilesRootStatus> { return this.operations.configureRoot(id, input) }
-  async resyncPublishedUseCases():Promise<void> { await this.useCases.scan() }
+  async resyncPublishedUseCases(identity?:UseCasePackageIdentity):Promise<void> {
+    if (identity) await this.useCases.activatePackage(identity);
+    else await this.useCases.scan();
+  }
   async detachRoot(id:string):Promise<void> { return this.operations.detachRoot(id) }
   async pauseFor(ms:number):Promise<SullaFilesStatus> { return this.operations.pauseFor(ms) }
   async recentFiles(limit = 4):Promise<RecentSullaFile[]> { return this.operations.recentFiles(limit) }

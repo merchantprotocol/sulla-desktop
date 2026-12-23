@@ -136,6 +136,26 @@ export class UseCaseFilesMigrationRepository {
     }
   }
 
+  /** Disable one Files-owned package without reconciling or touching any sibling packages. */
+  async disablePackage(kind: UseCaseExportKind, slug: string): Promise<boolean> {
+    let changed: { slug: string }[];
+    if (kind === 'agent') {
+      changed = await this.db.query<{ slug: string }>(`UPDATE agent_definitions SET enabled=FALSE,status='archive',updated_at=NOW()
+        WHERE slug=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR status <> 'archive') RETURNING slug`, [slug]);
+    } else if (kind === 'skill') {
+      changed = await this.db.query<{ slug: string }>(`UPDATE skill_definitions SET enabled=FALSE,deleted_at=COALESCE(deleted_at,NOW()),updated_at=NOW()
+        WHERE slug=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR deleted_at IS NULL) RETURNING slug`, [slug]);
+    } else if (kind === 'routine') {
+      changed = await this.db.query<{ slug: string }>(`UPDATE workflows SET enabled=FALSE,status='archive',updated_at=NOW()
+        WHERE id=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR status <> 'archive') RETURNING id AS slug`, [slug]);
+    } else {
+      const table = kind === 'function' ? 'function_definitions' : 'recipe_definitions';
+      changed = await this.db.query<{ slug: string }>(`UPDATE ${ table } SET enabled=FALSE,use_case_version_id=NULL,updated_at=NOW()
+        WHERE slug=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR use_case_version_id IS NOT NULL) RETURNING slug`, [slug]);
+    }
+    return changed.length > 0;
+  }
+
   async listActiveMemoryPackSkills(): Promise<string[]> {
     const rows = await this.db.query<{ slug: string }>(`SELECT slug FROM skill_definitions
       WHERE enabled=TRUE AND deleted_at IS NULL AND use_case_version_id IS NOT NULL AND frontmatter->>'memory_pack'='true'`);

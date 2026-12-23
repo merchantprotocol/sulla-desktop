@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { UseCasePackageIdentity } from './UseCasePackageActivationRetrier';
 
 type SupersededBy = { decisionId: string; versionId: string; versionLabel: string };
 type OvertakenState = { versionId: string | null };
@@ -70,7 +71,7 @@ export class FilesPublishDecisionApplier {
     private readonly reportFailure: (message: string, error?: unknown) => void,
     private readonly retry: FilesPublishRetryPolicy = new FilesPublishRetryPolicy(),
     private readonly batches?: { apply(id: string): Promise<void> },
-    private readonly resyncPublishedUseCases?: () => Promise<void>,
+    private readonly resyncPublishedUseCases?: (identity?:UseCasePackageIdentity) => Promise<void>,
   ) {}
 
   start(): void {
@@ -158,9 +159,9 @@ export class FilesPublishDecisionApplier {
     if (response.ok || await this.alreadyPublished(response)) {
       if (await this.saveOutcome(record.id, { state: 'published' })) this.handled.add(record.id);
       try {
-        await this.resyncPublishedUseCases?.();
+        await this.resyncPublishedUseCases?.(UseCasePackageIdentity.fromPath(record.payload?.path));
       } catch (error) {
-        this.reportFailure('Files published the approved version, but the runtime projection refresh failed; the next scan will retry.', error);
+        this.reportFailure('Files published the approved version, but its runtime projection failed; a targeted package retry is scheduled when identity was available.', error);
       }
       return { done: true };
     }
