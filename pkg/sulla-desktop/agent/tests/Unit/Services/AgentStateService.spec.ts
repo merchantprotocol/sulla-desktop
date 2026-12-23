@@ -349,6 +349,11 @@ describe('authoritative live agent state', () => {
     cache.jobs.set('gone', job('gone', [task()]));
     await states.refreshLive();
     expect(cache.jobs.has('gone')).toBe(true);
+    // Once a write invalidates that snapshot, the next changed poll evicts jobs
+    // that truly left the durable live set.
+    states.touch();
+    await states.refreshLive();
+    expect(cache.jobs.has('gone')).toBe(false);
   });
 
   it('falls back to a full read only when the store has no live read', async() => {

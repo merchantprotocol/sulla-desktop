@@ -139,6 +139,7 @@ describe('startup-only dispatch guard', () => {
     const newer = { ...old, jobId: 'new', createdAt: service.recoveryCutoff + 1000 };
     vi.spyOn(agentJobProvider.jobs, 'jobsForList').mockResolvedValue([old, newer]);
     vi.spyOn(agentJobProvider.jobs, 'job').mockImplementation(async id => id === old.jobId ? structuredClone(old) : undefined);
+    const claim = vi.spyOn(agentJobProvider.states, 'claimInterruptedJob');
     vi.spyOn(agentJobProvider.states, 'transition').mockImplementation(async(id, index, patch) => {
       if (id !== old.jobId) return undefined;
       Object.assign(old.tasks[index], patch);
@@ -155,5 +156,9 @@ describe('startup-only dispatch guard', () => {
     await vi.advanceTimersByTimeAsync(30000);
     await run;
     expect(service.executeReadyTurn.mock.calls.map((args: any[]) => args[3])).toEqual(['old-thread', 'decision-sibling']);
+    // A live sibling makes this an already-owned job: the re-check may dispatch
+    // its abandoned siblings, but must not claim or spend its restart budget.
+    expect(claim).not.toHaveBeenCalled();
+    expect(old.restartResumeCount).toBeUndefined();
   });
 });
