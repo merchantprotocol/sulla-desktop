@@ -67,6 +67,54 @@ describe('ChatController restart-resume entry points', () => {
     controller.dispose();
   });
 
+  // Story: Jonathon can Stop a running resumed chat and it stays stopped after another restart snapshot.
+  // Asked: 2026-12-23 · Source: A9 review finding MF3 / acceptance A9
+  // Catches: Stop omitting a resumed sendId so the durable row runs again after restart.
+  it('MF3 Stop cancels the running resumed sendId and a refresh does not dispatch it again', async() => {
+    const send = vi.fn(() => new Promise<void>(() => {}));
+    const stopped = vi.fn();
+    const controller = new ChatController({ threadId: 'restart-thread' as any, sendHandler: send });
+    controller.setRunHandlers({ onStop: stopped });
+    const request = vi.fn(async() => [resumed('mf3-stop', 1)]);
+    controller.setResumeSnapshotRequester(request);
+    await flush();
+
+    controller.stop();
+    await controller.refreshResumeSnapshot();
+    await flush();
+
+    expect(stopped).toHaveBeenCalledExactlyOnceWith(['mf3-stop']);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(controller.queue.value).toEqual([expect.objectContaining({ sendId: 'mf3-stop', cancelledByStop: true })]);
+    controller.dispose();
+  });
+
+  // Story: Jonathon can Stop then Retry a resumed message and receives one answer without the cancelled id returning.
+  // Asked: 2026-12-23 · Source: A9 review finding MF4 / acceptance A9
+  // Catches: Retry reopening the cancelled durable id or a racing snapshot restoring it beside the fresh retry.
+  it('MF4 retires the stopped resume id before Retry and ignores it in later snapshots', async() => {
+    const send = vi.fn(() => new Promise<void>(() => {}));
+    const cancel = vi.fn(async() => true);
+    const controller = new ChatController({ threadId: 'restart-thread' as any, sendHandler: send });
+    controller.setRunHandlers({ onStop: vi.fn(), onCancelSends: cancel });
+    controller.setResumeSnapshotRequester(async() => [resumed('mf4-old', 1)]);
+    await flush();
+    controller.stop();
+    const stoppedRow = controller.queue.value.find(row => row.sendId === 'mf4-old')!;
+
+    await controller.injectQueuedMessage(stoppedRow.id);
+    await flush();
+    const retried = controller.queue.value[0];
+    await controller.refreshResumeSnapshot();
+    await flush();
+
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(['mf4-old']);
+    expect(retried.sendId).not.toBe('mf4-old');
+    expect(send.mock.calls.filter(call => call[2]?.sendId === retried.sendId)).toHaveLength(1);
+    expect(controller.queue.value.some(row => row.sendId === 'mf4-old')).toBe(false);
+    controller.dispose();
+  });
+
   // Story: Jonathon isn't surprised by a stale command auto-running, and crash loops stop after three resume attempts.
   // Asked: 2026-12-23 · Source: A9-PREMORTEM.md T8 / acceptance A9
   // Catches: stale or attempt-exhausted rows dispatching behind the human's back.

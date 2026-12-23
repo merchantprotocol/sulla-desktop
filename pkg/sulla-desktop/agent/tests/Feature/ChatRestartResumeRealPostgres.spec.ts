@@ -27,7 +27,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
   let client: {
     query: <T extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>;
     transaction: <T>(fn: (transaction: { query: <R extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<{ rows: R[] }> }) => Promise<T>) => Promise<T>;
-    withOperationTimeout: <T>(ms: number, fn: () => Promise<T>) => Promise<T>;
+    withStatementTimeout: <T>(ms: number, fn: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
   };
   let repository: PendingChatTurnRepository;
   let leases: RuntimeLeaseRepository;
@@ -49,7 +49,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
           throw error;
         } finally { connection.release() }
       },
-      withOperationTimeout: async<T>(_ms: number, fn: () => Promise<T>) => fn(),
+      withStatementTimeout: async<T>(_ms: number, fn: () => Promise<T>) => fn(),
     };
     leases = new RuntimeLeaseRepository(client as any);
     repository = new PendingChatTurnRepository(client as any, leases);

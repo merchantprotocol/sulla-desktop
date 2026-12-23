@@ -12,29 +12,27 @@ describe('StartupPendingChatTurnRecoveryService late peer monitoring', () => {
   // Asked: 2026-12-23 · Source: A9 builder final risk M6 / restart-resume acceptance
   // Catches: the startup watcher exiting before a later peer runtime can acquire and abandon pending work.
   it('M6 notices a peer that starts after the initial watcher found no live owners', async() => {
-    let lateRows: PendingChatTurnRecord[] = [];
-    let finishInitialOwnerCheck!: (value: boolean) => void;
+    let rows: PendingChatTurnRecord[] = [];
+    let continuePolling!: () => void;
     const turns = {
-      findDeadOwned: vi.fn(async() => lateRows),
+      findDeadOwned: vi.fn(async() => rows),
       settleDeadOwned: vi.fn(async() => true),
-      hasLiveOwned: vi.fn(() => new Promise<boolean>(resolve => { finishInitialOwnerCheck = resolve })),
     };
+    const wait = vi.fn(() => new Promise<void>(resolve => { continuePolling = resolve }));
     const service = new StartupPendingChatTurnRecoveryService(turns, 'first-runtime', {
       read: async() => ({ answered: new Set(), handedOff: new Set() }),
-    }, { pollIntervalMs: 1, wait: async() => {} });
+    }, { pollIntervalMs: 1, wait });
 
     await service.start();
-    finishInitialOwnerCheck(false);
-    await Promise.resolve();
-    lateRows = [{
+    expect(turns.findDeadOwned).toHaveBeenCalledTimes(1);
+    rows = [{
       channelId: 'sulla-desktop', threadId: 'late-peer-thread', sendId: 'late-peer-send',
       triggerType: 'user_message', message: 'recover me', metadata: {},
       status: 'pending', claimOwner: 'late-peer', acceptSeq: 1, resumeAttempts: 0,
       createdAt: new Date().toISOString(), stale: false,
     }];
-    await Promise.resolve();
-
-    expect(turns.settleDeadOwned).toHaveBeenCalledWith(lateRows[0], 'first-runtime', 'requeued');
+    continuePolling();
+    await vi.waitFor(() => expect(turns.settleDeadOwned).toHaveBeenCalledWith(rows[0], 'first-runtime', 'requeued'));
     service.stop();
   });
 });
