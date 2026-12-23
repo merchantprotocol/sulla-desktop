@@ -58,6 +58,7 @@ describe('Heartbeat audit lifecycle', () => {
     ]);
 
     auditRecord.mockClear();
+    graphExecute.mockClear();
     vi.setSystemTime(new Date('2026-12-23T20:01:00.000Z'));
     const aborted = new HeartbeatService(deps[0], deps[1] as any, deps[2] as any, deps[3] as any) as any;
     graphHook.run = () => aborted.activeAbort.abort();
