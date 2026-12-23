@@ -60,6 +60,8 @@ export interface ProviderInfo {
   name:      string;
   connected: boolean;
   connectionStatus?: 'unknown';
+  /** Set when the latest check was inconclusive and this is the last confirmed connected state. */
+  connectionStale?: true;
   accessMethod?: ProviderAccessMethod;
   accessLabel?:  string;
   selectable?:   boolean;
@@ -157,6 +159,7 @@ class ModelProviderService {
       this.vaultListenerRegistered = true;
       getServiceLifecycleManager().on('vault:state', (unlocked: boolean) => {
         if (unlocked) void this.reconcilePrimaryProvider();
+        else this.forgetLastKnownConnections();
       });
     }
     console.log('[ModelProviderService] Initialized:', JSON.stringify(this.state));
@@ -264,7 +267,17 @@ class ModelProviderService {
     if (!known) return info;
     console.warn(`[ModelProviderService] ${ info.id } connection check was inconclusive; keeping its last confirmed connected state`);
 
-    return { ...known };
+    return { ...known, connectionStale: true };
+  }
+
+  /**
+   * Drop remembered connection states. Called whenever the connection or the
+   * selected account may have changed (sign-in/out, account switch, vault
+   * lock) so an inconclusive check never revives a state that is no longer true.
+   */
+  private forgetLastKnownConnections(providerId?: string): void {
+    if (providerId) this.lastConnectedProviders.delete(providerId);
+    else this.lastConnectedProviders.clear();
   }
 
   private modelInfo(providerId: string, model: { id: string; name: string; description?: string; efforts?: { id: string; description?: string }[]; defaultEffort?: string; upgrade?: string; unverified?: boolean }): ProviderModelInfo {
@@ -296,7 +309,8 @@ class ModelProviderService {
             return { id: integration.id, name: integration.name, connected: false, accessMethod: 'unknown', accessLabel: 'No endpoint configured', selectable: false } as ProviderInfo;
           }
         } catch {
-          return { id: integration.id, name: integration.name, connected: false, accessMethod: 'unknown', accessLabel: 'Connection unavailable', selectable: false } as ProviderInfo;
+          // A failed read is inconclusive, not a sign-out.
+          return { id: integration.id, name: integration.name, connected: false, accessMethod: 'unknown', accessLabel: 'Connection unavailable', selectable: false, connectionStatus: 'unknown' } as ProviderInfo;
         }
       }
       let cliInstalled = false;
@@ -649,6 +663,7 @@ class ModelProviderService {
   }
 
   async notifyProviderConnectionChanged(): Promise<void> {
+    this.forgetLastKnownConnections();
     await this.broadcastChange();
   }
 
@@ -749,6 +764,7 @@ class ModelProviderService {
 
     ipcMain.handle('model-provider:set-active-account', async(_event: unknown, providerId: string, accountId: string) => {
       await getIntegrationService().setActiveAccount(String(providerId), String(accountId));
+      this.forgetLastKnownConnections(String(providerId));
     });
 
     ipcMain.handle('model-provider:get-models', async(_event: unknown, providerId: string) => {
