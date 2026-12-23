@@ -5,6 +5,8 @@ export interface ReadinessStatus {
   readinessState:  'waiting' | 'resumed' | 'cancelled';
 }
 
+export type MemoryWaitReason = 'memory_low' | 'memory_unreadable';
+
 /** A transient check is updated in place, then removed on recovery or cancellation. */
 interface ReadinessMessage { id: string; channelId: string; threadId?: string; role: string; kind?: string; content: string; createdAt?: number; readinessCleared?: boolean; memoryWaitNoticeId?: string }
 const LEGACY_WAIT = /^Waiting for (?:required services|database|recovery storage|model configuration|Password Vault|vault unlock|paused agents)\. (?:Work|Sulla) will continue when it is ready\.$/;
@@ -15,6 +17,12 @@ export class MemoryWaitNoticeStatus {
 
   static key(channelId: string, threadId: string, noticeToken: string): string {
     return `memory-wait:${ channelId }:${ threadId }:${ noticeToken }`;
+  }
+
+  static waitingText(reason?: MemoryWaitReason): string {
+    if (reason === 'memory_low') return `${ this.WAITING_TEXT }: memory low`;
+    if (reason === 'memory_unreadable') return `${ this.WAITING_TEXT }: can't read free memory`;
+    return this.WAITING_TEXT;
   }
 
   /** Memory-admission notices are live status only, never durable transcript content. */
@@ -60,7 +68,10 @@ export class MemoryWaitNoticeStatus {
       return true;
     }
 
-    if (data.content !== this.WAITING_TEXT) return true;
+    const reason = data.memoryWaitNoticeReason;
+    if (reason !== undefined && reason !== 'memory_low' && reason !== 'memory_unreadable') return true;
+    const waitingText = this.waitingText(reason as MemoryWaitReason | undefined);
+    if (data.content !== waitingText) return true;
     const resolvedAt = typeof timestamp === 'number' && Number.isFinite(timestamp) && timestamp > 0
       ? timestamp
       : typeof data.createdAt === 'number' && Number.isFinite(data.createdAt) && data.createdAt > 0
@@ -70,13 +81,13 @@ export class MemoryWaitNoticeStatus {
           : undefined;
     const existing = messages.find(message => message.id === id && scoped(message));
     if (existing) {
-      existing.content = this.WAITING_TEXT;
+      existing.content = waitingText;
       existing.kind = 'notice';
       existing.memoryWaitNoticeId = id;
       delete existing.readinessCleared;
     } else {
       messages.push({
-        id, channelId, threadId, role: 'assistant', kind: 'notice', content: this.WAITING_TEXT, memoryWaitNoticeId: id,
+        id, channelId, threadId, role: 'assistant', kind: 'notice', content: waitingText, memoryWaitNoticeId: id,
         ...(resolvedAt !== undefined ? { createdAt: resolvedAt } : {}),
       });
     }

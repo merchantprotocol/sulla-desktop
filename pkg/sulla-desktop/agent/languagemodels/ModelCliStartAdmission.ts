@@ -7,6 +7,7 @@ import type * as childProcess from 'node:child_process';
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import type { WakeAdmissionPriority, WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
+import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
 import type { BaseThreadState } from '../nodes/Graph';
 import { MemoryAdmissionNoticePublisher } from '../services/MemoryAdmissionNoticePublisher';
 
@@ -30,14 +31,16 @@ export class ModelCliStartAdmission {
   ): Promise<T> {
     const noticeToken = globalThis.crypto.randomUUID();
     let memoryWaitActive = false;
+    let memoryWaitReason: MemoryWaitReason | undefined;
     const request: WakeAdmissionRequest = {
       kind: 'model-cli',
       priority,
       signal,
-      onMemoryWait: waiting => {
-        if (waiting === memoryWaitActive) return;
+      onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
+        if (waiting === memoryWaitActive && (!waiting || reason === memoryWaitReason)) return;
         memoryWaitActive = waiting;
-        this.memoryWaitNotice.update(state, waiting, noticeToken);
+        memoryWaitReason = waiting ? reason : undefined;
+        this.memoryWaitNotice.update(state, waiting, noticeToken, reason);
       },
     };
     return this.getAdmission().admitStart(request, admissionSignal => new Promise<T>((resolve, reject) => {
@@ -92,6 +95,7 @@ export class ModelCliStartAdmission {
     })).finally(() => {
       if (!memoryWaitActive) return;
       memoryWaitActive = false;
+      memoryWaitReason = undefined;
       this.memoryWaitNotice.update(state, false, noticeToken);
     });
   }

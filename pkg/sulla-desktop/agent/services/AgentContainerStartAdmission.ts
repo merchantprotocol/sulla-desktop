@@ -4,6 +4,7 @@
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import type { WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
+import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
 import type { BaseThreadState } from '../nodes/Graph';
 import { MemoryAdmissionNoticePublisher } from './MemoryAdmissionNoticePublisher';
 
@@ -42,14 +43,16 @@ export class AgentContainerStartAdmission {
   ): Promise<T> {
     const noticeToken = globalThis.crypto.randomUUID();
     let memoryWaitActive = false;
+    let memoryWaitReason: MemoryWaitReason | undefined;
     const request: WakeAdmissionRequest = {
       kind: 'container',
       priority: this.priority(kind, state),
       ...(signal ? { signal } : {}),
-      onMemoryWait: waiting => {
-        if (waiting === memoryWaitActive) return;
+      onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
+        if (waiting === memoryWaitActive && (!waiting || reason === memoryWaitReason)) return;
         memoryWaitActive = waiting;
-        this.memoryWaitNotice.update(state, waiting, noticeToken);
+        memoryWaitReason = waiting ? reason : undefined;
+        this.memoryWaitNotice.update(state, waiting, noticeToken, reason);
       },
     };
     return this.admission.admitStart(request, admissionSignal => start(AbortSignal.any([
@@ -58,6 +61,7 @@ export class AgentContainerStartAdmission {
     ]))).finally(() => {
       if (!memoryWaitActive) return;
       memoryWaitActive = false;
+      memoryWaitReason = undefined;
       this.memoryWaitNotice.update(state, false, noticeToken);
     });
   }

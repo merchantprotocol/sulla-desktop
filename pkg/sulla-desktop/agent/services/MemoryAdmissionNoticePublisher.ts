@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { BaseThreadState } from '../nodes/Graph';
+import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
 import { MemoryWaitNoticeStatus } from '@pkg/shared/agentReadinessStatus';
 import { getWebSocketClientService } from './WebSocketClientService';
 
@@ -16,7 +17,7 @@ interface NoticeTarget {
 export class MemoryAdmissionNoticePublisher {
   constructor(private readonly getMessageBus: typeof getWebSocketClientService = getWebSocketClientService) {}
 
-  update(state: BaseThreadState | undefined, waiting: boolean, noticeToken: string): void {
+  update(state: BaseThreadState | undefined, waiting: boolean, noticeToken: string, reason?: MemoryWaitReason): void {
     if (!state) return;
     const metadata = state.metadata as BaseThreadState['metadata'] & Record<string, unknown>;
     if (metadata.subconsciousSilent === true || metadata._muteWsChat === true) return;
@@ -32,7 +33,10 @@ export class MemoryAdmissionNoticePublisher {
         timestamp,
         memoryWaitNoticeId: MemoryWaitNoticeStatus.key(target.channel, target.threadId, noticeToken),
         memoryWaitNoticeState,
-        ...(waiting ? { content: MemoryWaitNoticeStatus.WAITING_TEXT } : {}),
+        ...(waiting ? {
+          content: MemoryWaitNoticeStatus.waitingText(reason),
+          ...(reason ? { memoryWaitNoticeReason: reason } : {}),
+        } : {}),
       };
       try {
         const sent = this.getMessageBus().send(target.channel, { type: 'assistant_message', data });
