@@ -9,6 +9,7 @@ import { PersonaAdapter } from './PersonaAdapter';
 import { ChatController } from '../controller/ChatController';
 import A2aMessage from '../components/channel/A2aMessage.vue';
 import type { Message } from '../models/Message';
+import { asMessageId } from '../types/chat';
 
 // Electron's npm entry throws "failed to install correctly" outside Electron; PersonaAdapter's import chain reaches it.
 vi.mock('electron', () => {
@@ -17,7 +18,7 @@ vi.mock('electron', () => {
 });
 
 function backendReply(id: string, content: string, timestamp: number, metadata: Record<string, unknown> = {}): BackendChatMessage {
-  return { id, role: 'assistant', kind: 'text', content, timestamp, metadata } as BackendChatMessage;
+  return { id, channelId: 'heartbeat-channel', role: 'assistant', kind: 'text', content, timestamp, metadata } as BackendChatMessage;
 }
 
 function fakeChatInterface(messages: BackendChatMessage[]) {
@@ -43,7 +44,7 @@ describe('PersonaAdapter system-woken reply reconciliation', () => {
     controller.appendMessage({ id: asMessageId('user-1'), kind: 'user', text: 'Keep working.', createdAt: 100 });
     controller.appendMessage({ id: asMessageId('old-reply'), kind: 'sulla', text: 'Started.', createdAt: 200 });
     const ci = fakeChatInterface([
-      { id: 'user-1', role: 'user', kind: 'text', content: 'Keep working.', timestamp: 100 } as BackendChatMessage,
+      { id: 'user-1', channelId: 'heartbeat-channel', role: 'user', kind: 'text', content: 'Keep working.', timestamp: 100 } as BackendChatMessage,
       backendReply('old-reply', 'Started.', 200),
       backendReply('wake-reply-1', 'First heartbeat update.', 300),
       backendReply('wake-reply-2', 'Second heartbeat update.', 400),
@@ -69,7 +70,7 @@ describe('PersonaAdapter system-woken reply reconciliation', () => {
     const controller = new ChatController();
     controller.appendMessage({ id: asMessageId('human-prompt'), kind: 'user', text: 'Ship it.', createdAt: 100 });
     const ci = fakeChatInterface([
-      { id: 'human-prompt', role: 'user', kind: 'text', content: 'Ship it.', timestamp: 100 } as BackendChatMessage,
+      { id: 'human-prompt', channelId: 'heartbeat-channel', role: 'user', kind: 'text', content: 'Ship it.', timestamp: 100 } as BackendChatMessage,
       backendReply('human-run-reply', 'Working on your request.', 200),
       backendReply('heartbeat-reply', 'Still working.', 300, { wakeReason: 'heartbeat' }),
       backendReply('human-run-final', 'Done.', 400),
@@ -108,7 +109,7 @@ describe('PersonaAdapter system-woken reply reconciliation', () => {
     const restoreReady = new Promise<void>(resolve => { finishRestore = resolve; });
     const controller = new ChatController();
     const ci = fakeChatInterface([
-      { id: 'user-1', role: 'user', kind: 'text', content: 'Keep working.', timestamp: 100 } as BackendChatMessage,
+      { id: 'user-1', channelId: 'heartbeat-channel', role: 'user', kind: 'text', content: 'Keep working.', timestamp: 100 } as BackendChatMessage,
       backendReply('old-reply', 'Started.', 200),
       backendReply('wake-reply-1', 'First heartbeat update.', 300),
       backendReply('wake-reply-2', 'Second heartbeat update.', 400),
