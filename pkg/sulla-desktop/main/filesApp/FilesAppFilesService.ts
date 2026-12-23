@@ -29,8 +29,8 @@ export interface FilesAppChangeFeedHandle {
 }
 
 export type FilesAppChangeFeedFactory = (
-  read: (after: string, head: boolean) => Promise<{ seq: string; paths: string[]; more: boolean }>,
-  changed: (seq: string, paths: string[]) => void,
+  read: (after: string, head: boolean, signal?:AbortSignal) => Promise<{ seq: string; paths: string[]; fileIds?:string[]; more: boolean }>,
+  changed: (seq: string, paths: string[], fileIds?:string[]) => void | Promise<void>,
 ) => FilesAppChangeFeedHandle;
 
 export type FilesAppFileChangedCallback = (event: FilesAppFileChangedEvent) => void;
@@ -391,10 +391,11 @@ export class FilesAppFilesService {
         subscribers,
         initialTickSeen: false,
         feed:            this.changeFeedFactory(
-          async (after, head) => {
-            const endpoint = `/v1/collections/${ encodeURIComponent(collectionId) }/journal?after=${ encodeURIComponent(after) }&changesOnly=true${ head ? '&head=true' : '' }`;
+          async (after, head, signal) => {
+            const wait = head ? '' : '&waitMs=25000';
+            const endpoint = `/v1/collections/${ encodeURIComponent(collectionId) }/journal?after=${ encodeURIComponent(after) }&changesOnly=true${ head ? '&head=true' : wait }`;
 
-            return this.api.json(endpoint, { signal: AbortSignal.timeout(5000) });
+            return this.api.json(endpoint, { signal });
           },
           (_seq, paths) => {
             this.handleFeedTick(created, paths);
