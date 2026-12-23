@@ -15,6 +15,15 @@ vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: 
   getActiveAccountId: async(provider: string) => (provider === 'grok' ? 'oauth' : 'codex-subscription'),
   getAccounts: async(provider: string) => [{ account_id: provider === 'grok' ? 'oauth' : 'codex-subscription', connected: true }],
 }) }));
+vi.mock('../../../services/ModelProviderService', () => ({ getModelProviderService: () => ({
+  getAvailableProviders: async() => [
+    { id: 'grok', connected: true, selectable: true, accessMethod: 'oauth' },
+    { id: 'codex', connected: true, selectable: true, accessMethod: 'subscription' },
+  ],
+  getModelsForProvider: async(provider: string) => provider === 'grok'
+    ? [{ id: 'grok-4.7', source: 'provider-api' }]
+    : [{ id: 'gpt-6-luna', source: 'provider-api', efforts: [{ id: 'max' }] }],
+}) }));
 // An existing enabled local agent with no owner mapping yet; its registration SQL stalls, then fails.
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
   detached: async(work: () => Promise<unknown>) => work(),

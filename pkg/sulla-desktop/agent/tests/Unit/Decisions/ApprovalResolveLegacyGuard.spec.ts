@@ -35,7 +35,9 @@ describe('approval:resolve legacy IPC guard', () => {
     harness.started.length = 0;
     vi.clearAllMocks();
     harness.fromWebContents.mockReturnValue(true);
-    harness.find.mockResolvedValue({ id: 'decision-1', kind: 'approval', conversationId: 'child-thread' });
+    harness.find.mockImplementation(async(id: string) => id === 'decision-1'
+      ? { id: 'decision-1', kind: 'approval', conversationId: 'child-thread' }
+      : undefined);
     harness.list.mockResolvedValue([{ id: 'decision-1', kind: 'question', conversationId: 'child-thread', status: 'pending' }]);
     harness.resolve.mockResolvedValue({ settled: true });
     harness.legacyResolve.mockReturnValue(true);

@@ -39,6 +39,15 @@ vi.mock('@pkg/agent/database/PostgresClient', () => {
     },
   } };
 });
+vi.mock('../../../services/ModelProviderService', () => ({ getModelProviderService: () => ({
+  getAvailableProviders: async() => [
+    { id: 'grok', connected: true, selectable: true, accessMethod: 'oauth' },
+    { id: 'codex', connected: true, selectable: true, accessMethod: 'subscription' },
+  ],
+  getModelsForProvider: async(provider: string) => provider === 'grok'
+    ? [{ id: 'grok-4.7', source: 'provider-api' }]
+    : [{ id: 'gpt-6-luna', source: 'provider-api', efforts: [{ id: 'max' }] }],
+}) }));
 vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => {
   const routingQuery = async(text: string, params: any[] = []) => {
     const result = await f.db.query(text, params);
