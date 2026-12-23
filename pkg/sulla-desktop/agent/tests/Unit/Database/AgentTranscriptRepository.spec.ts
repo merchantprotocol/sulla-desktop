@@ -8,13 +8,14 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { up as createAgentTranscriptTables } from '@pkg/agent/database/migrations/0183_agent_transcript_messages';
 import { down as unboundAgentTranscriptStorage, up as boundAgentTranscriptStorage } from '@pkg/agent/database/migrations/0187_bound_agent_transcript_storage';
+import { AgentTranscriptStorageDeltasMigration } from '@pkg/agent/database/migrations/0208_agent_transcript_storage_deltas';
 import { AgentTranscriptRepository, type AgentTranscriptMessageInput } from '@pkg/agent/database/models/AgentTranscriptRepository';
 import { AgentTranscriptRetentionService } from '@pkg/agent/services/AgentTranscriptRetentionService';
 import { AgentTranscriptStoragePolicy } from '@pkg/agent/services/AgentTranscriptStoragePolicy';
 
 const databases: PGlite[] = [];
 
-async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repository: AgentTranscriptRepository }> {
+async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repository: AgentTranscriptRepository; transactionSql: string[] }> {
   const db = new PGlite();
   databases.push(db);
   await db.exec("CREATE TABLE conversation_history (id text primary key, thread_id text, log_file text, tags text[] NOT NULL DEFAULT '{}')");
@@ -25,13 +26,17 @@ async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repo
   `);
   await db.exec(createAgentTranscriptTables);
   await db.exec("ALTER TABLE agent_transcript_messages ADD COLUMN tags text[] NOT NULL DEFAULT '{}'");
-  if (applyStorageMigration) await db.exec(boundAgentTranscriptStorage);
+  if (applyStorageMigration) {
+    await db.exec(boundAgentTranscriptStorage);
+    await AgentTranscriptStorageDeltasMigration.up({ query: (sql: string) => db.query(sql) } as never);
+  }
+  const transactionSql:string[] = [];
   const client = {
     query: async(sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows,
     transaction: async<T>(callback: (transactionClient: { query: (sql: string, params?: unknown[]) => Promise<any> }) => Promise<T>) => {
       await db.exec('BEGIN');
       try {
-        const result = await callback({ query: (sql, params = []) => db.query(sql, params) });
+        const result = await callback({ query: (sql, params = []) => { transactionSql.push(sql); return db.query(sql, params) } });
         await db.exec('COMMIT');
         return result;
       } catch (error) {
@@ -40,7 +45,7 @@ async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repo
       }
     },
   };
-  return { db, repository: new AgentTranscriptRepository(client as never) };
+  return { db, repository: new AgentTranscriptRepository(client as never), transactionSql };
 }
 
 afterEach(async() => {
@@ -196,6 +201,38 @@ it('deduplicates the same conversation line across rewritten file identities and
   expect((await repository.getStorageStats()).rowCount).toBe(1);
 });
 
+// Story: Transcript ingestion avoids a singleton counter bottleneck while retaining exact accounting
+// Asked: 2026-12-22 and 2026-12-23 · Sources: Chats survive a slow backend ACCEPTANCE.md A13; PR #4433 scenario 3
+// Catches: each transcript insert updating the singleton, taking the exclusive prune lock while folding, or consuming a delta twice
+it('records append deltas and folds them into storage stats exactly once', async() => {
+  const { db, repository, transactionSql } = await fixture();
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 40, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(0, { content: 'one' }), message(20, { content: 'two' })],
+  });
+
+  const beforeFold = (await db.query<{ live_rows: string | number }>(
+    'SELECT live_rows FROM agent_transcript_storage_state WHERE singleton_id=1',
+  )).rows[0];
+  const pending = (await db.query<{ delta_rows: string | number }>(
+    'SELECT delta_rows FROM agent_transcript_storage_deltas',
+  )).rows;
+  expect(Number(beforeFold.live_rows)).toBe(0);
+  expect(pending.map(row => Number(row.delta_rows))).toEqual([2]);
+
+  transactionSql.length = 0;
+  const first = await repository.getStorageStats();
+  const second = await repository.getStorageStats();
+  expect(first.rowCount).toBe(2);
+  expect(second).toEqual(first);
+  expect(transactionSql.some(sql => sql.includes('pg_advisory_xact_lock_shared'))).toBe(true);
+  expect(transactionSql.some(sql => /pg_advisory_xact_lock\(/.test(sql))).toBe(false);
+  expect((await db.query<{ count: number }>(
+    'SELECT count(*)::int AS count FROM agent_transcript_storage_deltas',
+  )).rows[0].count).toBe(0);
+});
+
 // Story: Transcript writes and cursor advancement continue beyond the former aggregate byte cap
 // Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A1
 // Catches: reintroducing an aggregate capacity rejection that stops recording or strands the cursor
@@ -315,6 +352,7 @@ it('uses and decrements drifted stored counters when reconciliation is disabled'
     messages: [message(0, { type: 'message', content: 'eligible old row' })],
   });
   await db.exec("UPDATE agent_transcript_messages SET ingested_at = now() - interval '8 days'");
+  await repository.getStorageStats();
   const before = (await db.query<{ live_bytes: string; live_rows: string }>(
     'SELECT live_bytes::text AS live_bytes, live_rows::text AS live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1',
   )).rows[0];
@@ -334,10 +372,8 @@ it('uses and decrements drifted stored counters when reconciliation is disabled'
 
   expect(result.deletedRows).toBe(1);
   expect(result.deletedBytes).toBe(Number(before.live_bytes));
-  const state = (await db.query<{ live_bytes: string; live_rows: string }>(
-    'SELECT live_bytes::text AS live_bytes, live_rows::text AS live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1',
-  )).rows[0];
-  expect(Number(state.live_bytes)).toBe(driftBytes);
-  expect(Number(state.live_rows)).toBe(driftRows);
+  const state = await repository.getStorageStats();
+  expect(state.liveBytes).toBe(driftBytes);
+  expect(state.rowCount).toBe(driftRows);
   expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(0);
 });

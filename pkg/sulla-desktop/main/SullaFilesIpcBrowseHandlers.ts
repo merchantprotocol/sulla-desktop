@@ -30,10 +30,11 @@ export class SullaFilesIpcBrowseHandlers {
       const sender = event.sender;
       let collectionsSignature:string | undefined;
       const feed = new FilesChangeFeed(
-        async(after, head) => {
+        async(after, head, signal) => {
+          const wait = head ? '' : '&waitMs=25000';
           const [page, collections] = await Promise.all([
-            this.api.json(`/v1/collections/${ collectionId }/journal?after=${ after }&changesOnly=true${ head ? '&head=true' : '' }`, { signal: AbortSignal.timeout(5000) }),
-            this.api.json('/v1/collections?changesOnly=true', { signal: AbortSignal.timeout(5000) }),
+            this.api.json(`/v1/collections/${ collectionId }/journal?after=${ after }&changesOnly=true${ head ? '&head=true' : wait }`, { signal }),
+            this.api.json('/v1/collections?changesOnly=true', { signal }),
           ]);
           const signature = JSON.stringify(collections);
           if (collectionsSignature !== undefined && signature !== collectionsSignature && this.feeds.get(sender.id) === feed) {

@@ -265,9 +265,12 @@ describe('ConversationSyncServiceImpl polling & pending cloud-results guard (Sto
       );
       expect(cloudResultsCalls).toHaveLength(0);
 
+      // Story: Conversation cloud sync reads only messages newer than its upload cursor
+      // Asked: 2026-12-22 · Source: Chats survive a slow backend ACCEPTANCE.md A13
+      // Catches: every sync re-reading the whole conversation and recreating the database load that stalled chats
       expect(mocks.messagesList).toHaveBeenCalledWith('conv-1', {
         limit:          250,
-        beforeSeq:      undefined,
+        afterSeq:       '1',
         includeDeleted: true,
       });
 
