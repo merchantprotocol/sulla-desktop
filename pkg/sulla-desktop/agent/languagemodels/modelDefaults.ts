@@ -73,7 +73,7 @@ interface HeartbeatMigrationSettings {
 
 /** One-time upgrade from the former shipped Sulla heartbeat default. */
 export class ModelDefaultsHeartbeatMigration {
-  /** Keep the legacy Sulla assignment intact until the shipped Heartbeat definition is seeded. */
+  /** Keep the legacy Sulla assignment intact until any enabled Heartbeat agent row is routable. */
   deferredLegacySullaMigration = false;
 
   constructor(
@@ -89,7 +89,7 @@ export class ModelDefaultsHeartbeatMigration {
       && previousHeartbeat.kind === 'agent'
       && previousHeartbeat.agentId === SULLA_ROUTE_AGENT_ID;
     if (oldShippedDefault) {
-      // Do not stamp the marker until the builtin seeder has installed an enabled row.
+      // Do not stamp the marker until an enabled, non-archived Heartbeat row is routable.
       if (!await this.heartbeatIsSeeded()) {
         this.deferredLegacySullaMigration = true;
         return null;

@@ -777,9 +777,9 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   (state as any).llmTools = heartbeatTools.llmTools;
   (state.metadata as any).allowedToolNames = heartbeatTools.allowedToolNames;
 
-  // Preflight the same TurnProviderResolver used by chat. A successful result
-  // is memoized for the real turn; only an unavailable custom-agent model pin
-  // falls back, and the state is updated before HeartbeatNode runs.
+  // Preflight the exact routing path the wake will execute: its installed AI
+  // Team route, or the same TurnProviderResolver used by chat. An unavailable
+  // assigned model falls back before HeartbeatNode runs.
   try {
     if (heartbeatResolution.workerModelRoute) {
       const candidates = await workerModelRouting.resolveRoute(heartbeatResolution.workerModelRoute, AbortSignal.timeout(15_000));
