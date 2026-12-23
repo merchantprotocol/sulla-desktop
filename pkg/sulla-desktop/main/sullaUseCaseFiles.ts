@@ -19,7 +19,7 @@ import { STALE_PUBLICATION_MAPPING } from '@pkg/agent/languagemodels/modelRouter
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { UseCaseRemovalRepository } from '@pkg/agent/database/repositories/UseCaseRemovalRepository';
 import { UseCaseFilesStateRepository } from '@pkg/agent/database/repositories/UseCaseFilesStateRepository';
-import { UseCaseFilesMigrationRepository } from '@pkg/agent/database/repositories/UseCaseFilesMigrationRepository';
+import { UseCaseFilesMigrationRepository, type UseCaseExportKind } from '@pkg/agent/database/repositories/UseCaseFilesMigrationRepository';
 import { isRetiredCodingManagerSlug, RETIRED_CODING_MANAGER_SLUGS } from '@pkg/agent/builtinAgents/index';
 import { hashSkillContent, parseSkillMarkdown, splitSkillMarkdown } from '@pkg/agent/services/SkillDefinitionService';
 import { installMemoryPackForSkill, listPacks, uninstallPack } from '@pkg/agent/memory/MemoryPackLoader';
@@ -62,7 +62,7 @@ export function activePublishedVersion(row:FilesRow):string | null {
   return row.published_version_id ?? row.publishedVersionId ?? null;
 }
 
-const kindFor = (type:UseCaseType):DatabaseInstallableKind => type === 'agents' ? 'agent' : type === 'skills' ? 'skill' : type === 'workflows' ? 'routine' : type.slice(0, -1) as DatabaseInstallableKind;
+const kindFor = (type:UseCaseType):UseCaseExportKind => type === 'agents' ? 'agent' : type === 'skills' ? 'skill' : type === 'workflows' ? 'routine' : type === 'functions' ? 'function' : 'recipe';
 const text = (file:StoredFile):string => typeof file === 'string' ? file : Buffer.from(file.content, 'base64').toString('utf8');
 const stored = (value:Buffer):StoredFile => value.includes(0) || value.toString('utf8').includes('\uFFFD') ? { encoding:'base64', content:value.toString('base64') } : value.toString('utf8');
 const json = (value:unknown) => JSON.stringify(value);
