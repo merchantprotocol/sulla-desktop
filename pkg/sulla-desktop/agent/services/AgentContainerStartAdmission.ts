@@ -3,9 +3,38 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
+import type { WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
 import type { BaseThreadState } from '../nodes/Graph';
+import { getWebSocketClientService } from './WebSocketClientService';
 
 export type AgentContainerLaunchKind = 'chat' | 'delegated' | 'standalone';
+
+export class AgentContainerMemoryWaitNotice {
+  static readonly WAITING_TEXT = 'Waiting for memory';
+
+  constructor(
+    private readonly channel: string,
+    private readonly threadId: string,
+    private readonly getMessageBus: typeof getWebSocketClientService = getWebSocketClientService,
+  ) {}
+
+  update(waiting: boolean): void {
+    if (!this.channel || !this.threadId) return;
+    try {
+      const sent = this.getMessageBus().send(this.channel, {
+        type: 'assistant_message',
+        data: {
+          role: 'assistant',
+          kind: 'thinking',
+          content: waiting ? AgentContainerMemoryWaitNotice.WAITING_TEXT : '',
+          thread_id: this.threadId,
+          reportingActivity: 'status',
+        },
+      });
+      void Promise.resolve(sent).catch(() => {});
+    } catch { /* Renderer activity is best-effort and cannot block a start. */ }
+  }
+}
 
 /** Applies the shared admission policy to a single physical container start. */
 export class AgentContainerStartAdmission {
@@ -34,12 +63,17 @@ export class AgentContainerStartAdmission {
     state: BaseThreadState,
     signal: AbortSignal | undefined,
     start: (startSignal: AbortSignal) => T | Promise<T>,
+    onMemoryWait?: (waiting: boolean) => void,
   ): Promise<T> {
-    return this.admission.admitStart({
+    const request: WakeAdmissionRequest = {
       kind: 'container',
       priority: this.priority(kind, state),
       ...(signal ? { signal } : {}),
-    }, admissionSignal => start(AbortSignal.any([
+      onMemoryWait: waiting => {
+        try { onMemoryWait?.(waiting) } catch { /* Notification must never block admission. */ }
+      },
+    };
+    return this.admission.admitStart(request, admissionSignal => start(AbortSignal.any([
       admissionSignal,
       AbortSignal.timeout(AgentContainerStartAdmission.PHYSICAL_START_TIMEOUT_MS),
     ])));

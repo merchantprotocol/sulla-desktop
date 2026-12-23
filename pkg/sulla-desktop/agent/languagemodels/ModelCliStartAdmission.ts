@@ -6,7 +6,20 @@
 import type * as childProcess from 'node:child_process';
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
-import type { WakeAdmissionPriority } from '@pkg/main/power/WakeAdmissionTypes';
+import type { WakeAdmissionPriority, WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
+import type { StreamCallbacks } from './BaseLanguageModel';
+
+class ModelCliMemoryWaitActivity {
+  static readonly WAITING_TEXT = 'Waiting for memory';
+
+  constructor(private readonly onActivity?: StreamCallbacks['onActivity']) {}
+
+  update(waiting: boolean): void {
+    try {
+      this.onActivity?.(waiting ? ModelCliMemoryWaitActivity.WAITING_TEXT : '', 'status');
+    } catch { /* Renderer activity is best-effort and cannot block a start. */ }
+  }
+}
 
 /**
  * Holds admission until the returned local ChildProcess emits 'spawn'.
@@ -21,8 +34,16 @@ export class ModelCliStartAdmission {
     priority: WakeAdmissionPriority,
     spawn: () => T,
     onSpawn: (process: T, startedAtMs: number) => void = () => {},
+    onActivity?: StreamCallbacks['onActivity'],
   ): Promise<T> {
-    return this.getAdmission().admitStart({ kind: 'model-cli', priority, signal }, admissionSignal => new Promise<T>((resolve, reject) => {
+    const memoryWaitActivity = new ModelCliMemoryWaitActivity(onActivity);
+    const request: WakeAdmissionRequest = {
+      kind: 'model-cli',
+      priority,
+      signal,
+      onMemoryWait: waiting => memoryWaitActivity.update(waiting),
+    };
+    return this.getAdmission().admitStart(request, admissionSignal => new Promise<T>((resolve, reject) => {
       if (admissionSignal.aborted) {
         reject(ModelCliStartAdmission.abortError());
         return;

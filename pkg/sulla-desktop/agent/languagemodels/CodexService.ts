@@ -1005,7 +1005,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       }), (_process, startedAtMs) => {
         spawnedAt = startedAtMs;
         options.diagnosticRun?.processStarted();
-      });
+      }, callbacks.onActivity);
     } catch (error) {
       cleanupMcp(true);
       instructionsFile.dispose();

@@ -502,7 +502,7 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        });
+        }, callbacks.onActivity);
       } else {
         if (mcpSession && this.spec.writeMcpConfig) {
           mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
@@ -526,7 +526,7 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        });
+        }, callbacks.onActivity);
       }
     } catch (error) {
       if (!mcpSessionPersistent || !mcpSessionReused || !cliLeasePrepared) {
