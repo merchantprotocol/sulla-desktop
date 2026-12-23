@@ -222,7 +222,7 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
 export class CliAgentService extends BaseLanguageModel {
   private readonly sessions = new Map<string, string>();
   private readonly spawnAdmission: ModelCliStartAdmission;
-  private readonly transportProvider: () => ProviderExecutionTransport;
+  protected readonly transportProvider: () => ProviderExecutionTransport;
   protected effort = '';
 
   constructor(
