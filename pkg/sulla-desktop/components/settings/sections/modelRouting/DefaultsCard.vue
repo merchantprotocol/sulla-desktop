@@ -49,8 +49,8 @@ const remembered = reactive<Record<ModelDefaultKey, { agentId: string; choice: A
 
 const agents = computed<DefaultAgentOption[]>(() => ds.value?.agents ?? []);
 const atDefault = computed(() => !!ds.value && sameModelDefaults(ds.value.defaults, ds.value.recommended));
-function pinProviders(key: ModelDefaultKey) {
-  return providerOrder(props.state).map(id => props.state.providers.find(p => p.id === id)!).filter(p => p?.connected && (key !== 'heartbeat' || p.id !== 'antigravity'));
+function pinProviders(_key: ModelDefaultKey) {
+  return providerOrder(props.state).map(id => props.state.providers.find(p => p.id === id)!).filter(p => p?.connected);
 }
 
 function clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)); }
@@ -152,10 +152,6 @@ function onSegKey(e: KeyboardEvent, key: ModelDefaultKey) {
 }
 
 function choiceValue(choice: AgentModelChoice) { return choice.mode === 'class' ? `class:${ choice.class }` : choice.mode; }
-function pinUnavailableReason(key: ModelDefaultKey, provider: string) {
-  const info = props.state.providers.find(p => p.id === provider);
-  return info?.connected && key === 'heartbeat' && provider === 'antigravity' ? 'not available for Heartbeat' : 'not connected';
-}
 function setChoice(key: ModelDefaultKey, raw: string) {
   let choice: AgentModelChoice;
   if (raw === 'list') choice = { mode: 'list' };
@@ -412,7 +408,7 @@ onBeforeUnmount(() => closeMenu());
               v-if="!pinProviders(row.key).some(p => p.id === (choiceOf(row.key) as { provider: string }).provider)"
               :value="(choiceOf(row.key) as { provider: string }).provider"
             >
-              {{ providerName(state, (choiceOf(row.key) as { provider: string }).provider) }} ({{ pinUnavailableReason(row.key, (choiceOf(row.key) as { provider: string }).provider) }})
+              {{ providerName(state, (choiceOf(row.key) as { provider: string }).provider) }} (not connected)
             </option>
             <option
               v-for="p in pinProviders(row.key)"
