@@ -61,8 +61,9 @@ it('upgrades a legacy bare field after exactly one PostgreSQL lookup', async() =
 it('writes and deletes one field in the single settings hash', async() => {
   await SullaSettingsModel.setSetting('slow-backend-write', { enabled: true }, 'json');
   expect(mocks.query).toHaveBeenCalledOnce();
-  expect(String(mocks.query.mock.calls[0][0])).toContain('INSERT INTO sulla_settings');
-  expect(String(mocks.query.mock.calls[0][0])).not.toContain('SELECT');
+  const [sql] = mocks.query.mock.calls[0] as unknown as [unknown];
+  expect(String(sql)).toContain('INSERT INTO sulla_settings');
+  expect(String(sql)).not.toContain('SELECT');
   expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'slow-backend-write', CachedSettingRecord.encode('{"enabled":true}', 'json'));
 
   vi.spyOn((SullaSettingsModel as any).prototype, 'delete').mockResolvedValue(undefined);
