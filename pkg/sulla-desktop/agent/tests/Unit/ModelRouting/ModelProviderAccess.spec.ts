@@ -10,6 +10,7 @@ const f = vi.hoisted(() => ({
   active:   {} as Record<string, string>,
   fault:    {} as Record<string, boolean>,
   cli:      {} as Record<string, boolean>,
+  cliUnknown: {} as Record<string, boolean>,
   antigravityAuthenticated: false,
   grokLive: [] as any[],
   get:      vi.fn(),
@@ -38,6 +39,7 @@ vi.mock('../../../integrations/catalog', () => ({ integrations: {
 vi.mock('../../../integrations/select_box', () => ({ getSelectBoxProvider: vi.fn() }));
 vi.mock('../../../tools/models/shared', () => ({ getCliStatus: async(providerId: string) => ({
   installed: f.cli[providerId] === true,
+  unavailable: f.cliUnknown[providerId] === true,
   ...(providerId === 'antigravity' ? { authenticated: f.antigravityAuthenticated } : {}),
 }) }));
 vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
@@ -77,6 +79,7 @@ describe('ModelProviderService access metadata', () => {
     f.active = { 'claude-code': 'oauth', codex: 'oauth', grok: 'api-key' };
     f.fault = {};
     f.cli = { cursor: true };
+    f.cliUnknown = {};
     f.antigravityAuthenticated = false;
     f.grokLive = [];
     f.get.mockReset(); f.set.mockReset();
@@ -196,4 +199,32 @@ describe('ModelProviderService access metadata', () => {
       log.mockRestore();
     }
   });
+
+  // Story: Jonathon keeps a previously connected provider selectable through inconclusive checks, but not after a definite sign-out
+  // Asked: 2026-12-23 · Source: PR #4497 brief
+  // Catches: a transient CLI timeout or vault lookup fault hiding a provider, or a signed-out provider remaining selectable
+  it('keeps last confirmed connections through CLI and vault unknowns, then clears them on definite sign-out', async() => {
+    expect(await providerFor('cursor')).toMatchObject({ connected: true, selectable: true });
+    f.cliUnknown.cursor = true;
+    expect(await providerFor('cursor')).toMatchObject({ connected: true, selectable: true });
+    f.cliUnknown.cursor = false;
+    f.cli.cursor = false;
+    expect(await providerFor('cursor')).toMatchObject({ connected: false, selectable: false });
+
+    expect(await providerFor('codex')).toMatchObject({ connected: true, selectable: true });
+    f.fault.codex = true;
+    expect(await providerFor('codex')).toMatchObject({ connected: true, selectable: true });
+    f.fault.codex = false;
+    f.accounts.codex = [account('oauth', false)];
+    expect(await providerFor('codex')).toMatchObject({ connected: false, selectable: false });
+  });
+
+  // Story: Jonathon never sees a provider as connected when its first check is inconclusive
+  // Asked: 2026-12-23 · Source: PR #4497 brief
+  // Catches: an unknown result being promoted to connected without any prior successful check
+  it('keeps an unknown provider disconnected when it has no previous confirmed connection', async() => {
+    f.fault.openai = true;
+    expect(await providerFor('openai')).toMatchObject({ connected: false, selectable: false, connectionStatus: 'unknown' });
+  });
+
 });
