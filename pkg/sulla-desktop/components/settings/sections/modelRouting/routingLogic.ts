@@ -406,7 +406,7 @@ export function listIsRecommended(state: ModelRoutingState, list: RoutingListKey
 // ── Defaults (new chats, heartbeat) ───────────────────────────────────────
 
 export interface DefaultResolution {
-  /** Who runs it: the chosen agent, or Sulla for a model default. */
+  /** Who runs it: the chosen agent, or the row's shipped default agent for a model default. */
   agent:  string;
   /** "Standard (default)", "Class: Coding", "its pinned model" or "a pinned model". */
   uses:   string;
@@ -417,15 +417,30 @@ export interface DefaultResolution {
   warn:   boolean;
 }
 
+export interface DefaultResolutionOptions {
+  /** Use normal Standard routing instead of exposing an offline pinned provider. */
+  fallbackDisconnectedPin?: boolean;
+}
+
 /**
  * The live "→ Account Manager · Standard (default) · Opus 5.5 · Claude Code" line under a
  * Defaults row, from the same routing state and router rules as the rest of the page.
  */
-export function defaultResolution(state: ModelRoutingState, agent: string, choice: AgentModelChoice, ownChoice: boolean, now = Date.now()): DefaultResolution {
+export function defaultResolution(
+  state: ModelRoutingState,
+  agent: string,
+  choice: AgentModelChoice,
+  ownChoice: boolean,
+  now = Date.now(),
+  options: DefaultResolutionOptions = {},
+): DefaultResolution {
   if (choice.mode === 'pin') {
     const uses = ownChoice ? 'its pinned model' : 'a pinned model';
     const name = providerName(state, choice.provider); const p = findProvider(state, choice.provider);
-    if (!p?.connected) return { agent, uses, text: `${ name } isn’t connected`, warn: true };
+    if (!p?.connected) {
+      if (options.fallbackDisconnectedPin) return defaultResolution(state, agent, { mode: 'list' }, ownChoice, now);
+      return { agent, uses, text: `${ name } isn’t connected`, warn: true };
+    }
     const a = availability(state, choice.provider, now);
     if (a.kind === 'cool') return { agent, uses, text: `waits for ${ name } until ${ formatClock(p.coolingUntil) } (no fallback)`, warn: true };
     if (!a.ok) return { agent, uses, text: `${ name }: ${ a.why ?? 'Error' } (no fallback)`, warn: true };

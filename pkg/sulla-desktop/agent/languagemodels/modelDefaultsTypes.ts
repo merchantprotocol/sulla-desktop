@@ -10,22 +10,25 @@
 
 import type { AgentModelChoice } from './modelRoutingTypes';
 
-/** `agent`: that agent runs with its own Model setting. `model`: Sulla runs on `choice` (no agent change). */
+/** `agent`: that agent runs with its own Model setting. `model`: the row's shipped default agent runs on `choice`. */
 export type ModelDefaultChoice =
  | { kind: 'agent'; agentId: string }
  | { kind: 'model'; choice: AgentModelChoice };
 
-/** Heartbeat always has an agent and keeps a separate model choice as its default. */
-export interface HeartbeatDefaultChoice {
+/** The legacy stored Heartbeat shape, accepted only while migrating existing settings. */
+export interface LegacyHeartbeatDefaultChoice {
  agentId: string;
  modelChoice: AgentModelChoice;
 }
 
-export type ModelDefaultValue = ModelDefaultChoice | HeartbeatDefaultChoice;
+/** Compatibility name for consumers that describe the Heartbeat row's default value. */
+export type HeartbeatDefaultChoice = ModelDefaultChoice;
+
+export type ModelDefaultValue = ModelDefaultChoice;
 
 export interface ModelDefaults {
  chat: ModelDefaultChoice;
- heartbeat: HeartbeatDefaultChoice;
+ heartbeat: ModelDefaultChoice;
 }
 
 export type ModelDefaultKey = keyof ModelDefaults;
@@ -65,10 +68,6 @@ export function sameModelChoice(a: AgentModelChoice, b: AgentModelChoice): boole
 }
 
 export function sameModelDefault(a: ModelDefaultValue, b: ModelDefaultValue): boolean {
- if (!('kind' in a) && !('kind' in b)) {
-  return a.agentId === b.agentId && sameModelChoice(a.modelChoice, b.modelChoice);
- }
- if (!('kind' in a) || !('kind' in b)) return false;
  if (a.kind === 'agent' && b.kind === 'agent') return a.agentId === b.agentId;
  if (a.kind === 'model' && b.kind === 'model') return sameModelChoice(a.choice, b.choice);
  return false;

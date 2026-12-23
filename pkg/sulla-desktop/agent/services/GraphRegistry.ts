@@ -30,7 +30,7 @@ import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
 import { BuiltinAgentHasher } from '../builtinAgents';
 import { turnProviderResolver } from '../nodes/TurnProviderResolver';
 import { installWorkerRoute, workerModelRouting } from './WorkerModelRouting';
-import type { HeartbeatDefaultChoice } from '../languagemodels/modelDefaultsTypes';
+import type { ModelDefaultChoice } from '../languagemodels/modelDefaultsTypes';
 
 // Back-compat re-export
 export type { AgentGraphState as OverlordThreadState } from '../nodes/Graph';
@@ -708,12 +708,12 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
     resolveWorkerRoute: agentId => workerModelRouting.newRoute(agentId),
     isCoreAgent: isSullaRoute,
   });
-  let heartbeatDefault: HeartbeatDefaultChoice;
+  let heartbeatDefault: ModelDefaultChoice;
   let heartbeatDefaultFallback = false;
   try {
     heartbeatDefault = (await getModelDefaults()).heartbeat;
   } catch {
-    heartbeatDefault = { agentId: HEARTBEAT_AGENT_ID, modelChoice: { mode: 'list' } };
+    heartbeatDefault = { kind: 'model', choice: { mode: 'list' } };
     heartbeatDefaultFallback = true;
     console.warn('[GraphRegistry] Heartbeat defaults are unavailable; using the shipped heartbeat agent with list routing.');
   }
@@ -830,8 +830,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       return state;
     }
   } catch (error) {
-    const assignedModelUnavailable = heartbeatResolution.modelChoiceSource === 'agent'
-      && heartbeatResolution.agentId === heartbeatResolution.heartbeatRun.assignedAgentId
+    const assignedModelUnavailable = heartbeatResolution.agentId === heartbeatResolution.heartbeatRun.assignedAgentId
       && (Boolean(heartbeatResolution.workerModelRoute)
         || heartbeatAgentResolver.isProviderUnavailable(heartbeatResolution.modelChoice, error));
     if (assignedModelUnavailable) {
