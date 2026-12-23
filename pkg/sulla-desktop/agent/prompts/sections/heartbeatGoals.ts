@@ -45,7 +45,7 @@ export class GoalsSectionRenderer {
     const lines = [
       '## Shared Goals',
       '',
-      '### Jonathon’s active goals',
+      '### Your Human’s active goals',
       ...(lifeGoals.length ? lifeGoals.map(goal => this.humanGoalLine(goal)) : ['- No active life goals recorded.']),
       ...visibleProjects.map(goal => this.humanGoalLine(goal)),
       ...(projectGoals.length > visibleProjects.length
@@ -65,7 +65,7 @@ export class GoalsSectionRenderer {
     } else {
       lines.push('- No active Heartbeat goals recorded.');
       if (activeHuman.length) {
-        lines.push('Before other work this wake, set 1–3 Heartbeat goals with `sulla goals/goals_set_heartbeat_goal`; each needs a metric, current value, next milestone, and a note explaining how it fits Jonathon. Check against the current human-goal revision first.');
+        lines.push('Before other work this wake, set 1–3 Heartbeat goals with `sulla goals/goals_set_heartbeat_goal`; each needs a metric, current value, next milestone, and a note explaining how it fits your Human. Check against the current human-goal revision first.');
       }
     }
 
@@ -73,7 +73,7 @@ export class GoalsSectionRenderer {
     lines.push(...(record.vetoed.length ? record.vetoed.map(goal => `- ${ this.safe(goal.text) }`) : ['- No vetoed goals recorded.']));
     const ambiguity = record.meta.ambiguityNote;
     if (ambiguity) {
-      lines.push('', `Ambiguous ${ ambiguity.action } request: ${ ambiguity.candidateCount } possible goals. Ask Jonathon to confirm the target in the next human-facing message.`);
+      lines.push('', `Ambiguous ${ ambiguity.action } request: ${ ambiguity.candidateCount } possible goals. Ask your Human to confirm the target in the next human-facing message.`);
     }
     lines.push('', 'Change goals only through `sulla goals/*`. Never edit `Memory/sulla/goals/goals.json` by hand.');
     return lines.join('\n');

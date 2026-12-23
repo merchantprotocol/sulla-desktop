@@ -30,7 +30,7 @@ export const goalsToolManifests: ToolManifest[] = [
       metric: { type: 'string', description: 'A measurable success metric.' },
       current_value: { type: 'string', description: 'The metric value now.' },
       next_milestone: { type: 'string', description: 'The next concrete milestone.' },
-      fit_note: { type: 'string', description: 'How this goal fits Jonathon and the partnership.' },
+      fit_note: { type: 'string', description: 'How this goal fits your Human and the partnership.' },
       cites_human_goal_id: { type: 'string', optional: true, description: 'Optional existing human goal this supports; no link is required.' },
       conflict_check: conflictCheck,
     },
@@ -55,7 +55,7 @@ export const goalsToolManifests: ToolManifest[] = [
   },
   {
     name: 'goals_retire_heartbeat_goal', category: 'goals',
-    description: 'Retire an active Heartbeat-owned goal with a recorded reason. Set conflict_retire when the goal conflicts with Jonathon’s goals.',
+    description: 'Retire an active Heartbeat-owned goal with a recorded reason. Set conflict_retire when the goal conflicts with your Human’s goals.',
     schemaDef: { goal_id: { type: 'string' }, reason: { type: 'string' }, conflict_retire: { type: 'boolean', optional: true } },
     operationTypes: ['update'], executionTarget: 'desktop-local',
     loader: () => import('./goals_retire_heartbeat_goal'),

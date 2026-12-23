@@ -6,7 +6,7 @@
 /** Short pointer retained for compatibility with existing prompt-section IDs. */
 import type { PromptBuildContext, PromptSection } from '../SystemPromptBuilder';
 
-export const HEARTBEAT_GOAL_DEFAULT_CONTENT = `Read the Shared Goals section for Jonathon’s goals and your own goals. Keep your goals there, and change them only through the `sulla goals/*` tools; never edit the Goals JSON by hand.`;
+export const HEARTBEAT_GOAL_DEFAULT_CONTENT = 'Read the Shared Goals section for your Human’s goals and your own goals. Keep your goals there, and change them only through the `sulla goals/*` tools; never edit the Goals JSON by hand.';
 
 export function buildHeartbeatGoalSection(ctx: PromptBuildContext): PromptSection | null {
   if (ctx.mode !== 'full') return null;
