@@ -17,6 +17,6 @@ export class VaultWebsiteLoginReceipt {
   reuseHint(url: unknown): string {
     const origin = this.websiteLoginMetadata.originFrom(url);
     if (!origin) return '';
-    return ` It is a website login for ${ origin }: its item ID is also the account_id shown by vault/list; pass that account_id to vault/autofill with the tab's assetId. If you omit account_id, autofill prefers your own login for the page's host. Other agents can use this login only after the human adds them to its allow-list.`;
+    return ` It is a website login for ${ origin }: its item ID is also the account_id shown by vault/list; pass that account_id to vault/autofill with the tab's assetId. If you omit account_id, autofill prefers your own login for the page's host. Its allow-list starts as just you; another agent can use it once the human adds that agent to it.`;
   }
 }

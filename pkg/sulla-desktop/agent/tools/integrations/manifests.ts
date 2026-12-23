@@ -64,7 +64,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name: 'vault_create_password',
-    description: 'Create a password item in the human Passwords/Vault UI. This is ingress-only: the password is encrypted by Vault, never echoed in the result, logs, or tool card. For a website login, pass an http/https sign-in url and username. The returned item ID is also that login\'s account_id: vault/list shows it and vault/autofill accepts it as account_id. Other agents can use it only after the human adds them to its allow-list. Use vault/generate_password instead when the agent must not see the password.',
+    description: 'Create a password item in the human Passwords/Vault UI. This is ingress-only: the password is encrypted by Vault, never echoed in the result, logs, or tool card. For a website login, pass an http/https sign-in url and username. The returned item ID is also that login\'s account_id: vault/list shows it and vault/autofill accepts it as account_id. New items start with an allow-list of just you (the creating agent); another agent can use it once the human adds that agent to it. An item with no allow-list (null or empty) is not limited by one, so no human step is needed. Use vault/generate_password instead when the agent must not see the password.',
     category: 'vault', schemaDef: {
       title: { type: 'string', description: 'Name shown in the Passwords UI' },
       username: { type: 'string', optional: true, description: 'Optional login username' },
