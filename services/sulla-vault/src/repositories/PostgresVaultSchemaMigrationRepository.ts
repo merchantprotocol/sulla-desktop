@@ -17,6 +17,21 @@ export class PostgresVaultSchemaMigrationRepository {
 
   async lock(): Promise<void> { await this.client.query("SELECT pg_advisory_xact_lock(hashtext('sulla-vault-migrations'))"); }
 
+  /** The session lock spans a concurrent index build between migration transactions. */
+  async lockSession(): Promise<void> { await this.client.query("SELECT pg_advisory_lock(hashtext('sulla-vault-migrations'))"); }
+
+  async unlockSession(): Promise<void> { await this.client.query("SELECT pg_advisory_unlock(hashtext('sulla-vault-migrations'))"); }
+
+  /** Recover an interrupted CREATE INDEX CONCURRENTLY before IF NOT EXISTS can skip it. */
+  async dropInvalidIndex(indexName: string): Promise<void> {
+    if (!/^[a-z][a-z0-9_]*$/.test(indexName)) throw new Error(`Invalid concurrent index name: ${ indexName }`);
+    const invalid = await this.client.query(
+      `SELECT 1 FROM pg_index WHERE indexrelid = to_regclass($1) AND (NOT indisvalid OR NOT indisready)`,
+      [`public.${ indexName }`],
+    );
+    if (invalid.rowCount) await this.client.query(`DROP INDEX CONCURRENTLY IF EXISTS public."${ indexName }"`);
+  }
+
   async isApplied(version: string): Promise<boolean> {
     const done = await this.client.query('SELECT 1 FROM vault_schema_migrations WHERE version = $1', [version]);
     return Boolean(done.rowCount);
