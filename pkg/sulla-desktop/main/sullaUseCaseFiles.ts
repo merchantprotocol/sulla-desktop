@@ -1129,7 +1129,7 @@ export class SullaUseCaseFiles {
     const runtime = await this.projectPublishedRuntimePackages(rows, pendingRegistrations, false);
     const useCaseRows = rows.filter(row => row.path.startsWith(ROOT + '/') && !row.path.startsWith(ROOT + '/_legacy-import/'));
     const signature = 'completed|' + useCaseRows.map(row => row.id + ':' + (activePublishedVersion(row) ?? '-') + ':' + row.path + ':' + (row.deleted_at ? 'deleted' : 'live')).sort().join('|');
-    if (signature === this.lastSignature && runtime.failedPackages.length === 0) {
+    if (signature === this.lastSignature && runtime.failedPackages.length === 0 && !this.scheduleRefreshOutstanding) {
       await this.useCaseFilesState.recordScanSuccess();
       return;
     }
