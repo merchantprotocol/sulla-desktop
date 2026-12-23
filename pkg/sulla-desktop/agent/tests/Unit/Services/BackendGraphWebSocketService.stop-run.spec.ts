@@ -14,19 +14,13 @@ import type { TranscriptAcceptOutcome } from '../../../services/AgentTranscriptD
 import type { SealedTranscriptEvent } from '../../../services/AgentTranscriptWalletSeal';
 import type { LegacyTranscriptImportCounts } from '../../../services/LegacyTranscriptImporter';
 
-const stopLoggerRef = vi.hoisted(() => ({ current: null as any, useActualLogger: false, actual: null as null | (() => any) }));
+const stopLoggerRef = { current: null as any, useActualLogger: false };
+const conversationLoggerModule = require('../../../services/ConversationLogger') as {
+  getConversationLogger: () => ReturnType<typeof import('../../../services/ConversationLogger')['getConversationLogger']>;
+};
+const actualGetConversationLogger = conversationLoggerModule.getConversationLogger;
 
-vi.mock('../../../services/ConversationLogger', async() => {
-  const actual = await vi.importActual<typeof import('../../../services/ConversationLogger')>('../../../services/ConversationLogger');
-  stopLoggerRef.actual = actual.getConversationLogger;
-  return {
-    ...actual,
-    getConversationLogger: vi.fn(() => stopLoggerRef.useActualLogger ? actual.getConversationLogger() : stopLoggerRef.current),
-  };
-});
 vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/sulla-chat-stall-stop-unit-logs' }));
-
-import { getConversationLogger as mockedGetConversationLogger } from '../../../services/ConversationLogger';
 
 vi.mock('../../../tools/agents/jobRegistry', async() => {
   const actual = await vi.importActual<typeof import('../../../tools/agents/jobRegistry')>('../../../tools/agents/jobRegistry');
@@ -76,13 +70,14 @@ class ThrowingTrainingLogExport implements TrainingLogExportPort {
 }
 
 beforeEach(() => {
-  vi.mocked(mockedGetConversationLogger).mockImplementation(() =>
-    stopLoggerRef.useActualLogger ? stopLoggerRef.actual!() : stopLoggerRef.current);
+  conversationLoggerModule.getConversationLogger = () =>
+    stopLoggerRef.useActualLogger ? actualGetConversationLogger() : stopLoggerRef.current;
 });
 
 afterEach(() => {
   stopLoggerRef.current = null;
   stopLoggerRef.useActualLogger = false;
+  conversationLoggerModule.getConversationLogger = actualGetConversationLogger;
   vi.restoreAllMocks();
 });
 
