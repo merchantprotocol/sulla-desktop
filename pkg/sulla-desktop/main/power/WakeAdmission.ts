@@ -45,6 +45,7 @@ export class WakeAdmission {
   private pumpRequested = false;
   private disposed = false;
   private memoryProbeInFlight = false;
+  private memoryProbeController: AbortController | null = null;
   private memoryProbeItem: WakeAdmissionQueuedLaunch | null = null;
   private memoryWaitHead: WakeAdmissionQueuedLaunch | null = null;
   private memoryRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -192,6 +193,10 @@ export class WakeAdmission {
     this.disposed = true;
     this.clearWakeWindowTimer();
     this.clearMemoryRetryTimer();
+    this.memoryProbeController?.abort();
+    this.memoryProbeController = null;
+    this.memoryProbeInFlight = false;
+    this.memoryProbeItem = null;
     for (const item of this.queue.splice(0)) {
       item.state = 'cancelled';
       this.detachAbortListener(item);
@@ -239,30 +244,53 @@ export class WakeAdmission {
     if (!this.memoryProbe || this.memoryProbeInFlight || this.disposed) return;
     this.memoryProbeInFlight = true;
     this.memoryProbeItem = item;
-    void this.readFreshMemory().then(
-      result => this.finishMemoryProbe(item, result),
-      () => this.finishMemoryProbe(item, { status: 'unavailable', reason: 'probe_failed' }),
+    const controller = new AbortController();
+    this.memoryProbeController = controller;
+    void this.readFreshMemory(controller).then(
+      result => this.finishMemoryProbe(item, result, controller),
+      () => this.finishMemoryProbe(item, { status: 'unavailable', reason: 'probe_failed' }, controller),
     );
   }
 
-  private async readFreshMemory(): Promise<WakeAdmissionMemoryReadResult> {
+  private async readFreshMemory(controller: AbortController): Promise<WakeAdmissionMemoryReadResult> {
     if (!this.memoryProbe) return { status: 'unavailable', reason: 'probe_not_configured' };
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      const first = await this.memoryProbe.read();
-      if (first.status === 'unavailable' || this.isFreshMemoryReading(first)) return first;
-
-      // Never make an admission decision from a stale or malformed cache entry.
-      const fresh = await this.memoryProbe.read();
-      if (fresh.status === 'unavailable' || this.isFreshMemoryReading(fresh)) return fresh;
-      return { status: 'unavailable', reason: 'stale_reading' };
+      return await Promise.race([
+        this.readFreshMemoryValue(controller.signal),
+        new Promise<WakeAdmissionMemoryReadResult>(resolve => {
+          timeout = this.timers.setTimeout(() => {
+            resolve({ status: 'unavailable', reason: 'probe_timeout' });
+            controller.abort();
+          }, WAKE_ADMISSION_DEFAULTS.memoryProbeTimeoutMs);
+        }),
+      ]);
     } catch {
       return { status: 'unavailable', reason: 'probe_failed' };
+    } finally {
+      if (timeout !== undefined) this.timers.clearTimeout(timeout);
     }
   }
 
-  private finishMemoryProbe(item: WakeAdmissionQueuedLaunch, result: WakeAdmissionMemoryReadResult): void {
+  private async readFreshMemoryValue(signal: AbortSignal): Promise<WakeAdmissionMemoryReadResult> {
+    if (!this.memoryProbe) return { status: 'unavailable', reason: 'probe_not_configured' };
+    const first = await this.memoryProbe.read(signal);
+    if (first.status === 'unavailable' || this.isFreshMemoryReading(first)) return first;
+
+    // Never make an admission decision from a stale or malformed cache entry.
+    const fresh = await this.memoryProbe.read(signal);
+    if (fresh.status === 'unavailable' || this.isFreshMemoryReading(fresh)) return fresh;
+    return { status: 'unavailable', reason: 'stale_reading' };
+  }
+
+  private finishMemoryProbe(
+    item: WakeAdmissionQueuedLaunch,
+    result: WakeAdmissionMemoryReadResult,
+    controller: AbortController,
+  ): void {
     this.memoryProbeInFlight = false;
     if (this.memoryProbeItem === item) this.memoryProbeItem = null;
+    if (this.memoryProbeController === controller) this.memoryProbeController = null;
     if (this.disposed) return;
     if (item.state !== 'queued' || this.queue[0] !== item) {
       this.requestPump();
@@ -275,7 +303,7 @@ export class WakeAdmission {
     }
 
     const admitted = result.status === 'unavailable'
-      ? result.reason === 'backend_not_started'
+      ? result.reason === 'backend_not_started' || result.reason === 'not_applicable'
       : result.availableBytes >= WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
     if (!admitted) {
       this.memoryWaitHead = item;
@@ -284,6 +312,7 @@ export class WakeAdmission {
       return;
     }
 
+    this.clearMemoryWait(item);
     if (this.activeLaunches >= this.maxPhysicalLaunches) {
       this.requestPump();
       return;

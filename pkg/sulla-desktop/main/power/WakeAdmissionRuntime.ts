@@ -12,23 +12,22 @@ import type { WakeAdmissionMemoryProbe, WakeAdmissionMemoryReadResult } from './
 import type { ClassifiedMainStall } from './SystemSleepStallClassifier';
 
 type PowerMonitorPort = Pick<Electron.PowerMonitor, 'on'>;
-type AppPort = Pick<Electron.App, 'once'>;
 type GuestMemoryReaderHolderPort = Pick<typeof resourceRecorderHolder, 'getGuestMemoryReader'>;
 
 interface WakeAdmissionRuntimeDependencies {
   powerMonitor: PowerMonitorPort;
   guestMemoryReaderHolder: GuestMemoryReaderHolderPort;
   now: () => number;
-  app?: AppPort;
 }
 
 /** Bridges the existing VM-only reader API to WakeAdmission's memory port. */
 class GuestMemoryReaderWakeAdmissionProbe implements WakeAdmissionMemoryProbe {
   private missingReaderLogged = false;
+  private notApplicableLogged = false;
 
   constructor(private readonly holder: GuestMemoryReaderHolderPort) {}
 
-  async read(): Promise<WakeAdmissionMemoryReadResult> {
+  async read(signal?: AbortSignal): Promise<WakeAdmissionMemoryReadResult> {
     const reader = this.holder.getGuestMemoryReader();
     if (!reader) {
       if (!this.missingReaderLogged) {
@@ -38,9 +37,16 @@ class GuestMemoryReaderWakeAdmissionProbe implements WakeAdmissionMemoryProbe {
       return { status: 'unavailable', reason: 'backend_not_started' };
     }
 
-    const result = await reader.readGuestMemory();
+    const result = await reader.readGuestMemory(signal);
     if (result.status === 'available') {
       return { status: 'available', availableBytes: result.availableBytes, ageMs: result.ageMs };
+    }
+    if (result.reason === 'runtime_pid_unavailable') {
+      if (!this.notApplicableLogged) {
+        this.notApplicableLogged = true;
+        console.warn('[WakeAdmission] Guest memory sampling is not applicable without an owned native runtime PID; admitting starts for this backend.');
+      }
+      return { status: 'unavailable', reason: 'not_applicable' };
     }
     return result;
   }
@@ -70,7 +76,6 @@ export class WakeAdmissionRuntime {
     this.dependencies.powerMonitor.on('resume', this.onResume);
     this.dependencies.powerMonitor.on('unlock-screen', this.onUnlock);
     eventLoopLagMonitor.onSystemSleep(this.onObservedSystemSleep);
-    this.dependencies.app?.once('before-quit', this.onBeforeQuit);
     this.started = true;
   }
 
@@ -81,10 +86,6 @@ export class WakeAdmissionRuntime {
   private readonly onSuspend = (): void => {
     this.invalidateGuestMemory();
     this.admission.onSuspend();
-  };
-
-  private readonly onBeforeQuit = (): void => {
-    this.dispose();
   };
 
   private readonly onResume = (): void => {
@@ -141,7 +142,6 @@ class ElectronMainWakeAdmissionProvider {
         powerMonitor: Electron.powerMonitor,
         guestMemoryReaderHolder: resourceRecorderHolder,
         now: () => Date.now(),
-        app: Electron.app,
       });
     }
 

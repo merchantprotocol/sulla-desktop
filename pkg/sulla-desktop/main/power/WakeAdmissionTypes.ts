@@ -31,7 +31,7 @@ export type WakeAdmissionMemoryReadResult =
 
 /** VM-only memory observation used before admitting a physical start. */
 export interface WakeAdmissionMemoryProbe {
-  read(): Promise<WakeAdmissionMemoryReadResult>;
+  read(signal?: AbortSignal): Promise<WakeAdmissionMemoryReadResult>;
 }
 
 export type WakeAdmissionLaunchKind = 'container' | 'model-cli';
@@ -91,6 +91,7 @@ export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
   maxAutomaticContainerStarts: 2,
   automaticContainerWindowMs: 10_000,
   vmMemoryFloorBytes: 500 * 1024 * 1024,
+  memoryProbeTimeoutMs: 3_000,
   startupProtectionMs: 60_000,
   wakeProtectionMs: 60_000,
   maxLaunchHoldMs: 90_000,

@@ -1325,6 +1325,7 @@ Electron.app.on('before-quit', async(event) => {
     return;
   }
   shuttingDown = true;
+  getWakeAdmission().dispose();
   const shutdownStartedAt = Date.now();
   let shutdownDeadlineReached = false;
   const logShutdownPhase = (label: string, startedAt: number, result: string = 'ok') => {
