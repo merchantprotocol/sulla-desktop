@@ -83,6 +83,8 @@ export interface WakeAdmissionQueuedLaunch {
   state: 'queued' | 'starting' | 'complete' | 'cancelled';
   slotHeld: boolean;
   holdTimer?: ReturnType<typeof setTimeout>;
+  memoryProbeUnavailableSinceMs?: number;
+  memoryProbeUnavailableFailures?: number;
 }
 
 /** @internal Immutable defaults keep startup and wake throttling conservative. */
@@ -91,6 +93,8 @@ export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
   maxAutomaticContainerStarts: 2,
   automaticContainerWindowMs: 10_000,
   vmMemoryFloorBytes: 500 * 1024 * 1024,
+  memoryProbeUnavailableFailureLimit: 3,
+  memoryProbeUnavailableWaitMs: 10_000,
   memoryProbeTimeoutMs: 3_000,
   startupProtectionMs: 60_000,
   wakeProtectionMs: 60_000,

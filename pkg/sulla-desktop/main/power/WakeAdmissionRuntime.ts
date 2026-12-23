@@ -42,11 +42,12 @@ class GuestMemoryReaderWakeAdmissionProbe implements WakeAdmissionMemoryProbe {
       return { status: 'available', availableBytes: result.availableBytes, ageMs: result.ageMs };
     }
     if (result.reason === 'runtime_pid_unavailable') {
-      if (!this.notApplicableLogged) {
+      const reason = process.platform === 'darwin' ? 'backend_not_started' : 'not_applicable';
+      if (reason === 'not_applicable' && !this.notApplicableLogged) {
         this.notApplicableLogged = true;
         console.warn('[WakeAdmission] Guest memory sampling is not applicable without an owned native runtime PID; admitting starts for this backend.');
       }
-      return { status: 'unavailable', reason: 'not_applicable' };
+      return { status: 'unavailable', reason };
     }
     return result;
   }
