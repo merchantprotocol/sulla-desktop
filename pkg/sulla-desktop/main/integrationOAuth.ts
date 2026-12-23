@@ -349,7 +349,7 @@ function registerAntigravityLogin(): void {
   };
   const connected = async() => {
     const { getModelProviderService } = await import('@pkg/agent/services/ModelProviderService');
-    await getModelProviderService().notifyProviderConnectionChanged();
+    await getModelProviderService().notifyProviderConnectionChanged('antigravity');
   };
 
   ipcMain.handle('antigravity-login:disconnect', async(event) => {
