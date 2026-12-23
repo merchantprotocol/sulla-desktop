@@ -38,12 +38,13 @@ export type WakeAdmissionLaunchKind = 'container' | 'model-cli';
 export type WakeAdmissionPriority = 'automatic' | 'human';
 export type WakeAdmissionPowerState = 'awake' | 'suspended' | 'dark-wake';
 export type WakeAdmissionWaitReason = Exclude<WakeAdmissionPowerState, 'awake'> | 'slot' | 'wake-rate' | 'memory';
+export type WakeAdmissionMemoryWaitReason = 'memory_low' | 'memory_unreadable';
 
 export interface WakeAdmissionRequest {
   kind: WakeAdmissionLaunchKind;
   priority?: WakeAdmissionPriority;
   signal?: AbortSignal;
-  onMemoryWait?: (waiting: boolean) => void;
+  onMemoryWait?: (waiting: boolean, reason?: WakeAdmissionMemoryWaitReason) => void;
 }
 
 /** Starts immediately; settle after launch/provisioning, never a graph or CLI lifetime. */
@@ -57,6 +58,7 @@ export interface WakeAdmissionReadiness {
 }
 
 export interface WakeAdmissionStatus extends WakeAdmissionReadiness {
+  memoryWaitReason?: WakeAdmissionMemoryWaitReason;
   activeLaunches: number;
   maxPhysicalLaunches: number;
   queuedLaunches: number;
@@ -74,8 +76,9 @@ export interface WakeAdmissionQueuedLaunch {
   kind: WakeAdmissionLaunchKind;
   priority: WakeAdmissionPriority;
   signal: AbortSignal;
-  onMemoryWait?: (waiting: boolean) => void;
+  onMemoryWait?: (waiting: boolean, reason?: WakeAdmissionMemoryWaitReason) => void;
   memoryWaitNotified: boolean;
+  memoryWaitReason?: WakeAdmissionMemoryWaitReason;
   abortListener?: () => void;
   start(signal: AbortSignal): unknown;
   resolve(value: unknown): void;
@@ -85,7 +88,6 @@ export interface WakeAdmissionQueuedLaunch {
   holdTimer?: ReturnType<typeof setTimeout>;
   memoryProbeLastAvailableBytes?: number;
   memoryProbeUnavailableSinceMs?: number;
-  memoryProbeUnavailableFailures?: number;
 }
 
 /** @internal Immutable defaults keep startup and wake throttling conservative. */
@@ -94,8 +96,6 @@ export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
   maxAutomaticContainerStarts: 2,
   automaticContainerWindowMs: 10_000,
   vmMemoryFloorBytes: 500 * 1024 * 1024,
-  memoryProbeUnavailableFailureLimit: 3,
-  memoryProbeUnavailableWaitMs: 10_000,
   memoryProbeTimeoutMs: 3_000,
   startupProtectionMs: 60_000,
   wakeProtectionMs: 60_000,
