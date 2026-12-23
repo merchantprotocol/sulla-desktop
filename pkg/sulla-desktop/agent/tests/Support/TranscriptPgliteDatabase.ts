@@ -6,6 +6,7 @@ import { PGlite } from '@electric-sql/pglite';
 
 import { up as createAgentTranscriptTables } from '@pkg/agent/database/migrations/0183_agent_transcript_messages';
 import { up as boundAgentTranscriptStorage } from '@pkg/agent/database/migrations/0187_bound_agent_transcript_storage';
+import { up as addHeartbeatHistoryTags } from '@pkg/agent/database/migrations/0208_heartbeat_history_tags';
 import { AgentTranscriptRepository } from '@pkg/agent/database/models/AgentTranscriptRepository';
 
 type QueryClient = { query: (sql: string, params?: unknown[]) => Promise<any> };
@@ -32,6 +33,7 @@ export class TranscriptPgliteDatabase {
     `);
     await database.db.exec(createAgentTranscriptTables);
     await database.db.exec(boundAgentTranscriptStorage);
+    await database.db.exec(addHeartbeatHistoryTags);
     return database;
   }
 
