@@ -7,19 +7,8 @@ import type * as childProcess from 'node:child_process';
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import type { WakeAdmissionPriority, WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
-import type { StreamCallbacks } from './BaseLanguageModel';
-
-class ModelCliMemoryWaitActivity {
-  static readonly WAITING_TEXT = 'Waiting for memory';
-
-  constructor(private readonly onActivity?: StreamCallbacks['onActivity']) {}
-
-  update(waiting: boolean): void {
-    try {
-      this.onActivity?.(waiting ? ModelCliMemoryWaitActivity.WAITING_TEXT : '', 'status');
-    } catch { /* Renderer activity is best-effort and cannot block a start. */ }
-  }
-}
+import type { BaseThreadState } from '../nodes/Graph';
+import { MemoryAdmissionNoticePublisher } from '../services/MemoryAdmissionNoticePublisher';
 
 /**
  * Holds admission until the returned local ChildProcess emits 'spawn'.
@@ -27,21 +16,29 @@ class ModelCliMemoryWaitActivity {
  * guest provider execution is live.
  */
 export class ModelCliStartAdmission {
-  constructor(private readonly getAdmission: typeof getWakeAdmission = getWakeAdmission) {}
+  constructor(
+    private readonly getAdmission: typeof getWakeAdmission = getWakeAdmission,
+    private readonly memoryWaitNotice: MemoryAdmissionNoticePublisher = new MemoryAdmissionNoticePublisher(),
+  ) {}
 
   start<T extends childProcess.ChildProcessWithoutNullStreams>(
     signal: AbortSignal | undefined,
     priority: WakeAdmissionPriority,
     spawn: () => T,
     onSpawn: (process: T, startedAtMs: number) => void = () => {},
-    onActivity?: StreamCallbacks['onActivity'],
+    state?: BaseThreadState,
   ): Promise<T> {
-    const memoryWaitActivity = new ModelCliMemoryWaitActivity(onActivity);
+    const noticeToken = globalThis.crypto.randomUUID();
+    let memoryWaitActive = false;
     const request: WakeAdmissionRequest = {
       kind: 'model-cli',
       priority,
       signal,
-      onMemoryWait: waiting => memoryWaitActivity.update(waiting),
+      onMemoryWait: waiting => {
+        if (waiting === memoryWaitActive) return;
+        memoryWaitActive = waiting;
+        this.memoryWaitNotice.update(state, waiting, noticeToken);
+      },
     };
     return this.getAdmission().admitStart(request, admissionSignal => new Promise<T>((resolve, reject) => {
       if (admissionSignal.aborted) {
@@ -92,7 +89,11 @@ export class ModelCliStartAdmission {
       } catch (error) {
         settleError(error);
       }
-    }));
+    })).finally(() => {
+      if (!memoryWaitActive) return;
+      memoryWaitActive = false;
+      this.memoryWaitNotice.update(state, false, noticeToken);
+    });
   }
 
   private static abortError(): Error {

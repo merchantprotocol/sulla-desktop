@@ -98,7 +98,8 @@ import paths from '@pkg/utils/paths';
 
 import type { BaseThreadState } from '../nodes/Graph';
 import type { ContainerReplyTextRouter } from './ContainerReplyStream';
-import { AgentContainerMemoryWaitNotice, AgentContainerStartAdmission, type AgentContainerLaunchKind } from './AgentContainerStartAdmission';
+import { AgentContainerStartAdmission, type AgentContainerLaunchKind } from './AgentContainerStartAdmission';
+import { MemoryAdmissionNoticePublisher } from './MemoryAdmissionNoticePublisher';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 
 const log = Logging.background;
@@ -1445,7 +1446,7 @@ class LaunchWakeFlowFactory {
 
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
-  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
+  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission(), new MemoryAdmissionNoticePublisher());
   await startAdmission.waitUntilAwake(launchSignal, { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
@@ -1866,12 +1867,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         : phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
       phase('network', () => connectServiceNetwork(containerName)),
     ]);
-    const memoryWaitNotice = new AgentContainerMemoryWaitNotice(run.state.metadata.wsChannel, run.state.metadata.threadId);
     const startWorker = () => phase('start', () => retryIdempotent(async() => {
       // Retained workspaces restart by id through the same gated start (#3854).
       await startAdmission.admit(run.kind, run.state, launchSignal, startSignal => runtime.start(
         retainedContainer ? retainedContainer.id : containerId!, startSignal,
-      ), waiting => memoryWaitNotice.update(waiting));
+      ));
     }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
     const startAndValidateWorker = async() => {
       await startWorker();

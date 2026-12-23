@@ -5,43 +5,19 @@
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
 import type { WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
 import type { BaseThreadState } from '../nodes/Graph';
-import { getWebSocketClientService } from './WebSocketClientService';
+import { MemoryAdmissionNoticePublisher } from './MemoryAdmissionNoticePublisher';
 
 export type AgentContainerLaunchKind = 'chat' | 'delegated' | 'standalone';
-
-export class AgentContainerMemoryWaitNotice {
-  static readonly WAITING_TEXT = 'Waiting for memory';
-
-  constructor(
-    private readonly channel: string,
-    private readonly threadId: string,
-    private readonly getMessageBus: typeof getWebSocketClientService = getWebSocketClientService,
-  ) {}
-
-  update(waiting: boolean): void {
-    if (!this.channel || !this.threadId) return;
-    try {
-      const sent = this.getMessageBus().send(this.channel, {
-        type: 'assistant_message',
-        data: {
-          role: 'assistant',
-          kind: 'thinking',
-          content: waiting ? AgentContainerMemoryWaitNotice.WAITING_TEXT : '',
-          thread_id: this.threadId,
-          reportingActivity: 'status',
-        },
-      });
-      void Promise.resolve(sent).catch(() => {});
-    } catch { /* Renderer activity is best-effort and cannot block a start. */ }
-  }
-}
 
 /** Applies the shared admission policy to a single physical container start. */
 export class AgentContainerStartAdmission {
   /** A physical `docker start` that hangs this long is aborted rather than held. */
   static readonly PHYSICAL_START_TIMEOUT_MS = 60_000;
 
-  constructor(private readonly admission: ReturnType<typeof getWakeAdmission>) {}
+  constructor(
+    private readonly admission: ReturnType<typeof getWakeAdmission>,
+    private readonly memoryWaitNotice: MemoryAdmissionNoticePublisher = new MemoryAdmissionNoticePublisher(),
+  ) {}
 
   /**
    * Wait until the Mac is awake, without reserving a launch slot. A human launch
@@ -63,20 +39,27 @@ export class AgentContainerStartAdmission {
     state: BaseThreadState,
     signal: AbortSignal | undefined,
     start: (startSignal: AbortSignal) => T | Promise<T>,
-    onMemoryWait?: (waiting: boolean) => void,
   ): Promise<T> {
+    const noticeToken = globalThis.crypto.randomUUID();
+    let memoryWaitActive = false;
     const request: WakeAdmissionRequest = {
       kind: 'container',
       priority: this.priority(kind, state),
       ...(signal ? { signal } : {}),
       onMemoryWait: waiting => {
-        try { onMemoryWait?.(waiting) } catch { /* Notification must never block admission. */ }
+        if (waiting === memoryWaitActive) return;
+        memoryWaitActive = waiting;
+        this.memoryWaitNotice.update(state, waiting, noticeToken);
       },
     };
     return this.admission.admitStart(request, admissionSignal => start(AbortSignal.any([
       admissionSignal,
       AbortSignal.timeout(AgentContainerStartAdmission.PHYSICAL_START_TIMEOUT_MS),
-    ])));
+    ]))).finally(() => {
+      if (!memoryWaitActive) return;
+      memoryWaitActive = false;
+      this.memoryWaitNotice.update(state, false, noticeToken);
+    });
   }
 
   private priority(kind: AgentContainerLaunchKind, state: BaseThreadState): 'automatic' | 'human' {

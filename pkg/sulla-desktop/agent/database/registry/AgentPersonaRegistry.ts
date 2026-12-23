@@ -30,6 +30,8 @@ export interface ChatMessage {
   content:   string;
   metadata?: ChatMessageMetadata;
   readinessCleared?: boolean;
+  /** Stable key for a transient memory-admission notice. */
+  memoryWaitNoticeId?: string;
   terminalRunError?: boolean;
   decisionFollowUpId?: string;
   chatToolActivity?: import('../../tools/ChatToolReporting').ChatToolActivity;

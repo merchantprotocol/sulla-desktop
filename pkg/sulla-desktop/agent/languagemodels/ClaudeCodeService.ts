@@ -1210,7 +1210,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
           }
           : {}),
-      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs }, callbacks.onActivity);
+      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs }, options.state);
     } catch (error) {
       cleanupMcp(true);
       releaseLease(authLease);

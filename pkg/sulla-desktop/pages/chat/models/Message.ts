@@ -342,6 +342,7 @@ export interface ErrorMessage extends MessageBase {
 export interface NoticeMessage extends MessageBase {
   kind:    'notice';
   text:    string;
+  title?:  string;
   detail?: string;
   action?: { label: string; kind: 'retry' | 'continue' | 'dismiss' | 'connect' };
 }
