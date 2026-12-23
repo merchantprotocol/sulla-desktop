@@ -8,6 +8,7 @@ import type { HeartbeatDefaultChoice } from '../languagemodels/modelDefaultsType
 import type { AgentModelChoice } from '../languagemodels/modelRoutingTypes';
 import type { AgentGraphState } from '../nodes/Graph';
 import { HeartbeatModelOwnershipPolicy } from '../languagemodels/HeartbeatModelOwnershipPolicy';
+import { redactLLMFailureMessage } from '../languagemodels/providerRecovery';
 import { WorkerCatalogUnavailable, type WorkerModelRoute } from '../languagemodels/workerModelBindings';
 import type { RoutableAgent } from './ChatAgentRouting';
 import { isWorkerAccountTemporarilyUnavailable } from './WorkerModelRoutingPolicy';
@@ -169,7 +170,7 @@ export class HeartbeatAgentResolver {
     const prefix = current.modelChoiceSource === 'agent'
       ? isAssignedRoute ? 'assigned_agent_model_temporarily_unavailable' : 'heartbeat_agent_model_temporarily_unavailable'
       : 'heartbeat_default_model_temporarily_unavailable';
-    const detail = error instanceof Error ? error.message : String(error);
+    const detail = redactLLMFailureMessage(error);
     const fallbackReason = this.appendReason(current.heartbeatRun.fallbackReason, `${ prefix }: ${ detail }`);
     return {
       ...current,
