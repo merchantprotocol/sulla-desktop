@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { AgentContainerStartAdmission } from '../../agent/services/AgentContainerStartAdmission';
 import { WakeAdmission } from './WakeAdmission';
 import type {
   WakeAdmissionLogger, WakeAdmissionMemoryReadResult, WakeAdmissionRequest, WakeAdmissionStartCallback, WakeAdmissionTimers,
@@ -162,10 +163,49 @@ describe('WakeAdmission requested wake safety', () => {
     expect(peak).toBe(3);
   });
 
-  // Story: W7-hung-start — a stuck physical start releases its slot at the 60-second default so the next queued start begins
+  // Story: W7-hung-start — a physical container start that honors cancellation releases its slot at the 60-second boundary
   // Asked: 2026-12-23 · Source: Product Owner addition for W7 / #4012 hung starts
-  // Catches: releasing before 60 seconds, retaining the admission slot at the cutoff, or failing to pump the next queued start
-  it('W7-hung-start releases the slot at exactly the 60-second default and begins the next start', async() => {
+  // Catches: omitting the physical-start timeout, aborting early, retaining its admission slot, or failing to pump the next start
+  it('W7-hung-start aborts a signal-aware physical start at 60 seconds and begins the next start', async() => {
+    vi.useFakeTimers();
+    try {
+      const admission = new WakeAdmission({
+        maxPhysicalLaunches: 1,
+        startupProtectionMs: 1,
+        wakeProtectionMs: 1,
+      });
+      const gate = new AgentContainerStartAdmission(admission);
+      const state = { metadata: {}, messages: [] } as never;
+      const starts:string[] = [];
+      const stuck = gate.admit('standalone', state, undefined, signal => new Promise<void>((_resolve, reject) => {
+        starts.push('stuck');
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }));
+      void stuck.catch(() => undefined);
+      const next = gate.admit('standalone', state, undefined, async() => { starts.push('next') });
+      await settle();
+
+      expect(starts).toEqual(['stuck']);
+      expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
+
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(starts).toEqual(['stuck']);
+      expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
+
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(stuck).rejects.toBeDefined();
+      await next;
+      expect(starts).toEqual(['stuck', 'next']);
+      expect(admission.status()).toMatchObject({ activeLaunches: 0, queuedLaunches: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story: W7-hung-start — an uncooperative start cannot hold an admission slot forever
+  // Asked: 2026-12-23 · Source: Product Owner addition for W7 / #4012 hung starts
+  // Catches: conflating the 60-second physical abort with the 90-second admission backstop, or failing to pump the next start
+  it('W7-hung-start reclaims an abort-ignoring start at 90 seconds and begins the next start', async() => {
     const time = new ManualTime();
     const warnings:string[] = [];
     const admission = new WakeAdmission({
@@ -184,7 +224,11 @@ describe('WakeAdmission requested wake safety', () => {
     expect(starts).toEqual(['stuck']);
     expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
 
-    await time.advance(59_999);
+    await time.advance(60_000);
+    expect(starts).toEqual(['stuck']);
+    expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
+
+    await time.advance(29_999);
     expect(starts).toEqual(['stuck']);
     expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
 
