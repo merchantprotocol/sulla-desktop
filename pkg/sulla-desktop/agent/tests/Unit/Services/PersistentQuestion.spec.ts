@@ -38,6 +38,19 @@ describe('persistent questions', () => {
     expect(afterRestart.reused).toBe(true);
     expect(f.decisions.insert).toHaveBeenCalledOnce();
   });
+  it('persists a verified worker asker even when thread lookup cannot resolve it', async() => {
+    // risk: orphaned decisions — worker task identity must survive the task-thread lookup and remain available to expiry after retention.
+    const f = fixture();
+    const asker = { agentId: 'test-implementer', jobId: 'job-1', taskIndex: 2 };
+
+    const { record } = await f.service.requestQuestion(input, undefined, { asker });
+
+    expect(record).toMatchObject({
+      requestedBy: asker,
+      payload: { answerRoute: 'inbox', askerJobId: 'job-1', askerTaskIndex: '2' },
+    });
+    expect(f.decisions.insert).toHaveBeenCalledWith(expect.objectContaining({ requestedBy: asker, payload: expect.objectContaining({ askerJobId: 'job-1', askerTaskIndex: '2' }) }), expect.anything(), expect.anything());
+  });
   it('serializes concurrent exact repeats into one card', async() => {
     const f = fixture();
     const receipts = await Promise.all(Array.from({ length: 10 }, () => f.service.requestQuestion(input)));
