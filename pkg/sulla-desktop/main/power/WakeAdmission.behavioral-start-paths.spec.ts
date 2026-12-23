@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
@@ -171,4 +172,34 @@ describe('W3 real model-CLI public start paths', () => {
     );
     for (const release of releases) release();
   });
+  // Story: Jonathon can wake his fanless Mac without every VM-hosted model CLI physically starting at once
+  // Asked: 2026-12-23 · Source: Wake safeguards actually hold epic W3
+  // Catches: CliAgentService sullaRuntime exec bypassing the shared three-physical-launch admission gate
+  it('holds CliAgentService runtime exec at chatStream until a physical slot frees', async() => {
+    const { admission, time } = admissionHarness();
+    await time.advance(60_000);
+    const releases = await holdThreePhysicalLaunches(admission);
+    const physicalStarts:SyntheticProviderProcess[] = [];
+    const spawn = vi.spyOn(childProcess, 'spawn').mockImplementation(() => {
+      const process = new SyntheticProviderProcess();
+      physicalStarts.push(process);
+      process.startAndFinish();
+      return process as never;
+    });
+    const service = new CliAgentService({ ...CLI_SPEC, containerProvider: undefined, containerBinary: undefined }, undefined, {
+      spawnAdmission: new ModelCliStartAdmission(() => admission),
+    });
+
+    try {
+      await expectStartWaitsThenRuns(
+        () => service.chatStream([{ role: 'user', content: 'synthetic turn' }], { onToken: vi.fn() }, { conversationId: 'w3-vm' }),
+        physicalStarts,
+        releases.shift()!,
+      );
+    } finally {
+      spawn.mockRestore();
+      for (const release of releases) release();
+    }
+  });
+
 });
