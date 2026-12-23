@@ -61,7 +61,9 @@ export class HeartbeatAgentResolver {
   async resolve(heartbeatAgentId: string, choice: ModelDefaultChoice): Promise<HeartbeatAgentResolution> {
     const startedAt = new Date().toISOString();
     const assignedAgentId = choice.kind === 'agent' ? choice.agentId : heartbeatAgentId;
-    const defaultModelChoice = choice.kind === 'model' ? choice.choice : { mode: 'list' as const };
+    const defaultModelChoice = choice.kind === 'model'
+      ? choice.choice
+      : choice.modelChoice ?? { mode: 'list' as const };
     let assigned: { route?: LoadedRoute; reason?: string };
     try {
       assigned = await this.loadRoutableAgent(assignedAgentId, 'assigned_agent');

@@ -101,6 +101,7 @@ export class HeartbeatQuotaReader {
       const definition = await this.findAgentBySlug(resolved.agent.agentId).catch(() => null);
       if (definition?.model_choice?.mode === 'pin') return this.canonical(definition.model_choice.provider);
       if (typeof definition?.provider === 'string' && definition.provider.trim()) return this.canonical(definition.provider);
+      if (choice.kind === 'agent' && choice.modelChoice?.mode === 'pin') return this.canonical(choice.modelChoice.provider);
       if (choice.kind === 'model' && choice.choice.mode === 'pin') return this.canonical(choice.choice.provider);
     } catch {
       // If current routing settings cannot be resolved, use only the last recorded actual provider.

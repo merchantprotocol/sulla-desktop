@@ -12,7 +12,7 @@ import type { AgentModelChoice } from './modelRoutingTypes';
 
 /** `agent`: that agent runs with its own Model setting. `model`: the row's shipped default agent runs on `choice`. */
 export type ModelDefaultChoice =
- | { kind: 'agent'; agentId: string }
+ | { kind: 'agent'; agentId: string; modelChoice?: AgentModelChoice }
  | { kind: 'model'; choice: AgentModelChoice };
 
 /** The legacy stored Heartbeat shape, accepted only while migrating existing settings. */
@@ -76,7 +76,11 @@ export function sameModelChoice(a: AgentModelChoice, b: AgentModelChoice): boole
 }
 
 export function sameModelDefault(a: ModelDefaultValue, b: ModelDefaultValue): boolean {
- if (a.kind === 'agent' && b.kind === 'agent') return a.agentId === b.agentId;
+ if (a.kind === 'agent' && b.kind === 'agent') {
+  return a.agentId === b.agentId
+   && ((!a.modelChoice && !b.modelChoice)
+    || (!!a.modelChoice && !!b.modelChoice && sameModelChoice(a.modelChoice, b.modelChoice)));
+ }
  if (a.kind === 'model' && b.kind === 'model') return sameModelChoice(a.choice, b.choice);
  return false;
 }
