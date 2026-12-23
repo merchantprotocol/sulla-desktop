@@ -8,6 +8,8 @@ import type { CliUsageRecord, UsageLimitSnapshot } from '../app/Services/Provide
 import type { AgentThreadTokenUsageSummary, AgentTokenUsageSample } from '@pkg/shared/agentThreadTokenUsage';
 
 export { USAGE_PROVIDER_REGISTRY };
+export { QuotaFreshness } from '../app/Services/ProviderUsage/QuotaFreshness';
+export type { QuotaFreshnessState } from '../app/Services/ProviderUsage/QuotaFreshness';
 export type {
   CliUsageRecord,
   DailyUsageSummary,
@@ -32,6 +34,12 @@ export function recordAgentThreadTokenUsage(sample: AgentTokenUsageSample): Prom
 }
 export function recordCliLimitSnapshot(providerId: string, snapshot: UsageLimitSnapshot): Promise<void> {
   return providerUsageProvider.usage.recordLimit(providerId, snapshot);
+}
+export function refreshProviderLimits(providerId: string): Promise<void> {
+  return providerUsageProvider.usage.refreshLimits(providerId);
+}
+export function getHeartbeatPaceDecision(): Promise<Record<string, unknown> | null> {
+  return providerUsageProvider.usage.heartbeatPaceDecision();
 }
 export function normalizeClaudeLimitSnapshot(event: unknown): UsageLimitSnapshot | null {
   return providerUsageProvider.limits.normalize('claude-code', event);

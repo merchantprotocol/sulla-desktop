@@ -38,6 +38,17 @@ export interface HeartbeatRunAuditInput {
   selectedTaskStatus?:       string | null;
   selectedTaskAssignee?:     string | null;
   selectedTaskLastMovedAt?:  string | Date | null;
+  actualProvider?:           string | null;
+  quotaProvider?:            string | null;
+  paceMode?:                 'pause' | 'hold' | 'slow' | 'accelerate' | 'steady' | null;
+  paceReason?:               string | null;
+  quotaUsedPercent?:         number | null;
+  fairSharePercent?:         number | null;
+  projectedEndPercent?:      number | null;
+  nextIntervalMinutes?:      number | null;
+  workSize?:                 number | null;
+  quotaDataState?:           'fresh' | 'stale' | 'missing' | null;
+  quotaCapturedAt?:          string | Date | null;
   heartbeatRun?:             HeartbeatRunProvenance | null;
 }
 
@@ -77,11 +88,33 @@ export class HeartbeatRunAuditModel {
         selected_task_status         TEXT,
         selected_task_assignee       TEXT,
         selected_task_last_moved_at  TIMESTAMPTZ,
+        actual_provider              TEXT,
+        quota_provider               TEXT,
+        pace_mode                    TEXT,
+        pace_reason                  TEXT,
+        quota_used_pct               DOUBLE PRECISION,
+        fair_share_pct               DOUBLE PRECISION,
+        projected_end_pct            DOUBLE PRECISION,
+        next_interval_min            INTEGER,
+        work_size                    INTEGER,
+        quota_data_state             TEXT,
+        quota_captured_at            TIMESTAMPTZ,
         heartbeat_run                JSONB,
         created_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS actual_provider TEXT`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS quota_provider TEXT`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS pace_mode TEXT`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS pace_reason TEXT`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS quota_used_pct DOUBLE PRECISION`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS fair_share_pct DOUBLE PRECISION`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS projected_end_pct DOUBLE PRECISION`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS next_interval_min INTEGER`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS work_size INTEGER`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS quota_data_state TEXT`);
+    await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS quota_captured_at TIMESTAMPTZ`);
     // Existing installations already have this table; add the JSON audit column
     // without a numbered SQL migration because the payload is additive metadata.
     await postgresClient.query('ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS heartbeat_run JSONB');
@@ -110,14 +143,20 @@ export class HeartbeatRunAuditModel {
            status, status_note, blocker_reason, error, cycle_count,
            selected_project_id, selected_epic_id, selected_task_id,
            selected_task_status, selected_task_assignee,
-           selected_task_last_moved_at, heartbeat_run
+           selected_task_last_moved_at, actual_provider, quota_provider,
+           pace_mode, pace_reason, quota_used_pct, fair_share_pct,
+           projected_end_pct, next_interval_min, work_size,
+           quota_data_state, quota_captured_at, heartbeat_run
          )
          VALUES (
            $1, $2, $3, $4, $5,
            $6, $7, $8, $9, $10,
            $11, $12, $13,
            $14, $15,
-           $16, $17
+           $16, $17, $18,
+           $19, $20, $21, $22,
+           $23, $24, $25,
+           $26, $27, $28
          )
          ON CONFLICT (run_id) DO UPDATE SET
            completed_at = EXCLUDED.completed_at,
@@ -134,7 +173,18 @@ export class HeartbeatRunAuditModel {
            selected_task_status = EXCLUDED.selected_task_status,
            selected_task_assignee = EXCLUDED.selected_task_assignee,
            selected_task_last_moved_at = EXCLUDED.selected_task_last_moved_at,
-           heartbeat_run = COALESCE(EXCLUDED.heartbeat_run, heartbeat_run),
+           actual_provider = COALESCE(EXCLUDED.actual_provider, heartbeat_run_audit.actual_provider),
+           quota_provider = COALESCE(EXCLUDED.quota_provider, heartbeat_run_audit.quota_provider),
+           pace_mode = COALESCE(EXCLUDED.pace_mode, heartbeat_run_audit.pace_mode),
+           pace_reason = COALESCE(EXCLUDED.pace_reason, heartbeat_run_audit.pace_reason),
+           quota_used_pct = COALESCE(EXCLUDED.quota_used_pct, heartbeat_run_audit.quota_used_pct),
+           fair_share_pct = COALESCE(EXCLUDED.fair_share_pct, heartbeat_run_audit.fair_share_pct),
+           projected_end_pct = COALESCE(EXCLUDED.projected_end_pct, heartbeat_run_audit.projected_end_pct),
+           next_interval_min = COALESCE(EXCLUDED.next_interval_min, heartbeat_run_audit.next_interval_min),
+           work_size = COALESCE(EXCLUDED.work_size, heartbeat_run_audit.work_size),
+           quota_data_state = COALESCE(EXCLUDED.quota_data_state, heartbeat_run_audit.quota_data_state),
+           quota_captured_at = COALESCE(EXCLUDED.quota_captured_at, heartbeat_run_audit.quota_captured_at),
+           heartbeat_run = COALESCE(EXCLUDED.heartbeat_run, heartbeat_run_audit.heartbeat_run),
            updated_at = NOW()`,
         [
           input.runId,
@@ -153,11 +203,38 @@ export class HeartbeatRunAuditModel {
           input.selectedTaskStatus ?? null,
           input.selectedTaskAssignee ?? null,
           toAuditTimestamp(input.selectedTaskLastMovedAt),
+          input.actualProvider ?? null,
+          input.quotaProvider ?? null,
+          input.paceMode ?? null,
+          input.paceReason ?? null,
+          input.quotaUsedPercent ?? null,
+          input.fairSharePercent ?? null,
+          input.projectedEndPercent ?? null,
+          input.nextIntervalMinutes ?? null,
+          input.workSize ?? null,
+          input.quotaDataState ?? null,
+          toAuditTimestamp(input.quotaCapturedAt),
           input.heartbeatRun ?? null,
         ],
       );
     } catch (err) {
       console.warn('[HeartbeatRunAuditModel] Failed to record heartbeat run:', err);
+    }
+  }
+
+  static async lastActualProvider(): Promise<string | null> {
+    try {
+      await HeartbeatRunAuditModel.ensureTable();
+      const row = await postgresClient.queryOne<{ actual_provider: string | null }>(
+        `SELECT actual_provider
+         FROM heartbeat_run_audit
+         WHERE actual_provider IS NOT NULL AND actual_provider <> ''
+         ORDER BY started_at DESC
+         LIMIT 1`,
+      );
+      return row?.actual_provider ?? null;
+    } catch {
+      return null;
     }
   }
 }
