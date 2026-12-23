@@ -31,9 +31,9 @@ function run(profile: HumanUsageProfile, extras: Partial<SimulatedWeekOptions> =
         fiveHourWindow: snapshot ? { id: 'primary', usedPercent: Math.min(snapshot.usedPct, 70), resetsAt: new Date(nowMs + 5 * 3_600_000).toISOString(), windowMinutes: 300, capturedAt: snapshot.capturedAt, source: snapshot.source } : null,
       });
       burn = decision.burnEstimate;
+      previousSnapshot = decision.nextSnapshot;
       pauseUntil = decision.pauseUntil;
       holdUntil = decision.holdUntil;
-      if (snapshot && dataState === 'fresh') previousSnapshot = { usedPercent: snapshot.usedPct, resetsAt: snapshot.resetsAt, windowMinutes: snapshot.windowMinutes, capturedAt: snapshot.capturedAt };
       return { mode: decision.mode, intervalMinutes: decision.intervalMinutes, workSize: decision.workSize };
     },
   };
