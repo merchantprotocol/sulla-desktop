@@ -282,6 +282,22 @@ describe('ModelProviderService access metadata', () => {
     expect(await providerFor('cursor')).toMatchObject({ connected: false, selectable: false, connectionStatus: 'unknown' });
   });
 
+  // Story: Jonathon sees a provider stay signed out after changing its connection status, even if the next metadata read is inconclusive
+  // Asked: 2026-12-23 · Source: Preferences provider availability chat, review follow-up after PR #4504
+  // Catches: connection-status invalidation reviving the previously remembered connected state
+  it('does not revive a provider after connection-status invalidation and an inconclusive read', async() => {
+    const service = getModelProviderService();
+    expect(await providerFor('codex')).toMatchObject({ connected: true, selectable: true });
+
+    f.accounts.codex = [account('oauth', false)];
+    await service.notifyProviderConnectionChanged('codex');
+    f.fault.codex = true;
+
+    const provider = await providerFor('codex');
+    expect(provider).toMatchObject({ connected: false, selectable: false, connectionStatus: 'unknown' });
+    expect(provider).not.toHaveProperty('connectionStale');
+  });
+
   // Story: Jonathon never revives provider connections remembered before the vault locked
   // Asked: 2026-12-23 · Source: PR #4497 review follow-up
   // Catches: a locked vault's unknown lookup reusing connection state learned while unlocked

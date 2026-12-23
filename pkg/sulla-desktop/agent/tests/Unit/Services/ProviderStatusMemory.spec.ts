@@ -91,6 +91,19 @@ describe('ProviderStatusMemory', () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 
+  // Story: Jonathon keeps a confirmed provider selectable when a manual catalog refresh meets a transient probe failure
+  // Asked: 2026-12-23 · Source: Preferences provider availability chat, review follow-up after PR #4504
+  // Catches: refresh expiry deleting the last definite status instead of only forcing a new probe
+  it('expires the cache while retaining the last definite status', async() => {
+    const load = vi.fn().mockResolvedValueOnce(signedIn()).mockResolvedValueOnce(transient());
+    const status = memory(load);
+
+    await expect(status.get('synthetic')).resolves.toEqual(signedIn());
+    status.expire('synthetic');
+    await expect(status.get('synthetic')).resolves.toEqual(signedIn());
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   // Story: Jonathon sees fresh provider state immediately after credentials change
   // Asked: 2026-12-23 · Source: Preferences provider availability chat, acceptance P5
   // Catches: cleared state returning from a stale in-flight probe and repopulating the cache
