@@ -90,7 +90,10 @@ export class GoalsWriterInboxRepository {
         claimed_by = NULL,
         claimed_at = NULL,
         claimed_generation = NULL,
-        not_before = now() + ($2::int * interval '1 millisecond')
+        not_before = CASE
+          WHEN notify_generation = claimed_generation THEN now() + ($2::int * interval '1 millisecond')
+          ELSE NULL
+        END
        WHERE claimed_batch_id = $1
       RETURNING conversation_id`, [batchId, Math.max(1, Math.floor(delayMs))]);
     return rows.length > 0;
@@ -98,16 +101,19 @@ export class GoalsWriterInboxRepository {
 
   /** Parks exhausted batches until a later human message re-notifies the conversation. */
   async park(batchId: string): Promise<boolean> {
-    const rows = await this.database.query(`
+    const rows = await this.database.query<{ parked: boolean }>(`
       UPDATE goals_writer_inbox SET
         claimed_batch_id = NULL,
         claimed_by = NULL,
         claimed_at = NULL,
         claimed_generation = NULL,
-        not_before = now() + interval '100 years'
+        not_before = CASE
+          WHEN notify_generation = claimed_generation THEN now() + interval '100 years'
+          ELSE NULL
+        END
        WHERE claimed_batch_id = $1
-      RETURNING conversation_id`, [batchId]);
-    return rows.length > 0;
+      RETURNING not_before > now() + interval '50 years' AS parked`, [batchId]);
+    return rows[0]?.parked === true;
   }
 
   async reclaimStale(ownerId: string, leaseMs: number): Promise<number> {
