@@ -83,7 +83,7 @@ export class HeartbeatAgentResolver {
     );
   }
 
-  modelUnavailableReason(resolution: HeartbeatAgentResolution, error: unknown): string {
+  fallbackReasonFor(resolution: HeartbeatAgentResolution, error: unknown): string {
     const prefix = resolution.modelChoiceSource === 'agent'
       ? 'assigned_agent_model_unavailable'
       : resolution.heartbeatRun.ranAsAgentId === 'heartbeat' ? 'heartbeat_agent_model_unavailable' : 'heartbeat_default_model_unavailable';
