@@ -29,6 +29,7 @@ export interface PendingChatTurnRecord extends Omit<PendingChatTurnInput, 'allow
   resumeAttempts: number;
   createdAt: string;
   stale: boolean;
+  lastError?: string;
 }
 
 export interface PendingChatTurnAcceptance {
@@ -53,6 +54,8 @@ interface PendingChatTurnRow {
   accept_seq: string | number;
   resume_attempts: number;
   created_at: Date | string;
+  stale?: boolean;
+  last_error?: string | null;
 }
 
 type PendingChatTurnDatabaseClient = Pick<PostgresClient, 'query' | 'transaction'>
@@ -144,9 +147,11 @@ export class PendingChatTurnRepository {
     const rows = await this.withOperationTimeout(() => this.client.query<PendingChatTurnRow>(`
       SELECT channel_id, thread_id, send_id, trigger_type, message, scoped_workflow_id,
         override_agent_id, input_source, metadata, status, claim_owner, accept_seq,
-        resume_attempts, created_at
+        resume_attempts, created_at, last_error,
+        (created_at <= now() - interval '30 minutes') AS stale
       FROM pending_chat_turns
-      WHERE channel_id = $1 AND thread_id = $2 AND status = 'requeued'
+      WHERE channel_id = $1 AND thread_id = $2
+        AND (status = 'requeued' OR (status = 'failed' AND last_error = 'resume_attempt_limit'))
       ORDER BY accept_seq ASC
     `, [channelId, threadId]));
     return rows.map(row => this.toRecord(row));
@@ -157,7 +162,8 @@ export class PendingChatTurnRepository {
       SELECT pending.channel_id, pending.thread_id, pending.send_id, pending.trigger_type,
         pending.message, pending.scoped_workflow_id, pending.override_agent_id,
         pending.input_source, pending.metadata, pending.status, pending.claim_owner,
-        pending.accept_seq, pending.resume_attempts, pending.created_at
+        pending.accept_seq, pending.resume_attempts, pending.created_at, pending.last_error,
+        (pending.created_at <= now() - interval '30 minutes') AS stale
       FROM pending_chat_turns pending
       WHERE pending.status IN ('pending', 'requeued')
         AND pending.claim_owner IS DISTINCT FROM $1
@@ -270,7 +276,10 @@ export class PendingChatTurnRepository {
       acceptSeq: Number(row.accept_seq),
       resumeAttempts: Number(row.resume_attempts) || 0,
       createdAt,
-      stale: this.now() - Date.parse(createdAt) >= PendingChatTurnRepository.STALE_CUTOFF_MS,
+      ...(row.last_error ? { lastError: row.last_error } : {}),
+      stale: typeof row.stale === 'boolean'
+        ? row.stale
+        : this.now() - Date.parse(createdAt) >= PendingChatTurnRepository.STALE_CUTOFF_MS,
     };
   }
 }

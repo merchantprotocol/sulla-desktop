@@ -19,6 +19,7 @@ import type { SpeakListener } from '@pkg/agent/database/models/MessageDispatcher
 import { MessageWindow } from '../chat/messages/MessageWindow';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { newHumanSendId, type HumanSendDispatch, type HumanSendPath, type HumanSendReceipt, type HumanSendRoute } from '@pkg/shared/HumanSend';
+import type { ResumeSnapshotTurn } from '@pkg/shared/ChatTurnResume';
 
 export type ChatMessage = RegistryChatMessage;
 
@@ -124,6 +125,7 @@ export class ChatInterface {
 
     // Watch graphRunning to process next queued message when current one completes
     watch(() => this.persona.graphRunning.value, (isRunning) => {
+      if (!isRunning) this.clearUnconfirmedLegacySends();
       if (!this.queueDrainSuspended && !isRunning && this.messageQueue.hasPendingMessages.value) {
         console.log('[ChatInterface] Graph finished, processing next queued message');
         this.processNextQueuedMessage();
@@ -435,7 +437,9 @@ export class ChatInterface {
    */
   private async processNextQueuedMessage(): Promise<void> {
     const firstMessage = this.messageQueue.peek();
-    if (firstMessage?.metadata?.deliveryStatus === 'delivering' || firstMessage?.metadata?.cancelledByStop === true) return;
+    if (firstMessage?.metadata?.deliveryStatus === 'delivering'
+        || firstMessage?.metadata?.deliveryStatus === 'accepted_unconfirmed'
+        || firstMessage?.metadata?.cancelledByStop === true) return;
     if (this.persona.graphRunning.value || !firstMessage) return;
     const nextMessage = this.messageQueue.shift();
     if (!nextMessage) return;
@@ -585,6 +589,10 @@ export class ChatInterface {
       return;
     }
     if (receipt.status === 'accepted') {
+      if (receipt.durable === false) {
+        this.updateLegacyQueuedSend(receipt.sendId, { deliveryStatus: 'accepted_unconfirmed' });
+        return;
+      }
       this.messageQueue.dequeue(queued.id);
       if (!this.queueDrainSuspended && !this.persona.graphRunning.value && this.messageQueue.hasPendingMessages.value) {
         void this.processNextQueuedMessage();
@@ -598,6 +606,30 @@ export class ChatInterface {
     }
     this.persona.removeOptimisticHumanMessage(receipt.sendId);
     this.updateLegacyQueuedSend(receipt.sendId, { deliveryStatus: 'pending', cancelledByStop: true });
+  }
+
+  private clearUnconfirmedLegacySends(): void {
+    for (const message of this.messageQueue.pendingMessages.value) {
+      if (message.metadata?.deliveryStatus === 'accepted_unconfirmed') this.messageQueue.dequeue(message.id);
+    }
+  }
+
+  /** Startup/reconnect pull; hold this legacy queue until the durable rows arrive. */
+  async requestResumeSnapshot(threadId: string): Promise<ResumeSnapshotTurn[]> {
+    this.queueDrainSuspended = true;
+    try {
+      const turns = await this.persona.requestResumeSnapshot(threadId);
+      const resumedIds = new Set(turns.map(turn => turn.sendId));
+      for (const message of this.messageQueue.pendingMessages.value) {
+        if (typeof message.metadata?.sendId === 'string' && resumedIds.has(message.metadata.sendId)) {
+          this.messageQueue.dequeue(message.id);
+        }
+      }
+      return turns;
+    } finally {
+      this.queueDrainSuspended = false;
+      if (!this.persona.graphRunning.value && this.messageQueue.hasPendingMessages.value) void this.processNextQueuedMessage();
+    }
   }
 
   private updateLegacyQueuedSend(sendId: string, patch: Record<string, unknown>): void {
