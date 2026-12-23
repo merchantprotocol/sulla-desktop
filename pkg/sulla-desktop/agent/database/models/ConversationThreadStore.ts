@@ -401,18 +401,21 @@ async function resolveOrCreateHeader(db: Queryable, threadId: string, title: str
 export async function refreshHeader(db: Queryable, headerId: string): Promise<void> {
   await db.query(`
     UPDATE conversation_history h
-    SET message_count = s.n,
-        last_message_preview = COALESCE(s.preview, h.last_message_preview),
-        last_active_at = GREATEST(h.last_active_at, s.last_at)
+    SET message_count = counts.n,
+        last_message_preview = COALESCE(latest.preview, h.last_message_preview),
+        last_active_at = GREATEST(h.last_active_at, counts.last_at)
     FROM (
-      SELECT
-        (SELECT COUNT(*)::int FROM conversation_messages WHERE conversation_id = $1 AND deleted_at IS NULL) AS n,
-        (SELECT LEFT(content, 200) FROM conversation_messages
-          WHERE conversation_id = $1 AND deleted_at IS NULL AND role IN ('user', 'assistant')
-            AND content IS NOT NULL AND content <> ''
-          ORDER BY position DESC NULLS LAST, seq DESC LIMIT 1) AS preview,
-        (SELECT MAX(created_at) FROM conversation_messages WHERE conversation_id = $1 AND deleted_at IS NULL) AS last_at
-    ) s
+      SELECT COUNT(*)::int AS n, MAX(created_at) AS last_at
+      FROM conversation_messages
+      WHERE conversation_id = $1 AND deleted_at IS NULL
+    ) counts
+    LEFT JOIN LATERAL (
+      SELECT LEFT(content, 200) AS preview
+      FROM conversation_messages
+      WHERE conversation_id = $1 AND deleted_at IS NULL AND role IN ('user', 'assistant')
+        AND content IS NOT NULL AND content <> ''
+      ORDER BY position DESC NULLS LAST, seq DESC LIMIT 1
+    ) latest ON TRUE
     WHERE h.id = $1
   `, [headerId]);
 }
@@ -586,21 +589,27 @@ class ConversationMessageProducerReconciler {
 
 export async function saveThreadStateWith(db: Queryable, threadId: string, state: ChatThreadState): Promise<string> {
   if (!threadId) throw new Error('saveThreadState: threadId is required');
-  await lockThread(db, threadId);
   const remote = state?.thread?.remote;
   const title = typeof state?.thread?.title === 'string' ? state.thread.title : null;
+  // Materialize the renderer payload before entering the per-thread critical
+  // section; only database-dependent reconciliation and writes need the lock.
+  const inputRows = threadStateToRows(threadId, state).filter(row => !remote || row.kind !== 'streaming');
+  const inputIds = [...new Set(inputRows.map(row => row.id))];
+  const producerIds = [...new Set(inputRows.flatMap(row => row.producer_id ? [row.producer_id] : []))];
+  await lockThread(db, threadId);
   const headerId = await resolveOrCreateHeader(db, threadId, title);
   // A tab row linked after the placeholder was written: fold the placeholder in.
   if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
-  const inputRows = threadStateToRows(threadId, state).filter(row => !remote || row.kind !== 'streaming');
   const storedRows = inputRows.length > 0 ? await db.query(`
     SELECT id, position, producer_id, meta FROM conversation_messages
     WHERE conversation_id = $1 AND payload IS NOT NULL
-  `, [headerId]) as { rows: StoredProducerMessage[] } : { rows: [] as StoredProducerMessage[] };
-  const nextPosition = storedRows.rows.reduce((max, row) => {
-    const pos = ConversationMessagePageCursor.normalizePosition(row.position);
-    return pos === null ? max : Math.max(max, pos);
-  }, -1) + 1;
+      AND (id = ANY($2::text[]) OR producer_id = ANY($3::text[]))
+  `, [headerId, inputIds, producerIds]) as { rows: StoredProducerMessage[] } : { rows: [] as StoredProducerMessage[] };
+  const tail = inputRows.length > 0 ? await db.query(`
+    SELECT COALESCE(MAX(position), -1)::int AS position FROM conversation_messages
+    WHERE conversation_id = $1 AND payload IS NOT NULL
+  `, [headerId]) : { rows: [] as Array<{ position: number }> };
+  const nextPosition = Number(tail.rows[0]?.position ?? -1) + 1;
   const producerReconciler = new ConversationMessageProducerReconciler(storedRows.rows);
   const rows = producerReconciler.reconcile(inputRows, nextPosition);
   if (remote && Array.isArray(remote.removedFromCache)) {
@@ -823,12 +832,8 @@ export class ConversationThreadDeltaWriter {
     if (!threadId) throw new Error('saveThreadDelta: threadId is required');
     const state = delta.state;
     if (!state?.thread || state.thread.id !== threadId) throw new Error('saveThreadDelta: thread metadata must match threadId');
-    await lockThread(db, threadId);
     const remote = state.thread.remote;
     const title = typeof state.thread.title === 'string' ? state.thread.title : null;
-    const headerId = await resolveOrCreateHeader(db, threadId, title);
-    if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
-
     const deltaState = { ...state, thread: { ...state.thread, messages: [...delta.messages] } };
     const inputRows = threadStateToRows(threadId, deltaState).filter(row => !remote || row.kind !== 'streaming');
     const ids = inputRows.map(row => row.id);
@@ -845,6 +850,11 @@ export class ConversationThreadDeltaWriter {
       }
     }
     const lookupIds = [...new Set([...ids, ...removalIds])];
+    // CPU-only payload expansion and id normalization do not need to serialize
+    // other writers of this thread; keep only database-dependent work locked.
+    await lockThread(db, threadId);
+    const headerId = await resolveOrCreateHeader(db, threadId, title);
+    if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
     const storedRows = lookupIds.length > 0 || producerIds.length > 0 ? await db.query(`
       SELECT id, position, producer_id, meta, deleted_at FROM conversation_messages
       WHERE conversation_id = $1 AND payload IS NOT NULL
