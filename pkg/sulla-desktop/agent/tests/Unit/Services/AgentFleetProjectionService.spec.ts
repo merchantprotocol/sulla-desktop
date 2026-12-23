@@ -30,6 +30,7 @@ class FleetStateReader {
     return new AgentLineageIndex(this.values).descendants(parentThreadId);
   }
   async job(jobId: string) { return this.values.find(value => value.jobId === jobId); }
+  async jobForPresentation(jobId: string) { return this.job(jobId); }
 }
 class FleetTelemetryReader {
   async telemetryForJob() { return {}; }

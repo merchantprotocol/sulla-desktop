@@ -20,6 +20,8 @@ vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), i
 vi.mock('@pkg/agent/database/PostgresClient', () => {
   const run = async(text: string, params: any[] = []) => { const r = await f.db.query(text, params); return { rows: r.rows, rowCount: r.affectedRows ?? null } };
   return { postgresClient: {
+    detached: async(work: () => Promise<unknown>) => work(),
+    withStatementTimeout: async(_timeoutMs: number, work: () => Promise<unknown>) => work(),
     query:    async(text: string, params?: any[]) => (await run(text, params)).rows,
     queryOne: async(text: string, params?: any[]) => (await run(text, params)).rows[0] ?? null,
     getClient: async() => ({
