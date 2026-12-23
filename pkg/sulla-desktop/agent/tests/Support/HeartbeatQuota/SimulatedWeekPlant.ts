@@ -93,9 +93,12 @@ export function simulateQuotaWeek(options: SimulatedWeekOptions): SimulatedWeekR
   let pausedEarlyWakeCount = 0;
   let resetCount = 0;
   const decisions: SimulatedWeekResult['decisions'] = [];
+  const simulationEndMinute = options.midWeekReset
+    ? options.midWeekReset.atHour * 60 + WEEK_MINUTES
+    : WEEK_MINUTES;
 
-  for (let minute = 0; minute <= WEEK_MINUTES; minute += FIVE_MINUTES) {
-    rawUsed += humanUsageAtMinute(options.profile, minute) * FIVE_MINUTES;
+  for (let minute = 0; minute < simulationEndMinute; minute += FIVE_MINUTES) {
+    rawUsed += humanUsageAtMinute(options.profile, minute % WEEK_MINUTES) * FIVE_MINUTES;
 
     const reset = options.midWeekReset;
     if (reset && minute === reset.atHour * 60) {
