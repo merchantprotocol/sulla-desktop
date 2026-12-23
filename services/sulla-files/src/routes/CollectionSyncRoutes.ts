@@ -11,6 +11,7 @@ import type { FilesAccessGate, RequestWithIdentity } from '../Http/FilesAccessGa
 import { HttpError } from '../Http/HttpError.js';
 import { assertUnprotectedFile, isProtectedPath } from '../protectedFiles.js';
 import type { CollectionSyncRepository } from '../Repositories/CollectionSyncRepository.js';
+import type { CollectionJournalWakeup } from '../Services/CollectionJournalWakeup.js';
 
 /** Collection list/registration, the collection change journal, and version / recording metadata reads. */
 export class CollectionSyncRoutes {
@@ -18,6 +19,7 @@ export class CollectionSyncRoutes {
     private readonly db:pg.Pool,
     private readonly access:FilesAccessGate,
     private readonly collections:CollectionSyncRepository,
+    private readonly journalWakeup?:CollectionJournalWakeup,
   ) {}
 
   /** GET /v1/collections (mounted at its original position, before the agent file routes). */
@@ -56,10 +58,29 @@ export class CollectionSyncRoutes {
           response.json({ seq: await this.collections.journalHead(request.params.id), paths: [], more: false });
           return;
         }
-        const changes = await this.collections.changedPaths(request.params.id, since);
-        const entries = changes.filter(row => !isProtectedPath(row.path));
-        // Advance past protected rows too, without revealing their paths.
-        response.json({ seq: String(changes.at(-1)?.seq ?? since), paths: entries.map(row => row.path), more: changes.length === 1000 });
+        const waitMs = this.waitDuration(request.query.waitMs);
+        const waiter = waitMs > 0 ? await this.journalWakeup?.wait(request.params.id, waitMs) : undefined;
+        if (waiter) {
+          if (response.destroyed) waiter.cancel();
+          else response.once('close', () => waiter.cancel());
+        }
+        try {
+          let changes = await this.collections.changedPaths(request.params.id, since);
+          // Register before the first query so a write racing the query is either observed here or
+          // wakes the parked request. A timeout returns the same cursor without another DB read.
+          if (!changes.length && waiter && await waiter.completion) {
+            changes = await this.collections.changedPaths(request.params.id, since);
+          }
+          const entries = changes.filter(row => !isProtectedPath(row.path));
+          response.json({
+            seq: String(entries.at(-1)?.seq ?? since),
+            paths: entries.map(row => row.path),
+            fileIds: entries.map(row => row.file_id),
+            more: changes.length === 1000,
+          });
+        } finally {
+          waiter?.cancel();
+        }
         return;
       }
       const rows = await this.collections.journalEntries(request.params.id, since);
@@ -88,5 +109,11 @@ export class CollectionSyncRoutes {
       await assertUnprotectedFile(this.db, { id: request.params.id, path: row.path });
       const { collection_id: _collectionId, path: _path, ...metadata } = row; response.json(metadata);
     } catch (error) { next(error) } });
+  }
+
+  private waitDuration(value:unknown):number {
+    const raw = Array.isArray(value) ? value[0] : value;
+    const parsed = Number(raw ?? 0);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(25_000, parsed) : 0;
   }
 }

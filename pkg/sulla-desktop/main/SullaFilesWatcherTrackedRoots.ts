@@ -12,7 +12,6 @@ import { sullaAppGroupDefaultsDomain } from './sullaAppGroup';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { spawnFile } from '@pkg/utils/childProcess';
 import Logging from '@pkg/utils/logging';
-import { UseCasePackageIdentity } from './UseCasePackageActivationRetrier';
 import { DEFAULT_IGNORES, ignored, isSensitiveTrackedPath, trackedMime, type SullaFilesRootStatus } from './SullaFilesWatcherSupport';
 import type { SullaFilesWatcherRequestService } from './SullaFilesWatcherRequestService';
 
@@ -41,7 +40,6 @@ export class SullaFilesWatcherTrackedRoots {
     requestFiles:(endpoint:string, init?:RequestInit) => Promise<Response>;
     refreshFinderBadges:() => Promise<void>;
     clearBadge:(rootId:string) => void;
-    onUseCasePackageChanged?:(collectionId:string, identity:UseCasePackageIdentity) => Promise<void>;
   }) {}
 
   async configureFinderRoots(paths:string[]):Promise<void> {
@@ -268,13 +266,6 @@ export class SullaFilesWatcherTrackedRoots {
           this.failedFileStamps.delete(key);
           consecutiveFailures = 0;
           current.set(relative, { size: stat.size, ...saved });
-          const useCase = UseCasePackageIdentity.fromPath(relative);
-          if (useCase) {
-            const activation = this.context.onUseCasePackageChanged?.(root.collectionId, useCase);
-            void activation?.catch(() => {
-              console.warn(`[UseCases] watcher activation failed for ${ useCase.key }; a package retry is scheduled`);
-            });
-          }
         }
       };
       await walk(rootPath);

@@ -434,7 +434,6 @@ export class SullaFilesWatcher {
     requestFiles: (endpoint, init) => this.requestFiles(endpoint, init),
     refreshFinderBadges: () => this.operations.refreshFinderBadges(),
     clearBadge: id => this.operations.clearBadge(id),
-    onUseCasePackageChanged: (collectionId, identity) => this.useCases.activatePackageFromFilesChange(collectionId, identity),
   });
 
   async enrollRoot(root:SullaFilesTrackedRoot):Promise<SullaFilesRootStatus> { return this.trackedRoots.enrollRoot(root) }

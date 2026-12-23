@@ -736,23 +736,24 @@ export class SullaUseCaseFiles {
     }
   }
 
-  private async disableMissing(active:Set<string>):Promise<{ workflowWasRevoked:boolean; failures:string[] }> {
+  private async disableMissing(active:Set<string>):Promise<{ workflowWasRevoked:boolean }> {
     // Read before the disable so the index hears which rows left; a failed read only loses the hint (reconcile repairs it).
     const removed = await new UseCaseRemovalRepository(postgresClient).listRemoved(active);
     const missingWorkflowIds = await this.migrationRepository.listMissingLinkedWorkflows(active);
-    const failures:string[] = [];
     for (const id of missingWorkflowIds) {
       try {
         await this.workflowSchedule.archiveWorkflow(id);
       } catch (error) {
-        failures.push('workflows/' + id + ': ' + this.errorMessage(error));
+        if (this.isInfrastructureUnavailable(error)) throw error;
+        this.schedulePackageRetry(new UseCasePackageIdentity('workflows', id));
+        console.warn(`[UseCases] workflows/${ id } deactivation failed; a package retry is scheduled:`, this.errorMessage(error));
       }
     }
     // The repository scopes every update to use_case_file_id IS NOT NULL. In particular, retired
     // built-ins with no Files provenance remain untouched.
     await this.migrationRepository.disableMissing(active, RETIRED_CODING_MANAGER_SLUGS);
     for (const row of removed) this.notifier?.announce({ type: row.type as 'agent'|'skill'|'workflow'|'function'|'recipe', slug: row.slug, change: 'deleted' });
-    return { workflowWasRevoked:missingWorkflowIds.length > 0, failures };
+    return { workflowWasRevoked:missingWorkflowIds.length > 0 };
   }
 
   /** The first published root wins content; any live root can prove package ownership. */
@@ -876,6 +877,7 @@ export class SullaUseCaseFiles {
             await workerModelRouting.clearPendingPublication(runtimeSlug, existing.id, { editToken:pendingRegistration.editToken, revision:pendingRegistration.revision });
             this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'this published version was already indexed while its pending mapping was being checked');
           } catch (error) {
+            if (this.isInfrastructureUnavailable(error)) throw error;
             const message = this.errorMessage(error);
             failedPackages.push(key + ': ' + message);
             this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'pending registration recovery failed: ' + message);
@@ -914,6 +916,7 @@ export class SullaUseCaseFiles {
         reconciled = true;
         projectedThisScan.set(key, versionKey);
       } catch (error) {
+        if (this.isInfrastructureUnavailable(error)) throw error;
         const message = this.errorMessage(error);
         if (scheduleFailures && message !== STALE_PUBLICATION_MAPPING) this.schedulePackageRetry(new UseCasePackageIdentity(group.type, group.slug));
         if (message === STALE_PUBLICATION_MAPPING) unresolvedMappings.add('agents/' + group.slug);
@@ -977,6 +980,7 @@ export class SullaUseCaseFiles {
           if (type === 'workflows') workflowsActivated = true;
         }
       } catch (error) {
+        if (this.isInfrastructureUnavailable(error)) throw error;
         const message = this.errorMessage(error);
         failedPackages.push(key + ': ' + message);
         if (scheduleFailures) this.schedulePackageRetry(new UseCasePackageIdentity(type, slug));
@@ -1010,6 +1014,21 @@ export class SullaUseCaseFiles {
     return 'Use Case activation will retry for: ' + (details.length <= 3_900 ? details : details.slice(0, 3_885) + '… (truncated)');
   }
 
+  private isInfrastructureUnavailable(error:unknown):boolean {
+    if (!error || typeof error !== 'object') return false;
+    const candidate = error as { code?:unknown; cause?:unknown; message?:unknown };
+    const code = typeof candidate.code === 'string' ? candidate.code : '';
+    if (code.startsWith('08') || [
+      'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'ETIMEDOUT',
+      '53300', '57P01', '57P02', '57P03',
+    ].includes(code)) return true;
+    if (candidate.cause && candidate.cause !== error && this.isInfrastructureUnavailable(candidate.cause)) return true;
+    const message = typeof candidate.message === 'string' ? candidate.message : '';
+    return /^Files request .+ failed: /i.test(message)
+      || /Files request .+ failed \((?:401|5\d\d)\)/i.test(message)
+      || /connection (?:terminated|refused|closed)|database system is (?:starting|shutting down)/i.test(message);
+  }
+
   private async scanLocked():Promise<void> {
     const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
     if (!area) throw new Error('Files reported no owner home area for Use Cases');
@@ -1028,17 +1047,19 @@ export class SullaUseCaseFiles {
       const definitions = shouldProject
         ? await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)))
         : { active:new Set<string>(), activated:0, failedPackages:[], workflowsActivated:false };
-      const failures = [...runtime.failedPackages, ...definitions.failedPackages];
+      const packageFailures = [...runtime.failedPackages, ...definitions.failedPackages];
+      if (packageFailures.length) console.warn('[UseCases] startup reconciliation completed with per-package retries:', this.failureMessage(packageFailures));
       if (definitions.workflowsActivated) {
         try {
           await this.refreshWorkflowSchedules();
         } catch (error) {
-          failures.push('workflow schedules: ' + this.errorMessage(error));
+          if (this.isInfrastructureUnavailable(error)) throw error;
+          console.warn('[UseCases] workflow schedule refresh failed after startup projection:', this.errorMessage(error));
         }
       }
-      if (failures.length) throw new Error(this.failureMessage(failures));
 
-      // Completion is gated on a complete listing and a failure-free pending projection.
+      // Package retry entries own malformed or otherwise unprojectable rows. Reconciliation
+      // completes once its infrastructure and migration passes finish, not when every package works.
       this.lastSignature = signature;
       try {
         await this.migration.completePendingMigration(area.id, rows);
@@ -1060,22 +1081,20 @@ export class SullaUseCaseFiles {
 
     const activeRows = useCaseRows.filter(row => !row.deleted_at);
     const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(activeRows));
-    const failures = [...runtime.failedPackages, ...definitions.failedPackages];
     const active = new Set<string>([...runtime.active, ...definitions.active]);
     const revocation = await this.disableMissing(active);
     const activePackSlugs = new Set(await this.migrationRepository.listActiveMemoryPackSkills());
     for (const pack of await listPacks()) if (!activePackSlugs.has(String(pack.slug))) await uninstallPack(String(pack.slug));
     const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry');
     await skillsRegistry.invalidate();
-    failures.push(...revocation.failures);
     if (definitions.workflowsActivated || revocation.workflowWasRevoked) {
       try {
         await this.refreshWorkflowSchedules();
       } catch (error) {
-        failures.push('workflow schedules: ' + this.errorMessage(error));
+        if (this.isInfrastructureUnavailable(error)) throw error;
+        console.warn('[UseCases] workflow schedule refresh failed after startup projection:', this.errorMessage(error));
       }
     }
-    if (failures.length) throw new Error(this.failureMessage(failures));
 
     await this.useCaseFilesState.recordScanSuccess();
     this.lastSignature = signature;

@@ -30,6 +30,7 @@ export class UseCasePackageIdentity {
 interface PackageRetryEntry {
   operation: () => Promise<void>;
   retryCount: number;
+  lockRetryCount: number;
   timer?:NodeJS.Timeout;
   running?:Promise<void>;
   rerunRequested:boolean;
@@ -45,9 +46,11 @@ export interface UseCasePackageActivationRetrierDependencies {
 /** Retries only failed packages; an event for an in-flight package queues one fresh projection. */
 export class UseCasePackageActivationRetrier {
   private static readonly BASE_DELAY_MS = 2_000;
+  private static readonly LOCK_RETRY_DELAY_MS = 1_000;
   private static readonly MAX_DELAY_MS = 60_000;
   private static readonly MAX_RETRIES = 6;
   private readonly entries = new Map<string,PackageRetryEntry>();
+  private readonly exhausted = new Set<string>();
   private readonly random:() => number;
   private readonly schedule:(callback:() => void, delayMs:number) => NodeJS.Timeout;
   private readonly cancel:(timer:NodeJS.Timeout) => void;
@@ -61,20 +64,25 @@ export class UseCasePackageActivationRetrier {
   }
 
   activate(identity:UseCasePackageIdentity, operation:() => Promise<void>):Promise<void> {
+    // A fresh explicit Files event is the only signal that can reset a permanently failing package.
+    this.exhausted.delete(identity.key);
     const entry = this.entry(identity, operation);
     entry.operation = operation;
     if (entry.running) {
       this.cancelTimer(entry);
       entry.retryCount = 0;
+      entry.lockRetryCount = 0;
       entry.rerunRequested = true;
       return entry.running;
     }
     this.cancelTimer(entry);
     entry.retryCount = 0;
+    entry.lockRetryCount = 0;
     return this.run(identity, entry);
   }
 
   retryAfterFailure(identity:UseCasePackageIdentity, operation:() => Promise<void>):void {
+    if (this.exhausted.has(identity.key)) return;
     const entry = this.entry(identity, operation);
     entry.operation = operation;
     // A live run is already queued/in flight and will read the latest Files state.
@@ -85,12 +93,13 @@ export class UseCasePackageActivationRetrier {
   stop():void {
     for (const entry of this.entries.values()) this.cancelTimer(entry);
     this.entries.clear();
+    this.exhausted.clear();
   }
 
   private entry(identity:UseCasePackageIdentity, operation:() => Promise<void>):PackageRetryEntry {
     const existing = this.entries.get(identity.key);
     if (existing) return existing;
-    const created:PackageRetryEntry = { operation, retryCount:0, rerunRequested:false };
+    const created:PackageRetryEntry = { operation, retryCount:0, lockRetryCount:0, rerunRequested:false };
     this.entries.set(identity.key, created);
     return created;
   }
@@ -131,12 +140,15 @@ export class UseCasePackageActivationRetrier {
     if (!waitForLock && entry.retryCount >= UseCasePackageActivationRetrier.MAX_RETRIES) {
       this.log(`[UseCases] ${ identity.key } activation exhausted ${ UseCasePackageActivationRetrier.MAX_RETRIES } retries; stopping until another event or restart`);
       this.entries.delete(identity.key);
+      this.exhausted.add(identity.key);
       return;
     }
-    const base = Math.min(UseCasePackageActivationRetrier.MAX_DELAY_MS,
-      UseCasePackageActivationRetrier.BASE_DELAY_MS * 2 ** entry.retryCount);
+    const base = waitForLock
+      ? UseCasePackageActivationRetrier.LOCK_RETRY_DELAY_MS
+      : Math.min(UseCasePackageActivationRetrier.MAX_DELAY_MS,
+        UseCasePackageActivationRetrier.BASE_DELAY_MS * 2 ** entry.retryCount);
     const delay = Math.round(base * (0.75 + this.random() * 0.5));
-    const attempt = ++entry.retryCount;
+    const attempt = waitForLock ? ++entry.lockRetryCount : ++entry.retryCount;
     this.log(waitForLock
       ? `[UseCases] ${ identity.key } activation waiting for projection lock; retry ${ attempt } in ${ delay }ms`
       : `[UseCases] ${ identity.key } activation retry ${ attempt }/${ UseCasePackageActivationRetrier.MAX_RETRIES } in ${ delay }ms`);
