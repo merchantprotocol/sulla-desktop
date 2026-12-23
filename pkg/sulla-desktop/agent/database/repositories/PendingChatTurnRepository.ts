@@ -198,14 +198,12 @@ export class PendingChatTurnRepository {
     return rows.map(row => this.toRecord(row));
   }
 
-  /** True while another live runtime owns pending work that may expire later. */
+  /** Keep the startup watcher alive while a peer can still accept work. */
   async hasLiveOwned(runtimeId: string): Promise<boolean> {
     const rows = await this.withOperationTimeout(() => this.client.query<{ present: boolean }>(`
       SELECT EXISTS (
-        SELECT 1 FROM pending_chat_turns pending
-        JOIN pending_chat_runtime_leases lease ON lease.runtime_id = pending.claim_owner
-        WHERE pending.status IN ('pending', 'requeued')
-          AND pending.claim_owner IS DISTINCT FROM $1
+        SELECT 1 FROM pending_chat_runtime_leases lease
+        WHERE lease.runtime_id IS DISTINCT FROM $1
           AND lease.heartbeat_at > now() - interval '30 seconds'
       ) AS present
     `, [runtimeId]));
