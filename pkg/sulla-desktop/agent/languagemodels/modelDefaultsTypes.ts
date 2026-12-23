@@ -38,6 +38,8 @@ export interface DefaultAgentOption {
  whenToCall: string;
  /** The agent's own Model setting, so the card can show what it resolves to. */
  modelChoice: AgentModelChoice;
+ /** Whether the definition has a model choice of its own, rather than inheriting the Heartbeat default. */
+ hasModelChoice: boolean;
 }
 
 export interface ModelDefaultsState {
@@ -63,12 +65,10 @@ export function sameModelChoice(a: AgentModelChoice, b: AgentModelChoice): boole
 }
 
 export function sameModelDefault(a: ModelDefaultValue, b: ModelDefaultValue): boolean {
- const aIsHeartbeat = !('kind' in a);
- const bIsHeartbeat = !('kind' in b);
- if (aIsHeartbeat && bIsHeartbeat) {
+ if (!('kind' in a) && !('kind' in b)) {
   return a.agentId === b.agentId && sameModelChoice(a.modelChoice, b.modelChoice);
  }
- if (aIsHeartbeat || bIsHeartbeat) return false;
+ if (!('kind' in a) || !('kind' in b)) return false;
  if (a.kind === 'agent' && b.kind === 'agent') return a.agentId === b.agentId;
  if (a.kind === 'model' && b.kind === 'model') return sameModelChoice(a.choice, b.choice);
  return false;

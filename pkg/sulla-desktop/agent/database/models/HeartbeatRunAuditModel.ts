@@ -12,7 +12,7 @@ export interface HeartbeatRunProvenance {
   fellBack: boolean;
   fallbackReason?: string;
   modelChoice?: AgentModelChoice;
-  modelChoiceSource?: 'agent' | 'heartbeat_default';
+  modelChoiceSource: 'agent' | 'heartbeat_default';
   startedAt: string;
   /** Filled by BaseNode after its provider/model route has been resolved. */
   resolvedProvider?: string | null;

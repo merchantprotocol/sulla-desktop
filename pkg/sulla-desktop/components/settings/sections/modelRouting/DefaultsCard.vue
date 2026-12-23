@@ -6,17 +6,17 @@
 -->
 <script setup lang="ts">
 /**
- * Defaults: who answers a new chat when no agent is picked, and who runs the heartbeat. Each row is
- * Agent (an enabled agent, with its own Model setting) or Model (Sulla on a model choice: Standard (default),
- * a role, or a pinned model). The line under each row shows what it resolves to right now, from the
- * same routing state as the rest of the page. Approved mockup: Projects/sulla-desktop/mockups/model-routing.
+ * Defaults: who answers a new chat when no agent is picked, and who runs the heartbeat. New chats
+ * choose either an enabled agent or a model; Heartbeat always stores an agent plus its default model.
+ * The line under each row shows what it resolves to right now, from the same routing state as the rest
+ * of the page. Approved mockup: Projects/sulla-desktop/mockups/model-routing.
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 
 import RoutingIcon from './RoutingIcon.vue';
 import { CLASS_LABELS, defaultResolution, modelName, providerName, providerOrder, type DefaultResolution } from './routingLogic';
 import {
-  MODEL_DEFAULTS_IPC, sameModelDefaults, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaultsState,
+  MODEL_DEFAULTS_IPC, sameModelDefaults, type DefaultAgentOption, type HeartbeatDefaultChoice, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaultValue, type ModelDefaultsState,
 } from '@pkg/agent/languagemodels/modelDefaultsTypes';
 import { MODEL_CLASSES, type AgentModelChoice, type ModelClass, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -40,10 +40,10 @@ const openKey = ref<ModelDefaultKey | null>(null);
 let snapshot = '';
 let saving = 0;
 
-/** The side that isn't showing keeps its last value, so Agent → Model → Agent loses nothing. Only the active side is saved. */
+/** New chats remember the hidden mode value; Heartbeat always saves both its agent and default model. */
 const remembered = reactive<Record<ModelDefaultKey, { agentId: string; choice: AgentModelChoice }>>({
   chat:      { agentId: 'sulla', choice: { mode: 'list' } },
-  heartbeat: { agentId: 'sulla', choice: { mode: 'list' } },
+  heartbeat: { agentId: 'heartbeat', choice: { mode: 'list' } },
 });
 
 const agents = computed<DefaultAgentOption[]>(() => ds.value?.agents ?? []);
@@ -55,18 +55,43 @@ function pinProviders(key: ModelDefaultKey) {
 function clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)); }
 function initials(name: string) { return name.split(/\s+/).filter(Boolean).map(w => w[0]).join('').slice(0, 2).toUpperCase(); }
 function agentFor(id: string) { return agents.value.find(a => a.slug === id); }
-function current(key: ModelDefaultKey): ModelDefaultChoice { return ds.value!.defaults[key]; }
-function choiceOf(key: ModelDefaultKey): AgentModelChoice { const d = current(key); return d.kind === 'model' ? d.choice : remembered[key].choice; }
-function agentIdOf(key: ModelDefaultKey): string { const d = current(key); return d.kind === 'agent' ? d.agentId : remembered[key].agentId; }
+function current(key: ModelDefaultKey): ModelDefaultValue { return ds.value!.defaults[key]; }
+function currentKind(key: ModelDefaultKey): 'agent' | 'model' { return key === 'heartbeat' ? 'agent' : (current(key) as ModelDefaultChoice).kind; }
+function choiceOf(key: ModelDefaultKey): AgentModelChoice {
+  const d = current(key);
+  if (key === 'heartbeat') return (d as HeartbeatDefaultChoice).modelChoice;
+  const chat = d as ModelDefaultChoice;
+  return chat.kind === 'model' ? chat.choice : remembered[key].choice;
+}
+function agentIdOf(key: ModelDefaultKey): string {
+  const d = current(key);
+  if (key === 'heartbeat') return (d as HeartbeatDefaultChoice).agentId;
+  const chat = d as ModelDefaultChoice;
+  return chat.kind === 'agent' ? chat.agentId : remembered[key].agentId;
+}
 /** A saved agent that is now off or deleted: Sulla stands in (and the row says so). */
-function missingAgent(key: ModelDefaultKey): string | null { const d = current(key); return d.kind === 'agent' && !agentFor(d.agentId) ? d.agentId : null; }
-function shownAgent(key: ModelDefaultKey): DefaultAgentOption | undefined { return agentFor(agentIdOf(key)) ?? agentFor('sulla'); }
+function missingAgent(key: ModelDefaultKey): string | null {
+  const d = current(key);
+  if (key === 'heartbeat') return !agentFor((d as HeartbeatDefaultChoice).agentId) ? (d as HeartbeatDefaultChoice).agentId : null;
+  const chat = d as ModelDefaultChoice;
+  return chat.kind === 'agent' && !agentFor(chat.agentId) ? chat.agentId : null;
+}
+function shownAgent(key: ModelDefaultKey): DefaultAgentOption | undefined {
+  return agentFor(agentIdOf(key)) ?? agentFor(key === 'heartbeat' ? 'heartbeat' : 'sulla');
+}
 
 function remember(next: ModelDefaultsState) {
   for (const { key } of ROWS) {
     const d = next.defaults[key];
-    if (d.kind === 'agent') remembered[key].agentId = d.agentId;
-    else remembered[key].choice = clone(d.choice);
+    if (key === 'heartbeat') {
+      const heartbeat = d as HeartbeatDefaultChoice;
+      remembered[key].agentId = heartbeat.agentId;
+      remembered[key].choice = clone(heartbeat.modelChoice);
+    } else {
+      const chat = d as ModelDefaultChoice;
+      if (chat.kind === 'agent') remembered[key].agentId = chat.agentId;
+      else remembered[key].choice = clone(chat.choice);
+    }
   }
 }
 function adopt(next: ModelDefaultsState) { ds.value = next; snapshot = JSON.stringify(next); remember(next); }
@@ -74,7 +99,14 @@ function adopt(next: ModelDefaultsState) { ds.value = next; snapshot = JSON.stri
 async function load() {
   try {
     const next: ModelDefaultsState = await ipcRenderer.invoke(MODEL_DEFAULTS_IPC.get);
-    for (const { key } of ROWS) { const r = next.recommended[key]; if (r.kind === 'agent') remembered[key].agentId = r.agentId; }
+    for (const { key } of ROWS) {
+      const r = next.recommended[key];
+      if (key === 'heartbeat') {
+        const heartbeat = r as HeartbeatDefaultChoice;
+        remembered[key].agentId = heartbeat.agentId;
+        remembered[key].choice = clone(heartbeat.modelChoice);
+      } else if ((r as ModelDefaultChoice).kind === 'agent') remembered[key].agentId = (r as Extract<ModelDefaultChoice, { kind: 'agent' }>).agentId;
+    }
     adopt(next);
   } catch {
     ds.value = null; // An older backend without Defaults: the card stays hidden.
@@ -82,10 +114,18 @@ async function load() {
 }
 
 /** Changes show at once; the main process validates them, and a rejected save puts the last saved value back. */
-async function save(key: ModelDefaultKey, value: ModelDefaultChoice) {
+async function save(key: ModelDefaultKey, value: ModelDefaultValue) {
   if (!ds.value) return;
-  ds.value.defaults[key] = clone(value);
-  if (value.kind === 'agent') remembered[key].agentId = value.agentId; else remembered[key].choice = clone(value.choice);
+  if (key === 'heartbeat') {
+    ds.value.defaults.heartbeat = clone(value as HeartbeatDefaultChoice);
+    remembered[key].agentId = (value as HeartbeatDefaultChoice).agentId;
+    remembered[key].choice = clone((value as HeartbeatDefaultChoice).modelChoice);
+  } else {
+    const chat = value as ModelDefaultChoice;
+    ds.value.defaults.chat = clone(chat);
+    if (chat.kind === 'agent') remembered[key].agentId = chat.agentId;
+    else remembered[key].choice = clone(chat.choice);
+  }
   const ticket = ++saving;
   try {
     const next: ModelDefaultsState = await ipcRenderer.invoke(MODEL_DEFAULTS_IPC.set, { [key]: clone(value) });
@@ -98,14 +138,14 @@ async function save(key: ModelDefaultKey, value: ModelDefaultChoice) {
 }
 
 function setKind(key: ModelDefaultKey, kind: 'agent' | 'model') {
-  if (!ds.value || current(key).kind === kind) return;
+  if (!ds.value || key === 'heartbeat' || currentKind(key) === kind) return;
   closeMenu();
   void save(key, kind === 'agent' ? { kind, agentId: remembered[key].agentId } : { kind, choice: clone(remembered[key].choice) });
 }
 function onSegKey(e: KeyboardEvent, key: ModelDefaultKey) {
   if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
   e.preventDefault();
-  const kind = current(key).kind === 'agent' ? 'model' : 'agent';
+  const kind = currentKind(key) === 'agent' ? 'model' : 'agent';
   setKind(key, kind);
   void nextTick(() => root.value?.querySelector<HTMLElement>(`[data-def="${ key }"] [data-kind="${ kind }"]`)?.focus());
 }
@@ -126,7 +166,10 @@ function setChoice(key: ModelDefaultKey, raw: string) {
     if (!provider) return;
     choice = { mode: 'pin', provider, model: prev.mode === 'pin' && prev.provider === provider ? prev.model : firstModel(provider) };
   }
-  void save(key, { kind: 'model', choice });
+  if (key === 'heartbeat') {
+    const heartbeat = current(key) as HeartbeatDefaultChoice;
+    void save(key, { ...heartbeat, modelChoice: choice });
+  } else void save(key, { kind: 'model', choice });
 }
 function pinModels(provider: string, selected?: string) {
   const list = (props.state.providers.find(p => p.id === provider)?.models ?? []).map(m => ({ id: m.id, label: modelName(props.state, provider, m.id) }));
@@ -137,14 +180,25 @@ function firstModel(provider: string) { return pinModels(provider)[0]?.id ?? '';
 function setPin(key: ModelDefaultKey, field: 'provider' | 'model', value: string) {
   const choice = choiceOf(key);
   if (choice.mode !== 'pin') return;
-  void save(key, { kind: 'model', choice: field === 'provider' ? { mode: 'pin', provider: value, model: firstModel(value) } : { mode: 'pin', provider: choice.provider, model: value } });
+  const nextChoice = field === 'provider'
+    ? { mode: 'pin' as const, provider: value, model: firstModel(value) }
+    : { mode: 'pin' as const, provider: choice.provider, model: value };
+  if (key === 'heartbeat') {
+    const heartbeat = current(key) as HeartbeatDefaultChoice;
+    void save(key, { ...heartbeat, modelChoice: nextChoice });
+  } else void save(key, { kind: 'model', choice: nextChoice });
 }
 
 function resolution(key: ModelDefaultKey): DefaultResolution {
   const d = current(key);
-  if (d.kind === 'model') return defaultResolution(props.state, 'Sulla', d.choice, false, props.now);
+  if (key === 'chat' && (d as ModelDefaultChoice).kind === 'model') {
+    return defaultResolution(props.state, 'Sulla', (d as Extract<ModelDefaultChoice, { kind: 'model' }>).choice, false, props.now);
+  }
   const a = shownAgent(key);
-  return defaultResolution(props.state, a?.name ?? 'Sulla', a?.modelChoice ?? { mode: 'list' }, true, props.now);
+  const modelChoice = key === 'heartbeat' && !a?.hasModelChoice
+    ? choiceOf(key)
+    : a?.modelChoice ?? { mode: 'list' as const };
+  return defaultResolution(props.state, a?.name ?? (key === 'heartbeat' ? 'Heartbeat' : 'Sulla'), modelChoice, true, props.now);
 }
 
 async function reset() {
@@ -163,7 +217,14 @@ async function reset() {
 }
 
 // ── Agent dropdown: a listbox, so each agent can show its one-line "when to call" ──
-const menuAgents = computed(() => ({ first: agents.value.filter(a => a.slug === 'sulla'), rest: agents.value.filter(a => a.slug !== 'sulla') }));
+const menuAgents = computed(() => {
+  const isHeartbeat = openKey.value === 'heartbeat';
+  const firstSlug = isHeartbeat ? 'heartbeat' : 'sulla';
+  return {
+    first: agents.value.filter(a => a.slug === firstSlug),
+    rest: agents.value.filter(a => a.slug !== firstSlug && (isHeartbeat || a.slug !== 'sulla')),
+  };
+});
 function trigger(key: ModelDefaultKey) { return root.value?.querySelector<HTMLElement>(`.mr-dd[data-def="${ key }"]`) ?? null; }
 function place() {
   const key = openKey.value; const btn = key ? trigger(key) : null;
@@ -201,7 +262,10 @@ function closeMenu(refocus = false) {
 function pick(slug: string) {
   const key = openKey.value; if (!key) return;
   closeMenu(true);
-  if (current(key).kind !== 'agent' || agentIdOf(key) !== slug || missingAgent(key)) void save(key, { kind: 'agent', agentId: slug });
+  if (key === 'heartbeat') {
+    const heartbeat = current(key) as HeartbeatDefaultChoice;
+    if (heartbeat.agentId !== slug || missingAgent(key)) void save(key, { ...heartbeat, agentId: slug });
+  } else if (currentKind(key) !== 'agent' || agentIdOf(key) !== slug || missingAgent(key)) void save(key, { kind: 'agent', agentId: slug });
 }
 function onMenuKey(e: KeyboardEvent) {
   const items = [...(pop.value?.querySelectorAll<HTMLElement>('.mr-ddi') ?? [])]; const i = items.indexOf(document.activeElement as HTMLElement);
@@ -256,9 +320,9 @@ onBeforeUnmount(() => closeMenu());
           aria-live="polite"
         >
           <template v-if="missingAgent(row.key)">
-            <span class="mr-wt">{{ missingAgent(row.key) }} is unavailable. Using Sulla.</span>
+            <span class="mr-wt">{{ missingAgent(row.key) }} is unavailable. Using {{ row.key === 'heartbeat' ? 'Heartbeat' : 'Sulla' }}.</span>
           </template>
-          <span v-if="current(row.key).kind === 'model'">{{ resolution(row.key).agent }} · </span>{{ resolution(row.key).uses }} ·
+          <span v-if="currentKind(row.key) === 'model'">{{ resolution(row.key).agent }} · </span>{{ resolution(row.key).uses }} ·
           <template v-if="resolution(row.key).model">
             <b>{{ resolution(row.key).model }}</b> ·
           </template>
@@ -268,6 +332,7 @@ onBeforeUnmount(() => closeMenu());
       <div class="c">
         <div class="mr-defctl">
           <div
+            v-if="row.key !== 'heartbeat'"
             class="seg mr-seg"
             role="radiogroup"
             :aria-label="`${ row.title }: answer with`"
@@ -278,9 +343,9 @@ onBeforeUnmount(() => closeMenu());
               type="button"
               role="radio"
               :data-kind="k"
-              :aria-checked="current(row.key).kind === k"
-              :tabindex="current(row.key).kind === k ? 0 : -1"
-              :class="{ on: current(row.key).kind === k }"
+              :aria-checked="currentKind(row.key) === k"
+              :tabindex="currentKind(row.key) === k ? 0 : -1"
+              :class="{ on: currentKind(row.key) === k }"
               @click="setKind(row.key, k)"
               @keydown="onSegKey($event, row.key)"
             >
@@ -288,13 +353,13 @@ onBeforeUnmount(() => closeMenu());
             </button>
           </div>
           <button
-            v-if="current(row.key).kind === 'agent'"
+            v-if="row.key === 'heartbeat' || currentKind(row.key) === 'agent'"
             type="button"
             class="mr-dd"
             :data-def="row.key"
             aria-haspopup="listbox"
             :aria-expanded="openKey === row.key"
-            :aria-label="`${ row.title }: agent, ${ shownAgent(row.key)?.name ?? 'Sulla' }`"
+            :aria-label="`${ row.title }: agent, ${ shownAgent(row.key)?.name ?? (row.key === 'heartbeat' ? 'Heartbeat' : 'Sulla') }`"
             @click="openMenu(row.key)"
             @keydown.down.prevent="openMenu(row.key)"
             @keydown.up.prevent="openMenu(row.key)"
@@ -303,14 +368,14 @@ onBeforeUnmount(() => closeMenu());
               class="mr-av"
               :class="{ me: shownAgent(row.key)?.slug === 'sulla' }"
               aria-hidden="true"
-            >{{ initials(shownAgent(row.key)?.name ?? 'Sulla') }}</span>
-            <span class="mr-dd-name">{{ shownAgent(row.key)?.name ?? 'Sulla' }}</span>
+            >{{ initials(shownAgent(row.key)?.name ?? (row.key === 'heartbeat' ? 'Heartbeat' : 'Sulla')) }}</span>
+            <span class="mr-dd-name">{{ shownAgent(row.key)?.name ?? (row.key === 'heartbeat' ? 'Heartbeat' : 'Sulla') }}</span>
             <RoutingIcon name="chev" />
           </button>
           <select
-            v-else
+            v-if="row.key === 'heartbeat' || currentKind(row.key) === 'model'"
             class="sel"
-            :aria-label="`${ row.title } model`"
+            :aria-label="`${ row.title } ${ row.key === 'heartbeat' ? 'default ' : '' }model`"
             :value="choiceValue(choiceOf(row.key))"
             @change="setChoice(row.key, ($event.target as HTMLSelectElement).value)"
           >
@@ -333,7 +398,7 @@ onBeforeUnmount(() => closeMenu());
           </select>
         </div>
         <div
-          v-if="current(row.key).kind === 'model' && choiceOf(row.key).mode === 'pin'"
+          v-if="(row.key === 'heartbeat' || currentKind(row.key) === 'model') && choiceOf(row.key).mode === 'pin'"
           class="mr-defctl"
         >
           <select
@@ -404,7 +469,7 @@ onBeforeUnmount(() => closeMenu());
           type="button"
           class="mr-ddi"
           role="option"
-          :aria-selected="current(openKey).kind === 'agent' && agentIdOf(openKey) === a.slug"
+          :aria-selected="agentIdOf(openKey) === a.slug"
           :title="a.whenToCall"
           @click="pick(a.slug)"
         >
