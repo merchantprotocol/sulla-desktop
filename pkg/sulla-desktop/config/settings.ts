@@ -11,12 +11,8 @@
 
 import os from 'os';
 
-import { heartbeatPrompt } from '../agent/prompts/heartbeat';
-
 import { PathManagementStrategy } from '@pkg/integrations/pathManager';
 import { RecursivePartial } from '@pkg/utils/typeUtils';
-
-// Import heartbeat prompt from TypeScript file
 
 export const CURRENT_SETTINGS_VERSION = 20 as const;
 
@@ -166,7 +162,6 @@ export const defaultSettings = {
     /** Heartbeat settings */
     heartbeatEnabled:          false,
     heartbeatDelayMinutes:     15,
-    heartbeatPrompt,
     /** Durable external waits run in shadow mode until comment suppression is enabled. */
     externalWaitMonitorEnabled:          true,
     externalWaitCommentSuppressionEnabled: false,
