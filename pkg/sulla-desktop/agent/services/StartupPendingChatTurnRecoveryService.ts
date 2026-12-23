@@ -1,0 +1,131 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import type { PendingChatTurnRecord, PendingChatTurnRepository } from '../database/repositories/PendingChatTurnRepository';
+
+export interface PendingChatTurnProofs {
+  answered: ReadonlySet<string>;
+  handedOff: ReadonlySet<string>;
+}
+
+export interface PendingChatTurnProofReader {
+  read(channelId: string, threadId: string): Promise<PendingChatTurnProofs>;
+}
+
+export interface ThreadStateReader {
+  load(threadId: string): Promise<{ metadata?: Record<string, unknown> } | null>;
+}
+
+/** Reads positive turn-end/handoff stamps written in the persisted thread state. */
+export class ThreadStatePendingChatTurnProofReader implements PendingChatTurnProofReader {
+  constructor(private readonly threadStates: ThreadStateReader) {}
+
+  async read(channelId: string, threadId: string): Promise<PendingChatTurnProofs> {
+    const state = await this.threadStates.load(threadId);
+    if (!state) return { answered: new Set(), handedOff: new Set() };
+    const ownerChannel = state.metadata?.wsChannel;
+    if (typeof ownerChannel === 'string' && ownerChannel !== channelId) return { answered: new Set(), handedOff: new Set() };
+    return {
+      answered: this.readIds(state.metadata?.answeredPendingUserTurnIds),
+      handedOff: this.readIds(state.metadata?.handedOffPendingUserTurnIds),
+    };
+  }
+
+  private readIds(value: unknown): ReadonlySet<string> {
+    if (!Array.isArray(value)) return new Set();
+    return new Set(value.filter((id): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)));
+  }
+}
+
+export interface StartupPendingChatTurnRecoveryOptions {
+  random?: () => number;
+  wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
+  onRetry?: (error: unknown, attempt: number, delayMs: number) => void;
+  maxAttempts?: number;
+}
+
+/** One startup-only sweep. Requeued rows stay durable and are later pulled by the renderer. */
+export class StartupPendingChatTurnRecoveryService {
+  private readonly controller = new AbortController();
+  private runPromise?: Promise<void>;
+  private readonly random: () => number;
+  private readonly wait: (milliseconds: number, signal: AbortSignal) => Promise<void>;
+  private readonly onRetry: (error: unknown, attempt: number, delayMs: number) => void;
+  private readonly maxAttempts: number;
+
+  constructor(
+    private readonly turns: Pick<PendingChatTurnRepository, 'findDeadOwned' | 'settleDeadOwned'>,
+    private readonly runtimeId: string,
+    private readonly proofs: PendingChatTurnProofReader,
+    options: StartupPendingChatTurnRecoveryOptions = {},
+  ) {
+    this.random = options.random ?? Math.random;
+    this.wait = options.wait ?? this.defaultWait.bind(this);
+    this.onRetry = options.onRetry ?? ((error, attempt, delayMs) => {
+      console.warn(`[StartupPendingChatTurnRecovery] retry ${ attempt } in ${ delayMs }ms:`, error);
+    });
+    this.maxAttempts = options.maxAttempts ?? 3;
+  }
+
+  /** Starts exactly one retrying boot sweep and never blocks live chat input. */
+  start(): Promise<void> {
+    this.runPromise ??= this.retryUntilAvailable();
+    return this.runPromise;
+  }
+
+  /** Exposed for deterministic integration tests; it does no in-session reclaim. */
+  async sweepOnce(): Promise<void> {
+    const rows = await this.turns.findDeadOwned(this.runtimeId);
+    for (const row of rows) {
+      if (this.controller.signal.aborted) return;
+      await this.settle(row);
+    }
+  }
+
+  stop(): void {
+    this.controller.abort();
+  }
+
+  private async settle(row: PendingChatTurnRecord): Promise<void> {
+    const proof = await this.proofs.read(row.channelId, row.threadId);
+    let result: 'requeued' | 'completed' | 'handed_off' | 'failed';
+    if (proof.answered.has(row.sendId)) result = 'completed';
+    else if (proof.handedOff.has(row.sendId)) result = 'handed_off';
+    else if (row.resumeAttempts >= this.maxAttempts) result = 'failed';
+    else result = 'requeued';
+    await this.turns.settleDeadOwned(row, this.runtimeId, result);
+  }
+
+  private async retryUntilAvailable(): Promise<void> {
+    let attempt = 0;
+    while (!this.controller.signal.aborted) {
+      try {
+        await this.sweepOnce();
+        return;
+      } catch (error) {
+        if (this.controller.signal.aborted) return;
+        attempt++;
+        const ceiling = Math.min(30_000, 500 * 2 ** Math.min(attempt - 1, 6));
+        const delayMs = Math.max(1, Math.round(ceiling * (0.5 + this.random())));
+        this.onRetry(error, attempt, delayMs);
+        await this.wait(delayMs, this.controller.signal);
+      }
+    }
+  }
+
+  private defaultWait(milliseconds: number, signal: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      if (signal.aborted) { resolve(); return }
+      const timer = setTimeout(done, milliseconds);
+      const onAbort = (): void => done();
+      function done(): void {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+}

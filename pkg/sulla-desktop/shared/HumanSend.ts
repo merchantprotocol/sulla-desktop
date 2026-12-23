@@ -20,6 +20,8 @@ export interface HumanSendDispatch {
 export interface HumanSendReceipt extends HumanSendDispatch {
   threadId: string;
   status: 'accepted' | 'cancelled' | 'rejected';
+  /** False means the live send is accepted but the durable receipt write failed open. */
+  durable?: boolean;
   /**
    * Accepted steers only: true when the live provider turn took it at once,
    * false when it waits for the agent's next step (e.g. a CLI without live input).
