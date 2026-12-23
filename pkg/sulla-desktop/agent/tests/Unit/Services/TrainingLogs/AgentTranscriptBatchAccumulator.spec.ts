@@ -7,7 +7,7 @@ import { AgentTranscriptBatchAccumulator, type AgentTranscriptBatchEntry } from 
 
 function entry(bytes = 1): AgentTranscriptBatchEntry {
   return {
-    line: { line: '{}\n', bytes, sourceOffset: 0, message: {} as never },
+    line: { sha: 'synthetic-sha', line: '{}\n', bytes },
     afterPersisted: vi.fn(),
   };
 }

@@ -115,6 +115,9 @@ class TranscriptProcess implements AgentTranscriptRuntimePort {
   // AgentTranscriptRuntimePort
   accept = (threadId: string, sealed: Parameters<AgentTranscriptRuntimePort['accept']>[1]) => this.writer.accept(threadId, sealed);
   flushThread = (threadId: string, timeoutMs?: number) => this.writer.flushThreadDurably(threadId, timeoutMs);
+  flushAll = (timeoutMs?: number) => this.writer.flushAllDurably(timeoutMs);
+  flushThreadForRead = (threadId: string) => this.writer.flushThreadForRead(threadId);
+  flushAllForRead = () => this.writer.flushAllForRead();
   forgetPromptState = (threadId: string) => this.writer.forgetPromptState(threadId);
   backfill = async() => ({}) as never;
 }
