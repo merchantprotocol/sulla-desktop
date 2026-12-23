@@ -49,7 +49,7 @@ vi.mock('../../../languagemodels', () => ({
   getServiceByProvider: async(provider: string, model: string, effort?: string) => serviceFor({ provider, model, effort }),
   getPrimaryService: async() => serviceFor({ provider: 'claude-code', model: 'claude-current' }),
   getSubconsciousService: async() => serviceFor({ provider: 'claude-code', model: 'claude-current' }),
-  modelRouteService: {
+  modelDispatchService: {
     resolve: async(target: 'agents' | 'subconscious', choice: any) => {
       const { modelRouter } = await import('../../../languagemodels/modelRouter');
       const candidates = await modelRouter.resolve(target, choice);

@@ -7,7 +7,7 @@ const f = vi.hoisted(() => ({ resolve: vi.fn(async() => ({
 })) }));
 
 vi.mock('../../../languagemodels', () => ({
-  modelRouteService: { resolve: f.resolve },
+  modelDispatchService: { resolve: f.resolve },
   getPrimaryService: vi.fn(),
   getSubconsciousService: vi.fn(),
 }));
