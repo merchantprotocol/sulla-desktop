@@ -634,8 +634,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const runAbort = state.metadata?.options?.abort as any;
     const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
     const timer = new ProviderResolutionStepTimer(String(state.metadata.threadId || 'unknown'));
-    if (workerRoute) return this.resolveWorkerRouteProvider(state, workerRoute, runSignal, timer);
-    const resolution = this.shouldWaitForProviderResolution(state) ? this.waitTurnProviderResolution : this.loopProviderResolution;
+    if (workerRoute) return this.resolveWorkerRouteProviderWithWait(state, workerRoute, runSignal, timer);
+    // Every turn (chat, sub-agent, worker, heartbeat, resume, inbox) gets the same wait.
+    const resolution = this.waitTurnProviderResolution;
     const resolveAttempt = (signal = runSignal) => {
       timer.reset();
       return postgresClient.withStatementTimeout(PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS, () => resolution.run(async({ stage: runStage, signal: attemptSignal, timer: attemptTimer }) => {
@@ -671,8 +672,30 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       turnProviderMemo.clear(state);
       turnAgentDefinitionMemo.clear(state);
       if (runSignal?.aborted || this.isAbortFailure(error)) throw error;
-      if (!this.providerResolutionFailures.isTransient(error) || !this.shouldWaitForProviderResolution(state)) throw error;
+      if (!this.providerResolutionFailures.isTransient(error)) throw error;
       return this.waitForProviderResolution(state, resolveAttempt, runSignal, timer, error);
+    }
+  }
+
+  /** Worker routes keep their own per-phase retry policy, then share the turn wait on transient failure. */
+  private async resolveWorkerRouteProviderWithWait(
+    state: BaseThreadState,
+    workerRoute: any,
+    runSignal: AbortSignal | undefined,
+    timer: ProviderResolutionStepTimer,
+  ): Promise<BaseLanguageModel> {
+    try {
+      return await this.resolveWorkerRouteProvider(state, workerRoute, runSignal, timer);
+    } catch (error) {
+      if (runSignal?.aborted || this.isAbortFailure(error)) throw error;
+      if (!this.providerResolutionFailures.isTransient(error)) throw error;
+      return this.waitForProviderResolution(
+        state,
+        (signal = runSignal) => this.resolveWorkerRouteProvider(state, workerRoute, signal, timer),
+        runSignal,
+        timer,
+        error,
+      );
     }
   }
 
@@ -822,15 +845,6 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     return Boolean(error && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError');
   }
 
-  private shouldWaitForProviderResolution(state: BaseThreadState): boolean {
-    const meta = state.metadata as BaseThreadState['metadata'] & { delegatedJobId?: string; directApiTurn?: boolean; source?: string; inputSource?: string };
-    if (meta.isSubAgent === true || Boolean(meta.delegatedJobId) || meta.directApiTurn === true || meta.wsChannel === 'heartbeat') return false;
-    const latest = [...state.messages].reverse().find(message => message.role === 'user');
-    const metadata = (latest?.metadata ?? {}) as Record<string, unknown>;
-    const inputSource = typeof metadata.inputSource === 'string' ? metadata.inputSource : String(meta.inputSource ?? '');
-    const source = typeof metadata.source === 'string' ? metadata.source : String(meta.source ?? '');
-    return inputSource !== 'system' && !['agent_heartbeat', 'system_resume', 'sub_agent_completion', 'orchestrator_job_message', 'agent_inbox'].includes(source);
-  }
 
   private recordModelStatus(state: BaseThreadState, service: BaseLanguageModel): void {
     const meta = state.metadata as any;
