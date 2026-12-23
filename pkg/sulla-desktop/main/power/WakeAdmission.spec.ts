@@ -170,8 +170,8 @@ describe('WakeAdmission requested wake safety', () => {
     const warnings:string[] = [];
     const admission = new WakeAdmission({
       maxPhysicalLaunches: 1,
-      startupProtectionMs: 0,
-      wakeProtectionMs: 0,
+      startupProtectionMs: 1,
+      wakeProtectionMs: 1,
     }, { now: () => time.now }, time.timers, { warn: message => warnings.push(message) });
     const starts:string[] = [];
     void admission.admitStart({ kind: 'container' }, () => {
