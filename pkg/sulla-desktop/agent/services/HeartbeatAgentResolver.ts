@@ -29,6 +29,8 @@ export interface HeartbeatAgentResolverDependencies {
 interface LoadedRoute {
   agentId: string;
   agentConfig: LoadedAgentConfig;
+  /** The agent's own model pin, when its definition sets one. */
+  modelChoice?: AgentModelChoice;
 }
 
 /** Heartbeat-only routing policy. Chat continues to use resolveDefaultChoice. */
@@ -96,7 +98,7 @@ export class HeartbeatAgentResolver {
       return { reason: await this.unavailableReason(agentId, reasonPrefix) };
     }
 
-    return { route: { agentId: routable.graphAgentId, agentConfig } };
+    return { route: { agentId: routable.graphAgentId, agentConfig, ...(routable.modelChoice ? { modelChoice: routable.modelChoice } : {}) } };
   }
 
   private async unavailableReason(agentId: string, prefix: 'assigned_agent' | 'heartbeat_agent'): Promise<string> {
@@ -116,8 +118,10 @@ export class HeartbeatAgentResolver {
     startedAt: string,
     fellBack: boolean,
     fallbackReason?: string,
-    modelChoice?: AgentModelChoice,
+    explicitModelChoice?: AgentModelChoice,
   ): HeartbeatAgentResolution {
+    // An explicit Heartbeat model default wins; otherwise the routed agent's own pin applies.
+    const modelChoice = explicitModelChoice ?? route.modelChoice;
     const heartbeatRun: HeartbeatRunProvenance = {
       assignedAgentId,
       ranAsAgentId: route.agentId,
