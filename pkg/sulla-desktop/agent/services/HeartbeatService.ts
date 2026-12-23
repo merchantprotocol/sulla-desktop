@@ -126,6 +126,9 @@ export class HeartbeatService {
   private executionStartedMs = 0;
   private suspendStartedMs = 0;
   private auditRunSequence = 0;
+  private busySkipCount = 0;
+  private busySkipExecutionStartedMs = 0;
+  private busySkipFirstAtMs = 0;
 
   // ── Standing sleep-prevention (continuous, not per-cycle) ──
   // The per-execution caffeinate (startCaffeinate('heartbeat') in
@@ -390,12 +393,11 @@ export class HeartbeatService {
 
   private async triggerHeartbeat(): Promise<void> {
     if (this.isExecuting) {
-      const skippedAt = Date.now();
       const reason = 'Heartbeat already executing — skipped';
       console.log('[HeartbeatService] Already executing — skip');
       this.totalSkips++;
       this.recordEvent('heartbeat_already_running', reason);
-      await this.recordSkippedWakeAudit(skippedAt, reason);
+      await this.recordBusySkipAudit(reason);
       return;
     }
 
@@ -610,6 +612,30 @@ export class HeartbeatService {
   private createSkippedRunId(startedAtMs: number): string {
     this.auditRunSequence += 1;
     return `heartbeat_skip_${ startedAtMs }_${ this.auditRunSequence }`;
+  }
+
+  /**
+   * Busy skips during one in-flight run share a single audit row (upserted by
+   * run_id) carrying the skip count, so a long run leaves one "skipped" row
+   * instead of one per scheduler tick.
+   */
+  private async recordBusySkipAudit(reason: string): Promise<void> {
+    if (this.busySkipExecutionStartedMs !== this.executionStartedMs) {
+      this.busySkipExecutionStartedMs = this.executionStartedMs;
+      this.busySkipCount = 0;
+      this.busySkipFirstAtMs = Date.now();
+    }
+    this.busySkipCount += 1;
+    await this.recordRunAudit({
+      runId:       `heartbeat_skip_busy_${ this.executionStartedMs }`,
+      startedAt:   new Date(this.busySkipFirstAtMs),
+      completedAt: new Date(),
+      durationMs:  0,
+      eventType:   'skipped',
+      status:      'skipped',
+      statusNote:  `${ reason } (${ this.busySkipCount }x during run started ${ new Date(this.executionStartedMs).toISOString() })`,
+      ...this.paceAuditFields(this.paceDecision),
+    });
   }
 
   private async recordSkippedWakeAudit(startedAtMs: number, reason: string): Promise<void> {
