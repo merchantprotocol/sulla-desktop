@@ -150,7 +150,6 @@ export default class SettingsValidator {
         remoteTimeoutSeconds:      this.checkNumber(1, 300),
         heartbeatEnabled:          this.checkBoolean,
         heartbeatDelayMinutes:     this.checkNumber(1, 1440),
-        heartbeatPrompt:           this.checkString,
         heartbeatProvider:         this.checkString,
         externalWaitMonitorEnabled: this.checkBoolean,
         externalWaitCommentSuppressionEnabled: this.checkBoolean,

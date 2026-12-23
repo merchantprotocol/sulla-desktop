@@ -123,6 +123,7 @@ function makeMessage(overrides: Partial<ConversationMessageRecord> = {}): Conver
     updated_at:      '2026-12-18T12:00:00.000Z',
     deleted_at:      null,
     kind:            'user',
+    tags:            [],
     ...overrides,
   };
 }

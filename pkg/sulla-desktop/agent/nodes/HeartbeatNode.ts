@@ -65,6 +65,17 @@ export class HeartbeatNode extends BaseNode {
       return { state, decision: { type: 'end' } };
     }
 
+    if ((state.metadata as any).heartbeatRun?.deferred === true) {
+      console.info('[HeartbeatNode] Preflight deferred this wake; no alternate model will be selected.');
+      (state.metadata as any).agent = {
+        status: 'done',
+        status_note: 'Heartbeat wake deferred until its selected agent model is available.',
+      };
+      (state.metadata as any).stopReason = 'heartbeat_wake_deferred';
+      state.metadata.cycleComplete = true;
+      return { state, decision: { type: 'end' } };
+    }
+
     // ----------------------------------------------------------------
     // 1. BUILD SYSTEM PROMPT (section-based via SystemPromptBuilder)
     // ----------------------------------------------------------------
@@ -240,8 +251,11 @@ export class HeartbeatNode extends BaseNode {
       };
 
       const reply = await this.normalizedChat(state, systemPrompt, {
-        temperature:   0.2,
-        nodeRunPolicy: policy,
+        temperature:      0.2,
+        nodeRunPolicy:    policy,
+        // buildHeartbeatState resolves this from the selected agent's own tool
+        // allowlist (or the chat slim default), minus unwatched interactive tools.
+        allowedToolNames: (state.metadata as any).allowedToolNames,
       });
 
       if (!reply) return null;

@@ -24,6 +24,7 @@ import { postgresClient } from '../PostgresClient';
 import { ConversationMessageTimestampGuard } from './ConversationMessageTimestampGuard';
 import { StoredThreadSettings } from './StoredThreadSettings';
 import type { ProducerIdentity } from '../../types/ProducerIdentity';
+import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 
 // Keep aligned with MessageWindow.MAX_PAYLOAD_UNITS; the DB bounds bytes before sending a first page.
 const MESSAGE_PAGE_MAX_PAYLOAD_UNITS = 2_000_000;
@@ -441,6 +442,39 @@ interface UpsertedMessageRow {
   created_at?: Date | string | null;
 }
 
+/** Resolves persisted and run-provenance tags before direct message writes. */
+class ConversationMessageTagResolver {
+  constructor(
+    private readonly db: Queryable,
+    private readonly lineage: HeartbeatLineage = new HeartbeatLineage(),
+  ) {}
+
+  async forThread(headerId: string, state: ChatThreadState): Promise<string[]> {
+    const stored = await this.db.query(
+      'SELECT tags FROM conversation_history WHERE id = $1', [headerId],
+    ) as { rows: Array<{ tags: string[] | null }> };
+    const existing = [...new Set((stored.rows[0]?.tags ?? []).filter(tag => typeof tag === 'string' && tag.length > 0))];
+    const provenance = this.lineage.tagsForMetadata(state?.metadata);
+    const tags = [...new Set([...existing, ...provenance])];
+    const headerTagsChanged = tags.some(tag => !existing.includes(tag));
+    if (headerTagsChanged) {
+      await this.db.query(`
+        UPDATE conversation_history
+        SET tags = ARRAY(SELECT DISTINCT tag FROM unnest(COALESCE(tags, '{}'::text[]) || $2::text[]) AS tag)
+        WHERE id = $1
+      `, [headerId, provenance]);
+    }
+    if (headerTagsChanged && tags.length > 0) {
+      await this.db.query(`
+        UPDATE conversation_messages
+        SET tags = ARRAY(SELECT DISTINCT tag FROM unnest(tags || $2::text[]) AS tag)
+        WHERE conversation_id = $1 AND NOT (tags @> $2::text[])
+      `, [headerId, tags]);
+    }
+    return tags;
+  }
+}
+
 /**
  * Exact "became live in this conversation" counter for one delta write. Rows
  * already live here are updates; inserts (xmax = 0), revived rows and rows
@@ -595,13 +629,16 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   const title = typeof state?.thread?.title === 'string' ? state.thread.title : null;
   // Materialize the renderer payload before entering the per-thread critical
   // section; only database-dependent reconciliation and writes need the lock.
-  const inputRows = threadStateToRows(threadId, state).filter(row => !remote || row.kind !== 'streaming');
-  const inputIds = [...new Set(inputRows.map(row => row.id))];
-  const producerIds = [...new Set(inputRows.flatMap(row => row.producer_id ? [row.producer_id] : []))];
+  const untaggedRows = threadStateToRows(threadId, state).filter(row => !remote || row.kind !== 'streaming');
+  const inputIds = [...new Set(untaggedRows.map(row => row.id))];
+  const producerIds = [...new Set(untaggedRows.flatMap(row => row.producer_id ? [row.producer_id] : []))];
   await lockThread(db, threadId);
   const headerId = await resolveOrCreateHeader(db, threadId, title);
   // A tab row linked after the placeholder was written: fold the placeholder in.
   if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
+  // Tags depend on the resolved header, so they attach after header resolution (inside the lock).
+  const tags = await new ConversationMessageTagResolver(db).forThread(headerId, state);
+  const inputRows = untaggedRows.map(row => ({ ...row, tags }));
   const storedRows = inputRows.length > 0 ? await db.query(`
     SELECT id, position, producer_id, meta FROM conversation_messages
     WHERE conversation_id = $1 AND payload IS NOT NULL
@@ -667,10 +704,10 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
     await db.query(`
       INSERT INTO conversation_messages (
         id, conversation_id, producer_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-        model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+        model, status, kind, turn_id, position, meta, tags, payload, created_at, updated_at
       )
       SELECT r.id, $2, r.producer_id, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
-             r.model, r.status, r.kind, r.turn_id, r.position, r.meta, r.payload,
+             r.model, r.status, r.kind, r.turn_id, r.position, r.meta, $4::text[], r.payload,
              CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
              now()
       FROM jsonb_to_recordset($1::jsonb) AS r(
@@ -693,6 +730,7 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         meta            = CASE WHEN conversation_messages.meta ? 'supersededAttempts'
                                THEN EXCLUDED.meta || jsonb_build_object('supersededAttempts', conversation_messages.meta->'supersededAttempts')
                                ELSE EXCLUDED.meta END,
+        tags            = ARRAY(SELECT DISTINCT tag FROM unnest(conversation_messages.tags || EXCLUDED.tags) AS tag),
         created_at      = ${ guardedCreatedAtSql },
         payload         = ${ guardedPayloadSql },
         deleted_at      = NULL,
@@ -709,10 +747,11 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         AND (conversation_messages.payload IS DISTINCT FROM ${ guardedPayloadSql }
           OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
           OR (conversation_messages.position IS NULL AND EXCLUDED.position IS NOT NULL)
+          OR NOT (conversation_messages.tags @> EXCLUDED.tags)
           OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
           OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
           OR conversation_messages.deleted_at IS NOT NULL)
-    `, [JSON.stringify(producerRows), headerId, Boolean(remote)]);
+    `, [JSON.stringify(producerRows), headerId, Boolean(remote), tags]);
   }
 
   if (isPartialSnapshot(state)) {
@@ -720,16 +759,23 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
     // Null-key messages keep the id-based append path; producer rows above
     // intentionally upsert their stable identity even in a bounded snapshot.
     if (idRows.length > 0) {
+      if (tags.length > 0) {
+        await db.query(`
+          UPDATE conversation_messages
+          SET tags = ARRAY(SELECT DISTINCT tag FROM unnest(tags || $2::text[]) AS tag)
+          WHERE conversation_id = $1 AND id = ANY($3::text[]) AND NOT (tags @> $2::text[])
+        `, [headerId, tags, idRows.map(row => row.id)]);
+      }
       await db.query(`
         INSERT INTO conversation_messages (
           id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-          model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+          model, status, kind, turn_id, position, meta, tags, payload, created_at, updated_at
         )
         SELECT r.id, $2, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
                r.model, r.status, r.kind, r.turn_id,
                (SELECT COALESCE(MAX(m.position), -1) FROM conversation_messages m WHERE m.conversation_id = $2)
                  + ROW_NUMBER() OVER (ORDER BY r.position),
-               r.meta, r.payload,
+               r.meta, $3::text[], r.payload,
                CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
                now()
         FROM jsonb_to_recordset($1::jsonb) AS r(
@@ -739,16 +785,16 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         )
         WHERE NOT EXISTS (SELECT 1 FROM conversation_messages m WHERE m.id = r.id)
         ON CONFLICT (id) DO NOTHING
-      `, [JSON.stringify(idRows), headerId]);
+      `, [JSON.stringify(idRows), headerId, tags]);
     }
   } else if (idRows.length > 0) {
     await db.query(`
       INSERT INTO conversation_messages (
         id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-        model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+        model, status, kind, turn_id, position, meta, tags, payload, created_at, updated_at
       )
       SELECT r.id, $2, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
-             r.model, r.status, r.kind, r.turn_id, r.position, r.meta, r.payload,
+             r.model, r.status, r.kind, r.turn_id, r.position, r.meta, $4::text[], r.payload,
              CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
              now()
       FROM jsonb_to_recordset($1::jsonb) AS r(
@@ -770,6 +816,7 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         turn_id         = EXCLUDED.turn_id,
         position        = COALESCE(conversation_messages.position, EXCLUDED.position),
         meta            = EXCLUDED.meta,
+        tags            = ARRAY(SELECT DISTINCT tag FROM unnest(conversation_messages.tags || EXCLUDED.tags) AS tag),
         created_at      = ${ guardedCreatedAtSql },
         payload         = ${ guardedPayloadSql },
         deleted_at      = NULL,
@@ -777,11 +824,12 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
       WHERE conversation_messages.payload IS DISTINCT FROM ${ guardedPayloadSql }
          OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
          OR (conversation_messages.position IS NULL AND EXCLUDED.position IS NOT NULL)
+         OR NOT (conversation_messages.tags @> EXCLUDED.tags)
          OR conversation_messages.conversation_id IS DISTINCT FROM EXCLUDED.conversation_id
          OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
          OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
          OR conversation_messages.deleted_at IS NOT NULL
-    `, [JSON.stringify(idRows), headerId, Boolean(remote)]);
+    `, [JSON.stringify(idRows), headerId, Boolean(remote), tags]);
   }
 
   for (const [producerId, attempts] of producerReconciler.supersededAttempts) {
@@ -826,7 +874,11 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
 
 /** Owns transactional delta writes against one injected queryable. */
 export class ConversationThreadDeltaWriter {
-  constructor(private readonly db: Queryable) {}
+  private readonly tagResolver: ConversationMessageTagResolver;
+
+  constructor(private readonly db: Queryable) {
+    this.tagResolver = new ConversationMessageTagResolver(db);
+  }
 
   /** Persist explicit message changes without treating the renderer's loaded page as a complete snapshot. */
   async save(threadId: string, delta: ChatThreadDelta): Promise<string> {
@@ -837,9 +889,10 @@ export class ConversationThreadDeltaWriter {
     const remote = state.thread.remote;
     const title = typeof state.thread.title === 'string' ? state.thread.title : null;
     const deltaState = { ...state, thread: { ...state.thread, messages: [...delta.messages] } };
-    const inputRows = threadStateToRows(threadId, deltaState).filter(row => !remote || row.kind !== 'streaming');
-    const ids = inputRows.map(row => row.id);
-    const producerIds = [...new Set(inputRows.flatMap(row => row.producer_id ? [row.producer_id] : []))];
+    const untaggedRows = threadStateToRows(threadId, deltaState)
+      .filter(row => !remote || row.kind !== 'streaming');
+    const ids = untaggedRows.map(row => row.id);
+    const producerIds = [...new Set(untaggedRows.flatMap(row => row.producer_id ? [row.producer_id] : []))];
     const removalIds = new Set<string>();
     for (const rawId of delta.removedMessageIds ?? []) {
       if (typeof rawId === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(rawId)) {
@@ -857,6 +910,9 @@ export class ConversationThreadDeltaWriter {
     await lockThread(db, threadId);
     const headerId = await resolveOrCreateHeader(db, threadId, title);
     if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
+    // Tags depend on the resolved header, so they attach after header resolution (inside the lock).
+    const tags = await this.tagResolver.forThread(headerId, state);
+    const inputRows = untaggedRows.map(row => ({ ...row, tags }));
     const storedRows = lookupIds.length > 0 || producerIds.length > 0 ? await db.query(`
       SELECT id, position, producer_id, meta, deleted_at FROM conversation_messages
       WHERE conversation_id = $1 AND payload IS NOT NULL
@@ -917,10 +973,10 @@ export class ConversationThreadDeltaWriter {
       const upserted = await db.query(`
         INSERT INTO conversation_messages (
           id, conversation_id, producer_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-          model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+          model, status, kind, turn_id, position, meta, tags, payload, created_at, updated_at
         )
         SELECT r.id, $2, r.producer_id, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
-               r.model, r.status, r.kind, r.turn_id, r.position, r.meta, r.payload,
+               r.model, r.status, r.kind, r.turn_id, r.position, r.meta, $4::text[], r.payload,
                CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
                now()
         FROM jsonb_to_recordset($1::jsonb) AS r(
@@ -943,6 +999,7 @@ export class ConversationThreadDeltaWriter {
           meta            = CASE WHEN conversation_messages.meta ? 'supersededAttempts'
                                  THEN EXCLUDED.meta || jsonb_build_object('supersededAttempts', conversation_messages.meta->'supersededAttempts')
                                  ELSE EXCLUDED.meta END,
+          tags            = ARRAY(SELECT DISTINCT tag FROM unnest(conversation_messages.tags || EXCLUDED.tags) AS tag),
           created_at      = ${ guardedCreatedAtSql },
           payload         = ${ guardedPayloadSql },
           deleted_at      = NULL,
@@ -959,11 +1016,12 @@ export class ConversationThreadDeltaWriter {
           AND (conversation_messages.payload IS DISTINCT FROM ${ guardedPayloadSql }
             OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
             OR (conversation_messages.position IS NULL AND EXCLUDED.position IS NOT NULL)
+            OR NOT (conversation_messages.tags @> EXCLUDED.tags)
             OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
             OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
             OR conversation_messages.deleted_at IS NOT NULL)
         RETURNING id, (xmax = 0) AS inserted, created_at
-      `, [JSON.stringify(producerRows), headerId, Boolean(remote)]) as { rows: UpsertedMessageRow[] };
+      `, [JSON.stringify(producerRows), headerId, Boolean(remote), tags]) as { rows: UpsertedMessageRow[] };
       liveness.record(upserted?.rows);
     }
 
@@ -971,10 +1029,10 @@ export class ConversationThreadDeltaWriter {
       const upserted = await db.query(`
         INSERT INTO conversation_messages (
           id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-          model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+          model, status, kind, turn_id, position, meta, tags, payload, created_at, updated_at
         )
         SELECT r.id, $2, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
-               r.model, r.status, r.kind, r.turn_id, r.position, r.meta, r.payload,
+               r.model, r.status, r.kind, r.turn_id, r.position, r.meta, $4::text[], r.payload,
                CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
                now()
         FROM jsonb_to_recordset($1::jsonb) AS r(
@@ -996,6 +1054,7 @@ export class ConversationThreadDeltaWriter {
           turn_id         = EXCLUDED.turn_id,
           position        = COALESCE(conversation_messages.position, EXCLUDED.position),
           meta            = EXCLUDED.meta,
+          tags            = ARRAY(SELECT DISTINCT tag FROM unnest(conversation_messages.tags || EXCLUDED.tags) AS tag),
           created_at      = ${ guardedCreatedAtSql },
           payload         = ${ guardedPayloadSql },
           deleted_at      = NULL,
@@ -1003,12 +1062,13 @@ export class ConversationThreadDeltaWriter {
         WHERE conversation_messages.payload IS DISTINCT FROM ${ guardedPayloadSql }
            OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
            OR (conversation_messages.position IS NULL AND EXCLUDED.position IS NOT NULL)
+           OR NOT (conversation_messages.tags @> EXCLUDED.tags)
            OR conversation_messages.conversation_id IS DISTINCT FROM EXCLUDED.conversation_id
            OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
            OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
            OR conversation_messages.deleted_at IS NOT NULL
         RETURNING id, (xmax = 0) AS inserted, created_at
-      `, [JSON.stringify(idRows), headerId, Boolean(remote)]) as { rows: UpsertedMessageRow[] };
+      `, [JSON.stringify(idRows), headerId, Boolean(remote), tags]) as { rows: UpsertedMessageRow[] };
       liveness.record(upserted?.rows);
     }
 
@@ -1089,8 +1149,10 @@ export async function appendThreadMessagesWith(
     incomingStatus:  '$11::text',
   });
   const clampCreatedAtEarlierSql = timestampGuard.shouldClampCreatedAtEarlierSql(appendGuardRefs);
+  const tagResolver = new ConversationMessageTagResolver(db);
 
   for (const header of headers) {
+    const tags = await tagResolver.forThread(header.id, { thread: { id: header.localThreadId, messages: [] } });
     const rows = threadStateToRows(header.localThreadId, { thread: { id: header.localThreadId, messages: [...messages] } });
     let changed = false;
     for (const row of rows) {
@@ -1145,6 +1207,7 @@ export async function appendThreadMessagesWith(
             role = $4, content = $5, tool_calls = $6::jsonb, tool_call_id = $7,
             tool_name = $8, tool_result = $9::jsonb, model = $10, status = ${ guardedStatusSql },
             kind = $12, turn_id = $13, meta = $14::jsonb,
+            tags = ARRAY(SELECT DISTINCT tag FROM unnest(conversation_messages.tags || $16::text[]) AS tag),
             created_at = ${ guardedCreatedAtSql },
             payload = ${ guardedPayloadSql },
             deleted_at = NULL, updated_at = now()
@@ -1154,12 +1217,13 @@ export async function appendThreadMessagesWith(
               OR tool_name IS DISTINCT FROM $8 OR tool_result IS DISTINCT FROM $9::jsonb
               OR model IS DISTINCT FROM $10 OR status IS DISTINCT FROM ${ guardedStatusSql } OR kind IS DISTINCT FROM $12
               OR turn_id IS DISTINCT FROM $13 OR meta IS DISTINCT FROM $14::jsonb
+              OR NOT (conversation_messages.tags @> $16::text[])
               OR payload IS DISTINCT FROM ${ guardedPayloadSql }
               OR ${ clampCreatedAtEarlierSql }
               OR deleted_at IS NOT NULL)
         `, [header.id, prior.id, row.producer_id, row.role, row.content, row.tool_calls === null ? null : JSON.stringify(row.tool_calls),
           row.tool_call_id, row.tool_name, row.tool_result === null ? null : JSON.stringify(row.tool_result), row.model,
-          row.status, row.kind, row.turn_id, JSON.stringify(row.meta), JSON.stringify(effectivePayload)]);
+          row.status, row.kind, row.turn_id, JSON.stringify(row.meta), JSON.stringify(effectivePayload), tags]);
         changed ||= (update.rowCount ?? 0) > 0;
         continue;
       }
@@ -1184,15 +1248,15 @@ export async function appendThreadMessagesWith(
       await db.query(`
         INSERT INTO conversation_messages (
           id, conversation_id, producer_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-          model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+          model, status, kind, turn_id, position, meta, tags, payload, created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9::jsonb, $10, $11, $12, $13, $14,
-          $15::jsonb, $16::jsonb, $17, now()
+          $15::jsonb, $16::text[], $17::jsonb, $18, now()
         )
       `, [row.id, header.id, row.producer_id, row.role, row.content,
         row.tool_calls === null ? null : JSON.stringify(row.tool_calls), row.tool_call_id, row.tool_name,
         row.tool_result === null ? null : JSON.stringify(row.tool_result), row.model, row.status, row.kind,
-        row.turn_id, position, JSON.stringify(row.meta), JSON.stringify(row.payload), createdAt]);
+        row.turn_id, position, JSON.stringify(row.meta), tags, JSON.stringify(row.payload), createdAt]);
       changed = true;
     }
 

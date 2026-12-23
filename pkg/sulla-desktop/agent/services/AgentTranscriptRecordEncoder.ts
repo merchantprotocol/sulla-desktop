@@ -34,6 +34,7 @@ interface AgentTranscriptRecordBody {
   agentId:   string | null;
   model:     string | null;
   provider:  string | null;
+  tags:      string[];
   error:     string | null;
   event:     unknown;
 }
@@ -78,7 +79,7 @@ export class AgentTranscriptRecordEncoder {
     this.runId = runId;
   }
 
-  encode(threadId: string, sealed: SealedTranscriptEvent): EncodedTranscriptEvent {
+  encode(threadId: string, sealed: SealedTranscriptEvent, tags: readonly string[] = []): EncodedTranscriptEvent {
     if (!sealed.event) return { lines: [], excluded: sealed.excluded };
 
     const media = this.sanitizer.omitMedia(sealed.event);
@@ -90,7 +91,8 @@ export class AgentTranscriptRecordEncoder {
 
     if (cleaned.type === 'graph_started') this.rememberAgent(threadId, cleaned.agentId);
     const { records } = this.deduplicator.encode(threadId, cleaned);
-    return { lines: records.map(record => this.serialize(threadId, record, errors)), excluded: sealed.excluded };
+    const rowTags = [...new Set(tags.filter(tag => typeof tag === 'string' && tag.length > 0))];
+    return { lines: records.map(record => this.serialize(threadId, record, errors, rowTags)), excluded: sealed.excluded };
   }
 
   /** Start the thread's next llm_call request from a full snapshot (after a dropped row or a delete). */
@@ -113,7 +115,7 @@ export class AgentTranscriptRecordEncoder {
     this.seal.restore(threadId, ids);
   }
 
-  private serialize(threadId: string, record: PromptDedupEvent, errors: string | null): AgentTranscriptSpoolLine {
+  private serialize(threadId: string, record: PromptDedupEvent, errors: string | null, tags: string[]): AgentTranscriptSpoolLine {
     const eventType = this.metadata(record.type);
     const enrichModel = eventType === 'llm_call' || eventType === 'cli_event' || eventType === 'prompt_snapshot';
     const body: AgentTranscriptRecordBody = {
@@ -129,6 +131,7 @@ export class AgentTranscriptRecordEncoder {
         ?? (eventType === 'cli_event' ? this.metadata(record.agent_id) : null),
       model:     enrichModel ? this.metadata(record.model) : null,
       provider:  enrichModel ? this.metadata(record.provider) : null,
+      tags,
       error:     errors,
       event:     record,
     };
@@ -194,6 +197,7 @@ export class AgentTranscriptSpoolLineDecoder {
       model:           rec.model ?? null,
       provider:        rec.provider ?? null,
       raw_event:       rec.event ?? null,
+      ...(Array.isArray(rec.tags) ? { tags: rec.tags.filter((tag): tag is string => typeof tag === 'string') } : {}),
       raw_event_error: rec.error ?? null,
     };
   }

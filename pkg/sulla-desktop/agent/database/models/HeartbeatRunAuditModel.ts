@@ -4,6 +4,22 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { postgresClient } from '../PostgresClient';
+import type { AgentModelChoice } from '../../languagemodels/modelRoutingTypes';
+
+export interface HeartbeatRunProvenance {
+  assignedAgentId: string | null;
+  ranAsAgentId: string;
+  fellBack: boolean;
+  fallbackReason?: string;
+  modelChoice?: AgentModelChoice;
+  modelChoiceSource: 'agent' | 'heartbeat_default';
+  startedAt: string;
+  /** Filled by BaseNode after its provider/model route has been resolved. */
+  resolvedProvider?: string | null;
+  resolvedModel?: string | null;
+  /** True when preflight deferred the wake to avoid silently using another model. */
+  deferred?: boolean;
+}
 
 export interface HeartbeatRunAuditInput {
   runId:                     string;
@@ -33,6 +49,7 @@ export interface HeartbeatRunAuditInput {
   workSize?:                 number | null;
   quotaDataState?:           'fresh' | 'stale' | 'missing' | null;
   quotaCapturedAt?:          string | Date | null;
+  heartbeatRun?:             HeartbeatRunProvenance | null;
 }
 
 /**
@@ -82,6 +99,7 @@ export class HeartbeatRunAuditModel {
         work_size                    INTEGER,
         quota_data_state             TEXT,
         quota_captured_at            TIMESTAMPTZ,
+        heartbeat_run                JSONB,
         created_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
@@ -97,6 +115,9 @@ export class HeartbeatRunAuditModel {
     await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS work_size INTEGER`);
     await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS quota_data_state TEXT`);
     await postgresClient.query(`ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS quota_captured_at TIMESTAMPTZ`);
+    // Existing installations already have this table; add the JSON audit column
+    // without a numbered SQL migration because the payload is additive metadata.
+    await postgresClient.query('ALTER TABLE heartbeat_run_audit ADD COLUMN IF NOT EXISTS heartbeat_run JSONB');
     await postgresClient.query(`
       CREATE INDEX IF NOT EXISTS idx_heartbeat_run_audit_started_at
         ON heartbeat_run_audit (started_at DESC)
@@ -125,7 +146,7 @@ export class HeartbeatRunAuditModel {
            selected_task_last_moved_at, actual_provider, quota_provider,
            pace_mode, pace_reason, quota_used_pct, fair_share_pct,
            projected_end_pct, next_interval_min, work_size,
-           quota_data_state, quota_captured_at
+           quota_data_state, quota_captured_at, heartbeat_run
          )
          VALUES (
            $1, $2, $3, $4, $5,
@@ -135,7 +156,7 @@ export class HeartbeatRunAuditModel {
            $16, $17, $18,
            $19, $20, $21, $22,
            $23, $24, $25,
-           $26, $27
+           $26, $27, $28
          )
          ON CONFLICT (run_id) DO UPDATE SET
            completed_at = EXCLUDED.completed_at,
@@ -163,6 +184,7 @@ export class HeartbeatRunAuditModel {
            work_size = COALESCE(EXCLUDED.work_size, heartbeat_run_audit.work_size),
            quota_data_state = COALESCE(EXCLUDED.quota_data_state, heartbeat_run_audit.quota_data_state),
            quota_captured_at = COALESCE(EXCLUDED.quota_captured_at, heartbeat_run_audit.quota_captured_at),
+           heartbeat_run = COALESCE(EXCLUDED.heartbeat_run, heartbeat_run_audit.heartbeat_run),
            updated_at = NOW()`,
         [
           input.runId,
@@ -192,6 +214,7 @@ export class HeartbeatRunAuditModel {
           input.workSize ?? null,
           input.quotaDataState ?? null,
           toAuditTimestamp(input.quotaCapturedAt),
+          input.heartbeatRun ?? null,
         ],
       );
     } catch (err) {

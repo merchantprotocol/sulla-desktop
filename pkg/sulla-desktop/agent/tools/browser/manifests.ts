@@ -307,7 +307,7 @@ export const browserToolManifests: ToolManifest[] = [
   },
   {
     name:        'search_conversations',
-    description: 'Search past chat conversations, browser visits, and workflow executions, and every tool call any agent made. action:"search" matches conversation titles/summaries AND message text AND tool calls (including sub-agent and worker jobs): each tool-call hit shows the tool name, its arguments as plain text, the result, worked/FAILED/"no result recorded", the time, and the conversation or worker job it came from. Search filters: tool, failedOnly, since, before, agent, jobId, conversationId, excludeConversationIds (the query may be empty when a filter is set). Also list recent activity, retrieve details, or read the full transcript of a past conversation. Use search_history for browsing URL history.',
+    description: 'Search past chat conversations, browser visits, and workflow executions, and every tool call any agent made. action:"search" matches conversation titles/summaries AND message text AND tool calls (including sub-agent and worker jobs): each tool-call hit shows the tool name, its arguments as plain text, the result, worked/FAILED/"no result recorded", the time, and the conversation or worker job it came from. Search filters: tool, failedOnly, since, before, agent, jobId, conversationId, tag, excludeConversationIds (the query may be empty when a filter is set). A tag filter returns only rows carrying the tag (e.g. "heartbeat") and also searches messages with an empty query. Also list recent activity, retrieve details, or read the full transcript of a past conversation. Use search_history for browsing URL history.',
     category:    'browser',
     schemaDef:   {
       action:   { type: 'enum', enum: ['search', 'recent', 'get', 'messages'], description: 'search: match query against conversation titles/summaries, message text and tool calls (returns ids + threadIds). recent: list recent conversations. get: retrieve one conversation\'s metadata by id or threadId. messages: read the compact message transcript of a past conversation by id or threadId.' },
@@ -323,6 +323,7 @@ export const browserToolManifests: ToolManifest[] = [
       agent:                  { type: 'string', optional: true, description: 'search: only this agent (agent slug, e.g. "sonnet-worker").' },
       jobId:                  { type: 'string', optional: true, description: 'search: only this agent job (e.g. "agent-job-123"), all its tasks.' },
       conversationId:         { type: 'string', optional: true, description: 'search: only this one conversation or thread id (related ids included).' },
+      tag:                    { type: 'string', optional: true, description: 'search: only return conversation, message and tool-call rows carrying this tag (e.g. "heartbeat"); combines with other filters and allows an empty query.' },
       excludeConversationIds: { type: 'array', optional: true, items: { type: 'string' }, description: 'search: drop these conversations AND every sub-agent/worker job they launched (pass your own conversation id so you never find your own searching).' },
     },
     operationTypes: ['read'],

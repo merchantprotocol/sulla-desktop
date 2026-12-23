@@ -48,6 +48,7 @@ import { AgentTranscriptWalletSeal } from './AgentTranscriptWalletSeal';
 import type { LegacyTranscriptImportCounts } from './LegacyTranscriptImporter';
 import { TrainingLogExportWriterFactory } from './trainingLogs/TrainingLogExportWriterFactory';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
+import { HeartbeatLineage } from './HeartbeatLineage';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
 import type { ProducerIdentity, ReplyAttemptSupersededEventPayload } from '../types/ProducerIdentity';
 
@@ -67,6 +68,8 @@ export interface ConversationMeta {
   completedAt?: string;
   status?:      string;
   error?:       string;
+  heartbeatRun?: unknown;
+  heartbeatLineage?: unknown;
 }
 
 export interface ConversationEvent {
@@ -211,6 +214,7 @@ export class TopicLog {
 class SullaLogger extends EventEmitter {
   private readonly chatStallTraceRecorder: ChatStallTraceRecorder;
   private readonly toolCallLogWriter: ToolCallLogWriter;
+  private readonly heartbeatLineage = new HeartbeatLineage();
   /** The one crypto-wallet seal; every sink gets the event it produced. */
   private readonly walletSeal: TranscriptEventSeal;
   // ── Activity throttle: track last DB update per conversationId ──
@@ -295,7 +299,7 @@ class SullaLogger extends EventEmitter {
       globalThis.console.error(`[SullaLogger] Could not seal a conversation event; it was not stored (${ err instanceof Error ? err.name : 'UnknownError' }, ${ conversationId })`);
       return false;
     }
-    const outcome = this.transcript?.accept(conversationId, sealed) ?? 'refused';
+    const outcome = this.transcript?.accept(conversationId, sealed, this.heartbeatLineage.activeTags(conversationId)) ?? 'refused';
     if (sealed.event) {
       try {
         this.trainingLogs?.write(conversationId, sealed.event as ConversationEvent);
@@ -329,6 +333,12 @@ class SullaLogger extends EventEmitter {
     if (SullaLogger.isSubconscious(meta.id)) return;
     try {
       this.emit('conversation', { kind: 'start', meta });
+      const lineageMetadata = {
+        threadId: meta.id,
+        heartbeatRun: meta.heartbeatRun,
+        heartbeatLineage: meta.heartbeatLineage,
+      };
+      this.heartbeatLineage.registerThread(meta.id, lineageMetadata);
 
       // Record to conversation history DB (fire-and-forget). There is no
       // per-conversation log file: the transcript lives in Postgres.
@@ -340,6 +350,7 @@ class SullaLogger extends EventEmitter {
         thread_id:  meta.id,
         channel_id: meta.channel,
         agent_id:   meta.agentId,
+        lineageMetadata,
         status:     'active',
       }).catch(err => globalThis.console.error('[SullaLogger] Failed to record conversation to history:', err));
     } catch (err) {
@@ -430,7 +441,7 @@ class SullaLogger extends EventEmitter {
     });
   }
 
-  logGraphStarted(conversationId: string, agentName: string, opts?: { agentId?: string; channel?: string; parentId?: string; graphOrigin?: GraphHistoryOrigin }): void {
+  logGraphStarted(conversationId: string, agentName: string, opts?: { agentId?: string; channel?: string; parentId?: string; graphOrigin?: GraphHistoryOrigin; heartbeatRun?: unknown; heartbeatLineage?: unknown }): void {
     this.start({
       id:        conversationId,
       type:      'graph',
@@ -438,6 +449,8 @@ class SullaLogger extends EventEmitter {
       agentId:   opts?.agentId,
       channel:   opts?.channel,
       parentId:  opts?.parentId,
+      heartbeatRun: opts?.heartbeatRun,
+      heartbeatLineage: opts?.heartbeatLineage,
       startedAt: new Date().toISOString(),
       status:    'running',
     }, opts?.graphOrigin);
@@ -466,6 +479,7 @@ class SullaLogger extends EventEmitter {
       status,
       ...data,
     });
+    this.heartbeatLineage.forgetThread(conversationId);
     this.lastActivityUpdate.delete(conversationId);
   }
 

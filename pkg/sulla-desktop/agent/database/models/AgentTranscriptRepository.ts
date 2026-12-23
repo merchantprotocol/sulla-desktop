@@ -5,6 +5,7 @@
 import type { PoolClient } from 'pg';
 
 import { postgresClient, type PostgresClient } from '../PostgresClient';
+import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 
 export interface AgentTranscriptCursor {
   thread_id: string;
@@ -32,6 +33,7 @@ export interface AgentTranscriptMessageInput {
   model: string | null;
   provider: string | null;
   raw_event: unknown;
+  tags?: string[];
   raw_event_error?: string | null;
 }
 
@@ -154,8 +156,11 @@ class AgentTranscriptRawEventSanitizer {
 
 export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort {
   private readonly rawEventSanitizer = new AgentTranscriptRawEventSanitizer();
+  private readonly heartbeatLineage: HeartbeatLineage;
 
-  constructor(private readonly database: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient) {}
+  constructor(private readonly database: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient) {
+    this.heartbeatLineage = new HeartbeatLineage(database);
+  }
 
   private async lockTranscriptWriter(client: PoolClient): Promise<void> {
     // Shared locks are compatible, so appends do not serialize with each other.
@@ -254,6 +259,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     jobTask?: AgentTranscriptJobTask | null;
     messages: AgentTranscriptMessageInput[];
   }): Promise<number> {
+    const lineageTags = input.messages.some(message => message.tags === undefined)
+      ? await this.heartbeatLineage.tagsForThread(input.threadId)
+      : [];
     return this.database.transaction(async(client: PoolClient) => {
       await this.lockTranscriptWriter(client);
       let inserted = 0;
@@ -266,7 +274,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
         `, [input.threadId, input.jobTask.job_id, input.jobTask.task_index, input.jobTask.agent_id]);
       }
       for (const message of input.messages) {
-        const rows = await this.insertMessage(client, message);
+        const rows = await this.insertMessage(client, message, lineageTags);
         inserted += rows.length;
         insertedBytes += rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       }
@@ -309,6 +317,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
    * the same thread keeps its file position.
    */
   async insertDirectBatch(input: AgentTranscriptDirectBatch): Promise<number> {
+    const lineageTags = input.messages.some(message => message.tags === undefined)
+      ? await this.heartbeatLineage.tagsForThread(input.threadId)
+      : [];
     return this.database.transaction(async(client: PoolClient) => {
       await this.lockTranscriptWriter(client);
       let inserted = 0;
@@ -321,7 +332,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
         `, [input.threadId, input.linkJobTask.job_id, input.linkJobTask.task_index, input.linkJobTask.agent_id]);
       }
       for (const message of input.messages) {
-        const rows = await this.insertMessage(client, message);
+        const rows = await this.insertMessage(client, message, lineageTags);
         inserted += rows.length;
         insertedBytes += rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       }
@@ -351,18 +362,20 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     return rows[0]?.wallet_call_ids ?? [];
   }
 
-  private async insertMessage(client: PoolClient, message: AgentTranscriptMessageInput): Promise<Array<{ id: string; storage_bytes: string }>> {
+  private async insertMessage(client: PoolClient, message: AgentTranscriptMessageInput, lineageTags: string[]): Promise<Array<{ id: string; storage_bytes: string }>> {
     const rawEvent = this.rawEventSanitizer.sanitize(message.raw_event);
     const rawEventErrors = [...new Set([message.raw_event_error, rawEvent.error].filter((value): value is string => Boolean(value)))];
+    const tags = [...new Set(message.tags ?? lineageTags)];
     const rows = await client.query<{ id: string; storage_bytes: string }>(`
       INSERT INTO agent_transcript_messages (
         thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
-        job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, storage_bytes
+        job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, tags, storage_bytes
       ) VALUES (
-        $1,$2,$3,$4,$5::timestamptz,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,
+        $1,$2,$3,$4,$5::timestamptz,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16::text[],
         GREATEST(1,
           COALESCE(pg_column_size($13::jsonb),0)
           + COALESCE(pg_column_size($14::text),0)
+          + COALESCE(pg_column_size($16::text[]),0)
           + COALESCE(pg_column_size($1::text),0)
           + COALESCE(pg_column_size($2::text),0)
           + COALESCE(pg_column_size($4::text),0)
@@ -375,7 +388,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
       message.thread_id, message.file_identity, message.source_offset, message.line_sha256, message.event_at,
       message.event_type, message.role, message.job_id, message.task_index,
       message.agent_id, message.model, message.provider, rawEvent.json, message.raw_line,
-      rawEventErrors.length > 0 ? rawEventErrors.join(',') : null,
+      rawEventErrors.length > 0 ? rawEventErrors.join(',') : null, tags,
     ]);
     return rows.rows;
   }

@@ -26,7 +26,6 @@ import path from 'node:path';
 
 import { resolveMemorySeedDir } from '@pkg/agent/utils/sullaPaths';
 
-import { heartbeatPrompt } from './heartbeat';
 import { ENVIRONMENT_STATIC_PREAMBLE } from './sections/environment';
 import { GOAL_OWNERSHIP_CONTENT } from './sections/goalOwnership';
 import { HEARTBEAT_GOAL_DEFAULT_CONTENT } from './sections/heartbeatGoal';
@@ -124,15 +123,6 @@ export const SYSTEM_PROMPT_SECTION_DEFAULTS: SystemPromptSectionDefault[] = [
     isGenerated:      false,
     enabledByDefault: false, // reference doc — opt-in so it doesn't bloat every prompt
     resolveContent:   () => readBundledDoc('skills', 'sulla-spawn-and-manage-agents.md'),
-  },
-  {
-    id:               'heartbeat',
-    title:            'Heartbeat',
-    priority:         110,
-    cacheStability:   'stable',
-    isGenerated:      false,
-    enabledByDefault: true,
-    resolveContent:   () => heartbeatPrompt,
   },
   {
     id:               'heartbeat_goal',

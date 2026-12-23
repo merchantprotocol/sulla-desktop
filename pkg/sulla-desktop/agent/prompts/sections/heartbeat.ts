@@ -4,25 +4,23 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * Heartbeat Section — Autonomous execution directive for the heartbeat agent.
- * Priority: 110
- * Modes: full
+ * Heartbeat Base Rules — non-removable system safety and authority rules.
+ * Priority: 80 (before the assigned agent prompt at 90)
+ * Modes: full, local
  *
  * Only included when ctx.isHeartbeat is true.
- * Migrated from prompts/heartbeat.ts.
  */
-import { heartbeatPrompt } from '../heartbeat';
+import { heartbeatBasePrompt } from '../heartbeat';
 
 import type { PromptBuildContext, PromptSection } from '../SystemPromptBuilder';
 
 export function buildHeartbeatSection(ctx: PromptBuildContext): PromptSection | null {
-  if (ctx.mode !== 'full') return null;
   if (!ctx.isHeartbeat) return null;
 
   return {
     id:             'heartbeat',
-    content:        heartbeatPrompt,
-    priority:       110,
+    content:        heartbeatBasePrompt,
+    priority:       80,
     // Static content gated on isHeartbeat, which never changes within a
     // session — safe to cache with the stable prefix.
     cacheStability: 'stable',
