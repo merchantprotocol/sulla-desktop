@@ -41,22 +41,61 @@ describe('ConversationThreadStore bounded-window persistence', () => {
   });
 });
 
+describe('ConversationThreadStore late heartbeat ordering', () => {
+  // Story: Jonathon reloads a chat and sees the heartbeat marker before the replies it triggered
+  // Asked: 2026-12-22 · Source: heartbeat-replies-standard/BUG.md H2
+  // Catches: a heartbeat persisted after its replies being appended at the tail instead of inserted by created_at
+  it('inserts a late heartbeat at the first later reply position and shifts the reply tail', async() => {
+    const calls: Array<{ text: string; params: any[] }> = [];
+    const db: Queryable = { query: async(text, params = []) => {
+      calls.push({ text, params });
+      if (text.includes("thread_state->'thread'->>'id' AS local_thread_id")) {
+        return { rows: [{ id: 'thread-a', local_thread_id: 'thread-a' }] };
+      }
+      if (text.includes('FROM conversation_history') && text.includes('LIMIT 1')) return { rows: [{ id: 'thread-a' }] };
+      if (text.includes('SELECT id, position FROM conversation_messages')) return { rows: [] };
+      if (text.includes('SELECT id, position, producer_id, meta')) return { rows: [] };
+      if (text.includes('SELECT COALESCE(') && text.includes('created_at >')) return { rows: [{ position: 3 }] };
+      return { rows: [], rowCount: 1 };
+    } };
+    const { appendThreadMessagesWith } = await import('./ConversationThreadStore');
+
+    await appendThreadMessagesWith(db, 'thread-a', [{
+      id: 'heartbeat:thread-a:100', kind: 'heartbeat', createdAt: 100,
+      intervalMinutes: 5, text: 'Continue.',
+    }] as any);
+
+    const shift = calls.find(call => call.text.includes('SET position = position + 1'));
+    const insert = calls.find(call => call.text.includes('INSERT INTO conversation_messages'));
+    expect(shift?.params).toEqual(['thread-a', 3]);
+    expect(insert?.params[13]).toBe(3);
+    expect(insert?.params[16]).toEqual(new Date(100));
+  });
+});
+
 describe('ConversationThreadStore older-page reads', () => {
   it('returns a bounded page before the anchor in ascending position order', async() => {
     // risk: data accuracy — scroll-up must show the exact immediately preceding transcript slice
     const seen: any[] = [];
     const db: Queryable = { query: async(text, params = []) => {
       seen.push({ text, params });
-      if (text.includes('SELECT position')) return { rows: [{ position: 5 }] };
-      if (text.includes('SELECT payload')) return { rows: [{ payload: { id: 'm4' } }, { payload: { id: 'm3' } }] };
+      if (text.includes('AND (m.id = $2 OR m.id = $3')) {
+        return { rows: [{ id: 'thread-a:m5', position: 5, seq: '5' }] };
+      }
+      if (text.includes('SELECT m.id, m.position') && text.includes('ORDER BY m.position DESC')) {
+        return { rows: [
+          { id: 'thread-a:m4', position: 4, seq: '4', payload: { id: 'm4' } },
+          { id: 'thread-a:m3', position: 3, seq: '3', payload: { id: 'm3' } },
+        ] };
+      }
       return { rows: [{ id: 'thread-a' }] };
     } };
     const { loadMessagesBeforeWith } = await import('./ConversationThreadStore');
     const rows = await loadMessagesBeforeWith(db, 'thread-a', 'm5', 2);
     expect(rows.map(row => row.id)).toEqual(['m3', 'm4']);
-    const page = seen.find(q => q.text.includes('SELECT payload'));
+    const page = seen.find(q => q.text.includes('ORDER BY m.position DESC'));
     expect(page?.params[1]).toBe(5);
-    expect(page?.params[2]).toBe(2);
+    expect(page?.params[3]).toBe(3); // requested two rows plus one has-more sentinel
   });
 });
 
