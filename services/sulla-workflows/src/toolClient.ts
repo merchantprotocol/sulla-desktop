@@ -7,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { fetch as undiciFetch } from 'undici';
 
+import { config } from './config.js';
+
 import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
 import { WorkflowVmExecTransport } from './WorkflowVmExecTransport.js';
 
@@ -43,12 +45,28 @@ export class WorkflowToolCallFailure extends Error {
 }
 
 export class WorkflowToolClient {
+  private readonly token: string;
+  private readonly managerUrl: string;
+  private readonly request: typeof fetch;
+  private readonly vmExecTransport: WorkflowVmExecTransport;
+
+  constructor(token: string, request?: typeof fetch, vmExecTransport?: WorkflowVmExecTransport);
+  constructor(token: string, managerUrl: string, request?: typeof fetch, vmExecTransport?: WorkflowVmExecTransport);
   constructor(
-    private readonly token: string,
-    private readonly managerUrl: string,
-    private readonly request: typeof fetch = undiciFetch as unknown as typeof fetch,
-    private readonly vmExecTransport: WorkflowVmExecTransport = new WorkflowVmExecTransport(),
-  ) {}
+    token: string,
+    managerUrlOrRequest: string | typeof fetch = config.managerUrl,
+    requestOrTransport?: typeof fetch | WorkflowVmExecTransport,
+    vmExecTransport = new WorkflowVmExecTransport(),
+  ) {
+    this.token = token;
+    this.managerUrl = typeof managerUrlOrRequest === 'string' ? managerUrlOrRequest : config.managerUrl;
+    this.request = typeof managerUrlOrRequest === 'function'
+      ? managerUrlOrRequest
+      : typeof requestOrTransport === 'function'
+        ? requestOrTransport
+        : undiciFetch as unknown as typeof fetch;
+    this.vmExecTransport = requestOrTransport instanceof WorkflowVmExecTransport ? requestOrTransport : vmExecTransport;
+  }
 
   async call(tool: string, input: Record<string, unknown>, category?: string): Promise<any> {
     const slash = tool.indexOf('/');
