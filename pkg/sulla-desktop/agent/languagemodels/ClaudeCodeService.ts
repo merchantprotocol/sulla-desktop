@@ -14,6 +14,7 @@ import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
   requireContainerToolConfig,
+  type ProviderExecutionTransport,
   type ProviderFileRef,
   type ProviderTransportContext,
 } from './ProviderExecutionTransport';
@@ -273,7 +274,8 @@ export function resumeSessionUnusable(stderr: string): boolean {
 export class ClaudeCodeService extends BaseLanguageModel {
   private readonly toolPolicy: ClaudeToolPolicy;
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
-  private readonly spawnAdmission = new ModelCliStartAdmission();
+  private readonly spawnAdmission: ModelCliStartAdmission;
+  private readonly transportProvider: () => ProviderExecutionTransport;
   override managesOwnLoop(): boolean {
     return true;
   }
@@ -535,10 +537,16 @@ export class ClaudeCodeService extends BaseLanguageModel {
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
     private readonly transcriptLogger: CliTranscriptLogger = getSullaLogger(),
+    startDependencies: {
+      spawnAdmission?: ModelCliStartAdmission;
+      transportProvider?: () => ProviderExecutionTransport;
+    } = {},
   ) {
     super({ id: 'claude-code', model: 'claude-code', baseUrl: 'local-vm' });
     this.toolPolicy = toolPolicy;
     this.agentAwarenessPolicy = agentAwarenessPolicy;
+    this.spawnAdmission = startDependencies.spawnAdmission ?? new ModelCliStartAdmission();
+    this.transportProvider = startDependencies.transportProvider ?? getProviderExecutionTransport;
   }
 
   /** Non-streaming chat — buffers the whole response and returns it. */
@@ -698,7 +706,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
       const ext = mediaType.split('/')[1]?.split('+')[0] || 'png';
       const filename = `attachment-${ Date.now() }-${ crypto.randomBytes(4).toString('hex') }.${ ext }`;
       if (context) {
-        const ref = await getProviderExecutionTransport().files.write({
+        const ref = await this.transportProvider().files.write({
           context, purpose: 'attachment', suggestedName: filename, data: Buffer.from(data, 'base64'), mode: 0o600,
         });
         refs?.push(ref);
@@ -994,7 +1002,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
     markPhase('session');
     agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
-    const transport = getProviderExecutionTransport();
+    const transport = this.transportProvider();
     const mcpOnlyTools = this.toolPolicy.isMcpOnlyTools(options.state?.metadata);
     if (mcpOnlyTools && transport.runtime === 'guest') {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
@@ -2344,7 +2352,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         },
       },
     };
-    return await getProviderExecutionTransport().files.write({
+    return await this.transportProvider().files.write({
       context,
       purpose:       'mcp-config',
       suggestedName: `mcp-${ session.id }.json`,

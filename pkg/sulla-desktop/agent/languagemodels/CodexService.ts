@@ -13,6 +13,7 @@ import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
   requireContainerToolConfig,
+  type ProviderExecutionTransport,
   type ProviderFileRef,
   type ProviderTransportContext,
 } from './ProviderExecutionTransport';
@@ -161,7 +162,8 @@ const STEER_RESUME_NOTE = '[Steering message] The user sent the message below wh
  */
 export class CodexService extends BaseLanguageModel {
   private readonly toolEventEmitter = new CodexToolEventEmitter();
-  private readonly spawnAdmission = new ModelCliStartAdmission();
+  private readonly spawnAdmission: ModelCliStartAdmission;
+  private readonly transportProvider: () => ProviderExecutionTransport;
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
   private readonly usageAccounting = new CodexUsageAccounting(providerSessionStore);
   private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
@@ -410,9 +412,15 @@ export class CodexService extends BaseLanguageModel {
     private readonly modelResolver: CodexModelResolver = new CodexModelResolver(CODEX_SAFE_DEFAULT_MODEL, line => log.info(line)),
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
     private readonly transcriptLogger: CliTranscriptLogger = getSullaLogger(),
+    startDependencies: {
+      spawnAdmission?: ModelCliStartAdmission;
+      transportProvider?: () => ProviderExecutionTransport;
+    } = {},
   ) {
     super({ id: 'codex', model: 'codex', baseUrl: 'local-vm' });
     this.agentAwarenessPolicy = agentAwarenessPolicy;
+    this.spawnAdmission = startDependencies.spawnAdmission ?? new ModelCliStartAdmission();
+    this.transportProvider = startDependencies.transportProvider ?? getProviderExecutionTransport;
   }
 
   /** Non-streaming chat — buffers the whole response and returns it. */
@@ -536,7 +544,7 @@ export class CodexService extends BaseLanguageModel {
       const ext = mediaType.split('/')[1]?.split('+')[0] || 'png';
       const filename = `attachment-${ Date.now() }-${ crypto.randomBytes(4).toString('hex') }.${ ext }`;
       if (context) {
-        const ref = await getProviderExecutionTransport().files.write({
+        const ref = await this.transportProvider().files.write({
           context, purpose: 'attachment', suggestedName: filename, data: Buffer.from(data, 'base64'), mode: 0o600,
         });
         refs?.push(ref);
@@ -810,7 +818,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     mark('session');
     // Refuse a foreign turn before transport.context() touches the other pod's bridge/Codex home.
     agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
-    const transport = getProviderExecutionTransport();
+    const transport = this.transportProvider();
     const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
     if (mcpOnlyTools && transport.runtime === 'guest') {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');

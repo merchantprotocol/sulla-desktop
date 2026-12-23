@@ -12,6 +12,7 @@ import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
   requireContainerToolConfig,
+  type ProviderExecutionTransport,
   type ProviderName,
 } from './ProviderExecutionTransport';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
@@ -220,14 +221,21 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
  */
 export class CliAgentService extends BaseLanguageModel {
   private readonly sessions = new Map<string, string>();
-  private readonly spawnAdmission = new ModelCliStartAdmission();
+  private readonly spawnAdmission: ModelCliStartAdmission;
+  private readonly transportProvider: () => ProviderExecutionTransport;
   protected effort = '';
 
   constructor(
     protected readonly spec: CliAgentSpec,
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
+    startDependencies: {
+      spawnAdmission?: ModelCliStartAdmission;
+      transportProvider?: () => ProviderExecutionTransport;
+    } = {},
   ) {
     super({ id: spec.id, model: spec.autoModel, baseUrl: 'local-vm' });
+    this.spawnAdmission = startDependencies.spawnAdmission ?? new ModelCliStartAdmission();
+    this.transportProvider = startDependencies.transportProvider ?? getProviderExecutionTransport;
   }
 
   setEffort(effort?: string): void {
@@ -436,7 +444,7 @@ export class CliAgentService extends BaseLanguageModel {
       throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
     }
     const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
-    const transport = this.spec.containerProvider && this.spec.containerBinary ? getProviderExecutionTransport() : null;
+    const transport = this.spec.containerProvider && this.spec.containerBinary ? this.transportProvider() : null;
     const useContainerTransport = transport?.runtime === 'container';
     if (mcpOnlyTools && !useContainerTransport) {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
