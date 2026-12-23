@@ -76,7 +76,7 @@ export class ToolRegistry {
   /** Native tool definitions that bypass convertToolToLLM (e.g. Anthropic computer use). */
   private nativeToolDefs = new Map<string, Record<string, any>>();
   private categoriesList = [
-    'agents', 'applescript', 'birch', 'desktop', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'workspace', 'workflow',
+    'agents', 'applescript', 'birch', 'desktop', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'goals', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'workspace', 'workflow',
     // Integration catalog categories (AP backed)
     'communication', 'developer_tools', 'productivity', 'project_management', 'crm_sales', 'marketing', 'customer_support', 'social_media', 'finance', 'file_storage', 'ecommerce', 'analytics', 'automation', 'database', 'design', 'hr_recruiting', 'ai_ml',
   ];
@@ -101,6 +101,7 @@ export class ToolRegistry {
     files:              'Versioned shared files, history, restore, links, search, and sharing.',
     fs:                 'File system operations tools for creating, reading, writing, moving, copying, and deleting files/directories.',
     gdrive:             'Google Drive (read-only) — list folders, search, read Docs/Sheets/Slides as text, and download PDFs/images/videos to disk. Needs the Google Drive integration connected.',
+    goals:              'Shared Goals record — read the record and manage only the Heartbeat’s own goals. Human-goal writes and vetoes are not exposed as catalog tools.',
     github:             'GitHub repository management tools.',
     slack:              'Slack messaging and reaction tools.',
     workspace:          'Tools for managing workspace folders in the Sulla Desktop data directory.',

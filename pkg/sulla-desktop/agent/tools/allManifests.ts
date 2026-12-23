@@ -27,6 +27,7 @@ import { extensionsToolManifests } from './extensions/manifests';
 import { filesToolManifests } from './files/manifests';
 import { functionToolManifests } from './function/manifests';
 import { gdriveToolManifests } from './gdrive/manifests';
+import { goalsToolManifests } from './goals/manifests';
 import { githubToolManifests } from './github/manifests';
 import { integrationsToolManifests } from './integrations/manifests';
 import { ledgerToolManifests } from './ledger/manifests';
@@ -74,6 +75,7 @@ export const allToolManifests: ToolManifest[] = [
   ...functionToolManifests,
   ...filesToolManifests,
   ...gdriveToolManifests,
+  ...goalsToolManifests,
   ...githubToolManifests,
   ...integrationsToolManifests,
   ...mailToolManifests,

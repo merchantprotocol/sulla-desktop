@@ -37,7 +37,7 @@
       "relayable": true
     },
     "desktopLocal": {
-      "categories": ["applescript", "desktop", "fs", "function", "kubectl", "pg", "redis", "support", "workspace"],
+      "categories": ["applescript", "desktop", "fs", "function", "goals", "kubectl", "pg", "redis", "support", "workspace"],
       "placements": ["desktop"],
       "relayable": false
     }
@@ -106,6 +106,7 @@
   ],
   "sideEffects": {
     "read": [
+      "goals/goals_status",
       "budget/budget_status",
       "chat/read_heartbeat",
       "desktop/find",
@@ -125,6 +126,10 @@
       "redis/redis_ttl"
     ],
     "write": [
+      "goals/goals_mark_conflict_checked",
+      "goals/goals_reshape_heartbeat_goal",
+      "goals/goals_retire_heartbeat_goal",
+      "goals/goals_set_heartbeat_goal",
       "budget/budget_set_priority",
       "budget/budget_set_policy",
       "agents/close_agent_conversation",

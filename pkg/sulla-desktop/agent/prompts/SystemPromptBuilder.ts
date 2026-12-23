@@ -178,6 +178,7 @@ class SystemPromptBuilderImpl {
   // Stable sections can still read state outside ctx (DB agent prompts, tool catalog,
   // installed skills), so a cached section also expires after a short TTL.
   private static readonly STABLE_SECTION_TTL_MS = 60_000;
+  private static readonly FROZEN_HEARTBEAT_SECTION_IDS: ReadonlySet<string> = new Set(['heartbeat', 'heartbeat_goals']);
   private stableSectionCache = new Map<string, { key: string; section: PromptSection | null; at: number }>();
 
   /**
@@ -226,7 +227,7 @@ class SystemPromptBuilderImpl {
     const registrations = [...this.sections.entries()];
     const factoryResults = await Promise.all(registrations.map(async ([id, reg]) => {
       if (!reg.modes.has(ctx.mode)) return { id, reg, section: null, elapsed: 0, error: undefined as unknown };
-      const frozenHeartbeat = ctx.isHeartbeat && id === 'heartbeat';
+      const frozenHeartbeat = ctx.isHeartbeat && SystemPromptBuilderImpl.FROZEN_HEARTBEAT_SECTION_IDS.has(id);
       if ((ctx.isHeartbeat && id === 'agent_prompt') || (ctx.excludeSections.has(id) && !frozenHeartbeat) ||
           (id === 'channel_awareness' && !includeAgentAwareness)) {
         return { id, reg, section: null, elapsed: 0, error: undefined as unknown };
@@ -265,7 +266,9 @@ class SystemPromptBuilderImpl {
       // such as PLAYBOOK.md were concatenated into agent_prompt. Both paths
       // made stale install-local doctrine outrank the shipped contract.
       if (ctx.isHeartbeat && id === 'agent_prompt') continue;
-      const isFrozenHeartbeatSection = ctx.isHeartbeat && id === 'heartbeat';
+      // heartbeat_goals is the live shared-goals record; agent overrides, exclusions
+      // and DB rows must not remove or replace it for Heartbeat builds.
+      const isFrozenHeartbeatSection = ctx.isHeartbeat && SystemPromptBuilderImpl.FROZEN_HEARTBEAT_SECTION_IDS.has(id);
 
       // Skip if agent config excludes this section
       if (ctx.excludeSections.has(id) && !isFrozenHeartbeatSection) continue;
