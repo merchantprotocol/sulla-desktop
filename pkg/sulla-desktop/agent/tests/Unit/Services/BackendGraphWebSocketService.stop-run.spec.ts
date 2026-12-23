@@ -15,7 +15,7 @@ import type { SealedTranscriptEvent } from '../../../services/AgentTranscriptWal
 import type { LegacyTranscriptImportCounts } from '../../../services/LegacyTranscriptImporter';
 
 const stopLoggerRef = { current: null as any, useActualLogger: false };
-const conversationLoggerModule = require('../../../services/ConversationLogger') as {
+const conversationLoggerModule = require('../../../services/ConversationLogger.ts') as {
   getConversationLogger: () => ReturnType<typeof import('../../../services/ConversationLogger')['getConversationLogger']>;
 };
 const actualGetConversationLogger = conversationLoggerModule.getConversationLogger;
