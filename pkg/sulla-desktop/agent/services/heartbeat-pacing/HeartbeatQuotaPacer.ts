@@ -84,11 +84,67 @@ export class HeartbeatQuotaPacer {
       // human happens to refresh the CLI quota; steady at work size 1 instead.
       const holdUntil = this.futureIso(input.holdUntil, nowMs);
       if (holdUntil) return this.blocked(input, nowMs, decidedAt, 'hold', holdUntil, null, currentInterval, weekly?.usedPercent ?? null, dataState);
+
+      // Within the same weekly reset window, quota usage cannot go down. A
+      // stale sample is therefore still a safe lower bound after a hold ends.
+      // Do not carry it across a reset: the old window no longer says anything
+      // about usage in the new one.
+      const staleWeeklyReset = weekly?.resetsAt ? Date.parse(weekly.resetsAt) : Number.NaN;
+      const sameLiveWeeklyWindow = dataState === 'stale' && !!weekly && !!fiveHour &&
+        !!input.previousSnapshot && input.previousSnapshot.resetsAt === weekly.resetsAt && staleWeeklyReset > nowMs;
+      if (sameLiveWeeklyWindow && weekly && fiveHour) {
+        const staleWeeklyUsed = this.clamp(weekly.usedPercent, 0, 100);
+        const staleFiveHourUsed = this.clamp(fiveHour.usedPercent, 0, 100);
+        const staleWeeklyNote = `Stale weekly reading ${ this.percent(staleWeeklyUsed) }% (captured ${ weekly.capturedAt }); stale 5-hour reading ${ this.percent(staleFiveHourUsed) }% (captured ${ fiveHour.capturedAt })`;
+        const weeklyUsedAtLeastTarget = staleWeeklyUsed >= this.target(input.budgetPace) * 100;
+        const weeklyRunReserveAtGuard = staleWeeklyUsed + 2.4 >= 95;
+
+        if (staleWeeklyUsed >= 95 && staleWeeklyReset - nowMs > 24 * 60 * 60 * 1000) {
+          const pauseUntil = this.iso(staleWeeklyReset);
+          return this.makeDecision(input, nowMs, decidedAt, 'pause',
+            `${ staleWeeklyNote }; weekly quota is at least 95% with more than 24h to reset, so pause until ${ pauseUntil }.`,
+            currentInterval, 1, staleWeeklyUsed, null, null, 'stale', pauseUntil, null, weekly.capturedAt,
+            input.previousBurnEstimate, this.iso(staleWeeklyReset + 60_000), input.previousSnapshot);
+        }
+
+        const staleFiveHourReset = Date.parse(fiveHour.resetsAt!);
+        if (staleFiveHourUsed >= 90 && staleFiveHourReset > nowMs) {
+          const staleFiveHourHoldUntil = this.iso(staleFiveHourReset);
+          return this.makeDecision(input, nowMs, decidedAt, 'hold',
+            `${ staleWeeklyNote }; the stale 5-hour reading meets the 90% guard, so hold until its reset at ${ staleFiveHourHoldUntil }.`,
+            currentInterval, 1, staleWeeklyUsed, null, null, 'stale', null, staleFiveHourHoldUntil, weekly.capturedAt,
+            input.previousBurnEstimate, staleFiveHourHoldUntil, input.previousSnapshot);
+        }
+
+        if (weeklyUsedAtLeastTarget || weeklyRunReserveAtGuard) {
+          const nextReview = nowMs + 60 * 60 * 1000;
+          const reviewHoldUntil = this.iso(Number.isFinite(staleFiveHourReset) && staleFiveHourReset > nowMs
+            ? Math.min(staleFiveHourReset, nextReview)
+            : nextReview);
+          return this.makeDecision(input, nowMs, decidedAt, 'hold',
+            `${ staleWeeklyNote }; weekly usage is ${ this.percent(staleWeeklyUsed) }% versus the ${ this.percent(this.target(input.budgetPace) * 100) }% target` +
+            `${ weeklyRunReserveAtGuard ? ` and a 2.4-point run reserve reaches ${ this.percent(staleWeeklyUsed + 2.4) }%` : '' }; hold until the next review at ${ reviewHoldUntil }.`,
+            currentInterval, 1, staleWeeklyUsed, null, null, 'stale', null, reviewHoldUntil, weekly.capturedAt,
+            input.previousBurnEstimate, reviewHoldUntil, input.previousSnapshot);
+        }
+
+        const intervalMinutes = Math.max(baseInterval, currentInterval);
+        const estimatedWindows = [weekly, fiveHour].filter(window => window.source === 'estimated').map(window => window.id).join(', ');
+        const sourceNote = estimatedWindows ? ` Estimated quota source: ${ estimatedWindows }.` : '';
+        return this.makeDecision(input, nowMs, decidedAt, 'steady',
+          `${ staleWeeklyNote }; both stale readings are below the pause and hold guards; steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`,
+          intervalMinutes, 1, staleWeeklyUsed, null, null, 'stale', null, null, weekly.capturedAt,
+          input.previousBurnEstimate, undefined, input.previousSnapshot);
+      }
+
       const intervalMinutes = Math.max(baseInterval, currentInterval);
       const estimatedWindows = [weekly, fiveHour].filter(window => window?.source === 'estimated').map(window => window?.id).join(', ');
       const sourceNote = estimatedWindows ? ` Estimated quota source: ${ estimatedWindows }.` : '';
+      const staleReadingNote = dataState === 'stale'
+        ? ` Stale weekly reading ${ weekly ? this.percent(this.clamp(weekly.usedPercent, 0, 100)) : 'unavailable' }%; stale 5-hour reading ${ fiveHour ? this.percent(this.clamp(fiveHour.usedPercent, 0, 100)) : 'unavailable' }%.`
+        : '';
       const reason = dataState === 'stale'
-        ? `Quota data stale since ${ weekly?.capturedAt ?? 'unknown' }; steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`
+        ? `Quota data stale since ${ weekly?.capturedAt ?? 'unknown' };${ staleReadingNote } steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`
         : `No usable quota data for ${ input.providerId ?? 'the heartbeat provider' }; steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`;
       return this.makeDecision(input, nowMs, decidedAt, 'steady', reason, intervalMinutes, 1, weekly?.usedPercent ?? null, null, null, dataState, null, null, weekly?.capturedAt ?? null, input.previousBurnEstimate);
     }

@@ -35,11 +35,12 @@ export class LazyCodexRateLimitProbe implements CodexProbe {
   }
 
   private async build(): Promise<CodexProbe> {
-    const [{ CodexRateLimitProbe }, transport, auth, pathsModule] = await Promise.all([
+    const [{ CodexRateLimitProbe }, transport, auth, pathsModule, { ModelCliStartAdmission }] = await Promise.all([
       import('./CodexRateLimitProbe'),
       import('../../../languagemodels/ProviderExecutionTransport'),
       import('../../../languagemodels/codexExecutionAuth'),
       import('@pkg/utils/paths'),
+      import('../../../languagemodels/ModelCliStartAdmission'),
     ]);
     const paths = pathsModule.default;
     return new CodexRateLimitProbe(
@@ -48,6 +49,7 @@ export class LazyCodexRateLimitProbe implements CodexProbe {
       auth.resolveCodexExecutionAuth,
       () => paths.sullaRuntime,
       this.now,
+      new ModelCliStartAdmission(),
     );
   }
 }

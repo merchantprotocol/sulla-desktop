@@ -7,6 +7,7 @@ import { QuotaFreshness, type QuotaFreshnessState } from '../../app/Services/Pro
 import { getRunningWorkerCount } from '../agents/jobRegistry';
 import { budgetPolicyService } from '../../services/BudgetPolicyService';
 import { WorkflowExecutionCountRepository } from '../../app/Repositories/WorkflowExecutionCountRepository';
+import { modelRouter as sharedModelRouter } from '../../languagemodels/modelRouter';
 import { BaseTool, type ToolResponse } from '../base';
 
 export class BudgetStatusWorker extends BaseTool {
@@ -16,6 +17,7 @@ export class BudgetStatusWorker extends BaseTool {
   constructor(
     private readonly workflowExecutionCounts = new WorkflowExecutionCountRepository(),
     private readonly quotaFreshness = new QuotaFreshness(),
+    private readonly providerRouter: Pick<typeof sharedModelRouter, 'providerInfo'> = sharedModelRouter,
   ) { super(); }
 
   protected async _validatedCall(): Promise<ToolResponse> {
@@ -43,15 +45,18 @@ export class BudgetStatusWorker extends BaseTool {
       errors.push('The running agent count is unavailable because the database read failed.');
     }
     try {
-      await refreshProviderLimits('codex');
-      providerLimits = this.presentProviderLimits((await getUsageSummary(168)).limits);
-    } catch {
-      errors.push('Provider limits are unavailable because the usage read failed.');
-    }
-    try {
       pacer = await getHeartbeatPaceDecision();
     } catch {
       errors.push('Heartbeat pacing status is unavailable because the settings read failed.');
+    }
+    try {
+      const providers = await this.providerRouter.providerInfo(true);
+      const codexConfigured = providers.some(provider => provider.id === 'codex' && (provider.connected || provider.status === 'error'));
+      const heartbeatUsesCodex = pacer?.providerId === 'codex';
+      if (codexConfigured || heartbeatUsesCodex) await refreshProviderLimits('codex');
+      providerLimits = this.presentProviderLimits((await getUsageSummary(168)).limits);
+    } catch {
+      errors.push('Provider limits are unavailable because the usage read failed.');
     }
 
     const payload = {
