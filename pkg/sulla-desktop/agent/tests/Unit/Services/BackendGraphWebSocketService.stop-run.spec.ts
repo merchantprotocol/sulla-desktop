@@ -5,7 +5,8 @@
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import Module from 'node:module';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatRunStateIpcController } from '@pkg/main/chatRunStateIpc';
 import { GraphRegistry } from '../../../services/GraphRegistry';
 import { SullaLogger, type ConversationEvent, type TrainingLogExportPort } from '../../../services/SullaLogger';
@@ -14,15 +15,10 @@ import type { TranscriptAcceptOutcome } from '../../../services/AgentTranscriptD
 import type { SealedTranscriptEvent } from '../../../services/AgentTranscriptWalletSeal';
 import type { LegacyTranscriptImportCounts } from '../../../services/LegacyTranscriptImporter';
 
-const stopLoggerRef = vi.hoisted(() => ({ current: null as any, useActualLogger: false }));
+const stopLoggerRef = { current: null as any, useActualLogger: false };
+let actualGetConversationLogger: null | (() => any) = null;
+const originalModuleLoad = (Module as any)._load;
 
-vi.mock('../../../services/ConversationLogger', async() => {
-  const actual = await vi.importActual<typeof import('../../../services/ConversationLogger')>('../../../services/ConversationLogger');
-  return {
-    ...actual,
-    getConversationLogger: () => stopLoggerRef.useActualLogger ? actual.getConversationLogger() : stopLoggerRef.current,
-  };
-});
 vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/sulla-chat-stall-stop-unit-logs' }));
 
 vi.mock('../../../tools/agents/jobRegistry', async() => {
@@ -52,6 +48,7 @@ class RecordingTranscriptRuntime implements AgentTranscriptRuntimePort {
   }
 
   async flushThread(): Promise<boolean> { return true }
+  async flushAll(): Promise<boolean> { return true }
   forgetPromptState(): void {}
   async backfill(): Promise<LegacyTranscriptImportCounts> {
     return { files: 0, lines: 0, inserted: 0, skipped: 0, malformed: 0, errors: 0 };
@@ -70,6 +67,18 @@ class ThrowingTrainingLogExport implements TrainingLogExportPort {
 
   forgetConversation(): void {}
 }
+
+beforeEach(async() => {
+  actualGetConversationLogger ??= (await vi.importActual<typeof import('../../../services/ConversationLogger')>(
+    '../../../services/ConversationLogger'
+  )).getConversationLogger;
+  (vi.spyOn as any)(Module, '_load').mockImplementation((request: string, parent: unknown, isMain: boolean) => {
+    if (request === './ConversationLogger') {
+      return { getConversationLogger: () => stopLoggerRef.useActualLogger ? actualGetConversationLogger!() : stopLoggerRef.current };
+    }
+    return originalModuleLoad.call(Module, request, parent, isMain);
+  });
+});
 
 afterEach(() => {
   stopLoggerRef.current = null;

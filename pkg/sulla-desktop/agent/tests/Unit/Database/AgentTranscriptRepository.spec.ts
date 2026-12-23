@@ -377,3 +377,34 @@ it('uses and decrements drifted stored counters when reconciliation is disabled'
   expect(state.rowCount).toBe(driftRows);
   expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(0);
 });
+
+// Story: Agent transcript lines are saved exactly once and retention accounting stays exact when the DB is slow
+// Asked: 2026-12-23 · Source: slow-backend follow-ups epic, PR #4492 test brief
+// Catches: batched JSONB decoding losing NULLs/tags, duplicate hashes inserting twice, or storage deltas disagreeing with inserted rows
+it('inserts a 200-row direct batch idempotently with exact storage deltas', async() => {
+  const { db, repository } = await fixture();
+  const rows = Array.from({ length: 200 }, (_, index): AgentTranscriptMessageInput => ({
+    ...message(index, { type: 'message', content: `row-${ index }` }),
+    line_sha256: `hash-${ Math.floor(index / 2) }`,
+    event_at: index % 2 ? null : '2026-12-23T00:00:00.000Z',
+    role: index % 3 ? 'assistant' : null,
+    job_id: null,
+    task_index: null,
+    agent_id: null,
+    model: null,
+    provider: null,
+    raw_line: index % 5 ? null : Buffer.from(`row-${ index }`).toString('base64'),
+    tags: index % 2 ? ['slow', 'backend'] : [],
+  }));
+  const batch = { threadId: 'thread-1', messages: rows, walletCallIds: [], skippedWallet: 0 };
+
+  const inserted = await repository.insertDirectBatch(batch);
+  const firstDelta = (await db.query<{ rows: string }>('SELECT COALESCE(sum(delta_rows), 0)::text AS rows FROM agent_transcript_storage_deltas')).rows[0];
+  expect(inserted).toBe(100);
+  expect(Number(firstDelta.rows)).toBe(inserted);
+  expect((await db.query<{ tags: string[] }>("SELECT tags FROM agent_transcript_messages WHERE line_sha256='hash-0'")).rows[0].tags).toEqual([]);
+
+  expect(await repository.insertDirectBatch(batch)).toBe(0);
+  const afterReplay = (await db.query<{ rows: string }>('SELECT COALESCE(sum(delta_rows), 0)::text AS rows FROM agent_transcript_storage_deltas')).rows[0];
+  expect(Number(afterReplay.rows)).toBe(inserted);
+});
