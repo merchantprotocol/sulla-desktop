@@ -111,13 +111,26 @@ export class CodexLimitNormalizer extends BaseLimitNormalizer {
     const msg = this.codec.object(event.msg) ? event.msg : undefined;
     const info = this.codec.object(msg?.info) ? msg.info : undefined;
     const usage = this.codec.object(event.usage) ? event.usage : undefined;
+    const envelope = this.codec.object(event.payload) ? event.payload : undefined;
+    const envelopeInfo = this.codec.object(envelope?.info) ? envelope.info : undefined;
+    const envelopeUsage = this.codec.object(envelope?.usage) ? envelope.usage : undefined;
     // Codex token-count rates arrive on a small set of documented event envelopes.
     const item = this.codec.object(event.item) ? event.item : undefined;
     const itemInfo = this.codec.object(item?.info) ? item.info : undefined;
-    const payload = [event.rate_limits, usage?.rate_limits, msg?.rate_limits, info?.rate_limits, item?.rate_limits, itemInfo?.rate_limits]
+    const payload = [
+      event.rate_limits,
+      usage?.rate_limits,
+      msg?.rate_limits,
+      info?.rate_limits,
+      item?.rate_limits,
+      itemInfo?.rate_limits,
+      envelope?.rate_limits,
+      envelopeUsage?.rate_limits,
+      envelopeInfo?.rate_limits,
+    ]
       .find((value) => this.codec.object(value)) as Record<string, unknown> | undefined;
     if (!payload) return null;
-    const windows = this.collect(payload, [
+    const windows = this.collectCodexWindows(payload, [
       ['primary', '5-hour'],
       ['primary_window', '5-hour'],
       ['secondary', 'Weekly'],
@@ -132,13 +145,41 @@ export class CodexLimitNormalizer extends BaseLimitNormalizer {
     const defaultBucket = this.codec.object(response.rateLimits) ? response.rateLimits : undefined;
     for (const bucket of [codexBucket, defaultBucket]) {
       if (!bucket) continue;
-      const windows = this.collect(bucket, [
+      const windows = this.collectCodexWindows(bucket, [
         ['primary', '5-hour'],
         ['secondary', 'Weekly'],
       ], capturedAt);
       if (windows.length) return this.result(windows);
     }
     return null;
+  }
+
+  private collectCodexWindows(
+    source: Record<string, unknown>,
+    keys: Array<[string, string]>,
+    capturedAt: string,
+  ): UsageLimitWindow[] {
+    const windows: UsageLimitWindow[] = [];
+    const seen = new Set<string>();
+    for (const [key, fallbackLabel] of keys) {
+      const value = source[key];
+      if (!this.codec.object(value)) continue;
+      const rawMinutes = value.window_duration_mins ?? value.windowDurationMins ?? value.window_minutes ?? value.windowMinutes;
+      const explicitMinutes = this.codec.finite(rawMinutes);
+      const rawSeconds = value.limit_window_seconds ?? value.limitWindowSeconds;
+      const explicitSeconds = this.codec.finite(rawSeconds);
+      const windowMinutes = explicitMinutes > 0 ? explicitMinutes : explicitSeconds > 0 ? explicitSeconds / 60 : 0;
+      // Keep persisted Codex IDs stable across app-server and rollout sources,
+      // while letting duration—not primary/secondary position—identify the window.
+      const durationIdentity = windowMinutes === 300 ? 'primary' : windowMinutes === 10_080 ? 'secondary' : '';
+      const id = durationIdentity || this.stableId(key);
+      if (seen.has(id)) continue;
+      const label = windowMinutes === 300 ? '5-hour' : windowMinutes === 10_080 ? 'Weekly' : fallbackLabel;
+      const window = this.codec.window(value, id, label, capturedAt, 'live');
+      if (window) windows.push(window);
+      seen.add(id);
+    }
+    return windows;
   }
 }
 
