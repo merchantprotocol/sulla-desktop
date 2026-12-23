@@ -8,6 +8,26 @@ import type { PoolClient } from 'pg';
 /** Durable receipt ledger and process leases for startup-only chat recovery. */
 export class RestartResumePendingChatTurnsMigration {
   static async up(client: Pick<PoolClient, 'query'>): Promise<void> {
+    // #4409's legacy table used message_id as its key and lacks send_id,
+    // accept_seq and the recovery status constraint. Keep it intact under a
+    // legacy name so the new durable receipt ledger can be created safely.
+    await client.query(`
+      DO $migration$
+      BEGIN
+        IF to_regclass('pending_chat_turns') IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM pg_attribute
+            WHERE attrelid = to_regclass('pending_chat_turns')
+              AND attname = 'send_id' AND attnum > 0 AND NOT attisdropped
+          ) THEN
+          IF to_regclass('pending_chat_turns_legacy_0209') IS NOT NULL THEN
+            RAISE EXCEPTION 'Cannot preserve legacy pending_chat_turns: pending_chat_turns_legacy_0209 already exists';
+          END IF;
+          ALTER TABLE pending_chat_turns RENAME TO pending_chat_turns_legacy_0209;
+        END IF;
+      END
+      $migration$
+    `);
     await client.query(`
       CREATE TABLE IF NOT EXISTS pending_chat_turns (
         channel_id TEXT NOT NULL,
@@ -27,16 +47,16 @@ export class RestartResumePendingChatTurnsMigration {
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         completed_at TIMESTAMPTZ,
         last_error TEXT,
-        PRIMARY KEY (channel_id, thread_id, send_id)
+        CONSTRAINT pending_chat_turns_send_key PRIMARY KEY (channel_id, thread_id, send_id)
       )
     `);
     await client.query(`
-      CREATE INDEX IF NOT EXISTS idx_pending_chat_turns_resume_order
+      CREATE INDEX IF NOT EXISTS idx_pending_chat_turns_resume_order_0211
         ON pending_chat_turns (channel_id, thread_id, accept_seq)
         WHERE status IN ('pending', 'requeued')
     `);
     await client.query(`
-      CREATE INDEX IF NOT EXISTS idx_pending_chat_turns_dead_owner
+      CREATE INDEX IF NOT EXISTS idx_pending_chat_turns_dead_owner_0211
         ON pending_chat_turns (claim_owner, accept_seq)
         WHERE status IN ('pending', 'requeued')
     `);
@@ -53,8 +73,19 @@ export class RestartResumePendingChatTurnsMigration {
   }
 
   static async down(client: Pick<PoolClient, 'query'>): Promise<void> {
-    await client.query('DROP TABLE IF EXISTS pending_chat_turns');
-    await client.query('DROP TABLE IF EXISTS pending_chat_runtime_leases');
+    await client.query(`
+      DO $migration$
+      BEGIN
+        IF to_regclass('pending_chat_turns_legacy_0209') IS NOT NULL THEN
+          DROP TABLE IF EXISTS pending_chat_turns;
+          ALTER TABLE pending_chat_turns_legacy_0209 RENAME TO pending_chat_turns;
+        ELSE
+          DROP TABLE IF EXISTS pending_chat_turns;
+        END IF;
+        DROP TABLE IF EXISTS pending_chat_runtime_leases;
+      END
+      $migration$
+    `);
   }
 }
 

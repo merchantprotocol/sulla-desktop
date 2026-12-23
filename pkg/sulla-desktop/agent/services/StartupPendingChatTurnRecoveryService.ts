@@ -53,7 +53,6 @@ export class StartupPendingChatTurnRecoveryService {
   private runPromise?: Promise<void>;
   private firstSweepResolve?: () => void;
   private readonly firstSweepPromise = new Promise<void>(resolve => { this.firstSweepResolve = resolve });
-  private readonly settledRows = new Set<string>();
   private readonly random: () => number;
   private readonly wait: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   private readonly onRetry: (error: unknown, attempt: number, delayMs: number) => void;
@@ -73,7 +72,7 @@ export class StartupPendingChatTurnRecoveryService {
       console.warn(`[StartupPendingChatTurnRecovery] retry ${ attempt } in ${ delayMs }ms:`, error);
     });
     this.maxAttempts = options.maxAttempts ?? 3;
-    this.pollIntervalMs = options.pollIntervalMs ?? 10_000;
+    this.pollIntervalMs = options.pollIntervalMs ?? 30_000;
   }
 
   /** Resolves after the first successful sweep; later passes only watch for dead leases. */
@@ -87,9 +86,10 @@ export class StartupPendingChatTurnRecoveryService {
     const rows = await this.turns.findDeadOwned(this.runtimeId);
     for (const row of rows) {
       if (this.controller.signal.aborted) return;
-      const key = this.rowKey(row);
-      if (this.settledRows.has(key)) continue;
-      if (await this.settle(row)) this.settledRows.add(key);
+      // SQL's status/owner/attempt CAS makes repeated sweeps safe. Avoid a
+      // process-local settled set: another runtime can reclaim this row and
+      // die later while this recovery watcher is still alive.
+      await this.settle(row);
     }
   }
 
@@ -108,10 +108,6 @@ export class StartupPendingChatTurnRecoveryService {
     return this.turns.settleDeadOwned(row, this.runtimeId, result);
   }
 
-  private rowKey(row: PendingChatTurnRecord): string {
-    return `${ row.channelId }\u0000${ row.threadId }\u0000${ row.sendId }`;
-  }
-
   private async sweepUntilStopped(): Promise<void> {
     let attempt = 0;
     while (!this.controller.signal.aborted) {
@@ -119,9 +115,8 @@ export class StartupPendingChatTurnRecoveryService {
         await this.sweepOnce();
         attempt = 0;
         this.firstSweepResolve?.();
-        if (!this.turns.hasLiveOwned) return;
-        const hasLiveOwner = await this.turns.hasLiveOwned(this.runtimeId);
-        if (!hasLiveOwner) return;
+        // Keep a cheap probe alive for the process lifetime. Peers can start
+        // after our initial startup sweep and later die while holding work.
         await this.wait(this.nextPollDelay(), this.controller.signal);
       } catch (error) {
         if (this.controller.signal.aborted) return;
