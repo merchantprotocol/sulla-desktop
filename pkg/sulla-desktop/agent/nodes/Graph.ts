@@ -20,6 +20,7 @@ import { getWebSocketClientService } from '../services/WebSocketClientService';
 import { memoryWriterInboxProvider } from '../app/Providers/MemoryWriterInboxServiceProvider';
 
 import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
+import type { AgentModelChoice } from '../languagemodels/modelRoutingTypes';
 import type { AbortService } from '../services/AbortService';
 import type { WorkflowPlaybookState } from '../workflow/types';
 
@@ -109,6 +110,10 @@ export interface BaseThreadState {
     productOwnerWorkflowStep?: import('../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
     /** Conversation logger ID — set by workflow agent handler or graph creator */
     conversationId?:       string;
+    /** Heartbeat run provenance; present only on the root of a Heartbeat wake. */
+    heartbeatRun?: import('../database/models/HeartbeatRunAuditModel').HeartbeatRunProvenance | null;
+    /** Heartbeat lineage marker inherited by jobs a Heartbeat run launches. */
+    heartbeatLineage?: import('../services/HeartbeatLineage').HeartbeatLineageMarker;
     /** Whether this agent may see other agents and team-operation instructions. */
     agentAwareness?:       boolean;
     /** Parent conversation ID (e.g. the workflow execution that spawned this graph) */
@@ -233,6 +238,8 @@ export interface AgentGraphState extends BaseThreadState {
       excludeSoul?:  boolean;         // if true, skip the global soul prompt from settings
       model?:        string;          // per-agent model override: explicit model ID or tier name ('fast'|'balanced'|'powerful')
       provider?:     string;          // per-agent provider override (defaults to primary provider when only model is set)
+      modelChoice?:  AgentModelChoice; // database-backed agent model_choice, also read by TurnProviderResolver
+      modelChoiceExplicit?: boolean; // raw row choice was explicitly non-default before normalization
       effort?:                   string;          // explicit per-job Codex reasoning effort
       runLocation?:  'vm' | 'container';
 
@@ -448,6 +455,8 @@ export class Graph<TState = BaseThreadState> {
       convLogger.logGraphStarted(convId, agentName, {
         agentId: meta.wsChannel,
         channel: meta.wsChannel,
+        heartbeatRun: meta.heartbeatRun,
+        heartbeatLineage: meta.heartbeatLineage,
         graphOrigin: {
           delegated: Boolean(meta.isSubAgent || meta.delegatedJobId),
           builtin: meta.agent?.definitionBuiltin,

@@ -15,9 +15,17 @@ export type ModelDefaultChoice =
  | { kind: 'agent'; agentId: string }
  | { kind: 'model'; choice: AgentModelChoice };
 
+/** Heartbeat always has an agent and keeps a separate model choice as its default. */
+export interface HeartbeatDefaultChoice {
+ agentId: string;
+ modelChoice: AgentModelChoice;
+}
+
+export type ModelDefaultValue = ModelDefaultChoice | HeartbeatDefaultChoice;
+
 export interface ModelDefaults {
  chat: ModelDefaultChoice;
- heartbeat: ModelDefaultChoice;
+ heartbeat: HeartbeatDefaultChoice;
 }
 
 export type ModelDefaultKey = keyof ModelDefaults;
@@ -30,6 +38,8 @@ export interface DefaultAgentOption {
  whenToCall: string;
  /** The agent's own Model setting, so the card can show what it resolves to. */
  modelChoice: AgentModelChoice;
+ /** Whether the definition has a model choice of its own, rather than inheriting the Heartbeat default. */
+ hasModelChoice: boolean;
 }
 
 export interface ModelDefaultsState {
@@ -54,7 +64,11 @@ export function sameModelChoice(a: AgentModelChoice, b: AgentModelChoice): boole
  return true;
 }
 
-export function sameModelDefault(a: ModelDefaultChoice, b: ModelDefaultChoice): boolean {
+export function sameModelDefault(a: ModelDefaultValue, b: ModelDefaultValue): boolean {
+ if (!('kind' in a) && !('kind' in b)) {
+  return a.agentId === b.agentId && sameModelChoice(a.modelChoice, b.modelChoice);
+ }
+ if (!('kind' in a) || !('kind' in b)) return false;
  if (a.kind === 'agent' && b.kind === 'agent') return a.agentId === b.agentId;
  if (a.kind === 'model' && b.kind === 'model') return sameModelChoice(a.choice, b.choice);
  return false;

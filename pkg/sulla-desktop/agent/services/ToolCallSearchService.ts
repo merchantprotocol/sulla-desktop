@@ -40,6 +40,7 @@ export interface ToolCallHit {
   result:   string;
   at:       string | null;
   callId:   string | null;
+  tags:     string[];
   source:   ToolCallRow['shape'];
   provider: string | null;
   thread:   ToolCallThreadInfo;
@@ -53,6 +54,7 @@ export interface MessageConversationHit {
   totalTerms:   number;
   latestAt:     string | null;
   snippet:      string;
+  tags:         string[];
 }
 
 export interface ToolCallSearchResult {
@@ -138,6 +140,7 @@ interface MessageGroup {
   terms:          Set<number>;
   latestAt:       string | null;
   snippet:        string;
+  tags:           Set<string>;
 }
 
 /** Fetches one chunk of a paged scan at `cursor` with `size` rows (or conversations). */
@@ -205,12 +208,12 @@ export class ToolCallSearchService {
       this.scanPages(
         (cursor, size, timeoutMs) => this.repository.searchTranscriptCalls(scope, { cursor, chunkRows: size, timeoutMs }),
         { first: this.options.firstChunkRows, min: this.options.minChunkRows, max: this.options.maxChunkRows },
-        request.limit, deadline, notes, 'Tool-call search',
+        request.limit, deadline, notes, 'Tool-call search', Boolean(request.tag),
       ),
       this.scanPages(
         (cursor, size, timeoutMs) => this.repository.searchChatCalls(scope, walletPattern, { cursor: cursor.chat, conversations: size, timeoutMs }),
         { first: this.options.firstChunkConversations, min: 10, max: this.options.maxChunkConversations },
-        request.limit, deadline, notes, 'Chat tool-call search',
+        request.limit, deadline, notes, 'Chat tool-call search', Boolean(request.tag),
       ),
       wantMessages
         ? this.repository.searchMessages(scope, walletPattern, { timeoutMs: this.statementBudget(deadline) }).catch((error) => {
@@ -285,7 +288,7 @@ export class ToolCallSearchService {
    */
   private async scanPages(
     fetch: PageFetcher, sizes: { first: number; min: number; max: number }, limit: number,
-    deadline: SearchDeadline, notes: string[], label: string,
+    deadline: SearchDeadline, notes: string[], label: string, scanToEnd = false,
   ): Promise<ScanOutcome> {
     const outcome: ScanOutcome = { rows: [], matchTotal: 0, scanned: 0, exhausted: false, fetchCapped: false, failed: false };
     let cursor: ToolCallScanCursor = {};
@@ -322,7 +325,7 @@ export class ToolCallSearchService {
         outcome.exhausted = true;
         break;
       }
-      if (enoughAt === null && outcome.matchTotal > limit) enoughAt = deadline.now();
+      if (!scanToEnd && enoughAt === null && outcome.matchTotal > limit) enoughAt = deadline.now();
       const took = deadline.now() - started;
       if (took < 400) size = Math.min(sizes.max, size * 2);
       else if (took > 1_500) size = Math.max(sizes.min, Math.floor(size / 2));
@@ -342,15 +345,19 @@ export class ToolCallSearchService {
       request.excludeConversationIds.length ? this.repository.resolveDescendants(request.excludeConversationIds, timeoutMs) : Promise.resolve(undefined),
     ]);
     if (excluded?.capped) notes.push('The excluded conversations launched more workers than could be listed; some of their calls may still appear.');
+    const tagOnly = Boolean(request.tag) && request.terms.length === 0;
+    const since = request.since ?? (tagOnly ? new Date(this.clock() - 7 * 24 * 60 * 60 * 1000) : undefined);
+    if (tagOnly && !request.since) notes.push('Tag-only search defaults to the most recent 7 days; set since explicitly to search older runs.');
     return {
       terms:            request.terms,
       messageTerms:     this.messageTerms(request),
       tool:             request.tool,
       failedOnly:       request.failedOnly,
-      since:            request.since,
+      since,
       before:           request.before,
       agent:            request.agent,
       jobId:            request.jobId,
+      tag:              request.tag,
       threadIds,
       excludeThreadIds: excluded?.threadIds,
       excludeJobIds:    excluded?.jobIds,
@@ -453,6 +460,7 @@ export class ToolCallSearchService {
       result,
       at:       row.at,
       callId:   row.callId,
+      tags:     row.tags,
       source:   row.shape,
       provider: row.provider,
       thread:   this.threadInfo(row.threadId, threads, { jobId: row.jobId, agentId: row.agentId, conversationId: row.conversationId }),
@@ -463,9 +471,10 @@ export class ToolCallSearchService {
   private groupMessages(rows: MessageSearchRow[]): MessageGroup[] {
     const groups = new Map<string, MessageGroup>();
     for (const row of rows) {
-      const group = groups.get(row.threadId) ?? { threadId: row.threadId, conversationId: row.conversationId, matches: 0, terms: new Set<number>(), latestAt: null, snippet: '' };
+      const group = groups.get(row.threadId) ?? { threadId: row.threadId, conversationId: row.conversationId, matches: 0, terms: new Set<number>(), latestAt: null, snippet: '', tags: new Set<string>() };
       group.matches += 1;
       for (const term of row.matchedTerms) group.terms.add(term);
+      for (const tag of row.tags) group.tags.add(tag);
       if (!group.latestAt || (row.at && row.at > group.latestAt)) group.latestAt = row.at ?? group.latestAt;
       if (!group.snippet && row.snippet) group.snippet = row.snippet;
       groups.set(row.threadId, group);
@@ -481,6 +490,7 @@ export class ToolCallSearchService {
       totalTerms,
       latestAt:     group.latestAt,
       snippet:      this.renderer.line(group.snippet, 300),
+      tags:         [...group.tags],
     };
   }
 

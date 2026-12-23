@@ -33,11 +33,12 @@ const modelState: any = {
 };
 
 function defaults(): ModelDefaultsState {
-  const shared = { kind: 'model' as const, choice: { mode: 'list' as const } };
+  const chat = { kind: 'model' as const, choice: { mode: 'list' as const } };
+  const heartbeat = { agentId: 'heartbeat', modelChoice: { mode: 'list' as const } };
   return {
-    defaults: { chat: structuredClone(shared), heartbeat: structuredClone(shared) },
-    recommended: { chat: structuredClone(shared), heartbeat: structuredClone(shared) },
-    agents: [{ slug: 'sulla', name: 'Sulla', whenToCall: '', modelChoice: { mode: 'list' } }],
+    defaults: { chat: structuredClone(chat), heartbeat: structuredClone(heartbeat) },
+    recommended: { chat: structuredClone(chat), heartbeat: structuredClone(heartbeat) },
+    agents: [{ slug: 'sulla', name: 'Sulla', whenToCall: '', modelChoice: { mode: 'list' }, hasModelChoice: true }],
   };
 }
 
@@ -79,7 +80,7 @@ it('disables Heartbeat pinning when Google Antigravity is the only connected pro
   await flushPromises();
 
   expect(wrapper.get('[aria-label="New chats model"]').find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(false);
-  expect(wrapper.get('[aria-label="Heartbeat model"]').find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(true);
+  expect(wrapper.get('[aria-label="Heartbeat default model"]').find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(true);
   wrapper.unmount();
 });
 
@@ -95,21 +96,21 @@ it('omits Antigravity from Heartbeat pin options when another provider is availa
   const wrapper = mount(DefaultsCard, { props: { state, now: Date.now() } });
   await flushPromises();
 
-  await wrapper.get('[aria-label="Heartbeat model"]').setValue('pin');
+  await wrapper.get('[aria-label="Heartbeat default model"]').setValue('pin');
   await flushPromises();
 
   const provider = wrapper.get('[aria-label="Pinned provider"]');
   expect(provider.find('option[value="codex"]').exists()).toBe(true);
   expect(provider.find('option[value="antigravity"]').exists()).toBe(false);
   expect(f.invoke).toHaveBeenCalledWith(MODEL_DEFAULTS_IPC.set, {
-    heartbeat: { kind: 'model', choice: { mode: 'pin', provider: 'codex', model: 'gpt-6-luna' } },
+    heartbeat: { agentId: 'heartbeat', modelChoice: { mode: 'pin', provider: 'codex', model: 'gpt-6-luna' } },
   });
   wrapper.unmount();
 });
 
 it('labels an existing connected Antigravity Heartbeat pin as unavailable for Heartbeat', async() => {
   f.saved = defaults();
-  f.saved.defaults.heartbeat = { kind: 'model', choice: { mode: 'pin', provider: 'antigravity', model: 'antigravity' } };
+  f.saved.defaults.heartbeat = { agentId: 'heartbeat', modelChoice: { mode: 'pin', provider: 'antigravity', model: 'antigravity' } };
   setupIpc();
   const codex = {
     id: 'codex', name: 'OpenAI Codex', connected: true, accessMethod: 'subscription-cli', accessLabel: 'Subscription · CLI',
@@ -130,7 +131,8 @@ it('accepts Antigravity pins for chats and rejects them for Heartbeat before per
   await expect(setModelDefaults({ chat: pin })).resolves.toMatchObject({ chat: pin });
   const saved = structuredClone(f.settings.get('modelDefaults'));
 
-  await expect(validateModelDefault(pin, 'heartbeat')).rejects.toThrow('Google Antigravity cannot be pinned for Heartbeat');
-  await expect(setModelDefaults({ heartbeat: pin })).rejects.toThrow('Google Antigravity cannot be pinned for Heartbeat');
+  const heartbeatPin = { agentId: 'heartbeat', modelChoice: pin.choice };
+  await expect(validateModelDefault(heartbeatPin, 'heartbeat')).rejects.toThrow('Google Antigravity cannot be pinned as the Heartbeat default model');
+  await expect(setModelDefaults({ heartbeat: heartbeatPin })).rejects.toThrow('Google Antigravity cannot be pinned as the Heartbeat default model');
   expect(f.settings.get('modelDefaults')).toEqual(saved);
 });

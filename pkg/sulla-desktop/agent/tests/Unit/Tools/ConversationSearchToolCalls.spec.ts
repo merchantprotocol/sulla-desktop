@@ -19,7 +19,7 @@ afterEach(() => { vi.restoreAllMocks() });
 const thread = { threadId: 'agent-job-5-0', conversationId: null, title: 'Fix the login bug', messageCount: 0, jobId: 'job-5', jobLabel: 'Fix the login bug', agentId: 'codex-sol-worker' };
 const hit = (overrides: Partial<ToolCallHit> = {}): ToolCallHit => ({
   toolName: 'exec', args: 'command: python3 -c "print(1)"', outcome: 'worked', result: '1', at: '2026-12-09T15:00:00.000Z',
-  callId: 'c1', source: 'tool_call', provider: null, thread, ...overrides,
+  callId: 'c1', tags: [], source: 'tool_call', provider: null, thread, ...overrides,
 });
 
 function fakeService(outcome: ToolCallSearchOutcome | Error, seen: Array<Record<string, unknown>> = []): ToolCallSearchService {
