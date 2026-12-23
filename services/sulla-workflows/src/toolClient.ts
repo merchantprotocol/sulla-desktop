@@ -7,8 +7,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { fetch as undiciFetch } from 'undici';
 
-import { config } from './config.js';
-
 import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
 import { WorkflowVmExecTransport } from './WorkflowVmExecTransport.js';
 
@@ -54,12 +52,12 @@ export class WorkflowToolClient {
   constructor(token: string, managerUrl: string, request?: typeof fetch, vmExecTransport?: WorkflowVmExecTransport);
   constructor(
     token: string,
-    managerUrlOrRequest: string | typeof fetch = config.managerUrl,
+    managerUrlOrRequest: string | typeof fetch = process.env.SULLA_MANAGER_URL ?? 'http://sulla_workflow_manager:8788',
     requestOrTransport?: typeof fetch | WorkflowVmExecTransport,
     vmExecTransport = new WorkflowVmExecTransport(),
   ) {
     this.token = token;
-    this.managerUrl = typeof managerUrlOrRequest === 'string' ? managerUrlOrRequest : config.managerUrl;
+    this.managerUrl = typeof managerUrlOrRequest === 'string' ? managerUrlOrRequest : (process.env.SULLA_MANAGER_URL ?? 'http://sulla_workflow_manager:8788');
     this.request = typeof managerUrlOrRequest === 'function'
       ? managerUrlOrRequest
       : typeof requestOrTransport === 'function'
