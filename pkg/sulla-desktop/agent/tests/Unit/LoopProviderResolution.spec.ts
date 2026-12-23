@@ -103,6 +103,7 @@ describe('LoopProviderResolution', () => {
         return new Promise<never>(() => {});
       }));
       const caught = pending.catch(error => error);
+      await vi.advanceTimersByTimeAsync(0);
       activeMs = 25;
       await vi.advanceTimersByTimeAsync(25);
       activeMs = 60;
@@ -124,6 +125,7 @@ describe('LoopProviderResolution', () => {
     pending.catch(() => { settled = true });
 
     try {
+      await vi.advanceTimersByTimeAsync(0);
       // A wake callback can run after suspend while the monotonic budget did not advance.
       await vi.advanceTimersByTimeAsync(100);
       expect(settled).toBe(false);
