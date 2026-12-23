@@ -174,7 +174,7 @@ function containerTransport(physicalStarts:SyntheticProviderProcess[]):ProviderE
 }
 
 function providerTransport(provider:'claude-code' | 'codex', physicalStarts:SyntheticProviderProcess[]):ProviderExecutionTransport {
-  const environment = provider === 'codex'
+  const environment:Readonly<Record<string, string>> = provider === 'codex'
     ? { SULLA_PROVIDER_BRIDGE_TOKEN: 'synthetic-token' }
     : { ANTHROPIC_API_KEY: 'synthetic-key', ANTHROPIC_BASE_URL: 'http://provider.invalid' };
   return {
