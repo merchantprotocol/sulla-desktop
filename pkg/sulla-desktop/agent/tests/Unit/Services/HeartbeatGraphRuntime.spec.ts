@@ -12,7 +12,7 @@ const fixture = vi.hoisted(() => {
     rows = new Map<string, any>();
     bindings: Record<string, any> = {};
     defaultsFailure: unknown | null = null;
-    loadFailures = new Set<string>();
+    loadFailureAt = new Map<string, number>();
     loadCounts = new Map<string, number>();
 
     reset(): void {
@@ -21,7 +21,7 @@ const fixture = vi.hoisted(() => {
       this.rows.clear();
       this.bindings = {};
       this.defaultsFailure = null;
-      this.loadFailures.clear();
+      this.loadFailureAt.clear();
       this.loadCounts.clear();
       this.rows.set('heartbeat', this.row('heartbeat', 'LOCKED SAFETY BASE', { is_builtin: true }));
     }
@@ -66,8 +66,9 @@ const fixture = vi.hoisted(() => {
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('../../../services/AgentDefinitionService', () => ({ agentDefinitionService: {
   findBySlug: vi.fn(async(slug: string) => {
-    fixture.loadCounts.set(slug, (fixture.loadCounts.get(slug) ?? 0) + 1);
-    if (fixture.loadFailures.has(slug)) throw new Error('synthetic definition outage');
+    const count = (fixture.loadCounts.get(slug) ?? 0) + 1;
+    fixture.loadCounts.set(slug, count);
+    if (fixture.loadFailureAt.get(slug) === count) throw new Error('synthetic definition outage');
     const raw = fixture.rows.get(slug);
     if (!raw) return null;
     const { rowToDefinition } = await import('../../../database/models/AgentDefinitionModel');
@@ -300,10 +301,11 @@ describe('Heartbeat real scheduler wake model routing', () => {
   // Asked: 2026-12-23 · Source: Epic A A-7 route-hardening brief, story 5
   // Catches: loading heartbeat twice and appending the same fallback reason twice.
   it('does not reload the same heartbeat slug when its assigned load fails', async() => {
-    fixture.loadFailures.add('heartbeat');
+    // resolveRoutableAgent reads once; fail the following loadAgentConfig read.
+    fixture.loadFailureAt.set('heartbeat', 2);
     const state = await buildWake();
-    expect(fixture.loadCounts.get('heartbeat')).toBe(1);
-    expect(state.metadata.heartbeatRun.fallbackReason).toBe('assigned_agent_resolution_failed');
+    expect(fixture.loadCounts.get('heartbeat')).toBe(2);
+    expect(state.metadata.heartbeatRun.fallbackReason).toBe('assigned_agent_unavailable');
   });
 
   // Story: Files-published Heartbeat prompt files remain owner content, while untouched shipped legacy files stay excluded.
@@ -318,19 +320,19 @@ describe('Heartbeat real scheduler wake model routing', () => {
     const state = await buildWake();
     expect(state.metadata.agent.prompt).toContain('OWNER PLAYBOOK');
     const { loadAgentPromptData } = await import('../../../nodes/BaseNode');
-    expect((await loadAgentPromptData('heartbeat'))?.genericPrompt).toContain('OWNER PLAYBOOK');
+    const { rowToDefinition } = await import('../../../database/models/AgentDefinitionModel');
+    expect((await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(fixture.rows.get('heartbeat')))))?.genericPrompt).toContain('OWNER PLAYBOOK');
 
     const raw = fixture.row('heartbeat', 'SHIPPED SOUL', {
       is_builtin: true,
       prompt_files: { 'soul.md': 'SHIPPED SOUL', 'playbook.md': 'LEGACY PLAYBOOK', 'heartbeat.md': 'LEGACY HEARTBEAT' },
       use_case_file_id: null, use_case_version_id: null,
     });
-    const { rowToDefinition } = await import('../../../database/models/AgentDefinitionModel');
     const { BuiltinAgentHasher } = await import('../../../builtinAgents');
     raw.builtin_hash = BuiltinAgentHasher.hashManagedContent(rowToDefinition(raw));
     fixture.rows.set('heartbeat', raw);
     const shippedState = await buildWake();
     expect(shippedState.metadata.agent.prompt).toBe('SHIPPED SOUL');
-    expect((await loadAgentPromptData('heartbeat'))?.genericPrompt).toBe('SHIPPED SOUL');
+    expect((await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(raw))))?.genericPrompt).toBe('SHIPPED SOUL');
   });
 });
