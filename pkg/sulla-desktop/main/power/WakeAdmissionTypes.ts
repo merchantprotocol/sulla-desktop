@@ -86,9 +86,6 @@ export interface WakeAdmissionQueuedLaunch {
   state: 'queued' | 'starting' | 'complete' | 'cancelled';
   slotHeld: boolean;
   holdTimer?: ReturnType<typeof setTimeout>;
-  memoryProbeLastAvailableBytes?: number;
-  memoryProbeUnavailableSinceMs?: number;
-  memoryProbeUnavailableFailures?: number;
 }
 
 /** @internal Immutable defaults keep startup and wake throttling conservative. */
