@@ -6,7 +6,11 @@
 import type * as childProcess from 'node:child_process';
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
-import type { WakeAdmissionPriority } from '@pkg/main/power/WakeAdmissionTypes';
+import type { WakeAdmissionPriority, WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
+import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
+import type { BaseThreadState } from '../nodes/Graph';
+import { MemoryAdmissionNoticePublisher } from '../services/MemoryAdmissionNoticePublisher';
+import { MemoryWaitNoticeSession } from '../services/MemoryWaitNoticeSession';
 
 /**
  * Holds admission until the returned local ChildProcess emits 'spawn'.
@@ -14,15 +18,28 @@ import type { WakeAdmissionPriority } from '@pkg/main/power/WakeAdmissionTypes';
  * guest provider execution is live.
  */
 export class ModelCliStartAdmission {
-  constructor(private readonly getAdmission: typeof getWakeAdmission = getWakeAdmission) {}
+  constructor(
+    private readonly getAdmission: typeof getWakeAdmission = getWakeAdmission,
+    private readonly memoryWaitNotice: MemoryAdmissionNoticePublisher = new MemoryAdmissionNoticePublisher(),
+  ) {}
 
   start<T extends childProcess.ChildProcessWithoutNullStreams>(
     signal: AbortSignal | undefined,
     priority: WakeAdmissionPriority,
     spawn: () => T,
     onSpawn: (process: T, startedAtMs: number) => void = () => {},
+    state?: BaseThreadState,
   ): Promise<T> {
-    return this.getAdmission().admitStart({ kind: 'model-cli', priority, signal }, admissionSignal => new Promise<T>((resolve, reject) => {
+    const memoryWaitSession = new MemoryWaitNoticeSession(this.memoryWaitNotice, state);
+    const request: WakeAdmissionRequest = {
+      kind: 'model-cli',
+      priority,
+      signal,
+      onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
+        memoryWaitSession.setWaiting(waiting, reason);
+      },
+    };
+    return this.getAdmission().admitStart(request, admissionSignal => new Promise<T>((resolve, reject) => {
       if (admissionSignal.aborted) {
         reject(ModelCliStartAdmission.abortError());
         return;
@@ -71,7 +88,7 @@ export class ModelCliStartAdmission {
       } catch (error) {
         settleError(error);
       }
-    }));
+    })).finally(() => memoryWaitSession.clear());
   }
 
   private static abortError(): Error {

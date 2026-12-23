@@ -99,6 +99,7 @@ import paths from '@pkg/utils/paths';
 import type { BaseThreadState } from '../nodes/Graph';
 import type { ContainerReplyTextRouter } from './ContainerReplyStream';
 import { AgentContainerStartAdmission, type AgentContainerLaunchKind } from './AgentContainerStartAdmission';
+import { MemoryAdmissionNoticePublisher } from './MemoryAdmissionNoticePublisher';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 
 const log = Logging.background;
@@ -1445,7 +1446,7 @@ class LaunchWakeFlowFactory {
 
 export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
-  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
+  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission(), new MemoryAdmissionNoticePublisher());
   await startAdmission.waitUntilAwake(launchSignal, { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
