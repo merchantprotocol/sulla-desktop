@@ -127,6 +127,10 @@ vi.mock('../../../tools/registry', () => ({ toolRegistry: {
   convertToolToLLM: vi.fn(async(name: string) => ({ function: { name } })),
 } }));
 vi.mock('../../../tools/manifests', () => ({}));
+vi.mock('@pkg/agent/database/registry/SkillsRegistry', () => ({ skillsRegistry: { getSkillSummaries: async() => [], getSkill: async() => null } }));
+vi.mock('@pkg/agent/files/containerClient', () => ({ filesContainerJson: async() => [] }));
+vi.mock('@pkg/agent/services/ExtensionService', () => ({ getExtensionService: () => ({ initialize: async() => undefined, fetchInstalledExtensions: async() => [] }) }));
+vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => ({ initialize: async() => undefined, getConnectionStatus: async() => ({ connected: false }), onValueChange: () => undefined }) }));
 
 async function buildWake(): Promise<any> {
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
@@ -329,7 +333,7 @@ describe('Heartbeat real scheduler wake model routing', () => {
     const { loadAgentPromptData } = await import('../../../nodes/BaseNode');
     const { rowToDefinition } = await import('../../../database/models/AgentDefinitionModel');
     const publishedPrompt = await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(fixture.rows.get('heartbeat'))));
-    expect(publishedPrompt?.sectionOverrides.get('playbook')).toBe('OWNER PLAYBOOK');
+    expect(publishedPrompt?.genericPrompt).toContain('OWNER PLAYBOOK');
 
     const raw = fixture.row('heartbeat', 'SHIPPED SOUL', {
       is_builtin: true,
@@ -343,7 +347,7 @@ describe('Heartbeat real scheduler wake model routing', () => {
     expect(shippedState.metadata.agent.prompt).toBe('SHIPPED SOUL');
     const shippedPrompt = await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(raw)));
     expect(shippedPrompt?.genericPrompt).toBe('SHIPPED SOUL');
-    expect(shippedPrompt?.sectionOverrides.has('playbook')).toBe(false);
-    expect(shippedPrompt?.sectionOverrides.has('heartbeat')).toBe(false);
+    expect(shippedPrompt?.genericPrompt).not.toContain('LEGACY PLAYBOOK');
+    expect(shippedPrompt?.genericPrompt).not.toContain('LEGACY HEARTBEAT');
   });
 });
