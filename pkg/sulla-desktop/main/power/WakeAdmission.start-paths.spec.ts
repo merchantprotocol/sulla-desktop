@@ -231,7 +231,7 @@ const SHARED_TURN_PATH:ProducerHop[] = [
   { file: BGWS, within: /^\s*private async executeReadyTurn\(/, reaches: /graph\.execute\(state, startNode\)/, note: 'vm turns -> in-process graph (model CLI via gated spawnAdmission)' },
   { file: BGWS, within: /^\s*private async runInConversationContainer</, reaches: /this\.conversationContainer\(/, note: 'runInConversationContainer -> conversationContainer' },
   { file: BGWS, within: /^\s*private async createOrReuseConversationContainer\(/, reaches: /createAgentContainerLifecycle\(/, note: 'conversation container -> createAgentContainerLifecycle' },
-  { file: LAUNCHER, within: /^export async function createAgentContainerLifecycle\(/, reaches: /new AgentContainerStartAdmission\(getWakeAdmission\(\)\)/, note: 'lifecycle binds the shared singleton' },
+  { file: LAUNCHER, within: /^export async function createAgentContainerLifecycle\(/, reaches: /new AgentContainerStartAdmission\(getWakeAdmission\(\), new MemoryAdmissionNoticePublisher\(\)\)/, note: 'lifecycle binds the shared singleton' },
   { file: LAUNCHER, within: /^export async function createAgentContainerLifecycle\(/, reaches: /startAdmission\.admit\(/, note: 'physical start inside AgentContainerStartAdmission.admit' },
 ];
 
@@ -363,7 +363,7 @@ describe('W3 wake-admission start-path tripwire', () => {
     for (const service of ['CodexService', 'ClaudeCodeService', 'CliAgentService']) {
       expect(tree.read(`agent/languagemodels/${ service }.ts`), service).toMatch(/spawnAdmission = new ModelCliStartAdmission\(\)/);
     }
-    expect(tree.read(LAUNCHER).match(/new AgentContainerStartAdmission\(getWakeAdmission\(\)\)/g)).toHaveLength(1);
+    expect(tree.read(LAUNCHER).match(/new AgentContainerStartAdmission\(getWakeAdmission\(\), new MemoryAdmissionNoticePublisher\(\)\)/g)).toHaveLength(1);
   });
 
   // Story: Jonathon can see that every wake producer reaches a start only through the shared admission
@@ -457,5 +457,28 @@ describe('W3 gates enforce the shared admission at runtime', () => {
     await time.advance(60_000);
     await scheduler.runNow();
     expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1);
+  });
+
+  // Story: Jonathon's deferred prune during wake protection consumes no launch slot, leaving the full start budget for agents
+  // Asked: 2026-12-22 · Source: Memory/sulla/wake-safeguards/ACCEPTANCE.md W6
+  // Catches: prune deferral entering admission as a launch and reducing or delaying the agent starts Jonathon requested
+  it('deferring prune leaves wake-admission launch counters and queue unchanged', async() => {
+    const { AgentContainerPruneScheduler } = await import('@pkg/main/agentContainerPrune/AgentContainerPruneScheduler');
+    const { gate } = admission();
+    const pruner = { runScheduledPass: vi.fn(async() => ({}) as never) };
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const scheduler = new AgentContainerPruneScheduler(pruner, logger as never, 60_000, 1_000, undefined, () => gate.maintenanceDeferral());
+
+    gate.onResume();
+    const before = gate.status();
+    await scheduler.runNow();
+    const after = gate.status();
+
+    expect(pruner.runScheduledPass).not.toHaveBeenCalled();
+    expect(after).toMatchObject({
+      activeLaunches: before.activeLaunches,
+      queuedLaunches: before.queuedLaunches,
+      automaticStartsInWindow: before.automaticStartsInWindow,
+    });
   });
 });
