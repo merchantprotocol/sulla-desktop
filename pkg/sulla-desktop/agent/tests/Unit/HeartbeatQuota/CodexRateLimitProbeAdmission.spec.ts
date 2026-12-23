@@ -2,6 +2,14 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('../../../languagemodels/ProviderExecutionTransport', () => ({
+  requireBrokeredContainerAuth: (context: { providerConfig?: unknown }) => context.providerConfig,
+}));
+vi.mock('../../../languagemodels/ModelCliStartAdmission', () => ({
+  ModelCliStartAdmission: class {},
+}));
+
 import { CodexRateLimitProbe } from '../../../app/Services/ProviderUsage/CodexRateLimitProbe';
 
 function fixture(start: (signal: AbortSignal, priority: string, spawn: () => unknown) => Promise<unknown>) {
