@@ -638,13 +638,15 @@ export class BackendGraphWebSocketService {
       await this.claimPendingChatTurnBatch();
       const recovery = this.pendingChatTurnRecoveriesByThread.get(this.abortKey(channelId, threadId));
       if (recovery) return await recovery;
-      const pending = await this.pendingChatTurnRepository.hasPending(channelId, threadId);
-      if (pending) this.schedulePendingChatTurnRecoveryRetry();
-      return !pending;
+      // This runtime's own live markers are not recovery work. They must not
+      // block the normal steer path while the owning run is still active.
+      return true;
     } catch (error: any) {
       this.schedulePendingChatTurnRecoveryRetry();
       console.warn(`[BackendGraphWS] Could not order pending user turns before live send on thread ${ threadId }:`, error?.name ?? 'unknown error');
-      return false;
+      // The durable gate is best-effort: a slow or unavailable database must
+      // not prevent an ordinary live send from reaching the active graph.
+      return true;
     }
   }
 
@@ -2920,15 +2922,25 @@ export class BackendGraphWebSocketService {
       });
     }
     // The durable quota queue (or parked-agent waiter) owns this continuation
-    // once parking succeeds. Settle its chat markers here, before a restart can
-    // let pending-turn recovery race the quota owner for the same thread.
-    const pendingTurnIds = this.consumedPendingUserTurnIds(state);
-    if (pendingTurnIds.length) {
-      await this.pendingChatTurnRepository?.completeConsumed(
-        channelId, threadId, pendingTurnIds, this.pendingChatTurnOwnerId,
-      );
+    // once parking succeeds. Save the transcript first so a restart can resume
+    // from the same state if marker settlement fails.
+    let transcriptSaved = false;
+    try {
+      await saveThreadState(state);
+      transcriptSaved = true;
+    } catch (error) {
+      // Keep the marker recoverable; the enclosing turn's final checkpoint
+      // gets another chance to persist the quota handoff.
+      console.error(`[BackendGraphWS] Failed to save quota-wait state for thread ${ threadId }:`, error);
     }
-    await saveThreadState(state);
+    if (transcriptSaved) {
+      const pendingTurnIds = this.consumedPendingUserTurnIds(state);
+      if (pendingTurnIds.length) {
+        await this.pendingChatTurnRepository?.completeConsumed(
+          channelId, threadId, pendingTurnIds, this.pendingChatTurnOwnerId,
+        ).catch(error => console.warn(`[BackendGraphWS] Could not settle quota-parked pending user turns for thread ${ threadId }:`, error?.name ?? 'unknown error'));
+      }
+    }
     for (const entry of turnCompletions) {
       if (CompletionKey.isTaskCompletion(entry)) {
         await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
@@ -3830,6 +3842,14 @@ export class BackendGraphWebSocketService {
         if (typeof rawId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(rawId)) continue;
         const key = this.humanSendKey(channelId, threadId, rawId);
         const accepted = this.humanSendReceipts.get(key);
+        if (accepted) {
+          // A cancellation can race the accepted receipt. Keep the already
+          // accepted transcript entry; cancelling it here would lie to the UI.
+          this.emitHumanSendReceipt(channelId, {
+            sendId: rawId, route: accepted.route, path: accepted.path, enqueuedAtMs,
+          }, threadId, 'accepted', accepted.deliveredLive);
+          continue;
+        }
         this.humanSendReceipts.delete(key);
         this.cancelledHumanSends.add(key);
         this.humanSendInFlight.delete(key);
@@ -4477,6 +4497,7 @@ export class BackendGraphWebSocketService {
     let parkedIdentity: Awaited<ReturnType<typeof parkedAgentRehydrator.resolve>> = null;
     let turnCompletions: PendingCompletion[] = [];
     let turnConsumedInput = false;
+    let inputAppended = false;
     let parkedForQuotaWait = false;
     let loopGuardRejected = false;
     const loopGuardInputMessageIds = new Set<string>();
@@ -4484,6 +4505,7 @@ export class BackendGraphWebSocketService {
     let turnTimingLifecycle: TurnTimingDispatchLifecycle | undefined;
     let turnOutcome: TurnTimingOutcome = 'ok';
     let threadStateSaved = false;
+    let pendingTurnIdsAtRunRelease: string[] = [];
     const abortKey = this.abortKey(channelId, threadId);
     let runAbort: AbortService | undefined, relayAbortBridge: AbortSignalBridge | undefined;
     // Set only for a dormant parked job (no live in-process waiter) this turn
@@ -4869,6 +4891,7 @@ export class BackendGraphWebSocketService {
             onConsumed: this.parentInputAcknowledger(channelId, threadId, metadata.parentInputWait, metadata, completionConsumption),
           });
         } else DeferredStallInput.appendActionable(state, inputMessage);
+        if (pendingUserTurnId) inputAppended = true;
         for (const record of generatedParentInputWait) this.parentInputWaitRecorder.injected(record);
         if (humanSend) this.acceptHumanSend(channelId, threadId, humanSend);
       }
@@ -5166,6 +5189,12 @@ export class BackendGraphWebSocketService {
             // Settlement can fail, and ordinary turns can be superseded
             // during its awaits. Only release this turn's own bookkeeping.
             if (isCurrentRun()) {
+              // Snapshot exactly what this run had consumed before ownership
+              // is released. New turns can append to this shared state while
+              // saveThreadState below is in flight.
+              const pendingTurnIds = new Set(state ? this.consumedPendingUserTurnIds(state) : []);
+              if (typeof metadata?.pendingUserTurnId === 'string') pendingTurnIds.add(metadata.pendingUserTurnId);
+              pendingTurnIdsAtRunRelease = [...pendingTurnIds];
               this.activeAborts.delete(abortKey);
               chatHeartbeatProvider.scheduler().activity(threadId, false);
               agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
@@ -5212,17 +5241,19 @@ export class BackendGraphWebSocketService {
 
           const pendingTurnRepository = this.pendingChatTurnRepository;
           if (pendingTurnRepository) {
-            const pendingTurnIds = new Set(state ? this.consumedPendingUserTurnIds(state) : []);
-            if (typeof metadata?.pendingUserTurnId === 'string') pendingTurnIds.add(metadata.pendingUserTurnId);
-            const ids = [...pendingTurnIds];
+            const ids = pendingTurnIdsAtRunRelease;
             if (runAbort?.explicitlyStopped) {
               await pendingTurnRepository.cancel(channelId, threadId, ids).catch(error =>
                 console.warn(`[BackendGraphWS] Could not cancel stopped pending user turns for thread ${ threadId }:`, error?.name));
               await this.releasePendingChatTurnsStillOwned(channelId, threadId, ids);
-            } else if (turnOutcome === 'error') {
+            } else if (turnOutcome === 'error' && inputAppended) {
               await pendingTurnRepository.completeConsumed(
                 channelId, threadId, ids, this.pendingChatTurnOwnerId, 'failed',
               ).catch(error => console.warn(`[BackendGraphWS] Could not fail pending user turn markers for thread ${ threadId }:`, error?.name));
+              await this.releasePendingChatTurnsStillOwned(channelId, threadId, ids);
+            } else if (turnOutcome === 'error') {
+              // If setup failed before the durable message reached the graph,
+              // leave it pending so a resend with the same sendId can claim it.
               await this.releasePendingChatTurnsStillOwned(channelId, threadId, ids);
             } else if (turnOutcome === 'ok' && threadStateSaved && (turnConsumedInput || loopGuardRejected)) {
               // A saved quota-wait state has a single resume owner (the quota

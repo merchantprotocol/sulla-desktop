@@ -22,6 +22,9 @@ export interface PendingChatTurnRecord extends PendingChatTurn {
   status: 'pending' | 'completed' | 'failed' | 'cancelled';
 }
 
+type PendingChatTurnDatabaseClient = Pick<PostgresClient, 'query' | 'transaction'>
+  & Partial<Pick<PostgresClient, 'withStatementTimeout'>>;
+
 interface PendingChatTurnRow {
   channel_id: string;
   thread_id: string;
@@ -38,11 +41,20 @@ interface PendingChatTurnRow {
 
 /** Stores accepted human inputs until their turn has committed or was explicitly stopped. */
 export class PendingChatTurnRepository {
-  constructor(private readonly client: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient) {}
+  private static readonly STATEMENT_TIMEOUT_MS = 2_000;
+
+  constructor(private readonly client: PendingChatTurnDatabaseClient = postgresClient) {}
+
+  private withStatementTimeout<T>(operation: () => Promise<T>): Promise<T> {
+    const withStatementTimeout = this.client.withStatementTimeout;
+    return withStatementTimeout
+      ? withStatementTimeout.call(this.client, PendingChatTurnRepository.STATEMENT_TIMEOUT_MS, operation)
+      : operation();
+  }
 
   /** Inserts a stable message id once and atomically claims it for this runtime. */
   async accept(turn: PendingChatTurn, ownerId: string): Promise<boolean> {
-    return this.client.transaction(async transaction => {
+    return this.withStatementTimeout(() => this.client.transaction(async transaction => {
       await transaction.query(`
         INSERT INTO pending_chat_turns (
           channel_id, thread_id, message_id, trigger_type, message,
@@ -62,12 +74,12 @@ export class PendingChatTurnRepository {
         RETURNING message_id
       `, [turn.channelId, turn.threadId, turn.messageId, ownerId]);
       return (claim.rowCount ?? claim.rows.length) > 0;
-    });
+    }));
   }
 
   /** Reclaims markers owned by a previous Desktop runtime, in original acceptance order. */
   async claimPending(ownerId: string): Promise<PendingChatTurnRecord[]> {
-    return this.client.transaction(async transaction => {
+    return this.withStatementTimeout(() => this.client.transaction(async transaction => {
       const result = await transaction.query<PendingChatTurnRow>(`
         WITH claimable AS (
           SELECT channel_id, thread_id, message_id
@@ -87,25 +99,25 @@ export class PendingChatTurnRepository {
                   pending.input_source, pending.metadata, pending.status, pending.created_at
       `, [ownerId]);
       return this.sortByCreatedAt(result.rows).map(row => this.toRecord(row));
-    });
+    }));
   }
 
   async isPendingOwned(turn: Pick<PendingChatTurn, 'channelId' | 'threadId' | 'messageId'>, ownerId: string): Promise<boolean> {
-    const rows = await this.client.query<{ pending: boolean }>(`
+    const rows = await this.withStatementTimeout(() => this.client.query<{ pending: boolean }>(`
       SELECT status = 'pending' AND claim_owner = $4 AS pending
       FROM pending_chat_turns
       WHERE channel_id = $1 AND thread_id = $2 AND message_id = $3
-    `, [turn.channelId, turn.threadId, turn.messageId, ownerId]);
+    `, [turn.channelId, turn.threadId, turn.messageId, ownerId]));
     return rows[0]?.pending === true;
   }
 
   async hasPending(channelId: string, threadId: string): Promise<boolean> {
-    const rows = await this.client.query<{ pending: boolean }>(`
+    const rows = await this.withStatementTimeout(() => this.client.query<{ pending: boolean }>(`
       SELECT EXISTS (
         SELECT 1 FROM pending_chat_turns
         WHERE channel_id = $1 AND thread_id = $2 AND status = 'pending'
       ) AS pending
-    `, [channelId, threadId]);
+    `, [channelId, threadId]));
     return rows[0]?.pending === true;
   }
 
@@ -117,22 +129,22 @@ export class PendingChatTurnRepository {
     status: 'completed' | 'failed' = 'completed',
   ): Promise<void> {
     if (!messageIds.length) return;
-    await this.client.query(`
+    await this.withStatementTimeout(() => this.client.query(`
       UPDATE pending_chat_turns
       SET status = $5, completed_at = now(), claim_owner = NULL,
           trigger_type = '', message = '', scoped_workflow_id = NULL,
           override_agent_id = NULL, input_source = NULL, metadata = '{}'::jsonb
       WHERE channel_id = $1 AND thread_id = $2 AND message_id = ANY($3::text[])
         AND claim_owner = $4 AND status = 'pending'
-    `, [channelId, threadId, [...new Set(messageIds)], ownerId, status]);
+    `, [channelId, threadId, [...new Set(messageIds)], ownerId, status]));
   }
 
   async release(turn: Pick<PendingChatTurn, 'channelId' | 'threadId' | 'messageId'>, ownerId: string): Promise<void> {
-    await this.client.query(`
+    await this.withStatementTimeout(() => this.client.query(`
       UPDATE pending_chat_turns SET claim_owner = NULL
       WHERE channel_id = $1 AND thread_id = $2 AND message_id = $3
         AND claim_owner = $4 AND status = 'pending'
-    `, [turn.channelId, turn.threadId, turn.messageId, ownerId]);
+    `, [turn.channelId, turn.threadId, turn.messageId, ownerId]));
   }
 
   /** Cancels only the accepted sends the renderer removed, never newer turns in the same thread. */
@@ -140,7 +152,7 @@ export class PendingChatTurnRepository {
     const uniqueMessageIds = [...new Set(messageIds)];
     if (!uniqueMessageIds.length) return;
     const sendIds = uniqueMessageIds.map(messageId => messageId.startsWith('user_') ? messageId.slice('user_'.length) : messageId);
-    await this.client.query(`
+    await this.withStatementTimeout(() => this.client.query(`
       UPDATE pending_chat_turns
       SET status = 'cancelled', completed_at = now(), claim_owner = NULL,
           trigger_type = '', message = '', scoped_workflow_id = NULL,
@@ -148,7 +160,7 @@ export class PendingChatTurnRepository {
       WHERE channel_id = $1 AND thread_id = $2 AND status = 'pending'
         AND (message_id = ANY($3::text[])
           OR COALESCE(metadata->'humanSend'->'coalescedSendIds', '[]'::jsonb) ?| $4::text[])
-    `, [channelId, threadId, uniqueMessageIds, sendIds]);
+    `, [channelId, threadId, uniqueMessageIds, sendIds]));
   }
 
   private sortByCreatedAt(rows: PendingChatTurnRow[]): PendingChatTurnRow[] {
