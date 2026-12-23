@@ -69,10 +69,8 @@ export class UseCasePackageActivationRetrier {
   retryAfterFailure(identity:UseCasePackageIdentity, operation:() => Promise<void>):void {
     const entry = this.entry(identity, operation);
     entry.operation = operation;
-    if (entry.running) {
-      entry.rerunRequested = true;
-      return;
-    }
+    // A live run is already queued/in flight and will read the latest Files state.
+    if (entry.running) return;
     this.scheduleRetry(identity, entry);
   }
 
