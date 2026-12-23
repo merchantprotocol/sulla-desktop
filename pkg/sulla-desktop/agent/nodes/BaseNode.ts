@@ -684,17 +684,22 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     runSignal: AbortSignal | undefined,
     timer: ProviderResolutionStepTimer,
   ): Promise<BaseLanguageModel> {
+    const startedAt = performance.now();
     try {
       return await this.resolveWorkerRouteProvider(state, workerRoute, runSignal, timer);
     } catch (error) {
       if (runSignal?.aborted || this.isAbortFailure(error)) throw error;
       if (!this.providerResolutionFailures.isTransient(error)) throw error;
+      // One deadline: time the route already spent waiting on the worker catalog counts against the shared budget.
+      const remainingMs = PROVIDER_RESOLUTION_WAIT_BUDGET_MS - (performance.now() - startedAt);
+      if (remainingMs <= 0) throw this.providerResolutionBudgetError(error, timer, 1);
       return this.waitForProviderResolution(
         state,
         (signal = runSignal) => this.resolveWorkerRouteProvider(state, workerRoute, signal, timer),
         runSignal,
         timer,
         error,
+        remainingMs,
       );
     }
   }
@@ -746,6 +751,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     runSignal: AbortSignal | undefined,
     timer: ProviderResolutionStepTimer,
     initialError: unknown,
+    budgetMs: number = PROVIDER_RESOLUTION_WAIT_BUDGET_MS,
   ): Promise<BaseLanguageModel> {
     const startedAt = performance.now();
     let attempts = 1;
@@ -757,7 +763,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const budgetTimer = setTimeout(() => {
       budgetExpired = true;
       budgetController.abort(new DOMException('Provider resolution wait budget expired', 'TimeoutError'));
-    }, PROVIDER_RESOLUTION_WAIT_BUDGET_MS);
+    }, budgetMs);
 
     try {
       await AgentReadinessStatus.wait(async(_signal, waiting) => {
@@ -775,7 +781,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           waiting('required services');
           for (;;) {
             if (runSignal?.aborted || agentExecutionReadiness.draining) throw runSignal?.reason ?? new DOMException('Aborted', 'AbortError');
-            const remainingMs = PROVIDER_RESOLUTION_WAIT_BUDGET_MS - (performance.now() - startedAt);
+            const remainingMs = budgetMs - (performance.now() - startedAt);
             if (remainingMs <= 0 || budgetExpired) throw this.providerResolutionBudgetError(lastError, timer, attempts);
             try {
               // Readiness is checked after each attempt has unwound, outside provider stages and transactions.
