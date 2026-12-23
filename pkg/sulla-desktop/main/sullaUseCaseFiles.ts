@@ -105,6 +105,7 @@ export class SullaUseCaseFiles {
   private stopped = false;
   private startupReconciliationSucceeded = false;
   private lastScanSkippedForLock = false;
+  private scheduleRefreshOutstanding = false;
   private startupReconciliationFailures = 0;
   private startupReconciliationTimer?: NodeJS.Timeout;
   private packageChangeFeed?: UseCaseFilesJournalFeed;
@@ -791,9 +792,8 @@ export class SullaUseCaseFiles {
         await this.workflowSchedule.archiveWorkflow(id);
       } catch (error) {
         if (this.isInfrastructureUnavailable(error)) throw error;
-        this.schedulePackageRetry(new UseCasePackageIdentity('workflows', id));
         const message = this.errorMessage(error);
-        console.warn(`[UseCases] workflows/${ id } deactivation failed; a package retry is scheduled:`, message);
+        console.warn(`[UseCases] workflows/${ id } deactivation failed; the scan will retry:`, message);
         failures.push('workflows/' + id + ': ' + message);
       }
     }
@@ -1092,20 +1092,22 @@ export class SullaUseCaseFiles {
       const shouldProject = signature !== this.lastSignature || hasPendingWork;
       if (shouldProject) this.recoveredPendingScanFailures.clear();
       const runtime = shouldProject
-        ? await this.projectPublishedRuntimePackages(rows, pendingRegistrations)
+        ? await this.projectPublishedRuntimePackages(rows, pendingRegistrations, false)
         : { active:new Set<string>(), activated:0, failedPackages:[] };
       const definitions = shouldProject
-        ? await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)))
+        ? await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)), false)
         : { active:new Set<string>(), activated:0, failedPackages:[], workflowsActivated:false };
       const packageFailures = shouldProject
         ? this.recordPendingScanPackageFailures(signature, [...runtime.failedPackages, ...definitions.failedPackages])
         : [...this.pendingScanPackageFailures.values()];
       const failures = [...packageFailures];
       if (packageFailures.length) console.warn('[UseCases] startup reconciliation has per-package retries:', this.failureMessage(packageFailures));
-      if (definitions.workflowsActivated) {
+      if (definitions.workflowsActivated || this.scheduleRefreshOutstanding) {
         try {
           await this.refreshWorkflowSchedules();
+          this.scheduleRefreshOutstanding = false;
         } catch (error) {
+          this.scheduleRefreshOutstanding = true;
           failures.push('workflow schedules: ' + this.errorMessage(error));
         }
       }
@@ -1124,7 +1126,7 @@ export class SullaUseCaseFiles {
       return;
     }
 
-    const runtime = await this.projectPublishedRuntimePackages(rows, pendingRegistrations);
+    const runtime = await this.projectPublishedRuntimePackages(rows, pendingRegistrations, false);
     const useCaseRows = rows.filter(row => row.path.startsWith(ROOT + '/') && !row.path.startsWith(ROOT + '/_legacy-import/'));
     const signature = 'completed|' + useCaseRows.map(row => row.id + ':' + (activePublishedVersion(row) ?? '-') + ':' + row.path + ':' + (row.deleted_at ? 'deleted' : 'live')).sort().join('|');
     if (signature === this.lastSignature && runtime.failedPackages.length === 0) {
@@ -1133,7 +1135,7 @@ export class SullaUseCaseFiles {
     }
 
     const activeRows = useCaseRows.filter(row => !row.deleted_at);
-    const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(activeRows));
+    const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(activeRows), false);
     const failures = [...runtime.failedPackages, ...definitions.failedPackages];
     const active = new Set<string>([...runtime.active, ...definitions.active]);
     const revocation = await this.disableMissing(active);
@@ -1141,10 +1143,12 @@ export class SullaUseCaseFiles {
     for (const pack of await listPacks()) if (!activePackSlugs.has(String(pack.slug))) await uninstallPack(String(pack.slug));
     const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry');
     await skillsRegistry.invalidate();
-    if (definitions.workflowsActivated || revocation.workflowWasRevoked) {
+    if (definitions.workflowsActivated || revocation.workflowWasRevoked || this.scheduleRefreshOutstanding) {
       try {
         await this.refreshWorkflowSchedules();
+        this.scheduleRefreshOutstanding = false;
       } catch (error) {
+        this.scheduleRefreshOutstanding = true;
         failures.push('workflow schedules: ' + this.errorMessage(error));
       }
     }
@@ -1198,6 +1202,9 @@ export class SullaUseCaseFiles {
     } while (this.rescanRequested);
     if (hasError) throw lastError;
   }
+
+  /** True when the most recent scan exited because another projection held the scan lock. */
+  get lastScanWasSkipped():boolean { return this.lastScanSkippedForLock; }
 
   async scan():Promise<void> {
     if (this.running && this.activeScan) {
