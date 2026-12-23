@@ -18,7 +18,7 @@ The system consists of two core components:
    - Loads active projects from the ProjectRegistry (once per heartbeat run).
    - Loads available skills from the SkillsRegistry (once per heartbeat run).
    - Loads active agents context from the ActiveAgentsRegistry (every cycle).
-   - Builds an autonomous prompt from the selected agent's configured prompt, the fixed Heartbeat Base Rules, and the loaded context. The base rules stay present even if agent exclusions, database rows, or install-local prompt files try to remove or replace them.
+   - Builds an autonomous prompt from the selected agent's configured prompt, the fixed Heartbeat Base Rules, the Shared Goals section (`heartbeat_goals`), and the loaded context. The base and shared-goals sections stay protected from agent exclusions, database rows, and install-local prompt files. Heartbeat verifies that the exact source-owned base is present; required and forbidden phrase checks run against that base only, so assigned-agent or learned-goal text cannot brick a wake.
    - Spawns a fresh `AgentGraph` with full tool access (file system, Docker, n8n, git, memory, calendar, playwright, skills, projects, and bridge tools).
    - Captures the agent's outcome (DONE/BLOCKED/CONTINUE) and stores a cycle summary.
 5. The heartbeat graph's conditional edge decides whether to loop for another cycle or exit.
@@ -33,6 +33,8 @@ The main heartbeat settings are:
 | `heartbeatDelayMinutes` | number | `15` | Minimum interval between heartbeat executions, in minutes. Clamped to a minimum of 1. |
 
 The agent that runs Heartbeat is selected in **Preferences → AI models → Defaults → Heartbeat**. Its prompt is included on every wake alongside the non-removable Heartbeat Base Rules; there is no separate prompt setting.
+
+The Heartbeat's durable shared goals live in the Shared Goals section (`heartbeat_goals`) and are managed through the `sulla goals/*` CLI. Experiments are recorded in `Memory/sulla/heartbeat-idea-lab/`; the idea lab is not the source of shared goals.
 
 ### HeartbeatNode Constants
 
