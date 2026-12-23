@@ -202,14 +202,14 @@ export class HeartbeatRunAuditModel {
   static async lastActualProvider(): Promise<string | null> {
     try {
       await HeartbeatRunAuditModel.ensureTable();
-      const { rows } = await postgresClient.query<{ actual_provider: string | null }>(
+      const row = await postgresClient.queryOne<{ actual_provider: string | null }>(
         `SELECT actual_provider
          FROM heartbeat_run_audit
          WHERE actual_provider IS NOT NULL AND actual_provider <> ''
          ORDER BY started_at DESC
          LIMIT 1`,
       );
-      return rows[0]?.actual_provider ?? null;
+      return row?.actual_provider ?? null;
     } catch {
       return null;
     }
