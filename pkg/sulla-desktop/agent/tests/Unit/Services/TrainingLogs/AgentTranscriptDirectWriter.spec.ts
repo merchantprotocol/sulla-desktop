@@ -282,6 +282,7 @@ describe('Agent transcript goes straight to Postgres', () => {
   // Human story: Postgres restarts in the middle of a run; events logged before, during and after the outage are all saved once, in order.
   // Requested: 2026-12-15 17:32 PT
   // Source: ACCEPTANCE-training-logs.md L4 · TRAINING-LOGS-BRIEF.md break-it charter ("restarting mid-run")
+  // Also protects: Jonathon, 2026-12-23 · slow-backend follow-ups epic / PR #4492 (persist failure replays exactly once from spool)
   // Regression caught: events logged during the outage dropped, duplicated or saved after later ones.
   it('saves events across a Postgres restart mid-run without loss, duplicates or reordering', async() => {
     const { logsDir, database } = await setup();
