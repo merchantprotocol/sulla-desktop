@@ -9,23 +9,22 @@ import { Notification } from 'electron';
 
 import { RenamedAgentPublicationRepository, type PublishedAgentRow } from '@pkg/agent/database/repositories/RenamedAgentPublicationRepository';
 import { AgentDefinitionModel, type AgentRuntimeContentRow } from '@pkg/agent/database/models/AgentDefinitionModel';
-import { RecipeDefinitionModel, type StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactModel';
 import { SkillDefinitionModel } from '@pkg/agent/database/models/SkillDefinitionModel';
 import { PublishedWorkflowProjectionRepository } from '@pkg/agent/database/repositories/PublishedWorkflowProjectionRepository';
-import { UseCaseFunctionProjectionRepository } from '@pkg/agent/database/repositories/UseCaseFunctionProjectionRepository';
 import { BUILTIN_AGENT_RENAMES } from '@pkg/shared/agentJobNames';
 import { AgentModelCategoryPolicy } from '@pkg/agent/languagemodels/AgentModelCategoryPolicy';
 import { STALE_PUBLICATION_MAPPING } from '@pkg/agent/languagemodels/modelRouter';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { UseCaseRemovalRepository } from '@pkg/agent/database/repositories/UseCaseRemovalRepository';
 import { UseCaseFilesStateRepository } from '@pkg/agent/database/repositories/UseCaseFilesStateRepository';
-import { UseCaseFilesMigrationRepository, type UseCaseExportKind } from '@pkg/agent/database/repositories/UseCaseFilesMigrationRepository';
+import { UseCaseFilesMigrationRepository } from '@pkg/agent/database/repositories/UseCaseFilesMigrationRepository';
 import { isRetiredCodingManagerSlug, RETIRED_CODING_MANAGER_SLUGS } from '@pkg/agent/builtinAgents/index';
 import { hashSkillContent, parseSkillMarkdown, splitSkillMarkdown } from '@pkg/agent/services/SkillDefinitionService';
 import { installMemoryPackForSkill, listPacks, uninstallPack } from '@pkg/agent/memory/MemoryPackLoader';
 import { bundleToArtifact, refreshRuntimeCatalogs, type DatabaseInstallableKind } from '@pkg/main/marketplace/databaseInstaller';
 import Logging from '@pkg/utils/logging';
 
+import type { StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactModel';
 import type { PoolClient } from 'pg';
 import type { UseCaseChangePublisher } from '@pkg/agent/useCases/UseCaseChangeBus';
 import { FilesListingPager } from '../agent/files/FilesListingPager';
@@ -35,20 +34,16 @@ import { RuntimeDraftExportSummary } from './RuntimeDraftExportSummary';
 import { PublishedSkillDocument } from './PublishedSkillDocument';
 import { UseCaseFilesWorkflowScheduleAdapter, type UseCaseWorkflowScheduleRefresher } from './UseCaseFilesWorkflowScheduleAdapter';
 import { PublishedAgentRuntimeComparison, type ProjectedAgentContent } from './PublishedAgentRuntimeComparison';
-import { UseCasePackageActivationLockUnavailableError, UseCasePackageActivationRequiresOwnerResolutionError, UseCasePackageActivationRetrier, UseCasePackageIdentity, type UseCasePackageType } from './UseCasePackageActivationRetrier';
-import { UseCaseFilesJournalFeed, type UseCaseFilesJournalChange } from './UseCaseFilesJournalFeed';
 
 const USE_CASE_ROW_LIMIT = 20_000;
 const USE_CASE_REQUEST_TIMEOUT_MS = 120_000;
-const STARTUP_RECONCILIATION_RETRY_BASE_MS = 2_000;
-const STARTUP_RECONCILIATION_RETRY_MAX_MS = 60_000;
 
 const console = Logging.background;
 const ROOT = 'Use Cases';
 /** Files tags the owner's home collection, where Use Cases live, as the 'sulla' system area (HomeSystemFileRepository.systemAreas). */
 const OWNER_HOME_AREA = 'sulla';
-const TYPES: readonly UseCasePackageType[] = ['agents', 'skills', 'workflows', 'functions', 'recipes'];
-type UseCaseType = UseCasePackageType;
+const TYPES = ['agents', 'skills', 'workflows', 'functions', 'recipes'] as const;
+type UseCaseType = typeof TYPES[number];
 type FilesRow = { id:string; path:string; current_version_id?:string; published_version_id?:string|null; publishedVersionId?:string|null; deleted_at?:string|null };
 type Request = (endpoint:string, init?:RequestInit) => Promise<Response>;
 type PendingPublicationBinding = { slug:string; agentId:string; editToken:string; revision:number; fileId:string; versionId:string };
@@ -65,7 +60,7 @@ export function activePublishedVersion(row:FilesRow):string | null {
   return row.published_version_id ?? row.publishedVersionId ?? null;
 }
 
-const kindFor = (type:UseCaseType):UseCaseExportKind => type === 'agents' ? 'agent' : type === 'skills' ? 'skill' : type === 'workflows' ? 'routine' : type === 'functions' ? 'function' : 'recipe';
+const kindFor = (type:UseCaseType):DatabaseInstallableKind => type === 'agents' ? 'agent' : type === 'skills' ? 'skill' : type === 'workflows' ? 'routine' : type.slice(0, -1) as DatabaseInstallableKind;
 const text = (file:StoredFile):string => typeof file === 'string' ? file : Buffer.from(file.content, 'base64').toString('utf8');
 const stored = (value:Buffer):StoredFile => value.includes(0) || value.toString('utf8').includes('\uFFFD') ? { encoding:'base64', content:value.toString('base64') } : value.toString('utf8');
 const json = (value:unknown) => JSON.stringify(value);
@@ -94,21 +89,14 @@ export class SullaUseCaseFiles {
   // A scanner can be recreated in the same app run; audit each deferred selection only once.
   private static readonly reportedRootMismatches = new Set<string>();
   private static readonly notifiedActivationFailures = new Set<string>();
-  private started = false;
+  private timer?:NodeJS.Timeout;
   private running = false;
   private activeScan: Promise<void> | null = null;
   private rescanRequested = false;
   private lastSignature = '';
-  private pendingScanSignature = '';
-  private readonly pendingScanPackageFailures = new Map<string,string>();
-  private readonly recoveredPendingScanFailures = new Set<string>();
+  private retryDelay = 2_000;
+  private lastFailure = '';
   private stopped = false;
-  private startupReconciliationSucceeded = false;
-  private lastScanSkippedForLock = false;
-  private scheduleRefreshOutstanding = false;
-  private startupReconciliationFailures = 0;
-  private startupReconciliationTimer?: NodeJS.Timeout;
-  private packageChangeFeed?: UseCaseFilesJournalFeed;
   private readonly reportedModelConflicts = new Set<string>();
   private readonly packageOutcomes = new Map<string,string>();
   private readonly projectedRuntimePackages = new Map<string,string>();
@@ -116,18 +104,13 @@ export class SullaUseCaseFiles {
   private readonly publishedSkillDocument = new PublishedSkillDocument(parseSkillMarkdown, splitSkillMarkdown, text);
   private readonly runtimeComparison = new PublishedAgentRuntimeComparison();
   private readonly runtimeDraftSummary = new RuntimeDraftExportSummary(console);
-  private readonly pendingPackageRemovalEffects = new Set<string>();
 
   constructor(private readonly request:Request, private readonly notifier?:UseCaseChangePublisher,
     private readonly renamedPublications = new RenamedAgentPublicationRepository(postgresClient),
     private readonly useCaseFilesState = new UseCaseFilesStateRepository(postgresClient),
     private readonly migrationRepository = new UseCaseFilesMigrationRepository(postgresClient),
     private readonly workflowSchedule:UseCaseWorkflowScheduleRefresher = new UseCaseFilesWorkflowScheduleAdapter(),
-    private readonly workflowProjection = new PublishedWorkflowProjectionRepository(postgresClient),
-    private readonly functionProjection = new UseCaseFunctionProjectionRepository(postgresClient),
-    private readonly packageActivationRetrier = new UseCasePackageActivationRetrier({
-      log: message => console.warn(message),
-    })) {
+    private readonly workflowProjection = new PublishedWorkflowProjectionRepository(postgresClient)) {
     this.migration = new UseCaseFilesMigrationService(this.useCaseFilesState, this.migrationRepository, {
       readVersion: (row, versionId) => this.content(row, versionId),
       ingestAndPublish: (collectionId, path, body, baseVersionId) => this.ingestPublished(collectionId, path, body, baseVersionId),
@@ -138,95 +121,39 @@ export class SullaUseCaseFiles {
 
   start():void {
     activeUseCaseFiles = this;
-    if (this.started) return;
-    this.started = true;
+    if (this.timer) return;
     this.stopped = false;
-    this.startupReconciliationSucceeded = false;
-    this.startupReconciliationFailures = 0;
-    void this.runStartupReconciliation();
+    this.schedule(0);
   }
 
   stop():void {
     this.stopped = true;
-    this.started = false;
-    if (this.startupReconciliationTimer) clearTimeout(this.startupReconciliationTimer);
-    this.startupReconciliationTimer = undefined;
-    this.packageChangeFeed?.stop();
-    this.packageChangeFeed = undefined;
-    this.packageActivationRetrier.stop();
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
     if (activeUseCaseFiles === this) activeUseCaseFiles = undefined;
   }
 
-  private async runStartupReconciliation():Promise<void> {
-    if (this.stopped || this.startupReconciliationSucceeded) return;
+  private schedule(delay:number):void {
+    if (this.stopped) return;
+    this.timer = setTimeout(() => this.runScheduledScan(), delay);
+    this.timer.unref();
+  }
+
+  private async runScheduledScan():Promise<void> {
+    this.timer = undefined;
     try {
-      await this.ensurePackageChangeFeed();
-      if (this.stopped) return;
       await this.scan();
-      if (this.stopped) return;
-      if (this.lastScanSkippedForLock) {
-        console.warn('[UseCases] startup reconciliation deferred: another projection holds the scan lock');
-        this.scheduleStartupReconciliationRetry();
-        return;
-      }
-      this.startupReconciliationSucceeded = true;
-      this.startupReconciliationFailures = 0;
-      if (this.startupReconciliationTimer) clearTimeout(this.startupReconciliationTimer);
-      this.startupReconciliationTimer = undefined;
+      this.retryDelay = 2_000;
+      this.lastFailure = '';
     } catch (error) {
-      if (this.stopped) return;
-      console.warn('[UseCases] startup reconciliation failed:', this.errorMessage(error));
-      this.scheduleStartupReconciliationRetry();
-    }
-  }
-
-  private scheduleStartupReconciliationRetry():void {
-    if (this.stopped || this.startupReconciliationSucceeded || this.startupReconciliationTimer) return;
-    const exponent = Math.min(this.startupReconciliationFailures++, 5);
-    const base = Math.min(STARTUP_RECONCILIATION_RETRY_MAX_MS, STARTUP_RECONCILIATION_RETRY_BASE_MS * 2 ** exponent);
-    const delay = Math.round(base * (0.75 + Math.random() * 0.5));
-    console.warn(`[UseCases] startup reconciliation retry in ${ delay }ms`);
-    this.startupReconciliationTimer = setTimeout(() => {
-      this.startupReconciliationTimer = undefined;
-      void this.runStartupReconciliation();
-    }, delay);
-    this.startupReconciliationTimer.unref?.();
-  }
-
-  private async ensurePackageChangeFeed():Promise<void> {
-    const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
-    if (!area) throw new Error('Files reported no owner home area for Use Cases');
-    if (this.packageChangeFeed?.collectionId === area.id) return;
-    this.packageChangeFeed?.stop();
-    const feed = new UseCaseFilesJournalFeed(area.id, (endpoint, init) => this.requestFiles(endpoint, init),
-      changes => this.activateChangedPackages(area.id, changes), message => console.warn(message));
-    this.packageChangeFeed = feed;
-    try {
-      await feed.start();
-    } catch (error) {
-      feed.stop();
-      if (this.packageChangeFeed === feed) this.packageChangeFeed = undefined;
-      throw error;
-    }
-  }
-
-  private async activateChangedPackages(collectionId:string, changes:readonly UseCaseFilesJournalChange[]):Promise<void> {
-    const fileIds = [...new Set(changes.flatMap(change => change.fileId ? [change.fileId] : []))];
-    const identities = new Map<string,UseCasePackageIdentity>();
-    for (const linked of await this.migrationRepository.listLinkedPackages(fileIds)) {
-      const identity = new UseCasePackageIdentity(linked.type, linked.slug);
-      identities.set(identity.key, identity);
-    }
-    for (const change of changes) {
-      const identity = UseCasePackageIdentity.fromPath(change.path);
-      if (identity) identities.set(identity.key, identity);
-    }
-    for (const identity of identities.values()) {
-      try {
-        await this.activatePackageFromFilesChange(collectionId, identity);
-      } catch (error) {
-        console.warn(`[UseCases] journal-triggered ${ identity.key } activation failed:`, this.errorMessage(error));
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== this.lastFailure) {
+        this.lastFailure = message;
+        console.warn('[UseCases] scan failed:', this.errorMessage(error));
       }
+      this.retryDelay = Math.min(this.retryDelay * 2, 60_000);
+    } finally {
+      this.schedule(this.retryDelay);
     }
   }
 
@@ -260,159 +187,11 @@ export class SullaUseCaseFiles {
     return rows;
   }
 
-  /** Read only one package subtree after a Files event; siblings are never projected. */
-  private async listPackage(collectionId:string, identity:UseCasePackageIdentity):Promise<FilesRow[]> {
-    const packagePath = `${ ROOT }/${ identity.type }/${ identity.slug }`;
-    const rows:FilesRow[] = [];
-    const parameters = { collectionId, path:packagePath };
-    for await (const page of FilesListingPager.pages<FilesRow>(url => this.requestFiles(url), '/v1/files', parameters)) {
-      for (const row of page) {
-        if (!row.path.startsWith(`${ packagePath }/`)) continue;
-        if (rows.length >= USE_CASE_ROW_LIMIT) throw new Error(`${ identity.key } exceeds ${ USE_CASE_ROW_LIMIT } files; nothing was activated or disabled`);
-        rows.push(row);
-      }
-    }
-    return rows;
-  }
-
   private async content(file:Pick<FilesRow, 'id'|'path'>, versionId:string):Promise<Buffer> {
     const endpoint = `/v1/files/${ encodeURIComponent(file.id) }/preview?versionId=${ encodeURIComponent(versionId) }`;
     const response = await this.requestFiles(endpoint);
     if (!response.ok) throw new Error(`Files request ${ endpoint } failed (${ response.status }); ${ file.path } published content unavailable`);
     return Buffer.from(await response.arrayBuffer());
-  }
-
-  /** Project one exact package under the same advisory lock used by startup reconciliation. */
-  async activatePackage(identity:UseCasePackageIdentity, expectedCollectionId?:string):Promise<void> {
-    if (this.stopped) return;
-    const signature = this.pendingScanSignature;
-    return this.packageActivationRetrier.activate(identity, async() => {
-      await this.activatePackageWithLock(identity, expectedCollectionId);
-      this.clearPendingScanPackageFailure(identity.key, signature);
-    });
-  }
-
-  async activatePackageFromFilesChange(collectionId:string, identity:UseCasePackageIdentity):Promise<void> {
-    return this.activatePackage(identity, collectionId);
-  }
-
-  private async activatePackageWithLock(identity:UseCasePackageIdentity, expectedCollectionId?:string):Promise<void> {
-    if (this.stopped) return;
-    const activeScan = this.activeScan;
-    if (this.running && activeScan) await activeScan.catch(() => undefined);
-    if (this.stopped) return;
-    let enteredLock = false;
-    let acquired: boolean | undefined;
-    try {
-      acquired = await this.useCaseFilesState.withMigrationScanLock(async() => {
-        enteredLock = true;
-        try {
-          await this.projectPackage(identity, expectedCollectionId);
-        } catch (error) {
-          await this.useCaseFilesState.recordScanError(this.errorMessage(error)).catch(() => undefined);
-          throw error;
-        }
-      });
-      if (!enteredLock || !acquired) throw new UseCasePackageActivationLockUnavailableError();
-    } catch (error) {
-      if (!enteredLock && acquired !== false) await this.useCaseFilesState.recordScanError(this.errorMessage(error)).catch(() => undefined);
-      throw error;
-    }
-  }
-
-  private async projectPackage(identity:UseCasePackageIdentity, expectedCollectionId?:string):Promise<void> {
-    const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
-    if (!area) throw new Error('Files reported no owner home area for Use Cases');
-    if (expectedCollectionId && expectedCollectionId !== area.id) return;
-
-    const rows = (await this.listPackage(area.id, identity)).filter(row => !row.deleted_at);
-    if (!rows.some(row => activePublishedVersion(row))) {
-      await this.deactivatePackage(identity);
-      return;
-    }
-
-    if (identity.type === 'agents' || identity.type === 'skills') {
-      const pending = identity.type === 'agents'
-        ? await this.settlePendingRegistrations(identity.slug)
-        : { unresolved:[], missingDefinition:[] };
-      const result = await this.projectPublishedRuntimePackages(rows, pending, false);
-      if (result.failedPackages.length) throw this.packageActivationFailure(result.failedPackages);
-      return;
-    }
-
-    const result = await this.projectPublishedDefinitions(new Map([[identity.key, rows]]), false);
-    if (result.failedPackages.length) throw new Error(this.failureMessage(result.failedPackages));
-    if (result.workflowsActivated) await this.refreshWorkflowSchedules();
-  }
-
-  private packageActivationFailure(failures:string[]):Error {
-    const message = this.failureMessage(failures);
-    return failures.some(failure => failure.includes("needs the owner's decision in AI Models"))
-      ? new UseCasePackageActivationRequiresOwnerResolutionError(message)
-      : new Error(message);
-  }
-
-  private async deactivatePackage(identity:UseCasePackageIdentity):Promise<void> {
-    const kind = kindFor(identity.type);
-    const changed = await this.migrationRepository.disablePackage(kind, identity.slug);
-    if (changed) this.pendingPackageRemovalEffects.add(identity.key);
-    if (!this.pendingPackageRemovalEffects.has(identity.key)) {
-      this.logPackageOutcome(identity.type, identity.slug, 'skipped', undefined, 'no published file version; runtime package is already inactive');
-      return;
-    }
-
-    if (kind === 'routine') {
-      await this.workflowSchedule.archiveWorkflow(identity.slug);
-      await this.refreshWorkflowSchedules();
-    }
-    if (kind === 'skill') {
-      if ((await listPacks()).some(pack => String(pack.slug) === identity.slug)) await uninstallPack(identity.slug);
-      const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry');
-      await skillsRegistry.invalidate();
-    }
-    if (kind !== 'agent') {
-      await refreshRuntimeCatalogs([kind], { skipSkillRegistryInvalidation: kind === 'skill' });
-    }
-    this.notifier?.announce({ type:kind === 'routine' ? 'workflow' : kind, slug:identity.slug, change:'deleted' });
-    this.pendingPackageRemovalEffects.delete(identity.key);
-    this.logPackageOutcome(identity.type, identity.slug, 'skipped', undefined, 'no published file version; disabled the Files-backed runtime package');
-  }
-
-  private schedulePackageRetry(identity:UseCasePackageIdentity):void {
-    if (this.stopped) return;
-    const signature = this.pendingScanSignature;
-    this.packageActivationRetrier.retryAfterFailure(identity, async() => {
-      await this.activatePackageWithLock(identity);
-      this.clearPendingScanPackageFailure(identity.key, signature);
-    });
-  }
-
-  private preparePendingScanPackageFailures(signature:string):void {
-    if (this.pendingScanSignature === signature) return;
-    this.pendingScanSignature = signature;
-    this.pendingScanPackageFailures.clear();
-    this.recoveredPendingScanFailures.clear();
-  }
-
-  private recordPendingScanPackageFailures(signature:string, failures:string[]):string[] {
-    if (this.pendingScanSignature !== signature) return failures;
-    const current = new Map<string,string>();
-    failures.forEach((failure, index) => {
-      const separator = failure.indexOf(': ');
-      const key = separator > 0 ? failure.slice(0, separator) : `failure-${ index }`;
-      if (this.recoveredPendingScanFailures.delete(key)) return;
-      current.set(key, failure);
-    });
-    this.pendingScanPackageFailures.clear();
-    for (const [key, failure] of current) this.pendingScanPackageFailures.set(key, failure);
-    this.recoveredPendingScanFailures.clear();
-    return [...this.pendingScanPackageFailures.values()];
-  }
-
-  private clearPendingScanPackageFailure(key:string, signature:string):void {
-    if (!signature || this.pendingScanSignature !== signature) return;
-    this.pendingScanPackageFailures.delete(key);
-    this.recoveredPendingScanFailures.add(key);
   }
 
   private packageKey(path:string):string | undefined {
@@ -491,7 +270,6 @@ export class SullaUseCaseFiles {
     for (const [name, value] of Object.entries(files)) {
       await this.ingestPublished(area.id, `${ ROOT }/${ type }/${ slug }/${ name }`, typeof value === 'string' ? Buffer.from(value) : value);
     }
-    await this.activatePackage(new UseCasePackageIdentity(type, slug));
   }
 
   /** Legacy migration only; marker-pending scans project Files packages and never call this. */
@@ -547,18 +325,6 @@ export class SullaUseCaseFiles {
     const slug = renamed?.slug ?? packageSlug;
     const versionId = String(activePublishedVersion(anchor));
     const manifest = artifact.manifest as any;
-    // Share one normalized payload between the no-op check and the projection write.
-    const functionProjection = kind === 'function' ? {
-      slug,
-      fileId: anchor.id,
-      versionId,
-      name: String(manifest.name ?? manifest.metadata?.name ?? slug),
-      description: String(manifest.description ?? manifest.metadata?.description ?? ''),
-      manifest,
-      runtime: String(manifest.spec?.runtime),
-      files,
-      version: String(manifest.version ?? '1.0.0'),
-    } : undefined;
     let agentId:string | undefined;
     let createdAgentBinding:{ editToken:string; revision:number } | undefined;
     let observedAgent: PublishedAgentRow | null = null;
@@ -602,12 +368,6 @@ export class SullaUseCaseFiles {
       alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId;
     } else if (kind === 'routine') {
       alreadyIndexed = await this.workflowProjection.isVersionIndexed(slug, anchor.id, versionId);
-    } else if (kind === 'function') {
-      if (!functionProjection) throw new Error(`functions/${ slug } projection content is unavailable`);
-      alreadyIndexed = await this.functionProjection.isCurrent(functionProjection);
-    } else if (kind === 'recipe') {
-      const existing = await RecipeDefinitionModel.findBySlugAnyState(slug);
-      alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId && existing.enabled !== false;
     }
     if (alreadyIndexed) {
       // Re-scans of an already indexed version only re-check the skill memory pack; catalog refreshes
@@ -704,11 +464,9 @@ export class SullaUseCaseFiles {
       } else if (kind === 'function') {
         const spec=manifest.spec??{}; if (!['python','node','shell','agent'].includes(spec.runtime) || !spec.entrypoint) throw new Error(`functions/${ slug } has an invalid function.yaml`);
         if (!files[String(spec.entrypoint).split('::')[0]]) throw new Error(`functions/${ slug } is missing entrypoint ${ spec.entrypoint }`);
-        const projection = functionProjection;
-        if (!projection) throw new Error(`functions/${ slug } projection content is unavailable`);
         await client.query(`INSERT INTO function_definitions(slug,name,description,manifest,runtime,files,source_kind,version,use_case_file_id,use_case_version_id,enabled) VALUES($1,$2,$3,$4,$5,$6,'user',$7,$8,$9,TRUE)
-          ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,manifest=EXCLUDED.manifest,runtime=EXCLUDED.runtime,files=EXCLUDED.files,version=EXCLUDED.version,source_kind=EXCLUDED.source_kind,use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,enabled=TRUE,updated_at=NOW()`,
-        [projection.slug,projection.name,projection.description,json(projection.manifest),projection.runtime,json(projection.files),projection.version,projection.fileId,projection.versionId]);
+          ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,manifest=EXCLUDED.manifest,runtime=EXCLUDED.runtime,files=EXCLUDED.files,version=EXCLUDED.version,use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,enabled=TRUE,updated_at=NOW()`,
+        [slug,manifest.name??manifest.metadata?.name??slug,manifest.description??manifest.metadata?.description??'',json(manifest),spec.runtime,json(files),manifest.version??'1.0.0',anchor.id,versionId]);
       } else {
         const composeName=String(manifest.compose?.composeFile??manifest.composeFile??'docker-compose.yml'); const compose=files[composeName]??files['docker-compose.yml']??files['compose.yaml'];
         if (!compose) throw new Error(`recipes/${ slug } is missing its compose file`);
@@ -791,10 +549,7 @@ export class SullaUseCaseFiles {
       try {
         await this.workflowSchedule.archiveWorkflow(id);
       } catch (error) {
-        if (this.isInfrastructureUnavailable(error)) throw error;
-        const message = this.errorMessage(error);
-        console.warn(`[UseCases] workflows/${ id } deactivation failed; the scan will retry:`, message);
-        failures.push('workflows/' + id + ': ' + message);
+        failures.push('workflows/' + id + ': ' + this.errorMessage(error));
       }
     }
     // The repository scopes every update to use_case_file_id IS NOT NULL. In particular, retired
@@ -820,12 +575,11 @@ export class SullaUseCaseFiles {
    * carry no marker and are never touched. A failed settlement fails the scan and is retried.
    * Returns unresolved slugs and markers awaiting their exact package projection.
    */
-  private async settlePendingRegistrations(onlySlug?:string):Promise<PendingRegistrationSettlement> {
+  private async settlePendingRegistrations():Promise<PendingRegistrationSettlement> {
     const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
     const unresolved:string[] = [];
     const missingDefinition:PendingPublicationBinding[] = [];
     for (const entry of await workerModelRouting.pendingPublicationBindings()) {
-      if (onlySlug && entry.slug !== onlySlug) continue;
       const row = await postgresClient.queryOne<{id:string;use_case_file_id:string|null;use_case_version_id:string|null}>('SELECT id,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1', [entry.slug]);
       if (!row) { missingDefinition.push(entry); continue; }
       const created = { editToken:entry.editToken, revision:entry.revision };
@@ -837,7 +591,7 @@ export class SullaUseCaseFiles {
   }
 
   private async projectPublishedRuntimePackages(rows:FilesRow[],
-    pendingRegistrations:PendingRegistrationSettlement = { unresolved:[], missingDefinition:[] }, scheduleFailures = true):
+    pendingRegistrations:PendingRegistrationSettlement = { unresolved:[], missingDefinition:[] }):
     Promise<{ active:Set<string>; activated:number; failedPackages:string[] }> {
     const groups = new Map<string,{ type:'agents'|'skills'; slug:string; rows:FilesRow[] }>();
     for (const row of rows) {
@@ -877,7 +631,6 @@ export class SullaUseCaseFiles {
       if (!anchor) {
         const reason = group.type === 'agents' ? 'no published agent.json, agent.yaml, agent.yml, or config.yaml root manifest' : 'no published SKILL.md';
         failedPackages.push(key + ': ' + reason);
-        if (scheduleFailures) this.schedulePackageRetry(new UseCasePackageIdentity(group.type, group.slug));
         this.logPackageOutcome(group.type, group.slug, 'skipped', fallback, reason);
         await this.auditError(fallback, String(fallback ? activePublishedVersion(fallback) : undefined), key + ': ' + reason, key);
         continue;
@@ -887,7 +640,6 @@ export class SullaUseCaseFiles {
       if (renamed?.split) {
         const reason = 'root manifests have different owners';
         failedPackages.push(key + ': ' + reason);
-        if (scheduleFailures) this.schedulePackageRetry(new UseCasePackageIdentity(group.type, group.slug));
         this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, reason);
         await this.auditError(anchor, String(activePublishedVersion(anchor)), key + ': ' + reason, key);
         continue;
@@ -925,7 +677,6 @@ export class SullaUseCaseFiles {
             await workerModelRouting.clearPendingPublication(runtimeSlug, existing.id, { editToken:pendingRegistration.editToken, revision:pendingRegistration.revision });
             this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'this published version was already indexed while its pending mapping was being checked');
           } catch (error) {
-            if (this.isInfrastructureUnavailable(error)) throw error;
             const message = this.errorMessage(error);
             failedPackages.push(key + ': ' + message);
             this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'pending registration recovery failed: ' + message);
@@ -964,13 +715,9 @@ export class SullaUseCaseFiles {
         reconciled = true;
         projectedThisScan.set(key, versionKey);
       } catch (error) {
-        if (this.isInfrastructureUnavailable(error)) throw error;
         const message = this.errorMessage(error);
-        if (scheduleFailures && message !== STALE_PUBLICATION_MAPPING) this.schedulePackageRetry(new UseCasePackageIdentity(group.type, group.slug));
         if (message === STALE_PUBLICATION_MAPPING) unresolvedMappings.add('agents/' + group.slug);
-        else {
-          failedPackages.push(key + ': ' + message);
-        }
+        else failedPackages.push(key + ': ' + message);
         this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'activation failed: ' + message);
         await this.auditError(anchor, versionId, key + ': ' + message, key);
       }
@@ -999,7 +746,7 @@ export class SullaUseCaseFiles {
   }
 
   /** Project workflows, functions, and recipes through one activation path in both scan modes. */
-  private async projectPublishedDefinitions(groups:Map<string,FilesRow[]>, scheduleFailures = true):Promise<{ active:Set<string>; activated:number; failedPackages:string[]; workflowsActivated:boolean }> {
+  private async projectPublishedDefinitions(groups:Map<string,FilesRow[]>):Promise<{ active:Set<string>; activated:number; failedPackages:string[]; workflowsActivated:boolean }> {
     const active = new Set<string>();
     const failedPackages:string[] = [];
     let activated = 0;
@@ -1028,10 +775,8 @@ export class SullaUseCaseFiles {
           if (type === 'workflows') workflowsActivated = true;
         }
       } catch (error) {
-        if (this.isInfrastructureUnavailable(error)) throw error;
         const message = this.errorMessage(error);
         failedPackages.push(key + ': ' + message);
-        if (scheduleFailures) this.schedulePackageRetry(new UseCasePackageIdentity(type, slug));
         this.logPackageOutcome(type, slug, 'skipped', anchor, 'activation failed: ' + message);
         await this.auditError(anchor, versionId, key + ': ' + message, key);
       }
@@ -1062,21 +807,6 @@ export class SullaUseCaseFiles {
     return 'Use Case activation will retry for: ' + (details.length <= 3_900 ? details : details.slice(0, 3_885) + '… (truncated)');
   }
 
-  private isInfrastructureUnavailable(error:unknown):boolean {
-    if (!error || typeof error !== 'object') return false;
-    const candidate = error as { code?:unknown; cause?:unknown; message?:unknown };
-    const code = typeof candidate.code === 'string' ? candidate.code : '';
-    if (code.startsWith('08') || [
-      'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'ETIMEDOUT',
-      '53300', '57P01', '57P02', '57P03',
-    ].includes(code)) return true;
-    if (candidate.cause && candidate.cause !== error && this.isInfrastructureUnavailable(candidate.cause)) return true;
-    const message = typeof candidate.message === 'string' ? candidate.message : '';
-    return /^Files request .+ failed: /i.test(message)
-      || /Files request .+ failed \((?:401|5\d\d)\)/i.test(message)
-      || /connection (?:terminated|refused|closed)|database system is (?:starting|shutting down)/i.test(message);
-  }
-
   private async scanLocked():Promise<void> {
     const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
     if (!area) throw new Error('Files reported no owner home area for Use Cases');
@@ -1087,55 +817,46 @@ export class SullaUseCaseFiles {
     if (!state?.initial_export_completed_at) {
       const signature = 'pending|' + rows.filter(row => !row.deleted_at && activePublishedVersion(row) && this.packageKey(row.path))
         .map(row => row.id + ':' + activePublishedVersion(row) + ':' + row.path).sort().join('|');
-      this.preparePendingScanPackageFailures(signature);
       const hasPendingWork = pendingRegistrations.unresolved.length > 0 || pendingRegistrations.missingDefinition.length > 0;
       const shouldProject = signature !== this.lastSignature || hasPendingWork;
-      if (shouldProject) this.recoveredPendingScanFailures.clear();
       const runtime = shouldProject
-        ? await this.projectPublishedRuntimePackages(rows, pendingRegistrations, false)
+        ? await this.projectPublishedRuntimePackages(rows, pendingRegistrations)
         : { active:new Set<string>(), activated:0, failedPackages:[] };
       const definitions = shouldProject
-        ? await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)), false)
+        ? await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)))
         : { active:new Set<string>(), activated:0, failedPackages:[], workflowsActivated:false };
-      const packageFailures = shouldProject
-        ? this.recordPendingScanPackageFailures(signature, [...runtime.failedPackages, ...definitions.failedPackages])
-        : [...this.pendingScanPackageFailures.values()];
-      const failures = [...packageFailures];
-      if (packageFailures.length) console.warn('[UseCases] startup reconciliation has per-package retries:', this.failureMessage(packageFailures));
-      if (definitions.workflowsActivated || this.scheduleRefreshOutstanding) {
+      const failures = [...runtime.failedPackages, ...definitions.failedPackages];
+      if (definitions.workflowsActivated) {
         try {
           await this.refreshWorkflowSchedules();
-          this.scheduleRefreshOutstanding = false;
         } catch (error) {
-          this.scheduleRefreshOutstanding = true;
           failures.push('workflow schedules: ' + this.errorMessage(error));
         }
       }
-
-      // Completion is gated on a failure-free pending projection: a failing package keeps the
-      // one-time migration incomplete and the signature unset, so the next scan projects again.
       if (failures.length) throw new Error(this.failureMessage(failures));
+
+      // Completion is gated on a complete listing and a failure-free pending projection.
+      this.lastSignature = signature;
       try {
         await this.migration.completePendingMigration(area.id, rows);
       } catch (error) {
         throw new Error(this.failureMessage(['migration: ' + this.errorMessage(error)]), { cause:error });
       }
-      this.lastSignature = signature;
       await this.useCaseFilesState.recordScanSuccess();
       this.lastSignature = '';
       return;
     }
 
-    const runtime = await this.projectPublishedRuntimePackages(rows, pendingRegistrations, false);
+    const runtime = await this.projectPublishedRuntimePackages(rows, pendingRegistrations);
     const useCaseRows = rows.filter(row => row.path.startsWith(ROOT + '/') && !row.path.startsWith(ROOT + '/_legacy-import/'));
     const signature = 'completed|' + useCaseRows.map(row => row.id + ':' + (activePublishedVersion(row) ?? '-') + ':' + row.path + ':' + (row.deleted_at ? 'deleted' : 'live')).sort().join('|');
-    if (signature === this.lastSignature && runtime.failedPackages.length === 0 && !this.scheduleRefreshOutstanding) {
+    if (signature === this.lastSignature && runtime.failedPackages.length === 0) {
       await this.useCaseFilesState.recordScanSuccess();
       return;
     }
 
     const activeRows = useCaseRows.filter(row => !row.deleted_at);
-    const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(activeRows), false);
+    const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(activeRows));
     const failures = [...runtime.failedPackages, ...definitions.failedPackages];
     const active = new Set<string>([...runtime.active, ...definitions.active]);
     const revocation = await this.disableMissing(active);
@@ -1143,17 +864,14 @@ export class SullaUseCaseFiles {
     for (const pack of await listPacks()) if (!activePackSlugs.has(String(pack.slug))) await uninstallPack(String(pack.slug));
     const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry');
     await skillsRegistry.invalidate();
-    if (definitions.workflowsActivated || revocation.workflowWasRevoked || this.scheduleRefreshOutstanding) {
+    failures.push(...revocation.failures);
+    if (definitions.workflowsActivated || revocation.workflowWasRevoked) {
       try {
         await this.refreshWorkflowSchedules();
-        this.scheduleRefreshOutstanding = false;
       } catch (error) {
-        this.scheduleRefreshOutstanding = true;
         failures.push('workflow schedules: ' + this.errorMessage(error));
       }
     }
-
-    failures.push(...revocation.failures);
     if (failures.length) throw new Error(this.failureMessage(failures));
 
     await this.useCaseFilesState.recordScanSuccess();
@@ -1163,10 +881,8 @@ export class SullaUseCaseFiles {
 
   private async runSingleScan():Promise<void> {
     let enteredLock = false;
-    let acquired: boolean | undefined;
-    this.lastScanSkippedForLock = false;
     try {
-      acquired = await this.useCaseFilesState.withMigrationScanLock(async() => {
+      await this.useCaseFilesState.withMigrationScanLock(async() => {
         enteredLock = true;
         try {
           await this.scanLocked();
@@ -1175,11 +891,8 @@ export class SullaUseCaseFiles {
           throw error;
         }
       });
-      // Another scanner or package activation owns the lock: exit without changes. Startup
-      // reconciliation reads this flag and retries on its own backoff instead of treating it as done.
-      if (!acquired) this.lastScanSkippedForLock = true;
     } catch (error) {
-      if (!enteredLock && acquired !== false) await this.useCaseFilesState.recordScanError(this.errorMessage(error)).catch(() => undefined);
+      if (!enteredLock) await this.useCaseFilesState.recordScanError(this.errorMessage(error)).catch(() => undefined);
       throw error;
     } finally {
       this.runtimeDraftSummary.endScan();
@@ -1202,9 +915,6 @@ export class SullaUseCaseFiles {
     } while (this.rescanRequested);
     if (hasError) throw lastError;
   }
-
-  /** True when the most recent scan exited because another projection held the scan lock. */
-  get lastScanWasSkipped():boolean { return this.lastScanSkippedForLock; }
 
   async scan():Promise<void> {
     if (this.running && this.activeScan) {
