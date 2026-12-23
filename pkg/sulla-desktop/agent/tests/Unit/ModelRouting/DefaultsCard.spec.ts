@@ -19,17 +19,29 @@ vi.mock('@pkg/agent/services/ChatAgentRouting', () => ({
   resolveRoutableAgent: vi.fn(async(id: string) => ({ id, slug: id, name: id, enabled: true, status: 'active' })),
   SULLA_ROUTE_AGENT_ID: 'sulla', DEFAULT_ROUTE_GRAPH_AGENT_ID: 'default-route',
 }));
-vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({ isKnownProvider: (id: string) => id === 'antigravity' || id === 'codex' }));
+vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({ isKnownProvider: (id: string) => ['provider-alpha', 'provider-beta', 'provider-offline'].includes(id) }));
 
 import { setModelDefaults, validateModelDefault } from '@pkg/agent/languagemodels/modelDefaults';
 
 const modelState: any = {
   workers: [], agentsList: [], subconsciousList: [], classes: { frontier: [], standard: [], fast: [], coding: [], subconscious: [], local: [] },
-  followProviderOrder: {}, neverUse: [], providers: [{
-    id: 'antigravity', name: 'Google Antigravity', connected: true, accessMethod: 'subscription-cli', accessLabel: 'Subscription · CLI',
-    local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null,
-    models: [{ id: 'antigravity', label: 'Auto (Antigravity default)' }],
-  }],
+  followProviderOrder: {}, neverUse: [], providers: [
+    {
+      id: 'provider-alpha', name: 'Provider Alpha', connected: true, accessMethod: 'subscription-cli', accessLabel: 'Subscription · CLI',
+      local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null,
+      models: [{ id: 'alpha-auto', label: 'Alpha Auto' }],
+    },
+    {
+      id: 'provider-beta', name: 'Provider Beta', connected: true, accessMethod: 'api-key', accessLabel: 'API',
+      local: false, subscription: false, status: 'ready', coolingUntil: null, lastError: null,
+      models: [{ id: 'beta-fast', label: 'Beta Fast' }],
+    },
+    {
+      id: 'provider-offline', name: 'Provider Offline', connected: false, accessMethod: 'unknown', accessLabel: 'Not connected',
+      local: false, subscription: false, status: 'unavailable', coolingUntil: null, lastError: null,
+      models: [{ id: 'offline-model', label: 'Offline Model' }],
+    },
+  ],
 };
 
 function defaults(): ModelDefaultsState {
@@ -56,83 +68,37 @@ function setupIpc() {
   });
 }
 
-it('allows a connected Google Antigravity subscription model as a shared default pin', async() => {
+// Story: Jonathon can pin every connected provider for every role, including Heartbeat, while disconnected providers stay hidden
+// Asked: 2026-12-23 · Source: PR #4497 brief
+// Catches: Heartbeat filtering a connected provider or offering a provider that is not connected
+it('offers every connected provider to chats and Heartbeat without provider-specific filtering', async() => {
   f.saved = defaults();
   setupIpc();
-  const wrapper = mount(DefaultsCard, { props: { state: modelState, now: Date.now() } });
+  const wrapper = mount(DefaultsCard, { props: { state: structuredClone(modelState), now: Date.now() } });
   await flushPromises();
 
-  const choice = wrapper.get('[aria-label="New chats model"]');
-  expect(choice.find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(false);
-  await choice.setValue('pin'); await flushPromises();
+  for (const label of ['New chats model', 'Heartbeat default model']) {
+    const choice = wrapper.get(`[aria-label="${ label }"]`);
+    expect(choice.find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(false);
+    await choice.setValue('pin');
+    await flushPromises();
 
-  expect(f.invoke).toHaveBeenCalledWith(MODEL_DEFAULTS_IPC.set, {
-    chat: { kind: 'model', choice: { mode: 'pin', provider: 'antigravity', model: 'antigravity' } },
-  });
-  expect(wrapper.get('[aria-label="Pinned provider"]').find('option[value="antigravity"]').exists()).toBe(true);
+    const providers = wrapper.findAll('[aria-label="Pinned provider"]');
+    const provider = providers[providers.length - 1];
+    expect(provider.find('option[value="provider-alpha"]').exists()).toBe(true);
+    expect(provider.find('option[value="provider-beta"]').exists()).toBe(true);
+    expect(provider.find('option[value="provider-offline"]').exists()).toBe(false);
+  }
   wrapper.unmount();
 });
 
-it('disables Heartbeat pinning when Google Antigravity is the only connected provider', async() => {
-  f.saved = defaults();
-  setupIpc();
-  const wrapper = mount(DefaultsCard, { props: { state: modelState, now: Date.now() } });
-  await flushPromises();
+// Story: Jonathon can save a Heartbeat pin on any connected known provider
+// Asked: 2026-12-23 · Source: PR #4497 brief
+// Catches: validation or persistence rejecting a provider only because the target role is Heartbeat
+it('validates and saves a Heartbeat pin for a connected known provider', async() => {
+  const heartbeatPin = { agentId: 'heartbeat', modelChoice: { mode: 'pin' as const, provider: 'provider-beta', model: 'beta-fast' } };
 
-  expect(wrapper.get('[aria-label="New chats model"]').find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(false);
-  expect(wrapper.get('[aria-label="Heartbeat default model"]').find<HTMLOptionElement>('option[value="pin"]').element.disabled).toBe(true);
-  wrapper.unmount();
-});
-
-it('omits Antigravity from Heartbeat pin options when another provider is available', async() => {
-  f.saved = defaults();
-  setupIpc();
-  const codex = {
-    id: 'codex', name: 'OpenAI Codex', connected: true, accessMethod: 'subscription-cli', accessLabel: 'Subscription · CLI',
-    local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null,
-    models: [{ id: 'gpt-6-luna', label: 'GPT-6 Luna' }],
-  };
-  const state = { ...structuredClone(modelState), providers: [...structuredClone(modelState.providers), codex] };
-  const wrapper = mount(DefaultsCard, { props: { state, now: Date.now() } });
-  await flushPromises();
-
-  await wrapper.get('[aria-label="Heartbeat default model"]').setValue('pin');
-  await flushPromises();
-
-  const provider = wrapper.get('[aria-label="Pinned provider"]');
-  expect(provider.find('option[value="codex"]').exists()).toBe(true);
-  expect(provider.find('option[value="antigravity"]').exists()).toBe(false);
-  expect(f.invoke).toHaveBeenCalledWith(MODEL_DEFAULTS_IPC.set, {
-    heartbeat: { agentId: 'heartbeat', modelChoice: { mode: 'pin', provider: 'codex', model: 'gpt-6-luna' } },
-  });
-  wrapper.unmount();
-});
-
-it('labels an existing connected Antigravity Heartbeat pin as unavailable for Heartbeat', async() => {
-  f.saved = defaults();
-  f.saved.defaults.heartbeat = { agentId: 'heartbeat', modelChoice: { mode: 'pin', provider: 'antigravity', model: 'antigravity' } };
-  setupIpc();
-  const codex = {
-    id: 'codex', name: 'OpenAI Codex', connected: true, accessMethod: 'subscription-cli', accessLabel: 'Subscription · CLI',
-    local: false, subscription: true, status: 'ready', coolingUntil: null, lastError: null, models: [{ id: 'gpt-6-luna', label: 'GPT-6 Luna' }],
-  };
-  const state = { ...structuredClone(modelState), providers: [...structuredClone(modelState.providers), codex] };
-  const wrapper = mount(DefaultsCard, { props: { state, now: Date.now() } });
-  await flushPromises();
-
-  expect(wrapper.get('[aria-label="Pinned provider"]').find('option[value="antigravity"]').text()).toContain('(not available for Heartbeat)');
-  wrapper.unmount();
-});
-
-it('accepts Antigravity pins for chats and rejects them for Heartbeat before persisting', async() => {
-  const pin = { kind: 'model' as const, choice: { mode: 'pin' as const, provider: 'antigravity', model: 'antigravity' } };
-
-  await expect(validateModelDefault(pin, 'chat')).resolves.toEqual(pin);
-  await expect(setModelDefaults({ chat: pin })).resolves.toMatchObject({ chat: pin });
-  const saved = structuredClone(f.settings.get('modelDefaults'));
-
-  const heartbeatPin = { agentId: 'heartbeat', modelChoice: pin.choice };
-  await expect(validateModelDefault(heartbeatPin, 'heartbeat')).rejects.toThrow('Google Antigravity cannot be pinned as the Heartbeat default model');
-  await expect(setModelDefaults({ heartbeat: heartbeatPin })).rejects.toThrow('Google Antigravity cannot be pinned as the Heartbeat default model');
-  expect(f.settings.get('modelDefaults')).toEqual(saved);
+  await expect(validateModelDefault(heartbeatPin, 'heartbeat')).resolves.toEqual(heartbeatPin);
+  await expect(setModelDefaults({ heartbeat: heartbeatPin })).resolves.toMatchObject({ heartbeat: heartbeatPin });
+  expect(f.settings.get('modelDefaults')).toMatchObject({ heartbeat: heartbeatPin });
 });

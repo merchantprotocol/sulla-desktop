@@ -3,15 +3,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import Module from 'node:module';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({
   accounts: {} as Record<string, any[]>,
   active:   {} as Record<string, string>,
   fault:    {} as Record<string, boolean>,
   cli:      {} as Record<string, boolean>,
+  cliUnknown: {} as Record<string, boolean>,
   antigravityAuthenticated: false,
   grokLive: [] as any[],
+  formValues: {} as Record<string, any[]>,
+  formFault: {} as Record<string, boolean>,
+  handlers: new Map<string, (...args: any[]) => any>(),
+  lifecycle: new Map<string, (...args: any[]) => any>(),
   get:      vi.fn(),
   set:      vi.fn(),
 }));
@@ -23,9 +29,18 @@ vi.mock('../../../services/IntegrationService', () => ({
       return f.accounts[providerId] ?? [];
     },
     getActiveAccountId: async(providerId: string) => f.active[providerId] ?? '',
+    setActiveAccount: async(providerId: string, accountId: string) => { f.active[providerId] = accountId; },
+    getFormValues: async(providerId: string) => {
+      if (f.formFault[providerId]) throw new Error('vault values unavailable');
+      return f.formValues[providerId] ?? [];
+    },
   }),
 }));
-vi.mock('../../../services/ServiceLifecycleManager', () => ({ getServiceLifecycleManager: () => ({ on: vi.fn() }) }));
+vi.mock('../../../services/ServiceLifecycleManager', () => ({ getServiceLifecycleManager: () => ({ on: (event: string, listener: (...args: any[]) => any) => f.lifecycle.set(event, listener) }) }));
+vi.mock('electron', () => ({
+  ipcMain: { handle: (channel: string, handler: (...args: any[]) => any) => f.handlers.set(channel, handler) },
+  BrowserWindow: { getAllWindows: () => [] },
+}));
 vi.mock('../../../database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: f.get, set: f.set } }));
 vi.mock('../../../integrations/catalog', () => ({ integrations: {
   'claude-code': { id: 'claude-code', name: 'Claude Code', category: 'AI Infrastructure', oauth: true, properties: [{ key: 'api_key' }] },
@@ -34,10 +49,12 @@ vi.mock('../../../integrations/catalog', () => ({ integrations: {
   openai:      { id: 'openai', name: 'OpenAI', category: 'AI Infrastructure', properties: [{ key: 'api_key' }] },
   cursor:      { id: 'cursor', name: 'Cursor CLI', category: 'AI Infrastructure', properties: [] },
   antigravity: { id: 'antigravity', name: 'Google Antigravity', category: 'AI Infrastructure', properties: [] },
+  custom:      { id: 'custom', name: 'Fixture Endpoint', category: 'AI Infrastructure', properties: [{ key: 'api_key' }, { key: 'base_url' }] },
 } }));
 vi.mock('../../../integrations/select_box', () => ({ getSelectBoxProvider: vi.fn() }));
 vi.mock('../../../tools/models/shared', () => ({ getCliStatus: async(providerId: string) => ({
   installed: f.cli[providerId] === true,
+  unavailable: f.cliUnknown[providerId] === true,
   ...(providerId === 'antigravity' ? { authenticated: f.antigravityAuthenticated } : {}),
 }) }));
 vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
@@ -62,24 +79,44 @@ vi.mock('../../../languagemodels/sharedModelCatalog', () => ({ sharedModelCatalo
 
 import { getModelProviderService } from '../../../services/ModelProviderService';
 
+const moduleLoader = Module as unknown as { _load: (request: string, ...args: unknown[]) => unknown };
+const originalModuleLoad = moduleLoader._load;
+beforeAll(() => {
+  moduleLoader._load = function(this: unknown, request: string, ...args: unknown[]) {
+    if (request === 'electron') {
+      return {
+        ipcMain: { handle: (channel: string, handler: (...handlerArgs: any[]) => any) => f.handlers.set(channel, handler) },
+        BrowserWindow: { getAllWindows: () => [] },
+      };
+    }
+    return originalModuleLoad.call(this, request, ...args);
+  };
+});
+afterAll(() => { moduleLoader._load = originalModuleLoad; });
+
 const account = (accountId: string, connected = true, active = true) => ({ account_id: accountId, connected, active, label: accountId });
 const providerFor = async(id: string) => (await getModelProviderService().getAvailableProviders()).find(provider => provider.id === id)!;
 
 describe('ModelProviderService access metadata', () => {
-  beforeEach(() => {
+  beforeEach(async() => {
     f.accounts = {
       'claude-code': [account('oauth')],
       codex:        [account('oauth')],
       grok:         [account('api-key')],
       openai:       [],
       cursor:       [],
+      custom:       [account('fixture-account')],
     };
-    f.active = { 'claude-code': 'oauth', codex: 'oauth', grok: 'api-key' };
+    f.active = { 'claude-code': 'oauth', codex: 'oauth', grok: 'api-key', custom: 'fixture-account' };
     f.fault = {};
     f.cli = { cursor: true };
+    f.cliUnknown = {};
     f.antigravityAuthenticated = false;
     f.grokLive = [];
+    f.formValues = { custom: [{ property: 'base_url', value: 'https://fixture.invalid/v1' }] };
+    f.formFault = {};
     f.get.mockReset(); f.set.mockReset();
+    await getModelProviderService().notifyProviderConnectionChanged();
   });
 
   it('only offers Antigravity after its CLI verifies the Google sign-in', async() => {
@@ -196,4 +233,86 @@ describe('ModelProviderService access metadata', () => {
       log.mockRestore();
     }
   });
+
+  // Story: Jonathon keeps a previously connected provider selectable through inconclusive checks, but not after a definite sign-out
+  // Asked: 2026-12-23 · Source: PR #4497 brief
+  // Catches: a transient CLI timeout or vault lookup fault hiding a provider, or a signed-out provider remaining selectable
+  it('keeps last confirmed connections through CLI and vault unknowns, then clears them on definite sign-out', async() => {
+    expect(await providerFor('cursor')).toMatchObject({ connected: true, selectable: true });
+    f.cliUnknown.cursor = true;
+    expect(await providerFor('cursor')).toMatchObject({ connected: true, selectable: true });
+    f.cliUnknown.cursor = false;
+    f.cli.cursor = false;
+    expect(await providerFor('cursor')).toMatchObject({ connected: false, selectable: false });
+
+    expect(await providerFor('codex')).toMatchObject({ connected: true, selectable: true });
+    f.fault.codex = true;
+    expect(await providerFor('codex')).toMatchObject({ connected: true, selectable: true });
+    f.fault.codex = false;
+    f.accounts.codex = [account('oauth', false)];
+    expect(await providerFor('codex')).toMatchObject({ connected: false, selectable: false });
+  });
+
+
+  // Story: Jonathon never revives a provider connection from the previously selected account after an account switch
+  // Asked: 2026-12-23 · Source: PR #4497 review follow-up
+  // Catches: an inconclusive probe after switching accounts reusing the old account's connected state
+  it('forgets a provider last-known-good when its active account changes', async() => {
+    const service = getModelProviderService();
+    expect(await providerFor('codex')).toMatchObject({ connected: true, selectable: true });
+
+    service.registerIpc();
+    await f.handlers.get('model-provider:set-active-account')?.({}, 'codex', 'other-fixture-account');
+    f.fault.codex = true;
+
+    expect(await providerFor('codex')).toMatchObject({ connected: false, selectable: false, connectionStatus: 'unknown' });
+  });
+
+  // Story: Jonathon never revives stale provider connections after sign-in or sign-out state changes
+  // Asked: 2026-12-23 · Source: PR #4497 review follow-up
+  // Catches: a connection-change notification leaving old last-known-good state eligible for reuse
+  it('forgets all last-known-good providers when connection state changes', async() => {
+    const service = getModelProviderService();
+    f.cli.cursor = true;
+    expect(await providerFor('cursor')).toMatchObject({ connected: true, selectable: true });
+
+    await service.notifyProviderConnectionChanged();
+    f.cliUnknown.cursor = true;
+
+    expect(await providerFor('cursor')).toMatchObject({ connected: false, selectable: false, connectionStatus: 'unknown' });
+  });
+
+  // Story: Jonathon never revives provider connections remembered before the vault locked
+  // Asked: 2026-12-23 · Source: PR #4497 review follow-up
+  // Catches: a locked vault's unknown lookup reusing connection state learned while unlocked
+  it('forgets all last-known-good providers when the vault locks', async() => {
+    const service = getModelProviderService();
+    expect(await providerFor('claude-code')).toMatchObject({ connected: true, selectable: true });
+
+    await service.initialize();
+    f.lifecycle.get('vault:state')?.(false);
+    f.fault['claude-code'] = true;
+
+    expect(await providerFor('claude-code')).toMatchObject({ connected: false, selectable: false, connectionStatus: 'unknown' });
+  });
+
+  // Story: Jonathon keeps a confirmed custom endpoint selectable when its next vault value lookup is inconclusive
+  // Asked: 2026-12-23 · Source: PR #4497 review follow-up
+  // Catches: a transient custom endpoint value-read failure hiding a previously connected provider
+  it('keeps a confirmed custom endpoint connected but marks it stale when form values become unavailable', async() => {
+    expect(await providerFor('custom')).toMatchObject({ connected: true, selectable: true });
+
+    f.formFault.custom = true;
+
+    expect(await providerFor('custom')).toMatchObject({ connected: true, selectable: true, connectionStale: true });
+  });
+
+  // Story: Jonathon never sees a provider as connected when its first check is inconclusive
+  // Asked: 2026-12-23 · Source: PR #4497 brief
+  // Catches: an unknown result being promoted to connected without any prior successful check
+  it('keeps an unknown provider disconnected when it has no previous confirmed connection', async() => {
+    f.fault.openai = true;
+    expect(await providerFor('openai')).toMatchObject({ connected: false, selectable: false, connectionStatus: 'unknown' });
+  });
+
 });

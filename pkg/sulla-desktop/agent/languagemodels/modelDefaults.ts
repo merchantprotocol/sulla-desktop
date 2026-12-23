@@ -164,7 +164,6 @@ export async function validateModelDefault(value: unknown, key?: ModelDefaultKey
     const choice = value.modelChoice;
     if (choice.mode === 'pin') {
       if (!isKnownProvider(choice.provider)) throw new Error(`Unknown model provider: ${ choice.provider }`);
-      if (choice.provider === 'antigravity') throw new Error('Google Antigravity cannot be pinned as the Heartbeat default model.');
       return { agentId, modelChoice: { mode: 'pin', provider: choice.provider, model: choice.model.trim(), ...(choice.effort ? { effort: choice.effort } : {}) } };
     }
     return { agentId, modelChoice: choice.mode === 'class' ? { mode: 'class', class: choice.class } : { mode: 'list' } };
