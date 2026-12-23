@@ -1,0 +1,71 @@
+{
+  "format": "sulla-memory-codec-v2-kat",
+  "version": 2,
+  "inputs": {
+    "userId": "kat-user-001",
+    "kek": {
+      "version": 7,
+      "bytesBase64": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8="
+    },
+    "dataKeyBase64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    "wrapNonceBase64": "oKGio6Slpqeoqaqr",
+    "recordNonceBase64": "sLGys7S1tre4ubq7",
+    "keyVersion": 3,
+    "generation": 4,
+    "record": {
+      "format": 2,
+      "id": "memory-kat-001",
+      "kind": "note",
+      "text": "Hello, World!",
+      "tags": [
+        "Project Z",
+        "Work"
+      ],
+      "createdAt": "2026-12-23T00:00:00.000Z",
+      "sourceClient": "kat-client"
+    },
+    "indexQuery": "hello world",
+    "headEntries": [
+      {
+        "id": "memory-kat-001",
+        "generation": 4,
+        "deleted": false
+      },
+      {
+        "id": "memory-kat-000",
+        "generation": 2,
+        "deleted": true
+      }
+    ],
+    "headSeq": 9,
+    "deviceId": "kat-device-01"
+  },
+  "expected": {
+    "wrappedKey": {
+      "v": 2,
+      "kv": 7,
+      "w": "oKGio6Slpqeoqaqr144EPObumipxZkv1hbE++f8G59T4epM6+sX0gfXfYOdCKGooEyGO/n+MaoUwgaGc"
+    },
+    "recordEnvelope": {
+      "v": 2,
+      "kv": 3,
+      "n": "sLGys7S1tre4ubq7",
+      "c": "TIaDHxWbycs0U83GZigYWRK82uy6wBADAG7ywEZj+Yysk90h5HBZ348cIAN8w/8TVrRPVPKx/RndFjzMZMlKoAhUcmu73Rsm8gH15NZ5c7a2zxOAUsCcVIGIXc2jkkk3S6x6OwdGrdhXpBxg4zCVCp3A43IoWfBvJbRZ/CiyM4NOqxtFGSyFNhOuIqhoqHEQnOHWppwjGWCHypdbn/pBZ51kBlVVCCwZjcYDC9/eTLbE2NQFCsU="
+    },
+    "tokenHashes": [
+      "TOMtLTKgg0FwfWQ3zJNGMQ",
+      "Qb_oJ5UpyBlQJNmd4W1Cfw"
+    ],
+    "queryHashes": [
+      "TOMtLTKgg0FwfWQ3zJNGMQ",
+      "Qb_oJ5UpyBlQJNmd4W1Cfw"
+    ],
+    "tagHashes": [
+      "iA5xFEnFjz6auXxsXqloWw",
+      "e2zaBEqTbdxiGHSDraOXLQ"
+    ],
+    "kindHash": "n0ZAPElbInVpSB4wbFgtPw",
+    "stateHash": "109d18f12c2036e40ba1597a514b25a0f833163f1b3904e0bb40b41c97d5472a",
+    "headMac": "QUrndmBerbM5SIPs2IBxzO66xn39vN5URdvlj1j6540="
+  }
+}
