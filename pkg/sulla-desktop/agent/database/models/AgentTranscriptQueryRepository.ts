@@ -92,6 +92,13 @@ export interface AgentTranscriptQueryReadBarrier {
  * `~/sulla/logs` files, so history is the same whether training logs are on
  * or off and survives those files being deleted or edited.
  *
+ * Polling and aggregate reads, plus direct readers such as
+ * ToolCallSearchRepository, SessionTelemetryRepository, and
+ * TranscriptReadRepository, are eventually consistent (normally up to the
+ * 250 ms batch window; longer during outages or replay). Interactive
+ * single-thread history, restart-resume recovery, and explicit
+ * search_conversation_logs reads use a best-effort barrier.
+ *
  * Every query runs under a statement time limit and a row cap.
  */
 export class AgentTranscriptQueryRepository {
@@ -157,7 +164,6 @@ export class AgentTranscriptQueryRepository {
   async countEventsPerThread(threadIds: readonly string[], eventType: string): Promise<Map<string, number>> {
     const ids = this.threadSet(threadIds);
     if (ids.length === 0) return new Map();
-    await this.flushBeforeReadMany(ids);
     const rows = await this.read<{ thread_id: string; total: string }>(`
       SELECT thread_id, count(*)::text AS total
       FROM agent_transcript_messages
@@ -177,8 +183,10 @@ export class AgentTranscriptQueryRepository {
     sinceMs?:               number;
     limit?:                 number;
     excludeThreadPrefixes?: readonly string[];
+    /** Opt in only for command reads that promise to include immediately logged rows. */
+    readYourWrites?:        boolean;
   } = {}): Promise<{ threads: AgentTranscriptThreadActivity[]; scanCapped: boolean }> {
-    await this.flushAllBeforeRead();
+    if (options.readYourWrites) await this.flushAllBeforeRead();
     const params: unknown[] = [];
     const filters: string[] = [];
     if (options.eventTypes?.length) {
@@ -234,7 +242,6 @@ export class AgentTranscriptQueryRepository {
   }): Promise<AgentTranscriptMessageHit[]> {
     const terms = this.normalizeTerms(options.terms);
     if (terms.length === 0) return [];
-    await this.flushAllBeforeRead();
     const params: unknown[] = [terms];
     const termFilters = terms.map((term) => {
       params.push(`%${ this.escapeLike(term) }%`);
@@ -358,7 +365,6 @@ export class AgentTranscriptQueryRepository {
   ): Promise<AgentTranscriptEvent[]> {
     const ids = this.threadSet(threadIds);
     if (ids.length === 0 || eventTypes.length === 0) return [];
-    await this.flushBeforeReadMany(ids);
     const params: unknown[] = [ids, [...eventTypes], perThread];
     let roleFilter = '';
     if (role) {
@@ -393,18 +399,18 @@ export class AgentTranscriptQueryRepository {
   }
 
   private async flushBeforeRead(threadId: string): Promise<void> {
-    if (this.readBarrier && !await this.readBarrier.flushThreadForRead(threadId)) {
-      throw new Error('Timed out flushing the thread transcript before reading it');
+    try {
+      await this.readBarrier?.flushThreadForRead(threadId);
+    } catch {
+      // Read committed rows; spool-backed rows remain queued for replay.
     }
   }
 
-  private async flushBeforeReadMany(threadIds: readonly string[]): Promise<void> {
-    await Promise.all(threadIds.map(threadId => this.flushBeforeRead(threadId)));
-  }
-
   private async flushAllBeforeRead(): Promise<void> {
-    if (this.readBarrier && !await this.readBarrier.flushAllForRead()) {
-      throw new Error('Timed out flushing transcripts before reading them');
+    try {
+      await this.readBarrier?.flushAllForRead();
+    } catch {
+      // Read committed rows; a retrying lane must not fail a read.
     }
   }
 

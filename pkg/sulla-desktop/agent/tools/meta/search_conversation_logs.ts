@@ -137,7 +137,7 @@ export class SearchConversationLogsWorker extends BaseTool {
   }
 
   private async listWindow(cutoffMs: number | undefined, limit: number | undefined): Promise<ToolResponse> {
-    const { threads, scanCapped } = await this.transcript.listRecentThreads({ sinceMs: cutoffMs, limit });
+    const { threads, scanCapped } = await this.transcript.listRecentThreads({ sinceMs: cutoffMs, limit, readYourWrites: true });
     if (threads.length === 0) {
       return {
         successBoolean: true,

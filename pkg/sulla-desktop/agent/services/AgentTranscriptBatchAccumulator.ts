@@ -43,6 +43,7 @@ export class AgentTranscriptBatchAccumulator {
     private readonly maxRowsPerBatch = AgentTranscriptBatchAccumulator.maxRowsPerBatch,
     private readonly retryDelayMs = 500,
     private readonly maxBufferedBytesPerThread = 2 * 1024 * 1024,
+    private readonly onDeferred: (threadId: string) => void = () => undefined,
   ) {}
 
   add(threadId: string, entries: readonly AgentTranscriptBatchEntry[]): boolean {
@@ -87,6 +88,11 @@ export class AgentTranscriptBatchAccumulator {
       }
       else if (batch.entries.length > 0 && !batch.timer && this.shouldRetry(threadId)) {
         this.schedule(threadId, batch, this.retryDelayMs);
+      }
+      else if (batch.entries.length > 0 && !batch.timer) {
+        // The writer owns database-down probing; do not strand rows that were
+        // appended while this flush was already in flight.
+        this.onDeferred(threadId);
       }
     }
   }
