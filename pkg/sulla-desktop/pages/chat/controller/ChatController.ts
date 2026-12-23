@@ -296,6 +296,7 @@ export class ChatController {
   private resumeSnapshotPending = false;
   private resumeSnapshotGeneration = 0;
   private resumeSnapshotTimer?: ReturnType<typeof setTimeout>;
+  private resumeSnapshotRefreshTimer?: ReturnType<typeof setTimeout>;
   private queuedSendDispatch: Promise<void> | null = null;
   private readonly dispatchingQueuedIds = new Set<string>();
 
@@ -403,6 +404,7 @@ export class ChatController {
       window.removeEventListener('online', this.onOnline);
     }
     if (this.resumeSnapshotTimer) clearTimeout(this.resumeSnapshotTimer);
+    if (this.resumeSnapshotRefreshTimer) clearTimeout(this.resumeSnapshotRefreshTimer);
     for (const t of this.timers) clearInterval(t);
     this.timers.clear();
     this.bus.clear();
@@ -499,37 +501,57 @@ export class ChatController {
       this.resumeSnapshotGeneration++;
       this.resumeSnapshotPending = false;
       if (this.resumeSnapshotTimer) clearTimeout(this.resumeSnapshotTimer);
+      if (this.resumeSnapshotRefreshTimer) clearTimeout(this.resumeSnapshotRefreshTimer);
       this.resumeSnapshotTimer = undefined;
+      this.resumeSnapshotRefreshTimer = undefined;
       return;
     }
+    this.scheduleResumeSnapshotRefresh();
     this.requestResumeSnapshot();
   }
 
-  requestResumeSnapshot(): void {
+  requestResumeSnapshot(holdQueue = true): void {
     const requester = this.resumeSnapshotRequester;
     if (!requester) return;
     const threadId = this.thread.value.backendThreadId ?? this.thread.value.id;
     if (!threadId) return;
     const generation = ++this.resumeSnapshotGeneration;
-    this.resumeSnapshotPending = true;
-    if (this.resumeSnapshotTimer) clearTimeout(this.resumeSnapshotTimer);
-    this.resumeSnapshotTimer = setTimeout(() => {
-      if (this.resumeSnapshotGeneration !== generation) return;
-      this.resumeSnapshotGeneration++;
-      this.resumeSnapshotPending = false;
-      this.drainQueueIfIdle();
-    }, 10_000);
+    if (holdQueue) {
+      this.resumeSnapshotPending = true;
+      if (this.resumeSnapshotTimer) clearTimeout(this.resumeSnapshotTimer);
+      this.resumeSnapshotTimer = setTimeout(() => {
+        if (this.resumeSnapshotGeneration !== generation) return;
+        this.resumeSnapshotGeneration++;
+        this.resumeSnapshotPending = false;
+        this.drainQueueIfIdle();
+      }, 10_000);
+    }
     void requester(threadId).then(turns => {
-      if (this.resumeSnapshotGeneration === generation) this.mergeResumeSnapshot(turns);
+      if (this.resumeSnapshotGeneration !== generation) return;
+      this.mergeResumeSnapshot(turns);
+      if (!holdQueue) this.drainQueueIfIdle();
     }).catch(error => {
       console.warn('[ChatController] resume snapshot request failed:', error);
     }).finally(() => {
+      if (!holdQueue) return;
       if (this.resumeSnapshotGeneration !== generation) return;
       if (this.resumeSnapshotTimer) clearTimeout(this.resumeSnapshotTimer);
       this.resumeSnapshotTimer = undefined;
       this.resumeSnapshotPending = false;
       this.drainQueueIfIdle();
     });
+  }
+
+  /** Pull periodically without blocking normal sends for a lease that expires later. */
+  private scheduleResumeSnapshotRefresh(): void {
+    if (!this.resumeSnapshotRequester || this.resumeSnapshotRefreshTimer) return;
+    const timer = setTimeout(() => {
+      this.resumeSnapshotRefreshTimer = undefined;
+      if (!this.resumeSnapshotPending) this.requestResumeSnapshot(false);
+      this.scheduleResumeSnapshotRefresh();
+    }, 30_000);
+    timer.unref?.();
+    this.resumeSnapshotRefreshTimer = timer;
   }
 
   private mergeResumeSnapshot(turns: readonly ResumeSnapshotTurn[]): void {
