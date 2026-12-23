@@ -87,6 +87,7 @@ export class PostgresClient {
   private shuttingDown = false;
   private initialAvailabilityPublished = false;
   private statementTimeout: AsyncLocalStorage<number> | null = IN_RENDERER ? null : new AsyncLocalStorage<number>();
+  private operationDeadline: AsyncLocalStorage<number> | null = IN_RENDERER ? null : new AsyncLocalStorage<number>();
   private readonly socketOutage = new DatabaseOutageState();
   private classifier: DatabaseUnavailableClassifier | null = null;
 
@@ -219,6 +220,8 @@ export class PostgresClient {
     if (this.shuttingDown) {
       throw new Error('PostgreSQL is shutting down — refusing new connections');
     }
+    const operationDeadline = this.operationDeadline?.getStore();
+    if (operationDeadline !== undefined) return this.getClientBeforeDeadline(operationDeadline);
     if (!this.connected) {
       await this.initialize();
     }
@@ -273,12 +276,118 @@ export class PostgresClient {
     throw new Error('PostgreSQL client acquisition retry window exhausted');
   }
 
+  private operationDeadlineError(): Error {
+    return new Error('PostgreSQL operation exceeded its caller deadline');
+  }
+
+  private async waitForOperationDeadline<T>(operation: Promise<T>, deadline: number): Promise<T> {
+    const remainingMs = deadline - monotonicNow();
+    if (remainingMs <= 0) throw this.operationDeadlineError();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(this.operationDeadlineError()), remainingMs);
+    });
+    try {
+      return await Promise.race([operation, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Request-scoped checkout; never changes the pool's retry budget for other callers. */
+  private async getClientBeforeDeadline(deadline: number): Promise<PoolClient> {
+    if (this.shuttingDown) throw new Error('PostgreSQL is shutting down — refusing new connections');
+    if (!this.connected) await this.waitForOperationDeadline(this.initialize(), deadline);
+    const pool = this.pool;
+    if (!pool) throw new Error('PostgreSQL pool is not initialized');
+
+    const max = pool.options?.max;
+    if (pool.waitingCount > 0 || (typeof max === 'number' && pool.totalCount >= max && pool.idleCount === 0)) {
+      throw this.operationDeadlineError();
+    }
+
+    const remainingMs = deadline - monotonicNow();
+    if (remainingMs <= 0) throw this.operationDeadlineError();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pendingClient = pool.connect().then(client => {
+      if (timedOut || monotonicNow() >= deadline) {
+        client.release();
+        throw this.operationDeadlineError();
+      }
+      return client;
+    });
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(this.operationDeadlineError());
+      }, remainingMs);
+    });
+    let client: PoolClient;
+    try {
+      client = await Promise.race([pendingClient, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    this.connected = true;
+    const downForMs = this.socketOutage.markAvailable();
+    if (downForMs !== null) {
+      console.log(`[PostgresPool] Connection restored after ${ Math.round(downForMs / 1000) }s`);
+      this.initialAvailabilityPublished = true;
+      this.publishAvailable();
+    } else {
+      this.publishInitialAvailability();
+    }
+    return client;
+  }
+
   async withStatementTimeout<T>(timeoutMs: number, callback: () => Promise<T>): Promise<T> {
     const boundedTimeoutMs = Math.max(1, Math.floor(timeoutMs));
 
     if (!this.statementTimeout) return callback();
 
     return this.statementTimeout.run(boundedTimeoutMs, callback);
+  }
+
+  /** Adds a caller-local wall-clock deadline without changing shared pool retry policy. */
+  async withOperationTimeout<T>(timeoutMs: number, callback: () => Promise<T>): Promise<T> {
+    const boundedTimeoutMs = Math.max(1, Math.floor(timeoutMs));
+    if (!this.operationDeadline) return callback();
+    const currentDeadline = this.operationDeadline.getStore();
+    const deadline = Math.min(currentDeadline ?? Number.POSITIVE_INFINITY, monotonicNow() + boundedTimeoutMs);
+    return this.operationDeadline.run(deadline, callback);
+  }
+
+  private armOperationDeadline(client: PoolClient): { expired: () => boolean; release: () => void } {
+    const deadline = this.operationDeadline?.getStore();
+    let expired = false;
+    let released = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const release = (error?: Error) => {
+      if (released) return;
+      released = true;
+      client.release(error);
+    };
+    if (deadline !== undefined) {
+      const remainingMs = deadline - monotonicNow();
+      if (remainingMs <= 0) {
+        expired = true;
+        release(this.operationDeadlineError());
+        throw this.operationDeadlineError();
+      }
+      timer = setTimeout(() => {
+        expired = true;
+        release(this.operationDeadlineError());
+      }, remainingMs);
+    }
+    return {
+      expired: () => expired,
+      release: () => {
+        if (timer) clearTimeout(timer);
+        release();
+      },
+    };
   }
 
   private async applyStatementTimeout(client: PoolClient, local: boolean): Promise<boolean> {
@@ -293,6 +402,7 @@ export class PostgresClient {
       return { rows: [], rowCount: 0, command: '', oid: 0, fields: [] } as unknown as QueryResult<T>;
     }
     const client = await this.getClient();
+    const lease = this.armOperationDeadline(client);
     let timeoutApplied = false;
     try {
       timeoutApplied = await this.applyStatementTimeout(client, false);
@@ -300,9 +410,9 @@ export class PostgresClient {
       return res;
     } finally {
       try {
-        if (timeoutApplied) await client.query('RESET statement_timeout');
+        if (timeoutApplied && !lease.expired()) await client.query('RESET statement_timeout');
       } finally {
-        client.release();
+        lease.release();
       }
     }
   }
@@ -312,6 +422,7 @@ export class PostgresClient {
       return [];
     }
     const client = await this.getClient();
+    const lease = this.armOperationDeadline(client);
     let timeoutApplied = false;
     try {
       timeoutApplied = await this.applyStatementTimeout(client, false);
@@ -319,9 +430,9 @@ export class PostgresClient {
       return res.rows;
     } finally {
       try {
-        if (timeoutApplied) await client.query('RESET statement_timeout');
+        if (timeoutApplied && !lease.expired()) await client.query('RESET statement_timeout');
       } finally {
-        client.release();
+        lease.release();
       }
     }
   }
@@ -342,6 +453,7 @@ export class PostgresClient {
    */
   async transaction<T>(callback: (client: PoolClient) => Promise<T>, options: PostgresTransactionOptions = {}): Promise<T> {
     const client = await this.getClient();
+    const lease = this.armOperationDeadline(client);
     try {
       await client.query(PostgresTransactionMode.beginStatement(options));
       await this.applyStatementTimeout(client, true);
@@ -349,10 +461,12 @@ export class PostgresClient {
       await client.query('COMMIT');
       return result;
     } catch (err) {
-      try { await client.query('ROLLBACK') } catch { /* preserve the original operation/commit error */ }
+      if (!lease.expired()) {
+        try { await client.query('ROLLBACK') } catch { /* preserve the original operation/commit error */ }
+      }
       throw err;
     } finally {
-      client.release();
+      lease.release();
     }
   }
 

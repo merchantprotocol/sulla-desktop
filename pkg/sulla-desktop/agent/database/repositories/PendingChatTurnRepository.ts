@@ -23,7 +23,7 @@ export interface PendingChatTurnRecord extends PendingChatTurn {
 }
 
 type PendingChatTurnDatabaseClient = Pick<PostgresClient, 'query' | 'transaction'>
-  & Partial<Pick<PostgresClient, 'withStatementTimeout'>>;
+  & Partial<Pick<PostgresClient, 'withStatementTimeout' | 'withOperationTimeout'>>;
 
 interface PendingChatTurnRow {
   channel_id: string;
@@ -42,14 +42,19 @@ interface PendingChatTurnRow {
 /** Stores accepted human inputs until their turn has committed or was explicitly stopped. */
 export class PendingChatTurnRepository {
   private static readonly STATEMENT_TIMEOUT_MS = 2_000;
+  private static readonly OPERATION_TIMEOUT_MS = 2_500;
 
   constructor(private readonly client: PendingChatTurnDatabaseClient = postgresClient) {}
 
   private withStatementTimeout<T>(operation: () => Promise<T>): Promise<T> {
     const withStatementTimeout = this.client.withStatementTimeout;
-    return withStatementTimeout
+    const runWithStatementTimeout = () => withStatementTimeout
       ? withStatementTimeout.call(this.client, PendingChatTurnRepository.STATEMENT_TIMEOUT_MS, operation)
       : operation();
+    const withOperationTimeout = this.client.withOperationTimeout;
+    return withOperationTimeout
+      ? withOperationTimeout.call(this.client, PendingChatTurnRepository.OPERATION_TIMEOUT_MS, runWithStatementTimeout)
+      : runWithStatementTimeout();
   }
 
   /** Inserts a stable message id once and atomically claims it for this runtime. */
@@ -73,18 +78,35 @@ export class PendingChatTurnRepository {
           AND status = 'pending' AND claim_owner IS DISTINCT FROM $4
         RETURNING message_id
       `, [turn.channelId, turn.threadId, turn.messageId, ownerId]);
-      return (claim.rowCount ?? claim.rows.length) > 0;
+      if ((claim.rowCount ?? claim.rows.length) > 0) return true;
+
+      const humanSend = turn.metadata.humanSend as { route?: unknown } | undefined;
+      if (humanSend?.route !== 'new_turn') return false;
+      const reopened = await transaction.query(`
+        UPDATE pending_chat_turns
+        SET trigger_type = $4, message = $5, scoped_workflow_id = $6,
+            override_agent_id = $7, input_source = $8, metadata = $9::jsonb,
+            status = 'pending', completed_at = NULL, claim_owner = $10
+        WHERE channel_id = $1 AND thread_id = $2 AND message_id = $3
+          AND status IN ('failed', 'cancelled')
+        RETURNING message_id
+      `, [
+        turn.channelId, turn.threadId, turn.messageId, turn.triggerType, turn.message,
+        turn.scopedWorkflowId ?? null, turn.overrideAgentId ?? null, turn.inputSource ?? null,
+        JSON.stringify(turn.metadata), ownerId,
+      ]);
+      return (reopened.rowCount ?? reopened.rows.length) > 0;
     }));
   }
 
-  /** Reclaims markers owned by a previous Desktop runtime, in original acceptance order. */
-  async claimPending(ownerId: string): Promise<PendingChatTurnRecord[]> {
+  /** Reclaims unheld pending markers in original acceptance order, including this runtime's failed releases. */
+  async claimPending(ownerId: string, heldMessageIds: readonly string[] = []): Promise<PendingChatTurnRecord[]> {
     return this.withStatementTimeout(() => this.client.transaction(async transaction => {
       const result = await transaction.query<PendingChatTurnRow>(`
         WITH claimable AS (
           SELECT channel_id, thread_id, message_id
           FROM pending_chat_turns
-          WHERE status = 'pending' AND claim_owner IS DISTINCT FROM $1
+          WHERE status = 'pending' AND NOT (message_id = ANY($2::text[]))
           ORDER BY created_at, channel_id, thread_id, message_id
           FOR UPDATE SKIP LOCKED
         )
@@ -97,7 +119,7 @@ export class PendingChatTurnRepository {
         RETURNING pending.channel_id, pending.thread_id, pending.message_id, pending.trigger_type,
                   pending.message, pending.scoped_workflow_id, pending.override_agent_id,
                   pending.input_source, pending.metadata, pending.status, pending.created_at
-      `, [ownerId]);
+      `, [ownerId, [...new Set(heldMessageIds)]]);
       return this.sortByCreatedAt(result.rows).map(row => this.toRecord(row));
     }));
   }

@@ -295,16 +295,21 @@ export class BackendGraphWebSocketService {
   /** Bounded, per-service idempotency ledger for renderer human sends. */
   private readonly humanSendReceipts = new Map<string, { threadId: string; route: HumanSendRoute; path?: HumanSendPath; deliveredLive?: boolean }>();
   private readonly cancelledHumanSends = new Set<string>();
+  private readonly failedBeforeAppendHumanSends = new Set<string>();
   private readonly humanSendInFlight = new Set<string>();
   private readonly pendingChatTurnRepository?: PendingChatTurnRepository;
   private readonly pendingChatTurnOwnerId = randomUUID();
   private pendingChatTurnRecoveryClaim?: Promise<PendingChatTurnRecord[]>;
   private readonly pendingChatTurnRecoveriesByThread = new Map<string, Promise<boolean>>();
+  private readonly pendingChatTurnIdsInRecovery = new Set<string>();
+  private readonly pendingChatTurnIdsNeedingRecoveryRetry = new Map<string, Set<string>>();
   private pendingChatTurnRecoveryRetry?: ReturnType<typeof setTimeout>;
   private pendingChatTurnRecoveryAttempt = 0;
   private disposed = false;
-  private readonly pendingChatTurnIdsByController = new WeakMap<AbortController, string>();
-  private readonly pendingChatTurnIdsByRun = new WeakMap<AbortService, string>();
+  private readonly pendingChatTurnIdsBeingAccepted = new Map<string, Set<string>>();
+  private readonly pendingChatTurnIdsAwaitingDispatch = new Map<string, Set<string>>();
+  private readonly pendingChatTurnIdsByController = new WeakMap<AbortController, Set<string>>();
+  private readonly pendingChatTurnIdsByRun = new WeakMap<AbortService, Set<string>>();
   private readonly humanSendWaitRecorder = new HumanSendWaitRecorder(line => Logging.perf.log(line));
   private suspendedRuns = new Set<string>();
   private readonly pendingSleepResumes = new Map<string, object>();
@@ -454,9 +459,26 @@ export class BackendGraphWebSocketService {
       ...(input.inputSource ? { inputSource: input.inputSource } : {}),
       metadata: durableMetadata,
     };
+    const pendingTurnKey = this.abortKey(input.channelId, input.threadId);
+    this.trackPendingChatTurnId(this.pendingChatTurnIdsBeingAccepted, pendingTurnKey, messageId);
     try {
-      return await this.pendingChatTurnRepository.accept(turn, this.pendingChatTurnOwnerId) ? messageId : null;
+      if (await this.pendingChatTurnRepository.accept(turn, this.pendingChatTurnOwnerId)) {
+        this.untrackPendingChatTurnId(this.pendingChatTurnIdsBeingAccepted, pendingTurnKey, messageId);
+        this.trackPendingChatTurnId(this.pendingChatTurnIdsAwaitingDispatch, pendingTurnKey, messageId);
+        this.clearCancelledHumanSendForRetry(input.channelId, input.threadId, input.send);
+        return messageId;
+      }
+      const owned = await this.pendingChatTurnRepository.isPendingOwned(turn, this.pendingChatTurnOwnerId);
+      const heldByAnotherLivePath = this.heldPendingTurnIds({ key: pendingTurnKey, messageId }).has(messageId);
+      this.untrackPendingChatTurnId(this.pendingChatTurnIdsBeingAccepted, pendingTurnKey, messageId);
+      if (owned && !heldByAnotherLivePath) {
+        this.trackPendingChatTurnId(this.pendingChatTurnIdsAwaitingDispatch, pendingTurnKey, messageId);
+        this.clearCancelledHumanSendForRetry(input.channelId, input.threadId, input.send);
+        return messageId;
+      }
+      return null;
     } catch (error: any) {
+      this.untrackPendingChatTurnId(this.pendingChatTurnIdsBeingAccepted, pendingTurnKey, messageId);
       // Durable acceptance is best-effort when Postgres is unavailable; do not
       // strand the renderer before the ordinary live dispatch can begin.
       console.warn('[BackendGraphWS] Could not persist pending human turn; dispatching without a recovery marker:', error?.name ?? 'unknown error');
@@ -502,7 +524,7 @@ export class BackendGraphWebSocketService {
     if (this.pendingChatTurnRecoveryClaim) return this.pendingChatTurnRecoveryClaim;
 
     const claim = (async() => {
-      const pending = await repository.claimPending(this.pendingChatTurnOwnerId);
+      const pending = await repository.claimPending(this.pendingChatTurnOwnerId, [...this.heldPendingTurnIds()]);
       for (const turns of this.groupPendingChatTurns(pending)) this.queuePendingChatTurnRecovery(turns);
       return pending;
     })();
@@ -527,6 +549,7 @@ export class BackendGraphWebSocketService {
   private queuePendingChatTurnRecovery(turns: PendingChatTurnRecord[]): Promise<boolean> {
     const first = turns[0];
     if (!first) return Promise.resolve(true);
+    for (const turn of turns) this.pendingChatTurnIdsInRecovery.add(turn.messageId);
     const key = this.abortKey(first.channelId, first.threadId);
     const previous = this.pendingChatTurnRecoveriesByThread.get(key);
     const recovery = Promise.resolve(previous).then(async previousCompleted => {
@@ -545,6 +568,7 @@ export class BackendGraphWebSocketService {
       if (!completed) this.schedulePendingChatTurnRecoveryRetry();
     }).catch(() => undefined);
     void recovery.finally(() => {
+      for (const turn of turns) this.pendingChatTurnIdsInRecovery.delete(turn.messageId);
       if (this.pendingChatTurnRecoveriesByThread.get(key) === recovery) {
         this.pendingChatTurnRecoveriesByThread.delete(key);
       }
@@ -583,7 +607,7 @@ export class BackendGraphWebSocketService {
           turn.scopedWorkflowId,
           turn.overrideAgentId,
           turn.inputSource,
-          { ...turn.metadata, pendingUserTurnId: turn.messageId },
+          { ...turn.metadata, pendingUserTurnId: turn.messageId, pendingChatTurnRecoveryReplay: true },
         );
         if (receipt !== 'accepted' || await repository.isPendingOwned(turn, this.pendingChatTurnOwnerId)) {
           await this.releasePendingChatTurns(turns.slice(index));
@@ -610,26 +634,37 @@ export class BackendGraphWebSocketService {
   private async releasePendingChatTurnsStillOwned(channelId: string, threadId: string, messageIds: readonly string[]): Promise<void> {
     const repository = this.pendingChatTurnRepository;
     if (!repository || !messageIds.length) return;
-    let retry = false;
+    const retryIds = new Set<string>();
+    const key = this.abortKey(channelId, threadId);
     for (const messageId of messageIds) {
+      this.untrackPendingChatTurnId(this.pendingChatTurnIdsAwaitingDispatch, key, messageId);
+      this.untrackPendingChatTurnId(this.pendingChatTurnIdsBeingAccepted, key, messageId);
       const turn = { channelId, threadId, messageId };
       try {
         if (!await repository.isPendingOwned(turn, this.pendingChatTurnOwnerId)) continue;
         await repository.release(turn, this.pendingChatTurnOwnerId);
-        retry = true;
+        retryIds.add(messageId);
       } catch (error: any) {
-        retry = true;
+        retryIds.add(messageId);
         console.warn(`[BackendGraphWS] Could not release unsettled pending user turn for thread ${ threadId }:`, error?.name ?? 'unknown error');
       }
     }
-    if (retry) this.schedulePendingChatTurnRecoveryRetry();
+    if (retryIds.size) {
+      if (this.activeAborts.has(key) || this.readinessWaits.has(key)) {
+        const scheduledIds = this.pendingChatTurnIdsNeedingRecoveryRetry.get(key) ?? new Set<string>();
+        for (const messageId of retryIds) scheduledIds.add(messageId);
+        this.pendingChatTurnIdsNeedingRecoveryRetry.set(key, scheduledIds);
+      }
+      this.schedulePendingChatTurnRecoveryRetry();
+    }
   }
 
   private isCancelledPendingChatTurn(turn: PendingChatTurnRecord): boolean {
     const humanSend = turn.metadata.humanSend as { sendId?: unknown; coalescedSendIds?: unknown } | undefined;
     const ids = [humanSend?.sendId, ...(Array.isArray(humanSend?.coalescedSendIds) ? humanSend.coalescedSendIds : [])];
     return ids.some(id => typeof id === 'string'
-      && this.cancelledHumanSends.has(this.humanSendKey(turn.channelId, turn.threadId, id)));
+      && (this.cancelledHumanSends.has(this.humanSendKey(turn.channelId, turn.threadId, id))
+        || this.failedBeforeAppendHumanSends.has(this.humanSendKey(turn.channelId, turn.threadId, id))));
   }
 
   private async recoverPendingChatTurnsBeforeLiveSend(channelId: string, threadId: string): Promise<boolean> {
@@ -692,18 +727,95 @@ export class BackendGraphWebSocketService {
     if (state) for (const id of this.consumedPendingUserTurnIds(state)) ids.add(id);
     const key = this.abortKey(channelId, threadId);
     const run = this.activeAborts.get(key);
-    const runningId = run ? this.pendingChatTurnIdsByRun.get(run) : undefined;
-    if (runningId) ids.add(runningId);
+    for (const runningId of run ? this.pendingChatTurnIdsByRun.get(run) ?? [] : []) ids.add(runningId);
+    for (const pendingId of this.pendingChatTurnIdsBeingAccepted.get(key) ?? []) ids.add(pendingId);
+    for (const pendingId of this.pendingChatTurnIdsAwaitingDispatch.get(key) ?? []) ids.add(pendingId);
     for (const controller of this.readinessWaits.get(key) ?? []) {
-      const waitingId = this.pendingChatTurnIdsByController.get(controller);
-      if (waitingId) ids.add(waitingId);
+      for (const waitingId of this.pendingChatTurnIdsByController.get(controller) ?? []) ids.add(waitingId);
     }
     return [...ids];
+  }
+
+  private trackPendingChatTurnId(target: Map<string, Set<string>>, key: string, messageId: string): void {
+    const ids = target.get(key) ?? new Set<string>();
+    ids.add(messageId);
+    target.set(key, ids);
+  }
+
+  private untrackPendingChatTurnId(target: Map<string, Set<string>>, key: string, messageId: string): void {
+    const ids = target.get(key);
+    if (!ids) return;
+    ids.delete(messageId);
+    if (!ids.size) target.delete(key);
+  }
+
+  private addPendingChatTurnToController(controller: AbortController, key: string, messageId: string): void {
+    const ids = this.pendingChatTurnIdsByController.get(controller) ?? new Set<string>();
+    ids.add(messageId);
+    this.pendingChatTurnIdsByController.set(controller, ids);
+    this.untrackPendingChatTurnId(this.pendingChatTurnIdsAwaitingDispatch, key, messageId);
+  }
+
+  private addPendingChatTurnToRun(run: AbortService, key: string, messageId: string): void {
+    const ids = this.pendingChatTurnIdsByRun.get(run) ?? new Set<string>();
+    ids.add(messageId);
+    this.pendingChatTurnIdsByRun.set(run, ids);
+    this.untrackPendingChatTurnId(this.pendingChatTurnIdsAwaitingDispatch, key, messageId);
+  }
+
+  private heldPendingTurnIds(exceptBeingAccepted?: { key: string; messageId: string }): Set<string> {
+    const ids = new Set<string>();
+    for (const pendingIds of this.pendingChatTurnIdsAwaitingDispatch.values()) {
+      for (const messageId of pendingIds) ids.add(messageId);
+    }
+    for (const messageId of this.pendingChatTurnIdsInRecovery) ids.add(messageId);
+    for (const [key, pendingIds] of this.pendingChatTurnIdsBeingAccepted) {
+      for (const messageId of pendingIds) {
+        if (key !== exceptBeingAccepted?.key || messageId !== exceptBeingAccepted.messageId) ids.add(messageId);
+      }
+    }
+    for (const run of this.activeAborts.values()) {
+      for (const messageId of this.pendingChatTurnIdsByRun.get(run) ?? []) ids.add(messageId);
+    }
+    for (const controllers of this.readinessWaits.values()) {
+      for (const controller of controllers) {
+        for (const messageId of this.pendingChatTurnIdsByController.get(controller) ?? []) ids.add(messageId);
+      }
+    }
+    return ids;
   }
 
   private humanSendIds(send: HumanSendDispatch): string[] {
     const ids = [send.sendId, ...(Array.isArray(send.coalescedSendIds) ? send.coalescedSendIds : [])];
     return [...new Set(ids.filter(id => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)))].slice(0, 101);
+  }
+
+  private clearCancelledHumanSendForRetry(channelId: string, threadId: string, send: HumanSendDispatch): void {
+    if (send.route !== 'new_turn') return;
+    for (const sendId of this.humanSendIds(send)) {
+      const key = this.humanSendKey(channelId, threadId, sendId);
+      this.cancelledHumanSends.delete(key);
+      this.failedBeforeAppendHumanSends.delete(key);
+    }
+  }
+
+  private markHumanSendFailedBeforeAppend(channelId: string, threadId: string, send: HumanSendDispatch): void {
+    for (const sendId of this.humanSendIds(send)) {
+      const key = this.humanSendKey(channelId, threadId, sendId);
+      this.cancelledHumanSends.add(key);
+      this.failedBeforeAppendHumanSends.add(key);
+    }
+    while (this.cancelledHumanSends.size > 2048) {
+      const oldest = this.cancelledHumanSends.values().next().value as string | undefined;
+      if (!oldest) break;
+      this.cancelledHumanSends.delete(oldest);
+      this.failedBeforeAppendHumanSends.delete(oldest);
+    }
+    while (this.failedBeforeAppendHumanSends.size > 2048) {
+      const oldest = this.failedBeforeAppendHumanSends.values().next().value as string | undefined;
+      if (!oldest) break;
+      this.failedBeforeAppendHumanSends.delete(oldest);
+    }
   }
 
   private emitHumanSendReceipt(channelId: string, send: HumanSendDispatch, threadId: string, status: 'accepted' | 'cancelled' | 'rejected', deliveredLive?: boolean): void {
@@ -786,7 +898,8 @@ export class BackendGraphWebSocketService {
     }
     const sendKeys = this.humanSendIds(send).map(sendId => this.humanSendKey(channelId, threadId, sendId));
     for (const sendKey of sendKeys) this.humanSendInFlight.delete(sendKey);
-    const status = sendKeys.some(sendKey => this.cancelledHumanSends.has(sendKey)) ? 'cancelled' : 'rejected';
+    const status = sendKeys.some(sendKey => this.cancelledHumanSends.has(sendKey)
+        && !this.failedBeforeAppendHumanSends.has(sendKey)) ? 'cancelled' : 'rejected';
     this.emitHumanSendReceipt(channelId, send, threadId, status);
   }
 
@@ -3684,7 +3797,9 @@ export class BackendGraphWebSocketService {
       const stoppedPendingTurnIds = this.pendingChatTurnIdsForStop(channelId, stopThreadId);
       for (const messageId of stoppedPendingTurnIds) {
         if (!messageId.startsWith('user_')) continue;
-        this.cancelledHumanSends.add(this.humanSendKey(channelId, stopThreadId, messageId.slice('user_'.length)));
+        const sendKey = this.humanSendKey(channelId, stopThreadId, messageId.slice('user_'.length));
+        this.cancelledHumanSends.add(sendKey);
+        this.failedBeforeAppendHumanSends.delete(sendKey);
       }
       if (this.cancelledHumanSends.size > 2048) {
         const oldest = this.cancelledHumanSends.values().next().value as string | undefined;
@@ -3852,6 +3967,7 @@ export class BackendGraphWebSocketService {
         }
         this.humanSendReceipts.delete(key);
         this.cancelledHumanSends.add(key);
+        this.failedBeforeAppendHumanSends.delete(key);
         this.humanSendInFlight.delete(key);
         cancelledIds.add(`user_${ rawId }`);
         if (this.cancelledHumanSends.size > 2048) {
@@ -3870,12 +3986,7 @@ export class BackendGraphWebSocketService {
         await pendingChatTurnRepository.cancel(channelId, threadId, [...cancelledIds])
           .catch(async error => {
             console.warn(`[BackendGraphWS] Could not persist cancelled human sends for thread ${ threadId }:`, error?.name ?? 'unknown error');
-            for (const messageId of cancelledIds) {
-              await pendingChatTurnRepository.release(
-                { channelId, threadId, messageId }, this.pendingChatTurnOwnerId,
-              ).catch(() => undefined);
-            }
-            this.schedulePendingChatTurnRecoveryRetry();
+            await this.releasePendingChatTurnsStillOwned(channelId, threadId, [...cancelledIds]);
           });
       }
       return;
@@ -3889,8 +4000,12 @@ export class BackendGraphWebSocketService {
         return;
       }
       if (this.cancelledHumanSends.has(sendKey)) {
-        this.emitHumanSendReceipt(channelId, send, humanThreadId!, 'cancelled');
-        return;
+        const failedNewTurnRetry = send.route === 'new_turn' && this.failedBeforeAppendHumanSends.has(sendKey);
+        if (failedNewTurnRetry) this.cancelledHumanSends.delete(sendKey);
+        else {
+          this.emitHumanSendReceipt(channelId, send, humanThreadId!, 'cancelled');
+          return;
+        }
       }
       if (this.humanSendInFlight.has(sendKey)) return;
       this.humanSendInFlight.add(sendKey);
@@ -3952,11 +4067,7 @@ export class BackendGraphWebSocketService {
       if (pendingUserTurnId !== undefined) {
         this.acceptHumanSend(channelId, humanThreadId, deferredSend, false);
         if (pendingUserTurnId) {
-          const repository = this.pendingChatTurnRepository;
-          if (repository) await repository.release(
-            { channelId, threadId: humanThreadId, messageId: pendingUserTurnId },
-            this.pendingChatTurnOwnerId,
-          ).catch(error => console.warn('[BackendGraphWS] Could not release queued pending user turn:', error?.name ?? 'unknown error'));
+          await this.releasePendingChatTurnsStillOwned(channelId, humanThreadId, [pendingUserTurnId]);
         }
         return;
       }
@@ -4040,6 +4151,9 @@ export class BackendGraphWebSocketService {
               this.acceptHumanSend(channelId, threadId, steerSend, false);
               return;
             }
+            const stablePendingUserTurnId = pendingUserTurnId === undefined && steerSend
+              ? `user_${ steerSend.sendId }`
+              : pendingUserTurnId;
             const takenLive = injectSteer(existing.state, {
               id:        send ? `user_${ send.sendId }` : nextMessageId(),
               role:      'user',
@@ -4048,12 +4162,13 @@ export class BackendGraphWebSocketService {
               metadata:  {
                 ...data?.metadata,
                 ...(send ? { humanSendId: send.sendId, humanSendIds: this.humanSendIds(send), humanSendEnqueuedAtMs: send.enqueuedAtMs } : {}),
-                ...(pendingUserTurnId ? { pendingUserTurnId } : {}),
+                ...(stablePendingUserTurnId ? { pendingUserTurnId: stablePendingUserTurnId } : {}),
                 source: data?.metadata?.source || 'inject',
                 inputSource: data?.metadata?.inputSource || 'keyboard',
               },
             } as any, steerSend ? { onDelivered: () => this.markHumanSendDeliveredLive(channelId, threadId, steerSend) } : {});
             if (steerSend) {
+              if (activeRun && stablePendingUserTurnId) this.addPendingChatTurnToRun(activeRun, runKey, stablePendingUserTurnId);
               this.acceptHumanSend(channelId, threadId, steerSend, takenLive);
               // A steer into an already-running Sulla chat makes it the chat the human is using now.
               this.observeDefaultSullaChat({
@@ -4177,7 +4292,10 @@ export class BackendGraphWebSocketService {
       return;
     }
 
-    const route: HumanSendRoute = threadIdFromMsg && this.activeAborts.has(this.abortKey(channelId, threadIdFromMsg)) ? 'new_turn' : 'idle';
+    const failedNewTurnRetry = !!send && !!humanThreadId && send.route === 'new_turn'
+      && this.failedBeforeAppendHumanSends.has(this.humanSendKey(channelId, humanThreadId, send.sendId));
+    const route: HumanSendRoute = failedNewTurnRetry
+      || (threadIdFromMsg && this.activeAborts.has(this.abortKey(channelId, threadIdFromMsg))) ? 'new_turn' : 'idle';
     const acceptedSend: HumanSendDispatch | undefined = send ? {
       ...send,
       route,
@@ -4202,11 +4320,21 @@ export class BackendGraphWebSocketService {
       this.acceptHumanSend(channelId, threadIdFromMsg, acceptedSend, false);
       return;
     }
+    const stablePendingUserTurnId = pendingUserTurnId === undefined && acceptedSend
+      ? `user_${ acceptedSend.sendId }`
+      : pendingUserTurnId;
+    if (pendingUserTurnId === undefined && stablePendingUserTurnId && threadIdFromMsg) {
+      this.trackPendingChatTurnId(
+        this.pendingChatTurnIdsAwaitingDispatch,
+        this.abortKey(channelId, threadIdFromMsg),
+        stablePendingUserTurnId,
+      );
+    }
     const dispatchMetadata = {
       ...metadata,
       workerMappingNewHumanTurn: isWorkerMappingHumanTurn(msg.type, channelId, metadata),
       ...(acceptedSend ? { humanSend: acceptedSend } : {}),
-      ...(pendingUserTurnId ? { pendingUserTurnId } : {}),
+      ...(stablePendingUserTurnId ? { pendingUserTurnId: stablePendingUserTurnId } : {}),
       humanTurnAcceptedSeq,
     };
     const dispatch = this.dispatchToAgent(channelId, _triggerType, content, threadIdFromMsg, scopedWorkflowId, overrideAgentId, inputSource, dispatchMetadata);
@@ -4214,23 +4342,11 @@ export class BackendGraphWebSocketService {
       void dispatch.then(async status => {
         if (status === 'accepted') return;
         if (agentExecutionReadiness.draining) return;
-        if (pendingUserTurnId && this.pendingChatTurnRepository) {
-          await this.pendingChatTurnRepository.release(
-            { channelId, threadId: threadIdFromMsg, messageId: pendingUserTurnId },
-            this.pendingChatTurnOwnerId,
-          ).catch(error => console.warn('[BackendGraphWS] Could not release a rejected pending user turn:', error?.name ?? 'unknown error'));
-          this.schedulePendingChatTurnRecoveryRetry();
-        }
+        if (pendingUserTurnId) await this.releasePendingChatTurnsStillOwned(channelId, threadIdFromMsg, [pendingUserTurnId]);
         this.rejectHumanSend(channelId, threadIdFromMsg, acceptedSend);
       }).catch(async() => {
         if (agentExecutionReadiness.draining) return;
-        if (pendingUserTurnId && this.pendingChatTurnRepository) {
-          await this.pendingChatTurnRepository.release(
-            { channelId, threadId: threadIdFromMsg, messageId: pendingUserTurnId },
-            this.pendingChatTurnOwnerId,
-          ).catch(() => undefined);
-          this.schedulePendingChatTurnRecoveryRetry();
-        }
+        if (pendingUserTurnId) await this.releasePendingChatTurnsStillOwned(channelId, threadIdFromMsg, [pendingUserTurnId]);
         this.rejectHumanSend(channelId, threadIdFromMsg, acceptedSend);
       });
       return;
@@ -4262,7 +4378,7 @@ export class BackendGraphWebSocketService {
     const key = this.abortKey(channelId, threadId);
     const controller = relayController ?? new AbortController();
     if (typeof metadata?.pendingUserTurnId === 'string') {
-      this.pendingChatTurnIdsByController.set(controller, metadata.pendingUserTurnId);
+      this.addPendingChatTurnToController(controller, key, metadata.pendingUserTurnId);
     }
     const waiters = this.readinessWaits.get(key) ?? new Set<AbortController>();
     waiters.add(controller);
@@ -4340,6 +4456,13 @@ export class BackendGraphWebSocketService {
         if (gate?.idle) this.heartbeatTurnGates?.delete(threadId);
         waiters.delete(controller);
         if (!waiters.size) this.readinessWaits.delete(key);
+        if (this.pendingChatTurnIdsNeedingRecoveryRetry.delete(key)) this.schedulePendingChatTurnRecoveryRetry();
+        const humanSend = metadata?.humanSend as HumanSendDispatch | undefined;
+        if (humanSend
+            && this.humanSendIds(humanSend).some(sendId =>
+              this.cancelledHumanSends.has(this.humanSendKey(channelId, threadId, sendId)))) {
+          this.schedulePendingChatTurnRecoveryRetry();
+        }
         const pendingQuotaWait = (GraphRegistry.get(threadId)?.state.metadata as any)?.quotaWait as { providerId?: unknown; accountRef?: unknown } | undefined;
         if (!heartbeat && typeof pendingQuotaWait?.providerId === 'string') {
           void this.quotaWaitResume?.resumeIfClear(
@@ -4548,7 +4671,7 @@ export class BackendGraphWebSocketService {
         if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
         if (restartTurn && (this.recoveryAbort.signal.aborted || this.deliveringDecisionThreads.has(threadId))) return 'deferred';
         runAbort = new AbortService();
-        if (typeof metadata?.pendingUserTurnId === 'string') this.pendingChatTurnIdsByRun.set(runAbort, metadata.pendingUserTurnId);
+        if (typeof metadata?.pendingUserTurnId === 'string') this.addPendingChatTurnToRun(runAbort, abortKey, metadata.pendingUserTurnId);
         this.activeAborts.set(abortKey, runAbort); agentJobProvider.workSleepPrevention.chatRunStarted(abortKey);
       }
 
@@ -4765,7 +4888,7 @@ export class BackendGraphWebSocketService {
       // Set state first so stop_run can't race between activeAborts and state.
       const abort = runAbort ?? new AbortService();
       runAbort = abort; if (relaySignal) relayAbortBridge = new AbortSignalBridge(relaySignal, abort);
-      if (typeof metadata?.pendingUserTurnId === 'string') this.pendingChatTurnIdsByRun.set(abort, metadata.pendingUserTurnId);
+      if (typeof metadata?.pendingUserTurnId === 'string') this.addPendingChatTurnToRun(abort, abortKey, metadata.pendingUserTurnId);
       state.metadata.options.abort = abort;
       delete state.metadata.reportingDecisionFollowUp;
       this.activeAborts.set(abortKey, abort);
@@ -5252,9 +5375,33 @@ export class BackendGraphWebSocketService {
               ).catch(error => console.warn(`[BackendGraphWS] Could not fail pending user turn markers for thread ${ threadId }:`, error?.name));
               await this.releasePendingChatTurnsStillOwned(channelId, threadId, ids);
             } else if (turnOutcome === 'error') {
-              // If setup failed before the durable message reached the graph,
-              // leave it pending so a resend with the same sendId can claim it.
-              await this.releasePendingChatTurnsStillOwned(channelId, threadId, ids);
+              const humanSend = metadata?.humanSend as HumanSendDispatch | undefined;
+              const liveSend = humanSend && metadata?.pendingChatTurnRecoveryReplay !== true;
+              const pendingUserTurnId = typeof metadata?.pendingUserTurnId === 'string'
+                ? metadata.pendingUserTurnId
+                : humanSend ? `user_${ humanSend.sendId }` : undefined;
+              if (liveSend) {
+                // The renderer owns the retry for a live send. Keep the marker
+                // terminal so its retry (possibly with a new sendId) is the
+                // only live dispatch that can answer this text.
+                this.markHumanSendFailedBeforeAppend(channelId, threadId, humanSend);
+                const failedMarkerIds = pendingUserTurnId ? [pendingUserTurnId] : [];
+                if (failedMarkerIds.length) {
+                  try {
+                    await pendingTurnRepository.completeConsumed(
+                      channelId, threadId, failedMarkerIds, this.pendingChatTurnOwnerId, 'failed',
+                    );
+                  } catch (error: any) {
+                    this.schedulePendingChatTurnRecoveryRetry();
+                    console.warn(`[BackendGraphWS] Could not fail pre-append pending user turn for thread ${ threadId }:`, error?.name ?? 'unknown error');
+                  }
+                }
+                const otherIds = ids.filter(id => !failedMarkerIds.includes(id));
+                if (otherIds.length) await this.releasePendingChatTurnsStillOwned(channelId, threadId, otherIds);
+              } else {
+                // A recovery replay has no renderer row to own a fresh retry.
+                await this.releasePendingChatTurnsStillOwned(channelId, threadId, ids);
+              }
             } else if (turnOutcome === 'ok' && threadStateSaved && (turnConsumedInput || loopGuardRejected)) {
               // A saved quota-wait state has a single resume owner (the quota
               // queue); loop-guard drops are terminal even when they removed
@@ -5264,11 +5411,7 @@ export class BackendGraphWebSocketService {
               ).catch(error => console.warn(`[BackendGraphWS] Could not commit pending user turn markers for thread ${ threadId }:`, error?.name));
               await this.releasePendingChatTurnsStillOwned(channelId, threadId, ids);
             } else if (turnOutcome === 'aborted' && !agentExecutionReadiness.draining && !runAbort?.explicitlyStopped) {
-              for (const id of ids) {
-                await pendingTurnRepository.release(
-                  { channelId, threadId, messageId: id }, this.pendingChatTurnOwnerId,
-                ).catch(error => console.warn(`[BackendGraphWS] Could not release interrupted pending user turn for thread ${ threadId }:`, error?.name));
-              }
+              await this.releasePendingChatTurnsStillOwned(channelId, threadId, ids);
             }
           }
 
