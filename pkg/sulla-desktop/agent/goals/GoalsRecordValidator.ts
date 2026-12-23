@@ -54,20 +54,34 @@ export class GoalsRecordValidator {
     }
 
     const dropped = { humanGoalIds: [] as string[], heartbeatGoalIds: [] as string[], vetoIds: [] as string[] };
+    const seenHumanIds = new Set<string>();
     const humanGoals = this.array(raw.humanGoals).filter((candidate): candidate is HumanGoal => {
-      const valid = this.isHumanGoal(candidate);
+      const valid = this.isHumanGoal(candidate) && !seenHumanIds.has(candidate.id);
       if (!valid) dropped.humanGoalIds.push(this.idOf(candidate));
+      else seenHumanIds.add(candidate.id);
       return valid;
     }).map(goal => ({ ...goal, evidence: [...goal.evidence].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 3) }));
     const humanIds = new Set(humanGoals.map(goal => goal.id));
+    const seenHeartbeatIds = new Set<string>();
     const heartbeatGoals = this.array(raw.heartbeatGoals).filter((candidate): candidate is HeartbeatGoal => {
-      const valid = this.isHeartbeatGoal(candidate, humanIds);
+      const valid = this.isHeartbeatGoal(candidate, humanIds, meta.humanGoalsRevision) && !seenHeartbeatIds.has(candidate.id);
       if (!valid) dropped.heartbeatGoalIds.push(this.idOf(candidate));
+      else seenHeartbeatIds.add(candidate.id);
       return valid;
     });
+    const activeIds = new Set(heartbeatGoals.filter(goal => goal.status === 'active')
+      .sort((a, b) => this.latestHistoryAt(b).localeCompare(this.latestHistoryAt(a)))
+      .slice(0, 3).map(goal => goal.id));
+    const boundedHeartbeatGoals = heartbeatGoals.filter(goal => {
+      const keep = goal.status !== 'active' || activeIds.has(goal.id);
+      if (!keep) dropped.heartbeatGoalIds.push(goal.id);
+      return keep;
+    });
+    const seenVetoIds = new Set<string>();
     const vetoed = this.array(raw.vetoed).filter((candidate): candidate is VetoedHeartbeatGoal => {
-      const valid = this.isVeto(candidate);
+      const valid = this.isVeto(candidate) && !seenVetoIds.has(candidate.id);
       if (!valid) dropped.vetoIds.push(this.idOf(candidate));
+      else seenVetoIds.add(candidate.id);
       return valid;
     });
     const ambiguityNote = this.isAmbiguity(meta.ambiguityNote) ? meta.ambiguityNote : undefined;
@@ -90,7 +104,7 @@ export class GoalsRecordValidator {
           ...(ambiguityNote ? { ambiguityNote } : {}),
         },
         humanGoals,
-        heartbeatGoals,
+        heartbeatGoals: boundedHeartbeatGoals,
         vetoed,
       },
       dropped,
@@ -102,26 +116,34 @@ export class GoalsRecordValidator {
     const goal = value;
     const valid = this.isId(goal.id) && (goal.horizon === 'life' || goal.horizon === 'project') &&
       (goal.horizon !== 'project' || this.isText(goal.project)) && this.isText(goal.text) &&
+      (goal.project === undefined || this.isText(goal.project)) &&
       (goal.status === 'active' || goal.status === 'retired') &&
+      (goal.status !== 'retired' || (this.isText(goal.retiredReason) && Array.isArray(goal.history) && goal.history.some(item => this.isObject(item) && item.action === 'retire'))) &&
       (goal.projectStatus === undefined || this.isText(goal.projectStatus)) &&
       (goal.nextMilestone === undefined || this.isText(goal.nextMilestone)) &&
       (goal.source === 'explicit' || goal.source === 'inferred') &&
       typeof goal.confidence === 'number' && Number.isFinite(goal.confidence) && goal.confidence >= 0 && goal.confidence <= 1 &&
       Array.isArray(goal.evidence) && goal.evidence.length > 0 && goal.evidence.every(item => this.isEvidence(item)) &&
       (goal.retiredReason === undefined || this.isText(goal.retiredReason)) &&
-      Array.isArray(goal.history) && goal.history.every(item => this.isHumanHistory(item));
+      Array.isArray(goal.history) && goal.history.length > 0 && goal.history.every(item => this.isHumanHistory(item));
     return valid;
   }
 
-  private isHeartbeatGoal(value: unknown, humanIds: ReadonlySet<string>): value is HeartbeatGoal {
+  private isHeartbeatGoal(value: unknown, humanIds: ReadonlySet<string>, currentRevision: number): value is HeartbeatGoal {
     if (!this.isObject(value)) return false;
     const goal = value;
     return this.isId(goal.id) && this.isText(goal.text) && this.isText(goal.metric) && this.isText(goal.currentValue) &&
       this.isText(goal.nextMilestone) && this.isText(goal.fitNote) &&
       (goal.citesHumanGoalId === undefined || (this.isId(goal.citesHumanGoalId) && humanIds.has(goal.citesHumanGoalId))) &&
       (goal.status === 'active' || goal.status === 'retired' || goal.status === 'vetoed') &&
-      this.isRevision(goal.conflictCheckedAtRevision) && Array.isArray(goal.history) &&
+      this.isRevision(goal.conflictCheckedAtRevision) && goal.conflictCheckedAtRevision <= currentRevision && Array.isArray(goal.history) && goal.history.length > 0 &&
+      (goal.status !== 'retired' || goal.history.some(item => this.isObject(item) && (item.action === 'retire' || item.action === 'conflict_retire'))) &&
+      (goal.status !== 'vetoed' || goal.history.some(item => this.isObject(item) && item.action === 'veto')) &&
       goal.history.every(item => this.isHeartbeatHistory(item));
+  }
+
+  private latestHistoryAt(goal: HeartbeatGoal): string {
+    return goal.history.reduce((latest, item) => item.at > latest ? item.at : latest, '');
   }
 
   private isEvidence(value: unknown): value is GoalEvidence {

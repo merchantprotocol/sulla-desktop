@@ -7,62 +7,29 @@ import { randomUUID } from 'node:crypto';
 
 import type { FilesCallerContext } from '../files/containerClient';
 import { GoalsRecordRepository } from './GoalsRecordRepository';
+import type {
+  GoalsApplyResult,
+  GoalsConflictCheck,
+  GoalsPolicyContext,
+  HeartbeatGoalInput,
+  HeartbeatGoalStatusResult,
+  ValidatedGoalsExtractionItem,
+} from './GoalsPolicyTypes';
+
+export type {
+  GoalsApplyResult,
+  GoalsConflictCheck,
+  GoalsExtractionClassification,
+  GoalsExtractionKind,
+  GoalsPolicyContext,
+  HeartbeatGoalInput,
+  HeartbeatGoalStatusResult,
+  ValidatedGoalsExtractionItem,
+} from './GoalsPolicyTypes';
 
 import type { GoalsRecord } from './GoalsRecord';
 import type { HeartbeatGoal, GoalEvidence, HumanGoal, HumanGoalHistoryEntry } from './GoalsRecord';
 import type { GoalsRecordReadResult } from './GoalsRecordRepository';
-
-export type GoalsExtractionKind = 'goal' | 'project_update' | 'correction' | 'retire' | 'veto_heartbeat_goal';
-export type GoalsExtractionClassification = 'commitment' | 'aim' | 'joke' | 'hypothetical' | 'question';
-
-/** Structural twin of S2a's validated writer item; S2b can pass its items directly. */
-export interface ValidatedGoalsExtractionItem {
-  readonly kind: GoalsExtractionKind;
-  readonly classification: GoalsExtractionClassification;
-  readonly horizon: 'life' | 'project';
-  readonly project?: string;
-  readonly text: string;
-  readonly projectStatus?: string;
-  readonly nextMilestone?: string;
-  readonly targetGoalId?: string;
-  readonly quote: string;
-  readonly conversationId: string;
-  readonly seq: string | number;
-  readonly evidenceKind: 'explicit' | 'inferred';
-  readonly confidence: number;
-  readonly sourceCreatedAt: string;
-}
-
-export interface GoalsPolicyContext {
-  readonly agentId?: string;
-  readonly threadId?: string;
-  readonly writerThreadId?: string;
-  readonly conversationId?: string;
-  readonly heartbeatRun?: string;
-  readonly filesContext?: FilesCallerContext;
-}
-
-export interface GoalsApplyResult {
-  readonly appliedIds: readonly string[];
-  readonly rejectedCount: number;
-  readonly ambiguousCount: number;
-}
-
-export interface GoalsConflictCheck {
-  readonly revision: number;
-  readonly verdict: 'no_conflict' | 'conflict';
-  readonly reason: string;
-}
-
-export interface HeartbeatGoalInput {
-  readonly text: string;
-  readonly metric: string;
-  readonly currentValue: string;
-  readonly nextMilestone: string;
-  readonly fitNote: string;
-  readonly citesHumanGoalId?: string;
-  readonly conflictCheck: GoalsConflictCheck;
-}
 
 export class GoalsPolicyError extends Error {}
 export class GoalsStaleRevisionError extends GoalsPolicyError {}
@@ -105,6 +72,11 @@ export class GoalsPolicy {
           continue;
         }
         if (item.kind === 'veto_heartbeat_goal') {
+          // A veto is Jonathon's explicit correction, never a model inference.
+          if (item.evidenceKind !== 'explicit') {
+            rejectedCount++;
+            continue;
+          }
           const outcome = this.vetoFromExtraction(record, item, ctx);
           if (outcome.id) appliedIds.push(outcome.id);
           if (outcome.ambiguous) ambiguousCount++;
@@ -268,7 +240,7 @@ export class GoalsPolicy {
         id: this.makeId(), horizon: item.horizon,
         ...(item.project ? { project: item.project } : {}),
         text: item.text.trim(), status: 'active', source, confidence: item.confidence,
-        evidence: [evidence], history: [{ at, action: 'set', reason: 'validated conversation evidence', by: this.by(ctx), evidenceRef: this.evidenceRef(item) }],
+        evidence: [evidence], history: [{ at, action: 'set', reason: `validated ${ source } conversation evidence`, by: this.by(ctx), evidenceRef: this.evidenceRef(item) }],
         ...(item.projectStatus ? { projectStatus: item.projectStatus } : {}),
         ...(item.nextMilestone ? { nextMilestone: item.nextMilestone } : {}),
       };
@@ -279,9 +251,11 @@ export class GoalsPolicy {
 
     const before = JSON.stringify(existing);
     const latestAt = existing.evidence.reduce((latest, candidate) => candidate.at > latest ? candidate.at : latest, '');
+    const latestExplicitAt = existing.history.filter(entry => entry.reason === 'validated explicit conversation evidence')
+      .reduce((latest, entry) => entry.at > latest ? entry.at : latest, '');
     const explicitCanReplace = source === 'explicit' &&
-      (existing.source === 'inferred' || evidence.at >= latestAt);
-    const inferredCanReplace = source === 'inferred' && existing.source === 'inferred' && evidence.at >= latestAt;
+      (existing.source === 'inferred' || evidence.at >= (latestExplicitAt || latestAt));
+    const inferredCanReplace = source === 'inferred' && existing.source === 'inferred' && existing.status === 'active' && evidence.at >= latestAt;
     if (explicitCanReplace || inferredCanReplace) {
       existing.text = item.text.trim();
       if (item.project) existing.project = item.project;
@@ -299,7 +273,7 @@ export class GoalsPolicy {
     }
     if (JSON.stringify(existing) !== before) {
       const history: HumanGoalHistoryEntry = {
-        at, action: 'reshape', reason: 'validated conversation evidence', by: this.by(ctx), evidenceRef: this.evidenceRef(item),
+        at, action: 'reshape', reason: `validated ${ source } conversation evidence`, by: this.by(ctx), evidenceRef: this.evidenceRef(item),
       };
       existing.history.push(history);
       this.bumpHumanRevision(record, at);
@@ -315,6 +289,8 @@ export class GoalsPolicy {
     }
     const goal = matches[0];
     if (!goal || goal.status === 'retired') return {};
+    // Inference may retire inferred goals, but it cannot override Jonathon's explicit goal.
+    if (goal.source === 'explicit' && item.evidenceKind !== 'explicit') return {};
     const at = this.at();
     goal.status = 'retired';
     goal.retiredReason = item.text.trim();
@@ -353,6 +329,9 @@ export class GoalsPolicy {
 
   private findHumanMatches(record: GoalsRecord, item: ValidatedGoalsExtractionItem): HumanGoal[] {
     if (item.targetGoalId) return record.humanGoals.filter(goal => goal.id === item.targetGoalId);
+    if (item.kind === 'project_update' && item.project) {
+      return record.humanGoals.filter(goal => goal.horizon === 'project' && this.normalize(goal.project ?? '') === this.normalize(item.project!));
+    }
     const target = this.normalize(item.text);
     return record.humanGoals.filter(goal => goal.horizon === item.horizon && this.normalize(goal.text) === target &&
       (item.project === undefined || this.normalize(goal.project ?? '') === this.normalize(item.project)));
@@ -415,15 +394,10 @@ export class GoalsPolicy {
   }
 
   private filesContext(ctx: GoalsPolicyContext): FilesCallerContext {
+    const agentId = ctx.agentId ?? (ctx.writerThreadId ? 'goals-writer' : undefined);
     return ctx.filesContext ?? {
-      ...(ctx.agentId ? { agent_id: ctx.agentId } : {}),
+      ...(agentId ? { agent_id: agentId } : {}),
       ...(ctx.threadId || ctx.writerThreadId ? { thread_id: ctx.threadId ?? ctx.writerThreadId } : {}),
     };
   }
-}
-
-export interface HeartbeatGoalStatusResult {
-  readonly goalId: string;
-  readonly status: 'active' | 'retired' | 'vetoed';
-  readonly conflictCheckedAtRevision: number;
 }
