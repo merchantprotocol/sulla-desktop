@@ -24,6 +24,7 @@ async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repo
     );
   `);
   await db.exec(createAgentTranscriptTables);
+  await db.exec("ALTER TABLE agent_transcript_messages ADD COLUMN tags text[] NOT NULL DEFAULT '{}'");
   if (applyStorageMigration) await db.exec(boundAgentTranscriptStorage);
   const client = {
     query: async(sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows,

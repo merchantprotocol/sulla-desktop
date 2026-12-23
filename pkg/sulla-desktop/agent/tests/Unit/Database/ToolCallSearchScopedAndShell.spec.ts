@@ -102,6 +102,7 @@ class ScopedSearchDbHarness {
       );
     `);
     await this.exec(createAgentTranscriptTables);
+    await this.exec("ALTER TABLE agent_transcript_messages ADD COLUMN tags TEXT[] NOT NULL DEFAULT '{}'");
     // Migration 0192's transcript B-tree indexes that scoped LATERAL scans pair with migration 0201.
     await this.exec(`
       CREATE INDEX IF NOT EXISTS idx_agent_transcript_thread_type_time

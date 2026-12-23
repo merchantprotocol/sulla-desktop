@@ -97,6 +97,7 @@ beforeAll(async() => {
     CREATE TABLE agent_job_tasks (job_id text NOT NULL, task_index integer NOT NULL, thread_id text, agent_id text, label text, PRIMARY KEY (job_id, task_index));
   `);
   await pg.exec(createAgentTranscriptTables);
+  await pg.exec("ALTER TABLE agent_transcript_messages ADD COLUMN tags text[] NOT NULL DEFAULT '{}'");
 });
 
 afterAll(async() => { await pg.close() });
