@@ -98,7 +98,7 @@ export class AgentFleetProjectionService {
   }
 
   async job(jobId: string): Promise<FleetJobView | undefined> {
-    const [job, all] = await Promise.all([this.states.job(jobId), this.states.jobsForProjection(60 * 60_000)]);
+    const [job, all] = await Promise.all([this.states.jobForPresentation(jobId), this.states.jobsForProjection(60 * 60_000)]);
     if (!job) return undefined;
     if (!all.some(candidate => candidate.jobId === job.jobId)) all.push(job);
     const [telemetry, stranded, reviews] = await Promise.all([

@@ -92,6 +92,18 @@ dbDescribe('published agent activation on real Postgres', () => {
     const { redisClient } = await import('../../../database/RedisClient');
     vi.spyOn(redisClient, 'hget').mockResolvedValue(null);
     vi.spyOn(redisClient, 'hset').mockResolvedValue(1);
+    const redisPipeline = {
+      hset: vi.fn(),
+      hdel: vi.fn(),
+      del:  vi.fn(),
+      hget: vi.fn(),
+      exec: vi.fn().mockResolvedValue([]),
+    };
+    redisPipeline.hset.mockReturnValue(redisPipeline);
+    redisPipeline.hdel.mockReturnValue(redisPipeline);
+    redisPipeline.del.mockReturnValue(redisPipeline);
+    redisPipeline.hget.mockReturnValue(redisPipeline);
+    vi.spyOn(redisClient, 'pipeline').mockReturnValue(redisPipeline as unknown as ReturnType<typeof redisClient.pipeline>);
     ({ modelRouter } = await import('../../../languagemodels/modelRouter'));
     ({ withWorkerBindingWrite } = await import('../../../languagemodels/workerBindingAuthority'));
     vi.spyOn(modelRouter, 'providerInfo').mockResolvedValue([

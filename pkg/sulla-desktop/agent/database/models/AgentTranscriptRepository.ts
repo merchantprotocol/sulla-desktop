@@ -172,6 +172,15 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('agent_transcript_storage_state.prune', 0))`);
   }
 
+  /** Keep durable deltas in the write transaction; stats folds them into the singleton periodically. */
+  private async recordStorageDelta(client: Pick<PoolClient, 'query'>, bytes: number, rows: number): Promise<void> {
+    if (bytes === 0 && rows === 0) return;
+    await client.query(
+      'INSERT INTO agent_transcript_storage_deltas (delta_bytes, delta_rows) VALUES ($1, $2)',
+      [bytes, rows],
+    );
+  }
+
   async getCursor(threadId: string): Promise<AgentTranscriptCursor | null> {
     const rows = await this.database.query<{
       thread_id: string; log_file: string; file_identity: string;
@@ -293,16 +302,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           last_error = NULL
       `, [input.threadId, input.logFile, input.fileIdentity, input.nextOffset, input.skippedWallet, input.forceReset, input.walletCallIds]);
 
-      // Keep storage accounting in the same cursor/row transaction. The shared
-      // advisory writer lock remains held through commit so pruning cannot
-      // reconcile while this batch's rows and cursor are only partly visible.
-      if (insertedBytes > 0) {
-        await client.query(`
-          UPDATE agent_transcript_storage_state
-          SET live_bytes = live_bytes + $1, live_rows = live_rows + $2, updated_at = now()
-          WHERE singleton_id = 1
-        `, [insertedBytes, inserted]);
-      }
+      // The durable delta shares this transaction with the rows and cursor.
+      // This avoids serializing every agent's insert on one singleton counter.
+      await this.recordStorageDelta(client, insertedBytes, inserted);
       return inserted;
     });
   }
@@ -347,13 +349,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
             updated_at = now()
         `, [input.threadId, input.skippedWallet, input.walletCallIds]);
       }
-      if (insertedBytes > 0) {
-        await client.query(`
-          UPDATE agent_transcript_storage_state
-          SET live_bytes = live_bytes + $1, live_rows = live_rows + $2, updated_at = now()
-          WHERE singleton_id = 1
-        `, [insertedBytes, inserted]);
-      }
+      await this.recordStorageDelta(client, insertedBytes, inserted);
       return inserted;
     });
   }
@@ -398,16 +394,32 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   }
 
   async getStorageStats(): Promise<AgentTranscriptStorageStats> {
-    const rows = await this.database.query<{
-      live_bytes: string; table_bytes: string; row_count: string;
-    }>(`
-      SELECT state.live_bytes::text AS live_bytes,
-             pg_total_relation_size('agent_transcript_messages')::text AS table_bytes,
-             state.live_rows::text AS row_count
-      FROM agent_transcript_storage_state state
-      WHERE state.singleton_id = 1
-    `);
-    const row = rows[0];
+    const row = await this.database.transaction(async(client: PoolClient) => {
+      // Shared with appends, but still excludes a full reconcile. Consume each
+      // committed delta exactly once without pausing transcript writers.
+      await this.lockTranscriptWriter(client);
+      await client.query(`
+        WITH deltas AS (
+          DELETE FROM agent_transcript_storage_deltas
+          RETURNING delta_bytes, delta_rows
+        )
+        UPDATE agent_transcript_storage_state
+        SET live_bytes = GREATEST(0::bigint, live_bytes + (SELECT COALESCE(sum(delta_bytes), 0) FROM deltas)),
+            live_rows = GREATEST(0::bigint, live_rows + (SELECT COALESCE(sum(delta_rows), 0) FROM deltas)),
+            updated_at = now()
+        WHERE singleton_id = 1
+      `);
+      const stats = await client.query<{
+        live_bytes: string; table_bytes: string; row_count: string;
+      }>(`
+        SELECT state.live_bytes::text AS live_bytes,
+               pg_total_relation_size('agent_transcript_messages')::text AS table_bytes,
+               state.live_rows::text AS row_count
+        FROM agent_transcript_storage_state state
+        WHERE state.singleton_id = 1
+      `);
+      return stats.rows[0];
+    });
     return row ? {
       liveBytes: Number(row.live_bytes),
       tableBytes: Number(row.table_bytes),
@@ -453,15 +465,10 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
       `, [input.retentionAgeDays, input.limit]);
       const deletedRows = rows.rowCount ?? rows.rows.length;
       const deletedBytes = rows.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
-      if (!reconcile && storedState) {
-        // Relative decrement: concurrent writers' increments are never overwritten.
-        await client.query(`
-          UPDATE agent_transcript_storage_state
-          SET live_bytes = GREATEST(0::bigint, live_bytes - $1::bigint),
-              live_rows = GREATEST(0::bigint, live_rows - $2::bigint),
-              updated_at = now()
-          WHERE singleton_id = 1
-        `, [deletedBytes, deletedRows]);
+      if (!reconcile) {
+        // A signed durable delta composes with concurrent appends without
+        // serializing each pruning batch on the singleton counter row.
+        await this.recordStorageDelta(client, -deletedBytes, -deletedRows);
       } else if (liveBytes !== null && liveRows !== null) {
         // Apply this bounded decrement (or the reconciled total minus deletes)
         // only after the ordered delete has completed; this is the first and
@@ -473,6 +480,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
               updated_at = now()
           WHERE singleton_id = 1
         `, [liveBytes, deletedBytes, liveRows, deletedRows]);
+        // Exclusive prune lock means every prior delta is represented by the
+        // table snapshot; discard them with the reconciled counter atomically.
+        await client.query('DELETE FROM agent_transcript_storage_deltas');
       }
       return { deletedRows, deletedBytes };
     });
