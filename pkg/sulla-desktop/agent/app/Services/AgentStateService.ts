@@ -218,7 +218,7 @@ export class AgentStateService {
     await this.ready();
     const now = this.clock();
     const cached = this.presentationJobReads.get(jobId);
-    if (cached?.expiresAt > now) return cached.job ? structuredClone(cached.job) : undefined;
+    if (cached && (cached.expiresAt ?? 0) > now) return cached.job ? structuredClone(cached.job) : undefined;
     if (cached?.pending) {
       const job = await cached.pending;
       return job ? structuredClone(job) : undefined;
