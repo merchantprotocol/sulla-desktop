@@ -250,7 +250,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     jobTask?: AgentTranscriptJobTask | null;
     messages: AgentTranscriptMessageInput[];
   }): Promise<number> {
-    const lineageTags = await this.heartbeatLineage.tagsForThread(input.threadId);
+    const lineageTags = input.messages.some(message => message.tags === undefined)
+      ? await this.heartbeatLineage.tagsForThread(input.threadId)
+      : [];
     return this.database.transaction(async(client: PoolClient) => {
       await this.lockTranscriptWriter(client);
       let inserted = 0;
@@ -313,7 +315,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
    * the same thread keeps its file position.
    */
   async insertDirectBatch(input: AgentTranscriptDirectBatch): Promise<number> {
-    const lineageTags = await this.heartbeatLineage.tagsForThread(input.threadId);
+    const lineageTags = input.messages.some(message => message.tags === undefined)
+      ? await this.heartbeatLineage.tagsForThread(input.threadId)
+      : [];
     return this.database.transaction(async(client: PoolClient) => {
       await this.lockTranscriptWriter(client);
       let inserted = 0;

@@ -28,6 +28,7 @@ import { HeartbeatAgentResolver } from './HeartbeatAgentResolver';
 import { HeartbeatToolResolver } from './HeartbeatToolResolver';
 import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
 import { turnProviderResolver } from '../nodes/TurnProviderResolver';
+import { installWorkerRoute, workerModelRouting } from './WorkerModelRouting';
 
 // Back-compat re-export
 export type { AgentGraphState as OverlordThreadState } from '../nodes/Graph';
@@ -702,6 +703,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
     resolveAgent: resolveRoutableAgent,
     findAgent: agentId => agentDefinitionService.findBySlug(agentId),
     loadAgentConfig,
+    resolveWorkerRoute: agentId => workerModelRouting.newRoute(agentId),
     isCoreAgent: isSullaRoute,
   });
   const heartbeatDefault = (await getModelDefaults()).heartbeat;
@@ -767,6 +769,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       graphNativeBrowserController: true,
     },
   };
+  installWorkerRoute(state, heartbeatResolution.workerModelRoute);
 
   // llmTools rides on the top-level state (read by normalizedChat as
   // `(state as any).llmTools`); allowedToolNames lives on metadata (forwarded
@@ -778,23 +781,53 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   // is memoized for the real turn; only an unavailable custom-agent model pin
   // falls back, and the state is updated before HeartbeatNode runs.
   try {
-    await turnProviderResolver.resolve(state);
+    if (heartbeatResolution.workerModelRoute) {
+      const candidates = await workerModelRouting.resolveRoute(heartbeatResolution.workerModelRoute, AbortSignal.timeout(15_000));
+      const candidate = candidates[0];
+      if (!candidate) throw new Error('The assigned agent worker route has no available model candidate.');
+      heartbeatResolution.heartbeatRun.resolvedProvider = candidate.provider;
+      heartbeatResolution.heartbeatRun.resolvedModel = candidate.model;
+    } else {
+      const resolved = await turnProviderResolver.resolve(state);
+      const candidate = resolved.candidates[0];
+      if (candidate) {
+        heartbeatResolution.heartbeatRun.resolvedProvider = candidate.provider;
+        heartbeatResolution.heartbeatRun.resolvedModel = candidate.model;
+      }
+    }
   } catch (error) {
     const assignedModelUnavailable = heartbeatResolution.modelChoiceSource === 'agent'
       && !heartbeatResolution.heartbeatRun.fellBack
-      && heartbeatAgentResolver.isProviderUnavailable(heartbeatResolution.modelChoice, error);
+      && (Boolean(heartbeatResolution.workerModelRoute)
+        || heartbeatAgentResolver.isProviderUnavailable(heartbeatResolution.modelChoice, error));
     if (assignedModelUnavailable) {
       heartbeatResolution = await heartbeatAgentResolver.fallbackForUnavailableModel(heartbeatResolution, HEARTBEAT_AGENT_ID, error);
+      installWorkerRoute(state, heartbeatResolution.workerModelRoute);
       state.metadata.agentId = heartbeatResolution.agentId;
       state.metadata.agent = heartbeatResolution.agentConfig;
-      (state.metadata as any).modelChoice = heartbeatResolution.metadataModelChoice;
+      if (heartbeatResolution.metadataModelChoice) (state.metadata as any).modelChoice = heartbeatResolution.metadataModelChoice;
+      else delete (state.metadata as any).modelChoice;
       (state.metadata as any).heartbeatRun = heartbeatResolution.heartbeatRun;
       const fallbackTools = await heartbeatToolResolver.resolve(heartbeatResolution.agentConfig);
       (state as any).llmTools = fallbackTools.llmTools;
       (state.metadata as any).allowedToolNames = fallbackTools.allowedToolNames;
 
       try {
-        await turnProviderResolver.resolve(state);
+        if (heartbeatResolution.workerModelRoute) {
+          const candidates = await workerModelRouting.resolveRoute(heartbeatResolution.workerModelRoute);
+          const candidate = candidates[0];
+          if (candidate) {
+            heartbeatResolution.heartbeatRun.resolvedProvider = candidate.provider;
+            heartbeatResolution.heartbeatRun.resolvedModel = candidate.model;
+          }
+        } else {
+          const resolved = await turnProviderResolver.resolve(state);
+          const candidate = resolved.candidates[0];
+          if (candidate) {
+            heartbeatResolution.heartbeatRun.resolvedProvider = candidate.provider;
+            heartbeatResolution.heartbeatRun.resolvedModel = candidate.model;
+          }
+        }
       } catch (fallbackError) {
         const reason = heartbeatAgentResolver.fallbackReasonFor(heartbeatResolution, fallbackError);
         heartbeatResolution.heartbeatRun.fallbackReason = [heartbeatResolution.heartbeatRun.fallbackReason, reason].filter(Boolean).join('; ');
@@ -929,6 +962,7 @@ async function loadAgentConfig(agentId: string): Promise<AgentGraphState['metada
       model:        definition.model_slot || definition.model || undefined,
       provider:     definition.provider || undefined,
       modelChoice:  definition.model_choice || undefined,
+      modelChoiceExplicit: definition.model_choice_explicit === true,
       runLocation:  definition.run_location,
     };
   } catch (err) {

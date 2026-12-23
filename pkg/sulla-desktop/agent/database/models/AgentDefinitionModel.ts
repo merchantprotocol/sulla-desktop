@@ -9,6 +9,7 @@ import { DomainWriterIdentity, type SubconsciousIdentityCandidate } from '../../
 import { randomUUID } from 'node:crypto';
 
 import { AgentModelCategoryPolicy } from '../../languagemodels/AgentModelCategoryPolicy';
+import { HeartbeatModelOwnershipPolicy } from '../../languagemodels/HeartbeatModelOwnershipPolicy';
 import type { AgentModelChoice } from '../../languagemodels/modelRoutingTypes';
 import { postgresClient } from '../PostgresClient';
 import { JsonObjectParser } from './JsonObjectParser';
@@ -57,6 +58,8 @@ export interface AgentDefinition {
   model:                   string | null;
   model_slot:              AgentModelSlot | null;
   model_choice:            import('../../languagemodels/modelRoutingTypes').AgentModelChoice | null;
+  /** True when the stored row explicitly chose a non-default model choice before class normalization. */
+  model_choice_explicit?:  boolean;
   source_kind:             AgentSourceKind;
   marketplace_template_id: string | null;
   marketplace_slug:        string | null;
@@ -274,6 +277,7 @@ export class SubconsciousDefinitionSlotPolicy {
 
 export function rowToDefinition(row: any): AgentDefinition {
   const parsedConfig = JsonObjectParser.parse(row.config);
+  const modelOwnership = new HeartbeatModelOwnershipPolicy();
   const resolved = new SubconsciousDefinitionSlotPolicy().resolve({
     candidate: {
       slug:       row.slug == null ? null : String(row.slug),
@@ -310,6 +314,7 @@ export function rowToDefinition(row: any): AgentDefinition {
     model:                   resolved.model,
     model_slot:              resolved.modelSlot,
     model_choice:            resolved.modelChoice,
+    model_choice_explicit:   modelOwnership.isExplicitNonDefaultChoice(row.model_choice),
     source_kind:             (row.source_kind ?? 'local') as AgentSourceKind,
     marketplace_template_id: row.marketplace_template_id == null ? null : String(row.marketplace_template_id),
     marketplace_slug:        row.marketplace_slug == null ? null : String(row.marketplace_slug),

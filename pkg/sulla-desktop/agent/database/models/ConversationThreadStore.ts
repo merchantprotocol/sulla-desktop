@@ -451,14 +451,15 @@ class ConversationMessageTagResolver {
     const existing = [...new Set((stored.rows[0]?.tags ?? []).filter(tag => typeof tag === 'string' && tag.length > 0))];
     const provenance = this.lineage.tagsForMetadata(state?.metadata);
     const tags = [...new Set([...existing, ...provenance])];
-    if (tags.some(tag => !existing.includes(tag))) {
+    const headerTagsChanged = tags.some(tag => !existing.includes(tag));
+    if (headerTagsChanged) {
       await this.db.query(`
         UPDATE conversation_history
         SET tags = ARRAY(SELECT DISTINCT tag FROM unnest(COALESCE(tags, '{}'::text[]) || $2::text[]) AS tag)
         WHERE id = $1
       `, [headerId, provenance]);
     }
-    if (tags.length > 0) {
+    if (headerTagsChanged && tags.length > 0) {
       await this.db.query(`
         UPDATE conversation_messages
         SET tags = ARRAY(SELECT DISTINCT tag FROM unnest(tags || $2::text[]) AS tag)
