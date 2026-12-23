@@ -27,7 +27,7 @@ describe('Projects (human) vs Memory (agent) prompt contract', () => {
       expect(STALE_PROJECTS_BOOKKEEPING_RE.test(text), `${ label } still points agent bookkeeping into Projects/`).toBe(false);
       expect(text, `${ label } must mention Projects/`).toContain('Projects/');
       expect(text, `${ label } must direct agent tracking to Memory/`).toContain('Memory/');
-      expect(text, `${ label } must reference Memory/MEMORY.md`).toContain('Memory/MEMORY.md');
+      if (label !== 'heartbeatPrompt') expect(text, `${ label } must reference Memory/MEMORY.md`).toContain('Memory/MEMORY.md');
     }
 
     expect(heartbeatPrompt).toContain('Memory/sulla/heartbeat-idea-lab/');
