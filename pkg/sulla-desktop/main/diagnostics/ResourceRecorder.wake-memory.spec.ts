@@ -50,7 +50,7 @@ function makeRecorder() {
     { sample: async() => ({ fileCount: 0, bytes: 0, allocatedBytes: 0, truncated: false }) } as never,
   );
   const records = () => fs.readFileSync(path.join(root, 'recorder', 'resource-recorder.ndjson'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  return { recorder, power, records, advance: (milliseconds:number) => { now += milliseconds } };
+  return { recorder, power, records, advance: (milliseconds:number) => { now += milliseconds }, now: () => now };
 }
 
 afterEach(() => {
@@ -120,17 +120,21 @@ describe('ResourceRecorder wake-memory boundaries', () => {
   // Catches: wake-memory probes ending early, continuing beyond three minutes, or omitting the process names needed to find the memory hog
   it('samples wake memory for three minutes, reports top consumers, then stops probing', async() => {
     vi.useFakeTimers();
-    const { recorder, power, records, advance } = makeRecorder();
-    const read = vi.fn(async() => ({
-      guestMemory: { status: 'available' as const, ageMs: 0, totalBytes: 4_000, availableBytes: 1_000, usedBytes: 3_000, swapTotalBytes: 0, swapFreeBytes: 0, swapUsedBytes: 0 },
-      hostTopProcesses: {
-        status: 'available' as const,
-        processes: [
-          { pid: 22, rssBytes: 2_000, executable: 'largest-worker' },
-          { pid: 11, rssBytes: 1_000, executable: 'smaller-worker' },
-        ],
-      },
-    }));
+    const { recorder, power, records, advance, now } = makeRecorder();
+    const sampleTimes:number[] = [];
+    const read = vi.fn(async() => {
+      sampleTimes.push(now());
+      return {
+        guestMemory: { status: 'available' as const, ageMs: 0, totalBytes: 4_000, availableBytes: 1_000, usedBytes: 3_000, swapTotalBytes: 0, swapFreeBytes: 0, swapUsedBytes: 0 },
+        hostTopProcesses: {
+          status: 'available' as const,
+          processes: [
+            { pid: 22, rssBytes: 2_000, executable: 'largest-worker' },
+            { pid: 11, rssBytes: 1_000, executable: 'smaller-worker' },
+          ],
+        },
+      };
+    });
     recorder.setGuestMemoryReaderGetter(() => ({ read, invalidateGuestMemory: vi.fn() }) as never);
     recorder.start();
     await settle();
@@ -138,6 +142,7 @@ describe('ResourceRecorder wake-memory boundaries', () => {
     advance(1_000);
     power.emit('resume');
     await settle();
+    const resumedAt = now();
     const callsAtResume = read.mock.calls.length;
 
     for (let elapsed = 0; elapsed < 175_000; elapsed += 5_000) {
@@ -146,6 +151,8 @@ describe('ResourceRecorder wake-memory boundaries', () => {
       await settle();
     }
     expect(read.mock.calls.length).toBeGreaterThan(callsAtResume);
+    expect(sampleTimes.at(-1)).toBeGreaterThanOrEqual(resumedAt + 170_000);
+    expect(sampleTimes.at(-1)).toBeLessThanOrEqual(resumedAt + 180_000);
     const callsInsideWindow = read.mock.calls.length;
 
     advance(30_000);
