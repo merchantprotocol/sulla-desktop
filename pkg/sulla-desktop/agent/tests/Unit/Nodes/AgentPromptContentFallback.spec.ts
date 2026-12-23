@@ -71,7 +71,7 @@ describe('custom agent defined only by prompt_content', () => {
     shippedRaw.builtin_hash = BuiltinAgentHasher.hashManagedContent(rowToDefinition(shippedRaw));
     row = rowToDefinition(shippedRaw) as any;
     const shipped = await loadAgentPromptData('heartbeat');
-    expect(shipped?.genericPrompt).toBe('HEARTBEAT SOUL');
+    expect(shipped?.sectionOverrides.get('soul')).toBe('HEARTBEAT SOUL');
     expect(shipped?.genericPrompt).not.toContain('LEGACY PLAYBOOK');
     expect(shipped?.genericPrompt).not.toContain('LEGACY HEARTBEAT');
   });
