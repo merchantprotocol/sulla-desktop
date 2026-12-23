@@ -417,6 +417,7 @@ export class ModelRouter {
   private async loadHealth(): Promise<void> {
     if (this.loadedHealth) return;
     if (this.healthLoad) return this.healthLoad;
+    this.loadedHealth = true; // DIAG: main's run-once semantics
     let load: Promise<void>;
     load = postgresClient.detached(() => postgresClient.withStatementTimeout(12_000, async() => {
       try {

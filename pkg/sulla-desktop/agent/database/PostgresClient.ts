@@ -87,7 +87,6 @@ export class PostgresClient {
   private shuttingDown = false;
   private initialAvailabilityPublished = false;
   private statementTimeout: AsyncLocalStorage<number> | null = IN_RENDERER ? null : new AsyncLocalStorage<number>();
-  private readonly querySignal: AsyncLocalStorage<AbortSignal> | null = IN_RENDERER ? null : new AsyncLocalStorage<AbortSignal>();
   private readonly socketOutage = new DatabaseOutageState();
   private classifier: DatabaseUnavailableClassifier | null = null;
 
@@ -217,8 +216,6 @@ export class PostgresClient {
   }
 
   async getClient(): Promise<PoolClient> {
-    const signal = this.querySignal?.getStore();
-    if (signal?.aborted) throw this.abortError(signal);
     if (this.shuttingDown) {
       throw new Error('PostgreSQL is shutting down — refusing new connections');
     }
@@ -236,11 +233,10 @@ export class PostgresClient {
     let lastError: unknown;
     while (monotonicNow() - startedAt <= windowMs) {
       if (this.shuttingDown) throw new Error('PostgreSQL is shutting down — refusing new connections');
-      if (signal?.aborted) throw this.abortError(signal);
       const remainingMs = windowMs - (monotonicNow() - startedAt);
       if (remainingMs < timeoutMs) break;
       try {
-        const client = signal ? await this.connectWithSignal(pool, signal) : await pool.connect();
+        const client = await pool.connect();
         this.connected = true;
         const downForMs = this.socketOutage.markAvailable();
         if (downForMs !== null) {
@@ -252,7 +248,6 @@ export class PostgresClient {
         }
         return client;
       } catch (error) {
-        if (signal?.aborted) throw this.abortError(signal);
         if (isPoolCapacityWait(error)) {
           // Ordinary capacity surfaces once and never marks the pool disconnected.
           // While a socket outage is already known, every slot is a failing dial,
@@ -278,52 +273,12 @@ export class PostgresClient {
     throw new Error('PostgreSQL client acquisition retry window exhausted');
   }
 
-  async withStatementTimeout<T>(timeoutMs: number, callback: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  async withStatementTimeout<T>(timeoutMs: number, callback: () => Promise<T>): Promise<T> {
     const boundedTimeoutMs = Math.max(1, Math.floor(timeoutMs));
-    const run = () => this.statementTimeout ? this.statementTimeout.run(boundedTimeoutMs, callback) : callback();
-    return signal && this.querySignal ? this.querySignal.run(signal, run) : run();
-  }
 
-  /** Run shared/background work without inheriting a caller's timeout or cancellation context. */
-  detached<T>(callback: () => Promise<T>): Promise<T> {
-    const runWithoutTimeout = () => this.statementTimeout ? this.statementTimeout.exit(callback) : callback();
-    return this.querySignal ? this.querySignal.exit(runWithoutTimeout) : runWithoutTimeout();
-  }
+    if (!this.statementTimeout) return callback();
 
-  private abortError(signal: AbortSignal): Error {
-    return signal.reason instanceof Error ? signal.reason : Object.assign(new Error('PostgreSQL operation aborted'), { name: 'AbortError' });
-  }
-
-  /** A cancelled resolver checkout never owns a client; late checkout completion is released immediately. */
-  private async connectWithSignal(pool: Pool, signal: AbortSignal): Promise<PoolClient> {
-    if (signal.aborted) throw this.abortError(signal);
-    const pending = pool.connect();
-    let abortListener: (() => void) | undefined;
-    type ConnectOutcome = { kind: 'client'; client: PoolClient } | { kind: 'aborted'; error: Error };
-    const aborted = new Promise<ConnectOutcome>(resolve => {
-      abortListener = () => resolve({ kind: 'aborted', error: this.abortError(signal) });
-      signal.addEventListener('abort', abortListener, { once: true });
-      if (signal.aborted) abortListener();
-    });
-    try {
-      const outcome = await Promise.race([
-        pending.then(client => ({ kind: 'client' as const, client })),
-        aborted,
-      ]);
-      if (outcome.kind === 'aborted') {
-        // Only an abort-winning race leaves a checkout to release later.
-        void pending.then(client => client.release()).catch(() => undefined);
-        throw outcome.error;
-      }
-      const { client } = outcome;
-      if (signal.aborted) {
-        client.release();
-        throw this.abortError(signal);
-      }
-      return client;
-    } finally {
-      if (abortListener) signal.removeEventListener('abort', abortListener);
-    }
+    return this.statementTimeout.run(boundedTimeoutMs, callback);
   }
 
   private async applyStatementTimeout(client: PoolClient, local: boolean): Promise<boolean> {
@@ -338,7 +293,18 @@ export class PostgresClient {
       return { rows: [], rowCount: 0, command: '', oid: 0, fields: [] } as unknown as QueryResult<T>;
     }
     const client = await this.getClient();
-    return this.runQuery(client, text, params, this.querySignal?.getStore());
+    let timeoutApplied = false;
+    try {
+      timeoutApplied = await this.applyStatementTimeout(client, false);
+      const res = await client.query(text, params);
+      return res;
+    } finally {
+      try {
+        if (timeoutApplied) await client.query('RESET statement_timeout');
+      } finally {
+        client.release();
+      }
+    }
   }
 
   async query<T = any>(text: string, params: any[] = []): Promise<T[]> {
@@ -346,42 +312,16 @@ export class PostgresClient {
       return [];
     }
     const client = await this.getClient();
-    return (await this.runQuery(client, text, params, this.querySignal?.getStore())).rows;
-  }
-
-  /** Destroy a resolver's checked-out client on cancellation so its in-flight SQL is killed too. */
-  private async runQuery<T extends QueryResultRow = any>(
-    client: PoolClient,
-    text: string,
-    params: any[],
-    signal?: AbortSignal,
-  ): Promise<QueryResult<T>> {
-    let released = false;
     let timeoutApplied = false;
-    const abort = (): void => {
-      if (released) return;
-      released = true;
-      client.release(true);
-    };
-    signal?.addEventListener('abort', abort, { once: true });
     try {
-      if (signal?.aborted) { abort(); throw this.abortError(signal) }
       timeoutApplied = await this.applyStatementTimeout(client, false);
-      if (signal?.aborted) throw this.abortError(signal);
-      return await client.query<T>(text, params);
+      const res = await client.query(text, params);
+      return res.rows;
     } finally {
-      signal?.removeEventListener('abort', abort);
-      if (!released) {
-        let releaseError: Error | undefined;
-        try {
-          if (timeoutApplied) await client.query('RESET statement_timeout');
-        } catch (error) {
-          releaseError = error instanceof Error ? error : new Error('Could not reset PostgreSQL statement_timeout.');
-          throw error;
-        } finally {
-          released = true;
-          client.release(releaseError);
-        }
+      try {
+        if (timeoutApplied) await client.query('RESET statement_timeout');
+      } finally {
+        client.release();
       }
     }
   }
@@ -402,35 +342,17 @@ export class PostgresClient {
    */
   async transaction<T>(callback: (client: PoolClient) => Promise<T>, options: PostgresTransactionOptions = {}): Promise<T> {
     const client = await this.getClient();
-    const signal = this.querySignal?.getStore();
-    let released = false;
-    const abort = (): void => {
-      if (released) return;
-      released = true;
-      client.release(true);
-    };
-    signal?.addEventListener('abort', abort, { once: true });
     try {
-      if (signal?.aborted) throw this.abortError(signal);
       await client.query(PostgresTransactionMode.beginStatement(options));
       await this.applyStatementTimeout(client, true);
-      if (signal?.aborted) throw this.abortError(signal);
       const result = await callback(client);
-      if (signal?.aborted) throw this.abortError(signal);
       await client.query('COMMIT');
       return result;
     } catch (err) {
-      if (signal?.aborted) abort();
-      if (!released) {
-        try { await client.query('ROLLBACK') } catch { /* preserve the original operation/commit error */ }
-      }
+      try { await client.query('ROLLBACK') } catch { /* preserve the original operation/commit error */ }
       throw err;
     } finally {
-      signal?.removeEventListener('abort', abort);
-      if (!released) {
-        released = true;
-        client.release();
-      }
+      client.release();
     }
   }
 
