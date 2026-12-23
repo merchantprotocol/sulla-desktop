@@ -33,6 +33,7 @@ interface PendingChatTurnRow {
   input_source: string | null;
   metadata: Record<string, unknown> | string | null;
   status: PendingChatTurnRecord['status'];
+  created_at: Date | string;
 }
 
 /** Stores accepted human inputs until their turn has committed or was explicitly stopped. */
@@ -83,9 +84,9 @@ export class PendingChatTurnRepository {
           AND pending.message_id = claimable.message_id
         RETURNING pending.channel_id, pending.thread_id, pending.message_id, pending.trigger_type,
                   pending.message, pending.scoped_workflow_id, pending.override_agent_id,
-                  pending.input_source, pending.metadata, pending.status
+                  pending.input_source, pending.metadata, pending.status, pending.created_at
       `, [ownerId]);
-      return result.rows.map(row => this.toRecord(row));
+      return this.sortByCreatedAt(result.rows).map(row => this.toRecord(row));
     });
   }
 
@@ -95,6 +96,16 @@ export class PendingChatTurnRepository {
       FROM pending_chat_turns
       WHERE channel_id = $1 AND thread_id = $2 AND message_id = $3
     `, [turn.channelId, turn.threadId, turn.messageId, ownerId]);
+    return rows[0]?.pending === true;
+  }
+
+  async hasPending(channelId: string, threadId: string): Promise<boolean> {
+    const rows = await this.client.query<{ pending: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1 FROM pending_chat_turns
+        WHERE channel_id = $1 AND thread_id = $2 AND status = 'pending'
+      ) AS pending
+    `, [channelId, threadId]);
     return rows[0]?.pending === true;
   }
 
@@ -124,14 +135,31 @@ export class PendingChatTurnRepository {
     `, [turn.channelId, turn.threadId, turn.messageId, ownerId]);
   }
 
-  async cancelThread(channelId: string, threadId: string): Promise<void> {
+  /** Cancels only the accepted sends the renderer removed, never newer turns in the same thread. */
+  async cancel(channelId: string, threadId: string, messageIds: readonly string[]): Promise<void> {
+    const uniqueMessageIds = [...new Set(messageIds)];
+    if (!uniqueMessageIds.length) return;
+    const sendIds = uniqueMessageIds.map(messageId => messageId.startsWith('user_') ? messageId.slice('user_'.length) : messageId);
     await this.client.query(`
       UPDATE pending_chat_turns
       SET status = 'cancelled', completed_at = now(), claim_owner = NULL,
           trigger_type = '', message = '', scoped_workflow_id = NULL,
           override_agent_id = NULL, input_source = NULL, metadata = '{}'::jsonb
       WHERE channel_id = $1 AND thread_id = $2 AND status = 'pending'
-    `, [channelId, threadId]);
+        AND (message_id = ANY($3::text[])
+          OR COALESCE(metadata->'humanSend'->'coalescedSendIds', '[]'::jsonb) ?| $4::text[])
+    `, [channelId, threadId, uniqueMessageIds, sendIds]);
+  }
+
+  private sortByCreatedAt(rows: PendingChatTurnRow[]): PendingChatTurnRow[] {
+    return [...rows].sort((left, right) => {
+      const leftTime = left.created_at instanceof Date ? left.created_at.getTime() : Date.parse(left.created_at);
+      const rightTime = right.created_at instanceof Date ? right.created_at.getTime() : Date.parse(right.created_at);
+      return leftTime - rightTime
+        || left.channel_id.localeCompare(right.channel_id)
+        || left.thread_id.localeCompare(right.thread_id)
+        || left.message_id.localeCompare(right.message_id);
+    });
   }
 
   private toRecord(row: PendingChatTurnRow): PendingChatTurnRecord {
