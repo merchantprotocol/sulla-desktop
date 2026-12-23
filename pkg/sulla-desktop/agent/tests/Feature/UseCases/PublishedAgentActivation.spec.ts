@@ -54,6 +54,12 @@ dbDescribe('published agent activation on real Postgres', () => {
   };
   const files = async(endpoint: string, init?: RequestInit): Promise<Response> => {
     if (endpoint === '/v1/local/system-areas') return Response.json([{ id: 'home', systemArea: 'sulla' }]);
+    const useCaseContent = new URL(endpoint, 'http://files.local');
+    if (useCaseContent.pathname === '/v1/local/system-areas/use-case-content') {
+      const fileId = useCaseContent.searchParams.get('fileId') ?? '';
+      const versionId = useCaseContent.searchParams.get('versionId') ?? '';
+      return new Response(contents.get(`${ fileId }:${ versionId }`) ?? '', { status: 200 });
+    }
     if (endpoint.startsWith('/v1/local/system-areas/ingest?') && init?.method === 'PUT') {
       const path = new URL(endpoint, 'http://files.local').searchParams.get('path') ?? 'bundled-package';
       const bundled = bundledIds.get(path) ?? { id: randomUUID(), versionId: randomUUID() };
