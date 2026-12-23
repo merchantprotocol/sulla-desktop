@@ -17,18 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: pre-epic-a
-            revision: eab734a7
-            pipeline_fake: false
-          - label: epic-a-merged
+          - label: epic-a-merged-handle-dump
             revision: 826fd8fa
             pipeline_fake: false
-          - label: epic-head
-            revision: 73ef5dda
-            pipeline_fake: false
-          - label: epic-head-pipeline-fake
-            revision: 73ef5dda
-            pipeline_fake: true
     services:
       postgres:
         image: pgvector/pgvector:0.8.1-pg16
