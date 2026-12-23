@@ -110,7 +110,7 @@ class Base64UrlCodec {
     return this.encodeBytes(new TextEncoder().encode(value));
   }
 
-  decodeBytes(value: string): Uint8Array {
+  decodeBytes(value: string): Uint8Array<ArrayBuffer> {
     if (!/^[A-Za-z0-9_-]*$/.test(value) || value.length % 4 === 1) throw new Error('Invalid base64url');
 
     const output = new Uint8Array(Math.floor(value.length * 6 / 8));
@@ -233,7 +233,7 @@ export class CapabilityTokenService {
     if (parts.length !== 3) throw new CapabilityTokenError('malformed', 'Malformed capability token');
     const [header, payload, signature] = parts;
 
-    let signatureBytes: Uint8Array;
+    let signatureBytes: Uint8Array<ArrayBuffer>;
     let claims: CapabilityTokenClaims;
     try {
       signatureBytes = this.codec.decodeBytes(signature);
@@ -270,7 +270,7 @@ export class CapabilityTokenService {
       throw new CapabilityTokenError('not_yet_valid', `Capability token issued ${ Math.ceil(claims.iat - now) }s in the future (clock skew exceeds ${ tolerance }s tolerance)`);
     }
     if (
-      typeof claims.iss !== 'string' || !claims.iss ||
+      typeof claims.iss !== 'string' || claims.iss !== this.issuer ||
       typeof claims.sub !== 'string' || !claims.sub ||
       typeof claims.jti !== 'string' || !claims.jti ||
       !Number.isFinite(claims.iat) ||
