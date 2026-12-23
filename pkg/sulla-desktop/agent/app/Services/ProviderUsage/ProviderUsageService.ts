@@ -11,8 +11,14 @@ import { UsageWriteQueue } from './UsageWriteQueue';
 
 const RETENTION_MS = 31 * 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 10_000;
+const LIMIT_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+
+type ProviderLimitProbe = { capture(): Promise<UsageLimitSnapshot | null> };
+type LimitRefreshState = { lastAttemptAt: number; inFlight?: Promise<void> };
 
 export class ProviderUsageService extends Service {
+  private readonly limitRefreshes = new Map<string, LimitRefreshState>();
+
   constructor(
     private readonly repository: ProviderUsageStore,
     private readonly queue: UsageWriteQueue,
@@ -20,6 +26,7 @@ export class ProviderUsageService extends Service {
     private readonly codec: UsageRecordCodec,
     private readonly providers: Readonly<Record<string, UsageProviderDefinition>>,
     private readonly now: () => Date,
+    private readonly limitProbes: Readonly<Record<string, ProviderLimitProbe>> = {},
   ) {
     super();
   }
@@ -43,19 +50,67 @@ export class ProviderUsageService extends Service {
     await this.queue.enqueue(key, async () => {
       const current = this.codec.snapshot(await this.repository.setting(key, null));
       const merged = new Map(current?.windows.map((window) => [window.id, window]) ?? []);
-      for (const window of snapshot.windows) {
+      const incoming = this.codec.snapshot(snapshot) ?? snapshot;
+      for (const window of incoming.windows) {
         merged.set(window.id, window);
       }
+      const windows = [...merged.values()];
       const value = {
         providerId,
-        capturedAt: snapshot.capturedAt,
-        windows: [...merged.values()],
+        // Retain rolled windows so QuotaFreshness can label them stale instead of
+        // silently turning an expired quota into an unlimited-looking omission.
+        capturedAt: this.newestCaptureAt(windows, incoming.capturedAt),
+        windows,
       } satisfies UsageLimitSnapshot;
       await this.repository.saveSetting(key, JSON.stringify(value));
     });
   }
 
+  async refreshLimits(providerId: string): Promise<void> {
+    const probe = this.limitProbes[providerId];
+    if (!probe) return;
+    const now = this.now().getTime();
+    const previous = this.limitRefreshes.get(providerId);
+    if (previous?.inFlight) {
+      await previous.inFlight;
+      return;
+    }
+    if (previous && now - previous.lastAttemptAt < LIMIT_REFRESH_INTERVAL_MS) return;
+
+    const state: LimitRefreshState = { lastAttemptAt: now };
+    this.limitRefreshes.set(providerId, state);
+    const inFlight = (async() => {
+      const snapshot = await probe.capture();
+      if (snapshot) await this.recordLimit(providerId, snapshot);
+    })().catch(() => {
+      // Missing/unavailable live data remains missing or stale; never infer an unlimited quota.
+    });
+    state.inFlight = inFlight;
+    try {
+      await inFlight;
+    } finally {
+      if (this.limitRefreshes.get(providerId) === state) state.inFlight = undefined;
+    }
+  }
+
+  async heartbeatPaceDecision(): Promise<Record<string, unknown> | null> {
+    const raw = await this.repository.setting('heartbeatPaceDecision', null);
+    if (this.codec.object(raw)) return raw;
+    if (typeof raw !== 'string') return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return this.codec.object(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
   summary(hours = 24, profileId = 'default', providerFilter?: string): Promise<UsageSummary> {
     return this.summaryBuilder.build(hours, profileId, providerFilter);
+  }
+
+  private newestCaptureAt(windows: UsageLimitSnapshot['windows'], fallback: string): string {
+    const captures = windows.map((window) => Date.parse(window.capturedAt)).filter(Number.isFinite);
+    return captures.length ? new Date(Math.max(...captures)).toISOString() : fallback;
   }
 }
