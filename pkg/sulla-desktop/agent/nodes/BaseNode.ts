@@ -685,10 +685,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     timer: ProviderResolutionStepTimer,
   ): Promise<BaseLanguageModel> {
     const startedAt = performance.now();
+    // One absolute deadline: the first route attempt (definition, catalog, selection) is cut off at the shared budget too.
+    const budget = new AbortController();
+    const budgetTimer = setTimeout(() => budget.abort(new DOMException('Provider resolution wait budget expired', 'TimeoutError')), PROVIDER_RESOLUTION_WAIT_BUDGET_MS);
+    const attemptSignal = runSignal ? AbortSignal.any([runSignal, budget.signal]) : budget.signal;
     try {
-      return await this.resolveWorkerRouteProvider(state, workerRoute, runSignal, timer);
+      return await this.resolveWorkerRouteProvider(state, workerRoute, attemptSignal, timer);
     } catch (error) {
-      if (runSignal?.aborted || this.isAbortFailure(error)) throw error;
+      if (runSignal?.aborted) throw error;
+      if (budget.signal.aborted) throw this.providerResolutionBudgetError(error, timer, 1);
+      if (this.isAbortFailure(error)) throw error;
       if (!this.providerResolutionFailures.isTransient(error)) throw error;
       // One deadline: time the route already spent waiting on the worker catalog counts against the shared budget.
       const remainingMs = PROVIDER_RESOLUTION_WAIT_BUDGET_MS - (performance.now() - startedAt);
@@ -701,6 +707,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         error,
         remainingMs,
       );
+    } finally {
+      clearTimeout(budgetTimer);
     }
   }
 
