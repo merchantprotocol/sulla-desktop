@@ -18,8 +18,10 @@ export interface UsageLimitWindow {
   id: string;
   label: string;
   usedPercent: number;
-  resetsAt?: string;
-  windowMinutes?: number;
+  resetsAt: string | null;
+  windowMinutes: number | null;
+  capturedAt: string;
+  source: 'live' | 'estimated';
 }
 export interface UsageLimitSnapshot {
   providerId: string;
