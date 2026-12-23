@@ -8,7 +8,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { up as createAgentTranscriptTables } from '@pkg/agent/database/migrations/0183_agent_transcript_messages';
 import { down as unboundAgentTranscriptStorage, up as boundAgentTranscriptStorage } from '@pkg/agent/database/migrations/0187_bound_agent_transcript_storage';
-import { up as createAgentTranscriptStorageDeltas } from '@pkg/agent/database/migrations/0208_agent_transcript_storage_deltas';
+import { AgentTranscriptStorageDeltasMigration } from '@pkg/agent/database/migrations/0208_agent_transcript_storage_deltas';
 import { AgentTranscriptRepository, type AgentTranscriptMessageInput } from '@pkg/agent/database/models/AgentTranscriptRepository';
 import { AgentTranscriptRetentionService } from '@pkg/agent/services/AgentTranscriptRetentionService';
 import { AgentTranscriptStoragePolicy } from '@pkg/agent/services/AgentTranscriptStoragePolicy';
@@ -27,7 +27,7 @@ async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repo
   await db.exec(createAgentTranscriptTables);
   if (applyStorageMigration) {
     await db.exec(boundAgentTranscriptStorage);
-    await db.exec(createAgentTranscriptStorageDeltas);
+    await AgentTranscriptStorageDeltasMigration.up({ query: (sql: string) => db.query(sql) } as never);
   }
   const client = {
     query: async(sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows,
