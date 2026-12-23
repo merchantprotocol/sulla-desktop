@@ -34,6 +34,12 @@ export class HomeSystemFileRepository {
     return (await this.db.query(`SELECT f.id FROM files f JOIN collections c ON c.id=f.collection_id WHERE f.id=$1 AND c.system_area IS NULL`, [fileId])).rows[0];
   }
 
+  /** Published Use Cases only: the local indexer never gets a general-purpose home-file read path. */
+  async publishedUseCaseFile(userId:string, fileId:string, versionId:string):Promise<any> {
+    return (await this.db.query(`SELECT f.id,f.path,f.published_version_id FROM files f JOIN (${ homeQuery }) home ON home.id=f.collection_id
+      WHERE f.id=$2 AND f.published_version_id=$3 AND f.deleted_at IS NULL AND f.path LIKE 'Use Cases/%'`, [userId, fileId, versionId])).rows[0];
+  }
+
   async audit(userId:string, deviceId:string, fileId:string | null, versionId:string | null, action:string, details:unknown):Promise<void> {
     await this.db.query(`INSERT INTO audit_log(who_type,who_id,device_or_run_id,file_id,version_id,action,details)
       VALUES('user',$1,$2,$3,$4,$5,$6)`, [userId, deviceId, fileId, versionId, action, details]);
