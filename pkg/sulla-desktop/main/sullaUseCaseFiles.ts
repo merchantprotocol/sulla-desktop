@@ -1048,24 +1048,25 @@ export class SullaUseCaseFiles {
         ? await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)))
         : { active:new Set<string>(), activated:0, failedPackages:[], workflowsActivated:false };
       const packageFailures = [...runtime.failedPackages, ...definitions.failedPackages];
-      if (packageFailures.length) console.warn('[UseCases] startup reconciliation completed with per-package retries:', this.failureMessage(packageFailures));
+      const failures = [...packageFailures];
+      if (packageFailures.length) console.warn('[UseCases] startup reconciliation has per-package retries:', this.failureMessage(packageFailures));
       if (definitions.workflowsActivated) {
         try {
           await this.refreshWorkflowSchedules();
         } catch (error) {
-          if (this.isInfrastructureUnavailable(error)) throw error;
-          console.warn('[UseCases] workflow schedule refresh failed after startup projection:', this.errorMessage(error));
+          failures.push('workflow schedules: ' + this.errorMessage(error));
         }
       }
 
-      // Package retry entries own malformed or otherwise unprojectable rows. Reconciliation
-      // completes once its infrastructure and migration passes finish, not when every package works.
-      this.lastSignature = signature;
+      let migrationCompleted = true;
       try {
         await this.migration.completePendingMigration(area.id, rows);
       } catch (error) {
-        throw new Error(this.failureMessage(['migration: ' + this.errorMessage(error)]), { cause:error });
+        migrationCompleted = false;
+        failures.push('migration: ' + this.errorMessage(error));
       }
+      if (migrationCompleted) this.lastSignature = signature;
+      if (failures.length) throw new Error(this.failureMessage(failures));
       await this.useCaseFilesState.recordScanSuccess();
       this.lastSignature = '';
       return;
@@ -1081,6 +1082,7 @@ export class SullaUseCaseFiles {
 
     const activeRows = useCaseRows.filter(row => !row.deleted_at);
     const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(activeRows));
+    const failures = [...runtime.failedPackages, ...definitions.failedPackages];
     const active = new Set<string>([...runtime.active, ...definitions.active]);
     const revocation = await this.disableMissing(active);
     const activePackSlugs = new Set(await this.migrationRepository.listActiveMemoryPackSkills());
@@ -1091,10 +1093,12 @@ export class SullaUseCaseFiles {
       try {
         await this.refreshWorkflowSchedules();
       } catch (error) {
-        if (this.isInfrastructureUnavailable(error)) throw error;
-        console.warn('[UseCases] workflow schedule refresh failed after startup projection:', this.errorMessage(error));
+        failures.push('workflow schedules: ' + this.errorMessage(error));
       }
     }
+
+    failures.push(...revocation.failures);
+    if (failures.length) throw new Error(this.failureMessage(failures));
 
     await this.useCaseFilesState.recordScanSuccess();
     this.lastSignature = signature;
