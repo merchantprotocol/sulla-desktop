@@ -23,6 +23,7 @@ interface WakeAdmissionRuntimeDependencies {
 /** Bridges the existing VM-only reader API to WakeAdmission's memory port. */
 class GuestMemoryReaderWakeAdmissionProbe implements WakeAdmissionMemoryProbe {
   private missingReaderLogged = false;
+  private runtimePidUnavailableLogged = false;
   private notApplicableLogged = false;
 
   constructor(private readonly holder: GuestMemoryReaderHolderPort) {}
@@ -43,7 +44,10 @@ class GuestMemoryReaderWakeAdmissionProbe implements WakeAdmissionMemoryProbe {
     }
     if (result.reason === 'runtime_pid_unavailable') {
       const reason = process.platform === 'darwin' ? 'backend_not_started' : 'not_applicable';
-      if (reason === 'not_applicable' && !this.notApplicableLogged) {
+      if (reason === 'backend_not_started' && !this.runtimePidUnavailableLogged) {
+        this.runtimePidUnavailableLogged = true;
+        console.warn('[WakeAdmission] Guest memory sampling is unavailable without an owned native runtime PID; admitting until it starts.');
+      } else if (reason === 'not_applicable' && !this.notApplicableLogged) {
         this.notApplicableLogged = true;
         console.warn('[WakeAdmission] Guest memory sampling is not applicable without an owned native runtime PID; admitting starts for this backend.');
       }

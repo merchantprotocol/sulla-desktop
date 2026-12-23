@@ -152,6 +152,8 @@ export class WakeAdmission {
 
   onSuspend(): void {
     this.powerState = 'suspended';
+    const head = this.queue[0];
+    if (head) this.resetMemoryUnavailableTracking(head);
     this.clearWakeWindowTimer();
     this.clearMemoryRetryTimer();
     this.requestPump();
@@ -160,6 +162,8 @@ export class WakeAdmission {
   onDarkWake(): void {
     if (this.powerState !== 'dark-wake') this.darkWakeSinceMs = this.readClock();
     this.powerState = 'dark-wake';
+    const head = this.queue[0];
+    if (head) this.resetMemoryUnavailableTracking(head);
     this.clearWakeWindowTimer();
     this.clearMemoryRetryTimer();
     this.requestPump();
@@ -167,6 +171,8 @@ export class WakeAdmission {
 
   onResume(): void {
     this.powerState = 'awake';
+    const head = this.queue[0];
+    if (head) this.resetMemoryUnavailableTracking(head);
     this.protectedThroughSequence = Math.max(this.protectedThroughSequence, this.nextSequence);
     this.extendProtection(this.wakeProtectionMs);
     this.requestPump();
@@ -309,9 +315,17 @@ export class WakeAdmission {
     }
 
     let admitted = false;
+    let knownLowMemory = item.memoryProbeLastAvailableBytes !== undefined &&
+      item.memoryProbeLastAvailableBytes < WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
     if (result.status === 'available') {
+      item.memoryProbeLastAvailableBytes = result.availableBytes;
+      knownLowMemory = result.availableBytes < WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
       this.resetMemoryUnavailableTracking(item);
       admitted = result.availableBytes >= WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
+    } else if (knownLowMemory) {
+      // A failed follow-up probe cannot overturn a known below-floor reading.
+      // Keep this head blocked until a fresh available reading clears the low-memory state.
+      this.resetMemoryUnavailableTracking(item);
     } else if (result.reason === 'backend_not_started' || result.reason === 'not_applicable') {
       this.resetMemoryUnavailableTracking(item);
       admitted = true;
@@ -328,7 +342,7 @@ export class WakeAdmission {
     }
 
     if (!admitted) {
-      if (result.status === 'available') {
+      if (result.status === 'available' || knownLowMemory) {
         this.memoryWaitHead = item;
         this.setMemoryWait(item, true);
       } else {
@@ -476,10 +490,14 @@ export class WakeAdmission {
     if (this.memoryUnavailableHead === item) return;
     if (this.memoryUnavailableHead) {
       this.resetMemoryUnavailableTracking(this.memoryUnavailableHead);
+      this.memoryUnavailableHead.memoryProbeLastAvailableBytes = undefined;
       this.clearMemoryWait(this.memoryUnavailableHead);
     }
     this.memoryUnavailableHead = item;
-    if (item) this.resetMemoryUnavailableTracking(item);
+    if (item) {
+      this.resetMemoryUnavailableTracking(item);
+      item.memoryProbeLastAvailableBytes = undefined;
+    }
   }
 
   private resetMemoryUnavailableTracking(item: WakeAdmissionQueuedLaunch): void {

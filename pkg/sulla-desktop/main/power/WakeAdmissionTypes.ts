@@ -83,6 +83,7 @@ export interface WakeAdmissionQueuedLaunch {
   state: 'queued' | 'starting' | 'complete' | 'cancelled';
   slotHeld: boolean;
   holdTimer?: ReturnType<typeof setTimeout>;
+  memoryProbeLastAvailableBytes?: number;
   memoryProbeUnavailableSinceMs?: number;
   memoryProbeUnavailableFailures?: number;
 }
