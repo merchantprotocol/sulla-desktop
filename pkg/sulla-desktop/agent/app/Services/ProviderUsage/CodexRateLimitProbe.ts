@@ -12,6 +12,7 @@ import type { UsageLimitSnapshot } from './ProviderUsageTypes';
 import { CodexLimitNormalizer } from './ProviderLimitNormalizers';
 import { buildRemotePidRecordCommand, newRemotePidFile } from '../../../languagemodels/claudeLaunchCommand';
 import { CODEX_SAFE_DEFAULT_MODEL } from '../../../languagemodels/CodexModelResolver';
+import { ModelCliStartAdmission } from '../../../languagemodels/ModelCliStartAdmission';
 
 type CodexAuthResolver = (input: { conversationId: string }) => Promise<CodexExecutionAuth>;
 type JsonRpcPending = { resolve(value: unknown): void; reject(error: Error): void };
@@ -85,6 +86,7 @@ export class CodexRateLimitProbe {
     private readonly resolveAuth: CodexAuthResolver,
     private readonly runtimePath: () => string,
     private readonly now: () => Date,
+    private readonly admission: ModelCliStartAdmission = new ModelCliStartAdmission(),
     private readonly timeoutMs = 15_000,
   ) {}
 
@@ -106,7 +108,7 @@ export class CodexRateLimitProbe {
       const launch = await this.launch(transport, context, conversationId);
       auth = launch.auth;
       pidFile = launch.pidFile;
-      process = transport.spawn(launch.request);
+      process = await this.admission.start(AbortSignal.timeout(this.timeoutMs), 'automatic', () => transport.spawn(launch.request));
       session = new CodexAppServerStdioSession(process);
       const response = await Promise.race([
         this.readRateLimits(session),
