@@ -8,7 +8,9 @@ import { PassThrough } from 'node:stream';
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { ClaudeCodeService } from '../../agent/languagemodels/ClaudeCodeService';
 import { CliAgentService, type CliAgentSpec } from '../../agent/languagemodels/CliAgentService';
+import { CodexService } from '../../agent/languagemodels/CodexService';
 import { ModelCliStartAdmission } from '../../agent/languagemodels/ModelCliStartAdmission';
 import type { ProviderExecutionTransport } from '../../agent/languagemodels/ProviderExecutionTransport';
 import { WakeAdmission } from './WakeAdmission';
@@ -103,11 +105,11 @@ class SyntheticProviderProcess extends EventEmitter {
   kill():boolean { this.killed = true; return true }
   unref():void {}
 
-  startAndFinish():void {
+  startAndFinish(events:unknown[] = [{ terminal: true, finalText: 'ok' }]):void {
     queueMicrotask(() => {
       this.emit('spawn');
       queueMicrotask(() => {
-        this.stdout.write(`${ JSON.stringify({ terminal: true, finalText: 'ok' }) }\n`);
+        for (const event of events) this.stdout.write(`${ JSON.stringify(event) }\n`);
         this.stdout.end();
         this.stderr.end();
         this.emit('close', 0, null);
@@ -151,6 +153,42 @@ function containerTransport(physicalStarts:SyntheticProviderProcess[]):ProviderE
   };
 }
 
+function providerTransport(provider:'claude-code' | 'codex', physicalStarts:SyntheticProviderProcess[]):ProviderExecutionTransport {
+  const environment = provider === 'codex'
+    ? { SULLA_PROVIDER_BRIDGE_TOKEN: 'synthetic-token' }
+    : { ANTHROPIC_API_KEY: 'synthetic-key', ANTHROPIC_BASE_URL: 'http://provider.invalid' };
+  return {
+    runtime: 'container',
+    context: async input => ({
+      runtime: 'container', provider, conversationId: input.conversationId, workspaceRoot: '/workspace',
+      auth: { kind: 'broker', opaqueConfigRef: `opaque-${ provider }` },
+      session: {
+        opaqueProviderConfigRef: `opaque-${ provider }`,
+        providerConfig: { opaqueConfigRef: `opaque-${ provider }`, baseUrl: 'http://provider.invalid', environment },
+      },
+    }),
+    spawn: () => {
+      const process = new SyntheticProviderProcess();
+      physicalStarts.push(process);
+      process.startAndFinish(provider === 'claude-code'
+        ? [{ type: 'result', result: 'ok', is_error: false }]
+        : [{ type: 'item.completed', item: { type: 'agent_message', text: 'ok' } }, { type: 'turn.completed', usage: {} }]);
+      return process as never;
+    },
+    terminate: async() => undefined,
+    files: { write: async request => ({ path: `/synthetic/${ request.suggestedName }`, dispose: () => undefined }) },
+  };
+}
+
+let currentProviderRig: { admission:WakeAdmission; physicalStarts:SyntheticProviderProcess[] } | undefined;
+function providerDependencies(provider:'claude-code' | 'codex') {
+  if (!currentProviderRig) throw new Error('provider rig not initialized');
+  return {
+    spawnAdmission: new ModelCliStartAdmission(() => currentProviderRig!.admission),
+    transportProvider: () => providerTransport(provider, currentProviderRig!.physicalStarts),
+  };
+}
+
 describe('W3 real model-CLI public start paths', () => {
   // Story: Jonathon can wake his fanless Mac without every waiting model CLI physically starting at once
   // Asked: 2026-12-23 · Source: Wake safeguards actually hold epic W3
@@ -172,6 +210,31 @@ describe('W3 real model-CLI public start paths', () => {
     );
     for (const release of releases) release();
   });
+
+  // Story: Jonathon can wake his fanless Mac without Claude or Codex bypassing the shared physical-start ceiling
+  // Asked: 2026-12-23 · Source: Wake safeguards actually hold epic W3
+  // Catches: either concrete provider calling transport.spawn before shared admission frees a slot
+  it.each([
+    ['ClaudeCodeService', 'claude-code', () => new ClaudeCodeService(undefined, undefined, undefined, undefined, undefined, undefined, providerDependencies('claude-code'))],
+    ['CodexService', 'codex', () => new CodexService(undefined, undefined, undefined, undefined, undefined, undefined, providerDependencies('codex'))],
+  ] as const)('holds %s at chatStream until a physical slot frees', async(_name, _provider, createService) => {
+    const harness = admissionHarness();
+    await harness.time.advance(60_000);
+    currentProviderRig = { admission: harness.admission, physicalStarts: [] };
+    const rig = currentProviderRig;
+    const releases = await holdThreePhysicalLaunches(rig.admission);
+    const service = createService();
+    await expectStartWaitsThenRuns(
+      () => service.chatStream([
+        { role: 'system', content: 'Synthetic system instructions.' },
+        { role: 'user', content: 'Synthetic turn.' },
+      ], { onToken: vi.fn() }, { conversationId: `w3-${ _provider }` }),
+      rig.physicalStarts,
+      releases.shift()!,
+    );
+    for (const release of releases) release();
+  });
+
   // Story: Jonathon can wake his fanless Mac without every VM-hosted model CLI physically starting at once
   // Asked: 2026-12-23 · Source: Wake safeguards actually hold epic W3
   // Catches: CliAgentService sullaRuntime exec bypassing the shared three-physical-launch admission gate
