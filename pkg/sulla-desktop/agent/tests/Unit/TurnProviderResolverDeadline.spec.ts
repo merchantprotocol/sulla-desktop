@@ -9,7 +9,7 @@ const f = vi.hoisted(() => ({
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { withStatementTimeout: f.withStatementTimeout } }));
 vi.mock('@pkg/agent/services/AgentDefinitionService', () => ({ agentDefinitionService: { findBySlug: f.findBySlug } }));
 vi.mock('@pkg/agent/languagemodels', () => ({
-  modelDispatchService: { resolve: f.resolve },
+  modelRouteService: { resolve: f.resolve },
   getPrimaryService: vi.fn(), getSubconsciousService: vi.fn(), getServiceByProvider: vi.fn(),
 }));
 
