@@ -56,17 +56,18 @@ function getIpcRenderer(): any {
  * legacy bare value written by an older build; readers upgrade it on first read.
  */
 export class CachedSettingRecord {
-  static readonly marker = 'sulla.setting.v1';
+  /** Control-character prefix: no stored setting value (UI text, JSON, numbers) starts with it. */
+  static readonly marker = '\u0001sulla.setting.v1\u0001';
 
   static encode(value: string, cast?: string | null): string {
-    return JSON.stringify({ k: CachedSettingRecord.marker, value, cast: cast ?? null });
+    return CachedSettingRecord.marker + JSON.stringify({ value, cast: cast ?? null });
   }
 
   static decode(raw: string | null): { value: string; cast: string | null } | null {
-    if (raw === null || !raw.startsWith('{"k":"' + CachedSettingRecord.marker + '"')) return null;
+    if (raw === null || !raw.startsWith(CachedSettingRecord.marker)) return null;
     try {
-      const record = JSON.parse(raw) as { k?: unknown; value?: unknown; cast?: unknown };
-      if (record?.k !== CachedSettingRecord.marker || typeof record.value !== 'string') return null;
+      const record = JSON.parse(raw.slice(CachedSettingRecord.marker.length)) as { value?: unknown; cast?: unknown };
+      if (typeof record?.value !== 'string') return null;
       return { value: record.value, cast: typeof record.cast === 'string' ? record.cast : null };
     } catch {
       return null;
@@ -368,7 +369,10 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       pipeline.del('sulla_settings_records');
       const all = await this.all();
       console.log('SullaSettingsModel: initializing with', all.length, 'settings');
-      if (all.length === 0) return;
+      if (all.length === 0) {
+        await pipeline.exec();
+        return;
+      }
       for (const setting of all) {
         const property = setting.attributes.property!;
         const value = setting.attributes.value;
@@ -619,16 +623,14 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
    */
   public static async getByPattern(pattern: string): Promise<Record<string, any>> {
     if (this.isReady) {
-      // Redis pattern scanning
-      const keys = await redisClient.scan('0', 'MATCH', pattern.replace(':', '_'), 'COUNT', '1000');
-      if (keys[1].length > 0) {
-        const values = await redisClient.hmget(this.cacheHash, ...keys[1]);
+      // Match fields inside the one settings hash (SCAN would list top-level Redis keys instead).
+      const glob = new RegExp('^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+      const cached = await redisClient.hgetall(this.cacheHash);
+      const matched = Object.entries(cached).filter(([field]) => glob.test(field));
+      if (matched.length > 0) {
         const result: Record<string, any> = {};
 
-        for (let i = 0; i < keys[1].length; i++) {
-          const key = keys[1][i];
-          const value = values[i];
-          if (value === null) continue;
+        for (const [key, value] of matched) {
           let record = CachedSettingRecord.decode(value);
           if (!record) {
             const setting = await this.find(key);
