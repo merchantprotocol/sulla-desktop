@@ -70,7 +70,9 @@ export class FilesChangeFeed {
   private async poll():Promise<void> {
     try {
       const initial = !this.initialized;
+      const readStartedAt = Date.now();
       const page = await this.readPage(this.seq, initial);
+      const readDurationMs = Date.now() - readStartedAt;
       if (this.stopped) return;
       const nextSequence = this.validSequence(page.seq);
       const advanced = BigInt(nextSequence) > BigInt(this.seq);
@@ -81,8 +83,12 @@ export class FilesChangeFeed {
       this.seq = nextSequence;
       this.initialized = true;
       this.failures = 0;
-      // A long-poll already waits while idle, so every response is followed immediately by one new request.
-      this.schedule(0);
+      // Servers that ignore waitMs can answer an idle non-head read immediately;
+      // keep that case from spinning while preserving parked long-poll behavior.
+      const delay = !initial && !advanced && readDurationMs < FilesChangeFeed.BASE_RETRY_DELAY_MS
+        ? FilesChangeFeed.BASE_RETRY_DELAY_MS
+        : 0;
+      this.schedule(delay);
     } catch {
       this.scheduleFailure();
     }
