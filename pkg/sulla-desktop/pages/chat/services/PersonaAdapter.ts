@@ -315,7 +315,13 @@ export class PersonaAdapter {
     // an initially empty controller is not mistaken for a new, all-missing tail.
     if (opts.awaitRestoreReady) {
       void opts.awaitRestoreReady().then(() => {
-        if (!this.disposed) this.seedPreExistingBackendMessages();
+        if (!this.disposed) {
+          // Publish any trailing live delta before reseeding signatures; otherwise
+          // a just-completed row can be seeded with its final signature before
+          // the queued sync gets a chance to map that final state.
+          this.messageSyncScheduler.flush();
+          this.seedPreExistingBackendMessages();
+        }
       }).catch(error => console.warn('[PersonaAdapter] transcript restore wait failed:', error));
     }
     if (opts.agentTabContractId && opts.agentTabThreadId) {
@@ -1027,9 +1033,14 @@ export class PersonaAdapter {
         continue;
       }
 
-      this.seen.add(message.id);
-      this.preExistingBackendIds.add(message.id);
-      this.lastRawSignature.set(message.id, this.rawSignature(message));
+      // Live sync owns the fingerprint once it has seen this row. Re-seeding
+      // must not freeze an unsynced completion/tool-status delta behind the
+      // unchanged-signature fast path in syncMessages().
+      if (!this.seen.has(message.id)) {
+        this.seen.add(message.id);
+        this.preExistingBackendIds.add(message.id);
+        this.lastRawSignature.set(message.id, this.rawSignature(message));
+      }
     }
     if (hasUncompletedInFlight || hasUnrepresentedBackendMessage) {
       this.syncMessages();
