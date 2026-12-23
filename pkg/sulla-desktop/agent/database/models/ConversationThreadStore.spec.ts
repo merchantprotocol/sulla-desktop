@@ -49,7 +49,11 @@ describe('ConversationThreadStore late heartbeat ordering', () => {
     const calls: Array<{ text: string; params: any[] }> = [];
     const db: Queryable = { query: async(text, params = []) => {
       calls.push({ text, params });
+      if (text.includes("thread_state->'thread'->>'id' AS local_thread_id")) {
+        return { rows: [{ id: 'thread-a', local_thread_id: 'thread-a' }] };
+      }
       if (text.includes('FROM conversation_history') && text.includes('LIMIT 1')) return { rows: [{ id: 'thread-a' }] };
+      if (text.includes('SELECT id, position FROM conversation_messages')) return { rows: [] };
       if (text.includes('SELECT id, position, producer_id, meta')) return { rows: [] };
       if (text.includes('SELECT COALESCE(') && text.includes('created_at >')) return { rows: [{ position: 3 }] };
       return { rows: [], rowCount: 1 };
@@ -75,16 +79,23 @@ describe('ConversationThreadStore older-page reads', () => {
     const seen: any[] = [];
     const db: Queryable = { query: async(text, params = []) => {
       seen.push({ text, params });
-      if (text.includes('SELECT position')) return { rows: [{ position: 5 }] };
-      if (text.includes('SELECT payload')) return { rows: [{ payload: { id: 'm4' } }, { payload: { id: 'm3' } }] };
+      if (text.includes('AND (m.id = $2 OR m.id = $3')) {
+        return { rows: [{ id: 'thread-a:m5', position: 5, seq: '5' }] };
+      }
+      if (text.includes('SELECT m.id, m.position') && text.includes('ORDER BY m.position DESC')) {
+        return { rows: [
+          { id: 'thread-a:m4', position: 4, seq: '4', payload: { id: 'm4' } },
+          { id: 'thread-a:m3', position: 3, seq: '3', payload: { id: 'm3' } },
+        ] };
+      }
       return { rows: [{ id: 'thread-a' }] };
     } };
     const { loadMessagesBeforeWith } = await import('./ConversationThreadStore');
     const rows = await loadMessagesBeforeWith(db, 'thread-a', 'm5', 2);
     expect(rows.map(row => row.id)).toEqual(['m3', 'm4']);
-    const page = seen.find(q => q.text.includes('SELECT payload'));
+    const page = seen.find(q => q.text.includes('ORDER BY m.position DESC'));
     expect(page?.params[1]).toBe(5);
-    expect(page?.params[2]).toBe(2);
+    expect(page?.params[3]).toBe(3); // requested two rows plus one has-more sentinel
   });
 });
 

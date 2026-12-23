@@ -183,7 +183,7 @@ describe('TranscriptReporting heartbeat turns', () => {
   // Story: Jonathon sees the heartbeat trace in Detailed, its replies in Standard, and Brief keeps its CONTINUE-only rule
   // Asked: 2026-12-22 · Source: heartbeat-replies-standard/BUG.md H3
   // Catches: fixing Standard by exposing heartbeat trace everywhere or by making a CONTINUE update leak into Brief
-  it('keeps the beat Detailed-only while its standard reply stays out of Brief', () => {
+  it('keeps the beat out of the shared projection while its standard reply stays out of Brief', () => {
     const beat = { id: asMessageId('beat'), kind: 'heartbeat', createdAt: 100, intervalMinutes: 5, text: 'Continue.' } as Message;
     const reply = { id: asMessageId('reply'), kind: 'sulla', createdAt: 200, text: 'Still working.', agentReporting: 'standard' } as Message;
 
@@ -193,6 +193,8 @@ describe('TranscriptReporting heartbeat turns', () => {
 
     expect(brief.map(entry => entry.sourceId)).toEqual([]);
     expect(standard.map(entry => entry.sourceId)).toEqual(['reply']);
-    expect(detailed.map(entry => entry.sourceId)).toEqual(['beat', 'reply']);
+    // Detailed adds trace-only rows through DetailedTimelineProjection; its
+    // shared Standard projection must not duplicate that heartbeat marker.
+    expect(detailed.map(entry => entry.sourceId)).toEqual(['reply']);
   });
 });
