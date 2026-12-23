@@ -983,11 +983,11 @@ export class PersonaAdapter {
     const backend = this.ci.messages.value;
     const controllerIds = new Set(this.controller.thread.value.messages.map(message => String(message.id)));
     // The persona may outlive this adapter (for example, a system heartbeat can
-    // finish while its chat view is being restored). Only skip the completed
-    // history prefix before the first row already represented by the controller;
-    // any missing rows after that anchor are new transcript data, not history to
-    // suppress. This also leaves intervening gaps eligible for normal reconciliation.
-    const firstRestoredBackendIndex = backend.findIndex(message => message?.id && controllerIds.has(String(message.id)));
+    // finish while its chat view is being restored). Skip rows through the last
+    // controller-backed history row, but reconcile a missing backend suffix: it
+    // may contain completed replies from a run this renderer did not start.
+    // Keeping backfill to the suffix also preserves order when rows are appended.
+    const lastRestoredBackendIndex = backend.findLastIndex(message => message?.id && controllerIds.has(String(message.id)));
     let hasUncompletedInFlight = false;
     let hasUnrepresentedBackendMessage = false;
     for (let index = 0; index < backend.length; index++) {
@@ -999,8 +999,8 @@ export class PersonaAdapter {
       }
 
       const representedByController = controllerIds.has(String(message.id));
-      const beforeRestoredHistory = firstRestoredBackendIndex >= 0 && index < firstRestoredBackendIndex;
-      if (!representedByController && !beforeRestoredHistory) {
+      const withinRestoredHistoryPrefix = lastRestoredBackendIndex >= 0 && index <= lastRestoredBackendIndex;
+      if (!representedByController && !withinRestoredHistoryPrefix) {
         hasUnrepresentedBackendMessage = true;
         continue;
       }
