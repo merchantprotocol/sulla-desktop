@@ -4,6 +4,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { AbandonedRunReaper } from './AbandonedRunReaper.js';
 import { MachineWorkflowAdmission } from './MachineWorkflowAdmission.js';
 import { waitForRunnerHandshake } from './managerLifecycle.js';
 
@@ -202,4 +203,51 @@ it('settles a timed-out runner handshake and stops the runner', async() => {
   expect(entry).toMatchObject({ event: 'workflow_runner_handshake', outcome: 'timeout', timeout_ms: 5 });
   expect(entry.elapsed_ms).toEqual(expect.any(Number));
   expect(logger.info).not.toHaveBeenCalled();
+});
+
+// risk: availability — the reaper must not settle a cold runner while the manager is waiting for its 45 s handshake.
+it('does not reap a runner while its 45-second handshake holds the workflow-launch lock', async() => {
+  const executionId = 'execution-1';
+  const launchLockKey = `workflow-launch:${ executionId }`;
+  const handshake = { timeoutMs: 45_000, startedAt: Date.now() - 10_000, status: 'pending' as const };
+  const lockClient = { query: vi.fn(), release: vi.fn() };
+  const row = {
+    execution_id: executionId,
+    workflow_id: 'workflow-1',
+    status: 'running',
+    runner_id: 'runner-1',
+    started_at: new Date(handshake.startedAt),
+    owner_id: null,
+    lease_token: null,
+    lease_expires_at: null,
+    heartbeat_at: null,
+  };
+  const runs = {
+    candidates: vi.fn(async() => [row]),
+    tryLaunchLock: vi.fn(async(_client: any, key: string) => !(key === launchLockKey && handshake.status === 'pending')),
+    releaseLaunchLock: vi.fn(async() => {}),
+    failIfUnchanged: vi.fn(async() => ({ rows: [{ workflow_id: 'workflow-1' }], rowCount: 1 })),
+  };
+  const stopRunner = vi.fn(async() => {});
+  const emit = vi.fn(async() => {});
+  const isLaunching = vi.fn(() => false);
+  const reaper = new AbandonedRunReaper({
+    db: {} as any,
+    lockPool: { connect: async() => lockClient },
+    launcher: { runnerExists: vi.fn(async() => false), stopRunner },
+    emit,
+    isLaunching,
+    managerStartedAt: new Date(handshake.startedAt - 10_000),
+    location: 'desktop',
+    leaseGraceSeconds: 0,
+  }, runs as any);
+
+  expect(await reaper.reap()).toEqual([]);
+
+  expect(isLaunching).toHaveBeenCalledWith(executionId);
+  expect(runs.tryLaunchLock).toHaveBeenCalledWith(lockClient, launchLockKey);
+  expect(runs.failIfUnchanged).not.toHaveBeenCalled();
+  expect(stopRunner).not.toHaveBeenCalled();
+  expect(emit).not.toHaveBeenCalled();
+  expect(lockClient.release).toHaveBeenCalledOnce();
 });
