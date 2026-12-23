@@ -831,7 +831,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
     }
   } catch (error) {
     const assignedModelUnavailable = heartbeatResolution.modelChoiceSource === 'agent'
-      && !heartbeatResolution.heartbeatRun.fellBack
+      && heartbeatResolution.agentId === heartbeatResolution.heartbeatRun.assignedAgentId
       && (Boolean(heartbeatResolution.workerModelRoute)
         || heartbeatAgentResolver.isProviderUnavailable(heartbeatResolution.modelChoice, error));
     if (assignedModelUnavailable) {

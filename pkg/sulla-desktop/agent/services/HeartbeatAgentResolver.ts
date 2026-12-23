@@ -66,9 +66,15 @@ export class HeartbeatAgentResolver {
       return this.result(assignedAgentId, assigned.route, startedAt, false, undefined, choice.modelChoice);
     }
 
-    const heartbeat = assignedAgentId === heartbeatAgentId
-      ? assigned
-      : await this.loadRoutableAgent(heartbeatAgentId, 'heartbeat_agent');
+    let heartbeat = assigned;
+    if (assignedAgentId !== heartbeatAgentId) {
+      try {
+        heartbeat = await this.loadRoutableAgent(heartbeatAgentId, 'heartbeat_agent');
+      } catch (error) {
+        if (!(error instanceof WorkerModelBindingPendingPublication)) throw error;
+        return this.deferredForPendingPublication(assignedAgentId, heartbeatAgentId, startedAt, choice.modelChoice, 'heartbeat_agent_model_pending_publication');
+      }
+    }
     const fallbackReason = assignedAgentId === heartbeatAgentId
       ? assigned.reason
       : this.appendReason(assigned.reason, heartbeat.reason);
@@ -159,9 +165,10 @@ export class HeartbeatAgentResolver {
   }
 
   deferForTemporaryModelUnavailable(current: HeartbeatAgentResolution, error: unknown): HeartbeatAgentResolution {
-    const prefix = current.heartbeatRun.fellBack
-      ? current.modelChoiceSource === 'agent' ? 'heartbeat_agent_model_temporarily_unavailable' : 'heartbeat_default_model_temporarily_unavailable'
-      : current.modelChoiceSource === 'agent' ? 'assigned_agent_model_temporarily_unavailable' : 'heartbeat_default_model_temporarily_unavailable';
+    const isAssignedRoute = current.agentId === current.heartbeatRun.assignedAgentId;
+    const prefix = current.modelChoiceSource === 'agent'
+      ? isAssignedRoute ? 'assigned_agent_model_temporarily_unavailable' : 'heartbeat_agent_model_temporarily_unavailable'
+      : 'heartbeat_default_model_temporarily_unavailable';
     const detail = error instanceof Error ? error.message : String(error);
     const fallbackReason = this.appendReason(current.heartbeatRun.fallbackReason, `${ prefix }: ${ detail }`);
     return {
