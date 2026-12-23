@@ -32,8 +32,7 @@ ENV HOME=/home/sulla \
     CODEX_HOME=/home/sulla/.codex \
     SULLA_HOST=host.docker.internal
 
-RUN cp -L /usr/local/bin/corepack /usr/local/libexec/sulla-corepack \
- && chmod 0755 /usr/local/libexec/sulla-corepack \
+RUN ln -s "$(readlink -f /usr/local/bin/corepack)" /usr/local/libexec/sulla-corepack \
  && test -x /usr/bin/flock \
  && ln -sf /usr/local/libexec/sulla-yarn-cache-wrapper.sh /usr/local/bin/yarn \
  && ln -sf /usr/local/libexec/sulla-yarn-cache-wrapper.sh /usr/local/bin/yarnpkg \

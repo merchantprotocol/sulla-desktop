@@ -5,7 +5,6 @@
 
 import * as path from 'node:path';
 
-import type { ContainerSpec } from '@pkg/runtime/containerRuntime';
 import { AGENT_CA_MOUNT, THREAT_PROXY_PUBLIC_DIR } from '@pkg/backend/threatProxyEgress';
 import { SULLA_FILES_GUEST_CONTAINER_BIND, SULLA_FILES_GUEST_PARENT_PATH } from '@pkg/backend/guestMountInfo';
 import { providerCliPrefix } from '@pkg/shared/providerCliSelection';
@@ -14,6 +13,7 @@ import { ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from 
 import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from './gitCache/GitCachePaths';
 import { CONTAINER_PROVIDER_FILES_PATH } from './ContainerProviderFileTransport';
 import { ensureGuestRuntimeDirectory, GUEST_PROVIDER_FILES_ROOT, GUEST_RUNTIME_ROOT } from './GuestRuntimeTransport';
+import type { ContainerSpec } from '@pkg/runtime/containerRuntime';
 
 export type AgentContainerProfile = 'standard' | 'subconscious-writer';
 
@@ -66,6 +66,7 @@ export class AgentContainerWorkspacePolicy {
   private static readonly PROVIDER_HOME_TMPFS_TARGETS = [
     '/home/sulla/.claude', '/home/sulla/.codex', ANTIGRAVITY_CONTAINER_GEMINI_DIR,
   ] as const;
+
   private static readonly SUBCONSCIOUS_WRITER_ALLOWED_BIND_CLASSES: ReadonlySet<AgentContainerMountDescriptor['sourceClass']> = new Set([
     'agent-secret',
     'provider-input',
@@ -161,16 +162,20 @@ export class AgentContainerWorkspacePolicy {
     const effectiveTargets = new Set<string>();
     const configuredTmpfs = inventory.HostConfig.Tmpfs as Record<string, unknown>;
     const tmpfsTargets = new Set<string>();
-    const effective: Array<{ source: string; target: string; descriptor: AgentContainerMountDescriptor }> = [];
+    const effective: { source: string; target: string; descriptor: AgentContainerMountDescriptor }[] = [];
 
     for (const [target, options] of Object.entries(configuredTmpfs)) {
       if (!this.isContainerLocalTmpfsTarget(target) || typeof options !== 'string' || !options.split(',').includes('rw')) {
         throw new AgentContainerMountCompatibilityError(target, 'unapproved configured tmpfs target or mode');
       }
       tmpfsTargets.add(target);
-      effective.push({ source: 'tmpfs', target, descriptor: {
-        sourceClass: 'container-tmpfs', target, mode: options, access: 'container-local', lifecycle: 'container lifetime only',
-      } });
+      effective.push({
+        source: 'tmpfs',
+        target,
+        descriptor: {
+          sourceClass: 'container-tmpfs', target, mode: options, access: 'container-local', lifecycle: 'container lifetime only',
+        },
+      });
     }
 
     for (const mount of inventory.Mounts as InspectedMount[]) {
@@ -185,9 +190,13 @@ export class AgentContainerWorkspacePolicy {
         }
         if (!tmpfsTargets.has(target)) {
           tmpfsTargets.add(target);
-          effective.push({ source: 'tmpfs', target, descriptor: {
-            sourceClass: 'container-tmpfs', target, mode: mount.Mode || 'rw', access: 'container-local', lifecycle: 'container lifetime only',
-          } });
+          effective.push({
+            source: 'tmpfs',
+            target,
+            descriptor: {
+              sourceClass: 'container-tmpfs', target, mode: mount.Mode || 'rw', access: 'container-local', lifecycle: 'container lifetime only',
+            },
+          });
         }
         continue;
       }
