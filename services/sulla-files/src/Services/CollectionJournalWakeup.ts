@@ -102,7 +102,7 @@ export class CollectionJournalWakeup {
     }
   }
 
-  private onNotification(notification:{ channel:string; payload:string | null }):void {
+  private onNotification(notification:{ channel:string; payload?:string | null }):void {
     if (notification.channel !== CHANNEL || typeof notification.payload !== 'string') return;
     for (const waiter of [...(this.waiters.get(notification.payload) ?? [])]) waiter.wake();
   }
