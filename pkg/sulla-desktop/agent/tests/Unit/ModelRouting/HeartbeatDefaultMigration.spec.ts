@@ -19,7 +19,8 @@ describe('Heartbeat default migration', () => {
     };
     let seeded = false;
     const migration = new ModelDefaultsHeartbeatMigration(settings, async() => seeded);
-    const old = { chat: { kind: 'agent' as const, agentId: 'sulla' }, heartbeat: { kind: 'agent' as const, agentId: 'sulla' } };
+    // Deliberately exercise the persisted pre-migration shape, which is outside the current type.
+    const old: any = { chat: { kind: 'agent' as const, agentId: 'sulla' }, heartbeat: { kind: 'agent' as const, agentId: 'sulla' } };
 
     expect(await migration.migrate(old)).toBeNull();
     expect(writes).toEqual([]);
