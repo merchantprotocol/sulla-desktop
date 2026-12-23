@@ -7,7 +7,7 @@ LABEL com.sulla.agent.transport-version="2"
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      attr bash build-essential ca-certificates curl git jq libseccomp2 openssh-client python3 python3-pip tini \
+      attr bash build-essential ca-certificates curl git jq libseccomp2 openssh-client python3 python3-pip tini util-linux \
  && npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}" \
  && rm -rf /var/lib/apt/lists/* /root/.npm
 
@@ -22,6 +22,7 @@ RUN install -d -m 0755 /mnt/sulla && ln -s /mnt/sulla/files /mnt/sulla-files
 
 COPY --chmod=0755 resources/darwin/bin/sulla /usr/local/libexec/sulla-remote
 COPY --chmod=0755 services/sulla-agent/secret-env.sh /usr/local/libexec/sulla-secret-env.sh
+COPY --chmod=0755 services/sulla-agent/yarn-cache-wrapper.sh /usr/local/libexec/sulla-yarn-cache-wrapper.sh
 COPY --chmod=0755 services/sulla-agent/sulla-wrapper.sh /usr/local/bin/sulla
 COPY --chmod=0755 services/sulla-agent/entrypoint.sh /usr/local/bin/sulla-agent-entrypoint
 COPY --chown=sulla:sulla services/sulla-agent/supervisor.mjs /usr/local/libexec/sulla-agent-supervisor.mjs
@@ -30,6 +31,13 @@ COPY --chown=sulla:sulla services/sulla-agent/codex-home-policy.mjs /usr/local/l
 ENV HOME=/home/sulla \
     CODEX_HOME=/home/sulla/.codex \
     SULLA_HOST=host.docker.internal
+
+RUN cp -L /usr/local/bin/corepack /usr/local/libexec/sulla-corepack \
+ && chmod 0755 /usr/local/libexec/sulla-corepack \
+ && test -x /usr/bin/flock \
+ && ln -sf /usr/local/libexec/sulla-yarn-cache-wrapper.sh /usr/local/bin/yarn \
+ && ln -sf /usr/local/libexec/sulla-yarn-cache-wrapper.sh /usr/local/bin/yarnpkg \
+ && ln -sf /usr/local/libexec/sulla-yarn-cache-wrapper.sh /usr/local/bin/corepack
 WORKDIR /workspace
 USER sulla
 

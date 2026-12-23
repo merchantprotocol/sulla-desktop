@@ -117,8 +117,8 @@ describe('agent container workspace policy', () => {
       .toThrow(/\/home\/sulla\/\.codex/);
   });
 
-  it('keeps provider session homes while routing temp and package caches into the writable layer', () => {
-    // risk: caches fill persistent conversation homes and survive container pruning
+  it('keeps provider homes isolated and routes Yarn to the container-local cache wrapper', () => {
+    // risk: shared writable Yarn cache poisoning and cache growth in persistent provider homes
     const env = new AgentContainerWorkspacePolicy().runtimeEnvironment();
     expect(env).toMatchObject({
       HOME: '/home/sulla', TMPDIR: '/tmp', TMP: '/tmp', TEMP: '/tmp', XDG_CACHE_HOME: '/tmp/.cache',
@@ -129,6 +129,7 @@ describe('agent container workspace policy', () => {
       if (value.startsWith('/tmp')) expect(value).not.toContain('/home/sulla/.claude');
       if (value.startsWith('/tmp')) expect(value).not.toContain('/home/sulla/.codex');
     }
+    expect(env.YARN_CACHE_FOLDER).toBe('/tmp/.cache/yarn');
   });
 });
 

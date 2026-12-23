@@ -89,6 +89,8 @@ export class AgentContainerWorkspacePolicy {
       PIP_CACHE_DIR:       '/tmp/.cache/pip',
       UV_CACHE_DIR:        '/tmp/.cache/uv',
       POETRY_CACHE_DIR:    '/tmp/.cache/pypoetry',
+      // The worker-image wrapper clears this private Yarn Classic cache after
+      // each command. Do not point untrusted workers at a shared writable cache.
       YARN_CACHE_FOLDER:   '/tmp/.cache/yarn',
       COREPACK_HOME:       '/tmp/.cache/corepack',
       PNPM_HOME:           '/tmp/.local/share/pnpm',
