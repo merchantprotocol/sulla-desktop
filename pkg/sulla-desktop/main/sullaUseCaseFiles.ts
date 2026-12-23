@@ -1225,3 +1225,4 @@ export class SullaUseCaseFiles {
     return scanPromise;
   }
 }
+// diag: select PublishedAgentActivation

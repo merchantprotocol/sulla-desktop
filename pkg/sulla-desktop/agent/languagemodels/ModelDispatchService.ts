@@ -6,7 +6,6 @@
 import type { BaseLanguageModel } from './BaseLanguageModel';
 import type { ModelCandidate, ModelRouteTarget } from './modelRouter';
 import type { AgentModelChoice } from './modelRoutingTypes';
-import type { ProviderResolutionTimingContext } from '../services/ProviderResolutionStepTimer';
 
 export interface RoutedModelService {
   candidates: readonly ModelCandidate[];
@@ -20,7 +19,7 @@ export interface RoutedModelService {
  */
 export class ModelDispatchService {
   constructor(
-    private readonly resolveCandidates: (target: ModelRouteTarget, choice: AgentModelChoice, timing?: ProviderResolutionTimingContext) => Promise<ModelCandidate[]>,
+    private readonly resolveCandidates: (target: ModelRouteTarget, choice: AgentModelChoice) => Promise<ModelCandidate[]>,
     private readonly createService: (provider: string, model: string, effort?: string) => Promise<BaseLanguageModel>,
   ) {}
 
@@ -34,19 +33,10 @@ export class ModelDispatchService {
       : this.createService(candidate.provider, candidate.model);
   }
 
-  async resolve(target: ModelRouteTarget, choice: AgentModelChoice, timing?: ProviderResolutionTimingContext): Promise<RoutedModelService | null> {
-    const candidateTiming = timing ? { ...timing, depth: (timing.depth ?? 0) + 2 } : undefined;
-    const candidateWork = () => this.resolveCandidates(target, choice, candidateTiming);
-    const dispatchDepth = timing ? (timing.depth ?? 0) + 1 : 0;
-    const candidates = timing
-      ? await timing.timer.measure('modelDispatchService.candidates', candidateWork, timing.signal, dispatchDepth)
-      : await candidateWork();
+  async resolve(target: ModelRouteTarget, choice: AgentModelChoice): Promise<RoutedModelService | null> {
+    const candidates = await this.candidates(target, choice);
     const selected = candidates[0];
     if (!selected) return null;
-    const create = () => this.service(selected);
-    const service = timing
-      ? await timing.timer.measure('providerRegistry.getServiceByProvider', create, timing.signal, dispatchDepth)
-      : await create();
-    return { candidates, service };
+    return { candidates, service: await this.service(selected) };
   }
 }
