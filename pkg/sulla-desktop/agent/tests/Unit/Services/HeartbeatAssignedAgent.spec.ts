@@ -13,23 +13,23 @@ const route = (agentId: string, modelChoice?: any) => ({ agentId, graphAgentId: 
 // Asked: 2026-12-22 · Source: Heartbeat Autopilot frozen brief, Epic A / acceptance A1-A2
 // Catches: routing the wake as a generic agent or dropping the selected agent's pinned provider/model.
 describe('Heartbeat assigned-agent routing', () => {
-  it('runs as the selected agent and carries its pinned model into run provenance', async() => {
-    const pin = { mode: 'pin' as const, provider: 'anthropic', model: 'claude-opus-4-5' };
+  it('runs as the selected agent and carries its Antigravity pin into run provenance', async() => {
+    const pin = { mode: 'pin' as const, provider: 'antigravity', model: 'gemini-4-neon' };
     const resolver = new HeartbeatAgentResolver({
-      getHeartbeatChoice: async() => ({ kind: 'agent', agentId: 'kestrel-custom' }),
-      resolveAgent: async id => id === 'kestrel-custom' ? route(id, pin) : route(id),
+      getHeartbeatChoice: async() => ({ kind: 'agent', agentId: 'jonathon-heartbeat' }),
+      resolveAgent: async id => id === 'jonathon-heartbeat' ? route(id, pin) : route(id),
       findAgent: async() => ({ enabled: true, status: 'active' }),
-      loadAgentConfig: async id => config(id === 'kestrel-custom' ? 'Custom operator persona' : 'fallback'),
+      loadAgentConfig: async id => config(id === 'jonathon-heartbeat' ? 'Jonathon custom operator persona' : 'Kestrel fallback persona'),
       isCoreAgent: () => false,
     });
 
     const resolved = await resolver.resolve('sulla-desktop', 'heartbeat');
 
     expect(resolved).toMatchObject({
-      agentId: 'kestrel-custom',
-      agentConfig: { prompt: 'Custom operator persona' },
+      agentId: 'jonathon-heartbeat',
+      agentConfig: { prompt: 'Jonathon custom operator persona' },
       modelChoice: pin,
-      heartbeatRun: { assignedAgentId: 'kestrel-custom', ranAsAgentId: 'kestrel-custom', fellBack: false, modelChoice: pin },
+      heartbeatRun: { assignedAgentId: 'jonathon-heartbeat', ranAsAgentId: 'jonathon-heartbeat', fellBack: false, modelChoice: pin },
     });
   });
 

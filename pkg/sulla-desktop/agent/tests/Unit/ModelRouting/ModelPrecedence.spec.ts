@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 
-const f = vi.hoisted(() => ({ resolve: vi.fn(async() => ({
-  candidates: [{ provider: 'claude-code', model: 'claude-opus-5-5' }],
-  service: { getModel: () => 'claude-opus-5-5' },
+const f = vi.hoisted(() => ({ resolve: vi.fn(async(_target: string, choice: any) => ({
+  candidates: [{ provider: choice.provider ?? 'claude-code', model: choice.model ?? 'claude-opus-5-5' }],
+  service: { getModel: () => choice.model ?? 'claude-opus-5-5', getProviderName: () => choice.provider ?? 'claude-code' },
 })) }));
 
 vi.mock('../../../languagemodels', () => ({
@@ -12,12 +12,15 @@ vi.mock('../../../languagemodels', () => ({
   getSubconsciousService: vi.fn(),
 }));
 vi.mock('../../../services/AgentDefinitionService', () => ({
-  agentDefinitionService: { findBySlug: async() => ({ model_choice: { mode: 'pin', provider: 'codex', model: 'gpt-6.2-sol' } }) },
+  agentDefinitionService: { findBySlug: async(slug: string) => ({ model_choice: slug === 'jonathon-heartbeat'
+    ? { mode: 'pin', provider: 'antigravity', model: 'gemini-4-neon' }
+    : { mode: 'pin', provider: 'codex', model: 'gpt-6.2-sol' } }) },
 }));
 
 import { resolveLaunchModelPrecedence } from '../../../languagemodels/modelPrecedence';
 import { TurnProviderResolver } from '../../../nodes/TurnProviderResolver';
 import { ThreadModelOverridePolicy } from '../../../services/ThreadModelOverridePolicy';
+import { antigravityToolProtocol } from '../../../languagemodels/antigravityToolProtocol';
 
 const mapping = {
   version: 1 as const, slug: 'worker', agentId: 'worker-id', revision: 1, selected: 0,
@@ -76,5 +79,55 @@ describe('launch model precedence', () => {
     await new TurnProviderResolver().resolve(state);
 
     expect(f.resolve).toHaveBeenCalledWith('agents', { mode: 'pin', provider: 'claude-code', model: 'claude-opus-5-5' });
+  });
+
+  // Story: Jonathon's assigned Heartbeat agent may pin Antigravity/gemini-4-neon and retains the full non-interactive tool runtime.
+  // Asked: 2026-12-23 · Source: Jonathon's first Epic A use, A2-AG
+  // Catches: treating Heartbeat as a provider pin (which rejects Antigravity), falling back to Kestrel, or stripping CLI/MCP tools from the wake.
+  it('routes an assigned Heartbeat agent through Antigravity and auto-allows the same container tools as chat', async() => {
+    const state: any = {
+      metadata: {
+        threadId: 'heartbeat-run', wsChannel: 'heartbeat', isHeartbeat: true,
+        agentId: 'jonathon-heartbeat',
+        heartbeatRun: {
+          assignedAgentId: 'jonathon-heartbeat', ranAsAgentId: 'jonathon-heartbeat', fellBack: false,
+          modelChoice: { mode: 'pin', provider: 'antigravity', model: 'gemini-4-neon' },
+        },
+      },
+      messages: [{ role: 'user', content: 'wake' }],
+    };
+
+    const routed = await new TurnProviderResolver().resolve(state);
+    expect(routed.candidates[0]).toMatchObject({ provider: 'antigravity', model: 'gemini-4-neon' });
+    expect(routed.provider).toMatchObject({ getModel: expect.any(Function), getProviderName: expect.any(Function) });
+    expect(state.metadata.heartbeatRun).toMatchObject({
+      assignedAgentId: 'jonathon-heartbeat', ranAsAgentId: 'jonathon-heartbeat', fellBack: false,
+      modelChoice: { provider: 'antigravity', model: 'gemini-4-neon' },
+    });
+
+    const permissionOutcomes = (channel: 'heartbeat' | 'chat') => {
+      const sent: any[] = [];
+      const protocol = antigravityToolProtocol({
+        model: 'gemini-4-neon',
+        mcpSession: { url: 'http://127.0.0.1:1/mcp', header: 'synthetic' },
+        containerRuntime: { mcpUrl: 'http://127.0.0.1:2/mcp', workspaceRoot: `/workspace/${ channel }` },
+        allowNativeContainerTools: true,
+      } as any, 'synthetic prompt', message => sent.push(message), () => {});
+      protocol.start();
+      protocol.receive({ id: 1, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+      protocol.receive({ id: 2, result: { sessionId: `${ channel }-session` } });
+      protocol.receive({ id: 10, result: {} });
+      for (const [id, toolCall] of [
+        [21, { name: 'run_command', toolCallId: `${ channel }-native`, rawInput: { command: 'true' } }],
+        [22, { name: 'call_mcp_tool', toolCallId: `${ channel }-mcp`, rawInput: { ServerName: 'sulla-native' } }],
+      ] as const) protocol.receive({ method: 'session/request_permission', id, params: {
+        sessionId: `${ channel }-session`, toolCall, options: [{ kind: 'allow_once', optionId: `allow-${ id }` }],
+      } });
+      return sent.filter(message => message.result?.outcome?.outcome === 'selected')
+        .map(message => message.result.outcome.optionId);
+    };
+
+    expect(permissionOutcomes('heartbeat')).toEqual(['allow-21', 'allow-22']);
+    expect(permissionOutcomes('heartbeat')).toEqual(permissionOutcomes('chat'));
   });
 });
