@@ -382,26 +382,20 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
 
   async getStorageStats(): Promise<AgentTranscriptStorageStats> {
     const row = await this.database.transaction(async(client: PoolClient) => {
-      // Exclusive against transcript writers/pruners: fold all committed deltas
-      // once, then expose exact counters. A crash before commit keeps both the
-      // old singleton and its durable deltas, so counts are never lost.
-      await this.lockTranscriptPruner(client);
-      const pending = await client.query<{ bytes: string; rows: string }>(`
-        SELECT COALESCE(sum(delta_bytes), 0)::text AS bytes,
-               COALESCE(sum(delta_rows), 0)::text AS rows
-        FROM agent_transcript_storage_deltas
+      // Shared with appends, but still excludes a full reconcile. Consume each
+      // committed delta exactly once without pausing transcript writers.
+      await this.lockTranscriptWriter(client);
+      await client.query(`
+        WITH deltas AS (
+          DELETE FROM agent_transcript_storage_deltas
+          RETURNING delta_bytes, delta_rows
+        )
+        UPDATE agent_transcript_storage_state
+        SET live_bytes = GREATEST(0::bigint, live_bytes + (SELECT COALESCE(sum(delta_bytes), 0) FROM deltas)),
+            live_rows = GREATEST(0::bigint, live_rows + (SELECT COALESCE(sum(delta_rows), 0) FROM deltas)),
+            updated_at = now()
+        WHERE singleton_id = 1
       `);
-      const delta = pending.rows[0];
-      if (delta && (delta.bytes !== '0' || delta.rows !== '0')) {
-        await client.query(`
-          UPDATE agent_transcript_storage_state
-          SET live_bytes = GREATEST(0::bigint, live_bytes + $1::bigint),
-              live_rows = GREATEST(0::bigint, live_rows + $2::bigint),
-              updated_at = now()
-          WHERE singleton_id = 1
-        `, [delta.bytes, delta.rows]);
-      }
-      await client.query('DELETE FROM agent_transcript_storage_deltas');
       const stats = await client.query<{
         live_bytes: string; table_bytes: string; row_count: string;
       }>(`

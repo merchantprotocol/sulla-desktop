@@ -299,21 +299,28 @@ export class PostgresClient {
     if (signal.aborted) throw this.abortError(signal);
     const pending = pool.connect();
     let abortListener: (() => void) | undefined;
-    const aborted = new Promise<never>((_resolve, reject) => {
-      abortListener = () => reject(this.abortError(signal));
+    type ConnectOutcome = { kind: 'client'; client: PoolClient } | { kind: 'aborted'; error: Error };
+    const aborted = new Promise<ConnectOutcome>(resolve => {
+      abortListener = () => resolve({ kind: 'aborted', error: this.abortError(signal) });
       signal.addEventListener('abort', abortListener, { once: true });
       if (signal.aborted) abortListener();
     });
     try {
-      const client = await Promise.race([pending, aborted]);
+      const outcome = await Promise.race([
+        pending.then(client => ({ kind: 'client' as const, client })),
+        aborted,
+      ]);
+      if (outcome.kind === 'aborted') {
+        // Only an abort-winning race leaves a checkout to release later.
+        void pending.then(client => client.release()).catch(() => undefined);
+        throw outcome.error;
+      }
+      const { client } = outcome;
       if (signal.aborted) {
         client.release();
         throw this.abortError(signal);
       }
       return client;
-    } catch (error) {
-      if (signal.aborted) void pending.then(client => client.release(), () => undefined);
-      throw error;
     } finally {
       if (abortListener) signal.removeEventListener('abort', abortListener);
     }

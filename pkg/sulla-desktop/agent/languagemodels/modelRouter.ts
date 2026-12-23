@@ -540,7 +540,6 @@ export class ModelRouter {
           }));
           if (!models.length) discoveryReason = 'No validated Cloud catalog models available (or private endpoint unavailable)';
         } catch (error) {
-          if (this.resolutionFailures.isTransient(error)) throw error;
           discoveryReason = 'model discovery failed';
         }
       }

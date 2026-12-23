@@ -11,7 +11,6 @@ export class ProviderResolutionFailureClassifier {
       seen.add(current);
       const value = current as Record<string, unknown>;
       const message = typeof value.message === 'string' ? value.message.trim() : '';
-      if (!message) return false;
       if (value.providerQuotaWaitActive === true || value.waitKind === 'quota' || value.waitKind === 'rate_limit') return false;
       if (value.name === 'InheritedModelUnavailableError') return false;
 
