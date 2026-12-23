@@ -41,6 +41,34 @@ describe('ConversationThreadStore bounded-window persistence', () => {
   });
 });
 
+describe('ConversationThreadStore late heartbeat ordering', () => {
+  // Story: Jonathon reloads a chat and sees the heartbeat marker before the replies it triggered
+  // Asked: 2026-12-22 · Source: heartbeat-replies-standard/BUG.md H2
+  // Catches: a heartbeat persisted after its replies being appended at the tail instead of inserted by created_at
+  it('inserts a late heartbeat at the first later reply position and shifts the reply tail', async() => {
+    const calls: Array<{ text: string; params: any[] }> = [];
+    const db: Queryable = { query: async(text, params = []) => {
+      calls.push({ text, params });
+      if (text.includes('FROM conversation_history') && text.includes('LIMIT 1')) return { rows: [{ id: 'thread-a' }] };
+      if (text.includes('SELECT id, position, producer_id, meta')) return { rows: [] };
+      if (text.includes('SELECT COALESCE(') && text.includes('created_at >')) return { rows: [{ position: 3 }] };
+      return { rows: [], rowCount: 1 };
+    } };
+    const { appendThreadMessagesWith } = await import('./ConversationThreadStore');
+
+    await appendThreadMessagesWith(db, 'thread-a', [{
+      id: 'heartbeat:thread-a:100', kind: 'heartbeat', createdAt: 100,
+      intervalMinutes: 5, text: 'Continue.',
+    }] as any);
+
+    const shift = calls.find(call => call.text.includes('SET position = position + 1'));
+    const insert = calls.find(call => call.text.includes('INSERT INTO conversation_messages'));
+    expect(shift?.params).toEqual(['thread-a', 3]);
+    expect(insert?.params[13]).toBe(3);
+    expect(insert?.params[16]).toEqual(new Date(100));
+  });
+});
+
 describe('ConversationThreadStore older-page reads', () => {
   it('returns a bounded page before the anchor in ascending position order', async() => {
     // risk: data accuracy — scroll-up must show the exact immediately preceding transcript slice
