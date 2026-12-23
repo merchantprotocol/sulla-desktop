@@ -8,6 +8,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import { up as createAgentTranscriptTables } from '@pkg/agent/database/migrations/0183_agent_transcript_messages';
 import { down as unboundAgentTranscriptStorage, up as boundAgentTranscriptStorage } from '@pkg/agent/database/migrations/0187_bound_agent_transcript_storage';
+import { up as createAgentTranscriptStorageDeltas } from '@pkg/agent/database/migrations/0208_agent_transcript_storage_deltas';
 import { AgentTranscriptRepository, type AgentTranscriptMessageInput } from '@pkg/agent/database/models/AgentTranscriptRepository';
 import { AgentTranscriptRetentionService } from '@pkg/agent/services/AgentTranscriptRetentionService';
 import { AgentTranscriptStoragePolicy } from '@pkg/agent/services/AgentTranscriptStoragePolicy';
@@ -24,7 +25,10 @@ async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repo
     );
   `);
   await db.exec(createAgentTranscriptTables);
-  if (applyStorageMigration) await db.exec(boundAgentTranscriptStorage);
+  if (applyStorageMigration) {
+    await db.exec(boundAgentTranscriptStorage);
+    await db.exec(createAgentTranscriptStorageDeltas);
+  }
   const client = {
     query: async(sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows,
     transaction: async<T>(callback: (transactionClient: { query: (sql: string, params?: unknown[]) => Promise<any> }) => Promise<T>) => {
@@ -193,6 +197,35 @@ it('deduplicates the same conversation line across rewritten file identities and
   expect(await append('replacement:2', 4096, rewritten)).toBe(0);
   expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
   expect((await repository.getStorageStats()).rowCount).toBe(1);
+});
+
+// Story: Transcript ingestion avoids a singleton counter bottleneck while retaining exact accounting
+// Asked: 2026-12-22 · Source: Chats survive a slow backend ACCEPTANCE.md A13
+// Catches: each transcript insert updating the shared singleton again, or stats folding a durable delta more than once
+it('records append deltas and folds them into storage stats exactly once', async() => {
+  const { db, repository } = await fixture();
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 40, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(0, { content: 'one' }), message(20, { content: 'two' })],
+  });
+
+  const beforeFold = (await db.query<{ live_rows: string | number }>(
+    'SELECT live_rows FROM agent_transcript_storage_state WHERE singleton_id=1',
+  )).rows[0];
+  const pending = (await db.query<{ delta_rows: string | number }>(
+    'SELECT delta_rows FROM agent_transcript_storage_deltas',
+  )).rows;
+  expect(Number(beforeFold.live_rows)).toBe(0);
+  expect(pending.map(row => Number(row.delta_rows))).toEqual([2]);
+
+  const first = await repository.getStorageStats();
+  const second = await repository.getStorageStats();
+  expect(first.rowCount).toBe(2);
+  expect(second).toEqual(first);
+  expect((await db.query<{ count: number }>(
+    'SELECT count(*)::int AS count FROM agent_transcript_storage_deltas',
+  )).rows[0].count).toBe(0);
 });
 
 // Story: Transcript writes and cursor advancement continue beyond the former aggregate byte cap
