@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import Module from 'node:module';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({
   accounts: {} as Record<string, any[]>,
@@ -78,11 +79,26 @@ vi.mock('../../../languagemodels/sharedModelCatalog', () => ({ sharedModelCatalo
 
 import { getModelProviderService } from '../../../services/ModelProviderService';
 
+const moduleLoader = Module as unknown as { _load: (request: string, ...args: unknown[]) => unknown };
+const originalModuleLoad = moduleLoader._load;
+beforeAll(() => {
+  moduleLoader._load = function(this: unknown, request: string, ...args: unknown[]) {
+    if (request === 'electron') {
+      return {
+        ipcMain: { handle: (channel: string, handler: (...handlerArgs: any[]) => any) => f.handlers.set(channel, handler) },
+        BrowserWindow: { getAllWindows: () => [] },
+      };
+    }
+    return originalModuleLoad.call(this, request, ...args);
+  };
+});
+afterAll(() => { moduleLoader._load = originalModuleLoad; });
+
 const account = (accountId: string, connected = true, active = true) => ({ account_id: accountId, connected, active, label: accountId });
 const providerFor = async(id: string) => (await getModelProviderService().getAvailableProviders()).find(provider => provider.id === id)!;
 
 describe('ModelProviderService access metadata', () => {
-  beforeEach(() => {
+  beforeEach(async() => {
     f.accounts = {
       'claude-code': [account('oauth')],
       codex:        [account('oauth')],
@@ -100,6 +116,7 @@ describe('ModelProviderService access metadata', () => {
     f.formValues = { custom: [{ property: 'base_url', value: 'https://fixture.invalid/v1' }] };
     f.formFault = {};
     f.get.mockReset(); f.set.mockReset();
+    await getModelProviderService().notifyProviderConnectionChanged();
   });
 
   it('only offers Antigravity after its CLI verifies the Google sign-in', async() => {
