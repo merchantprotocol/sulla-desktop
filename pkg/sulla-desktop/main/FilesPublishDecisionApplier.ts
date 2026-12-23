@@ -163,7 +163,7 @@ export class FilesPublishDecisionApplier {
         const identity = UseCasePackageIdentity.fromPath(path);
         if (identity || typeof path !== 'string' || !path) await this.resyncPublishedUseCases?.(identity);
       } catch (error) {
-        this.reportFailure('Files published the approved version, but its runtime projection failed; a package retry is scheduled when identity is known, otherwise startup reconciliation can repair it.', error);
+        this.reportFailure('Files published the approved version, but runtime projection refresh failed; a package retry is scheduled when identity is known, otherwise startup reconciliation can repair it.', error);
       }
       return { done: true };
     }

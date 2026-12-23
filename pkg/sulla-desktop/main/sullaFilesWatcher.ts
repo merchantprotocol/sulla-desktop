@@ -445,7 +445,12 @@ export class SullaFilesWatcher {
   async configureRoot(id:string, input:{ paused?:boolean; syncMode?:'local' | 'server'; exclusions?:string[] }):Promise<SullaFilesRootStatus> { return this.operations.configureRoot(id, input) }
   async resyncPublishedUseCases(identity?:UseCasePackageIdentity):Promise<void> {
     if (identity) await this.useCases.activatePackage(identity);
-    else await this.useCases.scan();
+    else {
+      await this.useCases.scan();
+      // A full resync that found the scan lock held changed nothing; surface it so the caller
+      // reports the refresh failure instead of treating the resync as done.
+      if (this.useCases.lastScanWasSkipped) throw new Error('Use Cases resync skipped: another projection holds the scan lock');
+    }
   }
   async detachRoot(id:string):Promise<void> { return this.operations.detachRoot(id) }
   async pauseFor(ms:number):Promise<SullaFilesStatus> { return this.operations.pauseFor(ms) }
