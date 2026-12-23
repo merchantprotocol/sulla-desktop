@@ -23,6 +23,7 @@ vi.mock('../../../languagemodels/modelDefaults', () => ({
   getModelDefaults: vi.fn(async() => ({ chat: { kind: 'agent', agentId: 'sulla' }, heartbeat: { agentId: f.assigned, modelChoice: { mode: 'pin', provider: 'codex', model: 'gpt-6.2-sol' } } })),
 }));
 vi.mock('../../../languagemodels', () => ({
+  PROVIDER_FACTORIES: { codex: vi.fn(), antigravity: vi.fn() },
   getCurrentModel: vi.fn(async() => 'gpt-6.2-sol'),
   modelRouteService: { resolve: f.resolve },
   getPrimaryService: vi.fn(), getSubconsciousService: vi.fn(),
