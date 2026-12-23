@@ -4,7 +4,7 @@
 
 import path from 'node:path';
 
-import { AgentTranscriptRepository } from '../database/models/AgentTranscriptRepository';
+import { AgentTranscriptRepository, type AgentTranscriptRepositoryReadBarrier } from '../database/models/AgentTranscriptRepository';
 import { postgresClient } from '../database/PostgresClient';
 import { AgentTranscriptDirectWriter, type TranscriptAcceptOutcome, type TranscriptDatabaseAvailability } from './AgentTranscriptDirectWriter';
 import { AgentTranscriptDiskSpaceGuard, PostgresVolumeFreeSpaceProbe } from './AgentTranscriptDiskSpaceGuard';
@@ -35,6 +35,8 @@ export interface AgentTranscriptRuntimePort extends TranscriptEventSeal {
   accept(threadId: string, sealed: SealedTranscriptEvent, tags?: readonly string[]): TranscriptAcceptOutcome;
   /** Waits (bounded) until the thread's rows are saved and its spool is gone. */
   flushThread(threadId: string, timeoutMs?: number): Promise<boolean>;
+  /** Waits (bounded) until every active thread's transcript is saved and its spool is gone. */
+  flushAll(timeoutMs?: number): Promise<boolean>;
   /** The thread's next model request is stored with a full prompt snapshot. */
   forgetPromptState(threadId: string): void;
   /** One-time import of transcripts written by older installs. */
@@ -86,7 +88,12 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     private readonly availability: TranscriptDatabaseAvailability = postgresClient,
     clock: { now(): Date } = { now: () => new Date() },
   ) {
-    const repository = new AgentTranscriptRepository(postgresClient);
+    let writer: AgentTranscriptDirectWriter | null = null;
+    const readBarrier: AgentTranscriptRepositoryReadBarrier = {
+      flushThread: threadId => writer?.flushThread(threadId) ?? Promise.resolve(true),
+      flushAll: () => writer?.flushAll() ?? Promise.resolve(true),
+    };
+    const repository = new AgentTranscriptRepository(postgresClient, readBarrier);
     const storagePolicy = AgentTranscriptStoragePolicy.fromEnvironment();
     const diskSpaceGuard = new AgentTranscriptDiskSpaceGuard(new PostgresVolumeFreeSpaceProbe(), storagePolicy, logger, clock);
     this.diskSpaceGuard = diskSpaceGuard;
@@ -99,7 +106,7 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     );
     this.walletCallIds.load();
     this.walletSeal = new AgentTranscriptWalletSeal(new WalletProvenanceFilter(this.walletCallIds));
-    this.writer = new AgentTranscriptDirectWriter(
+    writer = new AgentTranscriptDirectWriter(
       new AgentTranscriptRecordEncoder(
         this.walletSeal,
         new PromptSnapshotDeduplicator(),
@@ -113,6 +120,7 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       diskSpaceGuard,
       logger,
     );
+    this.writer = writer;
     const ingestor = new AgentTranscriptIngestor(
       repository,
       new AgentTranscriptFileReader(),
@@ -165,6 +173,10 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
 
   flushThread(threadId: string, timeoutMs = 2000): Promise<boolean> {
     return this.writer.flushThread(threadId, timeoutMs);
+  }
+
+  flushAll(timeoutMs = 2000): Promise<boolean> {
+    return this.writer.flushAll(timeoutMs);
   }
 
   forgetPromptState(threadId: string): void {

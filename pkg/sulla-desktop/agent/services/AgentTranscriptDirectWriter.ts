@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { AgentTranscriptMessageInput, AgentTranscriptRepositoryPort } from '../database/models/AgentTranscriptRepository';
+import { AgentTranscriptBatchAccumulator, type AgentTranscriptBatchEntry } from './AgentTranscriptBatchAccumulator';
 import type { TranscriptJobTaskLookup, TranscriptLogger } from './AgentTranscriptJobTaskLookup';
 import { AgentTranscriptLane } from './AgentTranscriptLane';
 import { AgentTranscriptSpoolLineDecoder, type AgentTranscriptRecordEncoder, type AgentTranscriptSpoolLine } from './AgentTranscriptRecordEncoder';
@@ -92,9 +93,9 @@ class RecentThreadSet {
  * restarted Postgres is noticed even when nothing else in the app touches it.
  */
 export class AgentTranscriptDirectWriter {
-  /** Rows waiting for their first append, across all threads. Beyond this, rows are refused (and logged). */
+  /** Rows waiting in memory for spool append or database confirmation. Beyond this, rows are refused (and logged). */
   static readonly maxPendingBytes = 64 * 1024 * 1024;
-  /** Unconfirmed rows kept in memory per thread; beyond this the thread reads its tail back from the spool. */
+  /** Unconfirmed spool-backed rows kept in memory per thread; larger tails are re-read from the spool. */
   static readonly maxLiveBytesPerThread = 2 * 1024 * 1024;
   static readonly maxRowsPerInsert = 200;
   static readonly maxBytesPerInsert = 4 * 1024 * 1024;
@@ -113,10 +114,13 @@ export class AgentTranscriptDirectWriter {
   /** Threads whose earlier rows were already linked to their agent_job_tasks row in this run. */
   private readonly jobTaskLinked = new RecentThreadSet(5000);
   private readonly insertPermitWaiters: Array<() => void> = [];
+  private readonly appendWaiters = new Map<string, Array<() => void>>();
   private activeInserts = 0;
   private pendingBytes = 0;
   private refusing = false;
   private removeAvailabilityListener: (() => void) | null = null;
+  private recovery: Promise<void> = Promise.resolve();
+  private readonly batchAccumulator: AgentTranscriptBatchAccumulator;
   private started = false;
 
   constructor(
@@ -130,7 +134,15 @@ export class AgentTranscriptDirectWriter {
     private readonly replayer: AgentTranscriptSpoolReplayer = new AgentTranscriptSpoolReplayer(spool),
     private readonly decoder: AgentTranscriptSpoolLineDecoder = new AgentTranscriptSpoolLineDecoder(),
     private readonly timers: TranscriptWriterTimers = { setTimeout: (callback, ms) => setTimeout(callback, ms), clearTimeout: timer => clearTimeout(timer) },
-  ) {}
+  ) {
+    this.batchAccumulator = new AgentTranscriptBatchAccumulator(
+      (threadId, entries) => this.persistBufferedLines(threadId, entries),
+      this.timers,
+      () => this.availability.isConnected(),
+      (threadId, error) => this.onBufferedBatchFailure(threadId, error),
+      threadId => this.onBufferedBatchDrained(threadId),
+    );
+  }
 
   /**
    * Starts recovery: spools left by an earlier run are opened and replayed
@@ -142,7 +154,7 @@ export class AgentTranscriptDirectWriter {
     this.started = true;
     exitHook?.once('exit', () => this.flushSyncOnExit());
     this.removeAvailabilityListener = this.availability.onAvailable(() => this.resumeAll());
-    void this.recoverLeftoverSpools();
+    this.recovery = this.recoverLeftoverSpools();
   }
 
   /**
@@ -189,17 +201,31 @@ export class AgentTranscriptDirectWriter {
    * is replayed later, so nothing is lost either way.
    */
   async flushThread(threadId: string, timeoutMs = 2000): Promise<boolean> {
-    const lane = this.lanes.get(threadId);
-    if (!lane) return true;
-    this.scheduleAppend(lane);
-    this.requestInsert(lane);
     let timer: ReturnType<typeof setTimeout> | null = null;
     const flushed = await Promise.race([
-      lane.waitUntilFlushed().then(() => true),
+      this.recovery.then(async() => {
+        const lane = this.lanes.get(threadId);
+        if (!lane) return true;
+        await this.flushLane(lane);
+        return true;
+      }),
       new Promise<boolean>(resolve => { timer = this.timers.setTimeout(() => resolve(false), timeoutMs) }),
     ]);
     if (timer) this.timers.clearTimeout(timer);
     return flushed;
+  }
+
+  async flushAll(timeoutMs = 2000): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const recovered = await Promise.race([
+      this.recovery.then(() => true),
+      new Promise<boolean>(resolve => { timer = this.timers.setTimeout(() => resolve(false), timeoutMs) }),
+    ]);
+    if (timer) this.timers.clearTimeout(timer);
+    if (!recovered) return false;
+    const threadIds = new Set([...this.lanes.keys(), ...this.batchAccumulator.threadIds()]);
+    const flushed = await Promise.all([...threadIds].map(threadId => this.flushThread(threadId, timeoutMs)));
+    return flushed.every(Boolean);
   }
 
   /** The thread's next llm_call request is stored with a full prompt snapshot. */
@@ -210,6 +236,7 @@ export class AgentTranscriptDirectWriter {
   dispose(): void {
     this.removeAvailabilityListener?.();
     this.removeAvailabilityListener = null;
+    this.batchAccumulator.dispose();
     if (this.databaseProbeTimer) this.timers.clearTimeout(this.databaseProbeTimer);
     this.databaseProbeTimer = null;
     this.waitingForDatabase.clear();
@@ -270,6 +297,7 @@ export class AgentTranscriptDirectWriter {
       if (lane.appendBlocked) this.scheduleAppend(lane);
       this.requestInsert(lane);
     }
+    void this.batchAccumulator.flushAll().catch(() => undefined);
   }
 
   private lane(threadId: string): AgentTranscriptLane {
@@ -337,13 +365,42 @@ export class AgentTranscriptDirectWriter {
       }
       while (lane.pending.length > 0) {
         if (!await this.appendBatch(lane)) return;
-        this.requestInsert(lane);
       }
     } finally {
       lane.appending = false;
       if (lane.pending.length > 0 && !lane.appendBlocked && !lane.appendRetryTimer) this.scheduleAppend(lane);
+      this.notifyAppendWaiters(lane);
       this.settle(lane);
     }
+  }
+
+  private async flushLane(lane: AgentTranscriptLane): Promise<void> {
+    while (lane.pending.length > 0 || lane.inFlight.length > 0 || lane.appending) {
+      this.scheduleAppend(lane);
+      await this.waitForAppend(lane);
+    }
+    try {
+      await this.batchAccumulator.flushThread(lane.threadId);
+    } catch {
+      // The failed batch stays represented by its durable spool and is replayed below.
+    }
+    this.requestInsert(lane);
+    await lane.waitUntilFlushed();
+  }
+
+  private waitForAppend(lane: AgentTranscriptLane): Promise<void> {
+    if (lane.pending.length === 0 && lane.inFlight.length === 0 && !lane.appending) return Promise.resolve();
+    return new Promise(resolve => {
+      const waiters = this.appendWaiters.get(lane.threadId) ?? [];
+      waiters.push(resolve);
+      this.appendWaiters.set(lane.threadId, waiters);
+    });
+  }
+
+  private notifyAppendWaiters(lane: AgentTranscriptLane): void {
+    if (lane.pending.length > 0 || lane.inFlight.length > 0 || lane.appending) return;
+    for (const resolve of this.appendWaiters.get(lane.threadId) ?? []) resolve();
+    this.appendWaiters.delete(lane.threadId);
   }
 
   /** Appends everything pending as one write. Returns false when the append failed. */
@@ -355,6 +412,7 @@ export class AgentTranscriptDirectWriter {
     try {
       await lane.runFileOperation(async() => {
         const prefix = lane.needsNewline ? '\n' : '';
+        const batchStartOffset = lane.fileBytes + Buffer.byteLength(prefix, 'utf8');
         await this.spool.append(lane.threadId, prefix + batch.map(line => line.line).join(''));
         // Counters change inside the file operation, so a delete queued
         // behind this append always sees the bytes it added.
@@ -363,9 +421,29 @@ export class AgentTranscriptDirectWriter {
         lane.inFlight = [];
         this.scheduleSpoolSync(lane);
         if (!lane.replayMode) {
-          lane.live.push(...batch);
-          lane.liveBytes += batchBytes;
-          if (lane.liveBytes > AgentTranscriptDirectWriter.maxLiveBytesPerThread) this.switchToReplay(lane);
+          let offset = batchStartOffset;
+          const entries: AgentTranscriptBatchEntry[] = batch.map(line => {
+            offset += line.bytes;
+            const lineOffset = offset;
+            return {
+              line,
+              afterPersisted: () => { lane.confirmedBytes = lineOffset },
+            };
+          });
+          if (!this.batchAccumulator.add(lane.threadId, entries)) {
+            // The JSONL file is the durable queue. Stop growing this memory
+            // tail, let any current batch finish, then replay from its saved offset.
+            lane.replayMode = true;
+            lane.live = [];
+            lane.liveBytes = 0;
+            if (this.batchAccumulator.hasPending(lane.threadId)) {
+              void this.batchAccumulator.flushThread(lane.threadId).catch(() => undefined);
+            } else {
+              this.requestInsert(lane);
+            }
+          }
+        } else {
+          this.requestInsert(lane);
         }
       });
       this.pendingBytes -= batchBytes;
@@ -438,6 +516,10 @@ export class AgentTranscriptDirectWriter {
    * tries anyway, because PostgresClient reconnects only when someone asks.
    */
   private requestInsert(lane: AgentTranscriptLane, force = false): void {
+    if (this.batchAccumulator.hasPending(lane.threadId)) {
+      lane.insertRequested = true;
+      return;
+    }
     if (lane.inserting) {
       lane.insertRequested = true;
       return;
@@ -605,6 +687,50 @@ export class AgentTranscriptDirectWriter {
     if (jobTask) this.jobTaskLinked.add(lane.threadId);
   }
 
+  private async persistBufferedLines(threadId: string, entries: readonly AgentTranscriptBatchEntry[]): Promise<void> {
+    const lane = this.lanes.get(threadId);
+    if (!lane) throw new Error('Transcript lane disappeared before its buffered batch was saved');
+    await this.acquireInsertPermit();
+    try {
+      if (!await this.ingestGate.canIngest()) throw new Error('Transcript ingest is paused');
+      await this.saveRows(lane, entries.map(entry => this.decodeLive(entry.line)));
+    } finally {
+      this.releaseInsertPermit();
+    }
+  }
+
+  private onBufferedBatchFailure(threadId: string, error: unknown): void {
+    const lane = this.lanes.get(threadId);
+    if (!lane) return;
+    // Every buffered line is already in the JSONL spool. Re-read it in order;
+    // line_sha256 dedupe makes an unknown commit outcome safe to replay.
+    lane.replayMode = true;
+    lane.live = [];
+    lane.liveBytes = 0;
+    if (!lane.insertFailing) {
+      lane.insertFailing = true;
+      this.logger.error(`[AgentTranscriptWriter] Buffered transcript batch failed (${ this.errorName(error) }); rows stay in the spool for replay (${ threadId })`);
+    }
+    if (this.availability.isConnected()) this.scheduleRetry(lane);
+    else this.waitForDatabase(lane);
+  }
+
+  private onBufferedBatchDrained(threadId: string): void {
+    const lane = this.lanes.get(threadId);
+    if (!lane) return;
+    void this.removeSpoolIfSaved(lane)
+      .catch(error => this.onBufferedBatchFailure(threadId, error))
+      .finally(() => {
+        if (lane.replayMode) {
+          lane.insertRequested = false;
+          this.requestInsert(lane);
+        } else {
+          lane.insertRequested = false;
+        }
+        this.settle(lane);
+      });
+  }
+
   /**
    * Deletes the thread's spool once every row in it is saved. Never for a lane
    * whose spool was not inspected: its file may hold rows of an earlier run
@@ -713,7 +839,9 @@ export class AgentTranscriptDirectWriter {
 
   private settle(lane: AgentTranscriptLane): void {
     lane.notifyIfFlushed();
-    if (lane.isIdle() && this.lanes.get(lane.threadId) === lane) this.lanes.delete(lane.threadId);
+    if (lane.isIdle() && !this.batchAccumulator.hasPending(lane.threadId) && this.lanes.get(lane.threadId) === lane) {
+      this.lanes.delete(lane.threadId);
+    }
   }
 
   private async acquireInsertPermit(): Promise<void> {

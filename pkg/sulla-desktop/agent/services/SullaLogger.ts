@@ -369,6 +369,14 @@ class SullaLogger extends EventEmitter {
         ConversationHistoryModel.closeConversation(meta.id)
           .catch(err => globalThis.console.error('[SullaLogger] Failed to close conversation in history:', err));
       }
+      if (meta.completedAt || ['completed', 'failed', 'stopped', 'interrupted', 'cancelled', 'done', 'returned', 'max_iterations', 'max_loops'].includes(String(meta.status))) {
+        // Terminal helpers may log their final event synchronously after update().
+        queueMicrotask(() => {
+          void this.flushThreadForRead(meta.id).then((flushed) => {
+            if (!flushed) globalThis.console.warn(`[SullaLogger] Transcript flush timed out at job end (${ meta.id })`);
+          }).catch(err => globalThis.console.warn(`[SullaLogger] Transcript flush failed at job end (${ meta.id }, ${ err instanceof Error ? err.name : 'UnknownError' })`));
+        });
+      }
     } catch (err) {
       globalThis.console.error('[SullaLogger] Failed to update conversation:', err);
     }
@@ -539,6 +547,18 @@ class SullaLogger extends EventEmitter {
     this.transcript?.forgetPromptState(threadId);
     this.trainingLogs?.forgetConversation(threadId);
     return this.transcript ? this.transcript.flushThread(threadId, waitMs) : true;
+  }
+
+  flushThreadForRead(threadId: string): Promise<boolean> {
+    return this.transcript ? this.transcript.flushThread(threadId) : Promise.resolve(true);
+  }
+
+  flushAllForRead(): Promise<boolean> {
+    return this.transcript ? this.transcript.flushAll() : Promise.resolve(true);
+  }
+
+  flushAllTranscripts(waitMs = 5000): Promise<boolean> {
+    return this.transcript ? this.transcript.flushAll(waitMs) : Promise.resolve(true);
   }
 
   /** Persist only allowlisted, payload-free chat diagnostics in the thread's transcript. */
