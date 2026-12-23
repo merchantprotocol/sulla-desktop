@@ -86,7 +86,11 @@ describe('launch model precedence', () => {
 
     await new TurnProviderResolver().resolve(state);
 
-    expect(f.resolve).toHaveBeenCalledWith('agents', { mode: 'pin', provider: 'claude-code', model: 'claude-opus-5-5' });
+    expect(f.resolve).toHaveBeenCalledWith(
+      'agents',
+      { mode: 'pin', provider: 'claude-code', model: 'claude-opus-5-5' },
+      expect.objectContaining({ depth: expect.any(Number), timer: expect.anything() }),
+    );
   });
 
 });

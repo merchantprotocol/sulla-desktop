@@ -38,6 +38,8 @@ export interface ModelRoutingDependencies {
   onIntegrationValueChange(listener: (value: { property: string }) => void): unknown;
   /** Push a status payload to every open window. */
   broadcast(channel: string, payload: unknown): void;
+  /** Recheck a Files-backed package after its owner resolves a model mapping in AI Models. */
+  onWorkerBindingChanged?(slug: string): Promise<void>;
   /** Native main-process confirmation for one exact publisher release. */
   confirmCliUpdate?(provider: string, version: string): Promise<boolean>;
 }
@@ -221,6 +223,8 @@ export class ModelRoutingIpcController implements IpcController {
       }
       // Compare-and-set inside the router's write serializer; validation above may take seconds.
       await withWorkerBindingWrite(() => router.replaceWorkerBinding(agent.slug, agent.id, expected, next, next ? undefined : randomUUID()));
+      const packageRefresh = this.deps.onWorkerBindingChanged?.(agent.slug);
+      void packageRefresh?.catch(error => console.warn(`[model-routing] Use Cases recheck failed for agents/${ agent.slug }:`, error));
       this.deps.broadcast(MODEL_ROUTING_IPC.changed, undefined);
       return this.state();
     });

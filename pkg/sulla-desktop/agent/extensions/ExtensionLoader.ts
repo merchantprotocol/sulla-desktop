@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { FunctionDefinitionModel } from '../database/models/MarketplaceArtifactModel';
-import type { FunctionDefinition } from '../database/models/MarketplaceArtifactModel';
+import type { FunctionDefinitionListRow } from '../database/models/MarketplaceArtifactModel';
 import { runFunctionStructured } from '../tools/function/function_run';
 import {
   extensionHooks,
@@ -17,7 +17,7 @@ import { extensionUI, ExtensionUISlot } from './ExtensionUIRegistry';
 export interface ExtensionHookLoaderDependencies {
   /** Test isolation seam; production reloads use the shared registry and enabled database rows. */
   registry?: Pick<HookRegistry, 'replaceAll'>;
-  listEnabledFunctions?: () => Promise<FunctionDefinition[]>;
+  listEnabledFunctions?: () => Promise<FunctionDefinitionListRow[]>;
 }
 
 /** Rebuild executable hook registrations from installed, enabled function artifacts. */

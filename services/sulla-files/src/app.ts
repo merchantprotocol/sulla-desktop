@@ -73,6 +73,7 @@ import { ChunkIntegrityQueryError, ChunkIntegrityScanner } from './Services/Chun
 import { ChunkIntegrityRepository } from './Repositories/ChunkIntegrityRepository.js';
 import { OrgCollectionEnrollmentRepository } from './Repositories/OrgCollectionEnrollmentRepository.js';
 import { CollectionSyncRepository } from './Repositories/CollectionSyncRepository.js';
+import { CollectionJournalWakeup } from './Services/CollectionJournalWakeup.js';
 import { TrashRoutes, type OperationAccessFactory } from './routes/TrashRoutes.js';
 import { TrashListingRepository } from './Repositories/TrashListingRepository.js';
 import { FolderGuidanceRoutes } from './routes/FolderGuidanceRoutes.js';
@@ -323,7 +324,9 @@ export class FilesApplication {
     new FileOperationRoutes(db, accessGate, fileLocator, operationAccess, manager).register(app);
     new ShareRoutes(accessGate, shares, contentReadFailures).register(app);
 
-    const collectionSync = new CollectionSyncRoutes(db, accessGate, new CollectionSyncRepository(db, FILE_ROW_JSON_SQL));
+    const collectionJournalWakeup = new CollectionJournalWakeup(db);
+    app.locals.collectionJournalWakeup = collectionJournalWakeup;
+    const collectionSync = new CollectionSyncRoutes(db, accessGate, new CollectionSyncRepository(db, FILE_ROW_JSON_SQL), collectionJournalWakeup);
     new OrgCollectionRoutes(config, new OrgCollectionEnrollment(new OrgCollectionEnrollmentRepository(db), config), this.dependencies.cloudSync, this.dependencies.profileCaches).register(app);
     collectionSync.registerListing(app);
     const agentFiles = new AgentFileRoutes(db, config, store, accessGate, new AgentFileRepository(db, FILE_COLUMNS_SQL), requestAudit);
