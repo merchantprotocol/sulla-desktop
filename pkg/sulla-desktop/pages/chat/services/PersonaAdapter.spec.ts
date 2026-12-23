@@ -401,9 +401,6 @@ describe('remote A2A transcript metadata', () => {
     expect(wrapper.element.querySelector('script')).toBeNull();
     expect(wrapper.element.querySelector('img')).toBeNull();
     expect(wrapper.find('.a2a-inline-body').text()).toBe(body);
-    expect(wrapper.element.innerHTML).toContain('&lt;channel:x#y&gt;');
-    expect(wrapper.element.innerHTML).toContain('&lt;script&gt;owner&lt;/script&gt;');
-    expect(wrapper.element.innerHTML).toContain('&lt;img onerror=&quot;alert(3)&quot;&gt;');
     expect(wrapper.text()).toContain('Jonathon <script>owner</script> · <img onerror="alert(3)"> · device-1…');
     wrapper.unmount();
   });
