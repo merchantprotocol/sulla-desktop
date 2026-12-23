@@ -80,6 +80,11 @@ const EVENT_COLUMNS = `id::text AS id, thread_id, event_type, role, event_at, ag
 
 type TranscriptDatabase = Pick<PostgresClient, 'query' | 'withStatementTimeout'>;
 
+export interface AgentTranscriptQueryReadBarrier {
+  flushThreadForRead(threadId: string): Promise<boolean>;
+  flushAllForRead(): Promise<boolean>;
+}
+
 /**
  * Read side of the Postgres agent transcript. Every reader of past
  * conversations (recall, log search, chat stall trace, Agents tab, resume,
@@ -87,12 +92,20 @@ type TranscriptDatabase = Pick<PostgresClient, 'query' | 'withStatementTimeout'>
  * `~/sulla/logs` files, so history is the same whether training logs are on
  * or off and survives those files being deleted or edited.
  *
+ * Polling and aggregate reads, plus direct readers such as
+ * ToolCallSearchRepository, SessionTelemetryRepository, and
+ * TranscriptReadRepository, are eventually consistent (normally up to the
+ * 250 ms batch window; longer during outages or replay). Interactive
+ * single-thread history, restart-resume recovery, and explicit
+ * search_conversation_logs reads use a best-effort barrier.
+ *
  * Every query runs under a statement time limit and a row cap.
  */
 export class AgentTranscriptQueryRepository {
   constructor(
     private readonly database: TranscriptDatabase = postgresClient,
     private readonly limits: AgentTranscriptQueryLimits = DEFAULT_AGENT_TRANSCRIPT_QUERY_LIMITS,
+    private readonly readBarrier: AgentTranscriptQueryReadBarrier | null = null,
   ) {}
 
   /**
@@ -107,6 +120,7 @@ export class AgentTranscriptQueryRepository {
     fromEnd?:    boolean;
   } = {}): Promise<AgentTranscriptEvent[]> {
     if (!threadId) return [];
+    await this.flushBeforeRead(threadId);
     const params: unknown[] = [threadId];
     const filters = ['thread_id = $1'];
     if (options.eventTypes?.length) {
@@ -169,7 +183,10 @@ export class AgentTranscriptQueryRepository {
     sinceMs?:               number;
     limit?:                 number;
     excludeThreadPrefixes?: readonly string[];
+    /** Opt in only for command reads that promise to include immediately logged rows. */
+    readYourWrites?:        boolean;
   } = {}): Promise<{ threads: AgentTranscriptThreadActivity[]; scanCapped: boolean }> {
+    if (options.readYourWrites) await this.flushAllBeforeRead();
     const params: unknown[] = [];
     const filters: string[] = [];
     if (options.eventTypes?.length) {
@@ -280,6 +297,8 @@ export class AgentTranscriptQueryRepository {
   async searchEvents(options: { keyword: string; threadId?: string; sinceMs?: number; limit?: number }): Promise<AgentTranscriptEvent[]> {
     const keyword = options.keyword.trim();
     if (!keyword) return [];
+    if (options.threadId) await this.flushBeforeRead(options.threadId);
+    else await this.flushAllBeforeRead();
     const params: unknown[] = [`%${ this.escapeLike(keyword) }%`];
     const filters = ['raw_event::text ILIKE $1'];
     if (options.threadId) {
@@ -303,6 +322,8 @@ export class AgentTranscriptQueryRepository {
 
   /** Events of one type, newest first, optionally per thread and/or since a time. */
   async listEventsByType(eventType: string, options: { threadId?: string; sinceMs?: number; limit?: number } = {}): Promise<AgentTranscriptEvent[]> {
+    if (options.threadId) await this.flushBeforeRead(options.threadId);
+    else await this.flushAllBeforeRead();
     const params: unknown[] = [eventType];
     const filters = ['event_type = $1'];
     if (options.threadId) {
@@ -327,6 +348,7 @@ export class AgentTranscriptQueryRepository {
   /** The newest completed `tool_call` event (one carrying `result`) for a tool call id. */
   async findToolCallResult(threadId: string, toolCallId: string): Promise<AgentTranscriptEvent | null> {
     if (!threadId || !toolCallId) return null;
+    await this.flushBeforeRead(threadId);
     const rows = await this.read<TranscriptRow>(`
       SELECT ${ EVENT_COLUMNS }
       FROM agent_transcript_messages
@@ -374,6 +396,22 @@ export class AgentTranscriptQueryRepository {
 
   private read<T>(text: string, params: unknown[]): Promise<T[]> {
     return this.database.withStatementTimeout(this.limits.statementTimeoutMs, () => this.database.query<T>(text, params));
+  }
+
+  private async flushBeforeRead(threadId: string): Promise<void> {
+    try {
+      await this.readBarrier?.flushThreadForRead(threadId);
+    } catch {
+      // Read committed rows; spool-backed rows remain queued for replay.
+    }
+  }
+
+  private async flushAllBeforeRead(): Promise<void> {
+    try {
+      await this.readBarrier?.flushAllForRead();
+    } catch {
+      // Read committed rows; a retrying lane must not fail a read.
+    }
   }
 
   private rowCap(requested: number | undefined): number {

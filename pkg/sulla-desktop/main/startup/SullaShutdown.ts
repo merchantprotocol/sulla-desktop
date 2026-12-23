@@ -7,6 +7,7 @@ import { app } from 'electron';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { redisClient } from '@pkg/agent/database/RedisClient';
 import { getServiceLifecycleManager } from '@pkg/agent/services/ServiceLifecycleManager';
+import { getSullaLogger } from '@pkg/agent/services/SullaLogger';
 import Logging from '@pkg/utils/logging';
 
 const console = Logging.sulla;
@@ -39,6 +40,13 @@ export class SullaShutdown {
     const { awaitWithBudget } = await import('@pkg/utils/awaitWithBudget');
     await awaitWithBudget('agent execution drain', drainAgentExecution(), 10000);
     const lifecycle = getServiceLifecycleManager();
+
+    try {
+      const flushed = await getSullaLogger().flushAllTranscripts(5000);
+      if (!flushed) console.warn('[sullaEnd] Some transcript rows remain in the durable spool for restart replay');
+    } catch (err) {
+      console.warn('[sullaEnd] Transcript flush failed; durable spools will replay after restart:', err);
+    }
 
     // Stop the terminal WebSocket server (kills any live sulla-runtime exec PTYs).
     try {

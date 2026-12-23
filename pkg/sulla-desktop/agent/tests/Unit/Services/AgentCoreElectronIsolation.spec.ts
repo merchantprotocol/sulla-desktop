@@ -35,6 +35,10 @@ class InMemoryTranscriptRuntimePort implements AgentTranscriptRuntimePort {
     return true;
   }
 
+  async flushAll(): Promise<boolean> {
+    return true;
+  }
+
   forgetPromptState(_threadId: string): void {
     // No-op in synthetic test runtime.
   }

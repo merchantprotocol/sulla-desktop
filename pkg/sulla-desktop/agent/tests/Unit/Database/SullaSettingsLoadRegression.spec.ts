@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // @vitest-environment node
 
-import { beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { PGlite } from '@electric-sql/pglite';
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   hget: vi.fn(), hgetall: vi.fn(), hset: vi.fn(), hdel: vi.fn(), del: vi.fn(),
-  pipelineExec: vi.fn(async() => []), query: vi.fn(async() => []),
+  pipelineExec: vi.fn(async() => []),
+  query: vi.fn(<T = unknown>(_sql: string, _params?: unknown[]): Promise<T[]> => Promise.resolve([])),
 }));
 vi.mock('@pkg/agent/database/RedisClient', () => ({ redisClient: {
   hget: mocks.hget, hgetall: mocks.hgetall,
@@ -91,4 +93,30 @@ it('deletes sulla_settings_records during initialization', async() => {
   vi.spyOn(SullaSettingsModel as any, 'all').mockResolvedValue([]);
   await SullaSettingsModel.initialize();
   expect(mocks.del).toHaveBeenCalledWith('sulla_settings_records');
+});
+
+
+let settingsDb: PGlite | null = null;
+afterAll(async() => { await settingsDb?.close() });
+
+// Story: Re-saving unchanged settings does not create PostgreSQL row churn while real changes remain durable
+// Asked: 2026-12-23 · Source: slow-backend follow-ups epic, already-merged PR #4495
+// Catches: unchanged values rewriting rows, or changed values/casts being skipped by the guarded upsert
+it('preserves xmin for an unchanged value and cast but rewrites on a changed cast or value', async() => {
+  settingsDb = new PGlite();
+  await settingsDb.exec('CREATE TABLE sulla_settings (property text PRIMARY KEY, value text, "cast" text)');
+  mocks.query.mockImplementation(async<T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> =>
+    (await settingsDb!.query(sql, params)).rows as T[]);
+  const xmin = async() => (await settingsDb!.query<{ xmin: string }>("SELECT xmin::text AS xmin FROM sulla_settings WHERE property='xmin-setting'")).rows[0].xmin;
+
+  await SullaSettingsModel.setSetting('xmin-setting', 7, 'number');
+  const created = await xmin();
+  await SullaSettingsModel.setSetting('xmin-setting', 7, 'number');
+  expect(await xmin()).toBe(created);
+
+  await SullaSettingsModel.setSetting('xmin-setting', '7', 'string');
+  const recast = await xmin();
+  expect(recast).not.toBe(created);
+  await SullaSettingsModel.setSetting('xmin-setting', '8', 'string');
+  expect(await xmin()).not.toBe(recast);
 });
