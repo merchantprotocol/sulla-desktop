@@ -43,3 +43,35 @@ it('makes about twelve serial journal reads in five idle minutes and aborts the 
   feed.stop();
   expect(signals.at(-1)?.aborted).toBe(true);
 });
+
+
+// Story: Files journal polling backs off only when an idle server responds too quickly
+// Asked: 2026-12-23 · Source: PR #4433 regression scenario 2
+// Catches: a fast empty non-head response spinning immediately, or a parked long-poll paying a second delay
+it('backs off a fast empty response but immediately continues after a parked long-poll', async() => {
+  vi.useFakeTimers();
+  let call = 0;
+  const startedAt:number[] = [];
+  const read = vi.fn(async(after:string, head:boolean) => {
+    call += 1;
+    startedAt.push(Date.now());
+    if (head || call === 2) return { seq:after, paths:[], fileIds:[], more:false };
+    if (call === 3) await new Promise(resolve => setTimeout(resolve, 1_000));
+    return { seq:after, paths:[], fileIds:[], more:false };
+  });
+  const feed = new FilesChangeFeed(read, vi.fn());
+
+  await feed.startAndWait();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(read).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(read).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(read).toHaveBeenCalledTimes(3);
+  await vi.advanceTimersByTimeAsync(1_000);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(read).toHaveBeenCalledTimes(4);
+  expect(startedAt[2] - startedAt[1]).toBe(1_000);
+  expect(startedAt[3] - startedAt[2]).toBe(1_000);
+  feed.stop();
+});

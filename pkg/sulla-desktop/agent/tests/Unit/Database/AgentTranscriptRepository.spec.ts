@@ -15,7 +15,7 @@ import { AgentTranscriptStoragePolicy } from '@pkg/agent/services/AgentTranscrip
 
 const databases: PGlite[] = [];
 
-async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repository: AgentTranscriptRepository }> {
+async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repository: AgentTranscriptRepository; transactionSql: string[] }> {
   const db = new PGlite();
   databases.push(db);
   await db.exec('CREATE TABLE conversation_history (id text primary key, log_file text)');
@@ -29,12 +29,13 @@ async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repo
     await db.exec(boundAgentTranscriptStorage);
     await AgentTranscriptStorageDeltasMigration.up({ query: (sql: string) => db.query(sql) } as never);
   }
+  const transactionSql:string[] = [];
   const client = {
     query: async(sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows,
     transaction: async<T>(callback: (transactionClient: { query: (sql: string, params?: unknown[]) => Promise<any> }) => Promise<T>) => {
       await db.exec('BEGIN');
       try {
-        const result = await callback({ query: (sql, params = []) => db.query(sql, params) });
+        const result = await callback({ query: (sql, params = []) => { transactionSql.push(sql); return db.query(sql, params) } });
         await db.exec('COMMIT');
         return result;
       } catch (error) {
@@ -43,7 +44,7 @@ async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repo
       }
     },
   };
-  return { db, repository: new AgentTranscriptRepository(client as never) };
+  return { db, repository: new AgentTranscriptRepository(client as never), transactionSql };
 }
 
 afterEach(async() => {
@@ -200,10 +201,10 @@ it('deduplicates the same conversation line across rewritten file identities and
 });
 
 // Story: Transcript ingestion avoids a singleton counter bottleneck while retaining exact accounting
-// Asked: 2026-12-22 · Source: Chats survive a slow backend ACCEPTANCE.md A13
-// Catches: each transcript insert updating the shared singleton again, or stats folding a durable delta more than once
+// Asked: 2026-12-22 and 2026-12-23 · Sources: Chats survive a slow backend ACCEPTANCE.md A13; PR #4433 scenario 3
+// Catches: each transcript insert updating the singleton, taking the exclusive prune lock while folding, or consuming a delta twice
 it('records append deltas and folds them into storage stats exactly once', async() => {
-  const { db, repository } = await fixture();
+  const { db, repository, transactionSql } = await fixture();
   await repository.appendBatch({
     threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
     nextOffset: 40, forceReset: false, skippedWallet: 0, walletCallIds: [],
@@ -219,10 +220,13 @@ it('records append deltas and folds them into storage stats exactly once', async
   expect(Number(beforeFold.live_rows)).toBe(0);
   expect(pending.map(row => Number(row.delta_rows))).toEqual([2]);
 
+  transactionSql.length = 0;
   const first = await repository.getStorageStats();
   const second = await repository.getStorageStats();
   expect(first.rowCount).toBe(2);
   expect(second).toEqual(first);
+  expect(transactionSql.some(sql => sql.includes('pg_advisory_xact_lock_shared'))).toBe(true);
+  expect(transactionSql.some(sql => /pg_advisory_xact_lock\(/.test(sql))).toBe(false);
   expect((await db.query<{ count: number }>(
     'SELECT count(*)::int AS count FROM agent_transcript_storage_deltas',
   )).rows[0].count).toBe(0);
