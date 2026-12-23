@@ -120,8 +120,15 @@ class SullaRemoteRoutingHarness {
     }
   }
 
-  async workflowRunCli(payload: string, fromStdin = false): Promise<{ authorization?: string; body: string; url?: string; stdout: string }> {
+  async workflowRunCli(payload: string, fromStdin = false, withoutDevFd = false): Promise<{ authorization?: string; body: string; url?: string; stdout: string }> {
     this.directory = await mkdtemp(path.join(os.tmpdir(), 'sulla-routing-'));
+    let cli = 'resources/darwin/bin/sulla';
+    if (withoutDevFd) {
+      // Simulate a guest with no /dev/fd symlink (Alpine's Lima VM) so the real curl must use /proc/self/fd.
+      cli = path.join(this.directory, 'sulla');
+      const source = await readFile('resources/darwin/bin/sulla', 'utf8');
+      await writeFile(cli, source.replaceAll('/dev/fd', path.join(this.directory, 'missing-dev-fd')), { mode: 0o755 });
+    }
     let authorization: string | undefined;
     let body = '';
     let url: string | undefined;
@@ -141,7 +148,7 @@ class SullaRemoteRoutingHarness {
     await once(server, 'listening');
     try {
       const { port } = server.address() as AddressInfo;
-      const child = spawn('sh', ['resources/darwin/bin/sulla', 'meta/exec', fromStdin ? '-' : payload], {
+      const child = spawn('sh', [cli, 'meta/exec', fromStdin ? '-' : payload], {
         env: {
           PATH: process.env.PATH,
           HOME: this.directory,
@@ -308,6 +315,18 @@ describe('agent-side sulla remote routing', () => {
 
     expect(result.body).toBe(payload);
     expect(result.authorization).toBe(`Bearer ${ 'a'.repeat(43) }`);
+  });
+
+  // Story: Jonathon's Morning Report routine reads Postgres through `sulla pg/queryall` from VM exec on the Alpine guest
+  // Asked: 2026-12-23 · Source: heartbeat idea lab Exp 81 (run wfp-1798066985654-xm0xad failed: "curl: Failed to open /dev/fd/3")
+  // Catches: the stdin-body bearer pipe depending on a /dev/fd symlink the Lima Alpine guest does not have
+  it.skipIf(process.platform !== 'linux')('delivers the run bearer and stdin body when the guest has no /dev/fd', async() => {
+    const payload = JSON.stringify({ command: 'printf ok', target: 'vm' });
+    const result = await harness.workflowRunCli(payload, true, true);
+
+    expect(result.authorization).toBe(`Bearer ${ 'a'.repeat(43) }`);
+    expect(result.body).toBe(payload);
+    expect(result.stdout).toBe('workflow tool accepted');
   });
 
   // Story: Workflow-run CLI refuses non-loopback, userinfo, path-injected, or out-of-range manager URLs before invoking curl so run tokens cannot be exfiltrated
