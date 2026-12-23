@@ -10,9 +10,9 @@ permissions:
 
 jobs:
   trace:
-    name: trace (${{ matrix.label }})
+    name: real shard 3 trace (${{ matrix.label }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
@@ -42,18 +42,21 @@ jobs:
           --health-interval 2s --health-timeout 2s --health-retries 15
     env:
       SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
+      NODE_OPTIONS: --trace-sigint
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Preserve diagnostic instrumenter and select product revision
+      - name: Preserve diagnostics and select product revision
         run: |
           cp .github/scripts/instrument-a2-activation-hang.mjs /tmp/instrument-a2-activation-hang.mjs
+          cp .github/scripts/a2-shard-direct-files.txt /tmp/a2-shard-direct-files.txt
+          git diff 73ef5dda 7abe207f -- pkg/sulla-desktop/agent/tests/Feature/UseCases/PublishedAgentActivation.spec.ts > /tmp/pipeline-fake.patch
+          test -s /tmp/pipeline-fake.patch
           git checkout --detach '${{ matrix.revision }}'
       - name: Add Redis pipeline fake for comparison
         if: matrix.pipeline_fake
-        run: |
-          git diff 73ef5dda 7abe207f -- pkg/sulla-desktop/agent/tests/Feature/UseCases/PublishedAgentActivation.spec.ts | git apply
+        run: git apply /tmp/pipeline-fake.patch
       - name: Add awaited-call probes
         run: node /tmp/instrument-a2-activation-hang.mjs
       - uses: actions/setup-node@v4
@@ -71,11 +74,13 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
-      - name: Trace TelemetryFrozenScopes then PublishedAgentActivation in one worker
+      - name: Trace the real PR shard 3 inventory in its native order
         run: |
-          timeout --signal=INT --kill-after=15s 150s yarn vitest run \
+          mapfile -t files < /tmp/a2-shard-direct-files.txt
+          echo "[A2-DIAG] candidate inventory: ${#files[@]} files; native shard 3/4"
+          timeout --signal=INT --kill-after=15s 60s yarn vitest run \
             --config vitest.agent.config.mts \
+            "${files[@]}" \
+            --shard=3/4 \
             --pool=threads --poolOptions.threads.singleThread=true \
-            --reporter=verbose --reporter=hanging-process \
-            pkg/sulla-desktop/agent/tests/Feature/TelemetryFrozenScopesRealPostgres.spec.ts \
-            pkg/sulla-desktop/agent/tests/Feature/UseCases/PublishedAgentActivation.spec.ts
+            --reporter=verbose --reporter=hanging-process --reporter=./scripts/pr-shard-telemetry.mjs
