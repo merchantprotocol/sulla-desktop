@@ -735,11 +735,11 @@ export class ModelRouter {
    * and record what changed since the previous check.
    */
   async refreshCatalog(): Promise<ModelCatalogReport> {
-    const [{ clearAntigravityStatus }, { grokModelCatalog }] = await Promise.all([
+    const [{ refreshAntigravityStatus }, { grokModelCatalog }] = await Promise.all([
       import('../tools/models/shared'),
       import('./GrokModelCatalog'),
     ]);
-    clearAntigravityStatus();
+    refreshAntigravityStatus();
     grokModelCatalog.clear();
     const { sharedModelCatalog } = await import('./sharedModelCatalog');
     await sharedModelCatalog.refreshNow();
