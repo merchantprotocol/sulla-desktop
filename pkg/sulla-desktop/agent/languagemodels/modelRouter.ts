@@ -169,8 +169,7 @@ export class ModelRouter {
   private healthLoad: Promise<void> | null = null;
   private listeners = new Set<() => void>();
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly liveSnapshot = new LiveProviderSnapshot(() =>
-    postgresClient.detached(() => postgresClient.withStatementTimeout(12_000, () => this.loadLiveProviders())));
+  private readonly liveSnapshot = new LiveProviderSnapshot(() => this.loadLiveProviders()); // DIAG: no detached/timeout
   private providerListenerAttached = false;
   private readonly clientCompatibility = new ModelCompatibilityService(provider => new ProviderClientStatus(
     () => SullaSettingsModel.get('approvedProviderCliVersions', {}),
