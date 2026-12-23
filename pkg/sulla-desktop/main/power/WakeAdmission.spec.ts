@@ -169,6 +169,11 @@ describe('WakeAdmission requested wake safety', () => {
   it('W7-hung-start aborts a signal-aware physical start at 60 seconds and begins the next start', async() => {
     vi.useFakeTimers();
     try {
+      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(milliseconds => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException('The operation timed out.', 'TimeoutError')), milliseconds);
+        return controller.signal;
+      });
       const admission = new WakeAdmission({
         maxPhysicalLaunches: 1,
         startupProtectionMs: 1,
@@ -186,6 +191,7 @@ describe('WakeAdmission requested wake safety', () => {
       await settle();
 
       expect(starts).toEqual(['stuck']);
+      expect(timeoutSpy).toHaveBeenCalledWith(60_000);
       expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
 
       await vi.advanceTimersByTimeAsync(59_999);
@@ -198,6 +204,7 @@ describe('WakeAdmission requested wake safety', () => {
       expect(starts).toEqual(['stuck', 'next']);
       expect(admission.status()).toMatchObject({ activeLaunches: 0, queuedLaunches: 0 });
     } finally {
+      vi.restoreAllMocks();
       vi.useRealTimers();
     }
   });
