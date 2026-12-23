@@ -1,0 +1,50 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+import { describe, expect, it, vi } from 'vitest';
+import { CodexRateLimitProbe } from '../../../app/Services/ProviderUsage/CodexRateLimitProbe';
+
+function fixture(start: (signal: AbortSignal, priority: string, spawn: () => unknown) => Promise<unknown>) {
+  const spawn = vi.fn();
+  const transport = {
+    context: vi.fn(async() => ({ runtime: 'container', providerConfig: { environment: {} } })),
+    spawn,
+    terminate: vi.fn(),
+  };
+  const probe = new CodexRateLimitProbe(
+    { normalize: vi.fn() } as any,
+    () => transport as any,
+    vi.fn(),
+    () => '/synthetic/runtime',
+    () => new Date('2026-12-23T12:00:00.000Z'),
+    { start: vi.fn(start) } as any,
+    25,
+  );
+  return { probe, spawn };
+}
+
+describe('Codex rate-limit probe wake admission', () => {
+  // Story: Jonathon's background Codex quota reads obey the shared wake/start gate
+  // Asked: 2026-12-22 · Source: Epic C Feature Brief, Opus must-fix
+  // Catches: an automatic quota probe spawning Codex after wake admission rejects it
+  it('returns null without spawning when admission rejects the start', async() => {
+    const { probe, spawn } = fixture(async() => { throw new Error('synthetic admission rejection'); });
+    expect(await probe.capture()).toBeNull();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  // Story: Jonathon's admitted background Codex quota read starts with automatic priority
+  // Asked: 2026-12-22 · Source: Epic C Feature Brief, Opus must-fix
+  // Catches: the probe bypassing admission or using interactive priority
+  it('spawns only through admission with automatic priority', async() => {
+    const priorities: string[] = [];
+    const { probe, spawn } = fixture(async(_signal, priority, factory) => {
+      priorities.push(priority);
+      factory();
+      throw new Error('stop after observing admitted spawn');
+    });
+    expect(await probe.capture()).toBeNull();
+    expect(priorities).toEqual(['automatic']);
+    expect(spawn).toHaveBeenCalledOnce();
+  });
+});

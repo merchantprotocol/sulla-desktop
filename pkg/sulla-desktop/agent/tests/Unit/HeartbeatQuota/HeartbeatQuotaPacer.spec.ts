@@ -59,4 +59,37 @@ describe('Heartbeat weekly-quota pacer', () => {
     expect(missing).toMatchObject({ mode: 'steady', workSize: 1, dataState: 'missing' });
     expect(missing.reason).toMatch(/No usable quota data/i);
   });
+
+  // Story: Jonathon's Heartbeat paces to the weekly quota and never goes above 95%, even after stale holds expire
+  // Asked: 2026-12-22 · Source: Epic C Feature Brief, Opus must-fix
+  // Catches: stale quota lower bounds being discarded and a heartbeat run overspending the final safe quota
+  it.each([
+    ['holds at 94% with 20h left and a low stale five-hour reading', { weekly: 94, weeklyResetHours: 20, five: 45, fiveResetHours: 2 }, 'hold', iso(1)],
+    ['pauses at 96% with 30h left', { weekly: 96, weeklyResetHours: 30, five: 45, fiveResetHours: 2 }, 'pause', iso(30)],
+    ['runs steady at 40% with low stale five-hour usage', { weekly: 40, weeklyResetHours: 30, five: 40, fiveResetHours: 2 }, 'steady', null],
+    ['holds until a 90-minute five-hour reset at 92%', { weekly: 40, weeklyResetHours: 30, five: 92, fiveResetHours: 1.5 }, 'hold', iso(1.5)],
+    ['runs steady when the stale weekly reset is past', { weekly: 94, weeklyResetHours: -1, five: 45, fiveResetHours: -1 }, 'steady', null],
+  ] as const)('%s', (_name, values, expectedMode, expectedUntil) => {
+    const decision = new HeartbeatQuotaPacer(() => NOW).decide(input({
+      dataState: 'stale', holdUntil: iso(-1), previousSnapshot: null,
+      weeklyWindow: { ...input().weeklyWindow!, usedPercent: values.weekly, resetsAt: iso(values.weeklyResetHours), capturedAt: iso(-8) },
+      fiveHourWindow: { ...input().fiveHourWindow!, usedPercent: values.five, resetsAt: iso(values.fiveResetHours), capturedAt: iso(-8) },
+    }));
+    expect(decision.mode).toBe(expectedMode);
+    expect(decision.workSize).toBe(expectedMode === 'steady' ? 1 : 0);
+    if (expectedMode === 'pause') expect(decision.pauseUntil).toBe(expectedUntil);
+    else expect(decision.holdUntil).toBe(expectedUntil);
+  });
+
+  // Story: Jonathon's Heartbeat paces to the weekly quota and never goes above 95% when a provider omits its five-hour window
+  // Asked: 2026-12-22 · Source: Epic C Feature Brief, Opus must-fix
+  // Catches: a missing short window making 94% stale weekly usage look safe to run
+  it('holds stale weekly 94% with no five-hour window and no previous snapshot', () => {
+    const decision = new HeartbeatQuotaPacer(() => NOW).decide(input({
+      dataState: 'stale', holdUntil: iso(-1), previousSnapshot: null, fiveHourWindow: null,
+      weeklyWindow: { ...input().weeklyWindow!, usedPercent: 94, resetsAt: iso(20), capturedAt: iso(-8) },
+    }));
+    expect(decision).toMatchObject({ mode: 'hold', workSize: 0, holdUntil: iso(1) });
+  });
+
 });
