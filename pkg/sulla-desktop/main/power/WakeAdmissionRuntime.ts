@@ -8,24 +8,54 @@ import Electron from 'electron';
 import { resourceRecorderHolder } from '@pkg/main/diagnostics/installEarlyWriteMonitor';
 import { eventLoopLagMonitor } from '@pkg/main/eventLoopLagMonitor';
 import { WakeAdmission } from './WakeAdmission';
+import type { WakeAdmissionMemoryProbe, WakeAdmissionMemoryReadResult } from './WakeAdmissionTypes';
 import type { ClassifiedMainStall } from './SystemSleepStallClassifier';
 
 type PowerMonitorPort = Pick<Electron.PowerMonitor, 'on'>;
+type AppPort = Pick<Electron.App, 'once'>;
 type GuestMemoryReaderHolderPort = Pick<typeof resourceRecorderHolder, 'getGuestMemoryReader'>;
 
 interface WakeAdmissionRuntimeDependencies {
   powerMonitor: PowerMonitorPort;
   guestMemoryReaderHolder: GuestMemoryReaderHolderPort;
   now: () => number;
+  app?: AppPort;
+}
+
+/** Bridges the existing VM-only reader API to WakeAdmission's memory port. */
+class GuestMemoryReaderWakeAdmissionProbe implements WakeAdmissionMemoryProbe {
+  private missingReaderLogged = false;
+
+  constructor(private readonly holder: GuestMemoryReaderHolderPort) {}
+
+  async read(): Promise<WakeAdmissionMemoryReadResult> {
+    const reader = this.holder.getGuestMemoryReader();
+    if (!reader) {
+      if (!this.missingReaderLogged) {
+        this.missingReaderLogged = true;
+        console.warn('[WakeAdmission] Guest memory reader is not available yet; admitting until the runtime starts.');
+      }
+      return { status: 'unavailable', reason: 'backend_not_started' };
+    }
+
+    const result = await reader.readGuestMemory();
+    if (result.status === 'available') {
+      return { status: 'available', availableBytes: result.availableBytes, ageMs: result.ageMs };
+    }
+    return result;
+  }
 }
 
 /** Composes the one main-process admission gate with authoritative runtime inputs. */
 export class WakeAdmissionRuntime {
-  private readonly admission = new WakeAdmission();
+  private readonly admission: WakeAdmission;
   private started = false;
   private lastAuthoritativeWakeAtMs = Number.NEGATIVE_INFINITY;
 
-  constructor(private readonly dependencies: WakeAdmissionRuntimeDependencies) {}
+  constructor(private readonly dependencies: WakeAdmissionRuntimeDependencies) {
+    const memoryProbe = new GuestMemoryReaderWakeAdmissionProbe(dependencies.guestMemoryReaderHolder);
+    this.admission = new WakeAdmission({}, undefined, undefined, undefined, memoryProbe);
+  }
 
   /** Attach power hooks once and return the same gate to every caller in Electron main. */
   getAdmission(): WakeAdmission {
@@ -40,12 +70,21 @@ export class WakeAdmissionRuntime {
     this.dependencies.powerMonitor.on('resume', this.onResume);
     this.dependencies.powerMonitor.on('unlock-screen', this.onUnlock);
     eventLoopLagMonitor.onSystemSleep(this.onObservedSystemSleep);
+    this.dependencies.app?.once('before-quit', this.onBeforeQuit);
     this.started = true;
+  }
+
+  dispose(): void {
+    this.admission.dispose();
   }
 
   private readonly onSuspend = (): void => {
     this.invalidateGuestMemory();
     this.admission.onSuspend();
+  };
+
+  private readonly onBeforeQuit = (): void => {
+    this.dispose();
   };
 
   private readonly onResume = (): void => {
@@ -102,6 +141,7 @@ class ElectronMainWakeAdmissionProvider {
         powerMonitor: Electron.powerMonitor,
         guestMemoryReaderHolder: resourceRecorderHolder,
         now: () => Date.now(),
+        app: Electron.app,
       });
     }
 
