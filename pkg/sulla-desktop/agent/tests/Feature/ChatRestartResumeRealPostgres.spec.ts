@@ -62,12 +62,20 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
     await database.query('DELETE FROM pending_chat_turns');
   }
 
+  async function expireOwner(runtimeId = 'dead-runtime'): Promise<void> {
+    await database.query(
+      "UPDATE pending_chat_runtime_leases SET heartbeat_at = now() - interval '31 seconds' WHERE runtime_id = $1",
+      [runtimeId],
+    );
+  }
+
   // Story: Jonathon's waiting chat is answered exactly once after restart even when its renderer mounts after startup recovery.
   // Asked: 2026-12-23 · Source: A9-PREMORTEM.md T1 / acceptance A9
   // Catches: a startup push being lost before the renderer exists, or the delayed pull dispatching twice.
   it('T1 keeps a recovered turn durable until a delayed renderer pull, then answers it once', async() => {
     await clean();
     expect((await repository.accept(turn('t1'), 'dead-runtime')).dispatch).toBe(true);
+    await expireOwner();
     await new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs()).sweepOnce();
 
     const delayedMountSnapshot = await repository.resumeSnapshot(channelId, threadId);
@@ -87,6 +95,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
   it('T2 gives concurrent restored-queue and recovery deliveries one dispatch owner', async() => {
     await clean();
     await repository.accept(turn('t2'), 'dead-runtime');
+    await expireOwner();
     await new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs()).sweepOnce();
     const receipts = await Promise.all([
       repository.accept(turn('t2'), 'new-runtime'),
@@ -102,6 +111,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
   it('T3 requeues a turn without positive turn-final proof and reuses its existing sendId', async() => {
     await clean();
     await repository.accept({ ...turn('t3'), metadata: { checkpoint: 'assistant_tool_use' } }, 'dead-runtime');
+    await expireOwner();
     await new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs()).sweepOnce();
     const [row] = await repository.resumeSnapshot(channelId, threadId);
     expect(row).toMatchObject({ sendId: 't3', status: 'requeued', resumeAttempts: 1 });
@@ -116,6 +126,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
     await clean();
     await repository.accept(turn('t4-earlier'), 'dead-runtime');
     await repository.accept({ ...turn('t4-steer'), triggerType: 'inject_message' }, 'dead-runtime');
+    await expireOwner();
     await new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs(['t4-earlier'])).sweepOnce();
     expect((await repository.resumeSnapshot(channelId, threadId)).map(row => row.sendId)).toEqual(['t4-steer']);
     expect((await repository.accept(turn('t4-earlier'), 'new-runtime')).dispatch).toBe(false);
@@ -127,6 +138,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
   it('T5 recovers both already-requeued and not-yet-swept rows on the second boot', async() => {
     await clean();
     for (const id of ['t5-a', 't5-b', 't5-c']) await repository.accept(turn(id), 'dead-runtime');
+    await expireOwner();
     const rows = await repository.findDeadOwned('boot-one');
     await repository.settleDeadOwned(rows[0], 'boot-one', 'requeued');
     await new StartupPendingChatTurnRecoveryService(repository, 'boot-two', proofs()).sweepOnce();
@@ -185,6 +197,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
     await clean();
     await repository.accept(turn('t8'), 'dead-runtime');
     await database.query("UPDATE pending_chat_turns SET created_at = now() - interval '31 minutes', resume_attempts = 3 WHERE send_id = $1", ['t8']);
+    await expireOwner();
     const [candidate] = await repository.findDeadOwned('new-runtime');
     expect(candidate.stale).toBe(true);
     await new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs()).sweepOnce();
@@ -199,6 +212,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
   it('T9 retries with the same sendId once and orders a newly typed message after it', async() => {
     await clean();
     await repository.accept(turn('t9-waiting'), 'dead-runtime');
+    await expireOwner();
     await new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs()).sweepOnce();
     const retry = await repository.accept(turn('t9-waiting'), 'new-runtime');
     const duplicateRetry = await repository.accept(turn('t9-waiting'), 'new-runtime');
@@ -214,6 +228,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
   it('T10 returns one requeued and two restored messages in accept_seq order', async() => {
     await clean();
     for (const id of ['t10-requeued', 't10-restored-a', 't10-restored-b']) await repository.accept(turn(id), 'dead-runtime');
+    await expireOwner();
     await new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs()).sweepOnce();
     const snapshot = await repository.resumeSnapshot(channelId, threadId);
     expect(snapshot.map(row => row.sendId)).toEqual(['t10-requeued', 't10-restored-a', 't10-restored-b']);
@@ -226,6 +241,7 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
   it('T11 marks a positively handed-off quota turn terminal and never offers it to renderer recovery', async() => {
     await clean();
     await repository.accept(turn('t11'), 'dead-runtime');
+    await expireOwner();
     await new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs([], ['t11'])).sweepOnce();
     expect(await repository.resumeSnapshot(channelId, threadId)).toEqual([]);
     expect((await repository.accept(turn('t11'), 'new-runtime')).dispatch).toBe(false);
@@ -237,12 +253,14 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
   it('T12 settles saved answer proof idempotently and makes Stop terminal before another accept', async() => {
     await clean();
     await repository.accept(turn('t12-answered'), 'dead-runtime');
+    await expireOwner();
     const recovery = new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs(['t12-answered']));
     await recovery.sweepOnce();
     await recovery.sweepOnce();
     expect((await repository.accept(turn('t12-answered'), 'new-runtime')).dispatch).toBe(false);
 
     await repository.accept(turn('t12-stop'), 'dead-runtime');
+    await expireOwner();
     await new StartupPendingChatTurnRecoveryService(repository, 'new-runtime', proofs()).sweepOnce();
     const startedAt = Date.now();
     await repository.cancel(channelId, threadId, ['t12-stop']);
