@@ -11,7 +11,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { ClaudeCodeService } from '../../agent/languagemodels/ClaudeCodeService';
 import { CliAgentService, type CliAgentSpec } from '../../agent/languagemodels/CliAgentService';
 import { CodexService } from '../../agent/languagemodels/CodexService';
+import { CursorAgentService } from '../../agent/languagemodels/CursorAgentService';
 import { ModelCliStartAdmission } from '../../agent/languagemodels/ModelCliStartAdmission';
+import { OpenCodeService } from '../../agent/languagemodels/OpenCodeService';
 import type { ProviderExecutionTransport } from '../../agent/languagemodels/ProviderExecutionTransport';
 import { WakeAdmission } from './WakeAdmission';
 import type { WakeAdmissionTimers } from './WakeAdmissionTypes';
@@ -87,6 +89,20 @@ async function expectStartWaitsThenRuns(
   release:() => void,
 ):Promise<void> {
   const pending = start();
+  await settle();
+  expect(physicalStarts).toHaveLength(0);
+  release();
+  await settle();
+  await pending;
+  expect(physicalStarts).toHaveLength(1);
+}
+
+async function expectStartWaitsThenAttempts(
+  start:() => Promise<unknown>,
+  physicalStarts:unknown[],
+  release:() => void,
+):Promise<void> {
+  const pending = start().catch(() => undefined);
   await settle();
   expect(physicalStarts).toHaveLength(0);
   release();
@@ -230,6 +246,30 @@ describe('W3 real model-CLI public start paths', () => {
         { role: 'user', content: 'Synthetic turn.' },
       ], { onToken: vi.fn() }, { conversationId: `w3-${ _provider }` }),
       rig.physicalStarts,
+      releases.shift()!,
+    );
+    for (const release of releases) release();
+  });
+
+  // Story: Jonathon can wake his fanless Mac without concrete CLI providers bypassing the shared physical-start ceiling
+  // Asked: 2026-12-23 · Source: Wake safeguards actually hold epic W3
+  // Catches: OpenCodeService or CursorAgentService dropping the injected admission dependency before transport.spawn
+  it.each([
+    ['OpenCodeService', (dependencies:ConstructorParameters<typeof CliAgentService>[2]) => new OpenCodeService(undefined, dependencies)],
+    ['CursorAgentService', (dependencies:ConstructorParameters<typeof CliAgentService>[2]) => new CursorAgentService(undefined, dependencies)],
+  ] as const)('holds %s at its public chatStream until a physical slot frees', async(_name, createService) => {
+    const { admission, time } = admissionHarness();
+    await time.advance(60_000);
+    const releases = await holdThreePhysicalLaunches(admission);
+    const physicalStarts:SyntheticProviderProcess[] = [];
+    const service = createService({
+      spawnAdmission: new ModelCliStartAdmission(() => admission),
+      transportProvider: () => containerTransport(physicalStarts),
+    });
+
+    await expectStartWaitsThenAttempts(
+      () => service.chatStream([{ role: 'user', content: 'synthetic turn' }], { onToken: vi.fn() }, { conversationId: `w3-${ _name }` }),
+      physicalStarts,
       releases.shift()!,
     );
     for (const release of releases) release();
