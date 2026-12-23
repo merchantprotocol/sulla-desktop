@@ -159,7 +159,7 @@ export class PromptSnapshotDeduplicator {
 
     const referenceEvent: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(source)) {
-      if (!PromptSnapshotDeduplicator.cliPromptFields.includes(key as typeof PromptSnapshotDeduplicator.cliPromptFields[number])) {
+      if (!PromptSnapshotDeduplicator.cliPromptFields.some(field => field === key)) {
         referenceEvent[key] = value;
       }
     }

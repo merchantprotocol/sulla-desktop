@@ -128,7 +128,9 @@ export class AgentTranscriptRecordEncoder {
       role:      this.metadata(record.role),
       agentId:   (eventType === 'graph_started' ? this.metadata(record.agentId) : null)
         ?? this.agentIds.get(threadId)
-        ?? (eventType === 'cli_event' ? this.metadata(record.agent_id) : null),
+        ?? (eventType === 'cli_event' || (eventType === 'prompt_snapshot' && record.snapshotSource === 'cli_event_prompt')
+          ? this.metadata(record.agent_id)
+          : null),
       model:     enrichModel ? this.metadata(record.model) : null,
       provider:  enrichModel ? this.metadata(record.provider) : null,
       tags,

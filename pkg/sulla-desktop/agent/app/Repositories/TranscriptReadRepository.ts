@@ -29,7 +29,7 @@ export interface TranscriptReadRecord {
 export interface TranscriptReadRepositoryPort {
   readByThreadId(threadId: string, afterId: string, limit: number): Promise<TranscriptReadRecord[]>;
   readByJobTask(jobId: string, taskIndex: number, afterId: string, limit: number): Promise<TranscriptReadRecord[]>;
-  readPromptSnapshots(references: readonly PromptSnapshotLookupKey[]): Promise<TranscriptReadPromptSnapshot[]>;
+  readPromptSnapshots?(references: readonly PromptSnapshotLookupKey[]): Promise<TranscriptReadPromptSnapshot[]>;
 }
 
 export interface TranscriptReadPromptSnapshot {

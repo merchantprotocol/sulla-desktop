@@ -66,9 +66,10 @@ export class TranscriptReadService {
     const visibleRecords = records.slice(0, limit);
     const promptRows = visibleRecords.map(record => ({ threadId: record.thread_id, event: record.raw_event }));
     const missingSnapshots = this.promptSnapshots.missingSnapshots(promptRows);
-    const snapshots = missingSnapshots.length > 0
-      ? (await this.repository.readPromptSnapshots(missingSnapshots)).map(snapshot => ({ threadId: snapshot.thread_id, event: snapshot.raw_event }))
+    const storedSnapshots = missingSnapshots.length > 0
+      ? await this.repository.readPromptSnapshots?.(missingSnapshots)
       : [];
+    const snapshots = (storedSnapshots ?? []).map(snapshot => ({ threadId: snapshot.thread_id, event: snapshot.raw_event }));
     const resolvedRows = this.promptSnapshots.resolve(promptRows, snapshots);
     const rows = visibleRecords.map((record, index) => this.toRow({
       ...record,

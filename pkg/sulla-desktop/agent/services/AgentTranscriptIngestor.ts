@@ -258,7 +258,8 @@ export class AgentTranscriptIngestor {
     const eventTimestamp = timestamp && !Number.isNaN(Date.parse(timestamp))
       ? new Date(timestamp).toISOString()
       : null;
-    const enrichModel = eventType === 'llm_call' || eventType === 'cli_event';
+    const enrichModel = eventType === 'llm_call' || eventType === 'cli_event'
+      || (eventType === 'prompt_snapshot' && event?.snapshotSource === 'cli_event_prompt');
 
     return {
       thread_id: threadId,
