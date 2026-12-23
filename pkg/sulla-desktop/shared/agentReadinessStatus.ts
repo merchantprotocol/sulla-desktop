@@ -17,6 +17,19 @@ export class MemoryWaitNoticeStatus {
     return `memory-wait:${ channelId }:${ threadId }:${ noticeToken }`;
   }
 
+  /** Memory-admission notices are live status only, never durable transcript content. */
+  static isTransientMessage(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const message = value as { id?: unknown; kind?: unknown; memoryWait?: unknown; memoryWaitNoticeId?: unknown };
+    return message.memoryWait === true ||
+      (typeof message.memoryWaitNoticeId === 'string' && message.memoryWaitNoticeId.length > 0) ||
+      (typeof message.id === 'string' && message.id.startsWith('memory-wait:'));
+  }
+
+  static filterTransient<T>(messages: readonly T[]): T[] {
+    return messages.filter(message => !this.isTransientMessage(message));
+  }
+
   /**
    * Consumes only this scoped, replaceable status. A clear is an explicit state
    * transition: it never depends on sending empty assistant text through chat.
@@ -30,13 +43,20 @@ export class MemoryWaitNoticeStatus {
 
     const scoped = (message: ReadinessMessage) => message.channelId === channelId && message.threadId === threadId && message.role === 'assistant';
     if (state === 'cleared') {
+      let found = false;
       for (let index = messages.length - 1; index >= 0; index--) {
         const message = messages[index];
         if (message.id === id && scoped(message)) {
           message.content = '';
           message.readinessCleared = true;
+          message.kind = 'notice';
+          message.memoryWaitNoticeId = id;
+          found = true;
         }
       }
+      if (!found) messages.push({
+        id, channelId, threadId, role: 'assistant', kind: 'notice', content: '', readinessCleared: true, memoryWaitNoticeId: id,
+      });
       return true;
     }
 

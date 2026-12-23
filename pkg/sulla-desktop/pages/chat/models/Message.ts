@@ -342,6 +342,8 @@ export interface ErrorMessage extends MessageBase {
 export interface NoticeMessage extends MessageBase {
   kind:    'notice';
   text:    string;
+  /** Transient memory-admission state; omitted from both transcript persistence paths. */
+  memoryWait?: true;
   title?:  string;
   detail?: string;
   action?: { label: string; kind: 'retry' | 'continue' | 'dismiss' | 'connect' };

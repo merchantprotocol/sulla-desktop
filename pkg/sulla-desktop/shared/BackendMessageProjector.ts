@@ -5,6 +5,7 @@
 
 import { parseDurableFileReferences } from './filesReferences';
 import { MessageTimestampPolicy } from './MessageTimestampPolicy';
+import { MemoryWaitNoticeStatus } from './agentReadinessStatus';
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 import { asAttachmentId, asMessageId } from '@pkg/pages/chat/types/chat';
@@ -47,6 +48,8 @@ export class BackendMessageProjector {
     const b = input as BackendMessage;
     const id = asMessageId(b.id);
     const createdAt = context.stableCreatedAt?.(b.id, b.createdAt) ?? this.stableCreatedAt(b.id, b.createdAt);
+
+    if (b.readinessCleared && MemoryWaitNoticeStatus.isTransientMessage(b)) return { handled: true, message: null };
 
     if (b.metadata?.remoteA2a) {
       const envelope = b.metadata.remoteA2a;
@@ -213,7 +216,7 @@ export class BackendMessageProjector {
     if (b.kind === 'html') return { handled: true, message: { id, kind: 'html', createdAt, html: b.content ?? '', agentReporting: b.agentReporting } as HtmlMessage };
     if (b.kind === 'speak') return { handled: true, message: null };
     if (b.kind === 'notice' && b.memoryWaitNoticeId) return { handled: true, message: {
-      id, kind: 'notice', createdAt, text: b.content ?? '', title: 'Status',
+      id, kind: 'notice', createdAt, text: b.content ?? '', title: 'Status', memoryWait: true,
     } as NoticeMessage };
     if (b.kind === 'notice') return { handled: true, message: { id, kind: 'notice', createdAt, text: b.content ?? '', action: { label: 'Connect', kind: 'connect' } } as NoticeMessage };
     if (b.role === 'error' || b.kind === 'error') return { handled: true, message: { id, kind: 'error', createdAt, text: b.content ?? 'An error occurred' } as ErrorMessage };

@@ -47,12 +47,12 @@ export class MemoryAdmissionNoticePublisher {
 
     const channel = metadata.wsChannel || 'heartbeat';
     const targets: NoticeTarget[] = [{ channel, threadId }];
-    const parentChannel = metadata.parentWsChannel;
+    const parentChannel = metadata.parentWsChannel ?? metadata.workflowParentChannel;
+    const parentThreadId = metadata.parentConversationId ?? metadata.managerThreadId ?? metadata.parentThreadId;
     if (metadata.isSubAgent === true && typeof parentChannel === 'string' && parentChannel) {
-      const parentThreadId = typeof metadata.parentConversationId === 'string' && metadata.parentConversationId
-        ? metadata.parentConversationId
-        : threadId;
-      if (parentChannel !== channel || parentThreadId !== threadId) targets.push({ channel: parentChannel, threadId: parentThreadId });
+      if (typeof parentThreadId === 'string' && parentThreadId && (parentChannel !== channel || parentThreadId !== threadId)) {
+        targets.push({ channel: parentChannel, threadId: parentThreadId });
+      }
     }
     return targets;
   }
