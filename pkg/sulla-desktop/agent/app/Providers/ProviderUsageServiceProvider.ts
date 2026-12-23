@@ -11,7 +11,7 @@ import {
 } from '../Services/ProviderUsage/ProviderLimitNormalizers';
 import { ProviderUsageService } from '../Services/ProviderUsage/ProviderUsageService';
 import type { UsageProviderDefinition } from '../Services/ProviderUsage/ProviderUsageTypes';
-import { CodexRateLimitProbe } from '../Services/ProviderUsage/CodexRateLimitProbe';
+import { LazyCodexRateLimitProbe } from '../Services/ProviderUsage/LazyCodexRateLimitProbe';
 import { PricingCatalog } from '../Services/ProviderUsage/PricingCatalog';
 import { UsageRecordCodec } from '../Services/ProviderUsage/UsageRecordCodec';
 import {
@@ -22,9 +22,6 @@ import {
 import { UsageWriteQueue } from '../Services/ProviderUsage/UsageWriteQueue';
 import { UsageAggregator } from '../Services/ProviderUsage/UsageAggregator';
 import { UsageSummaryBuilder } from '../Services/ProviderUsage/UsageSummaryBuilder';
-import { getProviderExecutionTransport } from '../../languagemodels/ProviderExecutionTransport';
-import { resolveCodexExecutionAuth } from '../../languagemodels/codexExecutionAuth';
-import paths from '@pkg/utils/paths';
 import {
   AgentThreadTokenUsageService,
   SettingsAgentThreadTokenUsageRepository,
@@ -85,13 +82,7 @@ export class ProviderUsageServiceProvider {
     const claudeLimits = new ClaudeLimitNormalizer(codec, now);
     const codexLimits = new CodexLimitNormalizer(codec, now);
     this.limits = new ProviderLimitNormalizerRegistry([claudeLimits, codexLimits]);
-    const codexProbe = new CodexRateLimitProbe(
-      codexLimits,
-      getProviderExecutionTransport,
-      resolveCodexExecutionAuth,
-      () => paths.sullaRuntime,
-      now,
-    );
+    const codexProbe = new LazyCodexRateLimitProbe(codexLimits, now);
     this.usage = new ProviderUsageService(
       repository,
       this.queue,
