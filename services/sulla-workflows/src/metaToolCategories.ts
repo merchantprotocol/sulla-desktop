@@ -4,9 +4,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * Category for each meta tool, used to route bare tool names to the internal-tool endpoint.
- * Mirrors pkg/sulla-desktop/agent/tools/meta/manifests.ts without importing its tool loaders;
- * scripts/contracts/server-split-contract.test.mjs fails if the two drift.
+ * Registered category for bare tool names that workflows call without a `category/` prefix.
+ * Mirrors the Desktop tool manifests (pkg/sulla-desktop/agent/tools/<category>/manifests.ts)
+ * without importing their loaders. The category must match the registered one: the workflow
+ * gateway mints the tool capability for `<category>/<tool>` from this URL, and Desktop verifies
+ * it against the tool's registered category, so a wrong category fails with HTTP 403.
  */
 export const META_TOOL_CATEGORIES: Readonly<Record<string, string>> = {
   upsert_conversation_keywords: 'observation',
@@ -22,4 +24,5 @@ export const META_TOOL_CATEGORIES: Readonly<Record<string, string>> = {
   recall_index_store: 'memory',
   recall_conversations: 'memory',
   browse_tools: 'meta',
+  notify_user: 'notify',
 };

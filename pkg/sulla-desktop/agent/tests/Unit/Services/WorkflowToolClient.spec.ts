@@ -16,6 +16,16 @@ describe('workflow tool category routing', () => {
     await expect(new Client('test-only-capability').call('recall_index_lookup', {})).resolves.toEqual({ outcome: 'completed' });
     expect(new URL(fetch.mock.calls[0][0]).pathname).toBe('/internal/tools/memory/recall_index_lookup');
   });
+  it('routes bare notify_user to its registered notify category', async() => {
+    // regression: bare notify_user went to meta/notify_user, so the gateway minted a meta/notify_user
+    // capability that Desktop rejected against the registered notify/notify_user (HTTP 403).
+    const paths: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((url: string) => { paths.push(new URL(url).pathname); return Promise.resolve(new Response('{}')) }));
+    const client = new Client('test-only-capability');
+    await client.call('notify_user', {});
+    await client.call('spawn_agent', {});
+    expect(paths).toEqual(['/internal/tools/notify/notify_user', '/internal/tools/meta/spawn_agent']);
+  });
   it('preserves qualified names, explicit categories and the unknown-tool default', async() => {
     const paths: string[] = [];
     vi.stubGlobal('fetch', vi.fn((url: string) => { paths.push(new URL(url).pathname); return Promise.resolve(new Response('{}')) }));
