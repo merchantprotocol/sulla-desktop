@@ -361,7 +361,7 @@ describe('W3 wake-admission start-path tripwire', () => {
 
     expect(tree.read('agent/languagemodels/ModelCliStartAdmission.ts')).toMatch(/getAdmission: typeof getWakeAdmission = getWakeAdmission/);
     for (const service of ['CodexService', 'ClaudeCodeService', 'CliAgentService']) {
-      expect(tree.read(`agent/languagemodels/${ service }.ts`), service).toMatch(/spawnAdmission = new ModelCliStartAdmission\(\)/);
+      expect(tree.read(`agent/languagemodels/${ service }.ts`), service).toMatch(/this\.spawnAdmission = startDependencies\.spawnAdmission \?\? new ModelCliStartAdmission\(\)/);
     }
     expect(tree.read(LAUNCHER).match(/new AgentContainerStartAdmission\(getWakeAdmission\(\), new MemoryAdmissionNoticePublisher\(\)\)/g)).toHaveLength(1);
   });
