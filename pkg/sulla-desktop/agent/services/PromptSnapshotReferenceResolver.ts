@@ -37,11 +37,6 @@ export class PromptSnapshotReferenceResolver {
     return [...missing.values()];
   }
 
-  /** True when an event is a CLI prompt reference rather than a full old-format row. */
-  hasReference(event: unknown): boolean {
-    return this.reference(event) !== null;
-  }
-
   /** Hydrate references from snapshot rows in the page or the optional lookup rows. */
   resolve<T extends PromptReferenceRow>(
     rows: readonly T[],

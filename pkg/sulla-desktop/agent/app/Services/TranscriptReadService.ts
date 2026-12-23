@@ -74,7 +74,6 @@ export class TranscriptReadService {
     const rows = visibleRecords.map((record, index) => this.toRow({
       ...record,
       raw_event: resolvedRows[index]?.event ?? record.raw_event,
-      raw_line: this.promptSnapshots.hasReference(record.raw_event) ? null : record.raw_line,
     }));
 
     return {
