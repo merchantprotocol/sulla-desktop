@@ -263,6 +263,8 @@ export class PersonaAdapter {
       onContinue: () => this.ci.continueRun(),
       onCancelSends: (sendIds) => { void this.ci.cancelHumanSends(sendIds) },
     });
+    this.controller.setResumeSnapshotRequester(threadId => this.ci.requestResumeSnapshot(threadId));
+    this.stopWatchers.push(() => this.controller.setResumeSnapshotRequester(undefined));
     this.stopWatchers.push(this.ci.onHumanSendReceipt(receipt => {
       if (receipt.status !== 'accepted') this.removeOptimisticHumanMessage(receipt.sendId);
       this.controller.acknowledgeHumanSend(receipt);

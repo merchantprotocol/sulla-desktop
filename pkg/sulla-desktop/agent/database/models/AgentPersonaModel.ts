@@ -15,6 +15,7 @@ import { personaLogger as console } from '@pkg/agent/utils/agentLogger';
 import type { ChatMessage, AgentRegistryEntry } from '../registry/AgentPersonaRegistry';
 import { MessageWindow } from '@pkg/pages/chat/messages/MessageWindow';
 import type { HumanSendDispatch, HumanSendReceipt } from '@pkg/shared/HumanSend';
+import type { ResumeSnapshotTurn } from '@pkg/shared/ChatTurnResume';
 
 export type PersonaTemplateId =
   | 'terminal'
@@ -143,6 +144,7 @@ export class AgentPersonaService {
    */
   private readonly speakListeners: SpeakListener[] = [];
   private readonly humanSendReceiptListeners = new Set<(receipt: HumanSendReceipt) => void>();
+  private readonly resumeSnapshotListeners = new Map<string, Set<(turns: ResumeSnapshotTurn[]) => void>>();
   private readonly optimisticHumanSendIds = new Set<string>();
 
   graphRunning = ref(false);
@@ -365,6 +367,28 @@ export class AgentPersonaService {
   onHumanSendReceipt(listener: (receipt: HumanSendReceipt) => void): () => void {
     this.humanSendReceiptListeners.add(listener);
     return () => this.humanSendReceiptListeners.delete(listener);
+  }
+
+  /** Pull durable restart work for one thread; timeout is fail-open for live input. */
+  requestResumeSnapshot(threadId: string, timeoutMs = 9_000): Promise<ResumeSnapshotTurn[]> {
+    return new Promise(resolve => {
+      const listeners = this.resumeSnapshotListeners.get(threadId) ?? new Set<(turns: ResumeSnapshotTurn[]) => void>();
+      this.resumeSnapshotListeners.set(threadId, listeners);
+      let settled = false;
+      const finish = (turns: ResumeSnapshotTurn[]): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        listeners.delete(finish);
+        if (!listeners.size) this.resumeSnapshotListeners.delete(threadId);
+        resolve(turns);
+      };
+      listeners.add(finish);
+      const timer = setTimeout(() => finish([]), timeoutMs);
+      void this.wsService.send(this.state.agentId, {
+        type: 'resume_snapshot', data: { threadId }, timestamp: Date.now(),
+      }).then(delivered => { if (!delivered) finish([]) }).catch(() => finish([]));
+    });
   }
 
   async cancelHumanSends(sendIds: string[]): Promise<boolean> {
@@ -622,6 +646,17 @@ export class AgentPersonaService {
         };
         for (const listener of this.humanSendReceiptListeners) listener(receipt);
       }
+      return;
+    }
+
+    if (msg.type === 'resume_snapshot') {
+      const data = msg.data as { threadId?: unknown; turns?: unknown; failedTurns?: unknown } | undefined;
+      const threadId = typeof data?.threadId === 'string' ? data.threadId : '';
+      const turns = [
+        ...(Array.isArray(data?.turns) ? data.turns as ResumeSnapshotTurn[] : []),
+        ...(Array.isArray(data?.failedTurns) ? data.failedTurns as ResumeSnapshotTurn[] : []),
+      ];
+      for (const listener of [...(this.resumeSnapshotListeners.get(threadId) ?? [])]) listener(turns);
       return;
     }
 

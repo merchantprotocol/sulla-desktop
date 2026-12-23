@@ -21,9 +21,11 @@ export interface ResumeSnapshotTurn {
   createdAt: string;
   resumeAttempts: number;
   stale: boolean;
+  status?: 'requeued' | 'failed';
+  lastError?: string;
 }
 
 export interface ResumeSnapshotResponse {
   type: 'resume_snapshot';
-  data: { threadId: string; turns: ResumeSnapshotTurn[] };
+  data: { threadId: string; turns: ResumeSnapshotTurn[]; failedTurns?: ResumeSnapshotTurn[] };
 }

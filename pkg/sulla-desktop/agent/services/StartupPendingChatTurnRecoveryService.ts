@@ -44,19 +44,25 @@ export interface StartupPendingChatTurnRecoveryOptions {
   wait?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   onRetry?: (error: unknown, attempt: number, delayMs: number) => void;
   maxAttempts?: number;
+  pollIntervalMs?: number;
 }
 
-/** One startup-only sweep. Requeued rows stay durable and are later pulled by the renderer. */
+/** Startup sweeper; it only settles rows after their recorded runtime lease is dead. */
 export class StartupPendingChatTurnRecoveryService {
   private readonly controller = new AbortController();
   private runPromise?: Promise<void>;
+  private firstSweepResolve?: () => void;
+  private readonly firstSweepPromise = new Promise<void>(resolve => { this.firstSweepResolve = resolve });
+  private readonly settledRows = new Set<string>();
   private readonly random: () => number;
   private readonly wait: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   private readonly onRetry: (error: unknown, attempt: number, delayMs: number) => void;
   private readonly maxAttempts: number;
+  private readonly pollIntervalMs: number;
 
   constructor(
-    private readonly turns: Pick<PendingChatTurnRepository, 'findDeadOwned' | 'settleDeadOwned'>,
+    private readonly turns: Pick<PendingChatTurnRepository, 'findDeadOwned' | 'settleDeadOwned'>
+      & Partial<Pick<PendingChatTurnRepository, 'hasLiveOwned'>>,
     private readonly runtimeId: string,
     private readonly proofs: PendingChatTurnProofReader,
     options: StartupPendingChatTurnRecoveryOptions = {},
@@ -67,12 +73,13 @@ export class StartupPendingChatTurnRecoveryService {
       console.warn(`[StartupPendingChatTurnRecovery] retry ${ attempt } in ${ delayMs }ms:`, error);
     });
     this.maxAttempts = options.maxAttempts ?? 3;
+    this.pollIntervalMs = options.pollIntervalMs ?? 10_000;
   }
 
-  /** Starts exactly one retrying boot sweep and never blocks live chat input. */
+  /** Resolves after the first successful sweep; later passes only watch for dead leases. */
   start(): Promise<void> {
-    this.runPromise ??= this.retryUntilAvailable();
-    return this.runPromise;
+    this.runPromise ??= this.sweepUntilStopped();
+    return this.firstSweepPromise;
   }
 
   /** Exposed for deterministic integration tests; it does no in-session reclaim. */
@@ -80,30 +87,42 @@ export class StartupPendingChatTurnRecoveryService {
     const rows = await this.turns.findDeadOwned(this.runtimeId);
     for (const row of rows) {
       if (this.controller.signal.aborted) return;
-      await this.settle(row);
+      const key = this.rowKey(row);
+      if (this.settledRows.has(key)) continue;
+      if (await this.settle(row)) this.settledRows.add(key);
     }
   }
 
   stop(): void {
     this.controller.abort();
+    this.firstSweepResolve?.();
   }
 
-  private async settle(row: PendingChatTurnRecord): Promise<void> {
+  private async settle(row: PendingChatTurnRecord): Promise<boolean> {
     const proof = await this.proofs.read(row.channelId, row.threadId);
     let result: 'requeued' | 'completed' | 'handed_off' | 'failed';
     if (proof.answered.has(row.sendId)) result = 'completed';
     else if (proof.handedOff.has(row.sendId)) result = 'handed_off';
     else if (row.resumeAttempts >= this.maxAttempts) result = 'failed';
     else result = 'requeued';
-    await this.turns.settleDeadOwned(row, this.runtimeId, result);
+    return this.turns.settleDeadOwned(row, this.runtimeId, result);
   }
 
-  private async retryUntilAvailable(): Promise<void> {
+  private rowKey(row: PendingChatTurnRecord): string {
+    return `${ row.channelId }\u0000${ row.threadId }\u0000${ row.sendId }`;
+  }
+
+  private async sweepUntilStopped(): Promise<void> {
     let attempt = 0;
     while (!this.controller.signal.aborted) {
       try {
         await this.sweepOnce();
-        return;
+        attempt = 0;
+        this.firstSweepResolve?.();
+        if (!this.turns.hasLiveOwned) return;
+        const hasLiveOwner = await this.turns.hasLiveOwned(this.runtimeId);
+        if (!hasLiveOwner) return;
+        await this.wait(this.nextPollDelay(), this.controller.signal);
       } catch (error) {
         if (this.controller.signal.aborted) return;
         attempt++;
@@ -115,10 +134,16 @@ export class StartupPendingChatTurnRecoveryService {
     }
   }
 
+  private nextPollDelay(): number {
+    const delay = this.pollIntervalMs * (0.75 + this.random() * 0.5);
+    return Math.max(1, Math.round(delay));
+  }
+
   private defaultWait(milliseconds: number, signal: AbortSignal): Promise<void> {
     return new Promise(resolve => {
       if (signal.aborted) { resolve(); return }
       const timer = setTimeout(done, milliseconds);
+      timer.unref?.();
       const onAbort = (): void => done();
       function done(): void {
         clearTimeout(timer);
