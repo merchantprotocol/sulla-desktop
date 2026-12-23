@@ -43,8 +43,11 @@ export interface CapabilityRevocationStore {
 }
 
 export class CapabilityTokenError extends Error {
-  constructor(public readonly code: 'missing' | 'malformed' | 'invalid' | 'expired' | 'not_yet_valid' | 'audience' | 'revoked' | 'scope', message: string) {
+  readonly code: 'missing' | 'malformed' | 'invalid' | 'expired' | 'not_yet_valid' | 'audience' | 'revoked' | 'scope';
+
+  constructor(code: 'missing' | 'malformed' | 'invalid' | 'expired' | 'not_yet_valid' | 'audience' | 'revoked' | 'scope', message: string) {
     super(message);
+    this.code = code;
     this.name = 'CapabilityTokenError';
   }
 }
