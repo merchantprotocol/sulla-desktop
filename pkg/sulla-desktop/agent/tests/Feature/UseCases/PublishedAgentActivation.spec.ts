@@ -58,6 +58,8 @@ dbDescribe('published agent activation on real Postgres', () => {
       return Response.json({ id: `bundled-${ path }`, current_version_id: `bundled-version-${ path }` }, { status: 201 });
     }
     if (endpoint.startsWith('/v1/files?')) return Response.json(rows);
+    const publication = /^\/v1\/files\/([^/]+)\/versions\/([^/]+)\/publish$/.exec(endpoint);
+    if (publication && init?.method === 'POST') return Response.json({ ok: true });
     const preview = /^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/.exec(endpoint);
     if (preview) return new Response(contents.get(`${ decodeURIComponent(preview[1]) }:${ decodeURIComponent(preview[2]) }`) ?? '', { status: 200 });
     const metadata = /^\/v1\/files\/([^/]+)$/.exec(endpoint);
