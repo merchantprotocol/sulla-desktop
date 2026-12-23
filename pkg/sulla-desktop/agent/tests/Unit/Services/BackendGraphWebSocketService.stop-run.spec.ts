@@ -72,7 +72,7 @@ beforeEach(async() => {
   actualGetConversationLogger ??= (await vi.importActual<typeof import('../../../services/ConversationLogger')>(
     '../../../services/ConversationLogger'
   )).getConversationLogger;
-  vi.spyOn(Module as any, '_load').mockImplementation((request: string, parent: unknown, isMain: boolean) => {
+  (vi.spyOn as any)(Module, '_load').mockImplementation((request: string, parent: unknown, isMain: boolean) => {
     if (request === './ConversationLogger') {
       return { getConversationLogger: () => stopLoggerRef.useActualLogger ? actualGetConversationLogger!() : stopLoggerRef.current };
     }
