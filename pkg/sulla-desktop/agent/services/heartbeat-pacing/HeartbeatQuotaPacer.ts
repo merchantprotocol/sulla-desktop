@@ -79,9 +79,11 @@ export class HeartbeatQuotaPacer {
         return this.blocked(input, nowMs, decidedAt, 'hold', holdUntil, null, currentInterval, weekly?.usedPercent ?? null, dataState);
       }
       const intervalMinutes = Math.max(baseInterval, currentInterval);
+      const estimatedWindows = [weekly, fiveHour].filter(window => window?.source === 'estimated').map(window => window?.id).join(', ');
+      const sourceNote = estimatedWindows ? ` Estimated quota source: ${ estimatedWindows }.` : '';
       const reason = dataState === 'stale'
-        ? `Quota data stale since ${ weekly?.capturedAt ?? 'unknown' }; steady pace at ${ intervalMinutes }m, work size 1.`
-        : `No usable quota data for ${ input.providerId ?? 'the heartbeat provider' }; steady pace at ${ intervalMinutes }m, work size 1.`;
+        ? `Quota data stale since ${ weekly?.capturedAt ?? 'unknown' }; steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`
+        : `No usable quota data for ${ input.providerId ?? 'the heartbeat provider' }; steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`;
       return this.makeDecision(input, nowMs, decidedAt, 'steady', reason, intervalMinutes, 1, weekly?.usedPercent ?? null, null, null, dataState, null, null, weekly?.capturedAt ?? null, input.previousBurnEstimate);
     }
 
@@ -125,7 +127,7 @@ export class HeartbeatQuotaPacer {
         currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', null, holdUntil, weekly.capturedAt, burnEstimate, holdUntil);
     }
 
-    const shouldHold = used >= target || projectedEnd >= 0.97 || (input.budgetPace === 'hard-conserve' && error > 0);
+    const shouldHold = used >= target || projectedEnd >= 0.97 || (input.budgetPace === 'hard-conserve' && error > 0) || (error > 0.03 && currentInterval >= 240);
     if (shouldHold) {
       const fiveHourReset = Date.parse(fiveHour.resetsAt!);
       const nextReview = nowMs + 60 * 60 * 1000;
@@ -145,13 +147,14 @@ export class HeartbeatQuotaPacer {
 
     const requiredBurn = Math.max(0, target - used) / Math.max(remainingFraction, 0.01);
     const ratio = this.clamp(requiredBurn / Math.max(burnEstimate, 0.02), 0.5, 2);
-    const demand = currentWorkSize / currentInterval;
+    const paceInterval = Math.max(5, currentInterval);
+    const demand = currentWorkSize / paceInterval;
     const adjustedDemand = demand * Math.pow(ratio, 0.7);
     let intervalMinutes = this.clamp(currentWorkSize / Math.max(adjustedDemand, 0.0001), 5, 240);
     let workSize = currentWorkSize;
     let mode: HeartbeatPaceMode = shouldSlow ? 'slow' : 'accelerate';
     if (shouldSlow) {
-      intervalMinutes = Math.max(currentInterval, intervalMinutes);
+      intervalMinutes = Math.max(paceInterval, intervalMinutes);
       workSize = 1;
     } else if (intervalMinutes <= 5 && ratio > 1) {
       workSize = Math.min(4, Math.ceil(adjustedDemand * 5));

@@ -5,7 +5,7 @@
 import { SullaSettingsModel } from '../../database/models/SullaSettingsModel';
 import { HeartbeatRunAuditModel } from '../../database/models/HeartbeatRunAuditModel';
 import { agentDefinitionService } from '../AgentDefinitionService';
-import { BudgetPolicyService, budgetPolicyService, type ProviderPace } from '../BudgetPolicyService';
+import { budgetPolicyService, type BudgetPolicyService, type ProviderPace } from '../BudgetPolicyService';
 import { getModelDefaults, resolveDefaultChoice } from '../../languagemodels/modelDefaults';
 import { MeterableUsageNormalizer } from '../../app/Services/ProviderUsage/UsageSourceStrategies';
 import { QuotaFreshness } from '../../app/Services/ProviderUsage/QuotaFreshness';
@@ -70,6 +70,10 @@ export class HeartbeatQuotaReader {
     const raw = await this.settings.get(key, null);
     const snapshot = this.codec.snapshot(raw);
     if (!snapshot) return { providerId, weeklyWindow: null, fiveHourWindow: null, dataState: 'missing', budgetPace: await this.budgetPace(providerId) };
+    const snapshotProviderId = this.canonical(snapshot.providerId);
+    if (snapshotProviderId && snapshotProviderId !== providerId) {
+      return { providerId, weeklyWindow: null, fiveHourWindow: null, dataState: 'missing', budgetPace: await this.budgetPace(providerId) };
+    }
 
     const weeklyWindow = this.weeklyWindow(snapshot);
     const fiveHourWindow = this.fiveHourWindow(snapshot);
