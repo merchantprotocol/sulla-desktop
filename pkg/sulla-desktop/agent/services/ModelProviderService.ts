@@ -117,6 +117,8 @@ class ModelProviderService {
   private ipcRegistered = false;
   private changeListeners: ChangeListener[] = [];
   private vaultListenerRegistered = false;
+  /** Last definite connected result per provider. An inconclusive check (timeout, busy VM, locked vault) never hides a provider that was signed in. */
+  private readonly lastConnectedProviders = new Map<string, ProviderInfo>();
 
   // ── Lifecycle ──────────────────────────────────────────────────
 
@@ -246,6 +248,25 @@ class ModelProviderService {
     }
   }
 
+  /**
+   * A definite result (connected, or definitely signed out / not set up) replaces the remembered one.
+   * An inconclusive result keeps the provider's last confirmed connected state, so a slow probe
+   * never makes a signed-in provider disappear from pickers. Applies to every provider alike.
+   */
+  private withLastKnownConnection(info: ProviderInfo): ProviderInfo {
+    if (info.connectionStatus !== 'unknown') {
+      if (info.connected) this.lastConnectedProviders.set(info.id, info);
+      else this.lastConnectedProviders.delete(info.id);
+
+      return info;
+    }
+    const known = this.lastConnectedProviders.get(info.id);
+    if (!known) return info;
+    console.warn(`[ModelProviderService] ${ info.id } connection check was inconclusive; keeping its last confirmed connected state`);
+
+    return { ...known };
+  }
+
   private modelInfo(providerId: string, model: { id: string; name: string; description?: string; efforts?: { id: string; description?: string }[]; defaultEffort?: string; upgrade?: string; unverified?: boolean }): ProviderModelInfo {
     const automatic = model.id === providerId && /^auto\b/i.test(model.name.trim());
     // parseClaudeCliModels marks a CLI family alias (its id differs from the
@@ -320,9 +341,9 @@ class ModelProviderService {
       } as ProviderInfo;
     }));
     results.forEach((r, i) => {
-      providers.push(r.status === 'fulfilled'
+      providers.push(this.withLastKnownConnection(r.status === 'fulfilled'
         ? r.value
-        : { id: candidates[i].id, name: candidates[i].name, connected: false, accessMethod: 'unknown', accessLabel: 'Connection unavailable', selectable: false, connectionStatus: 'unknown' });
+        : { id: candidates[i].id, name: candidates[i].name, connected: false, accessMethod: 'unknown', accessLabel: 'Connection unavailable', selectable: false, connectionStatus: 'unknown' }));
     });
 
     console.log(`[ModelProviderService] getAvailableProviders: returning ${ providers.length } providers`);
