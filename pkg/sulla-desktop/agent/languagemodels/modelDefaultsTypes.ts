@@ -15,9 +15,17 @@ export type ModelDefaultChoice =
  | { kind: 'agent'; agentId: string }
  | { kind: 'model'; choice: AgentModelChoice };
 
+/** Heartbeat always has an agent and keeps a separate model choice as its default. */
+export interface HeartbeatDefaultChoice {
+ agentId: string;
+ modelChoice: AgentModelChoice;
+}
+
+export type ModelDefaultValue = ModelDefaultChoice | HeartbeatDefaultChoice;
+
 export interface ModelDefaults {
  chat: ModelDefaultChoice;
- heartbeat: ModelDefaultChoice;
+ heartbeat: HeartbeatDefaultChoice;
 }
 
 export type ModelDefaultKey = keyof ModelDefaults;
@@ -54,7 +62,13 @@ export function sameModelChoice(a: AgentModelChoice, b: AgentModelChoice): boole
  return true;
 }
 
-export function sameModelDefault(a: ModelDefaultChoice, b: ModelDefaultChoice): boolean {
+export function sameModelDefault(a: ModelDefaultValue, b: ModelDefaultValue): boolean {
+ const aIsHeartbeat = !('kind' in a);
+ const bIsHeartbeat = !('kind' in b);
+ if (aIsHeartbeat && bIsHeartbeat) {
+  return a.agentId === b.agentId && sameModelChoice(a.modelChoice, b.modelChoice);
+ }
+ if (aIsHeartbeat || bIsHeartbeat) return false;
  if (a.kind === 'agent' && b.kind === 'agent') return a.agentId === b.agentId;
  if (a.kind === 'model' && b.kind === 'model') return sameModelChoice(a.choice, b.choice);
  return false;

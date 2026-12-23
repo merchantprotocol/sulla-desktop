@@ -20,6 +20,7 @@ import { getWebSocketClientService } from '../services/WebSocketClientService';
 import { memoryWriterInboxProvider } from '../app/Providers/MemoryWriterInboxServiceProvider';
 
 import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
+import type { AgentModelChoice } from '../languagemodels/modelRoutingTypes';
 import type { AbortService } from '../services/AbortService';
 import type { WorkflowPlaybookState } from '../workflow/types';
 
@@ -233,6 +234,7 @@ export interface AgentGraphState extends BaseThreadState {
       excludeSoul?:  boolean;         // if true, skip the global soul prompt from settings
       model?:        string;          // per-agent model override: explicit model ID or tier name ('fast'|'balanced'|'powerful')
       provider?:     string;          // per-agent provider override (defaults to primary provider when only model is set)
+      modelChoice?:  AgentModelChoice; // database-backed agent model_choice, also read by TurnProviderResolver
       effort?:                   string;          // explicit per-job Codex reasoning effort
       runLocation?:  'vm' | 'container';
 
