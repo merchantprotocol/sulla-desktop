@@ -28,7 +28,8 @@ it('recognizes only the exact enabled user projection as current', async() => {
 
   await expect(repository.isCurrent(projection)).resolves.toBe(true);
   expect(queryOne).toHaveBeenCalledOnce();
-  expect(queryOne.mock.calls[0][1]).toEqual([
+  const [, parameters] = queryOne.mock.calls[0] as unknown as [unknown, unknown];
+  expect(parameters).toEqual([
     projection.slug, projection.fileId, projection.versionId, projection.name,
     projection.description, JSON.stringify(projection.manifest), projection.runtime,
     JSON.stringify(projection.files), projection.version,
