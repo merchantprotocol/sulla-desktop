@@ -680,7 +680,7 @@ export class AgentPersonaService {
       return;
     }
 
-    if (msg.type === 'resume_snapshot') {
+    if (msg.type === 'resume_snapshot_result') {
       const data = msg.data as { threadId?: unknown; turns?: unknown; failedTurns?: unknown } | undefined;
       const threadId = typeof data?.threadId === 'string' ? data.threadId : '';
       const turns = [

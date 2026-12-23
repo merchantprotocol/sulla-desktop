@@ -190,6 +190,21 @@ export class PendingChatTurnRepository {
     return rows.map(row => this.toRecord(row));
   }
 
+  /** Selects only unsettled receipts so thread-state proof metadata can be compacted safely. */
+  async findPendingSendIds(channelId: string, threadId: string, sendIds: readonly string[], runtimeId?: string): Promise<string[]> {
+    const ids = this.uniqueIds(sendIds);
+    if (!ids.length) return [];
+    const rows = await this.withOperationTimeout(() => this.client.query<{ send_id: string }>(`
+      SELECT send_id
+      FROM pending_chat_turns
+      WHERE channel_id = $1 AND thread_id = $2
+        AND send_id = ANY($3::text[])
+        AND status IN ('pending', 'requeued')
+        AND ($4::text IS NULL OR claim_owner = $4)
+    `, [channelId, threadId, ids, runtimeId ?? null]));
+    return rows.map(row => row.send_id);
+  }
+
   async findDeadOwned(runtimeId: string): Promise<PendingChatTurnRecord[]> {
     const rows = await this.withOperationTimeout(() => this.client.query<PendingChatTurnRow>(`
       SELECT pending.channel_id, pending.thread_id, pending.send_id, pending.trigger_type,
