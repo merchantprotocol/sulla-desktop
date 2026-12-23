@@ -240,6 +240,7 @@ export class AgentTranscriptDirectWriter {
   }
 
   async flushAllDurably(timeoutMs = 2000): Promise<boolean> {
+    if (!await this.waitForFlush(this.recovery, timeoutMs)) return false;
     const threadIds = new Set([...this.lanes.keys(), ...this.batchAccumulator.threadIds()]);
     const flushed = await Promise.all([...threadIds].map(threadId => this.flushThreadDurably(threadId, timeoutMs)));
     return flushed.every(Boolean);
