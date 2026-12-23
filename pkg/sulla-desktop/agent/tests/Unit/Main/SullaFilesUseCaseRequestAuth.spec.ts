@@ -88,6 +88,15 @@ describe('use-case index requests from the trusted main process', () => {
     expect(call).toMatchObject({ url: `${ ORIGIN }/v1/local/system-areas`, token: LOCAL_TOKEN, bearer: false });
   });
 
+  it('reads published Use Case content with the local credential, not through the audited preview route', async() => {
+    const request = await unlockedIndex();
+    const response = await request('/v1/local/system-areas/use-case-content?fileId=file-1&versionId=version-1');
+    expect(response.status).toBe(200);
+    expect(callsTo('/v1/local/system-areas/use-case-content')).toEqual([expect.objectContaining({
+      url: `${ ORIGIN }/v1/local/system-areas/use-case-content?fileId=file-1&versionId=version-1`, token:LOCAL_TOKEN, bearer:false,
+    })]);
+  });
+
   it('sends ingest, move and audit to their local routes with the credential and the original body headers', async() => {
     const request = await unlockedIndex();
     const ingest = await request('/v1/local/system-areas/ingest?collectionId=home&path=Use+Cases%2Fagents%2Fa%2Fagent.yaml', {

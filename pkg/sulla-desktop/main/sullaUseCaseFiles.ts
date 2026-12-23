@@ -40,6 +40,7 @@ import { UseCaseFilesJournalFeed, type UseCaseFilesJournalChange } from './UseCa
 
 const USE_CASE_ROW_LIMIT = 20_000;
 const USE_CASE_REQUEST_TIMEOUT_MS = 120_000;
+const USE_CASE_CONTENT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const STARTUP_RECONCILIATION_RETRY_BASE_MS = 2_000;
 const STARTUP_RECONCILIATION_RETRY_MAX_MS = 60_000;
 
@@ -110,8 +111,11 @@ export class SullaUseCaseFiles {
   private startupReconciliationTimer?: NodeJS.Timeout;
   private packageChangeFeed?: UseCaseFilesJournalFeed;
   private readonly reportedModelConflicts = new Set<string>();
+  private readonly reportedIndexErrors = new Map<string,string>();
   private readonly packageOutcomes = new Map<string,string>();
-  private readonly projectedRuntimePackages = new Map<string,string>();
+  private readonly projectedPackageSignatures = new Map<string,string>();
+  private readonly publishedContentCache = new Map<string,Buffer>();
+  private publishedContentCacheBytes = 0;
   private readonly migration: UseCaseFilesMigrationService;
   private readonly publishedSkillDocument = new PublishedSkillDocument(parseSkillMarkdown, splitSkillMarkdown, text);
   private readonly runtimeComparison = new PublishedAgentRuntimeComparison();
@@ -275,11 +279,45 @@ export class SullaUseCaseFiles {
     return rows;
   }
 
+  /** A package version is the complete set of published file versions, not just its manifest anchor. */
+  private packageVersionSignature(rows:readonly FilesRow[]):string {
+    return rows.filter(row => !row.deleted_at && activePublishedVersion(row))
+      .map(row => `${ row.id }:${ activePublishedVersion(row) }:${ row.path }`).sort().join('|');
+  }
+
+  private rememberProjectedPackage(key:string, signature:string):void {
+    this.projectedPackageSignatures.delete(key);
+    this.projectedPackageSignatures.set(key, signature);
+    if (this.projectedPackageSignatures.size > USE_CASE_ROW_LIMIT) {
+      const oldest = this.projectedPackageSignatures.keys().next().value;
+      if (oldest !== undefined) this.projectedPackageSignatures.delete(oldest);
+    }
+  }
+
   private async content(file:Pick<FilesRow, 'id'|'path'>, versionId:string):Promise<Buffer> {
-    const endpoint = `/v1/files/${ encodeURIComponent(file.id) }/preview?versionId=${ encodeURIComponent(versionId) }`;
+    const cacheKey = `${ file.id }\0${ versionId }`;
+    const cached = this.publishedContentCache.get(cacheKey);
+    if (cached) {
+      this.publishedContentCache.delete(cacheKey);
+      this.publishedContentCache.set(cacheKey, cached);
+      return cached;
+    }
+    const query = new URLSearchParams({ fileId:file.id, versionId });
+    const endpoint = `/v1/local/system-areas/use-case-content?${ query.toString() }`;
     const response = await this.requestFiles(endpoint);
     if (!response.ok) throw new Error(`Files request ${ endpoint } failed (${ response.status }); ${ file.path } published content unavailable`);
-    return Buffer.from(await response.arrayBuffer());
+    const result = Buffer.from(await response.arrayBuffer());
+    if (result.byteLength <= USE_CASE_CONTENT_CACHE_MAX_BYTES) {
+      while (this.publishedContentCacheBytes + result.byteLength > USE_CASE_CONTENT_CACHE_MAX_BYTES || this.publishedContentCache.size >= USE_CASE_ROW_LIMIT) {
+        const oldest = this.publishedContentCache.entries().next().value as [string,Buffer] | undefined;
+        if (!oldest) break;
+        this.publishedContentCache.delete(oldest[0]);
+        this.publishedContentCacheBytes -= oldest[1].byteLength;
+      }
+      this.publishedContentCache.set(cacheKey, result);
+      this.publishedContentCacheBytes += result.byteLength;
+    }
+    return result;
   }
 
   /** Project one exact package under the same advisory lock used by startup reconciliation. */
@@ -507,7 +545,21 @@ export class SullaUseCaseFiles {
   }
 
   private async auditError(file:FilesRow|undefined, versionId:string|undefined, message:string, packageKey:string):Promise<void> {
-    await this.requestFiles('/v1/local/system-areas/audit', { method:'POST', body:json({ fileId:file?.id, versionId, action:'use-case-index-error', details:{ message } }) }).catch(() => undefined);
+    const fileKey = file?.id ?? packageKey;
+    const errorSignature = `${ file?.path ?? packageKey }\0${ versionId ?? '-' }\0${ message }`;
+    if (this.reportedIndexErrors.get(fileKey) !== errorSignature) {
+      try {
+        const response = await this.requestFiles('/v1/local/system-areas/audit', { method:'POST', body:json({ fileId:file?.id, versionId, action:'use-case-index-error', details:{ message } }) });
+        if (response.ok) {
+          this.reportedIndexErrors.delete(fileKey);
+          this.reportedIndexErrors.set(fileKey, errorSignature);
+          if (this.reportedIndexErrors.size > USE_CASE_ROW_LIMIT) {
+            const oldest = this.reportedIndexErrors.keys().next().value;
+            if (oldest !== undefined) this.reportedIndexErrors.delete(oldest);
+          }
+        }
+      } catch { /* A failed audit write is retried with the next projection attempt. */ }
+    }
     const notificationKey = `${ packageKey }\0${ versionId ?? '-' }`;
     if (!SullaUseCaseFiles.notifiedActivationFailures.has(notificationKey) && Notification.isSupported()) {
       SullaUseCaseFiles.notifiedActivationFailures.add(notificationKey);
@@ -520,6 +572,14 @@ export class SullaUseCaseFiles {
     const published = packageRows.filter(row => activePublishedVersion(row));
     if (!published.length) {
       this.logPackageOutcome(type, packageSlug, 'skipped', undefined, 'no published file version; drafts are ignored');
+      return false;
+    }
+    const packageKey = `${ type }/${ packageSlug }`;
+    const packageSignature = this.packageVersionSignature(packageRows);
+    const previousSignature = this.projectedPackageSignatures.get(packageKey);
+    const packageVersionChanged = previousSignature !== undefined && previousSignature !== packageSignature;
+    if (!pendingRegistration && previousSignature === packageSignature) {
+      this.logPackageOutcome(type, packageSlug, 'skipped', published[0], 'this published package version is already indexed');
       return false;
     }
     const files:Record<string,StoredFile> = {};
@@ -577,11 +637,13 @@ export class SullaUseCaseFiles {
           }
           const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
           await workerModelRouting.clearPendingPublication(slug, observedAgent.id, { editToken:pendingRegistration.editToken, revision:pendingRegistration.revision });
+          this.rememberProjectedPackage(packageKey, packageSignature);
           this.logPackageOutcome(type, slug, 'skipped', anchor, 'this published version was already indexed while its pending mapping was being checked');
           return false;
         }
       }
       if (observedAgent?.removed_from_editor) {
+        this.rememberProjectedPackage(packageKey, packageSignature);
         this.logPackageOutcome(type, slug, 'skipped', anchor, 'the definition was removed from the agent editor');
         return false;
       }
@@ -592,22 +654,23 @@ export class SullaUseCaseFiles {
       }
       if (observedAgent && pending) throw new Error(`agents/${ slug } already has a definition; it was preserved until the Use Cases migration runs`);
       agentId = observedAgent?.id ?? publishedAgentId(slug, anchor.id);
-      alreadyIndexed = observedAgent?.use_case_file_id === anchor.id && observedAgent.use_case_version_id === versionId;
+      alreadyIndexed = !packageVersionChanged && observedAgent?.use_case_file_id === anchor.id && observedAgent.use_case_version_id === versionId;
     } else if (kind === 'skill') {
       const existing = await SkillDefinitionModel.findBySlug(slug);
       if (existing?.use_case_file_id && (!existing.enabled || existing.deleted_at)) {
+        this.rememberProjectedPackage(packageKey, packageSignature);
         this.logPackageOutcome(type, slug, 'skipped', anchor, 'the published skill is already disabled or deleted');
         return false;
       }
-      alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId;
+      alreadyIndexed = !packageVersionChanged && existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId;
     } else if (kind === 'routine') {
-      alreadyIndexed = await this.workflowProjection.isVersionIndexed(slug, anchor.id, versionId);
+      alreadyIndexed = !packageVersionChanged && await this.workflowProjection.isVersionIndexed(slug, anchor.id, versionId);
     } else if (kind === 'function') {
       if (!functionProjection) throw new Error(`functions/${ slug } projection content is unavailable`);
-      alreadyIndexed = await this.functionProjection.isCurrent(functionProjection);
+      alreadyIndexed = !packageVersionChanged && await this.functionProjection.isCurrent(functionProjection);
     } else if (kind === 'recipe') {
       const existing = await RecipeDefinitionModel.findBySlugAnyState(slug);
-      alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId && existing.enabled !== false;
+      alreadyIndexed = !packageVersionChanged && existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId && existing.enabled !== false;
     }
     if (alreadyIndexed) {
       // Re-scans of an already indexed version only re-check the skill memory pack; catalog refreshes
@@ -616,6 +679,7 @@ export class SullaUseCaseFiles {
         const parsed = this.publishedSkillDocument.parse(files, slug);
         await installMemoryPackForSkill(slug, parsed?.content.frontmatter, files);
       }
+      this.rememberProjectedPackage(packageKey, packageSignature);
       this.logPackageOutcome(type, slug, 'skipped', anchor, 'this published version is already indexed');
       return false;
     }
@@ -650,6 +714,7 @@ export class SullaUseCaseFiles {
         if (runtime && changed.length) {
           // A failed draft export must not fail the scan or overwrite the row; the next scan retries it.
           const exported = await this.exportRuntimeDraft(slug, packageRows, anchor, versionId, runtime);
+          if (exported !== 'failed') this.rememberProjectedPackage(packageKey, packageSignature);
           this.logPackageOutcome(type, slug, 'skipped', anchor, exported === 'failed'
             ? `kept-runtime; draft export pending (differs: ${ changed.join(', ') })`
             : `kept-runtime; exported draft for review (differs: ${ changed.join(', ') })`);
@@ -765,6 +830,7 @@ export class SullaUseCaseFiles {
       await workerModelRouting.clearPendingPublication(slug, agentId, createdAgentBinding).catch(() => undefined);
     }
     await this.afterPublishedActivation(kind, slug, files);
+    this.rememberProjectedPackage(packageKey, packageSignature);
     this.logPackageOutcome(type, slug, 'activated', anchor, 'published version projected into the runtime index');
     return true;
   }
@@ -866,6 +932,7 @@ export class SullaUseCaseFiles {
         continue;
       }
       active.add(key);
+      const packageSignature = this.packageVersionSignature(group.rows);
       if (group.type === 'agents' && isRetiredCodingManagerSlug(group.slug)) {
         this.logPackageOutcome(group.type, group.slug, 'skipped', fallback, 'retired agent slug');
         continue;
@@ -894,12 +961,12 @@ export class SullaUseCaseFiles {
       }
       const runtimeSlug = renamed?.slug ?? group.slug;
       const versionId = String(activePublishedVersion(anchor));
-      const versionKey = anchor.id + '\0' + versionId;
       if (await this.migration.hasIncompleteExport(key)) {
         this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'an interrupted database export is being resumed');
         continue;
       }
       if (await this.migration.isExportedVersion(key, anchor.id, versionId)) {
+        this.rememberProjectedPackage(key, packageSignature);
         this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'this version was exported from an unchanged database row');
         continue;
       }
@@ -909,6 +976,10 @@ export class SullaUseCaseFiles {
       if (group.type === 'agents' && unresolvedMappings.has('agents/' + group.slug)) {
         if (!pendingRegistration) continue;
         unresolvedMappings.delete('agents/' + group.slug);
+      }
+      if (!pendingRegistration && this.projectedPackageSignatures.get(key) === packageSignature) {
+        this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'this published package version is already indexed');
+        continue;
       }
       if (group.type === 'agents') {
         const existing = renamed ?? await AgentDefinitionModel.findExactBySlug(runtimeSlug);
@@ -939,7 +1010,7 @@ export class SullaUseCaseFiles {
         }
         const canOverwrite = !existing || ['local', 'filesystem-import', 'user'].includes(existing.source_kind);
         const indexed = canOverwrite && !!existing && existing.use_case_file_id === anchor.id && existing.use_case_version_id === versionId;
-        if (indexed && this.projectedRuntimePackages.get(key) === versionKey) {
+        if (indexed && this.projectedPackageSignatures.get(key) === packageSignature) {
           this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'this published version is already indexed');
           continue;
         }
@@ -949,7 +1020,7 @@ export class SullaUseCaseFiles {
           this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'the published skill is already disabled or deleted');
           continue;
         }
-        if (existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId && this.projectedRuntimePackages.get(key) === versionKey) {
+        if (existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId && this.projectedPackageSignatures.get(key) === packageSignature) {
           this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'this published version is already indexed');
           continue;
         }
@@ -962,7 +1033,7 @@ export class SullaUseCaseFiles {
           if (group.type === 'skills') projectedSkills = true;
         }
         reconciled = true;
-        projectedThisScan.set(key, versionKey);
+        projectedThisScan.set(key, packageSignature);
       } catch (error) {
         if (this.isInfrastructureUnavailable(error)) throw error;
         const message = this.errorMessage(error);
@@ -980,7 +1051,7 @@ export class SullaUseCaseFiles {
         const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry');
         await skillsRegistry.invalidate();
       }
-      for (const [key, versionKey] of projectedThisScan) this.projectedRuntimePackages.set(key, versionKey);
+      for (const [key, signature] of projectedThisScan) this.rememberProjectedPackage(key, signature);
     }
     for (const key of unresolvedMappings) {
       failedPackages.push(key + ": an unsettled model mapping from a different publication needs the owner's decision in AI Models");
@@ -1012,13 +1083,19 @@ export class SullaUseCaseFiles {
         continue;
       }
       active.add(key);
+      const packageSignature = this.packageVersionSignature(packageRows);
       const anchor = packageRows.find(row => activePublishedVersion(row));
       const versionId = anchor ? String(activePublishedVersion(anchor)) : undefined;
       if (await this.migration.hasIncompleteExport(key)) {
         this.logPackageOutcome(type, slug, 'skipped', anchor, 'an interrupted database export is being resumed');
         continue;
       }
+      if (this.projectedPackageSignatures.get(key) === packageSignature) {
+        this.logPackageOutcome(type, slug, 'skipped', anchor, 'this published package version is already indexed');
+        continue;
+      }
       if (anchor && versionId && await this.migration.isExportedVersion(key, anchor.id, versionId)) {
+        this.rememberProjectedPackage(key, packageSignature);
         this.logPackageOutcome(type, slug, 'skipped', anchor, 'this version was exported from an unchanged database row');
         continue;
       }
@@ -1027,6 +1104,7 @@ export class SullaUseCaseFiles {
           activated++;
           if (type === 'workflows') workflowsActivated = true;
         }
+        this.rememberProjectedPackage(key, packageSignature);
       } catch (error) {
         if (this.isInfrastructureUnavailable(error)) throw error;
         const message = this.errorMessage(error);
