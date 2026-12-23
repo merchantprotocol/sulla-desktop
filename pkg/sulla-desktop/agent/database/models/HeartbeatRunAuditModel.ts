@@ -26,7 +26,7 @@ export interface HeartbeatRunAuditInput {
   startedAt:                 Date;
   completedAt?:              Date | null;
   durationMs?:               number | null;
-  eventType:                 'started' | 'completed' | 'error' | 'aborted';
+  eventType:                 'started' | 'completed' | 'skipped' | 'error' | 'aborted';
   status?:                   string | null;
   statusNote?:               string | null;
   blockerReason?:            string | null;
@@ -218,7 +218,11 @@ export class HeartbeatRunAuditModel {
         ],
       );
     } catch (err) {
-      console.warn('[HeartbeatRunAuditModel] Failed to record heartbeat run:', err);
+      console.error('[HeartbeatRunAuditModel] Failed to record heartbeat run audit', {
+        runId: input.runId,
+        eventType: input.eventType,
+        error: err,
+      });
     }
   }
 
