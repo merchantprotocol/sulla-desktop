@@ -224,11 +224,16 @@ wait_for_tree_exit() {
     waited=$((waited + 1))
   done
 }
+# Keep case statements out of $( ... ): macOS /bin/sh is bash 3.2, which reads a
+# case pattern's ")" as the end of the command substitution and fails to parse.
+list_bundle_pids() {
+  ps -axo pid=,command= 2>/dev/null | while read -r process_pid process_command; do
+    case "$process_command" in "$1"*) printf '%s\n' "$process_pid";; esac
+  done
+}
 bundle_process_tree() {
   bundle_prefix="$1/Contents/MacOS/"
-  bundle_pids=$(ps -axo pid=,command= 2>/dev/null | while read -r process_pid process_command; do
-    case "$process_command" in "$bundle_prefix"*) printf '%s\n' "$process_pid";; esac
-  done)
+  bundle_pids=$(list_bundle_pids "$bundle_prefix")
   tree=""
   for bundle_pid in $bundle_pids; do tree="$tree $(collect_process_tree "$bundle_pid")"; done
   snapshot_process_tree "$tree"
@@ -309,17 +314,19 @@ if tree_is_running "$old_tree_seen"; then
   if ! kill -0 "$pid" 2>/dev/null && tree_is_running "$old_tree_seen"; then
     note "main process exited while child helper processes remained; continuing process-tree shutdown"
   fi
+  old_tree_stop="SIGTERM"
   if tree_is_running "$old_tree_seen"; then
     note "old application process tree survived SIGTERM; sending SIGKILL"
     signal_process_tree KILL "$old_tree_seen"
     wait_for_tree_exit "$old_tree_seen" 30
+    old_tree_stop="forced termination"
   fi
   if tree_is_running "$old_tree_seen"; then
     note "old application process tree remains alive after SIGKILL; refusing to swap a live bundle"
     write_failure_record "The old application could not be stopped safely before update installation."
     exit 1
   fi
-  note "old application process tree exited after graceful shutdown/forced termination"
+  note "old application process tree exited after $old_tree_stop"
 fi
 note "removing stale rollback bundle"
 rm -rf "$previous"
@@ -387,6 +394,15 @@ export async function launchMacInstaller(update: StagedMacUpdate): Promise<void>
   const healthDir = path.join(Electron.app.getPath('userData'), 'update-health');
 
   await fs.promises.writeFile(scriptPath, MAC_INSTALL_SCRIPT, { mode: 0o700 });
+  // Parse-check with the same /bin/sh that will run it. A helper that can't parse
+  // would die after the app quits and leave no Sulla running, so fail here instead
+  // and keep the app up.
+  try {
+    await run('/bin/sh', ['-n', scriptPath]);
+  } catch (error) {
+    await fs.promises.rm(helperDir, { recursive: true, force: true });
+    throw new Error(`Update installer failed its /bin/sh syntax check: ${ error instanceof Error ? error.message : String(error) }`);
+  }
   await new Promise<void>((resolve, reject) => {
     const targetVersion = path.basename(update.stageDir).replace(/^\.sulla-update-/, '');
     const child = spawn('/bin/sh', [scriptPath, String(process.pid), update.appPath, update.stagedAppPath, logPath, healthDir, targetVersion], {
