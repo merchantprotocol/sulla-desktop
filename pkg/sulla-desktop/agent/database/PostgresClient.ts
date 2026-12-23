@@ -91,6 +91,21 @@ export class PostgresClient {
   private readonly socketOutage = new DatabaseOutageState();
   private classifier: DatabaseUnavailableClassifier | null = null;
 
+  /** Temporary CI-only diagnostic for the real-Postgres pool-size-one hang. */
+  private traceSlowOperation<T>(label: string, run: (setPhase: (phase: string) => void) => Promise<T>): Promise<T> {
+    if (process.env.CI !== 'true' || process.env.SULLA_DATABASE_POOL_MAX !== '1') return run(() => undefined);
+
+    let phase = 'started';
+    const caller = new Error().stack?.split('\n').slice(2, 6).join(' | ') ?? 'unknown';
+    const timer = setTimeout(() => {
+      const pool = this.pool;
+      const state = pool ? `total=${ pool.totalCount } idle=${ pool.idleCount } waiting=${ pool.waitingCount }` : 'pool=none';
+      console.error(`[pg-hang-diagnostic] ${ label } still at ${ phase }; ${ state }; ${ caller }`);
+    }, 1_000);
+
+    return run(nextPhase => { phase = nextPhase }).finally(() => clearTimeout(timer));
+  }
+
   /** Host port the pool connects to (honours SULLA_DATABASE_URL). */
   get databasePort(): number | undefined {
     const url = process.env.SULLA_DATABASE_URL;
@@ -337,16 +352,24 @@ export class PostgresClient {
     if (this.shuttingDown) {
       return { rows: [], rowCount: 0, command: '', oid: 0, fields: [] } as unknown as QueryResult<T>;
     }
-    const client = await this.getClient();
-    return this.runQuery(client, text, params, this.querySignal?.getStore());
+    return this.traceSlowOperation('queryWithResult', async setPhase => {
+      setPhase('pool checkout');
+      const client = await this.getClient();
+      setPhase('query or client release');
+      return this.runQuery(client, text, params, this.querySignal?.getStore());
+    });
   }
 
   async query<T = any>(text: string, params: any[] = []): Promise<T[]> {
     if (this.shuttingDown) {
       return [];
     }
-    const client = await this.getClient();
-    return (await this.runQuery(client, text, params, this.querySignal?.getStore())).rows;
+    return this.traceSlowOperation('query', async setPhase => {
+      setPhase('pool checkout');
+      const client = await this.getClient();
+      setPhase('query or client release');
+      return (await this.runQuery(client, text, params, this.querySignal?.getStore())).rows;
+    });
   }
 
   /** Destroy a resolver's checked-out client on cancellation so its in-flight SQL is killed too. */
@@ -401,37 +424,44 @@ export class PostgresClient {
    * query (including the statement-timeout set_config below) has run.
    */
   async transaction<T>(callback: (client: PoolClient) => Promise<T>, options: PostgresTransactionOptions = {}): Promise<T> {
-    const client = await this.getClient();
-    const signal = this.querySignal?.getStore();
-    let released = false;
-    const abort = (): void => {
-      if (released) return;
-      released = true;
-      client.release(true);
-    };
-    signal?.addEventListener('abort', abort, { once: true });
-    try {
-      if (signal?.aborted) throw this.abortError(signal);
-      await client.query(PostgresTransactionMode.beginStatement(options));
-      await this.applyStatementTimeout(client, true);
-      if (signal?.aborted) throw this.abortError(signal);
-      const result = await callback(client);
-      if (signal?.aborted) throw this.abortError(signal);
-      await client.query('COMMIT');
-      return result;
-    } catch (err) {
-      if (signal?.aborted) abort();
-      if (!released) {
-        try { await client.query('ROLLBACK') } catch { /* preserve the original operation/commit error */ }
-      }
-      throw err;
-    } finally {
-      signal?.removeEventListener('abort', abort);
-      if (!released) {
+    return this.traceSlowOperation('transaction', async setPhase => {
+      setPhase('pool checkout');
+      const client = await this.getClient();
+      const signal = this.querySignal?.getStore();
+      let released = false;
+      const abort = (): void => {
+        if (released) return;
         released = true;
-        client.release();
+        client.release(true);
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      try {
+        setPhase('BEGIN or statement-timeout setup');
+        if (signal?.aborted) throw this.abortError(signal);
+        await client.query(PostgresTransactionMode.beginStatement(options));
+        await this.applyStatementTimeout(client, true);
+        if (signal?.aborted) throw this.abortError(signal);
+        setPhase('transaction callback');
+        const result = await callback(client);
+        if (signal?.aborted) throw this.abortError(signal);
+        setPhase('COMMIT');
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        setPhase('ROLLBACK');
+        if (signal?.aborted) abort();
+        if (!released) {
+          try { await client.query('ROLLBACK') } catch { /* preserve the original operation/commit error */ }
+        }
+        throw err;
+      } finally {
+        signal?.removeEventListener('abort', abort);
+        if (!released) {
+          released = true;
+          client.release();
+        }
       }
-    }
+    });
   }
 
   /**
