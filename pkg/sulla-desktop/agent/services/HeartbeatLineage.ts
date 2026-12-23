@@ -3,20 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { postgresClient, type PostgresClient } from '../database/PostgresClient';
+import {
+  ConversationTagsRepository,
+  type ConversationTagsDatabase,
+} from '../database/models/ConversationTagsRepository';
 
 export interface HeartbeatLineageMarker {
   rootThreadId: string;
   runStartedAt: string;
 }
-
-interface ConversationTagsRow {
-  id: string;
-  thread_id: string | null;
-  tags: string[] | null;
-}
-
-type HeartbeatLineageDatabase = Pick<PostgresClient, 'query'>;
 
 /** One source of truth for main-run detection and inherited Heartbeat tags. */
 export class HeartbeatLineage {
@@ -24,7 +19,11 @@ export class HeartbeatLineage {
 
   private readonly activeThreadTags = new Map<string, readonly string[]>();
 
-  constructor(private readonly database: HeartbeatLineageDatabase = postgresClient) {}
+  private readonly tagsRepository: ConversationTagsRepository;
+
+  constructor(database?: ConversationTagsDatabase) {
+    this.tagsRepository = new ConversationTagsRepository(database);
+  }
 
   isHeartbeatLineage(metadata: unknown): boolean {
     const values = this.record(metadata);
@@ -71,11 +70,7 @@ export class HeartbeatLineage {
     const requested = [...new Set(ids.filter(id => typeof id === 'string' && id.length > 0))];
     const result = new Map<string, string[]>();
     if (requested.length === 0) return result;
-    const rows = await this.database.query<ConversationTagsRow>(`
-      SELECT id, thread_id, tags
-      FROM conversation_history
-      WHERE id = ANY($1::text[]) OR thread_id = ANY($1::text[])
-    `, [requested]);
+    const rows = await this.tagsRepository.findByConversationOrThreadIds(requested);
     for (const row of rows) {
       const tags = [...new Set((row.tags ?? []).filter(tag => typeof tag === 'string' && tag.length > 0))];
       result.set(row.id, tags);
