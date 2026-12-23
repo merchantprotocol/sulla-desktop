@@ -8,9 +8,9 @@ import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
 export interface AgentContainerLifecycleSettings {
   enabled: boolean;
   /**
-   * C2': how long any non-running agent container (parked, finished, stopped or
-   * failed) stays idle before it is removed; also the reopen window that keeps
-   * a container reusable. Default 24 h.
+   * C2': generic idle/reopen window for legacy states. Terminal states use
+   * terminalGraceMs/recoveryGraceMs; all nonterminal/parked states are kept.
+   * Default 24 h.
    */
   idleRetentionMs: number;
   lowDiskTriggerFreeBytes: number;
@@ -23,17 +23,18 @@ export interface AgentContainerLifecycleSettings {
   pressureLowDisk?: boolean;
   /**
    * How long a container of a cleanly completed job stays after it exits
-   * before the timer removes it. Absent = idleRetentionMs.
+   * before the timer removes it. Absent = the 6 h terminal default.
    */
   terminalGraceMs?: number;
   /**
-   * How long a container of a blocked, failed, lost or stopped task stays
-   * (it is a recovery source a human may act on). Absent = idleRetentionMs.
+   * How long a container of a terminal failed/stopped task stays after it exits.
+   * Blocked/lost and all other nonterminal states are kept indefinitely. Absent = 6 h.
    */
   recoveryGraceMs?: number;
+  /** Under disk pressure, terminal containers must still have been stopped for this long. */
+  lowDiskGraceMs?: number;
   /**
-   * How long an exited generation that a newer generation of the same
-   * job/thread has replaced stays before removal. Absent = 10 minutes.
+   * Legacy persisted setting; supersession does not override the terminal-state gate.
    */
   supersededGraceMs?: number;
   /**
@@ -96,5 +97,5 @@ export interface AgentContainerLifecycleCandidate {
 }
 
 export type AgentContainerRemovalOutcome =
-  | { status: 'removed'; sizeRwBytes: number | null }
+  | { status: 'removed'; sizeRwBytes: number | null; backupPath?: string }
   | { status: 'skipped'; reason: string };

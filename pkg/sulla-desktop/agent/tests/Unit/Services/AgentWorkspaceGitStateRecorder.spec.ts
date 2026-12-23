@@ -102,6 +102,7 @@ describe('AgentWorkspaceGitStateRecorder', () => {
     { name: 'a scan that was cut off (no final D line) stays unknown', stdout: '', error: 'git repository scan did not finish' },
     { name: 'a root whose scan failed stays unknown even with D', stdout: 'E\t/home/agent\nD\n', error: 'git repository scan failed under: /home/agent' },
     { name: 'a repo whose counts failed stays unknown', stdout: 'R\t/workspace/repo\tmain\tabc\t\t-1\t0\nD\n', error: 'git counts unavailable for: /workspace/repo' },
+    { name: 'a repo without HEAD stays unknown', stdout: 'R\t/workspace/repo\tmain\t\torigin/main\t0\t0\nD\n', error: 'git HEAD unavailable for: /workspace/repo' },
   ])('$name', async({ stdout, error }) => {
     let receipt: AgentWorkspaceGitStateReceipt | undefined;
     const recorder = new AgentWorkspaceGitStateRecorder(

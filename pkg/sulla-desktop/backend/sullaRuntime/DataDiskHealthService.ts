@@ -7,6 +7,8 @@ import type { VMExecutor } from '@pkg/backend/backend';
 
 export const DATA_DISK_MOUNT_PATH = '/mnt/data';
 export const DATA_DISK_WARNING_THRESHOLD_PERCENT = 10;
+/** The default agent-reaper pressure threshold, surfaced through the tray's existing disk-health status. */
+export const DATA_DISK_WARNING_THRESHOLD_FREE_BYTES = 8 * 1024 ** 3;
 
 export type DataDiskHealthState = 'ok' | 'warning' | 'unknown';
 
@@ -81,7 +83,7 @@ export class DataDiskHealthParser {
     const percentFree = freeBytes / totalBytes * 100;
 
     return {
-      state: percentFree < DATA_DISK_WARNING_THRESHOLD_PERCENT ? 'warning' : 'ok',
+      state: percentFree < DATA_DISK_WARNING_THRESHOLD_PERCENT || freeBytes < DATA_DISK_WARNING_THRESHOLD_FREE_BYTES ? 'warning' : 'ok',
       totalBytes,
       freeBytes,
       percentFree,

@@ -6,8 +6,10 @@ export const DEFAULT_AGENT_CONTAINER_RETENTION_MS = 24 * 60 * 60 * 1_000;
 export const DEFAULT_AGENT_CONTAINER_PRUNE_THRESHOLD_PERCENT = 90;
 export const AGENT_CONTAINER_PRUNE_INTERVAL_MS = 5 * 60 * 1_000;
 export const AGENT_CONTAINER_PRUNE_STARTUP_DELAY_MS = 5_000;
+/** Poll the existing VM data-disk probe for threshold crossings without running a healthy-disk prune. */
+export const AGENT_CONTAINER_PRUNE_LOW_DISK_POLL_MS = 60 * 1_000;
 /** Default low-disk trigger/target (storage.lowDisk.*) when the user's settings can't be read. */
-export const DEFAULT_AGENT_CONTAINER_LOW_DISK_TRIGGER_FREE_BYTES = 10 * 1024 ** 3;
+export const DEFAULT_AGENT_CONTAINER_LOW_DISK_TRIGGER_FREE_BYTES = 8 * 1024 ** 3;
 export const DEFAULT_AGENT_CONTAINER_LOW_DISK_TARGET_FREE_BYTES = 15 * 1024 ** 3;
 /** Under low disk, a wake-protection deferral retries after this delay instead of a full interval. */
 export const AGENT_CONTAINER_PRUNE_LOW_DISK_CATCH_UP_MS = 60 * 1_000;
@@ -46,8 +48,10 @@ export class AgentContainerPruneConfig {
 }
 
 /** Default lifecycle timings for exited agent containers that can never be resumed. */
-export const DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS = 15 * 60 * 1_000;
-/** Blocked, failed, lost and stopped tasks are recovery sources: give a human time to act. */
+export const DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS = 6 * 60 * 60 * 1_000;
+/** Low space shortens the terminal grace, but never permits immediate removal. */
+export const DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS = 60 * 60 * 1_000;
+/** Kept for terminal failure/stop states; nonterminal tasks are never candidates. */
 export const DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS = 6 * 60 * 60 * 1_000;
-export const DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS = 10 * 60 * 1_000;
+export const DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS = DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS;
 export const DEFAULT_AGENT_CONTAINER_LOW_DISK_USED_PERCENT = 85;

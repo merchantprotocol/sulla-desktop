@@ -15,6 +15,8 @@ export const VM_STORAGE_MAINTENANCE_SETTING_KEYS = {
   dockerPruneIntervalHours:        'storage.dockerPrune.intervalHours',
   finishedAgentContainers:         'storage.dockerPrune.finishedAgentContainers',
   agentContainerRetentionHours:    'storage.dockerPrune.agentContainerRetentionHours',
+  agentContainerTerminalGraceHours: 'storage.dockerPrune.agentContainerTerminalGraceHours',
+  agentContainerLowDiskGraceHours: 'storage.dockerPrune.agentContainerLowDiskGraceHours',
   unusedImages:                    'storage.dockerPrune.unusedImages',
   buildCache:                      'storage.dockerPrune.buildCache',
   buildCacheKeepGb:                'storage.dockerPrune.buildCacheKeepGb',
@@ -70,6 +72,10 @@ export interface VmStorageMaintenanceSettingValues {
   dockerPruneIntervalHours: number;
   finishedAgentContainers: boolean;
   agentContainerRetentionHours: number;
+  /** How long an exited terminal agent container is retained before cleanup. */
+  agentContainerTerminalGraceHours: number;
+  /** Terminal-container grace while the VM data disk is under pressure. */
+  agentContainerLowDiskGraceHours: number;
   unusedImages: boolean;
   buildCache: boolean;
   buildCacheKeepGb: number;
@@ -120,6 +126,8 @@ const NUMBER_RULES: Partial<Record<VmStorageMaintenanceSettingField, NumberRule>
   heavyTaskGraceMinutes:        { min: 0, max: 24 * 60, integer: true },
   dockerPruneIntervalHours:     { min: 1, max: 24 * 30, integer: false },
   agentContainerRetentionHours: { min: 0.25, max: 24 * 90, integer: false },
+  agentContainerTerminalGraceHours: { min: 0.25, max: 24 * 90, integer: false },
+  agentContainerLowDiskGraceHours: { min: 0.25, max: 24 * 90, integer: false },
   buildCacheKeepGb:             { min: 0, max: 1024, integer: false },
   vmTrimIntervalHours:          { min: 1, max: 24 * 30, integer: false },
   logsMaxMb:                    { min: 10, max: 10 * 1024, integer: true },
@@ -155,6 +163,8 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   dockerPruneIntervalHours:     24,
   finishedAgentContainers:      true,
   agentContainerRetentionHours: 24,
+  agentContainerTerminalGraceHours: 6,
+  agentContainerLowDiskGraceHours: 1,
   unusedImages:                 true,
   buildCache:                   true,
   buildCacheKeepGb:             2,
@@ -187,7 +197,7 @@ export const VM_STORAGE_MAINTENANCE_DEFAULTS: Readonly<VmStorageMaintenanceSetti
   pressureBuildCacheKeepGb:     0,
   agentLifecycleEnabled:        true,
   depsIdleMinutes:              15,
-  lowDiskTriggerFreeGb:         10,
+  lowDiskTriggerFreeGb:         8,
   lowDiskTargetFreeGb:          15,
 });
 

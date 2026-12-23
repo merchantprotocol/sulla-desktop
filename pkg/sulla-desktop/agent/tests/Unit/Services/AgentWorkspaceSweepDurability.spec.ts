@@ -83,6 +83,9 @@ function lifecycleSettings(enabled: boolean): AgentContainerLifecycleSettings {
     idleRetentionMs: HOUR,
     lowDiskTriggerFreeBytes: 1,
     lowDiskTargetFreeBytes: 2,
+    terminalGraceMs: HOUR,
+    recoveryGraceMs: HOUR,
+    lowDiskGraceMs: HOUR,
   };
 }
 

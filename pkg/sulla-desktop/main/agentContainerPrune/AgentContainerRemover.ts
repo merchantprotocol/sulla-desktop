@@ -18,6 +18,10 @@ export interface AgentContainerRemovalRequest {
   stillRemovable(current: AgentContainerInventoryItem): Promise<boolean>;
 }
 
+export interface AgentContainerRecoveryBackupPort {
+  create(container: AgentContainerInventoryItem): Promise<{ path: string; repositories: number }>;
+}
+
 /** Outcome of a gated workspace-directory removal attempt. */
 export type AgentWorkspaceRemovalAttempt<T> = { ran: true; value: T } | { ran: false; reason: string };
 
@@ -31,6 +35,8 @@ export interface AgentContainerRemoverDependencies {
    * its writable layer. Absent = git state unknown = every container is kept.
    */
   gitSafety?: AgentContainerGitSafetyPort;
+  /** Required when Git state is unsafe or unknown; removal requires a verified recovery snapshot. */
+  recoveryBackup?: AgentContainerRecoveryBackupPort;
 }
 
 /**
@@ -64,12 +70,12 @@ export class AgentContainerRemover {
       return { status: 'skipped', reason: 'launch-waiting' };
     }
     // Slow proof outside the gate; the offline probe caches its answer for this exact stopped run.
-    const early = await this.checkGitSafety(request.container);
+    const early = await this.prepareSafety(request.container);
     if (!early.safe) {
       this.dependencies.logger.warn(`Kept ${ name } (${ early.reason }): ${ early.message }`);
       return { status: 'skipped', reason: early.reason };
     }
-    const attempt = await this.dependencies.gate.tryRunExclusive(key, () => this.removeHeld(request, key), 'removal');
+    const attempt = await this.dependencies.gate.tryRunExclusive(key, () => this.removeHeld(request, key, early.backupPath), 'removal');
     if (!attempt.ran) {
       this.dependencies.logger.info(`Kept ${ name }: its workspace is held by a ${ attempt.heldBy } in progress; retrying next pass.`);
       return { status: 'skipped', reason: `gate-held-by-${ attempt.heldBy }` };
@@ -101,7 +107,7 @@ export class AgentContainerRemover {
     return { ran: true, value: attempt.value.value };
   }
 
-  private async removeHeld(request: AgentContainerRemovalRequest, key: string): Promise<AgentContainerRemovalOutcome> {
+  private async removeHeld(request: AgentContainerRemovalRequest, key: string, backupPath?: string): Promise<AgentContainerRemovalOutcome> {
     const inventory = this.dependencies.inventory;
     const name = request.container.name;
     if (!inventory) return { status: 'skipped', reason: 'remover-has-no-inventory' };
@@ -117,7 +123,7 @@ export class AgentContainerRemover {
     // Same stopped run as the check before the gate (proven above), so this re-reads the receipt and
     // the probe's cached per-run answer instead of probing again while the gate is held.
     const gitSafety = await this.checkGitSafety(current);
-    if (!gitSafety.safe) {
+    if (!gitSafety.safe && !backupPath) {
       this.dependencies.logger.warn(`Kept ${ name } (${ gitSafety.reason }): ${ gitSafety.message }`);
       return { status: 'skipped', reason: gitSafety.reason };
     }
@@ -143,10 +149,26 @@ export class AgentContainerRemover {
       return { status: 'skipped', reason: 'remove-failed' };
     }
     const sizeRwBytes = current.sizeRwBytes ?? request.container.sizeRwBytes;
+    const jobId = confirmed.labels['com.sulla.job-id'] ?? 'unknown';
     const proof = gitSafety.safe && gitSafety.proof ? `; git ${ gitSafety.proof }` : '';
-    this.dependencies.logger.info(`Removed agent container ${ name } (${ request.reason }); no save step${ proof }; SizeRw=${ String(sizeRwBytes) }`);
+    this.dependencies.logger.info(`Removed agent container name=${ name } job=${ jobId } reason=${ request.reason } freedBytes=${ String(sizeRwBytes) } backupPath=${ backupPath ?? 'none (git clean)' }${ proof }`);
 
-    return { status: 'removed', sizeRwBytes };
+    return { status: 'removed', sizeRwBytes, ...(backupPath ? { backupPath } : {}) };
+  }
+
+  /** Unsafe or unknown Git state can be removed only after every listed repository is backed up and verified. */
+  private async prepareSafety(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict & { backupPath?: string }> {
+    const verdict = await this.checkGitSafety(container);
+    if (verdict.safe) return verdict;
+    const backup = this.dependencies.recoveryBackup;
+    if (!backup) return { safe: false, reason: verdict.reason, message: `${ verdict.message }; no recovery backup is wired` };
+    try {
+      const result = await backup.create(container);
+      if (!result.path || result.repositories < 1) throw new Error('backup did not verify every repository');
+      return { safe: true, proof: `recovery backup verified for ${ result.repositories } repositories`, backupPath: result.path };
+    } catch (error) {
+      return { safe: false, reason: 'recovery-backup-failed', message: `${ verdict.message }; recovery backup failed: ${ String(error) }` };
+    }
   }
 
   /** Any failure or a missing gate counts as unknown git state, which keeps the container. */

@@ -59,7 +59,7 @@ describe('S1 · low disk runs heavy cleanup inside the startup grace', () => {
 
   // Story: Jonathon's disk-full VM gets image/build-cache/container cleanup immediately, not after the 30-minute startup grace
   // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S1
-  // Catches: a scheduled pass on a low disk (free <= 10 GiB) still running light-only inside the startup grace
+  // Catches: a scheduled pass on a low disk (free < 8 GiB) still running light-only inside the startup grace
   it.each([4, 10])('runs heavy steps inside the startup grace when the disk has %i GiB free', async freeGiB => {
     const clock = { now: 1_000 };
     const { scheduler, runPass } = build(() => freeGiB, clock);
@@ -255,8 +255,8 @@ describe('S2 · a broken `docker system df` does not block image cleanup', () =>
 });
 
 describe('S4 · low disk stops wake admission from starving the agent-container prune', () => {
-  const lowReading = { low: true, freeBytes: 4 * GiB, triggerFreeBytes: 10 * GiB };
-  const healthyReading = { low: false, freeBytes: 60 * GiB, triggerFreeBytes: 10 * GiB };
+  const lowReading = { low: true, freeBytes: 4 * GiB, triggerFreeBytes: 8 * GiB };
+  const healthyReading = { low: false, freeBytes: 60 * GiB, triggerFreeBytes: 8 * GiB };
 
   const build = (reasons: string[], disk: 'low' | 'healthy' | 'unreadable') => {
     const pruner = { runScheduledPass: vi.fn(async() => ({}) as never) };
@@ -327,6 +327,29 @@ describe('S4 · low disk stops wake admission from starving the agent-container 
     expect(pruner.runScheduledPass).not.toHaveBeenCalled();
   });
 
+  // risk: disk full — crossing below the configured trigger starts the existing pruner immediately, once per low-space episode.
+  it('runs one immediate pressure pass at the free-space threshold and rearms after recovery', async() => {
+    const readings = [lowReading, lowReading, healthyReading, lowReading];
+    const pruner = { runScheduledPass: vi.fn(async() => ({}) as never) };
+    const check = { read: vi.fn(async() => readings.shift() ?? healthyReading) };
+    const timers: PruneSchedulerTimers = {
+      setTimeout: () => ({} as ReturnType<typeof setTimeout>),
+      clearTimeout: () => undefined,
+      setInterval: () => ({} as ReturnType<typeof setInterval>),
+      clearInterval: () => undefined,
+    };
+    const scheduler = new AgentContainerPruneScheduler(pruner, logger(), 300_000, 5_000, timers, () => ({ defer: false, reasons: [] }), { check });
+
+    scheduler.start();
+    await scheduler.checkForLowDisk();
+    await scheduler.checkForLowDisk();
+    expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1);
+    await scheduler.checkForLowDisk();
+    await scheduler.checkForLowDisk();
+    expect(pruner.runScheduledPass).toHaveBeenCalledTimes(2);
+    await scheduler.stop();
+  });
+
   describe('AgentContainerPruneLowDiskCheck', () => {
     const usage = (freeGiB: number | null) => ({
       read: async() => ({
@@ -337,26 +360,26 @@ describe('S4 · low disk stops wake admission from starving the agent-container 
     });
     const settingsWith = (trigger: number) => async() => ({ read: async() => ({ enabled: true, retentionMs: 1, lifecycle: { lowDiskTriggerFreeBytes: trigger } }) }) as never;
 
-    // Story: "Low disk" for the prune means free space at or under the user's low-disk trigger (default 10 GiB)
+    // Story: "Low disk" for the prune means free space below the user's low-disk trigger (default 8 GiB)
     // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S1/S4
     // Catches: the scheduler judging low disk against a different threshold than the user configured
     it.each([
-      { name: 'under the trigger', free: 9, trigger: 10, low: true },
-      { name: 'exactly at the trigger', free: 10, trigger: 10, low: true },
-      { name: 'above the trigger', free: 30, trigger: 10, low: false },
-      { name: 'above a smaller configured trigger', free: 9, trigger: 5, low: false },
+      { name: 'under the trigger', free: 7, trigger: 8, low: true },
+      { name: 'exactly at the trigger', free: 8, trigger: 8, low: false },
+      { name: 'above the trigger', free: 30, trigger: 8, low: false },
+      { name: 'above a smaller configured trigger', free: 7, trigger: 5, low: false },
     ])('reads $name as low=$low', async({ free, trigger, low }) => {
       const check = new AgentContainerPruneLowDiskCheck(usage(free) as never, settingsWith(trigger * GiB));
       await expect(check.read()).resolves.toMatchObject({ low });
     });
 
-    // Story: Unreadable settings fall back to the 10 GiB default; unreadable disk is never reported as low
+    // Story: Unreadable settings fall back to the 8 GiB default; unreadable disk is never reported as low
     // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S4
     // Catches: a settings or df failure flipping the low-disk answer
     it('falls back to the default trigger and never calls an unreadable disk low', async() => {
       const brokenSettings = async() => { throw new Error('settings unavailable') };
-      await expect(new AgentContainerPruneLowDiskCheck(usage(9) as never, brokenSettings as never).read()).resolves.toMatchObject({ low: true });
-      await expect(new AgentContainerPruneLowDiskCheck(usage(null) as never, settingsWith(10 * GiB)).read()).resolves.toMatchObject({ low: false });
+      await expect(new AgentContainerPruneLowDiskCheck(usage(7) as never, brokenSettings as never).read()).resolves.toMatchObject({ low: true });
+      await expect(new AgentContainerPruneLowDiskCheck(usage(null) as never, settingsWith(8 * GiB)).read()).resolves.toMatchObject({ low: false });
     });
   });
 });

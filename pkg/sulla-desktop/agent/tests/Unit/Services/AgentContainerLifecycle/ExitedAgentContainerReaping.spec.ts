@@ -32,7 +32,7 @@ import type {
   AgentWorkspaceGitStateReading,
   DiskUsageSnapshot,
 } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
-import { AgentContainerRemover } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
+import { AgentContainerRemover, type AgentContainerRecoveryBackupPort } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
 import type { StoppedAgentContainerGitStatePort } from '@pkg/main/agentContainerPrune/StoppedAgentContainerGitStateProbe';
 
 const NOW = Date.parse('2026-12-16T12:00:00.000Z');
@@ -50,11 +50,12 @@ const LOST: AgentContainerJobState = { status: 'found', jobStatus: 'running', ta
 const SETTINGS: AgentContainerLifecycleSettings = {
   enabled:                   true,
   idleRetentionMs:           24 * HOUR,
-  lowDiskTriggerFreeBytes:   10 * GB,
+  lowDiskTriggerFreeBytes:   8 * GB,
   lowDiskTargetFreeBytes:    15 * GB,
-  terminalGraceMs:           15 * MIN,
+  terminalGraceMs:           6 * HOUR,
   recoveryGraceMs:           6 * HOUR,
-  supersededGraceMs:         10 * MIN,
+  lowDiskGraceMs:            1 * HOUR,
+  supersededGraceMs:         6 * HOUR,
   lowDiskTriggerUsedPercent: 85,
 };
 
@@ -101,6 +102,7 @@ class FakeDocker implements AgentContainerInventoryPort {
   readonly reclaimed: string[] = [];
   freeBytes = 60 * GB;
   onInspect?: (id: string) => void;
+  onRemove?: (id: string) => void;
 
   /** The receipt `container` writes when it stops, with every repo clean unless overridden. */
   receipt(container: AgentContainerInventoryItem, overrides: Partial<AgentWorkspaceGitState> = {}): this {
@@ -148,6 +150,7 @@ class FakeDocker implements AgentContainerInventoryPort {
   }
 
   async removeStopped(id: string): Promise<void> {
+    this.onRemove?.(id);
     const found = this.containers.get(id);
     if (!found) throw new Error(`No such container: ${ id }`);
     if (found.running) throw new Error(`cannot remove running container ${ id }`);
@@ -180,6 +183,7 @@ function pruner(
   settings: AgentContainerLifecycleSettings = SETTINGS,
   reclaim?: AgentContainerDependencyReclaimerPort,
   stoppedProbe?: Partial<StoppedAgentContainerGitStatePort>,
+  recoveryBackup?: AgentContainerRecoveryBackupPort,
 ): AgentContainerPruner {
   // Default offline port: the docker-diff listing finds exactly the receipt's repos (so a clean receipt cross-checks), and the full probe proves nothing.
   const port: StoppedAgentContainerGitStatePort = {
@@ -190,7 +194,7 @@ function pruner(
     })),
   };
   const gitSafety = new AgentContainerGitSafetyGate({ directories: docker, stoppedProbe: port });
-  const remover = new AgentContainerRemover({ inventory: docker, gate: new AgentWorkspaceRemovalGate(), logger: silent, gitSafety });
+  const remover = new AgentContainerRemover({ inventory: docker, gate: new AgentWorkspaceRemovalGate(), logger: silent, gitSafety, recoveryBackup });
   let held = false;
   return new AgentContainerPruner({
     inventory: docker,
@@ -216,9 +220,10 @@ describe('superseded generations are removed only with their own clean receipt',
   // risk: disk full — a replaced generation whose own receipt proves it clean is never resumed and goes, even though its job is running.
   // risk: data loss — an older generation whose receipt was overwritten by a newer one may hold the only copy of its work; kept.
   it('removes a clean replaced generation, keeps one whose receipt belongs to a newer generation', async() => {
-    const g1 = generation('g1', 'agent-job-1', 3 * HOUR);
-    const g2 = generation('g2', 'agent-job-1', 2 * HOUR);
+    const g1 = generation('g1', 'agent-job-1', 8 * HOUR);
+    const g2 = generation('g2', 'agent-job-1', 7 * HOUR);
     docker.add(g1).add(g2).receipt(g2).add(live('g3', 'agent-job-1', HOUR), RUNNING);
+    docker.jobs.set('agent-job-1', COMPLETED);
 
     const result = await pruner(docker).runScheduledPass();
 
@@ -252,7 +257,7 @@ describe('superseded generations are removed only with their own clean receipt',
     const result = await pruner(docker).runScheduledPass();
 
     expect(docker.removed).toEqual([]);
-    expect(result.skippedCounts['superseded-grace-not-met']).toBe(1);
+    expect(result.skippedCounts['job-not-terminal']).toBe(1);
   });
 
   // risk: data loss — a "newer" generation of a different subject/device/agent/org is not the same agent; recovery would still resume the older one.
@@ -288,9 +293,9 @@ describe('superseded generations are removed only with their own clean receipt',
 });
 
 describe('terminal jobs wait their grace, then need a clean receipt', () => {
-  // risk: disk full — a completed job never wakes again; with a clean receipt its container goes after 15 min, not 24 h.
-  it('removes a clean completed job container idle 16 min and keeps one idle 5 min', async() => {
-    docker.addClean(generation('old', 'agent-job-old', 16 * MIN), COMPLETED).addClean(generation('young', 'agent-job-young', 5 * MIN), COMPLETED);
+  // risk: data loss — a completed job's writable container layer stays for the full six-hour recovery window.
+  it('removes a clean completed job container idle 7 h and keeps one idle 5 h', async() => {
+    docker.addClean(generation('old', 'agent-job-old', 7 * HOUR), COMPLETED).addClean(generation('young', 'agent-job-young', 5 * HOUR), COMPLETED);
 
     await pruner(docker).runScheduledPass();
 
@@ -299,7 +304,7 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
   });
 
   // risk: data loss — blocked, failed, lost and stopped tasks are recovery sources: kept for 6 h so a human can act, then only removed when clean.
-  it.each([['blocked', BLOCKED], ['failed', FAILED], ['lost', LOST], ['stopped', STOPPED]] as const)(
+  it.each([['failed', FAILED], ['stopped', STOPPED]] as const)(
     'keeps a %s task container idle 5 h and removes a clean one idle 7 h', async(_label, state) => {
       docker.addClean(generation('old', 'agent-job-old', 7 * HOUR), state).addClean(generation('young', 'agent-job-young', 5 * HOUR), state);
 
@@ -308,6 +313,62 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
       expect(docker.removed).toEqual(['old']);
       expect(docker.containers.has('young')).toBe(true);
     });
+
+  // risk: data loss — blocked/lost records can still be resumed or acted on and are not terminal states.
+  it.each([['blocked', BLOCKED, 'task-not-terminal'], ['lost', LOST, 'job-not-terminal']] as const)('keeps a %s task even after 30 h', async(_label, state, reason) => {
+    docker.addClean(generation('still-open', 'agent-job-open', 30 * HOUR), state);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('still-open')).toBe(true);
+    expect(result.skippedCounts[reason]).toBe(1);
+  });
+
+  // risk: data loss — pressure shortens the six-hour terminal grace to one hour but never removes immediately.
+  it('uses the 6 h normal grace and the 1 h low-disk grace', () => {
+    const candidate = generation('grace', 'agent-job-grace', 2 * HOUR);
+    const policy = new AgentContainerLifecyclePolicy(SETTINGS);
+
+    expect(policy.assess(candidate, COMPLETED, NOW, 'timer')).toMatchObject({ action: 'keep', reason: 'finished-grace-not-met' });
+    expect(policy.assess(candidate, COMPLETED, NOW, 'low-disk')).toMatchObject({ action: 'remove', reason: 'low-disk' });
+  });
+
+  // risk: data loss — backup must be fully verified before docker rm can destroy unpushed or dirty work.
+  it('verifies a recovery backup before removing a terminal container with unpushed work', async() => {
+    const order: string[] = [];
+    const container = generation('needs-backup', 'agent-job-backup', 7 * HOUR);
+    docker.add(container, COMPLETED).receipt(container, {
+      repos: [{ path: '/workspace/repo', branch: 'feature', head: 'abc123', dirtyFiles: 1, unpushedCommits: 2, upstream: 'origin/feature' }],
+    });
+    docker.onRemove = () => { order.push('remove') };
+    const recoveryBackup: AgentContainerRecoveryBackupPort = {
+      create: async() => {
+        order.push('backup-verified');
+        return { path: '/mnt/data/sulla-agent-recovery-backups/agent-job-backup-copy', repositories: 1 };
+      },
+    };
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, recoveryBackup).runScheduledPass();
+
+    expect(order).toEqual(['backup-verified', 'remove']);
+    expect(docker.removed).toEqual(['needs-backup']);
+    expect(result.removed[0]?.backupPath).toContain('/mnt/data/sulla-agent-recovery-backups/');
+  });
+
+  // risk: data loss — an unverifiable bundle must leave the only original container layer intact.
+  it('keeps an unpushed-work container when the recovery backup cannot be verified', async() => {
+    const container = generation('backup-fails', 'agent-job-backup-fails', 7 * HOUR);
+    docker.add(container, COMPLETED).receipt(container, {
+      repos: [{ path: '/workspace/repo', branch: 'feature', head: 'abc123', dirtyFiles: 1, unpushedCommits: 1, upstream: null }],
+    });
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, { create: async() => { throw new Error('bundle verification failed') } }).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('backup-fails')).toBe(true);
+    expect(result.skippedCounts['recovery-backup-failed']).toBe(1);
+  });
 
   // Story: A parked job's container is never removed, however long it idles, because the job can wake into it (Product Owner rule, B2)
   // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5

@@ -233,10 +233,10 @@ export class AgentContainerPruner {
           this.increment(skippedCounts, outcome.reason);
           continue;
         }
-        const record = this.removalRecord(current);
+        const record = { ...this.removalRecord(current), ...(outcome.backupPath ? { backupPath: outcome.backupPath } : {}) };
         removed.push(record);
-        sizeRwBytes += current.container.sizeRwBytes ?? 0;
-        this.dependencies.logger.info(`Removed agent container name=${ record.name } job=${ record.jobId } task=${ record.taskIndex ?? 'chat' } finishedAt=${ record.finishedAt } SizeRw=${ String(record.sizeRwBytes) }`);
+        sizeRwBytes += outcome.sizeRwBytes ?? 0;
+        this.dependencies.logger.info(`Removed agent container name=${ record.name } job=${ record.jobId } task=${ record.taskIndex ?? 'chat' } freedBytes=${ String(outcome.sizeRwBytes) } backupPath=${ outcome.backupPath ?? 'none (git clean)' }`);
         await this.sweepPrunedWorkspace(workspaces, current.container);
 
         if (path === 'pressure') {
@@ -346,14 +346,14 @@ export class AgentContainerPruner {
           this.increment(skippedCounts, outcome.reason);
           return;
         }
-        removed.push(this.lifecycleRecord(candidate));
+        removed.push(this.lifecycleRecord(candidate, outcome.backupPath));
         sizeRwBytes += outcome.sizeRwBytes ?? 0;
         await this.sweepPrunedWorkspace(workspaces, candidate.container);
         if (mode === 'low-disk') {
           after = await this.readUsage(simulatedUsagePercent);
           const freeNow = this.vmFreeBytes(after);
           const freed = freeNow !== undefined && freeBeforeRemoval !== undefined ? Math.max(0, freeNow - freeBeforeRemoval) : 0;
-          this.dependencies.logger.info(`Low disk: removed ${ candidate.container.name } (${ candidate.decision.state }) freed ${ freed } bytes (SizeRw ${ String(outcome.sizeRwBytes) }); VM free now ${ String(freeNow) } bytes.`);
+          this.dependencies.logger.info(`Low disk: removed ${ candidate.container.name } job=${ candidate.decision.jobId } (${ candidate.decision.state }) freedBytes=${ freed } estimatedLayerBytes=${ String(outcome.sizeRwBytes) } backupPath=${ outcome.backupPath ?? 'none (git clean)' }; VM free now ${ String(freeNow) } bytes.`);
         }
       };
       if (mode === 'low-disk') {
@@ -441,7 +441,7 @@ export class AgentContainerPruner {
     candidates.sort((left, right) => rank(left) - rank(right) || left.decision.idleSinceMs - right.decision.idleSinceMs);
   }
 
-  private lifecycleRecord(candidate: AgentContainerLifecycleCandidate): RemovedAgentContainer {
+  private lifecycleRecord(candidate: AgentContainerLifecycleCandidate, backupPath?: string): RemovedAgentContainer {
     return {
       id: candidate.container.id,
       name: candidate.container.name,
@@ -450,6 +450,7 @@ export class AgentContainerPruner {
       finishedAt: new Date(candidate.decision.idleSinceMs).toISOString(),
       sizeRwBytes: candidate.container.sizeRwBytes,
       reason: candidate.decision.reason,
+      ...(backupPath ? { backupPath } : {}),
     };
   }
 
@@ -562,8 +563,8 @@ export class AgentContainerPruner {
   private isActive(container: AgentContainerInventoryItem, evidence?: AgentContainerPruneEvidence): boolean {
     if (container.running || !evidence || evidence.status === 'unknown') return true;
     if (evidence.status === 'chat-lifecycle' || evidence.status === 'missing-job') return false;
-    const terminalJob = ['completed', 'failed', 'stopped'].includes(evidence.jobStatus);
-    const terminalTask = ['completed', 'blocked', 'error', 'stopped', 'lost'].includes(evidence.taskStatus);
+    const terminalJob = ['completed', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.jobStatus);
+    const terminalTask = ['completed', 'failed', 'error', 'stopped', 'cancelled', 'canceled'].includes(evidence.taskStatus);
 
     return !terminalJob || !terminalTask;
   }

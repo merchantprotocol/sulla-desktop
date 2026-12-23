@@ -194,8 +194,9 @@ async function refreshDataDiskStatus() {
 
     const displayedPercent = (Math.floor(status.percentFree * 100) / 100).toFixed(2);
     dot.className = `dot ${ status.state === 'warning' ? 'starting' : 'running' }`;
-    label.textContent = `${ (status.freeBytes / 1_000_000_000).toFixed(1) } GB free · ${ displayedPercent }% free`;
-    label.title = status.state === 'warning' ? 'Low free space on the VM data disk' : 'Free space on the VM data disk';
+    const freeGb = `${ (status.freeBytes / 1_000_000_000).toFixed(1) } GB`;
+    label.textContent = status.state === 'warning' ? `Low disk · ${ freeGb } free` : `${ freeGb } free · ${ displayedPercent }%`;
+    label.title = status.state === 'warning' ? `Low free space on the VM data disk (${ freeGb }); safe exited-agent cleanup is triggered automatically` : 'Free space on the VM data disk';
   } catch {
     dot.className = 'dot off';
     label.textContent = 'Unknown';

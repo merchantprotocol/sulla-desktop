@@ -38,7 +38,7 @@ export class AgentContainerPruneLowDiskCheck implements PruneLowDiskCheckPort {
     const [snapshot, thresholds] = await Promise.all([this.usage.read(), this.readThresholds()]);
     const freeBytes = this.vmFreeBytes(snapshot);
     const usedPercent = this.vmUsedPercent(snapshot);
-    const underFree = freeBytes !== undefined && freeBytes <= thresholds.triggerFreeBytes;
+    const underFree = freeBytes !== undefined && freeBytes < thresholds.triggerFreeBytes;
     const overUsed = thresholds.triggerUsedPercent !== undefined && usedPercent !== undefined && usedPercent >= thresholds.triggerUsedPercent;
 
     return { low: underFree || overUsed, freeBytes, usedPercent, ...thresholds };

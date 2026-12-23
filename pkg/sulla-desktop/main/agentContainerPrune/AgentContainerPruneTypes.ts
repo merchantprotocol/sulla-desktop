@@ -69,8 +69,10 @@ export interface RemovedAgentContainer {
   taskIndex?: number;
   finishedAt: string;
   sizeRwBytes: number | null;
-  /** Why the lifecycle removed it (parked/finished/stopped/failed/low-disk); absent on legacy removals. */
+  /** Why the lifecycle removed it (terminal finished/stopped/failed or low-disk); absent on legacy removals. */
   reason?: string;
+  /** Retained bundle + dirty-file backup, when the container had unsafe Git state. */
+  backupPath?: string;
 }
 
 export interface AgentContainerPruneLastResult {

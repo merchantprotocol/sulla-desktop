@@ -5,9 +5,7 @@
 import type { AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
 import {
   DEFAULT_AGENT_CONTAINER_LOW_DISK_USED_PERCENT,
-  DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS,
   DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS,
-  DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS,
 } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 
 import type { VmStorageMaintenanceSettings } from './VmStorageMaintenanceSettings';
@@ -49,10 +47,10 @@ export class AgentContainerPruneSettingsReader {
         idleRetentionMs:         settings.agentContainerRetentionMs,
         lowDiskTriggerFreeBytes: settings.lowDiskTriggerFreeBytes,
         lowDiskTargetFreeBytes:  settings.lowDiskTargetFreeBytes,
-        // A terminal job never wakes its container again; never wait longer than the idle retention.
-        terminalGraceMs:           Math.min(DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS, settings.agentContainerRetentionMs),
-        // Blocked/failed/lost/stopped tasks are recovery sources: hours, not minutes.
-        recoveryGraceMs:           Math.min(DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS, settings.agentContainerRetentionMs),
+        // The grace is explicitly configurable and applies only after both DB statuses are terminal.
+        terminalGraceMs:           Math.round(values.agentContainerTerminalGraceHours * 60 * 60 * 1_000),
+        recoveryGraceMs:           Math.round(values.agentContainerTerminalGraceHours * 60 * 60 * 1_000),
+        lowDiskGraceMs:            Math.round(values.agentContainerLowDiskGraceHours * 60 * 60 * 1_000),
         supersededGraceMs:         DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS,
         lowDiskTriggerUsedPercent: DEFAULT_AGENT_CONTAINER_LOW_DISK_USED_PERCENT,
         ...(this.isPressureLowDisk() ? { pressureLowDisk: true } : {}),
