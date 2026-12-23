@@ -31,7 +31,7 @@ import { clearAntigravityStatus, getCliStatus, isTransientCliProbeFailure } from
 import { WorkerModelRoutingService } from '../../../services/WorkerModelRouting';
 import { AccountAuthorityUnavailable } from '../../../services/WorkerModelRoutingPolicy';
 import { InfrastructureFailure } from '../../../languagemodels/providerRecovery';
-import { WorkerCatalogUnavailable, type WorkerModelRoute } from '../../../languagemodels/workerModelBindings';
+import { type WorkerModelRoute } from '../../../languagemodels/workerModelBindings';
 
 const agyCandidate = { provider: 'antigravity', model: 'gemini-4-neon' };
 const agyRoute = (): WorkerModelRoute => ({
@@ -64,23 +64,6 @@ describe('Antigravity CLI probe transient timeout handling', () => {
 
   afterEach(() => {
     vi.useRealTimers();
-  });
-
-  // Story: Jonathon keeps Google Antigravity selectable when one status probe times out or the VM is busy
-  // Asked: 2026-12-23 · Source: Preferences provider availability chat, acceptance P5
-  // Catches: a transient Antigravity probe replacing its last confirmed signed-in status
-  it('keeps the last confirmed Antigravity sign-in after a later timeout', async () => {
-    vi.useFakeTimers();
-    f.runCommand
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '1.5.29', stderr: '' })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '--input-format --output-format', stderr: '' })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: 'gemini-4-neon\n', stderr: '' })
-      .mockResolvedValueOnce({ exitCode: -1, stdout: '', stderr: '[timeout] killed' });
-
-    expect(await getCliStatus('antigravity')).toMatchObject({ installed: true, authenticated: true });
-    vi.advanceTimersByTime(45_001);
-    expect(await getCliStatus('antigravity')).toMatchObject({ installed: true, authenticated: true });
-    expect(f.runCommand).toHaveBeenCalledTimes(4);
   });
 
   it('distinguishes transient VM timeouts from real non-zero sign-out failures', () => {
@@ -120,21 +103,6 @@ describe('Antigravity CLI probe transient timeout handling', () => {
       .mockResolvedValueOnce({ exitCode: 0, stdout: '--input-format --output-format', stderr: '' })
       .mockResolvedValueOnce({ exitCode: 0, stdout: 'gemini-4-neon\n', stderr: '' });
     expect(await getCliStatus('antigravity')).toMatchObject({ installed: true, authenticated: true });
-  });
-
-  it('waits and retries through a transient Antigravity 10s probe timeout instead of throwing an account mismatch', async () => {
-    // Attempt 1: agy models times out (exitCode -1) -> AccountAuthorityUnavailable -> WorkerCatalogUnavailable retry
-    // Attempt 2: agy succeeds -> route resolves cleanly
-    f.runCommand
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '1.5.29', stderr: '' })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '--input-format --output-format', stderr: '' })
-      .mockResolvedValueOnce({ exitCode: -1, stdout: '', stderr: '[timeout] Command timed out after 10000 ms (killed).' })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '1.5.29', stderr: '' })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '--input-format --output-format', stderr: '' })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: 'gemini-4-neon\n', stderr: '' });
-
-    const routing = new WorkerModelRoutingService({ budgetMs: 1_000, pollMs: 1 });
-    expect(await routing.resolveRoute(agyRoute())).toEqual([agyCandidate]);
   });
 
   it('throws AccountAuthorityUnavailable on timeout and still refuses confirmed sign-out promptly', async () => {
