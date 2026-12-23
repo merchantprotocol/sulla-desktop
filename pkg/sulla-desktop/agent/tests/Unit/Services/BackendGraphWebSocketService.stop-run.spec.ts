@@ -5,7 +5,7 @@
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatRunStateIpcController } from '@pkg/main/chatRunStateIpc';
 import { GraphRegistry } from '../../../services/GraphRegistry';
 import { SullaLogger, type ConversationEvent, type TrainingLogExportPort } from '../../../services/SullaLogger';
@@ -14,16 +14,19 @@ import type { TranscriptAcceptOutcome } from '../../../services/AgentTranscriptD
 import type { SealedTranscriptEvent } from '../../../services/AgentTranscriptWalletSeal';
 import type { LegacyTranscriptImportCounts } from '../../../services/LegacyTranscriptImporter';
 
-const stopLoggerRef = vi.hoisted(() => ({ current: null as any, useActualLogger: false }));
+const stopLoggerRef = vi.hoisted(() => ({ current: null as any, useActualLogger: false, actual: null as null | (() => any) }));
 
 vi.mock('../../../services/ConversationLogger', async() => {
   const actual = await vi.importActual<typeof import('../../../services/ConversationLogger')>('../../../services/ConversationLogger');
+  stopLoggerRef.actual = actual.getConversationLogger;
   return {
     ...actual,
-    getConversationLogger: () => stopLoggerRef.useActualLogger ? actual.getConversationLogger() : stopLoggerRef.current,
+    getConversationLogger: vi.fn(() => stopLoggerRef.useActualLogger ? actual.getConversationLogger() : stopLoggerRef.current),
   };
 });
 vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/sulla-chat-stall-stop-unit-logs' }));
+
+import { getConversationLogger as mockedGetConversationLogger } from '../../../services/ConversationLogger';
 
 vi.mock('../../../tools/agents/jobRegistry', async() => {
   const actual = await vi.importActual<typeof import('../../../tools/agents/jobRegistry')>('../../../tools/agents/jobRegistry');
@@ -71,6 +74,11 @@ class ThrowingTrainingLogExport implements TrainingLogExportPort {
 
   forgetConversation(): void {}
 }
+
+beforeEach(() => {
+  vi.mocked(mockedGetConversationLogger).mockImplementation(() =>
+    stopLoggerRef.useActualLogger ? stopLoggerRef.actual!() : stopLoggerRef.current);
+});
 
 afterEach(() => {
   stopLoggerRef.current = null;
