@@ -12,10 +12,10 @@ vi.mock('../../../languagemodels/ModelCliStartAdmission', () => ({
 
 import { CodexRateLimitProbe } from '../../../app/Services/ProviderUsage/CodexRateLimitProbe';
 
-function fixture(start: (signal: AbortSignal, priority: string, spawn: () => unknown) => Promise<unknown>) {
+function fixture(start: (signal: AbortSignal, priority: string, spawn: () => unknown) => Promise<unknown>, providerConfig: Record<string, unknown> = { environment: {} }) {
   const spawn = vi.fn();
   const transport = {
-    context: vi.fn(async() => ({ runtime: 'container', providerConfig: { environment: {} } })),
+    context: vi.fn(async() => ({ runtime: 'container', providerConfig })),
     spawn,
     terminate: vi.fn(),
   };
@@ -55,4 +55,16 @@ describe('Codex rate-limit probe wake admission', () => {
     expect(priorities).toEqual(['automatic']);
     expect(spawn).toHaveBeenCalledOnce();
   });
+
+  // Story: Jonathon's Codex quota probe does not start app-server when the connected Codex provider is the Sulla bridge.
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md C5
+  // Catches: a redundant app-server launch failing bridge-backed Heartbeat quota reads.
+  it('skips app-server entirely in provider bridge mode', async() => {
+    const admission = vi.fn(async() => { throw new Error('admission must not run'); });
+    const { probe, spawn } = fixture(admission, { environment: {}, codexConfigOverrides: ['model_providers.sulla.base_url="http://synthetic"'] });
+    expect(await probe.capture()).toBeNull();
+    expect(admission).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
 });

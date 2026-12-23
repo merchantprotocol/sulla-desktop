@@ -477,6 +477,36 @@ describe('published legacy agent registration retry', () => {
       .toEqual([{ use_case_file_id: configId, use_case_version_id: packageRows[0].current_version_id, user_edited: false }]);
   });
 
+  // Story: Publishing prompt.md after config.yaml re-projects the agent without overwriting an owner-edited runtime row.
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md A1 / Defect 1
+  // Catches: a prompt-only publication being ignored because the config version did not change.
+  it('re-projects a newly published prompt when the config version is unchanged, but preserves owner edits', async() => {
+    const slug = 'prompt-republish-test';
+    f.failRegistrations = 0;
+    seedPackage(slug, [
+      ['republish-config', 'config.yaml', 'name: Prompt Republish Agent\n', 'config-v1'],
+      ['republish-prompt', 'prompt.md', 'Prompt version one.', 'prompt-v1'],
+    ]);
+    await new SullaUseCaseFiles(request).scan();
+    expect((await db.query('SELECT system_prompt,prompt_content FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
+      .toEqual({ system_prompt: 'Prompt version one.', prompt_content: 'Prompt version one.' });
+
+    packageRows[1].published_version_id = 'prompt-v2';
+    packageRows[1].current_version_id = 'prompt-v2';
+    versionContents.set(versionKey('republish-prompt', 'prompt-v2'), 'Prompt version two.');
+    await new SullaUseCaseFiles(request).scan();
+    expect((await db.query('SELECT system_prompt,prompt_content,use_case_version_id FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
+      .toEqual({ system_prompt: 'Prompt version two.', prompt_content: 'Prompt version two.', use_case_version_id: 'config-v1' });
+
+    await db.query("UPDATE agent_definitions SET system_prompt='Owner prompt.',prompt_content='Owner prompt.',user_edited=TRUE WHERE slug=$1", [slug]);
+    packageRows[1].published_version_id = 'prompt-v3';
+    packageRows[1].current_version_id = 'prompt-v3';
+    versionContents.set(versionKey('republish-prompt', 'prompt-v3'), 'Prompt version three.');
+    await new SullaUseCaseFiles(request).scan();
+    expect((await db.query('SELECT system_prompt,prompt_content FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
+      .toEqual({ system_prompt: 'Owner prompt.', prompt_content: 'Owner prompt.' });
+  });
+
   it('keeps a directory card when a newly published config.yaml omits it', async() => {
     // risk: data loss - delegation directory cards blanked by manifests that never carried them.
     const slug = 'directory-keep-test';
