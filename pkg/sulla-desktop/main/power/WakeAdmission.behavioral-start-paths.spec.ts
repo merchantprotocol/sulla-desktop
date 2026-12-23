@@ -17,6 +17,8 @@ import { ModelCliStartAdmission } from '../../agent/languagemodels/ModelCliStart
 import { OpenCodeService } from '../../agent/languagemodels/OpenCodeService';
 import type { ProviderExecutionTransport } from '../../agent/languagemodels/ProviderExecutionTransport';
 import { agentContainerRuntimeRegistry } from '../../agent/services/AgentContainerRuntimeRegistry';
+import { AgentContainerPhysicalStart } from '../../agent/services/AgentContainerPhysicalStart';
+import { AgentContainerStartAdmission, type AgentContainerLaunchKind } from '../../agent/services/AgentContainerStartAdmission';
 import { WakeAdmission } from './WakeAdmission';
 import type { WakeAdmissionTimers } from './WakeAdmissionTypes';
 
@@ -345,4 +347,69 @@ describe('W3 real model-CLI public start paths', () => {
     }
   });
 
+});
+
+const CONTAINER_PRODUCERS = [
+  ['chat heartbeat wake', 'chat', { threadId: 'w3-chat' }],
+  ['spawn_agent delegated wake', 'delegated', { threadId: 'w3-delegated', isSubAgent: true }],
+  ['agents/wait standalone timer wake', 'standalone', { threadId: 'w3-standalone' }],
+  ['subconscious memory writer wake', 'standalone', { threadId: 'w3-subconscious', subconsciousSilent: true }],
+] as const satisfies readonly (readonly [string, AgentContainerLaunchKind, Record<string, unknown>])[];
+
+describe('W3 real agent-container physical start paths', () => {
+  // Story: Jonathon can wake his fanless Mac without chat, delegated, standalone, or subconscious containers all physically starting at once
+  // Asked: 2026-12-23 · Source: Wake safeguards actually hold epic W3
+  // Catches: any container producer bypassing the shared three-physical-launch admission ceiling at runtime.start
+  it.each(CONTAINER_PRODUCERS)('holds the %s physical start until a launch slot frees', async(_producer, kind, metadata) => {
+    const { admission, time } = admissionHarness();
+    await time.advance(60_000);
+    const releases = await holdThreePhysicalLaunches(admission);
+    const physicalStarts:string[] = [];
+    const start = new AgentContainerPhysicalStart({
+      startAdmission: new AgentContainerStartAdmission(admission),
+      runtimeDriverFor: containerId => ({
+        start: async() => { physicalStarts.push(containerId) },
+      }),
+    });
+
+    await expectStartWaitsThenRuns(
+      () => start.start({
+        kind,
+        state: { messages: [], metadata } as never,
+        signal: undefined,
+        containerId: `w3-${ kind }`,
+      }),
+      physicalStarts,
+      releases.shift()!,
+    );
+    for (const release of releases) release();
+  });
+
+  // Story: Jonathon can wake his fanless Mac without automatic container producers stampeding during one wake window
+  // Asked: 2026-12-23 · Source: Wake safeguards actually hold epic W3
+  // Catches: any container producer reaching runtime.start after the automatic two-start wake-window budget is spent
+  it.each(CONTAINER_PRODUCERS)('holds the %s physical start until the automatic wake window renews', async(_producer, kind, metadata) => {
+    const { admission, time } = admissionHarness();
+    await time.advance(60_000);
+    await spendAutomaticWakeWindow(admission);
+    const physicalStarts:string[] = [];
+    const start = new AgentContainerPhysicalStart({
+      startAdmission: new AgentContainerStartAdmission(admission),
+      runtimeDriverFor: containerId => ({
+        start: async() => { physicalStarts.push(containerId) },
+      }),
+    });
+
+    const pending = start.start({
+      kind,
+      state: { messages: [], metadata } as never,
+      signal: undefined,
+      containerId: `w3-window-${ kind }`,
+    });
+    await settle();
+    expect(physicalStarts).toHaveLength(0);
+    await time.advance(10_000);
+    await pending;
+    expect(physicalStarts).toHaveLength(1);
+  });
 });
