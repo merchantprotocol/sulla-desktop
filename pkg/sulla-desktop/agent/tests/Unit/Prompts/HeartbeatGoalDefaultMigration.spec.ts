@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const query = vi.hoisted(() => vi.fn(async() => []));
+const query = vi.hoisted(() => vi.fn<(sql: unknown, params?: unknown[]) => Promise<unknown[]>>(async() => []));
 vi.mock('../../../database/PostgresClient', () => ({ postgresClient: { query } }));
 
 import { SystemPromptSectionModel } from '../../../database/models/SystemPromptSectionModel';

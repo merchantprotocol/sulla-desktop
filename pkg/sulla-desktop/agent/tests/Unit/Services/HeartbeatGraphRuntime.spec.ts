@@ -4,6 +4,7 @@ import '../../Support/TestHomeEnv';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkerCatalogUnavailable } from '../../../languagemodels/workerModelBindings';
 import { AccountAuthorityUnavailable } from '../../../services/WorkerModelRoutingPolicy';
+import { workerModelRouting } from '../../../services/WorkerModelRouting';
 
 const fixture = vi.hoisted(() => {
   class HeartbeatWakeFixture {
@@ -156,6 +157,9 @@ describe('Heartbeat real scheduler wake model routing', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     fixture.reset();
+    vi.spyOn(workerModelRouting, 'subscriptionConnections').mockImplementation(async(candidates) =>
+      Object.fromEntries(candidates.map(({ provider }) => [provider, 'synthetic-account'])),
+    );
   });
 
   // Story: A published Use Cases Heartbeat agent runs a wake on its saved AI Team model instead of the Heartbeat default.

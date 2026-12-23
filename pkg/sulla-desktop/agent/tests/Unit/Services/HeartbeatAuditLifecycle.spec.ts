@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { auditRecord, graphExecute, graphHook } = vi.hoisted(() => ({ auditRecord: vi.fn(async() => undefined), graphExecute: vi.fn(async() => undefined), graphHook: { run: undefined as undefined | (() => void) } }));
+const { auditRecord, graphExecute, graphHook } = vi.hoisted(() => ({
+  auditRecord: vi.fn<(row: any) => Promise<void>>(async() => undefined),
+  graphExecute: vi.fn(async() => undefined),
+  graphHook: { run: undefined as undefined | (() => void) },
+}));
 vi.mock('../../../database/models/HeartbeatRunAuditModel', () => ({ HeartbeatRunAuditModel: { record: auditRecord } }));
 vi.mock('../../../../main/SleepPreventionService', () => ({ startCaffeinate: vi.fn(), stopCaffeinate: vi.fn(), scheduleWake: vi.fn() }));
 vi.mock('../../../database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: vi.fn(async(_key: string, fallback: unknown) => fallback), set: vi.fn() } }));
@@ -58,6 +62,7 @@ describe('Heartbeat audit lifecycle', () => {
     ]);
 
     auditRecord.mockClear();
+    graphExecute.mockClear();
     vi.setSystemTime(new Date('2026-12-23T20:01:00.000Z'));
     const aborted = new HeartbeatService(deps[0], deps[1] as any, deps[2] as any, deps[3] as any) as any;
     graphHook.run = () => aborted.activeAbort.abort();
