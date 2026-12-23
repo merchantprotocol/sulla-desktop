@@ -4,11 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const f = vi.hoisted(() => ({ runCommand: vi.fn() }));
 vi.mock('../../../tools/util/CommandRunner', () => ({ runCommand: f.runCommand }));
 
-import { clearProviderCliStatus, getCliStatus } from '../../../tools/models/shared';
-
 describe('CLI provider status memory', () => {
   beforeEach(() => {
-    clearProviderCliStatus('codex');
+    vi.resetModules();
     f.runCommand.mockReset();
   });
 
@@ -19,6 +17,9 @@ describe('CLI provider status memory', () => {
   // Catches: a transient CLI probe replacing Codex's last confirmed installed status
   it('keeps a CLI provider installed after a later transient probe', async() => {
     vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const { clearProviderCliStatus, getCliStatus } = await import('../../../tools/models/shared');
+    clearProviderCliStatus('codex');
     f.runCommand
       .mockResolvedValueOnce({ exitCode: 0, stdout: 'codex 1.2.3', stderr: '' })
       .mockResolvedValueOnce({ exitCode: -1, stdout: '', stderr: '[timeout] killed' });
