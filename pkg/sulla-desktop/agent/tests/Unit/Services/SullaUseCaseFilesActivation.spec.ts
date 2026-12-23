@@ -495,16 +495,21 @@ describe('published legacy agent registration retry', () => {
     packageRows[1].current_version_id = 'prompt-v2';
     versionContents.set(versionKey('republish-prompt', 'prompt-v2'), 'Prompt version two.');
     await new SullaUseCaseFiles(request).scan();
-    expect((await db.query('SELECT system_prompt,prompt_content,use_case_version_id FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
-      .toEqual({ system_prompt: 'Prompt version two.', prompt_content: 'Prompt version two.', use_case_version_id: 'config-v1' });
+    expect((await db.query('SELECT system_prompt,prompt_content,use_case_version_id,user_edited FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
+      .toEqual({ system_prompt: 'Prompt version two.', prompt_content: 'Prompt version two.', use_case_version_id: 'config-v1', user_edited: false });
 
-    await db.query("UPDATE agent_definitions SET system_prompt='Owner prompt.',prompt_content='Owner prompt.',user_edited=TRUE WHERE slug=$1", [slug]);
+    // Exercise the real Studio/editor entry rather than manufacturing ownership with SQL.
+    const { agentDefinitionService } = await import('../../../services/AgentDefinitionService');
+    const linked = await agentDefinitionService.findBySlug(slug);
+    expect(linked?.use_case_file_id).toBe('republish-config');
+    const edited = await agentDefinitionService.update(linked!.id, { promptContent: 'Owner prompt.' }, undefined, { fromEditor: true });
+    expect(edited?.user_edited).toBe(true);
     packageRows[1].published_version_id = 'prompt-v3';
     packageRows[1].current_version_id = 'prompt-v3';
     versionContents.set(versionKey('republish-prompt', 'prompt-v3'), 'Prompt version three.');
     await new SullaUseCaseFiles(request).scan();
-    expect((await db.query('SELECT system_prompt,prompt_content FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
-      .toEqual({ system_prompt: 'Owner prompt.', prompt_content: 'Owner prompt.' });
+    expect((await db.query('SELECT system_prompt,prompt_content,user_edited FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
+      .toEqual({ system_prompt: 'Owner prompt.', prompt_content: 'Owner prompt.', user_edited: true });
   });
 
   it('keeps a directory card when a newly published config.yaml omits it', async() => {

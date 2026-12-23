@@ -40,6 +40,22 @@ describe('ProviderLimitNormalizerRegistry', () => {
     }] });
   });
 
+  // Story: Jonathon keeps every Codex quota window when a duration-less secondary follows the weekly primary.
+  // Asked: 2026-12-23 · Source: A3 coding-manager scope add after PR #4514
+  // Catches: the secondary window replacing the weekly primary because both normalize to the same id.
+  it('preserves distinct Codex windows when only the primary carries a duration', () => {
+    const now = () => new Date('2026-12-23T20:00:00.000Z');
+    const normalizer = new CodexLimitNormalizer(new UsageRecordCodec(), now);
+    const result = normalizer.normalize({ rate_limits: {
+      primary: { used_percent: 31, window_minutes: 10_080 },
+      secondary: { used_percent: 7 },
+    } });
+    expect(result?.windows.map(window => ({ id: window.id, windowMinutes: window.windowMinutes, usedPercent: window.usedPercent }))).toEqual([
+      { id: 'primary', windowMinutes: 10_080, usedPercent: 31 },
+      { id: 'secondary', windowMinutes: 300, usedPercent: 7 },
+    ]);
+  });
+
   // Story: Jonathon sees Codex weekly quota from both rollout and app-server payloads so Heartbeat can pace live usage.
   // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md C5
   // Catches: primary/secondary position being mistaken for duration or epoch reset timestamps being dropped.
