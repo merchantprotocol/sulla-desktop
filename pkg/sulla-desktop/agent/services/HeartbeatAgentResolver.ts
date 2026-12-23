@@ -70,7 +70,9 @@ export class HeartbeatAgentResolver {
       return this.deferredForPendingPublication(assignedAgentId, heartbeatAgentId, startedAt, defaultModelChoice, 'assigned_agent_model_pending_publication');
     }
     if (assigned.route) {
-      return this.result(assignedAgentId, assigned.route, startedAt, false, undefined, defaultModelChoice);
+      // A model-mode default is the explicit pick for this row, so it wins over
+      // any model that the shipped Heartbeat agent might own itself.
+      return this.result(assignedAgentId, assigned.route, startedAt, false, undefined, defaultModelChoice, choice.kind === 'model');
     }
 
     if (choice.kind === 'agent') {

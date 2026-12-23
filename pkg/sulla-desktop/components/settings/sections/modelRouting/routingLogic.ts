@@ -437,8 +437,17 @@ export function defaultResolution(
   if (choice.mode === 'pin') {
     const uses = ownChoice ? 'its pinned model' : 'a pinned model';
     const name = providerName(state, choice.provider); const p = findProvider(state, choice.provider);
-    if (!p?.connected) {
+    if (!p || p.status === 'disconnected') {
       if (options.disconnectedPinBehavior === 'skip') return { agent, uses, text: `Skips wakes until ${ name } is signed in`, warn: false };
+      return { agent, uses, text: `${ name } isn’t connected`, warn: true };
+    }
+    if (!p.connected) {
+      // The provider service represents a timed-out status probe as an error,
+      // not a confirmed sign-out. Runtime routing still uses its last-known-good
+      // auth state in that case, so don't claim that Heartbeat will skip.
+      if (options.disconnectedPinBehavior === 'skip' && p.status === 'error') {
+        return { agent, uses, text: `${ name } connection status is unknown; wakes will still try it`, warn: false };
+      }
       return { agent, uses, text: `${ name } isn’t connected`, warn: true };
     }
     const a = availability(state, choice.provider, now);
