@@ -14,12 +14,14 @@ export interface HumanSendDispatch {
   route: HumanSendRoute;
   enqueuedAtMs: number;
   path?: HumanSendPath;
+  /** Explicit user confirmation for a restart-resumed row older than the auto-resume cutoff. */
+  explicitSendNow?: boolean;
 }
 
 /** Backend → renderer outcome for one send; the backend always names the thread that owns it. */
 export interface HumanSendReceipt extends HumanSendDispatch {
   threadId: string;
-  status: 'accepted' | 'cancelled' | 'rejected';
+  status: 'accepted' | 'cancelled' | 'rejected' | 'deferred';
   /** False means the live send is accepted but the durable receipt write failed open. */
   durable?: boolean;
   /**

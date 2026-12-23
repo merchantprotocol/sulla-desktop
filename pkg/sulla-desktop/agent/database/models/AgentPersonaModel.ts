@@ -394,14 +394,45 @@ export class AgentPersonaService {
   async cancelHumanSends(sendIds: string[]): Promise<boolean> {
     const bounded = [...new Set(sendIds)].filter(id => /^[A-Za-z0-9_.:-]{1,128}$/.test(id)).slice(0, 100);
     if (!bounded.length) return true;
+    let finish: (cancelled: boolean) => void = () => undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const remaining = new Set(bounded);
+    const receiptListener = (receipt: HumanSendReceipt): void => {
+      if (!remaining.has(receipt.sendId)) return;
+      if (receipt.status === 'deferred' || receipt.status === 'rejected') {
+        finish(false);
+      } else if (receipt.status === 'cancelled') {
+        remaining.delete(receipt.sendId);
+        if (!remaining.size) finish(true);
+      }
+    };
+    const cancellation = new Promise<boolean>(resolve => {
+      finish = cancelled => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        this.humanSendReceiptListeners.delete(receiptListener);
+        resolve(cancelled);
+      };
+    });
+    timer = setTimeout(() => finish(false), 1_800);
+    timer.unref?.();
+    this.humanSendReceiptListeners.add(receiptListener);
     try {
-      return await this.wsService.send(this.state.agentId, {
+      const delivered = await this.wsService.send(this.state.agentId, {
         type: 'cancel_human_send',
         data: { threadId: this.state.threadId, sendIds: bounded },
         timestamp: Date.now(),
       });
+      if (!delivered) finish(false);
+      return await cancellation;
     } catch {
+      finish(false);
       return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.humanSendReceiptListeners.delete(receiptListener);
     }
   }
 
@@ -632,7 +663,7 @@ export class AgentPersonaService {
     if (msg.type === 'human_send_receipt') {
       const data = msg.data as Partial<HumanSendReceipt> | undefined;
       if (typeof data?.sendId === 'string' && typeof data.threadId === 'string'
-          && (data.status === 'accepted' || data.status === 'cancelled' || data.status === 'rejected')
+          && (data.status === 'accepted' || data.status === 'cancelled' || data.status === 'rejected' || data.status === 'deferred')
           && (data.route === 'steer' || data.route === 'new_turn' || data.route === 'idle')
           && typeof data.enqueuedAtMs === 'number') {
         const receipt: HumanSendReceipt = {

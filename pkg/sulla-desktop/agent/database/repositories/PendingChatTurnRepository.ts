@@ -20,6 +20,7 @@ export interface PendingChatTurnInput {
   inputSource?: string;
   metadata: Record<string, unknown>;
   allowRetry?: boolean;
+  explicitSendNow?: boolean;
 }
 
 export interface PendingChatTurnRecord extends Omit<PendingChatTurnInput, 'allowRetry'> {
@@ -37,6 +38,7 @@ export interface PendingChatTurnAcceptance {
   dispatch: boolean;
   durable: boolean;
   status: PendingChatTurnStatus;
+  deferred?: boolean;
 }
 
 interface PendingChatTurnRow {
@@ -59,7 +61,7 @@ interface PendingChatTurnRow {
 }
 
 type PendingChatTurnDatabaseClient = Pick<PostgresClient, 'query' | 'transaction'>
-  & Partial<Pick<PostgresClient, 'withOperationTimeout'>>;
+  & Pick<PostgresClient, 'withStatementTimeout'>;
 
 /** Durable acceptance, retry and ordering ledger for renderer-owned chat turns. */
 export class PendingChatTurnRepository {
@@ -101,7 +103,8 @@ export class PendingChatTurnRepository {
           SELECT 1 FROM pending_chat_runtime_leases lease
           WHERE lease.runtime_id = pending.claim_owner
             AND lease.heartbeat_at > now() - interval '30 seconds'
-        ) AS owner_live
+        ) AS owner_live,
+        (pending.created_at <= now() - interval '30 minutes') AS stale
         FROM pending_chat_turns pending
         WHERE channel_id = $1 AND thread_id = $2 AND send_id = $3
         FOR UPDATE
@@ -111,8 +114,17 @@ export class PendingChatTurnRepository {
       if (prior.status === 'completed' || prior.status === 'handed_off') {
         return { accepted: true, dispatch: false, durable: true, status: prior.status };
       }
-      if (prior.status === 'pending' && (prior.claim_owner === runtimeId || prior.owner_live)) {
+      if (prior.status === 'pending' && prior.claim_owner === runtimeId) {
         return { accepted: true, dispatch: false, durable: true, status: 'pending' };
+      }
+      if (prior.status === 'pending' && prior.owner_live) {
+        // Another live runtime owns this durable receipt. Do not acknowledge
+        // or cache it locally; its owner may die and the row must be retried
+        // once the lease expires.
+        return { accepted: false, dispatch: false, durable: true, status: 'pending', deferred: true };
+      }
+      if (prior.stale && !turn.explicitSendNow) {
+        return { accepted: false, dispatch: false, durable: true, status: prior.status, deferred: true };
       }
       if (prior.status === 'failed' || prior.status === 'cancelled') {
         if (!turn.allowRetry) return { accepted: false, dispatch: false, durable: true, status: prior.status };
@@ -146,7 +158,7 @@ export class PendingChatTurnRepository {
       `, [turn.channelId, turn.threadId, turn.sendId, runtimeId]);
       return reclaimed.rows.length
         ? { accepted: true, dispatch: true, durable: true, status: 'pending' }
-        : { accepted: true, dispatch: false, durable: true, status: prior.status };
+        : { accepted: false, dispatch: false, durable: true, status: prior.status, deferred: true };
     }));
   }
 
@@ -187,6 +199,9 @@ export class PendingChatTurnRepository {
         (pending.created_at <= now() - interval '30 minutes') AS stale
       FROM pending_chat_turns pending
       WHERE pending.status IN ('pending', 'requeued')
+        -- A requeued row with no owner is already durably pullable; only
+        -- revisit it if it was reclaimed and its new owner later died.
+        AND (pending.status = 'pending' OR pending.claim_owner IS NOT NULL)
         AND pending.claim_owner IS DISTINCT FROM $1
         AND NOT EXISTS (
           SELECT 1 FROM pending_chat_runtime_leases lease
@@ -262,7 +277,16 @@ export class PendingChatTurnRepository {
       SET status = 'cancelled', completed_at = now(), last_error = 'cancelled_by_user'
       WHERE channel_id = $1 AND thread_id = $2 AND status IN ('pending', 'requeued', 'failed')
         AND (send_id = ANY($3::text[]) OR COALESCE(metadata #> '{humanSend,coalescedSendIds}', '[]'::jsonb) ?| $3::text[])
-    `, [channelId, threadId, ids]));
+    `, [channelId, threadId, ids]), 1_500);
+  }
+
+  /** Stop settles every unfinished row owned by this runtime for the thread. */
+  async cancelOwned(channelId: string, threadId: string, runtimeId: string): Promise<void> {
+    await this.withOperationTimeout(() => this.client.query(`
+      UPDATE pending_chat_turns
+      SET status = 'cancelled', completed_at = now(), last_error = 'cancelled_by_user'
+      WHERE channel_id = $1 AND thread_id = $2 AND status = 'pending' AND claim_owner = $3
+    `, [channelId, threadId, runtimeId]), 1_500);
   }
 
   private async settleOwned(channelId: string, threadId: string, sendIds: readonly string[], status: 'completed' | 'handed_off', runtimeId?: string): Promise<void> {
@@ -281,10 +305,8 @@ export class PendingChatTurnRepository {
     return [...new Set(sendIds.filter(id => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)))];
   }
 
-  private withOperationTimeout<T>(operation: () => Promise<T>): Promise<T> {
-    return this.client.withOperationTimeout
-      ? this.client.withOperationTimeout.call(this.client, PendingChatTurnRepository.OPERATION_TIMEOUT_MS, operation)
-      : operation();
+  private withOperationTimeout<T>(operation: () => Promise<T>, timeoutMs = PendingChatTurnRepository.OPERATION_TIMEOUT_MS): Promise<T> {
+    return this.client.withStatementTimeout(timeoutMs, operation, AbortSignal.timeout(timeoutMs));
   }
 
   private toRecord(row: PendingChatTurnRow): PendingChatTurnRecord {

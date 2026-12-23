@@ -7,7 +7,7 @@ import type { PostgresClient } from '../PostgresClient';
 import { postgresClient } from '../PostgresClient';
 
 type RuntimeLeaseDatabaseClient = Pick<PostgresClient, 'query'>
-  & Partial<Pick<PostgresClient, 'withOperationTimeout'>>;
+  & Pick<PostgresClient, 'withStatementTimeout'>;
 
 /** Tracks the liveness of app processes sharing the same Postgres database. */
 export class RuntimeLeaseRepository {
@@ -42,8 +42,7 @@ export class RuntimeLeaseRepository {
   }
 
   private withOperationTimeout<T>(operation: () => Promise<T>): Promise<T> {
-    return this.client.withOperationTimeout
-      ? this.client.withOperationTimeout.call(this.client, RuntimeLeaseRepository.OPERATION_TIMEOUT_MS, operation)
-      : operation();
+    const timeoutMs = RuntimeLeaseRepository.OPERATION_TIMEOUT_MS;
+    return this.client.withStatementTimeout(timeoutMs, operation, AbortSignal.timeout(timeoutMs));
   }
 }

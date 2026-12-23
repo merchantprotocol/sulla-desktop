@@ -33,6 +33,7 @@ dbDescribe('published agent activation on real Postgres', () => {
   const fileId = randomUUID(), existingFileId = randomUUID(), v1 = randomUUID(), v2 = randomUUID();
   let rows: { id: string; path: string; published_version_id: string }[] = [];
   let contents = new Map<string, string>();
+  let bundledIds = new Map<string, { id: string; versionId: string }>();
   let refuseConflictAudit = false;
   let audits: Array<{ action: string; fileId: string; versionId: string; details: { message: string } }>;
   let currentVersion: string | undefined;
@@ -55,9 +56,13 @@ dbDescribe('published agent activation on real Postgres', () => {
     if (endpoint === '/v1/local/system-areas') return Response.json([{ id: 'home', systemArea: 'sulla' }]);
     if (endpoint.startsWith('/v1/local/system-areas/ingest?') && init?.method === 'PUT') {
       const path = new URL(endpoint, 'http://files.local').searchParams.get('path') ?? 'bundled-package';
-      return Response.json({ id: `bundled-${ path }`, current_version_id: `bundled-version-${ path }` }, { status: 201 });
+      const bundled = bundledIds.get(path) ?? { id: randomUUID(), versionId: randomUUID() };
+      bundledIds.set(path, bundled);
+      return Response.json({ id: bundled.id, current_version_id: bundled.versionId }, { status: 201 });
     }
     if (endpoint.startsWith('/v1/files?')) return Response.json(rows);
+    const publication = /^\/v1\/files\/([^/]+)\/versions\/([^/]+)\/publish$/.exec(endpoint);
+    if (publication && init?.method === 'POST') return Response.json({ ok: true });
     const preview = /^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/.exec(endpoint);
     if (preview) return new Response(contents.get(`${ decodeURIComponent(preview[1]) }:${ decodeURIComponent(preview[2]) }`) ?? '', { status: 200 });
     const metadata = /^\/v1\/files\/([^/]+)$/.exec(endpoint);
@@ -92,6 +97,18 @@ dbDescribe('published agent activation on real Postgres', () => {
     const { redisClient } = await import('../../../database/RedisClient');
     vi.spyOn(redisClient, 'hget').mockResolvedValue(null);
     vi.spyOn(redisClient, 'hset').mockResolvedValue(1);
+    const redisPipeline = {
+      hset: vi.fn(),
+      hdel: vi.fn(),
+      del:  vi.fn(),
+      hget: vi.fn(),
+      exec: vi.fn().mockResolvedValue([]),
+    };
+    redisPipeline.hset.mockReturnValue(redisPipeline);
+    redisPipeline.hdel.mockReturnValue(redisPipeline);
+    redisPipeline.del.mockReturnValue(redisPipeline);
+    redisPipeline.hget.mockReturnValue(redisPipeline);
+    vi.spyOn(redisClient, 'pipeline').mockReturnValue(redisPipeline as unknown as ReturnType<typeof redisClient.pipeline>);
     ({ modelRouter } = await import('../../../languagemodels/modelRouter'));
     ({ withWorkerBindingWrite } = await import('../../../languagemodels/workerBindingAuthority'));
     vi.spyOn(modelRouter, 'providerInfo').mockResolvedValue([
@@ -120,7 +137,7 @@ dbDescribe('published agent activation on real Postgres', () => {
     await database.dispose();
   });
 
-  beforeEach(() => { rows = []; contents = new Map(); audits = []; currentVersion = undefined; refuseConflictAudit = false; accounts.codex = 'approved-codex' });
+  beforeEach(() => { rows = []; contents = new Map(); bundledIds = new Map(); audits = []; currentVersion = undefined; refuseConflictAudit = false; accounts.codex = 'approved-codex' });
 
   it('rolls back a failed first registration, then activates with the routed id and keeps it on later versions', async() => {
     publish(fileId, slug, v1, manifest(slug, 'grok-4.7', 'Review the approved pull request head.'));

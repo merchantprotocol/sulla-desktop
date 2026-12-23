@@ -456,7 +456,7 @@ export class BackendGraphWebSocketService {
     };
   }
 
-  private emitHumanSendReceipt(channelId: string, send: HumanSendDispatch, threadId: string, status: 'accepted' | 'cancelled' | 'rejected', deliveredLive?: boolean, durable?: boolean): void {
+  private emitHumanSendReceipt(channelId: string, send: HumanSendDispatch, threadId: string, status: 'accepted' | 'cancelled' | 'rejected' | 'deferred', deliveredLive?: boolean, durable?: boolean): void {
     for (const sendId of this.humanSendIds(send)) {
       this.emitMessage(channelId, 'human_send_receipt', {
         ...send,
@@ -476,6 +476,9 @@ export class BackendGraphWebSocketService {
     const key = this.humanSendKey(channelId, threadId, send.sendId);
     const prior = this.humanSendReceipts.get(key);
     if (prior) {
+      const durable = this.humanSendDurability.get(key) ?? prior.durable;
+      this.humanSendDurability.delete(key);
+      this.humanSendReceipts.set(key, { ...prior, durable });
       if (deliveredLive === undefined && send.route !== 'steer') {
         const hasDeferred = this.humanSendIds(send).some(sendId =>
           this.humanSendReceipts.get(this.humanSendKey(channelId, threadId, sendId))?.deliveredLive === false);
@@ -484,7 +487,7 @@ export class BackendGraphWebSocketService {
           return true;
         }
       }
-      this.emitHumanSendReceipt(channelId, { ...send, route: prior.route, path: prior.path }, threadId, 'accepted', prior.deliveredLive, prior.durable);
+      this.emitHumanSendReceipt(channelId, { ...send, route: prior.route, path: prior.path }, threadId, 'accepted', prior.deliveredLive, durable);
       return true;
     }
     const sendIds = this.humanSendIds(send);
@@ -545,6 +548,16 @@ export class BackendGraphWebSocketService {
         .catch(error => console.warn('[BackendGraphWS] Could not mark rejected human send failed:', error));
     }
     this.emitHumanSendReceipt(channelId, send, threadId, status);
+  }
+
+  /** Keep an unowned/lease-blocked send queued without poisoning the receipt cache. */
+  private deferHumanSend(channelId: string, threadId: string, send: HumanSendDispatch): void {
+    for (const sendId of this.humanSendIds(send)) {
+      const key = this.humanSendKey(channelId, threadId, sendId);
+      this.humanSendInFlight.delete(key);
+      this.humanSendDurability.delete(key);
+    }
+    this.emitHumanSendReceipt(channelId, send, threadId, 'deferred');
   }
 
   private cancelledHumanSend(channelId: string, threadId: string, send: HumanSendDispatch): boolean {
@@ -2201,16 +2214,18 @@ export class BackendGraphWebSocketService {
       settleHiddenAgentRuns(),
       stopMemoryWriters,
     ]);
-    this.dispose();
+    await this.dispose();
   }
 
-  dispose(): void {
-    this.disposeWithOptions();
+  dispose(): Promise<void> {
+    return this.disposeWithOptions();
   }
 
-  private disposeWithOptions(options: { preserveRuntimeLease?: boolean } = {}): void {
-    this.startupPendingChatTurnRecovery.stop();
-    if (!options.preserveRuntimeLease) void this.runtimeLeaseService.stop();
+  private async disposeWithOptions(options: { preserveRuntimeLease?: boolean } = {}): Promise<void> {
+    if (!options.preserveRuntimeLease) {
+      this.startupPendingChatTurnRecovery.stop();
+      await this.runtimeLeaseService.stop();
+    }
     this.parentLifecycleNotices.stop();
     this.quotaWaitNotifier?.dispose();
     this.quotaWaitResume?.dispose();
@@ -2598,12 +2613,12 @@ export class BackendGraphWebSocketService {
    * Called after system resume to ensure the backend graph executor
    * re-registers its message handlers on the freshly reconnected sockets.
    */
-  reinitialize(): void {
+  async reinitialize(): Promise<void> {
     console.log('[BackendGraphWS] reinitialize — re-subscribing to all channels after system resume');
     const queuedSleepResumes = [...this.pendingSleepResumes];
     // System wake recreates subscriptions but does not create a new process;
     // keep this runtime's lease alive so peers cannot mistake it for a crash.
-    this.disposeWithOptions({ preserveRuntimeLease: true });
+    await this.disposeWithOptions({ preserveRuntimeLease: true });
     for (const [key, context] of queuedSleepResumes) this.pendingSleepResumes.set(key, context);
     this.initialize(false);
     this.retryDecisionAnswers();
@@ -3102,7 +3117,8 @@ export class BackendGraphWebSocketService {
       }
       if (runtime === undefined) return false;
       if (this.deliveringDecisionThreads.has(task.threadId) || await this.hasPendingDecision(task.threadId)) {
-        releaseTaskFromPending(job, taskIndex);
+        // A decision only delays recovery. Keep the task in the startup re-check
+        // set so it can resume once the decision is answered or expires.
         return false;
       }
       return true;
@@ -3445,6 +3461,11 @@ export class BackendGraphWebSocketService {
       const stopKey = this.abortKey(channelId, stopThreadId);
       const relayRun = channelId === MOBILE_RELAY_CHANNEL_ID ? this.relayRuns.get(stopThreadId) : undefined;
       if (channelId === MOBILE_RELAY_CHANNEL_ID && (!relayRun || relayRun.id !== data?.relayRunId)) return;
+      try {
+        await this.pendingChatTurns.cancelOwned(channelId, stopThreadId, this.runtimeLeaseService.runtimeId);
+      } catch (error) {
+        console.warn('[BackendGraphWS] Could not cancel pending human turns for stopped thread:', error);
+      }
       // Capture scoped run/activity before stop handlers and abort mutate state.
       this.recordBackendStopSnapshot(stopThreadId, relayRun?.id);
       this.suspendedRuns?.delete(stopKey);
@@ -3569,6 +3590,7 @@ export class BackendGraphWebSocketService {
       route: rawHumanSend?.route === 'steer' || rawHumanSend?.route === 'new_turn' ? rawHumanSend.route : 'idle',
       path: rawHumanSend?.path === 'queued' || rawHumanSend?.path === 'injected' ? rawHumanSend.path : 'sent_fresh',
       enqueuedAtMs,
+      ...(rawHumanSend?.explicitSendNow === true ? { explicitSendNow: true } : {}),
     } : undefined;
 
     const suppliedContent = typeof humanData?.content === 'string' ? humanData.content.trim() : '';
@@ -3584,48 +3606,51 @@ export class BackendGraphWebSocketService {
       const sendIds = Array.isArray(humanData?.sendIds) ? humanData.sendIds : [];
       if (!threadId) return;
       const validSendIds = sendIds.filter((id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id));
+      let durableCancellation = true;
       try {
         await this.pendingChatTurns.cancel(channelId, threadId, validSendIds);
       } catch (error) {
+        durableCancellation = false;
         console.warn('[BackendGraphWS] Could not persist human-send cancellation:', error);
       }
       for (const rawId of sendIds) {
         if (typeof rawId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(rawId)) continue;
         const key = this.humanSendKey(channelId, threadId, rawId);
-        const accepted = this.humanSendReceipts.get(key);
-        if (accepted) {
-          this.emitHumanSendReceipt(channelId, { sendId: rawId, route: accepted.route, path: accepted.path, enqueuedAtMs }, threadId, 'accepted', accepted.deliveredLive);
+        const cancelledSend: HumanSendDispatch = {
+          sendId: rawId,
+          route: rawHumanSend?.route === 'new_turn' ? 'new_turn' : 'steer',
+          path: rawHumanSend?.path === 'queued' ? 'queued' : 'injected',
+          enqueuedAtMs,
+        };
+        if (!durableCancellation) {
+          this.emitHumanSendReceipt(channelId, cancelledSend, threadId, 'deferred');
           continue;
         }
+        this.humanSendReceipts.delete(key);
+        this.humanSendDurability.delete(key);
         this.cancelledHumanSends.add(key);
         this.humanSendInFlight.delete(key);
         if (this.cancelledHumanSends.size > 2048) {
           const oldest = this.cancelledHumanSends.values().next().value as string | undefined;
           if (oldest) this.cancelledHumanSends.delete(oldest);
         }
-        this.emitHumanSendReceipt(channelId, {
-          sendId: rawId,
-          route: rawHumanSend?.route === 'new_turn' ? 'new_turn' : 'steer',
-          path: rawHumanSend?.path === 'queued' ? 'queued' : 'injected',
-          enqueuedAtMs,
-        }, threadId, 'cancelled');
+        this.emitHumanSendReceipt(channelId, cancelledSend, threadId, 'cancelled');
       }
       return;
     }
 
     const sendKey = sendId && humanThreadId ? this.humanSendKey(channelId, humanThreadId, sendId) : undefined;
+    const priorReceipt = sendKey ? this.humanSendReceipts.get(sendKey) : undefined;
     if (send && sendKey) {
-      const existingReceipt = this.humanSendReceipts.get(sendKey);
-      if (existingReceipt) {
-        this.emitHumanSendReceipt(channelId, { ...send, route: existingReceipt.route, path: existingReceipt.path }, humanThreadId!, 'accepted', existingReceipt.deliveredLive, existingReceipt.durable);
-        return;
-      }
       if (this.cancelledHumanSends.has(sendKey)) {
         this.emitHumanSendReceipt(channelId, send, humanThreadId!, 'cancelled');
         return;
       }
       if (this.humanSendInFlight.has(sendKey)) return;
       this.humanSendInFlight.add(sendKey);
+      // Keep the old receipt for DB-outage fail-open decisions, but always let
+      // the durable row decide whether a resend is already accepted or was
+      // requeued by a peer after this process's lease went stale.
     }
     const releaseInFlightSend = (reject: boolean) => {
       if (reject && send && humanThreadId) {
@@ -3657,11 +3682,16 @@ export class BackendGraphWebSocketService {
       // Do not replace a live turn when renderer state lagged behind the
       // backend. Tell the renderer to keep the original send visibly queued;
       // it can retry with the same id after the active turn ends.
+      for (const id of this.humanSendIds(send)) {
+        const key = this.humanSendKey(channelId, humanThreadId ?? routeThreadId, id);
+        this.humanSendReceipts.delete(key);
+        this.humanSendDurability.delete(key);
+      }
       this.rejectHumanSend(channelId, routeThreadId, { ...send, route: 'new_turn', path: 'queued' });
       return;
     }
     if (send && humanThreadId) {
-      let acceptance: { accepted: boolean; dispatch: boolean; durable: boolean };
+      let acceptance: { accepted: boolean; dispatch: boolean; durable: boolean; deferred?: boolean };
       try {
         const result = await this.pendingChatTurns.accept({
           channelId,
@@ -3673,15 +3703,28 @@ export class BackendGraphWebSocketService {
           overrideAgentId: typeof incomingMetadata?.agentId === 'string' ? incomingMetadata.agentId : undefined,
           inputSource: typeof incomingMetadata?.inputSource === 'string' ? incomingMetadata.inputSource : undefined,
           metadata: { ...(incomingMetadata ?? {}), humanSend: send },
+          // User retries retire the old sendId and submit a fresh one; never
+          // silently reopen a terminal ledger row under its previous identity.
+          allowRetry: false,
+          explicitSendNow: send.explicitSendNow === true,
         }, this.runtimeLeaseService.runtimeId);
         acceptance = result;
       } catch (error) {
+        if (priorReceipt) {
+          this.deferHumanSend(channelId, humanThreadId, send);
+          return;
+        }
         // A database outage must not gate live chat. The renderer keeps this
         // sendId persisted as accepted_unconfirmed until the turn ends.
         console.warn('[BackendGraphWS] Durable human-send acceptance failed open:', error);
         acceptance = { accepted: true, dispatch: true, durable: false };
       }
       if (!acceptance.accepted) {
+        if (acceptance.deferred) {
+          this.deferHumanSend(channelId, humanThreadId, send);
+          return;
+        }
+        for (const id of this.humanSendIds(send)) this.humanSendReceipts.delete(this.humanSendKey(channelId, humanThreadId, id));
         this.rejectHumanSend(channelId, humanThreadId, send);
         return;
       }
@@ -3690,6 +3733,7 @@ export class BackendGraphWebSocketService {
         this.acceptHumanSend(channelId, humanThreadId, send);
         return;
       }
+      for (const id of this.humanSendIds(send)) this.humanSendReceipts.delete(this.humanSendKey(channelId, humanThreadId, id));
     }
     if (msg.type === 'inject_message' || shouldSteerUserMessage) {
       const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
@@ -3744,8 +3788,12 @@ export class BackendGraphWebSocketService {
           : contextualContent;
 
         const steerSend: HumanSendDispatch | undefined = send ? { ...send, route: 'steer', path: 'injected' } : undefined;
-        const takenLive = injectSteer(existing.state, {
-          id:        send ? `user_${ send.sendId }` : nextMessageId(),
+        const stableMessageId = send ? `user_${ send.sendId }` : undefined;
+        const alreadyAppended = stableMessageId
+          ? existing.state.messages.some((message: any) => message?.id === stableMessageId)
+          : false;
+        const takenLive = alreadyAppended || injectSteer(existing.state, {
+          id:        stableMessageId ?? nextMessageId(),
           role:      'user',
           content:   messageContent,
           timestamp: Date.now(),

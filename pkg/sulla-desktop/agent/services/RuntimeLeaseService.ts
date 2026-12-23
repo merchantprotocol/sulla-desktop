@@ -12,6 +12,7 @@ export class RuntimeLeaseService {
 
   readonly runtimeId: string;
   private timer?: ReturnType<typeof setInterval>;
+  private heartbeatInFlight?: Promise<void>;
   private stopped = false;
 
   constructor(
@@ -34,6 +35,7 @@ export class RuntimeLeaseService {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    await this.heartbeatInFlight;
     try {
       await this.repository.release(this.runtimeId);
     } catch (error) {
@@ -41,12 +43,15 @@ export class RuntimeLeaseService {
     }
   }
 
-  private async beat(): Promise<void> {
-    if (this.stopped) return;
-    try {
-      await this.repository.heartbeat(this.runtimeId);
-    } catch (error) {
+  private beat(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    const heartbeat = this.repository.heartbeat(this.runtimeId).catch(error => {
       this.reportError(error);
-    }
+    });
+    this.heartbeatInFlight = heartbeat;
+    void heartbeat.finally(() => {
+      if (this.heartbeatInFlight === heartbeat) this.heartbeatInFlight = undefined;
+    });
+    return heartbeat;
   }
 }

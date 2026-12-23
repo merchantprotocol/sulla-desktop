@@ -311,7 +311,9 @@ export class ChatInterface {
     if (threadId) {
       const pendingMessages = this.messageQueue.pendingMessages.value;
       const queuedSendIds = pendingMessages
-        .filter(message => message.metadata?.deliveryStatus === 'delivering')
+        .filter(message => message.metadata?.deliveryStatus === 'delivering'
+          || message.metadata?.deliveryStatus === 'accepted_unconfirmed'
+          || message.metadata?.resumedAfterRestart === true)
         .flatMap(message => [message.metadata?.sendId, ...(Array.isArray(message.metadata?.coalescedSendIds) ? message.metadata.coalescedSendIds : [])])
         .filter((sendId): sendId is string => typeof sendId === 'string' && !!sendId);
       const sendIds = [...new Set([...cancelSendIds, ...queuedSendIds])];
@@ -585,7 +587,7 @@ export class ChatInterface {
   private handleHumanSendReceipt(receipt: HumanSendReceipt): void {
     const queued = this.messageQueue.pendingMessages.value.find(message => message.metadata?.sendId === receipt.sendId);
     if (!queued) {
-      if (receipt.status !== 'accepted') this.persona.removeOptimisticHumanMessage(receipt.sendId);
+      if (receipt.status === 'cancelled' || receipt.status === 'rejected') this.persona.removeOptimisticHumanMessage(receipt.sendId);
       return;
     }
     if (receipt.status === 'accepted') {
@@ -597,6 +599,10 @@ export class ChatInterface {
       if (!this.queueDrainSuspended && !this.persona.graphRunning.value && this.messageQueue.hasPendingMessages.value) {
         void this.processNextQueuedMessage();
       }
+      return;
+    }
+    if (receipt.status === 'deferred') {
+      this.updateLegacyQueuedSend(receipt.sendId, { deliveryStatus: 'pending', cancelledByStop: false });
       return;
     }
     if (receipt.status === 'rejected' && receipt.route === 'new_turn') {
