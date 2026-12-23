@@ -73,7 +73,8 @@ export class CollectionSyncRoutes {
           }
           const entries = changes.filter(row => !isProtectedPath(row.path));
           response.json({
-            seq: String(entries.at(-1)?.seq ?? since),
+            // Advance past protected rows too, or a protected tail row pins the cursor and the long-poll spins.
+            seq: String(changes.at(-1)?.seq ?? since),
             paths: entries.map(row => row.path),
             fileIds: entries.map(row => row.file_id),
             more: changes.length === 1000,

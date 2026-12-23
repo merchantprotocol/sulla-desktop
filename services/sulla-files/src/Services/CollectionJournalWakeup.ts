@@ -88,7 +88,7 @@ export class CollectionJournalWakeup {
     const listener = await this.db.connect();
     this.listener = listener;
     listener.on('notification', notification => this.onNotification(notification));
-    listener.on('error', () => this.onListenerError(listener));
+    listener.on('error', (error: Error) => this.onListenerError(listener, error));
     try {
       await listener.query(`LISTEN ${ CHANNEL }`);
       if (this.closed && this.listener === listener) {
@@ -107,7 +107,7 @@ export class CollectionJournalWakeup {
     for (const waiter of [...(this.waiters.get(notification.payload) ?? [])]) waiter.wake();
   }
 
-  private onListenerError(listener:pg.PoolClient):void {
+  private onListenerError(listener:pg.PoolClient, error:Error):void {
     if (this.listener !== listener) return;
     this.listener = undefined;
     this.starting = undefined;
