@@ -486,6 +486,12 @@ export class IntegrationService {
     const integration = integrations[integrationId];
     if (integration?.category === 'AI Infrastructure') {
       try {
+        const { clearProviderCliStatus } = await import('../tools/models/shared');
+        clearProviderCliStatus(integrationId);
+      } catch (err) {
+        console.warn('[IntegrationService] Could not clear provider status cache:', err);
+      }
+      try {
         const { getModelProviderService } = await import('./ModelProviderService');
         await getModelProviderService().reconcilePrimaryProvider(false, connected ? integrationId : '');
       } catch (err) {
