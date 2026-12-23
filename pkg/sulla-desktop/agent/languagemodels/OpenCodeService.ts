@@ -98,7 +98,7 @@ export function parseOpenCodeEvent(event: any): CliAgentEventResult {
 }
 
 export class OpenCodeService extends CliAgentService {
-  constructor(diagnostics?: ModelCliErrorDiagnostics) {
+  constructor(diagnostics?: ModelCliErrorDiagnostics, startDependencies: ConstructorParameters<typeof CliAgentService>[2] = {}) {
     super({
       id:              'opencode',
       name:            'OpenCode',
@@ -110,7 +110,7 @@ export class OpenCodeService extends CliAgentService {
       buildEnv:        opencodeEnv,
       parseEvent:      parseOpenCodeEvent,
       isResumeFailure: message => /(?:failed|unable) to (?:load|resume|find).*session|session.*(?:not found|does not exist|invalid|expired)/i.test(message),
-    }, diagnostics);
+    }, diagnostics, startDependencies);
   }
 }
 

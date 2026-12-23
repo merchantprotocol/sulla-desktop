@@ -19,6 +19,7 @@
 import type { AgentResultItem, SavedOutcomeReport } from '../../../shared/agentResults/AgentResultCard';
 import { ChatPaneReferenceHydrator } from '../../../shared/chatPaneReference';
 import { MessageTimestampPolicy } from '../../../shared/MessageTimestampPolicy';
+import { MemoryWaitNoticeStatus } from '../../../shared/agentReadinessStatus';
 import { postgresClient } from '../PostgresClient';
 import { ConversationMessageTimestampGuard } from './ConversationMessageTimestampGuard';
 import { StoredThreadSettings } from './StoredThreadSettings';
@@ -223,6 +224,7 @@ export function threadStateToRows(threadId: string, state: ChatThreadState | nul
 
   messages.forEach((m: any, index: number) => {
     if (!m || typeof m !== 'object') return;
+    if (MemoryWaitNoticeStatus.isTransientMessage(m)) return;
     const isUi = typeof m.kind === 'string' && m.kind !== '';
     const kind = isUi ? m.kind : kindForGraphRole(m.role);
     const suffix = (m.id !== undefined && m.id !== null && m.id !== '') ? String(m.id) : `i${ index }`;
@@ -1255,10 +1257,10 @@ export async function loadRecentThreadMessagesWith(
   `, [headerId, Math.max(1, Math.floor(maxConv)), Math.max(0, Math.floor(maxTrace))]);
   const parser = new ConversationMessageRowTimestampParser();
   const rows = r.rows;
-  return chips.messages(
+  return MemoryWaitNoticeStatus.filterTransient(chips.messages(
     rows.map(row => row.payload),
     (_message, index) => parser.toEpochMs(rows[index]?.created_at_ms ?? rows[index]?.created_at),
-  );
+  ));
 }
 
 /** Reads ordered message pages with one index-aligned query per thread kind. */
@@ -1348,10 +1350,10 @@ export class ConversationMessagePageReader {
     }
     const orderedRows = pageRows.reverse();
     const parser = new ConversationMessageRowTimestampParser();
-    const messages = chips.messages(
+    const messages = MemoryWaitNoticeStatus.filterTransient(chips.messages(
       orderedRows.map(row => row.payload),
       (_message, index) => parser.toEpochMs(orderedRows[index]?.created_at_ms ?? orderedRows[index]?.created_at),
-    );
+    ));
     const base = header.thread_state && typeof header.thread_state === 'object' ? header.thread_state : null;
     if (!base && messages.length === 0) return { state: null, hasMore: false, cursor: null, approxBytes };
     const { partialHistory: _partialHistory, ...state }: ChatThreadState = base ?? {
@@ -1467,10 +1469,10 @@ export class ConversationMessagePageReader {
     const orderedRows = pageRows.reverse();
     const parser = new ConversationMessageRowTimestampParser();
     return {
-      data: chips.messages(
+      data: MemoryWaitNoticeStatus.filterTransient(chips.messages(
         orderedRows.map(row => row.payload),
         (_message, index) => parser.toEpochMs(orderedRows[index]?.created_at_ms ?? orderedRows[index]?.created_at),
-      ),
+      )),
       hasMore: result.rows.length > safeLimit,
       cursor: nextCursor,
     };
@@ -1517,9 +1519,9 @@ async function readThreadStateWith(db: Queryable, idOrThreadId: string, chips: C
   const stored: any[] = Array.isArray(row.messages) ? row.messages : [];
   const createdAtMsList: unknown[] = Array.isArray(row.message_created_at_ms) ? row.message_created_at_ms : [];
   const parser = new ConversationMessageRowTimestampParser();
-  const messages: any[] = chips
+  const messages: any[] = MemoryWaitNoticeStatus.filterTransient(chips
     ? chips.messages(stored, (_message, index) => parser.toEpochMs(createdAtMsList[index]))
-    : stored;
+    : stored);
   const base = row.thread_state && typeof row.thread_state === 'object' ? row.thread_state : null;
   if (!base && messages.length === 0) return null;
   const { partialHistory: _partialHistory, ...state }: ChatThreadState = base ?? { thread: { id: row.thread_id || row.id, title: row.title ?? '', messages: [] } };

@@ -3,7 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
+import type { WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
+import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
 import type { BaseThreadState } from '../nodes/Graph';
+import { MemoryAdmissionNoticePublisher } from './MemoryAdmissionNoticePublisher';
+import { MemoryWaitNoticeSession } from './MemoryWaitNoticeSession';
 
 export type AgentContainerLaunchKind = 'chat' | 'delegated' | 'standalone';
 
@@ -12,7 +16,10 @@ export class AgentContainerStartAdmission {
   /** A physical `docker start` that hangs this long is aborted rather than held. */
   static readonly PHYSICAL_START_TIMEOUT_MS = 60_000;
 
-  constructor(private readonly admission: ReturnType<typeof getWakeAdmission>) {}
+  constructor(
+    private readonly admission: ReturnType<typeof getWakeAdmission>,
+    private readonly memoryWaitNotice: MemoryAdmissionNoticePublisher = new MemoryAdmissionNoticePublisher(),
+  ) {}
 
   /**
    * Wait until the Mac is awake, without reserving a launch slot. A human launch
@@ -35,14 +42,19 @@ export class AgentContainerStartAdmission {
     signal: AbortSignal | undefined,
     start: (startSignal: AbortSignal) => T | Promise<T>,
   ): Promise<T> {
-    return this.admission.admitStart({
+    const memoryWaitSession = new MemoryWaitNoticeSession(this.memoryWaitNotice, state);
+    const request: WakeAdmissionRequest = {
       kind: 'container',
       priority: this.priority(kind, state),
       ...(signal ? { signal } : {}),
-    }, admissionSignal => start(AbortSignal.any([
+      onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
+        memoryWaitSession.setWaiting(waiting, reason);
+      },
+    };
+    return this.admission.admitStart(request, admissionSignal => start(AbortSignal.any([
       admissionSignal,
       AbortSignal.timeout(AgentContainerStartAdmission.PHYSICAL_START_TIMEOUT_MS),
-    ])));
+    ]))).finally(() => memoryWaitSession.clear());
   }
 
   private priority(kind: AgentContainerLaunchKind, state: BaseThreadState): 'automatic' | 'human' {

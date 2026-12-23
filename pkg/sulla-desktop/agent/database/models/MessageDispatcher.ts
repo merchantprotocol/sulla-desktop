@@ -24,7 +24,7 @@ import { ToolResultCardProjector } from './ToolResultCardProjector';
 import { dispatchLogger as console } from '@pkg/agent/utils/agentLogger';
 import { stripProtocolTagsForUi, stripProtocolTagsStreaming } from '@pkg/agent/utils/stripProtocolTags';
 import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
-import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
+import { AgentReadinessStatus, MemoryWaitNoticeStatus } from '@pkg/shared/agentReadinessStatus';
 import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
 import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
 import { CloudSyncMessageId } from '@pkg/shared/CloudSyncMessageId';
@@ -529,6 +529,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     }
     return;
   }
+  if (data && MemoryWaitNoticeStatus.apply(ctx.messages, agentId, msgThreadId, data, resolvedTimestamp)) return;
   if (data && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, data, resolvedTimestamp)) return;
   const activity = msg.data as { kind?: string; role?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity']; metadata?: { source?: string } } | null;
   const inline = msg.data && typeof msg.data === 'object' ? (msg.data as any).inlineFileReference : undefined;

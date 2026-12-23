@@ -25,15 +25,26 @@ export interface WakeAdmissionLogger {
   warn(message: string, details?: Record<string, unknown>): void;
 }
 
+export type WakeAdmissionMemoryReadResult =
+  | { status: 'available'; availableBytes: number; ageMs: number }
+  | { status: 'unavailable'; reason: string };
+
+/** VM-only memory observation used before admitting a physical start. */
+export interface WakeAdmissionMemoryProbe {
+  read(signal?: AbortSignal): Promise<WakeAdmissionMemoryReadResult>;
+}
+
 export type WakeAdmissionLaunchKind = 'container' | 'model-cli';
 export type WakeAdmissionPriority = 'automatic' | 'human';
 export type WakeAdmissionPowerState = 'awake' | 'suspended' | 'dark-wake';
-export type WakeAdmissionWaitReason = Exclude<WakeAdmissionPowerState, 'awake'> | 'slot' | 'wake-rate';
+export type WakeAdmissionWaitReason = Exclude<WakeAdmissionPowerState, 'awake'> | 'slot' | 'wake-rate' | 'memory';
+export type WakeAdmissionMemoryWaitReason = 'memory_low' | 'memory_unreadable';
 
 export interface WakeAdmissionRequest {
   kind: WakeAdmissionLaunchKind;
   priority?: WakeAdmissionPriority;
   signal?: AbortSignal;
+  onMemoryWait?: (waiting: boolean, reason?: WakeAdmissionMemoryWaitReason) => void;
 }
 
 /** Starts immediately; settle after launch/provisioning, never a graph or CLI lifetime. */
@@ -47,6 +58,7 @@ export interface WakeAdmissionReadiness {
 }
 
 export interface WakeAdmissionStatus extends WakeAdmissionReadiness {
+  memoryWaitReason?: WakeAdmissionMemoryWaitReason;
   activeLaunches: number;
   maxPhysicalLaunches: number;
   queuedLaunches: number;
@@ -54,7 +66,7 @@ export interface WakeAdmissionStatus extends WakeAdmissionReadiness {
   protectionUntilMs: number;
   maintenance: {
     defer: boolean;
-    reasons: Array<'power' | 'wake-protection' | 'backlog' | 'launch-active'>;
+    reasons: Array<'power' | 'wake-protection' | 'backlog' | 'launch-active' | 'memory'>;
   };
 }
 
@@ -64,6 +76,9 @@ export interface WakeAdmissionQueuedLaunch {
   kind: WakeAdmissionLaunchKind;
   priority: WakeAdmissionPriority;
   signal: AbortSignal;
+  onMemoryWait?: (waiting: boolean, reason?: WakeAdmissionMemoryWaitReason) => void;
+  memoryWaitNotified: boolean;
+  memoryWaitReason?: WakeAdmissionMemoryWaitReason;
   abortListener?: () => void;
   start(signal: AbortSignal): unknown;
   resolve(value: unknown): void;
@@ -78,6 +93,8 @@ export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
   maxPhysicalLaunches: 3,
   maxAutomaticContainerStarts: 2,
   automaticContainerWindowMs: 10_000,
+  vmMemoryFloorBytes: 500 * 1024 * 1024,
+  memoryProbeTimeoutMs: 3_000,
   startupProtectionMs: 60_000,
   wakeProtectionMs: 60_000,
   maxLaunchHoldMs: 90_000,
