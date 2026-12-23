@@ -417,7 +417,7 @@ export class ToolCallSearchRepository {
     const messageWindow = this.chatMessageWindow(scope, p);
     const from = this.keyset(options.cursor, p, 'ch.last_active_at', 'ch.id', 'text');
     const conversationCap = p.add(conversations);
-    const perConversation = p.add(this.limits.chatRowsPerConversation);
+    const perConversation = scope.tag ? '' : p.add(this.limits.chatRowsPerConversation);
     const filters = (alias: string) => `${ this.callFilters(scope, p, alias) } AND ${ this.walletIdSeal(alias, 'chat') } AND ${ this.noTranscriptTwin(alias) }`;
 
     const rows = await this.read<RawCallRow>(`
@@ -436,7 +436,7 @@ export class ToolCallSearchRepository {
           SELECT m.id FROM conversation_messages m
           WHERE m.conversation_id = c.id AND m.deleted_at IS NULL AND m.tool_name IS NOT NULL ${ messageWindow }
           ORDER BY m.created_at DESC, m.seq DESC
-          LIMIT ${ perConversation }::int
+          ${ scope.tag ? '' : `LIMIT ${ perConversation }::int` }
         ) k
       ),
       chat_rows AS (
@@ -534,15 +534,16 @@ export class ToolCallSearchRepository {
    * candidates, so a common word can't turn the index lookup into a read of
    * most of the table. A shorter term can't use the indexes, so the search then reads
    * only the newest `messageScanRows` transcript messages and the newest
-   * `messageScanConversations` chat conversations. Each row reports which
-   * terms it contains so callers can rank by matched-term count.
+   * `messageScanConversations` chat conversations. Tag-scoped searches use the
+   * tag index directly and do not use those recency caps. Each row reports
+   * which terms it contains so callers can rank by matched-term count.
    */
   async searchMessages(scope: ToolCallSearchScope, walletPattern: string, options: { snippetRadius?: number; timeoutMs?: number } = {}): Promise<MessageSearchPage> {
     const terms = scope.messageTerms ?? [];
     const tagOnly = terms.length === 0 && Boolean(scope.tag);
     if (terms.length === 0 && !tagOnly) return { rows: [], capped: false, scanCapped: false };
     const p = new SqlParameterList();
-    const first = p.add(terms[0] ?? '');
+    const first = terms.length > 0 ? p.add(terms[0]) : '';
     const radius = p.add(options.snippetRadius ?? 160);
     const wallet = p.add(walletPattern);
     const fetch = p.add(this.limits.fetchRows);
@@ -550,15 +551,16 @@ export class ToolCallSearchRepository {
     const messageWindow = this.chatMessageWindow(scope, p);
     const candidates = this.indexCandidateTerms(terms);
     const indexed = candidates.length > 0;
-    const chatScanRows = indexed ? p.add(this.limits.messageScanRows) : '';
-    const scanConversations = indexed ? '' : p.add(this.limits.messageScanConversations);
+    const tagScoped = Boolean(scope.tag);
+    const chatScanRows = indexed && !tagScoped ? p.add(this.limits.messageScanRows) : '';
+    const scanConversations = indexed || tagScoped ? '' : p.add(this.limits.messageScanConversations);
     const transcriptAny = indexed ? `AND (${ candidates.map(term => this.termMatch(term, p, "(raw_event->>'content')")).join(' OR ') })` : '';
     const chatAny = indexed ? `AND (${ candidates.map(term => this.termMatch(term, p, 'm.content')).join(' OR ') })` : '';
     const transcriptMatch = tagOnly ? 'ARRAY[]::int[]' : this.termMatches(terms, p, 'r.content');
     const chatMatch = tagOnly ? 'ARRAY[]::int[]' : this.termMatches(terms, p, 'r.content');
     const transcriptSnippet = tagOnly ? `left(r.content, ${ radius }::int * 2)` : `substr(r.content, GREATEST(1, strpos(lower(r.content), ${ first }) - ${ radius }::int), ${ radius }::int * 2)`;
     const chatSnippet = tagOnly ? `left(r.content, ${ radius }::int * 2)` : `substr(r.content, GREATEST(1, strpos(lower(r.content), ${ first }) - ${ radius }::int), ${ radius }::int * 2)`;
-    const chatSource = indexed
+    const chatSource = indexed || tagScoped
       ? `
       chat_messages AS (
         SELECT m.conversation_id, COALESCE(ch.thread_id, m.conversation_id) AS thread_id, m.role, m.created_at AS at, m.seq, m.content, m.tags
@@ -566,8 +568,7 @@ export class ToolCallSearchRepository {
         JOIN conversation_history ch ON ch.id = m.conversation_id
         WHERE m.deleted_at IS NULL AND m.tool_name IS NULL ${ chatAny } ${ messageWindow }
           AND ch.deleted_at IS NULL ${ conversationScope }
-        ORDER BY m.created_at DESC, m.seq DESC
-        LIMIT ${ chatScanRows }::int
+        ${ tagScoped ? '' : `ORDER BY m.created_at DESC, m.seq DESC LIMIT ${ chatScanRows }::int` }
       )`
       : `
       chat_scan AS (
@@ -597,13 +598,13 @@ export class ToolCallSearchRepository {
           eventType:  'message',
           scope,
           p,
-          limit:      this.limits.messageScanRows,
+          limit:      tagScoped ? 0 : this.limits.messageScanRows,
           extraWhere: transcriptAny,
         }) }
       ),${ chatSource }
       SELECT u.*, s.*
       FROM (SELECT (SELECT count(*) FROM transcript_scan)::int AS transcript_scanned,
-                   (SELECT count(*) FROM ${ indexed ? 'chat_messages' : 'chat_scan' })::int AS chat_scanned) s
+                   (SELECT count(*) FROM ${ indexed || tagScoped ? 'chat_messages' : 'chat_scan' })::int AS chat_scanned) s
       LEFT JOIN (
         (SELECT 'transcript'::text AS source, r.thread_id, NULL::text AS conversation_id, r.role, r.at, x.matched, r.tags,
                 ${ transcriptSnippet } AS snippet
@@ -628,8 +629,8 @@ export class ToolCallSearchRepository {
       || matched.filter(row => row.source === 'chat').length > this.limits.fetchRows;
     return {
       capped,
-      scanCapped: Number(stats?.transcript_scanned ?? 0) >= this.limits.messageScanRows
-        || Number(stats?.chat_scanned ?? 0) >= (indexed ? this.limits.messageScanRows : this.limits.messageScanConversations),
+      scanCapped: !tagScoped && (Number(stats?.transcript_scanned ?? 0) >= this.limits.messageScanRows
+        || Number(stats?.chat_scanned ?? 0) >= (indexed ? this.limits.messageScanRows : this.limits.messageScanConversations)),
       rows: matched.map(row => ({
         source:         row.source as 'transcript' | 'chat',
         threadId:       row.thread_id,
@@ -955,6 +956,14 @@ export class ToolCallSearchRepository {
   private chatConversationScope(scope: ToolCallSearchScope, p: SqlParameterList): string {
     const parts: string[] = [];
     if (scope.since) parts.push(`ch.last_active_at >= ${ p.add(scope.since.toISOString()) }::timestamptz`);
+    if (scope.tag) {
+      const tag = p.add(scope.tag);
+      parts.push(`(ch.tags @> ARRAY[${ tag }]::text[] OR EXISTS (
+        SELECT 1 FROM conversation_messages tagged_message
+        WHERE tagged_message.conversation_id = ch.id AND tagged_message.deleted_at IS NULL
+          AND tagged_message.tags @> ARRAY[${ tag }]::text[]
+      ))`);
+    }
     if (scope.threadIds?.length) {
       const ids = p.add(this.idSet(scope.threadIds));
       parts.push(`(ch.id = ANY(${ ids }::text[]) OR ch.thread_id = ANY(${ ids }::text[]))`);
@@ -990,6 +999,17 @@ export class ToolCallSearchRepository {
     const { columns, eventType, scope, p, limit, key, extraWhere = '' } = options;
     if (key === null) {
       return `SELECT ${ columns } FROM agent_transcript_messages WHERE FALSE`;
+    }
+
+    // A tag index is selective enough to scan all tagged messages; applying a
+    // newest-N limit here would make a tag-only search miss older run rows.
+    if (limit <= 0) {
+      const remaining = this.transcriptRemainingFilters(scope, p);
+      return `
+        SELECT ${ columns }
+        FROM agent_transcript_messages
+        WHERE event_type = '${ eventType }' ${ remaining } ${ extraWhere }
+        ORDER BY COALESCE(event_at, ingested_at) DESC, id DESC`;
     }
 
     const limitParam = p.add(limit);

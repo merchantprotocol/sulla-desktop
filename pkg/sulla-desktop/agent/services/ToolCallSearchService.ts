@@ -208,12 +208,12 @@ export class ToolCallSearchService {
       this.scanPages(
         (cursor, size, timeoutMs) => this.repository.searchTranscriptCalls(scope, { cursor, chunkRows: size, timeoutMs }),
         { first: this.options.firstChunkRows, min: this.options.minChunkRows, max: this.options.maxChunkRows },
-        request.limit, deadline, notes, 'Tool-call search',
+        request.limit, deadline, notes, 'Tool-call search', Boolean(request.tag),
       ),
       this.scanPages(
         (cursor, size, timeoutMs) => this.repository.searchChatCalls(scope, walletPattern, { cursor: cursor.chat, conversations: size, timeoutMs }),
         { first: this.options.firstChunkConversations, min: 10, max: this.options.maxChunkConversations },
-        request.limit, deadline, notes, 'Chat tool-call search',
+        request.limit, deadline, notes, 'Chat tool-call search', Boolean(request.tag),
       ),
       wantMessages
         ? this.repository.searchMessages(scope, walletPattern, { timeoutMs: this.statementBudget(deadline) }).catch((error) => {
@@ -288,7 +288,7 @@ export class ToolCallSearchService {
    */
   private async scanPages(
     fetch: PageFetcher, sizes: { first: number; min: number; max: number }, limit: number,
-    deadline: SearchDeadline, notes: string[], label: string,
+    deadline: SearchDeadline, notes: string[], label: string, scanToEnd = false,
   ): Promise<ScanOutcome> {
     const outcome: ScanOutcome = { rows: [], matchTotal: 0, scanned: 0, exhausted: false, fetchCapped: false, failed: false };
     let cursor: ToolCallScanCursor = {};
@@ -325,7 +325,7 @@ export class ToolCallSearchService {
         outcome.exhausted = true;
         break;
       }
-      if (enoughAt === null && outcome.matchTotal > limit) enoughAt = deadline.now();
+      if (!scanToEnd && enoughAt === null && outcome.matchTotal > limit) enoughAt = deadline.now();
       const took = deadline.now() - started;
       if (took < 400) size = Math.min(sizes.max, size * 2);
       else if (took > 1_500) size = Math.max(sizes.min, Math.floor(size / 2));
