@@ -110,6 +110,10 @@ export interface BaseThreadState {
     productOwnerWorkflowStep?: import('../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
     /** Conversation logger ID — set by workflow agent handler or graph creator */
     conversationId?:       string;
+    /** Heartbeat run provenance; present only on the root of a Heartbeat wake. */
+    heartbeatRun?: import('../database/models/HeartbeatRunAuditModel').HeartbeatRunProvenance | null;
+    /** Heartbeat lineage marker inherited by jobs a Heartbeat run launches. */
+    heartbeatLineage?: import('../services/HeartbeatLineage').HeartbeatLineageMarker;
     /** Whether this agent may see other agents and team-operation instructions. */
     agentAwareness?:       boolean;
     /** Parent conversation ID (e.g. the workflow execution that spawned this graph) */

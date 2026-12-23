@@ -796,11 +796,11 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       try {
         await turnProviderResolver.resolve(state);
       } catch (fallbackError) {
-        const reason = heartbeatAgentResolver.modelUnavailableReason(heartbeatResolution, fallbackError);
+        const reason = heartbeatAgentResolver.fallbackReasonFor(heartbeatResolution, fallbackError);
         heartbeatResolution.heartbeatRun.fallbackReason = [heartbeatResolution.heartbeatRun.fallbackReason, reason].filter(Boolean).join('; ');
       }
     } else {
-      const reason = heartbeatAgentResolver.modelUnavailableReason(heartbeatResolution, error);
+      const reason = heartbeatAgentResolver.fallbackReasonFor(heartbeatResolution, error);
       heartbeatResolution.heartbeatRun.fallbackReason = [heartbeatResolution.heartbeatRun.fallbackReason, reason].filter(Boolean).join('; ');
     }
   }
