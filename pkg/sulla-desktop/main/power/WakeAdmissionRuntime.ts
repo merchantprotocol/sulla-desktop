@@ -8,6 +8,7 @@ import Electron from 'electron';
 import { resourceRecorderHolder } from '@pkg/main/diagnostics/installEarlyWriteMonitor';
 import { eventLoopLagMonitor } from '@pkg/main/eventLoopLagMonitor';
 import { WakeAdmission } from './WakeAdmission';
+import type { WakeAdmissionMemoryProbe, WakeAdmissionMemoryReadResult } from './WakeAdmissionTypes';
 import type { ClassifiedMainStall } from './SystemSleepStallClassifier';
 
 type PowerMonitorPort = Pick<Electron.PowerMonitor, 'on'>;
@@ -19,13 +20,53 @@ interface WakeAdmissionRuntimeDependencies {
   now: () => number;
 }
 
+/** Bridges the existing VM-only reader API to WakeAdmission's memory port. */
+class GuestMemoryReaderWakeAdmissionProbe implements WakeAdmissionMemoryProbe {
+  private missingReaderLogged = false;
+  private runtimePidUnavailableLogged = false;
+  private notApplicableLogged = false;
+
+  constructor(private readonly holder: GuestMemoryReaderHolderPort) {}
+
+  async read(signal?: AbortSignal): Promise<WakeAdmissionMemoryReadResult> {
+    const reader = this.holder.getGuestMemoryReader();
+    if (!reader) {
+      if (!this.missingReaderLogged) {
+        this.missingReaderLogged = true;
+        console.warn('[WakeAdmission] Guest memory reader is not available yet; admitting until the runtime starts.');
+      }
+      return { status: 'unavailable', reason: 'backend_not_started' };
+    }
+
+    const result = await reader.readGuestMemory(signal);
+    if (result.status === 'available') {
+      return { status: 'available', availableBytes: result.availableBytes, ageMs: result.ageMs };
+    }
+    if (result.reason === 'runtime_pid_unavailable') {
+      const reason = process.platform === 'darwin' ? 'backend_not_started' : 'not_applicable';
+      if (reason === 'backend_not_started' && !this.runtimePidUnavailableLogged) {
+        this.runtimePidUnavailableLogged = true;
+        console.warn('[WakeAdmission] Guest memory sampling is unavailable without an owned native runtime PID; admitting until it starts.');
+      } else if (reason === 'not_applicable' && !this.notApplicableLogged) {
+        this.notApplicableLogged = true;
+        console.warn('[WakeAdmission] Guest memory sampling is not applicable without an owned native runtime PID; admitting starts for this backend.');
+      }
+      return { status: 'unavailable', reason };
+    }
+    return result;
+  }
+}
+
 /** Composes the one main-process admission gate with authoritative runtime inputs. */
 export class WakeAdmissionRuntime {
-  private readonly admission = new WakeAdmission();
+  private readonly admission: WakeAdmission;
   private started = false;
   private lastAuthoritativeWakeAtMs = Number.NEGATIVE_INFINITY;
 
-  constructor(private readonly dependencies: WakeAdmissionRuntimeDependencies) {}
+  constructor(private readonly dependencies: WakeAdmissionRuntimeDependencies) {
+    const memoryProbe = new GuestMemoryReaderWakeAdmissionProbe(dependencies.guestMemoryReaderHolder);
+    this.admission = new WakeAdmission({}, undefined, undefined, undefined, memoryProbe);
+  }
 
   /** Attach power hooks once and return the same gate to every caller in Electron main. */
   getAdmission(): WakeAdmission {
@@ -41,6 +82,10 @@ export class WakeAdmissionRuntime {
     this.dependencies.powerMonitor.on('unlock-screen', this.onUnlock);
     eventLoopLagMonitor.onSystemSleep(this.onObservedSystemSleep);
     this.started = true;
+  }
+
+  dispose(): void {
+    this.admission.dispose();
   }
 
   private readonly onSuspend = (): void => {

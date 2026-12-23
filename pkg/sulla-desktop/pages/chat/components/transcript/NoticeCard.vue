@@ -6,7 +6,7 @@
 -->
 <template>
   <div class="w-notice">
-    <div class="head">Sulla · connect an AI</div>
+    <div class="head">{{ msg.title || 'Sulla · connect an AI' }}</div>
     <p>{{ msg.text }}</p>
     <div v-if="msg.detail" class="detail">{{ msg.detail }}</div>
     <button
