@@ -980,18 +980,36 @@ export class PersonaAdapter {
   }
 
   private seedPreExistingBackendMessages(): void {
+    const backend = this.ci.messages.value;
+    const controllerIds = new Set(this.controller.thread.value.messages.map(message => String(message.id)));
+    // The persona may outlive this adapter (for example, a system heartbeat can
+    // finish while its chat view is being restored). Only skip the completed
+    // history prefix before the first row already represented by the controller;
+    // any missing rows after that anchor are new transcript data, not history to
+    // suppress. This also leaves intervening gaps eligible for normal reconciliation.
+    const firstRestoredBackendIndex = backend.findIndex(message => message?.id && controllerIds.has(String(message.id)));
     let hasUncompletedInFlight = false;
-    for (const message of this.ci.messages.value) {
+    let hasUnrepresentedBackendMessage = false;
+    for (let index = 0; index < backend.length; index++) {
+      const message = backend[index];
       if (!message?.id) continue;
       if (this.isUncompletedInFlightBubble(message)) {
         hasUncompletedInFlight = true;
         continue;
       }
+
+      const representedByController = controllerIds.has(String(message.id));
+      const beforeRestoredHistory = firstRestoredBackendIndex >= 0 && index < firstRestoredBackendIndex;
+      if (!representedByController && !beforeRestoredHistory) {
+        hasUnrepresentedBackendMessage = true;
+        continue;
+      }
+
       this.seen.add(message.id);
       this.preExistingBackendIds.add(message.id);
       this.lastRawSignature.set(message.id, this.rawSignature(message));
     }
-    if (hasUncompletedInFlight) {
+    if (hasUncompletedInFlight || hasUnrepresentedBackendMessage) {
       this.syncMessages();
     }
   }
