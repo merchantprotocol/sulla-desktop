@@ -174,7 +174,7 @@ export class AskUserQuestionWorker extends BaseTool {
       questions,
       conversationId: this.invocationThread.getStore() || this.state?.metadata?.threadId || '',
       channel:        this.state?.metadata?.wsChannel || '',
-      payload:        { askedVia: 'ask_user_question' },
+      payload:        { askedVia: 'ask_user_question' as const },
     };
     const signal = this.state?.metadata?.options?.abort?.signal;
     const { record } = asker
