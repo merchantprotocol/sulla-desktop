@@ -51,6 +51,30 @@ function getIpcRenderer(): any {
 }
 
 /**
+ * Envelope stored in each field of the `sulla_settings` Redis hash so one field
+ * carries the value and its cast together. A field without the marker is a
+ * legacy bare value written by an older build; readers upgrade it on first read.
+ */
+export class CachedSettingRecord {
+  static readonly marker = 'sulla.setting.v1';
+
+  static encode(value: string, cast?: string | null): string {
+    return JSON.stringify({ k: CachedSettingRecord.marker, value, cast: cast ?? null });
+  }
+
+  static decode(raw: string | null): { value: string; cast: string | null } | null {
+    if (raw === null || !raw.startsWith('{"k":"' + CachedSettingRecord.marker + '"')) return null;
+    try {
+      const record = JSON.parse(raw) as { k?: unknown; value?: unknown; cast?: unknown };
+      if (record?.k !== CachedSettingRecord.marker || typeof record.value !== 'string') return null;
+      return { value: record.value, cast: typeof record.cast === 'string' ? record.cast : null };
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
  * SINGLE AUTHORITATIVE SETTINGS PATH.
  *
  * Reads: Redis `sulla_settings` hash as cache → Postgres on miss → backfill
@@ -62,7 +86,8 @@ function getIpcRenderer(): any {
  * bypasses this model.
  */
 export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
-  private static readonly cacheHash = 'sulla_settings_records';
+  /** The one Redis hash that caches settings. Each field holds a CachedSettingRecord envelope (legacy fields hold a bare string). */
+  private static readonly cacheHash = 'sulla_settings';
   protected readonly tableName = 'sulla_settings';
   protected get tableRef(): string {
     return 'sulla_settings';
@@ -184,10 +209,11 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
   // cached value is never served; bootstrap re-syncs everything on next launch.
   private static readonly redisStale = new Set<string>();
 
-  private static async cacheGet(property: string): Promise<string | null> {
+  /** Raw field from the settings hash: an envelope, a legacy bare value, or null. */
+  private static async cacheGetRaw(property: string): Promise<string | null> {
     if (this.redisStale.has(property)) return null;
     try {
-      return await redisClient.hget('sulla_settings', property);
+      return await redisClient.hget(this.cacheHash, property);
     } catch (err) {
       console.warn(`[SullaSettingsModel] Redis read skipped for ${ property }; using PostgreSQL:`, err instanceof Error ? err.message : err);
 
@@ -195,34 +221,10 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     }
   }
 
-  /** One atomic Redis field keeps value and cast metadata from different writes from mixing. */
-  private static parseCacheRecord(raw: string | null): { value: string; cast: string | null } | null {
-    if (raw === null) return null;
-    try {
-      const record = JSON.parse(raw) as { value?: unknown; cast?: unknown };
-      if (typeof record?.value !== 'string') return null;
-      return { value: record.value, cast: typeof record.cast === 'string' ? record.cast : null };
-    } catch {
-      return null;
-    }
-  }
-
-  private static async cacheGetRecord(property: string): Promise<{ value: string; cast: string | null } | null> {
-    if (this.redisStale.has(property)) return null;
-    try {
-      const raw = await redisClient.hget(this.cacheHash, property);
-      return this.parseCacheRecord(raw);
-    } catch (err) {
-      console.warn(`[SullaSettingsModel] Redis record read skipped for ${ property }; using PostgreSQL:`, err instanceof Error ? err.message : err);
-      return null;
-    }
-  }
-
   private static async cachePut(property: string, value: string, cast?: string): Promise<void> {
     try {
       const pipeline = redisClient.pipeline();
-      pipeline.hset('sulla_settings', property, value);
-      pipeline.hset(this.cacheHash, property, JSON.stringify({ value, cast: cast ?? null }));
+      pipeline.hset(this.cacheHash, property, CachedSettingRecord.encode(value, cast));
       await pipeline.exec();
       this.redisStale.delete(property);
     } catch (err) {
@@ -235,7 +237,6 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     if (properties.length === 0) return;
     try {
       const pipeline = redisClient.pipeline();
-      pipeline.hdel('sulla_settings', ...properties);
       pipeline.hdel(this.cacheHash, ...properties);
       await pipeline.exec();
       for (const property of properties) this.redisStale.delete(property);
@@ -363,14 +364,15 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     try {
       const pipeline = redisClient.pipeline();
 
+      // Drop the short-lived second hash an earlier build of this epic wrote; settings now live only in `sulla_settings`.
+      pipeline.del('sulla_settings_records');
       const all = await this.all();
       console.log('SullaSettingsModel: initializing with', all.length, 'settings');
       if (all.length === 0) return;
       for (const setting of all) {
         const property = setting.attributes.property!;
         const value = setting.attributes.value;
-        pipeline.hset('sulla_settings', property, String(value));
-        pipeline.hset(this.cacheHash, property, JSON.stringify({ value: String(value), cast: setting.attributes.cast ?? null }));
+        pipeline.hset(this.cacheHash, property, CachedSettingRecord.encode(String(value), setting.attributes.cast ?? undefined));
       }
       await pipeline.exec();
     } catch (error) {
@@ -394,17 +396,18 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       if (local && local.expiresAt > Date.now()) return this.sanitizeSettingValue(property, local.value, _default);
       this.localCache.delete(property);
 
-      // Redis record cache carries both fields atomically, so warm reads do not
-      // SELECT the same setting merely to recover cast metadata.
-      const record = await this.cacheGetRecord(property);
+      // The Redis field carries value and cast together, so a warm read never
+      // touches PostgreSQL to recover cast metadata.
+      const raw = await this.cacheGetRaw(property);
+      const record = CachedSettingRecord.decode(raw);
       if (record) {
         const value = this.sanitizeSettingValue(property, this.castValue(record.value, record.cast ?? undefined), _default);
         this.localCache.set(property, { value, expiresAt: Date.now() + this.localCacheTtlMs });
         return value;
       }
 
-      // Legacy Redis entries may have only the value hash. Upgrade them once.
-      const cached = await this.cacheGet(property);
+      // Legacy Redis fields hold a bare value with no cast. Upgrade them in place once.
+      const cached = raw;
       if (cached !== null) {
         const setting = await this.find(property);
         if (setting) {
@@ -619,15 +622,14 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       // Redis pattern scanning
       const keys = await redisClient.scan('0', 'MATCH', pattern.replace(':', '_'), 'COUNT', '1000');
       if (keys[1].length > 0) {
-        const values = await redisClient.hmget('sulla_settings', ...keys[1]);
-        const records = await redisClient.hmget(this.cacheHash, ...keys[1]);
+        const values = await redisClient.hmget(this.cacheHash, ...keys[1]);
         const result: Record<string, any> = {};
 
         for (let i = 0; i < keys[1].length; i++) {
           const key = keys[1][i];
           const value = values[i];
-          let record = this.parseCacheRecord(records[i] ?? null);
-          if (!record && value === null) continue;
+          if (value === null) continue;
+          let record = CachedSettingRecord.decode(value);
           if (!record) {
             const setting = await this.find(key);
             const cast = setting?.attributes.cast;
