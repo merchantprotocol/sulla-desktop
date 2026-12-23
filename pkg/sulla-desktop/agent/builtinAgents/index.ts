@@ -283,6 +283,13 @@ export class BuiltinAgentHasher {
     return this.hashFields(content, MANAGED_FIELDS.filter(field => field !== 'agent_awareness'));
   }
 
+  /** Mirrors the seeder's untouched-row check and excludes any Files-owned definition. */
+  static isUnmodifiedShippedBuiltin(row: AgentDefinition): boolean {
+    if (!row.is_builtin || (row.use_case_file_id && row.use_case_version_id) || !row.builtin_hash) return false;
+    return this.hashManagedContent(row) === row.builtin_hash
+      || this.hashManagedContentBeforeAgentAwareness(row) === row.builtin_hash;
+  }
+
   private static hashFields(content: BuiltinManagedContent | AgentDefinition, fields: readonly (keyof BuiltinManagedContent)[]): string {
     const picked: Record<string, unknown> = {};
     for (const field of fields) {

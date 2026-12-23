@@ -23,6 +23,14 @@ import type { ModelCandidate } from '../languagemodels/modelRouter';
 
 export { isWorkerAccountTemporarilyUnavailable, detachTerminalWorkerChat, installWorkerRoute, isWorkerMappingHumanTurn };
 
+/** New turns must wait for a file-owned worker mapping to settle instead of using another model. */
+export class WorkerModelBindingPendingPublication extends InfrastructureFailure {
+  constructor() {
+    super('This agent\'s model mapping is still being registered from Use Cases; it will not run on another model until it settles.');
+    this.name = 'WorkerModelBindingPendingPublication';
+  }
+}
+
 export interface WorkerCatalogWait { budgetMs: number; pollMs: number }
 
 /**
@@ -374,7 +382,7 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
     // An unsettled pending-migration mapping is neither run nor bypassed for another model; the
     // next Use Cases scan settles it, or the owner resolves it in AI Models.
     const own = settings.workerBindings?.[definition.slug];
-    if (own?.pendingPublication && own.agentId === definition.id) throw new InfrastructureFailure('This agent\'s model mapping is still being registered from Use Cases; it will not run on another model until it settles.');
+    if (own?.pendingPublication && own.agentId === definition.id) throw new WorkerModelBindingPendingPublication();
     const route = captureWorkerRoute(definition.slug, definition.id, settings.workerBindings ?? {});
     return route && this.orderNewRoute(route, request);
   }

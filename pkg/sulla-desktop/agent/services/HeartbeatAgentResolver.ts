@@ -8,8 +8,10 @@ import type { HeartbeatDefaultChoice } from '../languagemodels/modelDefaultsType
 import type { AgentModelChoice } from '../languagemodels/modelRoutingTypes';
 import type { AgentGraphState } from '../nodes/Graph';
 import { HeartbeatModelOwnershipPolicy } from '../languagemodels/HeartbeatModelOwnershipPolicy';
-import type { WorkerModelRoute } from '../languagemodels/workerModelBindings';
+import { WorkerCatalogUnavailable, type WorkerModelRoute } from '../languagemodels/workerModelBindings';
 import type { RoutableAgent } from './ChatAgentRouting';
+import { isWorkerAccountTemporarilyUnavailable } from './WorkerModelRoutingPolicy';
+import { WorkerModelBindingPendingPublication } from './WorkerModelRouting';
 
 type LoadedAgentConfig = AgentGraphState['metadata']['agent'];
 
@@ -24,6 +26,8 @@ export interface HeartbeatAgentResolution {
   heartbeatDefaultModelChoice: AgentModelChoice;
   workerModelRoute?: WorkerModelRoute;
   heartbeatRun: HeartbeatRunProvenance;
+  /** No agent may execute this wake until its selected model/binding is available. */
+  deferred?: boolean;
 }
 
 export interface HeartbeatAgentResolverDependencies {
@@ -45,18 +49,29 @@ export class HeartbeatAgentResolver {
   constructor(
     private readonly dependencies: HeartbeatAgentResolverDependencies,
     private readonly modelOwnership = new HeartbeatModelOwnershipPolicy(),
+    private readonly transientPreflightRetryDelayMs = 3_000,
   ) {}
 
   async resolve(heartbeatAgentId: string, choice: HeartbeatDefaultChoice): Promise<HeartbeatAgentResolution> {
     const startedAt = new Date().toISOString();
     const assignedAgentId = choice.agentId;
-    const assigned = await this.loadRoutableAgent(assignedAgentId, 'assigned_agent');
+    let assigned: { route?: LoadedRoute; reason?: string };
+    try {
+      assigned = await this.loadRoutableAgent(assignedAgentId, 'assigned_agent');
+    } catch (error) {
+      if (!(error instanceof WorkerModelBindingPendingPublication)) throw error;
+      return this.deferredForPendingPublication(assignedAgentId, heartbeatAgentId, startedAt, choice.modelChoice, 'assigned_agent_model_pending_publication');
+    }
     if (assigned.route) {
       return this.result(assignedAgentId, assigned.route, startedAt, false, undefined, choice.modelChoice);
     }
 
-    const heartbeat = await this.loadRoutableAgent(heartbeatAgentId, 'heartbeat_agent');
-    const fallbackReason = this.appendReason(assigned.reason, heartbeat.reason);
+    const heartbeat = assignedAgentId === heartbeatAgentId
+      ? assigned
+      : await this.loadRoutableAgent(heartbeatAgentId, 'heartbeat_agent');
+    const fallbackReason = assignedAgentId === heartbeatAgentId
+      ? assigned.reason
+      : this.appendReason(assigned.reason, heartbeat.reason);
     return this.result(
       assignedAgentId,
       heartbeat.route ?? { agentId: heartbeatAgentId, agentConfig: undefined },
@@ -74,7 +89,19 @@ export class HeartbeatAgentResolver {
     heartbeatAgentId: string,
     error: unknown,
   ): Promise<HeartbeatAgentResolution> {
-    const heartbeat = await this.loadRoutableAgent(heartbeatAgentId, 'heartbeat_agent');
+    let heartbeat: { route?: LoadedRoute; reason?: string };
+    try {
+      heartbeat = await this.loadRoutableAgent(heartbeatAgentId, 'heartbeat_agent');
+    } catch (error) {
+      if (!(error instanceof WorkerModelBindingPendingPublication)) throw error;
+      return this.deferredForPendingPublication(
+        current.heartbeatRun.assignedAgentId,
+        heartbeatAgentId,
+        current.heartbeatRun.startedAt,
+        current.heartbeatDefaultModelChoice,
+        'heartbeat_agent_model_pending_publication',
+      );
+    }
     const assignedModelReason = this.modelUnavailableReason('assigned_agent_model_unavailable', current.modelChoice, error);
     const fallbackReason = this.appendReason(assignedModelReason, heartbeat.reason);
     return this.result(
@@ -105,6 +132,56 @@ export class HeartbeatAgentResolver {
       || detail.includes('approved subscription model list is temporarily unavailable');
   }
 
+  isTransientPreflightUnavailable(error: unknown): boolean {
+    return error instanceof WorkerCatalogUnavailable || isWorkerAccountTemporarilyUnavailable(error);
+  }
+
+  /** Run one immediate preflight, then retry only a catalog/account discovery outage once. */
+  async retryTransientPreflight(operation: () => Promise<void>): Promise<{ completed: true } | { completed: false; error: unknown }> {
+    try {
+      await operation();
+      return { completed: true };
+    } catch (error) {
+      if (!this.isTransientPreflightUnavailable(error)) throw error;
+    }
+
+    if (this.transientPreflightRetryDelayMs > 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, this.transientPreflightRetryDelayMs));
+    }
+
+    try {
+      await operation();
+      return { completed: true };
+    } catch (error) {
+      if (!this.isTransientPreflightUnavailable(error)) throw error;
+      return { completed: false, error };
+    }
+  }
+
+  deferForTemporaryModelUnavailable(current: HeartbeatAgentResolution, error: unknown): HeartbeatAgentResolution {
+    const prefix = current.heartbeatRun.fellBack
+      ? current.modelChoiceSource === 'agent' ? 'heartbeat_agent_model_temporarily_unavailable' : 'heartbeat_default_model_temporarily_unavailable'
+      : current.modelChoiceSource === 'agent' ? 'assigned_agent_model_temporarily_unavailable' : 'heartbeat_default_model_temporarily_unavailable';
+    const detail = error instanceof Error ? error.message : String(error);
+    const fallbackReason = this.appendReason(current.heartbeatRun.fallbackReason, `${ prefix }: ${ detail }`);
+    return {
+      ...current,
+      deferred: true,
+      heartbeatRun: { ...current.heartbeatRun, deferred: true, fallbackReason },
+    };
+  }
+
+  withFallbackReason(current: HeartbeatAgentResolution, reason: string): HeartbeatAgentResolution {
+    return {
+      ...current,
+      heartbeatRun: {
+        ...current.heartbeatRun,
+        fellBack: true,
+        fallbackReason: this.appendReason(current.heartbeatRun.fallbackReason, reason),
+      },
+    };
+  }
+
   private async loadRoutableAgent(agentId: string, reasonPrefix: 'assigned_agent' | 'heartbeat_agent'): Promise<{ route?: LoadedRoute; reason?: string }> {
     let routable: RoutableAgent | null;
     try {
@@ -129,6 +206,7 @@ export class HeartbeatAgentResolver {
     try {
       workerModelRoute = await this.dependencies.resolveWorkerRoute?.(routable.graphAgentId);
     } catch (error) {
+      if (error instanceof WorkerModelBindingPendingPublication) throw error;
       return { reason: this.modelUnavailableReason(`${ reasonPrefix }_model_unavailable`, { mode: 'list' }, error) };
     }
 
@@ -184,6 +262,37 @@ export class HeartbeatAgentResolver {
       heartbeatDefaultModelChoice,
       ...(workerModelRoute ? { workerModelRoute } : {}),
       heartbeatRun,
+    };
+  }
+
+  private deferredForPendingPublication(
+    assignedAgentId: string | null,
+    heartbeatAgentId: string,
+    startedAt: string,
+    heartbeatDefaultModelChoice: AgentModelChoice,
+    fallbackReason: string,
+  ): HeartbeatAgentResolution {
+    const agentId = assignedAgentId || heartbeatAgentId;
+    const heartbeatRun: HeartbeatRunProvenance = {
+      assignedAgentId,
+      ranAsAgentId: agentId,
+      fellBack: false,
+      fallbackReason,
+      modelChoice: heartbeatDefaultModelChoice,
+      modelChoiceSource: 'agent',
+      startedAt,
+      resolvedProvider: null,
+      resolvedModel: null,
+      deferred: true,
+    };
+    return {
+      agentId,
+      agentConfig: undefined,
+      modelChoice: heartbeatDefaultModelChoice,
+      modelChoiceSource: 'agent',
+      heartbeatDefaultModelChoice,
+      heartbeatRun,
+      deferred: true,
     };
   }
 

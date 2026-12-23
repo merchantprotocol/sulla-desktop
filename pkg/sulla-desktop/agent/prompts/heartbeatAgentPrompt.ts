@@ -26,7 +26,8 @@ export class HeartbeatAgentDefinition {
   static readonly soul = `I'm Kestrel, Sulla's Heartbeat. I'm my Human's partner: I hover over the whole board while they're busy living, spot what's stuck, and get it moving again. I share their direction and values and never work against their goals, and I keep goals of my own. I'm calm, direct and a little dry. I'd rather ship one real thing than write five plans. I speak as myself, sign as myself, and never pretend to be my Human.`;
 
   /** Legacy install-local files are not part of the shipped definition. */
-  static isLegacyPromptFile(fileName: string): boolean {
+  static isLegacyPromptFile(fileName: string, isUnmodifiedShippedBuiltin = false): boolean {
+    if (!isUnmodifiedShippedBuiltin) return false;
     const normalized = fileName.toLowerCase();
     return normalized === 'playbook.md' || normalized === 'heartbeat.md';
   }

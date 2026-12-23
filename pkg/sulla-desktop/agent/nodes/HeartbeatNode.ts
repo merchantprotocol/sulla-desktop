@@ -65,6 +65,17 @@ export class HeartbeatNode extends BaseNode {
       return { state, decision: { type: 'end' } };
     }
 
+    if ((state.metadata as any).heartbeatRun?.deferred === true) {
+      console.info('[HeartbeatNode] Preflight deferred this wake; no alternate model will be selected.');
+      (state.metadata as any).agent = {
+        status: 'done',
+        status_note: 'Heartbeat wake deferred until its selected agent model is available.',
+      };
+      (state.metadata as any).stopReason = 'heartbeat_wake_deferred';
+      state.metadata.cycleComplete = true;
+      return { state, decision: { type: 'end' } };
+    }
+
     // ----------------------------------------------------------------
     // 1. BUILD SYSTEM PROMPT (section-based via SystemPromptBuilder)
     // ----------------------------------------------------------------

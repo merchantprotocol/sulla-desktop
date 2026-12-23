@@ -17,6 +17,8 @@ export interface HeartbeatRunProvenance {
   /** Filled by BaseNode after its provider/model route has been resolved. */
   resolvedProvider?: string | null;
   resolvedModel?: string | null;
+  /** True when preflight deferred the wake to avoid silently using another model. */
+  deferred?: boolean;
 }
 
 export interface HeartbeatRunAuditInput {
