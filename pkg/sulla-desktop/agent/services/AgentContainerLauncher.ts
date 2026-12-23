@@ -99,6 +99,7 @@ import paths from '@pkg/utils/paths';
 import type { BaseThreadState } from '../nodes/Graph';
 import type { ContainerReplyTextRouter } from './ContainerReplyStream';
 import { AgentContainerStartAdmission, type AgentContainerLaunchKind } from './AgentContainerStartAdmission';
+import { AgentContainerPhysicalStart } from './AgentContainerPhysicalStart';
 import { MemoryAdmissionNoticePublisher } from './MemoryAdmissionNoticePublisher';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 
@@ -1463,10 +1464,9 @@ export async function createAgentContainerLifecycle(
   dependencies: AgentContainerLifecycleDependencies = {},
 ): Promise<AgentContainerLifecycle> {
   const preparation: AgentContainerLifecyclePreparation = {
-    ensureAgentImage,
-    ensureHostRelay,
-    guestExec,
-    ...dependencies.preparation,
+    ensureAgentImage: dependencies.preparation?.ensureAgentImage ?? ensureAgentImage,
+    ensureHostRelay: dependencies.preparation?.ensureHostRelay ?? ensureHostRelay,
+    guestExec: dependencies.preparation?.guestExec ?? guestExec,
   };
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
   const startAdmission = dependencies.startAdmission ?? new AgentContainerStartAdmission(getWakeAdmission(), new MemoryAdmissionNoticePublisher());
@@ -1487,6 +1487,8 @@ export async function createAgentContainerLifecycle(
     throw error;
   }
   const runtime = dependencies.runtimeDriver ?? new GuestDockerRuntimeDriver();
+  // Keep the admission and runtime start adapters co-located for the W3 start-path audit.
+  const physicalStart = new AgentContainerPhysicalStart({ startAdmission: { admit: (kind, state, signal, start) => startAdmission.admit(kind, state, signal, start) }, runtimeDriverFor: containerId => ({ start: startSignal => runtime.start(containerId, startSignal) }) });
   const workspacePolicy = new AgentContainerWorkspacePolicy();
   const workspaceRecovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: message => log.warn(message) });
   const workspaceSeeder = new ContainerWorkspaceSeeder();
@@ -1892,9 +1894,12 @@ export async function createAgentContainerLifecycle(
     ]);
     const startWorker = () => phase('start', () => retryIdempotent(async() => {
       // Retained workspaces restart by id through the same gated start (#3854).
-      await startAdmission.admit(run.kind, run.state, launchSignal, startSignal => runtime.start(
-        retainedContainer ? retainedContainer.id : containerId!, startSignal,
-      ));
+      await physicalStart.start({
+        kind: run.kind,
+        state: run.state,
+        signal: launchSignal,
+        containerId: retainedContainer ? retainedContainer.id : containerId!,
+      });
     }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
     const startAndValidateWorker = async() => {
       await startWorker();
