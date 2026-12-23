@@ -6,6 +6,7 @@
 import { Buffer } from 'node:buffer';
 
 import type { TranscriptReadRecord, TranscriptReadRepositoryPort } from '../Repositories/TranscriptReadRepository';
+import { PromptSnapshotReferenceResolver } from '../../services/PromptSnapshotReferenceResolver';
 
 export interface TranscriptReadInput {
   jobId?: string;
@@ -45,7 +46,10 @@ export class TranscriptReadService {
   private static readonly DEFAULT_LIMIT = 200;
   private static readonly MAX_POSTGRES_BIGINT = BigInt('9223372036854775807');
 
-  constructor(private readonly repository: TranscriptReadRepositoryPort) {}
+  constructor(
+    private readonly repository: TranscriptReadRepositoryPort,
+    private readonly promptSnapshots: PromptSnapshotReferenceResolver = new PromptSnapshotReferenceResolver(),
+  ) {}
 
   async read(input: TranscriptReadInput): Promise<TranscriptReadPage> {
     const threadId = this.normalizedIdentifier(input.threadId);
@@ -59,7 +63,18 @@ export class TranscriptReadService {
       ? await this.repository.readByThreadId(threadId, afterId, fetchLimit)
       : await this.repository.readByJobTask(jobId!, this.parseTaskIndex(input.taskIndex), afterId, fetchLimit);
     const hasMore = records.length > limit;
-    const rows = records.slice(0, limit).map(record => this.toRow(record));
+    const visibleRecords = records.slice(0, limit);
+    const promptRows = visibleRecords.map(record => ({ threadId: record.thread_id, event: record.raw_event }));
+    const missingSnapshots = this.promptSnapshots.missingSnapshots(promptRows);
+    const snapshots = missingSnapshots.length > 0
+      ? (await this.repository.readPromptSnapshots(missingSnapshots)).map(snapshot => ({ threadId: snapshot.thread_id, event: snapshot.raw_event }))
+      : [];
+    const resolvedRows = this.promptSnapshots.resolve(promptRows, snapshots);
+    const rows = visibleRecords.map((record, index) => this.toRow({
+      ...record,
+      raw_event: resolvedRows[index]?.event ?? record.raw_event,
+      raw_line: this.promptSnapshots.hasReference(record.raw_event) ? null : record.raw_line,
+    }));
 
     return {
       rows,

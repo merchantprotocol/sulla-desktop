@@ -34,8 +34,16 @@ export interface PromptRequestRecord extends PromptDedupEvent {
   newMessages:      unknown[];
 }
 
+/** A lossless CLI prompt snapshot, stored once for every prompt content hash. */
+export interface CliPromptSnapshotRecord extends PromptDedupEvent {
+  type:           'prompt_snapshot';
+  snapshotId:     string;
+  snapshotSource: 'cli_event_prompt';
+  payload:        Record<string, unknown>;
+}
+
 export interface PromptDedupResult {
-  /** Records to store, in order. Non-request events come back unchanged as the only record. */
+  /** Records to store, in order. A new snapshot precedes its CLI prompt reference. */
   records: PromptDedupEvent[];
 }
 
@@ -70,6 +78,11 @@ interface ConversationPromptState {
  *   `newMessages`.
  * Request records keep every other field (model, provider, maxTokens,
  * temperature, metrics), so each call's own parameters stay exact.
+ *
+ * A `cli_event` whose nested event is a full `prompt` is stored as one
+ * `prompt_snapshot` carrying `stdin`, `prompt` and `system_prompt`, followed
+ * by the original CLI metadata with those fields replaced by `promptRef`.
+ * Later identical prompts in that conversation emit only the reference row.
  * Every other event is returned unchanged.
  *
  * Returned arrays are copies, but message objects are shared with the
@@ -78,15 +91,21 @@ interface ConversationPromptState {
  */
 export class PromptSnapshotDeduplicator {
   static readonly snapshotType = 'prompt_snapshot';
+  private static readonly cliPromptFields = ['stdin', 'prompt', 'system_prompt'] as const;
   /** Events that end a conversation run; its prompt state is dropped after them. */
   private static readonly endEventTypes = new Set(['graph_completed', 'graph_aborted', 'workflow_completed']);
 
   private readonly conversations = new Map<string, ConversationPromptState>();
+  private readonly emittedCliSnapshots = new Map<string, Set<string>>();
 
   constructor(private readonly hasher: PromptSnapshotHasher = new PromptSnapshotHasher()) {}
 
   encode(conversationId: string, event: PromptDedupEvent): PromptDedupResult {
-    const records = this.isPromptRequest(event) ? this.encodeRequest(conversationId, event) : [event];
+    const records = this.isPromptRequest(event)
+      ? this.encodeRequest(conversationId, event)
+      : this.isCliPrompt(event)
+        ? this.encodeCliPrompt(conversationId, event)
+        : [event];
 
     if (PromptSnapshotDeduplicator.endEventTypes.has(event.type)) this.forget(conversationId);
     return { records };
@@ -95,11 +114,75 @@ export class PromptSnapshotDeduplicator {
   /** Drop what is remembered for a conversation; its next request emits a full snapshot. */
   forget(conversationId: string): void {
     this.conversations.delete(conversationId);
+    this.emittedCliSnapshots.delete(conversationId);
   }
 
   /** Drop every conversation, e.g. when records start going to a new, empty destination. */
   clear(): void {
     this.conversations.clear();
+    this.emittedCliSnapshots.clear();
+  }
+
+  private isCliPrompt(event: PromptDedupEvent): event is PromptDedupEvent & { event: Record<string, unknown> } {
+    if (event.type !== 'cli_event' || !event.event || typeof event.event !== 'object' || Array.isArray(event.event)) return false;
+    const payload = event.event as Record<string, unknown>;
+    return payload.type === 'prompt'
+      && PromptSnapshotDeduplicator.cliPromptFields.some(field => Object.prototype.hasOwnProperty.call(payload, field));
+  }
+
+  private encodeCliPrompt(
+    conversationId: string,
+    event: PromptDedupEvent & { event: Record<string, unknown> },
+  ): PromptDedupEvent[] {
+    const source = event.event;
+    const payload: Record<string, unknown> = {};
+    for (const field of PromptSnapshotDeduplicator.cliPromptFields) {
+      if (Object.prototype.hasOwnProperty.call(source, field)) payload[field] = source[field];
+    }
+    const snapshotId = this.cliPromptSnapshotId(payload);
+    const emitted = this.emittedCliSnapshots.get(conversationId) ?? new Set<string>();
+    const records: PromptDedupEvent[] = [];
+
+    if (!emitted.has(snapshotId)) {
+      const rowMetadata: Record<string, unknown> = { ...event };
+      delete rowMetadata.event;
+      records.push({
+        ...rowMetadata,
+        type: 'prompt_snapshot',
+        snapshotId,
+        snapshotSource: 'cli_event_prompt',
+        payload,
+      });
+      emitted.add(snapshotId);
+    }
+    this.emittedCliSnapshots.set(conversationId, emitted);
+
+    const referenceEvent: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(source)) {
+      if (!PromptSnapshotDeduplicator.cliPromptFields.includes(key as typeof PromptSnapshotDeduplicator.cliPromptFields[number])) {
+        referenceEvent[key] = value;
+      }
+    }
+    return [
+      ...records,
+      {
+        ...event,
+        promptRef: snapshotId,
+        promptBase: 'snapshot',
+        event: referenceEvent,
+      },
+    ];
+  }
+
+  private cliPromptSnapshotId(payload: Record<string, unknown>): string {
+    const parts = ['cli_event.prompt'];
+    for (const field of PromptSnapshotDeduplicator.cliPromptFields) {
+      parts.push(field);
+      parts.push(Object.prototype.hasOwnProperty.call(payload, field)
+        ? `value:${ this.json(payload[field]) ?? 'undefined' }`
+        : 'missing');
+    }
+    return PromptSnapshotHasher.idPrefix + this.hasher.digest(parts);
   }
 
   private isPromptRequest(event: PromptDedupEvent): event is PromptDedupEvent & { messages: unknown[] } {

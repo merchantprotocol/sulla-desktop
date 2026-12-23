@@ -13,6 +13,7 @@ import {
 import { SessionCostService } from '../SessionCostService';
 import { SessionSummaryService } from '../SessionSummaryService';
 import { SessionTimelineService } from '../SessionTimelineService';
+import { PromptSnapshotReferenceResolver } from '../../PromptSnapshotReferenceResolver';
 import { TelemetryCursorCodec } from '../TelemetryCursorCodec';
 import type {
   SessionCostReport,
@@ -119,6 +120,7 @@ export class TelemetryBundleExportService {
     private readonly cursorCodec: TelemetryCursorCodec = new TelemetryCursorCodec(),
     private readonly clock: () => Date = () => new Date(),
     private readonly limits: TelemetryBundleExportLimits = DEFAULT_TELEMETRY_BUNDLE_EXPORT_LIMITS,
+    private readonly promptSnapshots: PromptSnapshotReferenceResolver = new PromptSnapshotReferenceResolver(),
   ) {}
 
   /** Alias matching Story 2 MF-2 naming (`exportBundle(boundary, options)`). */
@@ -266,7 +268,7 @@ export class TelemetryBundleExportService {
       );
 
       const safeTranscriptEntries = this.filterAndMapTranscriptRows(
-        transcriptRes.rows,
+        this.resolvePromptSnapshotRows(transcriptRes.rows),
         prepared.canonicalMap,
         prepared.excludedThreadIds,
         prepared.excludedJobIds,
@@ -626,6 +628,15 @@ export class TelemetryBundleExportService {
     }
 
     return out;
+  }
+
+  private resolvePromptSnapshotRows(rows: readonly TranscriptExportRow[]): TranscriptExportRow[] {
+    const promptRows = rows.map(row => ({ threadId: row.threadId, event: row.rawEvent }));
+    const resolvedRows = this.promptSnapshots.resolve(promptRows);
+    return rows.map((row, index) => ({
+      ...row,
+      rawEvent: resolvedRows[index]?.event ?? row.rawEvent,
+    }));
   }
 
   private filterAndMapChatRows(

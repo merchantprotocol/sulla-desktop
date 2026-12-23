@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { postgresClient, type PostgresClient } from '../../database/PostgresClient';
+import type { PromptSnapshotLookupKey } from '../../services/PromptSnapshotReferenceResolver';
 
 export interface TranscriptReadRecord {
   id: string;
@@ -28,6 +29,12 @@ export interface TranscriptReadRecord {
 export interface TranscriptReadRepositoryPort {
   readByThreadId(threadId: string, afterId: string, limit: number): Promise<TranscriptReadRecord[]>;
   readByJobTask(jobId: string, taskIndex: number, afterId: string, limit: number): Promise<TranscriptReadRecord[]>;
+  readPromptSnapshots(references: readonly PromptSnapshotLookupKey[]): Promise<TranscriptReadPromptSnapshot[]>;
+}
+
+export interface TranscriptReadPromptSnapshot {
+  thread_id: string;
+  raw_event: unknown;
 }
 
 export class TranscriptReadRepository implements TranscriptReadRepositoryPort {
@@ -55,5 +62,19 @@ export class TranscriptReadRepository implements TranscriptReadRepositoryPort {
       ORDER BY id ASC
       LIMIT $4::bigint
     `, [jobId, taskIndex, afterId, limit]);
+  }
+
+  readPromptSnapshots(references: readonly PromptSnapshotLookupKey[]): Promise<TranscriptReadPromptSnapshot[]> {
+    const threadIds = [...new Set(references.map(reference => reference.threadId))];
+    const snapshotIds = [...new Set(references.map(reference => reference.snapshotId))];
+    if (threadIds.length === 0 || snapshotIds.length === 0) return Promise.resolve([]);
+    return this.database.query<TranscriptReadPromptSnapshot>(`
+      SELECT thread_id, raw_event
+      FROM agent_transcript_messages
+      WHERE event_type = 'prompt_snapshot'
+        AND raw_event->>'snapshotSource' = 'cli_event_prompt'
+        AND thread_id = ANY($1::text[])
+        AND raw_event->>'snapshotId' = ANY($2::text[])
+    `, [threadIds, snapshotIds]);
   }
 }

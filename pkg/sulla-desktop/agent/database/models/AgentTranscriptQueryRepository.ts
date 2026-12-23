@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { postgresClient, type PostgresClient } from '../PostgresClient';
+import { PromptSnapshotReferenceResolver, type PromptReferenceRow } from '../../services/PromptSnapshotReferenceResolver';
 
 /**
  * One stored transcript event, read back from agent_transcript_messages.
@@ -93,6 +94,7 @@ export class AgentTranscriptQueryRepository {
   constructor(
     private readonly database: TranscriptDatabase = postgresClient,
     private readonly limits: AgentTranscriptQueryLimits = DEFAULT_AGENT_TRANSCRIPT_QUERY_LIMITS,
+    private readonly promptSnapshots: PromptSnapshotReferenceResolver = new PromptSnapshotReferenceResolver(),
   ) {}
 
   /**
@@ -122,7 +124,7 @@ export class AgentTranscriptQueryRepository {
       ORDER BY ${ ORDER_KEY } ${ order }, id ${ order }
       LIMIT $${ params.length }
     `, params);
-    const events = rows.map(row => this.toEvent(row));
+    const events = await this.events(rows);
     return options.fromEnd ? events.reverse() : events;
   }
 
@@ -298,7 +300,7 @@ export class AgentTranscriptQueryRepository {
       ORDER BY ${ ORDER_KEY } DESC, id DESC
       LIMIT $${ params.length }
     `, params);
-    return rows.map(row => this.toEvent(row));
+    return this.events(rows);
   }
 
   /** Events of one type, newest first, optionally per thread and/or since a time. */
@@ -321,7 +323,7 @@ export class AgentTranscriptQueryRepository {
       ORDER BY ${ ORDER_KEY } DESC, id DESC
       LIMIT $${ params.length }
     `, params);
-    return rows.map(row => this.toEvent(row));
+    return this.events(rows);
   }
 
   /** The newest completed `tool_call` event (one carrying `result`) for a tool call id. */
@@ -335,7 +337,8 @@ export class AgentTranscriptQueryRepository {
       ORDER BY id DESC
       LIMIT 1
     `, [threadId, toolCallId]);
-    return rows[0] ? this.toEvent(rows[0]) : null;
+    if (!rows[0]) return null;
+    return (await this.events(rows))[0] ?? null;
   }
 
   private async edgeEventPerThread(
@@ -363,7 +366,7 @@ export class AgentTranscriptQueryRepository {
       ) edge
       ORDER BY edge.thread_id, edge.seen_at ${ order }, edge.id::bigint ${ order }
     `, params);
-    return rows.map(row => this.toEvent(row));
+    return this.events(rows);
   }
 
   private firstByThread(events: AgentTranscriptEvent[]): Map<string, AgentTranscriptEvent> {
@@ -413,5 +416,24 @@ export class AgentTranscriptQueryRepository {
       taskIndex: row.task_index === null || row.task_index === undefined ? null : Number(row.task_index),
       event:     raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null,
     };
+  }
+
+  private async events(rows: readonly TranscriptRow[]): Promise<AgentTranscriptEvent[]> {
+    const events = rows.map(row => this.toEvent(row));
+    const references = this.promptSnapshots.missingSnapshots(events);
+    if (references.length === 0) return events;
+
+    const threadIds = [...new Set(references.map(reference => reference.threadId))];
+    const snapshotIds = [...new Set(references.map(reference => reference.snapshotId))];
+    const snapshots = await this.read<{ thread_id: string; raw_event: unknown }>(`
+      SELECT thread_id, raw_event
+      FROM agent_transcript_messages
+      WHERE event_type = 'prompt_snapshot'
+        AND raw_event->>'snapshotSource' = 'cli_event_prompt'
+        AND thread_id = ANY($1::text[])
+        AND raw_event->>'snapshotId' = ANY($2::text[])
+    `, [threadIds, snapshotIds]);
+    const snapshotRows: PromptReferenceRow[] = snapshots.map(snapshot => ({ threadId: snapshot.thread_id, event: snapshot.raw_event }));
+    return this.promptSnapshots.resolve(events, snapshotRows);
   }
 }
