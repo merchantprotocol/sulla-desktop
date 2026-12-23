@@ -74,10 +74,11 @@ export class HeartbeatQuotaPacer {
       const pauseUntil = this.futureIso(input.pauseUntil, nowMs);
       const pauseMatchesWindow = !weekly?.resetsAt || !input.previousSnapshot || input.previousSnapshot.resetsAt === weekly.resetsAt;
       if (pauseUntil && pauseMatchesWindow) return this.blocked(input, nowMs, decidedAt, 'pause', pauseUntil, pauseUntil, currentInterval, weekly?.usedPercent ?? null, dataState);
-      if (input.holdUntil && Number.isFinite(Date.parse(input.holdUntil))) {
-        const holdUntil = this.futureIso(input.holdUntil, nowMs) ?? this.iso(nowMs + 60 * 60 * 1000);
-        return this.blocked(input, nowMs, decidedAt, 'hold', holdUntil, null, currentInterval, weekly?.usedPercent ?? null, dataState);
-      }
+      // A hold is honoured through stale data only until its own end time.
+      // Rolling an expired hold forward would stall the heartbeat until the
+      // human happens to refresh the CLI quota; steady at work size 1 instead.
+      const holdUntil = this.futureIso(input.holdUntil, nowMs);
+      if (holdUntil) return this.blocked(input, nowMs, decidedAt, 'hold', holdUntil, null, currentInterval, weekly?.usedPercent ?? null, dataState);
       const intervalMinutes = Math.max(baseInterval, currentInterval);
       const estimatedWindows = [weekly, fiveHour].filter(window => window?.source === 'estimated').map(window => window?.id).join(', ');
       const sourceNote = estimatedWindows ? ` Estimated quota source: ${ estimatedWindows }.` : '';
