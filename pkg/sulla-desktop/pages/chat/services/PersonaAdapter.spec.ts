@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 import { mount } from '@vue/test-utils';
@@ -320,12 +321,12 @@ class RemoteA2aMappingHarness {
     removeAsset: () => {},
   };
 
-  dispatch(metadata: object, type = 'assistant_message'): void {
+  dispatch(metadata: object, type = 'remote_a2a_card'): void {
     this.dispatcher.dispatch(this.context, 'recipient-agent', 'local-thread', {
       type,
       id: 'remote-event',
       timestamp: Date.now(),
-      data: { metadata },
+      data: { threadId: 'local-thread', metadata },
     });
   }
 
@@ -359,7 +360,7 @@ describe('remote A2A transcript metadata', () => {
       receivedAt: '2026-11-28T20:00:00.000Z',
     };
     const inbound = new RemoteA2aMappingHarness();
-    inbound.dispatch({ remoteA2a: envelope }, 'user_message');
+    inbound.dispatch({ remoteA2a: envelope });
 
     expect(inbound.messages).toHaveLength(1);
     expect(inbound.messages[0]?.metadata?.remoteA2a).toEqual(envelope);
@@ -375,7 +376,7 @@ describe('remote A2A transcript metadata', () => {
       cloudMessageId: 'cloud-stop-1',
     };
     const stopped = new RemoteA2aMappingHarness();
-    stopped.dispatch({ remoteA2aStop: stop }, 'system_message');
+    stopped.dispatch({ remoteA2aStop: stop });
     expect(stopped.messages).toHaveLength(1);
     expect(stopped.messages[0]?.metadata?.remoteA2aStop).toEqual(stop);
     expect(stopped.mapToMessage()).toMatchObject({ kind: 'notice', text: '', metadata: { remoteA2aStop: stop } });

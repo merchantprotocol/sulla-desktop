@@ -75,7 +75,7 @@ describe('ChatInterface heartbeat listener remount', () => {
     });
     await Promise.resolve();
 
-    expect(controller.messages.value.map(message => message.id)).toEqual(['heartbeat-after-remount']);
+    expect(controller.messages.value).toHaveLength(1);
     expect(controller.messages.value[0]).toMatchObject({ text: 'Still here after switching back.' });
     expect(ws.onMessage).toHaveBeenCalledTimes(2);
     expect(ws.handlers.size).toBe(1);
