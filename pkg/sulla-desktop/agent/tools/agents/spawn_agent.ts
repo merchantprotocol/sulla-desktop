@@ -78,6 +78,7 @@ import { AgentTaskLastStateSnapshot, AgentTaskWorkspaceInspector } from '../../a
 import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTerminalErrorFormatter';
 import { ContainerWorkspaceSeedRequest } from '../../services/ContainerWorkspaceSeedRequest';
 import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
+import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
@@ -230,6 +231,7 @@ export class SpawnAgentWorker extends BaseTool {
 
   /** Code-only switch for visible tabs. Agents can't set it: tool input never reaches it. */
   allowVisibleTabs = false;
+  private readonly heartbeatLineage = new HeartbeatLineage();
 
   constructor(
     private readonly turnPreparer = new DelegatedTurnPreparer(),
@@ -858,6 +860,9 @@ export class SpawnAgentWorker extends BaseTool {
           threadId,
         ) as { graph: any; state: any };
         subStateRef = subState;
+        const inheritedHeartbeatLineage = this.heartbeatLineage.inheritedMarker((this.state as any)?.metadata);
+        if (inheritedHeartbeatLineage) subState.metadata.heartbeatLineage = inheritedHeartbeatLineage;
+        else delete subState.metadata.heartbeatLineage;
         if (input.turnTiming) {
           subState.metadata.runId = input.turnTiming.runId;
           Object.defineProperty(subState, '__turnTiming', { value: input.turnTiming, configurable: true, enumerable: false });

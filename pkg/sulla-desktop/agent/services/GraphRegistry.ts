@@ -734,6 +734,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
     metadata: {
       action:               'use_tools',
       threadId,
+      conversationId:       threadId,
       wsChannel,
       agentId:              heartbeatResolution.agentId,
       cycleComplete:        false,

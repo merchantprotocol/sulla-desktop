@@ -40,6 +40,7 @@ export interface ToolCallHit {
   result:   string;
   at:       string | null;
   callId:   string | null;
+  tags:     string[];
   source:   ToolCallRow['shape'];
   provider: string | null;
   thread:   ToolCallThreadInfo;
@@ -53,6 +54,7 @@ export interface MessageConversationHit {
   totalTerms:   number;
   latestAt:     string | null;
   snippet:      string;
+  tags:         string[];
 }
 
 export interface ToolCallSearchResult {
@@ -138,6 +140,7 @@ interface MessageGroup {
   terms:          Set<number>;
   latestAt:       string | null;
   snippet:        string;
+  tags:           Set<string>;
 }
 
 /** Fetches one chunk of a paged scan at `cursor` with `size` rows (or conversations). */
@@ -351,6 +354,7 @@ export class ToolCallSearchService {
       before:           request.before,
       agent:            request.agent,
       jobId:            request.jobId,
+      tag:              request.tag,
       threadIds,
       excludeThreadIds: excluded?.threadIds,
       excludeJobIds:    excluded?.jobIds,
@@ -453,6 +457,7 @@ export class ToolCallSearchService {
       result,
       at:       row.at,
       callId:   row.callId,
+      tags:     row.tags,
       source:   row.shape,
       provider: row.provider,
       thread:   this.threadInfo(row.threadId, threads, { jobId: row.jobId, agentId: row.agentId, conversationId: row.conversationId }),
@@ -463,9 +468,10 @@ export class ToolCallSearchService {
   private groupMessages(rows: MessageSearchRow[]): MessageGroup[] {
     const groups = new Map<string, MessageGroup>();
     for (const row of rows) {
-      const group = groups.get(row.threadId) ?? { threadId: row.threadId, conversationId: row.conversationId, matches: 0, terms: new Set<number>(), latestAt: null, snippet: '' };
+      const group = groups.get(row.threadId) ?? { threadId: row.threadId, conversationId: row.conversationId, matches: 0, terms: new Set<number>(), latestAt: null, snippet: '', tags: new Set<string>() };
       group.matches += 1;
       for (const term of row.matchedTerms) group.terms.add(term);
+      for (const tag of row.tags) group.tags.add(tag);
       if (!group.latestAt || (row.at && row.at > group.latestAt)) group.latestAt = row.at ?? group.latestAt;
       if (!group.snippet && row.snippet) group.snippet = row.snippet;
       groups.set(row.threadId, group);
@@ -481,6 +487,7 @@ export class ToolCallSearchService {
       totalTerms,
       latestAt:     group.latestAt,
       snippet:      this.renderer.line(group.snippet, 300),
+      tags:         [...group.tags],
     };
   }
 

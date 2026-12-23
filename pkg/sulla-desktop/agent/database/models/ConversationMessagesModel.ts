@@ -11,6 +11,7 @@
 import type { PoolClient } from 'pg';
 
 import { postgresClient } from '../PostgresClient';
+import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 
 export type ConversationMessageRole = 'user' | 'assistant' | 'system' | 'tool';
 
@@ -41,6 +42,7 @@ export interface ConversationMessageRecord {
   updated_at:      string;
   deleted_at:      string | null;
   kind?:           string | null;
+  tags:            string[];
 }
 
 export interface AppendConversationMessageInput {
@@ -60,6 +62,7 @@ export interface AppendConversationMessageInput {
   contractor_id?:  string | null;
   meta?:           Record<string, unknown>;
   created_at?:     string;
+  tags?:           string[];
 }
 
 export interface ListConversationMessagesOptions {
@@ -70,7 +73,7 @@ export interface ListConversationMessagesOptions {
 
 const COLUMNS = `id, conversation_id, seq::text AS seq, role, content, tool_calls, tool_call_id, tool_name,
   tool_result, parts, model, status, routed_to, source, contractor_id, meta,
-  created_at, updated_at, deleted_at, kind`;
+  created_at, updated_at, deleted_at, kind, tags`;
 
 function json(value: unknown): string | null {
   return value === undefined || value === null ? null : JSON.stringify(value);
@@ -80,8 +83,8 @@ async function insertOne(client: Pick<PoolClient, 'query'>, m: AppendConversatio
   await client.query(
     `INSERT INTO conversation_messages (
        id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-       parts, model, status, routed_to, source, contractor_id, meta, created_at
-     ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14,$15::jsonb,COALESCE($16::timestamptz, now()))
+       parts, model, status, routed_to, source, contractor_id, meta, tags, created_at
+     ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14,$15::jsonb,$16::text[],COALESCE($17::timestamptz, now()))
      ON CONFLICT (id) DO UPDATE SET
        content      = EXCLUDED.content,
        tool_calls   = EXCLUDED.tool_calls,
@@ -93,13 +96,14 @@ async function insertOne(client: Pick<PoolClient, 'query'>, m: AppendConversatio
        status       = EXCLUDED.status,
        routed_to    = EXCLUDED.routed_to,
        meta         = EXCLUDED.meta,
+       tags         = ARRAY(SELECT DISTINCT tag FROM unnest(conversation_messages.tags || EXCLUDED.tags) AS tag),
        updated_at   = now(),
        deleted_at   = NULL`,
     [
       m.id, m.conversation_id, m.role, m.content ?? null, json(m.tool_calls), m.tool_call_id ?? null,
       m.tool_name ?? null, json(m.tool_result), json(m.parts), m.model ?? null, m.status ?? null,
       m.routed_to ?? null, m.source ?? null, m.contractor_id ?? null, JSON.stringify(m.meta ?? {}),
-      m.created_at ?? null,
+      m.tags ?? [], m.created_at ?? null,
     ],
   );
 }
@@ -136,9 +140,11 @@ export class ConversationMessagesModel {
     if (!msgs.length) {
       return;
     }
+    const lineage = new HeartbeatLineage();
+    const tagsByConversation = await lineage.tagsForConversations(msgs.map(message => message.conversation_id));
     await postgresClient.transaction(async(client) => {
       for (const m of msgs) {
-        await insertOne(client, m);
+        await insertOne(client, { ...m, tags: m.tags ?? tagsByConversation.get(m.conversation_id) ?? [] });
       }
       await refreshHeaders(client, Array.from(new Set(msgs.map(m => m.conversation_id))));
     });

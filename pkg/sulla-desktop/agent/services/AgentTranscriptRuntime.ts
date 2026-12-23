@@ -32,7 +32,7 @@ export interface TranscriptEventSeal {
 /** What SullaLogger needs from the Postgres transcript. */
 export interface AgentTranscriptRuntimePort extends TranscriptEventSeal {
   /** Queues one event, sealed by seal(), for the thread's Postgres transcript. */
-  accept(threadId: string, sealed: SealedTranscriptEvent): TranscriptAcceptOutcome;
+  accept(threadId: string, sealed: SealedTranscriptEvent, tags?: readonly string[]): TranscriptAcceptOutcome;
   /** Waits (bounded) until the thread's rows are saved and its spool is gone. */
   flushThread(threadId: string, timeoutMs?: number): Promise<boolean>;
   /** The thread's next model request is stored with a full prompt snapshot. */
@@ -159,8 +159,8 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     return this.walletSeal.seal(threadId, event);
   }
 
-  accept(threadId: string, sealed: SealedTranscriptEvent): TranscriptAcceptOutcome {
-    return this.writer.accept(threadId, sealed);
+  accept(threadId: string, sealed: SealedTranscriptEvent, tags: readonly string[] = []): TranscriptAcceptOutcome {
+    return this.writer.accept(threadId, sealed, tags);
   }
 
   flushThread(threadId: string, timeoutMs = 2000): Promise<boolean> {

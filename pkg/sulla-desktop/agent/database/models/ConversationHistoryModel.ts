@@ -9,6 +9,7 @@
 
 import { postgresClient } from '../PostgresClient';
 import { ConversationThreadStore } from './ConversationThreadStore';
+import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 
 export type ConversationHistoryType = 'chat' | 'browser' | 'workflow' | 'graph';
 export type ConversationHistoryStatus = 'active' | 'closed' | 'archived' | 'deleted';
@@ -40,6 +41,7 @@ export interface ConversationHistoryRecord {
   updated_at:     string;
   deleted_at?:    string;
   hidden:         boolean;
+  tags:           string[];
 }
 
 export interface GraphHistoryOrigin { delegated:boolean; builtin?:boolean }
@@ -63,6 +65,8 @@ export interface RecordConversationInput {
   pinned?:       boolean;
   /** Explicit override. Omit to let recordConversation() derive it from channel_id (see isHiddenChannel). */
   hidden?:       boolean;
+  /** Graph provenance only; HeartbeatLineage derives the stored tags from it. */
+  lineageMetadata?: unknown;
 }
 
 /**
@@ -134,6 +138,7 @@ export class ConversationHistoryModel {
           updated_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
           deleted_at      TIMESTAMP WITH TIME ZONE,
           hidden          BOOLEAN NOT NULL DEFAULT FALSE
+          ,tags           TEXT[] NOT NULL DEFAULT '{}'
         )
       `);
 
@@ -146,6 +151,7 @@ export class ConversationHistoryModel {
       await postgresClient.query(`CREATE INDEX IF NOT EXISTS idx_conv_history_created_at  ON ${ ConversationHistoryModel.TABLE }(created_at DESC)`);
       await postgresClient.query(`CREATE INDEX IF NOT EXISTS idx_conv_history_channel_id  ON ${ ConversationHistoryModel.TABLE }(channel_id)`);
       await postgresClient.query(`CREATE INDEX IF NOT EXISTS idx_conv_history_agent_id    ON ${ ConversationHistoryModel.TABLE }(agent_id)`);
+      await postgresClient.query(`CREATE INDEX IF NOT EXISTS idx_conv_history_tags ON ${ ConversationHistoryModel.TABLE } USING GIN(tags)`);
     } catch (err) {
       console.error('[ConversationHistoryModel] Failed to ensure table:', err);
     }
@@ -181,12 +187,13 @@ export class ConversationHistoryModel {
   /** Same upsert, but rejects when the row was not stored, for callers that must retry a failed write. */
   static async recordConversationStrict(meta: RecordConversationInput): Promise<void> {
     const hidden = await this.hiddenAtStart(meta);
+    const tags = new HeartbeatLineage().tagsForMetadata(meta.lineageMetadata);
     const stored = await postgresClient.query<{ id: string }>(`
       INSERT INTO ${ ConversationHistoryModel.TABLE }
         (id, thread_id, session_id, type, title, summary, url, favicon,
          channel_id, agent_id, tab_id, status, log_file,
-         last_summary, pinned, hidden, created_at, last_active_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW(), NOW())
+         last_summary, pinned, hidden, tags, created_at, last_active_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::text[], NOW(), NOW())
       ON CONFLICT (id) DO UPDATE SET
         thread_id      = COALESCE(EXCLUDED.thread_id, ${ ConversationHistoryModel.TABLE }.thread_id),
         session_id     = COALESCE(EXCLUDED.session_id, ${ ConversationHistoryModel.TABLE }.session_id),
@@ -203,6 +210,7 @@ export class ConversationHistoryModel {
         last_summary   = COALESCE(EXCLUDED.last_summary, ${ ConversationHistoryModel.TABLE }.last_summary),
         pinned         = COALESCE(EXCLUDED.pinned, ${ ConversationHistoryModel.TABLE }.pinned),
         hidden         = EXCLUDED.hidden OR ${ ConversationHistoryModel.TABLE }.hidden,
+        tags           = ARRAY(SELECT DISTINCT tag FROM unnest(${ ConversationHistoryModel.TABLE }.tags || EXCLUDED.tags) AS tag),
         last_active_at = NOW()
       RETURNING id
     `, [
@@ -222,6 +230,7 @@ export class ConversationHistoryModel {
       meta.last_summary ?? null,
       meta.pinned ?? false,
       hidden,
+      tags,
     ]);
     // RETURNING proves the row was written; a shutting-down client resolves with no rows.
     if (!stored.length) throw new Error('Conversation history row was not stored');
