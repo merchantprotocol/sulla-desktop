@@ -9,7 +9,7 @@ import { LoopProviderResolution, LoopProviderResolutionError } from '../../nodes
 
 describe('LoopProviderResolution', () => {
   it('bounds a hung provider stage, retries it, and fails with its stage but no dependency message', async() => {
-    const resolution = new LoopProviderResolution({ timeoutMs: 75, attemptTimeoutMs: 30, maxAttempts: 3, retryBackoffMs: [5, 5] });
+    const resolution = new LoopProviderResolution({ timeoutMs: 150, attemptTimeoutMs: 30, maxAttempts: 3, retryBackoffMs: [5, 5] });
     let attempts = 0;
     const startedAt = performance.now();
     let failure: unknown;

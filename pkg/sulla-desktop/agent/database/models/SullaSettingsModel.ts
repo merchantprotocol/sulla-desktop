@@ -476,10 +476,16 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
 
     if (this.isReady) {
       // Atomic upsert avoids a read-before-write SELECT and its race with a
-      // concurrent setting creator. Redis remains the shared read cache.
+      // concurrent setting creator. The WHERE guard skips the UPDATE when value
+      // and cast are unchanged, so hot callers that re-save identical state (A2A
+      // ledgers, LRU touches, tool re-sets) create no new row version or dead
+      // tuple. The conflicting row is still briefly locked. Redis remains the
+      // shared read cache and is still refreshed.
       await postgresClient.query(
         `INSERT INTO sulla_settings (property, value, "cast") VALUES ($1, $2, $3)
-         ON CONFLICT (property) DO UPDATE SET value = EXCLUDED.value, "cast" = EXCLUDED."cast"`,
+         ON CONFLICT (property) DO UPDATE SET value = EXCLUDED.value, "cast" = EXCLUDED."cast"
+         WHERE sulla_settings.value IS DISTINCT FROM EXCLUDED.value
+            OR sulla_settings."cast" IS DISTINCT FROM EXCLUDED."cast"`,
         [property, stringValue, cast ?? null],
       );
       await this.cachePut(property, stringValue, cast);

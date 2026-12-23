@@ -3102,7 +3102,8 @@ export class BackendGraphWebSocketService {
       }
       if (runtime === undefined) return false;
       if (this.deliveringDecisionThreads.has(task.threadId) || await this.hasPendingDecision(task.threadId)) {
-        releaseTaskFromPending(job, taskIndex);
+        // A decision only delays recovery. Keep the task in the startup re-check
+        // set so it can resume once the decision is answered or expires.
         return false;
       }
       return true;
