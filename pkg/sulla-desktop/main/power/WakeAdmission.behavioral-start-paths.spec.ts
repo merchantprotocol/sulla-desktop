@@ -9,12 +9,14 @@ import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ClaudeCodeService } from '../../agent/languagemodels/ClaudeCodeService';
+import { AntigravityService } from '../../agent/languagemodels/AntigravityService';
 import { CliAgentService, type CliAgentSpec } from '../../agent/languagemodels/CliAgentService';
 import { CodexService } from '../../agent/languagemodels/CodexService';
 import { CursorAgentService } from '../../agent/languagemodels/CursorAgentService';
 import { ModelCliStartAdmission } from '../../agent/languagemodels/ModelCliStartAdmission';
 import { OpenCodeService } from '../../agent/languagemodels/OpenCodeService';
 import type { ProviderExecutionTransport } from '../../agent/languagemodels/ProviderExecutionTransport';
+import { agentContainerRuntimeRegistry } from '../../agent/services/AgentContainerRuntimeRegistry';
 import { WakeAdmission } from './WakeAdmission';
 import type { WakeAdmissionTimers } from './WakeAdmissionTypes';
 
@@ -273,6 +275,44 @@ describe('W3 real model-CLI public start paths', () => {
       releases.shift()!,
     );
     for (const release of releases) release();
+  });
+
+  // Story: Jonathon can wake his fanless Mac without Antigravity bypassing the shared physical-start ceiling
+  // Asked: 2026-12-23 · Source: Wake safeguards actually hold epic W3
+  // Catches: AntigravityService dropping startDependencies while entering its authorized container chat path
+  it('holds AntigravityService at its authorized public chatStream until a physical slot frees', async() => {
+    const { admission, time } = admissionHarness();
+    await time.advance(60_000);
+    const releases = await holdThreePhysicalLaunches(admission);
+    const physicalStarts:SyntheticProviderProcess[] = [];
+    const service = new AntigravityService(undefined, undefined, {
+      spawnAdmission: new ModelCliStartAdmission(() => admission),
+      transportProvider: () => containerTransport(physicalStarts),
+    });
+    const binding = {
+      podId: 'w3-antigravity', subject: 'synthetic-user', agentId: 'synthetic-agent', jobId: 'w3-job', taskIndex: 0,
+      threadId: 'w3-antigravity-thread', deviceId: 'synthetic-device', workspacePath: '/workspace',
+    };
+    const unregister = agentContainerRuntimeRegistry.register(binding);
+    const state = {
+      messages: [],
+      metadata: { threadId: binding.threadId, agentId: binding.agentId, userId: binding.subject },
+    } as never;
+
+    try {
+      await expectStartWaitsThenAttempts(
+        () => agentContainerRuntimeRegistry.withRuntime(binding, () => service.chatStream(
+          [{ role: 'user', content: 'synthetic turn' }],
+          { onToken: vi.fn() },
+          { conversationId: 'w3-antigravity', state },
+        )),
+        physicalStarts,
+        releases.shift()!,
+      );
+    } finally {
+      unregister();
+      for (const release of releases) release();
+    }
   });
 
   // Story: Jonathon can wake his fanless Mac without every VM-hosted model CLI physically starting at once
