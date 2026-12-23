@@ -155,7 +155,6 @@ export function getBuiltinAgentSpecs(): BuiltinAgentSpec[] {
     skills:  [],
     routines: [],
     config:  { type: 'worker', front_door: false },
-    soul:    HeartbeatAgentDefinition.soul,
     prompt:  HeartbeatAgentDefinition.prompt,
   };
   // The persona and prompt have one source in HeartbeatAgentDefinition; replace any stale JSON
