@@ -7,6 +7,7 @@ import type { WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
 import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
 import type { BaseThreadState } from '../nodes/Graph';
 import { MemoryAdmissionNoticePublisher } from './MemoryAdmissionNoticePublisher';
+import { MemoryWaitNoticeSession } from './MemoryWaitNoticeSession';
 
 export type AgentContainerLaunchKind = 'chat' | 'delegated' | 'standalone';
 
@@ -41,29 +42,19 @@ export class AgentContainerStartAdmission {
     signal: AbortSignal | undefined,
     start: (startSignal: AbortSignal) => T | Promise<T>,
   ): Promise<T> {
-    const noticeToken = globalThis.crypto.randomUUID();
-    let memoryWaitActive = false;
-    let memoryWaitReason: MemoryWaitReason | undefined;
+    const memoryWaitSession = new MemoryWaitNoticeSession(this.memoryWaitNotice, state);
     const request: WakeAdmissionRequest = {
       kind: 'container',
       priority: this.priority(kind, state),
       ...(signal ? { signal } : {}),
       onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
-        if (waiting === memoryWaitActive && (!waiting || reason === memoryWaitReason)) return;
-        memoryWaitActive = waiting;
-        memoryWaitReason = waiting ? reason : undefined;
-        this.memoryWaitNotice.update(state, waiting, noticeToken, reason);
+        memoryWaitSession.setWaiting(waiting, reason);
       },
     };
     return this.admission.admitStart(request, admissionSignal => start(AbortSignal.any([
       admissionSignal,
       AbortSignal.timeout(AgentContainerStartAdmission.PHYSICAL_START_TIMEOUT_MS),
-    ]))).finally(() => {
-      if (!memoryWaitActive) return;
-      memoryWaitActive = false;
-      memoryWaitReason = undefined;
-      this.memoryWaitNotice.update(state, false, noticeToken);
-    });
+    ]))).finally(() => memoryWaitSession.clear());
   }
 
   private priority(kind: AgentContainerLaunchKind, state: BaseThreadState): 'automatic' | 'human' {

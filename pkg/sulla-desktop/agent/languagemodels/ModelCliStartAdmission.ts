@@ -10,6 +10,7 @@ import type { WakeAdmissionPriority, WakeAdmissionRequest } from '@pkg/main/powe
 import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
 import type { BaseThreadState } from '../nodes/Graph';
 import { MemoryAdmissionNoticePublisher } from '../services/MemoryAdmissionNoticePublisher';
+import { MemoryWaitNoticeSession } from '../services/MemoryWaitNoticeSession';
 
 /**
  * Holds admission until the returned local ChildProcess emits 'spawn'.
@@ -29,18 +30,13 @@ export class ModelCliStartAdmission {
     onSpawn: (process: T, startedAtMs: number) => void = () => {},
     state?: BaseThreadState,
   ): Promise<T> {
-    const noticeToken = globalThis.crypto.randomUUID();
-    let memoryWaitActive = false;
-    let memoryWaitReason: MemoryWaitReason | undefined;
+    const memoryWaitSession = new MemoryWaitNoticeSession(this.memoryWaitNotice, state);
     const request: WakeAdmissionRequest = {
       kind: 'model-cli',
       priority,
       signal,
       onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
-        if (waiting === memoryWaitActive && (!waiting || reason === memoryWaitReason)) return;
-        memoryWaitActive = waiting;
-        memoryWaitReason = waiting ? reason : undefined;
-        this.memoryWaitNotice.update(state, waiting, noticeToken, reason);
+        memoryWaitSession.setWaiting(waiting, reason);
       },
     };
     return this.getAdmission().admitStart(request, admissionSignal => new Promise<T>((resolve, reject) => {
@@ -92,12 +88,7 @@ export class ModelCliStartAdmission {
       } catch (error) {
         settleError(error);
       }
-    })).finally(() => {
-      if (!memoryWaitActive) return;
-      memoryWaitActive = false;
-      memoryWaitReason = undefined;
-      this.memoryWaitNotice.update(state, false, noticeToken);
-    });
+    })).finally(() => memoryWaitSession.clear());
   }
 
   private static abortError(): Error {
