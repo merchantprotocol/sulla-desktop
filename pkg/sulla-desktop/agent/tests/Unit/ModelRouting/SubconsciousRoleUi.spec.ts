@@ -263,7 +263,7 @@ describe('AC-6 & AC-7: Route Trace runtime parity, Agent pickers, and break-it r
     const fellBack = traceClass(allBlocked, 'subconscious');
     expect(fellBack.via).toBe('fast');
     expect(fellBack.steps[0]).toMatchObject({ kind: 'off', why: 'On your never-use list', modelClass: 'subconscious' });
-    expect(fellBack.chosen).toEqual({ provider: 'codex', model: 'gpt-6-luna' });
+    expect(fellBack.chosen).toEqual({ provider: 'codex', model: 'gpt-6-luna', chosen: true });
 
     // Empty Subconscious and empty Fast -> falls back through Fast to Standard.
     const emptySubAndFast = buildState({
