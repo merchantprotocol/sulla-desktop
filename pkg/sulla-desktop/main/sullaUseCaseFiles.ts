@@ -331,6 +331,18 @@ export class SullaUseCaseFiles {
     const slug = renamed?.slug ?? packageSlug;
     const versionId = String(activePublishedVersion(anchor));
     const manifest = artifact.manifest as any;
+    // Share one normalized payload between the no-op check and the projection write.
+    const functionProjection = kind === 'function' ? {
+      slug,
+      fileId: anchor.id,
+      versionId,
+      name: String(manifest.name ?? manifest.metadata?.name ?? slug),
+      description: String(manifest.description ?? manifest.metadata?.description ?? ''),
+      manifest,
+      runtime: String(manifest.spec?.runtime),
+      files,
+      version: String(manifest.version ?? '1.0.0'),
+    } : undefined;
     let agentId:string | undefined;
     let createdAgentBinding:{ editToken:string; revision:number } | undefined;
     let observedAgent: PublishedAgentRow | null = null;
@@ -375,18 +387,8 @@ export class SullaUseCaseFiles {
     } else if (kind === 'routine') {
       alreadyIndexed = await this.workflowProjection.isVersionIndexed(slug, anchor.id, versionId);
     } else if (kind === 'function') {
-      const spec = manifest.spec ?? {};
-      alreadyIndexed = await this.functionProjection.isCurrent({
-        slug,
-        fileId: anchor.id,
-        versionId,
-        name: String(manifest.name ?? manifest.metadata?.name ?? slug),
-        description: String(manifest.description ?? manifest.metadata?.description ?? ''),
-        manifest,
-        runtime: String(spec.runtime),
-        files,
-        version: String(manifest.version ?? '1.0.0'),
-      });
+      if (!functionProjection) throw new Error(`functions/${ slug } projection content is unavailable`);
+      alreadyIndexed = await this.functionProjection.isCurrent(functionProjection);
     } else if (kind === 'recipe') {
       const existing = await RecipeDefinitionModel.findBySlugAnyState(slug);
       alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId && existing.enabled !== false;
@@ -486,9 +488,11 @@ export class SullaUseCaseFiles {
       } else if (kind === 'function') {
         const spec=manifest.spec??{}; if (!['python','node','shell','agent'].includes(spec.runtime) || !spec.entrypoint) throw new Error(`functions/${ slug } has an invalid function.yaml`);
         if (!files[String(spec.entrypoint).split('::')[0]]) throw new Error(`functions/${ slug } is missing entrypoint ${ spec.entrypoint }`);
+        const projection = functionProjection;
+        if (!projection) throw new Error(`functions/${ slug } projection content is unavailable`);
         await client.query(`INSERT INTO function_definitions(slug,name,description,manifest,runtime,files,source_kind,version,use_case_file_id,use_case_version_id,enabled) VALUES($1,$2,$3,$4,$5,$6,'user',$7,$8,$9,TRUE)
           ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,manifest=EXCLUDED.manifest,runtime=EXCLUDED.runtime,files=EXCLUDED.files,version=EXCLUDED.version,use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,enabled=TRUE,updated_at=NOW()`,
-        [slug,manifest.name??manifest.metadata?.name??slug,manifest.description??manifest.metadata?.description??'',json(manifest),spec.runtime,json(files),manifest.version??'1.0.0',anchor.id,versionId]);
+        [projection.slug,projection.name,projection.description,json(projection.manifest),projection.runtime,json(projection.files),projection.version,projection.fileId,projection.versionId]);
       } else {
         const composeName=String(manifest.compose?.composeFile??manifest.composeFile??'docker-compose.yml'); const compose=files[composeName]??files['docker-compose.yml']??files['compose.yaml'];
         if (!compose) throw new Error(`recipes/${ slug } is missing its compose file`);
