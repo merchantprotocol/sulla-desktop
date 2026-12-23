@@ -52,6 +52,8 @@ export interface HeartbeatQuotaPaceDecision {
   holdUntil: string | null;
   quotaCapturedAt: string | null;
   burnEstimate: number | null;
+  /** Snapshot to retain as the burn-rate anchor; may lag the latest readout. */
+  nextSnapshot: HeartbeatQuotaPaceSnapshot | null;
   nextDueAt: string;
   decidedAt: string;
 }
@@ -97,8 +99,14 @@ export class HeartbeatQuotaPacer {
     const target = this.target(input.budgetPace);
     const fairShare = target * elapsedFraction;
     const error = used - fairShare;
-    const burnEstimate = this.burnEstimate(input, weekly, nowMs, used, elapsedFraction, windowMinutes);
-    const projectedEnd = used + burnEstimate * remainingFraction;
+    // Quota usage is observed at capturedAt, which can lag a decision or stay
+    // unchanged while a hold suppresses runs.
+    const observedFraction = this.clamp((Date.parse(weekly.capturedAt!) - startAt) / (windowMinutes * 60_000), 0, 1);
+    const burn = this.burnEstimate(input, weekly, used, observedFraction, windowMinutes);
+    const burnEstimate = burn.value;
+    // Project from that observation point so a held controller doesn't make its
+    // forecast fall merely because time passed without a new sample.
+    const projectedEnd = used + burnEstimate * (1 - observedFraction);
     const usedPct = used * 100;
     const targetPct = target * 100;
     const fairSharePct = fairShare * 100;
@@ -116,7 +124,7 @@ export class HeartbeatQuotaPacer {
       const nextDueAt = this.iso(resetAt + 60_000);
       return this.makeDecision(input, nowMs, decidedAt, 'pause',
         `Weekly quota ${ this.percent(usedPct) }% used (5% or less remains) with more than 24h to reset; pause until ${ pauseUntil }${ sourceNote }.`,
-        currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', pauseUntil, null, weekly.capturedAt, burnEstimate, nextDueAt);
+        currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', pauseUntil, null, weekly.capturedAt, burnEstimate, nextDueAt, burn.nextSnapshot);
     }
 
     const fiveHourUsed = this.clamp(fiveHour.usedPercent, 0, 100);
@@ -125,25 +133,32 @@ export class HeartbeatQuotaPacer {
       const holdUntil = this.iso(fiveHourReset);
       return this.makeDecision(input, nowMs, decidedAt, 'hold',
         `5-hour quota is ${ this.percent(fiveHourUsed) }% used (90% guard); hold until ${ holdUntil }${ fiveHour.source === 'estimated' ? '; 5-hour quota snapshot is estimated' : '' }.`,
-        currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', null, holdUntil, weekly.capturedAt, burnEstimate, holdUntil);
+        currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', null, holdUntil, weekly.capturedAt, burnEstimate, holdUntil, burn.nextSnapshot);
     }
 
     const shouldSlow = error > 0.03 || projectedEnd > target + 0.02 || (input.budgetPace === 'hard-conserve' && error < -0.03);
-    const shouldHold = used >= target || projectedEnd >= 0.97 || (input.budgetPace === 'hard-conserve' && error > 0) || (shouldSlow && currentInterval >= 240);
+    // Keep room for one last worst-case run while observations catch up. The
+    // plant's maximum is 0.6% per work unit × four work units = 2.4 points.
+    const oneMaximumRunReserve = 0.024;
+    // Percent-quantized snapshots can move in one-point steps; keep one point
+    // below the target so the last observed step doesn't push past it.
+    const forecastHoldThreshold = Math.max(0, target - 0.01);
+    const shouldHold = used >= target || projectedEnd >= forecastHoldThreshold || projectedEnd + oneMaximumRunReserve >= 0.95 ||
+      (input.budgetPace === 'hard-conserve' && error > 0) || (shouldSlow && currentInterval >= 240);
     if (shouldHold) {
       const fiveHourReset = Date.parse(fiveHour.resetsAt!);
       const nextReview = nowMs + 60 * 60 * 1000;
       const holdUntil = this.iso(Number.isFinite(fiveHourReset) && fiveHourReset > nowMs ? Math.min(fiveHourReset, nextReview) : nextReview);
       return this.makeDecision(input, nowMs, decidedAt, 'hold',
         `Used ${ this.percent(usedPct) }% vs fair ${ this.percent(fairSharePct) }% (f=${ this.percent(elapsedFraction * 100) / 100 }), projected ${ this.percent(projectedEndPct) }% vs target ${ this.percent(targetPct) }%; hold until ${ holdUntil }${ sourceNote }.`,
-        currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', null, holdUntil, weekly.capturedAt, burnEstimate, holdUntil);
+        currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', null, holdUntil, weekly.capturedAt, burnEstimate, holdUntil, burn.nextSnapshot);
     }
 
     const lastDay = remainingFraction < 1 / 7;
     const shouldAccelerate = error < -0.03 && projectedEnd < target - 0.02 && input.budgetPace !== 'hard-conserve' && fiveHourUsed < 75 && (!lastDay || projectedEnd <= 0.93);
     if (!shouldAccelerate && !shouldSlow) {
       const reason = `Used ${ this.percent(usedPct) }% vs fair ${ this.percent(fairSharePct) }% (f=${ this.percent(elapsedFraction * 100) / 100 }), projected ${ this.percent(projectedEndPct) }% vs target ${ this.percent(targetPct) }%; within the ±3pt band, steady at ${ currentInterval }m, work ${ currentWorkSize}${ sourceNote}.`;
-      return this.makeDecision(input, nowMs, decidedAt, 'steady', reason, currentInterval, currentWorkSize, usedPct, fairSharePct, projectedEndPct, 'fresh', null, null, weekly.capturedAt, burnEstimate);
+      return this.makeDecision(input, nowMs, decidedAt, 'steady', reason, currentInterval, currentWorkSize, usedPct, fairSharePct, projectedEndPct, 'fresh', null, null, weekly.capturedAt, burnEstimate, undefined, burn.nextSnapshot);
     }
 
     const requiredBurn = Math.max(0, target - used) / Math.max(remainingFraction, 0.01);
@@ -157,13 +172,18 @@ export class HeartbeatQuotaPacer {
     if (shouldSlow) {
       intervalMinutes = Math.max(paceInterval, intervalMinutes);
       workSize = 1;
-    } else if (intervalMinutes <= 5 && ratio > 1) {
-      workSize = Math.min(4, Math.ceil(adjustedDemand * 5));
+    } else {
+      // Avoid multiplicative runaway: shorten the interval by at most 20% per
+      // decision, then increase batch size by at most one unit per decision.
+      intervalMinutes = Math.max(intervalMinutes, paceInterval * 0.8);
+      if (intervalMinutes <= 5 && ratio > 1) {
+        workSize = Math.min(currentWorkSize + 1, 4, Math.ceil(adjustedDemand * 5));
+      }
     }
     if (lastDay && mode === 'accelerate') workSize = Math.min(workSize, 2);
     intervalMinutes = this.clamp(intervalMinutes, 5, 240);
     const reason = `Used ${ this.percent(usedPct) }% vs fair ${ this.percent(fairSharePct) }% (f=${ this.percent(elapsedFraction * 100) / 100 }), projected ${ this.percent(projectedEndPct) }% vs target ${ this.percent(targetPct) }% -> ${ mode }: ${ currentInterval }m→${ intervalMinutes }m, work ${ currentWorkSize }→${ workSize }${ sourceNote}.`;
-    return this.makeDecision(input, nowMs, decidedAt, mode, reason, intervalMinutes, workSize, usedPct, fairSharePct, projectedEndPct, 'fresh', null, null, weekly.capturedAt, burnEstimate);
+    return this.makeDecision(input, nowMs, decidedAt, mode, reason, intervalMinutes, workSize, usedPct, fairSharePct, projectedEndPct, 'fresh', null, null, weekly.capturedAt, burnEstimate, undefined, burn.nextSnapshot);
   }
 
   private blocked(
@@ -189,26 +209,48 @@ export class HeartbeatQuotaPacer {
   private burnEstimate(
     input: HeartbeatQuotaPaceInput,
     weekly: HeartbeatQuotaWindow,
-    nowMs: number,
     used: number,
-    elapsedFraction: number,
+    observedFraction: number,
     windowMinutes: number,
-  ): number {
+  ): { value: number; nextSnapshot: HeartbeatQuotaPaceSnapshot | null } {
     const previous = input.previousSnapshot;
-    if (!previous || previous.resetsAt !== weekly.resetsAt || used < previous.usedPercent / 100 - 0.05) {
-      return used / Math.max(elapsedFraction, 0.05);
+    const currentSnapshot = this.snapshot(weekly);
+    const cumulativeBurn = used / Math.max(observedFraction, 0.05);
+    if (!previous || previous.resetsAt !== weekly.resetsAt || previous.windowMinutes !== windowMinutes ||
+        used < previous.usedPercent / 100 - 0.05) {
+      return { value: cumulativeBurn, nextSnapshot: currentSnapshot };
     }
     const previousAt = Date.parse(previous.capturedAt);
-    const previousFraction = this.clamp((previousAt - (Date.parse(weekly.resetsAt!) - windowMinutes * 60_000)) / (windowMinutes * 60_000), 0, 1);
-    const fractionDelta = elapsedFraction - previousFraction;
-    if (!Number.isFinite(previousAt) || fractionDelta < 60 * 60_000 / (windowMinutes * 60_000)) {
-      return this.number(input.previousBurnEstimate, used / Math.max(elapsedFraction, 0.05));
+    const currentAt = Date.parse(weekly.capturedAt!);
+    if (!Number.isFinite(previousAt) || !Number.isFinite(currentAt) || currentAt < previousAt) {
+      return { value: cumulativeBurn, nextSnapshot: currentSnapshot };
     }
+    const previousFraction = this.clamp((previousAt - (Date.parse(weekly.resetsAt!) - windowMinutes * 60_000)) / (windowMinutes * 60_000), 0, 1);
+    const fractionDelta = observedFraction - previousFraction;
+    if (currentAt - previousAt < 60 * 60_000) {
+      return {
+        value: this.number(input.previousBurnEstimate, cumulativeBurn),
+        nextSnapshot: previous,
+      };
+    }
+    if (fractionDelta <= 0) return { value: this.number(input.previousBurnEstimate, cumulativeBurn), nextSnapshot: currentSnapshot };
     const instant = Math.max(0, (used - previous.usedPercent / 100) / fractionDelta);
     const prior = this.number(input.previousBurnEstimate, instant);
-    const elapsedHours = Math.max(0, (nowMs - previousAt) / 3_600_000);
-    const alpha = 1 - Math.pow(2, -elapsedHours / 12);
-    return prior + alpha * (instant - prior);
+    const elapsedHours = (currentAt - previousAt) / 3_600_000;
+    // React faster to new high usage, but retain that signal longer when an
+    // idle observation follows; whole-percent samples can hide short bursts.
+    const halfLifeHours = instant >= prior ? 12 : 24;
+    const alpha = 1 - Math.pow(2, -elapsedHours / halfLifeHours);
+    return { value: prior + alpha * (instant - prior), nextSnapshot: currentSnapshot };
+  }
+
+  private snapshot(window: HeartbeatQuotaWindow): HeartbeatQuotaPaceSnapshot {
+    return {
+      usedPercent: window.usedPercent,
+      resetsAt: window.resetsAt!,
+      windowMinutes: window.windowMinutes!,
+      capturedAt: window.capturedAt!,
+    };
   }
 
   private target(pace: HeartbeatBudgetPace): number {
@@ -239,6 +281,7 @@ export class HeartbeatQuotaPacer {
     quotaCapturedAt: string | null,
     burnEstimate: number | null,
     overrideNextDueAt?: string,
+    nextSnapshot: HeartbeatQuotaPaceSnapshot | null = input.previousSnapshot,
   ): HeartbeatQuotaPaceDecision {
     const start = Number.isFinite(input.lastRunStartedAtMs) && (input.lastRunStartedAtMs ?? 0) > 0 ? input.lastRunStartedAtMs! : nowMs;
     const nextDueAt = overrideNextDueAt ?? this.iso(start + intervalMinutes * 60_000);
@@ -256,6 +299,7 @@ export class HeartbeatQuotaPacer {
       holdUntil,
       quotaCapturedAt,
       burnEstimate,
+      nextSnapshot,
       nextDueAt,
       decidedAt,
     };

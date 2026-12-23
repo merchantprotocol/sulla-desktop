@@ -28,18 +28,9 @@ export class HeartbeatPaceStateStore {
     const value = await this.settings.get('heartbeatPaceState', null);
     const parsed = this.object(value);
     if (!parsed) return this.emptyState();
-    const snapshot = this.object(parsed.previousSnapshot);
     return {
       providerId: typeof parsed.providerId === 'string' ? parsed.providerId : null,
-      previousSnapshot: snapshot && typeof snapshot.usedPercent === 'number' && typeof snapshot.resetsAt === 'string' &&
-        typeof snapshot.windowMinutes === 'number' && typeof snapshot.capturedAt === 'string'
-        ? {
-            usedPercent: snapshot.usedPercent,
-            resetsAt: snapshot.resetsAt,
-            windowMinutes: snapshot.windowMinutes,
-            capturedAt: snapshot.capturedAt,
-          }
-        : null,
+      previousSnapshot: this.snapshot(parsed.previousSnapshot),
       previousBurnEstimate: this.optionalNumber(parsed.previousBurnEstimate),
       pauseUntil: typeof parsed.pauseUntil === 'string' ? parsed.pauseUntil : null,
       holdUntil: typeof parsed.holdUntil === 'string' ? parsed.holdUntil : null,
@@ -68,6 +59,7 @@ export class HeartbeatPaceStateStore {
       holdUntil: typeof parsed.holdUntil === 'string' ? parsed.holdUntil : null,
       quotaCapturedAt: typeof parsed.quotaCapturedAt === 'string' ? parsed.quotaCapturedAt : null,
       burnEstimate: this.optionalNumber(parsed.burnEstimate),
+      nextSnapshot: this.snapshot(parsed.nextSnapshot),
       nextDueAt: parsed.nextDueAt,
       decidedAt: typeof parsed.decidedAt === 'string' ? parsed.decidedAt : new Date(0).toISOString(),
     };
@@ -92,7 +84,23 @@ export class HeartbeatPaceStateStore {
       holdUntil: decision.holdUntil,
       quotaCapturedAt: decision.quotaCapturedAt,
       burnEstimate: decision.burnEstimate,
+      nextSnapshot: decision.nextSnapshot,
     }));
+  }
+
+  private snapshot(value: unknown): HeartbeatQuotaPaceSnapshot | null {
+    const parsed = this.object(value);
+    return parsed && typeof parsed.usedPercent === 'number' && Number.isFinite(parsed.usedPercent) &&
+      typeof parsed.resetsAt === 'string' && Number.isFinite(Date.parse(parsed.resetsAt)) &&
+      typeof parsed.windowMinutes === 'number' && Number.isFinite(parsed.windowMinutes) && parsed.windowMinutes > 0 &&
+      typeof parsed.capturedAt === 'string' && Number.isFinite(Date.parse(parsed.capturedAt))
+      ? {
+          usedPercent: parsed.usedPercent,
+          resetsAt: parsed.resetsAt,
+          windowMinutes: parsed.windowMinutes,
+          capturedAt: parsed.capturedAt,
+        }
+      : null;
   }
 
   private object(value: unknown): Record<string, unknown> | null {

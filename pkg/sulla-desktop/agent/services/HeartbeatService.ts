@@ -610,18 +610,11 @@ export class HeartbeatService {
       holdUntil: sameProvider ? storedState.holdUntil : null,
       lastRunStartedAtMs: this.lastTriggerMs || null,
     });
-    const weekly = providerReadout.weeklyWindow;
-    const nextSnapshot = providerReadout.dataState === 'fresh' && weekly?.resetsAt && weekly.windowMinutes && weekly.capturedAt
-      ? {
-          usedPercent: weekly.usedPercent,
-          resetsAt: weekly.resetsAt,
-          windowMinutes: weekly.windowMinutes,
-          capturedAt: weekly.capturedAt,
-        }
-      : sameProvider ? storedState.previousSnapshot : null;
     await this.paceStateStore.save({
       providerId: providerReadout.providerId,
-      previousSnapshot: nextSnapshot,
+      // The pacer advances this anchor only after it has enough elapsed time
+      // to compute a new burn sample; persisting every readout freezes burn.
+      previousSnapshot: decision.nextSnapshot,
       previousBurnEstimate: decision.burnEstimate,
       pauseUntil: decision.pauseUntil,
       holdUntil: decision.holdUntil,
