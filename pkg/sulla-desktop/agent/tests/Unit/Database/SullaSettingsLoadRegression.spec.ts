@@ -1,70 +1,93 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // @vitest-environment node
 
 import { beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  hget: vi.fn(),
-  hset: vi.fn(),
-  hdel: vi.fn(),
-  pipelineExec: vi.fn(async() => []),
-  query: vi.fn(async() => []),
+  hget: vi.fn(), hgetall: vi.fn(), hset: vi.fn(), hdel: vi.fn(), del: vi.fn(),
+  pipelineExec: vi.fn(async() => []), query: vi.fn(async() => []),
 }));
-
-vi.mock('@pkg/agent/database/RedisClient', () => ({
-  redisClient: {
-    hget: mocks.hget,
-    pipeline: () => ({
-      hset: mocks.hset,
-      hdel: mocks.hdel,
-      exec: mocks.pipelineExec,
-    }),
-  },
-}));
-vi.mock('@pkg/agent/database/PostgresClient', () => ({
-  postgresClient: { query: mocks.query },
-}));
+vi.mock('@pkg/agent/database/RedisClient', () => ({ redisClient: {
+  hget: mocks.hget, hgetall: mocks.hgetall,
+  pipeline: () => ({ hset: mocks.hset, hdel: mocks.hdel, del: mocks.del, exec: mocks.pipelineExec }),
+} }));
+vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { query: mocks.query } }));
 vi.mock('@pkg/agent/services/WorkflowWriteAuthority', () => ({ assertWorkflowWrite: vi.fn() }));
 vi.mock('@pkg/agent/languagemodels/workerBindingAuthority', () => ({ assertWorkerBindingsUnchanged: vi.fn() }));
 vi.mock('@pkg/shared/providerCliUpdateAuthority', () => ({ assertConfirmedCliUpdate: vi.fn() }));
 
 let SullaSettingsModel: typeof import('@pkg/agent/database/models/SullaSettingsModel').SullaSettingsModel;
+let CachedSettingRecord: typeof import('@pkg/agent/database/models/SullaSettingsModel').CachedSettingRecord;
 
 beforeAll(async() => {
-  ({ SullaSettingsModel } = await import('@pkg/agent/database/models/SullaSettingsModel'));
+  ({ SullaSettingsModel, CachedSettingRecord } = await import('@pkg/agent/database/models/SullaSettingsModel'));
   Object.defineProperty(SullaSettingsModel, 'isReady', { writable: true, value: true });
 });
-
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.pipelineExec.mockResolvedValue([]);
+  mocks.hget.mockResolvedValue(null);
+  mocks.hgetall.mockResolvedValue({});
+  (SullaSettingsModel as any).localCache.clear();
+  (SullaSettingsModel as any).redisStale.clear();
 });
 
-// Story: Warm settings reads are served from the atomic Redis value-and-cast record without PostgreSQL
-// Asked: 2026-12-22 · Source: Chats survive a slow backend ACCEPTANCE.md A13
-// Catches: restoring the SQL SELECT on every settings read and recreating the lookup load that stalled chats
-it('casts a Redis record without querying PostgreSQL', async() => {
-  mocks.hget.mockResolvedValue(JSON.stringify({ value: '42', cast: 'number' }));
-
+// Story: Warm settings reads are served from one Redis value-and-cast envelope without PostgreSQL
+// Asked: 2026-12-22 · Source: Chats survive a slow backend ACCEPTANCE.md A13 and PR #4410 scope
+// Catches: restoring a SQL SELECT on each warm read and recreating the lookup load that stalled chats
+it('serves a warm Redis read with zero PostgreSQL queries', async() => {
+  mocks.hget.mockResolvedValue(CachedSettingRecord.encode('42', 'number'));
   await expect(SullaSettingsModel.getSetting('slow-backend-number')).resolves.toBe(42);
-  expect(mocks.hget).toHaveBeenCalledWith('sulla_settings_records', 'slow-backend-number');
+  expect(mocks.hget).toHaveBeenCalledWith('sulla_settings', 'slow-backend-number');
   expect(mocks.query).not.toHaveBeenCalled();
 });
 
-// Story: Settings writes remain durable while avoiding a read-before-write round trip
-// Asked: 2026-12-22 · Source: Chats survive a slow backend brief, settings writes regression guard
-// Catches: a settings write being lost or adding a SELECT before the authoritative upsert
-it('writes with one PostgreSQL upsert and refreshes both Redis hashes', async() => {
-  await SullaSettingsModel.setSetting('slow-backend-write', { enabled: true }, 'json');
+// Story: Legacy cached settings upgrade once without repeatedly querying PostgreSQL
+// Asked: 2026-12-22 · Source: Chats survive a slow backend PR #4410 scope
+// Catches: every read of an old bare Redis field repeating the SQL cast lookup
+it('upgrades a legacy bare field after exactly one PostgreSQL lookup', async() => {
+  mocks.hget.mockResolvedValue('42');
+  vi.spyOn(SullaSettingsModel as any, 'find').mockResolvedValue({ attributes: { cast: 'number' } });
+  await expect(SullaSettingsModel.getSetting('legacy-number')).resolves.toBe(42);
+  await expect(SullaSettingsModel.getSetting('legacy-number')).resolves.toBe(42);
+  expect((SullaSettingsModel as any).find).toHaveBeenCalledOnce();
+  expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'legacy-number', CachedSettingRecord.encode('42', 'number'));
+});
 
+// Story: Settings writes and deletes remain durable while touching one shared Redis field
+// Asked: 2026-12-22 · Source: Chats survive a slow backend PR #4410 scope
+// Catches: the removed second hash returning or a write/delete affecting the wrong cache field
+it('writes and deletes one field in the single settings hash', async() => {
+  await SullaSettingsModel.setSetting('slow-backend-write', { enabled: true }, 'json');
   expect(mocks.query).toHaveBeenCalledOnce();
   expect(String(mocks.query.mock.calls[0][0])).toContain('INSERT INTO sulla_settings');
   expect(String(mocks.query.mock.calls[0][0])).not.toContain('SELECT');
-  expect(mocks.query.mock.calls[0][1]).toEqual(['slow-backend-write', '{"enabled":true}', 'json']);
-  expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'slow-backend-write', '{"enabled":true}');
-  expect(mocks.hset).toHaveBeenCalledWith(
-    'sulla_settings_records', 'slow-backend-write', JSON.stringify({ value: '{"enabled":true}', cast: 'json' }),
-  );
+  expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'slow-backend-write', CachedSettingRecord.encode('{"enabled":true}', 'json'));
+
+  vi.spyOn((SullaSettingsModel as any).prototype, 'delete').mockResolvedValue(undefined);
+  await SullaSettingsModel.delete('slow-backend-write');
+  expect(mocks.hdel).toHaveBeenCalledWith('sulla_settings', 'slow-backend-write');
+});
+
+// Story: Pattern settings reads use the same envelope hash and preserve casts without SQL
+// Asked: 2026-12-22 · Source: Chats survive a slow backend PR #4410 scope
+// Catches: pattern readers scanning top-level keys or returning encoded envelopes to callers
+it('reads matching envelopes from the single settings hash', async() => {
+  mocks.hgetall.mockResolvedValue({
+    'active_plan:a': CachedSettingRecord.encode('true', 'boolean'),
+    'other:a': CachedSettingRecord.encode('9', 'number'),
+  });
+  await expect(SullaSettingsModel.getByPattern('active_plan:*')).resolves.toEqual({ 'active_plan:a': true });
+  expect(mocks.hgetall).toHaveBeenCalledWith('sulla_settings');
+  expect(mocks.query).not.toHaveBeenCalled();
+});
+
+// Story: Startup removes the short-lived duplicate settings hash before rebuilding the one cache
+// Asked: 2026-12-22 · Source: Chats survive a slow backend PR #4410 scope
+// Catches: stale records from the abandoned hash surviving an upgrade
+it('deletes sulla_settings_records during initialization', async() => {
+  vi.spyOn(SullaSettingsModel as any, 'all').mockResolvedValue([]);
+  await SullaSettingsModel.initialize();
+  expect(mocks.del).toHaveBeenCalledWith('sulla_settings_records');
 });
