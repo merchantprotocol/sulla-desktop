@@ -100,6 +100,88 @@ describe('PersonaAdapter system-woken reply reconciliation', () => {
     adapter.dispose();
   });
 
+  // Story: Jonathon sees heartbeat replies that finish while Standard view history is still restoring
+  // Asked: 2026-12-22 · Source: heartbeat-replies-standard/BUG.md H1, epic-head follow-up 2026-12-23
+  // Catches: an empty controller seed permanently hiding the wake-reply suffix after partial history restore
+  it('appends the missing wake-reply suffix once after delayed history restore settles', async () => {
+    let finishRestore!: () => void;
+    const restoreReady = new Promise<void>(resolve => { finishRestore = resolve; });
+    const controller = new ChatController();
+    const ci = fakeChatInterface([
+      { id: 'user-1', role: 'user', kind: 'text', content: 'Keep working.', timestamp: 100 } as BackendChatMessage,
+      backendReply('old-reply', 'Started.', 200),
+      backendReply('wake-reply-1', 'First heartbeat update.', 300),
+      backendReply('wake-reply-2', 'Second heartbeat update.', 400),
+    ]);
+    const adapter = new PersonaAdapter(controller, { awaitRestoreReady: () => restoreReady }, ci as any);
+    expect(controller.messages.value).toEqual([]);
+
+    controller.prependOlder([
+      { id: asMessageId('user-1'), kind: 'user', text: 'Keep working.', createdAt: 100 },
+      { id: asMessageId('old-reply'), kind: 'sulla', text: 'Started.', createdAt: 200 },
+    ]);
+    finishRestore();
+    await restoreReady;
+    await Promise.resolve();
+
+    expect(controller.messages.value.map(message => message.id)).toEqual([
+      'user-1', 'old-reply', 'wake-reply-1', 'wake-reply-2',
+    ]);
+    ci.messagesRevision.value++;
+    (adapter as any).syncMessages();
+    expect(controller.messages.value.map(message => message.id)).toEqual([
+      'user-1', 'old-reply', 'wake-reply-1', 'wake-reply-2',
+    ]);
+    adapter.dispose();
+  });
+
+  // Story: Jonathon sees restored heartbeat replies exactly once after Standard view reloads
+  // Asked: 2026-12-22 · Source: heartbeat-replies-standard/BUG.md H2, epic-head follow-up 2026-12-23
+  // Catches: the post-restore seed appending replies already present in fully restored history
+  it('does not duplicate a fully restored transcript when delayed restore settles', async () => {
+    let finishRestore!: () => void;
+    const restoreReady = new Promise<void>(resolve => { finishRestore = resolve; });
+    const controller = new ChatController();
+    const ci = fakeChatInterface([
+      backendReply('old-reply', 'Started.', 100),
+      backendReply('wake-reply-1', 'First.', 200),
+      backendReply('wake-reply-2', 'Second.', 300),
+    ]);
+    const adapter = new PersonaAdapter(controller, { awaitRestoreReady: () => restoreReady }, ci as any);
+
+    controller.prependOlder([
+      { id: asMessageId('old-reply'), kind: 'sulla', text: 'Started.', createdAt: 100 },
+      { id: asMessageId('wake-reply-1'), kind: 'sulla', text: 'First.', createdAt: 200 },
+      { id: asMessageId('wake-reply-2'), kind: 'sulla', text: 'Second.', createdAt: 300 },
+    ]);
+    finishRestore();
+    await restoreReady;
+    await Promise.resolve();
+
+    expect(controller.messages.value.map(message => message.id)).toEqual([
+      'old-reply', 'wake-reply-1', 'wake-reply-2',
+    ]);
+    adapter.dispose();
+  });
+
+  // Story: closing Standard view during restore cannot mutate its disposed transcript
+  // Asked: 2026-12-22 · Source: heartbeat-replies-standard/BUG.md H1, epic-head follow-up 2026-12-23
+  // Catches: the restore-ready continuation syncing wake replies after PersonaAdapter disposal
+  it('does nothing when disposed before delayed restore settles', async () => {
+    let finishRestore!: () => void;
+    const restoreReady = new Promise<void>(resolve => { finishRestore = resolve; });
+    const controller = new ChatController();
+    const ci = fakeChatInterface([backendReply('wake-reply', 'Late update.', 100)]);
+    const adapter = new PersonaAdapter(controller, { awaitRestoreReady: () => restoreReady }, ci as any);
+
+    adapter.dispose();
+    finishRestore();
+    await restoreReady;
+    await Promise.resolve();
+
+    expect(controller.messages.value).toEqual([]);
+  });
+
   // Story: Jonathon sees each pre-existing reply exactly once when older history finishes loading
   // Asked: 2026-12-22 · Source: heartbeat-replies-standard/BUG.md extra no-duplicates story
   // Catches: an empty controller appending persona rows and then duplicating them when history prepend loads the same ids
