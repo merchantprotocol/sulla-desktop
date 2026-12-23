@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 
-const f = vi.hoisted(() => ({ resolve: vi.fn(async(_target: string, choice: any) => ({
-  candidates: [{ provider: choice.provider ?? 'claude-code', model: choice.model ?? 'claude-opus-5-5' }],
-  service: { getModel: () => choice.model ?? 'claude-opus-5-5', getProviderName: () => choice.provider ?? 'claude-code' },
-})) }));
+const f = vi.hoisted(() => ({
+  antigravityAvailable: true,
+  resolve: vi.fn(async(_target: string, choice: any) => {
+    if (choice.provider === 'antigravity' && !f.antigravityAvailable) {
+      throw new Error('Provider antigravity is not connected for the selected account');
+    }
+    return {
+      candidates: [{ provider: choice.provider ?? 'claude-code', model: choice.model ?? 'claude-opus-5-5' }],
+      service: { getModel: () => choice.model ?? 'claude-opus-5-5', getProviderName: () => choice.provider ?? 'claude-code' },
+    };
+  }),
+}));
 
 vi.mock('../../../languagemodels', () => ({
   modelRouteService: { resolve: f.resolve },
@@ -129,5 +137,34 @@ describe('launch model precedence', () => {
 
     expect(permissionOutcomes('heartbeat')).toEqual(['allow-21', 'allow-22']);
     expect(permissionOutcomes('heartbeat')).toEqual(permissionOutcomes('chat'));
+  });
+
+  // Story: An unavailable provider on the assigned Heartbeat agent falls back explicitly instead of silently changing models.
+  // Asked: 2026-12-23 · Source: Jonathon's binding A2-AG follow-up
+  // Catches: a disconnected Antigravity pin throwing the wake away or substituting another model without provenance.
+  it('records an explicit Heartbeat fallback when the assigned Antigravity provider is unavailable', async() => {
+    const state: any = {
+      metadata: {
+        threadId: 'heartbeat-provider-down', wsChannel: 'heartbeat', isHeartbeat: true,
+        agentId: 'jonathon-heartbeat',
+        heartbeatRun: {
+          assignedAgentId: 'jonathon-heartbeat', ranAsAgentId: 'jonathon-heartbeat', fellBack: false,
+          modelChoice: { mode: 'pin', provider: 'antigravity', model: 'gemini-4-neon' },
+        },
+      },
+      messages: [{ role: 'user', content: 'wake' }],
+    };
+    f.antigravityAvailable = false;
+    try {
+      await new TurnProviderResolver().resolve(state);
+    } finally {
+      f.antigravityAvailable = true;
+    }
+
+    expect(state.metadata.heartbeatRun).toMatchObject({
+      assignedAgentId: 'jonathon-heartbeat', ranAsAgentId: 'heartbeat', fellBack: true,
+      fallbackReason: 'assigned_model_unavailable',
+    });
+    expect(state.metadata.heartbeatRun.modelChoice).not.toMatchObject({ provider: expect.any(String), model: expect.any(String) });
   });
 });
