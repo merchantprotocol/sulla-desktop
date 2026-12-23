@@ -67,7 +67,7 @@ export class ClaudeLimitNormalizer extends BaseLimitNormalizer {
     if (!type.includes('rate_limit') && !payload) return null;
     const source = payload ?? event;
     const capturedAt = this.now().toISOString();
-    const windows = this.collect(source, [
+    const windowKeys: Array<[string, string]> = [
       ['five_hour', '5-hour'],
       ['fiveHour', '5-hour'],
       ['primary', '5-hour'],
@@ -76,7 +76,13 @@ export class ClaudeLimitNormalizer extends BaseLimitNormalizer {
       ['seven_day_opus', 'Weekly · Opus'],
       ['seven_day_sonnet', 'Weekly · Sonnet'],
       ['secondary', 'Weekly'],
-    ], capturedAt);
+    ];
+    // Claude Code 2.1.x puts per-window usage under rate_limit_info.unifiedWindows
+    // ({ seven_day: { status, resetsAt, utilization } }); the top level only names the window.
+    const unified = [source.unifiedWindows, source.unified_windows].find((value) => this.codec.object(value)) as
+      Record<string, unknown> | undefined;
+    const windows = unified ? this.collect(unified, windowKeys, capturedAt) : [];
+    if (!windows.length) windows.push(...this.collect(source, windowKeys, capturedAt));
     if (!windows.length) {
       const rawId = source.rateLimitType ?? source.rate_limit_type ?? source.window ?? source.id ?? 'current';
       const id = this.stableId(String(rawId));
