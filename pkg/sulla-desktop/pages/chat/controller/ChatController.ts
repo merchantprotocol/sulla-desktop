@@ -421,8 +421,14 @@ export class ChatController {
   send(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): void {
     // Voice, queue, and other non-composer entry points must not reach the local graph.
     if (this.remoteDraftSelected || this.thread.value.remote) return;
-    if (isRunning(this.runState.value)) {
+    const running = isRunning(this.runState.value);
+    const hasEarlierQueuedSend = this.queue.value.some(message =>
+      message.deliveryStatus === 'pending'
+        || message.deliveryStatus === 'delivering'
+        || message.deliveryStatus === 'accepted_unconfirmed');
+    if (running || hasEarlierQueuedSend) {
       this.queueMessage(text, attachments, { ...opts, route: 'new_turn' });
+      if (!running) this.drainQueueIfIdle();
       return;
     }
     const trimmed = text.trim();
@@ -705,6 +711,10 @@ export class ChatController {
   drainQueueIfIdle(): void {
     if (this.resumeSnapshotPending) return;
     if (isRunning(this.runState.value)) return;
+    // An earlier send already left the queue and is awaiting its durable
+    // receipt or turn-end proof. Keep later composer sends behind it.
+    if (this.queue.value.some(message =>
+      message.deliveryStatus === 'delivering' || message.deliveryStatus === 'accepted_unconfirmed')) return;
     // Never drain while a tool_question / tool_approval card is still
     // waiting on the user. The backend is parked on ApprovalService and
     // the card is the only surface that can unblock it — kicking off a
