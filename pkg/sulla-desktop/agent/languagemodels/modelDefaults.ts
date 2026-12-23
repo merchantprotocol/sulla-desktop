@@ -14,7 +14,7 @@ import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { resolveRoutableAgent, SULLA_ROUTE_AGENT_ID, DEFAULT_ROUTE_GRAPH_AGENT_ID, type RoutableAgent } from '../services/ChatAgentRouting';
 import { isKnownProvider } from './modelRouter';
 import { isAgentModelChoice } from './threadModelChoice';
-import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
+import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type HeartbeatDefaultChoice, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaultValue, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
 import type { AgentModelChoice } from './modelRoutingTypes';
 
 export const MODEL_DEFAULTS_SETTING = 'modelDefaults';
@@ -36,6 +36,12 @@ export function isModelDefaultChoice(value: unknown): value is ModelDefaultChoic
   return v?.kind === 'model' && isAgentModelChoice(v.choice);
 }
 
+/** Shape check for the Heartbeat's agent plus independent default model. */
+export function isHeartbeatDefaultChoice(value: unknown): value is HeartbeatDefaultChoice {
+  const v = value as Record<string, unknown> | null | undefined;
+  return typeof v?.agentId === 'string' && !!v.agentId.trim() && isAgentModelChoice(v.modelChoice);
+}
+
 /**
  * The heartbeat default implied by the old Heartbeat model settings, or null when they were left on
  * "default" (use the main model). Tier names become a class; an exact model id becomes a pin; a provider
@@ -54,7 +60,7 @@ export function legacyHeartbeatDefault(provider: unknown, model: unknown): Model
 export async function shippedModelDefaults(): Promise<ModelDefaults> {
   return {
     chat:      { kind: 'agent', agentId: SULLA_ROUTE_AGENT_ID },
-    heartbeat: { kind: 'agent', agentId: HEARTBEAT_AGENT_ID },
+    heartbeat: { agentId: HEARTBEAT_AGENT_ID, modelChoice: { mode: 'list' } },
   };
 }
 
@@ -65,6 +71,9 @@ interface HeartbeatMigrationSettings {
 
 /** One-time upgrade from the former shipped Sulla heartbeat default. */
 export class ModelDefaultsHeartbeatMigration {
+  /** Keep the legacy Sulla assignment intact until the shipped Heartbeat definition is seeded. */
+  deferredLegacySullaMigration = false;
+
   constructor(
     private readonly settings: HeartbeatMigrationSettings = SullaSettingsModel,
     private readonly heartbeatIsSeeded: () => Promise<boolean> = async() => Boolean((await agentDefinitionService.findBySlug(HEARTBEAT_AGENT_ID).catch(() => null))?.is_builtin),
@@ -73,11 +82,27 @@ export class ModelDefaultsHeartbeatMigration {
   async migrate(saved: Partial<ModelDefaults> | null, readOnly = false): Promise<Partial<ModelDefaults> | null> {
     if (await this.settings.get(HEARTBEAT_DEFAULT_MIGRATION_SETTING, false)) return null;
 
-    const oldShippedDefault = saved?.heartbeat?.kind === 'agent' && saved.heartbeat.agentId === SULLA_ROUTE_AGENT_ID;
+    const previousHeartbeat = (saved as any)?.heartbeat as unknown;
+    const oldShippedDefault = isModelDefaultChoice(previousHeartbeat)
+      && previousHeartbeat.kind === 'agent'
+      && previousHeartbeat.agentId === SULLA_ROUTE_AGENT_ID;
     if (oldShippedDefault) {
       // Do not stamp the marker until the builtin seeder has installed an enabled row.
-      if (!await this.heartbeatIsSeeded()) return null;
-      const migrated = { ...saved, heartbeat: { kind: 'agent' as const, agentId: HEARTBEAT_AGENT_ID } };
+      if (!await this.heartbeatIsSeeded()) {
+        this.deferredLegacySullaMigration = true;
+        return null;
+      }
+      const legacy = legacyHeartbeatDefault(
+        await this.settings.get('heartbeatProvider', 'default'),
+        await this.settings.get('heartbeatModelId', ''),
+      );
+      const migrated = {
+        ...saved,
+        heartbeat: {
+          agentId: HEARTBEAT_AGENT_ID,
+          modelChoice: legacy?.kind === 'model' ? legacy.choice : { mode: 'list' as const },
+        },
+      };
       if (!readOnly) {
         await this.settings.set(MODEL_DEFAULTS_SETTING, migrated, 'json');
         await this.settings.set(HEARTBEAT_DEFAULT_MIGRATION_SETTING, true, 'boolean');
@@ -88,28 +113,60 @@ export class ModelDefaultsHeartbeatMigration {
     if (!readOnly) await this.settings.set(HEARTBEAT_DEFAULT_MIGRATION_SETTING, true, 'boolean');
     return null;
   }
+
+  normalize(value: unknown, modelChoice: AgentModelChoice, logConversion: boolean): HeartbeatDefaultChoice | null {
+    if (isHeartbeatDefaultChoice(value)) return { agentId: value.agentId.trim(), modelChoice: value.modelChoice };
+    if (!isModelDefaultChoice(value)) return null;
+    if (value.kind === 'model') {
+      if (logConversion) console.info('[modelDefaults] Converted the legacy Heartbeat model default to the shipped heartbeat agent and kept its model choice.');
+      return { agentId: HEARTBEAT_AGENT_ID, modelChoice: value.choice };
+    }
+    return { agentId: value.agentId.trim(), modelChoice };
+  }
 }
 
 export async function getModelDefaults(readOnly = false): Promise<ModelDefaults> {
   let saved = await SullaSettingsModel.get(MODEL_DEFAULTS_SETTING, null) as Partial<ModelDefaults> | null;
-  saved = await new ModelDefaultsHeartbeatMigration().migrate(saved, readOnly) ?? saved;
-  if (saved && isModelDefaultChoice(saved.chat) && isModelDefaultChoice(saved.heartbeat)) return { chat: saved.chat, heartbeat: saved.heartbeat };
+  const heartbeatMigration = new ModelDefaultsHeartbeatMigration();
+  saved = await heartbeatMigration.migrate(saved, readOnly) ?? saved;
 
-  // First read (or a damaged value): start from the shipped defaults, keep any valid saved row, and carry
-  // over the old heartbeat model settings.
-  const next = await shippedModelDefaults();
   const legacy = legacyHeartbeatDefault(
     await SullaSettingsModel.get('heartbeatProvider', 'default'),
     await SullaSettingsModel.get('heartbeatModelId', ''),
   );
-  if (legacy) next.heartbeat = legacy;
-  for (const key of MODEL_DEFAULT_KEYS) if (isModelDefaultChoice(saved?.[key])) next[key] = saved![key]!;
-  if (!readOnly) await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, next, 'json');
+  const legacyModelChoice = legacy?.kind === 'model' ? legacy.choice : { mode: 'list' as const };
+  const heartbeat = heartbeatMigration.normalize(saved?.heartbeat, legacyModelChoice, !readOnly);
+  if (saved && isModelDefaultChoice(saved.chat) && heartbeat) {
+    if (!readOnly && !heartbeatMigration.deferredLegacySullaMigration && !isHeartbeatDefaultChoice(saved.heartbeat)) {
+      await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, { chat: saved.chat, heartbeat }, 'json');
+    }
+    return { chat: saved.chat, heartbeat };
+  }
+
+  // First read (or a damaged value): start from the shipped defaults, keep any valid saved row, and carry
+  // over the old heartbeat model settings.
+  const next = await shippedModelDefaults();
+  next.heartbeat.modelChoice = legacyModelChoice;
+  if (isModelDefaultChoice(saved?.chat)) next.chat = saved.chat;
+  if (heartbeat) next.heartbeat = heartbeat;
+  if (!readOnly && !heartbeatMigration.deferredLegacySullaMigration) await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, next, 'json');
   return next;
 }
 
 /** Full validation for a value the human picked: the agent must exist and be enabled; a pin needs a known provider. */
-export async function validateModelDefault(value: unknown, key?: ModelDefaultKey): Promise<ModelDefaultChoice> {
+export async function validateModelDefault(value: unknown, key?: ModelDefaultKey): Promise<ModelDefaultValue> {
+  if (key === 'heartbeat') {
+    if (!isHeartbeatDefaultChoice(value)) throw new Error('Invalid Heartbeat default');
+    const agentId = value.agentId.trim();
+    if (!await resolveRoutableAgent(agentId)) throw new Error('Default agent must exist and be enabled');
+    const choice = value.modelChoice;
+    if (choice.mode === 'pin') {
+      if (!isKnownProvider(choice.provider)) throw new Error(`Unknown model provider: ${ choice.provider }`);
+      if (choice.provider === 'antigravity') throw new Error('Google Antigravity cannot be pinned as the Heartbeat default model.');
+      return { agentId, modelChoice: { mode: 'pin', provider: choice.provider, model: choice.model.trim(), ...(choice.effort ? { effort: choice.effort } : {}) } };
+    }
+    return { agentId, modelChoice: choice.mode === 'class' ? { mode: 'class', class: choice.class } : { mode: 'list' } };
+  }
   if (!isModelDefaultChoice(value)) throw new Error('Invalid model default');
   if (value.kind === 'agent') {
     const agentId = value.agentId.trim();
@@ -119,7 +176,6 @@ export async function validateModelDefault(value: unknown, key?: ModelDefaultKey
   const choice = value.choice;
   if (choice.mode === 'pin') {
     if (!isKnownProvider(choice.provider)) throw new Error(`Unknown model provider: ${ choice.provider }`);
-    if (key === 'heartbeat' && choice.provider === 'antigravity') throw new Error('Google Antigravity cannot be pinned for Heartbeat.');
     return { kind: 'model', choice: { mode: 'pin', provider: choice.provider, model: choice.model.trim() } };
   }
   return { kind: 'model', choice: choice.mode === 'class' ? { mode: 'class', class: choice.class } : { mode: 'list' } };
@@ -128,7 +184,17 @@ export async function validateModelDefault(value: unknown, key?: ModelDefaultKey
 export async function setModelDefaults(patch: Partial<ModelDefaults>): Promise<ModelDefaults> {
   const current = await getModelDefaults();
   const next: ModelDefaults = { ...current };
-  for (const key of MODEL_DEFAULT_KEYS) if (patch?.[key] !== undefined) next[key] = await validateModelDefault(patch[key], key);
+  for (const key of MODEL_DEFAULT_KEYS) {
+    if (patch?.[key] === undefined) continue;
+    const value = await validateModelDefault(patch[key], key);
+    if (key === 'heartbeat') {
+      if (!isHeartbeatDefaultChoice(value)) throw new Error('Invalid Heartbeat default');
+      next.heartbeat = value;
+    } else {
+      if (!isModelDefaultChoice(value)) throw new Error('Invalid chat default');
+      next.chat = value;
+    }
+  }
   await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, next, 'json');
   return next;
 }
@@ -151,8 +217,10 @@ export async function enabledDefaultAgents(): Promise<DefaultAgentOption[]> {
       name:        a.name || a.slug,
       whenToCall:  firstClause(a.when_to_call || a.description || ''),
       modelChoice: a.model_choice ?? (a.provider && a.model ? { mode: 'pin' as const, provider: a.provider, model: a.model } : { mode: 'list' as const }),
+      hasModelChoice: isAgentModelChoice(a.model_choice)
+        || Boolean(a.provider && a.model && !['primary', 'secondary', 'subconscious'].includes(a.model.toLowerCase())),
     }));
-  return [{ slug: SULLA_ROUTE_AGENT_ID, name: 'Sulla', whenToCall: SULLA_WHEN_TO_CALL, modelChoice: { mode: 'list' } }, ...rest];
+  return [{ slug: SULLA_ROUTE_AGENT_ID, name: 'Sulla', whenToCall: SULLA_WHEN_TO_CALL, modelChoice: { mode: 'list' }, hasModelChoice: false }, ...rest];
 }
 
 export async function modelDefaultsState(): Promise<ModelDefaultsState> {

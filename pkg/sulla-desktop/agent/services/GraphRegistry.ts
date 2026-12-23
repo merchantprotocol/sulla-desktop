@@ -21,12 +21,13 @@ import { DelegatedTaskIdentityRestorer } from './DelegatedTaskIdentityRestorer';
 import '../tools/manifests';
 import { DomainWriterIdentity } from '../../shared/DomainWriterIdentity';
 import { DomainMemoryToolCatalog } from '../tools/domainmemory/DomainMemoryToolCatalog';
-import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
 import { toolRegistry } from '../tools/registry';
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from '../routines/core/defaultCoreAgent';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { HeartbeatAgentResolver } from './HeartbeatAgentResolver';
+import { HeartbeatToolResolver } from './HeartbeatToolResolver';
 import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
+import { turnProviderResolver } from '../nodes/TurnProviderResolver';
 
 // Back-compat re-export
 export type { AgentGraphState as OverlordThreadState } from '../nodes/Graph';
@@ -55,9 +56,6 @@ const KNOWLEDGE_ASSOCIATION_ROLE_PROMPTS: Record<KnowledgeAssociationRole, strin
   knowledge_reader: `Recall Knowledge Base nodes and relevant project or Memory/ files in Sulla Files. Read-only; never mutate files or knowledge.`,
   knowledge_writer: `Recall Knowledge Base context and update associated agent working notes in Memory/ (and human-facing deliverables in Projects/ when requested). Never mutate Knowledge Base content.`,
 };
-
-/** Heartbeat gets the same full tool set as every other agent. */
-const HEARTBEAT_TOOLS: string[] = [...FULL_AGENT_TOOL_NAMES];
 
 const SUBCONSCIOUS_ENVIRONMENT_ANCHOR = `## Sulla Desktop environment
 
@@ -698,16 +696,17 @@ export function nextMessageId(): string {
 }
 
 async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<AgentGraphState> {
-  // Heartbeat has its own fallback policy. Chat keeps using resolveDefaultChoice.
   const { getModelDefaults, HEARTBEAT_AGENT_ID } = await import('../languagemodels/modelDefaults');
   const { resolveRoutableAgent, isSullaRoute } = await import('./ChatAgentRouting');
-  const heartbeatResolution = await new HeartbeatAgentResolver({
-    getHeartbeatChoice: async() => (await getModelDefaults()).heartbeat,
+  const heartbeatAgentResolver = new HeartbeatAgentResolver({
     resolveAgent: resolveRoutableAgent,
     findAgent: agentId => agentDefinitionService.findBySlug(agentId),
     loadAgentConfig,
     isCoreAgent: isSullaRoute,
-  }).resolve(wsChannel, HEARTBEAT_AGENT_ID);
+  });
+  const heartbeatDefault = (await getModelDefaults()).heartbeat;
+  let heartbeatResolution = await heartbeatAgentResolver.resolve(HEARTBEAT_AGENT_ID, heartbeatDefault);
+  const heartbeatToolResolver = new HeartbeatToolResolver(toolRegistry);
 
   // Informational only: BaseNode resolves the real model through the model router.
   const llmModel: string = await getCurrentModel();
@@ -716,14 +715,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   const now = Date.now();
   const threadId = `heartbeat_${ now }`;
 
-  // Pre-resolve the heartbeat's native tool schemas. Setting both `llmTools`
-  // (top-level, read by normalizedChat) and `allowedToolNames` (metadata,
-  // forwarded by AgentNode) routes the heartbeat through BaseNode's strict
-  // tool path — it gets exactly HEARTBEAT_TOOLS and never the injected
-  // interactive tools that can only deadlock on the unwatched channel.
-  const llmTools = await Promise.all(
-    HEARTBEAT_TOOLS.map(name => toolRegistry.convertToolToLLM(name)),
-  );
+  const heartbeatTools = await heartbeatToolResolver.resolve(heartbeatResolution.agentConfig);
 
   const state: AgentGraphState = {
     messages: [{
@@ -749,7 +741,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       iterations:           0,
       revisionCount:        0,
       maxIterationsReached: false,
-      ...(heartbeatResolution.modelChoice ? { modelChoice: heartbeatResolution.modelChoice } : {}),
+      ...(heartbeatResolution.metadataModelChoice ? { modelChoice: heartbeatResolution.metadataModelChoice } : {}),
       heartbeatRun:         heartbeatResolution.heartbeatRun,
       memory:               {
         knowledgeBaseContext: '',
@@ -779,8 +771,39 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   // llmTools rides on the top-level state (read by normalizedChat as
   // `(state as any).llmTools`); allowedToolNames lives on metadata (forwarded
   // by AgentNode). Both are `as any` fields, matching buildSubconsciousState.
-  (state as any).llmTools = llmTools;
-  (state.metadata as any).allowedToolNames = HEARTBEAT_TOOLS;
+  (state as any).llmTools = heartbeatTools.llmTools;
+  (state.metadata as any).allowedToolNames = heartbeatTools.allowedToolNames;
+
+  // Preflight the same TurnProviderResolver used by chat. A successful result
+  // is memoized for the real turn; only an unavailable custom-agent model pin
+  // falls back, and the state is updated before HeartbeatNode runs.
+  try {
+    await turnProviderResolver.resolve(state);
+  } catch (error) {
+    const assignedModelUnavailable = heartbeatResolution.modelChoiceSource === 'agent'
+      && !heartbeatResolution.heartbeatRun.fellBack
+      && heartbeatAgentResolver.isProviderUnavailable(heartbeatResolution.modelChoice, error);
+    if (assignedModelUnavailable) {
+      heartbeatResolution = await heartbeatAgentResolver.fallbackForUnavailableModel(heartbeatResolution, HEARTBEAT_AGENT_ID, error);
+      state.metadata.agentId = heartbeatResolution.agentId;
+      state.metadata.agent = heartbeatResolution.agentConfig;
+      (state.metadata as any).modelChoice = heartbeatResolution.metadataModelChoice;
+      (state.metadata as any).heartbeatRun = heartbeatResolution.heartbeatRun;
+      const fallbackTools = await heartbeatToolResolver.resolve(heartbeatResolution.agentConfig);
+      (state as any).llmTools = fallbackTools.llmTools;
+      (state.metadata as any).allowedToolNames = fallbackTools.allowedToolNames;
+
+      try {
+        await turnProviderResolver.resolve(state);
+      } catch (fallbackError) {
+        const reason = heartbeatAgentResolver.modelUnavailableReason(heartbeatResolution, fallbackError);
+        heartbeatResolution.heartbeatRun.fallbackReason = [heartbeatResolution.heartbeatRun.fallbackReason, reason].filter(Boolean).join('; ');
+      }
+    } else {
+      const reason = heartbeatAgentResolver.modelUnavailableReason(heartbeatResolution, error);
+      heartbeatResolution.heartbeatRun.fallbackReason = [heartbeatResolution.heartbeatRun.fallbackReason, reason].filter(Boolean).join('; ');
+    }
+  }
 
   return state;
 }
@@ -905,6 +928,7 @@ async function loadAgentConfig(agentId: string): Promise<AgentGraphState['metada
       excludeSoul:  parsed.excludeSoul === true,
       model:        definition.model_slot || definition.model || undefined,
       provider:     definition.provider || undefined,
+      modelChoice:  definition.model_choice || undefined,
       runLocation:  definition.run_location,
     };
   } catch (err) {

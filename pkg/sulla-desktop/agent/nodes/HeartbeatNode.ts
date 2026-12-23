@@ -240,8 +240,11 @@ export class HeartbeatNode extends BaseNode {
       };
 
       const reply = await this.normalizedChat(state, systemPrompt, {
-        temperature:   0.2,
-        nodeRunPolicy: policy,
+        temperature:      0.2,
+        nodeRunPolicy:    policy,
+        // buildHeartbeatState resolves this from the selected agent's own tool
+        // allowlist (or the chat slim default), minus unwatched interactive tools.
+        allowedToolNames: (state.metadata as any).allowedToolNames,
       });
 
       if (!reply) return null;
