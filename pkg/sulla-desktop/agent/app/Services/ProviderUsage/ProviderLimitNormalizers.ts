@@ -172,7 +172,13 @@ export class CodexLimitNormalizer extends BaseLimitNormalizer {
       // Keep persisted Codex IDs stable across app-server and rollout sources,
       // while letting duration—not primary/secondary position—identify the window.
       const durationIdentity = windowMinutes === 300 ? 'primary' : windowMinutes === 10_080 ? 'secondary' : '';
-      const id = durationIdentity || this.stableId(key);
+      let id = durationIdentity || this.stableId(key);
+      if (!durationIdentity && seen.has(id)) {
+        // A duration-less secondary can follow a primary window whose explicit
+        // 10,080-minute duration already claimed the secondary identity.
+        id = ['primary', 'secondary'].find(candidate => !seen.has(candidate)) ?? '';
+      }
+      if (!id) continue;
       if (seen.has(id)) continue;
       const label = windowMinutes === 300 ? '5-hour' : windowMinutes === 10_080 ? 'Weekly' : fallbackLabel;
       const window = this.codec.window(value, id, label, capturedAt, 'live');

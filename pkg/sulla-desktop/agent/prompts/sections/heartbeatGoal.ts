@@ -28,8 +28,11 @@ Your Human has not written a north-star goal for this install yet. Derive the ri
  * star, so seeding refreshes it to the current default.
  */
 export const HEARTBEAT_GOAL_RETIRED_DEFAULT_SHA256: readonly string[] = [
+  // Observed in Jonathon's shipped heartbeat_goal install row; its source text is not traceable in repository history.
   'cec32d88d5d477eb06acc9e199632afbebc3d6dc98d2b412bd8e1d5c84c08a9d',
+  // The original shipped default from b59ca5c03 (also verified in main at 20dea26c4).
   'd5321153a81c128a57f96aeebe345a340cc1662832f3eb4b14002eac15ce47df',
+  // Epic B S1 commit 47417e48 was never shipped to main, so its default is intentionally not retired here.
 ];
 
 export function buildHeartbeatGoalSection(ctx: PromptBuildContext): PromptSection | null {
