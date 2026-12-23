@@ -96,6 +96,12 @@ export class GoalsWriterInbox {
     return released;
   }
 
+  async park(batchId: string, reason: string): Promise<boolean> {
+    const parked = await this.repository.park(batchId);
+    this.log('park', { batchId, parked, reason });
+    return parked;
+  }
+
   async armNextEligible(): Promise<void> {
     const delay = await this.repository.nextEligibleInMs(this.options.settleMs);
     if (delay !== null) this.wakeAfter(delay);

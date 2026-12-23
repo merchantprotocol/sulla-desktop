@@ -4,6 +4,16 @@
 
 import type { ValidatedGoalsExtractionItem } from './GoalsExtraction';
 
+export interface GoalsWriterGoalReference {
+  readonly id: string;
+  readonly text: string;
+}
+
+export interface GoalsWriterGoalContext {
+  readonly humanGoals: readonly GoalsWriterGoalReference[];
+  readonly heartbeatGoals: readonly GoalsWriterGoalReference[];
+}
+
 export interface GoalsExtractionApplyContext {
   readonly writerThreadId: string;
   readonly conversationId: string;
@@ -17,27 +27,10 @@ export interface GoalsExtractionApplyResult {
   readonly rejected: readonly { readonly itemIndex: number; readonly reason: string }[];
 }
 
-/** S2b implements this boundary with GoalsPolicy; S2a never imports the record/policy package. */
+/** Keeps the background writer independent from the record implementation. */
 export interface GoalsExtractionApplier {
-  /** False for the placeholder applier, which must not start the background lane. */
+  /** False when the production policy path is unavailable. */
   readonly active: boolean;
+  activeGoals(context: GoalsExtractionApplyContext): Promise<GoalsWriterGoalContext>;
   apply(items: readonly ValidatedGoalsExtractionItem[], context: GoalsExtractionApplyContext): Promise<GoalsExtractionApplyResult>;
-}
-
-/** Safe placeholder until S2b wires the real policy. It deliberately refuses success. */
-export class NoopGoalsExtractionApplier implements GoalsExtractionApplier {
-  readonly active = false;
-
-  constructor(private readonly logger: Pick<Console, 'info'> = console) {}
-
-  async apply(items: readonly ValidatedGoalsExtractionItem[], context: GoalsExtractionApplyContext): Promise<GoalsExtractionApplyResult> {
-    this.logger.info(`[GoalsWriter] ${ JSON.stringify({
-      event: 'noop_applier_refused',
-      conversationId: context.conversationId,
-      itemCount: items.length,
-      fromSeq: context.fromSeq,
-      toSeq: context.toSeq,
-    }) }`);
-    return { ok: false, appliedIds: [], rejected: [{ itemIndex: -1, reason: 'applier_not_wired' }] };
-  }
 }

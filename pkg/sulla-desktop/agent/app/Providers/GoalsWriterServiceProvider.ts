@@ -3,39 +3,66 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { postgresClient } from '../../database/PostgresClient';
+import { GoalsPolicy } from '../../goals/GoalsPolicy';
 import { GoalsExtractionValidator } from '../../memory/goalsWriter/GoalsExtraction';
 import type { GoalsExtractionApplier } from '../../memory/goalsWriter/GoalsExtractionApplier';
-import { NoopGoalsExtractionApplier } from '../../memory/goalsWriter/GoalsExtractionApplier';
 import { GoalsMaterialRepository } from '../../memory/goalsWriter/GoalsMaterialRepository';
+import { GoalsSeedPlanner } from '../../memory/goalsWriter/GoalsSeedPlanner';
+import { GoalsSeedRunner } from '../../memory/goalsWriter/GoalsSeedRunner';
 import { GoalsWriter } from '../../memory/goalsWriter/GoalsWriter';
 import { GoalsWriterBookmarkRepository } from '../../memory/goalsWriter/GoalsWriterBookmarkRepository';
 import { GoalsWriterInbox } from '../../memory/goalsWriter/GoalsWriterInbox';
 import { GoalsWriterInboxRepository } from '../../memory/goalsWriter/GoalsWriterInboxRepository';
 import { GoalsWriterPrompt } from '../../memory/goalsWriter/GoalsWriterPrompt';
+import { PolicyGoalsExtractionApplier } from '../../memory/goalsWriter/PolicyGoalsExtractionApplier';
 
 export interface GoalsWriterServiceProviderDependencies {
   readonly applier?: GoalsExtractionApplier;
+  readonly policy?: GoalsPolicy;
+  readonly seedRunner?: GoalsSeedRunner;
   readonly logger?: Pick<Console, 'info' | 'warn'>;
 }
 
-/** Owns the independent goals inbox and writer lifecycle; S2b replaces the guarded noop applier. */
+/** Owns the independent goals inbox, one-time policy seed, and writer lifecycle. */
 export class GoalsWriterServiceProvider {
+  private readonly policy: GoalsPolicy;
   private readonly applier: GoalsExtractionApplier;
   private readonly logger: Pick<Console, 'info' | 'warn'>;
+  private readonly configuredSeedRunner?: GoalsSeedRunner;
+  private readonly useDefaultSeedRunner: boolean;
+  private material: GoalsMaterialRepository | null = null;
+  private defaultSeedRunner: GoalsSeedRunner | null = null;
   private goalsInbox: GoalsWriterInbox | null = null;
   private writer: GoalsWriter | null = null;
   private started = false;
 
   constructor(dependencies: GoalsWriterServiceProviderDependencies = {}) {
-    this.applier = dependencies.applier ?? new NoopGoalsExtractionApplier();
     this.logger = dependencies.logger ?? console;
+    this.policy = dependencies.policy ?? new GoalsPolicy();
+    this.applier = dependencies.applier ?? new PolicyGoalsExtractionApplier(this.policy, this.logger);
+    this.configuredSeedRunner = dependencies.seedRunner;
+    this.useDefaultSeedRunner = dependencies.applier === undefined;
   }
 
   async startWriter(): Promise<void> {
-    if (!this.applier.active) return;
+    if (!this.applier.active || this.started) return;
     this.started = true;
-    await this.inbox().start();
-    this.writerInstance().start();
+    const seedRunner = this.configuredSeedRunner ?? (this.useDefaultSeedRunner ? this.defaultSeed() : null);
+    if (seedRunner) {
+      try {
+        await seedRunner.seedIfNeeded();
+      } catch (error) {
+        this.logger.warn(`[GoalsWriter] ${ JSON.stringify({ event: 'seed_failed', reason: this.failureCode(error) }) }`);
+      }
+    }
+    if (!this.started) return;
+    try {
+      await this.inbox().start();
+      this.writerInstance().start();
+    } catch (error) {
+      this.started = false;
+      throw error;
+    }
   }
 
   async notifyFinishedThread(threadId: string): Promise<void> {
@@ -62,7 +89,7 @@ export class GoalsWriterServiceProvider {
   private writerInstance(): GoalsWriter {
     this.writer ??= new GoalsWriter(
       this.inbox(),
-      new GoalsMaterialRepository(postgresClient),
+      this.materialRepository(),
       new GoalsWriterBookmarkRepository(postgresClient),
       this.applier,
       new GoalsWriterPrompt(),
@@ -71,6 +98,25 @@ export class GoalsWriterServiceProvider {
       this.logger,
     );
     return this.writer;
+  }
+
+  private materialRepository(): GoalsMaterialRepository {
+    this.material ??= new GoalsMaterialRepository(postgresClient);
+    return this.material;
+  }
+
+  private defaultSeed(): GoalsSeedRunner {
+    this.defaultSeedRunner ??= new GoalsSeedRunner(
+      this.policy,
+      new GoalsSeedPlanner(this.materialRepository()),
+      this.writerInstance(),
+      this.logger,
+    );
+    return this.defaultSeedRunner;
+  }
+
+  private failureCode(error: unknown): string {
+    return error instanceof Error ? error.name : 'seed_failed';
   }
 }
 

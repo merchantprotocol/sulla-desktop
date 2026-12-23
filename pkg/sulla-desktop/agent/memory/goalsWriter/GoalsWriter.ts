@@ -6,9 +6,12 @@ import type { GoalsWriterInbox } from './GoalsWriterInbox';
 import type { GoalsMaterialMessage, GoalsMaterialRepository } from './GoalsMaterialRepository';
 import type { GoalsWriterBookmarkRepository } from './GoalsWriterBookmarkRepository';
 import type {
+  GoalsExtractionApplyContext,
   GoalsExtractionApplyResult,
   GoalsExtractionApplier,
 } from './GoalsExtractionApplier';
+import type { GoalsExtractionEvidenceMessage } from './GoalsExtraction';
+import { GoalsRecordUnavailableError } from '../../goals/GoalsRecordRepository';
 import {
   GoalsExtractionValidationError,
   GoalsExtractionValidator,
@@ -36,6 +39,7 @@ export class GoalsWriter {
   static readonly MAX_MESSAGES_PER_BATCH = 100;
   static readonly FIRST_RETRY_MS = 30_000;
   static readonly MAX_RETRY_MS = 10 * 60_000;
+  static readonly MAX_ATTEMPTS_PER_BATCH = 5;
 
   private stopped = true;
   private running: Promise<void> | null = null;
@@ -98,25 +102,14 @@ export class GoalsWriter {
     const messages = await this.material.messagesAfter(conversationId, fromSeq, GoalsWriter.MAX_MESSAGES_PER_BATCH);
     if (messages.length === 0) return null;
     const toSeq = messages[messages.length - 1].seq;
-    let rawExtraction: unknown;
-    const responseHandler = (response: string): void => { rawExtraction = response };
     const writerThreadId = `goals-writer:${ conversationId }`;
-
-    await this.graph.run({
-      threadId: writerThreadId,
-      systemPrompt: this.prompt.systemPrompt(),
-      userMessage: this.prompt.userMessage(messages),
-      responseHandler,
-    }, signal);
-
-    const extraction = this.validator.validate(rawExtraction, messages);
-    const application = await this.applier.apply(extraction.items, {
+    const context: GoalsExtractionApplyContext = {
       writerThreadId,
       conversationId,
       fromSeq,
       toSeq,
-    });
-    if (!application.ok) throw new GoalsWriterRunError('applier_refused');
+    };
+    const { extraction, application } = await this.extractAndApply(messages, context, signal);
 
     const advance = await this.bookmarks.advance(conversationId, fromSeq, toSeq);
     if (!advance.advanced && BigInt(advance.lastReviewedSeq) < BigInt(toSeq)) throw new GoalsWriterRunError('bookmark_compare_and_set_lost');
@@ -135,6 +128,15 @@ export class GoalsWriter {
     return { conversationId, fromSeq, toSeq, extraction, application, bookmarkAdvanced: advance.advanced };
   }
 
+  /** Seed material uses the same prompt, validator, active-ID context, and policy applier, without a bookmark. */
+  async reviewSeedBatch(
+    messages: readonly GoalsExtractionEvidenceMessage[],
+    context: GoalsExtractionApplyContext,
+  ): Promise<void> {
+    const { application } = await this.extractAndApply(messages, context);
+    if (!application.ok) throw new GoalsWriterRunError(application.rejected[0]?.reason ?? 'applier_refused');
+  }
+
   private async drain(): Promise<void> {
     while (!this.stopped) {
       let claimed: Awaited<ReturnType<GoalsWriterInbox['claimNext']>> = null;
@@ -151,14 +153,26 @@ export class GoalsWriter {
       } catch (error) {
         this.consecutiveFailures++;
         if (claimed) {
-          const delayMs = Math.min(GoalsWriter.MAX_RETRY_MS, GoalsWriter.FIRST_RETRY_MS * (2 ** Math.min(8, this.consecutiveFailures - 1)));
-          await this.inbox.release(claimed.batchId, delayMs).catch(() => false);
-          this.logger.warn(`[GoalsWriter] ${ JSON.stringify({
-            event: 'batch_failed',
-            conversationId: claimed.conversationId,
-            attempts: claimed.attempts,
-            failureCode: this.failureCode(error),
-          }) }`);
+          const failureCode = this.failureCode(error);
+          if (claimed.attempts >= GoalsWriter.MAX_ATTEMPTS_PER_BATCH) {
+            const parked = await this.inbox.park(claimed.batchId, failureCode).catch(() => false);
+            this.logger.warn(`[GoalsWriter] ${ JSON.stringify({
+              event: 'batch_parked',
+              conversationId: claimed.conversationId,
+              attempts: claimed.attempts,
+              reason: failureCode,
+              parked,
+            }) }`);
+          } else {
+            const delayMs = Math.min(GoalsWriter.MAX_RETRY_MS, GoalsWriter.FIRST_RETRY_MS * (2 ** Math.min(8, this.consecutiveFailures - 1)));
+            await this.inbox.release(claimed.batchId, delayMs).catch(() => false);
+            this.logger.warn(`[GoalsWriter] ${ JSON.stringify({
+              event: 'batch_failed',
+              conversationId: claimed.conversationId,
+              attempts: claimed.attempts,
+              failureCode,
+            }) }`);
+          }
         } else {
           this.logger.warn(`[GoalsWriter] ${ JSON.stringify({ event: 'claim_failed' }) }`);
           await new Promise(resolve => setTimeout(resolve, Math.min(GoalsWriter.MAX_RETRY_MS, GoalsWriter.FIRST_RETRY_MS * this.consecutiveFailures)));
@@ -172,12 +186,35 @@ export class GoalsWriter {
 
   private failureCode(error: unknown): string {
     if (error instanceof GoalsExtractionValidationError) return error.code;
+    if (error instanceof GoalsRecordUnavailableError) return 'goals_record_unavailable';
     return error instanceof GoalsWriterRunError ? error.code : 'writer_run_failed';
+  }
+
+  private async extractAndApply(
+    messages: readonly GoalsExtractionEvidenceMessage[],
+    context: GoalsExtractionApplyContext,
+    signal?: AbortSignal,
+  ): Promise<{ extraction: GoalsExtractionValidationResult; application: GoalsExtractionApplyResult }> {
+    let rawExtraction: unknown;
+    const responseHandler = (response: string): void => { rawExtraction = response };
+    const activeGoals = await this.applier.activeGoals(context);
+    const promptInput = this.prompt.prepareUserMessage(messages, activeGoals);
+    await this.graph.run({
+      threadId: context.writerThreadId,
+      systemPrompt: this.prompt.systemPrompt(),
+      userMessage: promptInput.userMessage,
+      responseHandler,
+    }, signal);
+
+    const extraction = this.validator.validate(rawExtraction, messages, promptInput.targetGoalIds);
+    const application = await this.applier.apply(extraction.items, context);
+    if (!application.ok) throw new GoalsWriterRunError(application.rejected[0]?.reason ?? 'applier_refused');
+    return { extraction, application };
   }
 }
 
 class GoalsWriterRunError extends Error {
-  constructor(readonly code: 'applier_refused' | 'bookmark_compare_and_set_lost') {
+  constructor(readonly code: string) {
     super(code);
     this.name = 'GoalsWriterRunError';
   }

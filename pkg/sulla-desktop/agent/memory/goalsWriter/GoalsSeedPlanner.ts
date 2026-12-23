@@ -4,7 +4,7 @@
 
 import { MultiDomainMemoryService } from '../MultiDomainMemoryService';
 import type { MultiDomainObservationRecord } from '../MultiDomainObservationContracts';
-import type { GoalsMaterialMessage, GoalsMaterialRepository } from './GoalsMaterialRepository';
+import { GoalsMaterialRepository, type GoalsMaterialMessage } from './GoalsMaterialRepository';
 
 export interface GoalsSeedRecordMeta {
   readonly meta?: { readonly seededAt?: string | null } | null;
@@ -62,7 +62,7 @@ export class GoalsSeedPlanner {
   }
 
   async plan(record: GoalsSeedRecordMeta): Promise<GoalsSeedPlan | null> {
-    if (typeof record.meta?.seededAt === 'string' && record.meta.seededAt.trim()) return null;
+    if (record.meta?.seededAt !== null) return null;
 
     const memoryItems: GoalsSeedMemoryItem[] = [];
     for (const domain of ['human', 'projects'] as const) {

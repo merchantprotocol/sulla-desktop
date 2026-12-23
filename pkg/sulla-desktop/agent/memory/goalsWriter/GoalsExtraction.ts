@@ -2,6 +2,10 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { ValidatedGoalsExtractionItem } from '../../goals/GoalsPolicyTypes';
+
+export type { ValidatedGoalsExtractionItem } from '../../goals/GoalsPolicyTypes';
+
 export type GoalsExtractionKind = 'goal' | 'project_update' | 'correction' | 'retire' | 'veto_heartbeat_goal';
 export type GoalsExtractionClassification = 'commitment' | 'aim' | 'joke' | 'hypothetical' | 'question';
 export type GoalsExtractionHorizon = 'life' | 'project';
@@ -24,18 +28,13 @@ export interface GoalsExtractionItem {
   readonly confidence: number;
 }
 
-/** Validated model item with its evidence date joined from the stored message, never the model. */
-export interface ValidatedGoalsExtractionItem extends GoalsExtractionItem {
-  readonly sourceCreatedAt: string;
-}
-
 export interface GoalsExtraction {
   readonly items: readonly GoalsExtractionItem[];
 }
 
 export interface GoalsExtractionRejection {
   readonly itemIndex: number;
-  readonly reason: 'malformed' | 'message_not_found' | 'quote_not_verbatim' | 'classification_filtered';
+  readonly reason: 'malformed' | 'message_not_found' | 'quote_not_verbatim' | 'classification_filtered' | 'target_goal_not_current';
 }
 
 export interface GoalsExtractionValidationResult {
@@ -48,6 +47,8 @@ export interface GoalsExtractionEvidenceMessage {
   readonly seq: string;
   readonly createdAt: Date | string;
   readonly text: string;
+  /** Seeded summaries are inferred even if their wording resembles a direct commitment. */
+  readonly evidenceKind?: GoalsExtractionEvidenceKind;
 }
 
 export class GoalsExtractionValidationError extends Error {
@@ -61,7 +62,11 @@ export class GoalsExtractionValidationError extends Error {
 export class GoalsExtractionValidator {
   static readonly MAX_TEXT_CHARS = 4_000;
 
-  validate(raw: unknown, sourceMessages: readonly GoalsExtractionEvidenceMessage[]): GoalsExtractionValidationResult {
+  validate(
+    raw: unknown,
+    sourceMessages: readonly GoalsExtractionEvidenceMessage[],
+    allowedTargetGoalIds: readonly string[] = [],
+  ): GoalsExtractionValidationResult {
     const parsed = this.parse(raw);
     if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as { items?: unknown }).items)) {
       throw new GoalsExtractionValidationError('invalid_contract');
@@ -87,12 +92,20 @@ export class GoalsExtractionValidator {
         rejected.push({ itemIndex, reason: 'quote_not_verbatim' });
         return;
       }
+      if (candidate.targetGoalId && !allowedTargetGoalIds.includes(candidate.targetGoalId)) {
+        rejected.push({ itemIndex, reason: 'target_goal_not_current' });
+        return;
+      }
       if (candidate.classification === 'joke' || candidate.classification === 'hypothetical' || candidate.classification === 'question') {
         rejected.push({ itemIndex, reason: 'classification_filtered' });
         return;
       }
 
-      items.push({ ...candidate, sourceCreatedAt: this.isoDate(message.createdAt) });
+      items.push({
+        ...candidate,
+        evidenceKind: message.evidenceKind === 'inferred' ? 'inferred' : candidate.evidenceKind,
+        sourceCreatedAt: this.isoDate(message.createdAt),
+      });
     });
 
     return { items, rejected };
