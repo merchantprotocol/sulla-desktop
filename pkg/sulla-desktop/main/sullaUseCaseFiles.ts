@@ -99,6 +99,9 @@ export class SullaUseCaseFiles {
   private activeScan: Promise<void> | null = null;
   private rescanRequested = false;
   private lastSignature = '';
+  private pendingScanSignature = '';
+  private readonly pendingScanPackageFailures = new Map<string,string>();
+  private readonly recoveredPendingScanFailures = new Set<string>();
   private stopped = false;
   private startupReconciliationSucceeded = false;
   private startupReconciliationFailures = 0;
@@ -275,7 +278,11 @@ export class SullaUseCaseFiles {
   /** Project one exact package under the same advisory lock used by startup reconciliation. */
   async activatePackage(identity:UseCasePackageIdentity, expectedCollectionId?:string):Promise<void> {
     if (this.stopped) return;
-    return this.packageActivationRetrier.activate(identity, () => this.activatePackageWithLock(identity, expectedCollectionId));
+    const signature = this.pendingScanSignature;
+    return this.packageActivationRetrier.activate(identity, async() => {
+      await this.activatePackageWithLock(identity, expectedCollectionId);
+      this.clearPendingScanPackageFailure(identity.key, signature);
+    });
   }
 
   async activatePackageFromFilesChange(collectionId:string, identity:UseCasePackageIdentity):Promise<void> {
@@ -366,7 +373,39 @@ export class SullaUseCaseFiles {
 
   private schedulePackageRetry(identity:UseCasePackageIdentity):void {
     if (this.stopped) return;
-    this.packageActivationRetrier.retryAfterFailure(identity, () => this.activatePackageWithLock(identity));
+    const signature = this.pendingScanSignature;
+    this.packageActivationRetrier.retryAfterFailure(identity, async() => {
+      await this.activatePackageWithLock(identity);
+      this.clearPendingScanPackageFailure(identity.key, signature);
+    });
+  }
+
+  private preparePendingScanPackageFailures(signature:string):void {
+    if (this.pendingScanSignature === signature) return;
+    this.pendingScanSignature = signature;
+    this.pendingScanPackageFailures.clear();
+    this.recoveredPendingScanFailures.clear();
+  }
+
+  private recordPendingScanPackageFailures(signature:string, failures:string[]):string[] {
+    if (this.pendingScanSignature !== signature) return failures;
+    const current = new Map<string,string>();
+    failures.forEach((failure, index) => {
+      const separator = failure.indexOf(': ');
+      const key = separator > 0 ? failure.slice(0, separator) : `failure-${ index }`;
+      if (this.recoveredPendingScanFailures.delete(key)) return;
+      current.set(key, failure);
+    });
+    this.pendingScanPackageFailures.clear();
+    for (const [key, failure] of current) this.pendingScanPackageFailures.set(key, failure);
+    this.recoveredPendingScanFailures.clear();
+    return [...this.pendingScanPackageFailures.values()];
+  }
+
+  private clearPendingScanPackageFailure(key:string, signature:string):void {
+    if (!signature || this.pendingScanSignature !== signature) return;
+    this.pendingScanPackageFailures.delete(key);
+    this.recoveredPendingScanFailures.add(key);
   }
 
   private packageKey(path:string):string | undefined {
@@ -1039,15 +1078,19 @@ export class SullaUseCaseFiles {
     if (!state?.initial_export_completed_at) {
       const signature = 'pending|' + rows.filter(row => !row.deleted_at && activePublishedVersion(row) && this.packageKey(row.path))
         .map(row => row.id + ':' + activePublishedVersion(row) + ':' + row.path).sort().join('|');
+      this.preparePendingScanPackageFailures(signature);
       const hasPendingWork = pendingRegistrations.unresolved.length > 0 || pendingRegistrations.missingDefinition.length > 0;
       const shouldProject = signature !== this.lastSignature || hasPendingWork;
+      if (shouldProject) this.recoveredPendingScanFailures.clear();
       const runtime = shouldProject
         ? await this.projectPublishedRuntimePackages(rows, pendingRegistrations)
         : { active:new Set<string>(), activated:0, failedPackages:[] };
       const definitions = shouldProject
         ? await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)))
         : { active:new Set<string>(), activated:0, failedPackages:[], workflowsActivated:false };
-      const packageFailures = [...runtime.failedPackages, ...definitions.failedPackages];
+      const packageFailures = shouldProject
+        ? this.recordPendingScanPackageFailures(signature, [...runtime.failedPackages, ...definitions.failedPackages])
+        : [...this.pendingScanPackageFailures.values()];
       const failures = [...packageFailures];
       if (packageFailures.length) console.warn('[UseCases] startup reconciliation has per-package retries:', this.failureMessage(packageFailures));
       if (definitions.workflowsActivated) {
