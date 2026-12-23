@@ -21,7 +21,16 @@ describe('IntegrationService provider invalidation', () => {
   // Catches: setConnectionStatus bypassing provider last-known-good invalidation
   it('invalidates the changed AI provider after writing its connection status', async() => {
     const service = new IntegrationService();
-    vi.spyOn(service, 'setIntegrationValue').mockResolvedValue(undefined);
+    vi.spyOn(service, 'setIntegrationValue').mockResolvedValue({
+      value_id: 1,
+      integration_id: 'codex',
+      account_id: 'oauth',
+      property: 'connected',
+      value: 'false',
+      is_default: true,
+      created_at: new Date(0),
+      updated_at: new Date(0),
+    });
 
     await service.setConnectionStatus('codex', false, 'oauth');
 
