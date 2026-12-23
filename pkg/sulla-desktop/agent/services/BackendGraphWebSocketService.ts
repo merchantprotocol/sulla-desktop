@@ -3682,6 +3682,11 @@ export class BackendGraphWebSocketService {
       // Do not replace a live turn when renderer state lagged behind the
       // backend. Tell the renderer to keep the original send visibly queued;
       // it can retry with the same id after the active turn ends.
+      for (const id of this.humanSendIds(send)) {
+        const key = this.humanSendKey(channelId, humanThreadId ?? routeThreadId, id);
+        this.humanSendReceipts.delete(key);
+        this.humanSendDurability.delete(key);
+      }
       this.rejectHumanSend(channelId, routeThreadId, { ...send, route: 'new_turn', path: 'queued' });
       return;
     }
