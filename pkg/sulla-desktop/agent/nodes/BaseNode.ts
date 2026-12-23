@@ -607,13 +607,13 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     maxAttempts: 1,
     retryBackoffMs: [],
   });
-  // Worker routes retain their own five-minute catalog outage wait; leave a small
-  // margin for the route promise to report its bounded timeout before this guard.
+  // Worker routes retain their own five-minute catalog outage wait; leave a margin
+  // for a timed-out catalog pass plus transient retries of that route phase.
   private readonly workerRouteProviderResolution = new LoopProviderResolution({
-    timeoutMs: PROVIDER_RESOLUTION_WAIT_BUDGET_MS + 5_000,
+    timeoutMs: PROVIDER_RESOLUTION_WAIT_BUDGET_MS + 35_000,
     attemptTimeoutMs: PROVIDER_RESOLUTION_WAIT_BUDGET_MS + 5_000,
-    maxAttempts: 1,
-    retryBackoffMs: [],
+    maxAttempts: 3,
+    retryBackoffMs: [250, 500],
   });
 
   constructor(
@@ -633,27 +633,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const workerRoute = !(state.metadata as any).workerModelChatOverride && (state.metadata as any).workerModelRoute;
     const runAbort = state.metadata?.options?.abort as any;
     const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
-    const resolution = workerRoute
-      ? this.workerRouteProviderResolution
-      : this.shouldWaitForProviderResolution(state) ? this.waitTurnProviderResolution : this.loopProviderResolution;
     const timer = new ProviderResolutionStepTimer(String(state.metadata.threadId || 'unknown'));
+    if (workerRoute) return this.resolveWorkerRouteProvider(state, workerRoute, runSignal, timer);
+    const resolution = this.shouldWaitForProviderResolution(state) ? this.waitTurnProviderResolution : this.loopProviderResolution;
     const resolveAttempt = (signal = runSignal) => {
       timer.reset();
       return postgresClient.withStatementTimeout(PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS, () => resolution.run(async({ stage: runStage, signal: attemptSignal, timer: attemptTimer }) => {
         const stage = <T>(name: string, work: () => Promise<T>) => runStage(name, () =>
           postgresClient.withStatementTimeout(PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS, work, attemptSignal));
-        if (workerRoute) {
-          await turnProviderResolver.resolveAgentDefinition(state, attemptSignal, attemptTimer);
-          const routeCandidates = await stage('workerModelRouting.resolveRoute', () => workerModelRouting.resolveRoute(workerRoute, attemptSignal));
-          const quota = await stage('providerQuotaGate.filterWorkerRoute', () => this.quotaGateRouting.filterCandidates(routeCandidates, state));
-          if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
-          this.routingCandidates = quota.candidates;
-          const selected = this.routingCandidates[0];
-          await stage('workerModelRouting.persistSelection', () => workerModelRouting.persistSelection(state, selected));
-          const service = await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort));
-          await stage('modelDecision.persist', () => this.persistModelDecision(state, service));
-          return service;
-        }
         const resolved = await stage('turnProviderResolver.resolve', () => turnProviderResolver.resolve(state, attemptSignal, attemptTimer));
         const quota = await stage('providerQuotaGate.filterResolvedRoute', () => this.quotaGateRouting.filterCandidates(resolved.candidates, state));
         if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
@@ -684,8 +671,49 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       turnProviderMemo.clear(state);
       turnAgentDefinitionMemo.clear(state);
       if (runSignal?.aborted || this.isAbortFailure(error)) throw error;
-      if (!this.providerResolutionFailures.isTransient(error) || workerRoute || !this.shouldWaitForProviderResolution(state)) throw error;
+      if (!this.providerResolutionFailures.isTransient(error) || !this.shouldWaitForProviderResolution(state)) throw error;
       return this.waitForProviderResolution(state, resolveAttempt, runSignal, timer, error);
+    }
+  }
+
+  private async resolveWorkerRouteProvider(
+    state: BaseThreadState,
+    workerRoute: any,
+    runSignal: AbortSignal | undefined,
+    timer: ProviderResolutionStepTimer,
+  ): Promise<BaseLanguageModel> {
+    try {
+      // Keep non-catalog worker reads on the old 91 s / 3-attempt policy.
+      timer.reset();
+      await this.loopProviderResolution.run(({ signal }) => turnProviderResolver.resolveAgentDefinition(state, signal, timer), runSignal, timer);
+
+      // The existing route service owns the five-minute WorkerCatalogUnavailable wait.
+      timer.reset();
+      const routeCandidates = await this.workerRouteProviderResolution.run(({ stage, signal }) =>
+        stage('workerModelRouting.resolveRoute', () => postgresClient.withStatementTimeout(
+          PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS,
+          () => workerModelRouting.resolveRoute(workerRoute, signal),
+          signal,
+        )), runSignal, timer);
+
+      // Selection/persistence failures retain the previous non-chat retry policy too.
+      timer.reset();
+      return await this.loopProviderResolution.run(async({ stage: runStage, signal }) => {
+        const stage = <T>(name: string, work: () => Promise<T>) => runStage(name, () =>
+          postgresClient.withStatementTimeout(PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS, work, signal));
+        const quota = await stage('providerQuotaGate.filterWorkerRoute', () => this.quotaGateRouting.filterCandidates(routeCandidates, state));
+        if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
+        this.routingCandidates = quota.candidates;
+        const selected = this.routingCandidates[0];
+        await stage('workerModelRouting.persistSelection', () => workerModelRouting.persistSelection(state, selected));
+        const service = await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort));
+        await stage('modelDecision.persist', () => this.persistModelDecision(state, service));
+        return service;
+      }, runSignal, timer);
+    } catch (error) {
+      turnProviderMemo.clear(state);
+      turnAgentDefinitionMemo.clear(state);
+      throw error;
     }
   }
 
