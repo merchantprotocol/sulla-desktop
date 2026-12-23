@@ -175,6 +175,18 @@ export function clearProviderCliStatus(providerId: string): void {
   providerStatusMemory.clear(providerId);
 }
 
+/** Re-probe one provider's CLI on the next read while keeping its last definite status. */
+export function refreshProviderCliStatus(providerId: string): void {
+  providerStatusMemory.expire(providerId);
+}
+
+/** Refresh Antigravity's status and models without discarding its last definite status. */
+export function refreshAntigravityStatus(): void {
+  antigravityStatusCache.clear();
+  refreshProviderCliStatus('antigravity');
+  antigravityModelCatalog.clear();
+}
+
 export function clearAntigravityStatus(): void {
   antigravityStatusCache.clear();
   clearProviderCliStatus('antigravity');
