@@ -345,6 +345,12 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
   evictDuplicateOnResume?: boolean;
 };
 
+/** Optional start-path collaborators; omitted values keep the production defaults. */
+export interface AgentContainerLifecycleDependencies {
+  startAdmission?: AgentContainerStartAdmission;
+  runtimeDriver?: ContainerRuntimeDriver;
+}
+
 /**
  * The Files guest mount binds, only when the backend confirmed the shared
  * anchor this generation. Docker rejects an rslave bind of a path that is not
@@ -1444,9 +1450,12 @@ class LaunchWakeFlowFactory {
   }
 }
 
-export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
+export async function createAgentContainerLifecycle(
+  run: AgentContainerLifecycleRun,
+  dependencies: AgentContainerLifecycleDependencies = {},
+): Promise<AgentContainerLifecycle> {
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
-  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission(), new MemoryAdmissionNoticePublisher());
+  const startAdmission = dependencies.startAdmission ?? new AgentContainerStartAdmission(getWakeAdmission(), new MemoryAdmissionNoticePublisher());
   await startAdmission.waitUntilAwake(launchSignal, { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
@@ -1463,7 +1472,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     error.name = 'AbortError';
     throw error;
   }
-  const runtime = new GuestDockerRuntimeDriver();
+  const runtime = dependencies.runtimeDriver ?? new GuestDockerRuntimeDriver();
   const workspacePolicy = new AgentContainerWorkspacePolicy();
   const workspaceRecovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: message => log.warn(message) });
   const workspaceSeeder = new ContainerWorkspaceSeeder();
