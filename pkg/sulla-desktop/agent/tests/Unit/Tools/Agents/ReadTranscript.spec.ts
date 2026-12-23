@@ -184,4 +184,27 @@ describe('agents/read_transcript', () => {
     expect(tool).toBeInstanceOf(ReadTranscriptWorker);
     expect((tool as any).parseInput({ jobId: 'job' })).toMatchObject({ jobId: 'job', limit: 200 });
   });
+
+  // Story: read_transcript returns full prompt fields even when a requested page starts after the snapshot row, without crossing thread boundaries.
+  // Asked: 2026-12-23 · Source: slow-backend follow-ups / transcript ingest reduction brief, S2, S3, S4
+  // Catches: paginated reads exposing promptRef stubs, resolving from another thread, or replacing the reference row's own metadata.
+  it('hydrates a prompt reference whose snapshot is before the page and scopes lookup to its thread', async() => {
+    const { database, tool } = await fixture();
+    const snapshotId = 'ps_cli_shared_hash';
+    const snapshot = { type: 'prompt_snapshot', snapshotId, snapshotSource: 'cli_event_prompt', payload: { stdin: 'thread A stdin', prompt: 'thread A prompt', system_prompt: 'thread A system' } };
+    const snapshotIdRow = await insertRow(database, { threadId: 'thread-a', jobId: 'job-a', taskIndex: 0, eventType: 'prompt_snapshot', rawEvent: snapshot });
+    await insertRow(database, { threadId: 'thread-b', jobId: 'job-b', taskIndex: 0, eventType: 'prompt_snapshot', rawEvent: { ...snapshot, payload: { stdin: 'wrong thread stdin', prompt: 'wrong', system_prompt: 'wrong' } } });
+    const referenceId = await insertRow(database, {
+      threadId: 'thread-a', jobId: 'job-a', taskIndex: 0, eventType: 'cli_event',
+      rawEvent: { ts: '2026-12-23T10:01:00Z', type: 'cli_event', agent: 'codex', model: 'model-b', promptRef: snapshotId, promptBase: 'snapshot', event: { type: 'prompt', sequence: 7 } },
+    });
+    const page = await read(tool, { threadId: 'thread-a', afterId: snapshotIdRow, limit: 1 });
+    expect(page.rows).toHaveLength(1);
+    expect(page.rows[0]).toMatchObject({ id: referenceId, threadId: 'thread-a' });
+    expect(page.rows[0].rawEvent).toEqual({
+      ts: '2026-12-23T10:01:00Z', type: 'cli_event', agent: 'codex', model: 'model-b',
+      event: { type: 'prompt', sequence: 7, stdin: 'thread A stdin', prompt: 'thread A prompt', system_prompt: 'thread A system' },
+    });
+  });
+
 });

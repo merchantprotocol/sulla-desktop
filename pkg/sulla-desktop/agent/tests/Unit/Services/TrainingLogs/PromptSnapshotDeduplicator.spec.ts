@@ -145,3 +145,58 @@ describe('PromptSnapshotDeduplicator + TrainingLogPromptRebuilder', () => {
     expect(new TrainingLogPromptRebuilder().rebuildLines(linesA)).toHaveLength(5);
   });
 });
+
+describe('CLI prompt snapshot deduplication', () => {
+  const cliPrompt = (ts: string, model: string, prompt = 'same prompt'): PromptDedupEvent => ({
+    ts, type: 'cli_event', agent: 'codex', model,
+    event: { type: 'prompt', stdin: 'synthetic stdin', prompt, system_prompt: 'synthetic system' },
+  });
+
+  // Story: Repeated identical CLI prompts in one conversation store one full snapshot plus references, while each row keeps its own metadata and a distinct prompt gets its own snapshot.
+  // Asked: 2026-12-23 · Source: slow-backend follow-ups / transcript ingest reduction brief, S1, S4, S6
+  // Catches: repeated prompt bytes being stored N times, reference rows losing their timestamp/model, or distinct prompts sharing a snapshot.
+  it('stores one snapshot for repeats, preserves row metadata, and snapshots distinct prompts', () => {
+    const dedup = new PromptSnapshotDeduplicator();
+    const first = dedup.encode('conversation-a', cliPrompt('2026-12-23T10:00:00Z', 'model-a')).records;
+    const repeated = dedup.encode('conversation-a', cliPrompt('2026-12-23T10:01:00Z', 'model-b')).records;
+    const distinct = dedup.encode('conversation-a', cliPrompt('2026-12-23T10:02:00Z', 'model-c', 'different prompt')).records;
+    expect(first.map(row => row.type)).toEqual(['prompt_snapshot', 'cli_event']);
+    expect(repeated).toHaveLength(1);
+    expect(repeated[0]).toMatchObject({ ts: '2026-12-23T10:01:00Z', model: 'model-b', agent: 'codex', type: 'cli_event', promptRef: first[0].snapshotId, event: { type: 'prompt' } });
+    expect(JSON.stringify(repeated[0])).not.toContain('synthetic stdin');
+    expect(distinct.map(row => row.type)).toEqual(['prompt_snapshot', 'cli_event']);
+    expect(distinct[0].snapshotId).not.toBe(first[0].snapshotId);
+  });
+
+  // Story: Identical prompts in different conversations never reuse another conversation's stored snapshot.
+  // Asked: 2026-12-23 · Source: slow-backend follow-ups / transcript ingest reduction brief, S3
+  // Catches: process-global prompt state making a conversation begin with an unresolvable cross-conversation reference.
+  it('emits a self-contained snapshot for each conversation', () => {
+    const dedup = new PromptSnapshotDeduplicator();
+    const a = dedup.encode('conversation-a', cliPrompt('2026-12-23T10:00:00Z', 'model-a')).records;
+    const b = dedup.encode('conversation-b', cliPrompt('2026-12-23T10:00:01Z', 'model-b')).records;
+    expect(a.map(row => row.type)).toEqual(['prompt_snapshot', 'cli_event']);
+    expect(b.map(row => row.type)).toEqual(['prompt_snapshot', 'cli_event']);
+  });
+
+  // Story: Training-log replay returns every referenced CLI row with its original prompt fields, while legacy full rows pass through unchanged.
+  // Asked: 2026-12-23 · Source: slow-backend follow-ups / transcript ingest reduction brief, S2, S5
+  // Catches: training exports exposing promptRef stubs or dropping legacy prompt payloads.
+  it('replays referenced and legacy CLI prompts losslessly', async() => {
+    const dedup = new PromptSnapshotDeduplicator();
+    const original = cliPrompt('2026-12-23T10:00:00Z', 'model-a');
+    const records = [...dedup.encode('conversation-a', original).records, ...dedup.encode('conversation-a', cliPrompt('2026-12-23T10:01:00Z', 'model-b')).records];
+    const legacy = cliPrompt('2026-12-23T10:02:00Z', 'legacy-model', 'legacy full prompt');
+    const path = `/tmp/cli-prompt-replay-${ process.pid }-${ Date.now() }.jsonl`;
+    const { writeFile, unlink } = await import('node:fs/promises');
+    await writeFile(path, [...records, legacy].map(row => JSON.stringify(row)).join('\n'));
+    try {
+      const replayed: Record<string, unknown>[] = [];
+      for await (const row of new TrainingLogPromptRebuilder().cliPrompts(path)) replayed.push(row);
+      expect(replayed).toHaveLength(3);
+      expect(replayed[0]).toEqual(original);
+      expect(replayed[1]).toMatchObject({ model: 'model-b', event: original.event });
+      expect(replayed[2]).toEqual(legacy);
+    } finally { await unlink(path); }
+  });
+});
