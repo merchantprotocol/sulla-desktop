@@ -775,24 +775,27 @@ export class SullaUseCaseFiles {
     }
   }
 
-  private async disableMissing(active:Set<string>):Promise<{ workflowWasRevoked:boolean }> {
+  private async disableMissing(active:Set<string>):Promise<{ workflowWasRevoked:boolean; failures:string[] }> {
     // Read before the disable so the index hears which rows left; a failed read only loses the hint (reconcile repairs it).
     const removed = await new UseCaseRemovalRepository(postgresClient).listRemoved(active);
     const missingWorkflowIds = await this.migrationRepository.listMissingLinkedWorkflows(active);
+    const failures:string[] = [];
     for (const id of missingWorkflowIds) {
       try {
         await this.workflowSchedule.archiveWorkflow(id);
       } catch (error) {
         if (this.isInfrastructureUnavailable(error)) throw error;
         this.schedulePackageRetry(new UseCasePackageIdentity('workflows', id));
-        console.warn(`[UseCases] workflows/${ id } deactivation failed; a package retry is scheduled:`, this.errorMessage(error));
+        const message = this.errorMessage(error);
+        console.warn(`[UseCases] workflows/${ id } deactivation failed; a package retry is scheduled:`, message);
+        failures.push('workflows/' + id + ': ' + message);
       }
     }
     // The repository scopes every update to use_case_file_id IS NOT NULL. In particular, retired
     // built-ins with no Files provenance remain untouched.
     await this.migrationRepository.disableMissing(active, RETIRED_CODING_MANAGER_SLUGS);
     for (const row of removed) this.notifier?.announce({ type: row.type as 'agent'|'skill'|'workflow'|'function'|'recipe', slug: row.slug, change: 'deleted' });
-    return { workflowWasRevoked:missingWorkflowIds.length > 0 };
+    return { workflowWasRevoked:missingWorkflowIds.length > 0, failures };
   }
 
   /** The first published root wins content; any live root can prove package ownership. */
