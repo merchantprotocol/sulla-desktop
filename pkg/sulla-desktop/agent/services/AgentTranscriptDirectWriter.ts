@@ -105,6 +105,9 @@ export class AgentTranscriptDirectWriter {
   static readonly maxDatabaseProbeDelayMs = 5_000;
   /** How long rows sit in a spool before it is fsynced (skipped when Postgres saved them first). */
   static readonly spoolSyncDelayMs = 1_000;
+  /** Read barriers only wait briefly for the active in-memory batch. */
+  static readonly readBarrierTimeoutMs = 100;
+  private static readonly readBarrierWarningIntervalMs = 30_000;
 
   private readonly lanes = new Map<string, AgentTranscriptLane>();
   /** Lanes with rows to save that found Postgres disconnected; the probe retries them. */
@@ -115,12 +118,18 @@ export class AgentTranscriptDirectWriter {
   private readonly jobTaskLinked = new RecentThreadSet(5000);
   private readonly insertPermitWaiters: Array<() => void> = [];
   private readonly appendWaiters = new Map<string, Array<() => void>>();
+  /** Coalesces explicit durable flushes so timed-out callers cannot add lane waiters. */
+  private readonly flushOperations = new Map<string, Promise<void>>();
+  /** Coalesces buffered flushes so frequent read polls do not attach waiters to a slow batch. */
+  private readonly bufferedFlushOperations = new Map<string, Promise<void>>();
+  private bufferedFlushAllOperation: Promise<void> | null = null;
   private activeInserts = 0;
   private pendingBytes = 0;
   private refusing = false;
   private removeAvailabilityListener: (() => void) | null = null;
   private recovery: Promise<void> = Promise.resolve();
   private readonly batchAccumulator: AgentTranscriptBatchAccumulator;
+  private lastReadBarrierWarningAt: number | null = null;
   private started = false;
 
   constructor(
@@ -141,6 +150,11 @@ export class AgentTranscriptDirectWriter {
       () => this.availability.isConnected(),
       (threadId, error) => this.onBufferedBatchFailure(threadId, error),
       threadId => this.onBufferedBatchDrained(threadId),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      threadId => this.onBufferedBatchDeferred(threadId),
     );
   }
 
@@ -195,37 +209,50 @@ export class AgentTranscriptDirectWriter {
     }
   }
 
+  /** Best-effort read barrier; it only pushes rows already in the batch accumulator. */
+  flushThread(threadId: string, timeoutMs = AgentTranscriptDirectWriter.readBarrierTimeoutMs): Promise<boolean> {
+    return this.flushBufferedForRead(this.flushBufferedThread(threadId), timeoutMs, `thread ${ threadId }`);
+  }
+
+  /** Best-effort global read barrier; replaying lanes and spool deletion are not part of it. */
+  flushAll(timeoutMs = AgentTranscriptDirectWriter.readBarrierTimeoutMs): Promise<boolean> {
+    return this.flushBufferedForRead(this.flushBufferedThreads(), timeoutMs, 'all threads');
+  }
+
   /**
    * Waits until everything logged for the thread is saved in Postgres and its
    * spool is gone. Returns false on timeout; the spool then stays on disk and
    * is replayed later, so nothing is lost either way.
    */
-  async flushThread(threadId: string, timeoutMs = 2000): Promise<boolean> {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const flushed = await Promise.race([
-      this.recovery.then(async() => {
+  async flushThreadDurably(threadId: string, timeoutMs = 2000): Promise<boolean> {
+    let operation = this.flushOperations.get(threadId);
+    if (!operation) {
+      operation = this.recovery.then(async() => {
         const lane = this.lanes.get(threadId);
-        if (!lane) return true;
-        await this.flushLane(lane);
-        return true;
-      }),
-      new Promise<boolean>(resolve => { timer = this.timers.setTimeout(() => resolve(false), timeoutMs) }),
-    ]);
-    if (timer) this.timers.clearTimeout(timer);
-    return flushed;
+        if (lane) await this.flushLane(lane);
+      });
+      this.flushOperations.set(threadId, operation);
+      void operation.finally(() => {
+        if (this.flushOperations.get(threadId) === operation) this.flushOperations.delete(threadId);
+      }).catch(() => undefined);
+    }
+    return this.waitForFlush(operation, timeoutMs);
   }
 
-  async flushAll(timeoutMs = 2000): Promise<boolean> {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const recovered = await Promise.race([
-      this.recovery.then(() => true),
-      new Promise<boolean>(resolve => { timer = this.timers.setTimeout(() => resolve(false), timeoutMs) }),
-    ]);
-    if (timer) this.timers.clearTimeout(timer);
-    if (!recovered) return false;
+  async flushAllDurably(timeoutMs = 2000): Promise<boolean> {
     const threadIds = new Set([...this.lanes.keys(), ...this.batchAccumulator.threadIds()]);
-    const flushed = await Promise.all([...threadIds].map(threadId => this.flushThread(threadId, timeoutMs)));
+    const flushed = await Promise.all([...threadIds].map(threadId => this.flushThreadDurably(threadId, timeoutMs)));
     return flushed.every(Boolean);
+  }
+
+  /** Best-effort read barrier for one thread; replay/retry lanes are deliberately untouched. */
+  flushThreadForRead(threadId: string, timeoutMs = AgentTranscriptDirectWriter.readBarrierTimeoutMs): Promise<boolean> {
+    return this.flushThread(threadId, timeoutMs);
+  }
+
+  /** Best-effort global read barrier that only pushes currently buffered batches. */
+  flushAllForRead(timeoutMs = AgentTranscriptDirectWriter.readBarrierTimeoutMs): Promise<boolean> {
+    return this.flushAll(timeoutMs);
   }
 
   /** The thread's next llm_call request is stored with a full prompt snapshot. */
@@ -401,6 +428,65 @@ export class AgentTranscriptDirectWriter {
     if (lane.pending.length > 0 || lane.inFlight.length > 0 || lane.appending) return;
     for (const resolve of this.appendWaiters.get(lane.threadId) ?? []) resolve();
     this.appendWaiters.delete(lane.threadId);
+  }
+
+  private async waitForFlush(operation: Promise<void>, timeoutMs: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        operation.then(() => true, () => false),
+        new Promise<boolean>(resolve => { timer = this.timers.setTimeout(() => resolve(false), timeoutMs) }),
+      ]);
+    } finally {
+      if (timer) this.timers.clearTimeout(timer);
+    }
+  }
+
+  private flushBufferedThread(threadId: string): Promise<void> {
+    let operation = this.bufferedFlushOperations.get(threadId);
+    if (!operation) {
+      operation = this.batchAccumulator.flushThread(threadId);
+      this.bufferedFlushOperations.set(threadId, operation);
+      void operation.finally(() => {
+        if (this.bufferedFlushOperations.get(threadId) === operation) this.bufferedFlushOperations.delete(threadId);
+      }).catch(() => undefined);
+    }
+    return operation;
+  }
+
+  private flushBufferedThreads(): Promise<void> {
+    if (this.bufferedFlushAllOperation) return this.bufferedFlushAllOperation;
+    const operation = Promise.all(this.batchAccumulator.threadIds().map(threadId => this.flushBufferedThread(threadId)))
+      .then(() => undefined);
+    this.bufferedFlushAllOperation = operation;
+    void operation.finally(() => {
+      if (this.bufferedFlushAllOperation === operation) this.bufferedFlushAllOperation = null;
+    }).catch(() => undefined);
+    return operation;
+  }
+
+  private async flushBufferedForRead(operation: Promise<void>, timeoutMs: number, scope: string): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const flushed = await Promise.race([
+        operation.then(() => true, () => false),
+        new Promise<boolean>(resolve => { timer = this.timers.setTimeout(() => resolve(false), timeoutMs) }),
+      ]);
+      if (!flushed) this.warnReadBarrierIncomplete(scope);
+      return flushed;
+    } catch {
+      this.warnReadBarrierIncomplete(scope);
+      return false;
+    } finally {
+      if (timer) this.timers.clearTimeout(timer);
+    }
+  }
+
+  private warnReadBarrierIncomplete(scope: string): void {
+    const now = Date.now();
+    if (this.lastReadBarrierWarningAt !== null && now - this.lastReadBarrierWarningAt < AgentTranscriptDirectWriter.readBarrierWarningIntervalMs) return;
+    this.lastReadBarrierWarningAt = now;
+    this.logger.warn(`[AgentTranscriptWriter] Read barrier did not flush ${ scope } in time; reading committed transcript rows`);
   }
 
   /** Appends everything pending as one write. Returns false when the append failed. */
@@ -715,18 +801,22 @@ export class AgentTranscriptDirectWriter {
     else this.waitForDatabase(lane);
   }
 
+  private onBufferedBatchDeferred(threadId: string): void {
+    const lane = this.lanes.get(threadId);
+    if (!lane) return;
+    if (this.availability.isConnected()) this.requestInsert(lane);
+    else this.waitForDatabase(lane);
+  }
+
   private onBufferedBatchDrained(threadId: string): void {
     const lane = this.lanes.get(threadId);
     if (!lane) return;
     void this.removeSpoolIfSaved(lane)
       .catch(error => this.onBufferedBatchFailure(threadId, error))
       .finally(() => {
-        if (lane.replayMode) {
-          lane.insertRequested = false;
-          this.requestInsert(lane);
-        } else {
-          lane.insertRequested = false;
-        }
+        const insertWasRequested = lane.insertRequested;
+        lane.insertRequested = false;
+        if (lane.replayMode || insertWasRequested) this.requestInsert(lane);
         this.settle(lane);
       });
   }
@@ -797,7 +887,15 @@ export class AgentTranscriptDirectWriter {
       return;
     }
     this.waitingForDatabase.delete(lane);
-    if (this.lanes.get(lane.threadId) === lane) this.requestInsert(lane, true);
+    if (this.lanes.get(lane.threadId) === lane) {
+      if (this.batchAccumulator.hasPending(lane.threadId)) {
+        // A buffered batch still needs a real database attempt to trigger the
+        // client's reconnect path; requestInsert alone would just defer again.
+        void this.batchAccumulator.flushThread(lane.threadId).catch(() => undefined);
+      } else {
+        this.requestInsert(lane, true);
+      }
+    }
     this.scheduleDatabaseProbe();
   }
 

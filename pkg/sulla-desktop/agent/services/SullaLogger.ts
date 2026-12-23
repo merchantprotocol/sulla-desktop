@@ -372,7 +372,8 @@ class SullaLogger extends EventEmitter {
       if (meta.completedAt || ['completed', 'failed', 'stopped', 'interrupted', 'cancelled', 'done', 'returned', 'max_iterations', 'max_loops'].includes(String(meta.status))) {
         // Terminal helpers may log their final event synchronously after update().
         queueMicrotask(() => {
-          void this.flushThreadForRead(meta.id).then((flushed) => {
+          const flush = this.transcript?.flushThread(meta.id) ?? Promise.resolve(true);
+          void flush.then((flushed) => {
             if (!flushed) globalThis.console.warn(`[SullaLogger] Transcript flush timed out at job end (${ meta.id })`);
           }).catch(err => globalThis.console.warn(`[SullaLogger] Transcript flush failed at job end (${ meta.id }, ${ err instanceof Error ? err.name : 'UnknownError' })`));
         });
@@ -550,11 +551,11 @@ class SullaLogger extends EventEmitter {
   }
 
   flushThreadForRead(threadId: string): Promise<boolean> {
-    return this.transcript ? this.transcript.flushThread(threadId) : Promise.resolve(true);
+    return this.transcript?.flushThreadForRead?.(threadId) ?? Promise.resolve(true);
   }
 
   flushAllForRead(): Promise<boolean> {
-    return this.transcript ? this.transcript.flushAll() : Promise.resolve(true);
+    return this.transcript?.flushAllForRead?.() ?? Promise.resolve(true);
   }
 
   flushAllTranscripts(waitMs = 5000): Promise<boolean> {

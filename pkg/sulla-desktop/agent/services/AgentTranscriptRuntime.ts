@@ -37,6 +37,10 @@ export interface AgentTranscriptRuntimePort extends TranscriptEventSeal {
   flushThread(threadId: string, timeoutMs?: number): Promise<boolean>;
   /** Waits (bounded) until every active thread's transcript is saved and its spool is gone. */
   flushAll(timeoutMs?: number): Promise<boolean>;
+  /** Best-effort read barrier: flushes only the thread's currently buffered batch. */
+  flushThreadForRead?(threadId: string): Promise<boolean>;
+  /** Best-effort read barrier: flushes only currently buffered batches, not replaying lanes. */
+  flushAllForRead?(): Promise<boolean>;
   /** The thread's next model request is stored with a full prompt snapshot. */
   forgetPromptState(threadId: string): void;
   /** One-time import of transcripts written by older installs. */
@@ -90,8 +94,8 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   ) {
     let writer: AgentTranscriptDirectWriter | null = null;
     const readBarrier: AgentTranscriptRepositoryReadBarrier = {
-      flushThread: threadId => writer?.flushThread(threadId) ?? Promise.resolve(true),
-      flushAll: () => writer?.flushAll() ?? Promise.resolve(true),
+      flushThread: threadId => writer?.flushThreadForRead(threadId) ?? Promise.resolve(true),
+      flushAll: () => writer?.flushAllForRead() ?? Promise.resolve(true),
     };
     const repository = new AgentTranscriptRepository(postgresClient, readBarrier);
     const storagePolicy = AgentTranscriptStoragePolicy.fromEnvironment();
@@ -172,11 +176,19 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   }
 
   flushThread(threadId: string, timeoutMs = 2000): Promise<boolean> {
-    return this.writer.flushThread(threadId, timeoutMs);
+    return this.writer.flushThreadDurably(threadId, timeoutMs);
   }
 
   flushAll(timeoutMs = 2000): Promise<boolean> {
-    return this.writer.flushAll(timeoutMs);
+    return this.writer.flushAllDurably(timeoutMs);
+  }
+
+  flushThreadForRead(threadId: string): Promise<boolean> {
+    return this.writer.flushThreadForRead(threadId);
+  }
+
+  flushAllForRead(): Promise<boolean> {
+    return this.writer.flushAllForRead();
   }
 
   forgetPromptState(threadId: string): void {

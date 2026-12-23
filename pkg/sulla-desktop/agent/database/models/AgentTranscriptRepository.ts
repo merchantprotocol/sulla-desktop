@@ -249,9 +249,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   }
 
   async getLatestAgentId(threadId: string): Promise<string | null> {
-    if (this.readBarrier && !await this.readBarrier.flushThread(threadId)) {
-      throw new Error('Timed out flushing the thread transcript before reading it');
-    }
+    await this.flushThreadBeforeRead(threadId);
     const rows = await this.database.query<{ agent_id: string }>(`
       SELECT agent_id FROM agent_transcript_messages
       WHERE thread_id = $1 AND agent_id IS NOT NULL
@@ -569,9 +567,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   }
 
   async listByThreadId(threadId: string): Promise<Record<string, unknown>[]> {
-    if (this.readBarrier && !await this.readBarrier.flushThread(threadId)) {
-      throw new Error('Timed out flushing the thread transcript before reading it');
-    }
+    await this.flushThreadBeforeRead(threadId);
     return this.database.query(`
       SELECT id, thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
              job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at
@@ -580,15 +576,30 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   }
 
   async listByJobTask(jobId: string, taskIndex: number): Promise<Record<string, unknown>[]> {
-    if (this.readBarrier && !await this.readBarrier.flushAll()) {
-      throw new Error('Timed out flushing transcripts before reading a job task');
-    }
+    await this.flushAllBeforeRead();
     return this.database.query(`
       SELECT id, thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
              job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at
       FROM agent_transcript_messages
       WHERE job_id = $1 AND task_index = $2 ORDER BY id
     `, [jobId, taskIndex]);
+  }
+
+  /** Transcript barriers are best-effort; committed rows remain readable if a flush stalls. */
+  private async flushThreadBeforeRead(threadId: string): Promise<void> {
+    try {
+      await this.readBarrier?.flushThread(threadId);
+    } catch {
+      // The durable spool remains responsible for replaying anything not committed yet.
+    }
+  }
+
+  private async flushAllBeforeRead(): Promise<void> {
+    try {
+      await this.readBarrier?.flushAll();
+    } catch {
+      // A slow lane must not make a committed transcript read fail.
+    }
   }
 
 }
