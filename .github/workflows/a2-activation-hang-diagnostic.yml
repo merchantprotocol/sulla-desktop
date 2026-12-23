@@ -3,6 +3,7 @@ name: A2 activation hang diagnostic
 
 on:
   workflow_dispatch:
+  pull_request:
 
 permissions:
   contents: read
