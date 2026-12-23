@@ -144,6 +144,7 @@ describe('history IPC acknowledgements', () => {
       '@pkg/agent/app/Providers/ThreadStateServiceProvider': { threadStateProvider: { repository } },
       '@pkg/agent/database/PostgresClient':                  { postgresClient: {} },
       '@pkg/agent/database/models/ConversationHistoryModel': { ConversationHistoryModel: { clearHistory } },
+      '@pkg/agent/services/SullaLogger':                    { getSullaLogger: () => ({ flushTranscript: vi.fn().mockResolvedValue(true) }) },
       '@pkg/main/DatabaseReadGuard':                         { getDatabaseReadGuard: () => ({ run: vi.fn().mockRejectedValue(new Error('invalid query')) }) },
       '@pkg/main/mainEvents':                                { emit, on: vi.fn() },
       '@pkg/main/sync/syncQueue':                            { enqueueSyncOp: vi.fn() },

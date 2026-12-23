@@ -197,9 +197,12 @@ describe('AC-3: Simplified AI Models page and collapsed Advanced disclosure', ()
   it('renders Defaults and RoleLedger without standalone routing list cards, and reveals CLI versions, Request settings, and RouteTrace only when Advanced is expanded', async() => {
     const state = buildState();
     const defaultsState = {
-      defaults:    { chat: { kind: 'agent', agentId: 'sulla' }, heartbeat: { kind: 'agent', agentId: 'sulla' } },
-      recommended: { chat: { kind: 'agent', agentId: 'sulla' }, heartbeat: { kind: 'agent', agentId: 'sulla' } },
-      agents:      [{ slug: 'sulla', name: 'Sulla', whenToCall: '', modelChoice: { mode: 'list' } }],
+      defaults:    { chat: { kind: 'agent', agentId: 'sulla' }, heartbeat: { agentId: 'heartbeat', modelChoice: { mode: 'list' } } },
+      recommended: { chat: { kind: 'agent', agentId: 'sulla' }, heartbeat: { agentId: 'heartbeat', modelChoice: { mode: 'list' } } },
+      agents:      [
+        { slug: 'sulla', name: 'Sulla', whenToCall: '', modelChoice: { mode: 'list' } },
+        { slug: 'heartbeat', name: 'Heartbeat', whenToCall: '', modelChoice: { mode: 'list' } },
+      ],
     };
     f.invoke.mockImplementation(async(channel: string) => {
       if (channel === MODEL_ROUTING_IPC.get) return structuredClone(state);
