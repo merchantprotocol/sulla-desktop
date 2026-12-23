@@ -21,15 +21,20 @@ export interface MemoryAgentDefinitionLookup {
  * Turn-finished hook for the memory writer inbox. Fire-and-forget: it never
  * throws, never awaits on the chat path, and logs its own failures. Skips
  * workflow runs, subconscious threads, and agents whose definition sets
- * config.injectObservations === false. Never queues a memory writer's own
- * thread (memory-writer:*), so a writer can never wake itself.
+ * config.injectObservations === false. Never queues either writer's own
+ * thread (memory-writer:* or goals-writer:*), so a writer can never wake itself.
  */
 export class TurnFinishedMemoryNotifier {
   /** Thread ids of the eight singleton writers. Their own turns are never fed back to the inbox. */
   static readonly MEMORY_WRITER_THREAD_PREFIX = 'memory-writer:';
+  static readonly GOALS_WRITER_THREAD_PREFIX = 'goals-writer:';
 
   static isMemoryWriterThread(threadId: string): boolean {
     return String(threadId || '').trim().startsWith(TurnFinishedMemoryNotifier.MEMORY_WRITER_THREAD_PREFIX);
+  }
+
+  static isGoalsWriterThread(threadId: string): boolean {
+    return String(threadId || '').trim().startsWith(TurnFinishedMemoryNotifier.GOALS_WRITER_THREAD_PREFIX);
   }
 
   /** Summarizer, tool-result digester and other internal runs: not conversations, never queued. */
@@ -51,6 +56,7 @@ export class TurnFinishedMemoryNotifier {
      * wake timer it arms) leaves the turn's container runtime and provider transport scope.
      */
     private readonly handOff: <T>(action: () => T) => T = action => AmbientAgentScope.exit(action),
+    private readonly notifyGoalsInbox?: (threadId: string) => Promise<void>,
   ) {}
 
   /** Schedule the notification and return immediately. */
@@ -74,11 +80,22 @@ export class TurnFinishedMemoryNotifier {
       this.logger.info(`[MemoryWriterInbox] ${ JSON.stringify({ event: 'notify_skipped', threadId, agentId, reason: 'memory_writer_thread' }) }`);
       return false;
     }
+    if (TurnFinishedMemoryNotifier.isGoalsWriterThread(threadId)) {
+      this.logger.info(`[MemoryWriterInbox] ${ JSON.stringify({ event: 'notify_skipped', threadId, agentId, reason: 'goals_writer_thread' }) }`);
+      return false;
+    }
     if (agentId && !(await this.definitions.injectsObservations(agentId))) {
       this.logger.info(`[MemoryWriterInbox] ${ JSON.stringify({ event: 'notify_skipped', threadId, agentId, reason: 'injectObservations_false' }) }`);
       return false;
     }
     await this.inbox().notify(threadId);
+    if (this.notifyGoalsInbox) {
+      try {
+        await this.notifyGoalsInbox(threadId);
+      } catch {
+        this.logger.warn(`[GoalsWriterInbox] ${ JSON.stringify({ event: 'notify_failed', threadId }) }`);
+      }
+    }
 
     return true;
   }
