@@ -81,7 +81,7 @@ describe('DecisionExpiryRepository orphaned worker questions', () => {
       expect.objectContaining({ id: 'orphan-route', status: 'expired', expiredReason: 'asker_ended' }),
     ]));
     for (const id of ['top-level-chat', 'top-level-account-manager', 'top-level-mobile-relay', 'top-level-heartbeat', 'live-worker', 'files-publish-approval']) {
-      const rows = await database.query<{ status: string; record: DecisionRecord }>('SELECT status,record FROM human_decisions WHERE id=$1', [id]);
+      const { rows } = await database.query<{ status: string; record: DecisionRecord }>('SELECT status,record FROM human_decisions WHERE id=$1', [id]);
       expect(rows[0]).toMatchObject({ status: 'pending', record: { status: 'pending' } });
     }
   });
