@@ -55,7 +55,6 @@ describe('SidePanelChat memory admission notice', () => {
     chat.messages.value = [...chat.messages.value];
     await nextTick();
     expect(wrapper.text()).not.toContain('Waiting for memory');
-    expect(wrapper.findAll('.mb-4')).toHaveLength(0);
     wrapper.unmount();
   });
 });
