@@ -60,6 +60,9 @@ export interface HeartbeatQuotaPaceDecision {
 
 /** Pure feedback controller. All runtime state and the clock are supplied by callers. */
 export class HeartbeatQuotaPacer {
+  private static readonly forecastHoldSafetyMargin = 0.01;
+  private static readonly lateWindowFraction = 1 / 14;
+
   constructor(private readonly clock: () => number = Date.now) {}
 
   decide(input: HeartbeatQuotaPaceInput): HeartbeatQuotaPaceDecision {
@@ -140,9 +143,12 @@ export class HeartbeatQuotaPacer {
     // Keep room for one last worst-case run while observations catch up. The
     // plant's maximum is 0.6% per work unit × four work units = 2.4 points.
     const oneMaximumRunReserve = 0.024;
-    // Percent-quantized snapshots can move in one-point steps; keep one point
-    // below the target so the last observed step doesn't push past it.
-    const forecastHoldThreshold = Math.max(0, target - 0.01);
+    // Whole-percent snapshots and smoothed burn can overstate a low rate. Keep
+    // the early-week buffer, but use the target in the final 12h to close small
+    // forecast errors; the separate one-run reserve remains active throughout.
+    const forecastHoldThreshold = remainingFraction <= HeartbeatQuotaPacer.lateWindowFraction
+      ? target
+      : Math.max(0, target - HeartbeatQuotaPacer.forecastHoldSafetyMargin);
     const shouldHold = used >= target || projectedEnd >= forecastHoldThreshold || projectedEnd + oneMaximumRunReserve >= 0.95 ||
       (input.budgetPace === 'hard-conserve' && error > 0) || (shouldSlow && currentInterval >= 240);
     if (shouldHold) {
