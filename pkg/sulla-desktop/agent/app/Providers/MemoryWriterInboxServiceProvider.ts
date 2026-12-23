@@ -165,6 +165,12 @@ export class MemoryWriterInboxServiceProvider {
       new AgentDefinitionObservationLookup(),
       metadata => resolveAgentIdentity(metadata as Parameters<typeof resolveAgentIdentity>[0]),
       this.logger(),
+      undefined,
+      undefined,
+      async threadId => {
+        const { goalsWriterServiceProvider } = await import('./GoalsWriterServiceProvider');
+        await goalsWriterServiceProvider.notifyFinishedThread(threadId);
+      },
     );
 
     return this.turnNotifier;

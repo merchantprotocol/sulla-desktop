@@ -502,6 +502,37 @@ export const GraphRegistry = {
     return { graph, state, threadId: state.metadata.threadId };
   },
 
+  /** One silent, tool-free JSON extraction pass routed by the user's Subconscious model slot. */
+  createGoalsWriter: async function(opts: {
+    threadId: string;
+    systemPrompt: string;
+    userMessage: string;
+    responseHandler: (response: string, state: BaseThreadState) => void;
+    abort?: AbortController;
+  }): Promise<{ graph: Graph<BaseThreadState>; state: BaseThreadState; threadId: string }> {
+    const requestedThreadId = String(opts.threadId || '').trim();
+    const threadId = requestedThreadId.startsWith('goals-writer:')
+      ? requestedThreadId
+      : `goals-writer:${ requestedThreadId || 'anonymous' }`;
+    const graph = createSubconsciousGraph();
+    const state = await buildSubconsciousState({
+      systemPrompt: opts.systemPrompt,
+      tools: [],
+      userMessage: opts.userMessage,
+      responseHandler: opts.responseHandler,
+      agentLabel: 'goals-writer',
+      silent: true,
+      threadId,
+      modelSlot: 'subconscious',
+      mcpOnlyTools: true,
+      injectObservations: false,
+      omitWorkerGuidance: true,
+      parentAbortSignal: opts.abort,
+      format: 'json',
+    });
+    return { graph, state, threadId: state.metadata.threadId };
+  },
+
   /**
    * Create a Tool-Result Digester graph — single-pass compression of stale
    * tool_result blocks into trusted-citation digests. Uses a responseHandler
