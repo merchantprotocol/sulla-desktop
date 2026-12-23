@@ -345,12 +345,15 @@ export class ToolCallSearchService {
       request.excludeConversationIds.length ? this.repository.resolveDescendants(request.excludeConversationIds, timeoutMs) : Promise.resolve(undefined),
     ]);
     if (excluded?.capped) notes.push('The excluded conversations launched more workers than could be listed; some of their calls may still appear.');
+    const tagOnly = Boolean(request.tag) && request.terms.length === 0;
+    const since = request.since ?? (tagOnly ? new Date(this.clock() - 7 * 24 * 60 * 60 * 1000) : undefined);
+    if (tagOnly && !request.since) notes.push('Tag-only search defaults to the most recent 7 days; set since explicitly to search older runs.');
     return {
       terms:            request.terms,
       messageTerms:     this.messageTerms(request),
       tool:             request.tool,
       failedOnly:       request.failedOnly,
-      since:            request.since,
+      since,
       before:           request.before,
       agent:            request.agent,
       jobId:            request.jobId,

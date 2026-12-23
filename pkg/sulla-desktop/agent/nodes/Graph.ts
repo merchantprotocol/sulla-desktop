@@ -239,6 +239,7 @@ export interface AgentGraphState extends BaseThreadState {
       model?:        string;          // per-agent model override: explicit model ID or tier name ('fast'|'balanced'|'powerful')
       provider?:     string;          // per-agent provider override (defaults to primary provider when only model is set)
       modelChoice?:  AgentModelChoice; // database-backed agent model_choice, also read by TurnProviderResolver
+      modelChoiceExplicit?: boolean; // raw row choice was explicitly non-default before normalization
       effort?:                   string;          // explicit per-job Codex reasoning effort
       runLocation?:  'vm' | 'container';
 

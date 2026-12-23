@@ -19,6 +19,7 @@ import {
   MODEL_DEFAULTS_IPC, sameModelDefaults, type DefaultAgentOption, type HeartbeatDefaultChoice, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaultValue, type ModelDefaultsState,
 } from '@pkg/agent/languagemodels/modelDefaultsTypes';
 import { MODEL_CLASSES, type AgentModelChoice, type ModelClass, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
+import { HeartbeatModelOwnershipPolicy } from '@pkg/agent/languagemodels/HeartbeatModelOwnershipPolicy';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const props = defineProps<{ state: ModelRoutingState; now: number }>();
@@ -195,8 +196,8 @@ function resolution(key: ModelDefaultKey): DefaultResolution {
     return defaultResolution(props.state, 'Sulla', (d as Extract<ModelDefaultChoice, { kind: 'model' }>).choice, false, props.now);
   }
   const a = shownAgent(key);
-  const modelChoice = key === 'heartbeat' && !a?.hasModelChoice
-    ? choiceOf(key)
+  const modelChoice = key === 'heartbeat'
+    ? new HeartbeatModelOwnershipPolicy().effectiveChoice(choiceOf(key), a?.modelChoice, a?.hasModelChoice === true)
     : a?.modelChoice ?? { mode: 'list' as const };
   return defaultResolution(props.state, a?.name ?? (key === 'heartbeat' ? 'Heartbeat' : 'Sulla'), modelChoice, true, props.now);
 }

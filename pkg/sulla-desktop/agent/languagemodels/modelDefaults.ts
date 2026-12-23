@@ -12,8 +12,10 @@
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { resolveRoutableAgent, SULLA_ROUTE_AGENT_ID, DEFAULT_ROUTE_GRAPH_AGENT_ID, type RoutableAgent } from '../services/ChatAgentRouting';
-import { isKnownProvider } from './modelRouter';
+import { isKnownProvider, modelRouter } from './modelRouter';
 import { isAgentModelChoice } from './threadModelChoice';
+import { HeartbeatModelOwnershipPolicy } from './HeartbeatModelOwnershipPolicy';
+import { captureWorkerRoute } from './workerModelBindings';
 import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type HeartbeatDefaultChoice, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaultValue, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
 import type { AgentModelChoice } from './modelRoutingTypes';
 
@@ -71,12 +73,12 @@ interface HeartbeatMigrationSettings {
 
 /** One-time upgrade from the former shipped Sulla heartbeat default. */
 export class ModelDefaultsHeartbeatMigration {
-  /** Keep the legacy Sulla assignment intact until the shipped Heartbeat definition is seeded. */
+  /** Keep the legacy Sulla assignment intact until any enabled Heartbeat agent row is routable. */
   deferredLegacySullaMigration = false;
 
   constructor(
     private readonly settings: HeartbeatMigrationSettings = SullaSettingsModel,
-    private readonly heartbeatIsSeeded: () => Promise<boolean> = async() => Boolean((await agentDefinitionService.findBySlug(HEARTBEAT_AGENT_ID).catch(() => null))?.is_builtin),
+    private readonly heartbeatIsSeeded: () => Promise<boolean> = async() => Boolean(await resolveRoutableAgent(HEARTBEAT_AGENT_ID).catch(() => null)),
   ) {}
 
   async migrate(saved: Partial<ModelDefaults> | null, readOnly = false): Promise<Partial<ModelDefaults> | null> {
@@ -87,7 +89,7 @@ export class ModelDefaultsHeartbeatMigration {
       && previousHeartbeat.kind === 'agent'
       && previousHeartbeat.agentId === SULLA_ROUTE_AGENT_ID;
     if (oldShippedDefault) {
-      // Do not stamp the marker until the builtin seeder has installed an enabled row.
+      // Do not stamp the marker until an enabled, non-archived Heartbeat row is routable.
       if (!await this.heartbeatIsSeeded()) {
         this.deferredLegacySullaMigration = true;
         return null;
@@ -209,17 +211,28 @@ function firstClause(text: string): string { return text.split(/;\s*/)[0].trim()
 
 /** Enabled agents for the dropdown: Sulla first, then the Agent Directory. */
 export async function enabledDefaultAgents(): Promise<DefaultAgentOption[]> {
-  const definitions = await agentDefinitionService.list().catch(() => []);
+  const [definitions, routing] = await Promise.all([
+    agentDefinitionService.list().catch(() => []),
+    modelRouter.getEditableState().catch(() => ({ workerBindings: {} } as Awaited<ReturnType<typeof modelRouter.getEditableState>>)),
+  ]);
+  const modelOwnership = new HeartbeatModelOwnershipPolicy();
   const rest = definitions
     .filter(a => a.enabled && a.status !== 'archive' && a.slug !== SULLA_ROUTE_AGENT_ID && a.slug !== DEFAULT_ROUTE_GRAPH_AGENT_ID)
-    .map(a => ({
-      slug:        a.slug,
-      name:        a.name || a.slug,
-      whenToCall:  firstClause(a.when_to_call || a.description || ''),
-      modelChoice: a.model_choice ?? (a.provider && a.model ? { mode: 'pin' as const, provider: a.provider, model: a.model } : { mode: 'list' as const }),
-      hasModelChoice: isAgentModelChoice(a.model_choice)
-        || Boolean(a.provider && a.model && !['primary', 'secondary', 'subconscious'].includes(a.model.toLowerCase())),
-    }));
+    .map(a => {
+      const workerModelRoute = captureWorkerRoute(a.slug, a.id, routing.workerBindings ?? {});
+      const ownership = modelOwnership.resolve({
+        modelChoice: a.model_choice,
+        modelChoiceExplicit: a.model_choice_explicit === true,
+        workerModelRoute,
+      });
+      return {
+        slug:           a.slug,
+        name:           a.name || a.slug,
+        whenToCall:     firstClause(a.when_to_call || a.description || ''),
+        modelChoice:    ownership.modelChoice ?? { mode: 'list' as const },
+        hasModelChoice: ownership.hasOwnModel,
+      };
+    });
   return [{ slug: SULLA_ROUTE_AGENT_ID, name: 'Sulla', whenToCall: SULLA_WHEN_TO_CALL, modelChoice: { mode: 'list' }, hasModelChoice: false }, ...rest];
 }
 

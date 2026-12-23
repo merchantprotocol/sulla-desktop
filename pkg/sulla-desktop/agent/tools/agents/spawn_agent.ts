@@ -708,6 +708,7 @@ export class SpawnAgentWorker extends BaseTool {
         modelOverride,
         workflowStep:     task.workflowStep,
         providerCliSnapshot,
+        heartbeatLineage: this.heartbeatLineage.inheritedMarker(metadata),
         runOverrides: { model: task.model, provider: task.provider, effort: task.effort, runLocation: task.runLocation },
       });
     } catch (err) {
