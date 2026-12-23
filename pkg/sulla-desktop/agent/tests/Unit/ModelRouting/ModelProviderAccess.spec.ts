@@ -56,7 +56,7 @@ vi.mock('../../../tools/models/shared', () => ({ getCliStatus: async(providerId:
   installed: f.cli[providerId] === true,
   unavailable: f.cliUnknown[providerId] === true,
   ...(providerId === 'antigravity' ? { authenticated: f.antigravityAuthenticated } : {}),
-}) }));
+}), clearProviderCliStatus: vi.fn() }));
 vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
 vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ hasPendingCredential: () => false, getPendingCredential: () => undefined }));
 vi.mock('../../../languagemodels/GrokModelCatalog', () => ({ grokModelCatalog: {

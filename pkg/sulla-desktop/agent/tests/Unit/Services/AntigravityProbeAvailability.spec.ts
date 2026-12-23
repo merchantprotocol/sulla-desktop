@@ -31,7 +31,7 @@ import { clearAntigravityStatus, getCliStatus, isTransientCliProbeFailure } from
 import { WorkerModelRoutingService } from '../../../services/WorkerModelRouting';
 import { AccountAuthorityUnavailable } from '../../../services/WorkerModelRoutingPolicy';
 import { InfrastructureFailure } from '../../../languagemodels/providerRecovery';
-import { type WorkerModelRoute } from '../../../languagemodels/workerModelBindings';
+import { WorkerCatalogUnavailable, type WorkerModelRoute } from '../../../languagemodels/workerModelBindings';
 
 const agyCandidate = { provider: 'antigravity', model: 'gemini-4-neon' };
 const agyRoute = (): WorkerModelRoute => ({
