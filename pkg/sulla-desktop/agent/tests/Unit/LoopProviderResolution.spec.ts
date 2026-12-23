@@ -67,7 +67,9 @@ describe('LoopProviderResolution', () => {
     expect(attempts).toBe(3);
     expect(failure).toBeInstanceOf(LoopProviderResolutionError);
     expect(failure).toMatchObject({ stage: 'turnProviderResolver.resolve', attempts: 3, timedOut: false });
-    expect((failure as Error).message).toContain('failed at turnProviderResolver.resolve after 3 attempt(s)');
+    expect((failure as Error).message).toMatch(
+      /failed at turnProviderResolver\.resolve(?: \(slowest step: .+? \d+(?:\.\d+)? ms\))? after 3 attempt\(s\)/,
+    );
     expect((failure as Error).message).toContain('claude-code client is not installed');
     expect((failure as Error).cause).toBe(underlying);
     // risk: credential leak through error text
@@ -91,19 +93,24 @@ describe('LoopProviderResolution', () => {
   // Catches: deadline errors reverting to only the outer turnProviderResolver.resolve label
   it('names the slowest measured inner step in a deadline error', async() => {
     vi.useFakeTimers();
-    const resolution = new LoopProviderResolution({ timeoutMs: 50, attemptTimeoutMs: 50, maxAttempts: 1 });
-    const pending = resolution.run(async({ stage, timer, signal }) => stage('turnProviderResolver.resolve', async() => {
-      const stop = timer.start('agentDefinition.findBySlug', signal, 2);
-      await new Promise(resolve => setTimeout(resolve, 25));
-      stop?.();
-      return new Promise<never>(() => {});
-    }));
-    const caught = pending.catch(error => error);
-    await vi.advanceTimersByTimeAsync(60);
-    const error = await caught;
-    expect(error).toBeInstanceOf(LoopProviderResolutionError);
-    expect(error.message).toMatch(/slowest step: agentDefinition\.findBySlug \d+ ms/);
-    vi.useRealTimers();
+    try {
+      let activeMs = 0;
+      const resolution = new LoopProviderResolution({ timeoutMs: 50, attemptTimeoutMs: 50, maxAttempts: 1 }, () => activeMs);
+      const pending = resolution.run(async({ stage, timer, signal }) => stage('turnProviderResolver.resolve', async() => {
+        const stop = timer.start('agentDefinition.findBySlug', signal, 2);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        stop?.();
+        return new Promise<never>(() => {});
+      }));
+      const caught = pending.catch(error => error);
+      activeMs = 60;
+      await vi.advanceTimersByTimeAsync(60);
+      const error = await caught;
+      expect(error).toBeInstanceOf(LoopProviderResolutionError);
+      expect(error.message).toMatch(/slowest step: agentDefinition\.findBySlug \d+ ms/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not count a suspended wall-clock timer as an active timeout after resume', async() => {

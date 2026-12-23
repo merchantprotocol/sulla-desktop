@@ -367,10 +367,8 @@ it('uses and decrements drifted stored counters when reconciliation is disabled'
 
   expect(result.deletedRows).toBe(1);
   expect(result.deletedBytes).toBe(Number(before.live_bytes));
-  const state = (await db.query<{ live_bytes: string; live_rows: string }>(
-    'SELECT live_bytes::text AS live_bytes, live_rows::text AS live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1',
-  )).rows[0];
-  expect(Number(state.live_bytes)).toBe(driftBytes);
-  expect(Number(state.live_rows)).toBe(driftRows);
+  const state = await repository.getStorageStats();
+  expect(state.liveBytes).toBe(driftBytes);
+  expect(state.rowCount).toBe(driftRows);
   expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(0);
 });
