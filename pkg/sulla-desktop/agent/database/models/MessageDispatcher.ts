@@ -573,6 +573,24 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     ctx.messages.push(record);
     return;
   }
+  if (activity?.kind === 'status_report') {
+    const clearStatusReport = data?.clearStatusReport === true;
+    const text = contentToString(data?.content ?? '').trim();
+    if (!clearStatusReport && !text) return;
+    const id = chatEventMessageId(ctx, agentId, msgThreadId, msg, 'status_report');
+    if (ctx.messages.some(message => message.id === id)) return;
+    ctx.messages.push({
+      id,
+      ...creationTime,
+      channelId: agentId,
+      threadId:  msgThreadId,
+      role:      'assistant',
+      kind:      'status_report',
+      content:   clearStatusReport ? '' : text,
+      ...(clearStatusReport ? { clearStatusReport: true } : {}),
+    });
+    return;
+  }
   // Only the primary orchestration loop's emissions affect run-state.
   // Subconscious agents emit on the `subconscious_message` wire type
   // (see SubconsciousAgentNode + BaseNode.wsChatMessage's messageType

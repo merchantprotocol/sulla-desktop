@@ -211,7 +211,7 @@ export class BackendMessageProjector {
       } as SullaMessage };
     }
     if (b.kind === 'html') return { handled: true, message: { id, kind: 'html', createdAt, html: b.content ?? '', agentReporting: b.agentReporting } as HtmlMessage };
-    if (b.kind === 'speak') return { handled: true, message: null };
+    if (b.kind === 'speak' || b.kind === 'status_report') return { handled: true, message: null };
     if (b.kind === 'notice') return { handled: true, message: { id, kind: 'notice', createdAt, text: b.content ?? '', action: { label: 'Connect', kind: 'connect' } } as NoticeMessage };
     if (b.role === 'error' || b.kind === 'error') return { handled: true, message: { id, kind: 'error', createdAt, text: b.content ?? 'An error occurred' } as ErrorMessage };
 

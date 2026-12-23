@@ -36,8 +36,6 @@
       <div class="composer-up-row">
         <div class="dock-status">
           <slot name="status-line">
-            <!-- Keep its tab-dot activity wiring alive; the roll-up owns the visible line. -->
-            <ThreadStatusLine v-show="false" />
             <StatusRollup
               v-if="statusThreadId && threadActivity"
               class="dock-rollup"
@@ -85,6 +83,9 @@
             @choose="chooseEnvironment"
           />
         </div>
+      </div>
+      <div class="composer-pinned-status">
+        <ThreadStatusLine />
       </div>
       <div class="composer-card">
         <div class="composer-top">
@@ -974,7 +975,9 @@ defineExpose({ wrapEl, focus: () => inputRef.value?.focus() });
 .composer-inner { position: relative; width: 100%; max-width: 760px; min-width: 0; margin: 0 auto; }
 .chat-root.artifact-open .composer-wrap { left: 0; right: 0; }
 .chat-root.artifact-open .composer-inner { max-width: 760px; }
-.composer-up-row { display: flex; align-items: flex-end; gap: 12px; min-width: 0; margin-bottom: 12px; padding: 0 10px; }
+.composer-up-row { display: flex; align-items: flex-end; gap: 12px; min-width: 0; margin-bottom: 10px; padding: 0 10px; }
+.composer-pinned-status { min-width: 0; margin-bottom: 8px; }
+.composer-pinned-status:empty { display: none; }
 .dock-status { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; max-width: 470px; }
 .dock-rollup { flex: 1 1 auto; min-width: 0; overflow: hidden; }
 .dock-status :deep(.status-rollup) { min-width: 0; }

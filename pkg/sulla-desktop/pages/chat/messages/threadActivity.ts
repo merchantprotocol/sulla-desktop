@@ -3,20 +3,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { ChatTabBrowserActivityState } from '@pkg/shared/ChatTabActivity';
 import { AgentStallClassification } from '@pkg/shared/agentState/AgentStallClassification';
 import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
-import type { ChatTabBrowserActivityState } from '@pkg/shared/ChatTabActivity';
 
 import type { Message } from '../models/Message';
 
 /**
  * What a chat thread is doing right now, so a thread never looks the same
- * whether Sulla is busy, waiting, blocked on the user or idle.
- * Priority: needs you > stalled > working > quiet > waiting > idle. Quiet is an
- * agent with no output lately whose container is still running; stalled is one
- * that stopped responding (or that we cannot see running).
+ * whether Sulla is busy, waiting, monitoring, blocked on the user or idle.
+ * Priority: needs you > stalled > working > quiet > waiting > monitoring > idle.
+ * Quiet is an agent with no output lately whose container is still running;
+ * stalled is one that stopped responding (or that we cannot see running).
  */
-export type ThreadActivityState = 'you' | 'stalled' | 'working' | 'quiet' | 'waiting' | 'idle';
+export type ThreadActivityState = 'you' | 'stalled' | 'working' | 'quiet' | 'waiting' | 'monitoring' | 'idle';
 
 export interface ThreadActivityItem {
   state:  Exclude<ThreadActivityState, 'idle'>;
@@ -28,15 +28,34 @@ export interface ThreadActivityItem {
   ref:    { kind: 'agent'; key: string } | { kind: 'message'; id: string } | { kind: 'heartbeat' };
 }
 
+export interface ThreadActivityCountdown {
+  text:    string;
+  expired: boolean;
+  kind:    'working' | 'waiting' | 'monitoring';
+}
+
 export interface ThreadActivity {
-  state:           ThreadActivityState;
-  lead:            string;
-  parts:           string[];
-  items:           ThreadActivityItem[];
+  state:            ThreadActivityState;
+  lead:             string;
+  parts:            string[];
+  /** Concise single-line summary for the pinned status strip. */
+  detail?:          string;
+  /** Live countdown or elapsed badge for working, waiting, or monitoring states. */
+  countdown?:       ThreadActivityCountdown | null;
+  /** Latest parent AGENT_CONTINUE STATUS_REPORT surfaced in the pinned strip. */
+  statusReport?:    string | null;
+  items:            ThreadActivityItem[];
   /** Latest activity across the thread's running work, for the "last activity" age. */
-  lastActivityAt?: number;
+  lastActivityAt?:  number;
   /** Browser status remains separate so an off-tab browser dot has its own color/state. */
   browserActivity?: ChatTabBrowserActivityState;
+}
+
+export interface ThreadActivityHeartbeatInput {
+  enabled:         boolean;
+  intervalMinutes: number | null;
+  nextAt?:         number | null;
+  paused?:         boolean;
 }
 
 export interface ThreadActivityInput {
@@ -44,15 +63,70 @@ export interface ThreadActivityInput {
   messages:         readonly Message[];
   agents:           readonly AgentStateRow[];
   heartbeatMinutes: number | null;
+  heartbeat?:       ThreadActivityHeartbeatInput | null;
+  now?:             number;
+  statusReport?:    string | null;
   browserActivity?: ChatTabBrowserActivityState;
 }
 
 const LEAD: Record<ThreadActivityState, string> = {
-  you: 'Needs you', stalled: 'No progress', working: 'Working', quiet: 'Quiet', waiting: 'Waiting', idle: 'Idle',
+  you:        'Needs you',
+  stalled:    'No progress',
+  working:    'Working',
+  quiet:      'Quiet',
+  waiting:    'Waiting',
+  monitoring: 'Monitoring',
+  idle:       'Idle',
 };
 
 function plural(n: number, word: string): string {
   return `${ n } ${ word }${ n === 1 ? '' : 's' }`;
+}
+
+function shortenShas(text: string): string {
+  return text.replace(/\b([0-9a-f]{7})[0-9a-f]{33}\b/g, '$1').trim();
+}
+
+/**
+ * Formats a remaining duration into a compact tabular-nums countdown.
+ * Deadlines at or past 0s return `{ text: zeroLabel, expired: true }` (never negative).
+ */
+export function formatCountdown(
+  remainingMs: number,
+  zeroLabel: 'waking now…' | 'checking now…',
+): { text: string; expired: boolean } {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+    return { text: zeroLabel, expired: true };
+  }
+  const totalSeconds = Math.max(1, Math.floor(remainingMs / 1000));
+  if (totalSeconds >= 3600) {
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    return { text: `${ hours }h ${ String(minutes).padStart(2, '0') }m`, expired: false };
+  }
+  if (totalSeconds >= 60) {
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return { text: `${ minutes }m ${ String(seconds).padStart(2, '0') }s`, expired: false };
+  }
+  return { text: `${ totalSeconds }s`, expired: false };
+}
+
+/** Formats a non-negative elapsed duration into a compact tabular-nums label. */
+export function formatElapsed(elapsedMs: number): string {
+  if (!Number.isFinite(elapsedMs) || elapsedMs <= 0) return '0s';
+  const totalSeconds = Math.floor(elapsedMs / 1000);
+  if (totalSeconds >= 3600) {
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    return `${ hours }h ${ String(minutes).padStart(2, '0') }m`;
+  }
+  if (totalSeconds >= 60) {
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${ minutes }m ${ String(seconds).padStart(2, '0') }s`;
+  }
+  return `${ totalSeconds }s`;
 }
 
 /**
@@ -76,12 +150,18 @@ export function waitTarget(row: AgentStateRow): 'github' | 'other' | null {
   return row.waitReason && GITHUB_WAIT.test(row.waitReason) ? 'github' : 'other';
 }
 
-/** "Waiting on GitHub: CI full-tests running on 391bf1f · checks again 12:12" */
+/** "waiting on GitHub: CI full-tests running on 391bf1f · checks again 12:12" */
 export function waitDetail(row: AgentStateRow): string {
-  const reason = (row.waitReason ?? '').replace(/\b([0-9a-f]{7})[0-9a-f]{33}\b/g, '$1').trim();
+  const reason = shortenShas(row.waitReason ?? '');
   const wake = row.wakeAt ? ` · checks again ${ clockOf(row.wakeAt) }` : '';
   if (!reason) return `waiting${ wake ? ` until it checks again${ wake.replace(' · checks again', '') }` : '' }`;
   return `${ waitTarget(row) === 'github' ? 'waiting on GitHub' : 'waiting' }: ${ reason }${ wake }`;
+}
+
+function waitStripSummary(row: AgentStateRow): string {
+  const reason = shortenShas(row.waitReason ?? '');
+  if (!reason) return 'Waiting for scheduled check';
+  return waitTarget(row) === 'github' ? `On GitHub: ${ reason }` : reason;
 }
 
 function clockOf(iso: string): string {
@@ -105,19 +185,32 @@ export function blockedDetail(row: AgentStateRow): string {
   return `waiting on Sulla: ${ row.stateReason || row.lastCheckinSummary || 'reported a blocker' }`;
 }
 
-function agentItem(row: AgentStateRow): ThreadActivityItem | null {
+function resolveArmedHeartbeat(input: ThreadActivityInput): { intervalMinutes: number; nextAt: number | null } | null {
+  if (input.heartbeat !== undefined) {
+    const hb = input.heartbeat;
+    if (!hb || !hb.enabled || hb.paused || !hb.intervalMinutes || hb.intervalMinutes <= 0) return null;
+    const nextAt = typeof hb.nextAt === 'number' && Number.isFinite(hb.nextAt) ? hb.nextAt : null;
+    return { intervalMinutes: hb.intervalMinutes, nextAt };
+  }
+  if (input.heartbeatMinutes && input.heartbeatMinutes > 0) {
+    return { intervalMinutes: input.heartbeatMinutes, nextAt: null };
+  }
+  return null;
+}
+
+function agentItem(row: AgentStateRow, now: number): ThreadActivityItem | null {
   const at = Date.parse(row.lastActivityAt) || undefined;
   const ref = { kind: 'agent' as const, key: row.key };
   const said = row.lastCheckinSummary || row.stateReason || '';
   switch (row.state) {
   case 'working': case 'queued':
-    return { state: 'working', title: row.label, detail: runningDetail(row, Date.now()) || said || (row.state === 'queued' ? 'starting' : 'working'), at, ref };
+    return { state: 'working', title: row.label, detail: runningDetail(row, now) || said || (row.state === 'queued' ? 'starting' : 'working'), at, ref };
   case 'parked': {
     const parked = parkedActivity(row);
     return parked.state === 'waiting' ? { state: 'waiting', title: row.label, detail: parked.detail, at, ref } : null;
   }
   case 'quiet':
-    return { state: AgentStallClassification.isStalled(row.state, row.runtimeAlive) ? 'stalled' : 'quiet', title: row.label, detail: quietDetail(row, Date.now()), at, ref };
+    return { state: AgentStallClassification.isStalled(row.state, row.runtimeAlive) ? 'stalled' : 'quiet', title: row.label, detail: quietDetail(row, now), at, ref };
   case 'blocked':
     return { state: 'waiting', title: row.label, detail: blockedDetail(row), at, ref };
   default:
@@ -139,62 +232,157 @@ function humanItems(messages: readonly Message[]): ThreadActivityItem[] {
 }
 
 export function deriveThreadActivity(input: ThreadActivityInput): ThreadActivity {
-  const items = [
+  const now = input.now ?? Date.now();
+  const armedHeartbeat = resolveArmedHeartbeat(input);
+  const rawReport = typeof input.statusReport === 'string' ? input.statusReport.trim() : '';
+
+  const items: ThreadActivityItem[] = [
     ...humanItems(input.messages),
-    ...input.agents.map(agentItem).filter((item): item is ThreadActivityItem => item !== null),
+    ...input.agents.map(row => agentItem(row, now)).filter((item): item is ThreadActivityItem => item !== null),
   ];
   const has = (state: ThreadActivityState) => items.some(item => item.state === state);
   const count = (state: ThreadActivityState) => items.filter(item => item.state === state).length;
-  if (input.heartbeatMinutes) {
-    items.push({ state: 'waiting', title: 'Heartbeat', detail: `every ${ input.heartbeatMinutes } min`, ref: { kind: 'heartbeat' } });
+
+  let heartbeatCountdown: ThreadActivityCountdown | null = null;
+  if (armedHeartbeat) {
+    if (armedHeartbeat.nextAt !== null) {
+      const cd = formatCountdown(armedHeartbeat.nextAt - now, 'checking now…');
+      heartbeatCountdown = {
+        text:    cd.expired ? cd.text : `next check in ${ cd.text }`,
+        expired: cd.expired,
+        kind:    'monitoring',
+      };
+    }
+    items.push({
+      state:  'monitoring',
+      title:  'Thread Heartbeat',
+      detail: heartbeatCountdown ? `every ${ armedHeartbeat.intervalMinutes }m · ${ heartbeatCountdown.text }` : `every ${ armedHeartbeat.intervalMinutes }m`,
+      ref:    { kind: 'heartbeat' },
+    });
   }
+
   const activity = items.map(item => item.at ?? 0).filter(Boolean);
   const lastActivityAt = activity.length ? Math.max(...activity) : undefined;
 
   let state: ThreadActivityState;
   let parts: string[];
+  let detail: string;
+  let countdown: ThreadActivityCountdown | null = null;
+
   if (has('you')) {
     state = 'you';
     parts = items.filter(item => item.state === 'you').map(item => `${ item.title }: ${ item.detail }`).slice(0, 2);
+    detail = parts.join(' · ');
   } else if (has('stalled')) {
     state = 'stalled';
     // One silent agent must not hide the rest: say what else is still moving.
     const working = count('working');
     const waiting = items.filter(item => item.state === 'waiting' && item.ref.kind === 'agent').length;
-    parts = [`${ plural(count('stalled'), 'agent') } stopped responding`, ...(working ? [`${ plural(working, 'agent') } still working`] : []), ...(waiting ? [`${ plural(waiting, 'agent') } waiting`] : []), ...(count('quiet') ? [`${ plural(count('quiet'), 'agent') } quiet`] : [])];
+    parts = [
+      `${ plural(count('stalled'), 'agent') } stopped responding`,
+      ...(working ? [`${ plural(working, 'agent') } still working`] : []),
+      ...(waiting ? [`${ plural(waiting, 'agent') } waiting`] : []),
+      ...(count('quiet') ? [`${ plural(count('quiet'), 'agent') } quiet`] : []),
+    ];
+    detail = parts.join(' · ');
   } else if (input.running || has('working')) {
     state = 'working';
-    parts = [count('working') ? `${ plural(count('working'), 'agent') } running` : 'Sulla is replying'];
-    const lead = items.find(item => item.state === 'working');
-    if (lead) parts.push(lead.title);
+    const workingCount = count('working');
+    parts = [workingCount ? `${ plural(workingCount, 'agent') } running` : 'Sulla is replying'];
+    const leadItem = items.find(item => item.state === 'working');
+    if (leadItem) parts.push(leadItem.title);
     if (has('quiet')) parts.push(`${ count('quiet') } quiet`);
     const waiting = items.filter(item => item.state === 'waiting' && item.ref.kind === 'agent').length;
     if (waiting) parts.push(`${ plural(waiting, 'agent') } waiting`);
+
+    if (workingCount === 1 && leadItem && !waiting && !has('quiet')) {
+      const stepDetail = leadItem.detail && leadItem.detail !== 'working' ? leadItem.detail : '';
+      detail = stepDetail ? `${ leadItem.title } · ${ stepDetail }` : leadItem.title;
+    } else {
+      detail = parts.join(' · ');
+    }
+
+    const activeRows = input.agents.filter(row => row.state === 'working' || row.state === 'queued');
+    const starts = activeRows
+      .map(row => Date.parse(row.toolInFlight?.since ?? row.startedAt ?? row.lastActivityAt))
+      .filter(Number.isFinite);
+    if (starts.length) {
+      const earliest = Math.min(...starts);
+      countdown = { text: formatElapsed(Math.max(0, now - earliest)), expired: false, kind: 'working' };
+    }
   } else if (has('quiet')) {
     state = 'quiet';
     const waiting = items.filter(item => item.state === 'waiting' && item.ref.kind === 'agent').length;
     parts = [`${ plural(count('quiet'), 'agent') } quiet`, 'still running', ...(waiting ? [`${ plural(waiting, 'agent') } waiting`] : [])];
+    detail = parts.join(' · ');
   } else if (has('waiting')) {
     state = 'waiting';
     const parked = input.agents.filter(row => row.state === 'parked' && parkedActivity(row).state === 'waiting');
+    const blocked = input.agents.filter(row => row.state === 'blocked');
     const onGitHub = parked.filter(row => waitTarget(row) === 'github').length;
     const others = parked.length - onGitHub;
     parts = [
       ...(onGitHub ? [`${ plural(onGitHub, 'agent') } waiting on GitHub checks`] : []),
       ...(others ? [`${ plural(others, 'agent') } waiting on ${ onGitHub ? 'other work' : 'others' }`] : []),
-      ...(input.agents.some(row => row.state === 'blocked') ? [`${ plural(input.agents.filter(row => row.state === 'blocked').length, 'agent') } waiting on Sulla`] : []),
+      ...(blocked.length ? [`${ plural(blocked.length, 'agent') } waiting on Sulla`] : []),
     ];
-    // When the next of them looks again, so a quiet thread reads as scheduled, not stuck.
-    const next = parked.map(row => (row.wakeAt ? Date.parse(row.wakeAt) : NaN)).filter(Number.isFinite).sort((a, b) => a - b)[0];
-    if (next) parts.push(`next check ${ clockOf(new Date(next).toISOString()) }`);
-    if (input.heartbeatMinutes) parts.push(`heartbeat every ${ input.heartbeatMinutes } min`);
+
+    const timerParked = parked
+      .filter(row => row.waitingOnChildren <= 0 && Boolean(row.waitReason || row.wakeAt))
+      .map(row => ({ row, wakeMs: row.wakeAt ? Date.parse(row.wakeAt) : Number.POSITIVE_INFINITY }))
+      .sort((a, b) => a.wakeMs - b.wakeMs);
+    const soonestWake = timerParked.find(entry => Number.isFinite(entry.wakeMs))?.wakeMs;
+    if (soonestWake !== undefined) {
+      parts.push(`next check ${ clockOf(new Date(soonestWake).toISOString()) }`);
+      const cd = formatCountdown(soonestWake - now, 'waking now…');
+      countdown = {
+        text:    cd.expired ? cd.text : `wakes in ${ cd.text }`,
+        expired: cd.expired,
+        kind:    'waiting',
+      };
+    }
+
+    const childManagers = parked.filter(row => row.waitingOnChildren > 0);
+    if (timerParked.length > 0) {
+      const primary = waitStripSummary(timerParked[0].row);
+      const extraCount = parked.length + blocked.length - 1;
+      detail = extraCount > 0 ? `${ primary } (+${ extraCount } more waiting)` : primary;
+    } else if (childManagers.length > 0) {
+      const mgr = childManagers[0];
+      const totalChildren = childManagers.reduce((sum, row) => sum + Math.max(0, row.waitingOnChildren), 0);
+      const latest = mgr.lastCheckinSummary?.trim();
+      detail = `${ mgr.label } waiting on ${ plural(mgr.waitingOnChildren, 'agent') }${ latest ? ` · Latest: ${ latest }` : '' }`;
+      countdown = { text: `${ totalChildren } active`, expired: false, kind: 'waiting' };
+    } else if (blocked.length > 0) {
+      detail = blockedDetail(blocked[0]);
+    } else {
+      detail = parts.join(' · ');
+    }
+
+    if (armedHeartbeat) parts.push(`heartbeat every ${ armedHeartbeat.intervalMinutes } min`);
+  } else if (armedHeartbeat) {
+    state = 'monitoring';
+    detail = `Heartbeat every ${ armedHeartbeat.intervalMinutes }m`;
+    parts = [detail, ...(heartbeatCountdown ? [heartbeatCountdown.text] : [])];
+    countdown = heartbeatCountdown;
   } else {
     state = 'idle';
     const idleAgents = input.agents.filter(row => row.state === 'parked' && parkedActivity(row).state === 'idle').length;
     parts = [idleAgents ? `${ plural(idleAgents, 'agent') } idle, waiting for a message` : 'nothing running or scheduled'];
+    detail = '';
   }
 
-  return { state, lead: LEAD[state], parts, items, lastActivityAt, ...(input.browserActivity ? { browserActivity: input.browserActivity } : {}) };
+  return {
+    state,
+    lead:         LEAD[state],
+    parts,
+    detail,
+    countdown,
+    statusReport: state === 'idle' ? null : (rawReport || null),
+    items,
+    lastActivityAt,
+    ...(input.browserActivity ? { browserActivity: input.browserActivity } : {}),
+  };
 }
 
 /**
@@ -217,7 +405,8 @@ export function activityAge(ms: number): string {
 
 /** Same agent-only breakdown for group counts and the expanded status view. */
 export function agentCountSummary(rows: readonly AgentStateRow[]): string {
-  const items = rows.map(agentItem).filter((item): item is ThreadActivityItem => item !== null);
+  const now = Date.now();
+  const items = rows.map(row => agentItem(row, now)).filter((item): item is ThreadActivityItem => item !== null);
   const labels: [ThreadActivityState, string][] = [['working', 'working'], ['waiting', 'waiting'], ['quiet', 'quiet'], ['stalled', 'stopped responding']];
   const parts = labels.flatMap(([state, label]) => { const count = items.filter(item => item.state === state).length; return count ? [`${ count } ${ label }`] : [] });
   const idle = rows.filter(row => row.state === 'parked' && parkedActivity(row).state === 'idle').length;
