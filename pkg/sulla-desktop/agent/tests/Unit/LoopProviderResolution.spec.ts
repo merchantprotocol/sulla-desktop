@@ -103,8 +103,10 @@ describe('LoopProviderResolution', () => {
         return new Promise<never>(() => {});
       }));
       const caught = pending.catch(error => error);
+      activeMs = 25;
+      await vi.advanceTimersByTimeAsync(25);
       activeMs = 60;
-      await vi.advanceTimersByTimeAsync(60);
+      await vi.advanceTimersByTimeAsync(35);
       const error = await caught;
       expect(error).toBeInstanceOf(LoopProviderResolutionError);
       expect(error.message).toMatch(/slowest step: agentDefinition\.findBySlug \d+ ms/);
