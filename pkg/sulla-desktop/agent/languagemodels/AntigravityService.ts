@@ -5,7 +5,6 @@
 
 import { resolveAntigravityModelAndEffort } from './AntigravityModelCatalog';
 import { CliAgentService, type CliAgentEventResult, type CliAgentRunContext } from './CliAgentService';
-import { getProviderExecutionTransport } from './ProviderExecutionTransport';
 import {
   ANTIGRAVITY_COMMAND,
   ANTIGRAVITY_CONTAINER_BIN,
@@ -74,7 +73,7 @@ function parseAntigravityEvent(event: any): CliAgentEventResult {
 export class AntigravityService extends CliAgentService {
   private readonly quotaGate = new ModelCliQuotaGateService();
 
-  constructor(model?: string, effort?: string) {
+  constructor(model?: string, effort?: string, startDependencies: ConstructorParameters<typeof CliAgentService>[2] = {}) {
     super({
       id:                        ANTIGRAVITY_MODEL.id,
       name:                      'Google Antigravity',
@@ -92,7 +91,7 @@ export class AntigravityService extends CliAgentService {
       encodePrompt:              prompt => `${ JSON.stringify({ event: 'user', message: { content: prompt } }) }\n`,
       parseEvent:                parseAntigravityEvent,
       isResumeFailure:           message => /(?:no|unknown) conversation|conversation.*(?:not found|does not exist)|could not open the conversation|failed to load session|session.*not found/i.test(message),
-    });
+    }, undefined, startDependencies);
     const resolved = resolveAntigravityModelAndEffort(model, effort);
     if (resolved.modelId) this.setModel(resolved.modelId);
     else if (model) this.setModel(model);
@@ -107,7 +106,7 @@ export class AntigravityService extends CliAgentService {
 
   override async chatStream(messages: ChatMessage[], callbacks: StreamCallbacks, options: Parameters<CliAgentService['chatStream']>[2] = {}) {
     const metadata = options.state?.metadata;
-    const isContainer = getProviderExecutionTransport().runtime === 'container';
+    const isContainer = this.transportProvider().runtime === 'container';
     if (metadata?.mcpOnlyTools === true && !isContainer) {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
     }
