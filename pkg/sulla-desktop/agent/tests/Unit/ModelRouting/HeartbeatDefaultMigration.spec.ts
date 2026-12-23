@@ -33,4 +33,14 @@ describe('Heartbeat default migration', () => {
     expect(await migration.migrate(humanChoice)).toBeNull();
     expect(writes).toEqual([['modelDefaultsHeartbeatMigratedV1', true]]);
   });
+  // Story: Heartbeat storage keeps an agent plus independent model choice and converts legacy model-only values without changing the pin.
+  // Asked: 2026-12-23 · Source: Jonathon binding storage/migration direction
+  // Catches: restoring the removed kind-based Heartbeat shape or losing a legacy exact model choice.
+  it('normalizes the new shape and converts a legacy model choice', () => {
+    const migration = new ModelDefaultsHeartbeatMigration({ get: async() => false, set: async() => {} }, async() => true);
+    const modelChoice = { mode: 'pin' as const, provider: 'codex', model: 'gpt-6.2-sol' };
+    expect(migration.normalize({ agentId: 'custom', modelChoice }, { mode: 'list' }, false)).toEqual({ agentId: 'custom', modelChoice });
+    expect(migration.normalize({ kind: 'model', choice: modelChoice }, { mode: 'list' }, false)).toEqual({ agentId: 'heartbeat', modelChoice });
+  });
+
 });
