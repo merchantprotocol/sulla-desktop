@@ -62,6 +62,7 @@ function getIpcRenderer(): any {
  * bypasses this model.
  */
 export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
+  private static readonly cacheHash = 'sulla_settings_records';
   protected readonly tableName = 'sulla_settings';
   protected get tableRef(): string {
     return 'sulla_settings';
@@ -194,13 +195,52 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     }
   }
 
-  private static async cachePut(property: string, value: string): Promise<void> {
+  /** One atomic Redis field keeps value and cast metadata from different writes from mixing. */
+  private static parseCacheRecord(raw: string | null): { value: string; cast: string | null } | null {
+    if (raw === null) return null;
     try {
-      await redisClient.hset('sulla_settings', property, value);
+      const record = JSON.parse(raw) as { value?: unknown; cast?: unknown };
+      if (typeof record?.value !== 'string') return null;
+      return { value: record.value, cast: typeof record.cast === 'string' ? record.cast : null };
+    } catch {
+      return null;
+    }
+  }
+
+  private static async cacheGetRecord(property: string): Promise<{ value: string; cast: string | null } | null> {
+    if (this.redisStale.has(property)) return null;
+    try {
+      const raw = await redisClient.hget(this.cacheHash, property);
+      return this.parseCacheRecord(raw);
+    } catch (err) {
+      console.warn(`[SullaSettingsModel] Redis record read skipped for ${ property }; using PostgreSQL:`, err instanceof Error ? err.message : err);
+      return null;
+    }
+  }
+
+  private static async cachePut(property: string, value: string, cast?: string): Promise<void> {
+    try {
+      const pipeline = redisClient.pipeline();
+      pipeline.hset('sulla_settings', property, value);
+      pipeline.hset(this.cacheHash, property, JSON.stringify({ value, cast: cast ?? null }));
+      await pipeline.exec();
       this.redisStale.delete(property);
     } catch (err) {
       this.redisStale.add(property);
       console.warn(`[SullaSettingsModel] Redis write skipped for ${ property }:`, err instanceof Error ? err.message : err);
+    }
+  }
+
+  private static async cacheDelete(properties: readonly string[]): Promise<void> {
+    if (properties.length === 0) return;
+    try {
+      const pipeline = redisClient.pipeline();
+      pipeline.hdel('sulla_settings', ...properties);
+      pipeline.hdel(this.cacheHash, ...properties);
+      await pipeline.exec();
+      for (const property of properties) this.redisStale.delete(property);
+    } catch {
+      for (const property of properties) this.redisStale.add(property);
     }
   }
 
@@ -330,6 +370,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
         const property = setting.attributes.property!;
         const value = setting.attributes.value;
         pipeline.hset('sulla_settings', property, String(value));
+        pipeline.hset(this.cacheHash, property, JSON.stringify({ value: String(value), cast: setting.attributes.cast ?? null }));
       }
       await pipeline.exec();
     } catch (error) {
@@ -353,13 +394,22 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       if (local && local.expiresAt > Date.now()) return this.sanitizeSettingValue(property, local.value, _default);
       this.localCache.delete(property);
 
-      // Redis → PG path (values are strings)
+      // Redis record cache carries both fields atomically, so warm reads do not
+      // SELECT the same setting merely to recover cast metadata.
+      const record = await this.cacheGetRecord(property);
+      if (record) {
+        const value = this.sanitizeSettingValue(property, this.castValue(record.value, record.cast ?? undefined), _default);
+        this.localCache.set(property, { value, expiresAt: Date.now() + this.localCacheTtlMs });
+        return value;
+      }
+
+      // Legacy Redis entries may have only the value hash. Upgrade them once.
       const cached = await this.cacheGet(property);
       if (cached !== null) {
-        // Get cast from DB since Redis doesn't store it
         const setting = await this.find(property);
         if (setting) {
           const cast = setting.attributes.cast;
+          await this.cachePut(property, cached, cast);
           const value = this.sanitizeSettingValue(property, this.castValue(cached, cast), _default);
           this.localCache.set(property, { value, expiresAt: Date.now() + this.localCacheTtlMs });
           return value;
@@ -372,7 +422,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       if (setting) {
         const value = setting.attributes.value;
         const cast = setting.attributes.cast;
-        await this.cachePut(property, value);
+        await this.cachePut(property, value, cast);
         const castValue = this.sanitizeSettingValue(property, this.castValue(value, cast), _default);
         this.localCache.set(property, { value: castValue, expiresAt: Date.now() + this.localCacheTtlMs });
         return castValue;
@@ -418,18 +468,14 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     const stringValue = this.toStringValue(value, valueCast);
 
     if (this.isReady) {
-      // Write-through to PG + Redis (unchanged)
-      const existing = await this.find(property);
-      if (existing) {
-        existing.attributes.value = stringValue;
-        existing.attributes.cast = cast;
-        await existing.save();
-      } else {
-        const model = new this();
-        model.attributes = { property, value: stringValue, cast };
-        await model.save();
-      }
-      await this.cachePut(property, stringValue);
+      // Atomic upsert avoids a read-before-write SELECT and its race with a
+      // concurrent setting creator. Redis remains the shared read cache.
+      await postgresClient.query(
+        `INSERT INTO sulla_settings (property, value, "cast") VALUES ($1, $2, $3)
+         ON CONFLICT (property) DO UPDATE SET value = EXCLUDED.value, "cast" = EXCLUDED."cast"`,
+        [property, stringValue, cast ?? null],
+      );
+      await this.cachePut(property, stringValue, cast);
       const localValue = this.sanitizeSettingValue(property, this.castValue(stringValue, cast), value);
       this.localCache.set(property, { value: localValue, expiresAt: Date.now() + this.localCacheTtlMs });
       return;
@@ -458,7 +504,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       return serialized;
     });
     this.invalidateLocal(property);
-    await this.cachePut(property, value);
+    await this.cachePut(property, value, 'json');
     this.invalidateLocal(property);
   }
 
@@ -529,11 +575,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     const model = new this();
     model.attributes.property = property;
     await model.delete();
-    try {
-      await redisClient.hdel('sulla_settings', property);
-    } catch {
-      this.redisStale.add(property);
-    }
+    await this.cacheDelete([property]);
     this.invalidateLocal(property);
   }
 
@@ -578,18 +620,22 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       const keys = await redisClient.scan('0', 'MATCH', pattern.replace(':', '_'), 'COUNT', '1000');
       if (keys[1].length > 0) {
         const values = await redisClient.hmget('sulla_settings', ...keys[1]);
+        const records = await redisClient.hmget(this.cacheHash, ...keys[1]);
         const result: Record<string, any> = {};
 
         for (let i = 0; i < keys[1].length; i++) {
           const key = keys[1][i];
           const value = values[i];
-          if (value !== null) {
-            // Get cast info from database
+          let record = this.parseCacheRecord(records[i] ?? null);
+          if (!record && value === null) continue;
+          if (!record) {
             const setting = await this.find(key);
             const cast = setting?.attributes.cast;
-            const clean = this.sanitizeSettingValue(key, this.castValue(value, cast), null);
-            if (key !== PRIMARY_COLOR_SETTING_KEY || clean !== null) result[key] = clean;
+            await this.cachePut(key, value!, cast);
+            record = { value: value!, cast: cast ?? null };
           }
+          const clean = this.sanitizeSettingValue(key, this.castValue(record.value, record.cast ?? undefined), null);
+          if (key !== PRIMARY_COLOR_SETTING_KEY || clean !== null) result[key] = clean;
         }
         return result;
       }
@@ -641,45 +687,39 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
    * Delete all settings matching a pattern
    */
   public static async deleteByPattern(pattern: string): Promise<number> {
-    const matches = await this.getByPattern(pattern);
-    const keys = Object.keys(matches);
-
-    if (keys.length === 0) {
-      return 0;
-    }
-
     if (this.isReady) {
-      // Delete from PostgreSQL and Redis
+      // Return the authoritative deleted keys so even cache-missed settings
+      // invalidate this process's cache and both shared Redis records.
       try {
-        await this.query(`
+        const deleted = await this.query(`
           DELETE FROM sulla_settings
           WHERE property LIKE $1
+          RETURNING property
         `, [pattern.replace('*', '%')]);
-
-        if (keys.length > 0) {
-          await redisClient.hdel('sulla_settings', ...keys);
-        }
+        const properties = deleted.map(row => String(row.property));
+        await this.cacheDelete(properties);
+        for (const property of properties) this.invalidateLocal(property);
+        return properties.length;
       } catch (error) {
         console.error('Pattern deletion failed:', error);
-      }
-    } else {
-      // File fallback
-      try {
-        const filePath = this.getFallbackFilePath();
-        const content = await fs.readFile(filePath, 'utf8');
-        const data = JSON.parse(content) as Record<string, any>;
-
-        for (const key of keys) {
-          delete data[key];
-        }
-
-        await fs.writeFile(filePath, JSON.stringify(data, null, 2));
-      } catch (error) {
-        console.warn('File pattern deletion failed:', error);
+        return 0;
       }
     }
 
-    return keys.length;
+    // File fallback
+    try {
+      const filePath = this.getFallbackFilePath();
+      const content = await fs.readFile(filePath, 'utf8');
+      const data = JSON.parse(content) as Record<string, any>;
+      const regex = new RegExp('^' + pattern.replace('*', '.*') + '$');
+      const properties = Object.keys(data).filter(property => regex.test(property));
+      for (const property of properties) delete data[property];
+      await fs.writeFile(filePath, JSON.stringify(data, null, 2));
+      return properties.length;
+    } catch (error) {
+      console.warn('File pattern deletion failed:', error);
+      return 0;
+    }
   }
 
   /**

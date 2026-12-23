@@ -71,6 +71,12 @@ export class AgentStateService {
   private readiness:            () => Promise<void> = () => Promise.resolve();
   private readonly pendingTerminalWrites = new Set<string>();
   private readonly pendingTerminalPromises = new Map<string, Promise<void>>();
+  private readonly presentationJobReads = new Map<string, {
+    expiresAt: number;
+    job: AgentJob | null;
+    pending?: Promise<AgentJob | null>;
+  }>();
+  private readonly presentationJobReadTtlMs = 5_000;
   private readonly readSnapshots: AgentStateReadSnapshots;
   private readonly lineageReads: AgentLineageReadCache;
   private readonly parentLifecycleTransitions: AgentParentLifecycleTransitionCapture;
@@ -137,6 +143,7 @@ export class AgentStateService {
         ? await this.mutateJob(persisted.jobId, current => this.withDerivedStatus(current)) : persisted;
       if (!current) continue;
       this.cache.jobs.set(current.jobId, current);
+      this.rememberPresentationJob(current.jobId, current);
       jobs.push(current);
     }
     this.trimTerminalCache();
@@ -194,7 +201,9 @@ export class AgentStateService {
    * load every historical job. Status is derived in memory only; reconciliation still owns persisted changes.
    */
   async jobsForProjection(recentMs: number, options: { liveChildren?: boolean } = {}): Promise<AgentJob[]> {
-    return this.readSnapshots.jobsForProjection(recentMs, options);
+    const jobs = await this.readSnapshots.jobsForProjection(recentMs, options);
+    for (const job of jobs) this.rememberPresentationJob(job.jobId, job);
+    return jobs;
   }
 
   /** Bounded compact live task ownership for the turn roster, including dismissed live jobs. */
@@ -203,9 +212,55 @@ export class AgentStateService {
     return this.readSnapshots.jobsForRoster();
   }
   async job(jobId: string): Promise<AgentJob | undefined> { await this.ready(); return this.loadJob(jobId); }
+
+  /** Presentation-only status read with a bounded cross-process stale window. Durable writes update this snapshot immediately. */
+  async jobForPresentation(jobId: string): Promise<AgentJob | undefined> {
+    await this.ready();
+    const now = this.clock();
+    const cached = this.presentationJobReads.get(jobId);
+    if (cached?.expiresAt > now) return cached.job ? structuredClone(cached.job) : undefined;
+    if (cached?.pending) {
+      const job = await cached.pending;
+      return job ? structuredClone(job) : undefined;
+    }
+
+    const pending = this.loadJob(jobId).then(job => job ?? null);
+    this.rememberPendingPresentationJob(jobId, pending);
+    try {
+      const job = await pending;
+      const current = this.presentationJobReads.get(jobId);
+      if (current?.pending === pending) this.rememberPresentationJob(jobId, job);
+      return job ? structuredClone(job) : undefined;
+    } catch (error) {
+      if (this.presentationJobReads.get(jobId)?.pending === pending) this.presentationJobReads.delete(jobId);
+      throw error;
+    }
+  }
+
+  private rememberPendingPresentationJob(jobId: string, pending: Promise<AgentJob | null>): void {
+    this.trimPresentationJobReads(jobId);
+    this.presentationJobReads.set(jobId, { expiresAt: 0, job: null, pending });
+  }
+
+  private rememberPresentationJob(jobId: string, job: AgentJob | null): void {
+    this.trimPresentationJobReads(jobId);
+    this.presentationJobReads.set(jobId, {
+      expiresAt: this.clock() + this.presentationJobReadTtlMs,
+      job: job ? structuredClone(job) : null,
+    });
+  }
+
+  private trimPresentationJobReads(retainingJobId: string): void {
+    if (this.presentationJobReads.size < 256 || this.presentationJobReads.has(retainingJobId)) return;
+    this.presentationJobReads.delete(this.presentationJobReads.keys().next().value!);
+  }
+
   private async loadJob(jobId: string): Promise<AgentJob | undefined> {
     const persisted = await this.store.job(jobId);
-    if (!persisted) { this.cache.jobs.delete(jobId); return undefined; }
+    if (!persisted) {
+      this.cache.jobs.delete(jobId);
+      return undefined;
+    }
     const derived = this.withDerivedStatus(persisted);
     const current = derived !== persisted
       ? await this.mutateJob(jobId, job => this.withDerivedStatus(job)) : persisted;
@@ -249,7 +304,7 @@ export class AgentStateService {
   }
 
   async create(job: AgentJob): Promise<AgentJob> {
-    const next = this.withDerivedStatus(job); await this.store.insertJob(next); this.writeVersion++; this.cache.jobs.set(next.jobId, next); this.trimTerminalCache(); this.emitChange(); this.changes.emit('job', next, next); return next;
+    const next = this.withDerivedStatus(job); await this.store.insertJob(next); this.writeVersion++; this.cache.jobs.set(next.jobId, next); this.rememberPresentationJob(next.jobId, next); this.trimTerminalCache(); this.emitChange(); this.changes.emit('job', next, next); return next;
   }
 
   async claimInterruptedJobs(maxResumes = 2, eligible: (job: AgentJob) => Promise<boolean> = () => Promise.resolve(true)): Promise<{ resumable: AgentJob[]; exhausted: AgentJob[] }> {
@@ -301,6 +356,7 @@ export class AgentStateService {
       if (persist) this.writeVersion++;
       else if (changed) { await this.store.replaceState(next); this.writeVersion++; }
       this.cache.jobs.set(next.jobId, next);
+      this.rememberPresentationJob(next.jobId, next);
       this.trimTerminalCache();
       this.emitChange();
       if (changed) this.changes.emit('job', current, next);
@@ -345,7 +401,7 @@ export class AgentStateService {
   /** Publish transient derived state without invalidating the durable agent_jobs snapshots. */
   notifyPresentationChange(): void { this.emitChange(); }
   /** Invalidate durable reads after a direct agent_jobs write outside this service's mutation path. */
-  touch(): void { this.writeVersion++; this.emitChange(); }
+  touch(): void { this.writeVersion++; this.presentationJobReads.clear(); this.emitChange(); }
   async commit(job: AgentJob): Promise<void> {
     await this.mutateJob(job.jobId, () => job);
   }
