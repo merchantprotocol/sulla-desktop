@@ -12,6 +12,7 @@ import { ChatController, type ChatMode } from '../controllers/ChatController';
 import { ToolExecutor } from '../controllers/ToolExecutor';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { SystemPromptSectionModel } from '../database/models/SystemPromptSectionModel';
+import { postgresClient } from '../database/PostgresClient';
 import { getServiceByProvider } from '../languagemodels';
 import { ReplyStreamThrottle } from './ReplyStreamThrottle';
 import { BaseLanguageModel, ChatMessage, NormalizedResponse, FinishReason, isCliManagedLoop, type StreamCallbacks } from '../languagemodels/BaseLanguageModel';
@@ -32,6 +33,8 @@ import { isAbortSignal, throwIfAborted } from '../services/AbortService';
 import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { agentExecutionReadiness } from '../services/AgentExecutionReadiness';
+import { ProviderResolutionFailureClassifier } from '../services/ProviderResolutionFailureClassifier';
+import { ProviderResolutionStepTimer } from '../services/ProviderResolutionStepTimer';
 import { AgentModelStatusRegistry } from '../services/AgentModelStatusRegistry';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
 import { parseJson } from '../services/JsonParseService';
@@ -80,6 +83,10 @@ import { MEMORY_CHAR_BUDGET, MemoryBudgetLog, measureInjectedMemoryBlocks } from
 
 const DEFAULT_WS_CHANNEL = 'heartbeat';
 const perf = Logging.perf;
+const PROVIDER_RESOLUTION_ATTEMPT_TIMEOUT_MS = 20_000;
+const PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS = 12_000;
+const PROVIDER_RESOLUTION_WAIT_BUDGET_MS = 5 * 60_000;
+const PROVIDER_RESOLUTION_MAX_BACKOFF_MS = 30_000;
 
 export const JSON_ONLY_RESPONSE_INSTRUCTIONS = `When you respond it will be parsed as JSON and ONLY the following object will be read.
 Any text outside this exact structure will break downstream parsing.\nRespond ONLY with this valid JSON — nothing before, nothing after, no fences, no commentary:`;
@@ -593,12 +600,18 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   protected parallelToolCalls = false;
   private routingCandidates: ModelCandidate[] = [];
   private readonly quotaGateRouting = new ModelCliQuotaGateService();
+  private readonly providerResolutionFailures = new ProviderResolutionFailureClassifier();
 
   constructor(
     id: string,
     name: string,
     private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy(),
-    private readonly loopProviderResolution: LoopProviderResolution = new LoopProviderResolution(),
+    private readonly loopProviderResolution: LoopProviderResolution = new LoopProviderResolution({
+      timeoutMs: PROVIDER_RESOLUTION_ATTEMPT_TIMEOUT_MS,
+      attemptTimeoutMs: PROVIDER_RESOLUTION_ATTEMPT_TIMEOUT_MS,
+      maxAttempts: 1,
+      retryBackoffMs: [],
+    }),
     private readonly turnTimingRouteLabel: TurnTimingRouteLabel = new TurnTimingRouteLabel(cliPinnedModelId),
     protected readonly overheardPolicy: OverheardTurnPolicy = new OverheardTurnPolicy(),
   ) {
@@ -611,40 +624,153 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const workerRoute = !(state.metadata as any).workerModelChatOverride && (state.metadata as any).workerModelRoute;
     const runAbort = state.metadata?.options?.abort as any;
     const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
-    return this.loopProviderResolution.run(async({ stage, signal }) => {
-      if (workerRoute) {
-        const routeCandidates = await stage('workerModelRouting.resolveRoute', () => workerModelRouting.resolveRoute(workerRoute, signal));
-        const quota = await stage('providerQuotaGate.filterWorkerRoute', () => this.quotaGateRouting.filterCandidates(routeCandidates, state));
+    const timer = new ProviderResolutionStepTimer(String(state.metadata.threadId || 'unknown'));
+    const resolveAttempt = (signal = runSignal) => {
+      timer.reset();
+      return postgresClient.withStatementTimeout(PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS, () => this.loopProviderResolution.run(async({ stage: runStage, signal: attemptSignal, timer: attemptTimer }) => {
+        const stage = <T>(name: string, work: () => Promise<T>) => runStage(name, () =>
+          postgresClient.withStatementTimeout(PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS, work, attemptSignal));
+        if (workerRoute) {
+          // The routing service has a separate 5-minute catalog wait for standalone callers;
+          // a BaseNode attempt stays bounded here so this chat-level wait remains outside the stage.
+          const routeCandidates = await stage('workerModelRouting.resolveRouteOnce', () => workerModelRouting.resolveRouteOnce(workerRoute));
+          const quota = await stage('providerQuotaGate.filterWorkerRoute', () => this.quotaGateRouting.filterCandidates(routeCandidates, state));
+          if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
+          this.routingCandidates = quota.candidates;
+          const selected = this.routingCandidates[0];
+          await stage('workerModelRouting.persistSelection', () => workerModelRouting.persistSelection(state, selected));
+          const service = await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort));
+          await stage('modelDecision.persist', () => this.persistModelDecision(state, service));
+          return service;
+        }
+        const resolved = await stage('turnProviderResolver.resolve', () => turnProviderResolver.resolve(state, attemptSignal, attemptTimer));
+        const quota = await stage('providerQuotaGate.filterResolvedRoute', () => this.quotaGateRouting.filterCandidates(resolved.candidates, state));
         if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
         this.routingCandidates = quota.candidates;
         const selected = this.routingCandidates[0];
-        await stage('workerModelRouting.persistSelection', () => workerModelRouting.persistSelection(state, selected));
-        const service = await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort));
-        await stage('modelDecision.persist', () => this.persistModelDecision(state, service));
-        return service;
+        const original = resolved.candidates[0];
+        const selectedSame = !!selected && !!original && selected.provider === original.provider && selected.model === original.model && selected.effort === original.effort;
+        const provider = selected && !selectedSame
+          ? await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort))
+          : resolved.provider;
+        turnProviderMemo.set(state, provider, this.routingCandidates, attemptSignal);
+        await stage('modelDecision.persist', () => this.persistModelDecision(state, provider));
+        if ((state.metadata as any).delegatedJobId) {
+          const service = provider;
+          const providerId = service.getProviderId?.();
+          const model = service.getModel();
+          const effort = service.getEffort?.();
+          const inheritedSelection = selected ?? (providerId && model ? { provider: providerId, model, ...(effort ? { effort } : {}) } : undefined);
+          if (inheritedSelection) await stage('workerModelRouting.recordInheritedSelection', () => workerModelRouting.recordInheritedSelection(state, inheritedSelection));
+        }
+        return provider;
+      }, signal, timer), signal);
+    };
+
+    try {
+      return await resolveAttempt();
+    } catch (error) {
+      turnProviderMemo.clear(state);
+      turnAgentDefinitionMemo.clear(state);
+      if (runSignal?.aborted || this.isAbortFailure(error)) throw error;
+      if (!this.providerResolutionFailures.isTransient(error) || !this.shouldWaitForProviderResolution(state)) throw error;
+      return this.waitForProviderResolution(state, resolveAttempt, runSignal, timer, error);
+    }
+  }
+
+  private async waitForProviderResolution(
+    state: BaseThreadState,
+    resolveAttempt: (signal?: AbortSignal) => Promise<BaseLanguageModel>,
+    runSignal: AbortSignal | undefined,
+    timer: ProviderResolutionStepTimer,
+    initialError: unknown,
+  ): Promise<BaseLanguageModel> {
+    const startedAt = performance.now();
+    let attempts = 1;
+    let lastError = initialError;
+    let nextBackoffCapMs = 1_000;
+    let recovered: BaseLanguageModel | undefined;
+
+    await AgentReadinessStatus.wait(async(_signal, waiting) => {
+      const signals = [_signal, agentExecutionReadiness.shutdownSignal].filter((signal): signal is AbortSignal => Boolean(signal));
+      const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+      waiting('required services');
+      for (;;) {
+        if (runSignal?.aborted || agentExecutionReadiness.draining) throw runSignal?.reason ?? new DOMException('Aborted', 'AbortError');
+        const remainingMs = PROVIDER_RESOLUTION_WAIT_BUDGET_MS - (performance.now() - startedAt);
+        if (remainingMs <= 0) throw this.providerResolutionBudgetError(lastError, timer, attempts);
+        const budgetSignal = AbortSignal.timeout(Math.max(1, Math.ceil(remainingMs)));
+        const boundedSignal = signal ? AbortSignal.any([signal, budgetSignal]) : budgetSignal;
+        try {
+          // Readiness is checked after each attempt has unwound, outside provider stages and transactions.
+          await agentExecutionReadiness.wait(boundedSignal, waiting);
+          const sleepCap = Math.min(PROVIDER_RESOLUTION_MAX_BACKOFF_MS, nextBackoffCapMs, remainingMs);
+          await this.waitForJitteredRetry(Math.floor(Math.random() * sleepCap), boundedSignal);
+          if (budgetSignal.aborted) throw this.providerResolutionBudgetError(lastError, timer, attempts);
+          attempts += 1;
+          recovered = await resolveAttempt(boundedSignal);
+          return;
+        } catch (error) {
+          turnProviderMemo.clear(state);
+          turnAgentDefinitionMemo.clear(state);
+          if (runSignal?.aborted || agentExecutionReadiness.draining || signal?.aborted) throw error;
+          if (budgetSignal.aborted) throw this.providerResolutionBudgetError(lastError, timer, attempts);
+          if (!this.providerResolutionFailures.isTransient(error)) throw error;
+          lastError = error;
+          nextBackoffCapMs = Math.min(PROVIDER_RESOLUTION_MAX_BACKOFF_MS, nextBackoffCapMs * 2);
+        }
       }
-      const resolved = await stage('turnProviderResolver.resolve', () => turnProviderResolver.resolve(state));
-      const quota = await stage('providerQuotaGate.filterResolvedRoute', () => this.quotaGateRouting.filterCandidates(resolved.candidates, state));
-      if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
-      this.routingCandidates = quota.candidates;
-      const selected = this.routingCandidates[0];
-      const original = resolved.candidates[0];
-      const selectedSame = !!selected && !!original && selected.provider === original.provider && selected.model === original.model && selected.effort === original.effort;
-      const provider = selected && !selectedSame
-        ? await stage('providerRegistry.getServiceByProvider', () => getServiceByProvider(selected.provider, selected.model, selected.effort))
-        : resolved.provider;
-      turnProviderMemo.set(state, provider, this.routingCandidates);
-      await stage('modelDecision.persist', () => this.persistModelDecision(state, provider));
-      if ((state.metadata as any).delegatedJobId) {
-        const service = provider;
-        const providerId = service.getProviderId?.();
-        const model = service.getModel();
-        const effort = service.getEffort?.();
-        const inheritedSelection = selected ?? (providerId && model ? { provider: providerId, model, ...(effort ? { effort } : {}) } : undefined);
-        if (inheritedSelection) await stage('workerModelRouting.recordInheritedSelection', () => workerModelRouting.recordInheritedSelection(state, inheritedSelection));
-      }
-      return provider;
-    }, runSignal);
+    }, runSignal, (content, status) => this.wsChatMessage(state, content, 'assistant', 'progress', { ...status }));
+
+    if (!recovered) throw this.providerResolutionBudgetError(lastError, timer, attempts);
+    return recovered;
+  }
+
+  private async waitForJitteredRetry(delayMs: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    if (delayMs <= 0) return;
+    await new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout>;
+      const finish = (): void => {
+        signal.removeEventListener('abort', abort);
+        clearTimeout(timer);
+        resolve();
+      };
+      const abort = (): void => {
+        signal.removeEventListener('abort', abort);
+        clearTimeout(timer);
+        reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+      };
+      timer = setTimeout(finish, delayMs);
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+    });
+  }
+
+  private providerResolutionBudgetError(error: unknown, timer: ProviderResolutionStepTimer, attempts: number): LoopProviderResolutionError {
+    const inner = error as Partial<LoopProviderResolutionError> | null;
+    return new LoopProviderResolutionError(
+      typeof inner?.stage === 'string' ? inner.stage : 'turnProviderResolver.resolve',
+      attempts,
+      PROVIDER_RESOLUTION_WAIT_BUDGET_MS,
+      true,
+      error,
+      timer.slowest(),
+    );
+  }
+
+  private isAbortFailure(error: unknown): boolean {
+    return Boolean(error && typeof error === 'object' && (error as { name?: unknown }).name === 'AbortError');
+  }
+
+  private shouldWaitForProviderResolution(state: BaseThreadState): boolean {
+    const meta = state.metadata as BaseThreadState['metadata'] & { delegatedJobId?: string; directApiTurn?: boolean; source?: string; inputSource?: string };
+    if (meta.isSubAgent === true || Boolean(meta.delegatedJobId) || meta.directApiTurn === true || meta.wsChannel === 'heartbeat') return false;
+    const latest = [...state.messages].reverse().find(message => message.role === 'user');
+    const metadata = (latest?.metadata ?? {}) as Record<string, unknown>;
+    const inputSource = typeof metadata.inputSource === 'string' ? metadata.inputSource : String(meta.inputSource ?? '');
+    const source = typeof metadata.source === 'string' ? metadata.source : String(meta.source ?? '');
+    return inputSource !== 'system' && !['agent_heartbeat', 'system_resume', 'sub_agent_completion', 'orchestrator_job_message', 'agent_inbox'].includes(source);
   }
 
   private recordModelStatus(state: BaseThreadState, service: BaseLanguageModel): void {
@@ -806,7 +932,17 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       }
     };
     const templateVarsPromise = measured('templateVars', getTemplateVariables(String(state.metadata.threadId || 'unknown')));
-    const definitionPromise = agentId && agentId !== DEFAULT_CORE_ROUTINE_AGENT_ID ? turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId)) : undefined;
+    // Start provider resolution first so its per-attempt signal, statement timeout, and step timer own
+    // the shared definition lookup before prompt construction joins the same memoized promise.
+    const llmPromise = measured('resolveLoopProvider', this.resolveLoopProvider(state));
+    const runAbort = state.metadata?.options?.abort as any;
+    const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
+    const definitionPromise = agentId && agentId !== DEFAULT_CORE_ROUTINE_AGENT_ID
+      ? turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId), runSignal).catch(error => {
+        if (this.providerResolutionFailures.isTransient(error)) return null;
+        throw error;
+      })
+      : undefined;
 
     // These independent reads dominate prompt setup on cold turns. Start them
     // together; their results are still applied in the original order below.
@@ -815,7 +951,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       agentId && agentId !== DEFAULT_CORE_ROUTINE_AGENT_ID
         ? measured('loadAgentPromptData', loadAgentPromptData(agentId, templateVarsPromise, definitionPromise))
         : Promise.resolve(null),
-      measured('resolveLoopProvider', this.resolveLoopProvider(state)),
+      llmPromise,
       measured('toolMode', SullaSettingsModel.get('toolMode', 'slim')),
       measured('promptSections', SystemPromptSectionModel.list().catch(err => {
         console.warn('[BaseNode] Could not load system prompt sections from DB; using baked factories:', err);
