@@ -849,6 +849,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           agentConfig = { ...agentConfig, prompt: agentData.genericPrompt };
         }
     }
+    // HeartbeatService clears transient agent metadata before execution. Restore
+    // the database-loaded assignment config for this heartbeat turn.
+    if (options.isHeartbeat && agentConfig) (state.metadata as any).agent = agentConfig;
 
     // This labels existing handoffs. The agent keeps its own prompt, tools, and decisions.
     const workflowGuidance = agentId === 'account-manager' && !state.metadata.isSubAgent
