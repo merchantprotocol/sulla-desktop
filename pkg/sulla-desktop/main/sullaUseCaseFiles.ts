@@ -104,6 +104,7 @@ export class SullaUseCaseFiles {
   private readonly recoveredPendingScanFailures = new Set<string>();
   private stopped = false;
   private startupReconciliationSucceeded = false;
+  private lastScanSkippedForLock = false;
   private startupReconciliationFailures = 0;
   private startupReconciliationTimer?: NodeJS.Timeout;
   private packageChangeFeed?: UseCaseFilesJournalFeed;
@@ -162,6 +163,11 @@ export class SullaUseCaseFiles {
       if (this.stopped) return;
       await this.scan();
       if (this.stopped) return;
+      if (this.lastScanSkippedForLock) {
+        console.warn('[UseCases] startup reconciliation deferred: another projection holds the scan lock');
+        this.scheduleStartupReconciliationRetry();
+        return;
+      }
       this.startupReconciliationSucceeded = true;
       this.startupReconciliationFailures = 0;
       if (this.startupReconciliationTimer) clearTimeout(this.startupReconciliationTimer);
@@ -1104,15 +1110,15 @@ export class SullaUseCaseFiles {
         }
       }
 
-      let migrationCompleted = true;
+      // Completion is gated on a failure-free pending projection: a failing package keeps the
+      // one-time migration incomplete and the signature unset, so the next scan projects again.
+      if (failures.length) throw new Error(this.failureMessage(failures));
       try {
         await this.migration.completePendingMigration(area.id, rows);
       } catch (error) {
-        migrationCompleted = false;
-        failures.push('migration: ' + this.errorMessage(error));
+        throw new Error(this.failureMessage(['migration: ' + this.errorMessage(error)]), { cause:error });
       }
-      if (migrationCompleted) this.lastSignature = signature;
-      if (failures.length) throw new Error(this.failureMessage(failures));
+      this.lastSignature = signature;
       await this.useCaseFilesState.recordScanSuccess();
       this.lastSignature = '';
       return;
@@ -1154,6 +1160,7 @@ export class SullaUseCaseFiles {
   private async runSingleScan():Promise<void> {
     let enteredLock = false;
     let acquired: boolean | undefined;
+    this.lastScanSkippedForLock = false;
     try {
       acquired = await this.useCaseFilesState.withMigrationScanLock(async() => {
         enteredLock = true;
@@ -1164,7 +1171,9 @@ export class SullaUseCaseFiles {
           throw error;
         }
       });
-      if (!acquired) throw new Error('Use Cases startup reconciliation lock is held by another projection');
+      // Another scanner or package activation owns the lock: exit without changes. Startup
+      // reconciliation reads this flag and retries on its own backoff instead of treating it as done.
+      if (!acquired) this.lastScanSkippedForLock = true;
     } catch (error) {
       if (!enteredLock && acquired !== false) await this.useCaseFilesState.recordScanError(this.errorMessage(error)).catch(() => undefined);
       throw error;
