@@ -141,6 +141,12 @@ export class MainIpcControllersProvider {
       listAgents:               async() => (await import('@pkg/agent/database/models/AgentDefinitionModel')).AgentDefinitionModel.list() as any,
       onIntegrationValueChange: listener => getIntegrationService().onValueChange(listener as any),
       broadcast:                broadcastToWindows,
+      onWorkerBindingChanged:   async slug => {
+        const [{ getSullaFilesWatcher }, { UseCasePackageIdentity }] = await Promise.all([
+          import('../SullaFilesWatcherProvider'), import('../UseCasePackageActivationRetrier'),
+        ]);
+        await getSullaFilesWatcher().resyncPublishedUseCases(new UseCasePackageIdentity('agents', slug));
+      },
       confirmCliUpdate:         async(provider, version) => {
         const options = {
           type: 'question' as const,

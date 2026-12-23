@@ -5,6 +5,14 @@
 
 export type UseCasePackageType = 'agents'|'skills'|'workflows'|'functions'|'recipes';
 
+/** A package projection that needs the shared Files lock is still pending, not exhausted. */
+export class UseCasePackageActivationLockUnavailableError extends Error {
+  constructor() { super('Use Cases package activation lock is held by another projection') }
+}
+
+/** AI Models must resolve this package's publication mapping before another projection can succeed. */
+export class UseCasePackageActivationRequiresOwnerResolutionError extends Error {}
+
 /** The stable Files identity used for one runtime package projection. */
 export class UseCasePackageIdentity {
   constructor(readonly type:UseCasePackageType, readonly slug:string) {}
@@ -101,7 +109,12 @@ export class UseCasePackageActivationRetrier {
           continue;
         }
         if (failed) {
-          this.scheduleRetry(identity, entry);
+          if (failure instanceof UseCasePackageActivationRequiresOwnerResolutionError) {
+            this.cancelTimer(entry);
+            if (this.entries.get(identity.key) === entry) this.entries.delete(identity.key);
+            throw failure;
+          }
+          this.scheduleRetry(identity, entry, failure instanceof UseCasePackageActivationLockUnavailableError);
           throw failure;
         }
         this.cancelTimer(entry);
@@ -113,9 +126,9 @@ export class UseCasePackageActivationRetrier {
     return running;
   }
 
-  private scheduleRetry(identity:UseCasePackageIdentity, entry:PackageRetryEntry):void {
+  private scheduleRetry(identity:UseCasePackageIdentity, entry:PackageRetryEntry, waitForLock = false):void {
     if (entry.timer || this.entries.get(identity.key) !== entry) return;
-    if (entry.retryCount >= UseCasePackageActivationRetrier.MAX_RETRIES) {
+    if (!waitForLock && entry.retryCount >= UseCasePackageActivationRetrier.MAX_RETRIES) {
       this.log(`[UseCases] ${ identity.key } activation exhausted ${ UseCasePackageActivationRetrier.MAX_RETRIES } retries; stopping until another event or restart`);
       this.entries.delete(identity.key);
       return;
@@ -124,7 +137,9 @@ export class UseCasePackageActivationRetrier {
       UseCasePackageActivationRetrier.BASE_DELAY_MS * 2 ** entry.retryCount);
     const delay = Math.round(base * (0.75 + this.random() * 0.5));
     const attempt = ++entry.retryCount;
-    this.log(`[UseCases] ${ identity.key } activation retry ${ attempt }/${ UseCasePackageActivationRetrier.MAX_RETRIES } in ${ delay }ms`);
+    this.log(waitForLock
+      ? `[UseCases] ${ identity.key } activation waiting for projection lock; retry ${ attempt } in ${ delay }ms`
+      : `[UseCases] ${ identity.key } activation retry ${ attempt }/${ UseCasePackageActivationRetrier.MAX_RETRIES } in ${ delay }ms`);
     entry.timer = this.schedule(() => {
       entry.timer = undefined;
       void this.run(identity, entry).catch(() => undefined);

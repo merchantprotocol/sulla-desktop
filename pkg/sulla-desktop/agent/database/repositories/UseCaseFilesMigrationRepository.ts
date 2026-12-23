@@ -20,6 +20,11 @@ export interface UseCaseFilesExportRecord {
   completed_at: string | null;
 }
 
+export interface UseCaseFilesLinkedPackage {
+  type: 'agents'|'skills'|'workflows'|'functions'|'recipes';
+  slug: string;
+}
+
 export interface UseCaseFilesMigrationSqlClient {
   query<T = any>(sql: string, params?: unknown[]): Promise<T[]>;
   queryOne<T = any>(sql: string, params?: unknown[]): Promise<T | null>;
@@ -118,6 +123,20 @@ export class UseCaseFilesMigrationRepository {
     const rows = await this.db.query<{ id: string }>(`SELECT id FROM workflows
       WHERE use_case_file_id IS NOT NULL AND NOT (id=ANY($1::text[])) ORDER BY id`, [activeIds]);
     return rows.map(row => row.id);
+  }
+
+  /** Resolve prior package identities for journaled Files ids, including files moved out of Use Cases. */
+  async listLinkedPackages(fileIds: readonly string[]): Promise<UseCaseFilesLinkedPackage[]> {
+    const validIds = [...new Set(fileIds)].filter(id => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id));
+    if (!validIds.length) return [];
+    return this.db.query<UseCaseFilesLinkedPackage>(`
+      SELECT type,slug FROM (
+        SELECT 'agents'::text AS type,slug FROM agent_definitions WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'skills'::text,slug FROM skill_definitions WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'workflows'::text,id AS slug FROM workflows WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'functions'::text,slug FROM function_definitions WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'recipes'::text,slug FROM recipe_definitions WHERE use_case_file_id=ANY($1::uuid[])
+      ) AS linked ORDER BY type,slug`, [validIds]);
   }
 
   async disableMissing(active: ReadonlySet<string>, retiredAgentSlugs: readonly string[]): Promise<void> {
