@@ -284,6 +284,12 @@ export class PostgresClient {
     return signal && this.querySignal ? this.querySignal.run(signal, run) : run();
   }
 
+  /** Run shared/background work without inheriting a caller's timeout or cancellation context. */
+  detached<T>(callback: () => Promise<T>): Promise<T> {
+    const runWithoutTimeout = () => this.statementTimeout ? this.statementTimeout.exit(callback) : callback();
+    return this.querySignal ? this.querySignal.exit(runWithoutTimeout) : runWithoutTimeout();
+  }
+
   private abortError(signal: AbortSignal): Error {
     return signal.reason instanceof Error ? signal.reason : Object.assign(new Error('PostgreSQL operation aborted'), { name: 'AbortError' });
   }
@@ -359,11 +365,15 @@ export class PostgresClient {
     } finally {
       signal?.removeEventListener('abort', abort);
       if (!released) {
+        let releaseError: Error | undefined;
         try {
           if (timeoutApplied) await client.query('RESET statement_timeout');
+        } catch (error) {
+          releaseError = error instanceof Error ? error : new Error('Could not reset PostgreSQL statement_timeout.');
+          throw error;
         } finally {
           released = true;
-          client.release();
+          client.release(releaseError);
         }
       }
     }

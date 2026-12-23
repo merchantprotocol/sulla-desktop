@@ -14,7 +14,7 @@ export class TurnAgentDefinitionMemo<T> {
     const userMessage = [...state.messages].reverse().find(message => message.role === 'user');
     const current = this.turns.get(state);
     if (signal?.aborted) return Promise.reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-    if (current && current.userMessage === userMessage && current.agentId === agentId) return current.promise;
+    if (current && current.userMessage === userMessage && current.agentId === agentId) return this.join(current.promise, signal);
 
     let abortListener: (() => void) | undefined;
     const work = Promise.resolve().then(load);
@@ -33,6 +33,28 @@ export class TurnAgentDefinitionMemo<T> {
     });
     this.turns.set(state, { userMessage, agentId, promise });
     return promise;
+  }
+
+  /** Read only an entry already owned by the provider resolver; this never starts a loader. */
+  getIfPresent(state: BaseThreadState, agentId: string, signal?: AbortSignal): Promise<T> | undefined {
+    const userMessage = [...state.messages].reverse().find(message => message.role === 'user');
+    const current = this.turns.get(state);
+    if (!current || current.userMessage !== userMessage || current.agentId !== agentId) return undefined;
+    return this.join(current.promise, signal);
+  }
+
+  private join(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    let abortListener: (() => void) | undefined;
+    const aborted = new Promise<T>((_resolve, reject) => {
+      abortListener = () => reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+      signal.addEventListener('abort', abortListener, { once: true });
+      if (signal.aborted) abortListener();
+    });
+    return Promise.race([promise, aborted]).finally(() => {
+      if (abortListener) signal.removeEventListener('abort', abortListener);
+    });
   }
 
   clear(state: BaseThreadState): void { this.turns.delete(state) }

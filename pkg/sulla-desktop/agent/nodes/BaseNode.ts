@@ -601,17 +601,26 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   private routingCandidates: ModelCandidate[] = [];
   private readonly quotaGateRouting = new ModelCliQuotaGateService();
   private readonly providerResolutionFailures = new ProviderResolutionFailureClassifier();
+  private readonly waitTurnProviderResolution = new LoopProviderResolution({
+    timeoutMs: PROVIDER_RESOLUTION_ATTEMPT_TIMEOUT_MS,
+    attemptTimeoutMs: PROVIDER_RESOLUTION_ATTEMPT_TIMEOUT_MS,
+    maxAttempts: 1,
+    retryBackoffMs: [],
+  });
+  // Worker routes retain their own five-minute catalog outage wait; leave a small
+  // margin for the route promise to report its bounded timeout before this guard.
+  private readonly workerRouteProviderResolution = new LoopProviderResolution({
+    timeoutMs: PROVIDER_RESOLUTION_WAIT_BUDGET_MS + 5_000,
+    attemptTimeoutMs: PROVIDER_RESOLUTION_WAIT_BUDGET_MS + 5_000,
+    maxAttempts: 1,
+    retryBackoffMs: [],
+  });
 
   constructor(
     id: string,
     name: string,
     private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy(),
-    private readonly loopProviderResolution: LoopProviderResolution = new LoopProviderResolution({
-      timeoutMs: PROVIDER_RESOLUTION_ATTEMPT_TIMEOUT_MS,
-      attemptTimeoutMs: PROVIDER_RESOLUTION_ATTEMPT_TIMEOUT_MS,
-      maxAttempts: 1,
-      retryBackoffMs: [],
-    }),
+    private readonly loopProviderResolution: LoopProviderResolution = new LoopProviderResolution(),
     private readonly turnTimingRouteLabel: TurnTimingRouteLabel = new TurnTimingRouteLabel(cliPinnedModelId),
     protected readonly overheardPolicy: OverheardTurnPolicy = new OverheardTurnPolicy(),
   ) {
@@ -624,16 +633,18 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const workerRoute = !(state.metadata as any).workerModelChatOverride && (state.metadata as any).workerModelRoute;
     const runAbort = state.metadata?.options?.abort as any;
     const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
+    const resolution = workerRoute
+      ? this.workerRouteProviderResolution
+      : this.shouldWaitForProviderResolution(state) ? this.waitTurnProviderResolution : this.loopProviderResolution;
     const timer = new ProviderResolutionStepTimer(String(state.metadata.threadId || 'unknown'));
     const resolveAttempt = (signal = runSignal) => {
       timer.reset();
-      return postgresClient.withStatementTimeout(PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS, () => this.loopProviderResolution.run(async({ stage: runStage, signal: attemptSignal, timer: attemptTimer }) => {
+      return postgresClient.withStatementTimeout(PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS, () => resolution.run(async({ stage: runStage, signal: attemptSignal, timer: attemptTimer }) => {
         const stage = <T>(name: string, work: () => Promise<T>) => runStage(name, () =>
           postgresClient.withStatementTimeout(PROVIDER_RESOLUTION_QUERY_TIMEOUT_MS, work, attemptSignal));
         if (workerRoute) {
-          // The routing service has a separate 5-minute catalog wait for standalone callers;
-          // a BaseNode attempt stays bounded here so this chat-level wait remains outside the stage.
-          const routeCandidates = await stage('workerModelRouting.resolveRouteOnce', () => workerModelRouting.resolveRouteOnce(workerRoute));
+          await turnProviderResolver.resolveAgentDefinition(state, attemptSignal, attemptTimer);
+          const routeCandidates = await stage('workerModelRouting.resolveRoute', () => workerModelRouting.resolveRoute(workerRoute, attemptSignal));
           const quota = await stage('providerQuotaGate.filterWorkerRoute', () => this.quotaGateRouting.filterCandidates(routeCandidates, state));
           if (!quota.candidates.length && quota.blocked.length) this.throwQuotaWait(quota.blocked[0], state);
           this.routingCandidates = quota.candidates;
@@ -673,7 +684,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       turnProviderMemo.clear(state);
       turnAgentDefinitionMemo.clear(state);
       if (runSignal?.aborted || this.isAbortFailure(error)) throw error;
-      if (!this.providerResolutionFailures.isTransient(error) || !this.shouldWaitForProviderResolution(state)) throw error;
+      if (!this.providerResolutionFailures.isTransient(error) || workerRoute || !this.shouldWaitForProviderResolution(state)) throw error;
       return this.waitForProviderResolution(state, resolveAttempt, runSignal, timer, error);
     }
   }
@@ -690,37 +701,57 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     let lastError = initialError;
     let nextBackoffCapMs = 1_000;
     let recovered: BaseLanguageModel | undefined;
+    let budgetExpired = false;
+    const budgetController = new AbortController();
+    const budgetTimer = setTimeout(() => {
+      budgetExpired = true;
+      budgetController.abort(new DOMException('Provider resolution wait budget expired', 'TimeoutError'));
+    }, PROVIDER_RESOLUTION_WAIT_BUDGET_MS);
 
-    await AgentReadinessStatus.wait(async(_signal, waiting) => {
-      const signals = [_signal, agentExecutionReadiness.shutdownSignal].filter((signal): signal is AbortSignal => Boolean(signal));
-      const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
-      waiting('required services');
-      for (;;) {
-        if (runSignal?.aborted || agentExecutionReadiness.draining) throw runSignal?.reason ?? new DOMException('Aborted', 'AbortError');
-        const remainingMs = PROVIDER_RESOLUTION_WAIT_BUDGET_MS - (performance.now() - startedAt);
-        if (remainingMs <= 0) throw this.providerResolutionBudgetError(lastError, timer, attempts);
-        const budgetSignal = AbortSignal.timeout(Math.max(1, Math.ceil(remainingMs)));
-        const boundedSignal = signal ? AbortSignal.any([signal, budgetSignal]) : budgetSignal;
+    try {
+      await AgentReadinessStatus.wait(async(_signal, waiting) => {
+        const combinedController = new AbortController();
+        const sources = [_signal, agentExecutionReadiness.shutdownSignal, budgetController.signal]
+          .filter((source): source is AbortSignal => Boolean(source));
+        const abortListeners = sources.map(source => {
+          const abort = () => combinedController.abort(source.reason ?? new DOMException('Aborted', 'AbortError'));
+          if (source.aborted) abort();
+          else source.addEventListener('abort', abort, { once: true });
+          return { source, abort };
+        });
+        const boundedSignal = combinedController.signal;
         try {
-          // Readiness is checked after each attempt has unwound, outside provider stages and transactions.
-          await agentExecutionReadiness.wait(boundedSignal, waiting);
-          const sleepCap = Math.min(PROVIDER_RESOLUTION_MAX_BACKOFF_MS, nextBackoffCapMs, remainingMs);
-          await this.waitForJitteredRetry(Math.floor(Math.random() * sleepCap), boundedSignal);
-          if (budgetSignal.aborted) throw this.providerResolutionBudgetError(lastError, timer, attempts);
-          attempts += 1;
-          recovered = await resolveAttempt(boundedSignal);
-          return;
-        } catch (error) {
-          turnProviderMemo.clear(state);
-          turnAgentDefinitionMemo.clear(state);
-          if (runSignal?.aborted || agentExecutionReadiness.draining || signal?.aborted) throw error;
-          if (budgetSignal.aborted) throw this.providerResolutionBudgetError(lastError, timer, attempts);
-          if (!this.providerResolutionFailures.isTransient(error)) throw error;
-          lastError = error;
-          nextBackoffCapMs = Math.min(PROVIDER_RESOLUTION_MAX_BACKOFF_MS, nextBackoffCapMs * 2);
+          waiting('required services');
+          for (;;) {
+            if (runSignal?.aborted || agentExecutionReadiness.draining) throw runSignal?.reason ?? new DOMException('Aborted', 'AbortError');
+            const remainingMs = PROVIDER_RESOLUTION_WAIT_BUDGET_MS - (performance.now() - startedAt);
+            if (remainingMs <= 0 || budgetExpired) throw this.providerResolutionBudgetError(lastError, timer, attempts);
+            try {
+              // Readiness is checked after each attempt has unwound, outside provider stages and transactions.
+              await agentExecutionReadiness.wait(boundedSignal, waiting);
+              const sleepCap = Math.min(PROVIDER_RESOLUTION_MAX_BACKOFF_MS, nextBackoffCapMs, remainingMs);
+              await this.waitForJitteredRetry(Math.floor(Math.random() * sleepCap), boundedSignal);
+              if (budgetExpired) throw this.providerResolutionBudgetError(lastError, timer, attempts);
+              attempts += 1;
+              recovered = await resolveAttempt(boundedSignal);
+              return;
+            } catch (error) {
+              turnProviderMemo.clear(state);
+              turnAgentDefinitionMemo.clear(state);
+              if (runSignal?.aborted || agentExecutionReadiness.draining || _signal?.aborted) throw error;
+              if (budgetExpired || boundedSignal.aborted && budgetController.signal.aborted) throw this.providerResolutionBudgetError(lastError, timer, attempts);
+              if (!this.providerResolutionFailures.isTransient(error)) throw error;
+              lastError = error;
+              nextBackoffCapMs = Math.min(PROVIDER_RESOLUTION_MAX_BACKOFF_MS, nextBackoffCapMs * 2);
+            }
+          }
+        } finally {
+          for (const { source, abort } of abortListeners) source.removeEventListener('abort', abort);
         }
-      }
-    }, runSignal, (content, status) => this.wsChatMessage(state, content, 'assistant', 'progress', { ...status }));
+      }, runSignal, (content, status) => this.wsChatMessage(state, content, 'assistant', 'progress', { ...status }));
+    } finally {
+      clearTimeout(budgetTimer);
+    }
 
     if (!recovered) throw this.providerResolutionBudgetError(lastError, timer, attempts);
     return recovered;
@@ -938,10 +969,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const runAbort = state.metadata?.options?.abort as any;
     const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
     const definitionPromise = agentId && agentId !== DEFAULT_CORE_ROUTINE_AGENT_ID
-      ? turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId), runSignal).catch(error => {
-        if (this.providerResolutionFailures.isTransient(error)) return null;
-        throw error;
-      })
+      ? llmPromise.then(() => turnProviderResolver.resolveAgentDefinition(state, runSignal))
       : undefined;
 
     // These independent reads dominate prompt setup on cold turns. Start them
@@ -1334,7 +1362,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     if (agentId === DEFAULT_CORE_ROUTINE_AGENT_ID) return true;
 
     try {
-      const definition = await turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId));
+      const runAbort = state.metadata?.options?.abort as any;
+      const runSignal = isAbortSignal(runAbort) ? runAbort : runAbort?.signal;
+      const definition = await turnAgentDefinitionMemo.getIfPresent(state, agentId, runSignal);
       if (definition?.config?.injectObservations === false) {
         perf.log(`[PreModelSubTiming] threadId=${ String(state.metadata.threadId || 'unknown') } shouldInjectObservationsForAgent=${ Date.now() - started }ms`);
         return false;

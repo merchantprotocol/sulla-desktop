@@ -32,7 +32,7 @@ export class AgentExecutionReadiness {
       if (combined.aborted) throw executionAbort();
       if (!reason) return;
       if (reason !== last) { waiting?.(reason); last = reason }
-      const pollDelayMs = Math.floor(this.random() * this.pollMs);
+      const pollDelayMs = Math.floor(this.pollMs / 2 + this.random() * this.pollMs / 2);
       await this.cancellable(new Promise<void>(resolve => { const timer = setTimeout(resolve, pollDelayMs); timer.unref?.() }), combined);
     }
     throw executionAbort();
@@ -88,8 +88,7 @@ export const agentExecutionReadiness = new AgentExecutionReadiness(async() => {
   if (!lifecycle.isStarted('database-manager')) return 'database';
   try {
     const { postgresClient } = await import('../database/PostgresClient');
-    const signal = AbortSignal.timeout(1_500);
-    await postgresClient.withStatementTimeout(1_500, () => postgresClient.query('SELECT 1'), signal);
+    await postgresClient.withStatementTimeout(4_000, () => postgresClient.query('SELECT 1'));
   } catch { return 'database' }
   try {
     const { redisClient } = await import('../database/RedisClient');

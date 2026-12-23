@@ -123,7 +123,6 @@ export class LoopProviderResolution {
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       externalSignal?.removeEventListener('abort', abort);
-      activeController?.abort();
     }
   }
 

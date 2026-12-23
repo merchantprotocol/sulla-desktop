@@ -30,6 +30,7 @@ export class TurnProviderResolver {
 
   private async resolveWithinAttempt(state: BaseThreadState, signal?: AbortSignal, timer?: ProviderResolutionStepTimer): Promise<ResolvedTurnProvider> {
     if (signal?.aborted) throw signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' });
+    const definition = await this.resolveAgentDefinition(state, signal, timer);
     const memoized = turnProviderMemo.get(state, signal);
     if (memoized) return { provider: memoized.provider, candidates: [...memoized.candidates] };
     const timing: ProviderResolutionTimingContext | undefined = timer ? { timer, signal, depth: 1 } : undefined;
@@ -64,12 +65,6 @@ export class TurnProviderResolver {
     const explicitModel = String((state.metadata as any).agent?.model || '').trim();
     const explicitEffort = (state.metadata as any).agent?.effort;
     const agentId = resolveAgentIdentity(state.metadata);
-    const loadDefinition = () => turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId), signal);
-    const definition = agentId
-      ? timing
-        ? await timing.timer.measure('agentDefinition.findBySlug', loadDefinition, timing.signal, timing.depth)
-        : await loadDefinition()
-      : null;
     const choice: AgentModelChoice = effectiveModelChoice({ provider: explicitProvider, model: explicitModel, effort: explicitEffort, metadata: state.metadata, agentChoice: definition?.model_choice });
     const routed = timing
       ? await timing.timer.measure('modelRouteService.resolve', () => modelDispatchService.resolve(target, choice, timing), timing.signal, timing.depth)
@@ -88,6 +83,17 @@ export class TurnProviderResolver {
     }
     turnProviderMemo.set(state, provider, candidates, signal);
     return { provider, candidates };
+  }
+
+  /** The resolver owns definition memo creation so every read has its attempt deadline and signal. */
+  async resolveAgentDefinition(state: BaseThreadState, signal?: AbortSignal, timer?: ProviderResolutionStepTimer): Promise<any> {
+    const agentId = resolveAgentIdentity(state.metadata);
+    if (!agentId) return null;
+    const load = () => turnAgentDefinitionMemo.get(state, agentId, () => agentDefinitionService.findBySlug(agentId), signal);
+    const boundedLoad = () => postgresClient.withStatementTimeout(12_000, load, signal);
+    return timer
+      ? timer.measure('agentDefinition.findBySlug', boundedLoad, signal, 2)
+      : boundedLoad();
   }
 }
 
