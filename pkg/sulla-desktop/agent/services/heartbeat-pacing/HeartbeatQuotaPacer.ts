@@ -76,9 +76,11 @@ export class HeartbeatQuotaPacer {
     // A usable weekly reading without a usable 5-hour reading is incomplete,
     // not absent: keep it as stale so its lower-bound guards still apply.
     const weeklyUsable = this.usableWindow(weekly);
-    const dataState: QuotaDataState = weeklyUsable && this.usableWindow(fiveHour)
-      ? input.dataState
-      : weeklyUsable && input.dataState !== 'missing' ? 'stale' : 'missing';
+    // The reader reports 'missing' when only the 5-hour window is absent, so do
+    // not trust input.dataState here: a usable weekly reading always counts.
+    const dataState: QuotaDataState = weeklyUsable
+      ? (this.usableWindow(fiveHour) ? input.dataState : 'stale')
+      : 'missing';
 
     if (dataState !== 'fresh' || !weekly || !fiveHour) {
       const pauseUntil = this.futureIso(input.pauseUntil, nowMs);
