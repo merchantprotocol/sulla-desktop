@@ -283,7 +283,7 @@ export class HeartbeatService {
       const dueBySavedDecision = Number.isFinite(savedDueAt) && savedDueAt <= Date.now();
       const staleDecisionAtDue = dueBySavedDecision && Number.isFinite(decisionAt) && Date.now() - decisionAt > 30 * 60_000;
       const needsDecision = !!wake || this.refreshPaceOnNextCheck || !decision || !Number.isFinite(savedDueAt) ||
-        !Number.isFinite(decisionAt) || (!!isBlocked && dueBySavedDecision) || staleDecisionAtDue;
+        !Number.isFinite(decisionAt) || !this.lastTriggerMs || (!!isBlocked && dueBySavedDecision) || staleDecisionAtDue;
       if (needsDecision) {
         this.refreshPaceOnNextCheck = false;
         decision = await this.refreshPaceDecision();
@@ -743,7 +743,9 @@ Take on at most ${ delegationLimit } parallel delegations this wake; stop after 
 
   /** Call from UI after settings change to force immediate check */
   async forceCheck(): Promise<void> {
-    if (this.initialized) await this.checkAndMaybeTrigger();
+    if (!this.initialized) return;
+    this.refreshPaceOnNextCheck = true;
+    await this.checkAndMaybeTrigger();
   }
 
   /** powerMonitor suspend — remember when the machine went down. */

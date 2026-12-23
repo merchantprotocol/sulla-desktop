@@ -51,7 +51,9 @@ export class HeartbeatPaceStateStore {
   async readDecision(): Promise<HeartbeatQuotaPaceDecision | null> {
     const value = await this.settings.get('heartbeatPaceDecision', null);
     const parsed = this.object(value);
-    if (!parsed || typeof parsed.mode !== 'string' || typeof parsed.nextDueAt !== 'string' || typeof parsed.intervalMinutes !== 'number') return null;
+    if (!parsed || !['pause', 'hold', 'slow', 'accelerate', 'steady'].includes(String(parsed.mode)) ||
+        typeof parsed.nextDueAt !== 'string' || !Number.isFinite(Date.parse(parsed.nextDueAt)) ||
+        typeof parsed.intervalMinutes !== 'number' || !Number.isFinite(parsed.intervalMinutes)) return null;
     return {
       providerId: typeof parsed.providerId === 'string' ? parsed.providerId : typeof parsed.provider === 'string' ? parsed.provider : null,
       mode: parsed.mode as HeartbeatQuotaPaceDecision['mode'],

@@ -74,7 +74,7 @@ export class HeartbeatQuotaPacer {
       const pauseUntil = this.futureIso(input.pauseUntil, nowMs);
       const pauseMatchesWindow = !weekly?.resetsAt || !input.previousSnapshot || input.previousSnapshot.resetsAt === weekly.resetsAt;
       if (pauseUntil && pauseMatchesWindow) return this.blocked(input, nowMs, decidedAt, 'pause', pauseUntil, pauseUntil, currentInterval, weekly?.usedPercent ?? null, dataState);
-      if (input.holdUntil) {
+      if (input.holdUntil && Number.isFinite(Date.parse(input.holdUntil))) {
         const holdUntil = this.futureIso(input.holdUntil, nowMs) ?? this.iso(nowMs + 60 * 60 * 1000);
         return this.blocked(input, nowMs, decidedAt, 'hold', holdUntil, null, currentInterval, weekly?.usedPercent ?? null, dataState);
       }
@@ -127,7 +127,8 @@ export class HeartbeatQuotaPacer {
         currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', null, holdUntil, weekly.capturedAt, burnEstimate, holdUntil);
     }
 
-    const shouldHold = used >= target || projectedEnd >= 0.97 || (input.budgetPace === 'hard-conserve' && error > 0) || (error > 0.03 && currentInterval >= 240);
+    const shouldSlow = error > 0.03 || projectedEnd > target + 0.02 || (input.budgetPace === 'hard-conserve' && error < -0.03);
+    const shouldHold = used >= target || projectedEnd >= 0.97 || (input.budgetPace === 'hard-conserve' && error > 0) || (shouldSlow && currentInterval >= 240);
     if (shouldHold) {
       const fiveHourReset = Date.parse(fiveHour.resetsAt!);
       const nextReview = nowMs + 60 * 60 * 1000;
@@ -139,7 +140,6 @@ export class HeartbeatQuotaPacer {
 
     const lastDay = remainingFraction < 1 / 7;
     const shouldAccelerate = error < -0.03 && projectedEnd < target - 0.02 && input.budgetPace !== 'hard-conserve' && fiveHourUsed < 75 && (!lastDay || projectedEnd <= 0.93);
-    const shouldSlow = error > 0.03 || projectedEnd > target + 0.02 || (input.budgetPace === 'hard-conserve' && error < -0.03);
     if (!shouldAccelerate && !shouldSlow) {
       const reason = `Used ${ this.percent(usedPct) }% vs fair ${ this.percent(fairSharePct) }% (f=${ this.percent(elapsedFraction * 100) / 100 }), projected ${ this.percent(projectedEndPct) }% vs target ${ this.percent(targetPct) }%; within the ±3pt band, steady at ${ currentInterval }m, work ${ currentWorkSize}${ sourceNote}.`;
       return this.makeDecision(input, nowMs, decidedAt, 'steady', reason, currentInterval, currentWorkSize, usedPct, fairSharePct, projectedEndPct, 'fresh', null, null, weekly.capturedAt, burnEstimate);
