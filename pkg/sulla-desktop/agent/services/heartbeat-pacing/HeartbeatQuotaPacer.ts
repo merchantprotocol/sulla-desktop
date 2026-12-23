@@ -73,7 +73,12 @@ export class HeartbeatQuotaPacer {
     const currentWorkSize = Math.round(this.clamp(this.number(input.currentWorkSize, 1), 1, 4));
     const weekly = input.weeklyWindow;
     const fiveHour = input.fiveHourWindow;
-    const dataState = this.usableWindow(weekly) && this.usableWindow(fiveHour) ? input.dataState : 'missing';
+    // A usable weekly reading without a usable 5-hour reading is incomplete,
+    // not absent: keep it as stale so its lower-bound guards still apply.
+    const weeklyUsable = this.usableWindow(weekly);
+    const dataState: QuotaDataState = weeklyUsable && this.usableWindow(fiveHour)
+      ? input.dataState
+      : weeklyUsable && input.dataState !== 'missing' ? 'stale' : 'missing';
 
     if (dataState !== 'fresh' || !weekly || !fiveHour) {
       const pauseUntil = this.futureIso(input.pauseUntil, nowMs);
@@ -354,7 +359,8 @@ export class HeartbeatQuotaPacer {
       mode,
       reason,
       intervalMinutes,
-      workSize,
+      // Nothing runs while held or paused, so report no work.
+      workSize: mode === 'hold' || mode === 'pause' ? 0 : workSize,
       usedPercent,
       fairSharePercent,
       projectedEndPercent,
