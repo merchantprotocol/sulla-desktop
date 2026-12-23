@@ -601,7 +601,10 @@ export class ChatInterface {
     }
     if (receipt.status === 'rejected' && receipt.route === 'new_turn') {
       this.persona.removeOptimisticHumanMessage(receipt.sendId);
-      this.updateLegacyQueuedSend(receipt.sendId, { deliveryStatus: 'pending', cancelledByStop: false, route: 'new_turn', path: 'queued' });
+      this.updateLegacyQueuedSend(receipt.sendId, {
+        deliveryStatus: 'pending', cancelledByStop: true, route: 'new_turn', path: 'queued',
+        deliveryError: 'the agent didn\'t accept it',
+      });
       return;
     }
     this.persona.removeOptimisticHumanMessage(receipt.sendId);

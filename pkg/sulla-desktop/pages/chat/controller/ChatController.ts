@@ -789,7 +789,12 @@ export class ChatController {
     } else if (receipt.status === 'accepted') {
       this.writeQueue(this.queue.value.filter(message => message.sendId !== receipt.sendId));
     } else if (receipt.status === 'rejected' && receipt.route === 'new_turn') {
-      this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', route: 'new_turn', cancelledByStop: false });
+      // The backend closes the rejected durable receipt. A user retry must
+      // create a new sendId instead of trying to reopen that terminal row.
+      this.updateQueuedMessage(queued.id, {
+        deliveryStatus: 'pending', route: 'new_turn', cancelledByStop: true,
+        deliveryError: 'the agent didn\'t accept it',
+      });
     } else if (receipt.status === 'rejected') {
       this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', cancelledByStop: true, deliveryError: 'the agent didn\'t accept it' });
     } else {
@@ -1564,8 +1569,12 @@ export class ChatController {
 
   setConnection(state: ConnectionState): void {
     if (this.connection.value === state) return;
+    const wasOffline = this.connection.value !== 'online';
     this.connection.value = state;
     this.bus.emit({ kind: 'connectionChanged', threadId: this.thread.value.id, state });
+    // A transport that recovers after mount needs a fresh durable pull before
+    // its queue resumes; the initial mount is covered by requester setup.
+    if (state === 'online' && wasOffline) this.requestResumeSnapshot();
   }
 
   // ─── Run-state transitions (the ONLY way runState changes) ──────

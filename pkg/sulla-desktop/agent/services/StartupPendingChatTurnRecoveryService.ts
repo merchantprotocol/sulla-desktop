@@ -50,6 +50,7 @@ export interface StartupPendingChatTurnRecoveryOptions {
 export class StartupPendingChatTurnRecoveryService {
   private readonly controller = new AbortController();
   private runPromise?: Promise<void>;
+  private readonly settledRows = new Set<string>();
   private readonly random: () => number;
   private readonly wait: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   private readonly onRetry: (error: unknown, attempt: number, delayMs: number) => void;
@@ -80,7 +81,9 @@ export class StartupPendingChatTurnRecoveryService {
     const rows = await this.turns.findDeadOwned(this.runtimeId);
     for (const row of rows) {
       if (this.controller.signal.aborted) return;
-      await this.settle(row);
+      const key = this.rowKey(row);
+      if (this.settledRows.has(key)) continue;
+      if (await this.settle(row)) this.settledRows.add(key);
     }
   }
 
@@ -88,14 +91,18 @@ export class StartupPendingChatTurnRecoveryService {
     this.controller.abort();
   }
 
-  private async settle(row: PendingChatTurnRecord): Promise<void> {
+  private async settle(row: PendingChatTurnRecord): Promise<boolean> {
     const proof = await this.proofs.read(row.channelId, row.threadId);
     let result: 'requeued' | 'completed' | 'handed_off' | 'failed';
     if (proof.answered.has(row.sendId)) result = 'completed';
     else if (proof.handedOff.has(row.sendId)) result = 'handed_off';
     else if (row.resumeAttempts >= this.maxAttempts) result = 'failed';
     else result = 'requeued';
-    await this.turns.settleDeadOwned(row, this.runtimeId, result);
+    return this.turns.settleDeadOwned(row, this.runtimeId, result);
+  }
+
+  private rowKey(row: PendingChatTurnRecord): string {
+    return `${ row.channelId }\u0000${ row.threadId }\u0000${ row.sendId }`;
   }
 
   private async retryUntilAvailable(): Promise<void> {

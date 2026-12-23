@@ -75,6 +75,13 @@ export class PendingChatTurnRepository {
   /** Inserts once, or atomically reclaims a requeued/dead-owned row for exactly one dispatcher. */
   async accept(turn: PendingChatTurnInput, runtimeId: string): Promise<PendingChatTurnAcceptance> {
     return this.withOperationTimeout(() => this.client.transaction(async transaction => {
+      // Lease creation and row acceptance share a transaction. A peer sweep
+      // must never observe a newly accepted row before its owner lease exists.
+      await transaction.query(`
+        INSERT INTO pending_chat_runtime_leases (runtime_id, heartbeat_at)
+        VALUES ($1, now())
+        ON CONFLICT (runtime_id) DO UPDATE SET heartbeat_at = EXCLUDED.heartbeat_at
+      `, [runtimeId]);
       const inserted = await transaction.query<{ send_id: string }>(`
         INSERT INTO pending_chat_turns (
           channel_id, thread_id, send_id, trigger_type, message, scoped_workflow_id,
@@ -150,8 +157,22 @@ export class PendingChatTurnRepository {
         resume_attempts, created_at, last_error,
         (created_at <= now() - interval '30 minutes') AS stale
       FROM pending_chat_turns
+      WHERE channel_id = $1 AND thread_id = $2 AND status = 'requeued'
+      ORDER BY accept_seq ASC
+    `, [channelId, threadId]));
+    return rows.map(row => this.toRecord(row));
+  }
+
+  /** Terminal send failures remain visible for explicit user retry or discard. */
+  async failedResumeAttempts(channelId: string, threadId: string): Promise<PendingChatTurnRecord[]> {
+    const rows = await this.withOperationTimeout(() => this.client.query<PendingChatTurnRow>(`
+      SELECT channel_id, thread_id, send_id, trigger_type, message, scoped_workflow_id,
+        override_agent_id, input_source, metadata, status, claim_owner, accept_seq,
+        resume_attempts, created_at, last_error,
+        (created_at <= now() - interval '30 minutes') AS stale
+      FROM pending_chat_turns
       WHERE channel_id = $1 AND thread_id = $2
-        AND (status = 'requeued' OR (status = 'failed' AND last_error = 'resume_attempt_limit'))
+        AND status = 'failed'
       ORDER BY accept_seq ASC
     `, [channelId, threadId]));
     return rows.map(row => this.toRecord(row));
@@ -227,7 +248,7 @@ export class PendingChatTurnRepository {
     await this.withOperationTimeout(() => this.client.query(`
       UPDATE pending_chat_turns
       SET status = 'cancelled', completed_at = now(), last_error = 'cancelled_by_user'
-      WHERE channel_id = $1 AND thread_id = $2 AND status IN ('pending', 'requeued')
+      WHERE channel_id = $1 AND thread_id = $2 AND status IN ('pending', 'requeued', 'failed')
         AND (send_id = ANY($3::text[]) OR COALESCE(metadata #> '{humanSend,coalescedSendIds}', '[]'::jsonb) ?| $3::text[])
     `, [channelId, threadId, ids]));
   }

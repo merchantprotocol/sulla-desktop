@@ -68,10 +68,11 @@ import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentI
 import { AmbiguousAgentInboxTargetError, NoAgentInboxTargetError, DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
 import { DesktopPostgresConnection } from '../app/Database/DesktopPostgresConnection';
 import { postgresClient } from '../database/PostgresClient';
-import { PendingChatTurnRepository } from '../database/repositories/PendingChatTurnRepository';
+import { PendingChatTurnRepository, type PendingChatTurnRecord } from '../database/repositories/PendingChatTurnRepository';
 import { RuntimeLeaseRepository } from '../database/repositories/RuntimeLeaseRepository';
 import { RuntimeLeaseService } from './RuntimeLeaseService';
 import { StartupPendingChatTurnRecoveryService, ThreadStatePendingChatTurnProofReader } from './StartupPendingChatTurnRecoveryService';
+import type { ResumeSnapshotTurn } from '@pkg/shared/ChatTurnResume';
 
 import { frontendGraphLogger as console } from '@pkg/agent/utils/agentLogger';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
@@ -438,6 +439,23 @@ export class BackendGraphWebSocketService {
     metadata[property] = [...new Set([...prior, ...ids])];
   }
 
+  private toResumeSnapshotTurn(turn: PendingChatTurnRecord): ResumeSnapshotTurn {
+    return {
+      sendId: turn.sendId,
+      threadId: turn.threadId,
+      message: turn.message,
+      triggerType: turn.triggerType,
+      ...(turn.inputSource ? { inputSource: turn.inputSource } : {}),
+      metadata: turn.metadata,
+      acceptSeq: turn.acceptSeq,
+      createdAt: turn.createdAt,
+      resumeAttempts: turn.resumeAttempts,
+      stale: turn.stale,
+      status: turn.status === 'failed' ? 'failed' : 'requeued',
+      ...(turn.lastError ? { lastError: turn.lastError } : {}),
+    };
+  }
+
   private emitHumanSendReceipt(channelId: string, send: HumanSendDispatch, threadId: string, status: 'accepted' | 'cancelled' | 'rejected', deliveredLive?: boolean, durable?: boolean): void {
     for (const sendId of this.humanSendIds(send)) {
       this.emitMessage(channelId, 'human_send_receipt', {
@@ -522,6 +540,10 @@ export class BackendGraphWebSocketService {
     const sendKeys = this.humanSendIds(send).map(sendId => this.humanSendKey(channelId, threadId, sendId));
     for (const sendKey of sendKeys) this.humanSendInFlight.delete(sendKey);
     const status = sendKeys.some(sendKey => this.cancelledHumanSends.has(sendKey)) ? 'cancelled' : 'rejected';
+    if (status === 'rejected') {
+      void this.pendingChatTurns.markFailed(channelId, threadId, this.humanSendIds(send), this.runtimeLeaseService.runtimeId)
+        .catch(error => console.warn('[BackendGraphWS] Could not mark rejected human send failed:', error));
+    }
     this.emitHumanSendReceipt(channelId, send, threadId, status);
   }
 
@@ -2183,8 +2205,12 @@ export class BackendGraphWebSocketService {
   }
 
   dispose(): void {
+    this.disposeWithOptions();
+  }
+
+  private disposeWithOptions(options: { preserveRuntimeLease?: boolean } = {}): void {
     this.startupPendingChatTurnRecovery.stop();
-    void this.runtimeLeaseService.stop();
+    if (!options.preserveRuntimeLease) void this.runtimeLeaseService.stop();
     this.parentLifecycleNotices.stop();
     this.quotaWaitNotifier?.dispose();
     this.quotaWaitResume?.dispose();
@@ -2575,7 +2601,9 @@ export class BackendGraphWebSocketService {
   reinitialize(): void {
     console.log('[BackendGraphWS] reinitialize — re-subscribing to all channels after system resume');
     const queuedSleepResumes = [...this.pendingSleepResumes];
-    this.dispose();
+    // System wake recreates subscriptions but does not create a new process;
+    // keep this runtime's lease alive so peers cannot mistake it for a crash.
+    this.disposeWithOptions({ preserveRuntimeLease: true });
     for (const [key, context] of queuedSleepResumes) this.pendingSleepResumes.set(key, context);
     this.initialize(false);
     this.retryDecisionAnswers();
@@ -2906,6 +2934,7 @@ export class BackendGraphWebSocketService {
   }
 
   private initialize(recover = true): void {
+    this.runtimeLeaseService.start();
     this.parentLifecycleNotices.start();
     void this.reconcileQuotaWaitsAtBoot();
     const subscriptionGeneration = this.decisionAnswerGeneration;
@@ -3386,22 +3415,11 @@ export class BackendGraphWebSocketService {
       const threadId = typeof candidateThread === 'string' ? candidateThread : '';
       if (!threadId) return;
       const turns = await this.pendingChatTurns.resumeSnapshot(channelId, threadId);
+      const failedTurns = await this.pendingChatTurns.failedResumeAttempts(channelId, threadId);
       this.emitMessage(channelId, 'resume_snapshot', {
         threadId,
-        turns: turns.map(turn => ({
-          sendId: turn.sendId,
-          threadId: turn.threadId,
-          message: turn.message,
-          triggerType: turn.triggerType,
-          ...(turn.inputSource ? { inputSource: turn.inputSource } : {}),
-          metadata: turn.metadata,
-          acceptSeq: turn.acceptSeq,
-          createdAt: turn.createdAt,
-          resumeAttempts: turn.resumeAttempts,
-          stale: turn.stale,
-          status: turn.status === 'failed' ? 'failed' : 'requeued',
-          ...(turn.lastError ? { lastError: turn.lastError } : {}),
-        })),
+        turns: turns.map(turn => this.toResumeSnapshotTurn(turn)),
+        failedTurns: failedTurns.map(turn => this.toResumeSnapshotTurn(turn)),
       });
       return;
     }

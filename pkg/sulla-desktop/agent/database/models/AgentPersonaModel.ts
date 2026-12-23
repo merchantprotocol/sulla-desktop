@@ -650,9 +650,12 @@ export class AgentPersonaService {
     }
 
     if (msg.type === 'resume_snapshot') {
-      const data = msg.data as { threadId?: unknown; turns?: unknown } | undefined;
+      const data = msg.data as { threadId?: unknown; turns?: unknown; failedTurns?: unknown } | undefined;
       const threadId = typeof data?.threadId === 'string' ? data.threadId : '';
-      const turns = Array.isArray(data?.turns) ? data.turns as ResumeSnapshotTurn[] : [];
+      const turns = [
+        ...(Array.isArray(data?.turns) ? data.turns as ResumeSnapshotTurn[] : []),
+        ...(Array.isArray(data?.failedTurns) ? data.failedTurns as ResumeSnapshotTurn[] : []),
+      ];
       for (const listener of [...(this.resumeSnapshotListeners.get(threadId) ?? [])]) listener(turns);
       return;
     }
