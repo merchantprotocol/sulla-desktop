@@ -59,7 +59,7 @@ export class GoalsSeedRunner {
         seq: item.toSeq,
         createdAt: item.createdAt,
         text: item.content,
-      evidenceKind: item.evidenceKind,
+        evidenceKind: item.evidenceKind,
       });
     }
     for (const batch of plan.conversationBatches) {

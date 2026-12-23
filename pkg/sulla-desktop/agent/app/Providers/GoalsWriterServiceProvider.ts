@@ -4,6 +4,7 @@
 
 import { postgresClient } from '../../database/PostgresClient';
 import { GoalsPolicy } from '../../goals/GoalsPolicy';
+import { GoalsRecordUnavailableError, GoalsWriteConflictError } from '../../goals/GoalsRecordRepository';
 import { GoalsExtractionValidator } from '../../memory/goalsWriter/GoalsExtraction';
 import type { GoalsExtractionApplier } from '../../memory/goalsWriter/GoalsExtractionApplier';
 import { GoalsMaterialRepository } from '../../memory/goalsWriter/GoalsMaterialRepository';
@@ -116,6 +117,8 @@ export class GoalsWriterServiceProvider {
   }
 
   private failureCode(error: unknown): string {
+    if (error instanceof GoalsRecordUnavailableError) return 'goals_record_unavailable';
+    if (error instanceof GoalsWriteConflictError) return 'goals_write_conflict';
     return error instanceof Error ? error.name : 'seed_failed';
   }
 }
