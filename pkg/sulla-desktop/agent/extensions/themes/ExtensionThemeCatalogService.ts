@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { FunctionDefinitionModel } from '../../database/models/MarketplaceArtifactModel';
-import type { FunctionDefinition } from '../../database/models/MarketplaceArtifactModel';
+import type { FunctionDefinitionListRow } from '../../database/models/MarketplaceArtifactModel';
 import type {
   ExtensionThemeContributionLease,
   ExtensionThemeContributionPayload,
@@ -25,7 +25,7 @@ export interface ExtensionThemeContributorRepository {
 /** Keeps database access at the repository boundary and exposes only trusted identity plus manifest data. */
 export class FunctionThemeContributorRepository implements ExtensionThemeContributorRepository {
   constructor(
-    private readonly listEnabledFunctions: () => Promise<readonly FunctionDefinition[]> = () => FunctionDefinitionModel.list(),
+    private readonly listEnabledFunctions: () => Promise<readonly FunctionDefinitionListRow[]> = () => FunctionDefinitionModel.list(),
   ) {}
 
   async listEnabled(): Promise<readonly EnabledThemeExtension[]> {

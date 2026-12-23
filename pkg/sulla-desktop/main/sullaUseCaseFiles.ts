@@ -9,8 +9,10 @@ import { Notification } from 'electron';
 
 import { RenamedAgentPublicationRepository, type PublishedAgentRow } from '@pkg/agent/database/repositories/RenamedAgentPublicationRepository';
 import { AgentDefinitionModel, type AgentRuntimeContentRow } from '@pkg/agent/database/models/AgentDefinitionModel';
+import { RecipeDefinitionModel, type StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactModel';
 import { SkillDefinitionModel } from '@pkg/agent/database/models/SkillDefinitionModel';
 import { PublishedWorkflowProjectionRepository } from '@pkg/agent/database/repositories/PublishedWorkflowProjectionRepository';
+import { UseCaseFunctionProjectionRepository } from '@pkg/agent/database/repositories/UseCaseFunctionProjectionRepository';
 import { BUILTIN_AGENT_RENAMES } from '@pkg/shared/agentJobNames';
 import { AgentModelCategoryPolicy } from '@pkg/agent/languagemodels/AgentModelCategoryPolicy';
 import { STALE_PUBLICATION_MAPPING } from '@pkg/agent/languagemodels/modelRouter';
@@ -24,7 +26,6 @@ import { installMemoryPackForSkill, listPacks, uninstallPack } from '@pkg/agent/
 import { bundleToArtifact, refreshRuntimeCatalogs, type DatabaseInstallableKind } from '@pkg/main/marketplace/databaseInstaller';
 import Logging from '@pkg/utils/logging';
 
-import type { StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactModel';
 import type { PoolClient } from 'pg';
 import type { UseCaseChangePublisher } from '@pkg/agent/useCases/UseCaseChangeBus';
 import { FilesListingPager } from '../agent/files/FilesListingPager';
@@ -37,6 +38,7 @@ import { PublishedAgentRuntimeComparison, type ProjectedAgentContent } from './P
 
 const USE_CASE_ROW_LIMIT = 20_000;
 const USE_CASE_REQUEST_TIMEOUT_MS = 120_000;
+const USE_CASE_SUCCESS_SCAN_INTERVAL_MS = 30_000;
 
 const console = Logging.background;
 const ROOT = 'Use Cases';
@@ -110,7 +112,8 @@ export class SullaUseCaseFiles {
     private readonly useCaseFilesState = new UseCaseFilesStateRepository(postgresClient),
     private readonly migrationRepository = new UseCaseFilesMigrationRepository(postgresClient),
     private readonly workflowSchedule:UseCaseWorkflowScheduleRefresher = new UseCaseFilesWorkflowScheduleAdapter(),
-    private readonly workflowProjection = new PublishedWorkflowProjectionRepository(postgresClient)) {
+    private readonly workflowProjection = new PublishedWorkflowProjectionRepository(postgresClient),
+    private readonly functionProjection = new UseCaseFunctionProjectionRepository(postgresClient)) {
     this.migration = new UseCaseFilesMigrationService(this.useCaseFilesState, this.migrationRepository, {
       readVersion: (row, versionId) => this.content(row, versionId),
       ingestAndPublish: (collectionId, path, body, baseVersionId) => this.ingestPublished(collectionId, path, body, baseVersionId),
@@ -141,11 +144,13 @@ export class SullaUseCaseFiles {
 
   private async runScheduledScan():Promise<void> {
     this.timer = undefined;
+    let failed = false;
     try {
       await this.scan();
       this.retryDelay = 2_000;
       this.lastFailure = '';
     } catch (error) {
+      failed = true;
       const message = error instanceof Error ? error.message : String(error);
       if (message !== this.lastFailure) {
         this.lastFailure = message;
@@ -153,7 +158,7 @@ export class SullaUseCaseFiles {
       }
       this.retryDelay = Math.min(this.retryDelay * 2, 60_000);
     } finally {
-      this.schedule(this.retryDelay);
+      this.schedule(failed ? this.retryDelay : USE_CASE_SUCCESS_SCAN_INTERVAL_MS);
     }
   }
 
@@ -270,6 +275,7 @@ export class SullaUseCaseFiles {
     for (const [name, value] of Object.entries(files)) {
       await this.ingestPublished(area.id, `${ ROOT }/${ type }/${ slug }/${ name }`, typeof value === 'string' ? Buffer.from(value) : value);
     }
+    await this.scan();
   }
 
   /** Legacy migration only; marker-pending scans project Files packages and never call this. */
@@ -325,6 +331,18 @@ export class SullaUseCaseFiles {
     const slug = renamed?.slug ?? packageSlug;
     const versionId = String(activePublishedVersion(anchor));
     const manifest = artifact.manifest as any;
+    // Share one normalized payload between the no-op check and the projection write.
+    const functionProjection = kind === 'function' ? {
+      slug,
+      fileId: anchor.id,
+      versionId,
+      name: String(manifest.name ?? manifest.metadata?.name ?? slug),
+      description: String(manifest.description ?? manifest.metadata?.description ?? ''),
+      manifest,
+      runtime: String(manifest.spec?.runtime),
+      files,
+      version: String(manifest.version ?? '1.0.0'),
+    } : undefined;
     let agentId:string | undefined;
     let createdAgentBinding:{ editToken:string; revision:number } | undefined;
     let observedAgent: PublishedAgentRow | null = null;
@@ -368,6 +386,12 @@ export class SullaUseCaseFiles {
       alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId;
     } else if (kind === 'routine') {
       alreadyIndexed = await this.workflowProjection.isVersionIndexed(slug, anchor.id, versionId);
+    } else if (kind === 'function') {
+      if (!functionProjection) throw new Error(`functions/${ slug } projection content is unavailable`);
+      alreadyIndexed = await this.functionProjection.isCurrent(functionProjection);
+    } else if (kind === 'recipe') {
+      const existing = await RecipeDefinitionModel.findBySlugAnyState(slug);
+      alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId && existing.enabled !== false;
     }
     if (alreadyIndexed) {
       // Re-scans of an already indexed version only re-check the skill memory pack; catalog refreshes
@@ -464,9 +488,11 @@ export class SullaUseCaseFiles {
       } else if (kind === 'function') {
         const spec=manifest.spec??{}; if (!['python','node','shell','agent'].includes(spec.runtime) || !spec.entrypoint) throw new Error(`functions/${ slug } has an invalid function.yaml`);
         if (!files[String(spec.entrypoint).split('::')[0]]) throw new Error(`functions/${ slug } is missing entrypoint ${ spec.entrypoint }`);
+        const projection = functionProjection;
+        if (!projection) throw new Error(`functions/${ slug } projection content is unavailable`);
         await client.query(`INSERT INTO function_definitions(slug,name,description,manifest,runtime,files,source_kind,version,use_case_file_id,use_case_version_id,enabled) VALUES($1,$2,$3,$4,$5,$6,'user',$7,$8,$9,TRUE)
-          ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,manifest=EXCLUDED.manifest,runtime=EXCLUDED.runtime,files=EXCLUDED.files,version=EXCLUDED.version,use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,enabled=TRUE,updated_at=NOW()`,
-        [slug,manifest.name??manifest.metadata?.name??slug,manifest.description??manifest.metadata?.description??'',json(manifest),spec.runtime,json(files),manifest.version??'1.0.0',anchor.id,versionId]);
+          ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,manifest=EXCLUDED.manifest,runtime=EXCLUDED.runtime,files=EXCLUDED.files,version=EXCLUDED.version,source_kind=EXCLUDED.source_kind,use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,enabled=TRUE,updated_at=NOW()`,
+        [projection.slug,projection.name,projection.description,json(projection.manifest),projection.runtime,json(projection.files),projection.version,projection.fileId,projection.versionId]);
       } else {
         const composeName=String(manifest.compose?.composeFile??manifest.composeFile??'docker-compose.yml'); const compose=files[composeName]??files['docker-compose.yml']??files['compose.yaml'];
         if (!compose) throw new Error(`recipes/${ slug } is missing its compose file`);
