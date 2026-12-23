@@ -515,6 +515,26 @@ export class SullaUseCaseFiles {
     }
   }
 
+  /** What a published agent package would write into agent_definitions; throws on an invalid sulla/v3 manifest. */
+  private projectedAgentContent(manifest:any, anchorName:string, packageSlug:string, slug:string, renamed?:PublishedAgentRow & { slug:string }):ProjectedAgentContent {
+    const metadata = manifest.metadata ?? {}; const spec = manifest.spec ?? {}; const directory = spec.directory ?? {};
+    if (manifest.apiVersion !== 'sulla/v3' || !metadata.title || typeof spec.prompt !== 'string' || metadata.slug !== packageSlug) throw new Error(`agents/${ slug } has an invalid sulla/v3 agent.json`);
+    const rename = renamed && BUILTIN_AGENT_RENAMES.find(([old]) => old === packageSlug);
+    // An omitted directory key keeps the row's value; an explicit value, including '', applies.
+    return {
+      name:rename && metadata.title === rename[2] ? rename[3] : metadata.title, description:metadata.description ?? '',
+      prompt:spec.prompt, soul:spec.soul ?? '', goals:spec.goals ?? '',
+      tools:strings(spec.tools), skills:strings(spec.skills), routines:strings(spec.routines),
+      // A config.yaml manifest folds first-class columns into its top level; only its free-form keys are config.
+      config:anchorName === 'config.yaml' ? this.runtimeComparison.storedConfig(spec.config) : spec.config ?? {}, promptFiles:spec.promptFiles ?? {},
+      whenToCall:directory.whenToCall ?? null, whenNotToCall:directory.whenNotToCall ?? null,
+      send:directory.send ?? null, returns:directory.returns ?? null, costTier:directory.costTier ?? null,
+      canCall:directory.canCall === undefined || directory.canCall === null ? null : strings(directory.canCall),
+      ...(typeof spec.agentAwareness === 'boolean' ? { agentAwareness:spec.agentAwareness } : {}),
+      ...(anchorName === 'config.yaml' && (spec.runLocation === 'vm' || spec.runLocation === 'container') ? { runLocation:spec.runLocation } : {}),
+    };
+  }
+
   private async activate(type:UseCaseType, packageSlug:string, packageRows:FilesRow[], pending?:{ anchor:FilesRow }, renamed?:PublishedAgentRow & { slug:string; checkedRootId: string }, pendingRegistration?:PendingPublicationBinding):Promise<boolean> {
     if (kindFor(type) === 'agent' && isRetiredCodingManagerSlug(packageSlug)) throw new Error(`agents/${ packageSlug } is retired and cannot be activated`);
     const published = packageRows.filter(row => activePublishedVersion(row));
@@ -609,6 +629,19 @@ export class SullaUseCaseFiles {
       const existing = await RecipeDefinitionModel.findBySlugAnyState(slug);
       alreadyIndexed = existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId && existing.enabled !== false;
     }
+    let agentContentForCheck:ProjectedAgentContent | undefined;
+    if (alreadyIndexed && kind === 'agent' && observedAgent?.user_edited !== true) {
+      // The anchor version only tracks config.yaml/agent.json. A newer published prompt.md or prompt file
+      // keeps that version, so compare the projected content too and re-project when any field differs.
+      // Owner-edited rows keep their runtime content, as before.
+      agentContentForCheck = this.projectedAgentContent(manifest, anchorName, packageSlug, slug, renamed);
+      const runtime = await AgentDefinitionModel.findRuntimeContent(slug);
+      const changed = runtime ? this.runtimeComparison.differences(runtime, agentContentForCheck) : [];
+      if (changed.length) {
+        alreadyIndexed = false;
+        console.info(`[UseCases] re-projecting agents/${ slug }: published package files changed without a new anchor version (differs: ${ changed.join(', ') })`);
+      }
+    }
     if (alreadyIndexed) {
       // Re-scans of an already indexed version only re-check the skill memory pack; catalog refreshes
       // and "published" announcements belong to the first activation of a version.
@@ -621,22 +654,7 @@ export class SullaUseCaseFiles {
     }
     let agentContent:ProjectedAgentContent | undefined;
     if (kind === 'agent') {
-      const metadata = manifest.metadata ?? {}; const spec = manifest.spec ?? {}; const directory = spec.directory ?? {};
-      if (manifest.apiVersion !== 'sulla/v3' || !metadata.title || typeof spec.prompt !== 'string' || metadata.slug !== packageSlug) throw new Error(`agents/${ slug } has an invalid sulla/v3 agent.json`);
-      const rename = renamed && BUILTIN_AGENT_RENAMES.find(([old]) => old === packageSlug);
-      // An omitted directory key keeps the row's value; an explicit value, including '', applies.
-      agentContent = {
-        name:rename && metadata.title === rename[2] ? rename[3] : metadata.title, description:metadata.description ?? '',
-        prompt:spec.prompt, soul:spec.soul ?? '', goals:spec.goals ?? '',
-        tools:strings(spec.tools), skills:strings(spec.skills), routines:strings(spec.routines),
-        // A config.yaml manifest folds first-class columns into its top level; only its free-form keys are config.
-        config:anchorName === 'config.yaml' ? this.runtimeComparison.storedConfig(spec.config) : spec.config ?? {}, promptFiles:spec.promptFiles ?? {},
-        whenToCall:directory.whenToCall ?? null, whenNotToCall:directory.whenNotToCall ?? null,
-        send:directory.send ?? null, returns:directory.returns ?? null, costTier:directory.costTier ?? null,
-        canCall:directory.canCall === undefined || directory.canCall === null ? null : strings(directory.canCall),
-        ...(typeof spec.agentAwareness === 'boolean' ? { agentAwareness:spec.agentAwareness } : {}),
-        ...(anchorName === 'config.yaml' && (spec.runLocation === 'vm' || spec.runLocation === 'container') ? { runLocation:spec.runLocation } : {}),
-      };
+      agentContent = agentContentForCheck ?? this.projectedAgentContent(manifest, anchorName, packageSlug, slug, renamed);
       // Files stays the source of truth, but an unlinked or owner-edited row with different content under a
       // config.yaml package is newer runtime state: keep it running and hand it to the Files author as a config.yaml
       // draft instead of overwriting it. Legacy agent.json/agent.yaml packages keep projecting as before; a

@@ -21,6 +21,8 @@
  * only (imports postgresClient); the renderer reaches it via the
  * `system-prompt:*` IPC handlers in main/sullaEvents.ts.
  */
+import { createHash } from 'node:crypto';
+
 import {
   BUILTIN_SECTION_IDS,
   getSystemPromptSectionDefault,
@@ -134,14 +136,18 @@ export class SystemPromptSectionModel {
         }
 
         // Refresh untouched builtin rows from the (possibly updated) shipped
-        // default; leave customized rows and the enabled flag alone.
-        if (existing.is_builtin && !existing.is_customized) {
+        // default; leave customized rows and the enabled flag alone. A row that
+        // holds an earlier shipped default verbatim is stale shipped text, not a
+        // human edit, so it is refreshed and its customized flag cleared.
+        const retired = !!existing.is_customized &&
+          (def.retiredContentSha256 ?? []).includes(createHash('sha256').update(existing.content ?? '').digest('hex'));
+        if (existing.is_builtin && (!existing.is_customized || retired)) {
           await postgresClient.query(
             `UPDATE ${ SystemPromptSectionModel.TABLE }
                SET content = $2, title = $3, priority = $4,
-                   is_generated = $5, cache_stability = $6, updated_at = now()
-             WHERE id = $1 AND is_customized = false`,
-            [def.id, content, def.title, def.priority, def.isGenerated, def.cacheStability],
+                   is_generated = $5, cache_stability = $6, is_customized = false, updated_at = now()
+             WHERE id = $1 AND (is_customized = false OR content = $7)`,
+            [def.id, content, def.title, def.priority, def.isGenerated, def.cacheStability, retired ? existing.content : null],
           );
         }
       } catch (err) {
