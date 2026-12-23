@@ -259,6 +259,8 @@ class ChatHeartbeatTurnGate {
 type DispatchToAgentArgs = [channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void];
 
 export class BackendGraphWebSocketService {
+  private static readonly MAX_PENDING_TURN_PROOF_IDS = 200;
+
   /**
    * Update-install safety probe. It reads existing ownership signals without
    * constructing the lazy WebSocket service: active graph runs cover streaming
@@ -494,10 +496,9 @@ export class BackendGraphWebSocketService {
   }
 
   private stampPendingTurnProof(state: AgentGraphState, property: 'answeredPendingUserTurnIds' | 'handedOffPendingUserTurnIds', ids: readonly string[]): void {
-    if (!ids.length) return;
     const metadata = state.metadata as any;
     const prior = Array.isArray(metadata[property]) ? metadata[property] : [];
-    metadata[property] = [...new Set([...prior, ...ids])];
+    metadata[property] = [...new Set([...prior, ...ids])].slice(-BackendGraphWebSocketService.MAX_PENDING_TURN_PROOF_IDS);
   }
 
   private toResumeSnapshotTurn(turn: PendingChatTurnRecord): ResumeSnapshotTurn {
@@ -3504,11 +3505,13 @@ export class BackendGraphWebSocketService {
   ): Promise<void> {
     const candidateThread = (msg.data as { threadId?: unknown } | null)?.threadId;
     if (msg.type === 'resume_snapshot') {
+      const data = msg.data as { turns?: unknown; failedTurns?: unknown } | null;
+      if (Array.isArray(data?.turns) || Array.isArray(data?.failedTurns)) return;
       const threadId = typeof candidateThread === 'string' ? candidateThread : '';
       if (!threadId) return;
       const turns = await this.pendingChatTurns.resumeSnapshot(channelId, threadId);
       const failedTurns = await this.pendingChatTurns.failedResumeAttempts(channelId, threadId);
-      this.emitMessage(channelId, 'resume_snapshot', {
+      this.emitMessage(channelId, 'resume_snapshot_result', {
         threadId,
         turns: turns.map(turn => this.toResumeSnapshotTurn(turn)),
         failedTurns: failedTurns.map(turn => this.toResumeSnapshotTurn(turn)),

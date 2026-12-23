@@ -26,6 +26,6 @@ export interface ResumeSnapshotTurn {
 }
 
 export interface ResumeSnapshotResponse {
-  type: 'resume_snapshot';
+  type: 'resume_snapshot_result';
   data: { threadId: string; turns: ResumeSnapshotTurn[]; failedTurns?: ResumeSnapshotTurn[] };
 }
