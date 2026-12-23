@@ -125,6 +125,7 @@ export class HeartbeatService {
 
   private executionStartedMs = 0;
   private suspendStartedMs = 0;
+  private auditRunSequence = 0;
 
   // ── Standing sleep-prevention (continuous, not per-cycle) ──
   // The per-execution caffeinate (startCaffeinate('heartbeat') in
@@ -297,7 +298,9 @@ export class HeartbeatService {
         // stored nextDueAt owns the next attempt after the block expires.
         if (wake) {
           this.wakeRequested = null;
-          this.recordEvent('heartbeat_skipped', `Wake deferred by quota ${ decision.mode }: ${ decision.reason }`);
+          const reason = `Wake deferred by quota ${ decision.mode }: ${ decision.reason }`;
+          this.recordEvent('heartbeat_skipped', reason);
+          await this.recordSkippedWakeAudit(Date.now(), reason);
         }
         this.schedulePacedWake(decision);
         return;
@@ -387,9 +390,12 @@ export class HeartbeatService {
 
   private async triggerHeartbeat(): Promise<void> {
     if (this.isExecuting) {
+      const skippedAt = Date.now();
+      const reason = 'Heartbeat already executing — skipped';
       console.log('[HeartbeatService] Already executing — skip');
       this.totalSkips++;
-      this.recordEvent('heartbeat_already_running', 'Heartbeat already executing — skipped');
+      this.recordEvent('heartbeat_already_running', reason);
+      await this.recordSkippedWakeAudit(skippedAt, reason);
       return;
     }
 
@@ -406,22 +412,23 @@ export class HeartbeatService {
     let actualProviderId: string | null = null;
     this.executionStartedMs = triggerStart;
     this.recordEvent('heartbeat_triggered', 'Heartbeat execution started');
-    await this.recordRunAudit({
-      runId,
-      startedAt,
-      eventType: 'started',
-      ...paceAudit,
-    });
 
     // Create abort controller for this execution
     this.activeAbort = new AbortController();
     const { signal } = this.activeAbort;
 
-    // Prevent Mac from sleeping while the heartbeat agent works
-    startCaffeinate('heartbeat');
-    this.recordEvent('sleep_prevention_started', 'caffeinate acquired for heartbeat execution');
-
     try {
+      await this.recordRunAudit({
+        runId,
+        startedAt,
+        eventType: 'started',
+        ...paceAudit,
+      });
+
+      // Prevent Mac from sleeping while the heartbeat agent works
+      startCaffeinate('heartbeat');
+      this.recordEvent('sleep_prevention_started', 'caffeinate acquired for heartbeat execution');
+
       // System prompt is now built by SystemPromptBuilder in HeartbeatNode.
       // The user message is just a timestamp trigger for the heartbeat cycle.
       const instructions = await SullaSettingsModel.get('heartbeatMobileInstructions', '');
@@ -456,6 +463,17 @@ export class HeartbeatService {
 
       // Check abort before executing
       if (signal.aborted) {
+        const durationMs = Date.now() - triggerStart;
+        await this.recordRunAudit({
+          runId,
+          startedAt,
+          completedAt: new Date(),
+          durationMs,
+          eventType: 'aborted',
+          status: 'aborted',
+          actualProvider: actualProviderId,
+          ...paceAudit,
+        });
         this.recordEvent('heartbeat_aborted', 'Heartbeat aborted before graph execution');
         return;
       }
@@ -567,7 +585,7 @@ export class HeartbeatService {
     startedAt: Date;
     completedAt?: Date | null;
     durationMs?: number | null;
-    eventType: 'started' | 'completed' | 'error' | 'aborted';
+    eventType: 'started' | 'completed' | 'skipped' | 'error' | 'aborted';
     status?: string | null;
     statusNote?: string | null;
     blockerReason?: string | null;
@@ -587,6 +605,25 @@ export class HeartbeatService {
     heartbeatRun?: HeartbeatRunProvenance | null;
   } & HeartbeatProjectsAudit): Promise<void> {
     await HeartbeatRunAuditModel.record(input);
+  }
+
+  private createSkippedRunId(startedAtMs: number): string {
+    this.auditRunSequence += 1;
+    return `heartbeat_skip_${ startedAtMs }_${ this.auditRunSequence }`;
+  }
+
+  private async recordSkippedWakeAudit(startedAtMs: number, reason: string): Promise<void> {
+    const startedAt = new Date(startedAtMs);
+    await this.recordRunAudit({
+      runId: this.createSkippedRunId(startedAtMs),
+      startedAt,
+      completedAt: new Date(),
+      durationMs: 0,
+      eventType: 'skipped',
+      status: 'skipped',
+      statusNote: reason,
+      ...this.paceAuditFields(this.paceDecision),
+    });
   }
 
   private async refreshPaceDecision(): Promise<HeartbeatQuotaPaceDecision> {
