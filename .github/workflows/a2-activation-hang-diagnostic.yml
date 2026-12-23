@@ -51,7 +51,7 @@ jobs:
         run: |
           cp .github/scripts/instrument-a2-activation-hang.mjs /tmp/instrument-a2-activation-hang.mjs
           cp .github/scripts/a2-shard-direct-files.txt /tmp/a2-shard-direct-files.txt
-          git diff 73ef5dda 7abe207f -- pkg/sulla-desktop/agent/tests/Feature/UseCases/PublishedAgentActivation.spec.ts > /tmp/pipeline-fake.patch
+          cp .github/scripts/a2-pipeline-fake.patch /tmp/pipeline-fake.patch
           test -s /tmp/pipeline-fake.patch
           git checkout --detach '${{ matrix.revision }}'
       - name: Add Redis pipeline fake for comparison
