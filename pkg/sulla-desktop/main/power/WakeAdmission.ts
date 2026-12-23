@@ -50,6 +50,7 @@ export class WakeAdmission {
   private memoryProbeController: AbortController | null = null;
   private memoryProbeItem: WakeAdmissionQueuedLaunch | null = null;
   private memoryWaitHead: WakeAdmissionQueuedLaunch | null = null;
+  private memoryWaitReason: WakeAdmissionMemoryWaitReason | null = null;
   private memoryRetryItem: WakeAdmissionQueuedLaunch | null = null;
   private unreadableSinceMs: number | undefined;
   private unreadableFailures = 0;
@@ -335,18 +336,13 @@ export class WakeAdmission {
     }
 
     if (!admitted) {
-      if (result.status === 'available') {
-        this.memoryWaitHead = item;
-        this.setMemoryWait(item, true, 'memory_low');
-      } else {
-        this.memoryWaitHead = item;
-        this.setMemoryWait(item, true, 'memory_unreadable');
-      }
+      const reason: WakeAdmissionMemoryWaitReason = result.status === 'available' ? 'memory_low' : 'memory_unreadable';
+      this.setMemoryWaitForQueuedItems(reason);
       if (!this.disposed && item.state === 'queued' && this.queue[0] === item) this.scheduleMemoryRetry(item);
       return;
     }
 
-    this.clearMemoryWait(item);
+    this.clearMemoryWaitForQueuedItems();
     if (this.activeLaunches >= this.maxPhysicalLaunches) {
       this.requestPump();
       return;
@@ -487,8 +483,33 @@ export class WakeAdmission {
   }
 
   private syncMemoryWaitHead(item: WakeAdmissionQueuedLaunch | null): void {
-    if (!item) this.resetUnreadableMemoryTracking();
-    if (this.memoryWaitHead && this.memoryWaitHead !== item) this.clearMemoryWait(this.memoryWaitHead);
+    if (!item) {
+      this.clearMemoryWaitForQueuedItems();
+      this.resetUnreadableMemoryTracking();
+      return;
+    }
+    if (this.memoryWaitReason === null) {
+      this.memoryWaitHead = null;
+      return;
+    }
+    this.memoryWaitHead = item;
+    for (const queuedItem of this.queue) {
+      this.setMemoryWait(queuedItem, true, this.memoryWaitReason);
+    }
+  }
+
+  private setMemoryWaitForQueuedItems(reason: WakeAdmissionMemoryWaitReason): void {
+    this.memoryWaitReason = reason;
+    this.memoryWaitHead = this.queue[0] ?? null;
+    for (const queuedItem of this.queue) {
+      this.setMemoryWait(queuedItem, true, reason);
+    }
+  }
+
+  private clearMemoryWaitForQueuedItems(): void {
+    this.memoryWaitReason = null;
+    this.memoryWaitHead = null;
+    for (const queuedItem of this.queue) this.setMemoryWait(queuedItem, false);
   }
 
   private resetUnreadableMemoryTracking(): void {
