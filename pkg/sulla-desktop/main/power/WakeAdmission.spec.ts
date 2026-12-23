@@ -292,6 +292,74 @@ describe('WakeAdmission requested wake safety', () => {
     expect(notices).toEqual([[true, 'memory_low'], [false, undefined]]);
   });
 
+  // Story: Every queued start held by low VM memory gets its own waiting notice, not only the queue head
+  // Asked: 2026-12-23 · Source: Coding Manager A4 direction for PR #4440
+  // Catches: later queued starts remaining silent while the head alone reports the memory hold
+  it('notifies every queued start when low memory holds the queue', async() => {
+    const { admission } = memoryHarness(async() => ({
+      status: 'available', availableBytes: 100 * 1024 * 1024, ageMs: 0,
+    }));
+    const notices:Array<Array<[boolean, string | undefined]>> = [[], [], []];
+    const launches = notices.map((events) => admission.admitStart({
+      kind: 'container',
+      onMemoryWait: (waiting, reason) => events.push([waiting, reason]),
+    }, async() => undefined));
+    const rejected = launches.map(launch => launch.catch(error => error));
+    await settle();
+
+    expect(notices).toEqual([
+      [[true, 'memory_low']],
+      [[true, 'memory_low']],
+      [[true, 'memory_low']],
+    ]);
+    expect(admission.status()).toMatchObject({ waitingFor: 'memory', queuedLaunches: 3 });
+
+    admission.dispose();
+    expect(await Promise.all(rejected)).toEqual([
+      expect.objectContaining({ name: 'AbortError' }),
+      expect.objectContaining({ name: 'AbortError' }),
+      expect.objectContaining({ name: 'AbortError' }),
+    ]);
+  });
+
+  // Story: A human-priority start jumping the queue must not clear the notice for automatic work still held by low memory
+  // Asked: 2026-12-23 · Source: Coding Manager A4 direction for PR #4440
+  // Catches: queue-head changes emitting a false clear for an automatic start that remains memory-blocked
+  it('keeps the automatic wait active when a human start jumps the memory-held queue', async() => {
+    const { admission } = memoryHarness(async() => ({
+      status: 'available', availableBytes: 100 * 1024 * 1024, ageMs: 0,
+    }));
+    const automaticNotices:Array<[boolean, string | undefined]> = [];
+    const automatic = admission.admitStart({
+      kind: 'container',
+      onMemoryWait: (waiting, reason) => automaticNotices.push([waiting, reason]),
+    }, async() => undefined);
+    const automaticRejected = automatic.catch(error => error);
+    await settle();
+    expect(automaticNotices).toEqual([[true, 'memory_low']]);
+
+    const humanController = new AbortController();
+    const humanNotices:Array<[boolean, string | undefined]> = [];
+    const human = admission.admitStart({
+      kind: 'model-cli', priority: 'human', signal: humanController.signal,
+      onMemoryWait: (waiting, reason) => humanNotices.push([waiting, reason]),
+    }, async() => undefined);
+    const humanRejected = human.catch(error => error);
+    await settle();
+
+    expect(humanNotices).toEqual([[true, 'memory_low']]);
+    expect(automaticNotices).toEqual([[true, 'memory_low']]);
+
+    humanController.abort();
+    expect(await humanRejected).toMatchObject({ name: 'AbortError' });
+    expect(humanNotices).toEqual([[true, 'memory_low'], [false, undefined]]);
+    expect(automaticNotices).toEqual([[true, 'memory_low']]);
+    expect(admission.status()).toMatchObject({ waitingFor: 'memory', queuedLaunches: 1 });
+
+    admission.dispose();
+    expect(await automaticRejected).toMatchObject({ name: 'AbortError' });
+    expect(automaticNotices).toEqual([[true, 'memory_low'], [false, undefined]]);
+  });
 
   // Story: Jonathon's starts wait until VM memory is readable and warn once after ten seconds with the probe error
   // Asked: 2026-12-23 · Source: Product Owner W2 ruling
