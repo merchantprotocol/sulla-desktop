@@ -159,9 +159,11 @@ export class FilesPublishDecisionApplier {
     if (response.ok || await this.alreadyPublished(response)) {
       if (await this.saveOutcome(record.id, { state: 'published' })) this.handled.add(record.id);
       try {
-        await this.resyncPublishedUseCases?.(UseCasePackageIdentity.fromPath(record.payload?.path));
+        const path = record.payload?.path;
+        const identity = UseCasePackageIdentity.fromPath(path);
+        if (identity || typeof path !== 'string' || !path) await this.resyncPublishedUseCases?.(identity);
       } catch (error) {
-        this.reportFailure('Files published the approved version, but its runtime projection failed; a targeted package retry is scheduled when identity was available.', error);
+        this.reportFailure('Files published the approved version, but its runtime projection failed; a package retry is scheduled when identity is known, otherwise startup reconciliation can repair it.', error);
       }
       return { done: true };
     }

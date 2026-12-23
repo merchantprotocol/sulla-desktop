@@ -203,6 +203,9 @@ export class SullaUseCaseFiles {
 
   private async activatePackageWithLock(identity:UseCasePackageIdentity, expectedCollectionId?:string):Promise<void> {
     if (this.stopped) return;
+    const activeScan = this.activeScan;
+    if (this.running && activeScan) await activeScan.catch(() => undefined);
+    if (this.stopped) return;
     let enteredLock = false;
     try {
       const acquired = await this.useCaseFilesState.withMigrationScanLock(async() => {
