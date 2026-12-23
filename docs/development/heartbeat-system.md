@@ -18,20 +18,21 @@ The system consists of two core components:
    - Loads active projects from the ProjectRegistry (once per heartbeat run).
    - Loads available skills from the SkillsRegistry (once per heartbeat run).
    - Loads active agents context from the ActiveAgentsRegistry (every cycle).
-   - Builds an autonomous prompt combining all context with the heartbeat directive.
+   - Builds an autonomous prompt from the selected agent's configured prompt, the fixed Heartbeat Base Rules, and the loaded context. The base rules stay present even if agent exclusions, database rows, or install-local prompt files try to remove or replace them.
    - Spawns a fresh `AgentGraph` with full tool access (file system, Docker, n8n, git, memory, calendar, playwright, skills, projects, and bridge tools).
    - Captures the agent's outcome (DONE/BLOCKED/CONTINUE) and stores a cycle summary.
 5. The heartbeat graph's conditional edge decides whether to loop for another cycle or exit.
 
 ## Configuration
 
-Two settings in `SullaSettingsModel` control the heartbeat:
+The main heartbeat settings are:
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `heartbeatEnabled` | boolean | `false` | Master toggle. When false, every scheduler check results in a skip. |
-| `heartbeatDelayMinutes` | number | `30` | Minimum interval between heartbeat executions, in minutes. Clamped to a minimum of 1. |
-| `heartbeatPrompt` | string | `''` | Base prompt text injected into every heartbeat execution. The service prepends current time and timezone automatically. |
+| `heartbeatDelayMinutes` | number | `15` | Minimum interval between heartbeat executions, in minutes. Clamped to a minimum of 1. |
+
+The agent that runs Heartbeat is selected in **Preferences → AI models → Defaults → Heartbeat**. Its prompt is included on every wake alongside the non-removable Heartbeat Base Rules; there is no separate prompt setting.
 
 ### HeartbeatNode Constants
 
@@ -76,8 +77,8 @@ The `HeartbeatService` exposes two methods for monitoring:
 ### Enabling the Heartbeat
 
 1. Set `heartbeatEnabled` to `true` in Sulla settings.
-2. Optionally configure `heartbeatDelayMinutes` to control how frequently the agent runs (default is every 30 minutes).
-3. Optionally set `heartbeatPrompt` to provide a base directive that guides what the autonomous agent focuses on.
+2. Optionally configure `heartbeatDelayMinutes` to control how frequently the agent runs (default is every 15 minutes).
+3. Choose the agent that runs Heartbeat under **Preferences → AI models → Defaults → Heartbeat**. That agent's own prompt is used for each wake, together with the fixed safety base.
 4. The heartbeat will trigger on the next scheduler check after the configured delay has elapsed.
 
 ### Disabling the Heartbeat

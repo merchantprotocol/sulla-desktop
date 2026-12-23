@@ -14,7 +14,7 @@
  * - Cache boundary splits stable vs dynamic content for Anthropic KV cache
  * - Prompt modes (full/minimal/none) control which sections are included
  * - Agent config .md files can override sections by matching the section ID
- *   (except Heartbeat's frozen operator contract)
+ *   (except Heartbeat's fixed safety base)
  */
 
 import { checkHeartbeatPromptInvariants, type HeartbeatInvariantResult } from './heartbeatInvariants';
@@ -81,6 +81,7 @@ export interface PromptBuildContext {
    * editable CORE layer. Enabled rows only. For any REGISTERED section id the
    * content replaces the baked factory content (unless an agent .md override is
    * present, which still wins, or the section is generated — see isGenerated).
+   * Heartbeat's fixed base is source-owned and ignores both override layers.
    * A row whose id has no registered factory is injected as a NEW section using
    * its own priority/cacheStability. Optional: when undefined (empty/unreachable
    * DB, or a caller/test that doesn't set it) the baked factories are used.
@@ -123,9 +124,9 @@ export interface BuiltPrompt {
   /** Contextual sections delivered as assistant-role context, not system instructions. */
   assistantContextSections: PromptSection[];
   /**
-   * Heartbeat-only: runtime invariant check of the composed prompt — confirms
-   * the deployed continuous-operator wording is present and the #581 STOP-ceiling
-   * framing is absent. Undefined for non-heartbeat builds. See heartbeatInvariants.
+   * Heartbeat-only: runtime invariant check of the full composed prompt,
+   * including the assigned agent prompt and fixed base rules. Undefined for
+   * non-heartbeat builds. See heartbeatInvariants.
    */
   heartbeatInvariants?:     HeartbeatInvariantResult;
   /** Section factory wall time, in registration order, for pre-model diagnostics. */
@@ -139,8 +140,8 @@ export interface AnthropicSystemBlock {
 }
 
 /**
- * Raised before a Heartbeat wake can receive a prompt whose ownership or
- * continuous-operation contract has drifted from the compiled invariants.
+ * Raised before a Heartbeat wake can receive a prompt missing its fixed base
+ * rules or reintroducing a removed prompt doctrine.
  */
 export class HeartbeatPromptInvariantError extends Error {
   constructor(public readonly invariants: HeartbeatInvariantResult) {
@@ -227,7 +228,7 @@ class SystemPromptBuilderImpl {
     const factoryResults = await Promise.all(registrations.map(async ([id, reg]) => {
       if (!reg.modes.has(ctx.mode)) return { id, reg, section: null, elapsed: 0, error: undefined as unknown };
       const frozenHeartbeat = ctx.isHeartbeat && id === 'heartbeat';
-      if ((ctx.isHeartbeat && id === 'agent_prompt') || (ctx.excludeSections.has(id) && !frozenHeartbeat) ||
+      if ((ctx.excludeSections.has(id) && !frozenHeartbeat) ||
           (id === 'channel_awareness' && !includeAgentAwareness)) {
         return { id, reg, section: null, elapsed: 0, error: undefined as unknown };
       }
@@ -259,12 +260,9 @@ class SystemPromptBuilderImpl {
       if (!reg.modes.has(ctx.mode)) continue;
       if (id === 'channel_awareness' && !includeAgentAwareness) continue;
 
-      // Heartbeat's operator contract is frozen and DB-backed. Legacy files in
-      // ~/sulla/agents/heartbeat previously leaked in through two paths:
-      // heartbeat.md replaced the registered heartbeat section, while files
-      // such as PLAYBOOK.md were concatenated into agent_prompt. Both paths
-      // made stale install-local doctrine outrank the shipped contract.
-      if (ctx.isHeartbeat && id === 'agent_prompt') continue;
+      // Heartbeat's fixed base is compiled from source and cannot be replaced
+      // by agent files or DB state. The assigned agent's own prompt remains in
+      // the composition and follows the base (priority 90 vs. 80).
       const isFrozenHeartbeatSection = ctx.isHeartbeat && id === 'heartbeat';
 
       // Skip if agent config excludes this section
@@ -323,9 +321,9 @@ class SystemPromptBuilderImpl {
       // factory's priority/cacheStability. Generated sections and soul stay
       // factory-owned — soul normalizes legacy rows before policy is applied.
       // Other generated sections compose DB content with their live runtime tails.
-      // The compiled Heartbeat contract is replace-only from source control.
-      // A DB row is install-local state just like an agent markdown override;
-      // accepting it here would silently bypass the frozen section guard above.
+      // The Heartbeat base is source-owned. A DB row is install-local state just
+      // like an agent markdown override; accepting it here would bypass the
+      // fixed-base guard above.
       const dbRow = isFrozenHeartbeatSection ? undefined : ctx.dbSections?.get(id);
       const content = id !== 'soul' && dbRow && !dbRow.isGenerated && dbRow.content?.trim()
         ? dbRow.content
@@ -425,12 +423,10 @@ class SystemPromptBuilderImpl {
       }
     }
 
-    // Heartbeat self-verification: on the autonomous wake path, confirm the
-    // DEPLOYED prompt still carries the continuous-operator invariants. A stale
-    // binary running reverted prompt code (e.g. PR #581's pick-one/STOP ceiling)
-    // passes the source-level tests on main but fails here at runtime — turning
-    // the manual "rebuild + eyeball the live prompt" gate into an automatic
-    // signal. Fail closed before BaseNode can hand a stale prompt to the LLM.
+    // Heartbeat self-verification checks the full composed text, including the
+    // assigned agent prompt. The source-owned base must remain present even if
+    // agent content tries to contradict it. Fail closed before BaseNode can
+    // hand a prompt without the base rules to the LLM.
     let heartbeatInvariants: HeartbeatInvariantResult | undefined;
     if (ctx.isHeartbeat) {
       heartbeatInvariants = checkHeartbeatPromptInvariants(text);
