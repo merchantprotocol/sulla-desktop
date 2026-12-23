@@ -64,6 +64,8 @@ export interface AppendConversationMessageInput {
 
 export interface ListConversationMessagesOptions {
   limit?:          number;
+  /** Return only rows after this last-seen sequence, in ascending order. */
+  afterSeq?:       string | number;
   beforeSeq?:      string | number;
   includeDeleted?: boolean;
 }
@@ -144,13 +146,28 @@ export class ConversationMessagesModel {
     });
   }
 
-  /** Ascending-by-seq window. With `limit`, returns the newest `limit` rows older than `beforeSeq`. */
+  /**
+   * Ascending-by-seq window. `afterSeq` reads new rows without revisiting old
+   * history; `beforeSeq` reads a bounded page of older rows for backfill.
+   */
   static async list(conversationId: string, opts: ListConversationMessagesOptions = {}): Promise<ConversationMessageRecord[]> {
     const limit = Math.min(Math.max(Math.floor(opts.limit ?? 200), 1), 2000);
     const params: any[] = [conversationId, limit];
     let where = 'conversation_id = $1';
     if (!opts.includeDeleted) {
       where += ' AND deleted_at IS NULL';
+    }
+    if (opts.afterSeq !== undefined && opts.afterSeq !== null) {
+      params.push(String(opts.afterSeq));
+      where += ` AND seq > $${ params.length }::bigint`;
+      if (opts.beforeSeq !== undefined && opts.beforeSeq !== null) {
+        params.push(String(opts.beforeSeq));
+        where += ` AND seq < $${ params.length }::bigint`;
+      }
+      return postgresClient.queryAll<ConversationMessageRecord>(
+        `SELECT ${ COLUMNS } FROM conversation_messages WHERE ${ where } ORDER BY seq ASC LIMIT $2`,
+        params,
+      );
     }
     if (opts.beforeSeq !== undefined && opts.beforeSeq !== null) {
       params.push(String(opts.beforeSeq));
