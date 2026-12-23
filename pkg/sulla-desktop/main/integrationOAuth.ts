@@ -349,7 +349,8 @@ function registerAntigravityLogin(): void {
   };
   const connected = async() => {
     const { getModelProviderService } = await import('@pkg/agent/services/ModelProviderService');
-    await getModelProviderService().notifyProviderConnectionChanged('antigravity');
+    // status() already cleared and re-probed the CLI; keep that fresh definite result.
+    await getModelProviderService().notifyProviderConnectionChanged('antigravity', { keepCliStatus: true });
   };
 
   ipcMain.handle('antigravity-login:disconnect', async(event) => {

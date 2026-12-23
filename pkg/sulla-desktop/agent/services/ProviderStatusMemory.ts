@@ -45,6 +45,14 @@ export class ProviderStatusMemory<T> {
     this.lastDefinite.delete(providerId);
   }
 
+  /**
+   * Force the next get() to re-probe without forgetting the last definite status.
+   * Use for refreshes that are not credential or installation changes.
+   */
+  expire(providerId: string): void {
+    this.cache.delete(providerId);
+  }
+
   private async loadStatus(providerId: string, generation: number): Promise<T> {
     let status: T;
     try {

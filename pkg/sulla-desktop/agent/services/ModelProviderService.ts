@@ -662,8 +662,13 @@ class ModelProviderService {
     };
   }
 
-  async notifyProviderConnectionChanged(providerId?: string): Promise<void> {
-    if (providerId) clearProviderCliStatus(providerId);
+  /**
+   * Forget one provider's remembered connection (or every provider's when no id is given)
+   * and broadcast. Pass keepCliStatus when the caller just re-probed the CLI itself.
+   * Without a providerId only connection memory is forgotten; CLI memory is per provider.
+   */
+  async notifyProviderConnectionChanged(providerId?: string, options: { keepCliStatus?: boolean } = {}): Promise<void> {
+    if (providerId && !options.keepCliStatus) clearProviderCliStatus(providerId);
     this.forgetLastKnownConnections(providerId);
     await this.broadcastChange();
   }
