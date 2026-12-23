@@ -335,6 +335,7 @@ jobs:
         if: needs.changes.outputs.needs_busybox == 'true'
         run: sudo apt-get update && sudo apt-get install -y busybox
       - name: Per-PR agent runtime specs (hard 60-second test budget)
+        id: agent-runtime-specs
         env:
           TEST_PR_BASE_REF: HEAD^1
           SULLA_PR_SHARD_TELEMETRY: '1'
@@ -351,6 +352,7 @@ jobs:
         if: always()
         env:
           SULLA_VITEST_REPORT: ${{ runner.temp }}/use-case-diagnostics-${{ matrix.shard }}.json
+          AGENT_RUNTIME_SPECS_OUTCOME: ${{ steps.agent-runtime-specs.outcome }}
         run: |
           node --input-type=module <<'NODE'
           import { appendFileSync, existsSync, readFileSync } from 'node:fs';
@@ -390,8 +392,8 @@ jobs:
             return marker >= 0 ? lines.slice(marker).join('\n') : '(no nested cause was included in the Vitest failure payload)';
           };
           const failures = [];
+          let report;
           if (reportPath && existsSync(reportPath)) {
-            let report;
             try {
               report = JSON.parse(readFileSync(reportPath, 'utf8'));
             } catch (error) {
@@ -424,6 +426,33 @@ jobs:
             }
           } else {
             process.stdout.write('::notice title=Use Case diagnostics::No Vitest JSON report was emitted for this shard.\n');
+          }
+
+          if (process.env.AGENT_RUNTIME_SPECS_OUTCOME === 'failure' && report) {
+            const summary = {
+              success: report.success,
+              numTotalTestSuites: report.numTotalTestSuites,
+              numPassedTestSuites: report.numPassedTestSuites,
+              numFailedTestSuites: report.numFailedTestSuites,
+              numPendingTestSuites: report.numPendingTestSuites,
+              numTotalTests: report.numTotalTests,
+              numPassedTests: report.numPassedTests,
+              numFailedTests: report.numFailedTests,
+              numPendingTests: report.numPendingTests,
+              testResults: (report.testResults ?? []).map(fileResult => ({
+                name: fileResult.name,
+                status: fileResult.status,
+                message: fileResult.message,
+                assertions: (fileResult.assertionResults ?? []).map(assertion => ({
+                  fullName: assertion.fullName,
+                  status: assertion.status,
+                  failureMessages: assertion.failureMessages,
+                })),
+              })),
+            };
+            const detail = JSON.stringify(summary, null, 2);
+            process.stdout.write(`Vitest JSON report for failed shard:\n${detail}\n`);
+            if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Vitest JSON report for failed shard\n\n<pre>${escapeHtml(detail)}</pre>\n`);
           }
 
           if (failures.length) {

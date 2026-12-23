@@ -9,30 +9,55 @@ export interface ProviderLimitNormalizer {
   readonly providerId: string;
   normalize(event: unknown): UsageLimitSnapshot | null;
 }
+
 abstract class BaseLimitNormalizer implements ProviderLimitNormalizer {
   abstract readonly providerId: string;
   constructor(
     protected readonly codec: UsageRecordCodec,
-    private readonly now: () => Date,
+    protected readonly now: () => Date,
   ) {}
   abstract normalize(event: unknown): UsageLimitSnapshot | null;
+
   protected result(windows: UsageLimitWindow[]): UsageLimitSnapshot | null {
-    return windows.length ? { providerId: this.providerId, capturedAt: this.now().toISOString(), windows } : null;
+    if (!windows.length) return null;
+    const captures = windows.map((window) => Date.parse(window.capturedAt)).filter(Number.isFinite);
+    return {
+      providerId: this.providerId,
+      capturedAt: captures.length ? new Date(Math.max(...captures)).toISOString() : '',
+      windows,
+    };
   }
-  protected collect(source: Record<string, unknown>, keys: Array<[string, string]>): UsageLimitWindow[] {
+
+  protected collect(
+    source: Record<string, unknown>,
+    keys: Array<[string, string]>,
+    capturedAt: string,
+  ): UsageLimitWindow[] {
     const windows: UsageLimitWindow[] = [];
     const seen = new Set<string>();
     for (const [key, label] of keys) {
-      if (seen.has(key) || !this.codec.object(source[key])) continue;
-      const parsed = this.codec.window(source[key], key, label);
+      const value = source[key];
+      if (!this.codec.object(value)) continue;
+      const id = this.stableId(key);
+      if (seen.has(id)) continue;
+      const parsed = this.codec.window(value, id, label, capturedAt, 'live');
       if (parsed) windows.push(parsed);
-      seen.add(key);
+      seen.add(id);
     }
     return windows;
   }
+
+  protected stableId(value: string): string {
+    const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (normalized === 'fivehour' || normalized === '5_hour' || normalized === '5hour') return 'five_hour';
+    if (normalized === 'sevenday') return 'seven_day';
+    return normalized || 'current';
+  }
 }
+
 export class ClaudeLimitNormalizer extends BaseLimitNormalizer {
   readonly providerId = 'claude-code';
+
   normalize(event: unknown): UsageLimitSnapshot | null {
     if (!this.codec.object(event)) return null;
     const type = String(event.type ?? event.event ?? '').toLowerCase();
@@ -41,50 +66,76 @@ export class ClaudeLimitNormalizer extends BaseLimitNormalizer {
     ) as Record<string, unknown> | undefined;
     if (!type.includes('rate_limit') && !payload) return null;
     const source = payload ?? event;
+    const capturedAt = this.now().toISOString();
     const windows = this.collect(source, [
       ['five_hour', '5-hour'],
       ['fiveHour', '5-hour'],
-      ['primary', 'Primary'],
+      ['primary', '5-hour'],
       ['weekly', 'Weekly'],
       ['seven_day', 'Weekly'],
       ['seven_day_opus', 'Weekly · Opus'],
       ['seven_day_sonnet', 'Weekly · Sonnet'],
-      ['secondary', 'Secondary'],
-    ]);
+      ['secondary', 'Weekly'],
+    ], capturedAt);
     if (!windows.length) {
-      const single = this.codec.window(source, String(source.rate_limit_type ?? source.window ?? 'current'));
+      const rawId = source.rateLimitType ?? source.rate_limit_type ?? source.window ?? source.id ?? 'current';
+      const id = this.stableId(String(rawId));
+      const normalized = { ...source };
+      const hasUsage = ['usedPercent', 'used_percentage', 'used_percent', 'percent_used', 'utilization', 'used']
+        .some((key) => normalized[key] !== undefined && normalized[key] !== null && normalized[key] !== '');
+      const status = String(source.status ?? '').toLowerCase();
+      if (!hasUsage && (status === 'rejected' || status === 'exceeded')) normalized.usedPercent = 100;
+      const single = this.codec.window(normalized, id, undefined, capturedAt, 'live');
       if (single) windows.push(single);
     }
     return this.result(windows);
   }
 }
+
 export class CodexLimitNormalizer extends BaseLimitNormalizer {
   readonly providerId = 'codex';
+
   normalize(event: unknown): UsageLimitSnapshot | null {
     if (!this.codec.object(event)) return null;
+    const capturedAt = this.now().toISOString();
+    const response = this.codec.object(event.result) ? event.result : event;
+    const appServer = this.appServerWindows(response, capturedAt);
+    if (appServer) return appServer;
+
     const msg = this.codec.object(event.msg) ? event.msg : undefined;
     const info = this.codec.object(msg?.info) ? msg.info : undefined;
     const usage = this.codec.object(event.usage) ? event.usage : undefined;
-    // Codex emits limits both on legacy event_msg/token_count messages and on
-    // newer item.completed token_count events. Search only these known event
-    // envelopes; arbitrary nested objects must not be mistaken for limits.
+    // Codex token-count rates arrive on a small set of documented event envelopes.
     const item = this.codec.object(event.item) ? event.item : undefined;
     const itemInfo = this.codec.object(item?.info) ? item.info : undefined;
-    const payload = [event.rate_limits, usage?.rate_limits, msg?.rate_limits, info?.rate_limits, item?.rate_limits, itemInfo?.rate_limits].find((value) =>
-      this.codec.object(value),
-    ) as Record<string, unknown> | undefined;
-    return payload
-      ? this.result(
-          this.collect(payload, [
-            ['primary', '5-hour'],
-            ['primary_window', '5-hour'],
-            ['secondary', 'Weekly'],
-            ['secondary_window', 'Weekly'],
-          ]),
-        )
-      : null;
+    const payload = [event.rate_limits, usage?.rate_limits, msg?.rate_limits, info?.rate_limits, item?.rate_limits, itemInfo?.rate_limits]
+      .find((value) => this.codec.object(value)) as Record<string, unknown> | undefined;
+    if (!payload) return null;
+    const windows = this.collect(payload, [
+      ['primary', '5-hour'],
+      ['primary_window', '5-hour'],
+      ['secondary', 'Weekly'],
+      ['secondary_window', 'Weekly'],
+    ], capturedAt);
+    return this.result(windows);
+  }
+
+  private appServerWindows(response: Record<string, unknown>, capturedAt: string): UsageLimitSnapshot | null {
+    const byLimitId = this.codec.object(response.rateLimitsByLimitId) ? response.rateLimitsByLimitId : undefined;
+    const codexBucket = byLimitId && this.codec.object(byLimitId.codex) ? byLimitId.codex : undefined;
+    const defaultBucket = this.codec.object(response.rateLimits) ? response.rateLimits : undefined;
+    for (const bucket of [codexBucket, defaultBucket]) {
+      if (!bucket) continue;
+      const windows = this.collect(bucket, [
+        ['primary', '5-hour'],
+        ['secondary', 'Weekly'],
+      ], capturedAt);
+      if (windows.length) return this.result(windows);
+    }
+    return null;
   }
 }
+
 export class ProviderLimitNormalizerRegistry {
   private readonly strategies: ReadonlyMap<string, ProviderLimitNormalizer>;
   constructor(strategies: ProviderLimitNormalizer[]) {

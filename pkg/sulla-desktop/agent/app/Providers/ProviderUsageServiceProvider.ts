@@ -11,6 +11,7 @@ import {
 } from '../Services/ProviderUsage/ProviderLimitNormalizers';
 import { ProviderUsageService } from '../Services/ProviderUsage/ProviderUsageService';
 import type { UsageProviderDefinition } from '../Services/ProviderUsage/ProviderUsageTypes';
+import { LazyCodexRateLimitProbe } from '../Services/ProviderUsage/LazyCodexRateLimitProbe';
 import { PricingCatalog } from '../Services/ProviderUsage/PricingCatalog';
 import { UsageRecordCodec } from '../Services/ProviderUsage/UsageRecordCodec';
 import {
@@ -61,10 +62,10 @@ export class ProviderUsageServiceProvider {
   readonly agentThreadUsage: AgentThreadTokenUsageService;
   readonly limits: ProviderLimitNormalizerRegistry;
   constructor() {
-    const codec = new UsageRecordCodec();
+    const now = () => new Date();
+    const codec = new UsageRecordCodec(now);
     const repository = new ProviderUsageRepository(new DesktopPostgresConnection(postgresClient));
     const meterable = new MeterableUsageNormalizer(codec);
-    const now = () => new Date();
     const pricing = new PricingCatalog(codec);
     const aggregator = new UsageAggregator(pricing, codec, now);
     const sources = new UsageSourceNormalizerRegistry([new SettingsUsageNormalizer(repository, codec), meterable]);
@@ -78,16 +79,24 @@ export class ProviderUsageServiceProvider {
       now,
     );
     this.queue.start();
-    this.usage = new ProviderUsageService(repository, this.queue, summaryBuilder, codec, USAGE_PROVIDER_REGISTRY, now);
+    const claudeLimits = new ClaudeLimitNormalizer(codec, now);
+    const codexLimits = new CodexLimitNormalizer(codec, now);
+    this.limits = new ProviderLimitNormalizerRegistry([claudeLimits, codexLimits]);
+    const codexProbe = new LazyCodexRateLimitProbe(codexLimits, now);
+    this.usage = new ProviderUsageService(
+      repository,
+      this.queue,
+      summaryBuilder,
+      codec,
+      USAGE_PROVIDER_REGISTRY,
+      now,
+      { codex: codexProbe },
+    );
     this.agentThreadUsage = new AgentThreadTokenUsageService(
       new SettingsAgentThreadTokenUsageRepository(repository),
       this.queue,
       pricing,
     );
-    this.limits = new ProviderLimitNormalizerRegistry([
-      new ClaudeLimitNormalizer(codec, now),
-      new CodexLimitNormalizer(codec, now),
-    ]);
   }
 
   dispose(): Promise<void> {
