@@ -17,7 +17,7 @@ images:
   - { name: sulla-accounts, source: ghcr.io/merchantprotocol/sulla-accounts:sha-59f2d06f4e152b9feb87cbe9dbe4325c43a59785 }
   - { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:sha-acf85326cf623d383e596001c2bbd82866430396 }
   - { name: sulla-relay, source: ghcr.io/merchantprotocol/sulla-relay:sha-ebcb485f4708e24ec5a29ff719817b29ba5cc6a7 }
-  - { name: sulla-files, source: ghcr.io/merchantprotocol/sulla-files:sha-acf85326cf623d383e596001c2bbd82866430396 }
+  - { name: sulla-files, source: ghcr.io/merchantprotocol/sulla-files:sha-e69b9ca29b214abc5642c24b3885b22eb732bf26 }
   - { name: sulla-files-fuse, source: ghcr.io/merchantprotocol/sulla-files-fuse:sha-271db4be60308ff2ff56c57f1bb8e7d62502bcdd }
   - { name: sulla-tools, source: ghcr.io/merchantprotocol/sulla-tools:sha-c28b1170094e2a65f9abedd545ae677b0bf0d13f }
   - { name: sulla-workflows, source: ghcr.io/merchantprotocol/sulla-workflows:sha-821378f5716801f4489426aec7729faf3d00263a }
