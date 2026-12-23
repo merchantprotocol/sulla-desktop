@@ -66,6 +66,7 @@ import { retireLongTailCodingManagers } from './RetiredCodingManagerService';
 import {
   AgentDefinitionModel,
   DEFAULT_AGENT_RUN_LOCATION,
+  type AgentRunLocation,
   type AgentDefinition,
   type AgentDefinitionPatch,
 } from '../database/models/AgentDefinitionModel';
@@ -287,7 +288,7 @@ export async function seedBuiltinAgents(specs: BuiltinAgentSpec[] = getBuiltinAg
           sourceKind:    'local',
           // Only newly installed built-ins inherit the rollout default. Existing
           // rows are never rewritten, so an explicit VM selection stays intact.
-          runLocation:   DEFAULT_AGENT_RUN_LOCATION,
+          runLocation:   spec.runLocation ?? DEFAULT_AGENT_RUN_LOCATION,
           ...(typeof spec.card?.frontDoor === 'boolean' ? { frontDoor: spec.card.frontDoor } : {}),
         });
         summary.inserted++;

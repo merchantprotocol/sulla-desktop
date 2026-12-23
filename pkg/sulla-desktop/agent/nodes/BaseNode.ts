@@ -26,6 +26,7 @@ import { findVaultFailure, ProviderFailure, VaultUnreachable } from '../language
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { VaultUnreachableRecovery } from '../languagemodels/vaultGate';
 import { SystemPromptBuilder, type PromptBuildContext, type DbPromptSection, type AgentConfig, type AnthropicSystemBlock } from '../prompts/SystemPromptBuilder';
+import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
 import { INTEGRATIONS_INSTRUCTIONS_BLOCK } from '../prompts/environment';
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from '../routines/core/defaultCoreAgent';
 import { isAbortSignal, throwIfAborted } from '../services/AbortService';
@@ -441,7 +442,8 @@ export async function loadAgentPromptData(agentId: string, templateVarsPromise?:
       model:       definition.model_slot || definition.model || undefined,
     } as AgentConfig;
     const mdFiles = Object.entries(definition.prompt_files)
-      .filter(([name]) => name.endsWith('.md') && name !== 'environment.md')
+      .filter(([name]) => name.endsWith('.md') && name !== 'environment.md'
+        && !(agentId === HeartbeatAgentDefinition.slug && HeartbeatAgentDefinition.isLegacyPromptFile(name)))
       .sort(([a], [b]) => (a === 'soul.md' ? -1 : b === 'soul.md' ? 1 : a.localeCompare(b)));
 
     const sectionOverrides = new Map<string, string>();
@@ -654,6 +656,11 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     (state.metadata as any).resolvedModel = modelStatus.model;
     (state.metadata as any).resolvedProvider = modelStatus.provider;
     (state.metadata as any).resolvedModelStatus = modelStatus;
+    const heartbeatRun = (state.metadata as any).heartbeatRun;
+    if (heartbeatRun) {
+      heartbeatRun.resolvedProvider = modelStatus.provider;
+      heartbeatRun.resolvedModel = modelStatus.model;
+    }
     AgentModelStatusRegistry.record(state.metadata.threadId, modelStatus);
   }
 
@@ -842,6 +849,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           agentConfig = { ...agentConfig, prompt: agentData.genericPrompt };
         }
     }
+    // HeartbeatService clears transient agent metadata before execution. Restore
+    // the database-loaded assignment config for this heartbeat turn.
+    if (options.isHeartbeat && agentConfig) (state.metadata as any).agent = agentConfig;
 
     // This labels existing handoffs. The agent keeps its own prompt, tools, and decisions.
     const workflowGuidance = agentId === 'account-manager' && !state.metadata.isSubAgent

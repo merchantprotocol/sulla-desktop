@@ -25,9 +25,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 import bundle from './builtin-agents.json';
+import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
 import { AgentModelCategoryPolicy } from '../languagemodels/AgentModelCategoryPolicy';
 
-import type { AgentCostTier, AgentDefinition, AgentModelSlot, ModelPriorityEntry } from '../database/models/AgentDefinitionModel';
+import type { AgentCostTier, AgentDefinition, AgentModelSlot, AgentRunLocation, ModelPriorityEntry } from '../database/models/AgentDefinitionModel';
 
 export interface BuiltinAgentCard {
   whenToCall:    string;
@@ -56,6 +57,7 @@ export interface BuiltinAgentSpec {
   provider:          string | null;
   model?:            string | null;
   modelSlot?:         AgentModelSlot | null;
+  runLocation?:       AgentRunLocation;
   card:              BuiltinAgentCard;
   tools?:            string[];
   skills?:           string[];
@@ -133,7 +135,31 @@ const MANAGED_FIELDS: (keyof BuiltinManagedContent)[] = [
 ];
 
 export function getBuiltinAgentSpecs(): BuiltinAgentSpec[] {
-  return (bundle as { agents: BuiltinAgentSpec[] }).agents;
+  const shipped = (bundle as { agents: BuiltinAgentSpec[] }).agents;
+  const heartbeat: BuiltinAgentSpec = {
+    slug:        HeartbeatAgentDefinition.slug,
+    name:        HeartbeatAgentDefinition.displayName,
+    description: HeartbeatAgentDefinition.description,
+    provider:    null,
+    runLocation: 'vm',
+    card: {
+      frontDoor:    false,
+      whenToCall:   'Background Heartbeat operator; selected in Preferences → AI models → Defaults → Heartbeat.',
+      whenNotToCall: 'Do not choose as the front-door agent; this persona is for autonomous Heartbeat wakes.',
+      send:         'A Heartbeat wake and the protected Heartbeat system context.',
+      returns:      'Progress from one autonomous Heartbeat wake, with blockers surfaced rather than hidden.',
+      costTier:     'low',
+      canCall:      [],
+    },
+    tools:   [],
+    skills:  [],
+    routines: [],
+    config:  { type: 'worker', front_door: false },
+    prompt:  HeartbeatAgentDefinition.prompt,
+  };
+  // The persona and prompt have one source in HeartbeatAgentDefinition; replace any stale JSON
+  // copy if an older bundle included the slug, and keep the normal builtin seeder/ledger path.
+  return [...shipped.filter(spec => spec.slug !== heartbeat.slug), heartbeat];
 }
 
 /** Slugs the bundle used to ship and no longer does (see retireBuiltinAgents). */

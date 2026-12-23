@@ -25,6 +25,8 @@ import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
 import { toolRegistry } from '../tools/registry';
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from '../routines/core/defaultCoreAgent';
 import { agentDefinitionService } from './AgentDefinitionService';
+import { HeartbeatAgentResolver } from './HeartbeatAgentResolver';
+import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
 
 // Back-compat re-export
 export type { AgentGraphState as OverlordThreadState } from '../nodes/Graph';
@@ -696,23 +698,16 @@ export function nextMessageId(): string {
 }
 
 async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<AgentGraphState> {
-  // Who runs the heartbeat comes from Preferences → AI models → Defaults (it replaces the old
-  // heartbeatProvider / heartbeatModelId settings, which are migrated on first read). An agent default
-  // runs as that agent with its own Model setting; a model default runs as Sulla on that model choice.
-  // The channel stays the heartbeat channel either way.
-  const { getModelDefaults, resolveDefaultChoice, HEARTBEAT_AGENT_ID } = await import('../languagemodels/modelDefaults');
-  const { isSullaRoute } = await import('./ChatAgentRouting');
-  const heartbeatDefault = await getModelDefaults()
-    .then(defaults => resolveDefaultChoice(defaults.heartbeat))
-    .catch((err) => {
-      console.warn('[GraphRegistry] Heartbeat default unavailable; using the heartbeat channel agent:', err);
-      return null;
-    });
-  // The Heartbeat agent and Sulla (including a model default, which Sulla runs) keep the built-in
-  // heartbeat identity, so the shipped default behaves exactly as before; a model default only changes the
-  // model. Picking any other agent runs the heartbeat as that agent.
-  const builtIn = !heartbeatDefault || heartbeatDefault.agent.agentId === HEARTBEAT_AGENT_ID || isSullaRoute(heartbeatDefault.agent.agentId);
-  const heartbeatAgentId = builtIn ? wsChannel : heartbeatDefault!.agent.graphAgentId;
+  // Heartbeat has its own fallback policy. Chat keeps using resolveDefaultChoice.
+  const { getModelDefaults, HEARTBEAT_AGENT_ID } = await import('../languagemodels/modelDefaults');
+  const { resolveRoutableAgent, isSullaRoute } = await import('./ChatAgentRouting');
+  const heartbeatResolution = await new HeartbeatAgentResolver({
+    getHeartbeatChoice: async() => (await getModelDefaults()).heartbeat,
+    resolveAgent: resolveRoutableAgent,
+    findAgent: agentId => agentDefinitionService.findBySlug(agentId),
+    loadAgentConfig,
+    isCoreAgent: isSullaRoute,
+  }).resolve(wsChannel, HEARTBEAT_AGENT_ID);
 
   // Informational only: BaseNode resolves the real model through the model router.
   const llmModel: string = await getCurrentModel();
@@ -720,9 +715,6 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
 
   const now = Date.now();
   const threadId = `heartbeat_${ now }`;
-
-  // Load agent config for the agent that runs the heartbeat
-  const agentConfig = await loadAgentConfig(heartbeatAgentId);
 
   // Pre-resolve the heartbeat's native tool schemas. Setting both `llmTools`
   // (top-level, read by normalizedChat) and `allowedToolNames` (metadata,
@@ -743,7 +735,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       action:               'use_tools',
       threadId,
       wsChannel,
-      agentId:              heartbeatAgentId,
+      agentId:              heartbeatResolution.agentId,
       cycleComplete:        false,
       waitingForUser:       false,
       isSubAgent:           false,
@@ -756,7 +748,8 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       iterations:           0,
       revisionCount:        0,
       maxIterationsReached: false,
-      ...(heartbeatDefault?.modelChoice ? { modelChoice: heartbeatDefault.modelChoice } : {}),
+      ...(heartbeatResolution.modelChoice ? { modelChoice: heartbeatResolution.modelChoice } : {}),
+      heartbeatRun:         heartbeatResolution.heartbeatRun,
       memory:               {
         knowledgeBaseContext: '',
         chatSummariesContext: '',
@@ -771,7 +764,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       finalState:           'running',
       returnTo:             null,
 
-      agent:          agentConfig,
+      agent:          heartbeatResolution.agentConfig,
       agentLoopCount: 0,
 
       // Heartbeat is an autonomous scheduled graph, but its browser tabs are
@@ -891,7 +884,9 @@ async function loadAgentConfig(agentId: string): Promise<AgentGraphState['metada
     if (!definition || !definition.enabled || definition.status === 'archive') return undefined;
     const parsed = definition.config;
     const sections = Object.entries(definition.prompt_files)
-      .filter(([name, content]) => name.endsWith('.md') && name !== 'environment.md' && String(content).trim())
+      .filter(([name, content]) => name.endsWith('.md') && name !== 'environment.md'
+        && !(agentId === HeartbeatAgentDefinition.slug && HeartbeatAgentDefinition.isLegacyPromptFile(name))
+        && String(content).trim())
       .sort(([a], [b]) => (a === 'soul.md' ? -1 : b === 'soul.md' ? 1 : a.localeCompare(b)))
       .map(([, content]) => String(content).trim());
     if (!sections.length && definition.prompt_content) sections.push(definition.prompt_content);

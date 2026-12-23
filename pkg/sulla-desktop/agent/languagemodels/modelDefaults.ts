@@ -19,6 +19,7 @@ import type { AgentModelChoice } from './modelRoutingTypes';
 
 export const MODEL_DEFAULTS_SETTING = 'modelDefaults';
 export const HEARTBEAT_AGENT_ID = 'heartbeat';
+const HEARTBEAT_DEFAULT_MIGRATION_SETTING = 'modelDefaultsHeartbeatMigratedV1';
 
 const SULLA_WHEN_TO_CALL = 'Your everyday assistant: answers directly and hands work to the right specialist';
 /** Legacy heartbeatModelId tier names → model classes. */
@@ -49,17 +50,49 @@ export function legacyHeartbeatDefault(provider: unknown, model: unknown): Model
   return { kind: 'model', choice: { mode: 'pin', provider: p, model: m } };
 }
 
-/** Shipped defaults: Sulla answers new chats; the Heartbeat agent runs the heartbeat (Sulla if it's missing or off). */
+/** Shipped defaults: Sulla answers new chats; the shipped Heartbeat persona runs Heartbeat wakes. */
 export async function shippedModelDefaults(): Promise<ModelDefaults> {
-  const heartbeat = await resolveRoutableAgent(HEARTBEAT_AGENT_ID).catch(() => null);
   return {
     chat:      { kind: 'agent', agentId: SULLA_ROUTE_AGENT_ID },
-    heartbeat: { kind: 'agent', agentId: heartbeat ? HEARTBEAT_AGENT_ID : SULLA_ROUTE_AGENT_ID },
+    heartbeat: { kind: 'agent', agentId: HEARTBEAT_AGENT_ID },
   };
 }
 
+interface HeartbeatMigrationSettings {
+  get: (property: string, defaultValue?: unknown) => Promise<unknown>;
+  set: (property: string, value: unknown, cast?: string) => Promise<void>;
+}
+
+/** One-time upgrade from the former shipped Sulla heartbeat default. */
+export class ModelDefaultsHeartbeatMigration {
+  constructor(
+    private readonly settings: HeartbeatMigrationSettings = SullaSettingsModel,
+    private readonly heartbeatIsSeeded: () => Promise<boolean> = async() => Boolean((await agentDefinitionService.findBySlug(HEARTBEAT_AGENT_ID).catch(() => null))?.is_builtin),
+  ) {}
+
+  async migrate(saved: Partial<ModelDefaults> | null, readOnly = false): Promise<Partial<ModelDefaults> | null> {
+    if (await this.settings.get(HEARTBEAT_DEFAULT_MIGRATION_SETTING, false)) return null;
+
+    const oldShippedDefault = saved?.heartbeat?.kind === 'agent' && saved.heartbeat.agentId === SULLA_ROUTE_AGENT_ID;
+    if (oldShippedDefault) {
+      // Do not stamp the marker until the builtin seeder has installed an enabled row.
+      if (!await this.heartbeatIsSeeded()) return null;
+      const migrated = { ...saved, heartbeat: { kind: 'agent' as const, agentId: HEARTBEAT_AGENT_ID } };
+      if (!readOnly) {
+        await this.settings.set(MODEL_DEFAULTS_SETTING, migrated, 'json');
+        await this.settings.set(HEARTBEAT_DEFAULT_MIGRATION_SETTING, true, 'boolean');
+      }
+      return migrated;
+    }
+
+    if (!readOnly) await this.settings.set(HEARTBEAT_DEFAULT_MIGRATION_SETTING, true, 'boolean');
+    return null;
+  }
+}
+
 export async function getModelDefaults(readOnly = false): Promise<ModelDefaults> {
-  const saved = await SullaSettingsModel.get(MODEL_DEFAULTS_SETTING, null) as Partial<ModelDefaults> | null;
+  let saved = await SullaSettingsModel.get(MODEL_DEFAULTS_SETTING, null) as Partial<ModelDefaults> | null;
+  saved = await new ModelDefaultsHeartbeatMigration().migrate(saved, readOnly) ?? saved;
   if (saved && isModelDefaultChoice(saved.chat) && isModelDefaultChoice(saved.heartbeat)) return { chat: saved.chat, heartbeat: saved.heartbeat };
 
   // First read (or a damaged value): start from the shipped defaults, keep any valid saved row, and carry
