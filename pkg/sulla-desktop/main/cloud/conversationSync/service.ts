@@ -246,8 +246,12 @@ export class ConversationSyncServiceImpl {
         if(err instanceof CloudTransportError) this.resultsBackoff.failed(err.code);
         else console.warn(`[ConversationSync] cloud results failed for ${link.id}: ${err instanceof Error?err.message:String(err)}`);
       });
-      let before:string|number|undefined;const pending:any[]=[];
-      do{const rows=await ConversationMessagesModel.list(conv,{limit:250,beforeSeq:before,includeDeleted:true});pending.unshift(...rows.filter(m=>Number(m.seq)>Number(link.upload_cursor)));before=rows.length===250&&Number(rows[0].seq)>Number(link.upload_cursor)?rows[0].seq:undefined}while(before);
+      let after:string|undefined=String(link.upload_cursor??0);const pending:any[]=[];
+      do{
+        const rows=await ConversationMessagesModel.list(conv,{limit:250,afterSeq:after,includeDeleted:true});
+        pending.push(...rows);
+        after=rows.length===250?rows[rows.length-1].seq:undefined;
+      }while(after!==undefined);
       const skippedByReason=new Map<string, number>();
       let pushAborted=false;
       for(let i=0;i<pending.length;i+=100){

@@ -79,11 +79,24 @@ async function saveDraftToDatabase(draft: {
   const useCaseChanges = new RedisUseCaseChangePublisherFactory().create();
   if (draft.kind === 'function') {
     const runtime = String(manifest.spec?.runtime ?? manifest.runtime ?? '');
-    await postgresClient.query(`INSERT INTO function_definitions (slug,name,description,manifest,runtime,files,source_kind,version,user_edited)
+    const changed = await postgresClient.query<{ slug: string }>(`INSERT INTO function_definitions (slug,name,description,manifest,runtime,files,source_kind,version,user_edited)
       VALUES ($1,$2,$3,$4::jsonb,$5,$6::jsonb,'user',$7,true)
-      ON CONFLICT (slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,manifest=EXCLUDED.manifest,runtime=EXCLUDED.runtime,files=EXCLUDED.files,source_kind='user',version=EXCLUDED.version,user_edited=true,updated_at=now()`,
+      ON CONFLICT (slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,manifest=EXCLUDED.manifest,runtime=EXCLUDED.runtime,files=EXCLUDED.files,source_kind='user',version=EXCLUDED.version,user_edited=true,updated_at=now()
+      WHERE function_definitions.name IS DISTINCT FROM EXCLUDED.name
+        OR function_definitions.description IS DISTINCT FROM EXCLUDED.description
+        OR function_definitions.manifest IS DISTINCT FROM EXCLUDED.manifest
+        OR function_definitions.runtime IS DISTINCT FROM EXCLUDED.runtime
+        OR function_definitions.files IS DISTINCT FROM EXCLUDED.files
+        OR function_definitions.source_kind IS DISTINCT FROM 'user'
+        OR function_definitions.version IS DISTINCT FROM EXCLUDED.version
+        OR COALESCE(function_definitions.user_edited,FALSE) IS DISTINCT FROM TRUE
+      RETURNING slug`,
     [draft.slug, draft.name, description, JSON.stringify(manifest), runtime, JSON.stringify(draft.files_json), version]);
-    useCaseChanges.announce({ type: 'function', slug: draft.slug, change: 'updated' });
+    if (changed.length) {
+      const { refreshRuntimeCatalogs } = await import('@pkg/main/marketplace/databaseInstaller');
+      await refreshRuntimeCatalogs(['function']);
+      useCaseChanges.announce({ type: 'function', slug: draft.slug, change: 'updated' });
+    }
   } else if (draft.kind === 'integration') {
     manifest.id = draft.slug;
     await postgresClient.query(`INSERT INTO integration_definitions (slug,name,description,manifest,files,source_kind,version,user_edited)

@@ -20,6 +20,11 @@ export interface UseCaseFilesExportRecord {
   completed_at: string | null;
 }
 
+export interface UseCaseFilesLinkedPackage {
+  type: 'agents'|'skills'|'workflows'|'functions'|'recipes';
+  slug: string;
+}
+
 export interface UseCaseFilesMigrationSqlClient {
   query<T = any>(sql: string, params?: unknown[]): Promise<T[]>;
   queryOne<T = any>(sql: string, params?: unknown[]): Promise<T | null>;
@@ -120,6 +125,20 @@ export class UseCaseFilesMigrationRepository {
     return rows.map(row => row.id);
   }
 
+  /** Resolve prior package identities for journaled Files ids, including files moved out of Use Cases. */
+  async listLinkedPackages(fileIds: readonly string[]): Promise<UseCaseFilesLinkedPackage[]> {
+    const validIds = [...new Set(fileIds)].filter(id => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id));
+    if (!validIds.length) return [];
+    return this.db.query<UseCaseFilesLinkedPackage>(`
+      SELECT type,slug FROM (
+        SELECT 'agents'::text AS type,slug FROM agent_definitions WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'skills'::text,slug FROM skill_definitions WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'workflows'::text,id AS slug FROM workflows WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'functions'::text,slug FROM function_definitions WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'recipes'::text,slug FROM recipe_definitions WHERE use_case_file_id=ANY($1::uuid[])
+      ) AS linked ORDER BY type,slug`, [validIds]);
+  }
+
   async disableMissing(active: ReadonlySet<string>, retiredAgentSlugs: readonly string[]): Promise<void> {
     const activeSlugs = (prefix: string) => [...active].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
     await this.db.query(`UPDATE agent_definitions SET enabled=FALSE,status='archive',updated_at=NOW()
@@ -134,6 +153,26 @@ export class UseCaseFilesMigrationRepository {
       await this.db.query(`UPDATE ${ table } SET enabled=FALSE,use_case_version_id=NULL,updated_at=NOW()
         WHERE use_case_file_id IS NOT NULL AND NOT (slug=ANY($1::text[]))`, [activeSlugs(`${ type }/`)]);
     }
+  }
+
+  /** Disable one Files-owned package without reconciling or touching any sibling packages. */
+  async disablePackage(kind: UseCaseExportKind, slug: string): Promise<boolean> {
+    let changed: { slug: string }[];
+    if (kind === 'agent') {
+      changed = await this.db.query<{ slug: string }>(`UPDATE agent_definitions SET enabled=FALSE,status='archive',updated_at=NOW()
+        WHERE slug=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR status <> 'archive') RETURNING slug`, [slug]);
+    } else if (kind === 'skill') {
+      changed = await this.db.query<{ slug: string }>(`UPDATE skill_definitions SET enabled=FALSE,deleted_at=COALESCE(deleted_at,NOW()),updated_at=NOW()
+        WHERE slug=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR deleted_at IS NULL) RETURNING slug`, [slug]);
+    } else if (kind === 'routine') {
+      changed = await this.db.query<{ slug: string }>(`UPDATE workflows SET enabled=FALSE,status='archive',updated_at=NOW()
+        WHERE id=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR status <> 'archive') RETURNING id AS slug`, [slug]);
+    } else {
+      const table = kind === 'function' ? 'function_definitions' : 'recipe_definitions';
+      changed = await this.db.query<{ slug: string }>(`UPDATE ${ table } SET enabled=FALSE,use_case_version_id=NULL,updated_at=NOW()
+        WHERE slug=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR use_case_version_id IS NOT NULL) RETURNING slug`, [slug]);
+    }
+    return changed.length > 0;
   }
 
   async listActiveMemoryPackSkills(): Promise<string[]> {

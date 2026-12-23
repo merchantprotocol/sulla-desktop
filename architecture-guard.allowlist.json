@@ -97,7 +97,7 @@
     },
     "pkg/sulla-desktop/agent/database/PostgresClient.ts": {
       "rules": {
-        "raw-sql": 10
+        "raw-sql": 7
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories"
     },

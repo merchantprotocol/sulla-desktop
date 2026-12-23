@@ -24,7 +24,7 @@ vi.mock('@pkg/agent/services/DecisionExpirySweeper', () => ({ DecisionExpirySwee
 vi.mock('@pkg/agent/tools', () => ({ toolRegistry: { getCategories: () => [], getToolNamesForCategory: () => [], getToolDescription: () => '' } }));
 vi.mock('@pkg/agent/services/ApprovalService', () => ({ ApprovalService: { getInstance: () => ({ resolve: harness.legacyResolve, resolveQuestion: harness.legacyQuestionResolve }) } }));
 vi.mock('@pkg/main/ipcMain', () => ({ getIpcMainProxy: () => ({ handle: (name: string, handler: (...args: any[]) => any) => harness.handlers.set(name, handler) }) }));
-vi.mock('@pkg/utils/logging', () => ({ default: { background: { error: vi.fn() } } }));
+vi.mock('@pkg/utils/logging', () => ({ default: { background: { error: vi.fn() }, window_unknown: { log: vi.fn(), debug: vi.fn() }, 'renderer-console': { log: vi.fn() } } }));
 vi.mock('@pkg/main/FilesPublishDecisionApplier', () => ({ FilesPublishDecisionApplier: class { start() { harness.applierStart(); harness.started.push('files applier') } } }));
 
 import { initSullaApprovalEvents } from '@pkg/main/sullaApprovalEvents';
@@ -35,7 +35,9 @@ describe('approval:resolve legacy IPC guard', () => {
     harness.started.length = 0;
     vi.clearAllMocks();
     harness.fromWebContents.mockReturnValue(true);
-    harness.find.mockResolvedValue({ id: 'decision-1', kind: 'approval', conversationId: 'child-thread' });
+    harness.find.mockImplementation(async(id: string) => id === 'decision-1'
+      ? { id: 'decision-1', kind: 'approval', conversationId: 'child-thread' }
+      : undefined);
     harness.list.mockResolvedValue([{ id: 'decision-1', kind: 'question', conversationId: 'child-thread', status: 'pending' }]);
     harness.resolve.mockResolvedValue({ settled: true });
     harness.legacyResolve.mockReturnValue(true);
