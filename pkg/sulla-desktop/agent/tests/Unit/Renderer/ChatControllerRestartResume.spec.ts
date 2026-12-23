@@ -80,7 +80,7 @@ describe('ChatController restart-resume entry points', () => {
     await flush();
 
     controller.stop();
-    await controller.refreshResumeSnapshot();
+    controller.setResumeSnapshotRequester(request);
     await flush();
 
     expect(stopped).toHaveBeenCalledExactlyOnceWith(['mf3-stop']);
@@ -97,7 +97,8 @@ describe('ChatController restart-resume entry points', () => {
     const cancel = vi.fn(async() => true);
     const controller = new ChatController({ threadId: 'restart-thread' as any, sendHandler: send });
     controller.setRunHandlers({ onStop: vi.fn(), onCancelSends: cancel });
-    controller.setResumeSnapshotRequester(async() => [resumed('mf4-old', 1)]);
+    const request = vi.fn(async() => [resumed('mf4-old', 1)]);
+    controller.setResumeSnapshotRequester(request);
     await flush();
     controller.stop();
     const stoppedRow = controller.queue.value.find(row => row.sendId === 'mf4-old')!;
@@ -105,7 +106,7 @@ describe('ChatController restart-resume entry points', () => {
     await controller.injectQueuedMessage(stoppedRow.id);
     await flush();
     const retried = controller.queue.value[0];
-    await controller.refreshResumeSnapshot();
+    controller.setResumeSnapshotRequester(request);
     await flush();
 
     expect(cancel).toHaveBeenCalledExactlyOnceWith(['mf4-old']);
@@ -139,7 +140,7 @@ describe('ChatController restart-resume entry points', () => {
   // Asked: 2026-12-23 · Source: A9-PREMORTEM.md T9 / acceptance A9
   // Catches: confirmation manufacturing a second id or a fresh composer send overtaking recovery.
   it('T9 confirms a stale recovered row with its sendId ahead of a newly typed message', async() => {
-    const send = vi.fn(async() => {});
+    const send = vi.fn(() => new Promise<void>(() => {}));
     const controller = new ChatController({ threadId: 'restart-thread' as any, sendHandler: send });
     controller.setResumeSnapshotRequester(async() => [resumed('t9-waiting', 1, { stale: true })]);
     await flush();
