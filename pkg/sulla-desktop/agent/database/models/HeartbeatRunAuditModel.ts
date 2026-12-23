@@ -5,6 +5,7 @@
 
 import { postgresClient } from '../PostgresClient';
 import type { AgentModelChoice } from '../../languagemodels/modelRoutingTypes';
+import type { HeartbeatLastSkip } from '../../languagemodels/modelDefaultsTypes';
 
 export interface HeartbeatRunProvenance {
   assignedAgentId: string | null;
@@ -19,6 +20,8 @@ export interface HeartbeatRunProvenance {
   resolvedModel?: string | null;
   /** True when preflight deferred the wake to avoid silently using another model. */
   deferred?: boolean;
+  /** A picked route was unavailable, so HeartbeatService recorded a quiet skipped wake. */
+  skipReason?: string;
 }
 
 export interface HeartbeatRunAuditInput {
@@ -239,6 +242,35 @@ export class HeartbeatRunAuditModel {
       return row?.actual_provider ?? null;
     } catch {
       return null;
+    }
+  }
+
+  static async latestSkipAfterLastCompletedRun(): Promise<HeartbeatLastSkip | undefined> {
+    try {
+      await HeartbeatRunAuditModel.ensureTable();
+      const row = await postgresClient.queryOne<{ started_at: string | Date; status_note: string | null }>(
+        `SELECT skipped.started_at, skipped.status_note
+         FROM heartbeat_run_audit AS skipped
+         WHERE skipped.event_type = 'skipped'
+           AND skipped.started_at > COALESCE(
+             (SELECT MAX(completed_at)
+              FROM heartbeat_run_audit
+              WHERE event_type = 'completed'),
+             '-infinity'::timestamptz
+           )
+         ORDER BY skipped.started_at DESC
+         LIMIT 1`,
+      );
+      if (!row) return undefined;
+      const at = toAuditTimestamp(row.started_at);
+      if (!at) return undefined;
+      const reason = row.status_note?.trim() || 'unspecified';
+      const providerId = reason.startsWith('picked_model_unavailable:')
+        ? reason.slice('picked_model_unavailable:'.length).trim()
+        : '';
+      return { at, reason, ...(providerId ? { providerId } : {}) };
+    } catch {
+      return undefined;
     }
   }
 }

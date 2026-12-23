@@ -418,8 +418,8 @@ export interface DefaultResolution {
 }
 
 export interface DefaultResolutionOptions {
-  /** Use normal Standard routing instead of exposing an offline pinned provider. */
-  fallbackDisconnectedPin?: boolean;
+  /** How a disconnected pinned provider should be described in this defaults row. */
+  disconnectedPinBehavior?: 'warn' | 'skip';
 }
 
 /**
@@ -438,7 +438,7 @@ export function defaultResolution(
     const uses = ownChoice ? 'its pinned model' : 'a pinned model';
     const name = providerName(state, choice.provider); const p = findProvider(state, choice.provider);
     if (!p?.connected) {
-      if (options.fallbackDisconnectedPin) return defaultResolution(state, agent, { mode: 'list' }, ownChoice, now);
+      if (options.disconnectedPinBehavior === 'skip') return { agent, uses, text: `Skips wakes until ${ name } is signed in`, warn: false };
       return { agent, uses, text: `${ name } isn’t connected`, warn: true };
     }
     const a = availability(state, choice.provider, now);

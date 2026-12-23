@@ -445,6 +445,13 @@ export class HeartbeatService {
       const { graph, state } = await GraphRegistry.getOrCreateOverlordGraph('heartbeat', fullPrompt);
       runState = state;
 
+      const heartbeatRun = (state.metadata as any).heartbeatRun as HeartbeatRunProvenance | undefined;
+      if (heartbeatRun?.skipReason) {
+        this.totalSkips++;
+        await this.recordSkippedWakeAudit(triggerStart, heartbeatRun.skipReason, runId, heartbeatRun);
+        return;
+      }
+
       // Reset for fresh run
       state.metadata.consecutiveSameNode = 0;
       state.metadata.iterations = 0;
@@ -638,16 +645,17 @@ export class HeartbeatService {
     });
   }
 
-  private async recordSkippedWakeAudit(startedAtMs: number, reason: string): Promise<void> {
+  private async recordSkippedWakeAudit(startedAtMs: number, reason: string, runId?: string, heartbeatRun?: HeartbeatRunProvenance): Promise<void> {
     const startedAt = new Date(startedAtMs);
     await this.recordRunAudit({
-      runId: this.createSkippedRunId(startedAtMs),
+      runId: runId ?? this.createSkippedRunId(startedAtMs),
       startedAt,
       completedAt: new Date(),
       durationMs: 0,
       eventType: 'skipped',
       status: 'skipped',
       statusNote: reason,
+      ...(heartbeatRun ? { heartbeatRun } : {}),
       ...this.paceAuditFields(this.paceDecision),
     });
   }

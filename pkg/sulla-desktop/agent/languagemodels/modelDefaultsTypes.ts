@@ -34,7 +34,13 @@ export interface ModelDefaults {
 export type ModelDefaultKey = keyof ModelDefaults;
 export const MODEL_DEFAULT_KEYS: readonly ModelDefaultKey[] = ['chat', 'heartbeat'];
 
-/** One option in the Defaults agent dropdown: enabled agents only, Sulla first. */
+export interface HeartbeatLastSkip {
+ at: string;
+ reason: string;
+ providerId?: string;
+}
+
+/** One enabled agent in Defaults; each row chooses its own preferred first item. */
 export interface DefaultAgentOption {
  slug: string;
  name: string;
@@ -50,6 +56,8 @@ export interface ModelDefaultsState {
  /** What Reset to default restores. */
  recommended: ModelDefaults;
  agents: DefaultAgentOption[];
+ /** The latest skipped wake, but only if it happened after the latest completed wake. */
+ heartbeatLastSkip?: HeartbeatLastSkip;
 }
 
 export const MODEL_DEFAULTS_IPC = {

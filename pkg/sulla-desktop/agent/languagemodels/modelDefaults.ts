@@ -10,6 +10,7 @@
  */
 
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
+import { HeartbeatRunAuditModel } from '../database/models/HeartbeatRunAuditModel';
 import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { resolveRoutableAgent, SULLA_ROUTE_AGENT_ID, DEFAULT_ROUTE_GRAPH_AGENT_ID, type RoutableAgent } from '../services/ChatAgentRouting';
 import { isKnownProvider, modelRouter } from './modelRouter';
@@ -120,7 +121,11 @@ export class ModelDefaultsHeartbeatMigration {
     }
     if (!isLegacyHeartbeatDefaultChoice(value)) return null;
     if (value.agentId.trim() === HEARTBEAT_AGENT_ID) {
-      if (logConversion) console.info('[modelDefaults] Converted the legacy Heartbeat agent/model default to the model default shape.');
+      if (value.modelChoice.mode === 'list') {
+        if (logConversion) console.info('[modelDefaults] Converted the legacy Heartbeat list default to the Heartbeat agent choice.');
+        return { kind: 'agent', agentId: HEARTBEAT_AGENT_ID };
+      }
+      if (logConversion) console.info('[modelDefaults] Converted the legacy Heartbeat model choice to the model default shape.');
       return { kind: 'model', choice: value.modelChoice };
     }
     if (logConversion) console.info('[modelDefaults] Converted the legacy Heartbeat assigned agent to the agent default shape.');
@@ -191,7 +196,7 @@ export async function resetModelDefaults(): Promise<ModelDefaults> {
 
 function firstClause(text: string): string { return text.split(/;\s*/)[0].trim() }
 
-/** Enabled agents for the dropdown: Sulla first, then the Agent Directory. */
+/** Enabled agents for the dropdown; the renderer applies each row's preferred first item. */
 export async function enabledDefaultAgents(): Promise<DefaultAgentOption[]> {
   const [definitions, routing] = await Promise.all([
     agentDefinitionService.list().catch(() => []),
@@ -219,8 +224,13 @@ export async function enabledDefaultAgents(): Promise<DefaultAgentOption[]> {
 }
 
 export async function modelDefaultsState(): Promise<ModelDefaultsState> {
-  const [defaults, recommended, agents] = await Promise.all([getModelDefaults(), shippedModelDefaults(), enabledDefaultAgents()]);
-  return { defaults, recommended, agents };
+  const [defaults, recommended, agents, heartbeatLastSkip] = await Promise.all([
+    getModelDefaults(),
+    shippedModelDefaults(),
+    enabledDefaultAgents(),
+    HeartbeatRunAuditModel.latestSkipAfterLastCompletedRun(),
+  ]);
+  return { defaults, recommended, agents, ...(heartbeatLastSkip ? { heartbeatLastSkip } : {}) };
 }
 
 export interface ResolvedDefault {

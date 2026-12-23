@@ -28,9 +28,9 @@ const emit = defineEmits<{
   (e: 'toast', message: string): void;
 }>();
 
-const ROWS: { key: ModelDefaultKey; title: string; icon: string; help: string; defaultAgentId: string; fallbackDisconnectedPin: boolean }[] = [
-  { key: 'chat', title: 'New chats', icon: 'chat', help: 'Used when a chat has no selection.', defaultAgentId: 'sulla', fallbackDisconnectedPin: false },
-  { key: 'heartbeat', title: 'Heartbeat', icon: 'heart', help: 'Scheduled check-ins.', defaultAgentId: 'heartbeat', fallbackDisconnectedPin: true },
+const ROWS: { key: ModelDefaultKey; title: string; icon: string; help: string; defaultAgentId: string }[] = [
+  { key: 'chat', title: 'New chats', icon: 'chat', help: 'Used when a chat has no selection.', defaultAgentId: 'sulla' },
+  { key: 'heartbeat', title: 'Heartbeat', icon: 'heart', help: 'Scheduled check-ins.', defaultAgentId: 'heartbeat' },
 ];
 
 const ds = ref<ModelDefaultsState | null>(null);
@@ -42,9 +42,29 @@ let saving = 0;
 
 const agents = computed<DefaultAgentOption[]>(() => ds.value?.agents ?? []);
 const atDefault = computed(() => !!ds.value && sameModelDefaults(ds.value.defaults, ds.value.recommended));
+const heartbeatLastSkipText = computed(() => {
+  const skip = ds.value?.heartbeatLastSkip;
+  if (!skip) return '';
+  if (skip.reason.startsWith('picked_model_unavailable:')) {
+    const providerId = (skip.providerId ?? skip.reason.slice('picked_model_unavailable:'.length)).trim();
+    if (!providerId) return 'Last wake skipped: the selected model was unavailable.';
+    const provider = props.state.providers.find(row => row.id === providerId);
+    const state = provider?.status === 'disconnected' ? 'signed out' : 'unavailable';
+    return `Last wake skipped: ${ providerName(props.state, providerId) } ${ state }.`;
+  }
+  if (skip.reason.startsWith('picked_agent_unavailable:')) {
+    return `Last wake skipped: ${ skip.reason.slice('picked_agent_unavailable:'.length) } unavailable.`;
+  }
+  if (skip.reason === 'heartbeat_default_unavailable') return 'Last wake skipped: Heartbeat defaults were unavailable.';
+  return `Last wake skipped: ${ skip.reason }`;
+});
 function rowFor(key: ModelDefaultKey) { return ROWS.find(row => row.key === key)!; }
-function pinProviders() {
-  return providerOrder(props.state).map(id => props.state.providers.find(p => p.id === id)!).filter(p => p?.connected);
+function pinProviderIds(key?: ModelDefaultKey): string[] {
+  const ids = providerOrder(props.state).filter(id => props.state.providers.find(provider => provider.id === id)?.connected);
+  const choice = key ? current(key) as ModelDefaultChoice : undefined;
+  const selectedProvider = choice?.kind === 'model' && choice.choice.mode === 'pin' ? choice.choice.provider : undefined;
+  if (selectedProvider && !ids.includes(selectedProvider)) ids.push(selectedProvider);
+  return ids;
 }
 
 function clone<T>(x: T): T { return JSON.parse(JSON.stringify(x)); }
@@ -55,12 +75,7 @@ function currentKind(key: ModelDefaultKey): 'agent' | 'model' { return (current(
 function choiceOf(key: ModelDefaultKey): AgentModelChoice {
   const value = current(key) as ModelDefaultChoice;
   if (value.kind !== 'model') return { mode: 'list' };
-  const row = rowFor(key);
-  const pin = value.choice.mode === 'pin' ? value.choice : null;
-  const provider = pin ? props.state.providers.find(p => p.id === pin.provider) : undefined;
-  return row.fallbackDisconnectedPin && pin && !provider?.connected
-    ? { mode: 'list' }
-    : value.choice;
+  return value.choice;
 }
 function agentIdOf(key: ModelDefaultKey): string {
   const value = current(key) as ModelDefaultChoice;
@@ -73,6 +88,7 @@ function missingAgent(key: ModelDefaultKey): string | null {
 }
 function shownAgent(key: ModelDefaultKey): DefaultAgentOption | undefined {
   const row = rowFor(key);
+  if (key === 'heartbeat' && missingAgent(key)) return undefined;
   return agentFor(agentIdOf(key)) ?? agentFor(row.defaultAgentId);
 }
 
@@ -124,8 +140,9 @@ function setChoice(key: ModelDefaultKey, raw: string) {
   else if (raw.startsWith('class:')) choice = { mode: 'class', class: raw.slice(6) as ModelClass };
   else {
     const prev = choiceOf(key);
-    const providers = pinProviders();
-    const provider = prev.mode === 'pin' && providers.some(p => p.id === prev.provider) ? prev.provider : providers[0]?.id;
+    const providers = pinProviderIds(key);
+    const connectedProviders = pinProviderIds();
+    const provider = prev.mode === 'pin' && providers.includes(prev.provider) ? prev.provider : connectedProviders[0];
     if (!provider) return;
     choice = { mode: 'pin', provider, model: prev.mode === 'pin' && prev.provider === provider ? prev.model : firstModel(provider) };
   }
@@ -150,6 +167,9 @@ function resolution(key: ModelDefaultKey): DefaultResolution {
   const value = current(key) as ModelDefaultChoice;
   const row = rowFor(key);
   const agent = shownAgent(key);
+  if (key === 'heartbeat' && missingAgent(key)) {
+    return { agent: agentIdOf(key), uses: 'Selected agent', text: 'unavailable; wakes are skipped', warn: false };
+  }
   const ownsModel = agent?.hasModelChoice === true;
   const modelChoice = agent?.hasModelChoice
     ? agent.modelChoice
@@ -160,7 +180,7 @@ function resolution(key: ModelDefaultKey): DefaultResolution {
     modelChoice,
     ownsModel,
     props.now,
-    { fallbackDisconnectedPin: row.fallbackDisconnectedPin },
+    { disconnectedPinBehavior: row.key === 'heartbeat' ? 'skip' : 'warn' },
   );
 }
 
@@ -180,9 +200,10 @@ async function reset() {
 
 // ── Agent dropdown: a listbox, so each agent can show its one-line "when to call" ──
 const menuAgents = computed(() => {
+  const firstSlug = openKey.value === 'heartbeat' ? 'heartbeat' : 'sulla';
   return {
-    first: agents.value.filter(a => a.slug === 'sulla'),
-    rest: agents.value.filter(a => a.slug !== 'sulla'),
+    first: agents.value.filter(a => a.slug === firstSlug),
+    rest: agents.value.filter(a => a.slug !== firstSlug),
   };
 });
 function trigger(key: ModelDefaultKey) { return root.value?.querySelector<HTMLElement>(`.mr-dd[data-def="${ key }"]`) ?? null; }
@@ -277,14 +298,22 @@ onBeforeUnmount(() => closeMenu());
           aria-live="polite"
         >
           <template v-if="missingAgent(row.key)">
-            <span class="mr-wt">{{ missingAgent(row.key) }} is unavailable. Using {{ shownAgent(row.key)?.name ?? row.defaultAgentId }}.</span>
+            <span :class="{ 'mr-wt': row.key !== 'heartbeat' }">
+              {{ missingAgent(row.key) }} is unavailable.
+              <template v-if="row.key !== 'heartbeat'">Using {{ shownAgent(row.key)?.name ?? row.defaultAgentId }}.</template>
+              <template v-else>Heartbeat wakes are skipped.</template>
+            </span>
           </template>
-          <span v-if="currentKind(row.key) === 'model'">{{ resolution(row.key).agent }} · </span>{{ resolution(row.key).uses }} ·
+          <span v-if="currentKind(row.key) === 'model' || (row.key === 'heartbeat' && missingAgent(row.key))">{{ resolution(row.key).agent }} · </span>{{ resolution(row.key).uses }} ·
           <template v-if="resolution(row.key).model">
             <b>{{ resolution(row.key).model }}</b> ·
           </template>
           <span :class="{ 'mr-wt': resolution(row.key).warn }">{{ resolution(row.key).text }}</span>
         </div>
+        <small
+          v-if="row.key === 'heartbeat' && heartbeatLastSkipText"
+          style="display:block;margin-top:5px;color:var(--dim);font-size:11px;line-height:1.4"
+        >{{ heartbeatLastSkipText }}</small>
       </div>
       <div class="c">
         <div class="mr-defctl">
@@ -315,7 +344,7 @@ onBeforeUnmount(() => closeMenu());
             :data-def="row.key"
             aria-haspopup="listbox"
             :aria-expanded="openKey === row.key"
-            :aria-label="`${ row.title }: agent, ${ shownAgent(row.key)?.name ?? row.defaultAgentId }`"
+            :aria-label="`${ row.title }: agent, ${ shownAgent(row.key)?.name ?? agentIdOf(row.key) }`"
             @click="openMenu(row.key)"
             @keydown.down.prevent="openMenu(row.key)"
             @keydown.up.prevent="openMenu(row.key)"
@@ -324,8 +353,8 @@ onBeforeUnmount(() => closeMenu());
               class="mr-av"
               :class="{ me: shownAgent(row.key)?.slug === 'sulla' }"
               aria-hidden="true"
-            >{{ initials(shownAgent(row.key)?.name ?? row.defaultAgentId) }}</span>
-            <span class="mr-dd-name">{{ shownAgent(row.key)?.name ?? row.defaultAgentId }}</span>
+            >{{ initials(shownAgent(row.key)?.name ?? agentIdOf(row.key)) }}</span>
+            <span class="mr-dd-name">{{ shownAgent(row.key)?.name ?? agentIdOf(row.key) }}</span>
             <RoutingIcon name="chev" />
           </button>
           <select
@@ -347,9 +376,9 @@ onBeforeUnmount(() => closeMenu());
             </option>
             <option
               value="pin"
-              :disabled="!pinProviders().length"
+              :disabled="!pinProviderIds(row.key).length"
             >
-              Pin a specific model{{ pinProviders().length ? '' : ' (connect a provider first)' }}
+              Pin a specific model{{ pinProviderIds(row.key).length ? '' : ' (connect a provider first)' }}
             </option>
           </select>
         </div>
@@ -364,11 +393,11 @@ onBeforeUnmount(() => closeMenu());
             @change="setPin(row.key, 'provider', ($event.target as HTMLSelectElement).value)"
           >
             <option
-              v-for="p in pinProviders()"
-              :key="p.id"
-              :value="p.id"
+              v-for="providerId in pinProviderIds(row.key)"
+              :key="providerId"
+              :value="providerId"
             >
-              {{ providerName(state, p.id) }}
+              {{ providerName(state, providerId) }}
             </option>
           </select>
           <select
