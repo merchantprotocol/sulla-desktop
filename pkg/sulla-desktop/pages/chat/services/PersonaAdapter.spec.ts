@@ -88,7 +88,9 @@ describe('PersonaAdapter system-woken reply reconciliation', () => {
   // Catches: only heartbeat-shaped replies being restored while sub-agent, channel, or restart-resume replies stay silent
   it('reconciles completed sub-agent, channel-message, and restart-resume reply shapes through the same path', () => {
     const controller = new ChatController();
+    controller.appendMessage({ id: asMessageId('restored-row'), kind: 'sulla', text: 'Already restored.', createdAt: 50 });
     const ci = fakeChatInterface([
+      backendReply('restored-row', 'Already restored.', 50),
       backendReply('subagent-result-reply', 'Worker result incorporated.', 100, { wakeReason: 'sub_agent_result' }),
       backendReply('channel-message-reply', 'Channel message handled.', 200, { wakeReason: 'channel_message' }),
       backendReply('restart-resume-reply', 'Resumed after restart.', 300, { wakeReason: 'restart_resume' }),
@@ -96,7 +98,7 @@ describe('PersonaAdapter system-woken reply reconciliation', () => {
 
     const adapter = new PersonaAdapter(controller, {}, ci as any);
     expect(controller.messages.value.map(message => message.id)).toEqual([
-      'subagent-result-reply', 'channel-message-reply', 'restart-resume-reply',
+      'restored-row', 'subagent-result-reply', 'channel-message-reply', 'restart-resume-reply',
     ]);
     adapter.dispose();
   });
@@ -133,6 +135,33 @@ describe('PersonaAdapter system-woken reply reconciliation', () => {
     expect(controller.messages.value.map(message => message.id)).toEqual([
       'user-1', 'old-reply', 'wake-reply-1', 'wake-reply-2',
     ]);
+    adapter.dispose();
+  });
+
+  // Story: Jonathon sees the final live heartbeat reply state when history restore and a trailing stream update finish together
+  // Asked: 2026-12-23 · Source: heartbeat-replies-standard round-2 brief (flush/stale-row case)
+  // Catches: restore reseeding a live-seen row before a pending completion/tool-status delta reaches Standard
+  it('flushes a pending final live-row update before restore reseeds its signature', async () => {
+    let finishRestore!: () => void;
+    const restoreReady = new Promise<void>(resolve => { finishRestore = resolve; });
+    const controller = new ChatController();
+    controller.appendMessage({ id: asMessageId('restored-row'), kind: 'sulla', text: 'Already restored.', createdAt: 50 });
+    const live = { ...backendReply('live-reply', 'Draft', 100), kind: 'streaming', _completed: false } as BackendChatMessage;
+    const ci = fakeChatInterface([backendReply('restored-row', 'Already restored.', 50), live]);
+    const adapter = new PersonaAdapter(controller, { awaitRestoreReady: () => restoreReady }, ci as any);
+
+    live.content = 'Almost final';
+    ci.messagesRevision.value++;
+    live.content = 'Final heartbeat reply';
+    (live as BackendChatMessage & { _completed?: boolean })._completed = true;
+    ci.messagesRevision.value++;
+    finishRestore();
+    await restoreReady;
+    await Promise.resolve();
+
+    const projected = controller.messages.value.find(message => message.id === 'live-reply');
+    expect(projected).toMatchObject({ id: 'live-reply', text: 'Final heartbeat reply' });
+    expect(controller.messages.value.filter(message => message.id === 'live-reply')).toHaveLength(1);
     adapter.dispose();
   });
 
