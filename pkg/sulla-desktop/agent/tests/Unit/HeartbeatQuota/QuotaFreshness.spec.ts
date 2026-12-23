@@ -1,4 +1,6 @@
 // Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it } from 'vitest';
 import { UsageRecordCodec } from '../../../app/Services/ProviderUsage/UsageRecordCodec';
 import { QuotaFreshness } from '../../../app/Services/ProviderUsage/QuotaFreshness';
