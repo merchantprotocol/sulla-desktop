@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { getServiceByProvider, getPrimaryService, getSubconsciousService, modelDispatchService } from '../languagemodels';
+import { getServiceByProvider, getPrimaryService, getSubconsciousService, modelRouteService } from '../languagemodels';
 import { isDesktopAntigravityThread } from '../languagemodels/antigravityCliConfig';
 import { resolveModelSlot } from '../languagemodels/modelSlotRouting';
 import { effectiveModelChoice } from '../languagemodels/threadModelChoice';
@@ -67,8 +67,8 @@ export class TurnProviderResolver {
     const agentId = resolveAgentIdentity(state.metadata);
     const choice: AgentModelChoice = effectiveModelChoice({ provider: explicitProvider, model: explicitModel, effort: explicitEffort, metadata: state.metadata, agentChoice: definition?.model_choice });
     const routed = timing
-      ? await timing.timer.measure('modelRouteService.resolve', () => modelDispatchService.resolve(target, choice, timing), timing.signal, timing.depth)
-      : await modelDispatchService.resolve(target, choice);
+      ? await timing.timer.measure('modelRouteService.resolve', () => modelRouteService.resolve(target, choice, timing), timing.signal, timing.depth)
+      : await modelRouteService.resolve(target, choice);
     const candidates = routed ? [...routed.candidates] : [];
     const provider = routed?.service ?? (target === 'subconscious'
       ? timing
