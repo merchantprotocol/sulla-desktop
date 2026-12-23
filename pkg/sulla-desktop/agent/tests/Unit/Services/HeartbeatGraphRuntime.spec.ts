@@ -12,8 +12,9 @@ const fixture = vi.hoisted(() => {
     rows = new Map<string, any>();
     bindings: Record<string, any> = {};
     defaultsFailure: unknown | null = null;
-    loadFailureAt = new Map<string, number>();
     loadCounts = new Map<string, number>();
+    configFailures = new Set<string>();
+    configReadCounts = new Map<string, number>();
 
     reset(): void {
       this.assigned = 'heartbeat';
@@ -21,8 +22,9 @@ const fixture = vi.hoisted(() => {
       this.rows.clear();
       this.bindings = {};
       this.defaultsFailure = null;
-      this.loadFailureAt.clear();
       this.loadCounts.clear();
+      this.configFailures.clear();
+      this.configReadCounts.clear();
       this.rows.set('heartbeat', this.row('heartbeat', 'LOCKED SAFETY BASE', { is_builtin: true }));
     }
 
@@ -68,11 +70,17 @@ vi.mock('../../../services/AgentDefinitionService', () => ({ agentDefinitionServ
   findBySlug: vi.fn(async(slug: string) => {
     const count = (fixture.loadCounts.get(slug) ?? 0) + 1;
     fixture.loadCounts.set(slug, count);
-    if (fixture.loadFailureAt.get(slug) === count) throw new Error('synthetic definition outage');
     const raw = fixture.rows.get(slug);
     if (!raw) return null;
     const { rowToDefinition } = await import('../../../database/models/AgentDefinitionModel');
-    return rowToDefinition(raw);
+    const definition = rowToDefinition(raw);
+    if (fixture.configFailures.has(slug)) {
+      Object.defineProperty(definition, 'config', { get: () => {
+        fixture.configReadCounts.set(slug, (fixture.configReadCounts.get(slug) ?? 0) + 1);
+        throw new Error('synthetic config load outage');
+      } });
+    }
+    return definition;
   }),
   list: vi.fn(async() => {
     const { rowToDefinition } = await import('../../../database/models/AgentDefinitionModel');
@@ -301,10 +309,9 @@ describe('Heartbeat real scheduler wake model routing', () => {
   // Asked: 2026-12-23 · Source: Epic A A-7 route-hardening brief, story 5
   // Catches: loading heartbeat twice and appending the same fallback reason twice.
   it('does not reload the same heartbeat slug when its assigned load fails', async() => {
-    // resolveRoutableAgent reads once; fail the following loadAgentConfig read.
-    fixture.loadFailureAt.set('heartbeat', 2);
+    fixture.configFailures.add('heartbeat');
     const state = await buildWake();
-    expect(fixture.loadCounts.get('heartbeat')).toBe(2);
+    expect(fixture.configReadCounts.get('heartbeat')).toBe(1);
     expect(state.metadata.heartbeatRun.fallbackReason).toBe('assigned_agent_unavailable');
   });
 
@@ -321,7 +328,8 @@ describe('Heartbeat real scheduler wake model routing', () => {
     expect(state.metadata.agent.prompt).toContain('OWNER PLAYBOOK');
     const { loadAgentPromptData } = await import('../../../nodes/BaseNode');
     const { rowToDefinition } = await import('../../../database/models/AgentDefinitionModel');
-    expect((await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(fixture.rows.get('heartbeat')))))?.genericPrompt).toContain('OWNER PLAYBOOK');
+    const publishedPrompt = await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(fixture.rows.get('heartbeat'))));
+    expect(publishedPrompt?.sectionOverrides.get('playbook')).toBe('OWNER PLAYBOOK');
 
     const raw = fixture.row('heartbeat', 'SHIPPED SOUL', {
       is_builtin: true,
@@ -333,6 +341,9 @@ describe('Heartbeat real scheduler wake model routing', () => {
     fixture.rows.set('heartbeat', raw);
     const shippedState = await buildWake();
     expect(shippedState.metadata.agent.prompt).toBe('SHIPPED SOUL');
-    expect((await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(raw))))?.genericPrompt).toBe('SHIPPED SOUL');
+    const shippedPrompt = await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(raw)));
+    expect(shippedPrompt?.genericPrompt).toBe('SHIPPED SOUL');
+    expect(shippedPrompt?.sectionOverrides.has('playbook')).toBe(false);
+    expect(shippedPrompt?.sectionOverrides.has('heartbeat')).toBe(false);
   });
 });
