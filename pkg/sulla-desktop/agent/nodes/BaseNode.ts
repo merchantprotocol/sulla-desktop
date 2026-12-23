@@ -27,6 +27,7 @@ import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { VaultUnreachableRecovery } from '../languagemodels/vaultGate';
 import { SystemPromptBuilder, type PromptBuildContext, type DbPromptSection, type AgentConfig, type AnthropicSystemBlock } from '../prompts/SystemPromptBuilder';
 import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
+import { BuiltinAgentHasher } from '../builtinAgents';
 import { INTEGRATIONS_INSTRUCTIONS_BLOCK } from '../prompts/environment';
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from '../routines/core/defaultCoreAgent';
 import { isAbortSignal, throwIfAborted } from '../services/AbortService';
@@ -441,9 +442,11 @@ export async function loadAgentPromptData(agentId: string, templateVarsPromise?:
       provider:    definition.provider || undefined,
       model:       definition.model_slot || definition.model || undefined,
     } as AgentConfig;
+    const isUnmodifiedShippedBuiltin = agentId === HeartbeatAgentDefinition.slug
+      && BuiltinAgentHasher.isUnmodifiedShippedBuiltin(definition);
     const mdFiles = Object.entries(definition.prompt_files)
       .filter(([name]) => name.endsWith('.md') && name !== 'environment.md'
-        && !(agentId === HeartbeatAgentDefinition.slug && HeartbeatAgentDefinition.isLegacyPromptFile(name)))
+        && !(agentId === HeartbeatAgentDefinition.slug && HeartbeatAgentDefinition.isLegacyPromptFile(name, isUnmodifiedShippedBuiltin)))
       .sort(([a], [b]) => (a === 'soul.md' ? -1 : b === 'soul.md' ? 1 : a.localeCompare(b)));
 
     const sectionOverrides = new Map<string, string>();
