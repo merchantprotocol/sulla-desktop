@@ -126,6 +126,7 @@ export const CODEX_STALL_TIMEOUT_MS = 15 * 60 * 1_000;
 /** Rollout logs can grow without bound; quota capture reads only this tail. */
 const CODEX_ROLLOUT_TAIL_BYTES = 256 * 1024;
 const CODEX_ROLLOUT_READ_TIMEOUT_MS = 2_500;
+const CODEX_ROLLOUT_NOT_FOUND_MARKER = '__SULLA_CODEX_ROLLOUT_NOT_FOUND__';
 
 /** Opening line of the resume prompt that delivers a steer to an interrupted codex turn. */
 const STEER_RESUME_NOTE = '[Steering message] The user sent the message below while you were working. Your turn was paused to deliver it. Take it into account and carry on with the task. Do not start over or repeat work that is already done.';
@@ -379,10 +380,9 @@ export class CodexService extends BaseLanguageModel {
       'export CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"',
       `thread_id=${ quotedThreadId }`,
       'sessions="$CODEX_HOME/sessions"',
-      '[ -d "$sessions" ] || exit 0',
-      'rollout=$(find "$sessions" -type f -name "rollout-*-$thread_id.jsonl" -printf \'%T@ %p\\n\' 2>/dev/null | sort -nr | head -n 1)',
-      '[ -n "$rollout" ] || exit 0',
-      'rollout=${rollout#* }',
+      `[ -d "$sessions" ] || { printf '${ CODEX_ROLLOUT_NOT_FOUND_MARKER }\\n'; exit 0; }`,
+      'rollout=$(find "$sessions" -type f -name "rollout-*-$thread_id.jsonl" -print0 2>/dev/null | xargs -0 -r ls -1t 2>/dev/null | head -n 1)',
+      `[ -n "$rollout" ] || { printf '${ CODEX_ROLLOUT_NOT_FOUND_MARKER }\\n'; exit 0; }`,
       `tail -c ${ CODEX_ROLLOUT_TAIL_BYTES } "$rollout" 2>/dev/null || true`,
     ].join('; ');
     const launch = {
@@ -433,11 +433,13 @@ export class CodexService extends BaseLanguageModel {
         reader!.once('close', () => finish(Buffer.concat(chunks, byteCount).toString('utf8')));
         timeout = setTimeout(() => {
           finish('');
-          void Promise.resolve(transport.terminate({ context, process: reader!, signal: 'TERM' })).catch(() => {});
-          try { reader!.kill('SIGTERM') } catch { /* best-effort helper cleanup */ }
         }, CODEX_ROLLOUT_READ_TIMEOUT_MS);
         reader!.stdin.end();
       });
+      if (tail.trim() === CODEX_ROLLOUT_NOT_FOUND_MARKER) {
+        log.info('[CodexService] No Codex rollout file found for the active thread.');
+        return;
+      }
       const snapshot = this.latestRolloutLimitSnapshot(tail);
       if (snapshot) await recordCliLimitSnapshot('codex', snapshot).catch(() => {});
     } catch {
