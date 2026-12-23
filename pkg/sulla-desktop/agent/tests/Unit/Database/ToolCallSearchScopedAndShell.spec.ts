@@ -74,7 +74,8 @@ class ScopedSearchDbHarness {
         agent_id TEXT,
         last_active_at TIMESTAMPTZ DEFAULT now(),
         deleted_at TIMESTAMPTZ,
-        thread_state JSONB
+        thread_state JSONB,
+        tags TEXT[] NOT NULL DEFAULT '{}'
       );
       CREATE TABLE conversation_messages (
         id TEXT PRIMARY KEY,
@@ -87,7 +88,8 @@ class ScopedSearchDbHarness {
         tool_name TEXT,
         tool_result JSONB,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        deleted_at TIMESTAMPTZ
+        deleted_at TIMESTAMPTZ,
+        tags TEXT[] NOT NULL DEFAULT '{}'
       );
       CREATE TABLE agent_jobs (job_id TEXT PRIMARY KEY, parent_thread_id TEXT);
       CREATE TABLE agent_job_tasks (

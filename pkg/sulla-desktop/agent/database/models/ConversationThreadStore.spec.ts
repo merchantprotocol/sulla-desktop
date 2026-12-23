@@ -69,7 +69,7 @@ describe('ConversationThreadStore late heartbeat ordering', () => {
     const insert = calls.find(call => call.text.includes('INSERT INTO conversation_messages'));
     expect(shift?.params).toEqual(['thread-a', 3]);
     expect(insert?.params[13]).toBe(3);
-    expect(insert?.params[16]).toEqual(new Date(100));
+    expect(insert?.params[17]).toEqual(new Date(100));
   });
 });
 

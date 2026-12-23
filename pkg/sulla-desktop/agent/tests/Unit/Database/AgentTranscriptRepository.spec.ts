@@ -17,7 +17,7 @@ const databases: PGlite[] = [];
 async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repository: AgentTranscriptRepository }> {
   const db = new PGlite();
   databases.push(db);
-  await db.exec('CREATE TABLE conversation_history (id text primary key, log_file text)');
+  await db.exec("CREATE TABLE conversation_history (id text primary key, thread_id text, log_file text, tags text[] NOT NULL DEFAULT '{}')");
   await db.exec(`
     CREATE TABLE agent_job_tasks (
       job_id text NOT NULL, task_index integer NOT NULL, thread_id text, agent_id text
