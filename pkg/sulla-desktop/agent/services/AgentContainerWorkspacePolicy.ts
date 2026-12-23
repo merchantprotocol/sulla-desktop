@@ -5,15 +5,15 @@
 
 import * as path from 'node:path';
 
-import { AGENT_CA_MOUNT, THREAT_PROXY_PUBLIC_DIR } from '@pkg/backend/threatProxyEgress';
-import { SULLA_FILES_GUEST_CONTAINER_BIND, SULLA_FILES_GUEST_PARENT_PATH } from '@pkg/backend/guestMountInfo';
-import { providerCliPrefix } from '@pkg/shared/providerCliSelection';
-
-import { ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from '../languagemodels/antigravityCliConfig';
-import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from './gitCache/GitCachePaths';
 import { CONTAINER_PROVIDER_FILES_PATH } from './ContainerProviderFileTransport';
 import { ensureGuestRuntimeDirectory, GUEST_PROVIDER_FILES_ROOT, GUEST_RUNTIME_ROOT } from './GuestRuntimeTransport';
+import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from './gitCache/GitCachePaths';
+import { ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from '../languagemodels/antigravityCliConfig';
+
+import { SULLA_FILES_GUEST_CONTAINER_BIND, SULLA_FILES_GUEST_PARENT_PATH } from '@pkg/backend/guestMountInfo';
+import { AGENT_CA_MOUNT, THREAT_PROXY_PUBLIC_DIR } from '@pkg/backend/threatProxyEgress';
 import type { ContainerSpec } from '@pkg/runtime/containerRuntime';
+import { providerCliPrefix } from '@pkg/shared/providerCliSelection';
 
 export type AgentContainerProfile = 'standard' | 'subconscious-writer';
 
@@ -207,10 +207,17 @@ export class AgentContainerWorkspacePolicy {
       if (this.isDockerRuntimeMetadataTarget(target)) {
         const source = this.dockerRuntimeMetadataSource(inventory, target, containerId);
         const mode = this.dockerRuntimeMetadataMode(mount, target, source);
-        effective.push({ source, target, descriptor: {
-          sourceClass: 'docker-runtime-metadata', target, mode,
-          access: mount.RW === true ? 'read-write' : 'read-only', lifecycle: 'Docker-generated per-container metadata',
-        } });
+        effective.push({
+          source,
+          target,
+          descriptor: {
+            sourceClass: 'docker-runtime-metadata',
+            target,
+            mode,
+            access: mount.RW === true ? 'read-write' : 'read-only',
+            lifecycle: 'Docker-generated per-container metadata',
+          },
+        });
         continue;
       }
 
