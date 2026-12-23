@@ -14,6 +14,8 @@ import { BaseNode, loadAgentPromptData } from '../../../nodes/BaseNode';
 import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
 import { SystemPromptSectionModel } from '../../../database/models/SystemPromptSectionModel';
 import { agentDefinitionService } from '../../../services/AgentDefinitionService';
+import { rowToDefinition } from '../../../database/models/AgentDefinitionModel';
+import { BuiltinAgentHasher } from '../../../builtinAgents';
 
 import type { BaseThreadState, NodeResult } from '../../../nodes/Graph';
 
@@ -50,6 +52,30 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks() });
 
 describe('custom agent defined only by prompt_content', () => {
+  // Story: Files-published Heartbeat playbooks remain owner content, while untouched shipped legacy files stay excluded.
+  // Asked: 2026-12-23 · Source: Epic A A-7 route-hardening brief, story 6
+  // Catches: treating every heartbeat slug as the untouched shipped builtin and dropping its published playbook.
+  it('distinguishes a Files-published heartbeat playbook from untouched shipped legacy files', async() => {
+    const raw = (publication: boolean) => ({
+      id: 'agent-heartbeat', slug: 'heartbeat', name: 'Heartbeat', description: '', enabled: true, status: 'production',
+      is_builtin: true, source_kind: 'filesystem-import', config: {}, prompt_files: {
+        'soul.md': 'HEARTBEAT SOUL', 'playbook.md': publication ? 'OWNER PLAYBOOK' : 'LEGACY PLAYBOOK', 'heartbeat.md': 'LEGACY HEARTBEAT',
+      }, prompt_content: 'HEARTBEAT SOUL', skill_refs: [], allowed_tools: [], model_choice: { mode: 'class', class: 'standard' },
+      run_location: 'container', use_case_file_id: publication ? 'file-owner' : null, use_case_version_id: publication ? 'version-owner' : null,
+    } as any);
+
+    row = rowToDefinition(raw(true)) as any;
+    expect((await loadAgentPromptData('heartbeat'))?.genericPrompt).toContain('OWNER PLAYBOOK');
+
+    const shippedRaw = raw(false);
+    shippedRaw.builtin_hash = BuiltinAgentHasher.hashManagedContent(rowToDefinition(shippedRaw));
+    row = rowToDefinition(shippedRaw) as any;
+    const shipped = await loadAgentPromptData('heartbeat');
+    expect(shipped?.genericPrompt).toBe('HEARTBEAT SOUL');
+    expect(shipped?.genericPrompt).not.toContain('LEGACY PLAYBOOK');
+    expect(shipped?.genericPrompt).not.toContain('LEGACY HEARTBEAT');
+  });
+
   it('puts the plain prompt in the generic prompt the loader returns', async() => {
     expect((await loadAgentPromptData('qa-chat-grok-20261117'))?.genericPrompt).toContain(SENTINEL);
   });

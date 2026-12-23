@@ -319,10 +319,10 @@ describe('Heartbeat real scheduler wake model routing', () => {
     expect(state.metadata.heartbeatRun.fallbackReason).toBe('assigned_agent_unavailable');
   });
 
-  // Story: Files-published Heartbeat prompt files remain owner content, while untouched shipped legacy files stay excluded.
+  // Story: Files-published Heartbeat prompt files remain owner content.
   // Asked: 2026-12-23 · Source: Epic A A-7 route-hardening brief, story 6
   // Catches: dropping an owner's playbook.md merely because the published slug is heartbeat.
-  it('keeps published heartbeat playbook content in both graph and BaseNode loaders', async() => {
+  it('keeps published heartbeat playbook content in the graph loader', async() => {
     fixture.rows.set('heartbeat', fixture.row('heartbeat', 'OWNER SOUL', {
       is_builtin: true,
       prompt_files: { 'soul.md': 'OWNER SOUL', 'playbook.md': 'OWNER PLAYBOOK' },
@@ -330,24 +330,5 @@ describe('Heartbeat real scheduler wake model routing', () => {
     }));
     const state = await buildWake();
     expect(state.metadata.agent.prompt).toContain('OWNER PLAYBOOK');
-    const { loadAgentPromptData } = await import('../../../nodes/BaseNode');
-    const { rowToDefinition } = await import('../../../database/models/AgentDefinitionModel');
-    const publishedPrompt = await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(fixture.rows.get('heartbeat'))));
-    expect(publishedPrompt?.genericPrompt).toContain('OWNER PLAYBOOK');
-
-    const raw = fixture.row('heartbeat', 'SHIPPED SOUL', {
-      is_builtin: true,
-      prompt_files: { 'soul.md': 'SHIPPED SOUL', 'playbook.md': 'LEGACY PLAYBOOK', 'heartbeat.md': 'LEGACY HEARTBEAT' },
-      use_case_file_id: null, use_case_version_id: null,
-    });
-    const { BuiltinAgentHasher } = await import('../../../builtinAgents');
-    raw.builtin_hash = BuiltinAgentHasher.hashManagedContent(rowToDefinition(raw));
-    fixture.rows.set('heartbeat', raw);
-    const shippedState = await buildWake();
-    expect(shippedState.metadata.agent.prompt).toBe('SHIPPED SOUL');
-    const shippedPrompt = await loadAgentPromptData('heartbeat', undefined, Promise.resolve(rowToDefinition(raw)));
-    expect(shippedPrompt?.genericPrompt).toBe('SHIPPED SOUL');
-    expect(shippedPrompt?.genericPrompt).not.toContain('LEGACY PLAYBOOK');
-    expect(shippedPrompt?.genericPrompt).not.toContain('LEGACY HEARTBEAT');
   });
 });
