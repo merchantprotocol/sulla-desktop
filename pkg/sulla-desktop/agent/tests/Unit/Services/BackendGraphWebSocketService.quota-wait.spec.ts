@@ -5,6 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../../Support/TestHomeEnv';
+import { HeartbeatThreadIdentity } from '../../../services/HeartbeatThreadIdentity';
 import { resolveLaunchModelPrecedence } from '../../../languagemodels/modelPrecedence';
 import { InMemoryQuotaGateStore } from '../../../languagemodels/quota';
 import { ProviderQuotaGateHolder } from '../../../languagemodels/quota/ProviderQuotaGateHolder';
@@ -84,6 +85,7 @@ async function createServiceFixture() {
   const service: InstanceType<typeof backend.BackendGraphWebSocketService> = Object.assign(
     Object.create(backend.BackendGraphWebSocketService.prototype), {
       recoveryAbort:                new AbortController(),
+      heartbeatThreadIdentityInstance: new HeartbeatThreadIdentity(),
       activeAborts:                 new Map(),
       orchestratorMessageFormatter: new AgentOrchestratorMessageFormatter(),
       readinessWaits:               new Map(),

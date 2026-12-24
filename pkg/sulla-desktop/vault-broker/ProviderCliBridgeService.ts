@@ -15,6 +15,7 @@ import { providerBridgeActivity } from './ProviderBridgeActivity';
 import { ProviderModelAvailability } from './ProviderModelAvailability';
 import { ProviderLimitSignal } from './ProviderLimitSignal';
 import type { ProviderLimitError } from './ProviderLimitSignal';
+import { CodexBridgeLimitObserver } from '../agent/app/Services/ProviderUsage/CodexBridgeLimitObserver';
 
 const console = globalThis.console;
 const RETRY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
@@ -68,7 +69,10 @@ class ProviderResponseTextDetector {
  * authority custody and is injected into the final upstream request there.
  */
 export class ProviderCliBridgeService {
-  constructor(private readonly requireBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker()) {}
+  constructor(
+    private readonly requireBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker(),
+    private readonly codexLimits: CodexBridgeLimitObserver = new CodexBridgeLimitObserver(),
+  ) {}
 
   private retryAfterSeconds(header: string | null): number | undefined {
     const value = header?.trim();
@@ -321,7 +325,8 @@ export class ProviderCliBridgeService {
       }
       // Codex reports the account's live 5-hour/weekly quota on every response
       // (including a usage-limit 429); in bridge mode this is the only live source.
-      if (definition.cli === 'codex') providerBridgeActivity.publishQuotaHeaders('codex', upstream.headers);
+      // BridgeQuotaRecorder records it; a header-less usage-limit reply falls back below.
+      const codexLimitHeadersSeen = definition.cli === 'codex' && providerBridgeActivity.publishQuotaHeaders('codex', upstream.headers);
       if (upstream.status === 423) vaultHealthMonitor.record('locked', context.pod_id);
       else vaultHealthMonitor.recordSuccess(context.pod_id);
       if (upstream.status >= 400) {
@@ -380,6 +385,9 @@ export class ProviderCliBridgeService {
         if (captureProviderDiagnostic) {
           const limit = ProviderLimitSignal.fromProviderError(providerError);
           const diagnosticCode = ProviderLimitSignal.diagnosticCode(providerError);
+          if (definition.cli === 'codex' && limit?.usageLimit && !limit.notIncluded && !codexLimitHeadersSeen) {
+            this.codexLimits.observeUsageLimit(limit.resetsInSeconds);
+          }
           // Publish one complete evidence value per provider response. For a
           // bodyless response this is status + bounded retry-after; when a
           // body exists, only allowlisted code/reset fields are added. Avoid

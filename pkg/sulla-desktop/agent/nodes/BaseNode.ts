@@ -51,7 +51,7 @@ import { workerModelRouting } from '../services/WorkerModelRouting';
 import { toolRegistry } from '../tools/registry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
-import { markSteerDelivered, pendingSteers } from '../utils/steerChannel';
+import { markSteerDelivered, markSteersInPrompt, pendingSteers } from '../utils/steerChannel';
 import { OverheardTurnPolicy } from '../utils/OverheardTurnPolicy';
 import { a2aMarkersToText, isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { resolveSullaProjectsDir, resolveSullaSkillsDir, resolveSullaAgentsDir, resolveSullaCodebaseDir, resolveSullaHomeDir, resolveMemorySeedDir } from '../utils/sullaPaths';
@@ -1690,6 +1690,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     try {
       // Primary attempt
       state.metadata.hadToolCalls = false;
+      // Per-turn: provider-managed (Claude Code / Codex CLI) tool starts, read by NoToolTurnGuard.
+      (state.metadata as any).providerToolCallsThisTurn = false;
       state.metadata.hadUserMessages = false;
 
       // Configure the ChatController mode based on request metadata.
@@ -2440,6 +2442,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
     const onToolEvent = (event: { toolUseId: string; toolName: string; input?: unknown; result?: unknown; error?: string; resultChars: number; isError?: boolean }): void => {
       providerToolStarted = true;
+      (state.metadata as any).providerToolCallsThisTurn = true;
       closeSegmentForToolWork();
       toolActivity.finished(event.toolUseId);
       new TurnOutputCounter(state.metadata as any).record();
@@ -2447,6 +2450,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
     const onToolStarted = (event?: { toolUseId: string; toolName: string; input?: unknown }): void => {
       providerToolStarted = true;
+      (state.metadata as any).providerToolCallsThisTurn = true;
       closeSegmentForToolWork();
       const safeToolName = SafeToolLabel.forNamedTool(event?.toolName);
       toolActivity.started(event?.toolUseId, safeToolName);
@@ -2482,6 +2486,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       TurnHopTiming.mark(state, 'steerHandling.start');
       const promptSteers = pendingSteers(state).filter(steer =>
         !DeferredStallInput.read(steer) && promptMeta.has(steer.metadata));
+      // The live CLI listener must not take these again: they are already in this prompt.
+      markSteersInPrompt(promptSteers, state);
       TurnHopTiming.mark(state, 'steerHandling.end');
       // No whole-reply timeout: agent turns (CLI tool loops) legitimately stream
       // for many minutes. Stalls are handled by the provider's own idle/abort logic.

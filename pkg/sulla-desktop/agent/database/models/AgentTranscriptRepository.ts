@@ -7,6 +7,7 @@ import type { PoolClient } from 'pg';
 import { postgresClient, type PostgresClient } from '../PostgresClient';
 import { AgentTranscriptPartitionRepository } from './AgentTranscriptPartitionRepository';
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
+import { AgentTurnFactsRepository } from './AgentTurnFactsRepository';
 
 export interface AgentTranscriptCursor {
   thread_id: string;
@@ -169,6 +170,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     private readonly database: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient,
     private readonly readBarrier: AgentTranscriptRepositoryReadBarrier | null = null,
     private readonly partitionProvisioner: Pick<AgentTranscriptPartitionRepository, 'ensureCoveringPartition'> = new AgentTranscriptPartitionRepository(),
+    private readonly turnFacts: AgentTurnFactsRepository | null = new AgentTurnFactsRepository(),
   ) {
     this.heartbeatLineage = new HeartbeatLineage(database);
   }
@@ -193,6 +195,32 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   private isMissingPartition(error: unknown): boolean {
     const failure = error as { code?: string; message?: string } | null;
     return failure?.code === '23514' && typeof failure.message === 'string' && failure.message.includes('no partition of relation');
+  }
+
+   * Stores the wake reason and empty flag of every turn these rows finish, in
+   * the same transaction (savepoint-guarded: a failure never drops transcript rows).
+   */
+  private async recordTurnFacts(
+    client: PoolClient,
+    messages: AgentTranscriptMessageInput[],
+    rows: Array<{ id: string }>,
+  ): Promise<void> {
+    if (!this.turnFacts || rows.length === 0 || !this.turnFacts.hasTerminalCandidate(messages)) return;
+    await this.turnFacts.recordInTransaction(client, rows.map(row => row.id), (error) => {
+      console.warn(`[AgentTranscriptRepository] Turn facts not recorded for this batch (${ error instanceof Error ? error.name : 'UnknownError' }); the backfill can fill them later`);
+    });
+  }
+
+  private async linkTurnFactsJob(client: PoolClient, threadId: string, jobTask: AgentTranscriptJobTask): Promise<void> {
+    if (!this.turnFacts) return;
+    await client.query('SAVEPOINT agent_turn_facts_link');
+    try {
+      await this.turnFacts.linkJobTask(client, threadId, jobTask);
+      await client.query('RELEASE SAVEPOINT agent_turn_facts_link');
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT agent_turn_facts_link');
+      await client.query('RELEASE SAVEPOINT agent_turn_facts_link');
+    }
   }
 
   private async lockTranscriptWriter(client: PoolClient): Promise<void> {
@@ -306,8 +334,10 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           SET job_id = $2, task_index = $3, agent_id = COALESCE(agent_id, $4)
           WHERE thread_id = $1 AND job_id IS NULL
         `, [input.threadId, input.jobTask.job_id, input.jobTask.task_index, input.jobTask.agent_id]);
+        await this.linkTurnFactsJob(client, input.threadId, input.jobTask);
       }
       const rows = await this.insertMessages(client, input.messages, lineageTags);
+      await this.recordTurnFacts(client, input.messages, rows);
       inserted = rows.length;
       insertedBytes = rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
 
@@ -363,8 +393,10 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           SET job_id = $2, task_index = $3, agent_id = COALESCE(agent_id, $4)
           WHERE thread_id = $1 AND job_id IS NULL
         `, [input.threadId, input.linkJobTask.job_id, input.linkJobTask.task_index, input.linkJobTask.agent_id]);
+        await this.linkTurnFactsJob(client, input.threadId, input.linkJobTask);
       }
       const rows = await this.insertMessages(client, input.messages, lineageTags);
+      await this.recordTurnFacts(client, input.messages, rows);
       inserted = rows.length;
       insertedBytes = rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       if (input.walletCallIds.length > 0 || input.skippedWallet > 0) {

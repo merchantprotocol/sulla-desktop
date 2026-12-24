@@ -40,6 +40,9 @@ async function fixture(saved: BaseThreadState | null = null) {
   const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
   // This fixture models a non-delegated saved thread; restoration must see no task without opening a real Postgres query.
   const findByTaskThread = vi.spyOn(agentJobProvider.jobs, 'findByTaskThread').mockResolvedValue(undefined);
+  // The dormant silent-turn settler reads and updates the job row; keep both off real Postgres.
+  vi.spyOn(agentJobProvider.service, 'getJob').mockResolvedValue(undefined as any);
+  vi.spyOn(agentJobProvider.service, 'updateJobTask').mockResolvedValue(undefined as any);
   const durable = await import('../../../nodes/ThreadStateStore');
   vi.spyOn(durable, 'loadThreadState').mockResolvedValue(saved);
   const save = vi.spyOn(durable, 'saveThreadState').mockResolvedValue(undefined);

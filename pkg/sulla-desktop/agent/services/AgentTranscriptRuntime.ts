@@ -5,6 +5,7 @@
 import path from 'node:path';
 
 import { AgentTranscriptRepository, type AgentTranscriptRepositoryReadBarrier } from '../database/models/AgentTranscriptRepository';
+import { AgentTurnFactsRepository } from '../database/models/AgentTurnFactsRepository';
 import { postgresClient } from '../database/PostgresClient';
 import { AgentTranscriptDirectWriter, type TranscriptAcceptOutcome, type TranscriptDatabaseAvailability } from './AgentTranscriptDirectWriter';
 import { AgentTranscriptDiskSpaceGuard, PostgresVolumeFreeSpaceProbe } from './AgentTranscriptDiskSpaceGuard';
@@ -16,6 +17,7 @@ import { AgentTranscriptRecordEncoder } from './AgentTranscriptRecordEncoder';
 import { AgentTranscriptRetentionService } from './AgentTranscriptRetentionService';
 import { AgentTranscriptSpool } from './AgentTranscriptSpool';
 import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
+import { AgentTurnFactsBackfillService } from './AgentTurnFactsBackfillService';
 import { AgentTranscriptWalletSeal, type SealedTranscriptEvent } from './AgentTranscriptWalletSeal';
 import { FileWalletCallIdStore } from './FileWalletCallIdStore';
 import { FileLegacyTranscriptImportMarkerStore, LegacyTranscriptImporter, type LegacyTranscriptImportCounts } from './LegacyTranscriptImporter';
@@ -85,6 +87,12 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   private retentionRunning = false;
   private removeAvailabilityListener: (() => void) | null = null;
   private importRunning = false;
+  private readonly turnFactsBackfill: AgentTurnFactsBackfillService;
+  private turnFactsBackfillDone = false;
+  private turnFactsBackfillRetries = 0;
+  private turnFactsBackfillTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly turnFactsBackfillRetryMs = 60_000;
+  private static readonly turnFactsBackfillMaxRetries = 10;
 
   constructor(
     logsDir: string,
@@ -97,7 +105,9 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       flushThread: threadId => writer?.flushThreadForRead(threadId) ?? Promise.resolve(true),
       flushAll: () => writer?.flushAllForRead() ?? Promise.resolve(true),
     };
-    const repository = new AgentTranscriptRepository(postgresClient, readBarrier);
+    const turnFacts = new AgentTurnFactsRepository();
+    const repository = new AgentTranscriptRepository(postgresClient, readBarrier, undefined, turnFacts);
+    this.turnFactsBackfill = new AgentTurnFactsBackfillService(postgresClient, turnFacts, logger, clock);
     const storagePolicy = AgentTranscriptStoragePolicy.fromEnvironment();
     const diskSpaceGuard = new AgentTranscriptDiskSpaceGuard(new PostgresVolumeFreeSpaceProbe(), storagePolicy, logger, clock);
     this.diskSpaceGuard = diskSpaceGuard;
@@ -164,6 +174,7 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     // its first step creates the partitions ahead that every transcript insert needs.
     this.removeAvailabilityListener = this.availability.onAvailable(() => {
       this.importLegacyOnce();
+      this.backfillTurnFactsOnce();
       void this.runRetentionSweep();
     });
     if (!this.retentionTimer) {
@@ -210,6 +221,8 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     this.removeAvailabilityListener = null;
     if (this.retentionTimer) clearInterval(this.retentionTimer);
     this.retentionTimer = null;
+    if (this.turnFactsBackfillTimer) clearTimeout(this.turnFactsBackfillTimer);
+    this.turnFactsBackfillTimer = null;
     this.writer.dispose();
   }
 
@@ -224,6 +237,24 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     } finally {
       this.retentionRunning = false;
     }
+  }
+
+  /** Fills agent_turn_facts for rows stored before turn facts were recorded live; resumes after a restart. */
+  private backfillTurnFactsOnce(): void {
+    if (this.turnFactsBackfillDone || this.turnFactsBackfillTimer) return;
+    this.turnFactsBackfill.run()
+      .then((result) => { if (result.completed) this.turnFactsBackfillDone = true })
+      .catch((error) => {
+        // The first availability signal can precede the migrations that create agent_turn_facts.
+        this.logger.warn(`[AgentTranscriptRuntime] Turn facts backfill paused (${ this.errorName(error) }); it resumes from its saved cursor`);
+        if (this.turnFactsBackfillRetries >= AgentTranscriptRuntime.turnFactsBackfillMaxRetries) return;
+        this.turnFactsBackfillRetries += 1;
+        this.turnFactsBackfillTimer = setTimeout(() => {
+          this.turnFactsBackfillTimer = null;
+          this.backfillTurnFactsOnce();
+        }, AgentTranscriptRuntime.turnFactsBackfillRetryMs);
+        this.turnFactsBackfillTimer.unref?.();
+      });
   }
 
   private importLegacyOnce(): void {
