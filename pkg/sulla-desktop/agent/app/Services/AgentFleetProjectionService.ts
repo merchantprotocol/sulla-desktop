@@ -27,6 +27,12 @@ export interface AgentFleetRequest {
   callerThreadId?: string;
   limit?: number;
   includeFinished?: boolean;
+  /**
+   * Presentation reads (per-turn sub-agent directory, check_agent_jobs list) may reuse a lineage
+   * snapshot up to PRESENTATION_MAX_STALE_MS old even after unrelated job writes. Lifecycle and
+   * by-id reads omit it and keep the strict write-version check.
+   */
+  presentation?: boolean;
 }
 
 type FleetObject = Record<string, unknown>;
@@ -44,6 +50,9 @@ interface FleetReadContext {
 
 /** Authoritative, lineage-enriched fleet read model consumed by agent supervision tools. */
 export class AgentFleetProjectionService {
+  /** Status changes reach presentation readers within this bound; every job write would otherwise miss the cache. */
+  static readonly PRESENTATION_MAX_STALE_MS = 5_000;
+
   constructor(
     private readonly states: AgentStateService,
     private readonly telemetry: AgentFleetTelemetryReader,
@@ -56,7 +65,10 @@ export class AgentFleetProjectionService {
 
   async list(request: AgentFleetRequest): Promise<FleetJobView[]> {
     const all = request.scope === 'mine'
-      ? await this.states.descendants(this.requiredCaller(request.callerThreadId), { includeReports: true })
+      ? await this.states.descendants(this.requiredCaller(request.callerThreadId), {
+        includeReports: true,
+        ...(request.presentation ? { maxStaleMs: AgentFleetProjectionService.PRESENTATION_MAX_STALE_MS } : {}),
+      })
       // The user-facing all-jobs list is a compact projection. `jobs()` hydrates the entire
       // durable table (including inline result JSON) and is reserved for reconciliation.
       : await this.states.list(request.limit ?? 25, request.includeFinished ?? true, true);

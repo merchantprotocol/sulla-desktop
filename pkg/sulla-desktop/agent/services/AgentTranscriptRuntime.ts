@@ -4,7 +4,8 @@
 
 import path from 'node:path';
 
-import { AgentTranscriptRepository } from '../database/models/AgentTranscriptRepository';
+import { AgentTranscriptRepository, type AgentTranscriptRepositoryReadBarrier } from '../database/models/AgentTranscriptRepository';
+import { AgentTurnFactsRepository } from '../database/models/AgentTurnFactsRepository';
 import { postgresClient } from '../database/PostgresClient';
 import { AgentTranscriptDirectWriter, type TranscriptAcceptOutcome, type TranscriptDatabaseAvailability } from './AgentTranscriptDirectWriter';
 import { AgentTranscriptDiskSpaceGuard, PostgresVolumeFreeSpaceProbe } from './AgentTranscriptDiskSpaceGuard';
@@ -16,6 +17,7 @@ import { AgentTranscriptRecordEncoder } from './AgentTranscriptRecordEncoder';
 import { AgentTranscriptRetentionService } from './AgentTranscriptRetentionService';
 import { AgentTranscriptSpool } from './AgentTranscriptSpool';
 import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
+import { AgentTurnFactsBackfillService } from './AgentTurnFactsBackfillService';
 import { AgentTranscriptWalletSeal, type SealedTranscriptEvent } from './AgentTranscriptWalletSeal';
 import { FileWalletCallIdStore } from './FileWalletCallIdStore';
 import { FileLegacyTranscriptImportMarkerStore, LegacyTranscriptImporter, type LegacyTranscriptImportCounts } from './LegacyTranscriptImporter';
@@ -35,6 +37,12 @@ export interface AgentTranscriptRuntimePort extends TranscriptEventSeal {
   accept(threadId: string, sealed: SealedTranscriptEvent, tags?: readonly string[]): TranscriptAcceptOutcome;
   /** Waits (bounded) until the thread's rows are saved and its spool is gone. */
   flushThread(threadId: string, timeoutMs?: number): Promise<boolean>;
+  /** Waits (bounded) until every active thread's transcript is saved and its spool is gone. */
+  flushAll(timeoutMs?: number): Promise<boolean>;
+  /** Best-effort read barrier: flushes only the thread's currently buffered batch. */
+  flushThreadForRead?(threadId: string): Promise<boolean>;
+  /** Best-effort read barrier: flushes only currently buffered batches, not replaying lanes. */
+  flushAllForRead?(): Promise<boolean>;
   /** The thread's next model request is stored with a full prompt snapshot. */
   forgetPromptState(threadId: string): void;
   /** One-time import of transcripts written by older installs. */
@@ -79,6 +87,12 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   private retentionRunning = false;
   private removeAvailabilityListener: (() => void) | null = null;
   private importRunning = false;
+  private readonly turnFactsBackfill: AgentTurnFactsBackfillService;
+  private turnFactsBackfillDone = false;
+  private turnFactsBackfillRetries = 0;
+  private turnFactsBackfillTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly turnFactsBackfillRetryMs = 60_000;
+  private static readonly turnFactsBackfillMaxRetries = 10;
 
   constructor(
     logsDir: string,
@@ -86,7 +100,14 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     private readonly availability: TranscriptDatabaseAvailability = postgresClient,
     clock: { now(): Date } = { now: () => new Date() },
   ) {
-    const repository = new AgentTranscriptRepository(postgresClient);
+    let writer: AgentTranscriptDirectWriter | null = null;
+    const readBarrier: AgentTranscriptRepositoryReadBarrier = {
+      flushThread: threadId => writer?.flushThreadForRead(threadId) ?? Promise.resolve(true),
+      flushAll: () => writer?.flushAllForRead() ?? Promise.resolve(true),
+    };
+    const turnFacts = new AgentTurnFactsRepository();
+    const repository = new AgentTranscriptRepository(postgresClient, readBarrier, turnFacts);
+    this.turnFactsBackfill = new AgentTurnFactsBackfillService(postgresClient, turnFacts, logger, clock);
     const storagePolicy = AgentTranscriptStoragePolicy.fromEnvironment();
     const diskSpaceGuard = new AgentTranscriptDiskSpaceGuard(new PostgresVolumeFreeSpaceProbe(), storagePolicy, logger, clock);
     this.diskSpaceGuard = diskSpaceGuard;
@@ -99,7 +120,7 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     );
     this.walletCallIds.load();
     this.walletSeal = new AgentTranscriptWalletSeal(new WalletProvenanceFilter(this.walletCallIds));
-    this.writer = new AgentTranscriptDirectWriter(
+    writer = new AgentTranscriptDirectWriter(
       new AgentTranscriptRecordEncoder(
         this.walletSeal,
         new PromptSnapshotDeduplicator(),
@@ -113,6 +134,7 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       diskSpaceGuard,
       logger,
     );
+    this.writer = writer;
     const ingestor = new AgentTranscriptIngestor(
       repository,
       new AgentTranscriptFileReader(),
@@ -148,7 +170,10 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       () => undefined,
       error => this.logger.warn(`[AgentTranscriptRuntime] Could not record the legacy import cutover (${ this.errorName(error) })`),
     );
-    this.removeAvailabilityListener = this.availability.onAvailable(() => this.importLegacyOnce());
+    this.removeAvailabilityListener = this.availability.onAvailable(() => {
+      this.importLegacyOnce();
+      this.backfillTurnFactsOnce();
+    });
     if (!this.retentionTimer) {
       this.retentionTimer = setInterval(() => { void this.runRetentionSweep() }, this.retentionIntervalMs);
       this.retentionTimer.unref?.();
@@ -164,7 +189,19 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   }
 
   flushThread(threadId: string, timeoutMs = 2000): Promise<boolean> {
-    return this.writer.flushThread(threadId, timeoutMs);
+    return this.writer.flushThreadDurably(threadId, timeoutMs);
+  }
+
+  flushAll(timeoutMs = 2000): Promise<boolean> {
+    return this.writer.flushAllDurably(timeoutMs);
+  }
+
+  flushThreadForRead(threadId: string): Promise<boolean> {
+    return this.writer.flushThreadForRead(threadId);
+  }
+
+  flushAllForRead(): Promise<boolean> {
+    return this.writer.flushAllForRead();
   }
 
   forgetPromptState(threadId: string): void {
@@ -180,6 +217,8 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     this.removeAvailabilityListener = null;
     if (this.retentionTimer) clearInterval(this.retentionTimer);
     this.retentionTimer = null;
+    if (this.turnFactsBackfillTimer) clearTimeout(this.turnFactsBackfillTimer);
+    this.turnFactsBackfillTimer = null;
     this.writer.dispose();
   }
 
@@ -194,6 +233,24 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     } finally {
       this.retentionRunning = false;
     }
+  }
+
+  /** Fills agent_turn_facts for rows stored before turn facts were recorded live; resumes after a restart. */
+  private backfillTurnFactsOnce(): void {
+    if (this.turnFactsBackfillDone || this.turnFactsBackfillTimer) return;
+    this.turnFactsBackfill.run()
+      .then((result) => { if (result.completed) this.turnFactsBackfillDone = true })
+      .catch((error) => {
+        // The first availability signal can precede the migrations that create agent_turn_facts.
+        this.logger.warn(`[AgentTranscriptRuntime] Turn facts backfill paused (${ this.errorName(error) }); it resumes from its saved cursor`);
+        if (this.turnFactsBackfillRetries >= AgentTranscriptRuntime.turnFactsBackfillMaxRetries) return;
+        this.turnFactsBackfillRetries += 1;
+        this.turnFactsBackfillTimer = setTimeout(() => {
+          this.turnFactsBackfillTimer = null;
+          this.backfillTurnFactsOnce();
+        }, AgentTranscriptRuntime.turnFactsBackfillRetryMs);
+        this.turnFactsBackfillTimer.unref?.();
+      });
   }
 
   private importLegacyOnce(): void {

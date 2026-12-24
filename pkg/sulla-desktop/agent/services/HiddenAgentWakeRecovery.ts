@@ -40,7 +40,7 @@ export class HiddenAgentRunInterrupter {
     if (metadata?.delegatedJobId !== jobId || metadata?.delegatedTaskIndex !== taskIndex || metadata.runtimeRunnerActive !== true ||
       owner?.jobId !== jobId || owner?.taskIndex !== taskIndex || owner?.threadId !== threadId || (owner.generation ?? 1) !== generation) return false;
     metadata.runtimeInterrupted = true;
-    metadata.options?.abort?.abort();
+    metadata.options?.abort?.abort('suspend-interrupt');
     return true;
   }
 }

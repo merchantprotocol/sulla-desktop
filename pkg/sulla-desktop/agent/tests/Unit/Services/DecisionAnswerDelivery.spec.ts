@@ -51,6 +51,9 @@ async function answerTurnFixture(parked = false) {
   vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(parked ? { job: { jobId: 'parked-job' }, task: { status: 'parked' }, taskIndex: 0 } as any : null);
   vi.spyOn(parkedAgentRehydrator, 'apply').mockImplementation(() => true);
   vi.spyOn(agentJobLifecycle, 'beginWakeTurn').mockResolvedValue(undefined);
+  // The dormant silent-turn settler reads the parked task from the job store; no real store in this unit test.
+  const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
+  vi.spyOn(agentJobProvider.service, 'getJob').mockResolvedValue(undefined as any);
   vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ run_location: 'vm' } as any);
   vi.spyOn(store, 'saveThreadState').mockResolvedValue(undefined);
   vi.spyOn(decisionService, 'find').mockResolvedValue(undefined);

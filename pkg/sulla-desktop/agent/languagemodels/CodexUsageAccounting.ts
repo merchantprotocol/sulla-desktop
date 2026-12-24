@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { CodexCumulativeDelta } from '../app/Services/ProviderUsage/CodexCumulativeDelta';
+
 export interface CodexUsage {
   input_tokens: number;
   output_tokens: number;
@@ -16,7 +18,10 @@ interface CodexUsageCheckpointStore {
 
 /** Converts Codex thread totals into additive usage before any accounting sink sees them. */
 export class CodexUsageAccounting {
-  constructor(private readonly checkpoints: CodexUsageCheckpointStore) {}
+  constructor(
+    private readonly checkpoints: CodexUsageCheckpointStore,
+    private readonly deltas: CodexCumulativeDelta = new CodexCumulativeDelta(),
+  ) {}
 
   snapshot(value: unknown): CodexUsage | undefined {
     const raw = this.object(value);
@@ -49,15 +54,21 @@ export class CodexUsageAccounting {
           // Take a checkpoint and omit that sample rather than charge history.
           if (!resumed && stored === undefined) delta = normalized;
         } else {
-          const input = normalized.input_tokens - previous.input_tokens;
-          const output = normalized.output_tokens - previous.output_tokens;
-          // Replays and out-of-order snapshots never roll a checkpoint back.
-          if (input < 0 || output < 0 || input + output === 0) return undefined;
+          const step = this.deltas.delta(this.counters(previous), this.counters(normalized));
+          // A zero delta is a replay of the same snapshot: keep the checkpoint.
+          // A counter that went backwards is a reset (session resumed after a
+          // restart): the current total is this turn's usage (shared rule).
+          if (this.deltas.isEmpty(step)) return undefined;
           delta = {
-            input_tokens: input,
-            output_tokens: output,
-            cached_input_tokens: this.subsetDelta(normalized.cached_input_tokens, previous.cached_input_tokens, input),
-            reasoning_output_tokens: this.subsetDelta(normalized.reasoning_output_tokens, previous.reasoning_output_tokens, output),
+            input_tokens: step.input,
+            output_tokens: step.output,
+            cached_input_tokens: normalized.cached_input_tokens === undefined
+              || (!step.reset && previous.cached_input_tokens === undefined)
+              ? undefined
+              : step.cached,
+            reasoning_output_tokens: step.reset
+              ? normalized.reasoning_output_tokens
+              : this.subsetDelta(normalized.reasoning_output_tokens, previous.reasoning_output_tokens, step.output),
           };
         }
         return JSON.stringify(normalized);
@@ -82,6 +93,10 @@ export class CodexUsageAccounting {
         ? undefined
         : a.reasoning_output_tokens + b.reasoning_output_tokens,
     };
+  }
+
+  private counters(usage: CodexUsage) {
+    return { input: usage.input_tokens, cached: usage.cached_input_tokens ?? 0, cacheWrite: 0, output: usage.output_tokens };
   }
 
   private parseStored(stored: string | undefined): CodexUsage | undefined {

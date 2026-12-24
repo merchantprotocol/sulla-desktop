@@ -979,6 +979,7 @@ export interface IpcMainInvokeEvents {
   'workflow-run-detail':    (executionId: string) => import('@pkg/main/workflowRunSummaries').WorkflowRunDetail | null;
 
   'usage:summary': (options?: { hours?: number; profileId?: string }) => import('@pkg/agent/usage/providerUsage').UsageSummary;
+  'usage:insights': (options?: { hours?: number; profileId?: string }) => import('@pkg/agent/usage/providerUsage').TokenInsights;
   'usage:agent-thread-summary': (threadId: string) => import('@pkg/shared/agentThreadTokenUsage').AgentThreadTokenUsageSummary;
 
   // Approval gate — renderer resolves a pending user-approval request
