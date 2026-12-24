@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { AgentTranscriptStorageSessionPort, TranscriptPartition } from '../database/models/AgentTranscriptPartitionRepository';
-import type { AgentTranscriptPartitionPlanner, PartitionDropRule } from './AgentTranscriptPartitionPlanner';
+import { AgentTranscriptPartitionPlanner, type PartitionDropRule } from './AgentTranscriptPartitionPlanner';
 
 export interface TranscriptRetentionRunInput {
   capBytes:      number | null;
@@ -17,6 +17,12 @@ export interface TranscriptRetentionRunInput {
   elapsedNow:    () => number;
   deadline:      number;
   yieldBetween:  () => Promise<void>;
+}
+
+/** Where a run reports failures that must never stay quiet (inserts depend on them). */
+export interface TranscriptRetentionRunLogger {
+  warn(message: string, ...args: unknown[]): void;
+  error?(message: string, ...args: unknown[]): void;
 }
 
 export interface TranscriptRetentionRunOutcome {
@@ -33,11 +39,14 @@ export interface TranscriptRetentionRunOutcome {
   budgetYielded:     boolean;
   /** Set when a step stopped early (lock wait, timeout, rows still locked); the next run retries. */
   deferredReason:    string | null;
+  /** Set when partitions ahead could not be created; inserts fail once the lookahead runs out. */
+  partitionsAheadError: string | null;
 }
 
 /**
  * One retention pass on a session that already holds the run lock:
- * finish interrupted detaches, keep partitions created ahead, drain the
+ * keep partitions created ahead (first, isolated from every later step),
+ * finish interrupted detaches, drain the
  * pre-partitioning table, drop whole old partitions for the age and cap
  * rules, then trim rows past the age horizon by event time. Every step is
  * bounded by the run deadline and is safe to repeat after a crash.
@@ -61,20 +70,24 @@ export class AgentTranscriptRetentionRun {
     legacyDropped:     false,
     budgetYielded:     false,
     deferredReason:    null,
+    partitionsAheadError: null,
   };
 
   constructor(
     private readonly session: AgentTranscriptStorageSessionPort,
     private readonly planner: AgentTranscriptPartitionPlanner,
     private readonly input: TranscriptRetentionRunInput,
+    private readonly logger: TranscriptRetentionRunLogger = console,
   ) {}
 
   async execute(): Promise<TranscriptRetentionRunOutcome> {
+    // First and on its own: there is no DEFAULT partition, so once the
+    // lookahead runs out every insert fails. No detach/drop problem may skip it.
+    await this.ensurePartitionsAheadGuarded();
     this.outcome.bytesBefore = await this.measureTotal();
     try {
       this.outcome.returnedBytes += await this.session.finalizePendingDetaches();
       this.outcome.returnedBytes += await this.session.dropOrphanPartitions();
-      await this.ensurePartitionsAhead();
       await this.drainLegacy();
       await this.dropWholePartitions();
       await this.trimRowsPastHorizon();
@@ -93,6 +106,18 @@ export class AgentTranscriptRetentionRun {
     return this.outcome.rules.length > 0 ? [...new Set(this.outcome.rules)].join('+') : 'none';
   }
 
+  private async ensurePartitionsAheadGuarded(): Promise<void> {
+    try {
+      await this.ensurePartitionsAhead();
+    } catch (error) {
+      const code = (error as { code?: string } | null)?.code ?? (error instanceof Error ? error.name : 'unknown');
+      this.outcome.partitionsAheadError = code;
+      this.outcome.deferredReason ??= `partitions_ahead_${ code }`;
+      const report = this.logger.error ?? this.logger.warn;
+      report.call(this.logger, `[AgentTranscriptStorage] Could not create transcript partitions ahead (${ code }); transcript inserts fail once the ${ AgentTranscriptPartitionPlanner.LOOKAHEAD_HOURS } h lookahead runs out. Retrying next run; writers create a covering partition on demand.`);
+    }
+  }
+
   private async ensurePartitionsAhead(): Promise<void> {
     const partitions = await this.session.listPartitions();
     const width = this.planner.widthHours(this.input.capBytes, this.input.maxAgeDays);
@@ -102,23 +127,27 @@ export class AgentTranscriptRetentionRun {
   }
 
   /**
-   * Copies only the newest legacy rows that fit the copy budget (90% of the
-   * cap, less when the disk is low; see legacyCopyBudgetBytes), then drops the legacy table so its files return to the disk at once.
+   * Copies rows of live jobs first (kept until 2x the cap, T2), then only the
+   * newest legacy rows that fit the copy budget (90% of the cap, less when the
+   * disk is low; see legacyCopyBudgetBytes), then drops the legacy table so
+   * its files return to the disk at once.
    */
   private async drainLegacy(): Promise<void> {
     const state = await this.session.readLegacyDrain();
     if (!state.legacyExists) return;
+    const first = (await this.session.listPartitions())[0];
+    if (!first) return;
+    let partitionedBytes = await this.partitionedBytes();
+    const live = await this.copyLiveJobRows(first.lowerAt, partitionedBytes);
+    if (live === null) return;
+    partitionedBytes = live;
+
     const target = this.planner.legacyCopyBudgetBytes(this.input.capBytes, this.input.pressure);
     let finished = target === 0;
     let batches = 0;
-    let partitionedBytes = await this.partitionedBytes();
-
     while (!finished) {
       if (this.outOfTime()) return;
       if (target !== null && partitionedBytes >= target) break;
-      const partitions = await this.session.listPartitions();
-      const first = partitions[0];
-      if (!first) return;
       const batch = await this.session.copyLegacyBatch({
         horizonDays:    this.input.horizonDays,
         limit:          AgentTranscriptRetentionRun.LEGACY_BATCH_ROWS,
@@ -135,6 +164,32 @@ export class AgentTranscriptRetentionRun {
     this.outcome.returnedBytes += await this.session.dropLegacy();
     this.outcome.legacyDropped = true;
     this.outcome.rules.push('legacy');
+  }
+
+  /**
+   * Copies legacy rows of queued/running/parked jobs, up to the live-job
+   * ceiling (2x the cap). Returns the partitioned size afterwards, or null
+   * when the run ran out of time (the legacy table must not be dropped yet).
+   */
+  private async copyLiveJobRows(minRetentionAt: Date, startBytes: number): Promise<number | null> {
+    const ceiling = this.planner.liveJobCopyCeilingBytes(this.input.capBytes, this.input.pressure);
+    if (ceiling === 0) return startBytes;
+    const jobIds = await this.session.listLiveJobIds();
+    let partitionedBytes = startBytes;
+    let afterId: string | null = null;
+    while (jobIds.length > 0) {
+      if (this.outOfTime()) return null;
+      if (ceiling !== null && partitionedBytes >= ceiling) break;
+      const batch = await this.session.copyLegacyLiveJobBatch({
+        jobIds, afterId, limit: AgentTranscriptRetentionRun.LEGACY_BATCH_ROWS, minRetentionAt,
+      });
+      this.outcome.legacyRowsCopied += batch.copiedRows;
+      partitionedBytes += batch.copiedBytes;
+      afterId = batch.lastId;
+      if (batch.scannedRows === 0) break;
+      await this.input.yieldBetween();
+    }
+    return partitionedBytes;
   }
 
   private async dropWholePartitions(): Promise<void> {

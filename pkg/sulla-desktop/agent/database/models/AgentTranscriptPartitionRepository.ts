@@ -175,10 +175,11 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
     });
   }
 
-  /** Writer fallback: makes sure a row stamped `at` has a partition. True when one was created. */
-  async ensureCoveringPartition(at: Date): Promise<boolean> {
+  /** Writer fallback: makes sure a row stamped now() (the database clock, as retention_at defaults) has a partition. True when one was created. */
+  async ensureCoveringPartition(): Promise<boolean> {
     return this.inCreateTransaction(async() => {
-      const range = this.planner.coveringRange(await this.listPartitions(), at);
+      const { rows: [clock] } = await this.client.query<{ now: Date }>('SELECT now() AS now');
+      const range = this.planner.coveringRange(await this.listPartitions(), new Date(clock.now));
       if (range) await this.attachNewPartition(range.lowerAt, range.upperAt);
       return range !== null;
     });
@@ -488,18 +489,18 @@ export class AgentTranscriptPartitionRepository {
 
   /**
    * Writer fallback for "no partition of relation found for row" (23514):
-   * creates the partition covering `at` on its own short session (1 s lock
-   * wait), so the writer can retry once. False when the table is not
-   * partitioned or a partition already covers `at`.
+   * creates the partition covering the database's now() on its own short
+   * session (1 s lock wait), so the writer can retry once. False when the
+   * table is not partitioned or a partition already covers now().
    */
-  async ensureCoveringPartition(at: Date): Promise<boolean> {
+  async ensureCoveringPartition(): Promise<boolean> {
     const client = await this.database.getClient();
     const session = new AgentTranscriptStorageSession(client, this.planner);
     let broken = false;
     try {
       await session.configure();
       try {
-        return await session.isPartitioned() && await session.ensureCoveringPartition(at);
+        return await session.isPartitioned() && await session.ensureCoveringPartition();
       } finally {
         await client.query('RESET ALL');
       }
