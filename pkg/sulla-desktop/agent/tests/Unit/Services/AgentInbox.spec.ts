@@ -434,4 +434,40 @@ describe('AgentInbox',()=>{
     expect(await wakeInbox.wakePending(target)).toBe(2);
     expect(steered).toEqual([['org-4','org-5']]);
   });
+
+  describe('read-only peer context folded into a live message',()=>{
+    const contextEntry=(id:string):AgentInboxEntry=>{const base=entry(id);return {...base,envelope:{...base.envelope,ids:{...base.envelope.ids,readOnlyContext:true}}};};
+    const rowState=(repository:MemoryInboxRepository,id:string)=>{const row=repository.rows.get(id)!;return {delivered:row.delivered,claimed:row.owner!==undefined};};
+    // Story: A hop-limited peer note is never lost: it is marked read only when the message it rides with is really delivered
+    // Asked: 2026-12-23 · Source: silent-wake-loop epic review fix R5
+    // Catches: context rows acked at fold time (lost when the delivery then defers or fails) or never acked (re-sent forever)
+    it('acknowledges the context row together with the live message after a successful delivery',async()=>{
+      const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();
+      await repository.enqueue(contextEntry('ctx'));await repository.enqueue(entry('live'));
+      expect(await new AgentInbox(repository,delivery).flush(entry('live').target)).toBeGreaterThan(0);
+      expect(rowState(repository,'live').delivered).toBe(true);expect(rowState(repository,'ctx').delivered).toBe(true);
+    });
+    it.each(['deferred','failed'] as const)('releases the context row unread when the live delivery is %s',async receipt=>{
+      const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();delivery.receipt=receipt;
+      await repository.enqueue(contextEntry('ctx'));await repository.enqueue(entry('live'));
+      await new AgentInbox(repository,delivery).flush(entry('live').target);
+      expect(rowState(repository,'ctx')).toEqual({delivered:false,claimed:false});expect(rowState(repository,'live').delivered).toBe(false);
+    });
+    it('releases the context row unread when the delivery throws, then delivers both on the next flush',async()=>{
+      const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();let boom=true;
+      delivery.onWake=()=>{if(boom)throw new Error('wake exploded');};
+      await repository.enqueue(contextEntry('ctx'));await repository.enqueue(entry('live'));
+      const inbox=new AgentInbox(repository,delivery);
+      await inbox.flush(entry('live').target).catch(()=>undefined);
+      expect(rowState(repository,'ctx')).toEqual({delivered:false,claimed:false});expect(rowState(repository,'live').delivered).toBe(false);
+      boom=false;await inbox.flush(entry('live').target);
+      expect(rowState(repository,'ctx').delivered).toBe(true);expect(rowState(repository,'live').delivered).toBe(true);
+    });
+    it('never wakes the receiver for a context row alone and leaves it unread',async()=>{
+      const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();
+      await repository.enqueue(contextEntry('ctx'));
+      await new AgentInbox(repository,delivery).flush(entry('ctx').target);
+      expect(delivery.batches).toEqual([]);expect(rowState(repository,'ctx')).toEqual({delivered:false,claimed:false});
+    });
+  });
 });

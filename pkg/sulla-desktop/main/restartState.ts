@@ -21,6 +21,10 @@ export class RestartState {
     return this.#kind;
   }
 
+  shouldHoldForFirstRun(holdQuitForFirstRun: () => boolean): boolean {
+    return !this.#kind && holdQuitForFirstRun();
+  }
+
   beginCompletion(): boolean {
     if (!this.#kind || this.#completionStarted) return false;
     this.#completionStarted = true;

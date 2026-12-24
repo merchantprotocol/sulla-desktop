@@ -34,9 +34,15 @@ vi.mock('../../../languagemodels/codexExecutionAuth', () => ({
     kind: 'container-broker-lease', environment: {}, codexConfigOverrides: [], podId: VM_LEASE_POD, dispose: () => {},
   })),
 }));
-vi.mock('../../../languagemodels/providerSessionStore', () => ({ providerSessionStore: { get: vi.fn(), set: vi.fn() } }));
+vi.mock('../../../languagemodels/providerSessionStore', () => ({ providerSessionStore: { get: vi.fn(), set: vi.fn(), updateDurable: vi.fn(async() => {}) } }));
 vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => ({ prompt, acknowledge: async() => undefined }) }));
 vi.mock('../../../utils/steerChannel', () => ({ onSteer: () => () => {}, markSteerPending: vi.fn() }));
+// CLI start admission (#3854) is covered by WakeAdmission specs; these turns run on an awake host.
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
+  readiness: () => ({ ready: true }),
+  onHumanWakeEvidence: () => undefined,
+  admitStart: (_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
+}) }));
 vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
 
 beforeEach(() => { runtimePod.id = 'codex-watchdog-test-pod'; vi.useFakeTimers(); vi.setSystemTime(new Date('2026-11-16T12:00:00Z')) });
@@ -98,6 +104,7 @@ async function launch(runtime: 'container' | 'guest' = 'container', evidenceWrit
     .then((value: unknown) => { outcome = value }, (error: Error) => { outcome = error });
   await vi.advanceTimersByTimeAsync(0);
   proc.emit('spawn');
+  await vi.advanceTimersByTimeAsync(0);
   return { proc, finished, outcome: () => outcome, activities, tokens, liveness, abortController, evidence: evidenceWriter.records, transcriptLogger };
 }
 

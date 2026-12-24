@@ -148,7 +148,8 @@ Heartbeat scheduler triggers
   2. Load available skills (from SkillsRegistry, cached after first load)
   3. Load active agents context (from ActiveAgentsRegistry, refreshed each cycle)
   4. Build autonomous prompt:
-     - heartbeatPrompt directive
+     - Selected agent's configured prompt and the non-removable Heartbeat Base Rules
+     - The fixed base remains in the composition despite agent exclusions, DB rows, or install-local prompt files
      - Time context, cycle count
      - Projects list, skills list, agents list
      - Prior cycle summary + current focus (continuity)

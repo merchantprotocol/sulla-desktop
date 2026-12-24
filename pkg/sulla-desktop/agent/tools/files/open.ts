@@ -15,7 +15,7 @@ import { recentFileOpenRegistry } from './RecentFileOpenRegistry';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
 
 import type { RecentFileOpenCoordinator } from './RecentFileOpenRegistry';
-import type { ChatPaneShowPort } from '@pkg/main/chatPane/ChatPaneContracts';
+import type { ChatPaneShowPort, ChatPaneShowResult } from '@pkg/main/chatPane/ChatPaneContracts';
 
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
@@ -31,8 +31,14 @@ type OpenCallInput = Record<string, any> & { [OPEN_CALL_SIGNAL]?:AbortSignal };
 const SULLA_FILES_ROOT = '/mnt/sulla-files/';
 const INLINE_FOLDER_ERROR = 'Inline cards are for files; that path is a folder. Open it with placement "tab" or use files/list.';
 const PANE_FOLDER_ERROR = 'The chat pane shows files; that path is a folder. Open it with placement "tab" or use files/list.';
+const HTML_PANE_MIRROR_TIMEOUT_MS = 1_500;
+const HTML_PANE_MIRROR_BUDGET_RESERVE_MS = 250;
 // The shared pane router, decorated so each successful show leaves a "Showing in pane" chip.
 const loadSharedChatPaneRouter = async():Promise<ChatPaneShowPort> => (await import('@pkg/main/chatPaneChips/ChatPaneChipsFactory')).ChatPaneChipsFactory.sharedShowPort();
+// The direct pane router for best-effort HTML mirrors (avoids emitting a duplicate "Showing in pane" chip).
+const loadDirectChatPaneRouter = async():Promise<ChatPaneShowPort> => (await import('@pkg/main/chatPane/ChatPaneRouterFactory')).ChatPaneRouterFactory.shared();
+
+type HtmlPaneMirrorStatus = ChatPaneShowResult['status'] | 'timeout' | 'error';
 
 class FilesOpenPathNormalizer {
   normalize(value:string):string {
@@ -64,6 +70,7 @@ export class FilesOpenWorker extends FilesTool {
     private readonly openBudgetFactory:() => FilesOpenCallBudget = () => new FilesOpenCallBudget(),
     private readonly openDestinationRouter = new FilesOpenDestinationRouter(),
     private readonly paneRouter:() => Promise<ChatPaneShowPort> = loadSharedChatPaneRouter,
+    private readonly mirrorPaneRouter?:() => Promise<ChatPaneShowPort>,
   ) {
     super();
   }
@@ -149,14 +156,16 @@ export class FilesOpenWorker extends FilesTool {
       isChatMuted:          !!metadata?._muteWsChat,
       isSubconsciousSilent: !!metadata?.subconsciousSilent,
     };
-    let decision = this.routePolicy.route(input.placement, context);
+    const isHtmlFile = fileKind === 'file' && this.openDestinationRouter.isHtmlPath(resolvedPath);
+    let decision = this.routePolicy.route(input.placement, context, { isHtmlFile });
     if (fileKind === 'folder' && input.placement !== 'tab' && decision.kind === 'inline') {
       decision = this.routePolicy.route('tab', context);
     }
-    console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' ? 'yes' : 'no' } decision=${ decision.kind } reason=${ decision.kind === 'inline' ? 'visible-desktop-chat' : decision.kind === 'pane' ? 'requested-pane' : decision.reason }`);
+    const mirrorToPane = Boolean(decision.kind === 'inline' && decision.mirrorToPane);
+    console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' ? 'yes' : 'no' } decision=${ decision.kind } mirrorToPane=${ mirrorToPane } reason=${ decision.kind === 'inline' ? 'visible-desktop-chat' : decision.kind === 'pane' ? 'requested-pane' : decision.reason }`);
     if (decision.kind === 'reject') throw new Error(decision.message);
     const threadId = typeof metadata?.threadId === 'string' ? metadata.threadId.trim() : '';
-    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit']) : '';
+    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, mirrorToPane, input.mode ?? 'edit']) : '';
     return budget.run('waiting for the file open result', () => this.recentOpenRegistry.openOnce(key, () => this.present(input, fileId, collectionId, resolvedPath, fileKind, decision, budget)));
   }
 
@@ -170,7 +179,22 @@ export class FilesOpenWorker extends FilesTool {
       });
       await budget.run('delivering the inline file card', () => this.emitInlineFileReference(record));
       const name = resolvedPath.slice(resolvedPath.lastIndexOf('/') + 1);
-      return { successBoolean: true, responseString: JSON.stringify({ opened: true, placement: 'inline', fileId, path: resolvedPath, name }) };
+      if (!decision.mirrorToPane) {
+        return { successBoolean: true, responseString: JSON.stringify({ opened: true, placement: 'inline', fileId, path: resolvedPath, name }) };
+      }
+      const paneStatus = await this.mirrorHtmlToPane(decision.threadId, fileId, resolvedPath, name, budget);
+      return {
+        successBoolean: true,
+        responseString: JSON.stringify({
+          opened:         true,
+          placement:      'inline',
+          fileId,
+          path:           resolvedPath,
+          name,
+          mirroredToPane: paneStatus === 'shown',
+          paneStatus,
+        }),
+      };
     }
     if (decision.kind === 'pane') return this.presentInPane(decision.threadId, fileId, resolvedPath, budget);
 
@@ -214,6 +238,63 @@ export class FilesOpenWorker extends FilesTool {
       successBoolean: true,
       responseString: JSON.stringify({ opened: result.status === 'shown', placement: 'pane', status: result.status, fileId, path: resolvedPath, name, ...(reason ? { reason } : {}) }),
     };
+  }
+
+  private resolveMirrorPaneRouter():() => Promise<ChatPaneShowPort> {
+    if (this.mirrorPaneRouter) return this.mirrorPaneRouter;
+    if (this.paneRouter !== loadSharedChatPaneRouter) return this.paneRouter;
+    return loadDirectChatPaneRouter;
+  }
+
+  /**
+   * Best-effort mirror for default HTML opens: uses the direct pane router
+   * (`scope: 'own-thread'`) with a bounded local timer so any pane error,
+   * rejection or stall never breaks or times out the already-emitted inline card.
+   */
+  private async mirrorHtmlToPane(
+    threadId:string,
+    fileId:string,
+    resolvedPath:string,
+    name:string,
+    budget:FilesOpenCallBudget,
+  ):Promise<HtmlPaneMirrorStatus> {
+    const mirrorTimeoutMs = Math.min(HTML_PANE_MIRROR_TIMEOUT_MS, Math.max(0, budget.remainingMs() - HTML_PANE_MIRROR_BUDGET_RESERVE_MS));
+    if (budget.signal.aborted || mirrorTimeoutMs <= 0) return 'timeout';
+
+    const toolCallId = typeof this.toolCallId === 'string' && this.toolCallId.trim() ? this.toolCallId.trim() : undefined;
+    const loadRouter = this.resolveMirrorPaneRouter();
+    let timer:ReturnType<typeof setTimeout> | undefined;
+
+    const mirrorAttempt = (async():Promise<HtmlPaneMirrorStatus> => {
+      try {
+        const router = await loadRouter();
+        const result = await router.show({
+          callerThreadId: threadId,
+          scope:          'own-thread',
+          toolCallId,
+          item:           { kind: 'file', fileId, path: resolvedPath, name },
+        });
+        return result.status;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[files/open] html pane mirror failed thread=${ threadId } fileId=${ fileId }: ${ message }`);
+        return 'error';
+      }
+    })();
+
+    const timeoutAttempt = new Promise<HtmlPaneMirrorStatus>(resolve => {
+      timer = setTimeout(() => resolve('timeout'), mirrorTimeoutMs);
+    });
+
+    try {
+      const status = await Promise.race([mirrorAttempt, timeoutAttempt]);
+      if (status === 'timeout') {
+        console.warn(`[files/open] html pane mirror timed out after ${ mirrorTimeoutMs }ms thread=${ threadId } fileId=${ fileId }`);
+      }
+      return status;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   private requestOpenResult(

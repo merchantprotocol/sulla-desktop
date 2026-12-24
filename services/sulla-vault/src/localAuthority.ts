@@ -310,6 +310,7 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
   backupCredentials(...args: Parameters<IntegrationAccountService['backupCredentials']>) { return this.parts.integrations.backupCredentials(...args) }
   integrationMetadata(...args: Parameters<IntegrationAccountService['integrationMetadata']>) { return this.parts.integrations.integrationMetadata(...args) }
   integrationMetadataForAgent(...args: Parameters<IntegrationAccountService['integrationMetadataForAgent']>) { return this.parts.integrations.integrationMetadataForAgent(...args) }
+  integrationPresenceForAgent(...args: Parameters<IntegrationAccountService['integrationPresenceForAgent']>) { return this.parts.integrations.integrationPresenceForAgent(...args) }
   setActiveIntegrationAccount(...args: Parameters<IntegrationAccountService['setActiveIntegrationAccount']>) { return this.parts.integrations.setActiveIntegrationAccount(...args) }
   ensureOAuthAccount(...args: Parameters<IntegrationAccountService['ensureOAuthAccount']>) { return this.parts.integrations.ensureOAuthAccount(...args) }
   importDesktopIntegrationAccount(...args: Parameters<IntegrationAccountService['importDesktopIntegrationAccount']>) { return this.parts.integrations.importDesktopIntegrationAccount(...args) }

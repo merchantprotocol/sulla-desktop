@@ -8,8 +8,8 @@ import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 import type { BrokerExecuteRequest } from '../contracts.js';
 import {
   BROKER_IDENTIFIER_PATTERN, CHATGPT_ACCOUNT_ID_PATTERN, CHATGPT_AUTH_CLAIM, CREDENTIAL_PROPERTY_PATTERN, MAX_CREDENTIAL_BYTES,
-  MAX_REDACTION_SECRETS, MAX_REDACTION_VARIANT_BYTES,
 } from './LocalAuthorityLimits.js';
+import { BrokerResponseRedactor } from './BrokerResponseRedactor.js';
 
 /**
  * Reads credential values out of a decrypted vault item, derives routing metadata from
@@ -142,45 +142,18 @@ export class BrokerCredentialFields {
     if (accountId) properties.chatgpt_account_id = accountId;
   }
 
-  static credentialVariants(secrets: readonly string[]): string[] {
-    const variants = new Set<string>();
-    const uniqueSecrets = [...new Set(secrets.filter(Boolean))];
-    if (uniqueSecrets.length > MAX_REDACTION_SECRETS || uniqueSecrets.some(secret => Buffer.byteLength(secret) > MAX_CREDENTIAL_BYTES)) {
-      throw new Error('Credential redaction exceeded its input bound');
-    }
-    let variantBytes = 0;
-    const add = (value: string) => {
-      if (!value) return;
-      if (!variants.has(value)) variantBytes += Buffer.byteLength(value, 'utf8');
-      if (variantBytes > MAX_REDACTION_VARIANT_BYTES) throw new Error('Credential redaction exceeded its memory bound');
-      variants.add(value);
-    };
-    for (const secret of uniqueSecrets) {
-      add(secret);
-      add(`Bearer ${ secret }`);
-      add(`Bot ${ secret }`);
-      add(`Token ${ secret }`);
-      add(encodeURIComponent(secret));
-      add(JSON.stringify(secret).slice(1, -1));
-      add(new URLSearchParams({ value: secret }).toString().slice('value='.length));
-      const encoded = Buffer.from(secret);
-      add(encoded.toString('base64'));
-      add(encoded.toString('base64url'));
-    }
-    return [...variants].filter(Boolean).sort((a, b) => b.length - a.length);
+  private static readonly redactor = new BrokerResponseRedactor();
 
+  static credentialVariants(secrets: readonly string[]): string[] {
+    return BrokerCredentialFields.redactor.buildVariants(secrets);
   }
 
   static redactText(value: string, secrets: string[]): string {
-    return BrokerCredentialFields.redactWithVariants(value, BrokerCredentialFields.credentialVariants(secrets));
+    return BrokerCredentialFields.redactor.redactText(value, secrets);
   }
 
-  private static redactWithVariants(value: string, variants: readonly string[]): string {
-    let next = value;
-    for (const secret of variants) {
-      next = next.split(secret).join('[REDACTED]');
-    }
-    return next;
+  static redactStructuredJson(value: unknown, secrets: readonly string[]): unknown {
+    return BrokerCredentialFields.redactor.redactStructuredJson(value, secrets);
   }
 
 }

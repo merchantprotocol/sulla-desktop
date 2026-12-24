@@ -21,7 +21,7 @@ describe('writer material from a job thread transcript', { timeout: 60_000 }, ()
   beforeAll(async() => {
     db = new PGlite();
     await db.exec(`
-      CREATE TABLE conversation_history (id text PRIMARY KEY, thread_id text, thread_state jsonb, deleted_at timestamptz);
+      CREATE TABLE conversation_history (id text PRIMARY KEY, thread_id text, type text, source text, thread_state jsonb, deleted_at timestamptz);
       CREATE TABLE conversation_messages (id text PRIMARY KEY, conversation_id text NOT NULL, seq bigint NOT NULL, role text NOT NULL,
         kind text, content text, tool_name text, meta jsonb, deleted_at timestamptz);
     `);
@@ -74,6 +74,23 @@ describe('writer material from a job thread transcript', { timeout: 60_000 }, ()
     // Only rows past the bookmark come back.
     const after = await repository.messagesAfter(sources[0].conversationId, messages[1].seq, 100);
     expect(after.map(m => m.seq)).toEqual([messages[2].seq, messages[3].seq]);
+  });
+
+  // Story: What a sub-agent or worker did in a job thread is reviewed by the memory writers, so durable facts from background work are remembered
+  // Asked: 2026-12-21 · Source: live writer log (255 spawn-agent threads postponed as awaiting_material, 0 reviewed), epic memory-migration-writer-proof
+  // Catches: the graph run header every agent run gets (type 'graph', no source, no messages) being mistaken for a tab, so the transcript is never read
+  it('reads a job thread from its transcript even when it has a graph run header', async() => {
+    await db.query(`INSERT INTO conversation_history (id, thread_id, type, source) VALUES ($1, $1, 'graph', NULL)`, [JOB]);
+    await event(JOB, 'message', 'user', { type: 'message', role: 'user', content: 'The staging DB lives on port 5433.' });
+
+    const sources = await repository.conversationsForThread(JOB);
+    expect(sources).toEqual([{ conversationId: `transcript:${ JOB }`, agentId: 'synthetic-agent', source: 'transcript' }]);
+    expect((await readAll(sources[0].conversationId)).map(m => m.content)).toEqual(['The staging DB lives on port 5433.']);
+
+    // A real tab (type chat) whose messages are not persisted yet stays a tab, so it is never reviewed under two bookmark keys.
+    await db.query(`INSERT INTO conversation_history (id, thread_id, type) VALUES ('conv-new-tab', 'new-tab-thread', 'chat')`);
+    await event('new-tab-thread', 'message', 'user', { type: 'message', role: 'user', content: 'transcript copy that must not be used' });
+    expect(await repository.conversationsForThread('new-tab-thread')).toEqual([{ conversationId: 'conv-new-tab', agentId: null, source: 'conversation' }]);
   });
 
   // Story: Crypto-wallet data never reaches a memory writer

@@ -21,10 +21,17 @@ import { DelegatedTaskIdentityRestorer } from './DelegatedTaskIdentityRestorer';
 import '../tools/manifests';
 import { DomainWriterIdentity } from '../../shared/DomainWriterIdentity';
 import { DomainMemoryToolCatalog } from '../tools/domainmemory/DomainMemoryToolCatalog';
-import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
 import { toolRegistry } from '../tools/registry';
 import { DEFAULT_CORE_ROUTINE_AGENT_ID } from '../routines/core/defaultCoreAgent';
 import { agentDefinitionService } from './AgentDefinitionService';
+import { HeartbeatAgentResolver } from './HeartbeatAgentResolver';
+import { HeartbeatToolResolver } from './HeartbeatToolResolver';
+import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
+import { HeartbeatThreadIdentity } from './HeartbeatThreadIdentity';
+import { BuiltinAgentHasher } from '../builtinAgents';
+import { turnProviderResolver } from '../nodes/TurnProviderResolver';
+import { modelRouter } from '../languagemodels/modelRouter';
+import { installWorkerRoute, workerModelRouting } from './WorkerModelRouting';
 
 // Back-compat re-export
 export type { AgentGraphState as OverlordThreadState } from '../nodes/Graph';
@@ -53,9 +60,6 @@ const KNOWLEDGE_ASSOCIATION_ROLE_PROMPTS: Record<KnowledgeAssociationRole, strin
   knowledge_reader: `Recall Knowledge Base nodes and relevant project or Memory/ files in Sulla Files. Read-only; never mutate files or knowledge.`,
   knowledge_writer: `Recall Knowledge Base context and update associated agent working notes in Memory/ (and human-facing deliverables in Projects/ when requested). Never mutate Knowledge Base content.`,
 };
-
-/** Heartbeat gets the same full tool set as every other agent. */
-const HEARTBEAT_TOOLS: string[] = [...FULL_AGENT_TOOL_NAMES];
 
 const SUBCONSCIOUS_ENVIRONMENT_ANCHOR = `## Sulla Desktop environment
 
@@ -568,7 +572,7 @@ export const GraphRegistry = {
       const metadata = state.metadata as any;
       if (metadata?.runtimeRunnerActive || metadata?.delegatedRunActive || !metadata?.cycleComplete) {
         metadata.runtimeInterrupted = true;
-        metadata.options?.abort?.abort();
+        metadata.options?.abort?.abort('runtime-shutdown');
       }
     }
   },
@@ -589,10 +593,16 @@ export const GraphRegistry = {
   },
 
   findThreadsByChannel(channel: string): Array<{ channel: string; threadId: string; label: string; jobId?: string }> {
+    const heartbeatIdentity = new HeartbeatThreadIdentity();
     return [...registry.entries()].flatMap(([key, record]) => {
       const metadata = record.state?.metadata as any;
-      if (String(metadata?.agentId || metadata?.wsChannel || '').trim() !== channel) return [];
-      const threadId = String(metadata?.threadId || key || '').trim();
+      const isHeartbeatGraph = heartbeatIdentity.isHeartbeatGraphOnChannel(channel, metadata);
+      const belongsToHeartbeatChannel = metadata?.wsChannel === HeartbeatThreadIdentity.CHANNEL_ID && metadata?.isSubAgent !== true;
+      if (belongsToHeartbeatChannel ? !isHeartbeatGraph : String(metadata?.agentId || metadata?.wsChannel || '').trim() !== channel) return [];
+      const storedThreadId = String(metadata?.threadId || key || '').trim();
+      const threadId = isHeartbeatGraph
+        ? heartbeatIdentity.canonicalizeChannelThreadId(channel, storedThreadId)
+        : storedThreadId;
       if (!threadId) return [];
       // Only the task identity stamped on this exact thread can label it with a job.
       // delegatedJobId/jobId alone can be stale or describe a child launched by a parent.
@@ -696,42 +706,49 @@ export function nextMessageId(): string {
 }
 
 async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<AgentGraphState> {
-  // Who runs the heartbeat comes from Preferences → AI models → Defaults (it replaces the old
-  // heartbeatProvider / heartbeatModelId settings, which are migrated on first read). An agent default
-  // runs as that agent with its own Model setting; a model default runs as Sulla on that model choice.
-  // The channel stays the heartbeat channel either way.
-  const { getModelDefaults, resolveDefaultChoice, HEARTBEAT_AGENT_ID } = await import('../languagemodels/modelDefaults');
-  const { isSullaRoute } = await import('./ChatAgentRouting');
-  const heartbeatDefault = await getModelDefaults()
-    .then(defaults => resolveDefaultChoice(defaults.heartbeat))
-    .catch((err) => {
-      console.warn('[GraphRegistry] Heartbeat default unavailable; using the heartbeat channel agent:', err);
-      return null;
-    });
-  // The Heartbeat agent and Sulla (including a model default, which Sulla runs) keep the built-in
-  // heartbeat identity, so the shipped default behaves exactly as before; a model default only changes the
-  // model. Picking any other agent runs the heartbeat as that agent.
-  const builtIn = !heartbeatDefault || heartbeatDefault.agent.agentId === HEARTBEAT_AGENT_ID || isSullaRoute(heartbeatDefault.agent.agentId);
-  const heartbeatAgentId = builtIn ? wsChannel : heartbeatDefault!.agent.graphAgentId;
+  const { getModelDefaults, HEARTBEAT_AGENT_ID } = await import('../languagemodels/modelDefaults');
+  const { resolveRoutableAgent, isSullaRoute } = await import('./ChatAgentRouting');
+  const heartbeatAgentResolver = new HeartbeatAgentResolver({
+    resolveAgent: resolveRoutableAgent,
+    findAgent: agentId => agentDefinitionService.findBySlug(agentId),
+    loadAgentConfig,
+    resolveWorkerRoute: agentId => workerModelRouting.newRoute(agentId),
+    providerConnectionState: async providerId => {
+      try {
+        const provider = (await modelRouter.providerInfo(true)).find(row => row.id === providerId);
+        if (provider?.status === 'disconnected') return 'disconnected';
+        return provider?.connected ? 'connected' : 'unknown';
+      } catch {
+        return 'unknown';
+      }
+    },
+    isCoreAgent: isSullaRoute,
+  });
+  let heartbeatResolution: Awaited<ReturnType<typeof heartbeatAgentResolver.resolve>>;
+  try {
+    heartbeatResolution = await heartbeatAgentResolver.resolve(HEARTBEAT_AGENT_ID, (await getModelDefaults()).heartbeat);
+  } catch {
+    heartbeatResolution = heartbeatAgentResolver.skipForUnavailableSettings(HEARTBEAT_AGENT_ID);
+  }
+  const heartbeatToolResolver = new HeartbeatToolResolver(toolRegistry);
 
   // Informational only: BaseNode resolves the real model through the model router.
-  const llmModel: string = await getCurrentModel();
+  let llmModel = '';
+  if (!heartbeatResolution.deferred && !heartbeatResolution.skipped && !heartbeatResolution.failed) {
+    try {
+      llmModel = await getCurrentModel();
+    } catch {
+      // This label is observability-only; a settings read must not fail a wake.
+      console.warn('[GraphRegistry] Current model label is unavailable during Heartbeat state construction.');
+    }
+  }
   const llmLocal = false;
 
-  const now = Date.now();
-  const threadId = `heartbeat_${ now }`;
+  const threadId = HeartbeatThreadIdentity.THREAD_ID;
 
-  // Load agent config for the agent that runs the heartbeat
-  const agentConfig = await loadAgentConfig(heartbeatAgentId);
-
-  // Pre-resolve the heartbeat's native tool schemas. Setting both `llmTools`
-  // (top-level, read by normalizedChat) and `allowedToolNames` (metadata,
-  // forwarded by AgentNode) routes the heartbeat through BaseNode's strict
-  // tool path — it gets exactly HEARTBEAT_TOOLS and never the injected
-  // interactive tools that can only deadlock on the unwatched channel.
-  const llmTools = await Promise.all(
-    HEARTBEAT_TOOLS.map(name => toolRegistry.convertToolToLLM(name)),
-  );
+  const heartbeatTools = heartbeatResolution.deferred || heartbeatResolution.skipped || heartbeatResolution.failed
+    ? { allowedToolNames: [], llmTools: [] }
+    : await heartbeatToolResolver.resolve(heartbeatResolution.agentConfig);
 
   const state: AgentGraphState = {
     messages: [{
@@ -742,8 +759,9 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
     metadata: {
       action:               'use_tools',
       threadId,
+      conversationId:       threadId,
       wsChannel,
-      agentId:              heartbeatAgentId,
+      agentId:              heartbeatResolution.agentId,
       cycleComplete:        false,
       waitingForUser:       false,
       isSubAgent:           false,
@@ -756,7 +774,8 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       iterations:           0,
       revisionCount:        0,
       maxIterationsReached: false,
-      ...(heartbeatDefault?.modelChoice ? { modelChoice: heartbeatDefault.modelChoice } : {}),
+      ...(heartbeatResolution.metadataModelChoice ? { modelChoice: heartbeatResolution.metadataModelChoice } : {}),
+      heartbeatRun:         heartbeatResolution.heartbeatRun,
       memory:               {
         knowledgeBaseContext: '',
         chatSummariesContext: '',
@@ -771,7 +790,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       finalState:           'running',
       returnTo:             null,
 
-      agent:          agentConfig,
+      agent:          heartbeatResolution.agentConfig,
       agentLoopCount: 0,
 
       // Heartbeat is an autonomous scheduled graph, but its browser tabs are
@@ -781,12 +800,59 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
       graphNativeBrowserController: true,
     },
   };
+  installWorkerRoute(state, heartbeatResolution.workerModelRoute);
 
   // llmTools rides on the top-level state (read by normalizedChat as
   // `(state as any).llmTools`); allowedToolNames lives on metadata (forwarded
   // by AgentNode). Both are `as any` fields, matching buildSubconsciousState.
-  (state as any).llmTools = llmTools;
-  (state.metadata as any).allowedToolNames = HEARTBEAT_TOOLS;
+  (state as any).llmTools = heartbeatTools.llmTools;
+  (state.metadata as any).allowedToolNames = heartbeatTools.allowedToolNames;
+
+  // A pending publication, a skipped pick or an unavailable Heartbeat agent is non-routable.
+  // Preserve the audit metadata; HeartbeatService records the skip or failure.
+  if (heartbeatResolution.deferred || heartbeatResolution.skipped || heartbeatResolution.failed) return state;
+
+  // Preflight the exact routing path the wake will execute: its installed AI
+  // Team route, or the same TurnProviderResolver used by chat. Explicit picks
+  // never switch agent/model when unavailable.
+  const preflightCurrentResolution = async(): Promise<void> => {
+    if (heartbeatResolution.workerModelRoute) {
+      const candidates = await workerModelRouting.resolveRoute(heartbeatResolution.workerModelRoute, AbortSignal.timeout(15_000));
+      const candidate = candidates[0];
+      if (!candidate) throw new Error('The assigned agent worker route has no available model candidate.');
+      heartbeatResolution.heartbeatRun.resolvedProvider = candidate.provider;
+      heartbeatResolution.heartbeatRun.resolvedModel = candidate.model;
+    } else {
+      const resolved = await turnProviderResolver.resolve(state);
+      const candidate = resolved.candidates[0];
+      if (candidate) {
+        heartbeatResolution.heartbeatRun.resolvedProvider = candidate.provider;
+        heartbeatResolution.heartbeatRun.resolvedModel = candidate.model;
+      }
+    }
+  };
+
+  try {
+    const preflight = await heartbeatAgentResolver.retryTransientPreflight(preflightCurrentResolution);
+    if (!preflight.completed) {
+      const disconnectedProviderId = await heartbeatAgentResolver.disconnectedProviderId(heartbeatResolution);
+      heartbeatResolution = disconnectedProviderId
+        ? heartbeatAgentResolver.skipForUnavailableModel(heartbeatResolution, preflight.error, disconnectedProviderId)
+        : heartbeatAgentResolver.deferForTemporaryModelUnavailable(heartbeatResolution, preflight.error);
+      (state.metadata as any).heartbeatRun = heartbeatResolution.heartbeatRun;
+      return state;
+    }
+  } catch (error) {
+    const explicitPickUnavailable = heartbeatAgentResolver.isProviderUnavailable(heartbeatResolution.modelChoice, error);
+    if (explicitPickUnavailable) {
+      heartbeatResolution = heartbeatAgentResolver.skipForUnavailableModel(heartbeatResolution, error);
+      (state.metadata as any).heartbeatRun = heartbeatResolution.heartbeatRun;
+      return state;
+    } else {
+      const reason = heartbeatAgentResolver.fallbackReasonFor(heartbeatResolution, error);
+      heartbeatResolution.heartbeatRun.fallbackReason = [heartbeatResolution.heartbeatRun.fallbackReason, reason].filter(Boolean).join('; ');
+    }
+  }
 
   return state;
 }
@@ -890,8 +956,12 @@ async function loadAgentConfig(agentId: string): Promise<AgentGraphState['metada
     const definition = await agentDefinitionService.findBySlug(agentId);
     if (!definition || !definition.enabled || definition.status === 'archive') return undefined;
     const parsed = definition.config;
+    const isUnmodifiedShippedBuiltin = agentId === HeartbeatAgentDefinition.slug
+      && BuiltinAgentHasher.isUnmodifiedShippedBuiltin(definition);
     const sections = Object.entries(definition.prompt_files)
-      .filter(([name, content]) => name.endsWith('.md') && name !== 'environment.md' && String(content).trim())
+      .filter(([name, content]) => name.endsWith('.md') && name !== 'environment.md'
+        && !(agentId === HeartbeatAgentDefinition.slug && HeartbeatAgentDefinition.isLegacyPromptFile(name, isUnmodifiedShippedBuiltin))
+        && String(content).trim())
       .sort(([a], [b]) => (a === 'soul.md' ? -1 : b === 'soul.md' ? 1 : a.localeCompare(b)))
       .map(([, content]) => String(content).trim());
     if (!sections.length && definition.prompt_content) sections.push(definition.prompt_content);
@@ -909,6 +979,8 @@ async function loadAgentConfig(agentId: string): Promise<AgentGraphState['metada
       excludeSoul:  parsed.excludeSoul === true,
       model:        definition.model_slot || definition.model || undefined,
       provider:     definition.provider || undefined,
+      modelChoice:  definition.model_choice || undefined,
+      modelChoiceExplicit: definition.model_choice_explicit === true,
       runLocation:  definition.run_location,
     };
   } catch (err) {

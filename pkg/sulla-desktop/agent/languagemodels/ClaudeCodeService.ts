@@ -14,6 +14,7 @@ import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
   requireContainerToolConfig,
+  type ProviderExecutionTransport,
   type ProviderFileRef,
   type ProviderTransportContext,
 } from './ProviderExecutionTransport';
@@ -53,6 +54,7 @@ import type { ProviderCliBridgeLease } from '../../vault-broker';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { normalizeClaudeLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
+import type { UsageAttribution } from '../app/Services/ProviderUsage/ProviderUsageTypes';
 import { buildEditPatch, buildWritePatch, type FilePatchInfo } from '../util/linePatch';
 import { RecallDedupe } from '../utils/recallDedupe';
 import { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } from '../utils/steerChannel';
@@ -273,7 +275,8 @@ export function resumeSessionUnusable(stderr: string): boolean {
 export class ClaudeCodeService extends BaseLanguageModel {
   private readonly toolPolicy: ClaudeToolPolicy;
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
-  private readonly spawnAdmission = new ModelCliStartAdmission();
+  private readonly spawnAdmission: ModelCliStartAdmission;
+  private readonly transportProvider: () => ProviderExecutionTransport;
   override managesOwnLoop(): boolean {
     return true;
   }
@@ -311,22 +314,28 @@ export class ClaudeCodeService extends BaseLanguageModel {
    * stamped into any conversation on this install. Subconscious output is not
    * part of this tier; it travels only in the synthetic assistant message.
    */
+  private static readonly STATELESS_CONVERSATION_ID = '__default__';
   private readonly STABLE_CTX_KEY = 'claude_code_stable_ctx_hash';
 
+  /**
+   * The durable store is authoritative: container idle teardown or reset drops
+   * stored session ids when an ephemeral container home disappears, and this
+   * long-lived service must not keep resuming that id from memory. The in-memory
+   * copy is only a fallback when the store is unavailable.
+   */
   private async getSession(convId: string): Promise<string | undefined> {
-    const cached = this.sessions.get(convId);
-    if (cached) return cached;
+    if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return undefined;
     try {
       const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ convId }`);
-      if (stored) {
-        this.sessions.set(convId, stored);
-        return stored;
-      }
-    } catch { /* Redis unavailable — start fresh session */ }
-    return undefined;
+      if (stored) this.sessions.set(convId, stored);
+      else this.sessions.delete(convId);
+      return stored || undefined;
+    } catch { /* Durable store unavailable — fall back to this process's copy */ }
+    return this.sessions.get(convId);
   }
 
   private async setSession(convId: string, sessionId: string): Promise<void> {
+    if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return;
     this.sessions.set(convId, sessionId);
     try {
       await providerSessionStore.set(`${ this.SESSION_KEY_PREFIX }${ convId }`, sessionId);
@@ -334,6 +343,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
   }
 
   private async deleteSession(convId: string): Promise<void> {
+    if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return;
     this.sessions.delete(convId);
     this.recallDedupe.reset(convId);
     try {
@@ -528,10 +538,16 @@ export class ClaudeCodeService extends BaseLanguageModel {
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
     private readonly transcriptLogger: CliTranscriptLogger = getSullaLogger(),
+    startDependencies: {
+      spawnAdmission?: ModelCliStartAdmission;
+      transportProvider?: () => ProviderExecutionTransport;
+    } = {},
   ) {
     super({ id: 'claude-code', model: 'claude-code', baseUrl: 'local-vm' });
     this.toolPolicy = toolPolicy;
     this.agentAwarenessPolicy = agentAwarenessPolicy;
+    this.spawnAdmission = startDependencies.spawnAdmission ?? new ModelCliStartAdmission();
+    this.transportProvider = startDependencies.transportProvider ?? getProviderExecutionTransport;
   }
 
   /** Non-streaming chat — buffers the whole response and returns it. */
@@ -691,7 +707,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
       const ext = mediaType.split('/')[1]?.split('+')[0] || 'png';
       const filename = `attachment-${ Date.now() }-${ crypto.randomBytes(4).toString('hex') }.${ ext }`;
       if (context) {
-        const ref = await getProviderExecutionTransport().files.write({
+        const ref = await this.transportProvider().files.write({
           context, purpose: 'attachment', suggestedName: filename, data: Buffer.from(data, 'base64'), mode: 0o600,
         });
         refs?.push(ref);
@@ -962,7 +978,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const runPhaseMarks: Record<string, number> = {};
     let lastSetupMark = runPhaseStart;
     const markPhase = (name: string) => { const now = Date.now(); runPhaseMarks[name] = now - lastSetupMark; lastSetupMark = now };
-    const convId = options.conversationId ?? '__default__';
+    const convId = options.conversationId ?? ClaudeCodeService.STATELESS_CONVERSATION_ID;
     // Signal immediately, before credential/config/file setup starts.
     try { callbacks.onActivity?.('Preparing your turn…', 'status') } catch { /* renderer unavailable */ }
     // A process still held open for this conversation's background tasks
@@ -987,7 +1003,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
     markPhase('session');
     agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
-    const transport = getProviderExecutionTransport();
+    const transport = this.transportProvider();
     const mcpOnlyTools = this.toolPolicy.isMcpOnlyTools(options.state?.metadata);
     if (mcpOnlyTools && transport.runtime === 'guest') {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
@@ -1203,7 +1219,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
           }
           : {}),
-      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs });
+      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs }, options.state);
     } catch (error) {
       cleanupMcp(true);
       releaseLease(authLease);
@@ -1995,7 +2011,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 try { callbacks.onToken?.(parsed.result) } catch { /* ignore */ }
               }
               // Usage capture is best-effort — never block on failure.
-              recordUsage(parsed, resolvedModel).catch(() => { /* ignore */ });
+              recordUsage(parsed, resolvedModel, {
+                thread_id:      options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId,
+                cli_session_id: capturedSessionId ?? existingSession ?? null,
+                job_id:         task?.jobId ?? null,
+                task_index:     task?.taskIndex ?? null,
+                agent_id:       resolveAgentIdentity(options.state?.metadata ?? {} as any) || null,
+              }).catch(() => { /* ignore */ });
             }
             assistantMessages.finish();
             // A steer written after Claude's last tool boundary hasn't been
@@ -2337,7 +2359,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         },
       },
     };
-    return await getProviderExecutionTransport().files.write({
+    return await this.transportProvider().files.write({
       context,
       purpose:       'mcp-config',
       suggestedName: `mcp-${ session.id }.json`,
@@ -2423,7 +2445,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
  * Append a single usage sample from Claude Code's result event to
  * the shared provider usage registry.
  */
-async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
+async function recordUsage(result: any, resolvedModel?: string, attribution: UsageAttribution = {}): Promise<void> {
   const u = result?.usage;
   if (!u) return;
   const fallbackModel = typeof result.model === 'string' && result.model.trim() && !result.model.trim().startsWith('<')
@@ -2439,6 +2461,9 @@ async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
     cache_read_input_tokens:     typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : undefined,
     cost_usd:                    typeof result.total_cost_usd === 'number' ? result.total_cost_usd : undefined,
     model:                       resolvedModel ?? fallbackModel,
+    ...attribution,
+    cli_session_id:              (typeof result.session_id === 'string' && result.session_id) || attribution.cli_session_id || null,
+    result_uuid:                 typeof result.uuid === 'string' ? result.uuid : null,
   });
 }
 

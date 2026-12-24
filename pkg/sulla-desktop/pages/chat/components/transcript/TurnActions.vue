@@ -5,11 +5,12 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <!--
-  Actions for a turn: Copy, Edit, Reply, Regenerate, Pin, Fork. Under Sulla's
-  reply they sit in their own row (never over the next message); the newest
-  reply shows them all the time, quietly, and older ones on hover or focus,
-  lingering briefly so moving the pointer to them doesn't lose them. Parent
-  decides which to show via flags.
+  Actions for a turn: Copy, Edit, Reply, Regenerate, Pin, Fork. Under both
+  Sulla's reply and the user's message they sit in their own in-flow row
+  (never over the next message); the newest reply can show them all the time,
+  quietly, and older turns reveal them on hover or focus, lingering briefly so
+  moving the pointer to them doesn't lose them. Parent decides which to show
+  via flags.
 -->
 <template>
   <div
@@ -121,37 +122,38 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
 .tact {
   --tact-ink: color-mix(in srgb, var(--text-primary) 72%, var(--bg-surface));
   --tact-ink-quiet: color-mix(in srgb, var(--text-primary) 52%, var(--bg-surface));
-  display: flex; align-items: center; gap: 2px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px;
   font-family: var(--font-body); font-size: 12.5px; letter-spacing: 0; text-transform: none;
-  /* Hidden until the turn is hovered or focused; lingers on the way out. */
-  opacity: 0; visibility: hidden;
-  transition: opacity .15s cubic-bezier(.22, 1, .36, 1) .35s, visibility 0s linear .5s;
+  /* Both reply and user action rows keep their own space in the flow, wrapped
+     lines included, and only fade in on hover or focus (lingering briefly on
+     the way out). Revealing them never moves the message, adjacent turns, or
+     the buttons themselves, in Standard or Detailed mode or a narrow pane.
+     Opacity without display/visibility hiding keeps buttons keyboard-focusable;
+     use inherit (never visible) because a background chat tab is visibility:hidden. */
+  opacity: 0; visibility: inherit;
+  transition: opacity .15s cubic-bezier(.22, 1, .36, 1) .35s;
 }
 :global(.chat-turn:hover > .tact),
 :global(.chat-turn:focus-within > .tact),
 .tact:hover, .tact:focus-within, .tact.tact-latest {
-  /* inherit, not visible: a chat tab in the background is visibility:hidden, and
-     "visible" here would paint these buttons over whatever page is in front. */
   opacity: 1; visibility: inherit;
-  transition-delay: 0s, 0s;
+  transition-delay: 0s;
 }
+.tact:not(.tact-latest):not(:focus-within) { pointer-events: none; }
+:global(.chat-turn:hover > .tact:not(.tact-latest)) { pointer-events: auto; }
 
-/* The reply row always keeps its own space in the flow, wrapped lines included,
-   and is only faded in on hover or focus. Revealing it never moves the reply,
-   the next turn or the buttons themselves, in Detailed mode or a narrow pane.
-   Opacity (not display/visibility) keeps hidden buttons keyboard-focusable. */
 .tact-sulla {
-  flex-wrap: wrap; justify-content: flex-start; margin: 6px 0 0 -8px;
-  visibility: inherit; transition-property: opacity;
+  justify-content: flex-start; margin: 6px 0 0 -8px;
 }
 /* Same spot as main's overlay: 1px under the reply's last line. -9px cancels the
    turn's 10px flex gap (reading.css); Detailed mode, which has no gap, resets it. */
 .tact-sulla:not(.tact-latest) { align-self: flex-start; max-width: calc(100% + 8px); margin-top: -9px; }
-.tact-sulla:not(.tact-latest):not(:focus-within) { pointer-events: none; }
-:global(.chat-turn:hover > .tact-sulla:not(.tact-latest)) { pointer-events: auto; }
-/* Under a user bubble: just below it, with an invisible bridge so the pointer can cross the gap. */
-.tact-you { position: absolute; top: 100%; right: 0; padding-top: 4px; }
-.tact-you::before { content: ""; position: absolute; left: 0; right: 0; top: -6px; height: 10px; }
+/* Under a user bubble: same in-flow meta row treatment as Sulla replies, right-aligned
+   below the bubble so Edit/Copy never float over or get covered by adjacent turns. */
+.tact-you {
+  align-self: flex-end; justify-content: flex-end;
+  max-width: calc(100% + 8px); margin: 4px -8px 0 0;
+}
 
 .tact-btn {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;
@@ -161,13 +163,13 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
 }
 .tact-icon { width: 28px; padding: 0; justify-content: center; }
 .tact-btn svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-/* Reply row: Copy reserves the width of "Copied" so confirming a copy never shifts the buttons after it. */
-.tact-sulla .tact-btn:is([aria-label="Copy"], .tact-done) {
+/* Copy reserves the width of "Copied" so confirming a copy never shifts adjacent buttons. */
+.tact .tact-btn:is([aria-label="Copy"], .tact-done) {
   display: inline-grid; grid-template-columns: 15px max-content;
   grid-template-rows: 1fr 0; row-gap: 0; column-gap: 6px;
 }
-.tact-sulla .tact-btn:is([aria-label="Copy"], .tact-done) svg { grid-area: 1 / 1; }
-.tact-sulla .tact-btn:is([aria-label="Copy"], .tact-done)::after {
+.tact .tact-btn:is([aria-label="Copy"], .tact-done) svg { grid-area: 1 / 1; }
+.tact .tact-btn:is([aria-label="Copy"], .tact-done)::after {
   content: "Copied"; grid-area: 2 / 2; height: 0; overflow: hidden; visibility: hidden;
 }
 .tact-btn:hover { background: color-mix(in srgb, var(--text-primary) 9%, transparent); color: var(--text-primary); }

@@ -36,6 +36,7 @@ import { AgentShutdownController } from '@pkg/agent/services/AgentShutdownContro
 import { GuestAgentContainerRuntimeSupervisor } from '@pkg/agent/services/AgentContainerLauncher';
 import { AgentStatePublisher } from './AgentStatePublisher';
 import { StrandedManagerLifecycle } from '@pkg/agent/app/Services/StrandedManagerLifecycle';
+import { runawayAlarmProvider } from '@pkg/agent/app/Providers/RunawayAlarmServiceProvider';
 
 import { AgentConversationLogReader, type AgentConversationEntry } from './agentConversationLog';
 import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
@@ -317,6 +318,8 @@ export function initAgentsIpc(): void {
   runtimeRehydration.start();
   agentLivenessReconciler.start();
   strandedManagerLifecycle.start();
+  // Runaway alarm (token insights T5/T6): every 5 min, stops runaway job tasks once and raises one human-only card. Never wakes agents.
+  runawayAlarmProvider.scheduler.start(app);
   completionInboxStore.registerStallValidator((channel, threadId, entry) => parentStallNotices.canDeliver(channel, threadId, entry));
   parentStallNotices.start();
   app.once('before-quit', () => parentStallNotices.stop());
@@ -409,7 +412,7 @@ export function initAgentsIpc(): void {
       ...patch,
       ...(patch.prompt !== undefined ? { systemPrompt: patch.prompt, promptContent: patch.prompt } : {}),
     };
-    return agentDefinitionService.update(id, definitionPatch, expectedUpdatedAt);
+    return agentDefinitionService.update(id, definitionPatch, expectedUpdatedAt, { fromEditor: true });
   });
 
   ipcMain.handle('agent-definitions:delete', async(_event, rawId: string) => {

@@ -142,8 +142,15 @@ class InlineApprovalFlowHarness {
   get request() { return this.files.request }
   get successfulDurableSettles() { return this.table.successfulDurableSettles }
 
-  constructor(retry = new FilesPublishRetryPolicy([])) {
-    this.publisher = new FilesPublishDecisionApplier(this.decisions, async() => ({ request: this.files.request }), message => this.errors.push(message), retry);
+  constructor(retry = new FilesPublishRetryPolicy([]), resyncPublishedUseCases?: () => Promise<void>) {
+    this.publisher = new FilesPublishDecisionApplier(
+      this.decisions,
+      async() => ({ request: this.files.request }),
+      message => this.errors.push(message),
+      retry,
+      undefined,
+      resyncPublishedUseCases,
+    );
     this.publisher.start();
     this.coordinator.start();
   }
@@ -759,6 +766,48 @@ describe('Files publish decision flow', () => {
       await expect(flow.approve(record)).resolves.toMatchObject({ settled: true });
       await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('published'));
       expect(flow.files.posts()).toEqual(['/v1/files/publish-requests/request%2Fdefer/approve']);
+    } finally { flow.dispose() }
+  });
+
+  // Story: Jonathon's approved Files workflow publish immediately resyncs runtime use cases so new schedules arm without waiting for a background poll
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #3824
+  // Catches: Files confirming an approved publish without triggering resyncPublishedUseCases, or triggering resync on a denied request
+  it('calls resyncPublishedUseCases once after Files confirms an approved publish and not on denial', async() => {
+    const resync = vi.fn(async() => undefined);
+    const flow = new InlineApprovalFlowHarness(new FilesPublishRetryPolicy([]), resync);
+    try {
+      const approved = await flow.ask('request/resync-ok', 'file-resync-ok', 'version-resync-ok');
+      await flow.approve(approved.record);
+      await vi.waitFor(() => expect(flow.records.get(approved.record.id)?.payload?.publishApprovalStatus).toBe('published'));
+      await vi.waitFor(() => expect(resync).toHaveBeenCalledTimes(1));
+      expect(flow.errors).toEqual([]);
+
+      const denied = await flow.ask('request/resync-deny', 'file-resync-deny', 'version-resync-deny');
+      await flow.decisions.resolve({ id: denied.record.id, conversationId: denied.record.conversationId, action: 'denied' }, { kind: 'human' });
+      await vi.waitFor(() => expect(flow.files.posts()).toContain('/v1/files/publish-requests/request%2Fresync-deny/reject'));
+      expect(resync).toHaveBeenCalledTimes(1);
+    } finally { flow.dispose() }
+  });
+
+  // Story: Jonathon's approved Files publish still records completion even if the immediate runtime resync throws
+  // Asked: 2026-12-19 · Source: epic PR #3816 / PR #3824
+  // Catches: a resync exception rolling back or blocking the published outcome instead of reporting the refresh error
+  it('reports a resync failure without breaking publish completion when resyncPublishedUseCases throws', async() => {
+    const resync = vi.fn(async() => { throw new Error('synthetic projection refresh error') });
+    const flow = new InlineApprovalFlowHarness(new FilesPublishRetryPolicy([]), resync);
+    try {
+      const { record } = await flow.ask('request/resync-fail', 'file-resync-fail', 'version-resync-fail');
+      await flow.approve(record);
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('published'));
+      await vi.waitFor(() => expect(flow.errors).toHaveLength(1));
+      await vi.waitFor(() => expect(flow.notifications).toHaveLength(1));
+
+      expect(resync).toHaveBeenCalledTimes(1);
+      expect(flow.records.get(record.id)).toMatchObject({
+        payload: { publishApprovalStatus: 'published', publishOutcome: { state: 'published' } },
+        error: null,
+      });
+      expect(flow.errors[0]).toMatch(/runtime projection refresh failed/i);
     } finally { flow.dispose() }
   });
 });

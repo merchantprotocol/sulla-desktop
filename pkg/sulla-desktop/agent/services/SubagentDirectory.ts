@@ -24,7 +24,8 @@ export class SubagentDirectoryBuilder {
 
   async build(parentThreadId: string | undefined): Promise<string> {
     if (!parentThreadId) return '';
-    const jobs = await this.fleet.list({ scope: 'mine', callerThreadId: parentThreadId, limit: 100, includeFinished: true });
+    // Runs on every agent turn: a bounded-stale presentation read, not a fresh lineage query per turn.
+    const jobs = await this.fleet.list({ scope: 'mine', callerThreadId: parentThreadId, limit: 100, includeFinished: true, presentation: true });
     if (jobs.length === 0) return '';
     const teams = this.rollups.project(jobs);
     const rows = jobs.filter(job => job.parentJobId === null).flatMap(job => job.tasks.map(task => this.describe(job, task, teams.get(this.rollups.key(job.jobId, task.taskIndex)))).filter((row): row is ChildRow => !!row));

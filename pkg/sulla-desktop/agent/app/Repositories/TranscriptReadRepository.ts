@@ -30,6 +30,7 @@ export interface TranscriptReadRepositoryPort {
   readByJobTask(jobId: string, taskIndex: number, afterId: string, limit: number): Promise<TranscriptReadRecord[]>;
 }
 
+/** Direct cursor reads are normally consistent within the 250 ms batch window (longer during outages or replay). */
 export class TranscriptReadRepository implements TranscriptReadRepositoryPort {
   constructor(private readonly database: Pick<PostgresClient, 'query'> = postgresClient) {}
 

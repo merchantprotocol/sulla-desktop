@@ -65,6 +65,17 @@ export class HeartbeatNode extends BaseNode {
       return { state, decision: { type: 'end' } };
     }
 
+    if ((state.metadata as any).heartbeatRun?.deferred === true) {
+      console.info('[HeartbeatNode] Preflight deferred this wake; no alternate model will be selected.');
+      (state.metadata as any).agent = {
+        status: 'done',
+        status_note: 'Heartbeat wake deferred until its selected agent model is available.',
+      };
+      (state.metadata as any).stopReason = 'heartbeat_wake_deferred';
+      state.metadata.cycleComplete = true;
+      return { state, decision: { type: 'end' } };
+    }
+
     // ----------------------------------------------------------------
     // 1. BUILD SYSTEM PROMPT (section-based via SystemPromptBuilder)
     // ----------------------------------------------------------------
@@ -229,42 +240,36 @@ export class HeartbeatNode extends BaseNode {
   // HEARTBEAT EXECUTION
   // ======================================================================
 
+  /**
+   * A provider failure (for example a model CLI that never spawned) propagates.
+   * Swallowing it here let execute() parse the empty reply as `in_progress`,
+   * wipe the blocker, and the heartbeat graph default the wake to DONE, so the
+   * audit said "done" for a wake that did nothing. The graph logs the failed
+   * run and HeartbeatService records it as failed with the reason.
+   */
   private async executeHeartbeat(
     systemPrompt: string,
     state: BaseThreadState,
   ): Promise<string | null> {
-    try {
-      const policy: Required<NodeRunPolicy> = {
-        messageSource:           'graph',
-        persistAssistantToGraph: true,
-      };
+    const policy: Required<NodeRunPolicy> = {
+      messageSource:           'graph',
+      persistAssistantToGraph: true,
+    };
 
-      const reply = await this.normalizedChat(state, systemPrompt, {
-        temperature:   0.2,
-        nodeRunPolicy: policy,
-      });
+    const reply = await this.normalizedChat(state, systemPrompt, {
+      temperature:      0.2,
+      nodeRunPolicy:    policy,
+      // buildHeartbeatState resolves this from the selected agent's own tool
+      // allowlist (or the chat slim default), minus unwatched interactive tools.
+      allowedToolNames: (state.metadata as any).allowedToolNames,
+    });
 
-      if (!reply) return null;
+    if (!reply) return null;
 
-      // Process tool calls
-      await this.processPendingToolCalls(state, reply);
+    // Process tool calls
+    await this.processPendingToolCalls(state, reply);
 
-      return reply.content || null;
-    } catch (error) {
-      if ((error as any)?.name === 'AbortError') throw error;
-
-      const errorMsg = error instanceof Error ? error.message : String(error);
-      console.error('[HeartbeatNode] Execution failed:', errorMsg);
-
-      (state.metadata as any).agent = {
-        ...((state.metadata as any).agent || {}),
-        status:         'blocked',
-        blocker_reason: errorMsg,
-        updatedAt:      Date.now(),
-      };
-
-      return null;
-    }
+    return reply.content || null;
   }
 
   // ======================================================================

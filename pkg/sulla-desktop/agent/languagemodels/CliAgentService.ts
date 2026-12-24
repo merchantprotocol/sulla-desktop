@@ -12,6 +12,7 @@ import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
   requireContainerToolConfig,
+  type ProviderExecutionTransport,
   type ProviderName,
 } from './ProviderExecutionTransport';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
@@ -221,14 +222,21 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
  */
 export class CliAgentService extends BaseLanguageModel {
   private readonly sessions = new Map<string, string>();
-  private readonly spawnAdmission = new ModelCliStartAdmission();
+  private readonly spawnAdmission: ModelCliStartAdmission;
+  protected readonly transportProvider: () => ProviderExecutionTransport;
   protected effort = '';
 
   constructor(
     protected readonly spec: CliAgentSpec,
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
+    startDependencies: {
+      spawnAdmission?: ModelCliStartAdmission;
+      transportProvider?: () => ProviderExecutionTransport;
+    } = {},
   ) {
     super({ id: spec.id, model: spec.autoModel, baseUrl: 'local-vm' });
+    this.spawnAdmission = startDependencies.spawnAdmission ?? new ModelCliStartAdmission();
+    this.transportProvider = startDependencies.transportProvider ?? getProviderExecutionTransport;
   }
 
   setEffort(effort?: string): void {
@@ -355,7 +363,12 @@ export class CliAgentService extends BaseLanguageModel {
    * keep resuming that id from memory. The in-memory copy is only a fallback when the
    * store is unavailable.
    */
+  private isStatelessConversation(conversationId: string): boolean {
+    return conversationId === '__default__';
+  }
+
   private async getSession(conversationId: string): Promise<string | undefined> {
+    if (this.isStatelessConversation(conversationId)) return undefined;
     try {
       const stored = await providerSessionStore.get(`${ this.spec.id }_session:${ conversationId }`);
       if (stored) this.sessions.set(conversationId, stored);
@@ -366,11 +379,13 @@ export class CliAgentService extends BaseLanguageModel {
   }
 
   private async setSession(conversationId: string, sessionId: string): Promise<void> {
+    if (this.isStatelessConversation(conversationId)) return;
     this.sessions.set(conversationId, sessionId);
     try { await providerSessionStore.set(`${ this.spec.id }_session:${ conversationId }`, sessionId) } catch { /* memory-only fallback */ }
   }
 
   private async deleteSession(conversationId: string): Promise<void> {
+    if (this.isStatelessConversation(conversationId)) return;
     this.sessions.delete(conversationId);
     try { await providerSessionStore.delete(`${ this.spec.id }_session:${ conversationId }`) } catch { /* non-fatal */ }
   }
@@ -434,7 +449,7 @@ export class CliAgentService extends BaseLanguageModel {
       );
     }
     const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
-    const transport = this.spec.containerProvider && this.spec.containerBinary ? getProviderExecutionTransport() : null;
+    const transport = this.spec.containerProvider && this.spec.containerBinary ? this.transportProvider() : null;
     const useContainerTransport = transport?.runtime === 'container';
     if (mcpOnlyTools && !useContainerTransport) {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
@@ -500,7 +515,7 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        });
+        }, options.state);
       } else {
         if (mcpSession && this.spec.writeMcpConfig) {
           mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
@@ -524,7 +539,7 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        });
+        }, options.state);
       }
     } catch (error) {
       if (!mcpSessionPersistent || !mcpSessionReused || !cliLeasePrepared) {

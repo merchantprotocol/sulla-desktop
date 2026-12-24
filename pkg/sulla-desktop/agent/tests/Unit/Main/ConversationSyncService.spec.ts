@@ -12,6 +12,7 @@ import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ConversationMessageRecord } from '@pkg/agent/database/models/ConversationMessagesModel';
+import Logging from '@pkg/utils/logging';
 
 type CloudRequestOptions = {
   headers?:      Record<string, string>;
@@ -36,7 +37,7 @@ const mocks = vi.hoisted(() => ({
   })),
   getDesktopDeviceId: vi.fn(async () => 'desktop-device-1'),
   historyGetRecent:   vi.fn(async () => [] as Array<{ id: string; title?: string }>),
-  messagesList:       vi.fn(async () => [] as ConversationMessageRecord[]),
+  messagesList:       vi.fn(async (_convId?: string) => [] as ConversationMessageRecord[]),
   messagesAppend:     vi.fn(async () => {}),
   messagesAppendMany: vi.fn(async () => {}),
   queryOne:           vi.fn(async () => null),
@@ -122,6 +123,7 @@ function makeMessage(overrides: Partial<ConversationMessageRecord> = {}): Conver
     updated_at:      '2026-12-18T12:00:00.000Z',
     deleted_at:      null,
     kind:            'user',
+    tags:            [],
     ...overrides,
   };
 }
@@ -263,9 +265,12 @@ describe('ConversationSyncServiceImpl polling & pending cloud-results guard (Sto
       );
       expect(cloudResultsCalls).toHaveLength(0);
 
+      // Story: Conversation cloud sync reads only messages newer than its upload cursor
+      // Asked: 2026-12-22 · Source: Chats survive a slow backend ACCEPTANCE.md A13
+      // Catches: every sync re-reading the whole conversation and recreating the database load that stalled chats
       expect(mocks.messagesList).toHaveBeenCalledWith('conv-1', {
         limit:          250,
-        beforeSeq:      undefined,
+        afterSeq:       '1',
         includeDeleted: true,
       });
 
@@ -364,5 +369,176 @@ describe('ConversationSyncServiceImpl polling & pending cloud-results guard (Sto
     expect(postedBody.items).toHaveLength(1);
     expect(postedBody.items[0].id).toBe('msg-meta-1');
     expect(postedBody.items[0].ciphertext).toBeUndefined();
+  });
+});
+
+describe('ConversationSyncServiceImpl aggregated skip logging', () => {
+  let ConversationSyncServiceImpl: typeof import('../../../../main/cloud/conversationSync/service').ConversationSyncServiceImpl;
+  let testPublicJwk: JsonWebKey;
+  let service: InstanceType<typeof import('../../../../main/cloud/conversationSync/service').ConversationSyncServiceImpl> | null = null;
+  let tempDir = '';
+
+  beforeAll(async () => {
+    const mod = await import('../../../../main/cloud/conversationSync/service');
+    ConversationSyncServiceImpl = mod.ConversationSyncServiceImpl;
+    const pair = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    testPublicJwk = pair.publicKey.export({ format: 'jwk' }) as JsonWebKey;
+  });
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-conv-sync-skip-test-'));
+    mocks.userDataDir = tempDir;
+    vi.clearAllMocks();
+    mocks.getCloudPreferences.mockResolvedValue({
+      enabled:       true,
+      conversations: true,
+      remoteAccess:  false,
+    });
+    mocks.historyGetRecent.mockResolvedValue([]);
+    mocks.messagesList.mockResolvedValue([]);
+    mocks.cloudRequest.mockImplementation(async () => jsonResponse({ data: { conversations: [] } }));
+    service = new ConversationSyncServiceImpl();
+  });
+
+  afterEach(() => {
+    service?.stop();
+    service = null;
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      tempDir = '';
+    }
+  });
+
+  function mockLinks(links: Array<{ id: string; remote_conversation_id: string }>) {
+    mocks.cloudRequest.mockImplementation(async (method: string, reqPath: string) => {
+      if (method === 'GET' && reqPath === '/cloud-chat-links?includeCounts=0') {
+        return jsonResponse({
+          data: {
+            conversations: links.map(link => ({
+              ...link,
+              privacy_mode:              'encrypted_bodies',
+              upload_cursor:             0,
+              has_pending_cloud_results: 0,
+            })),
+          },
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+  }
+
+  // risk: repeated invalid_id warnings rotate background.log during polling
+  it('aggregates repeated invalid_id skips per link and suppresses identical subsequent sweeps', async () => {
+    service!.wrapKey('conv-1', testPublicJwk);
+    mockLinks([{ id: 'link-1', remote_conversation_id: 'conv-1' }]);
+    mocks.messagesList.mockResolvedValue([
+      makeMessage({ id: 'ws_streaming_%5B1%5D', seq: '2', conversation_id: 'conv-1' }),
+      makeMessage({ id: 'agent-tab-snapshot-agent-job-1#0-abc', seq: '3', conversation_id: 'conv-1' }),
+    ]);
+
+    await service!.syncNow();
+    await service!.syncNow();
+
+    const warn = vi.mocked(Logging.background.warn);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith('[ConversationSync] skipped 2 message(s) for link-1 (invalid_id=2)');
+  });
+
+  // risk: suppressing logs forever would hide newly introduced invalid messages or regression after clearing
+  it('re-logs once when the skipped summary changes and resets after clearing', async () => {
+    service!.wrapKey('conv-1', testPublicJwk);
+    mockLinks([{ id: 'link-1', remote_conversation_id: 'conv-1' }]);
+    const warn = vi.mocked(Logging.background.warn);
+
+    mocks.messagesList.mockResolvedValue([
+      makeMessage({ id: 'ws_streaming_%5B1%5D', seq: '2', conversation_id: 'conv-1' }),
+    ]);
+    await service!.syncNow();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenLastCalledWith('[ConversationSync] skipped 1 message(s) for link-1 (invalid_id=1)');
+
+    mocks.messagesList.mockResolvedValue([
+      makeMessage({ id: 'ws_streaming_%5B1%5D', seq: '2', conversation_id: 'conv-1' }),
+      makeMessage({ id: 'agent-tab-snapshot-agent-job-1#0-abc', seq: '3', conversation_id: 'conv-1' }),
+    ]);
+    await service!.syncNow();
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenLastCalledWith('[ConversationSync] skipped 2 message(s) for link-1 (invalid_id=2)');
+
+    mocks.messagesList.mockResolvedValue([]);
+    await service!.syncNow();
+    expect(warn).toHaveBeenCalledTimes(2);
+
+    mocks.messagesList.mockResolvedValue([
+      makeMessage({ id: 'ws_streaming_%5B1%5D', seq: '2', conversation_id: 'conv-1' }),
+      makeMessage({ id: 'agent-tab-snapshot-agent-job-1#0-abc', seq: '3', conversation_id: 'conv-1' }),
+    ]);
+    await service!.syncNow();
+    expect(warn).toHaveBeenCalledTimes(3);
+    expect(warn).toHaveBeenLastCalledWith('[ConversationSync] skipped 2 message(s) for link-1 (invalid_id=2)');
+  });
+
+  // risk: unbounded per-link cache or cross-link interference when links come and go
+  it('tracks links independently and prunes links no longer returned by Cloud', async () => {
+    service!.wrapKey('conv-1', testPublicJwk);
+    service!.wrapKey('conv-2', testPublicJwk);
+    const warn = vi.mocked(Logging.background.warn);
+
+    mocks.messagesList.mockImplementation(async (convId?: string) => [
+      makeMessage({ id: `ws_streaming_%5B${ convId ?? '' }%5D`, seq: '2', conversation_id: convId ?? '' }),
+    ]);
+
+    mockLinks([
+      { id: 'link-1', remote_conversation_id: 'conv-1' },
+      { id: 'link-2', remote_conversation_id: 'conv-2' },
+    ]);
+    await service!.syncNow();
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledWith('[ConversationSync] skipped 1 message(s) for link-1 (invalid_id=1)');
+    expect(warn).toHaveBeenCalledWith('[ConversationSync] skipped 1 message(s) for link-2 (invalid_id=1)');
+
+    mockLinks([{ id: 'link-2', remote_conversation_id: 'conv-2' }]);
+    await service!.syncNow();
+    expect(warn).toHaveBeenCalledTimes(2);
+
+    mockLinks([
+      { id: 'link-1', remote_conversation_id: 'conv-1' },
+      { id: 'link-2', remote_conversation_id: 'conv-2' },
+    ]);
+    await service!.syncNow();
+    expect(warn).toHaveBeenCalledTimes(3);
+    expect(warn).toHaveBeenLastCalledWith('[ConversationSync] skipped 1 message(s) for link-1 (invalid_id=1)');
+  });
+
+  // risk: cloud-side 400 rejection warnings must remain per-message for diagnosability
+  it('preserves per-message cloud 400 rejection warnings in pushDeltas()', async () => {
+    service!.wrapKey('conv-1', testPublicJwk);
+    mocks.messagesList.mockResolvedValue([makeMessage({ id: 'msg-1', seq: '2', conversation_id: 'conv-1' })]);
+    mocks.cloudRequest.mockImplementation(async (method: string, reqPath: string) => {
+      if (method === 'GET' && reqPath === '/cloud-chat-links?includeCounts=0') {
+        return jsonResponse({
+          data: {
+            conversations: [
+              {
+                id:                        'link-1',
+                remote_conversation_id:    'conv-1',
+                privacy_mode:              'encrypted_bodies',
+                upload_cursor:             0,
+                has_pending_cloud_results: 0,
+              },
+            ],
+          },
+        });
+      }
+      if (method === 'POST' && reqPath === '/cloud-chat-links/link-1/deltas') {
+        return jsonResponse({ error: 'invalid_payload', index: 0 }, 400);
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    await service!.syncNow();
+
+    const warn = vi.mocked(Logging.background.warn);
+    expect(warn).toHaveBeenCalledWith('[ConversationSync] skipped message msg-1 (invalid_payload)');
   });
 });

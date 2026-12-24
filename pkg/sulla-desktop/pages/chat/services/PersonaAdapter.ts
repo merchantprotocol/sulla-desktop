@@ -23,6 +23,7 @@ import { watch, type ComputedRef, type WatchStopHandle } from 'vue';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
 import { newHumanSendId, type HumanSendDispatch, type HumanSendPath } from '@pkg/shared/HumanSend';
 import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
+import { CloudSyncMessageId } from '@pkg/shared/CloudSyncMessageId';
 
 import { StreamUpdateScheduler } from './StreamUpdateScheduler';
 import { OptimisticSendFeedback } from './OptimisticSendFeedback';
@@ -309,6 +310,20 @@ export class PersonaAdapter {
     // without replaying history onto ChatController, while syncing any uncompleted
     // in-flight streaming/thinking bubbles so live turns stay visible and seal on run-end.
     this.seedPreExistingBackendMessages();
+    // ChatPage starts DB restore before constructing this adapter but does not
+    // await it. Re-check the seed boundary once canonical history has settled so
+    // an initially empty controller is not mistaken for a new, all-missing tail.
+    if (opts.awaitRestoreReady) {
+      void opts.awaitRestoreReady().then(() => {
+        if (!this.disposed) {
+          // Publish any trailing live delta before reseeding signatures; otherwise
+          // a just-completed row can be seeded with its final signature before
+          // the queued sync gets a chance to map that final state.
+          this.messageSyncScheduler.flush();
+          this.seedPreExistingBackendMessages();
+        }
+      }).catch(error => console.warn('[PersonaAdapter] transcript restore wait failed:', error));
+    }
     if (opts.agentTabContractId && opts.agentTabThreadId) {
       void this.acknowledgeAndHydrateAgentTab(opts.agentTabContractId, opts.agentTabThreadId);
     }
@@ -979,18 +994,55 @@ export class PersonaAdapter {
   }
 
   private seedPreExistingBackendMessages(): void {
+    const backend = this.ci.messages.value;
+    const controllerMessages = this.controller.thread.value.messages;
+    const controllerIds = new Set(controllerMessages.map(message => String(message.id)));
+    // The persona may outlive this adapter (for example, a system heartbeat can
+    // finish while its chat view is being restored). Skip rows through the last
+    // controller-backed history row, but reconcile a missing backend suffix: it
+    // may contain completed replies from a run this renderer did not start.
+    // Keeping backfill to the suffix also preserves order when rows are appended.
+    // Empty is ambiguous at initial mount: ThreadDbRestore may still be loading
+    // the controller history. Treat that snapshot as un-restored history instead
+    // of replaying the persona's entire existing transcript into the controller.
+    const controllerHistoryIsEmpty = controllerMessages.length === 0;
+    const lastRestoredBackendIndex = controllerHistoryIsEmpty
+      ? backend.length - 1
+      : backend.findLastIndex(message => message?.id && controllerIds.has(String(message.id)));
     let hasUncompletedInFlight = false;
-    for (const message of this.ci.messages.value) {
+    let hasUnrepresentedBackendMessage = false;
+    for (let index = 0; index < backend.length; index++) {
+      const message = backend[index];
       if (!message?.id) continue;
       if (this.isUncompletedInFlightBubble(message)) {
         hasUncompletedInFlight = true;
         continue;
       }
-      this.seen.add(message.id);
-      this.preExistingBackendIds.add(message.id);
-      this.lastRawSignature.set(message.id, this.rawSignature(message));
+
+      const representedByController = controllerIds.has(String(message.id));
+      const withinRestoredHistoryPrefix = controllerHistoryIsEmpty ||
+        (lastRestoredBackendIndex >= 0 && index <= lastRestoredBackendIndex);
+      if (!representedByController && !withinRestoredHistoryPrefix) {
+        // A first seed can run before async history restore. If this row was
+        // optimistically seeded while the controller was empty, let the settled
+        // restore pass reconsider it against the now-known history boundary.
+        this.seen.delete(message.id);
+        this.preExistingBackendIds.delete(message.id);
+        this.lastRawSignature.delete(message.id);
+        hasUnrepresentedBackendMessage = true;
+        continue;
+      }
+
+      // Live sync owns the fingerprint once it has seen this row. Re-seeding
+      // must not freeze an unsynced completion/tool-status delta behind the
+      // unchanged-signature fast path in syncMessages().
+      if (!this.seen.has(message.id)) {
+        this.seen.add(message.id);
+        this.preExistingBackendIds.add(message.id);
+        this.lastRawSignature.set(message.id, this.rawSignature(message));
+      }
     }
-    if (hasUncompletedInFlight) {
+    if (hasUncompletedInFlight || hasUnrepresentedBackendMessage) {
       this.syncMessages();
     }
   }
@@ -1159,7 +1211,7 @@ export class PersonaAdapter {
         const text = snapshotContentToString(raw.content);
         if (!text.trim()) return;
         const kind = raw.role === 'user' ? 'user' : 'sulla';
-        const id = asMessageId(String(raw.id || `agent-tab-snapshot-${ contractId }-${ index }`));
+        const id = asMessageId(String(raw.id || CloudSyncMessageId.agentTabSnapshotId(contractId, index)));
         const signature = `${ kind }|${ text }`;
         if (existingIds.has(String(id)) || existingSignatures.has(signature)) return;
         existingIds.add(String(id));
