@@ -341,7 +341,14 @@ export class BackendGraphWebSocketService {
   private readonly completionWakeFlights = new Map<string, CompletionWakeFlight>();
   /** Keeps post-start receipt settlement visible to drain after coalescing is released. */
   private readonly completionWakeSettlements = new Set<Promise<void>>();
-  private readonly heartbeatThreadIdentity = new HeartbeatThreadIdentity();
+  private heartbeatThreadIdentityInstance?: HeartbeatThreadIdentity;
+  /**
+   * Stateless identity helper, created on first use so a prototype-built service
+   * (no constructor/field initializers) still routes Heartbeat messages.
+   */
+  private get heartbeatThreadIdentity(): HeartbeatThreadIdentity {
+    return this.heartbeatThreadIdentityInstance ??= new HeartbeatThreadIdentity();
+  }
   private readonly heartbeatWakeRequester?: HeartbeatWakeRequester;
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
   private decisionAnswerRetrying = false;
