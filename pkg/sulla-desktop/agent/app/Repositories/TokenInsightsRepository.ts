@@ -16,7 +16,7 @@ const TOTAL = '(r.uncached_input_tokens + r.cache_read_tokens + r.cache_write_to
 
 /**
  * Read-only aggregates that join the usage ledger (provider_usage_records, story A)
- * to stored per-turn facts (agent_turn_facts, story C) on turn_key.
+ * to stored per-turn facts (agent_turn_facts, story C) on turn_key (stored by the ledger as provider_usage_records.dedupe_key).
  * The ledger side is bounded by the indexed ts range; the facts side is a key lookup.
  */
 export class TokenInsightsRepository implements EmptyTurnTokensSource, WakeReasonTokensSource, HistoryHorizonSource {
@@ -32,7 +32,7 @@ export class TokenInsightsRepository implements EmptyTurnTokensSource, WakeReaso
               COALESCE(SUM(r.uncached_input_tokens) FILTER (WHERE f.turn_key IS NOT NULL), 0) AS linked_uncached,
               COALESCE(SUM(r.uncached_input_tokens) FILTER (WHERE f.empty_turn IS TRUE), 0) AS empty_uncached
          FROM provider_usage_records r
-         LEFT JOIN agent_turn_facts f ON f.turn_key = r.turn_key
+         LEFT JOIN agent_turn_facts f ON f.turn_key = r.dedupe_key
         WHERE r.ts >= $1::timestamptz AND r.ts < $2::timestamptz
         GROUP BY r.provider_id`,
       [from.toISOString(), to.toISOString()],
@@ -54,7 +54,7 @@ export class TokenInsightsRepository implements EmptyTurnTokensSource, WakeReaso
               COALESCE(SUM(${TOTAL}), 0) AS tokens,
               COALESCE(SUM(r.uncached_input_tokens), 0) AS uncached
          FROM provider_usage_records r
-         JOIN agent_turn_facts f ON f.turn_key = r.turn_key
+         JOIN agent_turn_facts f ON f.turn_key = r.dedupe_key
         WHERE r.ts >= $1::timestamptz AND r.ts < $2::timestamptz
         GROUP BY 1`,
       [from.toISOString(), to.toISOString()],
