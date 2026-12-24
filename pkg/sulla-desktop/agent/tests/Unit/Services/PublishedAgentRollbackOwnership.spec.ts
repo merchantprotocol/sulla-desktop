@@ -68,7 +68,13 @@ function files(endpoint: string): Promise<Response> {
   if (endpoint === '/v1/local/system-areas') return Promise.resolve(Response.json([{ id: 'home', systemArea: 'sulla' }]));
   if (endpoint.startsWith('/v1/files?')) return Promise.resolve(Response.json(rows));
   if (endpoint === `/v1/files/${ rows[0].id }`) return Promise.resolve(Response.json(rows[0]));
-  if (endpoint.startsWith(`/v1/files/${ rows[0].id }/preview`)) return Promise.resolve(new Response(packageText, { status: 200 }));
+  // Published package bytes are read by exact file + version through the system-area content route.
+  if (endpoint.startsWith('/v1/local/system-areas/use-case-content?')) {
+    const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1));
+    if (query.get('fileId') === rows[0].id && query.get('versionId') === rows[0].published_version_id) {
+      return Promise.resolve(new Response(packageText, { status: 200 }));
+    }
+  }
   if (endpoint === '/v1/local/system-areas/audit') return Promise.resolve(Response.json({ ok: true }));
   throw new Error(`Unexpected Files request ${ endpoint }`);
 }

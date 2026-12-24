@@ -41,6 +41,23 @@ vi.mock('../../../integrations/select_box', () => ({ getSelectBoxProvider: vi.fn
 vi.mock('../../../tools/models/shared', () => ({ getCliStatus: async() => ({ installed: false }) }));
 vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
 vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ hasPendingCredential: () => false }));
+// Public provider model lists come from the Cloud shared catalog (the listing authority).
+vi.mock('../../../languagemodels/sharedModelCatalog', async(importOriginal) => {
+  const catalog: Record<string, { id: string; name: string }[]> = {
+    'claude-code': [{ id: 'claude-code', name: 'Auto (Claude picks)' }, { id: 'claude-opus-5-5', name: 'Opus 5.5' }],
+    codex:         [{ id: 'codex', name: 'Auto (CLI default)' }, { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }],
+    grok:          [{ id: 'grok-4.6', name: 'Grok 4.6' }],
+    openai:        [{ id: 'gpt-x', name: 'GPT X' }],
+  };
+  return {
+    ...await importOriginal<object>(),
+    sharedModelCatalog: {
+      listModels: async(providerId: string) => catalog[providerId] ?? [],
+      refreshNow: async() => undefined,
+      getStatus: () => ({ authority: 'shared-model-catalog', state: 'fresh' }),
+    },
+  };
+});
 vi.mock('../../../languagemodels/codexModelCatalog', () => ({ listCodexModels: async() => [{ id: 'codex', name: 'Auto (CLI default)' }, { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }] }));
 vi.mock('../../../languagemodels/claudeModelCatalog', () => ({ listClaudeCodeModels: async() => [{ id: 'claude-code', name: 'Auto (Claude picks)' }, { id: 'claude-opus-5-5', name: 'Opus 5.5' }] }));
 
