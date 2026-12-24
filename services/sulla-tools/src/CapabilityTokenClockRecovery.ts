@@ -8,13 +8,14 @@ import {
 } from '../../../packages/runtime-protocol/src/capabilityToken.js';
 
 import type {
-  CapabilityRevocationStore, CapabilityTokenClaims,
+  CapabilityLifecycleLiveness, CapabilityRevocationStore, CapabilityTokenClaims,
 } from '../../../packages/runtime-protocol/src/capabilityToken.js';
 
 export interface CapabilityTokenVerificationOptions {
   category?:             string;
   tool?:                 string;
   revocations?:          CapabilityRevocationStore;
+  lifecycles?:           CapabilityLifecycleLiveness;
   clockToleranceSeconds?: number;
 }
 

@@ -151,7 +151,10 @@ export class FilesContainerClient {
     const servicePassword = await this.dependencies.getServicePassword();
     // Files owns identity. A tool context's subject is never trusted for caller identification.
     const sub = await this.localPrincipal(api, request, servicePassword);
-    const token = issueCapabilityToken({ ...context, sub, scopes: ['files/*'], expiresInSeconds: 300 }, sullaFilesCapabilityKey(servicePassword));
+    // Copy only the caller fields Files reads: a full tool context would carry its
+    // agent-container `lifecycle` marker, which Files refuses.
+    const { org_id, group_ids, agent_id, job_id, thread_id, device_id } = context;
+    const token = issueCapabilityToken({ org_id, group_ids, agent_id, job_id, thread_id, device_id, sub, scopes: ['files/*'], expiresInSeconds: 300 }, sullaFilesCapabilityKey(servicePassword));
     const headers = new Headers(init.headers);
     headers.set('authorization', `Bearer ${ token }`);
     if (init.body) headers.set('content-type', 'application/json');
