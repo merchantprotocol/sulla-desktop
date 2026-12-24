@@ -112,7 +112,6 @@ export class SullaUseCaseFiles {
   private startupReconciliationFailures = 0;
   private startupReconciliationTimer?: NodeJS.Timeout;
   private packageChangeFeed?: UseCaseFilesJournalFeed;
-  private readonly reportedModelConflicts = new Set<string>();
   private readonly reportedIndexErrors = new Map<string,string>();
   private readonly packageOutcomes = new Map<string,string>();
   private readonly projectedPackageSignatures = new Map<string,string>();
@@ -534,18 +533,6 @@ export class SullaUseCaseFiles {
     await this.activatePackage(new UseCasePackageIdentity(type, slug));
   }
 
-  /** Legacy migration only; marker-pending scans project Files packages and never call this. */
-  private async reportModelConflict(slug:string, anchor:FilesRow, versionId:string, message:string):Promise<void> {
-    const key = `${ slug }\0${ anchor.id }\0${ versionId }`;
-    if (this.reportedModelConflicts.has(key)) return;
-    const detail = `agents/${ slug }: ${ message }`;
-    const recorded = await this.requestFiles('/v1/local/system-areas/audit', { method:'POST', body:json({ fileId:anchor.id, versionId, action:'use-case-model-conflict', details:{ message:detail } }) });
-    if (!recorded.ok) throw new Error(`Files could not record the model settings conflict (${ recorded.status })`);
-    this.reportedModelConflicts.add(key);
-    console.warn(`[UseCases] model mapping conflict: ${ detail }`);
-    if (Notification.isSupported()) new Notification({ title:'Ability model settings need review', body:detail.slice(0, 240) }).show();
-  }
-
   private async auditError(file:FilesRow|undefined, versionId:string|undefined, message:string, packageKey:string):Promise<void> {
     const fileKey = file?.id ?? packageKey;
     const errorSignature = `${ file?.path ?? packageKey }\0${ versionId ?? '-' }\0${ message }`;
@@ -829,11 +816,7 @@ export class SullaUseCaseFiles {
             pending:!!pending, verifyVersion, ...(pending ? {} : { project }),
             ...(pendingRegistration ? { settlePending:{ editToken:pendingRegistration.editToken, revision:pendingRegistration.revision } } : {}),
           });
-          if (result.outcome === 'conflict') {
-            await verifyVersion();
-            await this.reportModelConflict(slug, anchor, versionId, result.message);
-          }
-          else if (result.outcome === 'written') {
+          if (result.outcome === 'written') {
             if (pending) createdAgentBinding = result.written ?? undefined;
             else projected = true;
           }

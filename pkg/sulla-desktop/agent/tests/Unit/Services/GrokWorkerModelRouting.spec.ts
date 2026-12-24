@@ -55,6 +55,11 @@ vi.mock('../../../languagemodels/modelRouter', () => ({ modelRouter: {
   writeFilePublishedBinding: async(slug: string, agentId: string, expected: any, next: any) => {
     const existing = f.settings.workerBindings[slug];
     if (expected === null ? existing : existing?.revision !== expected.revision) throw new Error('changed while its file publication was applied');
+    if (next === null) {
+      const { [slug]: _removed, ...rest } = f.settings.workerBindings;
+      f.settings.workerBindings = rest;
+      return null;
+    }
     const revision = (expected?.revision ?? 0) + 1;
     const binding = { ...next, agentId, revision, filePublication: { ...next.filePublication, revision } };
     f.set({ [slug]: binding });
@@ -171,16 +176,22 @@ describe('Grok subscription model mapping', () => {
     expect(f.set).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the same agent\'s owner mapping on reactivation even when the package pin differs or Grok is offline', async() => {
+  // Story: A newly approved agent file version is the source of the agent's model, replacing an older unpublished mapping; a mapping the file does not declare is removed.
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md A8c, live acceptance round 3 (#4573)
+  // Catches: a stale un-owned mapping (e.g. a leftover antigravity pin) outliving the file that now defines the agent's model.
+  it('replaces an un-owned mapping with the published model, removes it when the file declares none, and is a no-op for the same version', async() => {
     const owner = { editToken: 'owner-edit', agentId: 'agent-published-exact-id', revision: 3, connections: { codex: 'codex-subscription' }, candidates: [{ provider: 'codex', model: 'gpt-6-luna', effort: 'max' }] };
     f.settings.workerBindings['grok-pr-reviewer'] = structuredClone(owner);
-    f.providers = [{ id: 'grok', connected: false, models: [] }, { id: 'codex', connected: false, models: [] }];
-    f.accounts.grok = 'default';
     const routing = new WorkerModelRoutingService();
-    expect(await routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', { candidates: [grok] }, publication)).toMatchObject({ outcome: 'conflict', message: expect.stringContaining("owner's model mapping (codex/gpt-6-luna (max)) was kept") });
-    expect(await routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', { candidates: [owner.candidates[0]] }, publication)).toEqual({ outcome: 'unchanged' });
-    expect(f.settings.workerBindings['grok-pr-reviewer']).toEqual(owner);
-    expect(f.set).not.toHaveBeenCalled();
+
+    const replaced = await routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', { candidates: [grok] }, publication);
+    expect(replaced).toMatchObject({ outcome: 'written' });
+    expect(f.settings.workerBindings['grok-pr-reviewer']).toMatchObject({ agentId: 'agent-published-exact-id', candidates: [grok], filePublication: publication });
+    expect(await routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', { candidates: [grok] }, publication)).toEqual({ outcome: 'unchanged' });
+
+    f.settings.workerBindings['grok-pr-reviewer'] = structuredClone(owner);
+    expect(await routing.reconcilePublishedPackageBinding('grok-pr-reviewer', 'agent-published-exact-id', undefined, { fileId: 'file-1', versionId: 'version-2' })).toEqual({ outcome: 'written', written: null });
+    expect(f.settings.workerBindings['grok-pr-reviewer']).toBeUndefined();
   });
 
   it('still requires an exact live subscription model for a new package mapping and refuses another owner before writing', async() => {
