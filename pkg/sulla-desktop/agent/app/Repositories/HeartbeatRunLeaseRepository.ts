@@ -1,0 +1,277 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import type {
+  HeartbeatRunLeaseOwner,
+  HeartbeatWorkflowRecoveryRequest,
+  HeartbeatLeaseWork,
+  HeartbeatLeaseHandoff,
+  HeartbeatRunLeaseStore,
+  HeartbeatLeaseProcessLiveness,
+} from '../../services/HeartbeatRunLease';
+
+export const HEARTBEAT_RUN_LEASE_KEY = 'sulla:heartbeat:run_lease:v1';
+
+interface RedisLeaseCommands {
+  get(key: string): Promise<string | null>;
+  eval(script: string, numberOfKeys: number, ...args: string[]): Promise<unknown>;
+}
+
+export interface HeartbeatLeaseRedisClientSource {
+  initialize(): Promise<boolean>;
+  getClient(): RedisLeaseCommands;
+}
+
+interface StoredLease {
+  owner?: HeartbeatRunLeaseOwner;
+}
+
+/** Redis-backed repository: every transition is one Lua operation using Redis TTL time. */
+export class RedisHeartbeatRunLeaseStore implements HeartbeatRunLeaseStore {
+  constructor(
+    private readonly clientSource: HeartbeatLeaseRedisClientSource,
+    private readonly processLiveness: HeartbeatLeaseProcessLiveness,
+  ) {}
+
+  async claim(owner: HeartbeatRunLeaseOwner, reason: string, initialWork: HeartbeatLeaseWork, ttlMs: number): Promise<boolean> {
+    const client = await this.client();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const existingRaw = await client.get(HEARTBEAT_RUN_LEASE_KEY);
+      const takeoverAllowed = existingRaw ? this.isOwnerProcessGone(existingRaw) : false;
+      const result = this.parseResult(await client.eval(RedisHeartbeatRunLeaseStore.CLAIM_SCRIPT, 1,
+        HEARTBEAT_RUN_LEASE_KEY,
+        JSON.stringify(owner),
+        String(ttlMs),
+        reason,
+        JSON.stringify(initialWork),
+        existingRaw ?? '',
+        takeoverAllowed ? '1' : '0')) as { status?: string };
+      if (result.status === 'acquired') return true;
+      if (result.status === 'coalesced') return false;
+      // A lease value can change between GET and EVAL; re-read once so a dead
+      // process that queued immediately before takeover does not delay restart.
+    }
+    return false;
+  }
+
+  async queueWake(reason: string, workflowRecovery: HeartbeatWorkflowRecoveryRequest | undefined, ttlMs: number): Promise<boolean> {
+    const client = await this.client();
+    const raw = await client.get(HEARTBEAT_RUN_LEASE_KEY);
+    if (!raw || this.isOwnerProcessGone(raw)) return false;
+    const result = await client.eval(RedisHeartbeatRunLeaseStore.QUEUE_SCRIPT, 1,
+      HEARTBEAT_RUN_LEASE_KEY,
+      String(ttlMs),
+      reason,
+      JSON.stringify(workflowRecovery ? [workflowRecovery] : []));
+    return Number(result) === 1;
+  }
+
+  async begin(owner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<HeartbeatLeaseWork | null> {
+    const client = await this.client();
+    const result = this.parseResult(await client.eval(RedisHeartbeatRunLeaseStore.BEGIN_SCRIPT, 1,
+      HEARTBEAT_RUN_LEASE_KEY, owner.token, String(ttlMs))) as { status?: string } & HeartbeatLeaseWork;
+    if (result.status !== 'begun') return null;
+    return this.toWork(result);
+  }
+
+  async release(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseWork | null> {
+    const client = await this.client();
+    const result = this.parseResult(await client.eval(RedisHeartbeatRunLeaseStore.RELEASE_SCRIPT, 1,
+      HEARTBEAT_RUN_LEASE_KEY, owner.token)) as { status?: string } & HeartbeatLeaseWork;
+    if (result.status !== 'released') return null;
+    return this.toWork(result);
+  }
+
+  async renew(owner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<boolean> {
+    const client = await this.client();
+    const result = await client.eval(RedisHeartbeatRunLeaseStore.RENEW_SCRIPT, 1,
+      HEARTBEAT_RUN_LEASE_KEY, owner.token, String(ttlMs));
+    return Number(result) === 1;
+  }
+
+  async complete(owner: HeartbeatRunLeaseOwner, nextOwner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<HeartbeatLeaseHandoff | null> {
+    const client = await this.client();
+    const result = this.parseResult(await client.eval(RedisHeartbeatRunLeaseStore.COMPLETE_SCRIPT, 1,
+      HEARTBEAT_RUN_LEASE_KEY, owner.token, JSON.stringify(nextOwner), String(ttlMs))) as {
+        status?: string;
+        owner?: HeartbeatRunLeaseOwner | null;
+      } & HeartbeatLeaseWork;
+    if (result.status !== 'completed') return null;
+    return { owner: result.owner ?? null, work: this.toWork(result) };
+  }
+
+  private toWork(result: Partial<HeartbeatLeaseWork>): HeartbeatLeaseWork {
+    return {
+      count: Number(result.count) || 0,
+      reasons: Array.isArray(result.reasons) ? result.reasons.map(String) : [],
+      workflowRecoveries: Array.isArray(result.workflowRecoveries) ? result.workflowRecoveries : [],
+    };
+  }
+
+  private async client(): Promise<RedisLeaseCommands> {
+    if (!await this.clientSource.initialize()) throw new Error('Heartbeat run lease Redis is unavailable.');
+    return this.clientSource.getClient();
+  }
+
+  private isOwnerProcessGone(raw: string): boolean {
+    try {
+      const owner = (JSON.parse(raw) as StoredLease).owner;
+      return !!owner && Number.isSafeInteger(owner.processId) && !this.processLiveness.isAlive(owner);
+    } catch {
+      return false;
+    }
+  }
+
+  private parseResult(value: unknown): unknown {
+    const raw = typeof value === 'string' ? value : String(value ?? '');
+    return JSON.parse(raw);
+  }
+
+  private static readonly CLAIM_SCRIPT = `
+local key = KEYS[1]
+local raw = redis.call('GET', key)
+local owner = cjson.decode(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local reason = ARGV[3]
+local incoming = cjson.decode(ARGV[4])
+local expectedRaw = ARGV[5]
+local takeoverAllowed = ARGV[6] == '1'
+local function appendReason(record, value)
+  record.pendingWakeReasons = record.pendingWakeReasons or {}
+  if value and value ~= '' then
+    local found = false
+    for _, existing in ipairs(record.pendingWakeReasons) do if existing == value then found = true end end
+    if not found and #record.pendingWakeReasons < 32 then table.insert(record.pendingWakeReasons, value) end
+  end
+end
+local function appendWorkflow(record, workflow)
+  record.pendingWorkflowRecoveries = record.pendingWorkflowRecoveries or {}
+  local found = false
+  for _, existing in ipairs(record.pendingWorkflowRecoveries) do
+    if existing.executionId == workflow.executionId then found = true end
+  end
+  if not found then table.insert(record.pendingWorkflowRecoveries, workflow) end
+end
+local function appendIncoming(record)
+  record.pendingWakeCount = (record.pendingWakeCount or 0) + (incoming.count or 0)
+  for _, value in ipairs(incoming.reasons or {}) do appendReason(record, value) end
+  for _, workflow in ipairs(incoming.workflowRecoveries or {}) do appendWorkflow(record, workflow) end
+end
+if not raw then
+  local record = { owner = owner, started = false, pendingWakeCount = 0, pendingWakeReasons = {}, pendingWorkflowRecoveries = {} }
+  appendIncoming(record)
+  redis.call('SET', key, cjson.encode(record), 'PX', ttl)
+  return cjson.encode({ status = 'acquired' })
+end
+if takeoverAllowed and raw == expectedRaw then
+  local record = cjson.decode(raw)
+  record.owner = owner
+  record.started = false
+  appendIncoming(record)
+  redis.call('SET', key, cjson.encode(record), 'PX', ttl)
+  return cjson.encode({ status = 'acquired', takeover = true })
+end
+local record = cjson.decode(raw)
+if record.owner and record.owner.token == owner.token then
+  return cjson.encode({ status = 'acquired' })
+end
+if (incoming.count and incoming.count > 0) or #(incoming.workflowRecoveries or {}) > 0 then appendIncoming(record)
+elseif reason and reason ~= '' then
+  record.pendingWakeCount = (record.pendingWakeCount or 0) + 1
+  appendReason(record, reason)
+end
+local remaining = redis.call('PTTL', key)
+redis.call('SET', key, cjson.encode(record), 'PX', remaining > 0 and remaining or ttl)
+return cjson.encode({ status = 'coalesced' })
+`;
+
+  private static readonly QUEUE_SCRIPT = `
+local key = KEYS[1]
+local raw = redis.call('GET', key)
+if not raw then return 0 end
+local record = cjson.decode(raw)
+record.pendingWakeCount = (record.pendingWakeCount or 0) + 1
+record.pendingWakeReasons = record.pendingWakeReasons or {}
+local reason = ARGV[2]
+local found = false
+for _, existing in ipairs(record.pendingWakeReasons) do if existing == reason then found = true end end
+if reason ~= '' and not found and #record.pendingWakeReasons < 32 then table.insert(record.pendingWakeReasons, reason) end
+record.pendingWorkflowRecoveries = record.pendingWorkflowRecoveries or {}
+for _, workflow in ipairs(cjson.decode(ARGV[3])) do
+  local duplicate = false
+  for _, existing in ipairs(record.pendingWorkflowRecoveries) do if existing.executionId == workflow.executionId then duplicate = true end end
+  if not duplicate then table.insert(record.pendingWorkflowRecoveries, workflow) end
+end
+local remaining = redis.call('PTTL', key)
+redis.call('SET', key, cjson.encode(record), 'PX', remaining > 0 and remaining or tonumber(ARGV[1]))
+return 1
+`;
+
+  private static readonly BEGIN_SCRIPT = `
+local key = KEYS[1]
+local raw = redis.call('GET', key)
+if not raw then return cjson.encode({ status = 'lost' }) end
+local record = cjson.decode(raw)
+if not record.owner or record.owner.token ~= ARGV[1] then return cjson.encode({ status = 'lost' }) end
+record.started = true
+local work = {
+  status = 'begun',
+  count = record.pendingWakeCount or 0,
+  reasons = record.pendingWakeReasons or {},
+  workflowRecoveries = record.pendingWorkflowRecoveries or {}
+}
+record.pendingWakeCount = 0
+record.pendingWakeReasons = {}
+record.pendingWorkflowRecoveries = {}
+local remaining = redis.call('PTTL', key)
+redis.call('SET', key, cjson.encode(record), 'PX', remaining > 0 and remaining or tonumber(ARGV[2]))
+return cjson.encode(work)
+`;
+
+  private static readonly RELEASE_SCRIPT = `
+local key = KEYS[1]
+local raw = redis.call('GET', key)
+if not raw then return cjson.encode({ status = 'lost' }) end
+local record = cjson.decode(raw)
+if not record.owner or record.owner.token ~= ARGV[1] then return cjson.encode({ status = 'lost' }) end
+redis.call('DEL', key)
+return cjson.encode({
+  status = 'released',
+  count = record.pendingWakeCount or 0,
+  reasons = record.pendingWakeReasons or {},
+  workflowRecoveries = record.pendingWorkflowRecoveries or {}
+})
+`;
+
+  private static readonly RENEW_SCRIPT = `
+local key = KEYS[1]
+local raw = redis.call('GET', key)
+if not raw then return 0 end
+local record = cjson.decode(raw)
+if not record.owner or record.owner.token ~= ARGV[1] then return 0 end
+return redis.call('PEXPIRE', key, tonumber(ARGV[2]))
+`;
+
+  private static readonly COMPLETE_SCRIPT = `
+local key = KEYS[1]
+local raw = redis.call('GET', key)
+if not raw then return cjson.encode({ status = 'lost' }) end
+local record = cjson.decode(raw)
+if not record.owner or record.owner.token ~= ARGV[1] then return cjson.encode({ status = 'lost' }) end
+local count = record.pendingWakeCount or 0
+local reasons = record.pendingWakeReasons or {}
+local workflows = record.pendingWorkflowRecoveries or {}
+if count > 0 or #workflows > 0 then
+  record.owner = cjson.decode(ARGV[2])
+  record.started = false
+  record.pendingWakeCount = 0
+  record.pendingWakeReasons = {}
+  record.pendingWorkflowRecoveries = {}
+  redis.call('SET', key, cjson.encode(record), 'PX', tonumber(ARGV[3]))
+  return cjson.encode({ status = 'completed', owner = record.owner, count = count, reasons = reasons, workflowRecoveries = workflows })
+end
+redis.call('DEL', key)
+return cjson.encode({ status = 'completed', owner = cjson.null, count = 0, reasons = {}, workflowRecoveries = {} })
+`;
+}
