@@ -498,11 +498,12 @@ describe('published legacy agent registration retry', () => {
     expect((await db.query('SELECT system_prompt,prompt_content,use_case_version_id,user_edited FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
       .toEqual({ system_prompt: 'Prompt version two.', prompt_content: 'Prompt version two.', use_case_version_id: 'config-v1', user_edited: false });
 
-    // Exercise the real Studio/editor entry rather than manufacturing ownership with SQL.
+    // Exercise the real Studio/editor entry rather than manufacturing ownership with SQL. The
+    // agent-definitions:update IPC handler maps an editor prompt onto both systemPrompt and promptContent.
     const { agentDefinitionService } = await import('../../../services/AgentDefinitionService');
     const linked = await agentDefinitionService.findBySlug(slug);
     expect(linked?.use_case_file_id).toBe('republish-config');
-    const edited = await agentDefinitionService.update(linked!.id, { promptContent: 'Owner prompt.' }, undefined, { fromEditor: true });
+    const edited = await agentDefinitionService.update(linked!.id, { systemPrompt: 'Owner prompt.', promptContent: 'Owner prompt.' }, undefined, { fromEditor: true });
     expect(edited?.user_edited).toBe(true);
     packageRows[1].published_version_id = 'prompt-v3';
     packageRows[1].current_version_id = 'prompt-v3';

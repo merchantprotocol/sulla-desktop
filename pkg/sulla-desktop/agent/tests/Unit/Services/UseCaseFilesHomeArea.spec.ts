@@ -407,10 +407,12 @@ describe('Use Cases home collection from the Files system-areas producer', () =>
       if (endpoint === `/v1/files/${ FILE }`) return Response.json(row);
       throw new Error(endpoint);
     });
+    // Since #4499 an unedited linked row is re-projected whenever its runtime content differs from the
+    // published package, even when the anchor version is unchanged, so V1 replaces the stale seeded prompt.
     for (version of [V1, V2]) {
       await scanner.scan();
       expect((await f.app.query('SELECT id,slug,name,enabled,status,system_prompt,use_case_file_id,use_case_version_id FROM agent_definitions')).rows)
-        .toEqual([{ id:'original',slug:'advisor',name:'Advisor',enabled:true,status:'production',system_prompt:version === V1 ? 'original prompt' : version,
+        .toEqual([{ id:'original',slug:'advisor',name:'Advisor',enabled:true,status:'production',system_prompt:version,
           use_case_file_id:FILE,use_case_version_id:version }]);
     }
   });

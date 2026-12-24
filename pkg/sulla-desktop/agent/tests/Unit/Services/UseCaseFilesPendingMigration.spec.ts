@@ -623,8 +623,10 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     publish(FILE, ROOT_PATH, V1, manifest(SLUG));
     const service = new SullaUseCaseFiles(files);
     await service.scan();
-    // The owner disables the agent, clears its model mapping and edits its settings.
-    await f.db.query(`UPDATE agent_definitions SET enabled=FALSE,status='draft',model=NULL,config='{"owner":"edit"}' WHERE slug=$1`, [SLUG]);
+    // The owner disables the agent, clears its model mapping and edits its settings. A Studio settings
+    // edit of a linked Files agent marks it user_edited (AgentDefinitionService fromEditor), which is what
+    // keeps a rescan from re-projecting the published content over it (#4499).
+    await f.db.query(`UPDATE agent_definitions SET enabled=FALSE,status='draft',model=NULL,config='{"owner":"edit"}',user_edited=TRUE WHERE slug=$1`, [SLUG]);
     f.owned.delete(SLUG);
     const edited = await agent();
 
