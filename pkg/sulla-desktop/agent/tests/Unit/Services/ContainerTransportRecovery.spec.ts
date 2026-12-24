@@ -38,12 +38,20 @@ const edges = vi.hoisted(() => ({
   seedContentAddressedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
   seedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
   chownGuestPaths: vi.fn(async() => {}),
-  createProviderFiles: vi.fn(async() => ({ bindMount: 'fixture', dispose: async() => {} })),
+  // The launcher's mount policy parses every explicit bind as source:target[:mode] (the real transport's shape).
+  createProviderFiles: vi.fn(async() => ({ bindMount: '/fixture/provider-transport/run:/run/sulla-provider-files:ro', dispose: async() => {} })),
+  execFile: vi.fn((_file: string, argv: string[], _options: unknown, done: (error: Error | null, stdout: string, stderr: string) => void) => {
+    const script = argv[4] ?? '';
+    const stdout = script.includes('mktemp -d') ? `/tmp/sulla-agent-workspace-directory-${ argv[6] ?? 'fixture' }-fixture\n` : '';
+    queueMicrotask(() => done(null, stdout, ''));
+    return new (require('node:events').EventEmitter)();
+  }),
 }));
 beforeEach(() => {
   edges.createGuestRuntimeDirectory.mockImplementation(async() => fixtureWorkspace());
 });
-vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
+// Guest commands run through the fake guest: spawn for the launcher, execFile for GuestRuntimeTransport.
+vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn, execFile: edges.execFile }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: edges.getApiToken }) }));
 // Admission itself is covered by WakeAdmission specs; these launches run on an awake host.
@@ -63,9 +71,12 @@ vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await
   getGuestRuntimeIdentity: edges.getGuestRuntimeIdentity, createGuestRuntimeDirectory: edges.createGuestRuntimeDirectory,
   seedContentAddressedDirectoryIntoGuest: edges.seedContentAddressedDirectoryIntoGuest, seedDirectoryIntoGuest: edges.seedDirectoryIntoGuest,
   chownGuestPaths: edges.chownGuestPaths, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
+  // The shared git-cache bind source is created in the guest before the worker container.
+  ensureGuestRuntimeDirectory: async(parent: string, name: string) => `${ parent }/${ name }`,
 }));
 vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
 vi.mock('../../../services/ContainerProviderFileTransport', () => ({
+  CONTAINER_PROVIDER_FILES_PATH: '/run/sulla-provider-files',
   ContainerProviderFileTransport: { create: edges.createProviderFiles },
 }));
 vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => false }));
@@ -295,9 +306,34 @@ describe('session registration authority', () => {
 });
 
 // Only the guest subprocess/clock are simulated; the launcher, registry and lease issuer are real.
+/** What `docker inspect` reports for a container created with the given --volume/--tmpfs flags. */
+class DockerMountInventory {
+  static fromCreateArgs(id: string, args: string[]): Record<string, unknown> {
+    const binds: string[] = [];
+    const tmpfs: Record<string, string> = {};
+    args.forEach((arg, index) => {
+      if (arg === '--volume') binds.push(args[index + 1]);
+      if (arg === '--tmpfs') {
+        const [target, ...options] = args[index + 1].split(':');
+        tmpfs[target] = options.join(':');
+      }
+    });
+    const mounts = [
+      ...binds.map(bind => {
+        const [source, target, mode = 'rw'] = bind.split(':');
+        const rslave = mode.split(',').includes('rslave');
+        return { Type: 'bind', Source: source, Destination: target, Mode: mode, RW: !mode.split(',').includes('ro'), Propagation: rslave ? 'rslave' : 'rprivate' };
+      }),
+      ...Object.keys(tmpfs).map(target => ({ Type: 'tmpfs', Source: '', Destination: target, Mode: '', RW: true })),
+    ];
+    return { Id: id, HostConfig: { Binds: binds, Tmpfs: tmpfs }, Mounts: mounts };
+  }
+}
+
 function guestLauncher(version: '1' | '2') {
   const files = new Map<string, string>();
   let created = false;
+  let inventory: Record<string, unknown> = {};
   let detach: (() => void) | undefined;
   let notifyAttached!: () => void;
   const attached = new Promise<void>(resolve => { notifyAttached = resolve });
@@ -327,11 +363,11 @@ function guestLauncher(version: '1' | '2') {
         p.stdout.write(JSON.stringify([{ Id: 'sha256:' + '1'.repeat(64), Config: { Labels: { 'com.sulla.agent.transport-version': version } } }]));
       } else if (args[0] === 'docker' && args[1] === 'create') {
         created = args.includes('sha256:' + '1'.repeat(64)) || args.includes('fixture:v1');
+        inventory = DockerMountInventory.fromCreateArgs('a'.repeat(64), args);
         p.stdout.write('a'.repeat(64));
-      } else if (version === '1' && args[2]?.includes('files-fuse/actors;')) {
-        p.emit('close', 1); return;
       } else if (args[0] === 'docker' && args[1] === 'inspect') {
-        p.stdout.write(JSON.stringify([{ State: { Running: true } }]));
+        // The launcher verifies the effective mounts Docker reports against the binds it configured.
+        p.stdout.write(JSON.stringify([{ State: { Running: true }, ...inventory }]));
       }
       p.emit('close', 0);
     });
@@ -381,13 +417,15 @@ describe('launcher default transport ownership', () => {
       expect(host.peekToolSession(id)?.executionContext?.jti).toBe(first.tool_session_generation);
       await vi.advanceTimersByTimeAsync(5 * 60_000);
       const fresh = await verified();
-      expect(fresh.tool_session_generation).not.toBe(first.tool_session_generation);
+      // Renewal extends the live session in place without rotating its generation (#4211), so an
+      // open human-wait approval bound to it survives the timer.
+      expect(fresh.tool_session_generation).toBe(first.tool_session_generation);
       expect(host.peekToolSession(id)?.executionContext?.jti).toBe(fresh.tool_session_generation);
       expect(host.peekToolSession(id)?.transportVersion).toBe('2');
 
       // A different verified v2 issuer owns its own default, not this one.
       const original = agentContainerRuntimeRegistry.require({ ...fresh, request_id: 'fixture' });
-      const other = { ...binding }; // Replacement at the same pod, including identical identity labels.
+      const other = { ...original }; // Replacement at the launched container's pod, including identical identity labels.
       const issuer = new ContainerSessionLeases(other, host, ['meta/ping'], 'other', key, 60_000,
         { replace: () => Promise.resolve(), remove: () => Promise.resolve() });
       const unregister = agentContainerRuntimeRegistry.register(other, issuer);
@@ -400,7 +438,7 @@ describe('launcher default transport ownership', () => {
         expect(host.peekToolSession(id)?.transportVersion).toBeUndefined();
       } finally { otherDefault.revoke(); unregister(); await issuer.close() }
       // A copy of the labels does not own this session.
-      host.rebindSession(id, state, 60_000, { ...binding });
+      host.rebindSession(id, state, 60_000, { ...original });
       expect(host.peekToolSession(id)?.transportVersion).toBeUndefined();
     } finally {
       guest.detach();
