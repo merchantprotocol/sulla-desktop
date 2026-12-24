@@ -28,7 +28,7 @@ export const modelsToolManifests: ToolManifest[] = [
   },
   {
     name:        'models_usage',
-    description: 'Read locally tracked usage, API-equivalent cost estimates, model breakdowns, trends, and the latest subscription limit windows emitted by provider CLIs.',
+    description: 'Read locally tracked usage, API-equivalent cost estimates, model breakdowns, trends, and the latest subscription limit windows emitted by provider CLIs. The `insights` key explains where tokens went: today vs yesterday (Pacific time), top agents/jobs by tokens, turns and tokens by wake reason, empty-turn share, quota used per provider (live/stale/not reported), recent runaway alarms, and plain-word headlines.',
     category:    'models',
     schemaDef:   {
       provider: { type: 'string', optional: true, description: 'Optional provider filter, e.g. codex, claude-code, antigravity, grok, or openai.' },
