@@ -349,6 +349,8 @@ export class AgentContainerEventStream {
       try {
         details = await this.state.inspect(name);
       } catch (error) {
+        // wake() dropped this confirm while it was in flight; it must not notify a later subscription of the same name.
+        if (this.confirming.get(name) !== token) return;
         const message = (error as Error)?.message ?? String(error);
         if (/no such (container|object)/i.test(message)) {
           this.notify(name, { ...event, missing: true });
@@ -358,6 +360,8 @@ export class AgentContainerEventStream {
         }
         return;
       }
+      // Dropped by wake() while inspecting: its answer may describe an earlier container of this name.
+      if (this.confirming.get(name) !== token) return;
       const status = details?.State;
       if (status?.Running === true) return;
       this.notify(name, {
