@@ -319,6 +319,9 @@ export class ProviderCliBridgeService {
           ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
         });
       }
+      // Codex reports the account's live 5-hour/weekly quota on every response
+      // (including a usage-limit 429); in bridge mode this is the only live source.
+      if (definition.cli === 'codex') providerBridgeActivity.publishQuotaHeaders('codex', upstream.headers);
       if (upstream.status === 423) vaultHealthMonitor.record('locked', context.pod_id);
       else vaultHealthMonitor.recordSuccess(context.pod_id);
       if (upstream.status >= 400) {
