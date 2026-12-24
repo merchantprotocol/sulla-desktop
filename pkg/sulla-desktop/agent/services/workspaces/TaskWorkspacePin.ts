@@ -26,6 +26,14 @@ export interface TaskWorkspaceStore {
 
 export interface TaskWorkspaceTarget { jobId: string; taskIndex: number }
 
+/** How hard a `shared` pin write is retried before giving up (LegacyTaskWorkspaceMode then relies on the writer lease). */
+export interface TaskWorkspacePinRetry {
+  attempts: number;
+  delayMs:  number;
+  pause:    (ms: number) => Promise<void>;
+  warn:     (message: string) => void;
+}
+
 /**
  * Keeps one delegated task on one workspace for its whole life. The FIRST
  * launch decides (LaunchWorkspaceDecider) and stores the decision on the job
@@ -36,11 +44,25 @@ export interface TaskWorkspaceTarget { jobId: string; taskIndex: number }
  * in (`shared`, or `sandboxed` after a logged fallback) is stored too and
  * passed to the launcher as `pinnedWorkspaceMode` on every resume.
  *
- * A failed write keeps the in-process value; the next launch then decides
- * again, as before this class existed.
+ * A failed decision write keeps the in-process value; the next launch then
+ * decides again, as before this class existed. A `shared` pin write is
+ * retried: an unpinned task with history wakes sandboxed and would strand its
+ * shared worktree. If every attempt fails, the wake still resolves `shared`
+ * while the task's session holds its writer lease (SharedWorkspaceHolderEvidence).
+ * A `sandboxed` pin write is not retried: an unpinned task with history
+ * already resolves sandboxed.
  */
 export class TaskWorkspacePin {
-  constructor(private readonly decider: TaskWorkspaceDecisionSource, private readonly store: TaskWorkspaceStore) {}
+  private readonly retry: TaskWorkspacePinRetry;
+
+  constructor(private readonly decider: TaskWorkspaceDecisionSource, private readonly store: TaskWorkspaceStore, retry: Partial<TaskWorkspacePinRetry> = {}) {
+    this.retry = {
+      attempts: Math.max(1, retry.attempts ?? 3),
+      delayMs:  retry.delayMs ?? 250,
+      pause:    retry.pause ?? (ms => new Promise(resolve => setTimeout(resolve, ms))),
+      warn:     retry.warn ?? (message => console.warn(message)),
+    };
+  }
 
   /** The task's stored decision, else a fresh one (stored). */
   async decision(target: TaskWorkspaceTarget, task: TaskWorkspaceRecord | undefined, request: LaunchWorkspaceRequest): Promise<WorkspaceNeedDecision> {
@@ -62,7 +84,19 @@ export class TaskWorkspacePin {
     const existing = this.pinned(task);
     if (existing) return existing;
     const mode: PinnedWorkspaceMode = lifecycleMode === 'shared' ? 'shared' : 'sandboxed';
-    await this.store.update(target.jobId, target.taskIndex, { workspaceMode: mode }).catch(() => undefined);
+    const attempts = mode === 'shared' ? this.retry.attempts : 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        await this.store.update(target.jobId, target.taskIndex, { workspaceMode: mode });
+        break;
+      } catch (error) {
+        if (attempt === attempts) {
+          if (mode === 'shared') this.retry.warn(`[TaskWorkspacePin] shared pin for ${ target.jobId }#${ target.taskIndex } not stored after ${ attempts } attempts: ${ (error as Error)?.message ?? String(error) }`);
+          break;
+        }
+        await this.retry.pause(this.retry.delayMs * attempt);
+      }
+    }
     return mode;
   }
 

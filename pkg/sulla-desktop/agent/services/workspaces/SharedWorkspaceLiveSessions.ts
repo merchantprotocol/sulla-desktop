@@ -33,4 +33,10 @@ export class SharedWorkspaceLiveSessions {
     for (const name of this.holders.values()) if (name === containerName) return false;
     return true;
   }
+
+  /** True when no claimed session other than `holderId`'s runs in `containerName`. */
+  idleExcept(containerName: string, holderId: string): boolean {
+    for (const [holder, name] of this.holders) if (name === containerName && holder !== holderId) return false;
+    return true;
+  }
 }

@@ -319,7 +319,9 @@ export class SharedWorkspaceLaunch {
     }
     const fitness = await timed('checkMs', () => this.compatibility.check(workspace.containerName, request.egress));
     if (fitness.stale) this.recycler.mark(layout);
-    const resumeAcceptsStale = Boolean(request.recoverExistingWorkspace && fitness.caBehind);
+    // A resume joins a CA-behind container only while another session keeps it busy (it cannot be recycled yet).
+    // Idle, the problem is returned: join releases the claim, its finally recycles the container, and the retried resume joins a fresh one.
+    const resumeAcceptsStale = Boolean(request.recoverExistingWorkspace && fitness.caBehind && !this.live.idleExcept(workspace.containerName, session.holderId));
     if (resumeAcceptsStale) this.deps.warn?.(`resume joins stale ${ workspace.containerName } (it ran direct before): ${ fitness.problem }`);
     if (fitness.problem && !resumeAcceptsStale) return { kind: 'sandboxed', reason: fitness.stale ? `${ fitness.problem } (marked stale: recreated once no session runs in it)` : fitness.problem };
     let worktree: AttachedWorktree;

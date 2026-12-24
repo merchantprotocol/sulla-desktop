@@ -31,6 +31,7 @@ agent works on. This folder holds the core classes; the launcher,
 | `WorkspaceDetachPolicy`, `SharedWorkspaceSessionRelease` | Close reason → `keep` (parked, idle, provider switch, container gone, failed resume: worktree + lease + home kept) or `detach` (everything else: `worktrees.detach(holderId)`, then the session home is removed). |
 | `SharedWorkspaceContainerSpec`, `SharedWorkspaceResourceLimits` | Extra `docker create` args for a workspace: egress labels/env, `--add-host host.sulla.internal`, limits, the two read-only session parent binds, launcher binds. |
 | `SharedWorkspaceSessionSweeper` | Removes secret/provider-file/home dirs of sessions whose holder is dead; every slow-path ensure, at most every 10 min on the fast path, never awaited by the ensure. |
+| `SharedWorkspaceHolderEvidence` | Reads whether a task's own session (`<jobId>#<taskIndex>`) still holds the writer lease of its stored shared decision; lets an unpinned task whose `shared` pin write failed wake shared. Never throws (failure = no evidence). |
 | `WorkspaceOriginRefresher` | One TTL'd (10 s), single-flighted mirror + workspace fetch per repo, outside `git.lock`. |
 | `WorkspaceContainerShell`, `ContainerCommandDeadline`, `GuestWorkspaceLock`, `WorkspaceConcurrency` | `docker exec` scripts with positional args, in-container `timeout -k` deadline and `flock` wrapping, in-process single-flight/serial queue/reader-writer reset gate. |
 
@@ -147,16 +148,20 @@ never stopped or removed by an agent close.
   unpushed commits. An unpinned task with any lifecycle history is pinned
   `sandboxed`: it never joins, never attaches a worktree and never throws for
   the workspace, and the `sandboxed` pin is stored. History is
-  `recoverExistingWorkspace`, `status: parked`, `restartResumeCount > 0`, a
+  `recoverExistingWorkspace`, `status: parked`, the job's `restartResumeCount > 0`, a
   stored `lastState`, a delegated `containerPersistenceKey` or an earlier
   assistant turn on the thread, or (hidden tasks; spawn_agent reads the job
   task as stored before the run marks it running) `startedAt` or
   `status: running`. Tab tasks are created `running` with `startedAt`, so
   those two do not count for them. Only a truly fresh first launch decides
   `shared`. spawn_agent, the WebSocket dormant/tab/restart wake and the
-  launcher (an unpinned recover) all use the one class. No lease-holder
-  exception: builds with shared workspaces never shipped before this rule,
-  so no unpinned task can own a writer lease.
+  launcher (an unpinned recover) all use the one class. One lease-holder
+  exception: the `shared` pin write is retried (`TaskWorkspacePin`), and if
+  it still failed, an unpinned task whose own session (`jobId#taskIndex`)
+  still holds the writer lease of its stored shared decision resolves
+  `shared` (`SharedWorkspaceHolderEvidence`, read by spawn_agent and the
+  WebSocket wake), so its worktree is not stranded. Builds with shared
+  workspaces never shipped before this rule, so no legacy task holds one.
 - **Resumes never fall back.** Pinned `sandboxed` skips the join (today's
   path). Pinned `shared` must rejoin: any fallback reason or join error, or
   a stored decision that is no longer `shared`, becomes a retryable
@@ -194,8 +199,11 @@ never stopped or removed by an agent close.
   differs from the CA state now, or that is labelled `present` without the CA
   mount. A first launch then falls back (logged); a resume retries, except
   for a container whose only problem is CA `absent` while present now
-  (`caBehind`): a resume joins it (logged), since every session in it
-  already ran direct, so busy neighbours cannot fail a parked task.
+  (`caBehind`): a resume joins it (logged) only while another session keeps
+  it busy (`SharedWorkspaceLiveSessions.idleExcept`), since every session in
+  it already ran direct, so busy neighbours cannot fail a parked task. An idle
+  `caBehind` container is refused instead: the claim is released, the join's
+  recycle removes it, and the retried resume joins a fresh one with the CA.
 - **Stale containers.** A workspace container created with the CA `absent`
   while the CA is present now keeps the threat-proxy watcher in direct mode
   for as long as it runs; one created `present` while the CA is gone now

@@ -81,6 +81,7 @@ import { currentAgentContainerRuntime } from '../../services/AgentContainerRunti
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 import { LaunchWorkspaceDecider } from '../../services/workspaces/LaunchWorkspaceDecider';
 import { LegacyTaskWorkspaceMode } from '../../services/workspaces/LegacyTaskWorkspaceMode';
+import { SharedWorkspaceHolderEvidence } from '../../services/workspaces/SharedWorkspaceHolderEvidence';
 import { TaskWorkspacePin, type PinnedWorkspaceMode } from '../../services/workspaces/TaskWorkspacePin';
 import { WorkspacePromptNote } from '../../services/workspaces/WorkspacePromptNote';
 import { WorkspaceDetachPolicy } from '../../services/workspaces/WorkspaceDetachPolicy';
@@ -269,6 +270,7 @@ export class SpawnAgentWorker extends BaseTool {
     private readonly workspacePin = new TaskWorkspacePin(new LaunchWorkspaceDecider(agentDefinitionService), { update: (jobId, taskIndex, patch) => updateJobTask(jobId, taskIndex, patch) }),
     private readonly workspaceNote = new WorkspacePromptNote(),
     private readonly legacyWorkspaceMode = new LegacyTaskWorkspaceMode(),
+    private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence(),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
@@ -1083,10 +1085,13 @@ export class SpawnAgentWorker extends BaseTool {
             runLocation: subState.metadata.agent?.runLocation,
           });
           // Set from the stored first-lifecycle mode (restart recovery) or after this run's first lifecycle.
-          // An unpinned task that already ran (input.task is the record before this run marked it running:
-          // a reopen or re-execution of a task from before shared workspaces) stays sandboxed.
+          // input.task is the record before this run marked it running: an unpinned task whose record
+          // already shows lifecycle history stays sandboxed (LegacyTaskWorkspaceMode.hasHistory), unless
+          // its own session still holds its shared writer lease (only its `shared` pin write failed).
           let storedWorkspaceMode: PinnedWorkspaceMode | undefined = this.workspacePin.pinned(input.task);
-          let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined = this.legacyWorkspaceMode.resolve(storedWorkspaceMode, { task: input.task });
+          const sharedLeaseHeld = !storedWorkspaceMode && this.legacyWorkspaceMode.hasHistory({ task: input.task })
+            && await this.sharedHolderEvidence.holdsLease(workspaceDecision, workspaceTarget);
+          let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined = this.legacyWorkspaceMode.resolve(storedWorkspaceMode, { task: input.task, sharedLeaseHeld });
           let lifecycleCreated = false;
           const createLifecycle = async() => {
             const recoverExistingWorkspace = lifecycleCreated;

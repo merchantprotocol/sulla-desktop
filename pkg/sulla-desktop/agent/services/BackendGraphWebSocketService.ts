@@ -53,6 +53,7 @@ import { agentCompletionProvider } from '../app/Providers/AgentCompletionService
 import { agentDefinitionService } from './AgentDefinitionService';
 import { LaunchWorkspaceDecider } from './workspaces/LaunchWorkspaceDecider';
 import { LegacyTaskWorkspaceMode } from './workspaces/LegacyTaskWorkspaceMode';
+import { SharedWorkspaceHolderEvidence } from './workspaces/SharedWorkspaceHolderEvidence';
 import { TaskWorkspacePin, type PinnedWorkspaceMode } from './workspaces/TaskWorkspacePin';
 import type { WorkspaceNeedDecision } from './workspaces/WorkspaceNeedPolicy';
 import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
@@ -388,6 +389,9 @@ export class BackendGraphWebSocketService {
 
   /** An unpinned delegated task with lifecycle history wakes sandboxed (the upgrade rule). */
   private readonly legacyWorkspaceMode = new LegacyTaskWorkspaceMode();
+
+  /** An unpinned task whose own session still holds its shared writer lease wakes shared (its pin write failed). */
+  private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence();
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
@@ -2477,16 +2481,8 @@ export class BackendGraphWebSocketService {
       recoverExistingWorkspace = Boolean((workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey)) || dormantOwner);
       evictDuplicateOnResume = dormantOwner;
       storedWorkspaceMode = this.workspacePin.pinned(task);
-      // An unpinned task with history (it ran before shared workspaces shipped) stays sandboxed;
-      // tab tasks are created running with startedAt, so only real lifecycle evidence counts for them.
-      pinnedWorkspaceMode = this.legacyWorkspaceMode.resolve(storedWorkspaceMode, {
-        task,
-        recoverExistingWorkspace,
-        containerPersistenceKey: Boolean(metadata.containerPersistenceKey),
-        priorAssistantTurn:      (state.messages ?? []).some((message: any) => message?.role === 'assistant'),
-        createdRunning:          !hiddenTask,
-      });
-      workspace = await this.workspacePin.decision({ jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! }, task, {
+      const workspaceTarget = { jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! };
+      workspace = await this.workspacePin.decision(workspaceTarget, task, {
         kind:        'delegated',
         agentSlug:   String(metadata.agentId ?? state.metadata.wsChannel ?? '') || null,
         sandboxed:   task.sandboxed,
@@ -2495,6 +2491,20 @@ export class BackendGraphWebSocketService {
         workspace:   task.workspaceNeed,
         runLocation: state.metadata.agent?.runLocation,
       });
+      // An unpinned task with history (it ran before shared workspaces shipped) stays sandboxed;
+      // tab tasks are created running with startedAt, so only real lifecycle evidence counts for them.
+      const legacyEvidence = {
+        task,
+        recoverExistingWorkspace,
+        containerPersistenceKey: Boolean(metadata.containerPersistenceKey),
+        priorAssistantTurn:      (state.messages ?? []).some((message: any) => message?.role === 'assistant'),
+        createdRunning:          !hiddenTask,
+        jobRestartResumeCount:   job.restartResumeCount,
+      };
+      // Unless its own session still holds its shared writer lease: only the `shared` pin write failed.
+      const sharedLeaseHeld = !storedWorkspaceMode && this.legacyWorkspaceMode.hasHistory(legacyEvidence)
+        && await this.sharedHolderEvidence.holdsLease(workspace, workspaceTarget);
+      pinnedWorkspaceMode = this.legacyWorkspaceMode.resolve(storedWorkspaceMode, { ...legacyEvidence, sharedLeaseHeld });
     } else {
       // Ordinary conversation containers always have a stable persistence key.
       // Recreated chats should inventory their retained container so idle close
