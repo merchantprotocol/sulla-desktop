@@ -17,6 +17,7 @@ import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
 import { agentExecutionReadiness } from './AgentExecutionReadiness';
 import { AgentRuntimeWorkloads } from './AgentRuntimeWorkloads';
 import { BranchWriterBusyError, SharedWorkspaceSessionBusyError } from './workspaces/SharedWorkspaceErrors';
+import { LegacyTaskWorkspaceMode } from './workspaces/LegacyTaskWorkspaceMode';
 import { SharedWorkspaceContainerSpec } from './workspaces/SharedWorkspaceContainerSpec';
 import type { SharedWorkspaceLayout } from './workspaces/SharedWorkspaceLayout';
 import type {
@@ -384,7 +385,9 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
    * rejoin, and any fallback or join error becomes a retryable
    * AgentLaunchError so the task re-parks and retries instead of silently
    * moving to a private container beside its worktree. Unset = a first
-   * launch (or a legacy task): only then may a shared decision fall back.
+   * launch: only then may a shared decision join or fall back. Unset with
+   * `recoverExistingWorkspace` is a task that ran before shared workspaces
+   * shipped: it runs sandboxed and never joins (LegacyTaskWorkspaceMode).
    */
   pinnedWorkspaceMode?: 'shared' | 'sandboxed';
 };
@@ -1614,9 +1617,20 @@ class LauncherSharedWorkspaceSessions {
     return import('./workspaces/SharedWorkspaceServicesFactory').then(module => module.sharedWorkspaceServicesFactory.launch());
   }
 
-  /** A resume of a shared lifecycle (pinned, or an unpinned legacy recover): it must rejoin, never fall back. */
+  constructor(private readonly legacy = new LegacyTaskWorkspaceMode()) {}
+
+  /** A resume of a pinned shared lifecycle: it must rejoin, never fall back. */
   resuming(run: AgentContainerLifecycleRun): boolean {
-    return run.pinnedWorkspaceMode === 'shared' || (run.pinnedWorkspaceMode === undefined && Boolean(run.recoverExistingWorkspace));
+    return run.pinnedWorkspaceMode === 'shared';
+  }
+
+  /**
+   * The pin this launch runs under: the caller's pin, else `sandboxed` for an
+   * unpinned recover (a task that ran before shared workspaces: it keeps its
+   * own container, LegacyTaskWorkspaceMode), else none (a first launch).
+   */
+  private effectivePin(run: AgentContainerLifecycleRun): AgentContainerLifecycleRun['pinnedWorkspaceMode'] {
+    return this.legacy.resolve(run.pinnedWorkspaceMode, { recoverExistingWorkspace: run.recoverExistingWorkspace });
   }
 
   /**
@@ -1626,8 +1640,13 @@ class LauncherSharedWorkspaceSessions {
    * any fallback or join error while resuming a shared lifecycle.
    */
   async join(run: AgentContainerLifecycleRun, pinnedClis: number, injected?: SharedWorkspaceLaunchPort, egressState?: () => Promise<SharedWorkspaceEgressState>): Promise<{ join: SharedWorkspaceJoin; port: SharedWorkspaceLaunchPort } | undefined> {
-    // A resumed sandboxed lifecycle stays sandboxed, whatever the current decision says.
-    if (run.pinnedWorkspaceMode === 'sandboxed') return undefined;
+    // A resumed sandboxed lifecycle (or an unpinned legacy recover) stays sandboxed, whatever the current decision says.
+    if (this.effectivePin(run) === 'sandboxed') {
+      if (run.pinnedWorkspaceMode === undefined && run.workspace?.mode === 'shared') {
+        log.info(`[WorkspaceDecision] legacy=sandboxed repo=${ run.workspace.repo } rule=${ run.workspace.rule }: unpinned resume keeps its own container`);
+      }
+      return undefined;
+    }
     const decision = run.workspace;
     const resuming = this.resuming(run);
     const refuseResume = (reason: string): never => {

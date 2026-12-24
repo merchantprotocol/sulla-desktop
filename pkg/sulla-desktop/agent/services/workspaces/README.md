@@ -141,9 +141,24 @@ never stopped or removed by an agent close.
   after a logged fallback) is stored as `workspaceMode` and passed as
   `AgentContainerLifecycleRun.pinnedWorkspaceMode` on every resume. Ordinary
   chats and memory writers pass none.
+- **Tasks from before shared workspaces stay sandboxed
+  (`LegacyTaskWorkspaceMode`).** A task that ran before this build has no
+  `workspaceMode` and no `workspaceDecision`, and its own container may hold
+  unpushed commits. An unpinned task with any lifecycle history is pinned
+  `sandboxed`: it never joins, never attaches a worktree and never throws for
+  the workspace, and the `sandboxed` pin is stored. History is
+  `recoverExistingWorkspace`, `status: parked`, `restartResumeCount > 0`, a
+  stored `lastState`, a delegated `containerPersistenceKey` or an earlier
+  assistant turn on the thread, or (hidden tasks; spawn_agent reads the job
+  task as stored before the run marks it running) `startedAt` or
+  `status: running`. Tab tasks are created `running` with `startedAt`, so
+  those two do not count for them. Only a truly fresh first launch decides
+  `shared`. spawn_agent, the WebSocket dormant/tab/restart wake and the
+  launcher (an unpinned recover) all use the one class. No lease-holder
+  exception: builds with shared workspaces never shipped before this rule,
+  so no unpinned task can own a writer lease.
 - **Resumes never fall back.** Pinned `sandboxed` skips the join (today's
-  path). Pinned `shared` (or an unpinned legacy `recoverExistingWorkspace`
-  with a shared decision) must rejoin: any fallback reason or join error, or
+  path). Pinned `shared` must rejoin: any fallback reason or join error, or
   a stored decision that is no longer `shared`, becomes a retryable
   `AgentLaunchError`, so spawn_agent re-parks and retries instead of moving
   the task into a private container away from its worktree. Only a first
@@ -177,10 +192,14 @@ never stopped or removed by an agent close.
   policy) but only to compare: with egress enforced,
   `SharedWorkspaceContainerCompatibility` refuses a container whose CA label
   differs from the CA state now, or that is labelled `present` without the CA
-  mount. A first launch then falls back (logged); a resume retries.
+  mount. A first launch then falls back (logged); a resume retries, except
+  for a container whose only problem is CA `absent` while present now
+  (`caBehind`): a resume joins it (logged), since every session in it
+  already ran direct, so busy neighbours cannot fail a parked task.
 - **Stale containers.** A workspace container created with the CA `absent`
   while the CA is present now keeps the threat-proxy watcher in direct mode
-  for as long as it runs. We chose to recycle it rather than wait for a
+  for as long as it runs; one created `present` while the CA is gone now
+  points its trust env at a missing CA. Both are stale. We chose to recycle it rather than wait for a
   reset: the check marks it stale, and `StaleWorkspaceContainerRecycler`
   removes the container (only the container, under the closed reset gate and
   `ensure.lock`: root, worktrees, leases, homes and session dirs are binds

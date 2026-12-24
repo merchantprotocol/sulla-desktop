@@ -80,6 +80,7 @@ import { ContainerWorkspaceSeedRequest } from '../../services/ContainerWorkspace
 import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 import { LaunchWorkspaceDecider } from '../../services/workspaces/LaunchWorkspaceDecider';
+import { LegacyTaskWorkspaceMode } from '../../services/workspaces/LegacyTaskWorkspaceMode';
 import { TaskWorkspacePin, type PinnedWorkspaceMode } from '../../services/workspaces/TaskWorkspacePin';
 import { WorkspacePromptNote } from '../../services/workspaces/WorkspacePromptNote';
 import { WorkspaceDetachPolicy } from '../../services/workspaces/WorkspaceDetachPolicy';
@@ -267,6 +268,7 @@ export class SpawnAgentWorker extends BaseTool {
     private readonly workspaceLaunchFieldsValidator = new WorkspaceLaunchFieldsValidator(),
     private readonly workspacePin = new TaskWorkspacePin(new LaunchWorkspaceDecider(agentDefinitionService), { update: (jobId, taskIndex, patch) => updateJobTask(jobId, taskIndex, patch) }),
     private readonly workspaceNote = new WorkspacePromptNote(),
+    private readonly legacyWorkspaceMode = new LegacyTaskWorkspaceMode(),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
@@ -1081,7 +1083,10 @@ export class SpawnAgentWorker extends BaseTool {
             runLocation: subState.metadata.agent?.runLocation,
           });
           // Set from the stored first-lifecycle mode (restart recovery) or after this run's first lifecycle.
-          let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined = this.workspacePin.pinned(input.task);
+          // An unpinned task that already ran (input.task is the record before this run marked it running:
+          // a reopen or re-execution of a task from before shared workspaces) stays sandboxed.
+          let storedWorkspaceMode: PinnedWorkspaceMode | undefined = this.workspacePin.pinned(input.task);
+          let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined = this.legacyWorkspaceMode.resolve(storedWorkspaceMode, { task: input.task });
           let lifecycleCreated = false;
           const createLifecycle = async() => {
             const recoverExistingWorkspace = lifecycleCreated;
@@ -1110,7 +1115,7 @@ export class SpawnAgentWorker extends BaseTool {
               ...(pinnedWorkspaceMode ? { pinnedWorkspaceMode } : {}),
             };
             const lifecycle = await createAgentContainerLifecycle(lifecycleRun);
-            pinnedWorkspaceMode = await this.workspacePin.pin(workspaceTarget, { workspaceMode: pinnedWorkspaceMode }, lifecycle.workspaceMode);
+            pinnedWorkspaceMode = storedWorkspaceMode = await this.workspacePin.pin(workspaceTarget, { workspaceMode: storedWorkspaceMode }, lifecycle.workspaceMode);
             // The worktree is only known after attach: the note states this lifecycle's actual workspace.
             if (typeof promptMessage?.content === 'string') promptMessage.content = this.workspaceNote.apply(promptMessage.content, lifecycle);
             return lifecycle;

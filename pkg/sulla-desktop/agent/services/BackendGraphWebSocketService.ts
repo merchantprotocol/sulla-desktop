@@ -52,6 +52,7 @@ import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService
 import { agentCompletionProvider } from '../app/Providers/AgentCompletionServiceProvider';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { LaunchWorkspaceDecider } from './workspaces/LaunchWorkspaceDecider';
+import { LegacyTaskWorkspaceMode } from './workspaces/LegacyTaskWorkspaceMode';
 import { TaskWorkspacePin, type PinnedWorkspaceMode } from './workspaces/TaskWorkspacePin';
 import type { WorkspaceNeedDecision } from './workspaces/WorkspaceNeedPolicy';
 import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
@@ -384,6 +385,9 @@ export class BackendGraphWebSocketService {
   private readonly workspacePin = new TaskWorkspacePin(new LaunchWorkspaceDecider(agentDefinitionService), {
     update: (jobId, taskIndex, patch) => import('../tools/agents/jobRegistry').then(registry => registry.updateJobTask(jobId, taskIndex, patch)),
   });
+
+  /** An unpinned delegated task with lifecycle history wakes sandboxed (the upgrade rule). */
+  private readonly legacyWorkspaceMode = new LegacyTaskWorkspaceMode();
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
@@ -2443,6 +2447,7 @@ export class BackendGraphWebSocketService {
     // Ordinary chats pass none: today's own container. Delegated wakes skip spawn_agent, so decide here.
     let workspace: WorkspaceNeedDecision | undefined;
     let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined;
+    let storedWorkspaceMode: PinnedWorkspaceMode | undefined;
     let persistenceKey = conversationPersistenceKey(channelId, threadId, state);
     if (delegatedJobId) {
       const { getJob } = await import('../tools/agents/jobRegistry');
@@ -2471,7 +2476,16 @@ export class BackendGraphWebSocketService {
         && !agentJobLifecycle.isRunnerOwned(threadId);
       recoverExistingWorkspace = Boolean((workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey)) || dormantOwner);
       evictDuplicateOnResume = dormantOwner;
-      pinnedWorkspaceMode = this.workspacePin.pinned(task);
+      storedWorkspaceMode = this.workspacePin.pinned(task);
+      // An unpinned task with history (it ran before shared workspaces shipped) stays sandboxed;
+      // tab tasks are created running with startedAt, so only real lifecycle evidence counts for them.
+      pinnedWorkspaceMode = this.legacyWorkspaceMode.resolve(storedWorkspaceMode, {
+        task,
+        recoverExistingWorkspace,
+        containerPersistenceKey: Boolean(metadata.containerPersistenceKey),
+        priorAssistantTurn:      (state.messages ?? []).some((message: any) => message?.role === 'assistant'),
+        createdRunning:          !hiddenTask,
+      });
       workspace = await this.workspacePin.decision({ jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! }, task, {
         kind:        'delegated',
         agentSlug:   String(metadata.agentId ?? state.metadata.wsChannel ?? '') || null,
@@ -2548,9 +2562,9 @@ export class BackendGraphWebSocketService {
       ...(workspace ? { workspace } : {}),
       ...(pinnedWorkspaceMode ? { pinnedWorkspaceMode } : {}),
     });
-    // The task's first lifecycle pins its mode for every later wake.
+    // The task's first lifecycle (or a legacy task's first wake, sandboxed) pins its mode for every later wake.
     if (delegatedJobId && workspace) {
-      await this.workspacePin.pin({ jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! }, { workspaceMode: pinnedWorkspaceMode }, lifecycle.workspaceMode);
+      await this.workspacePin.pin({ jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! }, { workspaceMode: storedWorkspaceMode }, lifecycle.workspaceMode);
     }
     const idleTimer = this.armConversationIdle(key, lifecycle);
     this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });

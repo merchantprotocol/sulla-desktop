@@ -82,8 +82,15 @@ export interface SharedWorkspaceContainerFitness {
   problem:   string | null;
   /** Create-time CA trust: label `present` (and, when egress is enforced, the CA mount). */
   caPresent: boolean;
-  /** The container keeps the threat proxy direct (`absent` while the CA is present now): recreate it once idle. */
+  /** The container's CA trust no longer matches the CA state now: recreate it once idle. */
   stale:     boolean;
+  /**
+   * The only problem is `absent` at create while the CA is present now: the
+   * container runs direct, as every session in it already did. A resume
+   * (pinned shared) accepts it instead of failing while other sessions keep
+   * it busy; the container stays marked stale.
+   */
+  caBehind?: boolean;
 }
 
 /**
@@ -97,9 +104,11 @@ export interface SharedWorkspaceContainerFitness {
  * Egress: a session inherits the container's create-time trust env (the
  * CA env is container env; `docker exec` has no other source for it). So
  * when egress is enforced, the container's CA label must match the CA state
- * now, and a `present` label needs its CA mount. A mismatch is a problem;
- * `absent` while the CA is present now is also `stale` (that container holds
- * the threat-proxy watcher in direct mode while it runs).
+ * now, and a `present` label needs its CA mount. A mismatch is a problem
+ * and `stale` either way: `absent` while the CA is present now holds the
+ * threat-proxy watcher in direct mode; `present` while it is absent now
+ * points the trust env at a CA that is gone. Both are recreated once no
+ * session runs in them, so the next launch gets a matching container.
  */
 export class SharedWorkspaceContainerCompatibility {
   static readonly CA_LABEL = 'sulla.threat-proxy.ca';
@@ -120,7 +129,7 @@ export class SharedWorkspaceContainerCompatibility {
     const [label, caLabel = '', mounts = ''] = out.trim().split('|');
     const destinations = new Set(mounts.split(',').filter(Boolean));
     const caPresent = caLabel === 'present' && (!egress?.caMountPath || destinations.has(egress.caMountPath));
-    const unfit = (problem: string, stale = false): SharedWorkspaceContainerFitness => ({ problem, caPresent, stale });
+    const unfit = (problem: string, stale = false, caBehind = false): SharedWorkspaceContainerFitness => ({ problem, caPresent, stale, ...(caBehind ? { caBehind } : {}) });
     if (label !== '1') return unfit(`workspace container ${ containerName } runs an image without ${ SHARED_WORKSPACE_IMAGE_LABEL }=1`);
     for (const required of [SHARED_WORKSPACE_SECRETS_MOUNT, SHARED_WORKSPACE_PROVIDER_FILES_MOUNT]) {
       if (!destinations.has(required)) return unfit(`workspace container ${ containerName } lacks the session parent bind ${ required }`);
@@ -132,6 +141,7 @@ export class SharedWorkspaceContainerCompatibility {
       if (caPresent !== egress.caPresent) {
         return unfit(
           `workspace container ${ containerName } was created with the threat-proxy CA ${ caPresent ? 'present' : 'absent' } but it is ${ egress.caPresent ? 'present' : 'absent' } now`,
+          true,
           egress.caPresent && !caPresent,
         );
       }
@@ -309,7 +319,9 @@ export class SharedWorkspaceLaunch {
     }
     const fitness = await timed('checkMs', () => this.compatibility.check(workspace.containerName, request.egress));
     if (fitness.stale) this.recycler.mark(layout);
-    if (fitness.problem) return { kind: 'sandboxed', reason: fitness.stale ? `${ fitness.problem } (marked stale: recreated once no session runs in it)` : fitness.problem };
+    const resumeAcceptsStale = Boolean(request.recoverExistingWorkspace && fitness.caBehind);
+    if (resumeAcceptsStale) this.deps.warn?.(`resume joins stale ${ workspace.containerName } (it ran direct before): ${ fitness.problem }`);
+    if (fitness.problem && !resumeAcceptsStale) return { kind: 'sandboxed', reason: fitness.stale ? `${ fitness.problem } (marked stale: recreated once no session runs in it)` : fitness.problem };
     let worktree: AttachedWorktree;
     try {
       worktree = await timed('attachMs', () => services.worktrees.attach(workspace, branch, session.holderId));
