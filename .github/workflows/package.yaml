@@ -13,9 +13,6 @@ on:
   # succeeds, update-feed.yaml promotes it to channels/nightly/ on its own.
   schedule:
   - cron: '17 10 * * *'
-  # One-time first run so the nightly path is proven the day it lands.
-  # Remove after 2026-12-24 (it would otherwise fire again next Dec 24).
-  - cron: '0 16 24 12 *'
   # Manual dispatch can build artifacts only or stage a signed nightly. The
   # public nightly channel is written only by update-feed.yaml.
   workflow_dispatch:
