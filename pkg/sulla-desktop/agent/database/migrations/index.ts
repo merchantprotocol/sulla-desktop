@@ -202,6 +202,7 @@ import { HeartbeatQuotaPacingMigration } from './0210_heartbeat_quota_pacing';
 import { ProviderUsageRecordsMigration } from './0211_provider_usage_records';
 import { CreateAgentTurnFactsMigration } from './0212_create_agent_turn_facts';
 import { CreateRunawayAlarmIncidentsMigration } from './0213_create_runaway_alarm_incidents';
+import { ProviderUsageBackfillStateMigration } from './0214_provider_usage_backfill_state';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -396,7 +397,8 @@ export const migrationsRegistry = [
   { name: '0208_heartbeat_history_tags', up: up_0208, down: down_0208 },
   { name: '0208_agent_transcript_storage_deltas', up: AgentTranscriptStorageDeltasMigration.up, down: AgentTranscriptStorageDeltasMigration.down },
   { name: '0210_heartbeat_quota_pacing', up: HeartbeatQuotaPacingMigration.up, down: HeartbeatQuotaPacingMigration.down },
-  { name: '0211_provider_usage_records', up: ProviderUsageRecordsMigration.up, down: ProviderUsageRecordsMigration.down, transactional: false },
+  { name: '0211_provider_usage_records', up: ProviderUsageRecordsMigration.up, down: ProviderUsageRecordsMigration.down },
   { name: '0212_create_agent_turn_facts', up: CreateAgentTurnFactsMigration.up, down: CreateAgentTurnFactsMigration.down },
   { name: '0213_create_runaway_alarm_incidents', up: CreateRunawayAlarmIncidentsMigration.up, down: CreateRunawayAlarmIncidentsMigration.down },
+  { name: '0214_provider_usage_backfill_state', up: ProviderUsageBackfillStateMigration.up, down: ProviderUsageBackfillStateMigration.down },
 ] as const;

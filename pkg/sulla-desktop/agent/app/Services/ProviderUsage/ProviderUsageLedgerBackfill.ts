@@ -25,22 +25,27 @@ export interface TranscriptBackedProvider {
   eventType: TranscriptUsageEvent['type'];
 }
 
-export interface LedgerBackfillReport {
-  horizon: string;
+export interface LegacyImportReport {
   transcriptHorizon: Record<string, string | null>;
   legacyImported: Record<string, number>;
   legacySkippedOverlap: Record<string, number>;
+  inserted: number;
+}
+
+export interface ThreadBatchReport {
   transcriptInserted: Record<string, number>;
-  threadBatches: number;
+  inserted: number;
 }
 
 /**
- * One-time import into `provider_usage_records`:
+ * The import steps behind ProviderUsageLedgerBackfillService, which owns ordering,
+ * progress and retries:
  * (a) the retired settings-blob records as source='legacy_blob', and
- * (b) per-turn Codex/Claude usage from retained transcripts as source='backfill'.
+ * (b) per-turn Codex/Claude usage from retained transcripts as source='backfill',
+ *     one bounded batch of whole threads at a time.
  * For a transcript-backed provider, legacy rows are kept only BEFORE its earliest retained
- * transcript event, so no period is counted from both. Every row dedupes on its key, so the
- * import is idempotent; transcript reads run in bounded thread batches.
+ * transcript event, so no period is counted from both. Every row dedupes on its key, so
+ * each step is idempotent and safe to re-run after a crash.
  */
 export class ProviderUsageLedgerBackfill {
   constructor(
@@ -52,33 +57,17 @@ export class ProviderUsageLedgerBackfill {
     private readonly codexDeltas: CodexCumulativeDelta,
     private readonly legacyKeys: readonly LegacyUsageKey[],
     private readonly transcriptProviders: readonly TranscriptBackedProvider[],
-    private readonly now: () => Date,
-    private readonly retentionDays = 31,
-    private readonly threadBatchSize = 25,
   ) {}
 
-  async run(): Promise<LedgerBackfillReport> {
-    const horizon = new Date(this.now().getTime() - this.retentionDays * 24 * 60 * 60 * 1000);
-    const report: LedgerBackfillReport = {
-      horizon: horizon.toISOString(),
-      transcriptHorizon: {},
-      legacyImported: {},
-      legacySkippedOverlap: {},
-      transcriptInserted: {},
-      threadBatches: 0,
-    };
+  /** Imports the settings-blob ledgers newer than `horizon`, minus periods the transcripts cover. */
+  async importLegacy(horizon: Date): Promise<LegacyImportReport> {
+    const report: LegacyImportReport = { transcriptHorizon: {}, legacyImported: {}, legacySkippedOverlap: {}, inserted: 0 };
     const earliest = new Map<string, Date>();
     for (const provider of this.transcriptProviders) {
       const first = await this.source.earliestUsageEvent(provider.providerId, provider.eventType, horizon);
       report.transcriptHorizon[provider.providerId] = first?.toISOString() ?? null;
       if (first) earliest.set(provider.providerId, first);
     }
-    await this.importLegacy(horizon, earliest, report);
-    await this.importTranscripts(horizon, report);
-    return report;
-  }
-
-  private async importLegacy(horizon: Date, earliest: ReadonlyMap<string, Date>, report: LedgerBackfillReport): Promise<void> {
     for (const { settingKey, providerId } of this.legacyKeys) {
       const records = this.codec.records(await this.source.legacyBlob(settingKey));
       const cutoff = earliest.get(providerId)?.getTime() ?? Number.POSITIVE_INFINITY;
@@ -96,26 +85,38 @@ export class ProviderUsageLedgerBackfill {
           dedupeKey: this.turnKeys.legacy(providerId, index, record.ts),
         }));
       });
-      report.legacyImported[providerId] = (report.legacyImported[providerId] ?? 0) + await this.ledger.insertMany(rows);
+      const inserted = await this.ledger.insertMany(rows);
+      report.legacyImported[providerId] = (report.legacyImported[providerId] ?? 0) + inserted;
       report.legacySkippedOverlap[providerId] = (report.legacySkippedOverlap[providerId] ?? 0) + skipped;
+      report.inserted += inserted;
     }
+    return report;
   }
 
-  private async importTranscripts(horizon: Date, report: LedgerBackfillReport): Promise<void> {
+  /** The next `limit` thread ids with retained usage, ascending, strictly after `afterThreadId`. */
+  nextThreadBatch(horizon: Date, afterThreadId: string | null, limit: number): Promise<string[]> {
+    return this.source.usageThreadIds(horizon, afterThreadId, limit);
+  }
+
+  /**
+   * Imports every retained usage event of these threads. A batch always holds whole
+   * threads, and a Codex session key includes its thread, so each session's cumulative
+   * counters are diffed from its own first retained sample inside one call.
+   */
+  async importThreadBatch(threadIds: readonly string[], horizon: Date): Promise<ThreadBatchReport> {
+    const report: ThreadBatchReport = { transcriptInserted: {}, inserted: 0 };
+    if (threadIds.length === 0) return report;
     const wanted = new Map(this.transcriptProviders.map(provider => [provider.providerId, provider.eventType]));
-    const threadIds = await this.source.usageThreadIds(horizon);
-    for (let start = 0; start < threadIds.length; start += this.threadBatchSize) {
-      const events = await this.source.usageEvents(threadIds.slice(start, start + this.threadBatchSize), horizon);
-      const rows = this.transcriptRows(events, wanted);
-      for (const row of rows) report.transcriptInserted[row.providerId] ??= 0;
-      for (const providerId of new Set(rows.map(row => row.providerId))) {
-        report.transcriptInserted[providerId] += await this.ledger.insertMany(rows.filter(row => row.providerId === providerId));
-      }
-      report.threadBatches += 1;
+    const rows = this.transcriptRows(await this.source.usageEvents(threadIds, horizon), wanted);
+    for (const providerId of new Set(rows.map(row => row.providerId))) {
+      const inserted = await this.ledger.insertMany(rows.filter(row => row.providerId === providerId));
+      report.transcriptInserted[providerId] = inserted;
+      report.inserted += inserted;
     }
+    return report;
   }
 
-  /** Events arrive ordered by thread, time, id, so a per-batch counter map is complete per session. */
+  /** Events arrive ordered by thread, time, id, and batches hold whole threads, so a per-batch baseline map is complete per session. */
   private transcriptRows(events: readonly TranscriptUsageEvent[], wanted: ReadonlyMap<string, string>): ProviderUsageRow[] {
     const previous = new Map<string, CodexCumulativeCounters>();
     const rows: ProviderUsageRow[] = [];
@@ -141,8 +142,14 @@ export class ProviderUsageLedgerBackfill {
       output: this.count(usage.output_tokens),
     };
     const sessionKey = `${ event.threadId }\u0000${ event.cliSessionId ?? '' }`;
-    const step = this.codexDeltas.delta(previous.get(sessionKey), current);
+    const baseline = previous.get(sessionKey);
     previous.set(sessionKey, current);
+    // Codex reports session-cumulative counters. The first retained sample of a session
+    // has no trusted baseline (earlier turns may be trimmed or predate the ledger), so it
+    // only seeds the baseline; charging it would book the whole session total as one turn.
+    // Same rule as live CodexUsageAccounting.consume().
+    if (!baseline) return null;
+    const step = this.codexDeltas.delta(baseline, current);
     if (this.codexDeltas.isEmpty(step)) return null;
     const dedupeKey = this.turnKeys.codex(event.cliSessionId ?? `thread:${ event.threadId }`, current.input, current.output);
     if (!dedupeKey) return null;
