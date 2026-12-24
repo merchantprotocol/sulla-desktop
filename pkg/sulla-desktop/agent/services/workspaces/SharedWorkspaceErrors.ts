@@ -34,3 +34,15 @@ export class WorkspaceCommandTimeoutError extends Error {
     this.name = 'WorkspaceCommandTimeoutError';
   }
 }
+
+/**
+ * A reset refused to start because the agent image for the rebuilt container
+ * could not be resolved (not pulled/built yet, or missing the shared-workspace
+ * label). Nothing was removed, wiped or bundled; the workspace is untouched.
+ */
+export class WorkspaceResetImageUnavailableError extends Error {
+  constructor(readonly repo: string, readonly imageError: unknown) {
+    super(`Reset of ${ repo } did not start: the agent image for the rebuilt workspace is unavailable (${ imageError instanceof Error ? imageError.message : String(imageError) }). Nothing was removed or wiped; try again once the agent image is ready.`);
+    this.name = 'WorkspaceResetImageUnavailableError';
+  }
+}

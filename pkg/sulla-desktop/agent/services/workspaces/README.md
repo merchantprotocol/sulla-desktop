@@ -286,7 +286,12 @@ running ones to drain.
   10 s, outside `git.lock`; only the short `worktree add` is serialized.
 - **Dump a workspace while agents are attached** (`WorkspaceReset`): the
   gate stops new ensures/attaches/installs and waits for running ones to
-  finish. Every worktree's branch is recorded; local-only work (worktrees
+  finish. Then the agent image is resolved through the registry's image
+  provider (`SharedWorkspaceRegistry.resolveImage`, the same one the rebuild
+  uses). If it is unavailable (not pulled/built yet, or no
+  `com.sulla.agent.shared-workspace=1` label), the reset throws
+  `WorkspaceResetImageUnavailableError`, the gate reopens, and nothing is
+  rescued, moved, removed or wiped: the old container keeps serving. Every worktree's branch is recorded; local-only work (worktrees
   unpushed, dirty or not inspectable) is saved to
   `.sulla/rescue/<timestamp>/` (a `git bundle` of unpushed commits, a binary
   patch of uncommitted changes, a tarball of untracked files), and every
