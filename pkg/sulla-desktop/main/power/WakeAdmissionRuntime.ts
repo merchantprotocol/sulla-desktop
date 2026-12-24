@@ -140,7 +140,8 @@ class ElectronMainWakeAdmissionProvider {
 
   getAdmission(): WakeAdmission {
     if (!Electron.app.isReady()) {
-      throw new Error('Wake admission is unavailable before Electron app readiness.');
+      // Neutral wording: this can only surface if a start races app startup, and gate text never belongs in a chat.
+      throw new Error('Sulla is still starting. Please try again in a moment.');
     }
     if (!this.runtime) {
       this.runtime = new WakeAdmissionRuntime({
