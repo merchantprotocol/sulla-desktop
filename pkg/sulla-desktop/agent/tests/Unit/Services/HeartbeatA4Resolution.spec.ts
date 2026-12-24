@@ -42,10 +42,10 @@ describe('Heartbeat A4 live-acceptance regressions', () => {
     const configs: Record<string, any> = { heartbeat: config(frontier, false) };
     const subject = resolver({ configs });
     const first = await subject.resolve('heartbeat', { kind: 'agent', agentId: 'heartbeat' });
-    configs.heartbeat = config({ mode: 'class', class: 'cheap' });
+    configs.heartbeat = config({ mode: 'class', class: 'fast' });
     const second = await subject.resolve('heartbeat', { kind: 'agent', agentId: 'heartbeat' });
     expect(first.modelChoiceSource).toBe('heartbeat_default');
-    expect(second).toMatchObject({ modelChoiceSource: 'agent', modelChoice: { mode: 'class', class: 'cheap' } });
+    expect(second).toMatchObject({ modelChoiceSource: 'agent', modelChoice: { mode: 'class', class: 'fast' } });
   });
 
   // Story: A pinned heartbeat agent still runs its own pin, and a direct model pick still runs that model without consulting the agent's mapping.
