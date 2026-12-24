@@ -195,8 +195,8 @@ describe('forwarded Clerk session binding', () => {
     const state = options.state ?? { metadata: { ...forwardedState.metadata, allowedToolNames: allowed } };
     const session = options.lifecycle ? host.registerLifecycleSession(state, binding) : host.registerSession(state, 60_000, binding);
     const leases = new ContainerSessionLeases(binding, host, options.scopes ?? [name], 'fixture-lifecycle', key, 60_000,
-      { replace: async() => {}, remove: async() => {} }, options.leaseVersion ?? '2');
-    const claims = await verifyCapabilityToken(leases.issue(session.id), key, { category: 'clerk', tool: name });
+      { replace: async() => {}, remove: async() => {} }, options.leaseVersion ?? '2', undefined, 'run-fixture');
+    const claims = await verifyCapabilityToken(leases.issue(session.id), key, { category: 'clerk', tool: name, lifecycles: { isLive: async() => true } });
     const context: ToolExecutionContext = { ...claims, request_id: 'forwarded-request' };
     const issueLocalBrokerContext = vi.fn(async(input: { agentId: string; podId: string; credentialScope: NonNullable<ToolExecutionContext['credential_scope']>; threadId: string; jobId?: string; signal: AbortSignal }) => ({
       v:                1 as const,

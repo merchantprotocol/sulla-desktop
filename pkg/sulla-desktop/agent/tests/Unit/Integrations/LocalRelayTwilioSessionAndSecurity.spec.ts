@@ -695,8 +695,8 @@ describe('US-1 & US-2 · End-to-end local container Twilio call over local relay
     const leases = new ContainerSessionLeases(binding, host, [toolName], 'e2e-lifecycle', signingKey, 120_000, {
       replace: async() => {},
       remove:  async() => {},
-    }, '2');
-    const claims = await verifyCapabilityToken(leases.issue(session.id), signingKey, { category: 'twilio', tool: toolName });
+    }, '2', undefined, 'run-fixture');
+    const claims = await verifyCapabilityToken(leases.issue(session.id), signingKey, { category: 'twilio', tool: toolName, lifecycles: { isLive: async() => true } });
 
     const issueLocalBrokerContext = vi.fn(async(input: {
       agentId:         string;
@@ -934,7 +934,7 @@ describe('Epic D-Fix 2 · Local relay end-to-end unrestricted chat/worker Twilio
         replace: async(_name: string, value: string) => { latestLeaseToken = value },
         remove:  async() => { latestLeaseToken = undefined },
       },
-      '2',
+      '2', undefined, 'run-fixture'
     );
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
 
@@ -1050,7 +1050,7 @@ describe('Epic D-Fix 2 · Local relay end-to-end unrestricted chat/worker Twilio
     const prepareClaims = async(sessionId: string, requestId: string): Promise<RelayToolExecutionContext> => {
       await leases.prepare(sessionId);
       if (!latestLeaseToken) throw new Error('Expected prepared CLI lease token');
-      const claims = await verifyCapabilityToken(latestLeaseToken, signingKey, { category: 'twilio', tool: toolName });
+      const claims = await verifyCapabilityToken(latestLeaseToken, signingKey, { category: 'twilio', tool: toolName, lifecycles: { isLive: async() => true } });
       return { ...claims, request_id: requestId };
     };
 

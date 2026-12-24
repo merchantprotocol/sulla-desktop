@@ -356,9 +356,9 @@ describe('TwilioToolSessionResolver forwarded container session fencing', () => 
       signingKey,
       60_000,
       { replace: async() => {}, remove: async() => {} },
-      '2',
+      '2', undefined, 'run-fixture'
     );
-    const claims = await verifyCapabilityToken(leases.issue(session.id), signingKey, { category: 'twilio', tool: toolName });
+    const claims = await verifyCapabilityToken(leases.issue(session.id), signingKey, { category: 'twilio', tool: toolName, lifecycles: { isLive: async() => true } });
     const forwardedContext: ToolExecutionContext = { ...claims, request_id: 'forwarded-twilio-request' };
     const issueLocalBrokerContext = vi.fn(async(input: {
       agentId:         string;
@@ -906,7 +906,7 @@ describe('HttpDesktopExecutor & ChatCompletionsServer Twilio session fencing', (
     const leases = new ContainerSessionLeases(binding, host, [toolName], 'twilio-exec-lifecycle', key, 60_000, {
       replace: async() => {},
       remove:  async() => {},
-    });
+    }, undefined, undefined, 'run-fixture');
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
     const nowSec = Math.floor(Date.now() / 1_000);
     const localContextSpy = vi.spyOn(configuredVaultBrokerProvider, 'issueLocalBrokerContext').mockResolvedValue({
@@ -955,7 +955,7 @@ describe('HttpDesktopExecutor & ChatCompletionsServer Twilio session fencing', (
 
     try {
       const lease = leases.issue(session.id);
-      const claims = await verifyCapabilityToken(lease, key, { category: 'twilio', tool: toolName });
+      const claims = await verifyCapabilityToken(lease, key, { category: 'twilio', tool: toolName, lifecycles: { isLive: async() => true } });
 
       // Valid forwarded lease succeeds and binds state & caller.
       const ok = await executor.execute(
@@ -1005,7 +1005,7 @@ describe('HttpDesktopExecutor & ChatCompletionsServer Twilio session fencing', (
         .resolves.toMatchObject(forbidden);
       await expect(executor.execute({ ...claims, request_id: 'twilio-install-token' }, 'twilio', 'list_numbers', {}, { deadlineMs: 10_000, twilioToolSession: serviceBearer }))
         .resolves.toMatchObject(forbidden);
-      const legacy = await verifyCapabilityToken(issueCapabilityToken({ sub: binding.subject, scopes: [toolName] }, key), key, { category: 'twilio', tool: toolName });
+      const legacy = await verifyCapabilityToken(issueCapabilityToken({ sub: binding.subject, scopes: [toolName] }, key), key, { category: 'twilio', tool: toolName, lifecycles: { isLive: async() => true } });
       await expect(executor.execute({ ...legacy, request_id: 'twilio-legacy' }, 'twilio', 'list_numbers', {}, { deadlineMs: 10_000, twilioToolSession: session.id }))
         .resolves.toMatchObject(forbidden);
       expect(localContextSpy.mock.calls.length).toBe(brokerCallsBeforeDenial);
@@ -1146,7 +1146,7 @@ describe('Epic D-Fix 2 · TwilioToolSessionResolver unrestricted chat/worker aut
         replace: async(_name: string, value: string) => { latestLeaseToken = value },
         remove:  async() => { latestLeaseToken = undefined },
       },
-      '2',
+      '2', undefined, 'run-fixture'
     );
     const registry = options.useGlobalReg ? agentContainerRuntimeRegistry : new AgentContainerRuntimeRegistry();
     const unregister = registry.register(binding, leases);
@@ -1171,7 +1171,7 @@ describe('Epic D-Fix 2 · TwilioToolSessionResolver unrestricted chat/worker aut
     const latestPreparedClaims = async(sessionId: string, requestId: string): Promise<ToolExecutionContext> => {
       await leases.prepare(sessionId);
       if (!latestLeaseToken) throw new Error('Expected prepared CLI lease token');
-      const claims = await verifyCapabilityToken(latestLeaseToken, signingKey, { category: 'twilio', tool: toolName });
+      const claims = await verifyCapabilityToken(latestLeaseToken, signingKey, { category: 'twilio', tool: toolName, lifecycles: { isLive: async() => true } });
       return { ...claims, request_id: requestId };
     };
 

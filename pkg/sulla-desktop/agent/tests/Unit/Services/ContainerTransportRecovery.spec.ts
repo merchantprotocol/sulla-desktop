@@ -70,7 +70,7 @@ vi.mock('../../../services/ContainerProviderFileTransport', async original => ({
 }));
 vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => false }));
 vi.mock('../../../database/models/WorkFileClaimModel', () => ({ WorkFileClaimModel: { listActive: async() => [] } }));
-vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {} } }));
+vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {}, del: async() => {}, onReady: () => () => {} } }));
 
 function fixtureWorkspace(): string { return `${ GUEST_AGENT_WORKSPACES_ROOT }/fixture`; }
 

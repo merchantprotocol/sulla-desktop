@@ -24,7 +24,9 @@ async function serviceForInbox(repository: AgentInboxRepository, receipt: 'accep
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
   vi.spyOn(GraphRegistry, 'get').mockReturnValue(null);
+  const { HeartbeatThreadIdentity } = await import('../../../services/HeartbeatThreadIdentity');
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
+  service.heartbeatThreadIdentity = new HeartbeatThreadIdentity();
   service.canWakeParentLifecycleNotice = async() => true;
   service.hasActiveRun = () => false;
   service.inboxThread = () => undefined;
