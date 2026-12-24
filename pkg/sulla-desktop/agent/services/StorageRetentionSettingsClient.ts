@@ -4,23 +4,16 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
-import type {
-  StorageRetentionPolicyUpdateInput,
-  StorageRetentionPolicyUpdateResult,
-  StorageRetentionStatusView,
+import {
+  AGENT_TRANSCRIPT_STORAGE_USAGE_CHANNEL,
+  type AgentTranscriptStorageUsage,
+  type StorageRetentionPolicyUpdateInput,
+  type StorageRetentionPolicyUpdateResult,
+  type StorageRetentionStatusView,
 } from '@pkg/shared/storageRetentionSettingsContract';
 
-/** Read-only agent transcript usage readout (`getAgentTranscriptStorageUsage`, owned by the main process). */
-export interface AgentTranscriptStorageUsage {
-  totalBytes:        number;
-  rowCount:          number;
-  capBytes:          number | null;
-  lastPruneAt:       string | null;
-  lastReturnedBytes: number;
-}
-
-/** Read-only agent transcript usage channel served next to the retention status. */
-export const AGENT_TRANSCRIPT_STORAGE_USAGE_CHANNEL = 'storage-retention:get-agent-transcript-storage-usage';
+export { AGENT_TRANSCRIPT_STORAGE_USAGE_CHANNEL };
+export type { AgentTranscriptStorageUsage };
 
 export interface StorageRetentionSettingsIpcInvoker {
   invoke(channel: 'storage-retention:get-status'): Promise<StorageRetentionStatusView>;

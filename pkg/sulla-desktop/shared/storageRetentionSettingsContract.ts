@@ -118,7 +118,8 @@ export interface AgentTranscriptStorageSettings {
   agentTranscriptMaxAgeDays: number;
 }
 
-export type AgentTranscriptStorageSettingsPatch = Partial<AgentTranscriptStorageSettings>;
+/** Main-process IPC channel for the read-only usage readout (no arguments). */
+export const AGENT_TRANSCRIPT_STORAGE_USAGE_CHANNEL = 'storage-retention:get-agent-transcript-storage-usage';
 
 /** Read-only usage readout returned by getAgentTranscriptStorageUsage. */
 export interface AgentTranscriptStorageUsage {
@@ -132,11 +133,10 @@ export interface AgentTranscriptStorageUsage {
   lastReturnedBytes: number;
 }
 
-export type AgentTranscriptStorageSettingsUpdateResult =
-  | { ok: true; settings: AgentTranscriptStorageSettings }
-  | { ok: false; error: 'unavailable' | 'update-failed'; settings: AgentTranscriptStorageSettings };
-
 /**
+ * The cap is stored as JSON so "no cap" round-trips as a literal null; the
+ * max age is stored as a number.
+ *
  * The single normalizer for transcript storage settings, used by every reader
  * and writer. Text, NaN, zero and negative values fall back to the default;
  * values outside the range are clamped. "No cap" is null (or 'none'/'no-cap').

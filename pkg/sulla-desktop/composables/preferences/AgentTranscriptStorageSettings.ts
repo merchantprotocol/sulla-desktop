@@ -14,7 +14,12 @@
  */
 import { ref, type Ref } from 'vue';
 
-import type { AgentTranscriptStorageUsage } from '@pkg/agent/services/StorageRetentionSettingsClient';
+import {
+  AGENT_TRANSCRIPT_CAP_GB_SETTING,
+  AGENT_TRANSCRIPT_MAX_AGE_DAYS_SETTING,
+  AgentTranscriptStorageSettingsNormalizer,
+  type AgentTranscriptStorageUsage,
+} from '@pkg/shared/storageRetentionSettingsContract';
 import type { SettingCast, SullaSettingsStore } from '@pkg/composables/preferences/useSullaSetting';
 
 export type { AgentTranscriptStorageUsage };
@@ -38,14 +43,14 @@ export type ParsedSetting<T> = { ok: true; value: T } | { ok: false; error: stri
 
 /** Setting keys and limits shared with the server lane (shared/storageRetentionSettingsContract.ts). */
 export class AgentTranscriptStorageLimits {
-  static readonly capKey = 'agentTranscriptCapGb';
-  static readonly maxAgeKey = 'agentTranscriptMaxAgeDays';
-  static readonly defaultCapGb = 2;
-  static readonly minCapGb = 0.5;
-  static readonly maxCapGb = 1024;
-  static readonly defaultMaxAgeDays = 7;
-  static readonly minMaxAgeDays = 1;
-  static readonly maxMaxAgeDays = 365;
+  static readonly capKey = AGENT_TRANSCRIPT_CAP_GB_SETTING;
+  static readonly maxAgeKey = AGENT_TRANSCRIPT_MAX_AGE_DAYS_SETTING;
+  static readonly defaultCapGb = AgentTranscriptStorageSettingsNormalizer.DEFAULT_CAP_GB;
+  static readonly minCapGb = AgentTranscriptStorageSettingsNormalizer.MIN_CAP_GB;
+  static readonly maxCapGb = AgentTranscriptStorageSettingsNormalizer.MAX_CAP_GB;
+  static readonly defaultMaxAgeDays = AgentTranscriptStorageSettingsNormalizer.DEFAULT_MAX_AGE_DAYS;
+  static readonly minMaxAgeDays = AgentTranscriptStorageSettingsNormalizer.MIN_MAX_AGE_DAYS;
+  static readonly maxMaxAgeDays = AgentTranscriptStorageSettingsNormalizer.MAX_MAX_AGE_DAYS;
   /** "No cap" must survive a round trip as a literal null, so the cap is stored as JSON. */
   static readonly capCast: SettingCast | 'json' = 'json';
   static readonly maxAgeCast: SettingCast = 'number';
