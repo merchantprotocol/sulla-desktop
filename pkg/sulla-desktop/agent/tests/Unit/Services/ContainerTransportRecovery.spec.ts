@@ -50,6 +50,7 @@ vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: ()
 vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
   readiness: () => ({ ready: true }),
   onHumanWakeEvidence: () => undefined,
+  waitUntilAwake: async() => undefined,
   admitStart: async(_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
 }) }));
 vi.mock('../../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: async() => true }) }));

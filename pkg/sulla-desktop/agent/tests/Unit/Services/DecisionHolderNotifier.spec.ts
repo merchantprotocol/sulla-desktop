@@ -12,7 +12,12 @@ const record = { id: 'decision-1', conversationId: 'worker-thread', channel: 'su
 
 function delivery(overrides: Partial<DecisionHolderDelivery> = {}): DecisionHolderDelivery {
   return {
-    sendJob: vi.fn(async() => ({ successBoolean: true, responseString: '{"queuedForNextBoundary":1}' })),
+    // send_job_message's structured receipt: one durable message id per targeted task.
+    sendJob: vi.fn(async() => ({
+      successBoolean: true,
+      responseString: '{"queuedForNextBoundary":1}',
+      result: { queuedForNextBoundary: 1, messageIdsByTask: [{ taskIndex: 2, id: 'job-message-1', threadId: 'manager-thread' }] },
+    })),
     enqueueChat: vi.fn(() => true),
     ...overrides,
   };
@@ -29,6 +34,17 @@ describe('DecisionHolderNotifier', () => {
       jobId: 'manager-job', taskIndex: 2, waitForWake: false, messageKind: 'decision',
     }));
     expect((transport.sendJob as ReturnType<typeof vi.fn>).mock.calls[0][0].message).toContain('Any ancestor in the asker’s parent chain may answer');
+  });
+
+  it('does not count a job delivery as routed without a durable message receipt', async() => {
+    // risk: lost decision — a success flag or prose alone must not mark the question delivered.
+    const proseOnly = delivery({ sendJob: vi.fn(async() => ({ successBoolean: true, responseString: '{"queuedForNextBoundary":1}' })) });
+    const otherTask = delivery({ sendJob: vi.fn(async() => ({
+      successBoolean: true, responseString: '', result: { messageIdsByTask: [{ taskIndex: 0, id: 'job-message-1', threadId: 'manager-thread' }] },
+    })) });
+
+    await expect(new DecisionHolderNotifier(proseOnly).deliver(record as any, parent)).resolves.toBe(false);
+    await expect(new DecisionHolderNotifier(otherTask).deliver(record as any, parent)).resolves.toBe(false);
   });
 
   it('puts a direct root-chat parent notice in that exact chat', async() => {

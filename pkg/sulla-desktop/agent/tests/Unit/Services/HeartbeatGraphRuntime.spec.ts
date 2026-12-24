@@ -92,9 +92,10 @@ vi.mock('../../../languagemodels/modelDefaults', () => ({
   HEARTBEAT_AGENT_ID: 'heartbeat',
   getModelDefaults: vi.fn(async() => {
     if (fixture.defaultsFailure) throw fixture.defaultsFailure;
+    // getModelDefaults returns the migrated ModelDefaultChoice shape (Heartbeat A3 #4499).
     return ({
     chat: { kind: 'agent', agentId: 'sulla' },
-    heartbeat: { agentId: fixture.assigned, modelChoice: { mode: 'pin', provider: 'provider-beta', model: 'model-beta-1' } },
+    heartbeat: { kind: 'agent', agentId: fixture.assigned, modelChoice: { mode: 'pin', provider: 'provider-beta', model: 'model-beta-1' } },
     });
   }),
 }));
@@ -216,23 +217,24 @@ describe('Heartbeat real scheduler wake model routing', () => {
     expect(state.metadata.heartbeatRun).toMatchObject({ assignedAgentId: 'custom', ranAsAgentId: 'custom', modelChoiceSource: 'heartbeat_default', fellBack: false, resolvedProvider: 'provider-beta', resolvedModel: 'model-beta-1' });
   });
 
-  // Story: If an assigned fixture model subscription is unavailable, the wake falls back to shipped Heartbeat and its default with explicit provenance.
-  // Asked: 2026-12-23 · Source: Epic A real-wake-path correction brief, acceptance 4
-  // Catches: aborting the wake, retaining the dead route, or silently substituting a model.
-  it('falls back after the real assigned worker route cannot resolve', async() => {
+  // Story: If an assigned agent's own model subscription no longer resolves, the wake is skipped and audited, never run on another model.
+  // Asked: 2026-12-23 · Source: Epic A acceptance 4, as revised by Heartbeat A4 (#4573): explicit picks never switch agent or model
+  // Catches: silently substituting the shipped Heartbeat agent or its default model for an unavailable pick.
+  it('skips instead of substituting when the assigned worker route cannot resolve', async() => {
     fixture.assigned = 'custom';
-    fixture.providerAvailable = false;
     fixture.rows.set('custom', fixture.row('custom', 'CUSTOM OPERATOR'));
     fixture.bind('custom');
+    vi.spyOn(workerModelRouting, 'resolveRoute').mockRejectedValue(
+      new Error('No configured worker subscription still matches its approved account. Update this mapping in AI Models.'),
+    );
     const state = await buildWake();
 
-    expect(state.metadata.agentId).toBe('heartbeat');
-    expect(state.metadata.agent.prompt).toBe('LOCKED SAFETY BASE');
-    expect(state.metadata.workerModelRoute).toBeUndefined();
-    expect(state.metadata.modelChoice).toEqual(heartbeatDefault);
+    expect(state.metadata.agentId).toBe('custom');
+    expect(state.metadata.agent.prompt).toBe('CUSTOM OPERATOR');
+    expect(state.metadata.modelChoice).toBeUndefined();
     expect(state.metadata.heartbeatRun).toMatchObject({
-      assignedAgentId: 'custom', ranAsAgentId: 'heartbeat', modelChoiceSource: 'heartbeat_default', fellBack: true,
-      fallbackReason: expect.stringContaining('assigned_agent_model_unavailable'), resolvedProvider: 'provider-beta', resolvedModel: 'model-beta-1',
+      assignedAgentId: 'custom', ranAsAgentId: 'custom', fellBack: false,
+      skipReason: 'picked_model_unavailable:provider-alpha', resolvedProvider: null, resolvedModel: null,
     });
   });
 
@@ -297,20 +299,20 @@ describe('Heartbeat real scheduler wake model routing', () => {
     expect(llm).not.toHaveBeenCalled();
   });
 
-  // Story: A settings outage uses safe list routing only when Heartbeat has no model of its own.
-  // Asked: 2026-12-23 · Source: Epic A A-7 route-hardening brief, story 4
-  // Catches: settings failure killing the wake or overriding the agent's published worker route.
-  it('survives unavailable defaults while preserving an owned worker route', async() => {
+  // Story: A settings outage skips the wake with an audited reason instead of guessing which agent or model was picked.
+  // Asked: 2026-12-23 · Source: Epic A A-7 story 4, as revised by Heartbeat A3 (#4499) skip audit
+  // Catches: a settings failure running a guessed model, or a published worker route bypassing the unknown pick.
+  it('skips the wake when defaults are unavailable, with or without an owned worker route', async() => {
     fixture.defaultsFailure = new Error('synthetic settings outage');
     const shipped = await buildWake();
-    expect(shipped.metadata.modelChoice).toEqual({ mode: 'list' });
-    expect(shipped.metadata.heartbeatRun.fallbackReason).toContain('heartbeat_default_unavailable');
+    expect(shipped.metadata.modelChoice).toBeUndefined();
+    expect(shipped.metadata.heartbeatRun).toMatchObject({ skipReason: 'heartbeat_default_unavailable', resolvedProvider: null, resolvedModel: null });
 
     fixture.bind('heartbeat');
     const owned = await buildWake();
-    expect(owned.metadata.workerModelRoute).toMatchObject({ candidates: [neon] });
+    expect(owned.metadata.workerModelRoute).toBeUndefined();
     expect(owned.metadata.modelChoice).toBeUndefined();
-    expect(owned.metadata.heartbeatRun).toMatchObject({ modelChoiceSource: 'agent', resolvedProvider: 'provider-alpha', resolvedModel: 'model-alpha-1' });
+    expect(owned.metadata.heartbeatRun).toMatchObject({ skipReason: 'heartbeat_default_unavailable', resolvedProvider: null, resolvedModel: null });
   });
 
   // Story: A failed load of the assigned heartbeat slug falls back once without duplicating provenance or I/O.
@@ -320,7 +322,8 @@ describe('Heartbeat real scheduler wake model routing', () => {
     fixture.configFailures.add('heartbeat');
     const state = await buildWake();
     expect(fixture.configReadCounts.get('heartbeat')).toBe(1);
-    expect(state.metadata.heartbeatRun.fallbackReason).toBe('assigned_agent_unavailable');
+    // Heartbeat A4 (#4573) names the picked agent in the reason.
+    expect(state.metadata.heartbeatRun.fallbackReason).toBe('picked_agent_unavailable:heartbeat');
   });
 
   // Story: Files-published Heartbeat prompt files remain owner content.

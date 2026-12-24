@@ -110,7 +110,7 @@ describe('seeding built-ins against stored rows', () => {
     const result = await seedBuiltinAgents(shipped);
     expect(result.errors).toEqual([]);
     expect(AgentAwarenessDefaults.DEFAULT_OFF_AGENT_SLUGS).toEqual([
-      ...AgentAwarenessDefaults.WORKER_AGENT_SLUGS, 'integrator', 'premortem-planner', 'designer',
+      ...AgentAwarenessDefaults.WORKER_AGENT_SLUGS, 'integrator', 'premortem-planner', 'designer', 'domain-memory-writer',
     ]);
     expect(AgentAwarenessDefaults.DEFAULT_ON_AGENT_SLUGS).toEqual([
       'project-manager', 'coding-manager', 'director', 'ui-test-manager', 'account-manager', 'conversationalist',

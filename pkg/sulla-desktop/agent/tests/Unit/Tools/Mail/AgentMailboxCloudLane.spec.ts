@@ -59,7 +59,8 @@ describe('AgentMailboxCloudLane (vault)', () => {
     expect(result.status).toBe(200);
     expect(session.tokenCalls).toBe(1);
     expect(egress.sent[0].url).toBe(`${ BASE }/agent-mailboxes`);
-    expect(egress.sent[0].headers).toEqual({ accept: 'application/json', authorization: `Bearer ${ SESSION_TOKEN }` });
+    // Only authorization is replaced; other caller headers pass through since the route allowlists were removed (#3520).
+    expect(egress.sent[0].headers).toEqual({ accept: 'application/json', cookie: 'x=1', authorization: `Bearer ${ SESSION_TOKEN }` });
     // Both forms of the token are handed to the response redactor.
     expect(egress.sent[0].secrets).toEqual([SESSION_TOKEN, `Bearer ${ SESSION_TOKEN }`]);
     expect(egress.audited).toEqual([{ id: 'item-1' }]);
@@ -67,7 +68,7 @@ describe('AgentMailboxCloudLane (vault)', () => {
     expect(AgentMailboxCloudLane.handles('sulla-cloud.api')).toBe(false);
   });
 
-  it('fails closed when signed out or when the signed scope is for another account', async() => {
+  it('fails closed when signed out or when the active session is for another account', async() => {
     // risk: sign-in — sign-out must stop agent mail at once; a stale scope must not borrow the new session.
     const signedOut = lane(new FakeSession(null));
     await expect(signedOut.lane.execute(request())).rejects.toMatchObject({ code: 'credential_field_missing' });
@@ -76,12 +77,9 @@ describe('AgentMailboxCloudLane (vault)', () => {
 
     const switched = lane(new FakeSession('user-2'));
     await expect(switched.lane.execute(request())).rejects.toMatchObject({ code: 'credential_field_missing' });
-
-    const foreignScope = lane();
-    await expect(foreignScope.lane.execute(request({
-      claims: { sub: 'u', agent_id: 'a', pod_id: 'p', credential_scope: { integration_id: 'sulla_agent_mail', account_id: 'user-1' } },
-    }))).rejects.toMatchObject({ code: 'policy_denied' });
-    expect(foreignScope.session.tokenCalls).toBe(0);
+    expect(switched.session.tokenCalls).toBe(0);
+    expect(switched.egress.sent).toHaveLength(0);
+    // Caller-scope refusals were removed on purpose in #3520; the active-account match above is the remaining gate.
   });
 
   it('forwards an unlisted Cloud route, custom method, body, and headers with the Vault session injected', async() => {
