@@ -48,4 +48,31 @@ describe('Pacer and budget/status share one freshness rule', () => {
     expect(status.state).toBe('fresh');
     expect(status.windows.map((w: any) => w.state)).toEqual(['fresh', 'fresh']);
   });
+
+  // Story: Claude Code pacing works from a 31 s old weekly-only reading; the pacer and budget/status both call it fresh.
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md C2/C5, live acceptance round 3
+  // Catches: a missing 5-hour window turning a live weekly reading into "missing"/stale (no fair share) in the pacer while budget/status says fresh.
+  it('treats a seven_day-only Claude reading 31 s old as fresh everywhere, with a numeric fair share', async() => {
+    const weekly = { id: 'seven_day', label: 'Weekly', usedPercent: 35, resetsAt: new Date(NOW + 5 * 86_400_000).toISOString(), windowMinutes: 10_080, capturedAt, source: 'live' as const };
+    const snapshot = { providerId: 'claude-code', capturedAt, windows: [weekly] };
+    const reader = new HeartbeatQuotaReader({
+      getModelDefaults: vi.fn(async() => ({ heartbeat: { kind: 'model', choice: { mode: 'pin', provider: 'claude-code', model: 'm' } } } as any)),
+      settings: { get: vi.fn(async(key: string) => (key === 'claudeCodeLimitSnapshot' ? snapshot : null)) },
+      budget: { read: vi.fn(async() => ({ providers: { 'claude-code': { pace: 'steady' } } } as any)) },
+      refreshLimits: vi.fn(async() => undefined),
+    });
+    const readout = await reader.read();
+    const decision = new HeartbeatQuotaPacer(() => NOW).decide({
+      ...readout, baseIntervalMinutes: 30, currentIntervalMinutes: 30, currentWorkSize: 1,
+      budgetPace: readout.budgetPace ?? 'steady', previousBurnEstimate: null, previousSnapshot: null, pauseUntil: null, holdUntil: null, lastRunStartedAtMs: NOW,
+    } as any);
+    usageSummary.mockResolvedValue({ limits: { 'claude-code': snapshot } });
+    const worker = new BudgetStatusWorker({ count: vi.fn(async() => ({ running: 0, queued: 0 })) } as any, undefined, { providerInfo: vi.fn(async() => [{ id: 'claude-code', connected: true, status: 'connected' }]) } as any);
+    const status = (await (worker as any)._validatedCall()).result.providerLimits['claude-code'];
+
+    expect(readout.dataState).toBe('fresh');
+    expect(decision.dataState).toBe('fresh');
+    expect(typeof decision.fairSharePercent).toBe('number');
+    expect(status.state).toBe('fresh');
+  });
 });

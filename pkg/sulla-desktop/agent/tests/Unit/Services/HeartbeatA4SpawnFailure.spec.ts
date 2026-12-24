@@ -16,6 +16,7 @@ vi.mock('../../../tools/util/CommandRunner', () => ({ runCommand: vi.fn(async() 
 vi.mock('../../../middleware/SubconsciousMiddleware', () => ({ runSubconsciousMiddleware: vi.fn(async() => undefined) }));
 vi.mock('../../../tools/workflow/routines_digest', () => ({ buildRoutinesDigest: vi.fn(async() => '') }));
 
+import { GraphRegistry } from '../../../services/GraphRegistry';
 import { CliFaultError } from '../../../languagemodels/cliFaultRecovery';
 import { InfrastructureFailure } from '../../../languagemodels/providerRecovery';
 import { HeartbeatNode } from '../../../nodes/HeartbeatNode';
@@ -113,5 +114,22 @@ describe('Heartbeat A4: a wake whose model cannot start is a failed wake', () =>
     const state = freshState();
     await node.execute(state);
     expect(state.metadata.agent.status).toBe('done');
+  });
+
+  // Story: When neither the picked agent nor the shipped heartbeat agent can run, the wake is recorded failed with the reason, never skipped or done.
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md A3, live acceptance round 3 (#4573)
+  // Catches: an unrunnable wake being written to the audit as skipped/done and the failure never counted.
+  it('records a wake with no runnable agent as failed with the reason', async() => {
+    const failureReason = 'heartbeat_agent_unavailable: picked_agent_deleted:gone; picked_agent_deleted:heartbeat';
+    vi.mocked(GraphRegistry.getOrCreateOverlordGraph).mockResolvedValueOnce({ graph: { execute: graphExecute }, state: { metadata: { heartbeatRun: { failureReason } }, messages: [] } } as any);
+    const service = wakeService();
+    await (service as any).triggerHeartbeat();
+    const rows = auditRecord.mock.calls.map(c => c[0]);
+    const last = rows[rows.length - 1];
+    expect(last.status).toBe('failed');
+    expect(last.error).toContain(failureReason);
+    expect(rows.some(r => r.status === 'skipped' || r.status === 'done')).toBe(false);
+    expect(graphExecute).not.toHaveBeenCalled();
+    expect(service.getStatus().consecutiveFailures).toBe(1);
   });
 });
