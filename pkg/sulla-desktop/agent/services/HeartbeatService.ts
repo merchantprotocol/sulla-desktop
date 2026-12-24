@@ -9,6 +9,7 @@ import { startCaffeinate, stopCaffeinate, scheduleWake } from '../../main/SleepP
 import { redisClient } from '../database/RedisClient';
 import { HeartbeatRunAuditModel, type HeartbeatRunProvenance } from '../database/models/HeartbeatRunAuditModel';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
+import { ProviderQuotaWaitActive, ProviderRateLimitWaitActive } from '../languagemodels/quota/ProviderQuotaWaitActive';
 import { runCommand } from '../tools/util/CommandRunner';
 import { HeartbeatQuotaPacer, type HeartbeatQuotaPaceDecision } from './heartbeat-pacing/HeartbeatQuotaPacer';
 import { HeartbeatQuotaReader } from './heartbeat-pacing/HeartbeatQuotaReader';
@@ -94,12 +95,6 @@ const MAX_EVENT_HISTORY = 200;
 // dependencies come up — that's not an operator-actionable crash.
 const CONTAINER_START_GRACE_MS = 2 * 60 * 1000;
 
-// Consecutive-failure escalation. Threshold uses === as a latch: one
-// notification per outage, re-armed only by a successful cycle; while the
-// outage persists we re-ping every RENOTIFY_EVERY-th failure.
-const CONSECUTIVE_FAILURE_THRESHOLD = 3;
-const CONSECUTIVE_FAILURE_RENOTIFY_EVERY = 25;
-
 let heartbeatServiceInstance: HeartbeatService | null = null;
 
 export function getHeartbeatService(): HeartbeatService {
@@ -149,10 +144,9 @@ export class HeartbeatService implements HeartbeatWakeRequester {
   private totalTriggers = 0;
   private totalErrors = 0;
   private totalSkips = 0;
-  // Failed cycles in a row (aborts and already-running skips don't count).
-  // In-memory only: an outage is a run of failures within one process, and
-  // the notification fires at cycle 3 — persistence across restarts would
-  // only matter for outages shorter than the threshold.
+  // Failed cycles in a row (aborts, skips and quota-gate waits don't count).
+  // In-memory status only; failures are recorded in heartbeat_run_audit and
+  // never surface as a popup.
   private consecutiveFailures = 0;
   private startedAtMs = 0;
 
@@ -684,15 +678,10 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       startCaffeinate('heartbeat');
       this.recordEvent('sleep_prevention_started', 'caffeinate acquired for heartbeat execution');
 
-      // System prompt is now built by SystemPromptBuilder in HeartbeatNode.
-      // The user message is just a timestamp trigger for the heartbeat cycle.
-      const instructions = await SullaSettingsModel.get('heartbeatMobileInstructions', '');
-      const basePrompt = this.buildHeartbeatPrompt([
-        `Wake reason: ${ reason }`,
-        instructions ? `Current instructions from the human (existing approval boundaries still apply):\n${ instructions }` : '',
-      ].filter(Boolean).join('\n\n'),
-        paceAtStart?.workSize ?? 1,
-      );
+      // The assigned agent's own prompt (SystemPromptBuilder in HeartbeatNode)
+      // drives behaviour; the first user message is only a neutral trigger.
+      const instructions = String(await SullaSettingsModel.get('heartbeatMobileInstructions', '') ?? '');
+      const basePrompt = this.buildHeartbeatPrompt(reason, instructions, paceAtStart?.workSize ?? 1);
 
       console.log('[HeartbeatService] Dispatching to HeartbeatGraph via GraphRegistry');
 
@@ -716,6 +705,8 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       // inbox stays durable (not peeked) and workflow recoveries are re-queued
       // by the failed-cycle path; a bounded retry wake picks the inbox up.
       const heartbeatRun = (state.metadata as any).heartbeatRun as HeartbeatRunProvenance | undefined;
+      // No agent can run this wake: record it failed with the reason, never a silent skip.
+      if (heartbeatRun?.failureReason) throw new Error(heartbeatRun.failureReason);
       const skipReason = heartbeatRun?.skipReason
         ?? (heartbeatRun?.deferred ? (heartbeatRun.fallbackReason ?? 'heartbeat_route_temporarily_unavailable') : null);
       if (skipReason) {
@@ -819,6 +810,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       });
       console.log('[HeartbeatService] Heartbeat graph execution completed');
     } catch (err) {
+      const quotaRefusal = this.quotaGateRefusalOf(err);
       if (signal.aborted) {
         cycle.aborted = true;
         const durationMs = Date.now() - triggerStart;
@@ -835,6 +827,22 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         });
         this.recordEvent('heartbeat_aborted', `Heartbeat aborted after ${ Math.round(durationMs / 1000) }s`, { durationMs });
         console.log('[HeartbeatService] Heartbeat execution aborted');
+      } else if (quotaRefusal) {
+        // The quota gate refused every candidate before any CLI ran: a planned
+        // wait until the provider resets, not a failed wake.
+        const skipReason = `picked_model_quota_blocked:${ quotaRefusal.providerId }`;
+        const resetsAt = Number.isFinite(quotaRefusal.untilMs) && quotaRefusal.untilMs > 0 ? new Date(quotaRefusal.untilMs).toISOString() : null;
+        const provenance = runState?.metadata?.heartbeatRun as HeartbeatRunProvenance | undefined;
+        this.totalSkips++;
+        await this.recordSkippedWakeAudit(
+          triggerStart,
+          resetsAt ? `${ skipReason } (resets ${ resetsAt })` : skipReason,
+          runId,
+          provenance ? { ...provenance, skipReason } : undefined,
+        );
+        this.recordEvent('heartbeat_skipped', `Heartbeat wake skipped: ${ skipReason }${ resetsAt ? ` until ${ resetsAt }` : '' }`, {
+          meta: { skipReason, ...(resetsAt ? { resetsAt } : {}) },
+        });
       } else {
         this.totalErrors++;
         this.consecutiveFailures++;
@@ -847,14 +855,16 @@ export class HeartbeatService implements HeartbeatWakeRequester {
           completedAt: new Date(),
           durationMs,
           eventType:   'error',
-          status:      'error',
+          // A wake whose model never ran (e.g. ModelCliError phase=spawn) is a
+          // failed wake, never "done"; the reason stays on the row.
+          status:      'failed',
           error:       msg,
           actualProvider: actualProviderId,
           ...paceAudit,
+          heartbeatRun:   runState?.metadata?.heartbeatRun ?? null,
         });
         this.recordEvent('heartbeat_error', `Execution failed after ${ Math.round(durationMs / 1000) }s: ${ msg }`, { durationMs, error: msg });
         console.error('[HeartbeatService] Heartbeat execution failed:', err);
-        await this.escalateIfFailuresPersist(msg);
       }
     } finally {
       if (inboxEntries.length) {
@@ -877,6 +887,18 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         this.recordEvent('heartbeat_error', `Could not refresh quota pace after run: ${ error instanceof Error ? error.message : String(error) }`);
       }
     }
+  }
+
+  /** The quota gate's own refusal (by type), found on the error or its cause chain. */
+  private quotaGateRefusalOf(error: unknown): ProviderQuotaWaitActive | ProviderRateLimitWaitActive | null {
+    const seen = new Set<unknown>();
+    let current: unknown = error;
+    while (current && typeof current === 'object' && !seen.has(current)) {
+      if (current instanceof ProviderQuotaWaitActive || current instanceof ProviderRateLimitWaitActive) return current;
+      seen.add(current);
+      current = (current as { cause?: unknown }).cause;
+    }
+    return null;
   }
 
   private mergeLeaseWork(left: HeartbeatLeaseWork, right: HeartbeatLeaseWork): HeartbeatLeaseWork {
@@ -1082,37 +1104,10 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     this.recordEvent('wake_scheduled', `Scheduled paced Mac wake for ${ nextHeartbeat.toLocaleTimeString() } (${ decision.mode })`);
   }
 
-  /**
-   * Escalate a run of dead cycles to the human. The 2026-08-14 provider
-   * outage produced ~151 consecutive sub-second cycle failures over 43 hours
-   * with zero notification — the routine digest watches workflow routines,
-   * not this service, so nothing surfaced it. Delivery is the same
-   * Electron-native path notify_user uses (no LLM provider in the loop),
-   * because this must work precisely when every provider is down.
-   */
-  private async escalateIfFailuresPersist(lastError: string): Promise<void> {
-    const n = this.consecutiveFailures;
-    const firstFire = n === CONSECUTIVE_FAILURE_THRESHOLD;
-    const rePing = n > CONSECUTIVE_FAILURE_THRESHOLD && n % CONSECUTIVE_FAILURE_RENOTIFY_EVERY === 0;
-    if (!firstFire && !rePing) return;
-
-    const title = 'Heartbeat operator is down';
-    const message = `${ n } consecutive heartbeat cycle failures — last error: ${ lastError }`;
-    try {
-      const { getChromeApi } = await import('@pkg/main/chromeApi');
-      await getChromeApi().notifications.create('heartbeat-consecutive-failures', { title, message });
-      this.recordEvent('heartbeat_error', `${ n } consecutive cycle failures — user notified`, { error: lastError, meta: { consecutiveFailures: n } });
-    } catch (notifyErr) {
-      // A broken notification path must not mask the original cycle error.
-      console.error('[HeartbeatService] Failure-streak notification failed:', notifyErr);
-      this.recordEvent('heartbeat_error', `${ n } consecutive cycle failures — notification delivery failed`, { error: String(notifyErr), meta: { consecutiveFailures: n } });
-    }
-  }
-
-  private buildHeartbeatPrompt(base: string, workSize = 1): string {
-    const now = new Date();
+  /** The wake's first user message: a short neutral trigger, never a behaviour directive. */
+  private buildHeartbeatPrompt(reason: string, instructions: string, workSize = 1): string {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const timeStr = now.toLocaleString('en-US', {
+    const timeStr = new Date().toLocaleString('en-US', {
       timeZone: tz,
       weekday:  'long',
       year:     'numeric',
@@ -1122,18 +1117,14 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       minute:   '2-digit',
       hour12:   true,
     });
-
     const delegationLimit = Math.max(1, Math.min(4, Math.floor(workSize)));
-    const directive = `This is your scheduled autonomous work time.
 
-Current time: ${ timeStr }
-Timezone: ${ tz }
-
-This is your time to think, invent, and try. Read the north star and the idea lab, set aside anything waiting on your Human, brainstorm at least five fresh ideas that could move an active goal, and run a real reversible experiment on the best one. Record the idea, evidence, and verdict in the idea lab, then run the next one while time remains, unless you reached the delegation cap below. Do not end on "nothing changed"; when one lane is waiting, switch to a new idea.
-
-Take on at most ${ delegationLimit } parallel delegations this wake; stop after ${ delegationLimit } delegations even if time remains.${ base ? `\n\n${ base }` : '' }`;
-
-    return directive;
+    return [
+      `Heartbeat wake: ${ timeStr } (${ tz })`,
+      `Wake reason: ${ reason }`,
+      `Delegation cap: at most ${ delegationLimit } parallel delegations this wake.`,
+      instructions.trim() ? `\nCurrent instructions from the human (existing approval boundaries still apply):\n${ instructions.trim() }` : '',
+    ].filter(Boolean).join('\n');
   }
 
   /**
