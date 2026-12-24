@@ -9,6 +9,7 @@ import { LegacyRemoteA2aInboxTargetNormalizer } from './LegacyRemoteA2aInboxTarg
 import { type A2aInboundEnvelope, type RemoteA2aSkipNotice, type RemoteA2aStopMetadata } from '../../shared/conversationServerA2a';
 import { ConsumedInputRegistry } from './ConsumedInputRegistry';
 import { InputAcknowledgementRetrier } from './InputAcknowledgementRetrier';
+import type { PeerExchangeMetadata } from './PeerExchangeTracker';
 
 export type AgentMessageKind = 'human' | 'decision' | 'parent' | 'child' | 'peer' | 'contract' | 'blocker' | 'org';
 export type AgentInboxDeliveryReceipt = 'accepted' | 'deferred' | 'failed';
@@ -48,10 +49,22 @@ export interface AgentMessageEnvelope {
     remoteA2aStop?: RemoteA2aStopNoticeMetadata;
     remoteA2aSkip?: RemoteA2aSkipNotice;
     parentLifecycleNotice?: boolean;
+    /** Peer exchange hop metadata; `contextOnly` rows never wake their receiver on their own. */
+    peerExchange?: Partial<PeerExchangeMetadata>;
+    /** On a "Peer message was not delivered" notice: the original peer message id. */
+    undeliveredPeerMessageId?: string;
+    /** Stored for the receiver to read on its next real wake; never starts a turn by itself. */
+    readOnlyContext?: boolean;
   };
 }
 export interface AgentInboxTarget { channel: string; threadId?: string; agentId?: string; jobId?: string; label?: string }
-export interface AgentInboxEntry { envelope: AgentMessageEnvelope; target: AgentInboxTarget; queuedAtMs?: number }
+export interface AgentInboxEntry {
+  envelope: AgentMessageEnvelope;
+  target: AgentInboxTarget;
+  queuedAtMs?: number;
+  /** In-memory only: read-only context rows folded into this entry's rendered wake. */
+  readOnlyContext?: AgentInboxEntry[];
+}
 export interface AgentInboxClaim { owner: string; target: AgentInboxTarget; entries: AgentInboxEntry[] }
 export interface AgentInboxClaimOptions {
   /** Message IDs already deferred in this flush/wake pass so claim skips past them. */
@@ -249,6 +262,9 @@ export class AgentInbox {
     if (!entries.length) return 'delivered';
     entries = await this.acknowledgeObsoleteDirectEntries(target, entries);
     if (!entries.length) return 'delivered';
+    // Read-only peer context stays unread and rides along with the next real wake.
+    entries = entries.filter(entry => !this.isReadOnlyContext(entry));
+    if (!entries.length) return 'queued';
     const hasParentLifecycleNotice = entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
     if (!await this.canWake(target, entries)) return 'queued';
     if (this.delivery.isRunning(target)) {
@@ -299,7 +315,7 @@ export class AgentInbox {
         return 0;
       }
 
-      const wakeEntries: AgentInboxEntry[] = [];
+      let wakeEntries: AgentInboxEntry[] = [];
       const deferredEntries: AgentInboxEntry[] = [];
       let session: AgentInboxClaimSession | undefined;
       let receipt: AgentInboxDeliveryReceipt = 'failed';
@@ -326,6 +342,12 @@ export class AgentInbox {
           await this.repository.release({ ...claim, entries: deferredEntries });
           learnedNewDeferral = this.recordDeferredEntries(deferredMessageIds, deferredEntries) || learnedNewDeferral;
           claim = { ...claim, entries: wakeEntries };
+        }
+        if (wakeEntries.length) {
+          const folded = await this.foldReadOnlyContext({ ...claim, entries: wakeEntries }, deferredMessageIds);
+          learnedNewDeferral = folded.learnedNewDeferral || learnedNewDeferral;
+          claim = folded.claim;
+          wakeEntries = folded.claim.entries;
         }
         if (!wakeEntries.length || !await this.canWake(target, wakeEntries)) {
           if (wakeEntries.length) {
@@ -483,6 +505,12 @@ export class AgentInbox {
           if (this.recordDeferredIds(deferredMessageIds, postCanWakeConsumed.consumedIds)) continue;
           break;
         }
+        const folded = await this.foldReadOnlyContext(claim, deferredMessageIds);
+        claim = folded.claim;
+        if (!claim.entries.length) {
+          if (folded.learnedNewDeferral) continue;
+          break;
+        }
         const preparedEntries = claim.entries.map(entry => {
           const normalizedTarget = this.legacyRemoteA2aTargetNormalizer.normalize(entry.target, entry);
           return normalizedTarget === entry.target ? entry : { ...entry, target: normalizedTarget };
@@ -594,6 +622,40 @@ export class AgentInbox {
         }
       }
     }
+  }
+
+  private isReadOnlyContext(entry: AgentInboxEntry): boolean {
+    const ids = entry.envelope.ids;
+    return ids.readOnlyContext === true || (entry.envelope.kind === 'peer' && ids.peerExchange?.contextOnly === true);
+  }
+
+  /**
+   * Hop-limited peer rows never start a turn. When the claim holds only such
+   * rows they are released unread (and skipped for the rest of this pass);
+   * otherwise they are acknowledged and rendered as read-only context ahead
+   * of the first real entry, so the receiver still sees them on its next wake.
+   */
+  private async foldReadOnlyContext(
+    claim: AgentInboxClaim,
+    deferredMessageIds: Set<string>,
+  ): Promise<{ claim: AgentInboxClaim; learnedNewDeferral: boolean }> {
+    const context = claim.entries.filter(entry => this.isReadOnlyContext(entry));
+    if (!context.length) return { claim, learnedNewDeferral: false };
+    const live = claim.entries.filter(entry => !this.isReadOnlyContext(entry));
+    if (!live.length) {
+      await this.repository.release({ ...claim, entries: context });
+      return { claim: { ...claim, entries: [] }, learnedNewDeferral: this.recordDeferredEntries(deferredMessageIds, context) };
+    }
+    const acknowledged = await this.acknowledgeClaim({ ...claim, entries: context });
+    if (!acknowledged) {
+      this.recordDeferredEntries(deferredMessageIds, context);
+      return { claim: { ...claim, entries: live }, learnedNewDeferral: false };
+    }
+    const [first, ...rest] = live;
+    return {
+      claim: { ...claim, entries: [{ ...first, readOnlyContext: [...(first.readOnlyContext ?? []), ...context] }, ...rest] },
+      learnedNewDeferral: false,
+    };
   }
 
   private async excludeConsumedEntries(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<AgentInboxEntry[]> {
