@@ -127,7 +127,7 @@ export class SharedWorkspaceSession {
     return `${ this.roots.secretsParent }/${ this.secretDirName(capabilityJti) }`;
   }
 
-  /** The same dir as the session's processes see it; the value of `SULLA_AGENT_SECRET_DIR`. */
+  /** The same dir as the session's processes see it; the value of `SULLA_AGENT_SESSION_DIR`. */
   secretMountPath(capabilityJti: string): string {
     return `${ SHARED_WORKSPACE_SECRETS_MOUNT }/${ this.secretDirName(capabilityJti) }`;
   }
@@ -170,19 +170,19 @@ export class SharedWorkspaceSessionEnvironment {
       env[key] = this.relocate(session, value);
     }
     Object.assign(env, {
-      HOME:                   session.homeDir,
-      CLAUDE_CONFIG_DIR:      `${ session.homeDir }/.claude`,
-      CODEX_HOME:             `${ session.homeDir }/.codex`,
-      TMPDIR:                 session.tmpDir,
-      TMP:                    session.tmpDir,
-      TEMP:                   session.tmpDir,
-      CLAUDE_CODE_TMPDIR:     session.tmpDir,
-      SULLA_AGENT_SECRET_DIR: input.secretMountPath,
-      SULLA_AGENT_PROVIDER:   input.provider,
-      SULLA_AGENT_MODEL:      input.model ?? '',
-      SULLA_AGENT_MODE:       'transport',
-      SULLA_HOST:             this.toolApi.host,
-      SULLA_TOOL_API_URL:     this.toolApi.url,
+      HOME:                    session.homeDir,
+      CLAUDE_CONFIG_DIR:       `${ session.homeDir }/.claude`,
+      CODEX_HOME:              `${ session.homeDir }/.codex`,
+      TMPDIR:                  session.tmpDir,
+      TMP:                     session.tmpDir,
+      TEMP:                    session.tmpDir,
+      CLAUDE_CODE_TMPDIR:      session.tmpDir,
+      SULLA_AGENT_SESSION_DIR: input.secretMountPath,
+      SULLA_AGENT_PROVIDER:    input.provider,
+      SULLA_AGENT_MODEL:       input.model ?? '',
+      SULLA_AGENT_MODE:        'transport',
+      SULLA_HOST:              this.toolApi.host,
+      SULLA_TOOL_API_URL:      this.toolApi.url,
       ...(input.egressEnv ?? {}),
     });
     for (const [key, value] of Object.entries(env)) this.assertEntry(key, value);

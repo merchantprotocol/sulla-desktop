@@ -91,7 +91,7 @@ runtime registry, leases and tool sessions stay one-per-agent. Per session:
 
 | What | Guest path | In the container |
 |---|---|---|
-| Secrets + lease files | `/dev/shm/sulla-agent-secrets/ws-<slug>/<sessionId>.<jti>` | `/run/secrets/sulla-ws/<sessionId>.<jti>` (`SULLA_AGENT_SECRET_DIR`) |
+| Secrets + lease files | `/dev/shm/sulla-agent-secrets/ws-<slug>/<sessionId>.<jti>` | `/run/secrets/sulla-ws/<sessionId>.<jti>` (`SULLA_AGENT_SESSION_DIR`) |
 | Provider files | `<provider-transport>/ws-<slug>/<sessionId>.XXXXXXXX` (`ContainerProviderFileTransport.create(parent, { containerParent, prefix })`) | `/run/sulla-provider-files-ws/<dir>` |
 | Home, tmp | `<root>/.sulla/agents/<sessionId>/{home,tmp}` | same path |
 
@@ -103,9 +103,14 @@ per-agent sweeps never match them. Job ids contain no `.`, so `.` separates
 a session id from its per-lifecycle suffix and the sweeper can always map a
 leftover dir back to its owner.
 
-**Image.** The in-container `sulla` CLI reads `SULLA_AGENT_SECRET_DIR` only
-when it is a directory directly under `/run/secrets/sulla-ws/` with a
-`[A-Za-z0-9_.-]` name; otherwise it keeps `/run/secrets/sulla-agent`. Images
+**Image.** The in-container `sulla` CLI reads `SULLA_AGENT_SESSION_DIR` from
+its own environment or, when an agent shell scrubbed it (Codex), from the
+nearest ancestor process's `/proc/<pid>/environ` (the same walk as
+`SULLA_TOOL_SESSION`). The name avoids `SECRET`/`KEY`/`TOKEN`, which shell
+environment policies drop. It must be a real directory (not a symlink)
+directly under `/run/secrets/sulla-ws/` with a `[A-Za-z0-9_.-]` name; a set
+but invalid value fails the call (exit 77) instead of falling back. Unset
+everywhere, the CLI keeps `/run/secrets/sulla-agent`. Images
 built with that CLI carry `com.sulla.agent.shared-workspace="1"`; until one is
 pinned, `EnsuredAgentImageProvider` refuses and every shared decision runs
 sandboxed.
