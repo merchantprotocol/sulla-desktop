@@ -149,7 +149,7 @@ describe('published legacy agent registration retry', () => {
       goals_content text, prompt_files jsonb, provider text, model text, model_slot text, source_kind text,
       when_to_call text, when_not_to_call text, send text, returns text, cost_tier text, can_call text[],
       front_door boolean, use_case_file_id text, use_case_version_id text, agent_awareness boolean,
-      model_choice jsonb, run_location text DEFAULT 'container', user_edited boolean DEFAULT false, updated_at timestamptz
+      model_choice jsonb, run_location text DEFAULT 'container', run_sandboxed boolean NOT NULL DEFAULT false, user_edited boolean DEFAULT false, updated_at timestamptz
     )`);
   });
   afterAll(async() => { await db.close() });

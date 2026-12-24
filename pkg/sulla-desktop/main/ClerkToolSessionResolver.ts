@@ -138,6 +138,11 @@ export class ClerkToolSessionResolver {
       }
       const expiresAt = session.expiresAt;
       if (!(session.lifecycleBound || Number.isFinite(expiresAt)) || expiresAt <= this.now()) throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
+      // Authority stays tied to a live container registration: a container-minted session
+      // that lost its binding (e.g. a host-side rebind after unregister) is not a host-local caller.
+      if (session.containerBound && !session.executionContext) {
+        throw new ClerkError(403, `${ CLERK_CONTAINER_DENIAL }: the Clerk session is not bound to a live container.`);
+      }
       let runtime: AgentContainerRuntimeBinding | undefined;
       if (session.executionContext) {
         try { runtime = this.runtimeRegistry.require(session.executionContext); } catch {

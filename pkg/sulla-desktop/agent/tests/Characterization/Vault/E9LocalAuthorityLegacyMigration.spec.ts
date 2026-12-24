@@ -115,6 +115,22 @@ class E9MigrationScripts {
 }
 
 class E9MigrationEquivalence {
+  /**
+   * b4001170 (#3467): integration metadata reports every account's effective agent access level as
+   * properties.llm_access (instead of echoing the stored legacy value or omitting it). Migrated legacy
+   * accounts carry the autofill policy that agentPolicyFromLegacyLlmAccess gives them.
+   */
+  static metadataAccessLevelDrift(steps: unknown[]): unknown[] {
+    return steps.map((entry) => {
+      const step = entry as { step: string; ok: boolean; value?: { accounts?: Array<{ properties: Record<string, unknown> }> } };
+      if (!step.step.endsWith(' metadata') || !step.ok || !Array.isArray(step.value?.accounts)) return entry;
+      return {
+        ...step,
+        value: { ...step.value, accounts: step.value.accounts.map(account => ({ ...account, properties: { ...account.properties, llm_access: 'autofill' } })) },
+      };
+    });
+  }
+
   static async assertSame(build: (source: E9LegacySource) => E9Step[]): Promise<void> {
     const runner = new E9ScenarioRunner({ legacyDatabaseUrl: E9LegacySource.URL });
     const legacySource = new E9LegacySource(E9MigrationScripts.rows());
@@ -123,7 +139,7 @@ class E9MigrationEquivalence {
     const currentSource = new E9LegacySource(E9MigrationScripts.rows());
     currentSource.install();
     const after = await runner.run(LocalVaultAuthority as unknown as E9AuthorityConstructor, build(currentSource));
-    expect(after.steps).toEqual(before.steps);
+    expect(after.steps).toEqual(E9MigrationEquivalence.metadataAccessLevelDrift(before.steps));
     expect(after.tables).toEqual(before.tables);
     expect(currentSource.statements).toEqual(legacySource.statements);
   }

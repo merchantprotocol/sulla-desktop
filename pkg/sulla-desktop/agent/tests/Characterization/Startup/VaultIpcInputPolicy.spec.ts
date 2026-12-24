@@ -6,7 +6,16 @@
 // sulla.ts. risk: permissions (untrusted renderer frames reaching vault
 // metadata or Accounts), and secret egress through the legacy channels.
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+// The policy reaches Electron through agentWindowTrust; the suite installs without the Electron binary.
+vi.mock('electron', () => ({
+  default: { app: { isPackaged: true }, BrowserWindow: { fromWebContents: () => null } },
+  app: { isPackaged: true },
+  BrowserWindow: { fromWebContents: () => null },
+  WebContentsView: class {},
+}));
+vi.mock('@pkg/window', () => ({ windowMapping: {} }));
 
 import { VaultIpcInputPolicy } from '../../../../main/startup/VaultIpcInputPolicy';
 

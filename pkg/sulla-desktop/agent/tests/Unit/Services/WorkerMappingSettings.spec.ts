@@ -6,6 +6,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
 import { ModelRouter, recommendedState } from '../../../languagemodels/modelRouter';
 vi.mock('../../../languagemodels/index', () => ({ PROVIDER_FACTORIES: { codex: {}, 'claude-code': {} } }));
+// Refresh models re-fetches the Cloud shared catalog first; keep that off the network here.
+vi.mock('../../../languagemodels/sharedModelCatalog', async(importOriginal) => ({
+  ...await importOriginal<object>(),
+  sharedModelCatalog: { refreshNow: async() => undefined, listModels: async() => [], getStatus: () => ({ authority: 'shared-model-catalog', state: 'fresh' }) },
+}));
 
 const store = new Map<string, any>();
 beforeEach(() => {

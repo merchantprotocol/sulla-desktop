@@ -11,6 +11,11 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// The agent suite installs Electron without its binary; importing the real package throws.
+vi.mock('electron', () => {
+  const electron = { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {}, ipcRenderer: { on: vi.fn(), send: vi.fn(), invoke: vi.fn(), removeListener: vi.fn() }, ipcMain: { on: vi.fn(), handle: vi.fn() }, webContents: { getAllWebContents: () => [] }, BrowserWindow: { getAllWindows: () => [] } };
+  return { ...electron, default: electron };
+});
 
 import { AgentContainerOwnershipError } from '../../../services/AgentContainerOwnership';
 import {
@@ -25,7 +30,6 @@ import type { BaseThreadState } from '../../../nodes/Graph';
 
 const SECRET_ENV_HELPER = fileURLToPath(new URL('../../../../../../services/sulla-agent/secret-env.sh', import.meta.url));
 
-vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {}, del: async() => {}, onReady: () => () => {} } }));
 
 function makeState(threadId: string, turn: number): BaseThreadState {

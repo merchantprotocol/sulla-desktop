@@ -8,6 +8,10 @@ import { expect, it, vi } from 'vitest';
 import { BackgroundBrowseWorker } from '../../../tools/browser/background_browse';
 import { ArtifactOpenWorker } from '../../../tools/chat/artifact_open';
 
+// The suite installs without the Electron binary; the renderer IPC bridge and tab view manager are Electron edges here.
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(() => Promise.resolve()), on: vi.fn(), once: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
+vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({}) } }));
+
 const edges = vi.hoisted(() => {
   const tab = { id: 'hidden-fixture', url: 'https://example.invalid/private-url', title: 'PRIVATE_TITLE' };
   return {

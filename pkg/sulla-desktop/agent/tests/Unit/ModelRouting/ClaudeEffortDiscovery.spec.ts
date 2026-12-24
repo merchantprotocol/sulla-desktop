@@ -1,42 +1,57 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { clearClaudeModelCatalogCache, listClaudeCodeModels } from '@pkg/agent/languagemodels/claudeModelCatalog';
+import { listClaudeCodeModels } from '@pkg/agent/languagemodels/claudeModelCatalog';
+import type { SharedCatalogModel } from '@pkg/agent/languagemodels/sharedModelCatalog';
 
-const f = vi.hoisted(() => ({ runCommand: vi.fn() }));
+// Claude effort levels come from the Cloud shared catalog (the listing authority); the
+// desktop no longer parses `claude --help`. These specs cover that mapping.
+const f = vi.hoisted(() => ({ listModels: vi.fn(), runCommand: vi.fn() }));
+vi.mock('@pkg/agent/languagemodels/sharedModelCatalog', () => ({ sharedModelCatalog: { listModels: f.listModels } }));
 vi.mock('@pkg/agent/tools/util/CommandRunner', () => ({ runCommand: f.runCommand }));
-vi.mock('@pkg/agent/languagemodels/credentials/ClaudeCredentialResolver', () => ({ claudeCredentialResolver: { resolve: () => Promise.resolve({ kind: 'api-key', apiKey: 'fixture-key', source: 'integration-vault' }) } }));
-vi.mock('@pkg/utils/logging', () => ({ default: { background: { log: vi.fn(), warn: vi.fn() } } }));
 
-const help = { exitCode: 0, stdout: 'Usage: claude\n  --effort <level>    Effort level for the current session\n    (low, medium, high, xhigh, max)\n  --model <model>' };
 const opus = (models: Awaited<ReturnType<typeof listClaudeCodeModels>>) => models.find(model => model.id === 'opus');
-beforeEach(() => {
-  f.runCommand.mockReset(); clearClaudeModelCatalogCache();
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async() => ({ data: [{ id: 'opus', display_name: 'Opus' }] }) }));
-});
+const catalog = (...models: SharedCatalogModel[]) => f.listModels.mockResolvedValue(models);
+
+beforeEach(() => { f.listModels.mockReset(); f.runCommand.mockReset() });
+
 describe('Claude effort discovery', () => {
-  it('retries a failed help lookup before validating a configured effort', async() => {
-    f.runCommand.mockResolvedValueOnce({ exitCode: 1, stdout: '' }).mockResolvedValue(help);
-    expect(opus(await listClaudeCodeModels())?.efforts).toContainEqual({ id: 'medium' });
-    expect(f.runCommand).toHaveBeenCalledTimes(2);
-    await listClaudeCodeModels();
-    expect(f.runCommand).toHaveBeenCalledTimes(2);
+  it('offers exactly the efforts and default the shared catalog lists for a model', async() => {
+    // risk: data accuracy — a wrong effort list lets a user pick a level the Claude CLI rejects at launch.
+    catalog({ id: 'opus', name: 'Opus', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultReasoningEffort: 'high' });
+
+    const model = opus(await listClaudeCodeModels());
+
+    expect(f.listModels).toHaveBeenCalledWith('claude-code');
+    expect(model?.efforts).toEqual([{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }, { id: 'max' }]);
+    expect(model?.defaultEffort).toBe('high');
+    expect(f.runCommand).not.toHaveBeenCalled();
   });
-  it('does not cache a temporary failure as an unsupported effort list', async() => {
-    f.runCommand.mockRejectedValueOnce(new Error('synthetic temporary runtime failure')).mockResolvedValueOnce({ exitCode: 1, stdout: '' }).mockResolvedValue(help);
-    expect(opus(await listClaudeCodeModels())?.efforts).toBeUndefined();
-    expect(opus(await listClaudeCodeModels())?.efforts).toContainEqual({ id: 'medium' });
-    expect(f.runCommand).toHaveBeenCalledTimes(3);
+
+  it('keeps a model without catalog effort support unsupported instead of inventing levels', async() => {
+    // risk: data accuracy — inventing efforts for a model that has none sends an invalid --effort flag.
+    catalog({ id: 'opus', name: 'Opus' });
+
+    const model = opus(await listClaudeCodeModels());
+
+    expect(model).toBeDefined();
+    expect(model).not.toHaveProperty('efforts');
+    expect(model).not.toHaveProperty('defaultEffort');
   });
-  it('keeps a confirmed CLI without effort support unsupported', async() => {
-    f.runCommand.mockResolvedValue({ exitCode: 0, stdout: 'Usage: claude\n  --model <model>' });
-    expect(opus(await listClaudeCodeModels())?.efforts).toBeUndefined();
-    await listClaudeCodeModels();
-    expect(f.runCommand).toHaveBeenCalledTimes(1);
+
+  it('presents the catalog auto entry as automatic selection', async() => {
+    // risk: routing — the auto entry must stay distinguishable from an exact model pin.
+    catalog({ id: 'claude-code', name: 'Auto (Claude picks)', selectionMode: 'auto' }, { id: 'opus', name: 'Opus', selectionMode: 'exact' });
+
+    const models = await listClaudeCodeModels();
+
+    expect(models.map(model => [model.id, model.selectionMode])).toEqual([['claude-code', 'automatic'], ['opus', 'exact']]);
   });
-  it('retries an unrecognized effort declaration without inventing supported levels', async() => {
-    f.runCommand.mockResolvedValueOnce({ exitCode: 0, stdout: 'Usage: claude\n --effort <level> unknown help format' }).mockResolvedValue(help);
-    expect(opus(await listClaudeCodeModels())?.efforts).toContainEqual({ id: 'medium' });
-    expect(f.runCommand).toHaveBeenCalledTimes(2);
+
+  it('returns no models when the catalog has none for Claude', async() => {
+    // risk: availability — an empty catalog must not fall back to a stale bundled list.
+    catalog();
+
+    await expect(listClaudeCodeModels()).resolves.toEqual([]);
   });
 });

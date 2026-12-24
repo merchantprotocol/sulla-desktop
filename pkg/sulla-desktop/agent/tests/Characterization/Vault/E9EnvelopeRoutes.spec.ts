@@ -13,6 +13,7 @@ import { EnvelopeError } from '../../../../../../services/sulla-vault/src/browse
 import { registerCloudSyncRoutes } from '../../../../../../services/sulla-vault/src/browserEnvelope/routes';
 import { CloudSyncError } from '../../../../../../services/sulla-vault/src/browserEnvelope/syncRunner';
 import { registerCloudSyncRoutes as legacyRegisterCloudSyncRoutes } from '../../Support/E9Legacy/routes.legacy';
+import { E9CloudSyncRouteDrift } from '../../Support/Vault/E9CloudSyncRouteDrift';
 
 type RouteHandler = (request: unknown, response: unknown) => Promise<void>;
 type Register = (app: never, runner: never, requireDesktopIdentity: never) => void;
@@ -173,13 +174,13 @@ const OUTCOMES: Outcome[] = [
 ];
 
 describe('E9 browserEnvelope routes: behaviour equals legacy copy', () => {
-  it('registers the same eight POST paths in the same order', async() => {
+  it('registers the same eight legacy POST paths in the same order, plus the routes added since', async() => {
     // risk: authority — a missing or renamed route silently disables sync controls.
     const scenario: Scenario = { path: 'status', body: {}, outcome: OUTCOMES[0], identity: 'allow' };
     const legacy = await RouteHarness.run(legacyRegisterCloudSyncRoutes as Register, scenario);
     const current = await RouteHarness.run(registerCloudSyncRoutes as Register, scenario);
-    expect(current.paths).toEqual(legacy.paths);
-    expect(current.paths).toEqual(PATHS.map(path => `/v1/desktop/cloud-sync/${ path }`));
+    expect(legacy.paths).toEqual(PATHS.map(path => `/v1/desktop/cloud-sync/${ path }`));
+    expect(current.paths).toEqual(E9CloudSyncRouteDrift.currentPaths(legacy.paths));
   });
 
   for (const path of PATHS) {
@@ -190,7 +191,7 @@ describe('E9 browserEnvelope routes: behaviour equals legacy copy', () => {
           const scenario: Scenario = { path, body, outcome, identity: 'allow' };
           const legacy = await RouteHarness.run(legacyRegisterCloudSyncRoutes as Register, scenario);
           const current = await RouteHarness.run(registerCloudSyncRoutes as Register, scenario);
-          expect(current, `${ path } body#${ bodyIndex } outcome#${ outcomeIndex }`).toEqual(legacy);
+          expect(current, `${ path } body#${ bodyIndex } outcome#${ outcomeIndex }`).toEqual({ ...legacy, paths: E9CloudSyncRouteDrift.currentPaths(legacy.paths) });
         }
       }
     });
@@ -203,7 +204,7 @@ describe('E9 browserEnvelope routes: behaviour equals legacy copy', () => {
         const scenario: Scenario = { path, body: BODIES[3], outcome: OUTCOMES[0], identity };
         const legacy = await RouteHarness.run(legacyRegisterCloudSyncRoutes as Register, scenario);
         const current = await RouteHarness.run(registerCloudSyncRoutes as Register, scenario);
-        expect(current, `${ path } ${ identity }`).toEqual(legacy);
+        expect(current, `${ path } ${ identity }`).toEqual({ ...legacy, paths: E9CloudSyncRouteDrift.currentPaths(legacy.paths) });
         expect(current.runner).toEqual([]);
       }
     });

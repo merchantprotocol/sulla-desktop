@@ -218,5 +218,5 @@ function onNewChat(): void {
 .reply-metadata > :not(:first-child)::before { content: '· '; }
 .reply-metadata-standard { opacity: 0; visibility: hidden; transition: opacity .15s ease; }
 .chat-turn.sulla:hover .reply-metadata-standard,
-.chat-turn.sulla:focus-within .reply-metadata-standard { opacity: 1; visibility: visible; }
+.chat-turn.sulla:focus-within .reply-metadata-standard { opacity: 1; visibility: inherit; }
 </style>

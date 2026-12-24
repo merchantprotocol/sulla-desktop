@@ -44,6 +44,7 @@ vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ hasPendingCredential: 
 vi.mock('../../../languagemodels/codexModelCatalog', () => ({ listCodexModels: async() => [{ id: 'codex', name: 'Auto (CLI default)' }, { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }] }));
 vi.mock('../../../languagemodels/claudeModelCatalog', () => ({ listClaudeCodeModels: async() => [{ id: 'claude-code', name: 'Auto (Claude picks)' }, { id: 'claude-opus-5-5', name: 'Opus 5.5' }] }));
 
+import { sharedModelCatalog } from '../../../languagemodels/sharedModelCatalog';
 import { ModelRouter } from '../../../languagemodels/modelRouter';
 import { getModelProviderService } from '../../../services/ModelProviderService';
 
@@ -51,8 +52,22 @@ const account = (accountId: string, connected = true, active = true) => ({ accou
 const router = () => new ModelRouter(() => getModelProviderService());
 const providers = (routes: { provider: string }[]) => routes.map(route => route.provider);
 
+// Public provider model lists come from the Cloud shared catalog (the listing authority). Stub the
+// real client instance: ModelProviderService reaches it through parallel dynamic imports.
+const cloudCatalog: Record<string, { id: string; name: string }[]> = {
+  'claude-code': [{ id: 'claude-code', name: 'Auto (Claude picks)' }, { id: 'claude-opus-5-5', name: 'Opus 5.5' }],
+  codex:         [{ id: 'codex', name: 'Auto (CLI default)' }, { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }],
+  grok:          [{ id: 'grok-4.6', name: 'Grok 4.6' }],
+  openai:        [{ id: 'gpt-x', name: 'GPT X' }],
+};
+
 describe('provider availability composed into routing', () => {
   beforeEach(() => {
+    vi.spyOn(sharedModelCatalog, 'listModels').mockImplementation(async providerId => cloudCatalog[providerId] ?? []);
+    // The service singleton keeps each provider's last confirmed connection (#4497); start every case
+    // as a fresh session so one case's confirmation cannot mask another case's metadata fault.
+    (getModelProviderService() as unknown as { lastConnectedProviders: Map<string, unknown> }).lastConnectedProviders.clear();
+    vi.spyOn(sharedModelCatalog, 'getStatus').mockReturnValue({ authority: 'shared-model-catalog', state: 'fresh' } as never);
     f.accounts = {
       'claude-code': [account('oauth')],
       codex:         [account('oauth')],

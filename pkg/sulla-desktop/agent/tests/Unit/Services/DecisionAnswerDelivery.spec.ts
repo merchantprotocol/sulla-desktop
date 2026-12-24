@@ -251,7 +251,8 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation_history(id) ON DELETE CASCADE,
       seq BIGINT GENERATED ALWAYS AS IDENTITY, producer_id TEXT, role TEXT NOT NULL, content TEXT, tool_calls JSONB, tool_call_id TEXT,
       tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, meta JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB,
+      tags TEXT[] NOT NULL DEFAULT '{}'
     );
     CREATE TABLE human_decisions (
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -262,7 +263,8 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       parent_channel TEXT, parent_thread_id TEXT, parent_agent_id TEXT, visibility TEXT, parent_job_id TEXT,
       parent_task_index INTEGER, project_task_ids JSONB NOT NULL DEFAULT '[]', completion_delivered_at TIMESTAMPTZ,
       waiting_on_children INTEGER NOT NULL DEFAULT 0, restart_resume_count INTEGER NOT NULL DEFAULT 0,
-      dismissed_at TIMESTAMPTZ, stopped_by JSONB, stop_reason TEXT, orphaned_child_notices JSONB NOT NULL DEFAULT '[]'
+      dismissed_at TIMESTAMPTZ, stopped_by JSONB, stop_reason TEXT, orphaned_child_notices JSONB NOT NULL DEFAULT '[]',
+      parent_job_detached BOOLEAN NOT NULL DEFAULT FALSE
     );
     CREATE TABLE agent_job_tasks (job_id TEXT NOT NULL, thread_id TEXT NOT NULL);
   `;

@@ -592,25 +592,24 @@ describe('CodexUsageAccounting invariants', () => {
     }
   });
 
-  it('never rolls back checkpoints on regressed or duplicate snapshots', async() => {
-    // risk: out-of-order replay — lower totals must neither emit negative usage nor move the watermark backwards.
+  it('treats a regressed snapshot as a counter reset and never replays a duplicate', async() => {
+    // risk: out-of-order replay — the shared Codex delta rule (token insights #4591) counts a counter that went
+    // backwards as a resumed session's fresh total, never a negative delta; an exact duplicate counts nothing.
     const key = 'codex_usage_checkpoint:conv-regress/sess-regress';
-    const { accounting, store, writes } = createAccounting();
+    const { accounting, store } = createAccounting();
 
     expect(await accounting.consume('conv-regress', 'sess-regress', false, { input_tokens: 1_000, output_tokens: 200 }))
       .toEqual({ input_tokens: 1_000, output_tokens: 200 });
-    expect(writes).toHaveLength(1);
-
-    // Input regressed, output regressed, and exact duplicate must all be no-ops.
-    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 900, output_tokens: 250 })).toBeUndefined();
-    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_100, output_tokens: 150 })).toBeUndefined();
     expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_000, output_tokens: 200 })).toBeUndefined();
-    expect(writes).toHaveLength(1);
     expect(JSON.parse(store.get(key)!)).toEqual({ input_tokens: 1_000, output_tokens: 200 });
 
-    // Next monotonic snapshot computes delta from the preserved high-water mark.
-    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_250, output_tokens: 240 }))
-      .toEqual({ input_tokens: 250, output_tokens: 40 });
+    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 900, output_tokens: 250 }))
+      .toMatchObject({ input_tokens: 900, output_tokens: 250 });
+    expect(JSON.parse(store.get(key)!)).toEqual({ input_tokens: 900, output_tokens: 250 });
+
+    // The next monotonic snapshot is a delta from the reset baseline.
+    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_150, output_tokens: 300 }))
+      .toMatchObject({ input_tokens: 250, output_tokens: 50 });
   });
 
   it('omits impossible or incomplete subset counters in snapshots and deltas', async() => {
@@ -643,11 +642,12 @@ describe('CodexUsageAccounting invariants', () => {
       input_tokens: 50, output_tokens: 20, cached_input_tokens: undefined, reasoning_output_tokens: undefined,
     });
 
-    // Oversized subset deltas (cachedDelta=80 > inputDelta=50, reasoningDelta=30 > outputDelta=20) are omitted.
+    // Oversized subset deltas: cached is clamped into the input delta by the shared rule (#4591);
+    // reasoningDelta=30 > outputDelta=20 is still omitted.
     expect(await accounting.consume('conv-sub', 'sess-sub', true, {
       input_tokens: 200, cached_input_tokens: 110, output_tokens: 80, reasoning_output_tokens: 35,
     })).toEqual({
-      input_tokens: 50, output_tokens: 20, cached_input_tokens: undefined, reasoning_output_tokens: undefined,
+      input_tokens: 50, output_tokens: 20, cached_input_tokens: 50, reasoning_output_tokens: undefined,
     });
   });
 

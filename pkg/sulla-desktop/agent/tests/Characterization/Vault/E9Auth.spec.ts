@@ -177,9 +177,25 @@ class BootstrapScenario {
     const actual = await this.run(current.ensureDesktopAccount);
     // The salt is random per run; compare everything else exactly and the verifier by recomputation.
     const strip = (result: typeof actual) => ({ ...result, users: result.users.map(({ login_hash_salt: _s, login_hash_verifier: _v, ...rest }) => rest) });
-    expect(strip(actual)).toEqual(strip(expected));
+    expect(strip(actual)).toEqual(strip(BootstrapScenario.keyMaterialErrorDrift(expected)));
     return actual;
   }
+
+  /**
+   * b66c388b (#3300): missing key material now throws DesktopAccountKeyMaterialError (same message)
+   * so startup failures reach docker logs with a stable code. Every other field must still match.
+   */
+  private static keyMaterialErrorDrift<T extends { first: unknown; second: unknown }>(legacyResult: T): T {
+    const rename = (failure: unknown) => {
+      const error = failure as { error: string; message: string } | null;
+      if (error?.message !== BootstrapScenario.keyMaterialMessage) return failure;
+      expect(error.error, 'legacy key-material error class').toBe('Error');
+      return { ...error, error: 'DesktopAccountKeyMaterialError' };
+    };
+    return { ...legacyResult, first: rename(legacyResult.first), second: rename(legacyResult.second) };
+  }
+
+  static readonly keyMaterialMessage = 'Desktop bootstrap requires public key, wrapped private key, wrapped user key, and KDF settings';
 }
 
 describe('E9 auth.ts ensureDesktopAccount matches the pre-refactor implementation', () => {
@@ -195,7 +211,7 @@ describe('E9 auth.ts ensureDesktopAccount matches the pre-refactor implementatio
   for (const missing of ['desktopPublicKey', 'desktopEncryptedPrivateKey', 'desktopEncryptedUserKey', 'desktopKdf'] as const) {
     it(`throws the same error when ${ missing } is missing, before touching the database`, async() => { // risk: half-bootstrapped account
       const result = await new BootstrapScenario(schema, { ...BootstrapScenario.complete, [missing]: undefined }).compare();
-      expect(result.first).toEqual({ error: 'Error', message: 'Desktop bootstrap requires public key, wrapped private key, wrapped user key, and KDF settings' });
+      expect(result.first).toEqual({ error: 'DesktopAccountKeyMaterialError', message: BootstrapScenario.keyMaterialMessage });
       expect(result.statements).toEqual([]);
       expect(result.users).toEqual([]);
     });

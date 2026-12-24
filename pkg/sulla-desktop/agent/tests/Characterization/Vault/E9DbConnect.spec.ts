@@ -93,8 +93,20 @@ class ConnectScenario {
   async compare(action: 'connect' | 'ensure') {
     const expected = await this.run(legacy, action);
     const actual = await this.run(current, action);
-    expect(actual).toEqual(expected);
+    expect(actual).toEqual({ ...expected, log: ConnectScenario.vaultPoolSizeDrift(expected.log) });
     return actual;
+  }
+
+  /**
+   * 9f0fa89a (#3304): the vault pool defaults to 15 connections (was 10) so credential reads stop
+   * queuing on the pool. Only the vault pool's max changes; the admin pool and every option stay.
+   */
+  private static vaultPoolSizeDrift(log: unknown[][]): unknown[][] {
+    return log.map((entry) => {
+      const [kind, id, options] = entry as [string, number, Record<string, unknown> | undefined];
+      if (kind !== 'new Pool' || options?.max !== 10) return entry;
+      return [kind, id, { ...options, max: 15 }];
+    });
   }
 }
 
@@ -144,7 +156,7 @@ describe('E9 db.ts connection setup matches the pre-refactor implementation', ()
       ['on', 0, 'error', 'function'],
       ['query', 0, 'SELECT 1 FROM pg_database WHERE datname = $1', ['sulla_vault']],
       ['end', 0],
-      ['new Pool', 1, { connectionString: 'postgres://vault:pw@postgres:5432/sulla_vault', max: 10, connectionTimeoutMillis: 10_000, idleTimeoutMillis: 30_000 }],
+      ['new Pool', 1, { connectionString: 'postgres://vault:pw@postgres:5432/sulla_vault', max: 15, connectionTimeoutMillis: 10_000, idleTimeoutMillis: 30_000 }],
       ['on', 1, 'error', 'function'],
       ['query', 1, 'SELECT 1', undefined],
     ]);

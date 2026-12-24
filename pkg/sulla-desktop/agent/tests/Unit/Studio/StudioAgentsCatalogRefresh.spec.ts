@@ -470,7 +470,9 @@ describe('model validation on Save', () => {
     const errors = vi.spyOn(console, 'error');
     const wrapper = await openPage();
     await wrapper.findAll('button.dir-edit').find(candidate => candidate.text() === 'Agent 1')!.trigger('click');
-    await wrapper.find('[role="switch"]').trigger('click');
+    await wrapper.find('[aria-label="Pin a specific model"]').trigger('click');
+    // Pinning starts with no provider; choose it before the model, as the editor requires.
+    await wrapper.find('[aria-label="Pinned provider"]').setValue('codex');
     await wrapper.find('[aria-label="Pinned model"]').setValue('gpt-6-luna');
     const save = wrapper.findAll('button').find(candidate => candidate.text() === 'Save')!;
     await save.trigger('click');

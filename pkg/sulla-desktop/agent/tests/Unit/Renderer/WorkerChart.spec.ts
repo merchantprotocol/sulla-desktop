@@ -5,6 +5,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// The agent suite installs Electron without its binary; importing the real package throws.
+vi.mock('electron', () => {
+  const electron = { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {}, ipcRenderer: { on: vi.fn(), send: vi.fn(), invoke: vi.fn(), removeListener: vi.fn() }, ipcMain: { on: vi.fn(), handle: vi.fn() }, webContents: { getAllWebContents: () => [] }, BrowserWindow: { getAllWindows: () => [] } };
+  return { ...electron, default: electron };
+});
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { computed, nextTick, ref } from 'vue';
 

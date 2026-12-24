@@ -4,6 +4,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ProviderUsageRecordRepository } from '../../../app/Repositories/ProviderUsageRecordRepository';
 import { getUsageSummary } from '../../../usage/providerUsage';
 
 const settings = new Map<string, unknown>();
@@ -29,15 +30,16 @@ describe('Codex provider usage summary', () => {
     vi.setSystemTime(new Date('2026-11-04T06:00:00.000Z'));
     settings.clear();
     meterableRecords.length = 0;
+    // models/usage reads Codex tokens from the provider_usage_records ledger (token insights #4591).
+    const codexTurn = { providerId: 'codex', model: 'gpt-5.5', uncachedInputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, estimatedCostUsd: 0, records: 1 };
+    vi.spyOn(ProviderUsageRecordRepository.prototype, 'aggregateByProviderModel').mockResolvedValue([codexTurn] as never);
+    vi.spyOn(ProviderUsageRecordRepository.prototype, 'aggregateByDay').mockResolvedValue([{ ...codexTurn, date: '2026-11-03' }] as never);
   });
 
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() });
 
-  it('does not add a second Codex provider when its meterable ledger row aliases the settings source', async() => {
-    // risk: double counting — a Codex thread-ledger row must not duplicate its settings usage in the all-provider summary.
-    settings.set('codexUsage', JSON.stringify([
-      { ts: '2026-11-04T05:30:00.000Z', model: 'gpt-5.5', input_tokens: 10, output_tokens: 2, total_tokens: 12 },
-    ]));
+  it('does not add a second Codex provider when a meterable row aliases the ledger-backed Codex source', async() => {
+    // risk: double counting — a Codex meterable row must not duplicate the ledger's Codex usage in the all-provider summary.
     meterableRecords.push({
       created_at: '2026-11-04T05:30:00.000Z',
       quantity: 12,

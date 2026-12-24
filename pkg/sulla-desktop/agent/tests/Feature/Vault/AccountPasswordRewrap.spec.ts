@@ -8,6 +8,8 @@ import { deriveLoginHash, deriveMasterKey } from '@sulla/vault-crypto';
 import { makeLoginVerifier } from '../../../../../../services/sulla-vault/src/auth';
 import { LocalVaultAuthority } from '../../../../../../services/sulla-vault/src/localAuthority';
 import { LocalVaultCryptoProvider } from '../../../../../../services/sulla-vault/src/localCrypto/LocalVaultCryptoProvider';
+import { CredentialReadCache } from '../../../../../../services/sulla-vault/src/localAuthority/CredentialReadCache';
+import { PostgresLocalAuthorityRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresLocalAuthorityRepository';
 
 class FakeVaultRepositories {
   readonly kdfWrites: unknown[] = [];
@@ -44,8 +46,12 @@ class AccountPasswordRewrapFixture {
     const authority = Object.create(LocalVaultAuthority.prototype) as LocalVaultAuthority;
     const state = authority as unknown as Record<string, unknown>;
     Object.assign(state, {
-      db: database, config: thisConfig(), userRepository: repositories, rewrapHistory: repositories,
-      auditLogRepository: repositories, localCryptoProvider: new LocalVaultCryptoProvider(),
+      // The authority reads its repositories through getters over one VaultRepositories aggregate.
+      db: database, config: thisConfig(),
+      repositories: { session: { context: { profileId: 'legacy' } }, users: repositories, rewrapHistory: repositories, auditLog: repositories, localAuthority: new PostgresLocalAuthorityRepository(database as never) },
+      // Unlocked keys are held per profile.
+      keysByProfile: new Map(), stagedCacheUpdates: new Map(),
+      localCryptoProvider: new LocalVaultCryptoProvider(), credentialReadCache: new CredentialReadCache({ enabled: false }),
       securityOperationTail: Promise.resolve(), generation: 0, cacheChallenges: new Map(),
       keys: options.keys === false ? undefined : { userId: 'user-1', userKey: Uint8Array.from({ length: 32 }, () => 9) },
       humanSessions: new Map([['session', { csrf: 'csrf', expiresAt: Date.now() + 60_000, phase: 'unlocked' }]]),
@@ -55,7 +61,7 @@ class AccountPasswordRewrapFixture {
       repositories.activateWrites.push(args);
       if (options.setupRequired) state.keys = { userId: 'new-user', userKey: Uint8Array.from({ length: 32 }, () => 8) };
     };
-    state.userRepository = Object.assign(repositories, {
+    Object.assign(repositories, {
       findActiveOwner: async() => ({ rows: [{ id: 'user-1', kdf: { cloudUserId: options.cloudUserId } }], rowCount: 1 }),
     });
     master.key.fill(0);

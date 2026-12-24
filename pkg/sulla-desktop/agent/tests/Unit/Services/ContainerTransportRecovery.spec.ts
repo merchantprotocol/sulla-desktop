@@ -13,6 +13,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
 import { createAgentContainerLifecycle, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
+import { launcherCapabilityLiveSet } from '../../../services/LauncherCapabilityLiveSet';
 import { agentContainerRuntimeRegistry, AgentContainerRuntimeRegistry, ContainerExecutionContextFactory } from '../../../services/AgentContainerRuntimeRegistry';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
 import { toolSessionOrigin } from '../../../services/ToolSessionOrigin';
@@ -40,11 +41,20 @@ const edges = vi.hoisted(() => ({
   seedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
   chownGuestPaths: vi.fn(async() => {}),
   createProviderFiles: vi.fn(async() => ({ bindMount: '/mnt/data/sulla/runtime/provider-transport/container-abcdef12:/run/sulla-provider-files:ro', dispose: async() => {} })),
+  // GuestRuntimeTransport's own guest commands (the workspace seeder) call its module-internal runGuest, which
+  // execFiles the real runtime binary; the mocked runGuest export never reaches them, so fake execFile too.
+  execFile: vi.fn((_file: string, argv: string[], _options: unknown, done: (error: Error | null, stdout: string, stderr: string) => void) => {
+    const script = argv[4] ?? '';
+    const stdout = script.includes('mktemp -d') ? `/tmp/sulla-agent-workspace-directory-${ argv[6] ?? 'fixture' }-fixture\n` : '';
+    queueMicrotask(() => done(null, stdout, ''));
+    return new (require('node:events').EventEmitter)();
+  }),
 }));
 beforeEach(() => {
   edges.createGuestRuntimeDirectory.mockImplementation(async() => fixtureWorkspace());
 });
-vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
+// Guest commands run through the fake guest: spawn for the launcher, execFile for GuestRuntimeTransport.
+vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn, execFile: edges.execFile }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: edges.getApiToken }) }));
 // Admission itself is covered by WakeAdmission specs; these launches run on an awake host.
@@ -62,6 +72,8 @@ vi.mock('@pkg/main/threat-proxy', () => ({ egressEnforced: async() => false, app
 vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<object>(), resolveMemorySeedDir: () => '/fixture/seed' }));
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
   getGuestRuntimeIdentity: edges.getGuestRuntimeIdentity, createGuestRuntimeDirectory: edges.createGuestRuntimeDirectory,
+  // The workspace policy's stable git-cache directory (#3893) is a guest edge like createGuestRuntimeDirectory.
+  ensureGuestRuntimeDirectory: async(parent: string, name: string) => `${ parent }/${ name }`,
   seedContentAddressedDirectoryIntoGuest: edges.seedContentAddressedDirectoryIntoGuest, seedDirectoryIntoGuest: edges.seedDirectoryIntoGuest,
   chownGuestPaths: edges.chownGuestPaths, removeGuestPathAtomic: async() => {}, runGuest: async() => '', inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
@@ -296,9 +308,25 @@ describe('session registration authority', () => {
 });
 
 // Only the guest subprocess/clock are simulated; the launcher, registry and lease issuer are real.
+/**
+ * What `docker inspect` reports for a container created with these `docker create` args: binds and tmpfs echoed back,
+ * so the launcher's real mount-policy check (assertContainerMounts) runs against the mounts it asked for.
+ */
+function inspectCreated(args: string[]) {
+  const binds = args.flatMap((a, i) => args[i - 1] === '--volume' ? [a] : []);
+  const tmpfs = Object.fromEntries(args.flatMap((a, i) => args[i - 1] === '--tmpfs' ? [[a.slice(0, a.indexOf(':')), a.slice(a.indexOf(':') + 1)]] : []));
+  const bindMounts = binds.map(bind => {
+    const [source, destination, mode = 'rw'] = bind.split(':');
+    return { Type: 'bind', Source: source, Destination: destination, RW: mode !== 'ro', Mode: mode, Propagation: 'rprivate' };
+  });
+  const tmpfsMounts = Object.keys(tmpfs).map(destination => ({ Type: 'tmpfs', Destination: destination, RW: true }));
+  return { Id: 'a'.repeat(64), State: { Running: true }, HostConfig: { Binds: binds, Tmpfs: tmpfs }, Mounts: [...bindMounts, ...tmpfsMounts] };
+}
+
 function guestLauncher(version: '1' | '2') {
   const files = new Map<string, string>();
   let created = false;
+  let createArgs: string[] = [];
   let detach: (() => void) | undefined;
   let notifyAttached!: () => void;
   const attached = new Promise<void>(resolve => { notifyAttached = resolve });
@@ -328,11 +356,10 @@ function guestLauncher(version: '1' | '2') {
         p.stdout.write(JSON.stringify([{ Id: 'sha256:' + '1'.repeat(64), Config: { Labels: { 'com.sulla.agent.transport-version': version } } }]));
       } else if (args[0] === 'docker' && args[1] === 'create') {
         created = args.includes('sha256:' + '1'.repeat(64)) || args.includes('fixture:v1');
+        createArgs = args;
         p.stdout.write('a'.repeat(64));
-      } else if (version === '1' && args[2]?.includes('files-fuse/actors;')) {
-        p.emit('close', 1); return;
       } else if (args[0] === 'docker' && args[1] === 'inspect') {
-        p.stdout.write(JSON.stringify([{ State: { Running: true } }]));
+        p.stdout.write(JSON.stringify([inspectCreated(createArgs)]));
       }
       p.emit('close', 0);
     });
@@ -353,7 +380,7 @@ describe('launcher compatibility', () => {
       const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
       lifecycle = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
       expect(created()).toBe(true);
-      const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
+      const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping', lifecycles: launcherCapabilityLiveSet });
       expect(proof.tool_session_generation).toBeUndefined();
       const caller = worker();
       const bind = vi.spyOn(caller, 'bindClerkCaller');
@@ -370,7 +397,7 @@ describe('launcher compatibility', () => {
 });
 
 describe('launcher default transport ownership', () => {
-  it('keeps the persistent verified v2 default at launch and on real timer renewal', async() => {
+  it('keeps the persistent verified v2 default at launch, with no renewal timer, until the lifecycle closes', async() => {
     const guest = guestLauncher('2');
     const port = host['port']; host['port'] = 1;
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
@@ -379,19 +406,28 @@ describe('launcher default transport ownership', () => {
     try {
       lifecycle = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
       const id = guest.files.get('SULLA_TOOL_SESSION')!;
-      const verified = () => verifyCapabilityToken(guest.files.get('SULLA_API_TOKEN'), key, { category: 'clerk', tool: 'clerk_get_user' });
+      // Lifecycle-bound tokens verify only against the launcher's real live set (no liveness source is a rejection).
+      const verified = () => verifyCapabilityToken(guest.files.get('SULLA_API_TOKEN'), key,
+        { category: 'clerk', tool: 'clerk_get_user', lifecycles: launcherCapabilityLiveSet });
       const first = await verified();
       expect(host.peekToolSession(id)?.transportVersion).toBe('2');
       expect(host.peekToolSession(id)?.executionContext?.jti).toBe(first.tool_session_generation);
+      // #4626 deleted the capability renewal timer: the launcher token is lifecycle-bound, so no
+      // interval re-signs it or rotates its generation. It stays the same, still verifies against
+      // the live set, and still binds the session's current generation.
+      const signed = guest.files.get('SULLA_API_TOKEN');
       await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(guest.files.get('SULLA_API_TOKEN')).toBe(signed);
       const fresh = await verified();
-      expect(fresh.tool_session_generation).not.toBe(first.tool_session_generation);
+      expect(fresh.tool_session_generation).toBe(first.tool_session_generation);
       expect(host.peekToolSession(id)?.executionContext?.jti).toBe(fresh.tool_session_generation);
       expect(host.peekToolSession(id)?.transportVersion).toBe('2');
 
       // A different verified v2 issuer owns its own default, not this one.
       const original = agentContainerRuntimeRegistry.require({ ...fresh, request_id: 'fixture' });
-      const other = { ...binding }; // Replacement at the same pod, including identical identity labels.
+      // The launcher names pods with a generation suffix (AgentContainerNameGenerator), so the
+      // replacement must take the launcher's real pod id to actually displace it.
+      const other = { ...binding, podId: original.podId }; // Replacement at the same pod, including identical identity labels.
       const issuer = new ContainerSessionLeases(other, host, ['meta/ping'], 'other', key, 60_000,
         { replace: () => Promise.resolve(), remove: () => Promise.resolve() }, '2', Infinity, 'fixture-run');
       const unregister = agentContainerRuntimeRegistry.register(other, issuer);
@@ -404,8 +440,13 @@ describe('launcher default transport ownership', () => {
         expect(host.peekToolSession(id)?.transportVersion).toBeUndefined();
       } finally { otherDefault.revoke(); unregister(); await issuer.close() }
       // A copy of the labels does not own this session.
-      host.rebindSession(id, state, 60_000, { ...binding });
+      host.rebindSession(id, state, 60_000, { ...binding, podId: original.podId });
       expect(host.peekToolSession(id)?.transportVersion).toBeUndefined();
+
+      // Closing the lifecycle is what ends the token (it replaced the timer as the bound).
+      const closing = lifecycle; lifecycle = undefined;
+      await closing.close();
+      await expect(verified()).rejects.toThrow();
     } finally {
       guest.detach();
       try { await lifecycle?.close() } finally {

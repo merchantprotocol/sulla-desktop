@@ -62,12 +62,27 @@ const parkedIdentity = (visibility: 'hidden' | 'tab' | undefined, threadId = THR
 
 const chatState = (threadId: string) => ({ metadata: { threadId, agentId: 'codex-sol-worker', agent: {} }, messages: [] }) as any;
 
+// Object.create skips the class field initializers, so a delegated wake needs the
+// workspace collaborators the constructor would build (shared-workspaces, 8ca099c19).
+// The agent definition is not stored here, so the real decider picks `sandboxed`:
+// the task's own container, exactly the pre-shared-workspaces layout this spec pins.
+async function withDelegatedWorkspaceCollaborators(service: any): Promise<void> {
+  const { TaskWorkspacePin } = await import('../../../services/workspaces/TaskWorkspacePin');
+  const { LaunchWorkspaceDecider } = await import('../../../services/workspaces/LaunchWorkspaceDecider');
+  const { LegacyTaskWorkspaceMode } = await import('../../../services/workspaces/LegacyTaskWorkspaceMode');
+  const { SharedWorkspaceHolderEvidence } = await import('../../../services/workspaces/SharedWorkspaceHolderEvidence');
+  service.workspacePin = new TaskWorkspacePin(new LaunchWorkspaceDecider({ findBySlug: async() => null }), { update: async() => undefined });
+  service.legacyWorkspaceMode = new LegacyTaskWorkspaceMode();
+  service.sharedHolderEvidence = new SharedWorkspaceHolderEvidence({ leaseHolder: async() => undefined });
+}
+
 async function containerKeyFor(channelId: string, threadId: string, state: any): Promise<string> {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
   const service = Object.create(BackendGraphWebSocketService.prototype);
   service.conversationContainers = new Map();
   service.activeAborts = new Map();
   service.conversationContainerStarts = new Map();
+  await withDelegatedWorkspaceCollaborators(service);
   await service.conversationContainer(channelId, threadId, 'codex', state);
   for (const entry of service.conversationContainers.values()) clearTimeout(entry.idleTimer);
   return createAgentContainerLifecycle.mock.calls.at(-1)![0].persistenceKey;
