@@ -23,6 +23,8 @@ class ManualTime {
     clearTimeout: timer => { this.pending.delete(timer as unknown as number) },
   };
 
+  get pendingTimers():number { return this.pending.size }
+
   async advance(milliseconds:number):Promise<void> {
     const target = this.now + milliseconds;
     while (true) {
@@ -233,5 +235,85 @@ describe('cancelled starts end as plain cancellation', () => {
     }, [0, 0, 0], 'container start');
     expect(result).toBe('ok');
     expect(attempts).toBe(3);
+  });
+});
+
+// Story: With many background agents queued after wake, the queue drains by events (a slot freeing), in arrival order, with no per-agent polling and one memory probe at a time
+// Asked: 2026-12-23 8:34 PM · Source: Jonathon via Coding Manager, acceptance R5 (event-driven wake queue)
+// Catches: every queued launch owning its own retry timer or memory probe, or the queue reordering / stalling until a poll fires
+describe('queued automatic starts are driven by events, not per-agent polling', () => {
+  async function fillSlots(admission:WakeAdmission):Promise<Array<() => void>> {
+    const releases:Array<() => void> = [];
+    for (let index = 0; index < 3; index++) {
+      void admission.admitStart({ kind: 'container' }, () => new Promise<void>(resolve => releases.push(resolve)));
+    }
+    await settle();
+    expect(releases).toHaveLength(3);
+    return releases;
+  }
+
+  it('queued starts add no timers: the pending timer count does not grow with the number queued', async() => {
+    const small = harness();
+    const large = harness();
+    await small.time.advance(60_000);
+    await large.time.advance(60_000);
+    await fillSlots(small.admission);
+    await fillSlots(large.admission);
+    for (let index = 0; index < 3; index++) void small.admission.admitStart({ kind: 'container' }, async() => undefined);
+    for (let index = 0; index < 40; index++) void large.admission.admitStart({ kind: 'container' }, async() => undefined);
+    await settle();
+    expect(large.time.pendingTimers).toBe(small.time.pendingTimers);
+    expect(large.time.pendingTimers).toBeLessThanOrEqual(1);
+  });
+
+  it('drains in arrival order as slots free, with no time passing', async() => {
+    const { admission, time } = harness();
+    await time.advance(60_000);
+    const releases = await fillSlots(admission);
+    const order:number[] = [];
+    const requests = Array.from({ length: 5 }, (_, index) => admission.admitStart({ kind: 'container' }, async() => { order.push(index) }));
+    await settle();
+    expect(order).toEqual([]);
+    const before = time.now;
+    releases[0]();
+    await settle();
+    releases[1]();
+    await settle();
+    releases[2]();
+    await settle();
+    expect(time.now).toBe(before);
+    // only the 10 s wake window may pace; if it does, event-free time still yields FIFO
+    await time.advance(30_000);
+    await Promise.all(requests);
+    expect(order).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it('a held queue of 25 starts runs at most one memory probe at a time and starts them in order when memory recovers', async() => {
+    let reading:WakeAdmissionMemoryReadResult = LOW;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let reads = 0;
+    const { admission, time } = harness(async() => {
+      reads++;
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await Promise.resolve();
+      inFlight--;
+      return reading;
+    });
+    await time.advance(60_000);
+    const order:number[] = [];
+    const requests = Array.from({ length: 25 }, (_, index) => admission.admitStart({ kind: 'container' }, async() => { order.push(index) }));
+    await time.advance(60_000);
+    expect(maxInFlight).toBe(1);
+    expect(order).toEqual([]);
+    const readsWhileHeld = reads;
+    // probe load while held is the queue's alone: bounded by wall time, not by queue length
+    expect(readsWhileHeld).toBeLessThan(60);
+    reading = HEALTHY;
+    for (let step = 0; step < 15; step++) await time.advance(10_000);
+    await Promise.all(requests);
+    expect(maxInFlight).toBe(1);
+    expect(order).toEqual(Array.from({ length: 25 }, (_, index) => index));
   });
 });
