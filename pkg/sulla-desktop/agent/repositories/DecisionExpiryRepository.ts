@@ -15,6 +15,11 @@ export class DecisionExpiryRepository {
   static readonly ALIVE_TASK_STATUSES = ['queued', 'running', 'parked'] as const;
   /** Marker saved on rows this sweep expired because their asking task ended. */
   static readonly ASKER_ENDED = 'asker_ended';
+  /** Marker saved on open questions this sweep expired because nobody answered them within STALE_QUESTION_MS. */
+  static readonly STALE_QUESTION = 'stale_question';
+  /** An unanswered question older than this is stale: whoever asked has moved on, so it leaves Decide as history.
+   * Approvals never expire by age; they keep their own deadline and asker rules. */
+  static readonly STALE_QUESTION_MS = 24 * 60 * 60 * 1000;
 
   constructor(private readonly client: ExpiryQueryClient) {}
 
@@ -26,7 +31,9 @@ export class DecisionExpiryRepository {
    * `expiredReason: 'asker_ended'` once its asking task has ended. The asker is the stored
    * payload.askerJobId/askerTaskIndex or requestedBy.{jobId,taskIndex}; rows without either fall
    * back to the newest task whose thread is the item's conversation. A row with no asker at all
-   * (top-level chat) and Files publish approvals are never expired by this rule. One set-based
+   * (top-level chat) and Files publish approvals are never expired by this rule. Any open question
+   * (inbox questions included) created more than STALE_QUESTION_MS ago expires as
+   * `expiredReason: 'stale_question'`, so unanswered questions cannot pile up in Decide. One set-based
    * statement: each open row costs one agent_job_tasks primary-key or thread-index probe.
    */
   async expireOpenDecisions(sessionId: string, now: number, scope?: DecisionExpiryScope): Promise<DecisionRecord[]> {
@@ -40,6 +47,8 @@ export class DecisionExpiryRepository {
       scoped = "AND (record->>'conversationId'=$3 OR COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $3)";
       params.push(scope.conversationId);
     }
+    params.push(now - DecisionExpiryRepository.STALE_QUESTION_MS);
+    const staleCutoff = `$${ params.length }`;
     const alive = DecisionExpiryRepository.ALIVE_TASK_STATUSES.map(status => `'${ status }'`).join(', ');
     const publishApproval = "(record->>'kind'='approval' AND (NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL OR record#>'{payload,publishBatch}' IS NOT NULL))";
     const rows = await this.client.query<{ record: DecisionRecord }>(`WITH open_agent_rows AS MATERIALIZED (
@@ -64,15 +73,21 @@ export class DecisionExpiryRepository {
             WHERE task.thread_id = asker.conversation_id AND task.thread_id IS NOT NULL
             ORDER BY job.created_at DESC, task.task_index ASC LIMIT 1), FALSE)
         END
+      ), stale_questions AS MATERIALIZED (
+        SELECT id FROM human_decisions
+        WHERE status IN ('pending', 'deferred') ${ scoped } AND record->>'kind'='question'
+          AND record->>'createdAt' ~ '^[0-9]{1,16}$' AND (record->>'createdAt')::bigint <= ${ staleCutoff }::bigint
       )
       UPDATE human_decisions SET status = 'expired',
       -- An asker that ended leaves nothing to answer: drop attention so Decide lists and card delivery treat the row as history.
       record = jsonb_set(CASE WHEN id IN (SELECT id FROM asker_ended)
           THEN (record - 'attention') || jsonb_build_object('expiredReason', '${ DecisionExpiryRepository.ASKER_ENDED }'::text)
+          WHEN id IN (SELECT id FROM stale_questions)
+          THEN (record - 'attention') || jsonb_build_object('expiredReason', '${ DecisionExpiryRepository.STALE_QUESTION }'::text)
           WHEN record->>'kind'='question' AND NOT record ? 'attention' THEN record || '{"attention":"active"}'::jsonb
           ELSE record END, '{status}', '"expired"'), updated_at = NOW()
       WHERE status IN ('pending', 'deferred') ${ scoped }
-        AND (id IN (SELECT id FROM asker_ended)
+        AND (id IN (SELECT id FROM asker_ended) OR id IN (SELECT id FROM stale_questions)
           OR (NOT (record->>'kind'='question' AND COALESCE(record#>>'{payload,answerRoute}','')='inbox')
             AND ((${ publishApproval } AND (record->>'expiresAt')::bigint <= $2)
               OR (NOT ${ publishApproval } AND (session_id <> $1 OR (record->>'expiresAt')::bigint <= $2)))))
