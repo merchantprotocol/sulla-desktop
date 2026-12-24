@@ -103,6 +103,7 @@ class FakeLoginPage {
   isolatedCrypto: unknown;
   private url: URL;
   private readonly isolatedWorlds = new Map<number, Context>();
+  private readonly stableWebContents: Record<string, any>;
 
   constructor(targetUrl: string, readonly tabId = 'tab-one') {
     this.url = new URL(targetUrl);
@@ -125,24 +126,9 @@ class FakeLoginPage {
         },
       },
     };
-  }
-
-  navigate(next: string): void {
-    this.url = new URL(next);
-    this.isolatedWorlds.clear();
-  }
-
-  observeEvent(event: unknown, target: FakeInput): void {
-    // What a page listener can read from the event object itself (not target.value).
-    const own: Record<string, unknown> = {};
-    for (const key of Object.getOwnPropertyNames(event)) own[key] = (event as any)[key];
-    this.pageObservedEvents.push({ type: String((event as any).type), payload: JSON.stringify(own) + target.name });
-  }
-
-  webContents() {
-    const page = this;
-    return {
-      getURL: () => page.url.href,
+    this.stableWebContents = {
+      id: 731,
+      getURL: () => this.url.href,
       get mainFrame() { return { origin: page.url.origin }; },
       executeJavaScriptInIsolatedWorld: async(worldId: number, scripts: Array<{ code: string }>) => {
         page.isolatedRuns.push({ worldId, code: scripts.map(script => script.code).join('\n') });
@@ -164,6 +150,22 @@ class FakeLoginPage {
         return runInContext(scripts[0].code, context);
       },
     };
+  }
+
+  navigate(next: string): void {
+    this.url = new URL(next);
+    this.isolatedWorlds.clear();
+  }
+
+  observeEvent(event: unknown, target: FakeInput): void {
+    // What a page listener can read from the event object itself (not target.value).
+    const own: Record<string, unknown> = {};
+    for (const key of Object.getOwnPropertyNames(event)) own[key] = (event as any)[key];
+    this.pageObservedEvents.push({ type: String((event as any).type), payload: JSON.stringify(own) + target.name });
+  }
+
+  webContents() {
+    return this.stableWebContents;
   }
 
   /** BrowserTabViewManager.executeJavaScript: always the page's main world. */

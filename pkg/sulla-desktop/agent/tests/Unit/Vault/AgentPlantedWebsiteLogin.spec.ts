@@ -297,6 +297,7 @@ class SyntheticTabViewManager {
   readonly filledFields = { username: '', password: '' };
   private readonly isolatedForm: SyntheticLoginFillWorld;
   private readonly pageWindow: Record<string, any>;
+  private readonly stableWebContents: Record<string, any>;
 
   get submissionCount(): number { return this.isolatedForm.submissionCount; }
 
@@ -330,6 +331,15 @@ class SyntheticTabViewManager {
         },
       },
     };
+    this.stableWebContents = {
+      id: 741,
+      getURL: () => this.url,
+      mainFrame: { origin: new URL(this.url).origin },
+      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
+        this.isolatedScripts.push(scripts[0].code);
+        return this.isolatedForm.run(scripts[0].code);
+      },
+    };
   }
 
   currentUrl(): string { return this.url; }
@@ -338,14 +348,7 @@ class SyntheticTabViewManager {
   wakeView(_tabId: string): void {}
 
   getWebContents(_tabId: string) {
-    return {
-      getURL: () => this.url,
-      mainFrame: { origin: new URL(this.url).origin },
-      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
-        this.isolatedScripts.push(scripts[0].code);
-        return this.isolatedForm.run(scripts[0].code);
-      },
-    };
+    return this.stableWebContents;
   }
 
   async executeJavaScript(_tabId: string, script: string): Promise<unknown> {

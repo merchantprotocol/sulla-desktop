@@ -70,7 +70,11 @@ describe('vault/autofill across open tabs', () => {
     expect(service.initialize).toHaveBeenCalledTimes(3);
     expect(handler.handle).toHaveBeenCalledTimes(3);
     for (const [index, assetId] of ['human-login', 'other-agent-login', 'caller-own-login'].entries()) {
-      expect(handler.handle).toHaveBeenNthCalledWith(index + 1, expect.objectContaining({ tabId: assetId }));
+      expect(handler.handle).toHaveBeenNthCalledWith(
+        index + 1,
+        expect.objectContaining({ tabId: assetId }),
+        expect.objectContaining({ id: assetId }),
+      );
     }
   });
 });
