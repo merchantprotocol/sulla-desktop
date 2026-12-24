@@ -198,6 +198,7 @@ import { AddMarketplaceFilesSupportMigration } from './0206_add_marketplace_file
 import { AgentTaskAgentThreadSearchIndex } from './0207_agent_task_agent_thread_search_index';
 import { up as up_0208, down as down_0208 } from './0208_heartbeat_history_tags';
 import { AgentTranscriptStorageDeltasMigration } from './0208_agent_transcript_storage_deltas';
+import { PartitionAgentTranscriptMessagesMigration } from './0211_partition_agent_transcript_messages';
 import { HeartbeatQuotaPacingMigration } from './0210_heartbeat_quota_pacing';
 
 export const migrationsRegistry = [
@@ -393,4 +394,5 @@ export const migrationsRegistry = [
   { name: '0208_heartbeat_history_tags', up: up_0208, down: down_0208 },
   { name: '0208_agent_transcript_storage_deltas', up: AgentTranscriptStorageDeltasMigration.up, down: AgentTranscriptStorageDeltasMigration.down },
   { name: '0210_heartbeat_quota_pacing', up: HeartbeatQuotaPacingMigration.up, down: HeartbeatQuotaPacingMigration.down },
+  { name: '0211_partition_agent_transcript_messages', up: PartitionAgentTranscriptMessagesMigration.up, down: PartitionAgentTranscriptMessagesMigration.down, transactional: false },
 ] as const;
