@@ -3,6 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
+// The agent suite installs Electron without its binary; importing the real package throws.
+vi.mock('electron', () => {
+  const electron = { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {}, ipcRenderer: { on: vi.fn(), send: vi.fn(), invoke: vi.fn(), removeListener: vi.fn() }, ipcMain: { on: vi.fn(), handle: vi.fn() }, webContents: { getAllWebContents: () => [] }, BrowserWindow: { getAllWindows: () => [] } };
+  return { ...electron, default: electron };
+});
 import { InternalRendererBroadcaster } from '../../../../main/InternalRendererBroadcaster';
 import { RecoveryTaskIdSequence } from '../../../../main/RecoveryTaskIdSequence';
 import { DirectorySizeSampler } from '../../../../main/diagnostics/DirectorySizeSampler';

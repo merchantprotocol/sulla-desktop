@@ -24,6 +24,9 @@ vi.mock('@pkg/agent/services/WebSocketClientService', () => ({
 
 const dbMock = vi.hoisted(() => ({
   query: vi.fn(async() => []),
+  // The transcript runtime (#3985) subscribes to Postgres availability when the logger starts.
+  isConnected: () => false,
+  onAvailable: () => () => undefined,
 }));
 vi.mock('../../../database/PostgresClient', () => ({
   postgresClient: dbMock,

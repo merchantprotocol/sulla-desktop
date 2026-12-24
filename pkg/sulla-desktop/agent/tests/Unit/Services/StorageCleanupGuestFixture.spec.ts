@@ -9,7 +9,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+// The agent suite installs Electron without its binary; importing the real package throws.
+vi.mock('electron', () => {
+  const electron = { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {}, ipcRenderer: { on: vi.fn(), send: vi.fn(), invoke: vi.fn(), removeListener: vi.fn() }, ipcMain: { on: vi.fn(), handle: vi.fn() }, webContents: { getAllWebContents: () => [] }, BrowserWindow: { getAllWindows: () => [] } };
+  return { ...electron, default: electron };
+});
 
 import {
   claimGuestWorkspace,
@@ -32,7 +37,8 @@ import {
 } from '@pkg/main/storageCleanup/StorageCleanupService';
 
 const exec = promisify(execFile);
-const FIXTURE_PARENT = '/private/tmp/sulla-storage-cleanup-tests';
+// macOS resolves /tmp to /private/tmp; Linux (CI) has only /tmp. Both are fixture roots the guest accepts.
+const FIXTURE_PARENT = process.platform === 'darwin' ? '/private/tmp/sulla-storage-cleanup-tests' : '/tmp/sulla-storage-cleanup-tests';
 const created:string[] = [];
 const GIT_ENV = { ...process.env, HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
 

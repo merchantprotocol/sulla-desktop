@@ -14,7 +14,7 @@ import { OWNER_CHAT_OPEN_CHANNEL } from '@pkg/shared/ownerChatNavigation';
 const invoke = vi.hoisted(() => vi.fn());
 const routerPush = vi.hoisted(() => vi.fn());
 
-vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() } }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: routerPush }), useRoute: () => ({ params: {}, query: {} }) }));
 
 import DecidePage from '@pkg/pages/DecidePage.vue';
