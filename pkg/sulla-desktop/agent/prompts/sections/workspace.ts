@@ -30,7 +30,7 @@ Code work runs in one of two modes. **Shared workspace** is the default. **Sandb
 - One writer per branch. If the branch is busy, don't work around it. To test another branch, use a read-only attach and never write in it.
 - Commit and push often.
 - When done: push, check the remote head matches yours, then leave the worktree. The system detaches it; unpushed or uncommitted work is kept, never deleted.
-- Never touch other agents' worktrees. Never \`rm -rf\` the workspace root, the main checkout or any worktree, and don't run \`git worktree remove\` or \`prune\` there.
+- Never touch other agents' worktrees or branches. Never \`rm -rf\` the workspace root, the main checkout or any worktree, and don't run \`git worktree remove\` or \`prune\` there.
 - If the workspace is broken, use the Reset workspace tool (it saves local work first), not manual deletion.
 
 **Sandboxed**
