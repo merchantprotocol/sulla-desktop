@@ -25,33 +25,29 @@ case "$cache_folder" in
   *) echo 'Refusing to clear a Yarn cache outside the container-local temporary directory.' >&2; exit 64 ;;
 esac
 
-# The lock lives outside the cache because cleanup removes the cache directory.
-# flock covers the whole call, including cleanup, so two yarn commands in one
-# worker cannot race with each other's cache deletion.
-exec /usr/bin/flock -x /tmp/.sulla-yarn-wrapper.lock /bin/sh -c '
-set -eu
-cache_folder=$1
-corepack_bin=$2
-shift 2
-
-cleanup() { rm -rf -- "$cache_folder"; }
-trap cleanup EXIT
-trap "exit 129" HUP
-trap "exit 130" INT
-trap "exit 143" TERM
-
+# Each call gets its own cache directory under the base folder and removes it
+# on return. Calls never share a cache, so no lock is needed and a long-running
+# command (yarn dev, a watcher) never blocks another yarn command.
 mkdir -p -- "$cache_folder"
+call_cache=$(mktemp -d -- "$cache_folder/call.XXXXXX")
+cleanup() { rm -rf -- "$call_cache"; }
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 version=$("$corepack_bin" yarn --version)
+status=0
 case "$version" in
   1.*)
     # Yarn Classic reads --mutex from argv; YARN_MUTEX/.yarnrc are not used by
-    # its CLI. Keep its cache and file lock private to this worker container.
-    "$corepack_bin" yarn --cache-folder "$cache_folder" --mutex "file:$cache_folder/.sulla-yarn-mutex" "$@"
+    # its CLI. Keep its cache and file lock private to this call.
+    YARN_CACHE_FOLDER=$call_cache "$corepack_bin" yarn --cache-folder "$call_cache" --mutex "file:$call_cache/.sulla-yarn-mutex" "$@" || status=$?
     ;;
   *)
-    # Other Yarn generations keep their own cache semantics. Remove only the
-    # container-local Yarn Classic cache path when this process returns.
-    "$corepack_bin" yarn "$@"
+    # Other Yarn generations get no Classic flags; their cacheFolder setting
+    # still reads YARN_CACHE_FOLDER, so the cache stays private to this call.
+    YARN_CACHE_FOLDER=$call_cache "$corepack_bin" yarn "$@" || status=$?
     ;;
 esac
-' sulla-yarn-cache-wrapper "$cache_folder" "$corepack_bin" "$@"
+exit "$status"
