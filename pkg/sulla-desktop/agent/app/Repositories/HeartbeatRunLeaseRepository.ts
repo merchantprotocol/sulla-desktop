@@ -221,8 +221,10 @@ if record.owner and record.owner.token == owner.token then
   return cjson.encode({ status = 'acquired' })
 end
 if hasIncoming then appendWork(pending, incoming)
-elseif reason and reason ~= '' then
-  pending.count = (pending.count or 0) + 1
+elseif reason and reason ~= '' and (pending.count or 0) == 0 then
+  -- A reason-only claim records at most one wake; it never re-appends work
+  -- already pending (callers may echo durable reasons back as the reason).
+  pending.count = 1
   appendReason(pending, reason)
 end
 writePending(pending)
