@@ -572,7 +572,7 @@ export const GraphRegistry = {
       const metadata = state.metadata as any;
       if (metadata?.runtimeRunnerActive || metadata?.delegatedRunActive || !metadata?.cycleComplete) {
         metadata.runtimeInterrupted = true;
-        metadata.options?.abort?.abort();
+        metadata.options?.abort?.abort('runtime-shutdown');
       }
     }
   },
