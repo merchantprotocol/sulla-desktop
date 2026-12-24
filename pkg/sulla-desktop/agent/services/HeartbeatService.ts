@@ -23,12 +23,11 @@ import {
 } from './HeartbeatRunLease';
 import { HeartbeatThreadIdentity, type HeartbeatWakeRequester } from './HeartbeatThreadIdentity';
 import { HeartbeatWakeCoalescer, type HeartbeatWakeBatch } from './HeartbeatWakeCoalescer';
-import { formatCompletionBatch, requeueAgentCompletionQuietly, takeAgentCompletions, type PendingCompletion } from './AgentCompletionInbox';
+import { formatCompletionBatch, heartbeatCompletionInbox, type HeartbeatCompletionEntry } from './AgentCompletionInbox';
 
 import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
 
 const HEARTBEAT_CHANNEL = HeartbeatThreadIdentity.CHANNEL_ID;
-const HEARTBEAT_THREAD_ID = HeartbeatThreadIdentity.THREAD_ID;
 
 // ── Event History Types ──
 
@@ -528,7 +527,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     const paceAudit = this.paceAuditFields(paceAtStart);
     let runState: { metadata?: Record<string, any> } | null = null;
     let actualProviderId: string | null = null;
-    let completionEntries: PendingCompletion[] = [];
+    let completionEntries: HeartbeatCompletionEntry[] = [];
     this.executionStartedMs = triggerStart;
     this.recordEvent('heartbeat_triggered', `Heartbeat execution started: ${ reason }`);
     await this.recordRunAudit({
@@ -574,7 +573,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         throw new Error('Heartbeat run lease was lost before cycle start.');
       }
       const cycleWork = this.mergeLeaseWork(handoffWork, pendingWork);
-      completionEntries = takeAgentCompletions(HEARTBEAT_CHANNEL, HEARTBEAT_THREAD_ID);
+      completionEntries = await heartbeatCompletionInbox.peekBatch(Number.POSITIVE_INFINITY);
       const completionText = completionEntries.length ? formatCompletionBatch(completionEntries) : '';
       const fullPrompt = [
         basePrompt,
@@ -690,7 +689,10 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         await this.escalateIfFailuresPersist(msg);
       }
     } finally {
-      if (completionEntries.length) this.returnHeartbeatCompletions(completionEntries);
+      if (completionEntries.length) {
+        this.recordEvent('heartbeat_error', `Heartbeat cycle ended without consuming ${ completionEntries.length } queued child completion(s); they remain in the durable inbox.`);
+        this.requestWake('unacknowledged child completion');
+      }
       stopCaffeinate('heartbeat');
       this.recordEvent('sleep_prevention_stopped', 'caffeinate released after heartbeat execution');
       this.activeAbort = null;
@@ -717,31 +719,14 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     };
   }
 
-  private async acknowledgeHeartbeatCompletions(entries: PendingCompletion[]): Promise<void> {
+  private async acknowledgeHeartbeatCompletions(entries: HeartbeatCompletionEntry[]): Promise<void> {
     if (!entries.length) return;
     try {
-      const { agentJobProvider } = await import('../app/Providers/AgentJobServiceProvider');
-      for (const entry of entries) {
-        try {
-          await agentJobProvider.completionAcknowledgements.acknowledge(entry);
-        } catch (error) {
-          this.returnHeartbeatCompletions([entry]);
-          this.recordEvent('heartbeat_error', `Could not acknowledge consumed child completion ${ entry.jobId }: ${ error instanceof Error ? error.message : String(error) }`);
-        }
-      }
+      await heartbeatCompletionInbox.ack(entries.map(entry => entry.id));
     } catch (error) {
-      this.returnHeartbeatCompletions(entries);
-      this.recordEvent('heartbeat_error', `Could not load child completion acknowledger: ${ error instanceof Error ? error.message : String(error) }`);
-    }
-  }
-
-  private returnHeartbeatCompletions(entries: PendingCompletion[]): void {
-    for (const entry of entries) {
-      try {
-        requeueAgentCompletionQuietly(HEARTBEAT_CHANNEL, HEARTBEAT_THREAD_ID, entry);
-      } catch (error) {
-        this.recordEvent('heartbeat_error', `Could not requeue child completion ${ entry.jobId }: ${ error instanceof Error ? error.message : String(error) }`);
-      }
+      const message = error instanceof Error ? error.message : String(error);
+      this.recordEvent('heartbeat_error', `Could not acknowledge consumed child completion batch: ${ message }`);
+      this.requestWake('child completion acknowledgement retry');
     }
   }
 
