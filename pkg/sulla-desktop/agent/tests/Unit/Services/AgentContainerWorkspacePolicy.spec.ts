@@ -158,22 +158,22 @@ describe('agent container generation and recovery', () => {
   });
 
   const retainedLabels = {
-    'com.sulla.workload': 'agent',
-    'com.sulla.launch-kind': 'delegated',
+    'com.sulla.workload':       'agent',
+    'com.sulla.launch-kind':    'delegated',
     'com.sulla.workspace-mode': 'container-local-v1',
-    'com.sulla.job-id': 'job',
-    'com.sulla.task-index': '0',
-    'com.sulla.thread-id': 'thread',
-    'com.sulla.subject': 'subject',
-    'com.sulla.device-id': 'device',
-    'com.sulla.agent-id': 'agent',
-    'com.sulla.org-id': '',
+    'com.sulla.job-id':         'job',
+    'com.sulla.task-index':     '0',
+    'com.sulla.thread-id':      'thread',
+    'com.sulla.subject':        'subject',
+    'com.sulla.device-id':      'device',
+    'com.sulla.agent-id':       'agent',
+    'com.sulla.org-id':         '',
     'com.sulla.capability-jti': 'lease-id',
   };
   const retainedIdentity = { jobId: 'job', taskIndex: 0, threadId: 'thread', subject: 'subject', deviceId: 'device', launchKind: 'delegated' as const, agentId: 'agent' };
   const tmpfs = {
     '/home/sulla/.claude': 'rw,uid=1000,gid=1000,mode=0700',
-    '/home/sulla/.codex': 'rw,uid=1000,gid=1000,mode=0700',
+    '/home/sulla/.codex':  'rw,uid=1000,gid=1000,mode=0700',
     '/home/sulla/.gemini': 'rw,uid=1000,gid=1000,mode=0700',
   };
   /** Docker inspect shape for a container the current launcher created (explicit binds mirrored in Mounts). */
