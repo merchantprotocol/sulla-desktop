@@ -26,10 +26,9 @@ import path from 'node:path';
 
 import { resolveMemorySeedDir } from '@pkg/agent/utils/sullaPaths';
 
-import { heartbeatPrompt } from './heartbeat';
 import { ENVIRONMENT_STATIC_PREAMBLE } from './sections/environment';
 import { GOAL_OWNERSHIP_CONTENT } from './sections/goalOwnership';
-import { HEARTBEAT_GOAL_DEFAULT_CONTENT } from './sections/heartbeatGoal';
+import { HEARTBEAT_GOAL_DEFAULT_CONTENT, HEARTBEAT_GOAL_RETIRED_DEFAULT_SHA256 } from './sections/heartbeatGoal';
 import { SOUL_CONTENT } from './sections/soul';
 
 export type CacheStability = 'stable' | 'semi-stable' | 'dynamic';
@@ -53,6 +52,11 @@ export interface SystemPromptSectionDefault {
   enabledByDefault: boolean;
   /** Resolve the baked default content. Async because some read bundled files. */
   resolveContent:  () => Promise<string> | string;
+  /**
+   * SHA-256 hex of earlier shipped defaults. A row whose content hashes to one of these is stale
+   * shipped text even when it is flagged customized, so seeding refreshes it to the current default.
+   */
+  retiredContentSha256?: readonly string[];
 }
 
 /**
@@ -126,15 +130,6 @@ export const SYSTEM_PROMPT_SECTION_DEFAULTS: SystemPromptSectionDefault[] = [
     resolveContent:   () => readBundledDoc('skills', 'sulla-spawn-and-manage-agents.md'),
   },
   {
-    id:               'heartbeat',
-    title:            'Heartbeat',
-    priority:         110,
-    cacheStability:   'stable',
-    isGenerated:      false,
-    enabledByDefault: true,
-    resolveContent:   () => heartbeatPrompt,
-  },
-  {
     id:               'heartbeat_goal',
     title:            'Heartbeat Goal',
     priority:         111,
@@ -142,6 +137,7 @@ export const SYSTEM_PROMPT_SECTION_DEFAULTS: SystemPromptSectionDefault[] = [
     isGenerated:      false,
     enabledByDefault: true,
     resolveContent:   () => HEARTBEAT_GOAL_DEFAULT_CONTENT,
+    retiredContentSha256: HEARTBEAT_GOAL_RETIRED_DEFAULT_SHA256,
   },
 ];
 

@@ -6,7 +6,11 @@
 import type * as childProcess from 'node:child_process';
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
-import type { WakeAdmissionPriority } from '@pkg/main/power/WakeAdmissionTypes';
+import { WakeAdmissionCancelledError, type WakeAdmissionPriority, type WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
+import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
+import type { BaseThreadState } from '../nodes/Graph';
+import { MemoryAdmissionNoticePublisher } from '../services/MemoryAdmissionNoticePublisher';
+import { MemoryWaitNoticeSession } from '../services/MemoryWaitNoticeSession';
 
 /**
  * Holds admission until the returned local ChildProcess emits 'spawn'.
@@ -14,17 +18,32 @@ import type { WakeAdmissionPriority } from '@pkg/main/power/WakeAdmissionTypes';
  * guest provider execution is live.
  */
 export class ModelCliStartAdmission {
-  constructor(private readonly getAdmission: typeof getWakeAdmission = getWakeAdmission) {}
+  constructor(
+    private readonly getAdmission: typeof getWakeAdmission = getWakeAdmission,
+    private readonly memoryWaitNotice: MemoryAdmissionNoticePublisher = new MemoryAdmissionNoticePublisher(),
+  ) {}
 
   start<T extends childProcess.ChildProcessWithoutNullStreams>(
     signal: AbortSignal | undefined,
     priority: WakeAdmissionPriority,
     spawn: () => T,
     onSpawn: (process: T, startedAtMs: number) => void = () => {},
+    state?: BaseThreadState,
   ): Promise<T> {
-    return this.getAdmission().admitStart({ kind: 'model-cli', priority, signal }, admissionSignal => new Promise<T>((resolve, reject) => {
+    const memoryWaitSession = new MemoryWaitNoticeSession(this.memoryWaitNotice, state);
+    const key = this.queueKey(state);
+    const request: WakeAdmissionRequest = {
+      kind: 'model-cli',
+      priority,
+      signal,
+      ...(key ? { key } : {}),
+      onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
+        memoryWaitSession.setWaiting(waiting, reason);
+      },
+    };
+    return this.getAdmission().admitStart(request, admissionSignal => new Promise<T>((resolve, reject) => {
       if (admissionSignal.aborted) {
-        reject(ModelCliStartAdmission.abortError());
+        reject(this.abortError(priority, 'aborted-before-spawn', admissionSignal.reason));
         return;
       }
 
@@ -60,7 +79,7 @@ export class ModelCliStartAdmission {
         resolve(process);
       };
       const handleError = (error: Error) => settleError(error);
-      const handleAbort = () => settleError(ModelCliStartAdmission.abortError(), true);
+      const handleAbort = () => settleError(this.abortError(priority, 'aborted-during-spawn', admissionSignal.reason), true);
 
       try {
         process = spawn();
@@ -71,12 +90,22 @@ export class ModelCliStartAdmission {
       } catch (error) {
         settleError(error);
       }
-    }));
+    })).finally(() => memoryWaitSession.clear());
   }
 
-  private static abortError(): Error {
-    const error = new Error('Model CLI start aborted');
-    error.name = 'AbortError';
-    return error;
+  /** One queue entry per thread: a repeated spawn request for the same thread joins the queued one. */
+  private queueKey(state: BaseThreadState | undefined): string | undefined {
+    const threadId = state?.metadata?.threadId;
+    return typeof threadId === 'string' && threadId.length > 0 ? `thread:${ threadId }` : undefined;
+  }
+
+  /** Neutral cancellation (never gate wording in a chat), with its cause named in the log. */
+  private abortError(priority: WakeAdmissionPriority, where: string, signalReason?: unknown): WakeAdmissionCancelledError {
+    console.warn('[ModelCliStartAdmission] Model CLI start cancelled.', {
+      priority,
+      where,
+      signalReason: signalReason instanceof Error ? `${ signalReason.name }: ${ signalReason.message }` : signalReason === undefined ? undefined : String(signalReason),
+    });
+    return new WakeAdmissionCancelledError('aborted', signalReason);
   }
 }

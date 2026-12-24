@@ -4,7 +4,28 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { AbandonedRunReaper } from './AbandonedRunReaper.js';
 import { MachineWorkflowAdmission } from './MachineWorkflowAdmission.js';
+import { waitForRunnerHandshake } from './managerLifecycle.js';
+
+async function readConfiguredRunnerHandshakeTimeout(value?: string): Promise<number> {
+  const previousRole = process.env.SULLA_WORKFLOW_ROLE;
+  const previousTimeout = process.env.SULLA_WORKFLOW_RUNNER_HANDSHAKE_TIMEOUT_MS;
+  try {
+    process.env.SULLA_WORKFLOW_ROLE = 'runner';
+    if (value === undefined) delete process.env.SULLA_WORKFLOW_RUNNER_HANDSHAKE_TIMEOUT_MS;
+    else process.env.SULLA_WORKFLOW_RUNNER_HANDSHAKE_TIMEOUT_MS = value;
+    vi.resetModules();
+    const { config } = await import('./config.js');
+    return config.runnerHandshakeTimeoutMs;
+  } finally {
+    if (previousRole === undefined) delete process.env.SULLA_WORKFLOW_ROLE;
+    else process.env.SULLA_WORKFLOW_ROLE = previousRole;
+    if (previousTimeout === undefined) delete process.env.SULLA_WORKFLOW_RUNNER_HANDSHAKE_TIMEOUT_MS;
+    else process.env.SULLA_WORKFLOW_RUNNER_HANDSHAKE_TIMEOUT_MS = previousTimeout;
+    vi.resetModules();
+  }
+}
 
 // Story: Jonathon can cap top-level desktop workflow jobs without losing work, so overflow waits FIFO and starts as slots free
 // Asked: 2026-12-10 · Source: epic brief W1/W4
@@ -101,4 +122,132 @@ it('queues a new manager start behind any eligible queued top-level run', async(
 
   expect(await admission.decideStart({} as any)).toEqual({ status: 'queued', cap: 2 });
   expect(repository.countRunningTopLevel).toHaveBeenCalledOnce();
+});
+
+// risk: availability — a missing timeout config must leave enough time for cold workflow runners to acquire their lease.
+it('defaults runner handshake wait to 45000 ms', async() => {
+  expect(await readConfiguredRunnerHandshakeTimeout()).toBe(45_000);
+});
+
+// risk: availability — managers need a deployment-level escape hatch for slower or faster runner startups.
+it('reads runner handshake timeout from the environment', async() => {
+  expect(await readConfiguredRunnerHandshakeTimeout('12000')).toBe(12_000);
+});
+
+// risk: availability — malformed operator input must not create an immediate or unbounded runner wait.
+it.each(['', 'not-a-number', '12s', '1.5'])('uses the default for invalid runner handshake timeout %j', async value => {
+  expect(await readConfiguredRunnerHandshakeTimeout(value)).toBe(45_000);
+});
+
+// risk: availability — clamp extremes so typo-sized values cannot make runners time out too early or wait indefinitely.
+it.each([['1', 5_000], ['300001', 300_000]] as const)('clamps runner handshake timeout %s to %i ms', async(value, expected) => {
+  expect(await readConfiguredRunnerHandshakeTimeout(value)).toBe(expected);
+});
+
+// risk: availability — slow cold starts need a structured elapsed-time signal without exposing runner credentials.
+it('logs a ready runner handshake with elapsed milliseconds', async() => {
+  const logger = { info: vi.fn(), warn: vi.fn() };
+  const db = {
+    query: vi.fn(async() => ({
+      rows: [{ status: 'running', runner_id: 'runner-1', owner_id: 'owner-1', lease_token: 'test-only', heartbeat_at: new Date(), lease_expires_at: new Date() }],
+      rowCount: null,
+    })),
+  };
+
+  await waitForRunnerHandshake({
+    db: db as any,
+    launcher: { stopRunner: vi.fn() },
+    emit: vi.fn(),
+    executionId: 'execution-1',
+    runnerId: 'runner-1',
+    timeoutMs: 100,
+    logger,
+  });
+
+  expect(logger.info).toHaveBeenCalledOnce();
+  const entry = JSON.parse(String(logger.info.mock.calls[0]?.[0]));
+  expect(entry).toMatchObject({ event: 'workflow_runner_handshake', outcome: 'ready', timeout_ms: 100 });
+  expect(entry.elapsed_ms).toEqual(expect.any(Number));
+  expect(logger.warn).not.toHaveBeenCalled();
+});
+
+// risk: availability — a timed-out launch must be durably failed and its unowned runner stopped.
+it('settles a timed-out runner handshake and stops the runner', async() => {
+  const logger = { info: vi.fn(), warn: vi.fn() };
+  const db = {
+    query: vi.fn(async(sql: string) => sql.startsWith('UPDATE workflow_executions')
+      ? { rows: [{ workflow_id: 'workflow-1' }], rowCount: 1 }
+      : { rows: [{ status: 'running', runner_id: 'runner-1' }], rowCount: null }),
+  };
+  const stopRunner = vi.fn(async() => {});
+  const emit = vi.fn(async() => {});
+
+  await expect(waitForRunnerHandshake({
+    db: db as any,
+    launcher: { stopRunner },
+    emit,
+    executionId: 'execution-1',
+    runnerId: 'runner-1',
+    timeoutMs: 5,
+    pollMs: 1,
+    logger,
+  })).rejects.toThrow('runner failed to acquire a workflow lease before launch timeout');
+
+  expect(db.query).toHaveBeenCalledWith(expect.stringContaining("SET status='failed'"), [
+    'execution-1', 'runner_handshake_timeout', 'runner-1',
+  ]);
+  expect(emit).toHaveBeenCalledWith('execution-1', 'workflow-1', 'workflow_failed', { error: 'runner_handshake_timeout' });
+  expect(stopRunner).toHaveBeenCalledOnce();
+  expect(logger.warn).toHaveBeenCalledOnce();
+  const entry = JSON.parse(String(logger.warn.mock.calls[0]?.[0]));
+  expect(entry).toMatchObject({ event: 'workflow_runner_handshake', outcome: 'timeout', timeout_ms: 5 });
+  expect(entry.elapsed_ms).toEqual(expect.any(Number));
+  expect(logger.info).not.toHaveBeenCalled();
+});
+
+// risk: availability — the reaper must not settle a cold runner while the manager is waiting for its 45 s handshake.
+it('does not reap a runner while its 45-second handshake holds the workflow-launch lock', async() => {
+  const executionId = 'execution-1';
+  const launchLockKey = `workflow-launch:${ executionId }`;
+  const handshake = { timeoutMs: 45_000, startedAt: Date.now() - 10_000, status: 'pending' as const };
+  const lockClient = { query: vi.fn(), release: vi.fn() };
+  const row = {
+    execution_id: executionId,
+    workflow_id: 'workflow-1',
+    status: 'running',
+    runner_id: 'runner-1',
+    started_at: new Date(handshake.startedAt),
+    owner_id: null,
+    lease_token: null,
+    lease_expires_at: null,
+    heartbeat_at: null,
+  };
+  const runs = {
+    candidates: vi.fn(async() => [row]),
+    tryLaunchLock: vi.fn(async(_client: any, key: string) => !(key === launchLockKey && handshake.status === 'pending')),
+    releaseLaunchLock: vi.fn(async() => {}),
+    failIfUnchanged: vi.fn(async() => ({ rows: [{ workflow_id: 'workflow-1' }], rowCount: 1 })),
+  };
+  const stopRunner = vi.fn(async() => {});
+  const emit = vi.fn(async() => {});
+  const isLaunching = vi.fn(() => false);
+  const reaper = new AbandonedRunReaper({
+    db: {} as any,
+    lockPool: { connect: async() => lockClient },
+    launcher: { runnerExists: vi.fn(async() => false), stopRunner },
+    emit,
+    isLaunching,
+    managerStartedAt: new Date(handshake.startedAt - 10_000),
+    location: 'desktop',
+    leaseGraceSeconds: 0,
+  }, runs as any);
+
+  expect(await reaper.reap()).toEqual([]);
+
+  expect(isLaunching).toHaveBeenCalledWith(executionId);
+  expect(runs.tryLaunchLock).toHaveBeenCalledWith(lockClient, launchLockKey);
+  expect(runs.failIfUnchanged).not.toHaveBeenCalled();
+  expect(stopRunner).not.toHaveBeenCalled();
+  expect(emit).not.toHaveBeenCalled();
+  expect(lockClient.release).toHaveBeenCalledOnce();
 });

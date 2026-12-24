@@ -20,7 +20,7 @@ import {
 import { RedisUseCaseChangePublisherFactory } from '@pkg/agent/useCases/RedisUseCaseChangePublisherFactory';
 import type { UseCaseChangePublisher } from '@pkg/agent/useCases/UseCaseChangeBus';
 import type { UseCaseChange, UseCaseType } from '@pkg/agent/useCases/UseCaseSuggestionIndex';
-import type { StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactModel';
+import { FunctionDefinitionModel, type StoredFile } from '@pkg/agent/database/models/MarketplaceArtifactModel';
 import { installMemoryPackForSkill, uninstallPack } from '@pkg/agent/memory/MemoryPackLoader';
 import type { MarketplaceTemplateDetail } from '@pkg/main/marketplace/client';
 
@@ -410,7 +410,17 @@ async function installArtifact(
     await client.query(`INSERT INTO function_definitions
       (slug,name,description,manifest,runtime,files,source_kind,version,user_edited,marketplace_template_id,marketplace_author)
       VALUES ($1,$2,$3,$4::jsonb,$5,$6::jsonb,'marketplace',$7,false,$8,$9)
-      ON CONFLICT (slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,manifest=EXCLUDED.manifest,runtime=EXCLUDED.runtime,files=EXCLUDED.files,version=EXCLUDED.version,user_edited=false,marketplace_template_id=EXCLUDED.marketplace_template_id,marketplace_author=EXCLUDED.marketplace_author,updated_at=now()`,
+      ON CONFLICT (slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,manifest=EXCLUDED.manifest,runtime=EXCLUDED.runtime,files=EXCLUDED.files,version=EXCLUDED.version,user_edited=false,marketplace_template_id=EXCLUDED.marketplace_template_id,marketplace_author=EXCLUDED.marketplace_author,updated_at=now()
+      WHERE function_definitions.name IS DISTINCT FROM EXCLUDED.name
+        OR function_definitions.description IS DISTINCT FROM EXCLUDED.description
+        OR function_definitions.manifest IS DISTINCT FROM EXCLUDED.manifest
+        OR function_definitions.runtime IS DISTINCT FROM EXCLUDED.runtime
+        OR function_definitions.files IS DISTINCT FROM EXCLUDED.files
+        OR function_definitions.source_kind IS DISTINCT FROM 'marketplace'
+        OR function_definitions.version IS DISTINCT FROM EXCLUDED.version
+        OR COALESCE(function_definitions.user_edited,FALSE) IS DISTINCT FROM FALSE
+        OR function_definitions.marketplace_template_id IS DISTINCT FROM EXCLUDED.marketplace_template_id
+        OR function_definitions.marketplace_author IS DISTINCT FROM EXCLUDED.marketplace_author`,
     [slug, name, description, JSON.stringify(manifest), runtime, JSON.stringify(input.files), input.version, input.templateId, author]);
     break;
   }
@@ -531,6 +541,7 @@ export async function refreshRuntimeCatalogs(
   options: { skipSkillRegistryInvalidation?: boolean } = {},
 ): Promise<void> {
   try {
+    if (kinds.includes('function')) FunctionDefinitionModel.invalidateListCache();
     if (kinds.includes('skill') && !options.skipSkillRegistryInvalidation) {
       const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry');
       await skillsRegistry.invalidate();

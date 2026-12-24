@@ -12,6 +12,7 @@ import PrefCard from '../PrefCard.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
 import PromptEditorCard from '../PromptEditorCard.vue';
+import RunawayAlarmCard from './RunawayAlarmCard.vue';
 
 import { usePromptSections } from '@pkg/composables/preferences/usePromptSections';
 import { useSullaSetting } from '@pkg/composables/preferences/useSullaSetting';
@@ -22,7 +23,6 @@ const prompts = usePromptSections();
 // Who runs the heartbeat moved to AI models → Defaults (it replaced heartbeatProvider / heartbeatModelId).
 const emit = defineEmits<{ (e: 'go', section: 'models'): void }>();
 
-const heartbeat = computed(() => prompts.find('heartbeat'));
 const goal = computed(() => prompts.find('heartbeat_goal'));
 
 async function saveDelay(event: Event) {
@@ -94,24 +94,13 @@ async function saveDelay(event: Event) {
       </p>
     </PrefCard>
 
-    <PromptEditorCard
-      title="Heartbeat instructions"
-      :section="heartbeat"
-      :rows="8"
-      @save="prompts.save('heartbeat', $event)"
-      @reset="prompts.reset('heartbeat')"
-    >
-      <template
-        v-if="heartbeat"
-        #actions
-      >
-        <PrefToggle
-          :model-value="heartbeat.enabled"
-          label="Include the heartbeat instructions"
-          @update:model-value="prompts.setEnabled(heartbeat, $event)"
-        />
-      </template>
-    </PromptEditorCard>
+    <RunawayAlarmCard />
+
+    <PrefCard title="Heartbeat safety base">
+      <p class="note">
+        Fixed system rules are always included with the selected agent's own prompt. They can't be disabled or edited here.
+      </p>
+    </PrefCard>
 
     <PromptEditorCard
       v-if="goal"

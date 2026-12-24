@@ -28,11 +28,11 @@ export class CollectionSyncRepository {
   }
 
   /** Up to 1000 changed paths after a sequence (journal and purge tombstones), excluding protected files. */
-  async changedPaths(collectionId:string, after:number):Promise<Array<{ seq:string; path:string }>> {
-    return (await this.db.query(`SELECT seq,path FROM (
-        SELECT j.seq,f.path FROM journal j JOIN files f ON f.id=j.file_id
+  async changedPaths(collectionId:string, after:number):Promise<Array<{ seq:string; file_id:string; path:string }>> {
+    return (await this.db.query(`SELECT seq,file_id,path FROM (
+        SELECT j.seq,j.file_id,f.path FROM journal j JOIN files f ON f.id=j.file_id
           WHERE j.collection_id=$1 AND j.seq>$2 AND NOT EXISTS(SELECT 1 FROM files_protected_files p WHERE p.file_id=f.id)
-        UNION ALL SELECT seq,path FROM file_purge_tombstones WHERE collection_id=$1 AND seq>$2
+        UNION ALL SELECT seq,file_id,path FROM file_purge_tombstones WHERE collection_id=$1 AND seq>$2
       ) changes ORDER BY seq LIMIT 1000`, [collectionId, after])).rows;
   }
 

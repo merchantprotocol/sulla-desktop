@@ -144,6 +144,7 @@ describe('history IPC acknowledgements', () => {
       '@pkg/agent/app/Providers/ThreadStateServiceProvider': { threadStateProvider: { repository } },
       '@pkg/agent/database/PostgresClient':                  { postgresClient: {} },
       '@pkg/agent/database/models/ConversationHistoryModel': { ConversationHistoryModel: { clearHistory } },
+      '@pkg/agent/services/SullaLogger':                    { getSullaLogger: () => ({ flushTranscript: vi.fn().mockResolvedValue(true) }) },
       '@pkg/main/DatabaseReadGuard':                         { getDatabaseReadGuard: () => ({ run: vi.fn().mockRejectedValue(new Error('invalid query')) }) },
       '@pkg/main/mainEvents':                                { emit, on: vi.fn() },
       '@pkg/main/sync/syncQueue':                            { enqueueSyncOp: vi.fn() },
@@ -259,13 +260,17 @@ describe('history IPC acknowledgements', () => {
       }
     });
 
-    it('preserves thread state referenced by a retained row of a partial clear', async() => {
+    // Story: Clearing History keeps user-owned transcript exports while preserving state for retained rows.
+    // Asked: 2026-12-23 · Source: Heartbeat Autopilot A2 follow-up brief
+    // Catches: clearing a subset deletes an export or drops the retained conversation's thread state.
+    it('preserves transcript files and thread state referenced by a retained row of a partial clear', async() => {
       await seed('gone');
       await seed('removed-tab', 'shared');
       await seed('retained', 'shared');
       await clear(boot(), '2026-01-01');
       expect(rows.map(row => row.id)).toEqual(['retained']);
-      expect(fs.existsSync(path.join(dir, 'gone.jsonl'))).toBe(false);
+      expect(fs.existsSync(path.join(dir, 'gone.jsonl'))).toBe(true);
+      expect(fs.existsSync(path.join(dir, 'removed-tab.jsonl'))).toBe(true);
       expect(fs.existsSync(path.join(dir, 'retained.jsonl'))).toBe(true);
       expect((await boot().load('shared'))?.messages[0].content === big).toBe(true);
     });
@@ -279,6 +284,9 @@ describe('history IPC acknowledgements', () => {
       expect(await boot().load('gone')).toBeNull();
     });
 
+    // Story: Clearing History never revives expired checkpoint state and never deletes user-owned transcript exports.
+    // Asked: 2026-12-23 · Source: Heartbeat Autopilot A2 follow-up brief
+    // Catches: an acknowledged clear deleting the export or making stale state visible to a fresh reader.
     it('expires the latest oversized save after ENOTDIR, even across an acknowledged clear', async() => {
       const repo = boot();
       const log = path.join(dir, 'thread.jsonl');
@@ -294,8 +302,9 @@ describe('history IPC acknowledgements', () => {
       expect.soft(await repo.load('thread') === null).toBe(true);
       await expect(clear(repo)).resolves.toEqual({ success: true });
       expect(rows).toEqual([]);
-      expect(fs.existsSync(log)).toBe(false);
+      expect(fs.existsSync(log)).toBe(true);
       expect(await repo.load('thread') === null).toBe(true);
+      expect(await boot().load('thread') === null).toBe(true);
     });
 
     it('R3: newer Redis wins after restart and neither tier resurfaces after expiry', async() => {
@@ -324,7 +333,11 @@ describe('history IPC acknowledgements', () => {
       }
     }, 1700);
 
-    it.each(['commit', 'log'])('crash after %s: fresh readers never restore expired state', async(step) => {
+    // Story: A committed History clear survives interruption without deleting user-owned transcript exports.
+    // Asked: 2026-12-23 · Source: Heartbeat Autopilot A2 follow-up brief
+    // Catches: a fresh reader restoring expired cleared state or clear deleting the export.
+    it('crash after commit: fresh readers never restore expired state', async() => {
+      const step = 'commit';
       await seed('gone');
 
       let reached!: () => void;
@@ -338,7 +351,7 @@ describe('history IPC acknowledgements', () => {
       };
       await Promise.race([stopped, clear().then(() => { throw new Error('clear boundary not reached') })]);
       expect(rows).toEqual([]);
-      expect(fs.existsSync(path.join(dir, 'gone.jsonl'))).toBe(step === 'commit');
+      expect(fs.existsSync(path.join(dir, 'gone.jsonl'))).toBe(true);
       expect((await boot().load('gone'))?.messages[0].content === big).toBe(true);
       now += 3_601_000;
       expect(await boot().load('gone')).toBeNull();

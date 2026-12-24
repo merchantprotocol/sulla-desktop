@@ -345,8 +345,13 @@ describe('authoritative live agent state', () => {
     expect(history).not.toHaveBeenCalled();
     // A live read must not evict terminal jobs it never looked at.
     expect(cache.jobs.has('old')).toBe(true);
-    // A cached job that is no longer live in the database is dropped after a write invalidates the live snapshot.
+    // An unchanged poll reuses the same live snapshot instead of querying storage again.
     cache.jobs.set('gone', job('gone', [task()]));
+    states.touch();
+    await states.refreshLive();
+    expect(cache.jobs.has('gone')).toBe(true);
+    // Once a write invalidates that snapshot, the next changed poll evicts jobs
+    // that truly left the durable live set.
     states.touch();
     await states.refreshLive();
     expect(cache.jobs.has('gone')).toBe(false);
@@ -368,7 +373,7 @@ describe('authoritative live agent state', () => {
     expect(history).toHaveBeenCalledTimes(1); // only the fake's own filter, not a service-level refresh
   });
 
-  it('shares an outstanding history refresh and permits another after it settles', async() => {
+  it('shares an outstanding history refresh and reuses it after it settles', async() => {
     const { states, store } = harness([job('worker', [task()])]);
     const durable = await store.allJobs();
     let release!: (jobs: AgentJob[]) => void;
@@ -380,7 +385,7 @@ describe('authoritative live agent state', () => {
     expect(await first).toEqual(await second);
     states.touch();
     await states.jobsBeforeReady();
-    expect(read).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
   it('clears a failed refresh so the next read can recover', async() => {

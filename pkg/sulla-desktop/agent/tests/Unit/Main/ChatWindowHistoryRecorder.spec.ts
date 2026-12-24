@@ -61,4 +61,22 @@ describe('main-process closed-chat history recorder', () => {
       ['subagent', 'done'], ['sulla', undefined],
     ]);
   });
+
+  // Story: Jonathon never sees a stale memory-hold notice after reopening a chat that quit mid-wait or cleared normally
+  // Asked: 2026-12-22 · Source: wake-safeguards/ACCEPTANCE.md (W7)
+  // Catches: the main-process closed-chat recorder persisting either phase of the transient memory status
+  it('never persists waiting or cleared memory admission frames', async() => {
+    const store = new AppendStore();
+    const recorder = new ChatWindowHistoryRecorder(store, new BackendMessageProjector(), logger);
+    const noticeId = 'memory-wait:sulla-desktop:thread_X:00000000-0000-4000-8000-000000000005';
+    await recorder.recordOutbound('sulla-desktop', frame('assistant_message', 'wait-frame', 100, {
+      role: 'assistant', kind: 'notice', content: 'Waiting for memory', memoryWaitNoticeId: noticeId, memoryWaitNoticeState: 'waiting',
+    }));
+    await recorder.recordOutbound('sulla-desktop', frame('assistant_message', 'clear-frame', 200, {
+      role: 'assistant', kind: 'notice', content: '', memoryWaitNoticeId: noticeId, memoryWaitNoticeState: 'cleared',
+    }));
+
+    expect(store.writes).toEqual([]);
+    expect([...store.rows.values()]).toEqual([]);
+  });
 });

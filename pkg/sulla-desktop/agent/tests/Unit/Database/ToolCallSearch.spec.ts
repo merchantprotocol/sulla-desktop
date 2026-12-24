@@ -88,15 +88,16 @@ async function chatMessage(o: { id: string; conv: string; role: string; content?
 beforeAll(async() => {
   pg = new PGlite();
   await pg.exec(`
-    CREATE TABLE conversation_history (id text PRIMARY KEY, thread_id text, type text NOT NULL DEFAULT 'chat', title text, agent_id text, last_active_at timestamptz DEFAULT now(), deleted_at timestamptz, thread_state jsonb);
+    CREATE TABLE conversation_history (id text PRIMARY KEY, thread_id text, type text NOT NULL DEFAULT 'chat', title text, agent_id text, last_active_at timestamptz DEFAULT now(), deleted_at timestamptz, thread_state jsonb, tags text[] NOT NULL DEFAULT '{}');
     CREATE TABLE conversation_messages (
       id text PRIMARY KEY, conversation_id text NOT NULL, seq bigint GENERATED ALWAYS AS IDENTITY, role text NOT NULL, content text,
-      tool_calls jsonb, tool_call_id text, tool_name text, tool_result jsonb, created_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz
+      tool_calls jsonb, tool_call_id text, tool_name text, tool_result jsonb, created_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz, tags text[] NOT NULL DEFAULT '{}'
     );
     CREATE TABLE agent_jobs (job_id text PRIMARY KEY, parent_thread_id text);
     CREATE TABLE agent_job_tasks (job_id text NOT NULL, task_index integer NOT NULL, thread_id text, agent_id text, label text, PRIMARY KEY (job_id, task_index));
   `);
   await pg.exec(createAgentTranscriptTables);
+  await pg.exec("ALTER TABLE agent_transcript_messages ADD COLUMN tags text[] NOT NULL DEFAULT '{}'");
 });
 
 afterAll(async() => { await pg.close() });

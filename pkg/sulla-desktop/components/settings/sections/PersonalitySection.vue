@@ -18,7 +18,7 @@ import {
 } from '@pkg/composables/preferences/usePromptSections';
 import { useSullaSetting } from '@pkg/composables/preferences/useSullaSetting';
 
-// Sections with their own home: soul is "Core instructions" here, the heartbeat ones live under Heartbeat.
+// Sections with their own home: soul is "Core instructions" here; the heartbeat goal lives under Heartbeat.
 const OWN_SCREEN = ['soul', 'heartbeat', 'heartbeat_goal'];
 
 const botName = useSullaSetting('botName', 'Sulla', 'string');
@@ -28,8 +28,12 @@ const prompts = usePromptSections();
 const soul = computed(() => prompts.find('soul'));
 const others = computed(() => prompts.sorted.value.filter(s => !OWN_SCREEN.includes(s.id)));
 
+// Existing installs may still have a legacy heartbeat row/proposal in the DB.
+// The base is now fixed system policy, so those proposals are intentionally not editable here.
+const editableEdits = computed(() => prompts.edits.value.filter(edit => edit.section_id !== 'heartbeat'));
+
 const editsLine = computed(() => {
-  const count = prompts.edits.value.length;
+  const count = editableEdits.value.length;
 
   const changes = `${ count } change${ count === 1 ? '' : 's' }`;
 
@@ -151,14 +155,14 @@ function saveName(setting: typeof botName, event: Event) {
     </PrefCard>
 
     <PrefCard
-      v-if="prompts.edits.value.length"
+      v-if="editableEdits.length"
       title="Suggested changes"
       :subtitle="editsLine"
     >
       <div class="set col">
         <div class="lst">
           <div
-            v-for="edit in prompts.edits.value"
+            v-for="edit in editableEdits"
             :key="edit.id"
           >
             <span class="grow">

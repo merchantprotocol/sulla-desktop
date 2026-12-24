@@ -10,10 +10,21 @@
 
 import type { AgentModelChoice } from './modelRoutingTypes';
 
-/** `agent`: that agent runs with its own Model setting. `model`: Sulla runs on `choice` (no agent change). */
+/** `agent`: that agent runs with its own Model setting, using modelChoice only if it has no own model. */
 export type ModelDefaultChoice =
- | { kind: 'agent'; agentId: string }
+ | { kind: 'agent'; agentId: string; modelChoice?: AgentModelChoice }
  | { kind: 'model'; choice: AgentModelChoice };
+
+/** The legacy stored Heartbeat shape, accepted only while migrating existing settings. */
+export interface LegacyHeartbeatDefaultChoice {
+ agentId: string;
+ modelChoice: AgentModelChoice;
+}
+
+/** Compatibility name for consumers that describe the Heartbeat row's default value. */
+export type HeartbeatDefaultChoice = ModelDefaultChoice;
+
+export type ModelDefaultValue = ModelDefaultChoice;
 
 export interface ModelDefaults {
  chat: ModelDefaultChoice;
@@ -23,13 +34,21 @@ export interface ModelDefaults {
 export type ModelDefaultKey = keyof ModelDefaults;
 export const MODEL_DEFAULT_KEYS: readonly ModelDefaultKey[] = ['chat', 'heartbeat'];
 
-/** One option in the Defaults agent dropdown: enabled agents only, Sulla first. */
+export interface HeartbeatLastSkip {
+ at: string;
+ reason: string;
+ providerId?: string;
+}
+
+/** One enabled agent in Defaults; each row chooses its own preferred first item. */
 export interface DefaultAgentOption {
  slug: string;
  name: string;
  whenToCall: string;
  /** The agent's own Model setting, so the card can show what it resolves to. */
  modelChoice: AgentModelChoice;
+ /** Whether the definition has a model choice of its own, rather than inheriting the Heartbeat default. */
+ hasModelChoice: boolean;
 }
 
 export interface ModelDefaultsState {
@@ -37,6 +56,8 @@ export interface ModelDefaultsState {
  /** What Reset to default restores. */
  recommended: ModelDefaults;
  agents: DefaultAgentOption[];
+ /** The latest skipped wake, but only if it happened after the latest completed wake. */
+ heartbeatLastSkip?: HeartbeatLastSkip;
 }
 
 export const MODEL_DEFAULTS_IPC = {
@@ -54,8 +75,12 @@ export function sameModelChoice(a: AgentModelChoice, b: AgentModelChoice): boole
  return true;
 }
 
-export function sameModelDefault(a: ModelDefaultChoice, b: ModelDefaultChoice): boolean {
- if (a.kind === 'agent' && b.kind === 'agent') return a.agentId === b.agentId;
+export function sameModelDefault(a: ModelDefaultValue, b: ModelDefaultValue): boolean {
+ if (a.kind === 'agent' && b.kind === 'agent') {
+  return a.agentId === b.agentId
+   && ((!a.modelChoice && !b.modelChoice)
+    || (!!a.modelChoice && !!b.modelChoice && sameModelChoice(a.modelChoice, b.modelChoice)));
+ }
  if (a.kind === 'model' && b.kind === 'model') return sameModelChoice(a.choice, b.choice);
  return false;
 }

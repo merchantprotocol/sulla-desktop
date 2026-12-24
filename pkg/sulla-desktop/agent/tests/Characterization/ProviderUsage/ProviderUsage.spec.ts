@@ -46,8 +46,8 @@ describe('provider usage characterization', () => {
       providerId: 'claude-code',
       capturedAt: '2026-11-04T06:00:00.000Z',
       windows: [
-        { id: 'five_hour', label: '5-hour', usedPercent: 42, resetsAt: '2026-11-06T21:20:00.000Z', windowMinutes: 300 },
-        { id: 'seven_day_sonnet', label: 'Weekly · Sonnet', usedPercent: 87, resetsAt: '2026-11-09T00:00:00.000Z', windowMinutes: undefined },
+        { id: 'five_hour', label: '5-hour', usedPercent: 42, resetsAt: '2026-11-06T21:20:00.000Z', windowMinutes: 300, capturedAt: '2026-11-04T06:00:00.000Z', source: 'live' },
+        { id: 'seven_day_sonnet', label: 'Weekly · Sonnet', usedPercent: 87, resetsAt: '2026-11-09T00:00:00.000Z', windowMinutes: 10_080, capturedAt: '2026-11-04T06:00:00.000Z', source: 'live' },
       ],
     });
     expect(normalizeCodexLimitSnapshot({ msg: { info: { rate_limits: {
@@ -57,8 +57,8 @@ describe('provider usage characterization', () => {
       providerId: 'codex',
       capturedAt: '2026-11-04T06:00:00.000Z',
       windows: [
-        { id: 'primary_window', label: 'Primary', usedPercent: 25, resetsAt: '2026-11-04T10:00:00.000Z', windowMinutes: undefined },
-        { id: 'secondary', label: 'Weekly', usedPercent: 60, resetsAt: undefined, windowMinutes: 10_080 },
+        { id: 'primary_window', label: '5-hour', usedPercent: 25, resetsAt: '2026-11-04T10:00:00.000Z', windowMinutes: 300, capturedAt: '2026-11-04T06:00:00.000Z', source: 'live' },
+        { id: 'secondary', label: 'Weekly', usedPercent: 60, resetsAt: null, windowMinutes: 10_080, capturedAt: '2026-11-04T06:00:00.000Z', source: 'live' },
       ],
     });
   });

@@ -16,6 +16,7 @@ import type {
   BrokerExecuteResponse,
   BrokerItemListResponse,
   BrokerIntegrationMetadataResponse,
+  BrokerIntegrationPresenceResponse,
   BrokerVaultItemWriteRequest,
   BrokerVaultItemUpdateRequest,
   BrokerVaultItemWriteResponse,
@@ -37,12 +38,14 @@ import type {
 
 export type {
   BrokerApprovalResponse,
+  BrokerAgentIntegrationPresenceRequest,
   BrokerClaims,
   BrokerCredentialRef,
   BrokerExecuteRequest,
   BrokerExecuteResponse,
   BrokerItemListResponse,
   BrokerIntegrationMetadataResponse,
+  BrokerIntegrationPresenceResponse,
   BrokerVaultItemWriteRequest,
   BrokerVaultItemUpdateRequest,
   BrokerVaultItemWriteResponse,
@@ -136,7 +139,8 @@ export class LocalVaultBrokerClient {
   }
 
   async execute(request: BrokerExecuteRequest, signal?: AbortSignal): Promise<BrokerExecuteResponse> {
-    const response = await this.send('/v1/broker/execute', request, signal);
+    const redirect = request.authenticatedRoute === 'generic-integration-proxy' ? 'manual' : undefined;
+    const response = await this.send('/v1/broker/execute', request, signal, this.transport, undefined, undefined, redirect);
     if (!response.ok) await this.throwResponse(response, request);
     return response.json() as Promise<BrokerExecuteResponse>;
   }
@@ -211,6 +215,20 @@ export class LocalVaultBrokerClient {
   async integrationMetadataForAgent(ctx: ToolExecutionContext, integrationId: string, accountId?: string, signal?: AbortSignal) {
     const { path, input } = LocalVaultBrokerClientSupport.agentMetadataRequest(ctx, integrationId, accountId);
     return (await this.request(path, 'POST', input, signal)).json() as Promise<BrokerIntegrationMetadataResponse>;
+  }
+
+  /** Secret-free dynamic presence read for one exact integration account. */
+  async integrationPresenceForAgent(
+    ctx: ToolExecutionContext,
+    integrationId: string,
+    accountId: string,
+    excludedPropertyNames: readonly string[] = [],
+    signal?: AbortSignal,
+  ): Promise<BrokerIntegrationPresenceResponse> {
+    const { path, input } = LocalVaultBrokerClientSupport.agentIntegrationPresenceRequest(
+      ctx, integrationId, accountId, excludedPropertyNames,
+    );
+    return (await this.request(path, 'POST', input, signal)).json() as Promise<BrokerIntegrationPresenceResponse>;
   }
 
   async setActiveIntegrationAccount(

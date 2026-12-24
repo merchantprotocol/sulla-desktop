@@ -51,6 +51,31 @@ function getIpcRenderer(): any {
 }
 
 /**
+ * Envelope stored in each field of the `sulla_settings` Redis hash so one field
+ * carries the value and its cast together. A field without the marker is a
+ * legacy bare value written by an older build; readers upgrade it on first read.
+ */
+export class CachedSettingRecord {
+  /** Control-character prefix: no stored setting value (UI text, JSON, numbers) starts with it. */
+  static readonly marker = '\u0001sulla.setting.v1\u0001';
+
+  static encode(value: string, cast?: string | null): string {
+    return CachedSettingRecord.marker + JSON.stringify({ value, cast: cast ?? null });
+  }
+
+  static decode(raw: string | null): { value: string; cast: string | null } | null {
+    if (raw === null || !raw.startsWith(CachedSettingRecord.marker)) return null;
+    try {
+      const record = JSON.parse(raw.slice(CachedSettingRecord.marker.length)) as { value?: unknown; cast?: unknown };
+      if (typeof record?.value !== 'string') return null;
+      return { value: record.value, cast: typeof record.cast === 'string' ? record.cast : null };
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
  * SINGLE AUTHORITATIVE SETTINGS PATH.
  *
  * Reads: Redis `sulla_settings` hash as cache → Postgres on miss → backfill
@@ -62,6 +87,51 @@ function getIpcRenderer(): any {
  * bypasses this model.
  */
 export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
+  /** The one Redis hash that caches settings. Each field holds a CachedSettingRecord envelope (legacy fields hold a bare string). */
+  private static readonly cacheHash = 'sulla_settings';
+  /** NUL cannot be stored in a PostgreSQL text property, so this field is reserved for cache metadata. */
+  private static readonly initializationMarkerField = '\u0000sulla_settings_pg_loaded_v1';
+  private static readonly initializationMarkerLoaded = 'loaded';
+  /** About 3x the observed ~3.6 s full settings read, so a dead loader blocks later bootstraps for at most this long. */
+  private static readonly initializationMarkerLeaseMs = 10_000;
+  /** A waiter stops waiting after this long and does its own unclaimed PostgreSQL load. */
+  private static readonly initializationMarkerMaxWaitMs = 10_000;
+  private static readonly initializationMarkerPollMs = 100;
+
+  /**
+   * Claims the load lease. The lease is stamped with Redis server TIME inside the
+   * script, so it always starts at claim time no matter how long the caller waited.
+   * Returns {2} when loaded, {1, token} when claimed (token is the exact stored
+   * value the complete/release scripts compare against), {0} while another loader
+   * holds a live lease.
+   */
+  private static readonly claimInitializationScript = `
+    if redis.replicate_commands then pcall(redis.replicate_commands) end
+    local current = redis.call('HGET', KEYS[1], ARGV[1])
+    if current == ARGV[3] then return {2} end
+    local time = redis.call('TIME')
+    local nowMs = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+    local startedAt = current and string.match(current, '^loading:(%d+):')
+    if not current or not startedAt or nowMs - tonumber(startedAt) >= tonumber(ARGV[2]) then
+      local token = 'loading:' .. string.format('%d', nowMs) .. ':' .. ARGV[4]
+      redis.call('HSET', KEYS[1], ARGV[1], token)
+      return {1, token}
+    end
+    return {0}
+  `;
+  private static readonly releaseInitializationScript = `
+    if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then
+      return redis.call('HDEL', KEYS[1], ARGV[1])
+    end
+    return 0
+  `;
+  private static readonly completeInitializationScript = `
+    if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then
+      return redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+    end
+    return 0
+  `;
+
   protected readonly tableName = 'sulla_settings';
   protected get tableRef(): string {
     return 'sulla_settings';
@@ -169,6 +239,12 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     this.localCache.delete(property);
   }
 
+  private static assertUserSettingProperty(property: string): void {
+    if (property === this.initializationMarkerField) {
+      throw new Error('Setting property is reserved for settings cache metadata');
+    }
+  }
+
   /** Primary color is renderer-controlled CSS input and is normalized at every model boundary. */
   private static sanitizeSettingValue(property: string, value: unknown, fallback: unknown): unknown {
     if (property !== PRIMARY_COLOR_SETTING_KEY) return value;
@@ -183,10 +259,11 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
   // cached value is never served; bootstrap re-syncs everything on next launch.
   private static readonly redisStale = new Set<string>();
 
-  private static async cacheGet(property: string): Promise<string | null> {
+  /** Raw field from the settings hash: an envelope, a legacy bare value, or null. */
+  private static async cacheGetRaw(property: string): Promise<string | null> {
     if (this.redisStale.has(property)) return null;
     try {
-      return await redisClient.hget('sulla_settings', property);
+      return await redisClient.hget(this.cacheHash, property);
     } catch (err) {
       console.warn(`[SullaSettingsModel] Redis read skipped for ${ property }; using PostgreSQL:`, err instanceof Error ? err.message : err);
 
@@ -194,13 +271,27 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     }
   }
 
-  private static async cachePut(property: string, value: string): Promise<void> {
+  private static async cachePut(property: string, value: string, cast?: string): Promise<void> {
     try {
-      await redisClient.hset('sulla_settings', property, value);
+      const pipeline = redisClient.pipeline();
+      pipeline.hset(this.cacheHash, property, CachedSettingRecord.encode(value, cast));
+      await pipeline.exec();
       this.redisStale.delete(property);
     } catch (err) {
       this.redisStale.add(property);
       console.warn(`[SullaSettingsModel] Redis write skipped for ${ property }:`, err instanceof Error ? err.message : err);
+    }
+  }
+
+  private static async cacheDelete(properties: readonly string[]): Promise<void> {
+    if (properties.length === 0) return;
+    try {
+      const pipeline = redisClient.pipeline();
+      pipeline.hdel(this.cacheHash, ...properties);
+      await pipeline.exec();
+      for (const property of properties) this.redisStale.delete(property);
+    } catch {
+      for (const property of properties) this.redisStale.add(property);
     }
   }
 
@@ -320,20 +411,160 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
    * @returns
    */
   public static async initialize(): Promise<void> {
-    try {
-      const pipeline = redisClient.pipeline();
+    await this.initializeSettingsHash();
+  }
 
+  private static async initializeSettingsHash(): Promise<void> {
+    try {
+      const cleanupPipeline = this.createLegacyCleanupPipeline();
+      let marker: string | null;
+      try {
+        marker = await redisClient.hget(this.cacheHash, this.initializationMarkerField);
+      } catch {
+        // Keep the existing PG → Redis path when Redis is unavailable. Its pipeline
+        // still fails loudly if Redis cannot accept the cache writes.
+        await this.loadSettingsFromPostgres(cleanupPipeline);
+        return;
+      }
+
+      if (marker === this.initializationMarkerLoaded) {
+        try {
+          this.warnPipelineErrors('legacy cache cleanup', await this.executeSettingsPipeline(cleanupPipeline));
+          return;
+        } catch {
+          // A Redis drop between the marker read and legacy cleanup follows the
+          // same PG-backed failure path as the original bootstrap.
+          await this.loadSettingsFromPostgres(this.createLegacyCleanupPipeline());
+          return;
+        }
+      }
+
+      let claim: { status: 'ready' } | { status: 'claimed'; token: string };
+      try {
+        claim = await this.claimInitializationMarker();
+      } catch {
+        // ACL / connection failures, or a waiter that hit its max wait, must not
+        // turn a cache miss into a skipped PG load.
+        await this.loadSettingsFromPostgres(cleanupPipeline);
+        return;
+      }
+      if (claim.status === 'ready') {
+        try {
+          this.warnPipelineErrors('legacy cache cleanup', await this.executeSettingsPipeline(cleanupPipeline));
+        } catch {
+          await this.loadSettingsFromPostgres(this.createLegacyCleanupPipeline());
+        }
+        return;
+      }
+
+      await this.loadSettingsFromPostgres(cleanupPipeline, claim.token);
+    } catch (error) {
+      throw new Error(`Failed to initialize settings in Redis: ${ error instanceof Error ? error.message : String(error) }`);
+    }
+  }
+
+  private static createLegacyCleanupPipeline(): ReturnType<typeof redisClient.pipeline> {
+    const pipeline = redisClient.pipeline();
+    // Drop the short-lived second hash an earlier build of this epic wrote; settings now live only in `sulla_settings`.
+    pipeline.del('sulla_settings_records');
+    // Migration 0211 deletes heartbeatPrompt and may merge a customized value into
+    // heartbeatMobileInstructions; evict both so the next read comes from PostgreSQL.
+    pipeline.hdel(this.cacheHash, 'heartbeatPrompt', 'heartbeatMobileInstructions');
+    // Migration 0212 may remove the un-owned heartbeat binding from modelRouting;
+    // evict it so no process keeps serving the stale pin from Redis.
+    pipeline.hdel(this.cacheHash, 'modelRouting');
+    return pipeline;
+  }
+
+  /**
+   * Runs a settings pipeline. Rejects only when exec itself rejects (connection
+   * loss). Per-command errors (OOM under noeviction, ACL NOPERM) are returned so
+   * the caller can tolerate them, as the original initialize did.
+   */
+  private static async executeSettingsPipeline(
+    pipeline: ReturnType<typeof redisClient.pipeline>,
+    fromIndex = 0,
+  ): Promise<Error[]> {
+    const results = await pipeline.exec();
+    return (results ?? []).slice(fromIndex).flatMap(([error]) => (error ? [error] : []));
+  }
+
+  private static warnPipelineErrors(context: string, errors: readonly Error[]): void {
+    if (errors.length === 0) return;
+    console.warn(`[SullaSettingsModel] ${ context }: Redis rejected ${ errors.length } command(s); continuing:`, errors[0].message);
+  }
+
+  private static async claimInitializationMarker(): Promise<{ status: 'ready' } | { status: 'claimed'; token: string }> {
+    const deadline = Date.now() + this.initializationMarkerMaxWaitMs;
+
+    while (true) {
+      // A fresh nonce per attempt; the script stamps the lease start with Redis TIME.
+      const result = await redisClient.getClient().eval(
+        this.claimInitializationScript,
+        1,
+        this.cacheHash,
+        this.initializationMarkerField,
+        String(this.initializationMarkerLeaseMs),
+        this.initializationMarkerLoaded,
+        crypto.randomUUID(),
+      ) as [number | string, string?] | null;
+      const status = Number(result?.[0]);
+      if (status === 2) return { status: 'ready' };
+      if (status === 1 && typeof result?.[1] === 'string') return { status: 'claimed', token: result[1] };
+      if (Date.now() >= deadline) throw new Error('Timed out waiting for the Redis settings load marker');
+      await new Promise(resolve => setTimeout(resolve, this.initializationMarkerPollMs));
+    }
+  }
+
+  private static async releaseInitializationMarker(token: string): Promise<void> {
+    try {
+      await redisClient.getClient().eval(
+        this.releaseInitializationScript,
+        1,
+        this.cacheHash,
+        this.initializationMarkerField,
+        token,
+      );
+    } catch {
+      // Preserve the original PG / Redis error. The lease makes abandoned claims recoverable.
+    }
+  }
+
+  private static async loadSettingsFromPostgres(
+    pipeline: ReturnType<typeof redisClient.pipeline>,
+    claimToken?: string,
+  ): Promise<void> {
+    try {
+      // Legacy cleanup commands queued ahead of the loads are best-effort and never
+      // decide whether the hash is complete.
+      const cleanupCommandCount = pipeline.length;
       const all = await this.all();
       console.log('SullaSettingsModel: initializing with', all.length, 'settings');
-      if (all.length === 0) return;
       for (const setting of all) {
         const property = setting.attributes.property!;
         const value = setting.attributes.value;
-        pipeline.hset('sulla_settings', property, String(value));
+        pipeline.hset(this.cacheHash, property, CachedSettingRecord.encode(String(value), setting.attributes.cast ?? undefined));
       }
-      await pipeline.exec();
+      const commandErrors = await this.executeSettingsPipeline(pipeline, cleanupCommandCount);
+      if (commandErrors.length > 0) {
+        // Never mark 'loaded' over a partial hash: release so a later bootstrap reloads.
+        this.warnPipelineErrors('settings cache load', commandErrors);
+        if (claimToken) await this.releaseInitializationMarker(claimToken);
+        return;
+      }
+      if (claimToken) {
+        await redisClient.getClient().eval(
+          this.completeInitializationScript,
+          1,
+          this.cacheHash,
+          this.initializationMarkerField,
+          claimToken,
+          this.initializationMarkerLoaded,
+        );
+      }
     } catch (error) {
-      throw new Error(`Failed to initialize settings in Redis: ${ error instanceof Error ? error.message : String(error) }`);
+      if (claimToken) await this.releaseInitializationMarker(claimToken);
+      throw error;
     }
   }
 
@@ -348,18 +579,30 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
    * @returns
    */
   public static async getSetting(property: string, _default: any = null): Promise<any> {
+    if (property === this.initializationMarkerField) return _default;
+
     if (this.isReady) {
       const local = this.localCache.get(property);
       if (local && local.expiresAt > Date.now()) return this.sanitizeSettingValue(property, local.value, _default);
       this.localCache.delete(property);
 
-      // Redis → PG path (values are strings)
-      const cached = await this.cacheGet(property);
+      // The Redis field carries value and cast together, so a warm read never
+      // touches PostgreSQL to recover cast metadata.
+      const raw = await this.cacheGetRaw(property);
+      const record = CachedSettingRecord.decode(raw);
+      if (record) {
+        const value = this.sanitizeSettingValue(property, this.castValue(record.value, record.cast ?? undefined), _default);
+        this.localCache.set(property, { value, expiresAt: Date.now() + this.localCacheTtlMs });
+        return value;
+      }
+
+      // Legacy Redis fields hold a bare value with no cast. Upgrade them in place once.
+      const cached = raw;
       if (cached !== null) {
-        // Get cast from DB since Redis doesn't store it
         const setting = await this.find(property);
         if (setting) {
           const cast = setting.attributes.cast;
+          await this.cachePut(property, cached, cast);
           const value = this.sanitizeSettingValue(property, this.castValue(cached, cast), _default);
           this.localCache.set(property, { value, expiresAt: Date.now() + this.localCacheTtlMs });
           return value;
@@ -372,7 +615,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       if (setting) {
         const value = setting.attributes.value;
         const cast = setting.attributes.cast;
-        await this.cachePut(property, value);
+        await this.cachePut(property, value, cast);
         const castValue = this.sanitizeSettingValue(property, this.castValue(value, cast), _default);
         this.localCache.set(property, { value: castValue, expiresAt: Date.now() + this.localCacheTtlMs });
         return castValue;
@@ -401,6 +644,8 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
    * @returns
    */
   public static async setSetting(property: string, value: any, cast?: string): Promise<void> {
+    this.assertUserSettingProperty(property);
+
     if (property === PRIMARY_COLOR_SETTING_KEY) {
       const sanitized = sanitizePrimaryColor(value);
       if (!sanitized) return;
@@ -418,18 +663,20 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     const stringValue = this.toStringValue(value, valueCast);
 
     if (this.isReady) {
-      // Write-through to PG + Redis (unchanged)
-      const existing = await this.find(property);
-      if (existing) {
-        existing.attributes.value = stringValue;
-        existing.attributes.cast = cast;
-        await existing.save();
-      } else {
-        const model = new this();
-        model.attributes = { property, value: stringValue, cast };
-        await model.save();
-      }
-      await this.cachePut(property, stringValue);
+      // Atomic upsert avoids a read-before-write SELECT and its race with a
+      // concurrent setting creator. The WHERE guard skips the UPDATE when value
+      // and cast are unchanged, so hot callers that re-save identical state (A2A
+      // ledgers, LRU touches, tool re-sets) create no new row version or dead
+      // tuple. The conflicting row is still briefly locked. Redis remains the
+      // shared read cache and is still refreshed.
+      await postgresClient.query(
+        `INSERT INTO sulla_settings (property, value, "cast") VALUES ($1, $2, $3)
+         ON CONFLICT (property) DO UPDATE SET value = EXCLUDED.value, "cast" = EXCLUDED."cast"
+         WHERE sulla_settings.value IS DISTINCT FROM EXCLUDED.value
+            OR sulla_settings."cast" IS DISTINCT FROM EXCLUDED."cast"`,
+        [property, stringValue, cast ?? null],
+      );
+      await this.cachePut(property, stringValue, cast);
       const localValue = this.sanitizeSettingValue(property, this.castValue(stringValue, cast), value);
       this.localCache.set(property, { value: localValue, expiresAt: Date.now() + this.localCacheTtlMs });
       return;
@@ -458,7 +705,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       return serialized;
     });
     this.invalidateLocal(property);
-    await this.cachePut(property, value);
+    await this.cachePut(property, value, 'json');
     this.invalidateLocal(property);
   }
 
@@ -477,6 +724,8 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
 
   /** Write one property to the bootstrap file, whether or not the database is ready. */
   public static writeBootstrapSetting(property: string, value: unknown): Promise<void> {
+    this.assertUserSettingProperty(property);
+
     if (property === PRIMARY_COLOR_SETTING_KEY) {
       const sanitized = sanitizePrimaryColor(value);
       if (!sanitized) return Promise.resolve();
@@ -511,6 +760,8 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
   // ──────────────────────────────────────────────
 
   public static async delete(property: string): Promise<void> {
+    this.assertUserSettingProperty(property);
+
     assertWorkflowWrite(property);
     if (property === 'approvedProviderCliVersions') assertConfirmedCliUpdate();
     if (property === 'modelRouting') {
@@ -529,11 +780,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     const model = new this();
     model.attributes.property = property;
     await model.delete();
-    try {
-      await redisClient.hdel('sulla_settings', property);
-    } catch {
-      this.redisStale.add(property);
-    }
+    await this.cacheDelete([property]);
     this.invalidateLocal(property);
   }
 
@@ -574,22 +821,23 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
    */
   public static async getByPattern(pattern: string): Promise<Record<string, any>> {
     if (this.isReady) {
-      // Redis pattern scanning
-      const keys = await redisClient.scan('0', 'MATCH', pattern.replace(':', '_'), 'COUNT', '1000');
-      if (keys[1].length > 0) {
-        const values = await redisClient.hmget('sulla_settings', ...keys[1]);
+      // Match fields inside the one settings hash (SCAN would list top-level Redis keys instead).
+      const glob = new RegExp('^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+      const cached = await redisClient.hgetall(this.cacheHash);
+      const matched = Object.entries(cached).filter(([field]) => field !== this.initializationMarkerField && glob.test(field));
+      if (matched.length > 0) {
         const result: Record<string, any> = {};
 
-        for (let i = 0; i < keys[1].length; i++) {
-          const key = keys[1][i];
-          const value = values[i];
-          if (value !== null) {
-            // Get cast info from database
+        for (const [key, value] of matched) {
+          let record = CachedSettingRecord.decode(value);
+          if (!record) {
             const setting = await this.find(key);
             const cast = setting?.attributes.cast;
-            const clean = this.sanitizeSettingValue(key, this.castValue(value, cast), null);
-            if (key !== PRIMARY_COLOR_SETTING_KEY || clean !== null) result[key] = clean;
+            await this.cachePut(key, value!, cast);
+            record = { value: value!, cast: cast ?? null };
           }
+          const clean = this.sanitizeSettingValue(key, this.castValue(record.value, record.cast ?? undefined), null);
+          if (key !== PRIMARY_COLOR_SETTING_KEY || clean !== null) result[key] = clean;
         }
         return result;
       }
@@ -641,45 +889,39 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
    * Delete all settings matching a pattern
    */
   public static async deleteByPattern(pattern: string): Promise<number> {
-    const matches = await this.getByPattern(pattern);
-    const keys = Object.keys(matches);
-
-    if (keys.length === 0) {
-      return 0;
-    }
-
     if (this.isReady) {
-      // Delete from PostgreSQL and Redis
+      // Return the authoritative deleted keys so even cache-missed settings
+      // invalidate this process's cache and both shared Redis records.
       try {
-        await this.query(`
+        const deleted = await this.query(`
           DELETE FROM sulla_settings
           WHERE property LIKE $1
+          RETURNING property
         `, [pattern.replace('*', '%')]);
-
-        if (keys.length > 0) {
-          await redisClient.hdel('sulla_settings', ...keys);
-        }
+        const properties = deleted.map(row => String(row.property));
+        await this.cacheDelete(properties);
+        for (const property of properties) this.invalidateLocal(property);
+        return properties.length;
       } catch (error) {
         console.error('Pattern deletion failed:', error);
-      }
-    } else {
-      // File fallback
-      try {
-        const filePath = this.getFallbackFilePath();
-        const content = await fs.readFile(filePath, 'utf8');
-        const data = JSON.parse(content) as Record<string, any>;
-
-        for (const key of keys) {
-          delete data[key];
-        }
-
-        await fs.writeFile(filePath, JSON.stringify(data, null, 2));
-      } catch (error) {
-        console.warn('File pattern deletion failed:', error);
+        return 0;
       }
     }
 
-    return keys.length;
+    // File fallback
+    try {
+      const filePath = this.getFallbackFilePath();
+      const content = await fs.readFile(filePath, 'utf8');
+      const data = JSON.parse(content) as Record<string, any>;
+      const regex = new RegExp('^' + pattern.replace('*', '.*') + '$');
+      const properties = Object.keys(data).filter(property => regex.test(property));
+      for (const property of properties) delete data[property];
+      await fs.writeFile(filePath, JSON.stringify(data, null, 2));
+      return properties.length;
+    } catch (error) {
+      console.warn('File pattern deletion failed:', error);
+      return 0;
+    }
   }
 
   /**

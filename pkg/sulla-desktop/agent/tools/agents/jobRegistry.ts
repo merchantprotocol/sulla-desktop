@@ -153,12 +153,24 @@ export interface AgentJobTask extends ResultTracking {
   stopReason?: string;
   /** Durable leaf-worker wait details while status is parked. */
   waitReason?: string;
+  /** Number of open direct child tasks this task was waiting on when parked. */
+  waitingOnChildren?: number;
   /** Atomic, per-transition outbox; cleared only after the durable parent inbox accepts the notice. */
   parentLifecycleNotices?: AgentParentLifecycleNotice[];
   /** A stopped-task lifecycle notice owns the parent wake; late results remain persisted but do not notify twice. */
   parentLifecycleWakeOwner?: 'lifecycle';
   /** Consecutive delegated wake turns that produced no assistant output. */
   emptyWakeCount?: number;
+  /** Durable settlement state: the one contract reminder was sent (survives restarts and dormant wakes). */
+  reminderSent?: boolean;
+  /** Durable settlement state: auto-parks taken for turns that ended without returning. */
+  autoParkCount?: number;
+  /** Consecutive turns that ended with only "[SILENT]" and no tool call. */
+  silentTurnCount?: number;
+  /** Stable input ids a no_progress_park already consumed; a wake carrying only these is ignored. */
+  consumedInputIds?: string[];
+  /** Set once a no_progress_park raised its one manager blocker; cleared when fresh input resumes the task. */
+  noProgressBlockerPostedAt?: number;
   wakeAt?: number;
   /** Monotonic execution generation; legacy tasks are generation 1. */
   generation?: number;

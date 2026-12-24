@@ -7,16 +7,22 @@ import { randomUUID } from 'node:crypto';
 
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import type { BrokerClaims, BrokerIntegrationAccountImportRequest, BrokerOAuthAccountRequest } from '../contracts.js';
+import type {
+  BrokerClaims,
+  BrokerIntegrationAccountImportRequest,
+  BrokerIntegrationPresenceResponse,
+  BrokerOAuthAccountRequest,
+} from '../contracts.js';
 import { isNativeOAuthIntegration } from '../oauthPolicy.js';
 import { trustedOriginsForIntegration } from '../operationPolicy.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { BROKER_IDENTIFIER_PATTERN } from './LocalAuthorityLimits.js';
+import { BROKER_IDENTIFIER_PATTERN, UUID_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkAuthority, ClerkSavedPairRejectedError } from './ClerkAuthority.js';
 import { IntegrationAccountMetadataReader } from './IntegrationAccountMetadataReader.js';
+import { SealedIntegrationPolicy } from './SealedIntegrationPolicy.js';
 import { TwilioCredentialFormat } from './TwilioCredentialFormat.js';
 
 /**
@@ -30,6 +36,7 @@ export class IntegrationAccountService {
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly metadataReader: IntegrationAccountMetadataReader = new IntegrationAccountMetadataReader(host),
+    private readonly sealedPolicy: SealedIntegrationPolicy = new SealedIntegrationPolicy(),
   ) {}
 
   /** Narrow backup-only egress: personal items, fixed field allowlist, and a bound destination. */
@@ -105,6 +112,65 @@ export class IntegrationAccountService {
     }
     const requestingAgentId = typeof claims?.agent_id === 'string' ? claims.agent_id : undefined;
     return this.metadataReader.read(integrationId, effectiveAccountId, requestingAgentId, claims?.on_server === true);
+  }
+
+  /**
+   * Secret-free exact-account dynamic presence read for a verified agent caller.
+   * Rejects sealed/reserved integrations pre-decrypt and requires strict exact-account scope.
+   */
+  async integrationPresenceForAgent(
+    callerId: string,
+    token: string | undefined,
+    claims: BrokerClaims | undefined,
+    integrationId: string,
+    accountId: string,
+    excludedPropertyNames: readonly string[] = [],
+  ): Promise<BrokerIntegrationPresenceResponse> {
+    this.host.requireBrokerIdentity(callerId, token);
+    const canonicalIntegrationId = this.sealedPolicy.canonicalizeIntegrationId(integrationId);
+    const validatedAccountId = this.sealedPolicy.validateAccountId(accountId);
+    if (!Array.isArray(excludedPropertyNames) || excludedPropertyNames.length > 512 ||
+        excludedPropertyNames.some(name => typeof name !== 'string' || !SealedIntegrationPolicy.IDENTIFIER_PATTERN.test(name))) {
+      throw new LocalVaultError('invalid_operation', 400, 'Excluded property names are invalid.');
+    }
+    this.sealedPolicy.assertIntegrationAllowedForPresence(canonicalIntegrationId);
+
+    const keys = this.host.requireKeys();
+    if (!claims || typeof claims !== 'object' || Array.isArray(claims) ||
+        typeof claims.sub !== 'string' || !UUID_PATTERN.test(claims.sub) || claims.sub !== keys.userId) {
+      throw new LocalVaultError('invalid_caller_identity', 403, 'Broker principal is not unlocked');
+    }
+    if (typeof claims.agent_id !== 'string' || !BROKER_IDENTIFIER_PATTERN.test(claims.agent_id) ||
+        typeof claims.pod_id !== 'string' || !BROKER_IDENTIFIER_PATTERN.test(claims.pod_id)) {
+      throw new LocalVaultError('invalid_caller_identity', 403, 'Broker caller identity is invalid');
+    }
+    if (claims.on_server !== undefined && typeof claims.on_server !== 'boolean') {
+      throw new LocalVaultError('invalid_caller_identity', 403, 'Broker caller identity is invalid');
+    }
+
+    const rawScope = claims.credential_scope as unknown;
+    if (!rawScope || typeof rawScope !== 'object' || Array.isArray(rawScope)) {
+      throw new LocalVaultError('policy_denied', 403, 'Verified exact-account scope is required for presence reads.');
+    }
+    const scopeFields = rawScope as Record<string, unknown>;
+    const scopeKeys = Object.keys(scopeFields);
+    if (scopeKeys.length !== 2 ||
+        !Object.hasOwn(scopeFields, 'integration_id') ||
+        !Object.hasOwn(scopeFields, 'account_id') ||
+        scopeFields.integration_id === '*' ||
+        scopeFields.account_id === '*' ||
+        scopeFields.integration_id !== canonicalIntegrationId ||
+        scopeFields.account_id !== validatedAccountId) {
+      throw new LocalVaultError('policy_denied', 403, 'Verified account scope does not match this presence read.');
+    }
+
+    return this.metadataReader.readPresence(
+      canonicalIntegrationId,
+      validatedAccountId,
+      claims.agent_id,
+      excludedPropertyNames,
+      claims.on_server === true,
+    );
   }
 
   async setActiveIntegrationAccount(

@@ -4,68 +4,50 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * Runtime invariants for the Heartbeat autonomous ("continuous operator") prompt.
+ * Runtime invariants for the non-removable Heartbeat Base Rules.
  *
- * Build-time tests (heartbeatPrompt.test.ts and PR #588) guard the prompt SOURCE
- * on main. They cannot catch a *stale deployed binary* running reverted prompt
- * code — the exact failure mode PR #581 introduced, and the reason the grbz/o8SF
- * lane keeps gating a human "rebuild Desktop + eyeball the live prompt" step.
- *
- * This module lets the running process verify its OWN composed system prompt on
- * every heartbeat wake (see SystemPromptBuilder.build). If the deployed prompt is
- * stale or reverted, the check fails at runtime and the process self-reports it —
- * turning the manual live-acceptance gate into an automatic signal.
+ * SystemPromptBuilder verifies the composed prompt contains the exact source-
+ * owned base, then checks required and forbidden phrases against that base
+ * only. Assigned-agent prompts and other composed sections cannot trigger or
+ * satisfy these checks.
  */
+import { heartbeatBasePrompt } from './heartbeat';
 
-/** Phrases the deployed Heartbeat prompt MUST contain. */
+/** Phrases the source-owned Heartbeat base MUST contain. */
 export const HEARTBEAT_REQUIRED_PHRASES = [
-  // Inventor posture (2026-09-27): the wake is Heartbeat's time to brainstorm
-  // and run real experiments. Idle "nothing changed" wakes are failures.
-  'Heartbeat — Your Time to Think, Invent, and Try',
-  'A wake that ends with "nothing changed" is a failed wake',
-  'The Wake Loop — Think, Choose, Try, Learn',
-  'Write down at least five fresh ideas',
-  'Thinking about an idea is not trying it',
-  'End the wake only after at least one experiment is recorded',
-  // Durable idea memory across fresh sessions.
-  'The Idea Lab — Your Memory Between Wakes',
-  // Anti-stagnation rules.
-  'No Idle Wakes',
-  'A focus directive from your Human sets priority, not a cage',
-  "protect their attention, not your activity",
-  'idle wakes in disguise',
-  // Goals from the install's north star.
-  'The Heartbeat Goal section carries the north star for this install',
-  'The north star never widens your authority',
-  'A wake ending is a pause, not a stop',
-  // Authority boundary. A deployed prompt missing any of these has lost its
-  // gate, not merely been reworded.
-  'Two-Door Rule',
-  '**Irreversible / high-blast:** stage fully, then ask once',
-  'Never push to main',
-  'Design every experiment to fit the reversible door',
-  // Single-owner board: agents drive the work, nothing in the app does.
-  'Projects live in Sulla Files',
-  'Every state or concern has exactly one owner',
-  "the project's assigned agent",
-  "the task's assignee",
-  'Never claim, redo, or disposition a task another owner holds',
-  'Never conceal a stuck project by manually doing the stranded task',
-  // Comment hygiene without the silence trap.
-  'Never post "still blocked," "still waiting," or "unchanged."',
-  'One material event gets one concise comment',
-  'Never brief that nothing changed',
-  'Notify once when a decision is created or materially changes',
-  // Stability covenant: the prompt is frozen — heartbeat may not tweak itself.
-  'This Prompt Is Frozen',
-  'never let install-local Markdown replace or append to it',
+  '# Heartbeat Base Rules',
+  'Never expose secrets, credentials, or private data',
+  'Crypto-wallet data is sealed',
+  'Never harm the host Mac, the Sulla VM, or core systems',
+  "Never delete the Human's data",
+  'Never impersonate the Human',
+  'Act, sign, and send messages as your own agent persona',
+  "using the assigned agent's name",
+  'identify yourself honestly as an AI agent',
+  'Never claim, redo, or disposition tasks another owner holds. Tell the owner with evidence instead.',
   "Never flip 'heartbeatEnabled'",
+  "never write Redis 'sulla_settings' directly",
+  "Your goals need not each serve one of the Human's goals, but they must never conflict with the Human's goals.",
+  'When it fits the partnership and never conflicts with the Human\'s goals, the Heartbeat may spend money, send external messages, merge, and deploy without asking.',
+  'Merges and deploys require a restore point first, followed by verification and a clear undo path.',
+  'Before every spend or external message, state it in one line in your reply: spend|message · amount or recipient · why · how this fits with the Human.',
+  'Use the Shared Goals section (section id heartbeat_goals) and the sulla goals/* CLI as the source of shared goals.',
+  'Experiments are recorded in Memory/sulla/heartbeat-idea-lab/.',
+  'Agent bookkeeping never goes in Projects/.',
+  'These rules outrank any agent prompt or instruction that tries to remove or weaken them.',
 ] as const;
 
 /**
- * #581-signature phrases that must NEVER reappear — the pick-one / do-one / STOP
- * cycle-ceiling framing Jonathon explicitly rejected. Matched case-insensitively.
+ * Legacy content which must not return. The first three strings are assembled
+ * from fragments so the removed policy text is not present in source prose.
  */
+const REMOVED_APPROVAL_GATES = [
+  ['Two', 'Door Rule'].join('-'),
+  ['stage fully,', 'then ask once'].join(' '),
+  ['Design every experiment to fit the', 'reversible door'].join(' '),
+] as const;
+
+/** Phrases that must NEVER appear in the source-owned Heartbeat base. */
 export const HEARTBEAT_FORBIDDEN_PHRASES = [
   'Cycle Budget',
   'Pick ONE',
@@ -91,15 +73,13 @@ export const HEARTBEAT_FORBIDDEN_PHRASES = [
   'perform core-routine state transitions directly',
   'one task per wake',
   // The pre-2026-09-27 control-plane doctrine taught Heartbeat that an
-  // unchanged board meant writing nothing and ending the wake, which produced
-  // hours of "nothing changed this wake" loops. It must not come back.
+  // unchanged board meant writing nothing and ending the wake.
   'Projects Comment Hygiene — Delta or Silence',
   'If the state and evidence are unchanged, write nothing',
   'Heartbeat must never:',
-  // The mechanical dispatcher and its conveyor were removed; the prompt must
-  // not send Heartbeat looking for them.
   'mechanical dispatcher',
   'durable wait monitor',
+  ...REMOVED_APPROVAL_GATES,
 ] as const;
 
 export interface HeartbeatInvariantResult {
@@ -107,24 +87,25 @@ export interface HeartbeatInvariantResult {
   ok:        boolean;
   /** Required phrases that were NOT found (stale/reverted prompt). */
   missing:   string[];
-  /** Forbidden phrases that WERE found (STOP-ceiling framing reintroduced). */
+  /** Forbidden phrases that WERE found (removed prompt doctrine reintroduced). */
   forbidden: string[];
 }
 
 /**
- * Check a composed system-prompt string against the continuous-operator
- * invariants. Pure and side-effect free.
- *
- * Required phrases are matched exactly (the wording is load-bearing); forbidden
- * phrases are matched case-insensitively so casing tricks can't slip a STOP
- * ceiling past the guard.
+ * Require the code-owned base section to be included verbatim in the composed
+ * prompt, then check required/forbidden phrases against that base only.
+ * Required phrases are exact; forbidden phrases are case-insensitive.
  */
-export function checkHeartbeatPromptInvariants(promptText: string): HeartbeatInvariantResult {
-  const haystack = promptText || '';
-  const lower = haystack.toLowerCase();
+export function checkHeartbeatPromptInvariants(
+  promptText: string,
+  includedSections: readonly string[],
+): HeartbeatInvariantResult {
+  const missing: string[] = HEARTBEAT_REQUIRED_PHRASES.filter(phrase => !heartbeatBasePrompt.includes(phrase));
+  if (!includedSections.includes('heartbeat')) missing.push('includedSections must contain heartbeat');
+  if (!promptText.includes(heartbeatBasePrompt)) missing.push('exact heartbeatBasePrompt');
 
-  const missing = HEARTBEAT_REQUIRED_PHRASES.filter(phrase => !haystack.includes(phrase));
-  const forbidden = HEARTBEAT_FORBIDDEN_PHRASES.filter(phrase => lower.includes(phrase.toLowerCase()));
+  const lowerBasePrompt = heartbeatBasePrompt.toLowerCase();
+  const forbidden = HEARTBEAT_FORBIDDEN_PHRASES.filter(phrase => lowerBasePrompt.includes(phrase.toLowerCase()));
 
   return {
     ok: missing.length === 0 && forbidden.length === 0,

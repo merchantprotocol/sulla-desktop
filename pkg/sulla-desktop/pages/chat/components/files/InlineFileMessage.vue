@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <InlineFileCard :file="file" :pdf-document-loader="pdfDocumentLoader" :download-busy="downloadAction.state.busy" :download-error="downloadAction.state.error" @open-in-tab="openInTab" @show-in-files="showInFiles" @download="download">
+  <InlineFileCard :file="file" :pdf-document-loader="pdfDocumentLoader" :download-busy="downloadAction.state.busy" :download-error="downloadAction.state.error" :can-open-in-pane="canOpenInPane" @open-in-pane="openInPane" @open-in-tab="openInTab" @show-in-files="showInFiles" @download="download">
     <template #actions>
       <button
         v-if="textKind === 'markdown' && textPreviewComponent?.canEditMarkdown && !textPreviewComponent.isEditing"
@@ -46,11 +46,13 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue';
 import { FileDownloadAction } from '@pkg/pages/files/FileDownloadAction';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { openWorkspaceTab } from '@pkg/composables/useBrowserTabs';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
+import { ChatPaneChipActivation } from '@pkg/pages/chat/services/ChatPaneChipActivation';
+import { CHAT_PANE_CONTROLLER_KEY } from '@pkg/pages/chat/services/pane/ChatPaneInjection';
 import InlineFileCard from './InlineFileCard.vue';
 import InlineTextPreview from './inline/InlineTextPreview.vue';
 import { ChatFileOpenAction } from './ChatFileOpenAction';
@@ -72,6 +74,9 @@ function formatSize(bytes: unknown): string | undefined {
   return `${rounded} ${units[unit]}`;
 }
 const props = defineProps<{ reference: Reference }>();
+const pane = inject(CHAT_PANE_CONTROLLER_KEY, null);
+const paneActivation = new ChatPaneChipActivation(pane);
+const canOpenInPane = computed(() => Boolean(pane));
 const openFileAction = new ChatFileOpenAction(new FilesOpenDestinationRouter(), {
   openHtmlInEditor: request => openWorkspaceTab({ mode: 'paper', documentFile: request }),
   openInFileManager: request => openWorkspaceTab({
@@ -170,6 +175,15 @@ async function load(): Promise<void> {
     if (!disposed) file.value = { ...file.value, status: 'error', message: error instanceof Error ? error.message : 'Preview unavailable.' };
   }
 }
+function openInPane(reference: InlineFileActionReference): void {
+  paneActivation.activate(
+    {
+      item:     { kind: 'file', fileId: reference.fileId, path: reference.path, name: reference.name },
+      threadId: props.reference.threadId,
+    },
+    pane?.controller?.value?.threadId,
+  );
+}
 async function openInTab(reference: InlineFileActionReference): Promise<void> {
   await openFileAction.open({ ...reference, collectionId: props.reference.collectionId, versionId: versionId.value });
 }
@@ -211,7 +225,7 @@ onBeforeUnmount(() => {
 .file-action:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
 .file-action[aria-pressed='true'] { background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-surface)); color: var(--primary-color-text-override, var(--accent-primary)); }
 .file-action svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-@container (max-width: 600px) {
+@container (max-width: 440px) {
   .file-action span { display: none; }
   .file-action { width: 28px; padding: 0; }
 }

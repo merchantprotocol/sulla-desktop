@@ -30,9 +30,9 @@ export interface UseCaseMigrationFileRow {
 
 export interface UseCaseMigrationFilesGateway {
   readVersion(row: UseCaseMigrationFileRow, versionId: string): Promise<Buffer>;
-  ingestAndPublish(collectionId: string, path: string, body: Buffer): Promise<UseCaseMigrationFileRow>;
+  ingestAndPublish(collectionId: string, path: string, body: Buffer, baseVersionId?: string): Promise<UseCaseMigrationFileRow>;
   /** Write a new current (draft) version; the published version is left untouched. */
-  ingestDraft(collectionId: string, path: string, body: Buffer): Promise<void>;
+  ingestDraft(collectionId: string, path: string, body: Buffer, baseVersionId?: string): Promise<void>;
   publishVersion(fileId: string, versionId: string): Promise<void>;
 }
 
@@ -57,6 +57,12 @@ class DatabaseArtifactReader implements ArtifactReader {
     }
     return readDatabaseArtifact(candidate.kind, candidate.slug) as Promise<DatabaseArtifact>;
   }
+}
+
+interface ParsedLedgerHash {
+  priorHash: string;
+  targetHash?: string;
+  fileHashes?: Record<string, string>;
 }
 
 /** Completes the one-time migration without moving Files-owned content or rewriting DB rows. */
@@ -89,6 +95,21 @@ export class UseCaseFilesMigrationService {
 
     for (const record of records) {
       if (!record.completed_at && !candidatesByKey.has(record.package_key)) {
+        const packageRows = rows.filter(row => this.packageKeyForPath(row.path) === record.package_key);
+
+        if (packageRows.length === 0) {
+          await this.repository.deleteIncompleteExport(record.package_key);
+          continue;
+        }
+        if (await this.packageMatchesRecordedHash(record.package_key, packageRows, record.artifact_hash)) {
+          const anchor = this.anchorForIneligibleRecord(record.package_key, packageRows);
+          const anchorVersion = anchor?.published_version_id ?? anchor?.publishedVersionId ?? null;
+
+          if (anchor && anchorVersion && anchorVersion === anchor.current_version_id) {
+            await this.repository.markExportCompleted(record.package_key, record.artifact_hash, anchor.id, anchorVersion);
+            continue;
+          }
+        }
         failures.push(`${ record.package_key }: the database row for its partial export is no longer eligible`);
       }
     }
@@ -148,7 +169,7 @@ export class UseCaseFilesMigrationService {
       const desired = Buffer.from(content);
       const existing = input.packageRows.find(row => row.path === path && !row.deleted_at);
       if (existing?.current_version_id && (await this.files.readVersion(existing, existing.current_version_id)).equals(desired)) continue;
-      await this.files.ingestDraft(collectionId, path, desired);
+      await this.files.ingestDraft(collectionId, path, desired, existing?.current_version_id ?? undefined);
       wrote = true;
     }
     await this.repository.recordRuntimeDraftExport(this.packageKey('agent', input.slug), this.hashArtifact(files),
@@ -171,7 +192,24 @@ export class UseCaseFilesMigrationService {
     }
 
     const artifactHash = this.hashArtifact(files);
-    await this.repository.beginExport(packageKey, artifactHash, existingPackageRows.length === 0);
+    const folder = `${ ROOT }/${ this.filesType(candidate.kind) }/${ candidate.slug }/`;
+    const allExistingRowsAreInArtifact = existingPackageRows.every(row =>
+      row.path.startsWith(folder) && Object.prototype.hasOwnProperty.call(files, row.path.slice(folder.length)));
+    const parsedPrior = prior ? this.parseLedgerHash(prior.artifact_hash) : undefined;
+    const allowResumingInFlightReset = Boolean(parsedPrior?.targetHash && parsedPrior.targetHash === artifactHash && parsedPrior.fileHashes);
+    const observedFileHashes: Record<string, string> = {};
+    const canResetUneditedPartialExport = Boolean(
+      prior && !prior.completed_at && prior.artifact_hash !== artifactHash && existingPackageRows.length > 0 &&
+      allExistingRowsAreInArtifact && parsedPrior &&
+      await this.packageMatchesRecordedHashOrDesired(
+        packageKey, existingPackageRows, parsedPrior, files, allowResumingInFlightReset, observedFileHashes,
+      ),
+    );
+    let resetRecorded = allowResumingInFlightReset;
+
+    if (!canResetUneditedPartialExport) {
+      await this.repository.beginExport(packageKey, artifactHash, existingPackageRows.length === 0);
+    }
     const anchorName = this.anchorName(artifact.kind, files);
     const orderedEntries = fileEntries.sort(([left], [right]) => left === anchorName ? 1 : right === anchorName ? -1 : left.localeCompare(right));
 
@@ -190,9 +228,25 @@ export class UseCaseFilesMigrationService {
       const versionId = existing.current_version_id;
       if (!versionId) throw new Error(`${ path } has no current Files version to resume`);
       const actual = await this.files.readVersion(existing, versionId);
-      if (!actual.equals(desired)) throw new Error(`${ path } changed after the partial export began; its current content was preserved`);
+      if (!actual.equals(desired)) {
+        if (canResetUneditedPartialExport) {
+          if (!resetRecorded && parsedPrior) {
+            const marker = this.formatResetMarker(parsedPrior.priorHash, artifactHash, observedFileHashes);
+
+            await this.repository.beginExport(packageKey, marker, true);
+            resetRecorded = true;
+          }
+          const updated = await this.files.ingestAndPublish(collectionId, path, desired, versionId);
+
+          existing.id = updated.id;
+          existing.current_version_id = updated.current_version_id;
+          existing.published_version_id = updated.current_version_id ?? null;
+          continue;
+        }
+        throw new Error(`${ path } changed after the partial export began; its current content was preserved`);
+      }
       const publishedVersion = existing.published_version_id ?? existing.publishedVersionId ?? null;
-      if (publishedVersion && publishedVersion !== versionId) {
+      if (publishedVersion && publishedVersion !== versionId && !allowResumingInFlightReset) {
         throw new Error(`${ path } has a newer draft over its published version; the draft was preserved`);
       }
       if (publishedVersion !== versionId) {
@@ -208,8 +262,132 @@ export class UseCaseFilesMigrationService {
       throw new Error(`the published package is missing its exact ${ anchorName } anchor`);
     }
 
+    if (canResetUneditedPartialExport) {
+      await this.repository.beginExport(packageKey, artifactHash, true);
+    }
+
     await this.repository.linkExportedVersion(candidate.kind, candidate.slug, candidate.updated_at, anchor.id, anchorVersion);
     await this.repository.markExportCompleted(packageKey, artifactHash, anchor.id, anchorVersion);
+  }
+
+  private parseLedgerHash(value: string): ParsedLedgerHash {
+    if (value.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(value) as { v?: unknown; prior?: unknown; target?: unknown; files?: unknown };
+        const isHex64 = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+
+        if (parsed?.v === 1 && isHex64(parsed.prior) && isHex64(parsed.target) && parsed.files && typeof parsed.files === 'object' && !Array.isArray(parsed.files)) {
+          const fileHashes: Record<string, string> = {};
+
+          for (const [name, digest] of Object.entries(parsed.files as Record<string, unknown>)) {
+            if (!isHex64(digest)) return { priorHash: value };
+            fileHashes[name] = digest;
+          }
+          return { priorHash: parsed.prior, targetHash: parsed.target, fileHashes };
+        }
+      } catch {
+        // Fall through to treat as an opaque hash string (fails closed).
+      }
+    }
+    return { priorHash: value };
+  }
+
+  private formatResetMarker(priorHash: string, targetHash: string, fileHashes: Record<string, string>): string {
+    const sorted: Record<string, string> = {};
+
+    for (const key of Object.keys(fileHashes).sort((a, b) => a.localeCompare(b))) {
+      sorted[key] = fileHashes[key];
+    }
+    return JSON.stringify({ v: 1, prior: priorHash, target: targetHash, files: sorted });
+  }
+
+  private async packageMatchesRecordedHashOrDesired(
+    packageKey: string,
+    packageRows: UseCaseMigrationFileRow[],
+    parsedPrior: ParsedLedgerHash,
+    desiredFiles: Record<string, StoredFile>,
+    allowResumingInFlightReset: boolean,
+    observedFileHashes: Record<string, string>,
+  ): Promise<boolean> {
+    if (!packageRows.length) return false;
+    const folder = `${ ROOT }/${ packageKey }/`;
+    const allExisting: Record<string, StoredFile> = {};
+    const nonDesiredExisting: Record<string, StoredFile> = {};
+
+    for (const row of packageRows) {
+      if (row.deleted_at || !row.current_version_id || !row.path.startsWith(folder)) return false;
+      const publishedVersion = row.published_version_id ?? row.publishedVersionId ?? null;
+      const relative = row.path.slice(folder.length);
+      const bytes = await this.files.readVersion(row, row.current_version_id);
+      const stored: StoredFile = { content: bytes.toString('base64'), encoding: 'base64' };
+      const desired = desiredFiles[relative];
+      const matchesDesired = desired !== undefined && this.toBytes(desired).equals(bytes);
+
+      if (publishedVersion && publishedVersion !== row.current_version_id && !(allowResumingInFlightReset && matchesDesired)) {
+        return false;
+      }
+
+      observedFileHashes[relative] = crypto.createHash('sha256').update(bytes).digest('hex');
+      allExisting[relative] = stored;
+      if (!matchesDesired) {
+        nonDesiredExisting[relative] = stored;
+      }
+    }
+    if (allowResumingInFlightReset && parsedPrior.fileHashes) {
+      // Every not-yet-rewritten row must still match its exact recorded pre-reset digest.
+      for (const relative of Object.keys(nonDesiredExisting)) {
+        const expected = parsedPrior.fileHashes[relative];
+
+        if (!expected || observedFileHashes[relative] !== expected) return false;
+      }
+      return true;
+    }
+    if (this.hashArtifact(allExisting) === parsedPrior.priorHash) return true;
+    // Allow resuming cleanly after a crash between creating a new sibling file and updating the existing row.
+    if (Object.keys(nonDesiredExisting).length === 0) return true;
+    return this.hashArtifact(nonDesiredExisting) === parsedPrior.priorHash;
+  }
+
+  private async packageMatchesRecordedHash(packageKey: string, packageRows: UseCaseMigrationFileRow[], recordedHash: string): Promise<boolean> {
+    if (!packageRows.length) return false;
+    const folder = `${ ROOT }/${ packageKey }/`;
+    const existingFiles: Record<string, StoredFile> = {};
+
+    for (const row of packageRows) {
+      if (row.deleted_at || !row.current_version_id || !row.path.startsWith(folder)) return false;
+      const publishedVersion = row.published_version_id ?? row.publishedVersionId ?? null;
+
+      if (publishedVersion && publishedVersion !== row.current_version_id) return false;
+      const relative = row.path.slice(folder.length);
+
+      const bytes = await this.files.readVersion(row, row.current_version_id);
+
+      existingFiles[relative] = { content: bytes.toString('base64'), encoding: 'base64' };
+    }
+    return this.hashArtifact(existingFiles) === recordedHash;
+  }
+
+  private anchorForIneligibleRecord(packageKey: string, packageRows: UseCaseMigrationFileRow[]): UseCaseMigrationFileRow | undefined {
+    const type = packageKey.split('/')[0];
+    const kindMap: Record<string, InstallableKind> = {
+      agents:    'agent',
+      skills:    'skill',
+      workflows: 'routine',
+      functions: 'function',
+      recipes:   'recipe',
+    };
+    const kind = kindMap[type];
+
+    if (!kind) return undefined;
+    const folder = `${ ROOT }/${ packageKey }/`;
+    const filesMap: Record<string, StoredFile> = {};
+
+    for (const row of packageRows) {
+      if (row.path.startsWith(folder)) filesMap[row.path.slice(folder.length)] = 'present';
+    }
+    const anchorPath = `${ folder }${ this.anchorName(kind, filesMap) }`;
+
+    return packageRows.find(row => row.path === anchorPath);
   }
 
   private packageFiles(artifact: DatabaseArtifact): Record<string, StoredFile> {

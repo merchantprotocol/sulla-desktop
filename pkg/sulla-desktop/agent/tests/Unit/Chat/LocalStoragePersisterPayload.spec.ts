@@ -209,3 +209,27 @@ it('refuses 150+ overflow payloads without O(M^2) stringification or re-reading 
     getItemSpy.mockRestore();
   }
 });
+
+// Story: Quitting mid-memory-wait and relaunching never resurrects the live-only hold notice from localStorage
+// Asked: 2026-12-23 · Source: Product Owner W7 / #4012 ruling
+// Catches: a waiting memory notice entering the renderer cache even though database persistence filters it
+it('does not restore a memory-wait notice from localStorage after a quit mid-wait', () => {
+  const id = asThreadId('memory-wait-mid-quit');
+  const noticeId = 'memory-wait:sulla-desktop:memory-wait-mid-quit:00000000-0000-4000-8000-000000000007';
+  const ordinary = { id: asMessageId('answer'), kind: 'sulla', createdAt: 1, text: 'Kept' } as any;
+  const waiting = {
+    id: asMessageId(noticeId),
+    kind: 'notice',
+    createdAt: 2,
+    text: 'Waiting for memory: memory low',
+    memoryWait: true,
+    memoryWaitNoticeId: noticeId,
+  } as any;
+  const persister = new LocalStoragePersister();
+
+  persister.save(deltaState(id, [ordinary, waiting]));
+
+  const restored = new LocalStoragePersister().load(id)!;
+  expect(restored.thread.messages).toMatchObject([{ id: 'answer', text: 'Kept' }]);
+  expect(JSON.stringify(restored)).not.toContain('memory-wait:');
+});

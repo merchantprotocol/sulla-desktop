@@ -78,7 +78,7 @@ export class ThreadAgentActivityPresenter {
     const openDecisions = decisions.filter(decision => DecisionAttention.active(decision, now) &&
       (scopedThreads.has(decision.conversationId) || (decisionIds.includes(decision.id) && decision.conversationId === scoped.ownerThreadId)));
     const openDecisionIds = openDecisions.map(decision => decision.id);
-    const humanActionableDecisions = openDecisions.filter(decision => DecisionAttention.humanActionable(decision, now));
+    const humanActionableDecisions = openDecisions.filter(decision => DecisionAttention.humanActionable(decision, now) && !DecisionAttention.heldByAgent(decision, now));
     const openByThread = new Set(humanActionableDecisions.map(decision => decision.conversationId));
     const openByOwner = new Set(humanActionableDecisions.filter(decision => decision.conversationId === scoped.ownerThreadId).map(decision => decision.id));
     const needsYouRows = new Set(flat.filter(node => openByThread.has(node.row.threadId ?? '') ||

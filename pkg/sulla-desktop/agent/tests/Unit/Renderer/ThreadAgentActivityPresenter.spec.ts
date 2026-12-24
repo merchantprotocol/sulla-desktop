@@ -56,7 +56,7 @@ describe('ThreadAgentActivityPresenter', () => {
     native.canMessage = false;
     const presenter = new ThreadAgentActivityPresenter();
     const projection = presenter.project(snapshot(1, [worker, native]), 'worker-thread', at);
-    const chart = new ThreadAgentActivityMapper().chartRoot(projection, 'worker-thread');
+    const chart = new ThreadAgentActivityMapper(undefined as any).chartRoot(projection, 'worker-thread');
 
     expect(chart?.children?.[0]).toMatchObject({ id: 'native-call:0', canOpen: false });
     expect(projection.scope).toBe('child');

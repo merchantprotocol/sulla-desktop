@@ -8,7 +8,7 @@ import path from 'path';
 
 import yaml from 'yaml';
 
-import { isRetiredCodingManagerSlug } from '../builtinAgents';
+import { FRONT_DOOR_CHOSEN_KEY, isRetiredCodingManagerSlug } from '../builtinAgents';
 import {
   AgentDefinitionModel,
   type AgentCostTier,
@@ -17,6 +17,7 @@ import {
   type AgentDefinitionPatch,
   type AgentDefinitionStatus,
   type AgentModelSlot,
+  type AgentDefinitionUpdateOptions,
 } from '../database/models/AgentDefinitionModel';
 import { resolveAllAgentsDirs } from '../utils/sullaPaths';
 
@@ -89,7 +90,12 @@ export class AgentDefinitionService {
     this.notifyRoutableAgentsChanged();
     return created;
   }
-  async update(id: string, patch: AgentDefinitionPatch, expectedUpdatedAt?: string): Promise<AgentDefinition | null> {
+  async update(
+    id: string,
+    patch: AgentDefinitionPatch,
+    expectedUpdatedAt?: string,
+    options: { fromEditor?: boolean } = {},
+  ): Promise<AgentDefinition | null> {
     const current = await this.get(id);
     if (!current) return null;
     if (isRetiredCodingManagerSlug(current.slug) && (patch.enabled === true || (patch.status !== undefined && patch.status !== 'archive'))) {
@@ -98,7 +104,16 @@ export class AgentDefinitionService {
     const promptFiles = patch.promptContent !== undefined && patch.promptFiles === undefined
       ? { ...current.prompt_files, 'prompt.md': patch.promptContent }
       : patch.promptFiles;
-    const updated = await AgentDefinitionModel.update(id, { ...patch, ...(promptFiles ? { promptFiles } : {}) }, expectedUpdatedAt);
+    const updateOptions: AgentDefinitionUpdateOptions = {
+      markLinkedOwnerEdited: options.fromEditor === true && this.hasOwnerContentChange(current, patch),
+    };
+    const updated = await AgentDefinitionModel.update(
+      id,
+      { ...patch, ...(promptFiles ? { promptFiles } : {}) },
+      expectedUpdatedAt,
+      undefined,
+      updateOptions,
+    );
     if (updated && this.affectsRoutableAgents(patch)) this.notifyRoutableAgentsChanged();
     return updated;
   }
@@ -126,6 +141,63 @@ export class AgentDefinitionService {
 
   private affectsRoutableAgents(patch: AgentDefinitionPatch): boolean {
     return patch.enabled !== undefined || patch.status !== undefined || patch.name !== undefined;
+  }
+
+  private hasOwnerContentChange(current: AgentDefinition, patch: AgentDefinitionPatch): boolean {
+    const comparisons: Array<[unknown, unknown]> = [
+      [patch.name, current.name],
+      [patch.description, current.description],
+      [patch.systemPrompt, current.system_prompt],
+      [patch.soulContent, current.soul_content],
+      [patch.allowedTools, current.allowed_tools],
+      [patch.skillRefs, current.skill_refs],
+      [patch.routineRefs, current.routine_refs],
+      [patch.modelPriority, current.model_priority],
+      [patch.promptContent, current.prompt_content],
+      [patch.goalsContent, current.goals_content],
+      [patch.promptFiles, current.prompt_files],
+      [patch.provider, current.provider],
+      [patch.model, current.model],
+      [patch.modelSlot, current.model_slot],
+      [patch.modelChoice, current.model_choice],
+      [patch.agentAwareness, current.agent_awareness],
+      [patch.runLocation, current.run_location],
+      [patch.whenToCall, current.when_to_call],
+      [patch.whenNotToCall, current.when_not_to_call],
+      [patch.send, current.send],
+      [patch.returns, current.returns],
+      [patch.costTier, current.cost_tier],
+      [patch.canCall, current.can_call],
+    ];
+    if (comparisons.some(([next, previous]) => next !== undefined && !this.sameValue(next, previous))) return true;
+
+    // The front-door selector is a preference, not agent content. Ignore its
+    // marker when a full config object is submitted alongside other editor data.
+    return patch.config !== undefined && !this.sameValue(
+      this.configContent(patch.config),
+      this.configContent(current.config),
+    );
+  }
+
+  private configContent(config: Record<string, unknown>): Record<string, unknown> {
+    const content = { ...config };
+    delete content[FRONT_DOOR_CHOSEN_KEY];
+    return content;
+  }
+
+  private sameValue(left: unknown, right: unknown): boolean {
+    if (Object.is(left, right)) return true;
+    if (Array.isArray(left) || Array.isArray(right)) {
+      return Array.isArray(left) && Array.isArray(right) && left.length === right.length &&
+        left.every((value, index) => this.sameValue(value, right[index]));
+    }
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+    const leftRecord = left as Record<string, unknown>;
+    const rightRecord = right as Record<string, unknown>;
+    const leftKeys = Object.keys(leftRecord).sort();
+    const rightKeys = Object.keys(rightRecord).sort();
+    return leftKeys.length === rightKeys.length && leftKeys.every((key, index) =>
+      key === rightKeys[index] && this.sameValue(leftRecord[key], rightRecord[key]));
   }
 
   private notifyRoutableAgentsChanged(): void {

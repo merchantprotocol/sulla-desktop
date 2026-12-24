@@ -73,6 +73,14 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
     [target.channel, target.threadId ?? null, excludeMessageIds as unknown as string, lifecycleOnly, excludeKinds as unknown as string]);
     return rows.length > 0;
   }
+  /** Non-claiming snapshot for Heartbeat's leased owner; include rows held by a short-lived flush lease. */
+  async peekPending(target: AgentInboxTarget, limit: number): Promise<AgentInboxEntry[]> {
+    const rows = await this.connection.select<any>(`SELECT * FROM agent_inbox_messages
+      WHERE receiver_channel=$1 AND delivered_at IS NULL
+      ORDER BY CASE WHEN kind='org' THEN host_seq END NULLS LAST,created_at,message_id
+      LIMIT $2`, [target.channel, Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : Number.MAX_SAFE_INTEGER]);
+    return rows.map(row => this.map(row, target));
+  }
   async acknowledge(claim: AgentInboxClaim): Promise<void> {
     const messageIds = claim.entries.map(entry => entry.envelope.ids.messageId);
     this.consumedInputRegistry.recordConsumed(messageIds);

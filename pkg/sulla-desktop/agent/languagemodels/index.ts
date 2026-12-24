@@ -427,9 +427,9 @@ export class LLMRegistryImpl {
 export const LLMRegistry = new LLMRegistryImpl();
 
 export const modelDispatchService = new ModelDispatchService(
-  async(target, choice) => {
+  async(target, choice, timing) => {
     const { modelRouter } = await import('./modelRouter');
-    return modelRouter.resolve(target, choice);
+    return modelRouter.resolve(target, choice, undefined, undefined, timing);
   },
   (provider, model, effort) => LLMRegistry.getServiceByProvider(provider, model, effort),
 );

@@ -50,10 +50,11 @@ function makeRecorder() {
     { sample: async() => ({ fileCount: 0, bytes: 0, allocatedBytes: 0, truncated: false }) } as never,
   );
   const records = () => fs.readFileSync(path.join(root, 'recorder', 'resource-recorder.ndjson'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  return { recorder, power, records, advance: (milliseconds:number) => { now += milliseconds } };
+  return { recorder, power, records, advance: (milliseconds:number) => { now += milliseconds }, now: () => now };
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
@@ -113,4 +114,57 @@ describe('ResourceRecorder wake-memory boundaries', () => {
 
     expect(records().filter(record => record.event === 'sample' && record.trigger === 'resume' && record.wakeMemory)).toEqual([]);
   });
+
+  // Story: Jonathon gets a three-minute post-wake memory report that identifies the largest consumers, then probing stops
+  // Asked: 2026-12-22 · Source: Memory/sulla/wake-safeguards/ACCEPTANCE.md W4
+  // Catches: wake-memory probes ending early, continuing beyond three minutes, or omitting the process names needed to find the memory hog
+  it('samples wake memory for three minutes, reports top consumers, then stops probing', async() => {
+    vi.useFakeTimers();
+    const { recorder, power, records, advance, now } = makeRecorder();
+    const sampleTimes:number[] = [];
+    const read = vi.fn(async() => {
+      sampleTimes.push(now());
+      return {
+        guestMemory: { status: 'available' as const, ageMs: 0, totalBytes: 4_000, availableBytes: 1_000, usedBytes: 3_000, swapTotalBytes: 0, swapFreeBytes: 0, swapUsedBytes: 0 },
+        hostTopProcesses: {
+          status: 'available' as const,
+          processes: [
+            { pid: 22, rssBytes: 2_000, executable: 'largest-worker' },
+            { pid: 11, rssBytes: 1_000, executable: 'smaller-worker' },
+          ],
+        },
+      };
+    });
+    recorder.setGuestMemoryReaderGetter(() => ({ read, invalidateGuestMemory: vi.fn() }) as never);
+    recorder.start();
+    await settle();
+
+    advance(1_000);
+    power.emit('resume');
+    await settle();
+    const resumedAt = now();
+    const callsAtResume = read.mock.calls.length;
+
+    for (let elapsed = 0; elapsed < 175_000; elapsed += 5_000) {
+      advance(5_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await settle();
+    }
+    expect(read.mock.calls.length).toBeGreaterThan(callsAtResume);
+    expect(sampleTimes.at(-1)).toBeGreaterThanOrEqual(resumedAt + 170_000);
+    expect(sampleTimes.at(-1)).toBeLessThanOrEqual(resumedAt + 180_000);
+    const callsInsideWindow = read.mock.calls.length;
+
+    advance(30_000);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await settle();
+    recorder.stop();
+
+    expect(read).toHaveBeenCalledTimes(callsInsideWindow);
+    const wakeReports = records().filter(record => record.event === 'sample' && record.wakeMemory);
+    expect(wakeReports.length).toBeGreaterThan(0);
+    expect(wakeReports[0]?.wakeMemory.hostTopProcesses.processes.map((process:{ executable:string }) => process.executable))
+      .toEqual(['largest-worker', 'smaller-worker']);
+  });
+
 });
