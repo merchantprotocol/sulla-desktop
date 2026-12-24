@@ -497,7 +497,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     await page.locator('form[data-form="pair"] button[type="submit"]').click();
 
     await page.locator('[data-action="refresh-pwa"]').waitFor({ state: 'visible' });
-    expect(await page.locator('[data-action="refresh-pwa"]').textContent()).toContain('v37');
+    expect(await page.locator('[data-action="refresh-pwa"]').textContent()).toContain('v38');
     await capture(page, '01-settings.png');
 
     await page.locator('[data-action="close-settings"]').click();
@@ -538,6 +538,28 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     expect(csMetrics.scrollWidth).toBeLessThanOrEqual(csMetrics.innerWidth);
     expect(csMetrics.trHeight / csMetrics.viewportH).toBeGreaterThanOrEqual(0.55);
     expect(csMetrics.scrollBottom).toBeLessThanOrEqual(40);
+
+    // Verify full vertical viewport fill when keyboard is closed and 3x menu dropdown caret
+    const layoutMetrics = await page.evaluate(() => {
+      const shell = document.getElementById('app')?.getBoundingClientRect();
+      const chev = document.querySelector('.tab-select-chev');
+      const chevStyle = chev ? getComputedStyle(chev) : null;
+      return {
+        shellTop:     shell?.top ?? -1,
+        shellBottom:  shell?.bottom ?? -1,
+        shellHeight:  shell?.height ?? 0,
+        innerHeight:  window.innerHeight,
+        kbOpen:       document.documentElement.classList.contains('kb-open'),
+        vvhInline:    document.documentElement.style.getPropertyValue('--vvh'),
+        chevFontSize: chevStyle?.fontSize ?? '',
+      };
+    });
+    expect(layoutMetrics.kbOpen).toBe(false);
+    expect(layoutMetrics.vvhInline).toBe('');
+    expect(layoutMetrics.shellTop).toBe(0);
+    expect(layoutMetrics.shellBottom).toBe(layoutMetrics.innerHeight);
+    expect(layoutMetrics.shellHeight).toBe(layoutMetrics.innerHeight);
+    expect(layoutMetrics.chevFontSize).toBe('36px');
     await capture(page, '02-cardsniper-clean.png');
 
     // 3. Rich Markdown readability & Copy button

@@ -18,6 +18,7 @@ export class TranscriptScroller {
     this.viewportBound = false;
     this.lastVvh = 0;
     this.lastVvt = -1;
+    this.lastKbOpen = false;
     this.jumpingUntil = 0;
   }
 
@@ -33,15 +34,25 @@ export class TranscriptScroller {
         if (!vv || !Number.isFinite(vv.height) || vv.height < 200) return;
         const nextH = Math.round(vv.height);
         const nextT = Math.max(0, Math.round(vv.offsetTop || 0));
+        const layoutH = Math.max(window.innerHeight || 0, document.documentElement.clientHeight || 0);
+        const kbOpen = layoutH > 0 && nextH < layoutH - 100;
         const hChanged = Math.abs(nextH - this.lastVvh) >= 2;
         const tChanged = Math.abs(nextT - this.lastVvt) >= 2;
-        if (!hChanged && !tChanged) return;
+        const kbChanged = kbOpen !== this.lastKbOpen;
+        if (!hChanged && !tChanged && !kbChanged) return;
         this.lastVvh = nextH;
         this.lastVvt = nextT;
-        document.documentElement.style.setProperty('--vvh', `${ nextH }px`);
-        document.documentElement.style.setProperty('--vvt', `${ nextT }px`);
-        document.documentElement.classList.toggle('kb-open', nextH < window.innerHeight - 100);
-        if (hChanged && this.stickToBottom) {
+        this.lastKbOpen = kbOpen;
+        const root = document.documentElement;
+        root.classList.toggle('kb-open', kbOpen);
+        if (kbOpen) {
+          root.style.setProperty('--vvh', `${ nextH }px`);
+          root.style.setProperty('--vvt', `${ nextT }px`);
+        } else {
+          root.style.removeProperty('--vvh');
+          root.style.removeProperty('--vvt');
+        }
+        if ((hChanged || kbChanged) && this.stickToBottom) {
           const el = document.getElementById('transcript');
           if (el) el.scrollTop = el.scrollHeight;
         }
@@ -54,6 +65,12 @@ export class TranscriptScroller {
     };
     window.visualViewport.addEventListener('resize', syncViewport);
     window.visualViewport.addEventListener('scroll', syncViewport);
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', scheduleResync);
+    window.addEventListener('pageshow', scheduleResync);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) scheduleResync();
+    });
     document.addEventListener('focusin', scheduleResync);
     document.addEventListener('focusout', scheduleResync);
     syncViewport();
