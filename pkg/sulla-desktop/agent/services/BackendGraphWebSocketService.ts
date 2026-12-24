@@ -35,6 +35,7 @@ import { AgentWaitRequest } from './AgentWaitRequest';
 import { RunActivity } from './RunActivity';
 import { ChatRunLoopGuard, type ChatRunCompletionDecision, type ChatRunStartDecision } from './ChatRunLoopGuard';
 import { TurnOutputCounter } from './TurnOutputCounter';
+import { DormantSilentTurnSettler } from './DormantSilentTurnSettler';
 import { agentJobLifecycle, returnedTaskSettlement } from './AgentJobLifecycleService';
 import { delegatedThreadPersistenceKey } from './DelegatedContainerKey';
 import { AgentJobTaskStatusPolicy } from './AgentJobTaskStatusPolicy';
@@ -4003,6 +4004,9 @@ export class BackendGraphWebSocketService {
         parkedIdentity.task.status === 'running' && !parkedIdentity.task.returnedAt && !(await this.hasPendingDecision(threadId)));
       if (restartTurn && !restartIdentityValid && !knownTerminalTask
           && !(await parkedAgentRehydrator.terminalDelegatedTask(threadId))) return 'deferred';
+      // A wake that only re-offers input a no_progress_park task already consumed runs no turn.
+      const dormantSilentTurns = new DormantSilentTurnSettler({ getTask: async(jobId, taskIndex) => (await agentJobProvider.service.getJob(jobId))?.tasks[taskIndex], updateJobTask: (jobId, taskIndex, patch) => agentJobProvider.service.updateJobTask(jobId, taskIndex, patch), markJobMessagesDelivered: (ids, deliveredThreadId) => AgentJobMessagingModel.markMessagesDelivered(ids, deliveredThreadId) });
+      if (!decisionTurn && !restartTurn && parkedIdentity?.task.status === 'parked' && await dormantSilentTurns.ignoreStaleWake(parkedIdentity.task, metadata, threadId)) return 'accepted';
       if (heartbeat && !heartbeat.canDispatch?.()) return 'deferred';
       if (heartbeat && this.hasParentInputRun(channelId, threadId)) {
         if (this.injectHeartbeatIntoActiveOwner(channelId, threadId, message, metadata)) return 'accepted';
@@ -4432,6 +4436,7 @@ export class BackendGraphWebSocketService {
         && !metadata?.remoteA2aStop
         && !metadata?.remoteA2aSkip;
       const outputCounter = new TurnOutputCounter(state.metadata as any);
+      const silentTurn = dormantSilentTurns.begin(state, metadata, parkedIdentity?.task);
       const terminalTask = !humanInput ? await parkedAgentRehydrator.terminalDelegatedTask(threadId) : undefined;
       const guardStart: ChatRunStartDecision = this.getChatRunLoopGuard().beginRun({
         threadId,
@@ -4520,7 +4525,10 @@ export class BackendGraphWebSocketService {
         ticket: guardStart.ticket,
         outputCount: outputCounter.read(),
         turnDone: state.metadata.cycleComplete === true,
+        silentOnly: silentTurn.silentOnly(),
       });
+      // A dormant task that answered only "[SILENT]" re-parks with no timer (no_progress_park).
+      if (wakeTurnToRepark) await silentTurn.settle(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
       if (guardCompletion.stopNoticeRequired) await this.postChatRunGuardStopNotice(channelId, threadId, state, guardCompletion);
       await awaitSteerAcknowledgements(state as any);
       // A completion steer still pending at the graph boundary was not seen;
