@@ -14,6 +14,7 @@ vi.mock('@pkg/agent/database/RedisClient', () => ({
   redisClient: { get: vi.fn().mockResolvedValue(null), set: vi.fn().mockResolvedValue('OK') },
 }));
 
+const usageSummary = vi.hoisted(() => ({ build: null as null | ((hours: number, profileId: string, provider?: string) => Promise<unknown>) }));
 const settingsStore = new Map<string, unknown>();
 const meterableStore: Array<Record<string, any>> = [];
 
@@ -24,12 +25,25 @@ vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({
   },
 }));
 
+// The summary reads the provider_usage_records ledger (a table); this spec backs it with an in-process Postgres.
+vi.mock('@pkg/agent/usage/providerUsage', async(importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getUsageSummary: (hours: number, profileId: string, provider?: string) => usageSummary.build!(hours, profileId, provider),
+}));
+
 vi.mock('@pkg/agent/database/models/MeterableUsageModel', () => ({
   MeterableUsageModel: { records: vi.fn(async() => meterableStore) },
 }));
 
-import { PricingCatalog } from '@pkg/agent/app/Services/ProviderUsage/PricingCatalog';
+import { PGlite } from '@electric-sql/pglite';
+import { ProviderUsageRecordRepository } from '@pkg/agent/app/Repositories/ProviderUsageRecordRepository';
+import { ProviderUsageRepository } from '@pkg/agent/app/Repositories/ProviderUsageRepository';
+import { USAGE_PROVIDER_REGISTRY } from '@pkg/agent/app/Providers/ProviderUsageServiceProvider';
 import { UsageAggregator } from '@pkg/agent/app/Services/ProviderUsage/UsageAggregator';
+import { UsageSummaryBuilder } from '@pkg/agent/app/Services/ProviderUsage/UsageSummaryBuilder';
+import { MeterableUsageNormalizer, UsageSourceNormalizerRegistry } from '@pkg/agent/app/Services/ProviderUsage/UsageSourceStrategies';
+import { PricingCatalog } from '@pkg/agent/app/Services/ProviderUsage/PricingCatalog';
+import { UsageTokenSplit } from '@pkg/agent/app/Services/ProviderUsage/UsageTokenSplit';
 import { UsageRecordCodec } from '@pkg/agent/app/Services/ProviderUsage/UsageRecordCodec';
 import {
   SessionCostRepository,
@@ -514,13 +528,14 @@ describe('SessionCostService (T5, T6, T7, T8, MF-4)', () => {
 
 describe('PricingCatalog, ClaudeCodeService & models/usage (T8 & T12)', () => {
   beforeEach(() => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-12-16T18:00:00.000Z'));
     settingsStore.clear();
     meterableStore.length = 0;
   });
 
-  afterEach(() => vi.useRealTimers());
+  const openDatabases: PGlite[] = [];
+  afterEach(async() => { vi.useRealTimers(); await Promise.all(openDatabases.splice(0).map(db => db.close())) });
 
   // Story: PricingCatalog prices current Sulla models (haiku, gpt-6*, gemini-4-neon) and flags generic placeholders or unknown models as explicitly unpriced
   // Asked: 2026-12-16 · Source: TELEMETRY-SUMMARY-COST-BRIEF.md / ACCEPTANCE-telemetry-summary-cost.md (T8)
@@ -571,16 +586,28 @@ describe('PricingCatalog, ClaudeCodeService & models/usage (T8 & T12)', () => {
   // Asked: 2026-12-16 · Source: TELEMETRY-SUMMARY-COST-BRIEF.md / ACCEPTANCE-telemetry-summary-cost.md (T8, T12)
   // Catches: broken models/usage response shape, Codex cached_input_tokens exceeding input_tokens, or silent $0 for unknown models
   it('exposes pricing coverage in models/usage and preserves Codex cache clamping', async() => {
-    settingsStore.set('claudeCodeUsage', JSON.stringify([
-      { ts: '2026-12-16T17:00:00.000Z', model: 'haiku', input_tokens: 100_000, output_tokens: 20_000 },
-    ]));
-    settingsStore.set('codexUsage', JSON.stringify([
-      // cached_input_tokens > input_tokens must be clamped to input_tokens (never negative fresh input)
-      { ts: '2026-12-16T17:10:00.000Z', model: 'gpt-6-sol', input_tokens: 50_000, cached_input_tokens: 80_000, output_tokens: 10_000 },
-    ]));
-    settingsStore.set('antigravityUsage', JSON.stringify([
-      { ts: '2026-12-16T17:20:00.000Z', model: 'gemini-4-neon', input_tokens: 80_000, output_tokens: 20_000 },
-    ]));
+    // Usage lives in the provider_usage_records ledger now (same columns and dedupe key as migration 0220).
+    const db = new PGlite();
+    openDatabases.push(db);
+    await db.exec(`CREATE TABLE provider_usage_records (
+      id BIGSERIAL PRIMARY KEY, ts TIMESTAMPTZ NOT NULL, provider_id TEXT NOT NULL, model TEXT,
+      uncached_input_tokens BIGINT NOT NULL DEFAULT 0, cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+      cache_write_tokens BIGINT NOT NULL DEFAULT 0, output_tokens BIGINT NOT NULL DEFAULT 0, cost_usd NUMERIC,
+      agent_id TEXT, job_id TEXT, task_index INTEGER, thread_id TEXT, cli_session_id TEXT, transcript_message_id TEXT,
+      source TEXT NOT NULL, dedupe_key TEXT NOT NULL UNIQUE)`);
+    const connection = { select: async(sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows } as never;
+    const ledger = new ProviderUsageRecordRepository(connection);
+    const base = { cacheWriteTokens: 0, costUsd: null, agentId: null, jobId: null, taskIndex: null, threadId: null, cliSessionId: null, transcriptMessageId: null, source: 'live' as const };
+    await ledger.insert({ ...base, ts: new Date('2026-12-16T17:00:00.000Z'), providerId: 'claude-code', model: 'haiku', uncachedInputTokens: 100_000, cacheReadTokens: 0, outputTokens: 20_000, dedupeKey: 'claude:s:1' });
+    // Live writes store the priced cost per row (ProviderUsageRowFactory); the aggregator sums cost_usd.
+    // Codex cached input is a separate column: uncached 0, cache read 50k, output 10k (never negative fresh input).
+    await ledger.insert({ ...base, ts: new Date('2026-12-16T17:10:00.000Z'), providerId: 'codex', model: 'gpt-6-sol', costUsd: 0.25, uncachedInputTokens: 0, cacheReadTokens: 50_000, outputTokens: 10_000, dedupeKey: 'codex:s:1:1' });
+    await ledger.insert({ ...base, ts: new Date('2026-12-16T17:20:00.000Z'), providerId: 'antigravity', model: 'gemini-4-neon', uncachedInputTokens: 80_000, cacheReadTokens: 0, outputTokens: 20_000, dedupeKey: 'ag:s:1' });
+    const codec = new UsageRecordCodec(() => new Date());
+    const meterable = new MeterableUsageNormalizer(codec);
+    const builder = new UsageSummaryBuilder(new ProviderUsageRepository(connection), ledger, new UsageSourceNormalizerRegistry([meterable]), meterable,
+      new UsageAggregator(new PricingCatalog(codec), codec, () => new Date(), new UsageTokenSplit(codec)), codec, USAGE_PROVIDER_REGISTRY, () => new Date());
+    usageSummary.build = (hours, profileId, provider) => builder.build(hours, profileId, provider);
     meterableStore.push(
       {
         created_at: '2026-12-16T17:25:00.000Z',
@@ -613,19 +640,16 @@ describe('PricingCatalog, ClaudeCodeService & models/usage (T8 & T12)', () => {
     expect(filteredParsed.pricing.unpricedTokens).toBe(25_000);
     expect(filteredParsed.pricing.pricingCoverageRatio).toBe(0);
 
-    // Direct UsageAggregator check on Codex cache clamp
-    const agg = new UsageAggregator(new PricingCatalog(), new UsageRecordCodec(), () => new Date('2026-12-16T18:00:00.000Z'));
-    const codexAgg = agg.models([{
-      providerId:          'codex',
-      providerLabel:       'OpenAI Codex',
+    // Codex cache clamp: cached input larger than input is clamped to input (cache-inclusive provider)
+    const split = new UsageTokenSplit(new UsageRecordCodec()).split('codex', {
       ts:                  '2026-12-16T17:10:00.000Z',
       model:               'gpt-6-sol',
       input_tokens:        50_000,
       cached_input_tokens: 90_000,
       output_tokens:       10_000,
       total_tokens:        60_000,
-    }]);
-    expect(codexAgg[0].cacheReadTokens).toBe(50_000);
-    expect(codexAgg[0].cacheHitRate).toBe(1);
+    } as any);
+    expect(split.cacheReadTokens).toBe(50_000);
+    expect(split.uncachedInputTokens).toBe(0);
   });
 });
