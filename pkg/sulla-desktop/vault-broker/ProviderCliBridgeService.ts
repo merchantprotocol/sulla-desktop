@@ -308,8 +308,6 @@ export class ProviderCliBridgeService {
       }
       providerBridgeActivity.mark(identity.context.pod_id);
       status = upstream.status;
-      // Codex's exec stream never reports its quota; the backend's reply headers do.
-      const codexLimitHeadersSeen = definition.cli === 'codex' && this.codexLimits.observeResponse(upstream.headers);
       const captureProviderDiagnostic = (definition.cli === 'codex' || definition.cli === 'claude-code') && (status === 429 || status === 503);
       const captureProviderReason = definition.cli === 'codex' && (status === 429 || status === 503);
       // A Codex 400/404 carries the provider's verdict on the request itself
@@ -325,6 +323,10 @@ export class ProviderCliBridgeService {
           ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
         });
       }
+      // Codex reports the account's live 5-hour/weekly quota on every response
+      // (including a usage-limit 429); in bridge mode this is the only live source.
+      // BridgeQuotaRecorder records it; a header-less usage-limit reply falls back below.
+      const codexLimitHeadersSeen = definition.cli === 'codex' && providerBridgeActivity.publishQuotaHeaders('codex', upstream.headers);
       if (upstream.status === 423) vaultHealthMonitor.record('locked', context.pod_id);
       else vaultHealthMonitor.recordSuccess(context.pod_id);
       if (upstream.status >= 400) {

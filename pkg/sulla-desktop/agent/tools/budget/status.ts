@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { getHeartbeatPaceDecision, getUsageSummary, refreshProviderLimits } from '../../usage/providerUsage';
 import type { UsageLimitReport } from '../../usage/providerUsage';
-import { QuotaFreshness, type QuotaFreshnessState } from '../../app/Services/ProviderUsage/QuotaFreshness';
+import { QuotaFreshness } from '../../app/Services/ProviderUsage/QuotaFreshness';
 import { getRunningWorkerCount } from '../agents/jobRegistry';
 import { budgetPolicyService } from '../../services/BudgetPolicyService';
 import { WorkflowExecutionCountRepository } from '../../app/Repositories/WorkflowExecutionCountRepository';
@@ -83,7 +83,8 @@ export class BudgetStatusWorker extends BaseTool {
         state: this.quotaFreshness.classify(window),
         source: window.source,
       })) ?? [];
-      const state = this.providerState(windows.map((window) => window.state));
+      // One freshness rule shared with the heartbeat pacer (HeartbeatQuotaReader).
+      const state = snapshot ? this.quotaFreshness.assess(snapshot.windows).state : 'missing';
       return [providerId, {
         providerId,
         state,
@@ -93,11 +94,5 @@ export class BudgetStatusWorker extends BaseTool {
           : {}),
       }];
     }));
-  }
-
-  private providerState(states: QuotaFreshnessState[]): QuotaFreshnessState {
-    if (states.includes('fresh')) return 'fresh';
-    if (states.includes('stale')) return 'stale';
-    return 'missing';
   }
 }

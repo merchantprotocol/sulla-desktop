@@ -7,11 +7,13 @@ import type { ProviderDiagnosticCode } from './ProviderLimitSignal';
 
 /** Tracks provider-stream activity for the one agent container identified by pod id. */
 export class ProviderBridgeActivity {
+  private static readonly QUOTA_HEADER = /^x-codex-(?:primary|secondary)-(?:used-percent|window-minutes|reset-at|reset-after-seconds)$/;
   private readonly lastActivityByPod = new Map<string, number>();
   /** Chunks of a successful (<400) provider stream: real model output, including reasoning. */
   private readonly lastModelOutputByPod = new Map<string, number>();
   private readonly retryStatusListenersByPod = new Map<string, Set<(status: ProviderBridgeRetryStatus) => void>>();
   private readonly retryDiagnosticListenersByPod = new Map<string, Set<(evidence: ProviderBridgeDiagnosticEvidence) => void>>();
+  private readonly quotaHeaderListeners = new Set<(reading: ProviderBridgeQuotaHeaders) => void>();
 
   mark(podId: string | undefined, at = Date.now()): void {
     if (!podId) return;
@@ -78,6 +80,30 @@ export class ProviderBridgeActivity {
     for (const listener of this.retryDiagnosticListenersByPod.get(podId) ?? []) {
       try { listener(event) } catch { /* diagnostic reporting must not affect the provider stream */ }
     }
+  }
+
+  /**
+   * Publish the provider's own quota headers (e.g. Codex `x-codex-primary-used-percent`)
+   * from one upstream response. Only allowlisted numeric quota headers leave the bridge.
+   * Returns true when the response carried quota headers, whether or not anyone listens.
+   */
+  publishQuotaHeaders(providerId: string, headers: Pick<Headers, 'forEach'>): boolean {
+    const quota: Record<string, string> = {};
+    headers.forEach((value, name) => {
+      const key = name.toLowerCase();
+      if (ProviderBridgeActivity.QUOTA_HEADER.test(key) && /^\s*-?\d+(?:\.\d+)?\s*$/.test(value)) quota[key] = value.trim();
+    });
+    if (!Object.keys(quota).length) return false;
+    const event: ProviderBridgeQuotaHeaders = Object.freeze({ providerId, headers: Object.freeze(quota) });
+    for (const listener of this.quotaHeaderListeners) {
+      try { listener(event) } catch { /* quota capture must not affect the provider stream */ }
+    }
+    return true;
+  }
+
+  subscribeQuotaHeaders(listener: (reading: ProviderBridgeQuotaHeaders) => void): () => void {
+    this.quotaHeaderListeners.add(listener);
+    return () => { this.quotaHeaderListeners.delete(listener) };
   }
 
   subscribeRetryStatus(podId: string | undefined, listener: (status: ProviderBridgeRetryStatus) => void): () => void {
@@ -148,6 +174,12 @@ export interface ProviderBridgeRetryStatus {
   /** Strict allowlist field for diagnostic classification; free-form codes are omitted. */
   diagnosticCode?:     ProviderDiagnosticCode;
   resetAfterSeconds?:  number;
+}
+
+export interface ProviderBridgeQuotaHeaders {
+  providerId: string;
+  /** Allowlisted numeric quota headers only, lower-cased names. */
+  headers:    Readonly<Record<string, string>>;
 }
 
 export interface ProviderBridgeDiagnosticEvidenceInput {

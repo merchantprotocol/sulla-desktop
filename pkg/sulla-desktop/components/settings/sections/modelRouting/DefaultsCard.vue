@@ -55,9 +55,6 @@ const heartbeatLastSkipText = computed(() => {
     const state = provider?.status === 'disconnected' ? 'signed out' : 'unavailable';
     return `Last wake skipped: ${ providerName(props.state, providerId) } ${ state }.`;
   }
-  if (skip.reason.startsWith('picked_agent_unavailable:')) {
-    return `Last wake skipped: ${ skip.reason.slice('picked_agent_unavailable:'.length) } unavailable.`;
-  }
   if (skip.reason === 'heartbeat_default_unavailable') return 'Last wake skipped: Heartbeat defaults were unavailable.';
   return `Last wake skipped: ${ skip.reason }`;
 });
@@ -91,7 +88,6 @@ function missingAgent(key: ModelDefaultKey): string | null {
 }
 function shownAgent(key: ModelDefaultKey): DefaultAgentOption | undefined {
   const row = rowFor(key);
-  if (key === 'heartbeat' && missingAgent(key)) return undefined;
   return agentFor(agentIdOf(key)) ?? agentFor(row.defaultAgentId);
 }
 
@@ -189,9 +185,6 @@ function resolution(key: ModelDefaultKey): DefaultResolution {
   const value = current(key) as ModelDefaultChoice;
   const row = rowFor(key);
   const agent = shownAgent(key);
-  if (key === 'heartbeat' && missingAgent(key)) {
-    return { agent: agentIdOf(key), uses: 'Selected agent', text: 'unavailable; wakes are skipped', warn: false };
-  }
   const ownsModel = value.kind === 'agent' && agent?.hasModelChoice === true;
   const modelChoice = value.kind === 'model'
     ? value.choice
@@ -321,13 +314,11 @@ onBeforeUnmount(() => closeMenu());
           aria-live="polite"
         >
           <template v-if="missingAgent(row.key)">
-            <span :class="{ 'mr-wt': row.key !== 'heartbeat' }">
-              {{ missingAgent(row.key) }} is unavailable.
-              <template v-if="row.key !== 'heartbeat'">Using {{ shownAgent(row.key)?.name ?? row.defaultAgentId }}.</template>
-              <template v-else>Heartbeat wakes are skipped.</template>
+            <span class="mr-wt">
+              {{ missingAgent(row.key) }} is unavailable. Using {{ shownAgent(row.key)?.name ?? row.defaultAgentId }}.
             </span>
           </template>
-          <span v-if="currentKind(row.key) === 'model' || (row.key === 'heartbeat' && missingAgent(row.key))">{{ resolution(row.key).agent }} · </span>{{ resolution(row.key).uses }} ·
+          <span v-if="currentKind(row.key) === 'model'">{{ resolution(row.key).agent }} · </span>{{ resolution(row.key).uses }} ·
           <template v-if="resolution(row.key).model">
             <b>{{ resolution(row.key).model }}</b> ·
           </template>

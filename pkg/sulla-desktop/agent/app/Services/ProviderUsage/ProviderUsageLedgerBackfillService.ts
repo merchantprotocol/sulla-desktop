@@ -34,7 +34,7 @@ export interface LedgerBackfillOptions {
 
 /**
  * One-time, background, resumable import of usage history into `provider_usage_records`
- * (formerly done inside migration 0211, where a timeout blocked every later migration).
+ * (formerly done inside migration 0220, where a timeout blocked every later migration).
  *
  * Started after migrations. The first run fixes the retention horizon in
  * `provider_usage_backfill_state`; the legacy blobs import once (flagged), then whole-thread

@@ -64,7 +64,7 @@ export class DatabaseManager {
 
     await this.runMigrations();
 
-    // One-time usage ledger history import (moved out of migration 0211). Runs in the
+    // One-time usage ledger history import (moved out of migration 0220). Runs in the
     // background, resumes from its saved cursor, and never blocks or fails startup.
     try {
       const { providerUsageBackfillProvider } = await import('@pkg/agent/app/Providers/ProviderUsageBackfillServiceProvider');
