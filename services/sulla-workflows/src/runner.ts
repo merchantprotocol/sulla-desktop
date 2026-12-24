@@ -22,6 +22,7 @@ import { WorkflowAdmissionNotifier } from './WorkflowAdmissionNotifier.js';
 import { closeDb, pool } from './db.js';
 import { closeEvents, emitEvent } from './events.js';
 import { OnDemandRuntimeLauncher } from './runtime.js';
+import { deterministicResponse } from './responseNode.js';
 import { DesktopAgentLauncher, WorkflowToolCallFailure, WorkflowToolClient } from './toolClient.js';
 
 const executionId = process.env.SULLA_EXECUTION_ID ?? '';
@@ -168,6 +169,14 @@ async function executeStep(playbook: WorkflowPlaybookState, step: PlaybookStepRe
     await emitEvent(executionId, playbook.workflowId, 'node_started', { nodeLabel: node(playbook, pendingNodeId)?.data?.label ?? pendingNodeId }, pendingNodeId);
     // Pending decisions must survive a restart before their Agent completes.
     await persistState(step.updatedPlaybook);
+    const rendered = deterministicResponse(step.updatedPlaybook.pendingDecision);
+    if (rendered !== undefined) {
+      // No chat is attached to a standalone run: render the response without an Agent.
+      const resolved = resolveDecision(step.updatedPlaybook, rendered);
+      await emitEvent(executionId, playbook.workflowId, 'node_completed', { output: rendered }, pendingNodeId);
+      await checkpoint(resolved.updatedPlaybook, pendingNodeId, rendered);
+      return { playbook: resolved.updatedPlaybook };
+    }
     const result = await agents.run('sulla-desktop', step.prompt, `workflow-${ pendingNodeId }`, pendingNodeId, agentOccurrence(step.updatedPlaybook, pendingNodeId));
     const resolved = resolveDecision(step.updatedPlaybook, outputText(result.output));
     resolved.updatedPlaybook = consumeAgentOccurrence(resolved.updatedPlaybook, pendingNodeId);

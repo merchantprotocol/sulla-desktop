@@ -107,6 +107,7 @@ if (agentTestConfig.test) {
   agentTestConfig.test.include = [
     ...(agentTestConfig.test.include ?? []),
     'services/sulla-workflows/src/toolClient.spec.ts',
+    'services/sulla-workflows/src/responseNode.spec.ts',
     'pkg/sulla-desktop/components/studio/teams/TeamsListEditor.spec.ts',
     // Chat tabs never go black (epic #3974)
     'pkg/sulla-desktop/window/ChatViewOnScreenProbe.spec.ts',

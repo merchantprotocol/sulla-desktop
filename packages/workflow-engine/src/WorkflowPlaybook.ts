@@ -1504,7 +1504,10 @@ function handleResponseNode(
   upstreamOutputs: PlaybookNodeOutput[],
   triggerPayload: unknown,
 ): PlaybookStepResult {
-  const template = (config.responseTemplate as string) || '';
+  const rawTemplate = (config.responseTemplate as string) || '';
+  const template = rawTemplate.trim()
+    ? resolveTemplate(rawTemplate, triggerPayload, playbook.nodeOutputs, upstreamOutputs, getLoopContextForNode(playbook, nodeId))
+    : '';
 
   // Build upstream context for the orchestrator
   const upstreamContext = upstreamOutputs
@@ -1512,7 +1515,9 @@ function handleResponseNode(
     .join('\n\n');
 
   let prompt: string;
+  let renderedResponse: string;
   if (template.trim()) {
+    renderedResponse = template;
     // The template is an instruction to the orchestrator (e.g. "let the user know what the first step is")
     prompt = `[Workflow Response Node]\nYou need to respond to the user.\n\nInstruction: ${ template }\n\n${ upstreamContext ? `Upstream context:\n${ upstreamContext }\n\n` : '' }Respond directly to the user based on the instruction above.`;
   } else {
@@ -1520,6 +1525,7 @@ function handleResponseNode(
     const passthrough = upstreamOutputs.length > 0
       ? upstreamOutputs.map(o => typeof o.result === 'string' ? o.result : JSON.stringify(o.result)).join('\n\n')
       : String(triggerPayload || '');
+    renderedResponse = passthrough;
     prompt = `[Workflow Response Node]\nRespond to the user with the following:\n\n${ passthrough }`;
   }
 
@@ -1530,8 +1536,10 @@ function handleResponseNode(
       ...playbook,
       pendingDecision: {
         nodeId,
-        subtype: 'response' as any,
+        subtype:          'response' as any,
         prompt,
+        renderedResponse,
+        respondWithAgent: config.respondWithAgent === true,
       },
     },
   };
