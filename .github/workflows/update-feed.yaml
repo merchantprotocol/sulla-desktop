@@ -59,10 +59,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: update-feed
-  cancel-in-progress: false
-
 jobs:
   # Decide what to promote. Release and dispatch events name the tag directly;
   # a finished Package run promotes only a scheduled nightly from main that
@@ -131,6 +127,12 @@ jobs:
       && !startsWith(needs.resolve.outputs.tag, 'sulla-runtime')
       && !(github.event_name == 'release' && github.event.release.prerelease) }}
     runs-on: ubuntu-24.04
+    # Serialize channel writes on the job, not the workflow: every finished
+    # Package run starts this workflow, and a workflow-level group would let a
+    # no-op run (artifacts-only build) cancel a pending real promotion.
+    concurrency:
+      group: update-feed
+      cancel-in-progress: false
     # A rehash downloads two ~2.9 GB zips.
     timeout-minutes: 60
     env:
