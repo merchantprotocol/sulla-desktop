@@ -4,13 +4,14 @@
 
 import { Service } from '@sulla/foundation';
 import type { ProviderUsageStore } from '../../Repositories/ProviderUsageRepository';
-import type { CliUsageRecord, UsageLimitSnapshot, UsageProviderDefinition, UsageSummary } from './ProviderUsageTypes';
+import type { ProviderUsageRecordRepository } from '../../Repositories/ProviderUsageRecordRepository';
+import type { LiveUsageRecord, UsageLimitSnapshot, UsageProviderDefinition, UsageSummary } from './ProviderUsageTypes';
+import { ProviderUsageRowFactory } from './ProviderUsageRowFactory';
+import { UsageTurnKey } from './UsageTurnKey';
 import { UsageRecordCodec } from './UsageRecordCodec';
 import { UsageSummaryBuilder } from './UsageSummaryBuilder';
 import { UsageWriteQueue } from './UsageWriteQueue';
 
-const RETENTION_MS = 31 * 24 * 60 * 60 * 1000;
-const MAX_RECORDS = 10_000;
 const LIMIT_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 
 type ProviderLimitProbe = { capture(): Promise<UsageLimitSnapshot | null> };
@@ -23,6 +24,9 @@ export class ProviderUsageService extends Service {
 
   constructor(
     private readonly repository: ProviderUsageStore,
+    private readonly ledger: Pick<ProviderUsageRecordRepository, 'insert'>,
+    private readonly rows: ProviderUsageRowFactory,
+    private readonly turnKeys: UsageTurnKey,
     private readonly queue: UsageWriteQueue,
     private readonly summaryBuilder: UsageSummaryBuilder,
     private readonly codec: UsageRecordCodec,
@@ -33,18 +37,17 @@ export class ProviderUsageService extends Service {
     super();
   }
 
-  async record(providerId: string, record: Omit<CliUsageRecord, 'ts'> & { ts?: string }): Promise<void> {
-    const provider = this.providers[providerId];
-    const key = provider?.usageSource.kind === 'settings' ? provider.usageSource.key : `${providerId}Usage`;
-    await this.queue.enqueue(key, async () => {
-      const records = this.codec.records(await this.repository.setting(key, '[]'));
-      const entry = this.codec.sanitize({ ...record, ts: record.ts ?? this.now().toISOString() });
-      const cutoff = this.now().getTime() - RETENTION_MS;
-      const retained = [...records, entry]
-        .filter((item) => Number.isFinite(Date.parse(item.ts)) && Date.parse(item.ts) >= cutoff)
-        .slice(-MAX_RECORDS);
-      await this.repository.saveSetting(key, JSON.stringify(retained));
-    });
+  /**
+   * Appends one usage record to the `provider_usage_records` ledger (the only store;
+   * the old settings-blob ledger is retired). Codex records are per-turn deltas from
+   * CodexUsageAccounting.consume(), stored as-is. A repeated turn (same turn key) is
+   * ignored. Returns whether a new row was written.
+   */
+  async record(providerId: string, record: LiveUsageRecord): Promise<boolean> {
+    return this.ledger.insert(this.rows.create(providerId, record, {
+      source: 'live',
+      dedupeKey: record.turn_key ?? this.turnKey(providerId, record),
+    }));
   }
 
   async recordLimit(providerId: string, snapshot: UsageLimitSnapshot): Promise<void> {
@@ -113,6 +116,15 @@ export class ProviderUsageService extends Service {
 
   summary(hours = 24, profileId = 'default', providerFilter?: string): Promise<UsageSummary> {
     return this.summaryBuilder.build(hours, profileId, providerFilter);
+  }
+
+  private turnKey(providerId: string, record: LiveUsageRecord): string | null {
+    if (providerId === 'codex' && typeof record.cumulative_input_tokens === 'number'
+      && typeof record.cumulative_output_tokens === 'number') {
+      return this.turnKeys.codex(record.cli_session_id, record.cumulative_input_tokens, record.cumulative_output_tokens);
+    }
+    if (providerId === 'claude-code') return this.turnKeys.claude(record.cli_session_id, record.result_uuid);
+    return null;
   }
 
   private newestCaptureAt(windows: UsageLimitSnapshot['windows'], fallback: string): string {

@@ -36,7 +36,7 @@ export function recordCliUsage(
   providerId: string,
   record: LiveUsageRecord,
 ): Promise<void> {
-  return providerUsageProvider.usage.record(providerId, record);
+  return providerUsageProvider.usage.record(providerId, record).then(() => undefined);
 }
 export function recordAgentThreadTokenUsage(sample: AgentTokenUsageSample): Promise<void> {
   return providerUsageProvider.agentThreadUsage.record(sample);
