@@ -48,7 +48,8 @@ describe('Option A transcript policy', () => {
     for (const level of ['info', 'fatal'] as const) {
       expect(reporting.standardEntries(messages, level).map(entry => entry.id)).toEqual(level === 'info' ? ['citation', 'reply'] : ['reply']);
     }
-    expect(reporting.standardEntries(messages, 'debug')).toEqual(reporting.standardEntries(messages, 'info'));
+    // Detailed (debug) shows a sub-agent's whole returned card (#3160); launch and native progress stay out.
+    expect(reporting.standardEntries(messages, 'debug').map(entry => entry.id)).toEqual(['citation', 'reply', 'result']);
   });
 
   it('keeps decision-linked results reachable at every level', () => {
@@ -58,7 +59,9 @@ describe('Option A transcript policy', () => {
       const lateLinked = result('blocked', { taskIndex: 1 });
       const unrelated = result('error', { taskIndex: 2 });
       const [entry] = reporting.standardEntries([card(linked, lateLinked, unrelated)], level, item => item === lateLinked);
-      expect(entry).toMatchObject({ id: asMessageId('result'), message: { result: { items: [linked, lateLinked] } } });
+      // Brief/Standard trim to what needs the human; Detailed (debug) keeps the whole card (#3160).
+      const items = level === 'debug' ? [linked, lateLinked, unrelated] : [linked, lateLinked];
+      expect(entry).toMatchObject({ id: asMessageId('result'), level: 'fatal', message: { result: { items } } });
     }
   });
 

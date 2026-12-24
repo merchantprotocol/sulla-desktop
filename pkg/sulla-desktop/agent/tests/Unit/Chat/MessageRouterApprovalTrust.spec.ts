@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, provide, ref } from 'vue';
-import { mount } from '@vue/test-utils';
+import { flushPromises, mount } from '@vue/test-utils';
 import { ApprovalTranscriptProjector } from '../../../../pages/chat/services/ApprovalTranscriptProjector';
 
 const harness = vi.hoisted(() => ({
@@ -79,7 +79,7 @@ describe('MessageRouter Files approval trust', () => {
     host.unmount();
   });
 
-  it('renders a Files card from the loaded approval record instead of transcript copy', () => {
+  it('renders a Files card from the loaded approval record instead of transcript copy', async() => {
     // risk: consent integrity — every actionable card label and command must come from its persisted approval record.
     const record = {
       id: 'decision-1', conversationId: 'root-thread', kind: 'approval', status: 'pending',
@@ -99,12 +99,13 @@ describe('MessageRouter Files approval trust', () => {
       reportingLevel: 'info',
     } });
 
-    expect(wrapper.text()).toContain('Requested by codex-luna-worker · Publish the agent');
-    expect(wrapper.text()).toContain('TRUSTED TITLE');
-    expect(wrapper.text()).toContain('TRUSTED REASON');
-    expect(wrapper.text()).toContain('TRUSTED COMMAND');
+    // Since #3176 a Files publish approval renders its dedicated (async) card, fed only by the persisted record.
+    await vi.waitFor(async() => {
+      await flushPromises();
+      expect(wrapper.find('[data-publish-decision-id="decision-1"]').exists()).toBe(true);
+    });
+    expect(wrapper.text()).toContain('codex-luna-worker asks to publish');
     expect(wrapper.text()).not.toContain('UNTRUSTED');
-    expect(wrapper.find('button.approve').attributes('disabled')).toBeUndefined();
     wrapper.unmount();
   });
 
@@ -217,8 +218,8 @@ describe('MessageRouter Files approval trust', () => {
     wrapper.unmount();
   });
 
-  it('does not render Done or Reply actions for a task currently held by an agent', () => {
-    // risk: permissions — a task:true ask cannot be completed by the human while any-authority routing is at an agent holder.
+  it('shows the agent holder on a task yet still lets the human complete it (#3602)', () => {
+    // risk: permissions — #3602: an any-authority agent holder is a routing hint; it never locks the human out of an open task.
     const record = {
       id: 'agent-held-task', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
       channel: 'codex-sol-worker', kind: 'question', status: 'pending', attention: 'active', title: 'Finish setup',
@@ -241,16 +242,16 @@ describe('MessageRouter Files approval trust', () => {
     });
     const wrapper = mount(root);
 
-    expect(message).toMatchObject({ kind: 'tool_question', status: 'timed_out', questionId: record.id });
-    expect(wrapper.text()).toContain('Waiting on agent');
-    expect(wrapper.find('.tk-f').exists()).toBe(false);
-    expect(wrapper.find('.tk-pri').exists()).toBe(false);
+    expect(message).toMatchObject({ kind: 'tool_question', status: 'pending', questionId: record.id });
+    expect(wrapper.text()).toContain('With Worker until');
+    expect(wrapper.text()).toContain('Waiting on you');
+    expect(wrapper.find('.tk-pri').exists()).toBe(true);
     expect(harness.store.resolve).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 
-  it('does not render approval actions while an any-authority approval is held by an agent', () => {
-    // risk: permissions — an approval in agent custody must not acquire human Approve or Deny controls from root projection.
+  it('shows the agent holder on an any-authority approval yet keeps the human Approve and Deny (#3602)', () => {
+    // risk: permissions — #3602: the human may decide an open approval at any point in its route; nothing resolves it without a click.
     const record = {
       id: 'agent-held-approval', conversationId: 'child-thread', relatedConversationIds: ['child-thread', 'root-thread'],
       channel: 'codex-sol-worker', kind: 'approval', status: 'pending', title: 'Approve the tool?', toolName: 'write',
@@ -272,10 +273,10 @@ describe('MessageRouter Files approval trust', () => {
     });
     const wrapper = mount(root);
 
-    expect(message).toMatchObject({ kind: 'tool_approval', decision: 'timed_out', approvalId: record.id });
-    expect(wrapper.text()).toContain('Waiting on agent');
-    expect(wrapper.find('button.approve').exists()).toBe(false);
-    expect(wrapper.find('button.deny').exists()).toBe(false);
+    expect(message).toMatchObject({ kind: 'tool_approval', decision: 'pending', approvalId: record.id });
+    expect(wrapper.text()).toContain('With Worker until');
+    expect(wrapper.find('button.approve').exists()).toBe(true);
+    expect(wrapper.find('button.deny').exists()).toBe(true);
     expect(harness.store.resolve).not.toHaveBeenCalled();
     wrapper.unmount();
   });
