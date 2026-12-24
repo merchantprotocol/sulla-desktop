@@ -28,4 +28,14 @@ export class AgentJobTaskStatusPolicy {
     if (taskStatus === 'running' || taskStatus === 'parked') return jobStatus === 'running' || jobStatus === 'parked';
     return taskStatus === 'completed' && (jobStatus === 'running' || jobStatus === 'parked' || jobStatus === 'completed');
   }
+
+  /**
+   * True when the thread's delegated task has already completed normally and the
+   * chat is eligible for human reuse — never for live, failed, or stopped tasks.
+   */
+  isCompletedDelegatedOwner(jobStatus: string, taskStatus: string): boolean {
+    if (jobStatus === 'stopped' || jobStatus === 'failed') return false;
+    if (taskStatus === 'completed') return jobStatus === 'completed' || jobStatus === 'running' || jobStatus === 'parked';
+    return jobStatus === 'completed' && !['stopped', 'error', 'lost'].includes(taskStatus);
+  }
 }

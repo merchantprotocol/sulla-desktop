@@ -65,4 +65,15 @@ describe('JobLineageRootChatThreadFinder', () => {
     const finder = new JobLineageRootChatThreadFinder(async() => ({ job: { parentThreadId: 'a' } }));
     expect(await finder.findRootChatThreadId('a')).toBeUndefined();
   });
+
+  it('stops at the reused chat thread when a child job is detached from its old completed owner', async() => {
+    // risk: a hidden child of a reused completed chat opens visible tabs in the stale historical root instead of the active reused tab.
+    const owners: Record<string, { job: { parentThreadId?: string; parentJobDetached?: boolean } }> = {
+      'detached-grandchild': { job: { parentThreadId: 'detached-child' } },
+      'detached-child': { job: { parentThreadId: 'reused-tab', parentJobDetached: true } },
+      'reused-tab': { job: { parentThreadId: 'old-root' } },
+    };
+    const finder = new JobLineageRootChatThreadFinder(async(threadId) => owners[threadId]);
+    expect(await finder.findRootChatThreadId('detached-grandchild')).toBe('reused-tab');
+  });
 });

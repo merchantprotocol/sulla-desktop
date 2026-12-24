@@ -13,6 +13,7 @@ import { AgentJobTerminalErrorFormatter } from '../../../app/Services/AgentJobTe
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 import { TestDatabase } from '../../Support/TestDatabase';
 import { up as normalizeTasks } from '../../../database/migrations/0155_normalize_agent_job_tasks';
+import { up as detachedParent } from '../../../database/migrations/0224_agent_job_detached_parent';
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
@@ -345,6 +346,8 @@ dbDescribe('AgentJobRepository', () => {
     await database.query(`DELETE FROM agent_job_tasks WHERE job_id = $1`, [ancestor.jobId]);
     await database.query(normalizeTasks);
     await database.query(normalizeTasks);
+    // 0155 reinstalls the pre-detached trigger function on the shared DB; restore the later migration's version.
+    await database.query(detachedParent);
     expect(await database.query(`SELECT thread_id FROM agent_job_tasks WHERE job_id = $1`, [ancestor.jobId]))
       .toEqual([{ thread_id: 'projection-root-thread' }]);
 
@@ -673,5 +676,27 @@ dbDescribe('AgentJobRepository', () => {
     await repository.insertJob(mid); await repository.insertJob(leaf);
     const rows = await repository.lineageForParentThread(root);
     expect(rows.map(item => item.jobId)).toEqual(['lineage-bound-mid', 'lineage-bound-leaf']);
+  });
+
+  it('keeps detached children unlinked from completed owners across trigger sync, lineage, and cascade queries', async() => {
+    // risk: postgres trigger re-links new children of a reused completed delegated chat back to the finished job.
+    const oldOwner = { ...job('detached-old-owner'), parentThreadId: 'detached-old-root' };
+    oldOwner.tasks[0] = { ...oldOwner.tasks[0], threadId: 'detached-reused-tab', status: 'completed' };
+    await repository.insertJob(oldOwner);
+    await repository.complete({ ...oldOwner, status: 'completed', finishedAt: Date.now() });
+
+    const detachedChild = { ...job('detached-child'), parentThreadId: 'detached-reused-tab', parentJobDetached: true };
+    detachedChild.tasks[0] = { ...detachedChild.tasks[0], threadId: 'detached-child-tab' };
+    const grandchild = { ...job('detached-grandchild'), parentThreadId: 'detached-child-tab' };
+    await repository.insertJob(detachedChild);
+    await repository.insertJob(grandchild);
+
+    const savedChild = await repository.job('detached-child');
+    const savedGrandchild = await repository.job('detached-grandchild');
+    expect(savedChild).toMatchObject({ parentJobDetached: true, parentJobId: null, parentTaskIndex: null });
+    expect(savedGrandchild).toMatchObject({ parentJobId: 'detached-child', parentTaskIndex: 0 });
+    expect((await repository.lineageForParentThread('detached-reused-tab')).map(item => item.jobId)).toEqual(['detached-child', 'detached-grandchild']);
+    expect((await repository.lineageForParentThread('detached-old-root')).map(item => item.jobId)).toEqual(['detached-old-owner']);
+    expect((await repository.cascadeJobs('detached-old-owner')).map(item => item.jobId)).toEqual(['detached-old-owner']);
   });
 });

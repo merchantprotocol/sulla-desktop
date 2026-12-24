@@ -31,12 +31,13 @@ export class AgentLineageIndex {
   lineage(job: AgentJob): AgentLineage {
     const cached = this.lineageByJobId.get(job.jobId);
     if (cached) return cached;
-    const immediate = job.parentThreadId ? this.taskByThreadId.get(job.parentThreadId) : undefined;
+    const immediate = !job.parentJobDetached && job.parentThreadId ? this.taskByThreadId.get(job.parentThreadId) : undefined;
     const visited = new Set<string>([job.jobId]);
     let cursor = job;
     let rootThreadId = job.parentThreadId ?? null;
     while (cursor.parentThreadId) {
       rootThreadId = cursor.parentThreadId;
+      if (cursor.parentJobDetached) break;
       const owner = this.taskByThreadId.get(cursor.parentThreadId);
       if (!owner || visited.has(owner.job.jobId)) break;
       visited.add(owner.job.jobId);
@@ -59,6 +60,7 @@ export class AgentLineageIndex {
       changed = false;
       for (const job of this.jobs) {
         if (includedJobs.has(job.jobId) || !job.parentThreadId || !includedThreads.has(job.parentThreadId)) continue;
+        if (job.parentJobDetached && job.parentThreadId !== parentThreadId) continue;
         includedJobs.add(job.jobId);
         for (const task of job.tasks) if (task?.threadId) includedThreads.add(task.threadId);
         changed = true;
