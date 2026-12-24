@@ -233,14 +233,15 @@ describe('the alarm card does not touch other open questions', () => {
   it('raises its own card and leaves the other open question pending', async() => {
     const open = { id: 'plain-q', status: 'pending', conversationId: 'human-chat', questions: [{ question: 'Which logo?' }] };
     const store: any[] = [open];
-    // Models DecisionService.requestQuestion: an existing open question is reused unless reuseOpenQuestion === false;
-    // a saved alarm card never retires a question that is not an alarm card.
+    // Models DecisionService.requestQuestion: an open question in the chat is reused unless reuseOpenQuestion === false,
+    // and a newly saved question retires the other pending ones unless retireSuperseded === false.
     const port = (decisions: any[]) => ({
-      requestQuestion: async(input: any, _signal?: unknown, opts?: { reuseOpenQuestion?: boolean }) => {
+      requestQuestion: async(input: any, _signal?: unknown, opts?: { reuseOpenQuestion?: boolean; retireSuperseded?: boolean }) => {
         decisions.push(input);
         const existing = opts?.reuseOpenQuestion === false ? undefined : store.find(q => q.status === 'pending' && q.conversationId === input.conversationId);
         if (existing) return { record: existing };
         const record = { id: `alarm-${ store.length }`, status: 'pending', conversationId: input.conversationId, payload: input.payload, questions: input.questions };
+        if (opts?.retireSuperseded !== false) store.filter(q => q.status === 'pending' && q.conversationId === input.conversationId).forEach(q => { q.status = 'retired' });
         store.push(record);
         return { record };
       },

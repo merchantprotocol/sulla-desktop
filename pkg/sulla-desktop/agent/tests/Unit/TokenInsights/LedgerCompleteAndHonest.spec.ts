@@ -7,6 +7,7 @@ import { ProviderUsageRecordRepository } from '../../../app/Repositories/Provide
 import type { ProviderUsageBackfillSourceRepository, TranscriptUsageEvent } from '../../../app/Repositories/ProviderUsageBackfillSourceRepository';
 import { CodexCumulativeDelta } from '../../../app/Services/ProviderUsage/CodexCumulativeDelta';
 import { PricingCatalog } from '../../../app/Services/ProviderUsage/PricingCatalog';
+import { ProviderUsageLedgerBackfillService } from '../../../app/Services/ProviderUsage/ProviderUsageLedgerBackfillService';
 import { ProviderUsageLedgerBackfill } from '../../../app/Services/ProviderUsage/ProviderUsageLedgerBackfill';
 import { ProviderUsageRowFactory } from '../../../app/Services/ProviderUsage/ProviderUsageRowFactory';
 import type { ProviderUsageRow } from '../../../app/Services/ProviderUsage/ProviderUsageTypes';
@@ -112,10 +113,10 @@ describe('provider usage ledger', () => {
     } as unknown as ProviderUsageBackfillSourceRepository;
     const backfill = new ProviderUsageLedgerBackfill(source, repo, rows, codec, turnKeys, new CodexCumulativeDelta(), [],
       [{ providerId: 'codex', eventType: 'turn.completed' }], () => NOW);
-    await backfill.run();
+    await backfill.importThreadBatch(['t1'], new Date('2026-12-01T00:00:00Z'));
     const [total] = await repo.aggregateByProvider(new Date('2026-12-22T00:00:00Z'), NOW);
-    // delta 1: in 1000 (cached 800), out 100; delta 2: in 500 (cached 400), out 60; reset: in 300 (cached 100), out 40
-    expect(total).toMatchObject({ uncachedInputTokens: 200 + 100 + 200, cacheReadTokens: 800 + 400 + 100, outputTokens: 200 });
+    // First retained sample only seeds the baseline. delta 2: in 500 (cached 400), out 60; replay: 0; reset: in 300 (cached 100), out 40
+    expect(total).toMatchObject({ uncachedInputTokens: 100 + 200, cacheReadTokens: 400 + 100, outputTokens: 100 });
     // The live path builds the same key for turn 2 (cumulative 1500/160) and is rejected as a duplicate.
     const live = rows.create('codex', { ts: '2026-12-22T11:00:00Z', input_tokens: 500, cached_input_tokens: 400, output_tokens: 60,
       turn_key: turnKeys.codex('sess1', 1500, 160)! } as never, { source: 'live' });
@@ -138,10 +139,38 @@ describe('provider usage ledger', () => {
       usageEvents: async() => events, legacyBlob: async() => null,
     } as unknown as ProviderUsageBackfillSourceRepository;
     await new ProviderUsageLedgerBackfill(source, repo, rows, codec, turnKeys, new CodexCumulativeDelta(), [],
-      [{ providerId: 'codex', eventType: 'turn.completed' }], () => NOW).run();
+      [{ providerId: 'codex', eventType: 'turn.completed' }], () => NOW).importThreadBatch(['t1'], new Date('2026-12-01T00:00:00Z'));
     const totals = await repo.aggregateByProvider(new Date('2026-12-22T00:00:00Z'), NOW);
     const sum = totals.reduce((n, t) => n + t.uncachedInputTokens + t.cacheReadTokens + t.outputTokens, 0);
     expect(sum).toBe(0);
+  });
+
+  // Story: Jonathon's Codex history imports completely even if the app quits mid-import (no gaps, no double counting)
+  // Asked: 2026-12-24 · Source: Coding Manager brief for token-insights review fixes (0211 DDL-only, background backfill)
+  // Catches: a resumed import restarting from scratch, skipping a thread batch, or re-importing the legacy blobs
+  it('resumes the background import from its saved cursor and finishes once', async() => {
+    const saved = { horizon: new Date('2026-12-01T00:00:00Z'), legacyDone: false, threadCursor: null as string | null, threadBatches: 0, rowsInserted: 0, completed: false };
+    const state = {
+      ensure: async() => ({ ...saved }),
+      markLegacyDone: async() => { saved.legacyDone = true },
+      advance: async(cursor: string, n: number) => { saved.threadCursor = cursor; saved.threadBatches += 1; saved.rowsInserted += n },
+      markCompleted: async() => { saved.completed = true },
+    };
+    const threads = ['t1', 't2', 't3'];
+    const imported: string[] = [];
+    let legacyRuns = 0;
+    const backfill = {
+      importLegacy: async() => { legacyRuns += 1; return { inserted: 0 } },
+      nextThreadBatch: async(_h: Date, after: string | null, limit: number) => threads.filter(t => after === null || t > after).slice(0, limit),
+      importThreadBatch: async(ids: string[]) => { imported.push(...ids); return { inserted: ids.length } },
+    };
+    const make = (maxBatches: number) => new ProviderUsageLedgerBackfillService(backfill as never, state as never, { warn() {} },
+      { pause: async() => {}, schedule: () => () => {} }, () => NOW, { threadBatchSize: 1, pauseMs: 0, maxBatches });
+    expect(await make(2).run()).toMatchObject({ batches: 2, completed: false });
+    expect(await make(10).run()).toMatchObject({ batches: 1, completed: true });
+    expect(imported).toEqual(['t1', 't2', 't3']);
+    expect(legacyRuns).toBe(1);
+    expect(saved.completed).toBe(true);
   });
 });
 
