@@ -71,6 +71,8 @@ vi.mock('@pkg/main/threat-proxy', () => ({ egressEnforced: async() => false, app
 vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<object>(), resolveMemorySeedDir: () => '/fixture/seed' }));
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
   getGuestRuntimeIdentity: edges.getGuestRuntimeIdentity, createGuestRuntimeDirectory: edges.createGuestRuntimeDirectory,
+  // The workspace policy's stable git-cache directory (#3893) is a guest edge like createGuestRuntimeDirectory.
+  ensureGuestRuntimeDirectory: async(parent: string, name: string) => `${ parent }/${ name }`,
   seedContentAddressedDirectoryIntoGuest: edges.seedContentAddressedDirectoryIntoGuest, seedDirectoryIntoGuest: edges.seedDirectoryIntoGuest,
   chownGuestPaths: edges.chownGuestPaths, removeGuestPathAtomic: async() => {}, runGuest: async() => '', inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
