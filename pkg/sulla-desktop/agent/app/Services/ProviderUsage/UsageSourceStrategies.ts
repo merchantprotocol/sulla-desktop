@@ -2,7 +2,6 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { ProviderUsageStore } from '../../Repositories/ProviderUsageRepository';
 import type {
   MeterableUsageRow,
   NormalizedUsageRecord,
@@ -18,22 +17,6 @@ export interface UsageSourceContext {
 export interface UsageSourceNormalizer {
   supports(source: UsageSource): boolean;
   normalize(provider: UsageProviderDefinition, context: UsageSourceContext): Promise<NormalizedUsageRecord[]>;
-}
-export class SettingsUsageNormalizer implements UsageSourceNormalizer {
-  constructor(
-    private readonly repository: ProviderUsageStore,
-    private readonly codec: UsageRecordCodec,
-  ) {}
-  supports(source: UsageSource): boolean {
-    return source.kind === 'settings';
-  }
-  async normalize(provider: UsageProviderDefinition, context: UsageSourceContext): Promise<NormalizedUsageRecord[]> {
-    const source = provider.usageSource as Extract<UsageSource, { kind: 'settings' }>;
-    const records = this.codec.records(await this.repository.setting(source.key, '[]'));
-    return records
-      .filter((record) => Date.parse(record.ts) >= context.since.getTime())
-      .map((record) => ({ ...record, providerId: provider.id, providerLabel: provider.label }));
-  }
 }
 export class MeterableUsageNormalizer implements UsageSourceNormalizer {
   private static readonly providerAliases: Readonly<Record<string, string>> = Object.freeze({

@@ -15,6 +15,19 @@ function required(name: string, value: string | undefined): string {
   return result;
 }
 
+const DEFAULT_RUNNER_HANDSHAKE_TIMEOUT_MS = 45_000;
+const MIN_RUNNER_HANDSHAKE_TIMEOUT_MS = 5_000;
+const MAX_RUNNER_HANDSHAKE_TIMEOUT_MS = 300_000;
+
+function runnerHandshakeTimeoutMs(value: string | undefined): number {
+  const normalized = value?.trim();
+  if (!normalized || !/^-?\d+$/.test(normalized)) return DEFAULT_RUNNER_HANDSHAKE_TIMEOUT_MS;
+
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed)) return DEFAULT_RUNNER_HANDSHAKE_TIMEOUT_MS;
+  return Math.min(MAX_RUNNER_HANDSHAKE_TIMEOUT_MS, Math.max(MIN_RUNNER_HANDSHAKE_TIMEOUT_MS, parsed));
+}
+
 const role = (process.env.SULLA_WORKFLOW_ROLE ?? 'manager') as WorkflowRole;
 if (role !== 'manager' && role !== 'runner') throw new Error('SULLA_WORKFLOW_ROLE must be manager or runner');
 
@@ -34,6 +47,7 @@ export const config = {
   capabilitySigningKey: process.env.SULLA_CAPABILITY_SIGNING_KEY || (installationSecret ? deriveCapabilitySigningKey(installationSecret) : ''),
   workflowImage:        process.env.SULLA_WORKFLOW_IMAGE ?? 'sulla-workflows:local',
   dockerNetwork:        process.env.SULLA_DOCKER_NETWORK ?? 'sulla_default',
+  runnerHandshakeTimeoutMs: runnerHandshakeTimeoutMs(process.env.SULLA_WORKFLOW_RUNNER_HANDSHAKE_TIMEOUT_MS),
   // Desktop sets this only after it prepared the shared /mnt/sulla parent anchor.
   filesGuestMount:      process.env.SULLA_FILES_GUEST_MOUNT === '1',
   localToken,

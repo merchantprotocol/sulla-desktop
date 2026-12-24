@@ -3,7 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
+import { WakeAdmissionCancelledError, type WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
+import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
 import type { BaseThreadState } from '../nodes/Graph';
+import { MemoryAdmissionNoticePublisher } from './MemoryAdmissionNoticePublisher';
+import { MemoryWaitNoticeSession } from './MemoryWaitNoticeSession';
 
 export type AgentContainerLaunchKind = 'chat' | 'delegated' | 'standalone';
 
@@ -12,21 +16,25 @@ export class AgentContainerStartAdmission {
   /** A physical `docker start` that hangs this long is aborted rather than held. */
   static readonly PHYSICAL_START_TIMEOUT_MS = 60_000;
 
-  constructor(private readonly admission: ReturnType<typeof getWakeAdmission>) {}
+  constructor(
+    private readonly admission: ReturnType<typeof getWakeAdmission>,
+    private readonly memoryWaitNotice: MemoryAdmissionNoticePublisher = new MemoryAdmissionNoticePublisher(),
+  ) {}
 
   /**
    * Wait until the Mac is awake, without reserving a launch slot. A human launch
-   * counts as proof of full wake, so a dark-wake hold never parks it.
+   * never waits: a person sending a chat is proof the Mac is awake, so it offers
+   * that evidence (releasing a long-stuck dark-wake hold for background work) and
+   * returns at once. A background launch awaits the gate's awake event; nothing
+   * here polls or sets a timer.
    */
   async waitUntilAwake(signal: AbortSignal | undefined, launch: { kind: AgentContainerLaunchKind; state: BaseThreadState }): Promise<void> {
-    const humanLaunch = this.priority(launch.kind, launch.state) === 'human';
-    for (;;) {
-      if (signal?.aborted) throw this.abortError();
-      // Re-offered every check: the admission releases only a long-stuck dark-wake hold.
-      if (humanLaunch) this.admission.onHumanWakeEvidence();
-      if (this.admission.readiness().ready) return;
-      await this.waitBeforeReadinessCheck(signal);
+    if (signal?.aborted) throw this.abortError(launch.kind, 'aborted-before-wake-check', signal.reason);
+    if (this.priority(launch.kind, launch.state) === 'human') {
+      this.admission.onHumanWakeEvidence();
+      return;
     }
+    await this.admission.waitUntilAwake('container', signal);
   }
 
   admit<T>(
@@ -35,14 +43,36 @@ export class AgentContainerStartAdmission {
     signal: AbortSignal | undefined,
     start: (startSignal: AbortSignal) => T | Promise<T>,
   ): Promise<T> {
-    return this.admission.admitStart({
+    const memoryWaitSession = new MemoryWaitNoticeSession(this.memoryWaitNotice, state);
+    const key = this.queueKey(state);
+    const request: WakeAdmissionRequest = {
       kind: 'container',
       priority: this.priority(kind, state),
       ...(signal ? { signal } : {}),
-    }, admissionSignal => start(AbortSignal.any([
-      admissionSignal,
-      AbortSignal.timeout(AgentContainerStartAdmission.PHYSICAL_START_TIMEOUT_MS),
-    ])));
+      ...(key ? { key } : {}),
+      onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
+        memoryWaitSession.setWaiting(waiting, reason);
+      },
+    };
+    return this.admission.admitStart(request, admissionSignal => this.startWithTimeout(admissionSignal, start))
+      .finally(() => memoryWaitSession.clear());
+  }
+
+  /**
+   * A hung `docker start` is a retryable failure, not a cancellation: its timeout
+   * abort is rethrown as a plain error (no AbortError cause) so the caller retries it
+   * instead of quietly ending the run as cancelled.
+   */
+  private async startWithTimeout<T>(admissionSignal: AbortSignal, start: (startSignal: AbortSignal) => T | Promise<T>): Promise<T> {
+    const timeout = AbortSignal.timeout(AgentContainerStartAdmission.PHYSICAL_START_TIMEOUT_MS);
+    try {
+      return await start(AbortSignal.any([admissionSignal, timeout]));
+    } catch (error) {
+      if (timeout.aborted && !admissionSignal.aborted) {
+        throw new Error(`Agent container start timed out after ${ AgentContainerStartAdmission.PHYSICAL_START_TIMEOUT_MS / 1_000 }s.`);
+      }
+      throw error;
+    }
   }
 
   private priority(kind: AgentContainerLaunchKind, state: BaseThreadState): 'automatic' | 'human' {
@@ -120,25 +150,18 @@ export class AgentContainerStartAdmission {
       : undefined;
   }
 
-  private waitBeforeReadinessCheck(signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) return Promise.reject(this.abortError());
-    return new Promise((resolve, reject) => {
-      const finish = (error?: Error) => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        if (error) reject(error);
-        else resolve();
-      };
-      const onAbort = () => finish(this.abortError());
-      const timer = setTimeout(() => finish(), 1_000);
-      signal?.addEventListener('abort', onAbort, { once: true });
-      if (signal?.aborted) onAbort();
-    });
+  /** One queue entry per thread: a repeated start for the same thread joins the queued one. */
+  private queueKey(state: BaseThreadState): string | undefined {
+    const threadId = state.metadata?.threadId;
+    return typeof threadId === 'string' && threadId.length > 0 ? `thread:${ threadId }` : undefined;
   }
 
-  private abortError(): Error {
-    const error = new Error('Agent container startup was aborted while waiting for the Mac to wake.');
-    error.name = 'AbortError';
-    return error;
+  private abortError(kind: AgentContainerLaunchKind, where: string, signalReason?: unknown): WakeAdmissionCancelledError {
+    console.warn('[AgentContainerStartAdmission] Container start cancelled.', {
+      kind,
+      where,
+      signalReason: signalReason instanceof Error ? `${ signalReason.name }: ${ signalReason.message }` : signalReason === undefined ? undefined : String(signalReason),
+    });
+    return new WakeAdmissionCancelledError('aborted', signalReason);
   }
 }

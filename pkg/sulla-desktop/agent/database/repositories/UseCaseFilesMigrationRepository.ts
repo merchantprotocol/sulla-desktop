@@ -20,6 +20,11 @@ export interface UseCaseFilesExportRecord {
   completed_at: string | null;
 }
 
+export interface UseCaseFilesLinkedPackage {
+  type: 'agents'|'skills'|'workflows'|'functions'|'recipes';
+  slug: string;
+}
+
 export interface UseCaseFilesMigrationSqlClient {
   query<T = any>(sql: string, params?: unknown[]): Promise<T[]>;
   queryOne<T = any>(sql: string, params?: unknown[]): Promise<T | null>;
@@ -67,7 +72,7 @@ export class UseCaseFilesMigrationRepository {
     const source = EXPORT_TABLES[kind];
     const linked = await this.db.query<{ id: string }>(`UPDATE ${ source.table }
       SET use_case_file_id=$2::uuid,use_case_version_id=$3::uuid
-      WHERE ${ source.column }=$1 AND updated_at=$4
+      WHERE ${ source.column }=$1 AND date_trunc('milliseconds', updated_at) = date_trunc('milliseconds', $4::timestamptz)
         AND (use_case_file_id IS NULL OR (use_case_file_id=$2::uuid AND (use_case_version_id IS NULL OR use_case_version_id=$3::uuid)))
       RETURNING ${ source.column } AS id`, [slug, fileId, versionId, expectedUpdatedAt]);
     if (linked.length) return;
@@ -103,6 +108,10 @@ export class UseCaseFilesMigrationRepository {
     return row?.present === true;
   }
 
+  async deleteIncompleteExport(packageKey: string): Promise<void> {
+    await this.db.query(`DELETE FROM use_case_files_export_ledger WHERE package_key=$1 AND completed_at IS NULL`, [packageKey]);
+  }
+
   async isExportedVersion(packageKey: string, fileId: string, versionId: string): Promise<boolean> {
     const row = await this.db.queryOne<{ present: boolean }>(`SELECT TRUE AS present FROM use_case_files_export_ledger
       WHERE package_key=$1 AND completed_at IS NOT NULL AND anchor_file_id=$2::uuid AND anchor_version_id=$3::uuid`, [packageKey, fileId, versionId]);
@@ -114,6 +123,20 @@ export class UseCaseFilesMigrationRepository {
     const rows = await this.db.query<{ id: string }>(`SELECT id FROM workflows
       WHERE use_case_file_id IS NOT NULL AND NOT (id=ANY($1::text[])) ORDER BY id`, [activeIds]);
     return rows.map(row => row.id);
+  }
+
+  /** Resolve prior package identities for journaled Files ids, including files moved out of Use Cases. */
+  async listLinkedPackages(fileIds: readonly string[]): Promise<UseCaseFilesLinkedPackage[]> {
+    const validIds = [...new Set(fileIds)].filter(id => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id));
+    if (!validIds.length) return [];
+    return this.db.query<UseCaseFilesLinkedPackage>(`
+      SELECT type,slug FROM (
+        SELECT 'agents'::text AS type,slug FROM agent_definitions WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'skills'::text,slug FROM skill_definitions WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'workflows'::text,id AS slug FROM workflows WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'functions'::text,slug FROM function_definitions WHERE use_case_file_id=ANY($1::uuid[])
+        UNION ALL SELECT 'recipes'::text,slug FROM recipe_definitions WHERE use_case_file_id=ANY($1::uuid[])
+      ) AS linked ORDER BY type,slug`, [validIds]);
   }
 
   async disableMissing(active: ReadonlySet<string>, retiredAgentSlugs: readonly string[]): Promise<void> {
@@ -130,6 +153,26 @@ export class UseCaseFilesMigrationRepository {
       await this.db.query(`UPDATE ${ table } SET enabled=FALSE,use_case_version_id=NULL,updated_at=NOW()
         WHERE use_case_file_id IS NOT NULL AND NOT (slug=ANY($1::text[]))`, [activeSlugs(`${ type }/`)]);
     }
+  }
+
+  /** Disable one Files-owned package without reconciling or touching any sibling packages. */
+  async disablePackage(kind: UseCaseExportKind, slug: string): Promise<boolean> {
+    let changed: { slug: string }[];
+    if (kind === 'agent') {
+      changed = await this.db.query<{ slug: string }>(`UPDATE agent_definitions SET enabled=FALSE,status='archive',updated_at=NOW()
+        WHERE slug=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR status <> 'archive') RETURNING slug`, [slug]);
+    } else if (kind === 'skill') {
+      changed = await this.db.query<{ slug: string }>(`UPDATE skill_definitions SET enabled=FALSE,deleted_at=COALESCE(deleted_at,NOW()),updated_at=NOW()
+        WHERE slug=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR deleted_at IS NULL) RETURNING slug`, [slug]);
+    } else if (kind === 'routine') {
+      changed = await this.db.query<{ slug: string }>(`UPDATE workflows SET enabled=FALSE,status='archive',updated_at=NOW()
+        WHERE id=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR status <> 'archive') RETURNING id AS slug`, [slug]);
+    } else {
+      const table = kind === 'function' ? 'function_definitions' : 'recipe_definitions';
+      changed = await this.db.query<{ slug: string }>(`UPDATE ${ table } SET enabled=FALSE,use_case_version_id=NULL,updated_at=NOW()
+        WHERE slug=$1 AND use_case_file_id IS NOT NULL AND (enabled=TRUE OR use_case_version_id IS NOT NULL) RETURNING slug`, [slug]);
+    }
+    return changed.length > 0;
   }
 
   async listActiveMemoryPackSkills(): Promise<string[]> {

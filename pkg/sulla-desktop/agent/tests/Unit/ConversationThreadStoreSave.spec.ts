@@ -55,15 +55,21 @@ afterEach(() => {
 describe('ConversationThreadStore snapshot save receipt', () => {
   it('serializes immutable same-thread snapshots so a slow older save cannot replace a later edit', async() => {
     let releaseFirst!: () => void;
+    let firstWriteStarted!: () => void;
     const firstGate = new Promise<void>(resolve => { releaseFirst = resolve });
-    const fixture = fakeDatabase(rows => rows[0]?.content === 'first' ? firstGate : Promise.resolve());
+    const firstWrite = new Promise<void>(resolve => { firstWriteStarted = resolve });
+    const fixture = fakeDatabase(rows => {
+      if (rows[0]?.content !== 'first') return Promise.resolve();
+      firstWriteStarted();
+      return firstGate;
+    });
     vi.spyOn(postgresClient, 'transaction').mockImplementation(async(callback: any) => callback(fixture.database));
 
     const older = state('first', 'message-1');
     const first = ConversationThreadStore.saveThreadState(threadId, older);
     const second = ConversationThreadStore.saveThreadState(threadId, state('latest', 'message-2'));
     older.thread.messages[0].content = 'mutated after save began';
-    for (let i = 0; i < 10; i++) await Promise.resolve();
+    await firstWrite;
     expect(fixture.writes).toEqual(['first']);
 
     releaseFirst();

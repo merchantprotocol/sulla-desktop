@@ -18,6 +18,7 @@ import { SullaFilesNativeBroker } from './sullaFilesNativeBroker';
 import { getSullaFilesSourceGateway, lockSullaFilesSourceGateway, unlockSullaFilesSourceGateway } from './sullaFilesSourceGateway';
 import { FINDER_BADGE_MIN_INTERVAL_MS } from './sullaFinderBadges';
 import { SullaUseCaseFiles } from './sullaUseCaseFiles';
+import { UseCasePackageIdentity } from './UseCasePackageActivationRetrier';
 import { UseCaseFilesWorkflowScheduleAdapter } from './UseCaseFilesWorkflowScheduleAdapter';
 import { SullaUseCaseFilesRequest } from './SullaUseCaseFilesRequest';
 import { UseCaseSuggestionCompositionRoot } from '@pkg/agent/useCases/UseCaseSuggestionCompositionRoot';
@@ -41,8 +42,9 @@ import { getFilesAppTeardownBus } from './filesApp/FilesAppTeardownBus';
 
 export class SullaFilesWatcher {
   private static readonly MAX_UNLOCK_SUPERSESSION_HOPS = 8;
+  private static readonly UNLOCK_CACHE_TTL_MS = 10_000;
   readonly folder = resolveSullaFilesUserRoot().activePath;
-  private readonly filesRequests = new SullaFilesWatcherRequestService(() => this.ensureUnlockedForRequest(), () => this.appUnlocked(), () => this.stopped);
+  private readonly filesRequests = new SullaFilesWatcherRequestService((force?: boolean) => this.ensureUnlockedForRequest(force), () => this.appUnlocked(), () => this.stopped);
   private rescanTimer?: NodeJS.Timeout;
   private safetyTimer?: NodeJS.Timeout;
   private badgeTimer?: NodeJS.Timeout;
@@ -72,6 +74,7 @@ export class SullaFilesWatcher {
   private readonly bootstrap = new SullaFilesBootstrapFacade();
   private filesRecoveryRun?:Promise<void>;
   private ensureUnlockedRun?:{ generation:number; promise:Promise<void> };
+  private unlockedCache?:{ generation:number; expiresAt:number };
   private readonly startup:VaultFilesStartup;
   private readonly nativeSourceRevalidator:NativeSourceRevalidator;
   private readonly nativeBroker = new SullaFilesNativeBroker({
@@ -119,6 +122,7 @@ export class SullaFilesWatcher {
     this.nativeRevalidationTimer = undefined;
     this.useCases.stop();
     this.lockGeneration++;
+    this.unlockedCache = undefined;
     this.unlockPermitted = false;
     this.startup.vaultLocked();
     this.nativePolling = false;
@@ -144,6 +148,7 @@ export class SullaFilesWatcher {
     if (this.lockPromise) await this.lockPromise;
     this.startup.vaultUnlocking();
     this.lockGeneration++;
+    this.unlockedCache = undefined;
     this.unlockPermitted = true;
     this.unlocking++;
     try { await traceAsync('files ensureUnlocked', () => this.ensureUnlocked()) } finally { this.unlocking-- }
@@ -194,6 +199,7 @@ export class SullaFilesWatcher {
 
   /** Re-bootstrap promptly after the supervisor restarts Files without relocking the app vault. */
   async recoverAfterContainerRestart():Promise<void> {
+    this.unlockedCache = undefined;
     if (this.filesRecoveryRun) return this.filesRecoveryRun;
     this.startup.filesLocked();
     const run = (async() => {
@@ -204,14 +210,21 @@ export class SullaFilesWatcher {
     return run;
   }
 
-  private ensureUnlocked():Promise<void> {
+  private ensureUnlocked(force = false):Promise<void> {
     const generation = this.lockGeneration;
     const current = this.ensureUnlockedRun;
 
     if (current) {
       if (current.generation === generation) return current.promise;
-      return current.promise.catch(() => undefined).then(() => this.ensureUnlocked());
+      return current.promise.catch(() => undefined).then(() => this.ensureUnlocked(force));
     }
+    if (!force && this.unlockedCache && this.unlockedCache.generation === generation && this.unlockPermitted && !this.stopped && Date.now() < this.unlockedCache.expiresAt) {
+      return this.requireAppUnlocked().catch((error) => {
+        this.unlockedCache = undefined;
+        throw error;
+      });
+    }
+    if (force) this.unlockedCache = undefined;
     const promise = this.performEnsureUnlocked(generation).finally(() => {
       if (this.ensureUnlockedRun?.promise === promise) this.ensureUnlockedRun = undefined;
     });
@@ -224,10 +237,10 @@ export class SullaFilesWatcher {
    * superseding boot unlock generation while still permitted and running.
    * Lock or shutdown remains fail-closed.
    */
-  private async ensureUnlockedForRequest():Promise<void> {
+  private async ensureUnlockedForRequest(force = false):Promise<void> {
     for (let hop = 0; ; hop++) {
       try {
-        await this.ensureUnlocked();
+        await this.ensureUnlocked(force);
         return;
       } catch (error) {
         const superseded = error instanceof Error && error.message === 'Files unlock was superseded';
@@ -263,6 +276,7 @@ export class SullaFilesWatcher {
     this.assertUnlockGeneration(generation);
     this.startup.filesUnlocked();
     unlockSullaFilesSourceGateway();
+    this.unlockedCache = { generation, expiresAt: Date.now() + SullaFilesWatcher.UNLOCK_CACHE_TTL_MS };
     if (this.nativeEnabled) {
       // Revalidation is optional native-source capability, not a prerequisite
       // for Files itself. Retry it independently if Files is still starting.
@@ -357,7 +371,7 @@ export class SullaFilesWatcher {
 
   startupStatus():VaultFilesStartupSnapshot { return this.startup.snapshot() }
 
-  async shutdown():Promise<void> { this.stopped = true; this.nativePolling = false; this.useCases.stop(); this.suggestionRoot.stop(); await this.lockService().catch(() => undefined); this.trackedRoots.shutdown(); this.operations.stop(); if (this.rescanTimer) clearTimeout(this.rescanTimer); if (this.safetyTimer) clearInterval(this.safetyTimer); if (this.badgeTimer) clearInterval(this.badgeTimer); if (this.nativeTimer) clearInterval(this.nativeTimer); this.started = false }
+  async shutdown():Promise<void> { this.stopped = true; this.unlockedCache = undefined; this.nativePolling = false; this.useCases.stop(); this.suggestionRoot.stop(); await this.lockService().catch(() => undefined); this.trackedRoots.shutdown(); this.operations.stop(); if (this.rescanTimer) clearTimeout(this.rescanTimer); if (this.safetyTimer) clearInterval(this.safetyTimer); if (this.badgeTimer) clearInterval(this.badgeTimer); if (this.nativeTimer) clearInterval(this.nativeTimer); this.started = false }
   private scheduleRescan():void {
     if (this.rescanTimer) clearTimeout(this.rescanTimer);
     this.rescanTimer = setTimeout(() => {
@@ -429,6 +443,15 @@ export class SullaFilesWatcher {
   async setPaused(paused:boolean):Promise<SullaFilesStatus> { return this.operations.setPaused(paused) }
   async rootStatuses():Promise<SullaFilesRootStatus[]> { return this.operations.rootStatuses() }
   async configureRoot(id:string, input:{ paused?:boolean; syncMode?:'local' | 'server'; exclusions?:string[] }):Promise<SullaFilesRootStatus> { return this.operations.configureRoot(id, input) }
+  async resyncPublishedUseCases(identity?:UseCasePackageIdentity):Promise<void> {
+    if (identity) await this.useCases.activatePackage(identity);
+    else {
+      await this.useCases.scan();
+      // A full resync that found the scan lock held changed nothing; surface it so the caller
+      // reports the refresh failure instead of treating the resync as done.
+      if (this.useCases.lastScanWasSkipped) throw new Error('Use Cases resync skipped: another projection holds the scan lock');
+    }
+  }
   async detachRoot(id:string):Promise<void> { return this.operations.detachRoot(id) }
   async pauseFor(ms:number):Promise<SullaFilesStatus> { return this.operations.pauseFor(ms) }
   async recentFiles(limit = 4):Promise<RecentSullaFile[]> { return this.operations.recentFiles(limit) }

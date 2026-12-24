@@ -40,22 +40,28 @@ export interface ContainerRuntimeDriver {
   create(spec: ContainerSpec): Promise<string>;
   start(id: string): Promise<void>;
   stop?(id: string, timeoutSeconds?: number): Promise<void>;
-  inspect(id: string): Promise<any>;
+  inspect(id: string, options?: ContainerInspectOptions): Promise<any>;
   remove(id: string, force?: boolean): Promise<void>;
   list(label?: string): Promise<any[]>;
   logs?(id: string, tail?: number): Promise<string>;
 }
 
+export interface ContainerInspectOptions {
+  /** Aborts only this inspect request, allowing callers to replace timed-out probes. */
+  signal?: AbortSignal;
+}
+
 export class DockerRuntimeDriver implements ContainerRuntimeDriver {
   constructor(private readonly socketPath = '/var/run/docker.sock') {}
 
-  private request<T>(method: string, requestPath: string, body?: unknown, rawBody?: Buffer, rawResponse = false): Promise<DockerResponse<T>> {
+  private request<T>(method: string, requestPath: string, body?: unknown, rawBody?: Buffer, rawResponse = false, signal?: AbortSignal): Promise<DockerResponse<T>> {
     return new Promise((resolve, reject) => {
       const payload = rawBody ?? (body === undefined ? undefined : Buffer.from(JSON.stringify(body)));
       const request = http.request({
         socketPath: this.socketPath,
         path:       requestPath,
         method,
+        signal,
         headers:    payload
           ? {
             'Content-Type':   rawBody ? 'application/x-tar' : 'application/json',
@@ -64,6 +70,7 @@ export class DockerRuntimeDriver implements ContainerRuntimeDriver {
           : undefined,
       }, response => {
         const chunks: Buffer[] = [];
+        response.on('error', reject);
         response.on('data', chunk => chunks.push(Buffer.from(chunk)));
         response.on('end', () => {
           const responseBody = Buffer.concat(chunks);
@@ -118,8 +125,8 @@ export class DockerRuntimeDriver implements ContainerRuntimeDriver {
     }
   }
 
-  async inspect(id: string): Promise<any> {
-    return (await this.request<any>('GET', `/containers/${ encodeURIComponent(id) }/json`)).body;
+  async inspect(id: string, options: ContainerInspectOptions = {}): Promise<any> {
+    return (await this.request<any>('GET', `/containers/${ encodeURIComponent(id) }/json`, undefined, undefined, false, options.signal)).body;
   }
 
   async upload(id: string, targetPath: string, archive: Buffer): Promise<void> {

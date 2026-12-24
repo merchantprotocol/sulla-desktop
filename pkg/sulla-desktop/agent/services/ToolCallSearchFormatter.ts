@@ -35,6 +35,7 @@ export class ToolCallSearchFormatter {
     if (request.agent) parts.push(`agent ${ request.agent }`);
     if (request.jobId) parts.push(`job ${ request.jobId }`);
     if (request.conversationId) parts.push(`conversation ${ request.conversationId }`);
+    if (request.tag) parts.push(`tag ${ request.tag }`);
     if (request.excludeConversationIds.length) parts.push(`excluding ${ request.excludeConversationIds.join(', ') } and their workers`);
     return parts.join(' · ');
   }
@@ -59,6 +60,7 @@ export class ToolCallSearchFormatter {
     const lines = [
       `[${ index }] ${ hit.toolName } — ${ status } — ${ this.when(hit.at) }`,
       `    where: ${ this.where(hit.thread) }`,
+      ...(hit.tags.length ? [`    tags: ${ hit.tags.join(', ') }`] : []),
       `    args:\n${ this.indent(hit.args, 6) }`,
     ];
     if (hit.outcome === 'no result recorded') lines.push('    result: no result recorded (still running, or the worker stopped before it finished)');
@@ -75,7 +77,8 @@ export class ToolCallSearchFormatter {
 
   private conversation(hit: MessageConversationHit): string {
     const words = hit.totalTerms > 1 ? `, ${ hit.matchedTerms }/${ hit.totalTerms } words` : '';
-    return `- ${ this.where(hit.thread) } — ${ this.when(hit.latestAt) } (${ hit.matches } matching message${ hit.matches === 1 ? '' : 's' }${ words })\n    …${ hit.snippet }…`;
+    const tags = hit.tags.length ? ` · tags ${ hit.tags.join(', ') }` : '';
+    return `- ${ this.where(hit.thread) } — ${ this.when(hit.latestAt) } (${ hit.matches } matching message${ hit.matches === 1 ? '' : 's' }${ words })${ tags }\n    …${ hit.snippet }…`;
   }
 
   private where(thread: ToolCallThreadInfo): string {

@@ -24,18 +24,55 @@
         <button v-if="view.reason === 'error' || view.reason === 'offline'" type="button" @click="reload">Try again</button>
       </ChatPaneNotice>
       <template v-else-if="view.status === 'ready'">
-        <InlineHtmlPreview
-          v-if="view.body.kind === 'html'"
-          :key="'html-' + view.document.versionId"
-          class="cpane-html"
-          :file-id="view.document.fileId"
-          :name="view.document.name"
-          :path="view.document.path"
-          :source="view.body.source"
-          :asset-base-url="view.body.assetBaseUrl"
-          view="desktop"
-          @open-in-tab="emit('open-in-tab')"
-        />
+        <div v-if="view.body.kind === 'html'" class="cpane-html-wrap">
+          <div class="cpane-html-bar" role="toolbar" :aria-label="'Preview controls for ' + view.document.name">
+            <button
+              class="cpane-html-action"
+              type="button"
+              :aria-label="'Desktop width for ' + view.document.name"
+              title="Desktop width"
+              :aria-pressed="htmlView === 'desktop'"
+              @click="htmlView = 'desktop'"
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.5" /><path d="M6 13.5h4" /></svg><span>Desktop</span>
+            </button>
+            <button
+              class="cpane-html-action"
+              type="button"
+              :aria-label="'Phone width for ' + view.document.name"
+              title="Phone width"
+              :aria-pressed="htmlView === 'phone'"
+              @click="htmlView = 'phone'"
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="2" width="7" height="12" rx="1.5" /><path d="M7.3 12h1.4" /></svg><span>Phone</span>
+            </button>
+            <span class="cpane-html-spacer" />
+            <button
+              class="cpane-html-action"
+              type="button"
+              :aria-label="'Full screen preview of ' + view.document.name"
+              title="Full screen"
+              @click="openHtmlFullscreen"
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5H2.5V6M10 2.5h3.5V6M6 13.5H2.5V10M10 13.5h3.5V10" /></svg><span>Full screen</span>
+            </button>
+          </div>
+          <InlineHtmlPreview
+            ref="htmlPreviewComponent"
+            :key="'html-' + view.document.versionId"
+            class="cpane-html"
+            :file-id="view.document.fileId"
+            :name="view.document.name"
+            :path="view.document.path"
+            :source="view.body.source"
+            :asset-base-url="view.body.assetBaseUrl"
+            :view="htmlView"
+            :download-busy="downloadAction.state.busy"
+            :download-error="downloadAction.state.error"
+            @download="downloadActiveFile"
+            @open-in-tab="emit('open-in-tab')"
+          />
+        </div>
         <div v-else-if="view.body.kind === 'image'" class="cpane-well cpane-image">
           <InlineImagePreview
             :key="'image-' + view.document.versionId"
@@ -86,7 +123,9 @@ import type { ChatPaneFileDocument, ChatPaneFileView } from '@pkg/pages/chat/ser
 import type { ChatPaneServices } from '@pkg/pages/chat/services/pane/ChatPaneServices';
 import FilesAppFrame from '@pkg/pages/files/apps/FilesAppFrame.vue';
 import { FilesAppIpcClient } from '@pkg/pages/files/apps/FilesAppIpcClient';
+import { FileDownloadAction } from '@pkg/pages/files/FileDownloadAction';
 import type { FilesAppInspectResult, FilesAppSessionRevokedEvent } from '@pkg/shared/filesAppBridge';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import ChatPaneNotice from './ChatPaneNotice.vue';
 import ChatPanePdfBody from './ChatPanePdfBody.vue';
@@ -97,6 +136,9 @@ const emit = defineEmits<{ meta: [meta: ChatPaneBodyMeta]; 'active-file': [fileI
 type ShownView = Exclude<ChatPaneFileView, { status: 'cancelled' }>;
 const view = shallowRef<ShownView | null>(null);
 const activeFileId = ref(props.fileId);
+const htmlView = ref<'desktop' | 'phone'>('desktop');
+const htmlPreviewComponent = ref<InstanceType<typeof InlineHtmlPreview> | null>(null);
+const downloadAction = FileDownloadAction.forIpc(ipcRenderer, () => activeFileId.value);
 const filesAppIpc = new FilesAppIpcClient();
 const filesAppInspect = shallowRef<FilesAppInspectResult | null>(null);
 const filesAppMountEpoch = ref(0);
@@ -112,6 +154,13 @@ const fills = computed(() => (
   isInteractiveFilesApp.value
   || (view.value?.status === 'ready' && view.value.body.kind === 'html')
 ));
+function openHtmlFullscreen(event: MouseEvent): void {
+  htmlPreviewComponent.value?.openFullscreen(event.currentTarget as HTMLElement);
+}
+function downloadActiveFile(): Promise<void> {
+  if (view.value?.status !== 'ready') return Promise.resolve();
+  return downloadAction.download(view.value.document.name, view.value.document.versionId || undefined);
+}
 const watcher = props.services.createFileWatcher();
 const requestId = `pane-${ crypto.randomUUID() }`;
 let releaseCurrent: () => void = () => undefined;
@@ -157,6 +206,10 @@ function watchActiveDocument(fileId: string, versionId: string): void {
 
 async function load(targetFileId = activeFileId.value, options?: { allowInteractive?: boolean }): Promise<void> {
   const mine = ++sequence;
+  if (targetFileId !== activeFileId.value) {
+    htmlView.value = 'desktop';
+    downloadAction.state.error = '';
+  }
   activeFileId.value = targetFileId;
   const result = await props.services.fileLoader.load(targetFileId, requestId);
   if (disposed || mine !== sequence || result.view.status === 'cancelled') {
@@ -223,6 +276,8 @@ function publishMeta(next: ShownView, interactiveFilesApp = false): void {
 }
 
 function fallbackToReadOnlyPreview(): void {
+  htmlView.value = 'desktop';
+  downloadAction.state.error = '';
   filesAppOpenFailed.value = true;
   if (view.value) {
     publishMeta(view.value, false);
@@ -252,6 +307,8 @@ function handleFilesAppSessionRevoked(reason?: FilesAppSessionRevokedEvent['reas
 async function handleFilesAppNavigated(target: { fileId: string; name: string; path: string }): Promise<void> {
   const mountEpoch = filesAppMountEpoch.value;
   activeFileId.value = target.fileId;
+  htmlView.value = 'desktop';
+  downloadAction.state.error = '';
   filesAppOpenFailed.value = false;
   emit('active-file', target.fileId);
   emit('meta', {
@@ -283,6 +340,8 @@ watch(
   () => props.fileId,
   nextFileId => {
     if (!nextFileId || nextFileId === activeFileId.value) return;
+    htmlView.value = 'desktop';
+    downloadAction.state.error = '';
     filesAppOpenFailed.value = false;
     filesAppInspect.value = null;
     filesAppMountEpoch.value += 1;
@@ -301,9 +360,19 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .cpane-file.cpane-file--fill { flex: 1 1 0; min-height: 0; }
+.cpane-html-wrap { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.cpane-html-bar { display: flex; flex: none; align-items: center; gap: 4px; height: 38px; padding: 0 12px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface); }
+.cpane-html-spacer { flex: 1; }
+.cpane-html-action { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 28px; height: 28px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; }
+.cpane-html-action:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+.cpane-html-action:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
+.cpane-html-action[aria-pressed='true'] { background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-surface)); color: var(--primary-color-text-override, var(--accent-primary)); }
+.cpane-html-action svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .cpane-html { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .cpane-html :deep(.html-stage) { flex: 1; min-height: 0; background: var(--bg-page); }
-.cpane-html :deep(.html-stage webview) { height: 100%; min-height: 0; }
+.cpane-html :deep(.html-stage.view-desktop webview) { height: 100%; min-height: 0; }
+.cpane-html :deep(.html-stage.view-phone) { overflow: auto; background: var(--bg-surface-alt); }
+.cpane-html :deep(.html-stage.view-phone webview) { height: min(760px, calc(100% - 16px)); min-height: 560px; }
 .cpane-file { display: flex; flex: 1 0 auto; flex-direction: column; }
 .cpane-well { display: flex; flex: 1 0 auto; align-items: flex-start; justify-content: center; padding: 28px; background: var(--bg-surface-alt); }
 .cpane-image :deep(.inline-image-preview) { background: transparent; }

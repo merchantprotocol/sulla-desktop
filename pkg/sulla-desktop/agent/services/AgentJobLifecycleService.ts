@@ -99,6 +99,11 @@ export class AgentJobLifecycleService {
     return (this.runnerClaims.get(threadId) ?? 0) > 0;
   }
 
+  /** True while any in-process agent job owns a live or parked task thread. */
+  hasActiveRunner(): boolean {
+    return this.runnerClaims.size > 0;
+  }
+
   isDormantWakeTurn(jobId: string, taskIndex: number): boolean {
     return this.dormantWakeTurns.has(`${ jobId }#${ taskIndex }`);
   }

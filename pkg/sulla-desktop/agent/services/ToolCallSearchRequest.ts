@@ -17,6 +17,7 @@ export interface ToolCallSearchRequest {
   agent?:                 string;
   jobId?:                 string;
   conversationId?:        string;
+  tag?:                   string;
   excludeConversationIds: string[];
 }
 
@@ -78,12 +79,13 @@ export class ToolCallSearchRequestParser {
       agent:                  this.text(input.agent),
       jobId:                  this.text(input.jobId),
       conversationId:         this.text(input.conversationId),
+      tag:                    this.text(input.tag),
       excludeConversationIds: this.idList(input.excludeConversationIds),
     };
     if (terms.length === 0 && !this.hasFilter(request)) {
       return {
         ok:      false,
-        message: 'Give a "query", or at least one filter (tool, failedOnly, since, before, agent, jobId, conversationId) to search with an empty query.',
+        message: 'Give a "query", or at least one filter (tool, failedOnly, since, before, agent, jobId, conversationId, tag) to search with an empty query.',
       };
     }
     return { ok: true, request };
@@ -91,12 +93,12 @@ export class ToolCallSearchRequestParser {
 
   /** True when the request narrows tool calls by anything other than text. */
   hasFilter(request: ToolCallSearchRequest): boolean {
-    return Boolean(request.tool || request.failedOnly || request.since || request.before || request.agent || request.jobId || request.conversationId);
+    return Boolean(request.tool || request.failedOnly || request.since || request.before || request.agent || request.jobId || request.conversationId || request.tag);
   }
 
   /** True when only tool calls can match (message text has no tool name or outcome). */
   toolCallsOnly(request: ToolCallSearchRequest): boolean {
-    return Boolean(request.tool || request.failedOnly) || request.terms.length === 0;
+    return Boolean(request.tool || request.failedOnly) || (request.terms.length === 0 && !request.tag);
   }
 
   private limit(value: unknown): number {

@@ -7,6 +7,7 @@ import type { BaseLanguageModel } from './BaseLanguageModel';
 import type { ModelDispatchService, RoutedModelService } from './ModelDispatchService';
 import type { ModelRouteTarget } from './modelRouter';
 import type { AgentModelChoice } from './modelRoutingTypes';
+import type { ProviderResolutionTimingContext } from '../services/ProviderResolutionStepTimer';
 
 /** Owns every production model-choice entry point after candidate resolution. */
 export class ModelRouteService {
@@ -17,8 +18,8 @@ export class ModelRouteService {
     private readonly trace: (category: string, event: string, details: Record<string, unknown>) => void,
   ) {}
 
-  resolve(target: ModelRouteTarget, choice: AgentModelChoice): Promise<RoutedModelService | null> {
-    return this.dispatch.resolve(target, choice);
+  resolve(target: ModelRouteTarget, choice: AgentModelChoice, timing?: ProviderResolutionTimingContext): Promise<RoutedModelService | null> {
+    return this.dispatch.resolve(target, choice, timing);
   }
 
   async remote(overrideModel?: string): Promise<BaseLanguageModel | null> {

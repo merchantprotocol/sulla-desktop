@@ -176,9 +176,10 @@ function registerWindowTrace(itemId: string, row: TraceRowModel, element: unknow
 .dtr-message-content { min-width: 0; margin-left: 34px; }
 .dtr-message-content :deep(.chat-body) { overflow-wrap: anywhere; overflow-x: auto; }
 .dtr-message-label { display: block; margin: 0 0 4px; color: var(--text-muted); font: 10px var(--font-mono, ui-monospace, monospace); letter-spacing: .06em; text-transform: uppercase; }
-.dtr-message[data-kind="user"] { display: flex; justify-content: flex-end; margin: 24px 0 16px; padding: 0; }
-.dtr-message[data-kind="user"] .dtr-message-content { margin-left: 0; }
-.dtr-message[data-kind="user"] :deep(.chat-turn.you) { box-sizing: border-box; width: fit-content; max-width: min(620px, 86%); padding: 9px 14px; border-radius: 16px 16px 4px 16px; background: var(--accent); box-shadow: var(--elev-rest); text-align: left; }
+.dtr-message[data-kind="user"] { display: flex; justify-content: flex-end; margin: 24px 0 4px; padding: 0; }
+.dtr-message[data-kind="user"] .dtr-message-content { display: flex; justify-content: flex-end; width: 100%; margin-left: 0; }
+.dtr-message[data-kind="user"] :deep(.chat-turn.you) { box-sizing: border-box; width: fit-content; max-width: min(620px, 86%); }
+.dtr-message[data-kind="user"] :deep(.chat-turn.you .user-bubble) { box-sizing: border-box; width: fit-content; max-width: 100%; padding: 9px 14px; border-radius: 16px 16px 4px 16px; background: var(--accent); box-shadow: var(--elev-rest); text-align: left; }
 .dtr-message[data-kind="user"] :deep(.chat-turn.you .chat-body) { color: var(--text-on-accent); font-family: var(--font-body); font-size: 14px; font-style: normal; line-height: 1.5; }
 .dtr-message[data-kind="user"] :deep(.chat-turn.you .noir-time) { display: none; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"], [data-kind="proactive"]) { display: grid; grid-template-columns: 24px minmax(0, 1fr); column-gap: 10px; margin-top: 10px; }

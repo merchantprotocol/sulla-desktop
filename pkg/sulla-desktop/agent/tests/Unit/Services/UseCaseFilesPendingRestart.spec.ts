@@ -20,6 +20,8 @@ vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), i
 vi.mock('@pkg/agent/database/PostgresClient', () => {
   const run = async(text: string, params: any[] = []) => { const r = await f.db.query(text, params); return { rows: r.rows, rowCount: r.affectedRows ?? null } };
   return { postgresClient: {
+    detached: async(work: () => Promise<unknown>) => work(),
+    withStatementTimeout: async(_timeoutMs: number, work: () => Promise<unknown>) => work(),
     query:    async(text: string, params?: any[]) => (await run(text, params)).rows,
     queryOne: async(text: string, params?: any[]) => (await run(text, params)).rows[0] ?? null,
     getClient: async() => ({
@@ -37,6 +39,15 @@ vi.mock('@pkg/agent/database/PostgresClient', () => {
     },
   } };
 });
+vi.mock('../../../services/ModelProviderService', () => ({ getModelProviderService: () => ({
+  getAvailableProviders: async() => [
+    { id: 'grok', connected: true, selectable: true, accessMethod: 'oauth' },
+    { id: 'codex', connected: true, selectable: true, accessMethod: 'subscription' },
+  ],
+  getModelsForProvider: async(provider: string) => provider === 'grok'
+    ? [{ id: 'grok-4.7', source: 'provider-api' }]
+    : [{ id: 'gpt-6-luna', source: 'provider-api', efforts: [{ id: 'max' }] }],
+}) }));
 vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => {
   const routingQuery = async(text: string, params: any[] = []) => {
     const result = await f.db.query(text, params);

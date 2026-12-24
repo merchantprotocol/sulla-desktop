@@ -383,7 +383,7 @@ describe('Isolated Paper tab live host title sync & monotonic reload-document li
       reloadNonce:  2,
     });
 
-    const reloadCall = ipcHarness.invoke.mock.calls.find(([ch]) => ch === 'internal-tab-view:reload-document');
+    const reloadCall = (ipcHarness.invoke.mock.calls as unknown as any[][]).find(([ch]) => ch === 'internal-tab-view:reload-document');
     expect(reloadCall).toBeDefined();
     expect(structuredClone(reloadCall![2])).toEqual({
       fileId:       'file_keep_col',

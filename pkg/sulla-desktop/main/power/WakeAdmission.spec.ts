@@ -2,11 +2,12 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { AgentContainerStartAdmission } from '../../agent/services/AgentContainerStartAdmission';
 import { WakeAdmission } from './WakeAdmission';
 import type {
-  WakeAdmissionRequest, WakeAdmissionStartCallback, WakeAdmissionTimers,
+  WakeAdmissionLogger, WakeAdmissionMemoryReadResult, WakeAdmissionRequest, WakeAdmissionStartCallback, WakeAdmissionTimers,
 } from './WakeAdmissionTypes';
 
 class ManualTime {
@@ -109,6 +110,21 @@ function harness() {
   return { admission, time };
 }
 
+function memoryHarness(
+  read:(signal?:AbortSignal) => Promise<WakeAdmissionMemoryReadResult>,
+  logger:WakeAdmissionLogger = { warn: () => undefined },
+) {
+  const time = new ManualTime();
+  const admission = new WakeAdmission({
+    maxPhysicalLaunches: 3,
+    maxAutomaticContainerStartsPerWindow: 2,
+    automaticContainerWindowMs: 10_000,
+    startupProtectionMs: 60_000,
+    wakeProtectionMs: 60_000,
+  }, { now: () => time.now }, time.timers, logger, { read });
+  return { admission, time };
+}
+
 describe('WakeAdmission requested wake safety', () => {
   // Story: Jonathon can wake a Mac with 20 stopped agent containers without a restart burst that exhausts memory
   // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md W1
@@ -145,6 +161,89 @@ describe('WakeAdmission requested wake safety', () => {
     }
     await Promise.all(launches);
     expect(peak).toBe(3);
+  });
+
+  // Story: W7-hung-start — a physical container start that honors cancellation releases its slot at the 60-second boundary
+  // Asked: 2026-12-23 · Source: Product Owner addition for W7 / #4012 hung starts
+  // Catches: omitting the physical-start timeout, aborting early, retaining its admission slot, or failing to pump the next start
+  it('W7-hung-start aborts a signal-aware physical start at 60 seconds and begins the next start', async() => {
+    vi.useFakeTimers();
+    try {
+      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(milliseconds => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException('The operation timed out.', 'TimeoutError')), milliseconds);
+        return controller.signal;
+      });
+      const admission = new WakeAdmission({
+        maxPhysicalLaunches: 1,
+        startupProtectionMs: 1,
+        wakeProtectionMs: 1,
+      });
+      const gate = new AgentContainerStartAdmission(admission);
+      const state = { metadata: {}, messages: [] } as never;
+      const starts:string[] = [];
+      const stuck = gate.admit('standalone', state, undefined, signal => new Promise<void>((_resolve, reject) => {
+        starts.push('stuck');
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }));
+      void stuck.catch(() => undefined);
+      const next = gate.admit('standalone', state, undefined, async() => { starts.push('next') });
+      await settle();
+
+      expect(starts).toEqual(['stuck']);
+      expect(timeoutSpy).toHaveBeenCalledWith(60_000);
+      expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
+
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(starts).toEqual(['stuck']);
+      expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
+
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(stuck).rejects.toBeDefined();
+      await next;
+      expect(starts).toEqual(['stuck', 'next']);
+      expect(admission.status()).toMatchObject({ activeLaunches: 0, queuedLaunches: 0 });
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  // Story: W7-hung-start — an uncooperative start cannot hold an admission slot forever
+  // Asked: 2026-12-23 · Source: Product Owner addition for W7 / #4012 hung starts
+  // Catches: conflating the 60-second physical abort with the 90-second admission backstop, or failing to pump the next start
+  it('W7-hung-start reclaims an abort-ignoring start at 90 seconds and begins the next start', async() => {
+    const time = new ManualTime();
+    const warnings:string[] = [];
+    const admission = new WakeAdmission({
+      maxPhysicalLaunches: 1,
+      startupProtectionMs: 1,
+      wakeProtectionMs: 1,
+    }, { now: () => time.now }, time.timers, { warn: message => warnings.push(message) });
+    const starts:string[] = [];
+    void admission.admitStart({ kind: 'container' }, () => {
+      starts.push('stuck');
+      return new Promise<void>(() => undefined);
+    });
+    const next = admission.admitStart({ kind: 'container' }, async() => { starts.push('next') });
+    await settle();
+
+    expect(starts).toEqual(['stuck']);
+    expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
+
+    await time.advance(60_000);
+    expect(starts).toEqual(['stuck']);
+    expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
+
+    await time.advance(29_999);
+    expect(starts).toEqual(['stuck']);
+    expect(admission.status()).toMatchObject({ activeLaunches: 1, queuedLaunches: 1 });
+
+    await time.advance(1);
+    await next;
+    expect(starts).toEqual(['stuck', 'next']);
+    expect(admission.status()).toMatchObject({ activeLaunches: 0, queuedLaunches: 0 });
+    expect(warnings).toEqual([expect.stringContaining('reclaimed a launch slot')]);
   });
 
   // Story: Jonathon's wake backlog stays burst-safe without slowing fresh ordinary work after wake protection ends
@@ -190,50 +289,363 @@ describe('WakeAdmission requested wake safety', () => {
     await Promise.all(freshStarts);
   });
 
-  // Story: Jonathon's chats start without ever waiting for memory, people first
-  // Asked: 2026-12-16 · Source: chats stuck on "Waiting for memory" with 19 GB free
-  // Catches: any memory check returning to the start path, or reordering peers in the same priority
-  it('starts an awake queue at once, human requests first, with no memory wait', async() => {
-    const { admission } = harness();
+  // Story: A chat Jonathon starts is never held by the wake rate window, while background starts stay paced 2 per 10 seconds
+  // Asked: 2026-12-23 · Source: wake-safeguards REVISION-2-no-failing-guardrail.md R1 (reverses 2026-12-22 W1 "humans count toward the budget")
+  // Catches: a human start waiting behind or being counted in the automatic wake budget, or automatic starts losing their pacing
+  it('starts human work immediately without charging the automatic wake budget, and still paces automatic work', async() => {
+    const { admission, time } = harness();
+    admission.onSuspend();
     const order:string[] = [];
     const requests = [
       admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-1') }),
       admission.admitStart({ kind: 'model-cli', priority: 'human' }, async() => { order.push('human-1') }),
       admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-2') }),
       admission.admitStart({ kind: 'model-cli', priority: 'human' }, async() => { order.push('human-2') }),
+      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-3') }),
     ];
-    expect(admission.status().waitingFor).toBeUndefined();
-    expect(admission.readiness()).toMatchObject({ ready: true });
-    await Promise.all(requests);
+    admission.onResume();
+    await settle();
+
+    expect(order.slice(0, 2)).toEqual(['human-1', 'human-2']);
     expect(order).toEqual(['human-1', 'human-2', 'automatic-1', 'automatic-2']);
+    expect(admission.status()).toMatchObject({ waitingFor: 'wake-rate', automaticStartsInWindow: 2, queuedLaunches: 1 });
+    await time.advance(10_000);
+    expect(order).toEqual(['human-1', 'human-2', 'automatic-1', 'automatic-2', 'automatic-3']);
+    await Promise.all(requests);
   });
 
-  // Story: Jonathon can message a queued agent during wake and have that human-requested start proceed promptly without consuming the automatic burst allowance
-  // Asked: 2026-12-14 · Source: ACCEPTANCE-wake-container-burst.md break-it charter
-  // Catches: treating direct human demand as another automatic wake start or leaving it behind the rate-limited backlog
-  it('admits fresh human demand ahead of a post-wake automatic backlog without charging the automatic window', async() => {
-    const { admission, time } = harness();
-    admission.onResume();
-    const order:string[] = [];
-    let thirdStartedAt:number | undefined;
-    const automatic = [
-      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-1') }),
-      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-2') }),
-      admission.admitStart({ kind: 'container' }, async() => { thirdStartedAt = time.now; order.push('automatic-3') }),
+  // Story: Jonathon's starts wait when VM memory is below 500 MiB and continue when memory recovers
+  // Asked: 2026-12-22 · Source: wake-safeguards ACCEPTANCE.md W2 (brief frozen 8:41 PM)
+  // Catches: a low-memory start proceeding, retrying at the wrong time, or leaving the waiting notice stuck
+  it('waits below the memory floor, retries after two seconds, and clears the wait on recovery', async() => {
+    const reads:WakeAdmissionMemoryReadResult[] = [
+      { status: 'available', availableBytes: 499 * 1024 * 1024, ageMs: 0 },
+      { status: 'available', availableBytes: 600 * 1024 * 1024, ageMs: 0 },
     ];
+    const { admission, time } = memoryHarness(async() => reads.shift()!);
+    const notices:Array<[boolean, string | undefined]> = [];
+    let starts = 0;
+    const launch = admission.admitStart({
+      kind: 'container',
+      onMemoryWait: (waiting, reason) => notices.push([waiting, reason]),
+    }, async() => { starts++ });
     await settle();
-    expect(order).toEqual(['automatic-1', 'automatic-2']);
-    expect(admission.status()).toMatchObject({ waitingFor: 'wake-rate', automaticStartsInWindow: 2 });
 
-    await admission.admitStart({ kind: 'container', priority: 'human' }, async() => { order.push('human') });
-    expect(order).toEqual(['automatic-1', 'automatic-2', 'human']);
-    expect(admission.status().automaticStartsInWindow).toBe(2);
-    expect(thirdStartedAt).toBeUndefined();
+    expect(starts).toBe(0);
+    expect(notices).toEqual([[true, 'memory_low']]);
+    expect(admission.status()).toMatchObject({ waitingFor: 'memory', memoryWaitReason: 'memory_low' });
+    expect(admission.maintenanceDeferral().reasons).toContain('memory');
+    await time.advance(1_999);
+    expect(starts).toBe(0);
+    await time.advance(1);
+    await launch;
+    expect(starts).toBe(1);
+    expect(notices).toEqual([[true, 'memory_low'], [false, undefined]]);
+  });
 
-    await time.advance(10_000);
-    expect(order).toEqual(['automatic-1', 'automatic-2', 'human', 'automatic-3']);
-    expect(thirdStartedAt).toBe(10_000);
-    await Promise.all(automatic);
+  // Story: Every queued start held by low VM memory gets its own waiting notice, not only the queue head
+  // Asked: 2026-12-23 · Source: Coding Manager A4 direction for PR #4440
+  // Catches: later queued starts remaining silent while the head alone reports the memory hold
+  it('notifies every queued start when low memory holds the queue', async() => {
+    const { admission } = memoryHarness(async() => ({
+      status: 'available', availableBytes: 100 * 1024 * 1024, ageMs: 0,
+    }));
+    const notices:Array<Array<[boolean, string | undefined]>> = [[], [], []];
+    const launches = notices.map((events) => admission.admitStart({
+      kind: 'container',
+      onMemoryWait: (waiting, reason) => events.push([waiting, reason]),
+    }, async() => undefined));
+    const rejected = launches.map(launch => launch.catch(error => error));
+    await settle();
+
+    expect(notices).toEqual([
+      [[true, 'memory_low']],
+      [[true, 'memory_low']],
+      [[true, 'memory_low']],
+    ]);
+    expect(admission.status()).toMatchObject({ waitingFor: 'memory', queuedLaunches: 3 });
+
+    admission.dispose();
+    expect(await Promise.all(rejected)).toEqual([
+      expect.objectContaining({ name: 'AbortError' }),
+      expect.objectContaining({ name: 'AbortError' }),
+      expect.objectContaining({ name: 'AbortError' }),
+    ]);
+  });
+
+  // Story: A chat Jonathon starts is never held by low VM memory, and a background start held by low memory keeps waiting without a false clear
+  // Asked: 2026-12-23 · Source: wake-safeguards REVISION-2-no-failing-guardrail.md R1/R3
+  // Catches: a human start waiting on the memory hold, or its start clearing the notice of a background start still held
+  it('starts a human request at once while an automatic start stays held by low memory', async() => {
+    const { admission } = memoryHarness(async() => ({
+      status: 'available', availableBytes: 100 * 1024 * 1024, ageMs: 0,
+    }));
+    const automaticNotices:Array<[boolean, string | undefined]> = [];
+    let automaticStarted = false;
+    void admission.admitStart({
+      kind: 'container',
+      onMemoryWait: (waiting, reason) => automaticNotices.push([waiting, reason]),
+    }, async() => { automaticStarted = true }).catch(() => undefined);
+    await settle();
+    expect(automaticNotices).toEqual([[true, 'memory_low']]);
+
+    const humanNotices:Array<[boolean, string | undefined]> = [];
+    let humanStarted = false;
+    await admission.admitStart({
+      kind: 'model-cli', priority: 'human',
+      onMemoryWait: (waiting, reason) => humanNotices.push([waiting, reason]),
+    }, async() => { humanStarted = true });
+
+    expect(humanStarted).toBe(true);
+    expect(humanNotices).toEqual([]);
+    expect(automaticStarted).toBe(false);
+    expect(automaticNotices).toEqual([[true, 'memory_low']]);
+    expect(admission.status()).toMatchObject({ waitingFor: 'memory', queuedLaunches: 1 });
+    admission.dispose();
+  });
+
+  // Story: Jonathon's starts wait until VM memory is readable and warn once after ten seconds with the probe error
+  // Asked: 2026-12-23 · Source: Product Owner W2 ruling
+  // Catches: unreadable probes admitting work, retry-warning spam, an early warning, or losing the probe failure reason
+  it('holds unreadable memory, warns once at ten seconds, and admits after thirty seconds', async() => {
+    const warnings:Array<{ message:string; details:unknown }> = [];
+    const { admission, time } = memoryHarness(
+      async() => ({ status: 'unavailable', reason: 'command_failed' }),
+      { warn: (message, details) => warnings.push({ message, details }) },
+    );
+    const notices:Array<[boolean, string | undefined]> = [];
+    let starts = 0;
+    const launch = admission.admitStart({
+      kind: 'container',
+      onMemoryWait: (waiting, reason) => notices.push([waiting, reason]),
+    }, async() => { starts++ });
+    await settle();
+    const unreadableWarnings = () => warnings.filter(w => w.message.includes('waiting after continuous unreadable'));
+
+    expect(starts).toBe(0);
+    expect(notices).toEqual([[true, 'memory_unreadable']]);
+    expect(admission.status()).toMatchObject({ waitingFor: 'memory', memoryWaitReason: 'memory_unreadable' });
+
+    // Drainer backoff probes at 2s, 6s, 14s, 22s, 30s: no warning before ten seconds.
+    await time.advance(13_999);
+    expect(starts).toBe(0);
+    expect(unreadableWarnings()).toEqual([]);
+
+    await time.advance(1);
+    expect(starts).toBe(0);
+    expect(unreadableWarnings()).toHaveLength(1);
+    expect(unreadableWarnings()[0].details).toMatchObject({ reason: 'command_failed' });
+
+    await time.advance(15_999);
+    expect(starts).toBe(0);
+
+    await time.advance(1);
+    await launch;
+    expect(starts).toBe(1);
+    expect(unreadableWarnings()).toHaveLength(1);
+    expect(notices).toEqual([[true, 'memory_unreadable'], [false, undefined]]);
+  });
+
+
+  // Story: Once Jonathon's VM is observed below 500 MiB, unreadable follow-up probes cannot release the held start
+  // Asked: 2026-12-22 · Source: wake-safeguards ACCEPTANCE.md W2 break-it follow-up
+  // Catches: the three-failure fail-open bound overriding a fresh below-floor reading and hiding its notice
+  it('keeps a known-low start held through three unavailable follow-up probes', async() => {
+    const reads:WakeAdmissionMemoryReadResult[] = [
+      { status: 'available', availableBytes: 499 * 1024 * 1024, ageMs: 0 },
+      { status: 'unavailable', reason: 'probe_timeout' },
+      { status: 'unavailable', reason: 'probe_timeout' },
+      { status: 'unavailable', reason: 'probe_timeout' },
+    ];
+    const { admission, time } = memoryHarness(async() => reads.shift()!);
+    const notices:Array<[boolean, string | undefined]> = [];
+    let starts = 0;
+    const launch = admission.admitStart({
+      kind: 'container',
+      onMemoryWait: (waiting, reason) => notices.push([waiting, reason]),
+    }, async() => { starts++ });
+    const rejected = launch.catch(error => error);
+    await settle();
+
+    await time.advance(6_000);
+    // Drainer backoff probes at 0s, 2s, 6s consumed the low reading and two failures; still held (<30s unreadable).
+    expect(starts).toBe(0);
+    expect(reads).toHaveLength(1);
+    expect(notices).toEqual([[true, 'memory_low'], [true, 'memory_unreadable']]);
+    expect(admission.status()).toMatchObject({ waitingFor: 'memory', queuedLaunches: 1 });
+
+    admission.dispose();
+    expect(await rejected).toMatchObject({ name: 'AbortError' });
+    expect(notices).toEqual([[true, 'memory_low'], [true, 'memory_unreadable'], [false, undefined]]);
+  });
+
+  // Story: Backend absence is safe to admit even after a below-floor reading because there is no owned VM to protect
+  // Asked: 2026-12-23 · Source: Product Owner W2 ruling
+  // Catches: stale low-memory state deadlocking startup when the backend is not started or not applicable
+  it.each(['backend_not_started', 'not_applicable'] as const)(
+    'admits %s after an earlier low reading',
+    async(reason) => {
+      const reads:WakeAdmissionMemoryReadResult[] = [
+        { status: 'available', availableBytes: 499 * 1024 * 1024, ageMs: 0 },
+        { status: 'unavailable', reason },
+      ];
+      const { admission, time } = memoryHarness(async() => reads.shift()!);
+      const notices:Array<[boolean, string | undefined]> = [];
+      let starts = 0;
+      const launch = admission.admitStart({
+        kind: 'container',
+        onMemoryWait: (waiting, waitReason) => notices.push([waiting, waitReason]),
+      }, async() => { starts++ });
+      await settle();
+
+      expect(starts).toBe(0);
+      expect(notices).toEqual([[true, 'memory_low']]);
+      await time.advance(2_000);
+      await launch;
+      expect(starts).toBe(1);
+      expect(notices).toEqual([[true, 'memory_low'], [false, undefined]]);
+    },
+  );
+
+
+  // Story: Suspend and resume make a pre-sleep low-memory sample stale before admission resumes
+  // Asked: 2026-12-23 · Source: Product Owner W2 ruling
+  // Catches: carrying a low reason across sleep and misreporting unreadable post-resume memory as still known-low
+  it('invalidates a pre-sleep low reading across suspend and resume', async() => {
+    const reads:WakeAdmissionMemoryReadResult[] = [
+      { status: 'available', availableBytes: 499 * 1024 * 1024, ageMs: 0 },
+      { status: 'unavailable', reason: 'probe_timeout' },
+    ];
+    const { admission } = memoryHarness(async() => reads.shift()!);
+    const notices:Array<[boolean, string | undefined]> = [];
+    const launch = admission.admitStart({
+      kind: 'container',
+      onMemoryWait: (waiting, reason) => notices.push([waiting, reason]),
+    }, async() => undefined);
+    const rejected = launch.catch(error => error);
+    await settle();
+    expect(notices).toEqual([[true, 'memory_low']]);
+
+    admission.onSuspend();
+    admission.onResume();
+    await settle();
+
+    expect(admission.status()).toMatchObject({ waitingFor: 'memory', memoryWaitReason: 'memory_unreadable' });
+    expect(notices).toEqual([[true, 'memory_low'], [true, 'memory_unreadable']]);
+    admission.dispose();
+    expect(await rejected).toMatchObject({ name: 'AbortError' });
+  });
+
+
+  // Story: Jonathon's starts recover when the VM memory probe hangs instead of remaining blocked forever
+  // Asked: 2026-12-22 · Source: wake-safeguards break-it review follow-up
+  // Catches: a never-resolving probe preventing its timeout and two-second recovery retry
+  it('times out a hung memory probe and retries until memory can be read', async() => {
+    let reads = 0;
+    let timedOutProbeWasAborted = false;
+    const { admission, time } = memoryHarness(async signal => {
+      if (++reads === 1) {
+        return await new Promise<WakeAdmissionMemoryReadResult>(() => {
+          signal?.addEventListener('abort', () => { timedOutProbeWasAborted = true; });
+        });
+      }
+      return { status: 'available', availableBytes: 700 * 1024 * 1024, ageMs: 0 };
+    });
+    let starts = 0;
+    const launch = admission.admitStart({ kind: 'container' }, async() => { starts++ });
+    await settle();
+
+    await time.advance(2_999);
+    expect(starts).toBe(0);
+    await time.advance(1);
+    expect(admission.status().waitingFor).toBe('memory');
+    await time.advance(1_999);
+    expect(starts).toBe(0);
+    await time.advance(1);
+    await launch;
+    expect(reads).toBe(2);
+    expect(timedOutProbeWasAborted).toBe(true);
+    expect(starts).toBe(1);
+  });
+
+  // Story: Jonathon's admission decision uses a fresh VM memory reading rather than stale cached capacity
+  // Asked: 2026-12-22 · Source: wake-safeguards ACCEPTANCE.md W2 (brief frozen 8:41 PM)
+  // Catches: a reading older than five seconds being trusted without a fresh read
+  it('re-reads a memory sample older than five seconds before admitting', async() => {
+    const reads:WakeAdmissionMemoryReadResult[] = [
+      { status: 'available', availableBytes: 20 * 1024 ** 3, ageMs: 5_001 },
+      { status: 'available', availableBytes: 19 * 1024 ** 3, ageMs: 0 },
+    ];
+    const { admission } = memoryHarness(async() => reads.shift()!);
+    let starts = 0;
+    await admission.admitStart({ kind: 'container' }, async() => { starts++ });
+    expect(starts).toBe(1);
+    expect(reads).toHaveLength(0);
+  });
+
+  // Story: Jonathon's starts proceed when the VM backend has not started because no memory reader exists yet
+  // Asked: 2026-12-22 · Source: wake-safeguards ACCEPTANCE.md W2 (brief frozen 8:41 PM)
+  // Catches: backend_not_started being treated as unreadable memory and deadlocking startup
+  it('admits when the memory backend is not started', async() => {
+    const { admission } = memoryHarness(async() => ({ status: 'unavailable', reason: 'backend_not_started' }));
+    let starts = 0;
+    await admission.admitStart({ kind: 'container' }, async() => { starts++ });
+    expect(starts).toBe(1);
+    expect(admission.status().waitingFor).toBeUndefined();
+  });
+
+  // Story: Jonathon's chats with 19 GB of available VM memory start without a memory wait
+  // Asked: 2026-12-16, reaffirmed 2026-12-22 · Source: wake-safeguards ACCEPTANCE.md superseded-spec direction
+  // Catches: healthy memory incorrectly showing or entering a memory wait
+  it('starts with 19 GB available without a memory-wait transition', async() => {
+    const { admission } = memoryHarness(async() => ({ status: 'available', availableBytes: 19 * 1024 ** 3, ageMs: 0 }));
+    const notices:boolean[] = [];
+    let starts = 0;
+    await admission.admitStart({ kind: 'model-cli', priority: 'human', onMemoryWait: waiting => notices.push(waiting) }, async() => { starts++ });
+    expect(starts).toBe(1);
+    expect(notices).toEqual([]);
+    expect(admission.status().waitingFor).toBeUndefined();
+  });
+
+  // Story: Jonathon can quit while starts are queued without leaving orphaned requests or a stuck memory notice
+  // Asked: 2026-12-22 · Source: wake-safeguards ACCEPTANCE.md break-it charter (brief frozen 8:41 PM)
+  // Catches: dispose leaving a queued promise unresolved or failing to clear onMemoryWait
+  it('rejects queued starts and clears memory wait when disposed', async() => {
+    const { admission } = memoryHarness(async() => ({ status: 'available', availableBytes: 100 * 1024 * 1024, ageMs: 0 }));
+    const notices:boolean[] = [];
+    const launch = admission.admitStart({ kind: 'container', onMemoryWait: waiting => notices.push(waiting) }, async() => undefined);
+    const rejected = launch.catch(error => error);
+    await settle();
+    expect(notices).toEqual([true]);
+
+    admission.dispose();
+    const error = await rejected;
+    expect(error).toMatchObject({ name: 'AbortError' });
+    expect(notices).toEqual([true, false]);
+    expect(admission.status().queuedLaunches).toBe(0);
+  });
+
+  // Story: Cancelling a start while memory holds it removes the wait notice and never launches the cancelled work
+  // Asked: 2026-12-22 · Source: wake-safeguards ACCEPTANCE.md break-it charter
+  // Catches: an aborted queued start launching later or leaving "Waiting for memory" stuck in chat
+  it('clears the memory wait and rejects when the queued request is aborted', async() => {
+    const { admission } = memoryHarness(async() => ({ status: 'available', availableBytes: 100 * 1024 * 1024, ageMs: 0 }));
+    const controller = new AbortController();
+    const notices:boolean[] = [];
+    let starts = 0;
+    const launch = admission.admitStart({
+      kind: 'container', signal: controller.signal, onMemoryWait: waiting => notices.push(waiting),
+    }, async() => { starts++ });
+    const rejected = launch.catch(error => error);
+    await settle();
+    expect(notices).toEqual([true]);
+
+    controller.abort();
+    const error = await rejected;
+    expect(error).toMatchObject({ name: 'AbortError' });
+    expect(starts).toBe(0);
+    expect(notices).toEqual([true, false]);
+    expect(admission.status().queuedLaunches).toBe(0);
   });
 
   // Story: Jonathon can replay the observed 17-start wake trace and see the old path burst while the fixed scheduler spreads it

@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { getBuiltinAgentSpecs } from '@pkg/agent/builtinAgents/index';
-import { heartbeatPrompt } from '@pkg/agent/prompts/heartbeat';
+import { heartbeatBasePrompt } from '@pkg/agent/prompts/heartbeat';
 import { buildSoulSection, SOUL_CONTENT } from '@pkg/agent/prompts/sections/soul';
 import { FILES_AND_PROJECTS } from '@pkg/agent/prompts/sections/tooling';
 import type { PromptBuildContext } from '@pkg/agent/prompts/SystemPromptBuilder';
@@ -22,16 +22,16 @@ describe('Projects (human) vs Memory (agent) prompt contract', () => {
       ['SOUL_CONTENT', SOUL_CONTENT],
       ['local soul', localSoul],
       ['FILES_AND_PROJECTS', FILES_AND_PROJECTS],
-      ['heartbeatPrompt', heartbeatPrompt],
+      ['heartbeatBasePrompt', heartbeatBasePrompt],
     ] as const) {
       expect(STALE_PROJECTS_BOOKKEEPING_RE.test(text), `${ label } still points agent bookkeeping into Projects/`).toBe(false);
       expect(text, `${ label } must mention Projects/`).toContain('Projects/');
       expect(text, `${ label } must direct agent tracking to Memory/`).toContain('Memory/');
-      expect(text, `${ label } must reference Memory/MEMORY.md`).toContain('Memory/MEMORY.md');
+      if (label !== 'heartbeatBasePrompt') expect(text, `${ label } must reference Memory/MEMORY.md`).toContain('Memory/MEMORY.md');
     }
 
-    expect(heartbeatPrompt).toContain('Memory/sulla/heartbeat-idea-lab/');
-    expect(heartbeatPrompt).not.toContain('Projects/heartbeat-idea-lab/');
+    expect(heartbeatBasePrompt).toContain('Memory/sulla/heartbeat-idea-lab/');
+    expect(heartbeatBasePrompt).not.toContain('Projects/heartbeat-idea-lab/');
   });
 
   it('keeps all built-in agent specs free of Projects/ agent bookkeeping directives', () => {

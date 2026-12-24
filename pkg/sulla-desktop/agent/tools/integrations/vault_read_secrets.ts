@@ -6,17 +6,26 @@
 import { integrations } from '../../integrations/catalog';
 import { getIntegrationService } from '../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
+import { configuredVaultBrokerProvider, usesContainerVaultAuthority } from '../../../vault-broker';
 import { BaseTool, ToolResponse } from '../base';
+import type { ToolExecutionContext } from '../executionContext';
 import { WebsiteAccountVisibility } from './WebsiteAccountVisibility';
 
 import { getExtensionService } from '@pkg/agent/services/ExtensionService';
 
 /**
  * Integration Get Credentials Tool - Worker class for execution
- * Returns credentials for ALL accounts of a given integration.
+ * Returns credentials for ALL accounts of a given integration, or one exact account when
+ * `account_id` is provided (including secret-free dynamic presence when backed by Vault).
  * The default account is marked with ★ DEFAULT.
  */
 export class IntegrationGetCredentialsWorker extends BaseTool {
+  private static readonly ACCOUNT_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+  private static readonly BROKER_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,159}$/;
+  private static readonly SYSTEM_METADATA_KEYS: readonly string[] = Object.freeze([
+    'connection_status', 'connected_at', 'last_sync_at', 'account_label', 'llm_access',
+  ]);
+
   name = '';
   description = '';
 
@@ -28,7 +37,15 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
   }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const { account_type } = input;
+    const { account_type, account_id } = input;
+
+    if (account_id !== undefined &&
+        (typeof account_id !== 'string' || !IntegrationGetCredentialsWorker.ACCOUNT_ID_PATTERN.test(account_id))) {
+      return {
+        successBoolean: false,
+        responseString: 'The selected integration account is invalid.',
+      };
+    }
 
     try {
       const service = getIntegrationService();
@@ -53,13 +70,31 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
       await service.initialize();
 
-      // List all accounts for this integration this agent may know about
+      // List all accounts for this integration this agent may know about, narrowing by exact account_id before visibility checks.
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
+      const verifiedCaller = this.verifiedCallerFor(agentId);
       const metadataOptions = { strict: account_type === 'website', agentContext: this.executionContext };
-      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type,
-        await service.getAccounts(account_type, { ...metadataOptions, audience: 'agent' }), agentId, this.executionContext);
+      const candidateAccounts = await service.getAccounts(account_type, { ...metadataOptions, audience: 'agent' });
+      const selectedAccounts = account_id === undefined
+        ? candidateAccounts
+        : candidateAccounts.filter(acct => acct.account_id === account_id);
+      const accounts = await this.websiteAccounts.visibleAccounts(
+        service, account_type, selectedAccounts, agentId, this.executionContext,
+      );
+      if (account_id !== undefined && accounts.length === 0) {
+        return {
+          successBoolean: false,
+          responseString: `Account is not available for integration "${ account_type }".`,
+        };
+      }
+
       const catalogProperties = catalogEntry.properties ?? [];
+      const catalogPropertyKeys = new Set(catalogProperties.map(prop => prop.key));
       const secretKeys = new Set(catalogProperties.filter(p => p.type === 'password').map(p => p.key));
+      const excludedPresenceNames = new Set([
+        ...catalogPropertyKeys,
+        ...IntegrationGetCredentialsWorker.SYSTEM_METADATA_KEYS,
+      ]);
 
       let responseString = `Integration: ${ account_type } (${ catalogEntry.name })\n`;
 
@@ -81,14 +116,18 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
         const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
         const formValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
 
-        // Build a map of property key -> stored value
+        // Keep rendered values strictly scoped to catalog-declared keys; never emit raw dynamic fields.
+        let storedLlmAccess: string | undefined;
         const storedValues: Record<string, string> = {};
         for (const fv of formValues) {
-          storedValues[fv.property] = fv.value;
+          if (fv.property === 'llm_access') storedLlmAccess = fv.value;
+          if (catalogPropertyKeys.has(fv.property)) {
+            storedValues[fv.property] = fv.value;
+          }
         }
 
         // Check LLM access level for this account
-        const llmAccess = this.credentialAccess.levelFor({ storedLevel: storedValues['llm_access'], agentId });
+        const llmAccess = this.credentialAccess.levelFor({ storedLevel: storedLlmAccess, agentId });
 
         // If access is 'none', skip this account entirely
         if (llmAccess === 'none') {
@@ -131,12 +170,21 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
                 displayValue = raw;
               }
             } else {
-              // Full access returns the Vault value without a second masking layer.
+              // Full access returns the Vault value for catalog-declared fields only.
               displayValue = raw;
             }
           }
           responseString += `- ${ prop.title } (${ prop.key }): ${ displayValue } (${ prop.required ? 'Required' : 'Optional' })\n`;
         });
+
+        if (account_id !== undefined && verifiedCaller && usesContainerVaultAuthority()) {
+          responseString += await this.formatAdditionalCredentialPresence(
+            verifiedCaller,
+            account_type,
+            acct.account_id,
+            excludedPresenceNames,
+          );
+        }
 
         responseString += `\n`;
       }
@@ -159,6 +207,54 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
           responseString: 'Error retrieving integration credentials: Unknown error',
         };
       }
+    }
+  }
+
+  private verifiedCallerFor(agentId: string): ToolExecutionContext | undefined {
+    const context = this.executionContext;
+    if (!context || typeof context.agent_id !== 'string') return undefined;
+    const trimmedAgentId = context.agent_id.trim();
+    if (!trimmedAgentId || !IntegrationGetCredentialsWorker.BROKER_IDENTIFIER_PATTERN.test(trimmedAgentId)) {
+      return undefined;
+    }
+    if (trimmedAgentId !== agentId) return undefined;
+    return trimmedAgentId === context.agent_id ? context : { ...context, agent_id: trimmedAgentId };
+  }
+
+  private async formatAdditionalCredentialPresence(
+    verifiedCaller: ToolExecutionContext,
+    integrationId: string,
+    accountId: string,
+    excludedPresenceNames: ReadonlySet<string>,
+  ): Promise<string> {
+    try {
+      const broker = configuredVaultBrokerProvider.requireConfiguredCredentialBroker();
+      if (typeof broker.integrationPresenceForAgent !== 'function') return '';
+      const excludedForRequest = [...excludedPresenceNames]
+        .filter(name => IntegrationGetCredentialsWorker.ACCOUNT_ID_PATTERN.test(name))
+        .slice(0, 512);
+      const presence = await broker.integrationPresenceForAgent(
+        verifiedCaller,
+        integrationId,
+        accountId,
+        excludedForRequest,
+      );
+      const accountPresence = Array.isArray(presence?.accounts)
+        ? presence.accounts.find(account => account.accountId === accountId)
+        : undefined;
+      const additionalProperties = Object.entries(accountPresence?.properties ?? {})
+        .filter(([name, present]) => typeof present === 'boolean' && !excludedPresenceNames.has(name));
+      if (additionalProperties.length === 0) return '';
+
+      let section = 'Additional credential presence:\n';
+      for (const [name, present] of additionalProperties) {
+        const sanitizedName = name.replace(/[\u0000-\u001f\u007f]/g, ' ');
+        section += `- ${ sanitizedName }: ${ present ? '[SET]' : '[NOT SET]' }\n`;
+      }
+      return section;
+    } catch {
+      // Fail closed cleanly on 404/version-skew or broker error without crashing or leaking data.
+      return '';
     }
   }
 }

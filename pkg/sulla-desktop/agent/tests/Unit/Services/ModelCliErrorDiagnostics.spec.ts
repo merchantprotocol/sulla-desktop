@@ -554,7 +554,7 @@ describe('public model CLI lifecycle diagnostics', () => {
     vi.spyOn(providerSessionStore, 'delete').mockImplementation(async key => { sessionCache.delete(key) });
     vi.spyOn(redisClient, 'get').mockResolvedValue(null);
     vi.spyOn(redisClient, 'set').mockResolvedValue('OK');
-    vi.spyOn(providerUsageProvider.usage, 'record').mockResolvedValue(undefined);
+    vi.spyOn(providerUsageProvider.usage, 'record').mockResolvedValue(true);
     vi.spyOn(providerUsageProvider.agentThreadUsage, 'record').mockResolvedValue(undefined);
 
     const messages: ChatMessage[] = [
@@ -864,7 +864,7 @@ describe('failed CLI process exit evidence', () => {
     vi.spyOn(providerSessionStore, 'delete').mockResolvedValue(undefined);
     vi.spyOn(redisClient, 'get').mockResolvedValue(null);
     vi.spyOn(redisClient, 'set').mockResolvedValue('OK');
-    vi.spyOn(providerUsageProvider.usage, 'record').mockResolvedValue(undefined);
+    vi.spyOn(providerUsageProvider.usage, 'record').mockResolvedValue(true);
     vi.spyOn(providerUsageProvider.agentThreadUsage, 'record').mockResolvedValue(undefined);
 
     const transport = new SyntheticProviderExecutionTransport(processes);

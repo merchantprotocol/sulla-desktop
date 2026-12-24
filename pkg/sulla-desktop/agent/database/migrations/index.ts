@@ -195,6 +195,17 @@ import { AgentTranscriptTelemetryIndexes } from './0203_agent_transcript_telemet
 import { CreateTelemetryFrozenScopesMigration } from './0204_create_telemetry_frozen_scopes';
 import { AddPinnedBrowserBookmarksMigration } from './0205_add_pinned_browser_bookmarks';
 import { AddMarketplaceFilesSupportMigration } from './0206_add_marketplace_files_support';
+import { AgentTaskAgentThreadSearchIndex } from './0207_agent_task_agent_thread_search_index';
+import { up as up_0208, down as down_0208 } from './0208_heartbeat_history_tags';
+import { AgentTranscriptStorageDeltasMigration } from './0208_agent_transcript_storage_deltas';
+import { PartitionAgentTranscriptMessagesMigration } from './0211_partition_agent_transcript_messages';
+import { HeartbeatQuotaPacingMigration } from './0210_heartbeat_quota_pacing';
+import { RetireHeartbeatPromptSettingMigration } from './0211_retire_heartbeat_prompt_setting';
+import { ClearUnownedHeartbeatModelPinMigration } from './0212_clear_unowned_heartbeat_model_pin';
+import { ProviderUsageRecordsMigration } from './0220_provider_usage_records';
+import { CreateAgentTurnFactsMigration } from './0221_create_agent_turn_facts';
+import { CreateRunawayAlarmIncidentsMigration } from './0222_create_runaway_alarm_incidents';
+import { ProviderUsageBackfillStateMigration } from './0223_provider_usage_backfill_state';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -385,4 +396,15 @@ export const migrationsRegistry = [
   { name: '0204_create_telemetry_frozen_scopes', up: CreateTelemetryFrozenScopesMigration.up, down: CreateTelemetryFrozenScopesMigration.down },
   { name: '0205_add_pinned_browser_bookmarks', up: AddPinnedBrowserBookmarksMigration.up, down: AddPinnedBrowserBookmarksMigration.down },
   { name: '0206_add_marketplace_files_support', up: AddMarketplaceFilesSupportMigration.up, down: AddMarketplaceFilesSupportMigration.down },
+  { name: '0207_agent_task_agent_thread_search_index', up: AgentTaskAgentThreadSearchIndex.up, down: AgentTaskAgentThreadSearchIndex.down, transactional: false },
+  { name: '0208_heartbeat_history_tags', up: up_0208, down: down_0208 },
+  { name: '0208_agent_transcript_storage_deltas', up: AgentTranscriptStorageDeltasMigration.up, down: AgentTranscriptStorageDeltasMigration.down },
+  { name: '0210_heartbeat_quota_pacing', up: HeartbeatQuotaPacingMigration.up, down: HeartbeatQuotaPacingMigration.down },
+  { name: '0211_retire_heartbeat_prompt_setting', up: RetireHeartbeatPromptSettingMigration.up, down: RetireHeartbeatPromptSettingMigration.down },
+  { name: '0212_clear_unowned_heartbeat_model_pin', up: ClearUnownedHeartbeatModelPinMigration.up, down: ClearUnownedHeartbeatModelPinMigration.down },
+  { name: '0220_provider_usage_records', up: ProviderUsageRecordsMigration.up, down: ProviderUsageRecordsMigration.down },
+  { name: '0221_create_agent_turn_facts', up: CreateAgentTurnFactsMigration.up, down: CreateAgentTurnFactsMigration.down },
+  { name: '0222_create_runaway_alarm_incidents', up: CreateRunawayAlarmIncidentsMigration.up, down: CreateRunawayAlarmIncidentsMigration.down },
+  { name: '0223_provider_usage_backfill_state', up: ProviderUsageBackfillStateMigration.up, down: ProviderUsageBackfillStateMigration.down },
+  { name: '0211_partition_agent_transcript_messages', up: PartitionAgentTranscriptMessagesMigration.up, down: PartitionAgentTranscriptMessagesMigration.down, transactional: false },
 ] as const;

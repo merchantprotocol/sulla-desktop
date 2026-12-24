@@ -70,7 +70,7 @@ export class LegacyVaultDatabase {
     for (const file of (await readdir(dir)).filter(name => /^\d{3}_.+\.sql$/.test(name)).sort()) {
       const sql = await readFile(resolve(dir, file), 'utf8');
       if (this.pglite) await this.pglite.exec(sql.replace('CREATE EXTENSION IF NOT EXISTS pgcrypto;', ''));
-      else await this.db.query(sql);
+      else await this.db.query(sql.replaceAll('public.audit_log', `"${ this.schema }".audit_log`));
     }
     if (this.pglite) await this.pglite.exec(SYNC_SCHEMA_SQL);
     else await this.db.query(SYNC_SCHEMA_SQL);
