@@ -39,15 +39,21 @@ describe('LauncherCapabilityLiveSet', () => {
     expect(keys.has(key('life-1'))).toBe(false);
   });
 
-  it('stays live for a retained container until every run releases its hold', async() => {
+  // Story: A retained container's new run stays live when the previous run's lifecycle closes late
+  // Asked: 2026-12-24 · Source: remove-the-band-aids brief B4 + Opus r4 should-fix (manager direction 2026-12-24)
+  // Catches: an older run releasing its hold after a newer run opened, withdrawing the newer run's liveness (Redis key deleted, tools refused)
+  it('leaves the newer run live when the older run releases late', async() => {
     const { set, keys } = fixture();
-    const a = set.open('life-1', 'run-1');
-    const b = set.open('life-1', 'run-1');
-    await a.release();
-    expect(set.isLive('life-1', 'run-1')).toBe(true);
-    await b.release();
-    expect(set.isLive('life-1', 'run-1')).toBe(false);
-    expect(keys.size).toBe(0);
+    const older = set.open('life-1', 'run-1');
+    await older.published;
+    const newer = set.open('life-1', 'run-2');
+    await newer.published;
+    await older.release();
+    expect(set.isLive('life-1', 'run-2')).toBe(true);
+    expect(keys.get(key('life-1'))).toBe('run-2');
+    await newer.release();
+    expect(set.isLive('life-1', 'run-2')).toBe(false);
+    expect(keys.has(key('life-1'))).toBe(false);
   });
 
   it('rebuilds the Redis mirror on ready: drops stale keys from a crashed Desktop, restores live ones', async() => {
