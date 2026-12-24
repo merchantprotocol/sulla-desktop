@@ -69,7 +69,7 @@ function trackerHarness(options: { task?: Record<string, any>; inbox?: ChatMessa
     returned:         async() => false,
     unreadInputs:     () => inbox,
     queuedCompletions: () => false,
-    settleStaleInput: (messages) => { settled.push(messages) },
+    settleStaleInput: (messages: any) => { settled.push(messages) },
   } as any;
   const tracker = new DelegatedSilentTurnTracker({}, ports);
   return { tracker, task, inbox, settled, waits: () => waits };

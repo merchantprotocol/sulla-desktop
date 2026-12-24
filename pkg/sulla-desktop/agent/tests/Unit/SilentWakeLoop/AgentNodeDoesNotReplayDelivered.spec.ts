@@ -15,7 +15,7 @@ import { AgentNode } from '../../../nodes/AgentNode';
 
 function harness(afterAgent: (state: any) => void) {
   const node = new AgentNode();
-  vi.spyOn(node as any, 'executeAgent').mockImplementation(async(_prompt: string, state: any) => { afterAgent(state); return '[SILENT]' });
+  vi.spyOn(node as any, 'executeAgent').mockImplementation((async(_prompt: string, st: any) => { afterAgent(st); return '[SILENT]' }) as any);
   vi.spyOn(node as any, 'getChatController').mockReturnValue({ setMode: vi.fn() });
   vi.spyOn(node as any, 'enrichPrompt').mockResolvedValue('test prompt');
   vi.spyOn(node as any, 'shouldInjectObservationsForAgent').mockResolvedValue(false);
