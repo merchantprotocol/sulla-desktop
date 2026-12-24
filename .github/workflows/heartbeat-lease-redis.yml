@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Heartbeat singleton run lease: the claim/renew/release logic is Redis Lua, so it
+# is exercised against a real Redis service (a fake cannot prove atomicity or TTL).
+name: Heartbeat lease (real Redis)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/heartbeat-lease-redis.yml'
+      - 'pkg/sulla-desktop/agent/services/HeartbeatRunLease.ts'
+      - 'pkg/sulla-desktop/agent/services/HeartbeatWakeCoalescer.ts'
+      - 'pkg/sulla-desktop/agent/tests/Redis/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  heartbeat-lease:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Install dependencies (no lifecycle scripts)
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Run lease specs against real Redis
+        env:
+          REDIS_URL: redis://127.0.0.1:6379
+        run: node --experimental-transform-types --test pkg/sulla-desktop/agent/tests/Redis/HeartbeatRunLease.redis-test.mts
