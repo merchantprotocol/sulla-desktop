@@ -49,7 +49,10 @@ export class ProviderUsageService extends Service {
     const key = this.providers[providerId]?.limitSource?.key ?? `${providerId}LimitSnapshot`;
     await this.queue.enqueue(key, async () => {
       const current = this.codec.snapshot(await this.repository.setting(key, null));
-      const merged = new Map(current?.windows.map((window) => [window.id, window]) ?? []);
+      // A stored window with no known duration can never be classified or replaced by a
+      // later reading (older builds saved unnamed Claude events as 'current'); drop it.
+      const retained = current?.windows.filter((window) => (window.windowMinutes ?? 0) > 0) ?? [];
+      const merged = new Map(retained.map((window) => [window.id, window]));
       const incoming = this.codec.snapshot(snapshot) ?? snapshot;
       for (const window of incoming.windows) {
         merged.set(window.id, window);

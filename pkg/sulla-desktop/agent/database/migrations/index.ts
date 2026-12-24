@@ -200,6 +200,8 @@ import { up as up_0208, down as down_0208 } from './0208_heartbeat_history_tags'
 import { AgentTranscriptStorageDeltasMigration } from './0208_agent_transcript_storage_deltas';
 import { PartitionAgentTranscriptMessagesMigration } from './0211_partition_agent_transcript_messages';
 import { HeartbeatQuotaPacingMigration } from './0210_heartbeat_quota_pacing';
+import { RetireHeartbeatPromptSettingMigration } from './0211_retire_heartbeat_prompt_setting';
+import { ClearUnownedHeartbeatModelPinMigration } from './0212_clear_unowned_heartbeat_model_pin';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -394,5 +396,7 @@ export const migrationsRegistry = [
   { name: '0208_heartbeat_history_tags', up: up_0208, down: down_0208 },
   { name: '0208_agent_transcript_storage_deltas', up: AgentTranscriptStorageDeltasMigration.up, down: AgentTranscriptStorageDeltasMigration.down },
   { name: '0210_heartbeat_quota_pacing', up: HeartbeatQuotaPacingMigration.up, down: HeartbeatQuotaPacingMigration.down },
+  { name: '0211_retire_heartbeat_prompt_setting', up: RetireHeartbeatPromptSettingMigration.up, down: RetireHeartbeatPromptSettingMigration.down },
+  { name: '0212_clear_unowned_heartbeat_model_pin', up: ClearUnownedHeartbeatModelPinMigration.up, down: ClearUnownedHeartbeatModelPinMigration.down },
   { name: '0211_partition_agent_transcript_messages', up: PartitionAgentTranscriptMessagesMigration.up, down: PartitionAgentTranscriptMessagesMigration.down, transactional: false },
 ] as const;
