@@ -18,6 +18,7 @@ import type {
   AgentImageProvider, GuestIdentityProvider, JobLivenessProbe, WorkspaceGuestCommands, WorkspaceMirrorSource,
 } from './SharedWorkspaceTypes';
 import type { SharedWorkspaceLayout } from './SharedWorkspaceLayout';
+import type { SharedWorkspaceSessionSweep } from './SharedWorkspaceSessionSweeper';
 
 export interface SharedWorkspaceServicesInputs {
   /** The launcher's agent image (already pulled/loaded in the guest). */
@@ -30,6 +31,10 @@ export interface SharedWorkspaceServicesInputs {
   guest?:     WorkspaceGuestCommands;
   identity?:  GuestIdentityProvider;
   extraCreateArgs?: (layout: SharedWorkspaceLayout) => Promise<string[]>;
+  /** See SharedWorkspaceRegistryDependencies.afterStart. */
+  afterStart?:     (layout: SharedWorkspaceLayout) => Promise<void>;
+  /** See SharedWorkspaceRegistryDependencies.sessionSweeper. */
+  sessionSweeper?: SharedWorkspaceSessionSweep;
 }
 
 /**
@@ -58,6 +63,7 @@ export class SharedWorkspaceServices {
     this.registry = new SharedWorkspaceRegistry({
       guest, shell, identity: inputs.identity ?? adapter, image: inputs.image, mirror: inputs.mirror,
       store: this.store, refresher: this.refresher, gate: this.gate, extraCreateArgs: inputs.extraCreateArgs,
+      afterStart: inputs.afterStart, sessionSweeper: inputs.sessionSweeper,
     });
     this.leases = new BranchWriterLeases(shell, inputs.liveness, inputs.instanceId);
     this.worktrees = new BranchWorktreeManager({

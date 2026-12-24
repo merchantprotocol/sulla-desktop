@@ -9,6 +9,8 @@ import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from '../gitCache/GitCach
 
 import type { SharedPackageStore } from './SharedPackageStore';
 import { SHARED_WORKSPACES_ROOT, SharedWorkspaceLayout } from './SharedWorkspaceLayout';
+import { SharedWorkspaceSessionRoots } from './SharedWorkspaceSession';
+import type { SharedWorkspaceSessionSweep } from './SharedWorkspaceSessionSweeper';
 import { KeyedSingleFlight, WorkspaceResetGate } from './WorkspaceConcurrency';
 import type { WorkspaceContainerShell } from './WorkspaceContainerShell';
 import type { WorkspaceOriginRefresher } from './WorkspaceOriginRefresher';
@@ -29,6 +31,15 @@ export interface SharedWorkspaceRegistryDependencies {
   gate:     WorkspaceResetGate;
   /** Extra `docker create` args (egress proxy env/labels, resource limits) supplied by the launcher wiring. */
   extraCreateArgs?: (layout: SharedWorkspaceLayout) => Promise<string[]>;
+  /**
+   * Runs after every slow-path container create/start, before the clone
+   * (the launcher wiring joins the service network and registers the
+   * workspace Files actor here). Must be idempotent: a container another
+   * process already started runs it again.
+   */
+  afterStart?: (layout: SharedWorkspaceLayout) => Promise<void>;
+  /** Removes leftovers of dead shared sessions; failures never fail an ensure. */
+  sessionSweeper?: SharedWorkspaceSessionSweep;
   network?: string;
   /** A ready workspace re-verified within this window is returned without a guest round trip. */
   verifiedTtlMs?: number;
@@ -112,6 +123,7 @@ export class SharedWorkspaceRegistry {
     if (await this.isReady(layout)) {
       await this.syncMainCheckout(workspace);
       this.verifiedAt.set(layout.repo, this.now());
+      this.sweepSessions(layout, false);
       return workspace;
     }
 
@@ -120,11 +132,20 @@ export class SharedWorkspaceRegistry {
     const mirrorPath = this.containerMirrorPath(await this.deps.mirror.ensure(layout.owner, layout.name));
     await this.deps.store.ensureVolume();
     await this.ensureContainer(layout, uid, gid);
+    await this.deps.afterStart?.(layout);
     await this.deps.store.prepareOwnership(workspace, uid, gid);
     await this.ensureCheckout(layout, mirrorPath);
     await this.syncMainCheckout(workspace);
     this.verifiedAt.set(layout.repo, this.now());
+    this.sweepSessions(layout, true);
     return workspace;
+  }
+
+  /** Never awaited and never throws: a sweep must not slow or fail an ensure (W2). */
+  private sweepSessions(layout: SharedWorkspaceLayout, slowPath: boolean): void {
+    const sweeper = this.deps.sessionSweeper;
+    if (!sweeper) return;
+    sweeper.afterEnsure(layout, slowPath).catch(() => { /* best effort; the next sweep retries */ });
   }
 
   /**
@@ -149,16 +170,26 @@ export class SharedWorkspaceRegistry {
     return state.trim() === 'ready';
   }
 
+  /**
+   * Also creates the shared-session parents: the secret and provider-files
+   * parents must exist before `docker create`/`start` binds them (a missing
+   * bind source fails the start, and /dev/shm is empty after a VM restart),
+   * and `.sulla/agents` holds the session homes.
+   */
   private async prepareDirectories(layout: SharedWorkspaceLayout, uid: number, gid: number): Promise<void> {
+    const sessions = SharedWorkspaceSessionRoots.forLayout(layout);
+    const dirs = [
+      SHARED_WORKSPACES_ROOT, layout.root, layout.stateDir, layout.leasesDir, `${ layout.stateDir }/home`,
+      sessions.sessionsDir, sessions.secretsParent, sessions.providerFilesParent,
+    ];
     await this.deps.guest.run(['sh', '-c', [
       'set -eu', 'umask 077',
-      'for d in "$3" "$4" "$5" "$6" "$7"; do [ ! -L "$d" ]; sudo install -d -m 0700 -o "$1" -g "$2" "$d"; done',
+      'uid="$1"; gid="$2"; count="$3"; shift 3',
+      'i=0; while [ "$i" -lt "$count" ]; do d="$1"; shift; i=$((i + 1)); [ ! -L "$d" ]; sudo install -d -m 0700 -o "$uid" -g "$gid" "$d"; done',
       // Locks taken inside the container (as the workspace user) and on the guest (as root) are the
       // same files: create them owned by the workspace user so a root-created one never locks it out.
-      'uid="$1"; gid="$2"; shift 7',
       'for f in "$@"; do [ ! -L "$f" ]; [ -e "$f" ] || sudo install -m 0600 -o "$uid" -g "$gid" /dev/null "$f"; sudo chown "$uid:$gid" "$f"; done',
-    ].join('\n'), 'sulla-ws-dirs', String(uid), String(gid),
-    SHARED_WORKSPACES_ROOT, layout.root, layout.stateDir, layout.leasesDir, `${ layout.stateDir }/home`,
+    ].join('\n'), 'sulla-ws-dirs', String(uid), String(gid), String(dirs.length), ...dirs,
     layout.ensureLock, layout.gitLock, layout.packagesGateLock, layout.packagesLock]);
   }
 
