@@ -75,6 +75,13 @@ export class DurableAgentInboxReceiverResolver implements AgentInboxReceiverReso
       : undefined;
     const replyMatch = canonicalReplyToThreadId ? unique.find(candidate => candidate.threadId === canonicalReplyToThreadId) : undefined;
     if (replyMatch) return { channel, threadId: replyMatch.threadId, agentId: channel, jobId: replyMatch.jobId, label: replyMatch.label };
+    // Heartbeat is a singleton: a bare <channel:heartbeat> always means the stable
+    // thread, even when Heartbeat's own default workers (agentId 'heartbeat') are
+    // live. Those task threads stay reachable through an explicit #threadId/#jobId.
+    if (this.heartbeatThreadIdentity.isHeartbeatChannel(channel)) {
+      const singleton = unique.find(candidate => candidate.threadId === HeartbeatThreadIdentity.THREAD_ID);
+      return { channel, threadId: HeartbeatThreadIdentity.THREAD_ID, agentId: channel, label: singleton?.label || 'Heartbeat' };
+    }
     const bound = unique.filter(candidate => candidate.jobId || candidate.manager);
     const executing = unique.filter(candidate => candidate.executing);
     const ambiguous = bound.length > 1 ? bound : executing.length > 1 ? executing : [];

@@ -9,7 +9,7 @@ import type { RedisClient } from '../database/RedisClient';
 import { RedisHeartbeatRunLeaseStore } from '../app/Repositories/HeartbeatRunLeaseRepository';
 import type { HeartbeatWakeBatch } from './HeartbeatWakeCoalescer';
 
-export { HEARTBEAT_RUN_LEASE_KEY, RedisHeartbeatRunLeaseStore } from '../app/Repositories/HeartbeatRunLeaseRepository';
+export { HEARTBEAT_RUN_LEASE_KEY, HEARTBEAT_PENDING_WORK_KEY, RedisHeartbeatRunLeaseStore } from '../app/Repositories/HeartbeatRunLeaseRepository';
 export type { HeartbeatLeaseRedisClientSource } from '../app/Repositories/HeartbeatRunLeaseRepository';
 
 export const HEARTBEAT_RUN_LEASE_TTL_MS = 60_000;
@@ -20,6 +20,12 @@ export const HEARTBEAT_RUN_LEASE_RENEW_MS = 20_000;
  * singleton lock for the life of the process.
  */
 export const HEARTBEAT_MAX_RUN_DURATION_MS = 45 * 60_000;
+/**
+ * After the max-run cap aborts a hung cycle, wait this long for the cooperative
+ * abort to settle before releasing the lease, so a new cycle cannot overlap the
+ * old one on thread 'heartbeat'.
+ */
+export const HEARTBEAT_HUNG_RUN_ABORT_GRACE_MS = 30_000;
 
 export interface HeartbeatRunLeaseOwner {
   bootId: string;
@@ -45,18 +51,29 @@ export interface HeartbeatLeaseClaim {
   owner: HeartbeatRunLeaseOwner;
 }
 
-export interface HeartbeatLeaseHandoff {
-  owner: HeartbeatRunLeaseOwner | null;
-  work: HeartbeatLeaseWork;
+/** Result of a token-fenced cycle completion; the lease is always released. */
+export interface HeartbeatLeaseCompletion {
+  /** Durable work still queued. Any follow-up must re-enter the run gate and claim afresh. */
+  pending: HeartbeatLeaseWork;
 }
+
+/** @deprecated Completion no longer hands the lease to a follow-up owner. */
+export type HeartbeatLeaseHandoff = HeartbeatLeaseCompletion;
 
 export interface HeartbeatRunLeaseStore {
   claim(owner: HeartbeatRunLeaseOwner, reason: string, initialWork: HeartbeatLeaseWork, ttlMs: number): Promise<boolean>;
+  /** Appends to durable pending work only while a lease exists; false means no active owner. */
   queueWake(reason: string, workflowRecovery: HeartbeatWorkflowRecoveryRequest | undefined, ttlMs: number): Promise<boolean>;
+  /** Appends work to the durable (non-expiring) pending record, lease or not. */
+  defer(work: HeartbeatLeaseWork): Promise<void>;
+  /** Reads the durable pending record without draining it. */
+  pending(): Promise<HeartbeatLeaseWork>;
+  /** Token-fenced: marks the cycle started and drains durable pending work into it. */
   begin(owner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<HeartbeatLeaseWork | null>;
   renew(owner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<boolean>;
-  complete(owner: HeartbeatRunLeaseOwner, nextOwner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<HeartbeatLeaseHandoff | null>;
-  /** Token-fenced delete. Returns the wakes queued on the record, or null when another owner holds it. */
+  /** Token-fenced lease delete at cycle end; pending work stays durable. Null when another owner holds it. */
+  complete(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseCompletion | null>;
+  /** Token-fenced delete. Returns the durable pending work (not drained), or null when another owner holds it. */
   release(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseWork | null>;
 }
 
@@ -159,6 +176,7 @@ export class HeartbeatRunLease {
     private readonly ttlMs = HEARTBEAT_RUN_LEASE_TTL_MS,
     private readonly renewEveryMs = HEARTBEAT_RUN_LEASE_RENEW_MS,
     readonly maxRunMs = HEARTBEAT_MAX_RUN_DURATION_MS,
+    readonly hungRunAbortGraceMs = HEARTBEAT_HUNG_RUN_ABORT_GRACE_MS,
   ) {}
 
   async claim(reason: string, initialWork: HeartbeatWakeBatch): Promise<HeartbeatLeaseClaim> {
@@ -181,6 +199,18 @@ export class HeartbeatRunLease {
     return this.store.queueWake(reason, workflowRecovery, this.ttlMs);
   }
 
+  defer(work: HeartbeatWakeBatch): Promise<void> {
+    return this.store.defer({
+      count: work.count,
+      reasons: [...work.reasons],
+      workflowRecoveries: work.workflowRecoveries.map(item => ({ ...item })),
+    });
+  }
+
+  pending(): Promise<HeartbeatLeaseWork> {
+    return this.store.pending();
+  }
+
   begin(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseWork | null> {
     return this.store.begin(owner, this.ttlMs);
   }
@@ -189,9 +219,8 @@ export class HeartbeatRunLease {
     return this.store.release(owner);
   }
 
-  complete(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseHandoff | null> {
-    const nextOwner = { ...owner, token: randomUUID() };
-    return this.store.complete(owner, nextOwner, this.ttlMs);
+  complete(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseCompletion | null> {
+    return this.store.complete(owner);
   }
 
   renewPeriodically(owner: HeartbeatRunLeaseOwner, listener: HeartbeatLeaseRenewalListener): HeartbeatLeaseRenewal {

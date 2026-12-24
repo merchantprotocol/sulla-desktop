@@ -25,6 +25,18 @@ export class HeartbeatThreadIdentity {
       && metadata?.isSubAgent !== true;
   }
 
+  /**
+   * True only for messages addressed to the Heartbeat singleton: the heartbeat
+   * channel with no thread, the stable thread, or a legacy heartbeat_<ts> alias.
+   * Any other thread on the heartbeat channel (e.g. a child task spawned by
+   * Heartbeat, which inherits parentChannel 'heartbeat') is a normal agent thread.
+   */
+  targetsSingleton(channel: string, threadId?: string | null): boolean {
+    if (!this.isHeartbeatChannel(channel)) return false;
+    if (!threadId) return true;
+    return this.canonicalizeChannelThreadId(channel, threadId) === HeartbeatThreadIdentity.THREAD_ID;
+  }
+
   canonicalizeChannelThreadId(channel: string, threadId: string): string {
     if (!this.isHeartbeatChannel(channel) || !this.isHeartbeatThreadId(threadId)) return threadId;
     return HeartbeatThreadIdentity.THREAD_ID;
