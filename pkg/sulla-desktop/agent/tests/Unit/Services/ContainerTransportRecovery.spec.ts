@@ -508,7 +508,7 @@ describe('launcher abort reasons', () => {
     const graphAbort = vi.fn();
     let onGone: ((detail: { source: string; missing: boolean }) => void) | undefined;
     const containerEvents = { subscribe: (_name: string, listener: typeof onGone) => { onGone = listener; return () => {} } };
-    const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state: { ...state, metadata: { ...state.metadata, options: { abort: { abort: graphAbort } } } },
+    const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state: { ...state, metadata: { ...state.metadata, options: { abort: { abort: graphAbort } as unknown as AbortController } } },
       provider: 'codex' };
     const lifecycle = await createAgentContainerLifecycle(run, { containerEvents });
     const logged = () => warn.mock.calls.map(call => String(call[0])).join('\n');
