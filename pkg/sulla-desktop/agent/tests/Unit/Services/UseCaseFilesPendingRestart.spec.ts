@@ -189,6 +189,15 @@ async function seedLegacyMarker(mapping = legacyMarker()) {
 async function insertRacer() {
   await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind,user_edited) VALUES ('agent-racer','${ SLUG }','Racer','production',TRUE,'grok-4.5','marketplace',TRUE)`);
 }
+/**
+ * A definition already committed from this root file at `versionId`, holding exactly what that publication
+ * projects. Since #4499 an unedited linked row whose content differs from its publication is re-projected on
+ * scan, so a bare provenance-only row would not model a committed definition.
+ */
+async function insertCommittedDefinition(versionId: string) {
+  await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,system_prompt,prompt_content,provider,model_slot,use_case_file_id,use_case_version_id)
+    VALUES ($1,$2,'QA chat Grok','production',TRUE,'local','Answer MENU_AGENT_OK.','Answer MENU_AGENT_OK.','grok','primary',$3,$4)`, [AGENT_ID, SLUG, FILE, versionId]);
+}
 async function seedLegacyMarkerWithCompetingDefinition() {
   const marker = await seedLegacyMarker();
   await insertRacer();
@@ -268,8 +277,7 @@ describe('pending registration recovery across an app restart', () => {
   // risk: data-integrity
   it('settles a legacy marker for an already-committed definition without touching the row or mapping', async() => {
     const marked = await seedLegacyMarker();
-    await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,use_case_file_id,use_case_version_id)
-      VALUES ($1,$2,'QA chat Grok','production',TRUE,'local',$3,$4)`, [AGENT_ID, SLUG, FILE, V1]);
+    await insertCommittedDefinition(V1);
     expect(await binding()).toEqual(marked);
     // The owner then disables the agent.
     await f.db.query(`UPDATE agent_definitions SET enabled=FALSE,status='draft' WHERE slug=$1`, [SLUG]);
@@ -357,7 +365,7 @@ describe('pending registration recovery across an app restart', () => {
     it('keeps the marker and the mapping, and fails visibly, when the registered definition has different provenance', async() => {
       // The definition with the same id is already registered at V2; the leftover mapping is marked for V1.
       publishV2();
-      await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,use_case_file_id,use_case_version_id) VALUES ($1,$2,'QA chat Grok','production',TRUE,'local',$3,$4)`, [AGENT_ID, SLUG, FILE, V2]);
+      await insertCommittedDefinition(V2);
       const v1Mapping = { editToken: 'v1-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], pendingPublication: { fileId: FILE, versionId: V1 } };
       await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, v1Mapping as any));
       const row = await agent();
@@ -425,12 +433,20 @@ describe('pending registration recovery across an app restart', () => {
       await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
     });
 
-    it('still reuses an unmarked owner-saved mapping for the same agent', async() => {
+    // Since #4573 a newly approved publication owns the agent's model: it replaces an earlier unmarked
+    // mapping (compare-and-set over the observed entry) instead of keeping it.
+    it('is not blocked by an unmarked owner-saved mapping, which the new publication replaces', async() => {
       const owner = { editToken: 'owner-token', agentId: AGENT_ID, revision: 3, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.5' }] };
       await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, owner as any));
-      await restart().scan();
+      await expectSuccessfulScanWithAuditContext();
       expect(await agent()).toMatchObject({ id: AGENT_ID, use_case_version_id: V1 });
-      expect(await binding()).toEqual(owner);
+      const published = await binding();
+      expect(published).toMatchObject({
+        agentId: AGENT_ID, revision: owner.revision + 1, connections: owner.connections,
+        candidates: [{ provider: 'grok', model: 'grok-4.7' }], filePublication: { fileId: FILE, versionId: V1 },
+      });
+      expect(published.editToken).not.toBe(owner.editToken);
+      expect(published).not.toHaveProperty('pendingPublication');
     });
   });
 
