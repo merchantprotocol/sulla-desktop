@@ -242,13 +242,15 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, title TEXT, status TEXT DEFAULT 'active',
       message_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now(), last_active_at TIMESTAMPTZ DEFAULT now(),
       pinned BOOLEAN DEFAULT FALSE, hidden BOOLEAN NOT NULL DEFAULT FALSE, source TEXT, last_message_preview TEXT,
-      channel_id TEXT, agent_id TEXT, log_file TEXT, summary TEXT, last_summary TEXT, deleted_at TIMESTAMPTZ, thread_state JSONB
+      channel_id TEXT, agent_id TEXT, log_file TEXT, summary TEXT, last_summary TEXT, deleted_at TIMESTAMPTZ, thread_state JSONB,
+      tags TEXT[] NOT NULL DEFAULT '{}'
     );
     CREATE TABLE conversation_messages (
       id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation_history(id) ON DELETE CASCADE,
       seq BIGINT GENERATED ALWAYS AS IDENTITY, producer_id TEXT, role TEXT NOT NULL, content TEXT, tool_calls JSONB, tool_call_id TEXT,
       tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, meta JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB,
+      tags TEXT[] NOT NULL DEFAULT '{}'
     );
     CREATE TABLE human_decisions (
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()

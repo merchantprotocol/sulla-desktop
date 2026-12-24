@@ -112,6 +112,17 @@ export class AskUserQuestionWorker extends BaseTool {
     return this.call(rawInput);
   }
 
+  private askerFromExecutionContext() {
+    const context = this.executionContext;
+    if (!context || typeof context.job_id !== 'string' || !context.job_id.trim() ||
+        typeof context.task_index !== 'number' || !Number.isSafeInteger(context.task_index) || context.task_index < 0) return undefined;
+    return {
+      jobId: context.job_id,
+      taskIndex: context.task_index,
+      ...(typeof context.agent_id === 'string' && context.agent_id ? { agentId: context.agent_id } : {}),
+    };
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const hasResolve = input?.resolveAnsweredInChat !== undefined;
     const hasQuestions = input?.questions !== undefined;
@@ -157,13 +168,18 @@ export class AskUserQuestionWorker extends BaseTool {
       return { successBoolean: false, responseString: error };
     }
 
-    const { record } = await decisionService.requestQuestion({
+    const asker = this.askerFromExecutionContext();
+    const request = {
       title:          questions[0].question,
       questions,
       conversationId: this.invocationThread.getStore() || this.state?.metadata?.threadId || '',
       channel:        this.state?.metadata?.wsChannel || '',
-      payload:        { askedVia: 'ask_user_question' },
-    }, this.state?.metadata?.options?.abort?.signal);
+      payload:        { askedVia: 'ask_user_question' as const },
+    };
+    const signal = this.state?.metadata?.options?.abort?.signal;
+    const { record } = asker
+      ? await decisionService.requestQuestion(request, signal, { asker })
+      : await decisionService.requestQuestion(request, signal);
     // DecisionService saved and delivered this decision's one chat card; the tool returns a receipt only.
     return { successBoolean: true, responseString: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), new QuestionReceiptPolicy().parentMayAnswer(record)) };
   }
