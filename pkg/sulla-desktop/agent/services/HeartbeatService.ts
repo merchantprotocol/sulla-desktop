@@ -711,6 +711,8 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       // inbox stays durable (not peeked) and workflow recoveries are re-queued
       // by the failed-cycle path; a bounded retry wake picks the inbox up.
       const heartbeatRun = (state.metadata as any).heartbeatRun as HeartbeatRunProvenance | undefined;
+      // No agent can run this wake: record it failed with the reason, never a silent skip.
+      if (heartbeatRun?.failureReason) throw new Error(heartbeatRun.failureReason);
       const skipReason = heartbeatRun?.skipReason
         ?? (heartbeatRun?.deferred ? (heartbeatRun.fallbackReason ?? 'heartbeat_route_temporarily_unavailable') : null);
       if (skipReason) {

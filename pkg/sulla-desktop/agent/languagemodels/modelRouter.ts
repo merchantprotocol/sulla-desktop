@@ -12,7 +12,7 @@ import { LiveProviderSnapshot, type LiveProviderMap } from './LiveProviderSnapsh
 import { LegacyRoutingMigrator } from './LegacyRoutingMigrator';
 import { MODEL_CLASSES, type AgentModelChoice, type ClassModel, type EditableRoutingState, type ModelCatalogReport, type ModelClass, type RoutingModelInfo, type RoutingProviderInfo, type RoutingRow } from './modelRoutingTypes';
 import { classifyLLMFailure, redactLLMFailureMessage } from './providerRecovery';
-import { copyWorkerBindings, fileOwnedBinding } from './workerModelBindings';
+import { copyWorkerBindings } from './workerModelBindings';
 import type { WorkerInheritanceChoices, WorkerModelBinding } from './workerModelBindings';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { postgresClient } from '../database/PostgresClient';
@@ -339,8 +339,10 @@ export class ModelRouter {
 
   /**
    * An approved publication or local import's mapping write, compare-and-set against the exact entry the caller
-   * observed (null: none). It never writes over an owner's explicit return to shared routing. `next`
-   * null removes the observed file-owned entry. Returns the written entry's identity.
+   * observed (null: none). The approved publication is the newest decision for this agent, so it replaces the
+   * observed entry (or an earlier return to shared routing) whoever wrote it; `next` null removes the observed
+   * entry. A change made after the caller's observation fails the compare-and-set and is kept. Returns the
+   * written entry's identity.
    */
   async writeFilePublishedBinding(
     slug: string,
@@ -368,12 +370,14 @@ export class ModelRouter {
         (!next || (next.filePublication?.fileId === settlement.fileId && next.filePublication?.versionId === settlement.versionId));
       const same = expected === null ? !existing : !!existing && existing.agentId === agentId && (existing.editToken ?? '') === (expected.editToken ?? '') && existing.revision === expected.revision;
       if (!same) throw new Error(existing?.agentId === agentId && !reusableForPublication(existing, next?.pendingPublication) ? STALE_PUBLICATION_MAPPING : STALE_FILE_PUBLICATION);
-      if (existing && (!fileOwnedBinding(existing, agentId) || (!reusableForPublication(existing, next?.pendingPublication) && !settlingPending))) throw new Error(STALE_FILE_PUBLICATION);
-      if (binding && current.workerInheritance?.[slug]?.agentId === agentId) throw new Error(STALE_FILE_PUBLICATION);
+      if (existing && !reusableForPublication(existing, next?.pendingPublication) && !settlingPending) throw new Error(STALE_FILE_PUBLICATION);
       const workerBindings = { ...(current.workerBindings ?? {}) };
-      if (binding) workerBindings[slug] = binding;
-      else delete workerBindings[slug];
-      return normalize({ ...current, workerBindings }, recommendedState());
+      const workerInheritance: WorkerInheritanceChoices = { ...(current.workerInheritance ?? {}) };
+      if (binding) {
+        workerBindings[slug] = binding;
+        if (workerInheritance[slug]?.agentId === agentId) delete workerInheritance[slug];
+      } else delete workerBindings[slug];
+      return normalize({ ...current, workerBindings, workerInheritance }, recommendedState());
     };
     return this.serializeWrite(async() => {
       await options.recheck?.();
