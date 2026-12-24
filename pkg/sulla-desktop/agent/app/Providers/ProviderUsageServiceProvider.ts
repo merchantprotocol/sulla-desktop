@@ -13,6 +13,8 @@ import {
 import { ProviderUsageService } from '../Services/ProviderUsage/ProviderUsageService';
 import type { UsageProviderDefinition } from '../Services/ProviderUsage/ProviderUsageTypes';
 import { LazyCodexRateLimitProbe } from '../Services/ProviderUsage/LazyCodexRateLimitProbe';
+import { BridgeQuotaRecorder } from '../Services/ProviderUsage/BridgeQuotaRecorder';
+import { providerBridgeActivity } from '../../../vault-broker/ProviderBridgeActivity';
 import { PricingCatalog } from '../Services/ProviderUsage/PricingCatalog';
 import { UsageRecordCodec } from '../Services/ProviderUsage/UsageRecordCodec';
 import { MeterableUsageNormalizer, UsageSourceNormalizerRegistry } from '../Services/ProviderUsage/UsageSourceStrategies';
@@ -76,6 +78,7 @@ export class ProviderUsageServiceProvider {
   /** The provider usage ledger (`provider_usage_records`) for consumers outside the summary. */
   readonly ledger: ProviderUsageRecordRepository;
   readonly limits: ProviderLimitNormalizerRegistry;
+  readonly bridgeQuota: BridgeQuotaRecorder;
   readonly insights: TokenInsightsService;
   constructor(incidents: RunawayIncidentSource = new LazyRunawayIncidents(ProviderUsageServiceProvider.loadRunawayAlarms)) {
     const now = () => new Date();
@@ -120,6 +123,8 @@ export class ProviderUsageServiceProvider {
       now,
       { codex: codexProbe },
     );
+    this.bridgeQuota = new BridgeQuotaRecorder(providerBridgeActivity, this.limits, this.usage, now);
+    this.bridgeQuota.start();
     this.agentThreadUsage = new AgentThreadTokenUsageService(
       new SettingsAgentThreadTokenUsageRepository(repository),
       this.queue,
@@ -149,6 +154,7 @@ export class ProviderUsageServiceProvider {
   }
 
   dispose(): Promise<void> {
+    this.bridgeQuota.stop();
     return this.queue.dispose();
   }
 }

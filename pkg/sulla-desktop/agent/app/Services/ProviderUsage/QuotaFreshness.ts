@@ -12,11 +12,19 @@ import type {
 
 export type QuotaFreshnessState = 'fresh' | 'stale' | 'missing';
 
+/** One provider reading as the pacer and budget/status both see it. */
+export interface QuotaReadingAssessment {
+  state:          QuotaFreshnessState;
+  weeklyWindow:   UsageLimitWindow | null;
+  fiveHourWindow: UsageLimitWindow | null;
+}
+
 /**
  * Decides whether a captured quota window may be shown or trusted as live.
- * For display, a window is never live once its reset time has passed or once
- * its capture is more than an hour old. Pacing (classify) keeps its existing
- * bounds: 30 minutes for 5-hour windows, 6 hours for longer windows.
+ * Pacing (assess/classify) is the one rule the heartbeat pacer and budget/status
+ * share: 30 minutes for 5-hour windows, 6 hours for longer windows. Display
+ * (assessWindow/report) is stricter: a window is never shown live once its reset
+ * time has passed or once its capture is more than an hour old.
  */
 export class QuotaFreshness {
   /** No window older than this is ever shown as live. */
@@ -27,7 +35,23 @@ export class QuotaFreshness {
 
   constructor(private readonly now: () => Date = () => new Date()) {}
 
-  /** Pacing view: 'missing' when the window lacks what pacing needs, else fresh/stale. */
+  /**
+   * The single freshness rule for a provider reading. The weekly window is what
+   * pacing is defined by, so the reading is as fresh as its weekly window; the
+   * 5-hour window is a supplementary guard and only decides the state when no
+   * weekly window exists. (Claude Code often reports only the binding window.)
+   */
+  assess(windows: readonly UsageLimitWindow[]): QuotaReadingAssessment {
+    const weeklyWindow = this.binding(windows.filter((window) =>
+      /week|seven.?day|secondary/i.test(window.id) || (window.windowMinutes ?? 0) >= 24 * 60));
+    const fiveHourWindow = this.binding(windows.filter((window) =>
+      /five.?hour|5.?hour|primary/i.test(window.id) ||
+      ((window.windowMinutes ?? 0) >= 240 && (window.windowMinutes ?? 0) <= 360)));
+    const governing = weeklyWindow ?? fiveHourWindow;
+    return { state: governing ? this.classify(governing) : 'missing', weeklyWindow, fiveHourWindow };
+  }
+
+  /** Pacing view of one window: 'missing' when it lacks what pacing needs, else fresh/stale. */
   classify(window: UsageLimitWindow): QuotaFreshnessState {
     const resetAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
     const capturedAt = window.capturedAt ? Date.parse(window.capturedAt) : Number.NaN;
@@ -52,7 +76,7 @@ export class QuotaFreshness {
   }
 
   /** Display view: every recorded window is either live or stale with the reason it is stale. */
-  assess(window: UsageLimitWindow): UsageLimitWindowReport {
+  assessWindow(window: UsageLimitWindow): UsageLimitWindowReport {
     const reason = this.staleReason(window);
     return { ...window, state: reason ? 'stale' : 'live', staleReason: reason };
   }
@@ -63,7 +87,7 @@ export class QuotaFreshness {
    * the provider stale.
    */
   report(providerId: string, snapshot: UsageLimitSnapshot | null): UsageLimitReport {
-    const windows = (snapshot?.windows ?? []).map((window) => this.assess(window));
+    const windows = (snapshot?.windows ?? []).map((window) => this.assessWindow(window));
     if (!windows.length) {
       return { providerId, state: 'not_reported', staleReason: null, capturedAt: null, windows: [] };
     }
@@ -97,5 +121,14 @@ export class QuotaFreshness {
 
   private time(value: string | null | undefined): number {
     return value ? Date.parse(value) : Number.NaN;
+  }
+
+  /** The most-used window of the current period; a rolled window only when nothing current exists. */
+  private binding(candidates: UsageLimitWindow[]): UsageLimitWindow | null {
+    const now = this.now().getTime();
+    const current = candidates.filter((window) => Date.parse(window.resetsAt ?? '') > now);
+    return (current.length ? current : candidates)
+      .slice()
+      .sort((left, right) => right.usedPercent - left.usedPercent)[0] ?? null;
   }
 }

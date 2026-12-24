@@ -10,7 +10,7 @@ import { getModelDefaults, resolveDefaultChoice } from '../../languagemodels/mod
 import { MeterableUsageNormalizer } from '../../app/Services/ProviderUsage/UsageSourceStrategies';
 import { QuotaFreshness } from '../../app/Services/ProviderUsage/QuotaFreshness';
 import { UsageRecordCodec } from '../../app/Services/ProviderUsage/UsageRecordCodec';
-import type { UsageLimitSnapshot, UsageLimitWindow } from '../../app/Services/ProviderUsage/ProviderUsageTypes';
+import type { UsageLimitWindow } from '../../app/Services/ProviderUsage/ProviderUsageTypes';
 
 export interface HeartbeatQuotaReadout {
   providerId: string | null;
@@ -75,14 +75,8 @@ export class HeartbeatQuotaReader {
       return { providerId, weeklyWindow: null, fiveHourWindow: null, dataState: 'missing', budgetPace: await this.budgetPace(providerId) };
     }
 
-    const weeklyWindow = this.weeklyWindow(snapshot);
-    const fiveHourWindow = this.fiveHourWindow(snapshot);
-    const weeklyState = weeklyWindow ? this.freshness.classify(weeklyWindow) : 'missing';
-    const fiveHourState = fiveHourWindow ? this.freshness.classify(fiveHourWindow) : 'missing';
-    const dataState = weeklyState === 'missing' || fiveHourState === 'missing'
-      ? 'missing'
-      : weeklyState === 'stale' || fiveHourState === 'stale' ? 'stale' : 'fresh';
-
+    // Same rule budget/status reports, so both always agree on a reading's state.
+    const { state: dataState, weeklyWindow, fiveHourWindow } = this.freshness.assess(snapshot.windows);
     return { providerId, weeklyWindow, fiveHourWindow, dataState, budgetPace: await this.budgetPace(providerId) };
   }
 
@@ -116,27 +110,6 @@ export class HeartbeatQuotaReader {
       if (this.canonical(rawProviderId) === providerId && provider.pace) return provider.pace;
     }
     return null;
-  }
-
-  private weeklyWindow(snapshot: UsageLimitSnapshot): UsageLimitWindow | null {
-    return snapshot.windows
-      .filter(window => /week|seven.?day|secondary/i.test(window.id) || (window.windowMinutes ?? 0) >= 24 * 60)
-      .sort((left, right) => this.trustOrder(left, right))[0] ?? null;
-  }
-
-  private fiveHourWindow(snapshot: UsageLimitSnapshot): UsageLimitWindow | null {
-    return snapshot.windows
-      .filter(window => /five.?hour|5.?hour|primary/i.test(window.id) || ((window.windowMinutes ?? 0) >= 240 && (window.windowMinutes ?? 0) <= 360))
-      .sort((left, right) => this.trustOrder(left, right))[0] ?? null;
-  }
-
-  /**
-   * A fresh window always outranks a stale one, so a rolled or old sample can
-   * never stand in for a live reading; among equals the most-used window wins.
-   */
-  private trustOrder(left: UsageLimitWindow, right: UsageLimitWindow): number {
-    const fresh = (window: UsageLimitWindow) => (this.freshness.classify(window) === 'fresh' ? 1 : 0);
-    return fresh(right) - fresh(left) || right.usedPercent - left.usedPercent;
   }
 
   private limitSnapshotKey(providerId: string): string | null {

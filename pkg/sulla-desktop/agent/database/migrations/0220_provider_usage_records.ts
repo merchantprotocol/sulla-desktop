@@ -7,7 +7,7 @@
  * records per provider) into `provider_usage_records`. DDL only: the one-time history
  * import (legacy blobs and retained transcript turns) runs after startup in
  * ProviderUsageLedgerBackfillService, resumable from `provider_usage_backfill_state`
- * (migration 0214), so a slow import can never block or fail the migration chain.
+ * (migration 0223), so a slow import can never block or fail the migration chain.
  * The new table is created empty, so its indexes need no CONCURRENTLY.
  */
 export class ProviderUsageRecordsMigration {
