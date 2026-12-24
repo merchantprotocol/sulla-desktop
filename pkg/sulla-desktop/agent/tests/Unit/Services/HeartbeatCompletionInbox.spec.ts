@@ -21,9 +21,9 @@ describe('Heartbeat completion inbox keeps entries until ack', () => {
     const { service, inbox } = setup();
     service.enqueueQuietly('heartbeat', 'heartbeat', entry('a'));
     service.enqueueQuietly('heartbeat', 'heartbeat', entry('b'));
-    expect((await inbox.peekBatch(10)).map(e => e.jobId)).toEqual(['a', 'b']);
+    expect((await inbox.peekBatch(10)).map((e: any) => e.jobId)).toEqual(['a', 'b']);
     expect(await inbox.hasPending()).toBe(true);
-    expect((await inbox.peekBatch(10)).map(e => e.jobId)).toEqual(['a', 'b']);
+    expect((await inbox.peekBatch(10)).map((e: any) => e.jobId)).toEqual(['a', 'b']);
   });
 
   it('ack removes only the acknowledged entries', async () => {
@@ -32,7 +32,7 @@ describe('Heartbeat completion inbox keeps entries until ack', () => {
     service.enqueueQuietly('heartbeat', 'heartbeat', entry('b'));
     const [first] = await inbox.peekBatch(1);
     await inbox.ack([first.id]);
-    expect((await inbox.peekBatch(10)).map(e => e.jobId)).toEqual(['b']);
+    expect((await inbox.peekBatch(10)).map((e: any) => e.jobId)).toEqual(['b']);
     await inbox.ack((await inbox.peekBatch(10)).map(e => e.id));
     expect(await inbox.hasPending()).toBe(false);
   });
@@ -52,7 +52,7 @@ describe('Heartbeat completion inbox keeps entries until ack', () => {
   it('completions addressed to a legacy heartbeat_<ts> thread land in the one stable inbox', async () => {
     const { service, inbox } = setup();
     service.enqueueQuietly('heartbeat', 'heartbeat_1798066145734', entry('legacy'));
-    expect((await inbox.peekBatch(10)).map(e => e.jobId)).toEqual(['legacy']);
+    expect((await inbox.peekBatch(10)).map((e: any) => e.jobId)).toEqual(['legacy']);
   });
 });
 
