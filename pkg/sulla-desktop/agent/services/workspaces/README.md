@@ -201,3 +201,52 @@ running ones to drain.
 - The running-git check before removing a stale `index.lock` sees only
   processes in the workspace container.
 - Sparse paths are not re-applied on reset.
+
+## Acceptance runbook (W1-W3, W7, W8)
+
+`scripts/shared-workspace-acceptance/` measures the acceptance numbers with
+the real classes above. It runs **inside the Sulla VM as root** with the VM's
+own Node (no tsx, no install): `register.mjs` resolves `@pkg/*` and
+extensionless imports, and `LocalGuestCommands` fills the
+`WorkspaceGuestCommands` port with local processes. It refuses to start (and
+to start each new level or worktree batch) below 5 GB free on `/mnt/data` or
+Docker's root, never starts a container of its own, and undoes every load
+job, worktree and harness branch it made in `finally` and on Ctrl-C.
+
+1. Get a copy of the harness into the VM (any disposable path on the data disk, not `/tmp`):
+   `git clone --depth 1 --filter=blob:none --sparse -b epic/shared-workspaces https://github.com/merchantprotocol/sulla-desktop /mnt/data/sulla-acceptance && git -C /mnt/data/sulla-acceptance sparse-checkout set scripts pkg/sulla-desktop/agent pkg/sulla-desktop/backend pkg/sulla-desktop/utils pkg/sulla-desktop/vault-broker`
+2. Check without starting anything:
+   `cd /mnt/data/sulla-acceptance && sudo node --experimental-transform-types --no-warnings --import ./scripts/shared-workspace-acceptance/register.mjs ./scripts/shared-workspace-acceptance/run.ts --scenarios all --dry-run`
+3. W2 + W3 (shared, minutes, no model calls; `--warm` creates the workspace once if needed and removes it afterwards):
+   `sudo node --experimental-transform-types --no-warnings --import ./scripts/shared-workspace-acceptance/register.mjs ./scripts/shared-workspace-acceptance/run.ts --scenarios w2,w3 --warm --sparse pkg/sulla-desktop/agent --json-out /mnt/data/sulla-acceptance/w2w3.json`
+4. W1 (10 vs 150 agents; spends model tokens, ramp is paced by the wake gate):
+   `... run.ts --scenarios w1 --levels 10,150 --samples 5 --task-extra '{"repo":"merchantprotocol/sulla-desktop"}'`
+   W7: `--scenarios w7 --w7-agents 500`. W8: `--scenarios w8 --w8-sandboxed 10`. Sandboxed W1/W3: `--mode sandboxed`.
+5. Delete the copy: `rm -rf /mnt/data/sulla-acceptance`.
+
+What each number is:
+- **W2**: fresh `SharedWorkspaceServices` → `registry.ensure` (fast path:
+  probe, origin refresh, main-is-current check) → `worktrees.attach` on a new
+  branch (lease, refresh, `worktree add`, module links) → first
+  `docker exec --workdir <worktree>`; limit 5 s. One untimed ensure runs first
+  so an origin move (main checkout sync) is not counted as a join. No-clone/no-install evidence: install marker, main HEAD,
+  `main/.git` inode, `main/node_modules` inode+mtime and `main.tmp/` unchanged,
+  plus a `docker top` watch of the workspace container during the join.
+  Excludes the S2 launcher and the `GitMirrorCache` GitHub fetch (the
+  workspace-from-mirror fetch is included).
+- **W3**: (`du -sxk` of the workspace root + container `SizeRw` + store
+  volume) after N attaches minus before, divided by N; limit 50 MB.
+  Sandboxed: per-agent container `SizeRw` of N sandboxed load agents.
+- **W1/W7**: median `[TurnTiming] firstVisibleTextMs` (perf.log, already
+  emitted by `TurnTiming.markFirstVisibleText`; no new instrumentation) of a
+  fixed reference turn while N hidden `spawn_agent` load agents run; each
+  level ≤ 1.2× the first level. W2 joins are also measured under each level.
+  `--reference chat` uses the real chat surface (you send "ping" per sample).
+- **W8**: sandboxed load agents (`sandboxed: true` spawn override) and shared
+  joins on the same repo at once: each sandbox has its own
+  `com.sulla.workload=agent` container that does not mount the shared root,
+  the shared container keeps its labels, and the joins still meet W2.
+
+Load agents and the reference turn need the S2 wiring (spawn fields for the
+repo and `sandboxed`) to exercise shared mode; until then they run sandboxed
+as today. Pass S2's real field names with `--task-extra`.
