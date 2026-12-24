@@ -178,7 +178,7 @@ export class ChatMessageQueue {
       const metadata = candidate.metadata && typeof candidate.metadata === 'object' && !Array.isArray(candidate.metadata)
         ? this.plainMetadata(candidate.metadata) as Record<string, unknown>
         : undefined;
-      if (metadata?.deliveryStatus === 'delivering') metadata.deliveryStatus = 'pending';
+      if (metadata?.deliveryStatus === 'delivering' || metadata?.deliveryStatus === 'accepted_unconfirmed') metadata.deliveryStatus = 'pending';
       restored.push({
         id: candidate.id,
         content: candidate.content,

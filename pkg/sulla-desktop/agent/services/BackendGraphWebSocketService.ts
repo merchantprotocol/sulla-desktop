@@ -68,6 +68,11 @@ import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentI
 import { AmbiguousAgentInboxTargetError, NoAgentInboxTargetError, DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
 import { DesktopPostgresConnection } from '../app/Database/DesktopPostgresConnection';
 import { postgresClient } from '../database/PostgresClient';
+import { PendingChatTurnRepository, type PendingChatTurnRecord } from '../database/repositories/PendingChatTurnRepository';
+import { RuntimeLeaseRepository } from '../database/repositories/RuntimeLeaseRepository';
+import { RuntimeLeaseService } from './RuntimeLeaseService';
+import { StartupPendingChatTurnRecoveryService, ThreadStatePendingChatTurnProofReader } from './StartupPendingChatTurnRecoveryService';
+import type { ResumeSnapshotTurn } from '@pkg/shared/ChatTurnResume';
 
 import { frontendGraphLogger as console } from '@pkg/agent/utils/agentLogger';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
@@ -112,6 +117,7 @@ import type { CalendarEventData } from './CalendarClient';
 import type { AgentGraphState } from '../nodes/Graph';
 
 const HEARTBEAT_CHANNEL_ID = 'heartbeat';
+const PROCESS_RUNTIME_ID = randomUUID();
 const RESUME_CONTINUE_DELAY_MS = 1_000;
 const RECOVERY_DISPATCH_ACCEPTANCE_TIMEOUT_MS = 60_000;
 const MESSAGE_WAKE_START_RECEIPT_TIMEOUT_MS = 15_000;
@@ -253,6 +259,8 @@ class ChatHeartbeatTurnGate {
 type DispatchToAgentArgs = [channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void];
 
 export class BackendGraphWebSocketService {
+  private static readonly MAX_PENDING_TURN_PROOF_IDS = 200;
+
   /**
    * Update-install safety probe. It reads existing ownership signals without
    * constructing the lazy WebSocket service: active graph runs cover streaming
@@ -292,7 +300,15 @@ export class BackendGraphWebSocketService {
   /** Prevents two concurrent durable messages from starting duplicate parked-thread turns. */
   private readonly messageWakeAttempts = new Map<string, MessageWakeAttempt>();
   /** Bounded, per-service idempotency ledger for renderer human sends. */
-  private readonly humanSendReceipts = new Map<string, { threadId: string; route: HumanSendRoute; path?: HumanSendPath; deliveredLive?: boolean }>();
+  private readonly humanSendReceipts = new Map<string, { threadId: string; route: HumanSendRoute; path?: HumanSendPath; deliveredLive?: boolean; durable?: boolean }>();
+  private readonly humanSendDurability = new Map<string, boolean>();
+  private readonly pendingChatTurns = new PendingChatTurnRepository();
+  private readonly runtimeLeaseService = new RuntimeLeaseService(new RuntimeLeaseRepository(), PROCESS_RUNTIME_ID);
+  private readonly startupPendingChatTurnRecovery = new StartupPendingChatTurnRecoveryService(
+    this.pendingChatTurns,
+    this.runtimeLeaseService.runtimeId,
+    new ThreadStatePendingChatTurnProofReader({ load: threadId => loadThreadState(threadId) }),
+  );
   private readonly cancelledHumanSends = new Set<string>();
   private readonly humanSendInFlight = new Set<string>();
   private readonly humanSendWaitRecorder = new HumanSendWaitRecorder(line => Logging.perf.log(line));
@@ -401,7 +417,108 @@ export class BackendGraphWebSocketService {
     return [...new Set(ids.filter(id => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)))].slice(0, 101);
   }
 
-  private emitHumanSendReceipt(channelId: string, send: HumanSendDispatch, threadId: string, status: 'accepted' | 'cancelled' | 'rejected', deliveredLive?: boolean): void {
+  private humanSendIsDurable(channelId: string, threadId: string, send: HumanSendDispatch): boolean {
+    return this.humanSendIds(send).every(sendId =>
+      this.humanSendDurability.get(this.humanSendKey(channelId, threadId, sendId)) !== false);
+  }
+
+  /** Human sends whose input is durable in this transcript but not yet proven answered. */
+  private async pendingHumanTurnIds(
+    state: AgentGraphState,
+    channelId: string,
+    threadId: string,
+    runStartMessageIds: ReadonlySet<string>,
+    runStartPendingSteerIds: ReadonlySet<string>,
+    currentSendIds: readonly string[],
+  ): Promise<string[]> {
+    const metadata = state.metadata as any;
+    const answered = new Set<string>([
+      ...(Array.isArray(metadata.answeredPendingUserTurnIds) ? metadata.answeredPendingUserTurnIds : []),
+      ...(Array.isArray(metadata.handedOffPendingUserTurnIds) ? metadata.handedOffPendingUserTurnIds : []),
+    ].filter((id: unknown): id is string => typeof id === 'string'));
+    const currentIds = new Set(currentSendIds);
+    const candidates = (state.messages as any[]).flatMap(message => {
+      if (message?.role !== 'user' || message?.metadata?.steerPending === true || message?.metadata?.humanSendDurable === false) return [];
+      const messageId = typeof message?.id === 'string' ? message.id : '';
+      const ids = Array.isArray(message?.metadata?.humanSendIds)
+        ? message.metadata.humanSendIds
+        : typeof message?.metadata?.humanSendId === 'string' ? [message.metadata.humanSendId] : [];
+      const isCurrentSend = ids.some((id: unknown) => typeof id === 'string' && currentIds.has(id))
+        || currentSendIds.some(sendId => messageId === `user_${ sendId }`);
+      const isNewInput = Boolean(messageId) && !runStartMessageIds.has(messageId);
+      const consumedPriorSteer = Boolean(messageId) && runStartPendingSteerIds.has(messageId);
+      if (!isCurrentSend && !isNewInput && !consumedPriorSteer) return [];
+      if (consumedPriorSteer && message?.metadata?.steerPending === true) return [];
+      const values = Array.isArray(message?.metadata?.humanSendIds)
+        ? message.metadata.humanSendIds
+        : typeof message?.metadata?.humanSendId === 'string' ? [message.metadata.humanSendId] : [];
+      const matchingCurrentIds = currentSendIds.filter(sendId => messageId === `user_${ sendId }`);
+      return [...values, ...matchingCurrentIds]
+        .filter((id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id) && !answered.has(id));
+    });
+    const ids = [...new Set(candidates)];
+    if (!ids.length) return [];
+    try {
+      return await this.pendingChatTurns.findPendingSendIds(channelId, threadId, ids, this.runtimeLeaseService.runtimeId);
+    } catch (error) {
+      // A timeout must not suppress proof for the current durable input. New
+      // fail-open sends are marked humanSendDurable=false and excluded above.
+      console.warn('[BackendGraphWS] Could not filter pending human-turn proofs:', error);
+      return ids;
+    }
+  }
+
+  /** Drops proof IDs whose ledger rows are terminal, retaining crash-gap evidence. */
+  private async compactPendingTurnProof(state: AgentGraphState, channelId: string, threadId: string): Promise<boolean> {
+    const metadata = state.metadata as any;
+    const readIds = (value: unknown): string[] => Array.isArray(value)
+      ? [...new Set(value.filter((id): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)))]
+      : [];
+    const answered = readIds(metadata.answeredPendingUserTurnIds);
+    const handedOff = readIds(metadata.handedOffPendingUserTurnIds);
+    const allIds = [...new Set([...answered, ...handedOff])];
+    if (!allIds.length) return false;
+    let pending: Set<string>;
+    try {
+      pending = new Set(await this.pendingChatTurns.findPendingSendIds(channelId, threadId, allIds));
+    } catch (error) {
+      console.warn('[BackendGraphWS] Could not compact pending human-turn proofs:', error);
+      return false;
+    }
+    const nextAnswered = answered.filter(id => pending.has(id));
+    const nextHandedOff = handedOff.filter(id => pending.has(id));
+    const unchanged = nextAnswered.length === answered.length && nextAnswered.every((id, index) => id === answered[index])
+      && nextHandedOff.length === handedOff.length && nextHandedOff.every((id, index) => id === handedOff[index]);
+    if (unchanged) return false;
+    metadata.answeredPendingUserTurnIds = nextAnswered;
+    metadata.handedOffPendingUserTurnIds = nextHandedOff;
+    return true;
+  }
+
+  private stampPendingTurnProof(state: AgentGraphState, property: 'answeredPendingUserTurnIds' | 'handedOffPendingUserTurnIds', ids: readonly string[]): void {
+    const metadata = state.metadata as any;
+    const prior = Array.isArray(metadata[property]) ? metadata[property] : [];
+    metadata[property] = [...new Set([...prior, ...ids])].slice(-BackendGraphWebSocketService.MAX_PENDING_TURN_PROOF_IDS);
+  }
+
+  private toResumeSnapshotTurn(turn: PendingChatTurnRecord): ResumeSnapshotTurn {
+    return {
+      sendId: turn.sendId,
+      threadId: turn.threadId,
+      message: turn.message,
+      triggerType: turn.triggerType,
+      ...(turn.inputSource ? { inputSource: turn.inputSource } : {}),
+      metadata: turn.metadata,
+      acceptSeq: turn.acceptSeq,
+      createdAt: turn.createdAt,
+      resumeAttempts: turn.resumeAttempts,
+      stale: turn.stale,
+      status: turn.status === 'failed' ? 'failed' : 'requeued',
+      ...(turn.lastError ? { lastError: turn.lastError } : {}),
+    };
+  }
+
+  private emitHumanSendReceipt(channelId: string, send: HumanSendDispatch, threadId: string, status: 'accepted' | 'cancelled' | 'rejected' | 'deferred', deliveredLive?: boolean, durable?: boolean): void {
     for (const sendId of this.humanSendIds(send)) {
       this.emitMessage(channelId, 'human_send_receipt', {
         ...send,
@@ -410,6 +527,7 @@ export class BackendGraphWebSocketService {
         threadId,
         thread_id: threadId,
         status,
+        ...(typeof durable === 'boolean' ? { durable } : {}),
         ...(status === 'accepted' && typeof deliveredLive === 'boolean' ? { deliveredLive } : {}),
       });
     }
@@ -420,6 +538,9 @@ export class BackendGraphWebSocketService {
     const key = this.humanSendKey(channelId, threadId, send.sendId);
     const prior = this.humanSendReceipts.get(key);
     if (prior) {
+      const durable = this.humanSendDurability.get(key) ?? prior.durable;
+      this.humanSendDurability.delete(key);
+      this.humanSendReceipts.set(key, { ...prior, durable });
       if (deliveredLive === undefined && send.route !== 'steer') {
         const hasDeferred = this.humanSendIds(send).some(sendId =>
           this.humanSendReceipts.get(this.humanSendKey(channelId, threadId, sendId))?.deliveredLive === false);
@@ -428,7 +549,7 @@ export class BackendGraphWebSocketService {
           return true;
         }
       }
-      this.emitHumanSendReceipt(channelId, { ...send, route: prior.route, path: prior.path }, threadId, 'accepted', prior.deliveredLive);
+      this.emitHumanSendReceipt(channelId, { ...send, route: prior.route, path: prior.path }, threadId, 'accepted', prior.deliveredLive, durable);
       return true;
     }
     const sendIds = this.humanSendIds(send);
@@ -439,7 +560,9 @@ export class BackendGraphWebSocketService {
       return false;
     }
     for (const sendKey of sendKeys) {
-      this.humanSendReceipts.set(sendKey, { threadId, route: send.route, path: send.path, ...(typeof deliveredLive === 'boolean' ? { deliveredLive } : {}) });
+      const durable = this.humanSendDurability.get(sendKey) ?? true;
+      this.humanSendReceipts.set(sendKey, { threadId, route: send.route, path: send.path, durable, ...(typeof deliveredLive === 'boolean' ? { deliveredLive } : {}) });
+      this.humanSendDurability.delete(sendKey);
       this.humanSendInFlight.delete(sendKey);
     }
     if (this.humanSendReceipts.size > 2048) {
@@ -447,7 +570,7 @@ export class BackendGraphWebSocketService {
       if (oldest) this.humanSendReceipts.delete(oldest);
     }
     for (const sendId of sendIds) this.humanSendWaitRecorder.accepted({ ...send, sendId, coalescedSendIds: undefined }, threadId);
-    this.emitHumanSendReceipt(channelId, send, threadId, 'accepted', deliveredLive);
+    this.emitHumanSendReceipt(channelId, send, threadId, 'accepted', deliveredLive, this.humanSendReceipts.get(key)?.durable ?? true);
     return true;
   }
 
@@ -482,7 +605,21 @@ export class BackendGraphWebSocketService {
     const sendKeys = this.humanSendIds(send).map(sendId => this.humanSendKey(channelId, threadId, sendId));
     for (const sendKey of sendKeys) this.humanSendInFlight.delete(sendKey);
     const status = sendKeys.some(sendKey => this.cancelledHumanSends.has(sendKey)) ? 'cancelled' : 'rejected';
+    if (status === 'rejected') {
+      void this.pendingChatTurns.markFailed(channelId, threadId, this.humanSendIds(send), this.runtimeLeaseService.runtimeId)
+        .catch(error => console.warn('[BackendGraphWS] Could not mark rejected human send failed:', error));
+    }
     this.emitHumanSendReceipt(channelId, send, threadId, status);
+  }
+
+  /** Keep an unowned/lease-blocked send queued without poisoning the receipt cache. */
+  private deferHumanSend(channelId: string, threadId: string, send: HumanSendDispatch): void {
+    for (const sendId of this.humanSendIds(send)) {
+      const key = this.humanSendKey(channelId, threadId, sendId);
+      this.humanSendInFlight.delete(key);
+      this.humanSendDurability.delete(key);
+    }
+    this.emitHumanSendReceipt(channelId, send, threadId, 'deferred');
   }
 
   private cancelledHumanSend(channelId: string, threadId: string, send: HumanSendDispatch): boolean {
@@ -2139,10 +2276,18 @@ export class BackendGraphWebSocketService {
       settleHiddenAgentRuns(),
       stopMemoryWriters,
     ]);
-    this.dispose();
+    await this.dispose();
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
+    return this.disposeWithOptions();
+  }
+
+  private async disposeWithOptions(options: { preserveRuntimeLease?: boolean } = {}): Promise<void> {
+    if (!options.preserveRuntimeLease) {
+      this.startupPendingChatTurnRecovery.stop();
+      await this.runtimeLeaseService.stop();
+    }
     this.parentLifecycleNotices.stop();
     this.quotaWaitNotifier?.dispose();
     this.quotaWaitResume?.dispose();
@@ -2530,10 +2675,12 @@ export class BackendGraphWebSocketService {
    * Called after system resume to ensure the backend graph executor
    * re-registers its message handlers on the freshly reconnected sockets.
    */
-  reinitialize(): void {
+  async reinitialize(): Promise<void> {
     console.log('[BackendGraphWS] reinitialize — re-subscribing to all channels after system resume');
     const queuedSleepResumes = [...this.pendingSleepResumes];
-    this.dispose();
+    // System wake recreates subscriptions but does not create a new process;
+    // keep this runtime's lease alive so peers cannot mistake it for a crash.
+    await this.disposeWithOptions({ preserveRuntimeLease: true });
     for (const [key, context] of queuedSleepResumes) this.pendingSleepResumes.set(key, context);
     this.initialize(false);
     this.retryDecisionAnswers();
@@ -2568,13 +2715,22 @@ export class BackendGraphWebSocketService {
     turnCompletions: PendingCompletion[];
     completionConsumption: CompletionConsumptionRecorder;
     emitGraphComplete: boolean;
+    runStartMessageIds: ReadonlySet<string>;
+    runStartPendingSteerIds: ReadonlySet<string>;
+    currentSendIds: readonly string[];
   }): Promise<void> {
     const {
       state, channelId, threadId, agentId, quotaWait, policy,
       parkedIdentity, heartbeat, turnCompletions, completionConsumption, emitGraphComplete,
+      runStartMessageIds, runStartPendingSteerIds, currentSendIds,
     } = params;
     const { isNewEpisode } = policy.recordWaitState(state, quotaWait);
     const statusText = quotaWait.statusText;
+    const handedOffSendIds = await this.pendingHumanTurnIds(
+      state, channelId, threadId, runStartMessageIds, runStartPendingSteerIds, currentSendIds,
+    );
+    this.stampPendingTurnProof(state, 'handedOffPendingUserTurnIds', handedOffSendIds);
+    await this.compactPendingTurnProof(state, channelId, threadId);
     state.metadata.cycleComplete = true;
     state.metadata.waitingForUser = !parkedIdentity && !(state.metadata as any).isSubAgent;
     if (isNewEpisode) {
@@ -2611,6 +2767,23 @@ export class BackendGraphWebSocketService {
       });
     }
     await saveThreadState(state);
+    if (handedOffSendIds.length) {
+      try {
+        await this.pendingChatTurns.markHandedOff(channelId, threadId, handedOffSendIds, this.runtimeLeaseService.runtimeId);
+      } catch (error) {
+        // The handoff proof is in the saved thread; the next boot can repair
+        // settlement without requeuing quota-owned work.
+        console.warn('[BackendGraphWS] Could not settle quota-handoff human sends:', error);
+      }
+    }
+    if (await this.compactPendingTurnProof(state, channelId, threadId)) {
+      try {
+        await saveThreadState(state);
+      } catch (error) {
+        // The earlier proof remains safe; the next turn can compact it again.
+        console.warn('[BackendGraphWS] Could not persist compacted quota-handoff proof:', error);
+      }
+    }
     for (const entry of turnCompletions) {
       if (CompletionKey.isTaskCompletion(entry)) {
         await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
@@ -2853,6 +3026,7 @@ export class BackendGraphWebSocketService {
   }
 
   private initialize(recover = true): void {
+    this.runtimeLeaseService.start();
     this.parentLifecycleNotices.start();
     void this.reconcileQuotaWaitsAtBoot();
     const subscriptionGeneration = this.decisionAnswerGeneration;
@@ -2954,6 +3128,9 @@ export class BackendGraphWebSocketService {
   }
 
   private async recoverRuntimeWork(): Promise<void> {
+    // Durable requeue is pull-based: recovery never dispatches a chat or gates
+    // live sends. A mounted renderer requests the persisted requeue snapshot.
+    void this.startupPendingChatTurnRecovery.start();
     const { awaitAgentContainerRuntimeRehydration, probeAgentContainerRuntime } = await import('./AgentContainerRuntimeRegistry');
     let connectivityFailed = false;
     await this.recoveryScheduler.runStage({
@@ -3229,6 +3406,7 @@ export class BackendGraphWebSocketService {
    */
   subscribeToChannel(channelId: string): void {
     if (this.subscribedChannels.has(channelId)) return;
+    this.runtimeLeaseService.start();
     this.wsService.connect(channelId);
     const unsub = this.wsService.onMessage(channelId, (msg) => {
       this.handleChannelMessageSafely(channelId, 'sulla-desktop', msg);
@@ -3326,6 +3504,20 @@ export class BackendGraphWebSocketService {
     msg: WebSocketMessage,
   ): Promise<void> {
     const candidateThread = (msg.data as { threadId?: unknown } | null)?.threadId;
+    if (msg.type === 'resume_snapshot') {
+      const data = msg.data as { turns?: unknown; failedTurns?: unknown } | null;
+      if (Array.isArray(data?.turns) || Array.isArray(data?.failedTurns)) return;
+      const threadId = typeof candidateThread === 'string' ? candidateThread : '';
+      if (!threadId) return;
+      const turns = await this.pendingChatTurns.resumeSnapshot(channelId, threadId);
+      const failedTurns = await this.pendingChatTurns.failedResumeAttempts(channelId, threadId);
+      this.emitMessage(channelId, 'resume_snapshot_result', {
+        threadId,
+        turns: turns.map(turn => this.toResumeSnapshotTurn(turn)),
+        failedTurns: failedTurns.map(turn => this.toResumeSnapshotTurn(turn)),
+      });
+      return;
+    }
     if (channelId !== MOBILE_RELAY_CHANNEL_ID && typeof candidateThread === 'string' && candidateThread.startsWith('remote_')
         && ['user_message', 'inject_message', 'stop_run'].includes(msg.type)) return;
     if ((msg.type === 'user_message' || msg.type === 'inject_message') && msg.data && typeof msg.data === 'object') {
@@ -3348,6 +3540,11 @@ export class BackendGraphWebSocketService {
       const stopKey = this.abortKey(channelId, stopThreadId);
       const relayRun = channelId === MOBILE_RELAY_CHANNEL_ID ? this.relayRuns.get(stopThreadId) : undefined;
       if (channelId === MOBILE_RELAY_CHANNEL_ID && (!relayRun || relayRun.id !== data?.relayRunId)) return;
+      try {
+        await this.pendingChatTurns.cancelOwned(channelId, stopThreadId, this.runtimeLeaseService.runtimeId);
+      } catch (error) {
+        console.warn('[BackendGraphWS] Could not cancel pending human turns for stopped thread:', error);
+      }
       // Capture scoped run/activity before stop handlers and abort mutate state.
       this.recordBackendStopSnapshot(stopThreadId, relayRun?.id);
       this.suspendedRuns?.delete(stopKey);
@@ -3472,6 +3669,7 @@ export class BackendGraphWebSocketService {
       route: rawHumanSend?.route === 'steer' || rawHumanSend?.route === 'new_turn' ? rawHumanSend.route : 'idle',
       path: rawHumanSend?.path === 'queued' || rawHumanSend?.path === 'injected' ? rawHumanSend.path : 'sent_fresh',
       enqueuedAtMs,
+      ...(rawHumanSend?.explicitSendNow === true ? { explicitSendNow: true } : {}),
     } : undefined;
 
     const suppliedContent = typeof humanData?.content === 'string' ? humanData.content.trim() : '';
@@ -3486,43 +3684,52 @@ export class BackendGraphWebSocketService {
       const threadId = humanThreadId;
       const sendIds = Array.isArray(humanData?.sendIds) ? humanData.sendIds : [];
       if (!threadId) return;
+      const validSendIds = sendIds.filter((id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id));
+      let durableCancellation = true;
+      try {
+        await this.pendingChatTurns.cancel(channelId, threadId, validSendIds);
+      } catch (error) {
+        durableCancellation = false;
+        console.warn('[BackendGraphWS] Could not persist human-send cancellation:', error);
+      }
       for (const rawId of sendIds) {
         if (typeof rawId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(rawId)) continue;
         const key = this.humanSendKey(channelId, threadId, rawId);
-        const accepted = this.humanSendReceipts.get(key);
-        if (accepted) {
-          this.emitHumanSendReceipt(channelId, { sendId: rawId, route: accepted.route, path: accepted.path, enqueuedAtMs }, threadId, 'accepted', accepted.deliveredLive);
+        const cancelledSend: HumanSendDispatch = {
+          sendId: rawId,
+          route: rawHumanSend?.route === 'new_turn' ? 'new_turn' : 'steer',
+          path: rawHumanSend?.path === 'queued' ? 'queued' : 'injected',
+          enqueuedAtMs,
+        };
+        if (!durableCancellation) {
+          this.emitHumanSendReceipt(channelId, cancelledSend, threadId, 'deferred');
           continue;
         }
+        this.humanSendReceipts.delete(key);
+        this.humanSendDurability.delete(key);
         this.cancelledHumanSends.add(key);
         this.humanSendInFlight.delete(key);
         if (this.cancelledHumanSends.size > 2048) {
           const oldest = this.cancelledHumanSends.values().next().value as string | undefined;
           if (oldest) this.cancelledHumanSends.delete(oldest);
         }
-        this.emitHumanSendReceipt(channelId, {
-          sendId: rawId,
-          route: rawHumanSend?.route === 'new_turn' ? 'new_turn' : 'steer',
-          path: rawHumanSend?.path === 'queued' ? 'queued' : 'injected',
-          enqueuedAtMs,
-        }, threadId, 'cancelled');
+        this.emitHumanSendReceipt(channelId, cancelledSend, threadId, 'cancelled');
       }
       return;
     }
 
     const sendKey = sendId && humanThreadId ? this.humanSendKey(channelId, humanThreadId, sendId) : undefined;
+    const priorReceipt = sendKey ? this.humanSendReceipts.get(sendKey) : undefined;
     if (send && sendKey) {
-      const existingReceipt = this.humanSendReceipts.get(sendKey);
-      if (existingReceipt) {
-        this.emitHumanSendReceipt(channelId, { ...send, route: existingReceipt.route, path: existingReceipt.path }, humanThreadId!, 'accepted', existingReceipt.deliveredLive);
-        return;
-      }
       if (this.cancelledHumanSends.has(sendKey)) {
         this.emitHumanSendReceipt(channelId, send, humanThreadId!, 'cancelled');
         return;
       }
       if (this.humanSendInFlight.has(sendKey)) return;
       this.humanSendInFlight.add(sendKey);
+      // Keep the old receipt for DB-outage fail-open decisions, but always let
+      // the durable row decide whether a resend is already accepted or was
+      // requeued by a peer after this process's lease went stale.
     }
     const releaseInFlightSend = (reject: boolean) => {
       if (reject && send && humanThreadId) {
@@ -3554,8 +3761,58 @@ export class BackendGraphWebSocketService {
       // Do not replace a live turn when renderer state lagged behind the
       // backend. Tell the renderer to keep the original send visibly queued;
       // it can retry with the same id after the active turn ends.
+      for (const id of this.humanSendIds(send)) {
+        const key = this.humanSendKey(channelId, humanThreadId ?? routeThreadId, id);
+        this.humanSendReceipts.delete(key);
+        this.humanSendDurability.delete(key);
+      }
       this.rejectHumanSend(channelId, routeThreadId, { ...send, route: 'new_turn', path: 'queued' });
       return;
+    }
+    if (send && humanThreadId) {
+      let acceptance: { accepted: boolean; dispatch: boolean; durable: boolean; deferred?: boolean };
+      try {
+        const result = await this.pendingChatTurns.accept({
+          channelId,
+          threadId: humanThreadId,
+          sendId: send.sendId,
+          triggerType: _triggerType,
+          message: suppliedContent,
+          scopedWorkflowId: typeof incomingMetadata?.workflowId === 'string' ? incomingMetadata.workflowId : undefined,
+          overrideAgentId: typeof incomingMetadata?.agentId === 'string' ? incomingMetadata.agentId : undefined,
+          inputSource: typeof incomingMetadata?.inputSource === 'string' ? incomingMetadata.inputSource : undefined,
+          metadata: { ...(incomingMetadata ?? {}), humanSend: send },
+          // User retries retire the old sendId and submit a fresh one; never
+          // silently reopen a terminal ledger row under its previous identity.
+          allowRetry: false,
+          explicitSendNow: send.explicitSendNow === true,
+        }, this.runtimeLeaseService.runtimeId);
+        acceptance = result;
+      } catch (error) {
+        if (priorReceipt) {
+          this.deferHumanSend(channelId, humanThreadId, send);
+          return;
+        }
+        // A database outage must not gate live chat. The renderer keeps this
+        // sendId persisted as accepted_unconfirmed until the turn ends.
+        console.warn('[BackendGraphWS] Durable human-send acceptance failed open:', error);
+        acceptance = { accepted: true, dispatch: true, durable: false };
+      }
+      if (!acceptance.accepted) {
+        if (acceptance.deferred) {
+          this.deferHumanSend(channelId, humanThreadId, send);
+          return;
+        }
+        for (const id of this.humanSendIds(send)) this.humanSendReceipts.delete(this.humanSendKey(channelId, humanThreadId, id));
+        this.rejectHumanSend(channelId, humanThreadId, send);
+        return;
+      }
+      for (const id of this.humanSendIds(send)) this.humanSendDurability.set(this.humanSendKey(channelId, humanThreadId, id), acceptance.durable);
+      if (!acceptance.dispatch) {
+        this.acceptHumanSend(channelId, humanThreadId, send);
+        return;
+      }
+      for (const id of this.humanSendIds(send)) this.humanSendReceipts.delete(this.humanSendKey(channelId, humanThreadId, id));
     }
     if (msg.type === 'inject_message' || shouldSteerUserMessage) {
       const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
@@ -3610,14 +3867,23 @@ export class BackendGraphWebSocketService {
           : contextualContent;
 
         const steerSend: HumanSendDispatch | undefined = send ? { ...send, route: 'steer', path: 'injected' } : undefined;
-        const takenLive = injectSteer(existing.state, {
-          id:        send ? `user_${ send.sendId }` : nextMessageId(),
+        const stableMessageId = send ? `user_${ send.sendId }` : undefined;
+        const alreadyAppended = stableMessageId
+          ? existing.state.messages.some((message: any) => message?.id === stableMessageId)
+          : false;
+        if (alreadyAppended && send) {
+          const priorMessage = existing.state.messages.find((message: any) => message?.id === stableMessageId);
+          if (priorMessage) priorMessage.metadata = { ...(priorMessage.metadata ?? {}), humanSendDurable: this.humanSendIsDurable(channelId, threadId, send) };
+        }
+        const takenLive = alreadyAppended || injectSteer(existing.state, {
+          id:        stableMessageId ?? nextMessageId(),
           role:      'user',
           content:   messageContent,
           timestamp: Date.now(),
           metadata:  {
             ...data?.metadata,
-            ...(send ? { humanSendId: send.sendId, humanSendIds: this.humanSendIds(send), humanSendEnqueuedAtMs: send.enqueuedAtMs } : {}),
+            ...(send ? { humanSendId: send.sendId, humanSendIds: this.humanSendIds(send), humanSendEnqueuedAtMs: send.enqueuedAtMs,
+              humanSendDurable: this.humanSendIsDurable(channelId, threadId, send) } : {}),
             source: data?.metadata?.source || 'inject',
             inputSource: data?.metadata?.inputSource || 'keyboard',
           },
@@ -3683,14 +3949,23 @@ export class BackendGraphWebSocketService {
       if (stillDelegated) {
         const delegatedThreadId = data.threadId as string;
         const steerSend: HumanSendDispatch | undefined = send ? { ...send, route: 'steer', path: 'injected' } : undefined;
-        const takenLive = injectSteer(delegatedState, {
-          id:        send ? `user_${ send.sendId }` : nextMessageId(),
+        const stableMessageId = send ? `user_${ send.sendId }` : undefined;
+        const alreadyAppended = stableMessageId
+          ? delegatedState.messages.some((message: any) => message?.id === stableMessageId)
+          : false;
+        if (alreadyAppended && send) {
+          const priorMessage = delegatedState.messages.find((message: any) => message?.id === stableMessageId);
+          if (priorMessage) priorMessage.metadata = { ...(priorMessage.metadata ?? {}), humanSendDurable: this.humanSendIsDurable(channelId, delegatedThreadId, send) };
+        }
+        const takenLive = alreadyAppended || injectSteer(delegatedState, {
+          id:        stableMessageId ?? nextMessageId(),
           role:      'user',
           content,
           timestamp: Date.now(),
           metadata:  {
             ...data?.metadata,
-            ...(send ? { humanSendId: send.sendId, humanSendIds: this.humanSendIds(send), humanSendEnqueuedAtMs: send.enqueuedAtMs } : {}),
+            ...(send ? { humanSendId: send.sendId, humanSendIds: this.humanSendIds(send), humanSendEnqueuedAtMs: send.enqueuedAtMs,
+              humanSendDurable: this.humanSendIsDurable(channelId, delegatedThreadId, send) } : {}),
             source: data?.metadata?.source || 'inject',
             inputSource: data?.metadata?.inputSource || 'keyboard',
           },
@@ -4025,6 +4300,9 @@ export class BackendGraphWebSocketService {
     let parkedForQuotaWait = false;
     let loopGuardRejected = false;
     const loopGuardInputMessageIds = new Set<string>();
+    let runStartMessageIds = new Set<string>();
+    let runStartPendingSteerIds = new Set<string>();
+    let turnHumanSendIds: string[] = [];
     let turnTiming: TurnTiming | undefined;
     let turnTimingLifecycle: TurnTimingDispatchLifecycle | undefined;
     let turnOutcome: TurnTimingOutcome = 'ok';
@@ -4066,6 +4344,9 @@ export class BackendGraphWebSocketService {
       const result = await GraphRegistry.getOrCreateAgentGraph(parkedIdentity?.agentId ?? agentId, threadId) as { graph: any; state: AgentGraphState };
       const graph = result.graph;
       state = result.state;
+      runStartMessageIds = new Set((state.messages as any[]).flatMap(message => typeof message?.id === 'string' ? [message.id] : []));
+      runStartPendingSteerIds = new Set((state.messages as any[]).flatMap(message =>
+        message?.metadata?.steerPending === true && typeof message?.id === 'string' ? [message.id] : []));
       if (decisionTurn || restartTurn) {
         if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
         if (restartTurn && (this.recoveryAbort.signal.aborted || this.deliveringDecisionThreads.has(threadId))) return 'deferred';
@@ -4356,6 +4637,7 @@ export class BackendGraphWebSocketService {
         : contextualMessage;
 
       const humanSend = metadata?.humanSend as HumanSendDispatch | undefined;
+      turnHumanSendIds = humanSend ? this.humanSendIds(humanSend) : [];
       if (humanSend && this.cancelledHumanSend(channelId, threadId, humanSend)) return 'deferred';
 
       DeferredStallInput.beginDispatch(state);
@@ -4370,7 +4652,14 @@ export class BackendGraphWebSocketService {
       if (separateCompletionInputs && regularCompletions?.length) {
         for (const id of this.appendCompletionInputs(state, regularCompletions)) loopGuardInputMessageIds.add(id);
       }
-      const appendMainInput = !separateCompletionInputs || Boolean(contextualMessage) || hasAttachments || Boolean(humanSend);
+      const inputMessageId = humanSend ? `user_${ humanSend.sendId }` : undefined;
+      const alreadyAppended = !!inputMessageId && (state.messages as any[]).some(existing => existing?.id === inputMessageId);
+      const humanSendDurable = humanSend ? this.humanSendIsDurable(channelId, threadId, humanSend) : undefined;
+      if (alreadyAppended && humanSend) {
+        const priorMessage = (state.messages as any[]).find(existing => existing?.id === inputMessageId);
+        if (priorMessage) priorMessage.metadata = { ...(priorMessage.metadata ?? {}), humanSendDurable };
+      }
+      const appendMainInput = !alreadyAppended && (!separateCompletionInputs || Boolean(contextualMessage) || hasAttachments || Boolean(humanSend));
       if (appendMainInput && (!deferredStalls.length || contextualMessage || hasAttachments || humanSend)) {
         const suppliedParentInputWait = Array.isArray(metadata?.parentInputWait) ? metadata.parentInputWait as ParentInputWaitRecord[] : [];
         const jobMessageIds = metadata?.source === 'orchestrator_job_message'
@@ -4389,7 +4678,8 @@ export class BackendGraphWebSocketService {
           timestamp: Date.now(),
           metadata:  {
             ...metadata,
-            ...(humanSend ? { humanSendId: humanSend.sendId, humanSendIds: this.humanSendIds(humanSend), humanSendEnqueuedAtMs: humanSend.enqueuedAtMs } : {}),
+            ...(humanSend ? { humanSendId: humanSend.sendId, humanSendIds: this.humanSendIds(humanSend),
+              humanSendEnqueuedAtMs: humanSend.enqueuedAtMs, humanSendDurable } : {}),
             ...(deferredStalls.length ? { completionEntries: regularCompletions } : {}),
             ...(parentInputWait.length ? { parentInputWait } : {}),
             source: metadata?.source || 'backend',
@@ -4405,8 +4695,10 @@ export class BackendGraphWebSocketService {
           });
         } else DeferredStallInput.appendActionable(state, inputMessage);
         for (const record of generatedParentInputWait) this.parentInputWaitRecorder.injected(record);
-        if (humanSend) this.acceptHumanSend(channelId, threadId, humanSend);
       }
+      // Replayed sends can already have their stable user_<sendId> transcript
+      // row. The durable ledger still owns the receipt; never append a copy.
+      if (humanSend) this.acceptHumanSend(channelId, threadId, humanSend);
       for (const id of this.appendQueuedHeartbeats(heartbeatGate, state)) loopGuardInputMessageIds.add(id);
 
       // A runtime interruption can resume without masquerading as human input.
@@ -4464,7 +4756,7 @@ export class BackendGraphWebSocketService {
         await this.parkQuotaWaitTurn({
           state, channelId, threadId, agentId, quotaWait, policy: this.quotaWaitPolicy!,
           parkedIdentity, heartbeat, turnCompletions, completionConsumption,
-          emitGraphComplete: false,
+          emitGraphComplete: false, runStartMessageIds, runStartPendingSteerIds, currentSendIds: turnHumanSendIds,
         });
         turnConsumedInput = true;
         return 'accepted';
@@ -4609,7 +4901,7 @@ export class BackendGraphWebSocketService {
         await this.parkQuotaWaitTurn({
           state, channelId, threadId, agentId, quotaWait, policy: quotaPolicy,
           parkedIdentity, heartbeat, turnCompletions, completionConsumption,
-          emitGraphComplete: true,
+          emitGraphComplete: true, runStartMessageIds, runStartPendingSteerIds, currentSendIds: turnHumanSendIds,
         });
         if (decisionTurn) {
           const { decisionService } = await import('./DecisionService');
@@ -4736,11 +5028,37 @@ export class BackendGraphWebSocketService {
           // Keep a durable transcript for tabs that mount after their first run
           // has already started or completed. The renderer can hydrate this
           // snapshot before it begins consuming live events.
+          const answeredSendIds = state && turnOutcome === 'ok' && turnConsumedInput
+            && !parkedForQuotaWait && !runAbort?.signal.aborted && state.metadata.cycleComplete === true
+            ? await this.pendingHumanTurnIds(
+              state, channelId, threadId, runStartMessageIds, runStartPendingSteerIds, turnHumanSendIds,
+            )
+            : [];
+          if (state && answeredSendIds.length) this.stampPendingTurnProof(state, 'answeredPendingUserTurnIds', answeredSendIds);
+          if (state) await this.compactPendingTurnProof(state, channelId, threadId);
+          let threadStateSaved = false;
           if (state) {
             try {
               await saveThreadState(state);
+              threadStateSaved = true;
             } catch (error) {
               console.error(`[BackendGraphWS] Failed to save thread ${ threadId } after dispatch:`, error);
+            }
+          }
+          if (threadStateSaved && answeredSendIds.length) {
+            try {
+              await this.pendingChatTurns.markCompleted(channelId, threadId, answeredSendIds, this.runtimeLeaseService.runtimeId);
+            } catch (error) {
+              // The same saved turn-end proof lets the next boot settle this row.
+              console.warn('[BackendGraphWS] Could not settle answered human sends:', error);
+            }
+          }
+          if (state && await this.compactPendingTurnProof(state, channelId, threadId)) {
+            try {
+              await saveThreadState(state);
+            } catch (error) {
+              // The earlier proof remains safe; the next turn can compact it again.
+              console.warn('[BackendGraphWS] Could not persist compacted answered-turn proof:', error);
             }
           }
 

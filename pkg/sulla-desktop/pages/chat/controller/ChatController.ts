@@ -56,6 +56,7 @@ import { newHumanSendId, type HumanSendPath, type HumanSendReceipt, type HumanSe
 import { MessageEqualityComparator } from '@pkg/shared/MessageEqualityComparator';
 import { MessageTimestampPolicy } from '@pkg/shared/MessageTimestampPolicy';
 import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
+import type { ResumeSnapshotTurn } from '@pkg/shared/ChatTurnResume';
 
 // ─── Defaults ─────────────────────────────────────────────────────
 const DEFAULT_MODEL: ModelDescriptor = {
@@ -279,7 +280,9 @@ export class ChatController {
   private readonly onBeforeUnload = (): void => { this.flushPersistence(); };
   private readonly onVisibilityChange = (): void => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') this.flushPersistence();
+    else this.requestResumeSnapshot();
   };
+  private readonly onOnline = (): void => { this.requestResumeSnapshot(); };
   /** What this chat deliberately set while the thread's stored copy is still unknown. */
   private readonly liveEdits = new LiveThreadEdits();
   private readonly channelId:  string;
@@ -287,10 +290,17 @@ export class ChatController {
   private sendHandler?:        SendHandler;
   private injectHandler?:      InjectHandler;
   private stopHandler?:        (sendIds: string[]) => void;
-  private cancelSendHandler?:  (sendIds: string[]) => void;
+  private cancelSendHandler?:  (sendIds: string[]) => void | Promise<unknown>;
   private continueHandler?:    () => void;
+  private resumeSnapshotRequester?: (threadId: string) => Promise<ResumeSnapshotTurn[]>;
+  private resumeSnapshotPending = false;
+  private resumeSnapshotGeneration = 0;
+  private resumeSnapshotTimer?: ReturnType<typeof setTimeout>;
+  private resumeSnapshotRefreshTimer?: ReturnType<typeof setTimeout>;
   private queuedSendDispatch: Promise<void> | null = null;
   private readonly dispatchingQueuedIds = new Set<string>();
+  /** Local tombstones prevent a racing snapshot from resurrecting retired resume ids. */
+  private readonly retiredResumeSendIds = new Set<string>();
 
   // Internal timers (voice interim, thinking tick, etc.) — kept as refs
   // on the instance so dispose() can clear them.
@@ -338,6 +348,7 @@ export class ChatController {
     // Idle sends are already shown as the optimistic bubble; only Send now rows stay visible while in flight.
     this.visibleQueue = computed(() => this.queue.value.filter(message => message.deliveryStatus === 'pending'
       || (message.deliveryStatus === 'delivering' && message.route === 'steer')
+      || (message.deliveryStatus === 'accepted_unconfirmed' && isRunning(this.runState.value))
       || (message.deliveryStatus === 'delivered' && isRunning(this.runState.value))));
     this.activeArtifact = computed(() => {
       const id = this.artifacts.value.activeId;
@@ -349,6 +360,7 @@ export class ChatController {
       window.addEventListener('pagehide', this.onPageHide);
       window.addEventListener('beforeunload', this.onBeforeUnload);
       if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibilityChange);
+      window.addEventListener('online', this.onOnline);
     }
 
     if (opts.hydrateFrom) this.bus.emit({ kind: 'threadHydrated', threadId: this.thread.value.id });
@@ -391,7 +403,10 @@ export class ChatController {
       window.removeEventListener('pagehide', this.onPageHide);
       window.removeEventListener('beforeunload', this.onBeforeUnload);
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisibilityChange);
+      window.removeEventListener('online', this.onOnline);
     }
+    if (this.resumeSnapshotTimer) clearTimeout(this.resumeSnapshotTimer);
+    if (this.resumeSnapshotRefreshTimer) clearTimeout(this.resumeSnapshotRefreshTimer);
     for (const t of this.timers) clearInterval(t);
     this.timers.clear();
     this.bus.clear();
@@ -410,8 +425,14 @@ export class ChatController {
   send(text: string, attachments: Attachment[] = [], opts: SendOptions = {}): void {
     // Voice, queue, and other non-composer entry points must not reach the local graph.
     if (this.remoteDraftSelected || this.thread.value.remote) return;
-    if (isRunning(this.runState.value)) {
+    const running = isRunning(this.runState.value);
+    const hasEarlierQueuedSend = this.queue.value.some(message =>
+      message.deliveryStatus === 'pending'
+        || message.deliveryStatus === 'delivering'
+        || message.deliveryStatus === 'accepted_unconfirmed');
+    if (running || hasEarlierQueuedSend) {
       this.queueMessage(text, attachments, { ...opts, route: 'new_turn' });
+      if (!running) this.drainQueueIfIdle();
       return;
     }
     const trimmed = text.trim();
@@ -475,6 +496,116 @@ export class ChatController {
     this.injectHandler = h;
   }
 
+  /** Registers the transport pull and immediately asks for this thread's durable restart rows. */
+  setResumeSnapshotRequester(requester: ((threadId: string) => Promise<ResumeSnapshotTurn[]>) | undefined): void {
+    this.resumeSnapshotRequester = requester;
+    if (!requester) {
+      this.resumeSnapshotGeneration++;
+      this.resumeSnapshotPending = false;
+      if (this.resumeSnapshotTimer) clearTimeout(this.resumeSnapshotTimer);
+      if (this.resumeSnapshotRefreshTimer) clearTimeout(this.resumeSnapshotRefreshTimer);
+      this.resumeSnapshotTimer = undefined;
+      this.resumeSnapshotRefreshTimer = undefined;
+      return;
+    }
+    this.scheduleResumeSnapshotRefresh();
+    this.requestResumeSnapshot();
+  }
+
+  requestResumeSnapshot(holdQueue = true): void {
+    const requester = this.resumeSnapshotRequester;
+    if (!requester) return;
+    const threadId = this.thread.value.backendThreadId ?? this.thread.value.id;
+    if (!threadId) return;
+    const generation = ++this.resumeSnapshotGeneration;
+    if (holdQueue) {
+      this.resumeSnapshotPending = true;
+      if (this.resumeSnapshotTimer) clearTimeout(this.resumeSnapshotTimer);
+      this.resumeSnapshotTimer = setTimeout(() => {
+        if (this.resumeSnapshotGeneration !== generation) return;
+        this.resumeSnapshotGeneration++;
+        this.resumeSnapshotPending = false;
+        this.drainQueueIfIdle();
+      }, 10_000);
+    }
+    void requester(threadId).then(turns => {
+      if (this.resumeSnapshotGeneration !== generation) return;
+      this.mergeResumeSnapshot(turns);
+      if (!holdQueue) this.drainQueueIfIdle();
+    }).catch(error => {
+      console.warn('[ChatController] resume snapshot request failed:', error);
+    }).finally(() => {
+      if (!holdQueue) return;
+      if (this.resumeSnapshotGeneration !== generation) return;
+      if (this.resumeSnapshotTimer) clearTimeout(this.resumeSnapshotTimer);
+      this.resumeSnapshotTimer = undefined;
+      this.resumeSnapshotPending = false;
+      this.drainQueueIfIdle();
+    });
+  }
+
+  /** Pull periodically without blocking normal sends for a lease that expires later. */
+  private scheduleResumeSnapshotRefresh(): void {
+    if (!this.resumeSnapshotRequester || this.resumeSnapshotRefreshTimer) return;
+    const timer = setTimeout(() => {
+      this.resumeSnapshotRefreshTimer = undefined;
+      if (!this.resumeSnapshotPending) this.requestResumeSnapshot(false);
+      this.scheduleResumeSnapshotRefresh();
+    }, 30_000);
+    timer.unref?.();
+    this.resumeSnapshotRefreshTimer = timer;
+  }
+
+  private mergeResumeSnapshot(turns: readonly ResumeSnapshotTurn[]): void {
+    const bySendId = new Map(this.queue.value.map(message => [message.sendId, message]));
+    const resumed: QueuedMessage[] = [];
+    for (const turn of [...turns].sort((a, b) => a.acceptSeq - b.acceptSeq)) {
+      if (!turn || typeof turn.sendId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(turn.sendId)) continue;
+      if (this.retiredResumeSendIds.has(turn.sendId)) continue;
+      const existing = bySendId.get(turn.sendId);
+      if (existing) {
+        const restored: QueuedMessage = {
+          ...existing,
+          resumeAcceptSeq: turn.acceptSeq,
+          resumedAfterRestart: true,
+          requiresResumeConfirmation: turn.stale,
+          resumeFailed: turn.status === 'failed',
+          ...(turn.status === 'failed' ? { deliveryError: turn.lastError ?? 'resume_attempt_limit' } : {}),
+          deliveryStatus: existing.deliveryStatus === 'delivering' ? 'pending' : existing.deliveryStatus,
+        };
+        bySendId.set(turn.sendId, restored);
+        resumed.push(restored);
+        continue;
+      }
+      const metadata = turn.metadata && typeof turn.metadata === 'object' ? turn.metadata as Record<string, unknown> : {};
+      const attachments = Array.isArray(metadata.attachments) ? metadata.attachments as Attachment[] : [];
+      const enqueuedAtMs = Date.parse(turn.createdAt);
+      const item: QueuedMessage = {
+        id: newQueuedId(),
+        text: turn.message,
+        attachments,
+        queuedAt: Number.isFinite(enqueuedAtMs) ? enqueuedAtMs : Date.now(),
+        sendId: turn.sendId,
+        route: 'new_turn',
+        deliveryStatus: 'pending',
+        enqueuedAtMs: Number.isFinite(enqueuedAtMs) ? enqueuedAtMs : Date.now(),
+        ...(turn.inputSource === 'voice' ? { inputSource: 'voice' as const } : {}),
+        resumeAcceptSeq: turn.acceptSeq,
+        resumedAfterRestart: true,
+        requiresResumeConfirmation: turn.stale,
+        resumeFailed: turn.status === 'failed',
+        ...(turn.status === 'failed' ? { deliveryError: turn.lastError ?? 'resume_attempt_limit' } : {}),
+      };
+      bySendId.set(turn.sendId, item);
+      resumed.push(item);
+    }
+    if (!resumed.length) return;
+    const resumedIds = new Set(resumed.map(message => message.sendId));
+    const remaining = [...bySendId.values()].filter(message => !resumedIds.has(message.sendId));
+    this.writeQueue([...resumed, ...remaining]);
+    this.persist();
+  }
+
   canInjectQueuedMessage(id: QueuedId): boolean {
     const queued = this.queue.value.find(message => message.id === id);
     if (!queued || queued.deliveryStatus !== 'pending') return false;
@@ -499,6 +630,7 @@ export class ChatController {
     const queued = this.queue.value.find(message => message.id === id);
     if (!queued) return { kind: 'waiting', label: 'Waiting' };
     if (queued.deliveryStatus === 'delivering') return { kind: 'sending', label: 'Sending…' };
+    if (queued.deliveryStatus === 'accepted_unconfirmed') return { kind: 'delivered', label: 'Accepted · waiting for turn end' };
     if (queued.deliveryStatus === 'delivered') return { kind: 'delivered', label: 'Delivered — the agent reads it at its next step' };
     if (queued.deliveryError) return { kind: 'failed', label: `Couldn't send: ${ queued.deliveryError }` };
     if (queued.cancelledByStop) return { kind: 'paused', label: 'Paused' };
@@ -532,16 +664,37 @@ export class ChatController {
     return q;
   }
 
-  injectQueuedMessage(id: QueuedId): void {
+  async injectQueuedMessage(id: QueuedId): Promise<void> {
     const q = this.queue.value.find(m => m.id === id);
     if (!q || !this.canInjectQueuedMessage(id)) return;
     if (this.dispatchingQueuedIds.has(String(id))) return;
-    if (q.cancelledByStop) {
+    if (q.resumeFailed || q.cancelledByStop) {
+      const retiredIds = [q.sendId, ...(q.coalescedSendIds ?? [])];
+      retiredIds.forEach(sendId => this.retiredResumeSendIds.add(sendId));
+      try {
+        if (!this.cancelSendHandler) throw new Error('The previous durable send cannot be retired right now.');
+        const cancelled = await this.cancelSendHandler(retiredIds);
+        if (cancelled === false) throw new Error('The previous durable send could not be cancelled.');
+      } catch (error) {
+        retiredIds.forEach(sendId => this.retiredResumeSendIds.delete(sendId));
+        this.updateQueuedMessage(id, { deliveryError: this.shortSendError(error) });
+        return;
+      }
+    }
+    if (q.resumeFailed) {
+      this.updateQueuedMessage(id, {
+        sendId: newHumanSendId(),
+        enqueuedAtMs: Date.now(), queuedAt: Date.now(), cancelledByStop: false,
+        deliveryError: undefined, resumeFailed: false, resumedAfterRestart: false,
+        requiresResumeConfirmation: false, resumeAcceptSeq: undefined,
+      });
+    } else if (q.cancelledByStop) {
       // A retry after stop or rejection needs a new sendId: the backend already holds the old id as cancelled or rejected.
       this.updateQueuedMessage(id, {
         sendId: newHumanSendId(),
         ...(q.coalescedSendIds?.length ? { coalescedSendIds: q.coalescedSendIds.map(() => newHumanSendId()) } : {}),
         enqueuedAtMs: Date.now(), queuedAt: Date.now(), cancelledByStop: false, deliveryError: undefined,
+        resumedAfterRestart: false, resumeFailed: false, requiresResumeConfirmation: false, resumeAcceptSeq: undefined,
       });
     } else if (q.deliveryError) {
       // A thrown send failure never got a rejection receipt; reuse sendId so the optimistic bubble and backend dedupe stay aligned.
@@ -569,7 +722,7 @@ export class ChatController {
   removeQueuedMessage(id: QueuedId): void {
     const removed = this.queue.value.find(message => message.id === id);
     if (!removed || removed.deliveryStatus === 'delivered') return;
-    if (removed.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
+    if (removed.deliveryStatus === 'delivering' || removed.deliveryStatus === 'accepted_unconfirmed' || removed.resumedAfterRestart) this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
     this.writeQueue(this.queue.value.filter(m => m.id !== id));
     this.persist();
   }
@@ -586,7 +739,7 @@ export class ChatController {
   }
 
   clearQueue(): void {
-    const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering')
+    const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering' || message.deliveryStatus === 'accepted_unconfirmed' || message.resumedAfterRestart)
       .flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]);
     if (inFlight.length) this.cancelSendHandler?.(inFlight);
     this.writeQueue(this.queue.value.filter(message => message.deliveryStatus === 'delivered'));
@@ -595,7 +748,12 @@ export class ChatController {
 
   /** Drains the first queued message if no run is active. */
   drainQueueIfIdle(): void {
+    if (this.resumeSnapshotPending) return;
     if (isRunning(this.runState.value)) return;
+    // An earlier send already left the queue and is awaiting its durable
+    // receipt or turn-end proof. Keep later composer sends behind it.
+    if (this.queue.value.some(message =>
+      message.deliveryStatus === 'delivering' || message.deliveryStatus === 'accepted_unconfirmed')) return;
     // Never drain while a tool_question / tool_approval card is still
     // waiting on the user. The backend is parked on ApprovalService and
     // the card is the only surface that can unblock it — kicking off a
@@ -608,7 +766,7 @@ export class ChatController {
       return false;
     });
     if (hasPendingGate) return;
-    const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop && !message.deliveryError);
+    const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop && !message.deliveryError && !message.requiresResumeConfirmation);
     const first = firstIndex >= 0 ? this.queue.value[firstIndex] : undefined;
     if (!first) return;
     if (first.inputSource === 'voice' && first.attachments.length === 0) {
@@ -645,14 +803,17 @@ export class ChatController {
     if (this.remoteDraftSelected) return;
     // Observers snapshot live run metadata before queued sends are rewritten.
     try { this.bus.emit({ kind: 'stopRequested', threadId: this.thread.value.id }) } catch { /* diagnostics cannot break Stop */ }
-    const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering');
+    const inFlight = this.queue.value.filter(message =>
+      message.deliveryStatus === 'delivering'
+      || message.deliveryStatus === 'accepted_unconfirmed'
+      || message.resumedAfterRestart);
     this.writeQueue(this.queue.value.map(message => ({
       ...message,
-      ...(message.deliveryStatus === 'delivering' ? { deliveryStatus: 'pending' as const } : {}),
+      ...(message.deliveryStatus === 'delivering' || message.deliveryStatus === 'accepted_unconfirmed' ? { deliveryStatus: 'pending' as const } : {}),
       cancelledByStop: true,
     })));
     this.persist();
-    this.stopHandler?.(inFlight.flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]));
+    this.stopHandler?.([...new Set(inFlight.flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]))]);
     this.transitionRun({ type: 'stop' });
   }
 
@@ -663,7 +824,7 @@ export class ChatController {
   }
 
   /** Adapter hook — set after construction so backend stop/continue flow through. */
-  setRunHandlers(handlers: { onStop?: (sendIds: string[]) => void; onContinue?: () => void; onCancelSends?: (sendIds: string[]) => void }): void {
+  setRunHandlers(handlers: { onStop?: (sendIds: string[]) => void; onContinue?: () => void; onCancelSends?: (sendIds: string[]) => void | Promise<unknown> }): void {
     this.stopHandler = handlers.onStop;
     this.continueHandler = handlers.onContinue;
     this.cancelSendHandler = handlers.onCancelSends;
@@ -675,10 +836,19 @@ export class ChatController {
     if (receipt.status === 'accepted' && receipt.route === 'steer' && receipt.deliveredLive === false && isRunning(this.runState.value)) {
       // The run holds it but the agent hasn't read it yet; keep the row so the human sees it landed.
       this.updateQueuedMessage(queued.id, { deliveryStatus: 'delivered', deliveryError: undefined });
+    } else if (receipt.status === 'accepted' && receipt.durable === false) {
+      this.updateQueuedMessage(queued.id, { deliveryStatus: 'accepted_unconfirmed', deliveryError: undefined });
     } else if (receipt.status === 'accepted') {
       this.writeQueue(this.queue.value.filter(message => message.sendId !== receipt.sendId));
+    } else if (receipt.status === 'deferred') {
+      this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', cancelledByStop: false, deliveryError: undefined });
     } else if (receipt.status === 'rejected' && receipt.route === 'new_turn') {
-      this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', route: 'new_turn', cancelledByStop: false });
+      // The backend closes the rejected durable receipt. A user retry must
+      // create a new sendId instead of trying to reopen that terminal row.
+      this.updateQueuedMessage(queued.id, {
+        deliveryStatus: 'pending', route: 'new_turn', cancelledByStop: true,
+        deliveryError: 'the agent didn\'t accept it',
+      });
     } else if (receipt.status === 'rejected') {
       this.updateQueuedMessage(queued.id, { deliveryStatus: 'pending', cancelledByStop: true, deliveryError: 'the agent didn\'t accept it' });
     } else {
@@ -719,6 +889,7 @@ export class ChatController {
   private async dispatchQueuedMessage(id: QueuedId, explicitSendNow = false): Promise<void> {
     const queued = this.queue.value.find(message => message.id === id);
     if (!queued || queued.cancelledByStop) return;
+    if (queued.requiresResumeConfirmation && !explicitSendNow) return;
     const running = isRunning(this.runState.value);
     const route: HumanSendRoute = running ? 'steer' : 'idle';
     const options: SendOptions = {
@@ -1452,8 +1623,12 @@ export class ChatController {
 
   setConnection(state: ConnectionState): void {
     if (this.connection.value === state) return;
+    const wasOffline = this.connection.value !== 'online';
     this.connection.value = state;
     this.bus.emit({ kind: 'connectionChanged', threadId: this.thread.value.id, state });
+    // A transport that recovers after mount needs a fresh durable pull before
+    // its queue resumes; the initial mount is covered by requester setup.
+    if (state === 'online' && wasOffline) this.requestResumeSnapshot();
   }
 
   // ─── Run-state transitions (the ONLY way runState changes) ──────
@@ -1464,6 +1639,12 @@ export class ChatController {
     this.runState.value = to;
     this.bus.emit({ kind: 'runStateChanged', threadId: this.thread.value.id, from, to });
     if (!isRunning(to)) {
+      const completedUnconfirmed = this.queue.value.filter(message => message.deliveryStatus === 'accepted_unconfirmed' && !message.cancelledByStop);
+      if (completedUnconfirmed.length) {
+        const completedIds = new Set(completedUnconfirmed.map(message => message.sendId));
+        this.writeQueue(this.queue.value.filter(message => !completedIds.has(message.sendId)));
+        this.persist();
+      }
       const hasDelivered = this.queue.value.some(message => message.deliveryStatus === 'delivered');
       const hasStuckDeliveringSteer = this.queue.value.some(
         message => message.deliveryStatus === 'delivering'

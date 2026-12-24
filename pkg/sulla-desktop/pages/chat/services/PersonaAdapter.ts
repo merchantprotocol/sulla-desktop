@@ -261,10 +261,12 @@ export class PersonaAdapter {
     this.controller.setRunHandlers({
       onStop:     (sendIds) => this.ci.stop(sendIds),
       onContinue: () => this.ci.continueRun(),
-      onCancelSends: (sendIds) => { void this.ci.cancelHumanSends(sendIds) },
+      onCancelSends: (sendIds) => this.ci.cancelHumanSends(sendIds),
     });
+    this.controller.setResumeSnapshotRequester(threadId => this.ci.requestResumeSnapshot(threadId));
+    this.stopWatchers.push(() => this.controller.setResumeSnapshotRequester(undefined));
     this.stopWatchers.push(this.ci.onHumanSendReceipt(receipt => {
-      if (receipt.status !== 'accepted') this.removeOptimisticHumanMessage(receipt.sendId);
+      if (receipt.status === 'cancelled' || receipt.status === 'rejected') this.removeOptimisticHumanMessage(receipt.sendId);
       this.controller.acknowledgeHumanSend(receipt);
     }));
     const onArtifactChanged = (_event: unknown, change: ChatArtifactChangedEvent) => {
@@ -559,6 +561,7 @@ export class PersonaAdapter {
       route: sendOptions?.route ?? 'idle',
       path: sendOptions?.path ?? 'sent_fresh',
       enqueuedAtMs: sendOptions?.enqueuedAtMs ?? Date.now(),
+      ...(sendOptions?.explicitSendNow ? { explicitSendNow: true } : {}),
     };
     // Optimistically render the user turn and thinking state before awaiting readiness IPC.
     const adapterStart = performance.now();
@@ -797,6 +800,7 @@ export class PersonaAdapter {
       route: sendOptions?.route ?? 'steer',
       path: 'injected',
       enqueuedAtMs: sendOptions?.enqueuedAtMs ?? Date.now(),
+      ...(sendOptions?.explicitSendNow ? { explicitSendNow: true } : {}),
     };
     const mapped = attachments
       .map(a => a.file ? fileToAttachmentInput(a.file) : a.fileRef?.mime.startsWith('image/') ? filesReferenceToAttachmentInput(a.fileRef) : null)

@@ -15,6 +15,7 @@ import { personaLogger as console } from '@pkg/agent/utils/agentLogger';
 import type { ChatMessage, AgentRegistryEntry } from '../registry/AgentPersonaRegistry';
 import { MessageWindow } from '@pkg/pages/chat/messages/MessageWindow';
 import type { HumanSendDispatch, HumanSendReceipt } from '@pkg/shared/HumanSend';
+import type { ResumeSnapshotTurn } from '@pkg/shared/ChatTurnResume';
 
 export type PersonaTemplateId =
   | 'terminal'
@@ -143,6 +144,7 @@ export class AgentPersonaService {
    */
   private readonly speakListeners: SpeakListener[] = [];
   private readonly humanSendReceiptListeners = new Set<(receipt: HumanSendReceipt) => void>();
+  private readonly resumeSnapshotListeners = new Map<string, Set<(turns: ResumeSnapshotTurn[]) => void>>();
   private readonly optimisticHumanSendIds = new Set<string>();
 
   graphRunning = ref(false);
@@ -367,17 +369,70 @@ export class AgentPersonaService {
     return () => this.humanSendReceiptListeners.delete(listener);
   }
 
+  /** Pull durable restart work for one thread; timeout is fail-open for live input. */
+  requestResumeSnapshot(threadId: string, timeoutMs = 9_000): Promise<ResumeSnapshotTurn[]> {
+    return new Promise(resolve => {
+      const listeners = this.resumeSnapshotListeners.get(threadId) ?? new Set<(turns: ResumeSnapshotTurn[]) => void>();
+      this.resumeSnapshotListeners.set(threadId, listeners);
+      let settled = false;
+      const finish = (turns: ResumeSnapshotTurn[]): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        listeners.delete(finish);
+        if (!listeners.size) this.resumeSnapshotListeners.delete(threadId);
+        resolve(turns);
+      };
+      listeners.add(finish);
+      const timer = setTimeout(() => finish([]), timeoutMs);
+      void this.wsService.send(this.state.agentId, {
+        type: 'resume_snapshot', data: { threadId }, timestamp: Date.now(),
+      }).then(delivered => { if (!delivered) finish([]) }).catch(() => finish([]));
+    });
+  }
+
   async cancelHumanSends(sendIds: string[]): Promise<boolean> {
     const bounded = [...new Set(sendIds)].filter(id => /^[A-Za-z0-9_.:-]{1,128}$/.test(id)).slice(0, 100);
     if (!bounded.length) return true;
+    let finish: (cancelled: boolean) => void = () => undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const remaining = new Set(bounded);
+    const receiptListener = (receipt: HumanSendReceipt): void => {
+      if (!remaining.has(receipt.sendId)) return;
+      if (receipt.status === 'deferred' || receipt.status === 'rejected') {
+        finish(false);
+      } else if (receipt.status === 'cancelled') {
+        remaining.delete(receipt.sendId);
+        if (!remaining.size) finish(true);
+      }
+    };
+    const cancellation = new Promise<boolean>(resolve => {
+      finish = cancelled => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        this.humanSendReceiptListeners.delete(receiptListener);
+        resolve(cancelled);
+      };
+    });
+    timer = setTimeout(() => finish(false), 1_800);
+    timer.unref?.();
+    this.humanSendReceiptListeners.add(receiptListener);
     try {
-      return await this.wsService.send(this.state.agentId, {
+      const delivered = await this.wsService.send(this.state.agentId, {
         type: 'cancel_human_send',
         data: { threadId: this.state.threadId, sendIds: bounded },
         timestamp: Date.now(),
       });
+      if (!delivered) finish(false);
+      return await cancellation;
     } catch {
+      finish(false);
       return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+      this.humanSendReceiptListeners.delete(receiptListener);
     }
   }
 
@@ -608,7 +663,7 @@ export class AgentPersonaService {
     if (msg.type === 'human_send_receipt') {
       const data = msg.data as Partial<HumanSendReceipt> | undefined;
       if (typeof data?.sendId === 'string' && typeof data.threadId === 'string'
-          && (data.status === 'accepted' || data.status === 'cancelled' || data.status === 'rejected')
+          && (data.status === 'accepted' || data.status === 'cancelled' || data.status === 'rejected' || data.status === 'deferred')
           && (data.route === 'steer' || data.route === 'new_turn' || data.route === 'idle')
           && typeof data.enqueuedAtMs === 'number') {
         const receipt: HumanSendReceipt = {
@@ -622,6 +677,17 @@ export class AgentPersonaService {
         };
         for (const listener of this.humanSendReceiptListeners) listener(receipt);
       }
+      return;
+    }
+
+    if (msg.type === 'resume_snapshot_result') {
+      const data = msg.data as { threadId?: unknown; turns?: unknown; failedTurns?: unknown } | undefined;
+      const threadId = typeof data?.threadId === 'string' ? data.threadId : '';
+      const turns = [
+        ...(Array.isArray(data?.turns) ? data.turns as ResumeSnapshotTurn[] : []),
+        ...(Array.isArray(data?.failedTurns) ? data.failedTurns as ResumeSnapshotTurn[] : []),
+      ];
+      for (const listener of [...(this.resumeSnapshotListeners.get(threadId) ?? [])]) listener(turns);
       return;
     }
 

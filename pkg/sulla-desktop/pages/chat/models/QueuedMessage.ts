@@ -20,7 +20,7 @@ export interface QueuedMessage {
   coalescedSendIds?: string[];
   route:       HumanSendRoute;
   /** 'delivered': a Send now steer the backend holds; the agent reads it at its next step. */
-  deliveryStatus: 'pending' | 'delivering' | 'delivered';
+  deliveryStatus: 'pending' | 'delivering' | 'delivered' | 'accepted_unconfirmed';
   /** Why the last Send now failed; shown on the row until the human retries or removes it. */
   deliveryError?: string;
   enqueuedAtMs: number;
@@ -34,6 +34,12 @@ export interface QueuedMessage {
   useCaseIntent?: UseCaseIntentMetadata;
   /** Agent an "Ask <agent>" chip routes this message to. */
   agentId?: string;
+  /** Backend ordering key for a row restored from the durable restart ledger. */
+  resumeAcceptSeq?: number;
+  resumedAfterRestart?: boolean;
+  /** Old rows are visible but require an explicit Send after a long shutdown. */
+  requiresResumeConfirmation?: boolean;
+  resumeFailed?: boolean;
 }
 
 /** What the queue row shows for one queued message. */
