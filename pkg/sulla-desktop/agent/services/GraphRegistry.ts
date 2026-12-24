@@ -29,8 +29,8 @@ import { HeartbeatToolResolver } from './HeartbeatToolResolver';
 import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
 import { BuiltinAgentHasher } from '../builtinAgents';
 import { turnProviderResolver } from '../nodes/TurnProviderResolver';
+import { modelRouter } from '../languagemodels/modelRouter';
 import { installWorkerRoute, workerModelRouting } from './WorkerModelRouting';
-import type { HeartbeatDefaultChoice } from '../languagemodels/modelDefaultsTypes';
 
 // Back-compat re-export
 export type { AgentGraphState as OverlordThreadState } from '../nodes/Graph';
@@ -706,24 +706,28 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
     findAgent: agentId => agentDefinitionService.findBySlug(agentId),
     loadAgentConfig,
     resolveWorkerRoute: agentId => workerModelRouting.newRoute(agentId),
+    providerConnectionState: async providerId => {
+      try {
+        const provider = (await modelRouter.providerInfo(true)).find(row => row.id === providerId);
+        if (provider?.status === 'disconnected') return 'disconnected';
+        return provider?.connected ? 'connected' : 'unknown';
+      } catch {
+        return 'unknown';
+      }
+    },
     isCoreAgent: isSullaRoute,
   });
-  let heartbeatDefault: HeartbeatDefaultChoice;
-  let heartbeatDefaultFallback = false;
+  let heartbeatResolution: Awaited<ReturnType<typeof heartbeatAgentResolver.resolve>>;
   try {
-    heartbeatDefault = (await getModelDefaults()).heartbeat;
+    heartbeatResolution = await heartbeatAgentResolver.resolve(HEARTBEAT_AGENT_ID, (await getModelDefaults()).heartbeat);
   } catch {
-    heartbeatDefault = { agentId: HEARTBEAT_AGENT_ID, modelChoice: { mode: 'list' } };
-    heartbeatDefaultFallback = true;
-    console.warn('[GraphRegistry] Heartbeat defaults are unavailable; using the shipped heartbeat agent with list routing.');
+    heartbeatResolution = heartbeatAgentResolver.skipForUnavailableSettings(HEARTBEAT_AGENT_ID);
   }
-  let heartbeatResolution = await heartbeatAgentResolver.resolve(HEARTBEAT_AGENT_ID, heartbeatDefault);
-  if (heartbeatDefaultFallback) heartbeatResolution = heartbeatAgentResolver.withFallbackReason(heartbeatResolution, 'heartbeat_default_unavailable');
   const heartbeatToolResolver = new HeartbeatToolResolver(toolRegistry);
 
   // Informational only: BaseNode resolves the real model through the model router.
   let llmModel = '';
-  if (!heartbeatResolution.deferred) {
+  if (!heartbeatResolution.deferred && !heartbeatResolution.skipped) {
     try {
       llmModel = await getCurrentModel();
     } catch {
@@ -736,7 +740,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   const now = Date.now();
   const threadId = `heartbeat_${ now }`;
 
-  const heartbeatTools = heartbeatResolution.deferred
+  const heartbeatTools = heartbeatResolution.deferred || heartbeatResolution.skipped
     ? { allowedToolNames: [], llmTools: [] }
     : await heartbeatToolResolver.resolve(heartbeatResolution.agentConfig);
 
@@ -800,11 +804,11 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
 
   // A pending publication is explicitly non-routable. Preserve the audit
   // metadata and let HeartbeatNode end through the graph's normal completion path.
-  if (heartbeatResolution.deferred) return state;
+  if (heartbeatResolution.deferred || heartbeatResolution.skipped) return state;
 
   // Preflight the exact routing path the wake will execute: its installed AI
-  // Team route, or the same TurnProviderResolver used by chat. An unavailable
-  // assigned model falls back before HeartbeatNode runs.
+  // Team route, or the same TurnProviderResolver used by chat. Explicit picks
+  // never switch agent/model when unavailable.
   const preflightCurrentResolution = async(): Promise<void> => {
     if (heartbeatResolution.workerModelRoute) {
       const candidates = await workerModelRouting.resolveRoute(heartbeatResolution.workerModelRoute, AbortSignal.timeout(15_000));
@@ -825,39 +829,19 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   try {
     const preflight = await heartbeatAgentResolver.retryTransientPreflight(preflightCurrentResolution);
     if (!preflight.completed) {
-      heartbeatResolution = heartbeatAgentResolver.deferForTemporaryModelUnavailable(heartbeatResolution, preflight.error);
+      const disconnectedProviderId = await heartbeatAgentResolver.disconnectedProviderId(heartbeatResolution);
+      heartbeatResolution = disconnectedProviderId
+        ? heartbeatAgentResolver.skipForUnavailableModel(heartbeatResolution, preflight.error, disconnectedProviderId)
+        : heartbeatAgentResolver.deferForTemporaryModelUnavailable(heartbeatResolution, preflight.error);
       (state.metadata as any).heartbeatRun = heartbeatResolution.heartbeatRun;
       return state;
     }
   } catch (error) {
-    const assignedModelUnavailable = heartbeatResolution.modelChoiceSource === 'agent'
-      && heartbeatResolution.agentId === heartbeatResolution.heartbeatRun.assignedAgentId
-      && (Boolean(heartbeatResolution.workerModelRoute)
-        || heartbeatAgentResolver.isProviderUnavailable(heartbeatResolution.modelChoice, error));
-    if (assignedModelUnavailable) {
-      heartbeatResolution = await heartbeatAgentResolver.fallbackForUnavailableModel(heartbeatResolution, HEARTBEAT_AGENT_ID, error);
-      installWorkerRoute(state, heartbeatResolution.workerModelRoute);
-      state.metadata.agentId = heartbeatResolution.agentId;
-      state.metadata.agent = heartbeatResolution.agentConfig;
-      if (heartbeatResolution.metadataModelChoice) (state.metadata as any).modelChoice = heartbeatResolution.metadataModelChoice;
-      else delete (state.metadata as any).modelChoice;
+    const explicitPickUnavailable = heartbeatAgentResolver.isProviderUnavailable(heartbeatResolution.modelChoice, error);
+    if (explicitPickUnavailable) {
+      heartbeatResolution = heartbeatAgentResolver.skipForUnavailableModel(heartbeatResolution, error);
       (state.metadata as any).heartbeatRun = heartbeatResolution.heartbeatRun;
-      if (heartbeatResolution.deferred) return state;
-      const fallbackTools = await heartbeatToolResolver.resolve(heartbeatResolution.agentConfig);
-      (state as any).llmTools = fallbackTools.llmTools;
-      (state.metadata as any).allowedToolNames = fallbackTools.allowedToolNames;
-
-      try {
-        const preflight = await heartbeatAgentResolver.retryTransientPreflight(preflightCurrentResolution);
-        if (!preflight.completed) {
-          heartbeatResolution = heartbeatAgentResolver.deferForTemporaryModelUnavailable(heartbeatResolution, preflight.error);
-          (state.metadata as any).heartbeatRun = heartbeatResolution.heartbeatRun;
-          return state;
-        }
-      } catch (fallbackError) {
-        const reason = heartbeatAgentResolver.fallbackReasonFor(heartbeatResolution, fallbackError);
-        heartbeatResolution.heartbeatRun.fallbackReason = [heartbeatResolution.heartbeatRun.fallbackReason, reason].filter(Boolean).join('; ');
-      }
+      return state;
     } else {
       const reason = heartbeatAgentResolver.fallbackReasonFor(heartbeatResolution, error);
       heartbeatResolution.heartbeatRun.fallbackReason = [heartbeatResolution.heartbeatRun.fallbackReason, reason].filter(Boolean).join('; ');

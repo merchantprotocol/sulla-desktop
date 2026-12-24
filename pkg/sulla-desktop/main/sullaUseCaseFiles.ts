@@ -84,6 +84,8 @@ const publishedAgentId = (slug:string, fileId:string):string => `agent-${ crypto
 /** A lost pending registration whose exact mapping removal failed; its durable marker keeps it retryable. */
 class MappingCleanupPending extends Error {}
 
+class AgentDefinitionChangedDuringActivation extends Error {}
+
 class RenamedRootMismatch extends Error {
   constructor(readonly selected: FilesRow) {
     super('The selected manifest differs from the root checked for ownership; both definitions were preserved.');
@@ -567,6 +569,26 @@ export class SullaUseCaseFiles {
     }
   }
 
+  /** What a published agent package would write into agent_definitions; throws on an invalid sulla/v3 manifest. */
+  private projectedAgentContent(manifest:any, anchorName:string, packageSlug:string, slug:string, renamed?:PublishedAgentRow & { slug:string }):ProjectedAgentContent {
+    const metadata = manifest.metadata ?? {}; const spec = manifest.spec ?? {}; const directory = spec.directory ?? {};
+    if (manifest.apiVersion !== 'sulla/v3' || !metadata.title || typeof spec.prompt !== 'string' || metadata.slug !== packageSlug) throw new Error(`agents/${ slug } has an invalid sulla/v3 agent.json`);
+    const rename = renamed && BUILTIN_AGENT_RENAMES.find(([old]) => old === packageSlug);
+    // An omitted directory key keeps the row's value; an explicit value, including '', applies.
+    return {
+      name:rename && metadata.title === rename[2] ? rename[3] : metadata.title, description:metadata.description ?? '',
+      prompt:spec.prompt, soul:spec.soul ?? '', goals:spec.goals ?? '',
+      tools:strings(spec.tools), skills:strings(spec.skills), routines:strings(spec.routines),
+      // A config.yaml manifest folds first-class columns into its top level; only its free-form keys are config.
+      config:anchorName === 'config.yaml' ? this.runtimeComparison.storedConfig(spec.config) : spec.config ?? {}, promptFiles:spec.promptFiles ?? {},
+      whenToCall:directory.whenToCall ?? null, whenNotToCall:directory.whenNotToCall ?? null,
+      send:directory.send ?? null, returns:directory.returns ?? null, costTier:directory.costTier ?? null,
+      canCall:directory.canCall === undefined || directory.canCall === null ? null : strings(directory.canCall),
+      ...(typeof spec.agentAwareness === 'boolean' ? { agentAwareness:spec.agentAwareness } : {}),
+      ...(anchorName === 'config.yaml' && (spec.runLocation === 'vm' || spec.runLocation === 'container') ? { runLocation:spec.runLocation } : {}),
+    };
+  }
+
   private async activate(type:UseCaseType, packageSlug:string, packageRows:FilesRow[], pending?:{ anchor:FilesRow }, renamed?:PublishedAgentRow & { slug:string; checkedRootId: string }, pendingRegistration?:PendingPublicationBinding):Promise<boolean> {
     if (kindFor(type) === 'agent' && isRetiredCodingManagerSlug(packageSlug)) throw new Error(`agents/${ packageSlug } is retired and cannot be activated`);
     const published = packageRows.filter(row => activePublishedVersion(row));
@@ -672,6 +694,19 @@ export class SullaUseCaseFiles {
       const existing = await RecipeDefinitionModel.findBySlugAnyState(slug);
       alreadyIndexed = !packageVersionChanged && existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId && existing.enabled !== false;
     }
+    let agentContentForCheck:ProjectedAgentContent | undefined;
+    if (alreadyIndexed && kind === 'agent' && observedAgent?.user_edited !== true) {
+      // The anchor version only tracks config.yaml/agent.json. A newer published prompt.md or prompt file
+      // keeps that version, so compare the projected content too and re-project when any field differs.
+      // Owner-edited rows keep their runtime content, as before.
+      agentContentForCheck = this.projectedAgentContent(manifest, anchorName, packageSlug, slug, renamed);
+      const runtime = await AgentDefinitionModel.findRuntimeContent(slug);
+      const changed = runtime ? this.runtimeComparison.differences(runtime, agentContentForCheck) : [];
+      if (changed.length) {
+        alreadyIndexed = false;
+        console.info(`[UseCases] re-projecting agents/${ slug }: published package files changed without a new anchor version (differs: ${ changed.join(', ') })`);
+      }
+    }
     if (alreadyIndexed) {
       // Re-scans of an already indexed version only re-check the skill memory pack; catalog refreshes
       // and "published" announcements belong to the first activation of a version.
@@ -685,22 +720,7 @@ export class SullaUseCaseFiles {
     }
     let agentContent:ProjectedAgentContent | undefined;
     if (kind === 'agent') {
-      const metadata = manifest.metadata ?? {}; const spec = manifest.spec ?? {}; const directory = spec.directory ?? {};
-      if (manifest.apiVersion !== 'sulla/v3' || !metadata.title || typeof spec.prompt !== 'string' || metadata.slug !== packageSlug) throw new Error(`agents/${ slug } has an invalid sulla/v3 agent.json`);
-      const rename = renamed && BUILTIN_AGENT_RENAMES.find(([old]) => old === packageSlug);
-      // An omitted directory key keeps the row's value; an explicit value, including '', applies.
-      agentContent = {
-        name:rename && metadata.title === rename[2] ? rename[3] : metadata.title, description:metadata.description ?? '',
-        prompt:spec.prompt, soul:spec.soul ?? '', goals:spec.goals ?? '',
-        tools:strings(spec.tools), skills:strings(spec.skills), routines:strings(spec.routines),
-        // A config.yaml manifest folds first-class columns into its top level; only its free-form keys are config.
-        config:anchorName === 'config.yaml' ? this.runtimeComparison.storedConfig(spec.config) : spec.config ?? {}, promptFiles:spec.promptFiles ?? {},
-        whenToCall:directory.whenToCall ?? null, whenNotToCall:directory.whenNotToCall ?? null,
-        send:directory.send ?? null, returns:directory.returns ?? null, costTier:directory.costTier ?? null,
-        canCall:directory.canCall === undefined || directory.canCall === null ? null : strings(directory.canCall),
-        ...(typeof spec.agentAwareness === 'boolean' ? { agentAwareness:spec.agentAwareness } : {}),
-        ...(anchorName === 'config.yaml' && (spec.runLocation === 'vm' || spec.runLocation === 'container') ? { runLocation:spec.runLocation } : {}),
-      };
+      agentContent = agentContentForCheck ?? this.projectedAgentContent(manifest, anchorName, packageSlug, slug, renamed);
       // Files stays the source of truth, but an unlinked or owner-edited row with different content under a
       // config.yaml package is newer runtime state: keep it running and hand it to the Files author as a config.yaml
       // draft instead of overwriting it. Legacy agent.json/agent.yaml packages keep projecting as before; a
@@ -733,17 +753,20 @@ export class SullaUseCaseFiles {
         const runLocation = content.runLocation ?? null;
         const registered = await client.query(`INSERT INTO agent_definitions(id,slug,name,description,system_prompt,soul_content,allowed_tools,skill_refs,routine_refs,model_priority,version,status,enabled,config,prompt_content,goals_content,prompt_files,provider,model,model_slot,source_kind,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door,use_case_file_id,use_case_version_id,agent_awareness,model_choice)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]','1.0.0','production',COALESCE($26,TRUE),$10,$5,$11,$12,$13,NULL,$14,'local',COALESCE($15,''),COALESCE($16,''),COALESCE($17,''),COALESCE($18,''),$19,COALESCE($20::text[],'{}'::text[]),$21,$22,$23,COALESCE($24,TRUE),$25)
-          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=CASE WHEN agent_definitions.use_case_file_id IS NULL THEN COALESCE($26,TRUE) ELSE COALESCE($26,agent_definitions.enabled) END,config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,source_kind=CASE WHEN agent_definitions.source_kind='marketplace' THEN EXCLUDED.source_kind ELSE agent_definitions.source_kind END,when_to_call=COALESCE($15,agent_definitions.when_to_call),when_not_to_call=COALESCE($16,agent_definitions.when_not_to_call),send=COALESCE($17,agent_definitions.send),returns=COALESCE($18,agent_definitions.returns),cost_tier=COALESCE($19,agent_definitions.cost_tier),can_call=COALESCE($20::text[],agent_definitions.can_call),front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),user_edited=FALSE,updated_at=NOW()` }
+          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=CASE WHEN agent_definitions.use_case_file_id IS NULL THEN COALESCE($26,TRUE) ELSE COALESCE($26,agent_definitions.enabled) END,config=CASE WHEN agent_definitions.config ? 'frontDoorChosen' THEN EXCLUDED.config || jsonb_build_object('frontDoorChosen',agent_definitions.config->'frontDoorChosen') ELSE EXCLUDED.config END,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,source_kind=CASE WHEN agent_definitions.source_kind='marketplace' THEN EXCLUDED.source_kind ELSE agent_definitions.source_kind END,when_to_call=COALESCE($15,agent_definitions.when_to_call),when_not_to_call=COALESCE($16,agent_definitions.when_not_to_call),send=COALESCE($17,agent_definitions.send),returns=COALESCE($18,agent_definitions.returns),cost_tier=COALESCE($19,agent_definitions.cost_tier),can_call=COALESCE($20::text[],agent_definitions.can_call),front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),user_edited=FALSE,updated_at=NOW()` }
           ${ !observedAgent ? '' : `WHERE agent_definitions.id=EXCLUDED.id
             AND agent_definitions.source_kind=$27
             AND agent_definitions.use_case_file_id IS NOT DISTINCT FROM $28
             AND agent_definitions.use_case_version_id IS NOT DISTINCT FROM $29
             AND (agent_definitions.source_kind <> 'marketplace' OR (NOT COALESCE(agent_definitions.user_edited,FALSE) AND agent_definitions.use_case_file_id IS NULL))
+            ${ observedAgent.user_edited === false ? 'AND NOT COALESCE(agent_definitions.user_edited,FALSE)' : '' }
             AND NOT COALESCE(agent_definitions.config @> '{"removedFromEditor":true}'::jsonb,FALSE)` }
           RETURNING id`,
         [agentId,slug,content.name,content.description,content.prompt,content.soul,content.tools,content.skills,content.routines,json(content.config),content.goals,json(content.promptFiles),spec.provider??null,agentModelSlot(spec.modelSlot, anchorName === 'config.yaml' ? spec.model ?? spec.config?.model : spec.model),content.whenToCall,content.whenNotToCall,content.send,content.returns,content.costTier,content.canCall,typeof spec.directory?.frontDoor==='boolean'?spec.directory.frontDoor:null,anchor.id,versionId,typeof spec.agentAwareness==='boolean'?spec.agentAwareness:null,category ? json(category) : null,spec.enabled??null,...(observedAgent ? [observedAgent.source_kind,observedAgent.use_case_file_id,observedAgent.use_case_version_id] : [])]);
         if (!registered.rows.length || String(registered.rows[0]?.id ?? '') !== agentId) {
-          throw new Error(`agents/${ slug } ${ pending ? 'was registered concurrently' : 'changed during activation' }; the newer definition was preserved`);
+          const message = `agents/${ slug } ${ pending ? 'was registered concurrently' : 'changed during activation' }; the newer definition was preserved`;
+          if (pending) throw new Error(message);
+          throw new AgentDefinitionChangedDuringActivation(message);
         }
         if (runLocation !== null) await AgentDefinitionModel.updateRunLocation(client, agentId, runLocation);
       } else if (kind === 'skill') {
@@ -1036,6 +1059,10 @@ export class SullaUseCaseFiles {
         projectedThisScan.set(key, packageSignature);
       } catch (error) {
         if (this.isInfrastructureUnavailable(error)) throw error;
+        if (error instanceof AgentDefinitionChangedDuringActivation) {
+          this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'agent definition changed during activation; newer runtime state was preserved');
+          continue;
+        }
         const message = this.errorMessage(error);
         if (scheduleFailures && message !== STALE_PUBLICATION_MAPPING) this.schedulePackageRetry(new UseCasePackageIdentity(group.type, group.slug));
         if (message === STALE_PUBLICATION_MAPPING) unresolvedMappings.add('agents/' + group.slug);
