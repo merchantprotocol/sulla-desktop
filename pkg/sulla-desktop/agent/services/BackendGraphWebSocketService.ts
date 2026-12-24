@@ -112,7 +112,7 @@ import type { ModelCandidate } from '../languagemodels/modelRouter';
 
 import type { CalendarEventData } from './CalendarClient';
 import type { AgentGraphState } from '../nodes/Graph';
-import { StartCancellationPolicy } from './AgentContainerStartupRetry';
+import { TurnCancellationPolicy } from './AgentContainerStartupRetry';
 
 const HEARTBEAT_CHANNEL_ID = 'heartbeat';
 const RESUME_CONTINUE_DELAY_MS = 1_000;
@@ -3309,7 +3309,7 @@ export class BackendGraphWebSocketService {
     try {
       await this.handleChannelMessage(channelId, triggerType, msg);
     } catch (err: any) {
-      if (new StartCancellationPolicy().isCancellation(err) || agentExecutionReadiness.draining) return;
+      if (new TurnCancellationPolicy().isCancellation(err) || agentExecutionReadiness.draining) return;
       console.error(`[BackendGraphWS] ${ msg.type } on ${ channelId } failed before the agent started:`, err);
       if (msg.type !== 'user_message' && msg.type !== 'inject_message') return;
       const data = typeof msg.data === 'string' ? {} : (msg.data as any);
@@ -4748,8 +4748,9 @@ export class BackendGraphWebSocketService {
       turnConsumedInput = true;
       completionConsumption.confirmSeen();
     } catch (err: any) {
-      // A cancelled run (Stop, superseded, shutdown) ends quietly: AbortError by name, in the cause chain, or an aborted run signal.
-      const runCancelled = new StartCancellationPolicy().isCancellation(err, runAbort?.signal);
+      // A cancelled run (Stop, superseded, shutdown) ends quietly: an aborted run signal, a top-level
+      // AbortError, or a wake-gate cancellation. A provider error wrapping an AbortError still surfaces.
+      const runCancelled = new TurnCancellationPolicy().isCancellation(err, runAbort?.signal);
       const quotaPolicy = state && !runCancelled
         ? this.ensureQuotaWaitPolicy()
         : undefined;
@@ -4804,8 +4805,9 @@ export class BackendGraphWebSocketService {
             channelId, threadId, agentId, state, wakeTurnJobId: wakeTurnToRepark?.jobId, wakeTurnTaskIdx: wakeTurnToRepark?.taskIndex,
           }),
         });
-        // A run that is no longer current was replaced; its failure is logged, never posted.
-        if (isCurrentRun()) {
+        // A run that registered an abort and was then replaced has its failure logged, never posted.
+        // A turn that never registered a runAbort cannot be superseded, so its failure always shows.
+        if (!runAbort || isCurrentRun()) {
           this.emitMessage(channelId, 'assistant_message', {
             content,
             role:      'assistant',
