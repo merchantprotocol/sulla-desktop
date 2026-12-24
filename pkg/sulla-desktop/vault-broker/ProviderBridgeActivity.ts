@@ -85,19 +85,20 @@ export class ProviderBridgeActivity {
   /**
    * Publish the provider's own quota headers (e.g. Codex `x-codex-primary-used-percent`)
    * from one upstream response. Only allowlisted numeric quota headers leave the bridge.
+   * Returns true when the response carried quota headers, whether or not anyone listens.
    */
-  publishQuotaHeaders(providerId: string, headers: Pick<Headers, 'forEach'>): void {
-    if (!this.quotaHeaderListeners.size) return;
+  publishQuotaHeaders(providerId: string, headers: Pick<Headers, 'forEach'>): boolean {
     const quota: Record<string, string> = {};
     headers.forEach((value, name) => {
       const key = name.toLowerCase();
       if (ProviderBridgeActivity.QUOTA_HEADER.test(key) && /^\s*-?\d+(?:\.\d+)?\s*$/.test(value)) quota[key] = value.trim();
     });
-    if (!Object.keys(quota).length) return;
+    if (!Object.keys(quota).length) return false;
     const event: ProviderBridgeQuotaHeaders = Object.freeze({ providerId, headers: Object.freeze(quota) });
     for (const listener of this.quotaHeaderListeners) {
       try { listener(event) } catch { /* quota capture must not affect the provider stream */ }
     }
+    return true;
   }
 
   subscribeQuotaHeaders(listener: (reading: ProviderBridgeQuotaHeaders) => void): () => void {
