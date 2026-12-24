@@ -13,9 +13,17 @@ import { CodexLimitNormalizer } from './ProviderLimitNormalizers';
 import { buildRemotePidRecordCommand, newRemotePidFile } from '../../../languagemodels/claudeLaunchCommand';
 import { CODEX_SAFE_DEFAULT_MODEL } from '../../../languagemodels/CodexModelResolver';
 import { ModelCliStartAdmission } from '../../../languagemodels/ModelCliStartAdmission';
+import Logging from '@pkg/utils/logging';
 
 type CodexAuthResolver = (input: { conversationId: string }) => Promise<CodexExecutionAuth>;
 type JsonRpcPending = { resolve(value: unknown): void; reject(error: Error): void };
+
+class CodexAppServerAuthRequiredError extends Error {
+  constructor() {
+    super('Codex app-server account authentication is required to read rate limits.');
+    this.name = 'CodexAppServerAuthRequiredError';
+  }
+}
 
 class CodexAppServerStdioSession {
   private readonly lines: readline.Interface;
@@ -65,7 +73,11 @@ class CodexAppServerStdioSession {
     const pending = this.pending.get(message.id);
     if (!pending) return;
     this.pending.delete(message.id);
-    if (this.isObject(message.error)) pending.reject(new Error('Codex app-server request failed.'));
+    if (this.isObject(message.error)) {
+      const authRequired = Number(message.error.code) === -32600 && typeof message.error.message === 'string' &&
+        /codex account authentication required to read rate limits/i.test(message.error.message);
+      pending.reject(authRequired ? new CodexAppServerAuthRequiredError() : new Error('Codex app-server request failed.'));
+    }
     else pending.resolve(message.result);
   }
 
@@ -80,6 +92,9 @@ class CodexAppServerStdioSession {
 }
 
 export class CodexRateLimitProbe {
+  private bridgeSkipLogged = false;
+  private authRequiredLogged = false;
+
   constructor(
     private readonly normalizer: CodexLimitNormalizer,
     private readonly transportProvider: () => ProviderExecutionTransport,
@@ -108,6 +123,13 @@ export class CodexRateLimitProbe {
       const launch = await this.launch(transport, context, conversationId);
       auth = launch.auth;
       pidFile = launch.pidFile;
+      if (launch.bridgeMode) {
+        if (!this.bridgeSkipLogged) {
+          this.bridgeSkipLogged = true;
+          Logging.background.info('[CodexRateLimitProbe] App-server rate-limit probe skipped; Codex is using the provider bridge.');
+        }
+        return null;
+      }
       process = await this.admission.start(AbortSignal.timeout(this.timeoutMs), 'automatic', () => transport.spawn(launch.request));
       session = new CodexAppServerStdioSession(process);
       const response = await Promise.race([
@@ -117,7 +139,11 @@ export class CodexRateLimitProbe {
         }),
       ]);
       return this.normalizer.normalize(response);
-    } catch {
+    } catch (error) {
+      if (error instanceof CodexAppServerAuthRequiredError && !this.authRequiredLogged) {
+        this.authRequiredLogged = true;
+        Logging.background.warn('[CodexRateLimitProbe] App-server rate-limit read requires Codex account authentication; no snapshot was captured.');
+      }
       return null;
     } finally {
       if (timeout) clearTimeout(timeout);
@@ -151,7 +177,7 @@ export class CodexRateLimitProbe {
     transport: ProviderExecutionTransport,
     context: ProviderTransportContext,
     conversationId: string,
-  ): Promise<{ request: ProviderProcessLaunch; auth?: CodexExecutionAuth; pidFile?: string }> {
+  ): Promise<{ request: ProviderProcessLaunch; auth?: CodexExecutionAuth; pidFile?: string; bridgeMode: boolean }> {
     let auth: CodexExecutionAuth | undefined;
     try {
       const providerConfig = requireBrokeredContainerAuth(context);
@@ -159,6 +185,7 @@ export class CodexRateLimitProbe {
       const configOverrides = context.runtime === 'guest'
         ? auth?.codexConfigOverrides ?? []
         : providerConfig?.codexConfigOverrides ?? [];
+      const bridgeMode = configOverrides.some((override) => /model_providers\.sulla(?:\.|=|$)/i.test(override));
       const environment = context.runtime === 'guest'
         ? auth?.environment ?? {}
         : providerConfig?.environment ?? {};
@@ -169,7 +196,7 @@ export class CodexRateLimitProbe {
         env: Object.keys(environment).length ? { ...environment } : undefined,
       };
       if (context.runtime === 'container') {
-        return { request: { context, providerCommand, stdio: ['pipe', 'pipe', 'pipe'] as childProcess.StdioOptions } };
+        return { request: { context, providerCommand, stdio: ['pipe', 'pipe', 'pipe'] as childProcess.StdioOptions }, bridgeMode };
       }
 
       const pidFile = newRemotePidFile('sulla-codex-quota');
@@ -183,6 +210,7 @@ export class CodexRateLimitProbe {
       return {
         auth,
         pidFile,
+        bridgeMode,
         request: {
           context,
           providerCommand,

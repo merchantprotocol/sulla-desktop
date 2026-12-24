@@ -20,7 +20,7 @@ import { getIntegrationService } from './IntegrationService';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { integrations } from '../integrations/catalog';
 import { getSelectBoxProvider } from '../integrations/select_box';
-import { getCliStatus } from '../tools/models/shared';
+import { clearProviderCliStatus, getCliStatus } from '../tools/models/shared';
 
 import { getPendingCredential, hasPendingCredential } from '@pkg/main/firstRun/pendingCredentials';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
@@ -662,8 +662,14 @@ class ModelProviderService {
     };
   }
 
-  async notifyProviderConnectionChanged(): Promise<void> {
-    this.forgetLastKnownConnections();
+  /**
+   * Forget one provider's remembered connection (or every provider's when no id is given)
+   * and broadcast. Pass keepCliStatus when the caller just re-probed the CLI itself.
+   * Without a providerId only connection memory is forgotten; CLI memory is per provider.
+   */
+  async notifyProviderConnectionChanged(providerId?: string, options: { keepCliStatus?: boolean } = {}): Promise<void> {
+    if (providerId && !options.keepCliStatus) clearProviderCliStatus(providerId);
+    this.forgetLastKnownConnections(providerId);
     await this.broadcastChange();
   }
 

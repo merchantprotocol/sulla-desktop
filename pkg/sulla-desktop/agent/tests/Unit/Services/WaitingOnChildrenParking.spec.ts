@@ -5,7 +5,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { AgentJobLifecycleService } from '../../../services/AgentJobLifecycleService';
-import { AgentTaskParkingService, type ParkableJob } from '../../../services/AgentTaskParkingService';
+import { AgentTaskParkingService, type ParkableJob, type ParkedTaskWait } from '../../../services/AgentTaskParkingService';
 import { AgentWaitRequest } from '../../../services/AgentWaitRequest';
 import { AgentWaitServiceProvider } from '../../../services/AgentWaitServices';
 import { WaitingChildrenResolver } from '../../../services/WaitingChildrenResolver';
@@ -183,6 +183,32 @@ describe('AgentTaskParkingService & AgentWaitServiceProvider (Stories A & B · R
     expect(AgentTaskParkingService.parkedJob(parkable, waitSpec, -4)?.waitingOnChildren).toBe(0);
     expect(AgentTaskParkingService.parkedJob(parkable, waitSpec, Number.NaN)?.waitingOnChildren).toBe(0);
     expect(AgentTaskParkingService.parkedJob(parkable, waitSpec, 2.8)?.waitingOnChildren).toBe(2);
+  });
+
+  it('refuses to re-park a returned task, cancels the wait, and attempts returned-task settlement', async() => {
+    // risk: lifecycle — an already-returned worker is parked again after a manager steer and never reaches completion.
+    const scheduledRow: AgentTaskWait = {
+      waitId: 'wait-after-return', jobId: 'job-returned', taskIndex: 0,
+      wakeAt: new Date('2026-12-17T12:05:00.000Z'), reason: 'late wait', state: 'scheduled',
+      dbNow: new Date('2026-12-17T12:04:00.000Z'), remainingMs: 60_000,
+    };
+    const waits = {
+      schedule: vi.fn(() => Promise.resolve(scheduledRow)),
+      cancel: vi.fn(() => Promise.resolve(true)),
+    };
+    const current: ParkableJob = { tasks: [{ status: 'parked', returnedAt: 2_000 }] };
+    const parkTask = vi.fn(async(wait: ParkedTaskWait) => Boolean(AgentTaskParkingService.parkedJob(current, wait)));
+    const scheduler = { schedule: vi.fn() };
+    const settleReturnedTask = vi.fn(async() => true);
+    const service = new AgentTaskParkingService(waits as any, parkTask, scheduler as any, settleReturnedTask);
+
+    await expect(service.park('job-returned', 0, AgentWaitRequest.create(60, 'late wait')))
+      .rejects.toThrow('The delegated task is no longer running and cannot be parked.');
+
+    expect(parkTask).toHaveBeenCalledOnce();
+    expect(waits.cancel).toHaveBeenCalledWith('job-returned', 0, 'wait-after-return');
+    expect(settleReturnedTask).toHaveBeenCalledWith('job-returned', 0);
+    expect(scheduler.schedule).not.toHaveBeenCalled();
   });
 
   // Story: If parkTask throws after scheduling a wait row, AgentTaskParkingService cancels the scheduled row best-effort before rethrowing

@@ -4,12 +4,25 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// The default tab resolver reaches Electron-backed registries. These unit specs
+// supply their own synthetic tab boundary, so keep those outside dependencies inert.
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  inlineBrowserSessionService: {
+    listForAgents: vi.fn(async () => []),
+    getWebContents: vi.fn(() => null),
+    waitForAgent: vi.fn(async () => false),
+  },
+}));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({
+  getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: vi.fn(() => null) })),
+}));
+
 const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn() }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
   createView: viewManager.createView,
   destroyView: viewManager.destroyView,
-  getWebContents: (assetId: string) => assetId === 'caller-own-login'
-    ? { getURL: () => 'https://login.example.test/' }
+  getWebContents: (assetId: string) => ['human-login', 'other-agent-login', 'caller-own-login'].includes(assetId)
+    ? { id: assetId, getURL: () => 'https://login.example.test/', isDestroyed: () => false }
     : null,
   wakeView: vi.fn(),
 }) } }));
@@ -57,7 +70,11 @@ describe('vault/autofill across open tabs', () => {
     expect(service.initialize).toHaveBeenCalledTimes(3);
     expect(handler.handle).toHaveBeenCalledTimes(3);
     for (const [index, assetId] of ['human-login', 'other-agent-login', 'caller-own-login'].entries()) {
-      expect(handler.handle).toHaveBeenNthCalledWith(index + 1, expect.objectContaining({ tabId: assetId }));
+      expect(handler.handle).toHaveBeenNthCalledWith(
+        index + 1,
+        expect.objectContaining({ tabId: assetId }),
+        expect.objectContaining({ id: assetId }),
+      );
     }
   });
 });
