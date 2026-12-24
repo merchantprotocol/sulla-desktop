@@ -15,6 +15,7 @@ import {
   type AgentContainerEventSource,
   type AgentContainerGoneDetail,
 } from '../../../services/AgentContainerEventStream';
+import { AgentRuntimeWorkloads } from '../../../services/AgentRuntimeWorkloads';
 
 class FakeClock implements AgentContainerEventClock {
   now(): number { return 0 }
@@ -33,6 +34,14 @@ class FakeSource implements AgentContainerEventSource {
 const flush = async() => { for (let i = 0; i < 10; i++) await Promise.resolve() };
 const event = (action: string, name: string, exitCode?: string) => JSON.stringify({ Action: action, Actor: { Attributes: { name, ...exitCode ? { exitCode } : {} } } });
 const running = (...names: string[]) => names.map(name => ({ Names: name, State: 'running' }));
+
+// One reconcile lists every watched workload by its exact label (shared-workspaces S2-b, b3e879c92):
+// sandboxed agents AND shared workspaces. Count reconciles per label, and require every label each time.
+function expectReconciles(list: { mock: { calls: unknown[][] } }, times: number) {
+  const selectors = AgentRuntimeWorkloads.ALL.labelSelectors;
+  expect(list.mock.calls).toHaveLength(times * selectors.length);
+  for (const selector of selectors) expect(list.mock.calls.filter(([label]) => label === selector)).toHaveLength(times);
+}
 
 function setup(rows: any[] = []) {
   const clock = new FakeClock();
@@ -64,7 +73,7 @@ describe('AgentContainerEventStream liveness', () => {
     await flush();
     expect(source.opened).toHaveLength(1);
     expect(state.inspect).not.toHaveBeenCalled();
-    expect(state.list).toHaveBeenCalledOnce();
+    expectReconciles(state.list, 1);
     expect(subs.every(s => s.listener.mock.calls.length === 0)).toBe(true);
 
     source.last.onLine(event('die', 'agent-7', '137'));
@@ -124,7 +133,7 @@ describe('AgentContainerEventStream liveness', () => {
     expect(listener).not.toHaveBeenCalled();
     expect(source.opened[0].stopped).toBe(true);
     expect(source.opened).toHaveLength(2); // one immediate reconnect, no timer
-    expect(state.list).toHaveBeenCalledTimes(2);
+    expectReconciles(state.list, 2);
     expect(listener).not.toHaveBeenCalled();
   });
 
@@ -192,7 +201,7 @@ describe('AgentContainerEventStream liveness', () => {
     await flush();
     expect(source.opened).toHaveLength(1);
     expect(source.opened[0].stopped).toBe(false);
-    expect(state.list).toHaveBeenCalledTimes(1);
+    expectReconciles(state.list, 1);
     expect(listener).not.toHaveBeenCalled();
   });
 
@@ -207,7 +216,7 @@ describe('AgentContainerEventStream liveness', () => {
     await flush();
     expect(source.opened[0].stopped).toBe(true);
     expect(source.opened).toHaveLength(2);
-    expect(state.list).toHaveBeenCalledTimes(2);
+    expectReconciles(state.list, 2);
     expect(a.listener).not.toHaveBeenCalled();
     expect(b.listener).toHaveBeenCalledOnce();
     expect(b.listener.mock.calls[0][0]).toMatchObject({ source: 'reconcile', missing: true });
@@ -305,7 +314,7 @@ describe('AgentContainerEventStream liveness', () => {
     await flush();
     expect(source.opened[0].stopped).toBe(true);
     expect(source.opened).toHaveLength(2);
-    expect(state.list).toHaveBeenCalledTimes(2);
+    expectReconciles(state.list, 2);
     expect(listener).not.toHaveBeenCalled();
 
     source.last.onEnd('dropped');

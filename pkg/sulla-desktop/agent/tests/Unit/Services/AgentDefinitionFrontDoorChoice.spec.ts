@@ -42,6 +42,15 @@ function writtenConfigs(): Record<string, unknown>[] {
   });
 }
 
+/** The INSERT parameter bound to `column`, located by the statement's own column list (#4593 appended run_sandboxed). */
+function insertParam(call: unknown[], column: string): unknown {
+  const sql = String(call[0]);
+  const columns = (/INSERT INTO\s+\S+\s*\(([^)]*)\)/i.exec(sql)?.[1] ?? '').split(',').map(name => name.trim());
+  const index = columns.indexOf(column);
+  if (index < 0) throw new Error(`column ${ column } not in INSERT`);
+  return (call[1] as unknown[])[index];
+}
+
 beforeEach(() => {
   f.queryOne.mockReset();
   f.queryOne.mockImplementation(async() => dbRow());
@@ -55,7 +64,7 @@ describe('agent definition records an explicit null front door', () => {
     expect(marked[FRONT_DOOR_CHOSEN_KEY]).toBe(null);
     expect(marked.role).toBe('review');
     expect(marked.modelChoice).toEqual({ mode: 'class', class: 'standard' });
-    expect((f.queryOne.mock.calls[0][1] as unknown[]).at(-3)).toBe(null);
+    expect(insertParam(f.queryOne.mock.calls[0], 'front_door')).toBe(null);
 
     f.queryOne.mockClear();
     await AgentDefinitionModel.create({ slug: 'reviewer', name: 'Reviewer', config: { role: 'review' } }, publisher);
@@ -64,7 +73,7 @@ describe('agent definition records an explicit null front door', () => {
     f.queryOne.mockClear();
     await AgentDefinitionModel.create({ slug: 'reviewer', name: 'Reviewer', frontDoor: false, config: { role: 'review' } }, publisher);
     expect(writtenConfigs().some(config => FRONT_DOOR_CHOSEN_KEY in config)).toBe(false);
-    expect((f.queryOne.mock.calls[0][1] as unknown[]).at(-3)).toBe(false);
+    expect(insertParam(f.queryOne.mock.calls[0], 'front_door')).toBe(false);
   });
 
   it('stamps an editor save of null and keeps unrelated config', async() => {
@@ -110,9 +119,9 @@ describe('agent definition records an explicit null front door', () => {
 describe('agent awareness persistence', () => {
   it('round-trips an explicit hidden setting through model create, read and update', async() => {
     // risk: worker privacy/context settings silently reset on editor save or reload.
-    f.queryOne.mockImplementation(async(_sql: string, params: unknown[]) => ({ ...dbRow(), agent_awareness: params.at(-2) }));
+    f.queryOne.mockImplementation(async(sql: string, params: unknown[]) => ({ ...dbRow(), agent_awareness: insertParam([sql, params], 'agent_awareness') }));
     const created = await AgentDefinitionModel.create({ slug: 'reviewer', name: 'Reviewer', agentAwareness: false }, publisher);
-    expect((f.queryOne.mock.calls[0][1] as unknown[]).at(-2)).toBe(false);
+    expect(insertParam(f.queryOne.mock.calls[0], 'agent_awareness')).toBe(false);
     expect(created.agent_awareness).toBe(false);
 
     f.queryOne.mockImplementation(async() => ({ ...dbRow(), agent_awareness: false }));
