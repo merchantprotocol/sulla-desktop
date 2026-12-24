@@ -13,14 +13,15 @@ import type {
   TokenTotals,
 } from '../Services/ProviderUsage/ProviderUsageTypes';
 
-interface TotalsRow {
+// A type alias (not an interface) so it satisfies the query helper's index-signature Row constraint.
+type TotalsRow = {
   uncached: string | number | null;
   cache_read: string | number | null;
   cache_write: string | number | null;
   output: string | number | null;
   cost: string | number | null;
   records: string | number | null;
-}
+};
 
 /**
  * The provider usage ledger (`provider_usage_records`): the single source of truth for
