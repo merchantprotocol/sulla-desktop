@@ -123,17 +123,19 @@ export class SharedPackageStore {
    * node_modules symlinks are replaced first, so a branch's install can never
    * rewrite the main checkout's packages that other agents are using.
    */
-  async install(workspace: SharedWorkspace, cwd: string): Promise<void> {
+  async install(workspace: SharedWorkspace, cwd: string, skipIfCurrent = false): Promise<void> {
     await this.assertDiskRoom(workspace);
     const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
     const script = [
       'set -eu',
+      // Re-checked under the exclusive lock: a second Sulla process that raced here installs nothing.
+      `if [ "$5" = skip-if-current ] && [ -f "$4" ] && [ "$(cat "$4")" = "$(cd "$1" && ${ LOCKFILE_HASH })" ]; then exit 0; fi`,
       'if [ "$1" != "$3" ]; then find "$1" -maxdepth 4 -name node_modules -type l -exec rm -f -- {} + ; fi',
       `(\n${ INSTALL_SCRIPT }\n)`,
       `if [ "$1" = "$3" ]; then (cd "$1" && ${ LOCKFILE_HASH }) > "$4.next" && mv -f "$4.next" "$4"; fi`,
     ].join('\n');
     const exec = ['docker', 'exec', '--workdir', cwd, workspace.containerName, 'sh', '-c', script, 'sulla-ws-install',
-      cwd, SHARED_PACKAGE_STORE_MOUNT, workspace.checkoutPath, layout.installMarker];
+      cwd, SHARED_PACKAGE_STORE_MOUNT, workspace.checkoutPath, layout.installMarker, skipIfCurrent ? 'skip-if-current' : 'always'];
     // Gate first (held while waiting, so new readers queue behind this install), then the packages lock.
     const locked = this.locks.wrap(layout.packagesGateLock, 'exclusive', this.installWaitSeconds,
       this.locks.wrap(layout.packagesLock, 'exclusive', this.installWaitSeconds, exec));
@@ -147,7 +149,7 @@ export class SharedPackageStore {
   /** Installs in the main checkout only when its lockfiles changed since the last install. */
   async installIfNeeded(workspace: SharedWorkspace): Promise<boolean> {
     if (await this.installIsCurrent(workspace)) return false;
-    await this.install(workspace, workspace.checkoutPath);
+    await this.install(workspace, workspace.checkoutPath, true);
     return true;
   }
 
