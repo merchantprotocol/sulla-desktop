@@ -14,15 +14,16 @@ export type QuotaFreshnessState = 'fresh' | 'stale' | 'missing';
 
 /**
  * Decides whether a captured quota window may be shown or trusted as live.
- * A window is never live once its reset time has passed or once its capture
- * is more than an hour old; pacing applies a stricter 30-minute bound to
- * 5-hour windows.
+ * For display, a window is never live once its reset time has passed or once
+ * its capture is more than an hour old. Pacing (classify) keeps its existing
+ * bounds: 30 minutes for 5-hour windows, 6 hours for longer windows.
  */
 export class QuotaFreshness {
-  /** No window older than this is ever shown or trusted as live. */
+  /** No window older than this is ever shown as live. */
   static readonly LIVE_MAX_AGE_MS = 60 * 60 * 1000;
   private static readonly FIVE_HOUR_MAX_AGE_MS = 30 * 60 * 1000;
-  private static readonly LONG_WINDOW_MAX_AGE_MS = QuotaFreshness.LIVE_MAX_AGE_MS;
+  // Pacing keeps its own 6-hour bound for long windows; only display uses the 1-hour live bound.
+  private static readonly LONG_WINDOW_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 
   constructor(private readonly now: () => Date = () => new Date()) {}
 
