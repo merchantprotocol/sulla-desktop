@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Package runner retry
+
+# GitHub's hosted macOS runners are often short on capacity. A package job that
+# no runner picks up is cancelled after ~15 minutes ("The job was not acquired
+# by Runner of type hosted even after multiple attempts"), which fails the whole
+# scheduled nightly. This re-runs only the failed/cancelled jobs of a scheduled
+# Package run on main, keeping the jobs that already succeeded. When the re-run
+# finishes, Update feed's workflow_run trigger evaluates it again as usual.
+#
+# Limits: scheduled runs on main only, at most 2 extra attempts, and only when
+# at least one job was cancelled (capacity), never for real build failures.
+
+on:
+  workflow_run:
+    workflows: [ Package ]
+    types: [ completed ]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      ${{ github.event.workflow_run.event == 'schedule'
+      && github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.conclusion != 'success'
+      && github.event.workflow_run.run_attempt < 3 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Re-run cancelled package jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          jobs_json="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${ATTEMPT}/jobs?per_page=100")"
+          cancelled="$(jq '[.jobs[] | select(.conclusion == "cancelled")] | length' <<<"$jobs_json")"
+          failed="$(jq '[.jobs[] | select(.conclusion == "failure")] | length' <<<"$jobs_json")"
+          echo "attempt ${ATTEMPT}: cancelled=${cancelled} failed=${failed}"
+          if [[ "$cancelled" -eq 0 || "$failed" -gt 0 ]]; then
+            echo "Not a runner-capacity cancellation; leaving run ${RUN_ID} as is."
+            exit 0
+          fi
+          gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"
+          echo "Re-ran failed/cancelled jobs on run ${RUN_ID}."
