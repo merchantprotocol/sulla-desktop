@@ -847,10 +847,13 @@ export class HeartbeatService implements HeartbeatWakeRequester {
           completedAt: new Date(),
           durationMs,
           eventType:   'error',
-          status:      'error',
+          // A wake whose model never ran (e.g. ModelCliError phase=spawn) is a
+          // failed wake, never "done"; the reason stays on the row.
+          status:      'failed',
           error:       msg,
           actualProvider: actualProviderId,
           ...paceAudit,
+          heartbeatRun:   runState?.metadata?.heartbeatRun ?? null,
         });
         this.recordEvent('heartbeat_error', `Execution failed after ${ Math.round(durationMs / 1000) }s: ${ msg }`, { durationMs, error: msg });
         console.error('[HeartbeatService] Heartbeat execution failed:', err);
