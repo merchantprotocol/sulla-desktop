@@ -13,6 +13,7 @@ import { after, afterEach, beforeEach, describe, it, mock } from 'node:test';
 import { Redis } from 'ioredis';
 
 import {
+  HEARTBEAT_MAX_RUN_DURATION_MS,
   HeartbeatRunLease,
   NodeHeartbeatLeaseProcessLiveness,
   RedisHeartbeatRunLeaseStore,
@@ -181,7 +182,7 @@ describe('long runs and clock jumps', () => {
     const a = makeProcess(1001);
     const claim = await a.lease.claim('scheduled', NO_WORK);
     await redis.pexpire(KEY, 5_000);
-    const renewal = a.lease.renewPeriodically(claim.owner, () => assert.fail('lease must not be lost'));
+    const renewal = a.lease.renewPeriodically(claim.owner, { onLeaseLost: () => assert.fail('lease must not be lost'), onRunDurationExceeded: () => assert.fail('cap not reached') });
     let ttl = 0;
     for (let i = 0; i < 200 && (ttl = await redis.pttl(KEY)) < 50_000; i++) await sleep(5);
     renewal.stop();
@@ -194,7 +195,7 @@ describe('long runs and clock jumps', () => {
     await redis.del(KEY);
     await makeProcess(2002).lease.claim('ping', NO_WORK);
     let lost = false;
-    const renewal = a.lease.renewPeriodically(claim.owner, () => { lost = true; });
+    const renewal = a.lease.renewPeriodically(claim.owner, { onLeaseLost: () => { lost = true; }, onRunDurationExceeded: () => assert.fail('cap not reached') });
     for (let i = 0; i < 200 && !lost; i++) await sleep(5);
     renewal.stop();
     assert.equal(lost, true);
@@ -207,5 +208,46 @@ describe('long runs and clock jumps', () => {
     mock.method(Date, 'now', () => real + 3_600_000);
     assert.equal((await makeProcess(2002).lease.claim('ping', NO_WORK)).acquired, false);
     assert.equal(await new RedisHeartbeatRunLeaseStore(source, { isAlive: () => true }).renew(claim.owner, TTL), true);
+  });
+});
+
+// Story: A hung Heartbeat run is cut off after 45 minutes so the next ping can start a fresh one
+// Asked: 2026-12-23 · Source: Jonathon via PO brief (H4, hung-run cap)
+// Catches: a hung cycle holding the singleton lock forever by renewing indefinitely
+describe('H4 · max-run cap', () => {
+  it('ships a 45 minute cap', () => {
+    assert.equal(HEARTBEAT_MAX_RUN_DURATION_MS, 45 * 60_000);
+  });
+
+  it('past the cap renewal stops, the owner is told, and release lets the next ping claim fresh', async () => {
+    const store = new RedisHeartbeatRunLeaseStore(source, { isAlive: () => true });
+    const a = new HeartbeatRunLease(store, 1001, TTL, 10, 60); // renew every 10ms, cap 60ms
+    const claim = await a.claim('scheduled', NO_WORK);
+    await a.begin(claim.owner);
+    let exceeded: number | null = null;
+    const renewal = a.renewPeriodically(claim.owner, {
+      onLeaseLost: () => assert.fail('lease must not be lost before the cap'),
+      onRunDurationExceeded: elapsed => { exceeded = elapsed; },
+    });
+    for (let i = 0; i < 400 && exceeded === null; i++) await sleep(5);
+    renewal.stop();
+    assert.notEqual(exceeded, null, 'cap must fire');
+    // the lease is still held until the owner releases it ...
+    assert.equal((await makeProcess(2002).lease.claim('ping', NO_WORK)).acquired, false);
+    await makeProcess(2002).lease.queueWake('during hang');
+    const released = await a.release(claim.owner);
+    assert.ok(released?.reasons.includes('during hang'), 'wakes queued during the hang are returned, not lost');
+    assert.equal(await redis.exists(KEY), 0);
+    assert.equal((await makeProcess(2002).lease.claim('next ping', NO_WORK)).acquired, true);
+  });
+
+  it('a stale owner cannot release the successor lease', async () => {
+    const a = makeProcess(1001);
+    const old = await a.lease.claim('scheduled', NO_WORK);
+    await redis.del(KEY);
+    const b = makeProcess(2002);
+    await b.lease.claim('ping', NO_WORK);
+    assert.equal(await a.lease.release(old.owner), null);
+    assert.equal(await redis.exists(KEY), 1);
   });
 });

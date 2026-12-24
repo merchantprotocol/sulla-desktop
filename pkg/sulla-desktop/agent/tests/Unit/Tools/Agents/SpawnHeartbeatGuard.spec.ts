@@ -33,10 +33,10 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', async(importOriginal) => {
   } };
 });
 
-function harness() {
+function harness(wsChannel = 'coding-manager') {
   vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
   const worker = new SpawnAgentWorker(); worker.name = 'spawn_agent';
-  worker.setState({ metadata: { subAgentDepth: 0, wsChannel: 'coding-manager' } } as any);
+  worker.setState({ metadata: { subAgentDepth: 0, wsChannel } } as any);
   worker.schemaDef = agentToolManifests.find(m => m.name === 'spawn_agent')!.schemaDef!;
   const launch = vi.spyOn(worker as any, 'launchHidden').mockResolvedValue({ successBoolean: true, responseString: 'accepted', result: {} });
   return { worker, launch };
@@ -67,6 +67,13 @@ describe('spawn_agent refuses to spawn Heartbeat', () => {
   it('still launches other agents', async() => {
     const { worker, launch } = harness();
     const result = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'luna' }] });
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    expect(launch).toHaveBeenCalledTimes(1);
+  });
+
+  it('a task with no agentId spawned from a Heartbeat parent is still allowed', async() => {
+    const { worker, launch } = harness('heartbeat');
+    const result = await worker.call({ tasks: [{ prompt: 'synthetic work' }] });
     expect(result.success, JSON.stringify(result)).toBe(true);
     expect(launch).toHaveBeenCalledTimes(1);
   });
