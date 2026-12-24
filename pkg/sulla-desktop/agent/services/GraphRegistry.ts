@@ -572,7 +572,7 @@ export const GraphRegistry = {
       const metadata = state.metadata as any;
       if (metadata?.runtimeRunnerActive || metadata?.delegatedRunActive || !metadata?.cycleComplete) {
         metadata.runtimeInterrupted = true;
-        metadata.options?.abort?.abort();
+        metadata.options?.abort?.abort('runtime-shutdown');
       }
     }
   },
@@ -734,7 +734,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
 
   // Informational only: BaseNode resolves the real model through the model router.
   let llmModel = '';
-  if (!heartbeatResolution.deferred && !heartbeatResolution.skipped) {
+  if (!heartbeatResolution.deferred && !heartbeatResolution.skipped && !heartbeatResolution.failed) {
     try {
       llmModel = await getCurrentModel();
     } catch {
@@ -746,7 +746,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
 
   const threadId = HeartbeatThreadIdentity.THREAD_ID;
 
-  const heartbeatTools = heartbeatResolution.deferred || heartbeatResolution.skipped
+  const heartbeatTools = heartbeatResolution.deferred || heartbeatResolution.skipped || heartbeatResolution.failed
     ? { allowedToolNames: [], llmTools: [] }
     : await heartbeatToolResolver.resolve(heartbeatResolution.agentConfig);
 
@@ -808,9 +808,9 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   (state as any).llmTools = heartbeatTools.llmTools;
   (state.metadata as any).allowedToolNames = heartbeatTools.allowedToolNames;
 
-  // A pending publication is explicitly non-routable. Preserve the audit
-  // metadata and let HeartbeatNode end through the graph's normal completion path.
-  if (heartbeatResolution.deferred || heartbeatResolution.skipped) return state;
+  // A pending publication, a skipped pick or an unavailable Heartbeat agent is non-routable.
+  // Preserve the audit metadata; HeartbeatService records the skip or failure.
+  if (heartbeatResolution.deferred || heartbeatResolution.skipped || heartbeatResolution.failed) return state;
 
   // Preflight the exact routing path the wake will execute: its installed AI
   // Team route, or the same TurnProviderResolver used by chat. Explicit picks

@@ -15,7 +15,7 @@ type Row = Record<string, unknown>;
 
 /**
  * Durable runaway-alarm incidents (table `runaway_alarm_incidents`, migration
- * 0213). The primary key is the dedupe key (rule + agent + incident start
+ * 0222). The primary key is the dedupe key (rule + agent + incident start
  * hour), so an INSERT that loses a race or repeats after a restart is a no-op
  * and the alarm acts at most once per incident.
  */

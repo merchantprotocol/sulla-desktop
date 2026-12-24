@@ -4,7 +4,7 @@
 
 import type { Connection } from '@sulla/foundation';
 
-/** Saved progress of the one-time provider usage ledger import (migration 0214). */
+/** Saved progress of the one-time provider usage ledger import (migration 0223). */
 export interface ProviderUsageBackfillState {
   horizon: Date;
   legacyDone: boolean;

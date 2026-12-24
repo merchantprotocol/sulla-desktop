@@ -75,7 +75,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const service: InstanceType<typeof backend.BackendGraphWebSocketService> = Object.assign(
     Object.create(backend.BackendGraphWebSocketService.prototype), {
       recoveryAbort: new AbortController(),
-      heartbeatThreadIdentity: new HeartbeatThreadIdentity(),
+      heartbeatThreadIdentityInstance: new HeartbeatThreadIdentity(),
       activeAborts,
       orchestratorMessageFormatter: new AgentOrchestratorMessageFormatter(),
       readinessWaits: new Map(),
