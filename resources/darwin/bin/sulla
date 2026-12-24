@@ -118,7 +118,10 @@ tool_api_curl() {
     esac
     # Send the bearer through a pipe, never argv, environment or a file.
     if [ "$BODY_FROM_STDIN" = 1 ]; then
-      { printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header @/dev/fd/3 "$@" "${_manager_url}${_path}" 3<&0 <&4 4<&-; } 4<&0
+      # Alpine's Lima guest has no /dev/fd symlink; /proc/self/fd names the same pipe.
+      _header_fd=/dev/fd/3
+      [ -d /dev/fd ] || _header_fd=/proc/self/fd/3
+      { printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header "@$_header_fd" "$@" "${_manager_url}${_path}" 3<&0 <&4 4<&-; } 4<&0
       return $?
     fi
     printf 'Authorization: Bearer %s\n' "$_workflow_token" | curl -q --noproxy '*' --max-time 120 --header @- "$@" "${_manager_url}${_path}"

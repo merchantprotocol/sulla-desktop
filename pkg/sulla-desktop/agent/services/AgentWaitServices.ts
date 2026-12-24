@@ -52,7 +52,14 @@ export class AgentWaitServiceProvider {
       const waitingOnChildren = await this.waitingResolver.countForTask(wait.jobId, wait.taskIndex);
       return Boolean(await this.mutateJob(wait.jobId, current =>
         AgentTaskParkingService.parkedJob(current, wait, waitingOnChildren)));
-    }, this.scheduler);
+    }, this.scheduler, async(jobId, taskIndex) => {
+      // The compare-and-set refusal above is terminal for returned work. Resolve
+      // settlement lazily to keep lifecycle singletons out of this module's load order.
+      const task = (await this.loadJob(jobId))?.tasks[taskIndex];
+      if (!task?.returnedAt) return false;
+      const { returnedTaskSettlement } = await import('./AgentJobLifecycleService');
+      return returnedTaskSettlement.settle(jobId, taskIndex);
+    });
   }
 
   /** Cancels the task's wait; with waitId, only that wait (a newer wait for the task is left scheduled). */

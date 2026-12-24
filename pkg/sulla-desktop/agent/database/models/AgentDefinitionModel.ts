@@ -200,6 +200,11 @@ export interface SubconsciousSlotResolution {
   config:        Record<string, unknown>;
 }
 
+export interface AgentDefinitionUpdateOptions {
+  /** Mark a linked Files projection as owner-edited only for an actual editor content change. */
+  markLinkedOwnerEdited?: boolean;
+}
+
 /**
  * Resolves model slot and choice normalization for agent definitions.
  *
@@ -475,7 +480,13 @@ export class AgentDefinitionModel {
    * row has not changed since it was read (compare-and-set on updated_at);
    * otherwise null is returned and nothing is written.
    */
-  static async update(id: string, patch: AgentDefinitionPatch, expectedUpdatedAt?: string, useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create()): Promise<AgentDefinition | null> {
+  static async update(
+    id: string,
+    patch: AgentDefinitionPatch,
+    expectedUpdatedAt?: string,
+    useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create(),
+    options: AgentDefinitionUpdateOptions = {},
+  ): Promise<AgentDefinition | null> {
     if (patch.modelChoice !== undefined || patch.provider !== undefined || patch.model !== undefined || patch.modelSlot !== undefined || patch.modelPriority !== undefined || patch.config !== undefined || patch.isBuiltin !== undefined) {
       const current = await this.get(id);
       if (!current) return null;
@@ -559,7 +570,9 @@ export class AgentDefinitionModel {
     if (patch.builtinHash !== undefined) add('builtin_hash', patch.builtinHash);
     if (patch.runLocation !== undefined) add('run_location', patch.runLocation === 'container' ? 'container' : 'vm');
     if (sets.length === 0) return AgentDefinitionModel.get(id);
-    sets.push("user_edited = CASE WHEN source_kind = 'marketplace' THEN true ELSE user_edited END");
+    sets.push(options.markLinkedOwnerEdited
+      ? "user_edited = CASE WHEN source_kind = 'marketplace' OR use_case_file_id IS NOT NULL THEN true ELSE user_edited END"
+      : "user_edited = CASE WHEN source_kind = 'marketplace' THEN true ELSE user_edited END");
     sets.push('updated_at = now()');
     params.push(id);
     let where = `id = $${ params.length }`;
