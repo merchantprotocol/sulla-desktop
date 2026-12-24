@@ -158,10 +158,17 @@ describe('agent container generation and recovery', () => {
   });
 
   const retainedLabels = {
-    'com.sulla.workload': 'agent', 'com.sulla.launch-kind': 'delegated', 'com.sulla.workspace-mode': 'container-local-v1',
-    'com.sulla.job-id': 'job', 'com.sulla.task-index': '0', 'com.sulla.thread-id': 'thread',
-    'com.sulla.subject': 'subject', 'com.sulla.device-id': 'device', 'com.sulla.agent-id': 'agent',
-    'com.sulla.org-id': '', 'com.sulla.capability-jti': 'lease-id',
+    'com.sulla.workload': 'agent',
+    'com.sulla.launch-kind': 'delegated',
+    'com.sulla.workspace-mode': 'container-local-v1',
+    'com.sulla.job-id': 'job',
+    'com.sulla.task-index': '0',
+    'com.sulla.thread-id': 'thread',
+    'com.sulla.subject': 'subject',
+    'com.sulla.device-id': 'device',
+    'com.sulla.agent-id': 'agent',
+    'com.sulla.org-id': '',
+    'com.sulla.capability-jti': 'lease-id',
   };
   const retainedIdentity = { jobId: 'job', taskIndex: 0, threadId: 'thread', subject: 'subject', deviceId: 'device', launchKind: 'delegated' as const, agentId: 'agent' };
   const tmpfs = {
@@ -171,7 +178,9 @@ describe('agent container generation and recovery', () => {
   };
   /** Docker inspect shape for a container the current launcher created (explicit binds mirrored in Mounts). */
   const inspected = (id: string, name: string, binds: string[]) => ({
-    Id: id, Name: `/${ name }`, Created: '2026-12-10T00:00:00Z',
+    Id: id,
+    Name: `/${ name }`,
+    Created: '2026-12-10T00:00:00Z',
     State: { Running: false, Status: 'exited', Restarting: false },
     Config: { Labels: retainedLabels, WorkingDir: '/workspace' },
     HostConfig: { Binds: binds, Tmpfs: tmpfs },
@@ -194,9 +203,9 @@ describe('agent container generation and recovery', () => {
     const id = 'c'.repeat(64);
     const name = 'sulla-agent-job-0-generation';
     const runtime = {
-      list: async() => [{ ID: id }],
-      inspect: async() => inspected(id, name, currentBinds(name)),
-      start: vi.fn(async() => {}),
+      list: () => Promise.resolve([{ ID: id }]),
+      inspect: () => Promise.resolve(inspected(id, name, currentBinds(name))),
+      start: vi.fn(() => Promise.resolve()),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime);
     const retained = await recovery.find(retainedIdentity);
