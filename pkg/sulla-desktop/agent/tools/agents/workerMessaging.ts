@@ -19,7 +19,7 @@ export class WorkerPromptBuilder {
     return `[How your job works]
 Job: ${ jobId } (task ${ taskIndex })
 Manager: ${ manager } (thread ${ managerThread }, job ${ jobId })
-Ending your turn without agents/return_result fails your task after one reminder.
+Ending a turn with only "[SILENT]" (no tool call, no agents/return_result) gets one reminder; the next one parks your task with no timer until a new event (a new message, a child result) arrives.
 For anything longer than a minute, use sulla agents/wait with a finite positive seconds value (reason optional), then end your turn.
 Never use background processes, Monitor, cron, or scheduled wakeups.
 Manager messages arrive at your next model step as "[Message from orchestrator]"; acknowledge new direction in your next check-in.

@@ -77,12 +77,17 @@ export class DelegatedFreshTurnRunner {
     const progress = new DelegatedTurnProgressProbe(state);
     currentState = await this.executeOnce();
     let returned = await ports.returnedTask();
-    if (!returned && !progress.waitingOnQuota() && !progress.madeProgress()) {
+    // A "[SILENT]"-only reply is a deliberate non-answer, not a provider
+    // glitch: never retry it at once (another model call) and never let it
+    // reset the empty-wake count. The caller's settlement loop reminds once,
+    // then parks it without a timer.
+    const silentOnly = !returned && !progress.waitingOnQuota() && progress.silentOnly();
+    if (!silentOnly && !returned && !progress.waitingOnQuota() && !progress.madeProgress()) {
       entries = this.claimWakeEntries(entries);
       currentInputs = [...currentInputs, ...DeferredStallInput.actionableMessages(state)];
       currentState = await this.executeOnce();
       returned = await ports.returnedTask();
-      if (!returned && !progress.waitingOnQuota() && !progress.madeProgress()) return this.settleEmptyTurn(currentState, entries, currentInputs.length > 0, currentInputs.at(-1)?.metadata?.source);
+      if (!returned && !progress.waitingOnQuota() && !progress.madeProgress() && !progress.silentOnly()) return this.settleEmptyTurn(currentState, entries, currentInputs.length > 0, currentInputs.at(-1)?.metadata?.source);
     }
     if (jobId && (returned || progress.madeProgress())) {
       const currentTask = (await ports.getJob(jobId))?.tasks[taskIndex];
