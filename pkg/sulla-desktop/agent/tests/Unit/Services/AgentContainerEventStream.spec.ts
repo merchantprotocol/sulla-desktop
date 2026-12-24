@@ -182,7 +182,10 @@ describe('AgentContainerEventStream liveness', () => {
   // Catches: a reused container (Docker sends no start) on a stream that already delivered lines being treated as hung, so every reuse restarts docker events
   it('does not restart a stream for a reused container once the connection has delivered lines', async() => {
     const { source, state, stream, gone } = setup(running('a', 'b'));
-    gone('a'); // its own start line arrives, so the connection has delivered a line
+    gone('a');
+    await flush();
+    source.last.onLine(event('start', 'x')); // the connection delivers a line
+    gone('c', false); // a later subscribe consumes the "alive since last subscribe" evidence
     await flush();
     const listener = vi.fn<(detail: AgentContainerGoneDetail) => void>();
     stream.subscribe('b', listener, { reused: true }); // no start event for a reused container
