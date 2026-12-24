@@ -9,7 +9,9 @@ vi.mock('electron', () => ({ ipcRenderer: {} }));
 
 import { StorageRetentionSettingsClient, type StorageRetentionSettingsIpcInvoker } from '@pkg/agent/services/StorageRetentionSettingsClient';
 import {
+  AGENT_TRANSCRIPT_STORAGE_USAGE_CHANNEL,
   STORAGE_RETENTION_SETTINGS_CATEGORIES,
+  type AgentTranscriptStorageUsage,
   type StorageRetentionPolicyUpdateInput,
   type StorageRetentionPolicyUpdateResult,
   type StorageRetentionStatusView,
@@ -37,10 +39,11 @@ class InMemoryIpc implements Pick<IpcHandleRegistrar, 'handle'>, StorageRetentio
 
   invoke(channel: 'storage-retention:get-status'): Promise<StorageRetentionStatusView>;
   invoke(channel: 'storage-retention:update-policy', input: StorageRetentionPolicyUpdateInput): Promise<StorageRetentionPolicyUpdateResult>;
+  invoke(channel: typeof AGENT_TRANSCRIPT_STORAGE_USAGE_CHANNEL): Promise<AgentTranscriptStorageUsage>;
   async invoke(
-    channel: 'storage-retention:get-status' | 'storage-retention:update-policy',
+    channel: 'storage-retention:get-status' | 'storage-retention:update-policy' | typeof AGENT_TRANSCRIPT_STORAGE_USAGE_CHANNEL,
     input?: StorageRetentionPolicyUpdateInput,
-  ): Promise<StorageRetentionStatusView | StorageRetentionPolicyUpdateResult> {
+  ): Promise<StorageRetentionStatusView | StorageRetentionPolicyUpdateResult | AgentTranscriptStorageUsage> {
     const handler = this.handlers.get(channel);
     if (!handler) throw new Error(`IPC handler not registered: ${channel}`);
     return handler({}, input);
