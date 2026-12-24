@@ -33,7 +33,6 @@ import { RelayToolTunnel } from '../../../../runtime/relayTunnelClient';
 import { RelayTwilioExecutionGuard } from '../../../../main/RelayTwilioExecutionGuard';
 import { TWILIO_CONTAINER_DENIAL, TwilioToolSessionResolver } from '../../../../main/TwilioToolSessionResolver';
 import { MCPServerHost } from '../../../../main/MCPServerHost';
-import { ToolSessionRegistry } from '../../../../main/mcpToolSessions';
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
 import {
   agentContainerRuntimeRegistry,
@@ -696,8 +695,8 @@ describe('US-1 & US-2 · End-to-end local container Twilio call over local relay
     const leases = new ContainerSessionLeases(binding, host, [toolName], 'e2e-lifecycle', signingKey, 120_000, {
       replace: async() => {},
       remove:  async() => {},
-    }, '2');
-    const claims = await verifyCapabilityToken(leases.issue(session.id), signingKey, { category: 'twilio', tool: toolName });
+    }, '2', undefined, 'run-fixture');
+    const claims = await verifyCapabilityToken(leases.issue(session.id), signingKey, { category: 'twilio', tool: toolName, lifecycles: { isLive: async() => true } });
 
     const issueLocalBrokerContext = vi.fn(async(input: {
       agentId:         string;
@@ -893,122 +892,6 @@ describe('US-1 & US-2 · End-to-end local container Twilio call over local relay
   });
 });
 
-describe('US-2 · Clock #6 lease extension (extendTtl / extendLauncherSession) vs explicit rebind()', () => {
-  // Story: Periodic launcher lease renewal extends container session TTL and capability exp in place without rotating jti or clerkGeneration or firing invalidation listeners, while failing closed on any binding mismatch and preserving explicit rebind() rotation/invalidation
-  // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Brief Amendment 2026-12-17 4:27 PM PT, Clock #6)
-  // Catches: 5-minute launcher renewal killing open Twilio Decide waits by rotating jti/clerkGeneration, extending mismatched/expired/non-launcher sessions, or breaking explicit rebind() invalidation
-  it('extends live launcher-owned ordinary sessions in place without invalidating active waits, fails closed on mismatches, and keeps rebind() rotating/invalidating', async() => {
-    vi.useFakeTimers();
-    const baseTime = Date.parse('2026-12-17T20:00:00Z');
-    vi.setSystemTime(baseTime);
-
-    const binding: AgentContainerRuntimeBinding = {
-      podId:         'sulla-agent-clock6',
-      subject:       SYNTHETIC_SUBJECT,
-      orgId:         'org-clock6',
-      agentId:       'agent-clock6',
-      jobId:         'job-clock6',
-      taskIndex:     1,
-      threadId:      'thread-clock6',
-      deviceId:      'device-clock6',
-      workspacePath: '/fixture',
-    };
-    const state = {
-      metadata: {
-        agentId:          binding.agentId,
-        threadId:         binding.threadId,
-        jobId:            binding.jobId,
-        allowedToolNames: ['twilio_send_message'],
-      },
-    } as unknown as BaseThreadState;
-
-    const host = new MCPServerHost();
-    host['port'] = 1;
-    const signingKey = deriveCapabilitySigningKey('clock6-extension-key');
-    const leases = new ContainerSessionLeases(binding, host, ['twilio/*'], 'clock6-lifecycle', signingKey, 20 * 60_000, {
-      replace: async() => {},
-      remove:  async() => {},
-    }, '2');
-    const unregister = agentContainerRuntimeRegistry.register(binding, leases);
-
-    const session = host.registerSession(state, 20 * 60_000, binding, '2');
-
-    try {
-      // 1. Fails closed before ContainerSessionLeases / ownLauncherSession() marks it as launcher-owned.
-      expect(host.extendLauncherSession(session.id, state, 20 * 60_000, binding)).toBe(false);
-
-      leases.issue(session.id);
-      const before = host.peekToolSession(session.id)!;
-      const originalJti = before.executionContext!.jti;
-      const originalGen = before.clerkGeneration;
-      const originalExpiresAt = before.expiresAt;
-      const originalExp = before.executionContext!.exp;
-
-      const invalidated = vi.fn();
-      const unwatch = host.watchToolSessionInvalidation(session.id, originalGen, invalidated);
-
-      // 2. Advance 6 minutes (past old 5-minute renewal boundary) and extendLauncherSession.
-      vi.setSystemTime(baseTime + 6 * 60_000);
-      expect(host.extendLauncherSession(session.id, state, 20 * 60_000, binding)).toBe(true);
-
-      const after = host.peekToolSession(session.id)!;
-      expect(after.executionContext!.jti).toBe(originalJti);
-      expect(after.clerkGeneration).toBe(originalGen);
-      expect(after.expiresAt).toBeGreaterThan(originalExpiresAt);
-      expect(after.executionContext!.exp).toBeGreaterThan(originalExp);
-      expect(invalidated).not.toHaveBeenCalled();
-
-      // 3. Fail-closed checks on extendLauncherSession and ToolSessionRegistry.extendTtl.
-      const otherState = { metadata: { ...state.metadata } } as unknown as BaseThreadState;
-      expect(host.extendLauncherSession(session.id, otherState, 20 * 60_000, binding)).toBe(false);
-      expect(host.extendLauncherSession(session.id, state, 0, binding)).toBe(false);
-      expect(host.extendLauncherSession(session.id, state, 20 * 60_000, { ...binding, podId: 'sulla-agent-other' })).toBe(false);
-      expect(host.extendLauncherSession(session.id, state, 20 * 60_000, { ...binding, taskIndex: 99 })).toBe(false);
-      expect(host.extendLauncherSession(session.id, state, 20 * 60_000, { ...binding, deviceId: 'other-device' })).toBe(false);
-
-      // Direct ToolSessionRegistry.extendTtl fail-closed on non-ordinary, expired, and every mismatched binding claim.
-      const registry = new ToolSessionRegistry();
-      const ctx = before.executionContext!;
-      const ordId = registry.register(state, 60_000, { ...ctx, exp: Math.floor(Date.now() / 1_000) + 60 });
-      const localId = registry.register(state, 60_000);
-      const validMatch = {
-        sub:        ctx.sub,
-        org_id:     ctx.org_id,
-        agent_id:   ctx.agent_id,
-        pod_id:     ctx.pod_id,
-        job_id:     ctx.job_id,
-        thread_id:  ctx.thread_id,
-        task_index: ctx.task_index,
-        device_id:  ctx.device_id,
-      };
-      expect(registry.extendTtl(localId, state, 120_000, validMatch)).toBeNull();
-      expect(registry.extendTtl(ordId, otherState, 120_000, validMatch)).toBeNull();
-      for (const field of ['sub', 'org_id', 'agent_id', 'pod_id', 'job_id', 'thread_id', 'device_id'] as const) {
-        expect(registry.extendTtl(ordId, state, 120_000, { ...validMatch, [field]: 'mismatch' }), field).toBeNull();
-      }
-      expect(registry.extendTtl(ordId, state, 120_000, { ...validMatch, task_index: 999 })).toBeNull();
-
-      // Expired session fails closed.
-      const expId = registry.register(state, 1_000, { ...ctx, exp: Math.floor(Date.now() / 1_000) + 1 });
-      vi.setSystemTime(Date.now() + 2_000);
-      expect(registry.extendTtl(expId, state, 60_000, validMatch)).toBeNull();
-
-      // 4. Explicit rebindSession() STILL rotates jti & clerkGeneration and fires invalidation immediately.
-      expect(host.rebindSession(session.id, state, 20 * 60_000, binding)).toBe(true);
-      const rebound = host.peekToolSession(session.id)!;
-      expect(rebound.clerkGeneration).not.toBe(originalGen);
-      expect(rebound.executionContext!.jti).not.toBe(originalJti);
-      expect(invalidated).toHaveBeenCalledOnce();
-      unwatch();
-    } finally {
-      session.revoke();
-      unregister();
-      await leases.close();
-      vi.useRealTimers();
-    }
-  });
-});
-
 describe('Epic D-Fix 2 · Local relay end-to-end unrestricted chat/worker Twilio authorization & fail-closed fencing', () => {
   const toolName = 'twilio_list_numbers';
   const signingKey = deriveCapabilitySigningKey('epic-d-fix-2-local-relay-twilio-key');
@@ -1051,7 +934,7 @@ describe('Epic D-Fix 2 · Local relay end-to-end unrestricted chat/worker Twilio
         replace: async(_name: string, value: string) => { latestLeaseToken = value },
         remove:  async() => { latestLeaseToken = undefined },
       },
-      '2',
+      '2', undefined, 'run-fixture'
     );
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
 
@@ -1167,7 +1050,7 @@ describe('Epic D-Fix 2 · Local relay end-to-end unrestricted chat/worker Twilio
     const prepareClaims = async(sessionId: string, requestId: string): Promise<RelayToolExecutionContext> => {
       await leases.prepare(sessionId);
       if (!latestLeaseToken) throw new Error('Expected prepared CLI lease token');
-      const claims = await verifyCapabilityToken(latestLeaseToken, signingKey, { category: 'twilio', tool: toolName });
+      const claims = await verifyCapabilityToken(latestLeaseToken, signingKey, { category: 'twilio', tool: toolName, lifecycles: { isLive: async() => true } });
       return { ...claims, request_id: requestId };
     };
 

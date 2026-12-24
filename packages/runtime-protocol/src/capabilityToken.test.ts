@@ -38,3 +38,35 @@ describe('capability token clock tolerance', () => {
     } satisfies Partial<CapabilityTokenError>);
   });
 });
+
+// Story: A killed agent container's capability stops working everywhere, with no renewal timer
+// Asked: 2026-12-24 · Source: remove-the-band-aids brief B4 + Opus must-fix M2 and r3 S-A (manager direction 2026-12-24)
+// Catches: a container-lifecycle token that still verifies after its lifecycle ended, verifies with no liveness source,
+//          or an earlier run's token that verifies after a retained container reopened the same jti
+describe('agent-container lifecycle capability', () => {
+  const lifecycleToken = (run: string | false = 'run-2') => issueCapabilityToken(
+    { sub: 'test-user', scopes: ['files/*'], lifecycle: 'agent-container', ...(run ? { lifecycle_run: run } : {}), jti: 'life-1', expiresInSeconds: 86_400, lifetimeCapSeconds: 86_400 }, key);
+
+  it('verifies while its lifecycle run is live and is rejected once it is not', async () => {
+    const live = new Map([['life-1', 'run-2']]);
+    const lifecycles = { isLive: (jti: string, run: string) => live.get(jti) === run };
+    await expect(verifyCapabilityToken(lifecycleToken(), key, { lifecycles })).resolves.toMatchObject({ jti: 'life-1' });
+    live.delete('life-1');
+    await expect(verifyCapabilityToken(lifecycleToken(), key, { lifecycles })).rejects.toMatchObject({ code: 'revoked' });
+  });
+
+  it('refuses a token signed by an earlier run of the same jti, and one with no run', async () => {
+    const lifecycles = { isLive: (jti: string, run: string) => jti === 'life-1' && run === 'run-2' };
+    await expect(verifyCapabilityToken(lifecycleToken('run-1'), key, { lifecycles })).rejects.toMatchObject({ code: 'revoked' });
+    await expect(verifyCapabilityToken(lifecycleToken(false), key, { lifecycles: { isLive: () => true } })).rejects.toMatchObject({ code: 'revoked' });
+  });
+
+  it('is rejected when the verifier has no liveness source', async () => {
+    await expect(verifyCapabilityToken(lifecycleToken(), key)).rejects.toMatchObject({ code: 'revoked' });
+  });
+
+  it('fails closed when the liveness check errors (Redis down)', async () => {
+    const lifecycles = { isLive: async () => { throw new Error('redis unavailable') } };
+    await expect(verifyCapabilityToken(lifecycleToken(), key, { lifecycles })).rejects.toThrow();
+  });
+});
