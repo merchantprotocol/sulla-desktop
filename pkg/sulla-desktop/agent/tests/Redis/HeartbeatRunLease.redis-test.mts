@@ -118,7 +118,9 @@ describe('H3 · simultaneous pings', () => {
     const results = await Promise.all(procs.map((p, i) => p.lease.claim(`ping ${ i }`, NO_WORK)));
     const winner = results.findIndex(r => r.acquired);
     const begun = await procs[winner].lease.begin(results[winner].owner);
-    assert.equal(begun?.count, 4);
+    // #4552: concurrent reason-only pings coalesce into exactly one follow-up wake, never dropped, never multiplied.
+    assert.equal(begun?.count, 1);
+    assert.ok((begun?.reasons.length ?? 0) >= 1, 'the carried wake keeps a reason');
   });
 });
 

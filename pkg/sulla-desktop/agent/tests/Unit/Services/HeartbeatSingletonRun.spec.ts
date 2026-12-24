@@ -108,6 +108,8 @@ function gates() {
   return runs;
 }
 const executed = (n: number) => vi.waitFor(() => expect(h.execute).toHaveBeenCalledTimes(n), { timeout: 3000 });
+// Capped cycles in these tests are shorter than the poll interval and re-queue into follow-ups, so an exact count is racy.
+const executedAtLeast = (n: number) => vi.waitFor(() => expect(h.execute.mock.calls.length).toBeGreaterThanOrEqual(n), { timeout: 3000 });
 const quiet = () => new Promise(resolve => setTimeout(resolve, 60));
 
 beforeEach(() => {
@@ -217,7 +219,7 @@ describe('Heartbeat hung run (review items 5 and 6)', () => {
     const complete = vi.spyOn(store, 'complete');
     const release = vi.spyOn(store, 'release');
     service.requestWake('go');
-    await executed(1);
+    await executedAtLeast(1);
     await vi.waitFor(() => expect(complete).toHaveBeenCalled(), { timeout: 3000 });
     expect(release).not.toHaveBeenCalled();
     service.destroy();
@@ -227,7 +229,7 @@ describe('Heartbeat hung run (review items 5 and 6)', () => {
     const runs = gates();
     const { service, store, lease } = build({ maxRunMs: 150, graceMs: 80 });
     service.requestWake('go');
-    await executed(1);
+    await executedAtLeast(1);
     (lease as any).maxRunMs = 3_600_000; // only cycle 1 is capped
     // cycle 1 hangs, is detached after the grace, its work is re-queued, and the gate starts cycle 2
     await executed(2);
