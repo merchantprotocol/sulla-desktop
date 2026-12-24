@@ -36,10 +36,10 @@ const edges = vi.hoisted(() => ({
   getApiToken: vi.fn(() => 'fixture-desktop'),
   getGuestRuntimeIdentity: vi.fn(async() => ({ uid: 1000, gid: 1000 })),
   createGuestRuntimeDirectory: vi.fn(async() => '/fixture/work'),
-  seedContentAddressedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
+  seedContentAddressedDirectoryIntoGuest: vi.fn(async() => `/mnt/data/sulla/runtime/memory-seed/memory-seed-${ 'a'.repeat(64) }`),
   seedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
   chownGuestPaths: vi.fn(async() => {}),
-  createProviderFiles: vi.fn(async() => ({ bindMount: 'fixture', dispose: async() => {} })),
+  createProviderFiles: vi.fn(async() => ({ bindMount: '/mnt/data/sulla/runtime/provider-transport/container-abcdef12:/run/sulla-provider-files:ro', dispose: async() => {} })),
 }));
 beforeEach(() => {
   edges.createGuestRuntimeDirectory.mockImplementation(async() => fixtureWorkspace());
