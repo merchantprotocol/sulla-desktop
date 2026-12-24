@@ -41,6 +41,8 @@ export class WakeAdmission {
   private readonly wakeStartWindowMs: number;
   private readonly wakeProtectionMs: number;
   private readonly maxLaunchHoldMs: number;
+  /** Memory set aside per background start still in flight (see WAKE_ADMISSION_DEFAULTS). */
+  private readonly inFlightStartReservationBytes: number;
   /** A dark-wake hold must be at least this old before human launch evidence can release it. */
   static readonly HUMAN_WAKE_EVIDENCE_MIN_DARK_WAKE_MS = 60_000;
 
@@ -95,6 +97,8 @@ export class WakeAdmission {
     this.wakeStartWindowMs = wakeStartWindowMs;
     this.wakeProtectionMs = this.pacingDuration('wakeProtectionMs', configuration.wakeProtectionMs ?? WAKE_ADMISSION_DEFAULTS.wakeProtectionMs);
     this.maxLaunchHoldMs = this.positive('maxLaunchHoldMs', configuration.maxLaunchHoldMs ?? WAKE_ADMISSION_DEFAULTS.maxLaunchHoldMs, true);
+    this.inFlightStartReservationBytes = this.nonNegative('inFlightStartReservationBytes',
+      configuration.inFlightStartReservationBytes ?? WAKE_ADMISSION_DEFAULTS.inFlightStartReservationBytes);
     this.lastObservedNow = this.readClock();
     this.protectionUntilMs = this.lastObservedNow + this.pacingDuration('startupProtectionMs', configuration.startupProtectionMs ?? WAKE_ADMISSION_DEFAULTS.startupProtectionMs);
   }
@@ -382,7 +386,9 @@ export class WakeAdmission {
       admitted = true;
     } else if (result.status === 'available') {
       this.resetUnreadableMemoryTracking();
-      admitted = result.availableBytes >= WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
+      // One cached reading can serve a whole burst, so every start still in flight holds
+      // a reservation against it. Released when that start settles (releaseSlot).
+      admitted = this.headroomAfterReservations(result.availableBytes) >= WAKE_ADMISSION_DEFAULTS.vmMemoryFloorBytes;
     } else {
       const now = this.readClock();
       const firstUnavailableAtMs = this.unreadableSinceMs ?? now;
@@ -419,6 +425,11 @@ export class WakeAdmission {
     this.requestPump();
   }
 
+  /** Reading minus one reservation per admitted background start that has not settled yet. */
+  private headroomAfterReservations(availableBytes: number): number {
+    return availableBytes - this.activeItems.size * this.inFlightStartReservationBytes;
+  }
+
   private isFreshMemoryReading(result: WakeAdmissionMemoryReadResult): boolean {
     return result.status === 'available' && Number.isSafeInteger(result.availableBytes) && result.availableBytes >= 0 &&
       Number.isFinite(result.ageMs) && result.ageMs >= 0 && result.ageMs <= WakeAdmission.MAX_MEMORY_AGE_MS;
@@ -445,11 +456,13 @@ export class WakeAdmission {
   private beginLaunch(item: WakeStartEntry): void {
     if (item.state !== 'queued' || !this.queue.remove(item)) return;
     item.state = 'starting';
-    for (const waiter of item.waiters) {
-      this.detachAbortListener(waiter);
-      this.setMemoryWait(waiter, false);
-    }
+    for (const waiter of item.waiters) this.setMemoryWait(waiter, false);
     this.clearMemoryWait(item);
+    // Joined waiters run one after another; each keeps listening for its own abort
+    // until its start begins, so a waiter cancelled behind a slow start is rejected at once.
+    for (const waiter of item.beginStarting()) {
+      this.attachAbortListener(waiter, () => this.cancelStarter(item, waiter));
+    }
     this.syncMemoryWaitHead(this.queue.head ?? null);
     item.slotHeld = true;
     this.activeItems.add(item);
@@ -468,7 +481,8 @@ export class WakeAdmission {
    */
   private async completeLaunch(item: WakeStartEntry): Promise<void> {
     try {
-      for (const waiter of item.takeAll()) {
+      for (let waiter = item.nextStarter(); waiter !== undefined; waiter = item.nextStarter()) {
+        this.detachAbortListener(waiter);
         if (waiter.signal.aborted) {
           waiter.reject(this.cancelled(item.kind, 'automatic', 'aborted', 'signal-aborted-before-start', waiter.signal.reason));
           continue;
@@ -485,13 +499,46 @@ export class WakeAdmission {
     }
   }
 
-  /** Idempotent: a late settle after the hold bound fired never releases twice. */
+  /** A joined waiter aborted after its entry was admitted but before its own start began. */
+  private cancelStarter(item: WakeStartEntry, waiter: WakeStartWaiter): void {
+    if (!item.removeStarter(waiter)) return;
+    this.detachAbortListener(waiter);
+    waiter.reject(this.cancelled(item.kind, 'automatic', 'aborted', 'signal-aborted-before-start', waiter.signal.reason));
+  }
+
+  /**
+   * Idempotent: a late settle after the hold bound fired never releases twice. Freeing a
+   * slot also frees its memory reservation, so a head held on memory re-checks now
+   * (event-driven) instead of waiting out the backoff timer.
+   */
   private releaseSlot(item: WakeStartEntry): void {
     if (!item.slotHeld) return;
     item.slotHeld = false;
     this.activeItems.delete(item);
     this.activeLaunches -= 1;
     this.scheduleHoldWatchdog();
+    if (this.inFlightStartReservationBytes > 0 && this.memoryRetryTimer !== null) this.clearMemoryRetryTimer();
+    this.requestPump();
+  }
+
+  /**
+   * Joined waiters stranded behind a start that never settled go back in the queue as
+   * their own entry (or join the key's queued one), so they are admitted normally.
+   */
+  private requeueStarters(item: WakeStartEntry, waiters: WakeStartWaiter[]): void {
+    if (waiters.length === 0 || this.disposed) return;
+    const joined = this.queue.find(item.key);
+    const entry = joined ?? new WakeStartEntry(item.key, ++this.nextSequence, item.kind);
+    for (const waiter of waiters) {
+      this.detachAbortListener(waiter);
+      entry.add(waiter);
+      this.attachAbortListener(waiter, () => this.cancelWaiter(entry, waiter));
+    }
+    if (!joined) this.queue.push(entry);
+    for (const waiter of waiters) {
+      if (waiter.signal.aborted) this.cancelWaiter(entry, waiter);
+    }
+    this.syncMemoryWaitHead(this.queue.head ?? null);
     this.requestPump();
   }
 
@@ -515,10 +562,12 @@ export class WakeAdmission {
     const now = this.readClock();
     for (const item of [...this.activeItems]) {
       if (!item.slotHeld || item.holdDeadlineMs > now) continue;
+      const stranded = item.takeStarters();
       this.logger.warn('Wake admission reclaimed a launch slot held past maxLaunchHoldMs.', {
-        kind: item.kind, priority: 'automatic', maxLaunchHoldMs: this.maxLaunchHoldMs,
+        kind: item.kind, priority: 'automatic', maxLaunchHoldMs: this.maxLaunchHoldMs, requeuedWaiters: stranded.length,
       });
       this.releaseSlot(item);
+      this.requeueStarters(item, stranded);
     }
     this.scheduleHoldWatchdog();
   }
@@ -579,6 +628,12 @@ export class WakeAdmission {
     this.syncMemoryWaitHead(this.queue.head ?? null);
     if (this.queue.length === 0) this.clearWakeWindowTimer();
     this.requestPump();
+  }
+
+  private attachAbortListener(waiter: WakeStartWaiter, listener: () => void): void {
+    this.detachAbortListener(waiter);
+    waiter.abortListener = listener;
+    waiter.signal.addEventListener('abort', listener, { once: true });
   }
 
   private detachAbortListener(waiter: WakeStartWaiter): void {
@@ -729,6 +784,12 @@ export class WakeAdmission {
   private pacingDuration(name: string, value: number): number {
     if (value === 0 || value === Number.POSITIVE_INFINITY) return 0;
     return this.positive(name, value, true);
+  }
+
+  /** A byte amount; 0 disables it. */
+  private nonNegative(name: string, value: number): number {
+    if (!Number.isSafeInteger(value) || value < 0) throw new TypeError(`${ name } must be a non-negative safe integer.`);
+    return value;
   }
 
   private positive(name: string, value: number, integer = false): number {

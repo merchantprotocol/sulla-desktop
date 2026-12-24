@@ -27,6 +27,11 @@ export interface WakeAdmissionConfiguration {
   wakeProtectionMs?: number;
   /** Longest a launch callback may hold a physical slot before the slot is reclaimed. */
   maxLaunchHoldMs?: number;
+  /**
+   * Memory set aside for each background start still in flight, subtracted from the
+   * one cached reading before it is compared to the floor. 0 disables the reservation.
+   */
+  inFlightStartReservationBytes?: number;
 }
 
 export interface WakeAdmissionLogger {
@@ -96,6 +101,12 @@ export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
   maxAutomaticContainerStarts: Number.POSITIVE_INFINITY,
   automaticContainerWindowMs: 10_000,
   vmMemoryFloorBytes: 500 * 1024 * 1024,
+  /**
+   * Reserved per in-flight background start, so a burst admitted on one cached reading
+   * cannot all start at once. Not a count cap: the reservation is released when the
+   * start settles (or its slot is reclaimed) and the queue re-checks memory. 0 disables it.
+   */
+  inFlightStartReservationBytes: 400 * 1024 * 1024,
   memoryProbeTimeoutMs: 3_000,
   startupProtectionMs: 60_000,
   wakeProtectionMs: 60_000,
