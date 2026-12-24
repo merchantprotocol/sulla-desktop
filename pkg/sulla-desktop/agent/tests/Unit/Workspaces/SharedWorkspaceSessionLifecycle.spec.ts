@@ -43,6 +43,18 @@ describe('WorkspaceDetachPolicy + SharedWorkspaceSessionRelease', () => {
     expect(policy.classify(null)).toBe('detach');
   });
 
+  // Story: no lost work: app quit or an interrupted run keeps the lease and worktree whatever the close reason says
+  // Asked: 2026-12-23 · Source: Jonathon, shared-workspaces BRIEF.md
+  // Catches: an app shutdown detaching a writer's worktree and freeing its branch while the task is recovered next start
+  it('keeps on service-dispose, runtime-shutdown-draining, any shutdown/quit reason and runtimeDraining', () => {
+    const policy = new WorkspaceDetachPolicy();
+    expect(policy.classify('service-dispose')).toBe('keep');
+    expect(policy.classify('runtime-shutdown-draining')).toBe('keep');
+    expect(policy.classify('app-quit')).toBe('keep');
+    expect(policy.classify('finished', { runtimeDraining: true })).toBe('keep');
+    expect(policy.classify('finished', { runtimeDraining: false })).toBe('detach');
+  });
+
   // Story: no lost work: a kept worktree is reported, and the session home survives a failed detach
   // Asked: 2026-12-23 · Source: Jonathon, shared-workspaces BRIEF.md
   it('keep never detaches; detach reports kept work and removes the home only after detach succeeds', async () => {

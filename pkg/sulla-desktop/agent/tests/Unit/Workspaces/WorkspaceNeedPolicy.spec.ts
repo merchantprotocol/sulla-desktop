@@ -75,3 +75,18 @@ describe('WorkspaceNeedPolicy rule order', () => {
     expect(policy.decide({ slug: 'account-manager' }, launch).rule).toBe('default-none');
   });
 });
+
+describe('WorkspaceNeedPolicy github category grants', () => {
+  const launch = { kind: 'delegated' as const, repo: 'acme/widgets' };
+
+  // Story: sandboxing stays: an agent allowed the whole github tool category can commit and push, so it gets a worktree; API-only tools do not
+  // Asked: 2026-12-23 · Source: Jonathon, shared-workspaces BRIEF.md
+  // Catches: a github/* agent with no workspace to commit in, or API-only agents given a shared worktree
+  it.each(['github/*', 'github', '*'])('allowed_tools %s counts as code', (tool) => {
+    expect(policy.decide({ allowed_tools: [tool] }, launch).mode).toBe('shared');
+  });
+
+  it('individual github API tools alone are not code', () => {
+    expect(policy.decide({ allowed_tools: ['github_read_file', 'github_create_pr'] }, launch).mode).toBe('none');
+  });
+});
