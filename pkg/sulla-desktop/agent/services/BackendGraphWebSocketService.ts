@@ -52,6 +52,7 @@ import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService
 import { agentCompletionProvider } from '../app/Providers/AgentCompletionServiceProvider';
 import { agentDefinitionService } from './AgentDefinitionService';
 import { LaunchWorkspaceDecider } from './workspaces/LaunchWorkspaceDecider';
+import { TaskWorkspacePin, type PinnedWorkspaceMode } from './workspaces/TaskWorkspacePin';
 import type { WorkspaceNeedDecision } from './workspaces/WorkspaceNeedPolicy';
 import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
 import type { ChatHeartbeatDeliveryOptions } from './ChatHeartbeatScheduler';
@@ -379,8 +380,10 @@ export class BackendGraphWebSocketService {
     idleTimer:         ReturnType<typeof setTimeout>;
   }>();
   private conversationContainerStarts = new Map<string, Promise<import('./AgentContainerLauncher').AgentContainerLifecycle>>();
-  /** Delegated wakes (dormant/tab) decide their workspace from the job task record, like spawn_agent. */
-  private readonly workspaceDecider = new LaunchWorkspaceDecider(agentDefinitionService);
+  /** Delegated wakes (dormant/tab) reuse the task's stored workspace decision and mode, like spawn_agent. */
+  private readonly workspacePin = new TaskWorkspacePin(new LaunchWorkspaceDecider(agentDefinitionService), {
+    update: (jobId, taskIndex, patch) => import('../tools/agents/jobRegistry').then(registry => registry.updateJobTask(jobId, taskIndex, patch)),
+  });
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
@@ -2439,6 +2442,7 @@ export class BackendGraphWebSocketService {
     let evictDuplicateOnResume = false;
     // Ordinary chats pass none: today's own container. Delegated wakes skip spawn_agent, so decide here.
     let workspace: WorkspaceNeedDecision | undefined;
+    let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined;
     let persistenceKey = conversationPersistenceKey(channelId, threadId, state);
     if (delegatedJobId) {
       const { getJob } = await import('../tools/agents/jobRegistry');
@@ -2467,7 +2471,8 @@ export class BackendGraphWebSocketService {
         && !agentJobLifecycle.isRunnerOwned(threadId);
       recoverExistingWorkspace = Boolean((workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey)) || dormantOwner);
       evictDuplicateOnResume = dormantOwner;
-      workspace = await this.workspaceDecider.decide({
+      pinnedWorkspaceMode = this.workspacePin.pinned(task);
+      workspace = await this.workspacePin.decision({ jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! }, task, {
         kind:        'delegated',
         agentSlug:   String(metadata.agentId ?? state.metadata.wsChannel ?? '') || null,
         sandboxed:   task.sandboxed,
@@ -2541,7 +2546,12 @@ export class BackendGraphWebSocketService {
       legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
       persistenceKey,
       ...(workspace ? { workspace } : {}),
+      ...(pinnedWorkspaceMode ? { pinnedWorkspaceMode } : {}),
     });
+    // The task's first lifecycle pins its mode for every later wake.
+    if (delegatedJobId && workspace) {
+      await this.workspacePin.pin({ jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! }, { workspaceMode: pinnedWorkspaceMode }, lifecycle.workspaceMode);
+    }
     const idleTimer = this.armConversationIdle(key, lifecycle);
     this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });
     return lifecycle;

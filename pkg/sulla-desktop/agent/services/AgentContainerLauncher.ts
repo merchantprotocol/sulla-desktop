@@ -16,14 +16,16 @@ import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerG
 import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
 import { agentExecutionReadiness } from './AgentExecutionReadiness';
 import { AgentRuntimeWorkloads } from './AgentRuntimeWorkloads';
-import { BranchWriterBusyError } from './workspaces/SharedWorkspaceErrors';
+import { BranchWriterBusyError, SharedWorkspaceSessionBusyError } from './workspaces/SharedWorkspaceErrors';
 import { SharedWorkspaceContainerSpec } from './workspaces/SharedWorkspaceContainerSpec';
 import type { SharedWorkspaceLayout } from './workspaces/SharedWorkspaceLayout';
-import type { SharedWorkspaceJoin, SharedWorkspaceJoinOutcome, SharedWorkspaceJoinRequest } from './workspaces/SharedWorkspaceLaunch';
+import type {
+  SharedWorkspaceEgressState, SharedWorkspaceJoin, SharedWorkspaceJoinOutcome, SharedWorkspaceJoinRequest, SharedWorkspaceLeaveReport,
+} from './workspaces/SharedWorkspaceLaunch';
 import {
   AGENT_SECRETS_ROOT, SHARED_WORKSPACE_PROVIDER_FILES_MOUNT, SharedWorkspaceSessionEnvironment,
 } from './workspaces/SharedWorkspaceSession';
-import type { SharedWorkspaceSessionReleaseReport, WorkspaceDetachContext } from './workspaces/WorkspaceDetachPolicy';
+import type { WorkspaceDetachContext } from './workspaces/WorkspaceDetachPolicy';
 import type { WorkspaceNeedDecision } from './workspaces/WorkspaceNeedPolicy';
 import { AgentDefinitionToolPolicy } from './AgentDefinitionToolPolicy';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
@@ -92,7 +94,7 @@ import { isSullaRuntimeActive } from '@pkg/backend/sullaRuntime/state';
 import { bundledImagesDir, currentBundledImageLock, ensureBundledImages, sullaRuntimeGuestDocker } from '@pkg/backend/bundledImages';
 import { resolveSullaServiceImage, shouldRefreshSullaServiceImage } from '@pkg/backend/sullaServiceImages';
 import {
-  AGENT_NETWORK, agentCaTrust, connectServiceNetworkCommand, ensureAgentNetworkCommand,
+  AGENT_CA_MOUNT, AGENT_NETWORK, agentCaTrust, connectServiceNetworkCommand, ensureAgentNetworkCommand,
   THREAT_PROXY_PUBLIC_DIR,
 } from '@pkg/backend/threatProxyEgress';
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
@@ -374,12 +376,23 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
    * joins the repo's workspace container (or falls back, logged).
    */
   workspace?: WorkspaceNeedDecision;
+  /**
+   * The mode the task's FIRST lifecycle actually ran in (persisted on the
+   * job task, or the live first lifecycle's `workspaceMode`). Set on every
+   * resume (park/wake, dormant or tab wake, restart recovery): `sandboxed`
+   * keeps today's path without asking the workspace services; `shared` must
+   * rejoin, and any fallback or join error becomes a retryable
+   * AgentLaunchError so the task re-parks and retries instead of silently
+   * moving to a private container beside its worktree. Unset = a first
+   * launch (or a legacy task): only then may a shared decision fall back.
+   */
+  pinnedWorkspaceMode?: 'shared' | 'sandboxed';
 };
 
 /** Join/leave of a shared workspace session (SharedWorkspaceLaunch). */
 export interface SharedWorkspaceLaunchPort {
   join(request: SharedWorkspaceJoinRequest): Promise<SharedWorkspaceJoinOutcome>;
-  leave(join: SharedWorkspaceJoin, reason: string | null | undefined, context?: WorkspaceDetachContext): Promise<SharedWorkspaceSessionReleaseReport>;
+  leave(join: SharedWorkspaceJoin, reason: string | null | undefined, context?: WorkspaceDetachContext): Promise<SharedWorkspaceLeaveReport>;
 }
 
 /** Optional start-path collaborators; omitted values keep the production defaults. */
@@ -1591,50 +1604,72 @@ export const sharedWorkspaceContainerHooks = new LauncherSharedWorkspaceContaine
 /**
  * The one branch point between today's per-agent container and a shared
  * workspace session, plus that session's close. A launch without a
- * decision, or with `none`/`sandboxed`, never loads the workspace services.
+ * decision, with `none`/`sandboxed`, or pinned `sandboxed` never loads the
+ * workspace services. Stateless: the factory owns the one SharedWorkspaceLaunch.
  */
 class LauncherSharedWorkspaceSessions {
-  private launch?: Promise<SharedWorkspaceLaunchPort>;
-
-  /** The factory's one SharedWorkspaceLaunch (same SharedWorkspaceServices as the workspace tools). */
+  /** The factory's one SharedWorkspaceLaunch (same SharedWorkspaceServices as the workspace tools); the module loader caches the import. */
   private port(injected?: SharedWorkspaceLaunchPort): Promise<SharedWorkspaceLaunchPort> {
     if (injected) return Promise.resolve(injected);
-    this.launch ??= import('./workspaces/SharedWorkspaceServicesFactory')
-      .then(module => module.sharedWorkspaceServicesFactory.launch())
-      .catch(error => { this.launch = undefined; throw error });
-    return this.launch;
+    return import('./workspaces/SharedWorkspaceServicesFactory').then(module => module.sharedWorkspaceServicesFactory.launch());
+  }
+
+  /** A resume of a shared lifecycle (pinned, or an unpinned legacy recover): it must rejoin, never fall back. */
+  resuming(run: AgentContainerLifecycleRun): boolean {
+    return run.pinnedWorkspaceMode === 'shared' || (run.pinnedWorkspaceMode === undefined && Boolean(run.recoverExistingWorkspace));
   }
 
   /**
-   * `undefined`: run today's path (no decision, `none`, `sandboxed`, or a
-   * logged fallback). Throws only for a live writer on the branch.
+   * `undefined`: run today's path (no decision, `none`, `sandboxed`, pinned
+   * `sandboxed`, or a logged first-launch fallback). Throws for a live writer
+   * on the branch, a second live session of the same task, and (retryable)
+   * any fallback or join error while resuming a shared lifecycle.
    */
-  async join(run: AgentContainerLifecycleRun, pinnedClis: number, injected?: SharedWorkspaceLaunchPort): Promise<{ join: SharedWorkspaceJoin; port: SharedWorkspaceLaunchPort } | undefined> {
+  async join(run: AgentContainerLifecycleRun, pinnedClis: number, injected?: SharedWorkspaceLaunchPort, egressState?: () => Promise<SharedWorkspaceEgressState>): Promise<{ join: SharedWorkspaceJoin; port: SharedWorkspaceLaunchPort } | undefined> {
+    // A resumed sandboxed lifecycle stays sandboxed, whatever the current decision says.
+    if (run.pinnedWorkspaceMode === 'sandboxed') return undefined;
     const decision = run.workspace;
-    if (!decision) return undefined;
-    const startedAt = Date.now();
-    const line = (mode: string, reason: string, extra = '') => perf.log(`[WorkspaceJoin] mode=${ mode } rule=${ decision.rule } reason=${ JSON.stringify(reason) } job=${ run.jobId } task=${ run.taskIndex }${ extra } totalMs=${ Date.now() - startedAt }`);
-    if (decision.mode !== 'shared') {
-      log.info(`[WorkspaceDecision] mode=${ decision.mode } rule=${ decision.rule }: own container as today`);
-      line(decision.mode, decision.reason);
+    const resuming = this.resuming(run);
+    const refuseResume = (reason: string): never => {
+      throw new AgentLaunchError(`This task's shared workspace is not available to resume yet (${ reason }); it will retry.`, true, reason);
+    };
+    if (!decision || decision.mode !== 'shared') {
+      if (run.pinnedWorkspaceMode === 'shared') refuseResume(`decision is now ${ decision?.mode ?? 'missing' }`);
+      if (decision?.mode === 'none') {
+        log.info(`[WorkspaceDecision] mode=none rule=${ decision.rule }: own container as today`);
+        perf.log(`[WorkspaceJoin] mode=none rule=${ decision.rule } reason=${ JSON.stringify(decision.reason) } job=${ run.jobId } task=${ run.taskIndex } totalMs=0`);
+      }
       return undefined;
     }
+    const startedAt = Date.now();
+    const line = (mode: string, reason: string, extra = '') => perf.log(`[WorkspaceJoin] mode=${ mode } rule=${ decision.rule } reason=${ JSON.stringify(reason) } job=${ run.jobId } task=${ run.taskIndex }${ resuming ? ' resume=1' : '' }${ extra } totalMs=${ Date.now() - startedAt }`);
     let port: SharedWorkspaceLaunchPort;
     let outcome: SharedWorkspaceJoinOutcome;
     try {
       port = await this.port(injected);
       outcome = await port.join({
         jobId: run.jobId, taskIndex: run.taskIndex, provider: run.provider, decision, kind: run.kind, profile: run.profile,
-        pinnedClis, workspacePath: run.workspacePath, recoverExistingWorkspace: run.recoverExistingWorkspace,
+        pinnedClis, workspacePath: run.workspacePath, recoverExistingWorkspace: resuming,
+        ...(egressState ? { egress: await egressState() } : {}),
       });
     } catch (error) {
       if (error instanceof BranchWriterBusyError) {
         line('shared', `branch busy: ${ error.message }`, ` repo=${ decision.repo }`);
         throw new AgentLaunchError(`Branch ${ error.branch } of ${ error.repo } already has a live writer (${ error.holderJobId }); pick another branch or wait for it to finish.`, false, error.message);
       }
+      if (error instanceof SharedWorkspaceSessionBusyError) {
+        line('shared', `session busy: ${ error.message }`, ` repo=${ decision.repo }`);
+        // The earlier lifecycle of this task is still closing (or a duplicate wake raced it): retry once it closed.
+        throw new AgentLaunchError(`This task already has a live session in ${ error.containerName }; retrying once it has closed.`, true, error.message);
+      }
       outcome = { kind: 'sandboxed', reason: `join failed: ${ (error as Error)?.message ?? String(error) }` };
     }
     if (outcome.kind === 'sandboxed') {
+      if (resuming) {
+        log.warn(`[WorkspaceDecision] resume refused repo=${ decision.repo } rule=${ decision.rule }: ${ outcome.reason }`);
+        line('shared', `resume refused: ${ outcome.reason }`, ` repo=${ decision.repo }`);
+        refuseResume(outcome.reason);
+      }
       log.warn(`[WorkspaceDecision] fallback=sandboxed repo=${ decision.repo } rule=${ decision.rule }: ${ outcome.reason }`);
       line('sandboxed', `fallback: ${ outcome.reason }`, ` repo=${ decision.repo }`);
       return undefined;
@@ -1645,14 +1680,15 @@ class LauncherSharedWorkspaceSessions {
   /** Startup-path perf line once the session's first exec (the MCP probe in its worktree) succeeded. */
   joined(run: AgentContainerLifecycleRun, join: SharedWorkspaceJoin, firstExecMs: number, totalMs: number): void {
     const t = join.timings;
-    perf.log(`[WorkspaceJoin] mode=shared rule=${ join.decision.rule } reason=${ JSON.stringify(join.decision.reason) } job=${ run.jobId } task=${ run.taskIndex } repo=${ join.workspace.repo } branch=${ join.worktree.branch } session=${ join.session.sessionId } imageMs=${ t.imageMs } ensureMs=${ t.ensureMs } checkMs=${ t.checkMs } attachMs=${ t.attachMs } dirsMs=${ t.dirsMs } firstExecMs=${ firstExecMs } totalMs=${ totalMs }`);
+    perf.log(`[WorkspaceJoin] mode=shared rule=${ join.decision.rule } reason=${ JSON.stringify(join.decision.reason) } job=${ run.jobId } task=${ run.taskIndex } repo=${ join.workspace.repo } branch=${ join.worktree.branch } session=${ join.session.sessionId } ca=${ join.caPresent ? 'present' : 'absent' } imageMs=${ t.imageMs } ensureMs=${ t.ensureMs } checkMs=${ t.checkMs } attachMs=${ t.attachMs } dirsMs=${ t.dirsMs } firstExecMs=${ firstExecMs } totalMs=${ totalMs }`);
   }
 
   /**
    * A session close: this lifecycle's secret dir and provider files always
    * go; the worktree, lease and home are kept or detached by
    * WorkspaceDetachPolicy. Never stops or removes the workspace container,
-   * never unregisters the workspace Files actor.
+   * never unregisters the workspace Files actor. The receipt carries the
+   * worktree's git state in the sandboxed close's shape.
    */
   async leave(port: SharedWorkspaceLaunchPort, join: SharedWorkspaceJoin, input: {
     secretDir?: string; providerFiles?: ContainerProviderFileTransport; reason: string; context: WorkspaceDetachContext;
@@ -1665,15 +1701,15 @@ class LauncherSharedWorkspaceSessions {
       const secretDir = input.secretDir;
       await cleanupOwner.run(`secrets:${ secretDir }`, () => removeContainerSecrets(secretDir)).catch(error => failures.push(error));
     }
-    let summary = `shared workspace ${ join.workspace.repo }: release failed`;
+    let report: SharedWorkspaceLeaveReport | undefined;
     try {
-      summary = (await port.leave(join, input.reason, input.context)).summary;
+      report = await port.leave(join, input.reason, input.context);
     } catch (error) {
       failures.push(error);
     }
-    if (failures.length) throw new AggregateError(failures, 'Shared workspace session cleanup remains pending');
-    log.info(`[AgentContainer] ${ join.session.sessionId } left ${ join.workspace.containerName } (${ input.reason }): ${ summary }`);
-    return { removedGuestPaths: [], retainedGuestPaths: [], workspaceDecisionReason: summary };
+    if (failures.length || !report) throw new AggregateError(failures, 'Shared workspace session cleanup remains pending');
+    log.info(`[AgentContainer] ${ join.session.sessionId } left ${ join.workspace.containerName } (${ input.reason }): ${ report.summary }`);
+    return { removedGuestPaths: [], retainedGuestPaths: [], workspaceDecisionReason: report.summary, workspaceGitState: report.workspaceGitState };
   }
 }
 
@@ -1708,7 +1744,11 @@ export async function createAgentContainerLifecycle(
   }
   // The one branch point (S2-c): a `shared` decision joins the repo's
   // workspace container; anything else, or a logged fallback, is today's path.
-  const shared = await sharedWorkspaceSessions.join(run, cliSettings.pinned.length, dependencies.sharedWorkspaces);
+  // Shared only: the container's CA trust must match the egress state now (sessions inherit its create-time env).
+  const shared = await sharedWorkspaceSessions.join(run, cliSettings.pinned.length, dependencies.sharedWorkspaces, async() => {
+    const egressNow = await prepareAgentEgress();
+    return { enforced: await egressEnforced(), caPresent: egressNow.caPresent, caMountPath: AGENT_CA_MOUNT };
+  });
   const sharedJoin = shared?.join;
   const runtimeDraining = dependencies.runtimeDraining
     ?? (() => agentExecutionReadiness.draining || (run.state.metadata as any).runtimeInterrupted === true);
@@ -1959,9 +1999,13 @@ export async function createAgentContainerLifecycle(
     const secretsTask = phase('secrets', () => hold.published.then(() => provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, {
       SULLA_API_TOKEN: issuer.issue(toolSession!.id), SULLA_TOOL_SESSION: toolSession!.id,
     }, identity, sharedJoin?.session.secretGuestDir(capabilityJti)))).then(directory => { secretDir = directory; return directory });
-    const egressTask = phase('egress', () => retainedContainer
-      ? Promise.resolve({ binds: [], env: {}, caPresent: retainedContainer.details.Config?.Labels?.['sulla.threat-proxy.ca'] === 'present' })
-      : prepareAgentEgress());
+    // Shared: like a retained container, the session inherits the workspace container's create-time trust env
+    // (checked against the egress state at join), so no binds or env of its own.
+    const egressTask = phase('egress', () => sharedJoin
+      ? Promise.resolve({ binds: [], env: {}, caPresent: sharedJoin.caPresent })
+      : retainedContainer
+        ? Promise.resolve({ binds: [], env: {}, caPresent: retainedContainer.details.Config?.Labels?.['sulla.threat-proxy.ca'] === 'present' })
+        : prepareAgentEgress());
     const requestedBinaries = run.requiredBinaries ? new Set(run.requiredBinaries) : undefined;
     const needsAntigravityGuestCli = run.provider === 'antigravity'
       || Boolean(requestedBinaries?.has(ANTIGRAVITY_CONTAINER_BIN) || requestedBinaries?.has(ANTIGRAVITY_CONTAINER_BIN_DIR));
@@ -2399,7 +2443,7 @@ export async function createAgentContainerLifecycle(
         if (shared) {
           return await sharedWorkspaceSessions.leave(shared.port, shared.join, {
             secretDir, providerFiles, reason: closeRemoval.reason,
-            context: { recoverExistingWorkspace: Boolean(run.recoverExistingWorkspace), runtimeDraining: runtimeDraining() },
+            context: { recoverExistingWorkspace: sharedWorkspaceSessions.resuming(run), runtimeDraining: runtimeDraining() },
           });
         }
         // While the container still runs: never blocks or fails close.
@@ -2455,7 +2499,7 @@ export async function createAgentContainerLifecycle(
     }
     const receipt = await (closePromise ?? (shared ? sharedWorkspaceSessions.leave(shared.port, shared.join, {
       secretDir, providerFiles, reason: 'lifecycle-startup-failed',
-      context: { recoverExistingWorkspace: Boolean(run.recoverExistingWorkspace), runtimeDraining: runtimeDraining() },
+      context: { recoverExistingWorkspace: sharedWorkspaceSessions.resuming(run), runtimeDraining: runtimeDraining() },
     }) : undefined) ?? recordWorkspaceGitState().then(async gitState => withGitState(
       await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
         name: containerName, reason: 'lifecycle-startup-failed', caller: 'createAgentContainerLifecycle.catch',

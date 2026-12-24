@@ -80,6 +80,8 @@ import { ContainerWorkspaceSeedRequest } from '../../services/ContainerWorkspace
 import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 import { LaunchWorkspaceDecider } from '../../services/workspaces/LaunchWorkspaceDecider';
+import { TaskWorkspacePin, type PinnedWorkspaceMode } from '../../services/workspaces/TaskWorkspacePin';
+import { WorkspacePromptNote } from '../../services/workspaces/WorkspacePromptNote';
 import { WorkspaceDetachPolicy } from '../../services/workspaces/WorkspaceDetachPolicy';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
@@ -232,7 +234,7 @@ interface TabPlan {
 // the downgrade is recorded on the response and the task, never silent.
 export class SpawnAgentWorker extends BaseTool {
   /** The prompt note of a per-agent container run; a shared run replaces it with its worktree note. */
-  static readonly CONTAINER_WORKSPACE_NOTE = '[Container workspace] Agent-local file, shell, and Git work runs in this container. Save important work to Sulla Files or a pushed GitHub branch; local workspace and provider homes may be removed with the container.';
+  static readonly CONTAINER_WORKSPACE_NOTE = WorkspacePromptNote.CONTAINER;
   private static readonly HEARTBEAT_SINGLETON_REJECTION = 'Heartbeat is a singleton; message it with <channel:heartbeat> instead of spawning it.';
   private readonly workerRoutes = new WeakMap<SpawnTask, WorkerModelRoute>();
   private readonly modelDecisions = new WeakMap<SpawnTask, ModelDecision>();
@@ -263,7 +265,8 @@ export class SpawnAgentWorker extends BaseTool {
     terminalErrors = new AgentJobTerminalErrorFormatter(),
     private readonly workspaceSeedRequest = new ContainerWorkspaceSeedRequest(currentAgentContainerRuntime),
     private readonly workspaceLaunchFieldsValidator = new WorkspaceLaunchFieldsValidator(),
-    private readonly workspaceDecider = new LaunchWorkspaceDecider(agentDefinitionService),
+    private readonly workspacePin = new TaskWorkspacePin(new LaunchWorkspaceDecider(agentDefinitionService), { update: (jobId, taskIndex, patch) => updateJobTask(jobId, taskIndex, patch) }),
+    private readonly workspaceNote = new WorkspacePromptNote(),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
@@ -1064,9 +1067,11 @@ export class SpawnAgentWorker extends BaseTool {
           }
           const { createAgentContainerLifecycle } = await import('../../services/AgentContainerLauncher');
           const { delegatedThreadPersistenceKey } = await import('../../services/DelegatedContainerKey');
-          // Decided once per task run, from the job record (not the rebuilt SpawnTask: its `branch`
-          // is the observed workspacePath branch), so a park/wake keeps the same workspace and branch.
-          const workspaceDecision = await this.workspaceDecider.decide({
+          // Decided once per TASK, from the job record (not the rebuilt SpawnTask: its `branch` is the
+          // observed workspacePath branch), and stored on it: a park/wake, a dormant or tab wake and a
+          // restart recovery all keep the same workspace, branch and mode (TaskWorkspacePin).
+          const workspaceTarget = { jobId: activityJobId, taskIndex: index };
+          const workspaceDecision = await this.workspacePin.decision(workspaceTarget, input.task, {
             kind:        'delegated',
             agentSlug:   selector,
             sandboxed:   input.task.sandboxed ?? task.sandboxed,
@@ -1075,8 +1080,10 @@ export class SpawnAgentWorker extends BaseTool {
             workspace:   input.task.workspaceNeed,
             runLocation: subState.metadata.agent?.runLocation,
           });
+          // Set from the stored first-lifecycle mode (restart recovery) or after this run's first lifecycle.
+          let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined = this.workspacePin.pinned(input.task);
           let lifecycleCreated = false;
-          const createLifecycle = () => {
+          const createLifecycle = async() => {
             const recoverExistingWorkspace = lifecycleCreated;
             lifecycleCreated = true;
             const lifecycleRun: AgentContainerLifecycleRun = {
@@ -1100,19 +1107,15 @@ export class SpawnAgentWorker extends BaseTool {
               evictDuplicateOnResume: recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
               workspace: workspaceDecision,
+              ...(pinnedWorkspaceMode ? { pinnedWorkspaceMode } : {}),
             };
-            return createAgentContainerLifecycle(lifecycleRun);
+            const lifecycle = await createAgentContainerLifecycle(lifecycleRun);
+            pinnedWorkspaceMode = await this.workspacePin.pin(workspaceTarget, { workspaceMode: pinnedWorkspaceMode }, lifecycle.workspaceMode);
+            // The worktree is only known after attach: the note states this lifecycle's actual workspace.
+            if (typeof promptMessage?.content === 'string') promptMessage.content = this.workspaceNote.apply(promptMessage.content, lifecycle);
+            return lifecycle;
           };
-          const firstLifecycle = await createLifecycle();
-          containerLifecycle = new ParkedContainerLifecycle(firstLifecycle, createLifecycle);
-          // The worktree is only known after attach: swap the per-container note for the shared one.
-          if (firstLifecycle.sharedWorkspace && typeof promptMessage?.content === 'string') {
-            const { repo, branch, worktreePath } = firstLifecycle.sharedWorkspace;
-            promptMessage.content = promptMessage.content.replace(
-              SpawnAgentWorker.CONTAINER_WORKSPACE_NOTE,
-              `[Shared workspace] Your worktree for ${ repo }@${ branch } is ${ worktreePath }. Commit and push from it; don't clone. Unpushed work is kept when you finish.`,
-            );
-          }
+          containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
         }
 
         const quotaWaitPolicy = new QuotaWaitParkingPolicy();

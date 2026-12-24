@@ -10,7 +10,7 @@ import { EnsuredAgentImageProvider, LauncherAgentImageEnsure } from './EnsuredAg
 import { FallbackAgentImageProvider } from './FallbackAgentImageProvider';
 import { GuestRuntimeWorkspaceCommands } from './GuestRuntimeWorkspaceCommands';
 import { JobRegistryLiveness, type LivenessJobLookup } from './JobRegistryLiveness';
-import { LauncherWorkspaceContainerHooks } from './LauncherWorkspaceContainerHooks';
+import { LauncherWorkspaceContainerHooks, type WorkspaceContainerHooks } from './LauncherWorkspaceContainerHooks';
 import { PresentAgentImageProvider } from './PresentAgentImageProvider';
 import { SharedWorkspaceLaunch } from './SharedWorkspaceLaunch';
 import { SharedWorkspaceServices } from './SharedWorkspaceServices';
@@ -43,6 +43,8 @@ export interface SharedWorkspaceServicesFactoryInputs {
   extraCreateArgs?: (layout: SharedWorkspaceLayout) => Promise<string[]>;
   /** Service network + workspace Files actor. Default: the launcher's (LauncherWorkspaceContainerHooks). */
   afterStart?: (layout: SharedWorkspaceLayout) => Promise<void>;
+  /** Default create/afterStart hooks when `extraCreateArgs`/`afterStart` are not given. Default: LauncherWorkspaceContainerHooks. */
+  hooks?: WorkspaceContainerHooks;
   /** Labelled image for session launches. Default: EnsuredAgentImageProvider over the launcher's ensure. */
   sessionImage?: AgentImageProvider;
   /** Default: SharedWorkspaceSessionSweeper over the liveness probe; `null` turns sweeping off. */
@@ -92,7 +94,7 @@ export class SharedWorkspaceServicesFactory {
     const liveness = this.inputs.liveness ?? new JobRegistryLiveness(this.jobLookup());
     const launcherImage = new LauncherAgentImageEnsure();
     const labelledImage = new EnsuredAgentImageProvider(() => launcherImage.ensure(), guest);
-    const hooks = new LauncherWorkspaceContainerHooks();
+    const hooks = this.inputs.hooks ?? new LauncherWorkspaceContainerHooks();
     const services = new SharedWorkspaceServices({
       image:           this.inputs.image ?? new FallbackAgentImageProvider(labelledImage, new PresentAgentImageProvider(guest)),
       liveness,
