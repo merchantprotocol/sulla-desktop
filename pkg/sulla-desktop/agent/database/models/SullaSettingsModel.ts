@@ -92,17 +92,32 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
   /** NUL cannot be stored in a PostgreSQL text property, so this field is reserved for cache metadata. */
   private static readonly initializationMarkerField = '\u0000sulla_settings_pg_loaded_v1';
   private static readonly initializationMarkerLoaded = 'loaded';
-  private static readonly initializationMarkerLeaseMs = 30_000;
+  /** About 3x the observed ~3.6 s full settings read, so a dead loader blocks later bootstraps for at most this long. */
+  private static readonly initializationMarkerLeaseMs = 10_000;
+  /** A waiter stops waiting after this long and does its own unclaimed PostgreSQL load. */
+  private static readonly initializationMarkerMaxWaitMs = 10_000;
+  private static readonly initializationMarkerPollMs = 100;
 
+  /**
+   * Claims the load lease. The lease is stamped with Redis server TIME inside the
+   * script, so it always starts at claim time no matter how long the caller waited.
+   * Returns {2} when loaded, {1, token} when claimed (token is the exact stored
+   * value the complete/release scripts compare against), {0} while another loader
+   * holds a live lease.
+   */
   private static readonly claimInitializationScript = `
+    if redis.replicate_commands then pcall(redis.replicate_commands) end
     local current = redis.call('HGET', KEYS[1], ARGV[1])
-    if current == ARGV[4] then return 2 end
+    if current == ARGV[3] then return {2} end
+    local time = redis.call('TIME')
+    local nowMs = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
     local startedAt = current and string.match(current, '^loading:(%d+):')
-    if not current or not startedAt or tonumber(ARGV[2]) - tonumber(startedAt) >= tonumber(ARGV[3]) then
-      redis.call('HSET', KEYS[1], ARGV[1], ARGV[5])
-      return 1
+    if not current or not startedAt or nowMs - tonumber(startedAt) >= tonumber(ARGV[2]) then
+      local token = 'loading:' .. string.format('%d', nowMs) .. ':' .. ARGV[4]
+      redis.call('HSET', KEYS[1], ARGV[1], token)
+      return {1, token}
     end
-    return 0
+    return {0}
   `;
   private static readonly releaseInitializationScript = `
     if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then
@@ -414,7 +429,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
 
       if (marker === this.initializationMarkerLoaded) {
         try {
-          await this.executeSettingsPipeline(cleanupPipeline);
+          this.warnPipelineErrors('legacy cache cleanup', await this.executeSettingsPipeline(cleanupPipeline));
           return;
         } catch {
           // A Redis drop between the marker read and legacy cleanup follows the
@@ -428,13 +443,14 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       try {
         claim = await this.claimInitializationMarker();
       } catch {
-        // ACL / connection failures must not turn a cache miss into a skipped PG load.
+        // ACL / connection failures, or a waiter that hit its max wait, must not
+        // turn a cache miss into a skipped PG load.
         await this.loadSettingsFromPostgres(cleanupPipeline);
         return;
       }
       if (claim.status === 'ready') {
         try {
-          await this.executeSettingsPipeline(cleanupPipeline);
+          this.warnPipelineErrors('legacy cache cleanup', await this.executeSettingsPipeline(cleanupPipeline));
         } catch {
           await this.loadSettingsFromPostgres(this.createLegacyCleanupPipeline());
         }
@@ -454,31 +470,43 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     return pipeline;
   }
 
-  private static async executeSettingsPipeline(pipeline: ReturnType<typeof redisClient.pipeline>): Promise<void> {
+  /**
+   * Runs a settings pipeline. Rejects only when exec itself rejects (connection
+   * loss). Per-command errors (OOM under noeviction, ACL NOPERM) are returned so
+   * the caller can tolerate them, as the original initialize did.
+   */
+  private static async executeSettingsPipeline(
+    pipeline: ReturnType<typeof redisClient.pipeline>,
+    fromIndex = 0,
+  ): Promise<Error[]> {
     const results = await pipeline.exec();
-    const failedCommand = results?.find(([error]) => error !== null);
-    if (failedCommand?.[0]) throw failedCommand[0];
+    return (results ?? []).slice(fromIndex).flatMap(([error]) => (error ? [error] : []));
+  }
+
+  private static warnPipelineErrors(context: string, errors: readonly Error[]): void {
+    if (errors.length === 0) return;
+    console.warn(`[SullaSettingsModel] ${ context }: Redis rejected ${ errors.length } command(s); continuing:`, errors[0].message);
   }
 
   private static async claimInitializationMarker(): Promise<{ status: 'ready' } | { status: 'claimed'; token: string }> {
-    const token = `loading:${ Date.now() }:${ crypto.randomUUID() }`;
-    const deadline = Date.now() + this.initializationMarkerLeaseMs + 5_000;
+    const deadline = Date.now() + this.initializationMarkerMaxWaitMs;
 
     while (true) {
-      const result = Number(await redisClient.getClient().eval(
+      // A fresh nonce per attempt; the script stamps the lease start with Redis TIME.
+      const result = await redisClient.getClient().eval(
         this.claimInitializationScript,
         1,
         this.cacheHash,
         this.initializationMarkerField,
-        String(Date.now()),
         String(this.initializationMarkerLeaseMs),
         this.initializationMarkerLoaded,
-        token,
-      ));
-      if (result === 2) return { status: 'ready' };
-      if (result === 1) return { status: 'claimed', token };
+        crypto.randomUUID(),
+      ) as [number | string, string?] | null;
+      const status = Number(result?.[0]);
+      if (status === 2) return { status: 'ready' };
+      if (status === 1 && typeof result?.[1] === 'string') return { status: 'claimed', token: result[1] };
       if (Date.now() >= deadline) throw new Error('Timed out waiting for the Redis settings load marker');
-      await new Promise(resolve => setTimeout(resolve, 100));
+      await new Promise(resolve => setTimeout(resolve, this.initializationMarkerPollMs));
     }
   }
 
@@ -501,6 +529,9 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     claimToken?: string,
   ): Promise<void> {
     try {
+      // Legacy cleanup commands queued ahead of the loads are best-effort and never
+      // decide whether the hash is complete.
+      const cleanupCommandCount = pipeline.length;
       const all = await this.all();
       console.log('SullaSettingsModel: initializing with', all.length, 'settings');
       for (const setting of all) {
@@ -508,7 +539,13 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
         const value = setting.attributes.value;
         pipeline.hset(this.cacheHash, property, CachedSettingRecord.encode(String(value), setting.attributes.cast ?? undefined));
       }
-      await this.executeSettingsPipeline(pipeline);
+      const commandErrors = await this.executeSettingsPipeline(pipeline, cleanupCommandCount);
+      if (commandErrors.length > 0) {
+        // Never mark 'loaded' over a partial hash: release so a later bootstrap reloads.
+        this.warnPipelineErrors('settings cache load', commandErrors);
+        if (claimToken) await this.releaseInitializationMarker(claimToken);
+        return;
+      }
       if (claimToken) {
         await redisClient.getClient().eval(
           this.completeInitializationScript,
