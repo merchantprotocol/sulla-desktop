@@ -15,6 +15,8 @@ agent works on. This folder holds the core classes only; the launcher,
 | `BranchWorktreeManager` | `attach`, `attachReadOnly`, `detach`, `restore`, local-state reports. |
 | `WorkspaceReset` | Dump and rebuild a repo's workspace without losing local work. |
 | `WorkspaceIsolationPolicy` | `launch override ?? agent definition runSandboxed ?? false` → `shared` or `sandboxed`. |
+| `WorkspaceNeedPolicy` | Per launch: does this agent need a code workspace at all? → `none`, `shared(repo, branch?)` or `sandboxed`, plus the deciding `rule` and a `reason`. Composes `WorkspaceIsolationPolicy`. |
+| `CodeAgentCatalog` | The one fallback list of code-agent slugs, used only when a definition gives no signal. |
 | `GuestRuntimeWorkspaceCommands` | Adapter over the existing `runGuest` (`sulla-runtime exec --`) helper. |
 | `SharedWorkspaceServicesFactory` | Builds the app's one `SharedWorkspaceServices` (and `BranchTestRunner`) lazily with production adapters; the `workspaces/*` tools share it. |
 | `BranchTestRunner` | W5: `run({repo, branch, command})` attaches read-only, runs under `runShared`, returns exit code + bounded output tail, detaches. |
@@ -75,6 +77,52 @@ agent works on. This folder holds the core classes only; the launcher,
   temp file outside the worktree, the last 16 KB is returned, and
   `worktreeChanged` flags a command that itself changed HEAD or `git status`.
   Concurrent runs on one branch share one read-only tree; the last one removes it.
+
+## Who gets a workspace (`WorkspaceNeedPolicy`)
+
+Agents with no code work get **no workspace and no worktree** (W1/W3).
+`WorkspaceNeedPolicy.decide(definition, launch)` is pure; the caller passes
+definition facts (`slug`, `allowed_tools`, effective `run_location`,
+`run_sandboxed`, `model_slot`, `config`) and launch facts (`kind:
+chat | delegated | memory-writer`, `sandboxedOverride`, `workspaceOverride`,
+`repo`, `branch`). First match wins:
+
+| # | Rule (`rule`) | Result |
+|---|---|---|
+| 1 | `memory-writer` launch | `none` |
+| 2 | Run sandboxed: spawn `sandboxed` override, else definition `run_sandboxed` (`WorkspaceIsolationPolicy`) | `sandboxed` (today's own container, W8) |
+| 3 | Effective `run_location` is `vm` | `none` |
+| 4 | `launch-override`: launch `workspaceOverride` `code`/`none` | that need |
+| 5 | `definition-config`: `config.workspace: code` or `none` (config.yaml) | that need |
+| 6 | `subconscious`: `config.type` or `model_slot` is `subconscious` | `none` |
+| 7 | `workspace-section-excluded`: `config.exclude_sections` has `workspace` | `none` |
+| 8 | `tool-list`: explicit `allowed_tools` | `code` only with a git tool that changes a checkout (`git_commit`, `git_push`, `git_checkout`, `git_clone`, `git_worktree`, …, or the `git` category); read-only git, GitHub API tools and `exec` alone are `none` |
+| 9 | `code-agent-catalog`: slug in `CodeAgentCatalog` | `code` |
+| 10 | `default-none` (ordinary chats, managers, designers, lookups) | `none` |
+
+A `code` need becomes `shared(repo, branch?)` when the launch carries a
+valid GitHub repo, else `sandboxed` (own container, the agent clones, as
+today). **The repo says where, never whether**: a product owner whose brief
+names a repo still gets `none`.
+
+Why a catalog: 15 of 16 built-ins and every coding-worker Use Case ship
+`tools: []` (all tools), so tool lists cannot tell a coding worker from a
+product owner. The catalog is the last data rule and only shrinks; to change
+an agent, set `workspace: code` or `workspace: none` in its config.yaml.
+
+Today's catalog (`delegated`, with a repo):
+- **shared**: coding-manager (W5 in place), generalist, builder,
+  quick-fixer, advisor, sonnet-worker, codex-luna-worker, codex-sol-worker,
+  test-implementer; codex-test and code-researcher by their tool lists.
+- **none**: account-manager, project-manager, director, integrator,
+  premortem-planner, ui-test-manager, designer, mockup-designer,
+  analytics-worker, lookup, haiku-worker, conversationalist (excludes the
+  workspace section), domain-memory-writer (subconscious), thinkers and
+  planners with read-only git tools, reviewers like codex-astra-reviewer,
+  heartbeat (vm), every ordinary chat.
+- opus-worker is stored as `run_location: vm`; pass the **effective** run
+  location (`effectiveAgentRunLocation` turns `vm` into `container` under
+  sulla-runtime), so it is a catalog code agent there.
 
 ## Paths, names and locks (W8: shared and sandboxed side by side)
 
