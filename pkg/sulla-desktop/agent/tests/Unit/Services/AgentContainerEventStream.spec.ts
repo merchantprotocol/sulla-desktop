@@ -10,36 +10,14 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   AgentContainerEventStream,
+  AgentContainerEventStreamWakeBinding,
   type AgentContainerEventClock,
   type AgentContainerEventSource,
   type AgentContainerGoneDetail,
 } from '../../../services/AgentContainerEventStream';
 
 class FakeClock implements AgentContainerEventClock {
-  private time = 0;
-  private nextId = 1;
-  private readonly timers = new Map<number, { at: number; callback: () => void }>();
-  now(): number { return this.time }
-  setTimeout(callback: () => void, ms: number): unknown {
-    const id = this.nextId++;
-    this.timers.set(id, { at: this.time + ms, callback });
-    return id;
-  }
-  clearTimeout(handle: unknown): void { this.timers.delete(handle as number) }
-  get pending(): number { return this.timers.size }
-  /** Delay of the one scheduled reconnect, from now. */
-  get nextDelay(): number { return Math.min(...[...this.timers.values()].map(t => t.at - this.time)) }
-  advance(ms: number): void {
-    const target = this.time + ms;
-    for (;;) {
-      const due = [...this.timers.entries()].filter(([, t]) => t.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
-      if (!due) break;
-      this.timers.delete(due[0]);
-      this.time = due[1].at;
-      due[1].callback();
-    }
-    this.time = target;
-  }
+  now(): number { return 0 }
 }
 
 class FakeSource implements AgentContainerEventSource {
@@ -78,7 +56,7 @@ describe('AgentContainerEventStream liveness', () => {
   // Catches: a per-agent poll/process coming back, or a die event not ending the agent
   it('watches 20 idle agents with one process and no inspects, and reports a dead one without waiting on a timer', async() => {
     const names = Array.from({ length: 20 }, (_, i) => `agent-${ i }`);
-    const { source, state, stream, gone, clock } = setup(running(...names));
+    const { source, state, stream, gone } = setup(running(...names));
     const subs = names.map(gone);
     await flush();
     expect(source.opened).toHaveLength(1);
@@ -88,7 +66,6 @@ describe('AgentContainerEventStream liveness', () => {
 
     source.last.onLine(event('die', 'agent-7', '137'));
     await flush();
-    expect(clock.pending).toBe(0); // no poll interval or timer was needed to notice it
     expect(subs[7].listener).toHaveBeenCalledOnce();
     expect(subs[7].listener.mock.calls[0][0]).toMatchObject({ source: 'die', status: 'exited', exitCode: 137, missing: false });
     expect(subs.filter((_, i) => i !== 7).every(s => s.listener.mock.calls.length === 0)).toBe(true);
@@ -135,7 +112,7 @@ describe('AgentContainerEventStream liveness', () => {
   });
 
   it('never ends an agent because the inspect transport failed; it reconnects and reconciles instead', async() => {
-    const { source, state, gone, clock } = setup(running('a'));
+    const { source, state, gone } = setup(running('a'));
     const { listener } = gone('a');
     await flush();
     state.inspect.mockRejectedValue(new Error('vm unreachable'));
@@ -143,23 +120,19 @@ describe('AgentContainerEventStream liveness', () => {
     await flush();
     expect(listener).not.toHaveBeenCalled();
     expect(source.opened[0].stopped).toBe(true);
-    clock.advance(1_000);
-    await flush();
-    expect(source.opened).toHaveLength(2);
+    expect(source.opened).toHaveLength(2); // one immediate reconnect, no timer
     expect(state.list).toHaveBeenCalledTimes(2);
     expect(listener).not.toHaveBeenCalled();
   });
 
   it('reconnects after the stream ends and reports only the subscribed containers that are missing or stopped', async() => {
-    const { source, state, gone, clock } = setup(running('a', 'b', 'c'));
+    const { source, state, gone } = setup(running('a', 'b', 'c'));
     const a = gone('a'); const b = gone('b'); const c = gone('c');
     await flush();
     state.list.mockResolvedValue([{ Names: '/a', State: 'running' }, { Names: 'b', State: 'exited', Status: 'Exited (1)' }]);
     source.last.onEnd('exited 1');
-    await flush();
     expect(a.listener).not.toHaveBeenCalled(); // nothing is reported by the broken stream alone
     expect(b.listener).not.toHaveBeenCalled();
-    clock.advance(1_000);
     await flush();
     expect(source.opened).toHaveLength(2);
     expect(a.listener).not.toHaveBeenCalled();
@@ -169,17 +142,14 @@ describe('AgentContainerEventStream liveness', () => {
     expect(c.listener.mock.calls[0][0]).toMatchObject({ source: 'reconcile', missing: true });
   });
 
-  it('never aborts when the container list fails; it schedules a reconnect', async() => {
-    const { source, state, gone, clock } = setup();
+  it('never aborts when the container list fails; it reconnects once and that reconcile decides', async() => {
+    const { source, state, gone } = setup();
     state.list.mockRejectedValueOnce(new Error('docker down'));
+    state.list.mockResolvedValue(running('a'));
     const { listener } = gone('a');
     await flush();
     expect(listener).not.toHaveBeenCalled();
     expect(source.opened[0].stopped).toBe(true);
-    expect(clock.pending).toBe(1);
-    state.list.mockResolvedValue(running('a'));
-    clock.advance(1_000);
-    await flush();
     expect(source.opened).toHaveLength(2);
     expect(listener).not.toHaveBeenCalled();
   });
@@ -215,26 +185,81 @@ describe('AgentContainerEventStream liveness', () => {
     expect(stream.connected).toBe(false);
   });
 
-  it('doubles the reconnect delay up to 30 s and resets it only after a connection stayed up 30 s', async() => {
-    const { source, gone, clock } = setup(running('a'));
+  // Story: B3 — no retry timer or backoff; recovery is driven by real events
+  // Catches: a retry loop/timer returning, or a stream that stays dead after resume/VM ready
+  it('reconnects once at once, then waits for wake() instead of retrying on a timer; wake restarts it', async() => {
+    const { source, stream, gone } = setup(running('a'));
     gone('a');
     await flush();
-    const delays: number[] = [];
-    for (let i = 0; i < 7; i++) {
-      source.last.onEnd('dropped');
-      delays.push(clock.nextDelay);
-      clock.advance(clock.nextDelay);
-      await flush();
-    }
-    expect(delays).toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
-
-    clock.advance(30_000); // this connection stays up long enough
-    source.last.onEnd('dropped after a long run');
-    expect(clock.nextDelay).toBe(1_000);
-    clock.advance(1_000);
+    source.last.onEnd('dropped');
     await flush();
-    clock.advance(29_999); // too short to count as healthy
-    source.last.onEnd('dropped quickly');
-    expect(clock.nextDelay).toBe(2_000);
+    expect(source.opened).toHaveLength(2);
+    source.last.onEnd('dropped again');
+    await flush();
+    expect(source.opened).toHaveLength(2);
+    expect(stream.connected).toBe(false);
+    expect(stream.waitingForWake).toBe(true);
+
+    stream.wake('system resume');
+    await flush();
+    expect(source.opened).toHaveLength(3);
+    expect(stream.connected).toBe(true);
+  });
+
+  it('wake() force-restarts a stream that still looks connected and reconciles; a line gives the immediate reconnect back', async() => {
+    const { source, state, stream, gone } = setup(running('a'));
+    const { listener } = gone('a');
+    await flush();
+    stream.wake('screen unlock');
+    await flush();
+    expect(source.opened[0].stopped).toBe(true);
+    expect(source.opened).toHaveLength(2);
+    expect(state.list).toHaveBeenCalledTimes(2);
+    expect(listener).not.toHaveBeenCalled();
+
+    source.last.onEnd('dropped');
+    source.last.onEnd('ignored duplicate end from the same connection');
+    await flush();
+    expect(source.opened).toHaveLength(3);
+    source.last.onLine(event('start', 'a'));
+    source.last.onEnd('dropped later');
+    await flush();
+    expect(source.opened).toHaveLength(4);
+  });
+
+  it('never reopens the process after shutdown, even on wake or a new subscription', async() => {
+    const { source, stream, gone } = setup(running('a'));
+    gone('a');
+    await flush();
+    stream.shutdown();
+    expect(source.opened[0].stopped).toBe(true);
+    stream.wake('system resume');
+    gone('b');
+    await flush();
+    expect(source.opened).toHaveLength(1);
+  });
+});
+
+describe('AgentContainerEventStreamWakeBinding', () => {
+  // Story: B1/B3 — resume, unlock and VM-ready wake the event stream; quit stops it
+  it('wakes on resume, unlock and a transition into a ready VM state only, and shuts down on will-quit', () => {
+    const stream = { wake: vi.fn(), shutdown: vi.fn() };
+    const handlers: Record<string, (arg?: any) => void> = {};
+    const reg = (event: string, listener: (arg?: any) => void) => { handlers[event] = listener };
+    new AgentContainerEventStreamWakeBinding(stream).attach({
+      power:   { on: reg },
+      runtime: { on: reg },
+      app:     { once: reg },
+    });
+    handlers['resume']();
+    handlers['unlock-screen']();
+    expect(stream.wake).toHaveBeenCalledTimes(2);
+    handlers['k8s-check-state']({ state: 'STARTING' });
+    expect(stream.wake).toHaveBeenCalledTimes(2);
+    handlers['k8s-check-state']({ state: 'STARTED' });
+    handlers['k8s-check-state']({ state: 'STARTED' });
+    expect(stream.wake).toHaveBeenCalledTimes(3);
+    handlers['will-quit']();
+    expect(stream.shutdown).toHaveBeenCalledOnce();
   });
 });
