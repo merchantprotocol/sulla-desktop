@@ -28,13 +28,15 @@ export const modelsToolManifests: ToolManifest[] = [
   },
   {
     name:        'models_usage',
-    description: 'Read locally tracked usage, API-equivalent cost estimates, model breakdowns, trends, and the latest subscription limit windows emitted by provider CLIs. The `insights` key explains where tokens went: today vs yesterday (Pacific time), top agents/jobs by tokens, turns and tokens by wake reason, empty-turn share, quota used per provider (live/stale/not reported), recent runaway alarms, and plain-word headlines.',
+    description: 'Read locally tracked usage, API-equivalent cost estimates, model breakdowns, trends, and the latest subscription limit windows emitted by provider CLIs. Pass view:"insights" (or include_insights:true) to also get the `insights` key, which explains where tokens went: today vs yesterday (Pacific time), top agents/jobs by tokens, turns and tokens by wake reason, empty-turn share, quota used per provider (live/stale/not reported), recent runaway alarms, and plain-word headlines.',
     category:    'models',
     schemaDef:   {
       provider: { type: 'string', optional: true, description: 'Optional provider filter, e.g. codex, claude-code, antigravity, grok, or openai.' },
       model:    { type: 'string', optional: true, description: 'Optional exact model id filter.' },
       profile_id: { type: 'string', optional: true, description: 'Profile boundary for durable meterable usage totals. Defaults to default.' },
       hours:    { type: 'number', optional: true, description: 'Lookback window in hours. Defaults to 24.' },
+      view:     { type: 'string', optional: true, description: 'Set to "insights" to append the fleet-wide `insights` key (where tokens went). Omitted by default.' },
+      include_insights: { type: 'boolean', optional: true, description: 'Same as view:"insights": append the `insights` key. Defaults to false.' },
     },
     operationTypes: ['read'],
     loader:         () => import('./usage'),

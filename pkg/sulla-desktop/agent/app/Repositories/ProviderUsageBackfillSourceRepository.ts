@@ -66,15 +66,20 @@ export class ProviderUsageBackfillSourceRepository {
     return row?.ts ? new Date(row.ts) : null;
   }
 
-  /** Thread ids that carry retained usage events (index-only scan). */
-  async usageThreadIds(since: Date): Promise<string[]> {
+  /**
+   * The next page of thread ids that carry retained usage events, ascending and strictly
+   * after `afterThreadId` (keyset paging, so a resumed import continues where it stopped).
+   */
+  async usageThreadIds(since: Date, afterThreadId: string | null, limit: number): Promise<string[]> {
     const rows = await this.connection.select<{ thread_id: string }>(
       `SELECT DISTINCT thread_id
          FROM agent_transcript_messages
         WHERE ${ ProviderUsageBackfillSourceRepository.usagePredicate }
           AND COALESCE(event_at, ingested_at) >= $1
-        ORDER BY thread_id`,
-      [since.toISOString()],
+          AND ($2::text IS NULL OR thread_id > $2::text)
+        ORDER BY thread_id
+        LIMIT $3`,
+      [since.toISOString(), afterThreadId, Math.max(1, Math.floor(limit))],
     );
     return rows.map(row => row.thread_id);
   }

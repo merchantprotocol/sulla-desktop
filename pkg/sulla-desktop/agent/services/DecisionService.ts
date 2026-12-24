@@ -177,7 +177,7 @@ export class DecisionService {
   private questionWrites = Promise.resolve();
   /** Human questions outlive tool transports; answers always use the durable mailbox. */
   requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>, signal?: AbortSignal,
-    options: { reuseOpenQuestion?: boolean } = {}): Promise<{ record: DecisionRecord; reused: boolean }> {
+    options: { reuseOpenQuestion?: boolean; retireSuperseded?: boolean } = {}): Promise<{ record: DecisionRecord; reused: boolean }> {
     const operation = this.questionWrites.then(async() => {
       if (signal?.aborted) throw new Error('Request cancelled');
       if (!input.conversationId || !input.channel || !input.questions?.length) throw new Error('A question requires its original conversation and options.');
@@ -214,7 +214,9 @@ export class DecisionService {
       };
       const card = await this.cardFor(record);
       await this.decisions.insert(record, this.session, card);
-      const retired = await this.questionChatSync.retireSuperseded(record).catch(error => {
+      // A system notice (e.g. the runaway alarm card) is not the agent moving on from an
+      // earlier question, so it opts out and never auto-closes the human's open question.
+      const retired = options.retireSuperseded === false ? [] : await this.questionChatSync.retireSuperseded(record).catch(error => {
         console.warn('[DecisionService] Could not auto-retire superseded questions:', error instanceof Error ? error.message : String(error));
         return [];
       });
