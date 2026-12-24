@@ -94,7 +94,6 @@ class FailoverProbeNode extends AgentNode {
   protected async logConversationMessage(): Promise<void> {}
   protected async persistModelDecision(): Promise<void> {}
   protected recordModelStatus(): void {}
-  protected dispatchTokenInfoToAgentPersona(): void {}
 
   async invokeTurn(metadataOverrides: Record<string, unknown> = {}) {
     const state: any = {
