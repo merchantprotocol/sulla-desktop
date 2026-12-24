@@ -24,7 +24,8 @@ import { WakeAwakeGate } from './WakeAwakeGate';
 import { WakeStartEntry, WakeStartQueue, type WakeStartWaiter } from './WakeStartQueue';
 
 /**
- * The one owner of background start pacing. Automatic starts enqueue once (per key) in
+ * The one owner of background start pacing. By default it drains on memory headroom
+ * alone (no concurrency or rate cap; see WAKE_ADMISSION_DEFAULTS). Automatic starts enqueue once (per key) in
  * a single FIFO, and the queue drains only on events: enqueue, a power change, a slot
  * freeing, or the drainer's own bounded timers (wake-rate window, one memory backoff
  * retry, one slot-hold watchdog). No timer is ever created per waiting launch.
@@ -92,10 +93,6 @@ export class WakeAdmission {
     // A zero-length window means no rate window at all.
     this.maxWakeStartsPerWindow = wakeStartWindowMs === 0 ? Number.POSITIVE_INFINITY : maxWakeStartsPerWindow;
     this.wakeStartWindowMs = wakeStartWindowMs;
-    if (Number.isFinite(this.maxPhysicalLaunches) && this.maxPhysicalLaunches > WAKE_ADMISSION_DEFAULTS.maxPhysicalLaunches) throw new TypeError('maxPhysicalLaunches cannot exceed 3.');
-    if (Number.isFinite(this.maxWakeStartsPerWindow) && (this.maxWakeStartsPerWindow > 2 || this.wakeStartWindowMs < this.maxWakeStartsPerWindow * 5_000)) {
-      throw new TypeError('Wake starts cannot exceed 2 per rolling 10 seconds.');
-    }
     this.wakeProtectionMs = this.pacingDuration('wakeProtectionMs', configuration.wakeProtectionMs ?? WAKE_ADMISSION_DEFAULTS.wakeProtectionMs);
     this.maxLaunchHoldMs = this.positive('maxLaunchHoldMs', configuration.maxLaunchHoldMs ?? WAKE_ADMISSION_DEFAULTS.maxLaunchHoldMs, true);
     this.lastObservedNow = this.readClock();

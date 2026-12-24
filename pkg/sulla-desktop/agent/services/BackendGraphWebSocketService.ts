@@ -2165,7 +2165,7 @@ export class BackendGraphWebSocketService {
     const stopMemoryWriters = import('../app/Providers/MemoryWriterInboxServiceProvider')
       .then(({ memoryWriterInboxProvider }) => memoryWriterInboxProvider.stopWriters(10_000))
       .catch(error => console.warn('[BackendGraphWS] Memory writers failed to stop:', error));
-    for (const abort of this.activeAborts.values()) abort.abort();
+    for (const abort of this.activeAborts.values()) abort.abort('dispose');
     GraphRegistry.abortRuntimeRuns();
     await Promise.all([
       (async() => {
@@ -2198,7 +2198,7 @@ export class BackendGraphWebSocketService {
     this.unsubscribes.forEach(unsub => unsub());
     this.unsubscribes = [];
     for (const [, abort] of this.activeAborts) {
-      abort.abort();
+      abort.abort('dispose');
     }
     for (const key of this.activeAborts.keys()) { releaseChatActivity(`graph:${ key }`); agentJobProvider.workSleepPrevention.chatRunEnded(key); }
     this.activeAborts.clear();
@@ -4063,6 +4063,9 @@ export class BackendGraphWebSocketService {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
+    // Wake-time recovery redispatches only nudge a thread to continue. A live run on
+    // the thread already is that continuation, so they never supersede it.
+    const recoveryRedispatch = metadata?.source === 'system_resume' || metadata?.source === 'provider_quota_resume' || restartTurn;
     const guardInputSource = typeof inputSource === 'string' && inputSource
       ? inputSource
       : typeof metadata?.inputSource === 'string' && metadata.inputSource
@@ -4202,6 +4205,10 @@ export class BackendGraphWebSocketService {
       const result = await GraphRegistry.getOrCreateAgentGraph(parkedIdentity?.agentId ?? agentId, threadId) as { graph: any; state: AgentGraphState };
       const graph = result.graph;
       state = result.state;
+      if (recoveryRedispatch && this.activeAborts.get(abortKey)?.aborted === false) {
+        console.log(`[BackendGraphWS] Skipping ${ metadata?.source } redispatch for ${ threadId }: a run on this thread is already active.`);
+        return 'accepted';
+      }
       if (decisionTurn || restartTurn) {
         if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
         if (restartTurn && (this.recoveryAbort.signal.aborted || this.deliveringDecisionThreads.has(threadId))) return 'deferred';
@@ -4409,9 +4416,17 @@ export class BackendGraphWebSocketService {
       // they share a thread id.
       if ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted)) return 'deferred';
       const prior = this.activeAborts.get(abortKey);
+      if (recoveryRedispatch && prior && prior !== runAbort && !prior.aborted) {
+        if (wakeTurnToRepark) {
+          const claim = wakeTurnToRepark;
+          wakeTurnToRepark = undefined;
+          await agentJobLifecycle.endDormantWakeTurn(claim.jobId, claim.taskIndex);
+        }
+        return 'accepted';
+      }
       if (prior && prior !== runAbort) {
         try {
-          prior.abort();
+          prior.abort(`superseded-by:${ metadata?.source ?? inputSource ?? 'new-turn' }`);
         } catch {
           // already aborted
         }

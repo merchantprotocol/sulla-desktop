@@ -12,8 +12,11 @@ export interface WakeAdmissionTimers {
 }
 
 /**
- * Background pacing knobs. Each pacing limit (maxPhysicalLaunches,
- * maxAutomaticContainerStartsPerWindow, automaticContainerWindowMs,
+ * Background pacing knobs for the one drainer. By default background starts drain on
+ * memory alone: the next queued start is admitted whenever the drainer's one memory
+ * reading shows headroom above vmMemoryFloorBytes. Concurrency and rate limits are off
+ * by default and nothing caps the total number of running agents. Each pacing limit
+ * (maxPhysicalLaunches, maxAutomaticContainerStartsPerWindow, automaticContainerWindowMs,
  * startupProtectionMs, wakeProtectionMs) is disabled by 0 or Infinity.
  */
 export interface WakeAdmissionConfiguration {
@@ -81,10 +84,16 @@ export interface WakeAdmissionStatus extends WakeAdmissionReadiness {
   };
 }
 
-/** @internal Immutable defaults keep startup and wake throttling conservative. */
+/**
+ * @internal Immutable drainer defaults. Memory headroom is the only default gate:
+ * concurrency and rate limits are off (Infinity) so the queue never becomes a fleet cap.
+ * The protection windows only defer maintenance and scope an opt-in rate window.
+ */
 export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
-  maxPhysicalLaunches: 3,
-  maxAutomaticContainerStarts: 2,
+  /** Concurrent physical starts; Infinity (default) or 0 = unlimited. */
+  maxPhysicalLaunches: Number.POSITIVE_INFINITY,
+  /** Background starts per rolling automaticContainerWindowMs; Infinity (default) or 0 = no rate window. */
+  maxAutomaticContainerStarts: Number.POSITIVE_INFINITY,
   automaticContainerWindowMs: 10_000,
   vmMemoryFloorBytes: 500 * 1024 * 1024,
   memoryProbeTimeoutMs: 3_000,
