@@ -6,6 +6,8 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
 
+import { MigrationDeferred } from './MigrationDeferred';
+
 type Client = Pick<PoolClient, 'query'>;
 
 interface IndexDefinition {
@@ -32,6 +34,11 @@ interface IndexDefinition {
  *
  * Down rebuilds one plain table with the original unique index (rows are
  * merged back into the legacy table when it still exists).
+ *
+ * When writers keep the swap lock busy for every attempt, `up` is deferred,
+ * not failed: the app boots on the plain table (retention skips partition
+ * work while the table is not partitioned), no ledger row is written, and
+ * the next start tries again.
  */
 export class PartitionAgentTranscriptMessagesMigration {
   static readonly TABLE = 'agent_transcript_messages';
@@ -46,50 +53,91 @@ export class PartitionAgentTranscriptMessagesMigration {
   private static readonly LOCK_WAIT_MS = 15 * 60_000;
   private static readonly LOCK_POLL_MS = 250;
   private static readonly SWAP_ATTEMPTS = 40;
+  /** The deferred path's small idempotent DDL; a few tries, so a deferral never doubles the boot wait. */
+  private static readonly SUPPORT_TABLE_ATTEMPTS = 3;
   private static readonly SWAP_LOCK_TIMEOUT = '1s';
 
-  static up(client: Client): Promise<void> {
-    return new PartitionAgentTranscriptMessagesMigration(client).run('up');
+  static up(client: Client): Promise<MigrationDeferred | undefined> {
+    return new PartitionAgentTranscriptMessagesMigration(client).migrateUp();
   }
 
-  static down(client: Client): Promise<void> {
-    return new PartitionAgentTranscriptMessagesMigration(client).run('down');
+  static async down(client: Client): Promise<void> {
+    const migration = new PartitionAgentTranscriptMessagesMigration(client);
+    if (!await migration.acquireMigrationLock()) throw new Error('Timed out waiting for the agent_transcript_messages partition migration lock');
+    try {
+      const failure = await migration.withLockRetry(() => migration.swapOut());
+      if (failure) throw failure;
+    } finally {
+      await migration.releaseMigrationLock();
+    }
   }
+
+  private static readonly MIGRATION_LOCK = "hashtextextended('agent_transcript_messages.partition_migration', 0)";
 
   private constructor(private readonly client: Client) {}
 
-  private async run(direction: 'up' | 'down'): Promise<void> {
-    const lock = "hashtextextended('agent_transcript_messages.partition_migration', 0)";
-    const deadline = performance.now() + PartitionAgentTranscriptMessagesMigration.LOCK_WAIT_MS;
-    for (;;) {
-      const { rows: [result] } = await this.client.query<{ locked: boolean }>(`SELECT pg_catalog.pg_try_advisory_lock(${ lock }) AS locked`);
-      if (result.locked) break;
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new Error('Timed out waiting for the agent_transcript_messages partition migration lock');
-      await delay(Math.min(PartitionAgentTranscriptMessagesMigration.LOCK_POLL_MS, remaining));
+  private async migrateUp(): Promise<MigrationDeferred | undefined> {
+    if (!await this.acquireMigrationLock()) {
+      // The holder is migrating right now and makes the support tables itself.
+      return this.defer('another start held the partition migration lock for the whole wait', false);
     }
     try {
-      if (direction === 'up') await this.withLockRetry(() => this.swapIn());
-      else await this.withLockRetry(() => this.swapOut());
+      const failure = await this.withLockRetry(() => this.swapIn());
+      if (!failure) return undefined;
+      return this.defer(`writers kept the table lock busy for ${ PartitionAgentTranscriptMessagesMigration.SWAP_ATTEMPTS } attempts (${ (failure as { code?: string }).code ?? 'lock' })`);
     } finally {
-      await this.client.query(`SELECT pg_catalog.pg_advisory_unlock(${ lock })`);
+      await this.releaseMigrationLock();
     }
   }
 
-  /** The swap needs a brief exclusive lock; a busy writer makes it retry instead of queueing everyone behind it. */
-  private async withLockRetry(step: () => Promise<void>): Promise<void> {
+  /**
+   * Boots on the plain table instead of failing: the support tables and
+   * columns the usage readout reads are made on their own (idempotent), and
+   * the ledger row is skipped so the swap runs again next start.
+   */
+  private async defer(reason: string, ensureSupportTables = true): Promise<MigrationDeferred> {
+    console.warn(`[Migration 0211] Partitioning agent_transcript_messages deferred to the next start: ${ reason }. Transcripts keep working on the plain table; size-cap retention starts once the swap succeeds.`);
+    if (!ensureSupportTables) return new MigrationDeferred(reason);
+    const failure = await this.withLockRetry(() => this.ensureSupportTables(), PartitionAgentTranscriptMessagesMigration.SUPPORT_TABLE_ATTEMPTS);
+    if (failure) console.warn(`[Migration 0211] Could not add the transcript storage support tables this start (${ (failure as { code?: string }).code ?? 'lock' }); retried next start.`);
+    return new MigrationDeferred(reason);
+  }
+
+  private async acquireMigrationLock(): Promise<boolean> {
+    const deadline = performance.now() + PartitionAgentTranscriptMessagesMigration.LOCK_WAIT_MS;
+    for (;;) {
+      const { rows: [result] } = await this.client.query<{ locked: boolean }>(`SELECT pg_catalog.pg_try_advisory_lock(${ PartitionAgentTranscriptMessagesMigration.MIGRATION_LOCK }) AS locked`);
+      if (result.locked) return true;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return false;
+      await delay(Math.min(PartitionAgentTranscriptMessagesMigration.LOCK_POLL_MS, remaining));
+    }
+  }
+
+  private async releaseMigrationLock(): Promise<void> {
+    await this.client.query(`SELECT pg_catalog.pg_advisory_unlock(${ PartitionAgentTranscriptMessagesMigration.MIGRATION_LOCK })`);
+  }
+
+  /**
+   * The swap needs a brief exclusive lock; a busy writer makes it retry instead
+   * of queueing everyone behind it. Returns the last lock error once every
+   * attempt is used up (the caller decides whether that is fatal); any other
+   * error is thrown.
+   */
+  private async withLockRetry(step: () => Promise<void>, attempts = PartitionAgentTranscriptMessagesMigration.SWAP_ATTEMPTS): Promise<unknown> {
     for (let attempt = 1; ; attempt += 1) {
       await this.client.query('BEGIN');
       try {
         await this.client.query(`SET LOCAL lock_timeout = '${ PartitionAgentTranscriptMessagesMigration.SWAP_LOCK_TIMEOUT }'`);
         await step();
         await this.client.query('COMMIT');
-        return;
+        return null;
       } catch (error) {
         await this.client.query('ROLLBACK');
         const code = (error as { code?: string }).code;
         // 55P03 lock_not_available, 40P01 deadlock_detected.
-        if ((code !== '55P03' && code !== '40P01') || attempt >= PartitionAgentTranscriptMessagesMigration.SWAP_ATTEMPTS) throw error;
+        if (code !== '55P03' && code !== '40P01') throw error;
+        if (attempt >= attempts) return error;
         await delay(500);
       }
     }

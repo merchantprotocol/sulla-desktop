@@ -5,6 +5,7 @@
 import type { PoolClient } from 'pg';
 
 import { postgresClient, type PostgresClient } from '../PostgresClient';
+import { AgentTranscriptPartitionRepository } from './AgentTranscriptPartitionRepository';
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 
 export interface AgentTranscriptCursor {
@@ -167,8 +168,31 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   constructor(
     private readonly database: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient,
     private readonly readBarrier: AgentTranscriptRepositoryReadBarrier | null = null,
+    private readonly partitionProvisioner: Pick<AgentTranscriptPartitionRepository, 'ensureCoveringPartition'> = new AgentTranscriptPartitionRepository(),
   ) {
     this.heartbeatLineage = new HeartbeatLineage(database);
+  }
+
+  /**
+   * Runs a write transaction; when its insert finds no partition for the row
+   * (23514: retention could not create partitions ahead and there is no
+   * DEFAULT partition), creates the partition covering the database's now()
+   * on a separate short session and runs the whole transaction once more.
+   * The first attempt rolled back completely, so the retry is exactly-once.
+   */
+  private async writeTransaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+    try {
+      return await this.database.transaction(work);
+    } catch (error) {
+      if (!this.isMissingPartition(error)) throw error;
+      await this.partitionProvisioner.ensureCoveringPartition();
+      return this.database.transaction(work);
+    }
+  }
+
+  private isMissingPartition(error: unknown): boolean {
+    const failure = error as { code?: string; message?: string } | null;
+    return failure?.code === '23514' && typeof failure.message === 'string' && failure.message.includes('no partition of relation');
   }
 
   private async lockTranscriptWriter(client: PoolClient): Promise<void> {
@@ -272,7 +296,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     const lineageTags = input.messages.some(message => message.tags === undefined)
       ? await this.heartbeatLineage.tagsForThread(input.threadId)
       : [];
-    return this.database.transaction(async(client: PoolClient) => {
+    return this.writeTransaction(async(client: PoolClient) => {
       await this.lockTranscriptWriter(client);
       let inserted = 0;
       let insertedBytes = 0;
@@ -329,7 +353,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     const lineageTags = input.messages.some(message => message.tags === undefined)
       ? await this.heartbeatLineage.tagsForThread(input.threadId)
       : [];
-    return this.database.transaction(async(client: PoolClient) => {
+    return this.writeTransaction(async(client: PoolClient) => {
       await this.lockTranscriptWriter(client);
       let inserted = 0;
       let insertedBytes = 0;

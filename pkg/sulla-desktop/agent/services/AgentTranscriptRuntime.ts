@@ -160,10 +160,16 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       () => undefined,
       error => this.logger.warn(`[AgentTranscriptRuntime] Could not record the legacy import cutover (${ this.errorName(error) })`),
     );
-    this.removeAvailabilityListener = this.availability.onAvailable(() => this.importLegacyOnce());
+    // Retention also runs as soon as Postgres is reachable, not a full interval later:
+    // its first step creates the partitions ahead that every transcript insert needs.
+    this.removeAvailabilityListener = this.availability.onAvailable(() => {
+      this.importLegacyOnce();
+      void this.runRetentionSweep();
+    });
     if (!this.retentionTimer) {
       this.retentionTimer = setInterval(() => { void this.runRetentionSweep() }, this.retentionIntervalMs);
       this.retentionTimer.unref?.();
+      void this.runRetentionSweep();
     }
   }
 

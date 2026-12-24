@@ -16,6 +16,7 @@ import type { TranscriptDiskPressureMode } from './AgentTranscriptDiskSpaceGuard
 export interface TranscriptRetentionLogger {
   info?(message: string, ...args: unknown[]): void;
   warn(message: string, ...args: unknown[]): void;
+  error?(message: string, ...args: unknown[]): void;
 }
 
 export interface TranscriptRetentionRunClock {
@@ -78,7 +79,7 @@ export class AgentTranscriptRetentionService {
       elapsedNow:   () => this.runClock.now(),
       deadline:     startedAt + AgentTranscriptRetentionService.MAX_RUN_MS,
       yieldBetween: () => this.yieldBetweenBatches(AgentTranscriptRetentionService.BETWEEN_BATCH_YIELD_MS),
-    }).execute());
+    }, this.logger).execute());
 
     if (outcome) this.log(outcome, limits.capBytes, horizonDays, pressure);
     const size = await this.repository.getStorageStats();
