@@ -73,16 +73,14 @@ export class HeartbeatQuotaPacer {
     const currentWorkSize = Math.round(this.clamp(this.number(input.currentWorkSize, 1), 1, 4));
     const weekly = input.weeklyWindow;
     const fiveHour = input.fiveHourWindow;
-    // A usable weekly reading without a usable 5-hour reading is incomplete,
-    // not absent: keep it as stale so its lower-bound guards still apply.
-    const weeklyUsable = this.usableWindow(weekly);
-    // The reader reports 'missing' when only the 5-hour window is absent, so do
-    // not trust input.dataState here: a usable weekly reading always counts.
-    const dataState: QuotaDataState = weeklyUsable
-      ? (this.usableWindow(fiveHour) ? input.dataState : 'stale')
-      : 'missing';
+    // input.dataState comes from QuotaFreshness.assess, the same rule budget/status
+    // reports. A fresh weekly reading paces on its own; the 5-hour window is only
+    // an extra guard (Claude Code often reports just the binding window).
+    const dataState: QuotaDataState = input.dataState;
+    // A 5-hour reading still inside its window is a lower bound on current usage.
+    const currentFiveHour = fiveHour && this.usableWindow(fiveHour) && Date.parse(fiveHour.resetsAt!) > nowMs ? fiveHour : null;
 
-    if (dataState !== 'fresh' || !weekly || !fiveHour) {
+    if (dataState !== 'fresh' || !weekly || !this.usableWindow(weekly)) {
       const pauseUntil = this.futureIso(input.pauseUntil, nowMs);
       const pauseMatchesWindow = !weekly?.resetsAt || !input.previousSnapshot || input.previousSnapshot.resetsAt === weekly.resetsAt;
       if (pauseUntil && pauseMatchesWindow) return this.blocked(input, nowMs, decidedAt, 'pause', pauseUntil, pauseUntil, currentInterval, weekly?.usedPercent ?? null, dataState);
@@ -152,7 +150,9 @@ export class HeartbeatQuotaPacer {
       const staleReadingNote = dataState === 'stale'
         ? ` Stale weekly reading ${ weekly ? this.percent(this.clamp(weekly.usedPercent, 0, 100)) : 'unavailable' }%; stale 5-hour reading ${ fiveHour ? this.percent(this.clamp(fiveHour.usedPercent, 0, 100)) : 'unavailable' }%.`
         : '';
-      const reason = dataState === 'stale'
+      const reason = dataState === 'fresh'
+        ? `No weekly quota reading for ${ input.providerId ?? 'the heartbeat provider' } (5-hour only); steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`
+        : dataState === 'stale'
         ? `Quota data stale since ${ weekly?.capturedAt ?? 'unknown' };${ staleReadingNote } steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`
         : `No usable quota data for ${ input.providerId ?? 'the heartbeat provider' }; steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`;
       return this.makeDecision(input, nowMs, decidedAt, 'steady', reason, intervalMinutes, 1, weekly?.usedPercent ?? null, null, null, dataState, null, null, weekly?.capturedAt ?? null, input.previousBurnEstimate);
@@ -179,7 +179,7 @@ export class HeartbeatQuotaPacer {
     const targetPct = target * 100;
     const fairSharePct = fairShare * 100;
     const projectedEndPct = projectedEnd * 100;
-    const estimatedSources = [weekly, fiveHour].filter(window => window.source === 'estimated').map(window => `${ window.id } captured ${ window.capturedAt }`);
+    const estimatedSources = [weekly, currentFiveHour].filter((window): window is HeartbeatQuotaWindow => window?.source === 'estimated').map(window => `${ window.id } captured ${ window.capturedAt }`);
     const sourceNote = estimatedSources.length ? `; estimated quota snapshot: ${ estimatedSources.join(', ') }` : '';
 
     const priorPauseUntil = this.futureIso(input.pauseUntil, nowMs);
@@ -195,12 +195,12 @@ export class HeartbeatQuotaPacer {
         currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', pauseUntil, null, weekly.capturedAt, burnEstimate, nextDueAt, burn.nextSnapshot);
     }
 
-    const fiveHourUsed = this.clamp(fiveHour.usedPercent, 0, 100);
-    if (fiveHourUsed >= 90) {
-      const fiveHourReset = Date.parse(fiveHour.resetsAt!);
+    const fiveHourUsed = currentFiveHour ? this.clamp(currentFiveHour.usedPercent, 0, 100) : null;
+    if (currentFiveHour && fiveHourUsed !== null && fiveHourUsed >= 90) {
+      const fiveHourReset = Date.parse(currentFiveHour.resetsAt!);
       const holdUntil = this.iso(fiveHourReset);
       return this.makeDecision(input, nowMs, decidedAt, 'hold',
-        `5-hour quota is ${ this.percent(fiveHourUsed) }% used (90% guard); hold until ${ holdUntil }${ fiveHour.source === 'estimated' ? '; 5-hour quota snapshot is estimated' : '' }.`,
+        `5-hour quota is ${ this.percent(fiveHourUsed) }% used (90% guard); hold until ${ holdUntil }${ currentFiveHour.source === 'estimated' ? '; 5-hour quota snapshot is estimated' : '' }.`,
         currentInterval, 1, usedPct, fairSharePct, projectedEndPct, 'fresh', null, holdUntil, weekly.capturedAt, burnEstimate, holdUntil, burn.nextSnapshot);
     }
 
@@ -217,7 +217,7 @@ export class HeartbeatQuotaPacer {
     const shouldHold = used >= target || projectedEnd >= forecastHoldThreshold || projectedEnd + oneMaximumRunReserve >= 0.95 ||
       (input.budgetPace === 'hard-conserve' && error > 0) || (shouldSlow && currentInterval >= 240);
     if (shouldHold) {
-      const fiveHourReset = Date.parse(fiveHour.resetsAt!);
+      const fiveHourReset = currentFiveHour ? Date.parse(currentFiveHour.resetsAt!) : Number.NaN;
       const nextReview = nowMs + 60 * 60 * 1000;
       const holdUntil = this.iso(Number.isFinite(fiveHourReset) && fiveHourReset > nowMs ? Math.min(fiveHourReset, nextReview) : nextReview);
       return this.makeDecision(input, nowMs, decidedAt, 'hold',
@@ -226,7 +226,8 @@ export class HeartbeatQuotaPacer {
     }
 
     const lastDay = remainingFraction < 1 / 7;
-    const shouldAccelerate = error < -0.03 && projectedEnd < target - 0.02 && input.budgetPace !== 'hard-conserve' && fiveHourUsed < 75 && (!lastDay || projectedEnd <= 0.93);
+    // Never speed up blind: without a current 5-hour reading, hold steady instead of accelerating.
+    const shouldAccelerate = error < -0.03 && projectedEnd < target - 0.02 && input.budgetPace !== 'hard-conserve' && fiveHourUsed !== null && fiveHourUsed < 75 && (!lastDay || projectedEnd <= 0.93);
     if (!shouldAccelerate && !shouldSlow) {
       const reason = `Used ${ this.percent(usedPct) }% vs fair ${ this.percent(fairSharePct) }% (f=${ this.percent(elapsedFraction * 100) / 100 }), projected ${ this.percent(projectedEndPct) }% vs target ${ this.percent(targetPct) }%; within the ±3pt band, steady at ${ currentInterval }m, work ${ currentWorkSize}${ sourceNote}.`;
       return this.makeDecision(input, nowMs, decidedAt, 'steady', reason, currentInterval, currentWorkSize, usedPct, fairSharePct, projectedEndPct, 'fresh', null, null, weekly.capturedAt, burnEstimate, undefined, burn.nextSnapshot);
