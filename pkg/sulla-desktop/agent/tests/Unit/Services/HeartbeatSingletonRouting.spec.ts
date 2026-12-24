@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it } from 'vitest';
+import { HeartbeatThreadIdentity } from '../../../services/HeartbeatThreadIdentity';
 import { AmbiguousAgentInboxTargetError, DurableAgentInboxReceiverResolver } from '../../../services/AgentInboxReceiverResolver';
 
 // Story: Any agent can write <channel:heartbeat> and reach the one Heartbeat, with no "ambiguous" error
@@ -50,5 +51,45 @@ describe('bare <channel:heartbeat> routing (H6)', () => {
       { channel: 'sulla-desktop', threadId: 'heartbeat_1', label: 'chat' },
     ]);
     await expect(resolver.resolve('sulla-desktop')).resolves.toMatchObject({ threadId: 'heartbeat_1' });
+  });
+
+  // Catches: Heartbeat's own default workers (task agentId 'heartbeat') making a bare <channel:heartbeat> ambiguous or landing on a worker
+  it('a bare heartbeat still resolves to the singleton when Heartbeat child tasks with agentId heartbeat are live', async () => {
+    const jobs = { activeJobs: async () => [
+      { jobId: 'j1', createdAt: 1, status: 'running', parentAgentId: 'heartbeat', parentChannel: 'heartbeat', parentThreadId: 'heartbeat',
+        tasks: [
+          { threadId: 'child-a', label: 'Worker A', agentId: 'heartbeat', status: 'running' },
+          { threadId: 'child-b', label: 'Worker B', agentId: 'heartbeat', status: 'parked' },
+        ] },
+    ] } as any;
+    const resolver = new DurableAgentInboxReceiverResolver(jobs, live('heartbeat'));
+    await expect(resolver.resolve('heartbeat')).resolves.toMatchObject({ channel: 'heartbeat', threadId: 'heartbeat' });
+  });
+
+  it('a child task stays reachable by explicit #threadId or #jobId', async () => {
+    const jobs = { activeJobs: async () => [
+      { jobId: 'j1', createdAt: 1, status: 'running', parentAgentId: 'heartbeat', parentChannel: 'heartbeat', parentThreadId: 'heartbeat',
+        tasks: [{ threadId: 'child-a', label: 'Worker A', agentId: 'heartbeat', status: 'running' }] },
+    ] } as any;
+    const resolver = new DurableAgentInboxReceiverResolver(jobs, live('heartbeat'));
+    await expect(resolver.resolve('heartbeat', 'child-a')).resolves.toMatchObject({ threadId: 'child-a', jobId: 'j1' });
+  });
+});
+
+// Story: Only messages addressed to the one Heartbeat are treated as Heartbeat messages (the rule behind all five intercept sites)
+// Asked: 2026-12-23 · Source: Jonathon via PO brief (Heartbeat is a singleton)
+// Catches: targetsSingleton matching the whole channel again, or failing to recognise a bare, stable or legacy heartbeat_<ts> address
+describe('HeartbeatThreadIdentity.targetsSingleton', () => {
+  const identity = new HeartbeatThreadIdentity();
+  it('is true for a bare channel, the stable thread and a legacy heartbeat_<ts> thread', () => {
+    expect(identity.targetsSingleton('heartbeat')).toBe(true);
+    expect(identity.targetsSingleton('heartbeat', null)).toBe(true);
+    expect(identity.targetsSingleton('heartbeat', 'heartbeat')).toBe(true);
+    expect(identity.targetsSingleton('heartbeat', 'heartbeat_1798066145734')).toBe(true);
+  });
+  it('is false for a child thread on the heartbeat channel and for every other channel', () => {
+    expect(identity.targetsSingleton('heartbeat', 'child-1')).toBe(false);
+    expect(identity.targetsSingleton('sulla-desktop', 'heartbeat')).toBe(false);
+    expect(identity.targetsSingleton('coding-manager')).toBe(false);
   });
 });

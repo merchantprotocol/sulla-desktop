@@ -7,7 +7,7 @@ import { HeartbeatInboxPromptSection } from '../../../services/HeartbeatInboxPro
 // Asked: 2026-12-23 · Source: Jonathon via PO brief (Heartbeat is a singleton, "nothing lost")
 // Catches: stored channel messages never being shown to the leased run, so they are acked unseen
 describe('Heartbeat inbox prompt section', () => {
-  const section = new HeartbeatInboxPromptSection(items => items.map(i => i.id).join(','));
+  const section = new HeartbeatInboxPromptSection(items => items.map((i: any) => i.id).join(','));
   const message = { id: 'm1', type: 'channel-message', message: { envelope: { kind: 'peer', from: 'coding-manager', senderChannel: 'coding-manager', body: 'status please' }, queuedAtMs: 0 } } as any;
   const completion = { id: 'completion:j:0', jobId: 'j' } as any;
 

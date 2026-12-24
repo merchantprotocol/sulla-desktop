@@ -13,14 +13,16 @@ import { after, afterEach, beforeEach, describe, it, mock } from 'node:test';
 import { Redis } from 'ioredis';
 
 import {
+  HEARTBEAT_HUNG_RUN_ABORT_GRACE_MS,
   HEARTBEAT_MAX_RUN_DURATION_MS,
   HeartbeatRunLease,
   NodeHeartbeatLeaseProcessLiveness,
   RedisHeartbeatRunLeaseStore,
   type HeartbeatLeaseWork,
-} from '../../services/HeartbeatRunLease.ts';
+} from '../../services/HeartbeatRunLease';
 
 const KEY = 'sulla:heartbeat:run_lease:v1';
+const PENDING_KEY = 'sulla:heartbeat:pending_work:v1';
 const TTL = 60_000;
 const NO_WORK: HeartbeatLeaseWork = { count: 0, reasons: [], workflowRecoveries: [] };
 
@@ -34,15 +36,15 @@ function makeProcess(processId: number, alive = { value: true }) {
   return { lease: new HeartbeatRunLease(store, processId, TTL, 10), alive };
 }
 
-beforeEach(async () => { await redis.del(KEY); });
+beforeEach(async () => { await redis.del(KEY, PENDING_KEY); });
 afterEach(() => mock.restoreAll());
-after(async () => { await redis.del(KEY); redis.disconnect(); });
+after(async () => { await redis.del(KEY, PENDING_KEY); redis.disconnect(); });
 
 // Story: Heartbeat is a singleton: when it is already running, a ping or scheduled wake never starts a second one
 // Asked: 2026-12-23 · Source: Jonathon via PO brief (H1)
 // Catches: a second instance starting, or a wake arriving mid-run being dropped
 describe('H1 · running instance + new wake', () => {
-  it('queues the wake into the running instance and hands it over at completion; nothing is lost', async () => {
+  it('queues the wake into the running instance; completion frees the lease and leaves the work durable, nothing is lost', async () => {
     const a = makeProcess(1001);
     const claim = await a.lease.claim('scheduled', NO_WORK);
     assert.equal(claim.acquired, true);
@@ -53,31 +55,33 @@ describe('H1 · running instance + new wake', () => {
     assert.equal(await b.lease.queueWake('ping 2'), true);
     assert.equal(await a.lease.queueWake('child done', { executionId: 'e1', workflowId: 'w1', workflowName: 'W' }), true);
 
-    const handoff = await a.lease.complete(claim.owner);
-    assert.ok(handoff?.owner, 'follow-up ownership transfers instead of the lease being released');
-    assert.equal(handoff.work.count, 3);
-    assert.deepEqual([...handoff.work.reasons].sort(), ['child done', 'ping 1', 'ping 2']);
-    assert.equal(handoff.work.workflowRecoveries[0].executionId, 'e1');
-    assert.notEqual(handoff.owner.token, claim.owner.token);
+    const completion = await a.lease.complete(claim.owner);
+    assert.ok(completion, 'owner completion succeeds');
+    assert.equal(completion.pending.count, 3);
+    assert.deepEqual([...completion.pending.reasons].sort(), ['child done', 'ping 1', 'ping 2']);
+    assert.equal(completion.pending.workflowRecoveries[0].executionId, 'e1');
+    assert.equal(await redis.exists(KEY), 0, 'the lease is always released; a follow-up must claim afresh through the gate');
+    assert.equal(await redis.exists(PENDING_KEY), 1, 'the coalesced work stays durable until a cycle drains it');
   });
 
-  it('releases the lease when no wake arrived during the run', async () => {
+  it('releases the lease and reports no pending work when no wake arrived during the run', async () => {
     const a = makeProcess(1001);
     const claim = await a.lease.claim('scheduled', NO_WORK);
     await a.lease.begin(claim.owner);
-    const handoff = await a.lease.complete(claim.owner);
-    assert.equal(handoff?.owner, null);
+    const completion = await a.lease.complete(claim.owner);
+    assert.equal(completion?.pending.count, 0);
     assert.equal(await redis.exists(KEY), 0);
+    assert.equal(await redis.exists(PENDING_KEY), 0);
   });
 
-  it('rapid repeated pings stay coalesced into one lease with bounded reasons', async () => {
+  it('rapid repeated pings stay coalesced into one pending record with bounded reasons', async () => {
     const a = makeProcess(1001);
     const claim = await a.lease.claim('scheduled', NO_WORK);
     await a.lease.begin(claim.owner);
     await Promise.all(Array.from({ length: 200 }, (_, i) => a.lease.queueWake(`ping ${ i % 50 }`)));
-    const handoff = await a.lease.complete(claim.owner);
-    assert.equal(handoff?.work.count, 200);
-    assert.ok(handoff.work.reasons.length <= 32);
+    const completion = await a.lease.complete(claim.owner);
+    assert.equal(completion?.pending.count, 200);
+    assert.ok(completion.pending.reasons.length <= 32);
   });
 
   it('a wake with nothing running is not queued (the caller must start a run)', async () => {
@@ -137,7 +141,7 @@ describe('H4 · stale lock takeover and fencing', () => {
     // the dead/hung predecessor can neither renew nor release the successor's lease
     assert.equal(await a.lease.complete(claim.owner), null);
     assert.equal(await redis.exists(KEY), 1);
-    assert.equal((await b.lease.complete(takeover.owner))?.owner, null);
+    assert.equal((await b.lease.complete(takeover.owner))?.pending.count, 0);
   });
 
   it('does not take over from a live owner', async () => {
@@ -249,5 +253,73 @@ describe('H4 · max-run cap', () => {
     await b.lease.claim('ping', NO_WORK);
     assert.equal(await a.lease.release(old.owner), null);
     assert.equal(await redis.exists(KEY), 1);
+  });
+});
+
+// Story: Heartbeat wakes and finished-work reports queued while a run is going, gated, or crashed are never lost (review item 4)
+// Asked: 2026-12-23 · Source: Jonathon via PO brief ("nothing lost") and review of the durable-wake fix
+// Catches: queued work living on the TTL'd lease record and vanishing at expiry, being drained by the wrong owner, or never drained
+describe('durable pending work (review item 4)', () => {
+  it('the pending record has no TTL and survives the lease expiring', async () => {
+    const a = makeProcess(1001);
+    await a.lease.claim('scheduled', NO_WORK);
+    assert.equal(await a.lease.queueWake('queued during run'), true);
+    await redis.del(KEY); // lease expired (hung / crashed owner)
+    assert.equal(await redis.pttl(PENDING_KEY), -1, 'pending work must not expire');
+    assert.deepEqual((await a.lease.pending()).reasons, ['queued during run']);
+  });
+
+  it('is drained by the next claim + BEGIN, exactly once', async () => {
+    const a = makeProcess(1001);
+    await a.lease.claim('scheduled', NO_WORK);
+    await a.lease.queueWake('queued during run');
+    await redis.del(KEY);
+    const b = makeProcess(2002);
+    const next = await b.lease.claim('next', NO_WORK);
+    assert.equal(next.acquired, true);
+    assert.equal((await b.lease.pending()).count, 1, 'claim alone does not drain');
+    const work = await b.lease.begin(next.owner);
+    assert.deepEqual(work?.reasons, ['queued during run']);
+    assert.equal(await redis.exists(PENDING_KEY), 0);
+    assert.equal((await b.lease.complete(next.owner))?.pending.count, 0, 'not delivered a second time');
+  });
+
+  it('defer() persists work with no lease held (gated wakes: disabled, outside window, quota hold)', async () => {
+    const a = makeProcess(1001);
+    await a.lease.defer({ count: 2, reasons: ['gated'], workflowRecoveries: [] });
+    assert.equal(await redis.exists(KEY), 0);
+    assert.equal((await a.lease.pending()).count, 2);
+    const claim = await a.lease.claim('scheduled', NO_WORK);
+    assert.equal((await a.lease.begin(claim.owner))?.count, 2);
+  });
+
+  it('a wrong-token release returns lost and neither frees the lease nor drains the pending work', async () => {
+    const a = makeProcess(1001);
+    const claim = await a.lease.claim('scheduled', NO_WORK);
+    await a.lease.queueWake('keep me');
+    assert.equal(await a.lease.release({ ...claim.owner, token: 'someone-else' }), null);
+    assert.equal(await a.lease.complete({ ...claim.owner, token: 'someone-else' }), null);
+    assert.equal(await redis.exists(KEY), 1);
+    assert.equal((await a.lease.pending()).count, 1);
+  });
+
+  it('a token-correct release (destroy path) frees the lease and returns the work still queued', async () => {
+    const a = makeProcess(1001);
+    const claim = await a.lease.claim('scheduled', NO_WORK);
+    await a.lease.begin(claim.owner);
+    await a.lease.queueWake('arrived late');
+    const released = await a.lease.release(claim.owner);
+    assert.deepEqual(released?.reasons, ['arrived late']);
+    assert.equal(await redis.exists(KEY), 0);
+    assert.equal((await a.lease.pending()).count, 1);
+  });
+});
+
+// Story: A hung Heartbeat is aborted and given a short grace to stop before its lock is released (review item 5)
+// Asked: 2026-12-23 · Source: Jonathon via PO brief (H4) and review of the hung-run fix
+// Catches: the grace period being removed or changed so a new cycle overlaps the old one on thread 'heartbeat'
+describe('hung-run abort grace (review item 5)', () => {
+  it('ships a 30 second grace after the 45 minute cap', () => {
+    assert.equal(HEARTBEAT_HUNG_RUN_ABORT_GRACE_MS, 30_000);
   });
 });

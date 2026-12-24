@@ -32,4 +32,16 @@ describe('roster lists Heartbeat once', () => {
     expect(heartbeatRows).toEqual(['@heartbeat#heartbeat']);
     expect(roster).not.toMatch(/heartbeat_\d+/);
   });
+
+  // Catches: Heartbeat's default workers (channel heartbeat) showing up as extra "heartbeat@heartbeat#..." instances, so agents think several Heartbeats exist
+  it('lists Heartbeat child workers as workers, never as heartbeat instances', async () => {
+    sources.threads = [];
+    sources.jobs = [{
+      jobId: 'job-9', status: 'running', createdAt: 1, parentAgentId: 'heartbeat', parentChannel: 'heartbeat', parentThreadId: 'heartbeat',
+      tasks: [{ threadId: 'child-abc', label: 'Triage inbox', agentId: 'heartbeat', status: 'running' }],
+    }];
+    const roster = await new Registry().buildCompactRoster();
+    expect(roster).toContain('Triage inbox · heartbeat worker #child-abc');
+    expect(roster).not.toContain('@heartbeat#child-abc');
+  });
 });
