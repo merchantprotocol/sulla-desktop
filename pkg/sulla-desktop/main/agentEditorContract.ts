@@ -40,6 +40,7 @@ const CREATE_KEYS = new Set([
   'agentAwareness',
   'provider',
   'runLocation',
+  'runSandboxed',
   'modelSlot',
   'modelChoice',
   'modelFallbacks',
@@ -321,6 +322,7 @@ function readCommonFields(
   ) {
     throw new AgentEditorValidationError('runLocation is invalid.');
   }
+  const runSandboxed = readBoolean(record, 'runSandboxed');
   const modelSlot = readModelSlot(record);
   const modelChoice = readModelChoice(record);
   const enabled = readBoolean(record, 'enabled');
@@ -341,6 +343,7 @@ function readCommonFields(
     ...(prompt === undefined ? {} : { prompt }),
     ...(provider === undefined ? {} : { provider }),
     ...(runLocation === undefined ? {} : { runLocation }),
+    ...(runSandboxed === undefined ? {} : { runSandboxed }),
     ...(modelSlot === undefined ? {} : { modelSlot }),
     ...(modelChoice === undefined ? {} : { modelChoice }),
     ...(enabled === undefined ? {} : { enabled }),
@@ -422,6 +425,7 @@ export function validateAgentEditorCreateInput(
     ...(common.runLocation === undefined
       ? {}
       : { runLocation: common.runLocation }),
+    ...(common.runSandboxed === undefined ? {} : { runSandboxed: common.runSandboxed }),
     enabled:       common.enabled ?? true,
     ...new AgentAwarenessField(AgentEditorValidationError).create(record),
     whenToCall:    common.whenToCall ?? '',

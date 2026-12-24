@@ -13,7 +13,7 @@ import { Pool } from 'pg';
 import './toolDecisionPortRegistration.js';
 import { executeCatalogTool, initializeCatalog, listTools, resolveTool, scopeToolExecutionContext } from './catalog.js';
 import { config, validateConfig } from './config.js';
-import { RedisRevocationStore, RequestStore } from './stores.js';
+import { RedisLifecycleLiveness, RedisRevocationStore, RequestStore } from './stores.js';
 import { ProcessGuard } from './ProcessGuard.js';
 import { RedisHealthProbe } from './RedisHealthProbe.js';
 import { DatabaseHealthRepository } from './Repositories/DatabaseHealthRepository.js';
@@ -61,6 +61,7 @@ pool.on('error', error => console.warn('[sulla-tools] idle database connection l
 const databaseHealth = new DatabaseHealthRepository(pool);
 const redisHealth = new RedisHealthProbe(redis);
 const revocations = new RedisRevocationStore(redis);
+const lifecycles = new RedisLifecycleLiveness(redis);
 const requests = new RequestStore(redis, pool);
 const desktop: DesktopExecutor = config.relayUrl && config.relayToken
   ? new RelayDesktopExecutor({
@@ -90,6 +91,7 @@ const integrationProxyRouteHandler = new IntegrationProxyRouteHandler({
   requestTimeoutMs:      () => config.requestTimeoutMs,
   allowRemoteIssuers:    () => Boolean(config.relayUrl) && !config.relayLocalMode,
   revocations,
+  lifecycles,
   desktop,
   verifyToken:           (token, key, options) => capabilityTokenRecovery.verify(token, key, options),
   assertContainerCaller: assertAgentContainerCaller,
@@ -161,7 +163,7 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
   const bearer = request.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
   let ctx: ToolExecutionContext;
   try {
-    const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, { category: 'clerk', tool: tool.name, revocations });
+    const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, { category: 'clerk', tool: tool.name, revocations, lifecycles });
     ctx = { ...claims, request_id: requestId };
   } catch (error) {
     const auth = error instanceof CapabilityTokenError ? error : new CapabilityTokenError('invalid', 'Capability verification failed');
@@ -209,7 +211,7 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
   const bearer = request.headers.authorization?.replace(/^Bearer\s+/i, '');
   let ctx: ToolExecutionContext;
   try {
-    const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, { category, tool: tool.name, revocations });
+    const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, { category, tool: tool.name, revocations, lifecycles });
     ctx = { ...claims, request_id: requestId };
     if (tool.executionTarget === 'agent-local') await assertAgentContainerCaller(request, ctx);
   } catch (error) {

@@ -202,6 +202,7 @@ import { PartitionAgentTranscriptMessagesMigration } from './0211_partition_agen
 import { HeartbeatQuotaPacingMigration } from './0210_heartbeat_quota_pacing';
 import { RetireHeartbeatPromptSettingMigration } from './0211_retire_heartbeat_prompt_setting';
 import { ClearUnownedHeartbeatModelPinMigration } from './0212_clear_unowned_heartbeat_model_pin';
+import { up as up_0213, down as down_0213 } from './0213_add_agent_run_sandboxed';
 import { ProviderUsageRecordsMigration } from './0220_provider_usage_records';
 import { CreateAgentTurnFactsMigration } from './0221_create_agent_turn_facts';
 import { CreateRunawayAlarmIncidentsMigration } from './0222_create_runaway_alarm_incidents';
@@ -403,6 +404,7 @@ export const migrationsRegistry = [
   { name: '0210_heartbeat_quota_pacing', up: HeartbeatQuotaPacingMigration.up, down: HeartbeatQuotaPacingMigration.down },
   { name: '0211_retire_heartbeat_prompt_setting', up: RetireHeartbeatPromptSettingMigration.up, down: RetireHeartbeatPromptSettingMigration.down },
   { name: '0212_clear_unowned_heartbeat_model_pin', up: ClearUnownedHeartbeatModelPinMigration.up, down: ClearUnownedHeartbeatModelPinMigration.down },
+  { name: '0213_add_agent_run_sandboxed', up: up_0213, down: down_0213 },
   { name: '0220_provider_usage_records', up: ProviderUsageRecordsMigration.up, down: ProviderUsageRecordsMigration.down },
   { name: '0221_create_agent_turn_facts', up: CreateAgentTurnFactsMigration.up, down: CreateAgentTurnFactsMigration.down },
   { name: '0222_create_runaway_alarm_incidents', up: CreateRunawayAlarmIncidentsMigration.up, down: CreateRunawayAlarmIncidentsMigration.down },
