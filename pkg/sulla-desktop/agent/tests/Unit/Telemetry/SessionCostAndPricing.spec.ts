@@ -607,8 +607,8 @@ describe('PricingCatalog, ClaudeCodeService & models/usage (T8 & T12)', () => {
     const builder = new UsageSummaryBuilder(new ProviderUsageRepository(connection), ledger, new UsageSourceNormalizerRegistry([meterable]), meterable,
       new UsageAggregator(new PricingCatalog(codec), codec, () => new Date(), new UsageTokenSplit(codec)), codec, USAGE_PROVIDER_REGISTRY, () => new Date());
     usageSummary.build = (hours, profileId, provider) => builder.build(hours, profileId, provider);
-  meterableStore.push(
-    {
+    meterableStore.push(
+      {
         created_at: '2026-12-16T17:25:00.000Z',
         quantity:   25_000,
         source:     'model:custom',
