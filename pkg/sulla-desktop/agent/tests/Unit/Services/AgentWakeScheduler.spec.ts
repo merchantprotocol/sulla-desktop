@@ -229,6 +229,32 @@ describe('AgentWakeScheduler', () => {
     vi.useRealTimers();
   });
 
+  // Story: A wait that cannot be delivered is retried a bounded number of times, then left for the next resume
+  // Asked: 2026-12-23 · Source: S3 of the "Stop the silent wake loop" epic acceptance list
+  // Catches: an undeliverable wake re-armed forever (30 s to 2 min loop) instead of stopping after 8 deferrals
+  it('stops re-arming a wait after 8 deferred deliveries and leaves it due without a timer', async() => {
+    vi.useFakeTimers();
+    let now = 2;
+    const clock = () => now;
+    const repository = new MemoryWaitRepository(wait('job-1'), clock);
+    const wake = vi.fn(async() => false);
+    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(0);
+    for (let attempt = 2; attempt <= 8; attempt++) {
+      const delay = AgentWakeScheduler.RETRY_DELAY_MS * (attempt - 1);
+      now += delay;
+      await vi.advanceTimersByTimeAsync(delay);
+    }
+    expect(wake).toHaveBeenCalledTimes(8);
+    now += 24 * 60 * 60 * 1_000;
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1_000);
+    expect(wake).toHaveBeenCalledTimes(8); // no further wake without a new resume
+    expect(repository.row('job-1', 0)?.state).toBe('scheduled'); // still due, not lost
+    scheduler.stop();
+    vi.useRealTimers();
+  });
+
   it('retries cleanly when claim() throws a transient error before taking ownership', async() => {
     // risk: a transient DB error inside claim() drops the wake timer and strands the parked wait
     vi.useFakeTimers();
