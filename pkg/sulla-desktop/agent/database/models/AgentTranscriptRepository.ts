@@ -83,6 +83,11 @@ export interface AgentTranscriptRepositoryPort {
   listByJobTask(jobId: string, taskIndex: number): Promise<Record<string, unknown>[]>;
 }
 
+export interface AgentTranscriptRepositoryReadBarrier {
+  flushThread(threadId: string): Promise<boolean>;
+  flushAll(): Promise<boolean>;
+}
+
 /** Rows the direct writer saves for one thread, in order. */
 export interface AgentTranscriptDirectBatch {
   threadId: string;
@@ -155,10 +160,14 @@ class AgentTranscriptRawEventSanitizer {
 }
 
 export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort {
+  private static readonly maxRowsPerInsert = 200;
   private readonly rawEventSanitizer = new AgentTranscriptRawEventSanitizer();
   private readonly heartbeatLineage: HeartbeatLineage;
 
-  constructor(private readonly database: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient) {
+  constructor(
+    private readonly database: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient,
+    private readonly readBarrier: AgentTranscriptRepositoryReadBarrier | null = null,
+  ) {
     this.heartbeatLineage = new HeartbeatLineage(database);
   }
 
@@ -240,6 +249,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   }
 
   async getLatestAgentId(threadId: string): Promise<string | null> {
+    await this.flushThreadBeforeRead(threadId);
     const rows = await this.database.query<{ agent_id: string }>(`
       SELECT agent_id FROM agent_transcript_messages
       WHERE thread_id = $1 AND agent_id IS NOT NULL
@@ -273,11 +283,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           WHERE thread_id = $1 AND job_id IS NULL
         `, [input.threadId, input.jobTask.job_id, input.jobTask.task_index, input.jobTask.agent_id]);
       }
-      for (const message of input.messages) {
-        const rows = await this.insertMessage(client, message, lineageTags);
-        inserted += rows.length;
-        insertedBytes += rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
-      }
+      const rows = await this.insertMessages(client, input.messages, lineageTags);
+      inserted = rows.length;
+      insertedBytes = rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
 
       await client.query(`
         INSERT INTO agent_transcript_cursors (
@@ -331,11 +339,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           WHERE thread_id = $1 AND job_id IS NULL
         `, [input.threadId, input.linkJobTask.job_id, input.linkJobTask.task_index, input.linkJobTask.agent_id]);
       }
-      for (const message of input.messages) {
-        const rows = await this.insertMessage(client, message, lineageTags);
-        inserted += rows.length;
-        insertedBytes += rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
-      }
+      const rows = await this.insertMessages(client, input.messages, lineageTags);
+      inserted = rows.length;
+      insertedBytes = rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       if (input.walletCallIds.length > 0 || input.skippedWallet > 0) {
         await client.query(`
           INSERT INTO agent_transcript_cursors (thread_id, log_file, file_identity, byte_offset, skipped_wallet, wallet_call_ids, updated_at)
@@ -362,34 +368,74 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     return rows[0]?.wallet_call_ids ?? [];
   }
 
-  private async insertMessage(client: PoolClient, message: AgentTranscriptMessageInput, lineageTags: string[]): Promise<Array<{ id: string; storage_bytes: string }>> {
-    const rawEvent = this.rawEventSanitizer.sanitize(message.raw_event);
-    const rawEventErrors = [...new Set([message.raw_event_error, rawEvent.error].filter((value): value is string => Boolean(value)))];
-    const tags = [...new Set(message.tags ?? lineageTags)];
+  private async insertMessages(client: PoolClient, messages: AgentTranscriptMessageInput[], lineageTags: string[]): Promise<Array<{ id: string; storage_bytes: string }>> {
+    if (messages.length === 0) return [];
+    const insertedRows: Array<{ id: string; storage_bytes: string }> = [];
+    for (let start = 0; start < messages.length; start += AgentTranscriptRepository.maxRowsPerInsert) {
+      insertedRows.push(...await this.insertMessageChunk(
+        client,
+        messages.slice(start, start + AgentTranscriptRepository.maxRowsPerInsert),
+        lineageTags,
+      ));
+    }
+    return insertedRows;
+  }
+
+  private async insertMessageChunk(client: PoolClient, messages: AgentTranscriptMessageInput[], lineageTags: string[]): Promise<Array<{ id: string; storage_bytes: string }>> {
+    const input = messages.map((message) => {
+      const rawEvent = this.rawEventSanitizer.sanitize(message.raw_event);
+      const rawEventErrors = [...new Set([message.raw_event_error, rawEvent.error].filter((value): value is string => Boolean(value)))];
+      return {
+        thread_id: message.thread_id,
+        file_identity: message.file_identity,
+        source_offset: message.source_offset,
+        line_sha256: message.line_sha256,
+        event_at: message.event_at,
+        event_type: message.event_type,
+        role: message.role,
+        job_id: message.job_id,
+        task_index: message.task_index,
+        agent_id: message.agent_id,
+        model: message.model,
+        provider: message.provider,
+        raw_event: JSON.parse(rawEvent.json) as unknown,
+        raw_line: message.raw_line,
+        raw_event_error: rawEventErrors.length > 0 ? rawEventErrors.join(',') : null,
+        tags: [...new Set(message.tags ?? lineageTags)],
+      };
+    });
     const rows = await client.query<{ id: string; storage_bytes: string }>(`
+      WITH input AS (
+        SELECT row_data.*, item.ordinality
+        FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS item(value, ordinality)
+        CROSS JOIN LATERAL jsonb_to_record(item.value) AS row_data(
+          thread_id text, file_identity text, source_offset bigint, line_sha256 text,
+          event_at timestamptz, event_type text, role text, job_id text, task_index integer,
+          agent_id text, model text, provider text, raw_event jsonb, raw_line text,
+          raw_event_error text, tags text[]
+        )
+      )
       INSERT INTO agent_transcript_messages (
         thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
         job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, tags, storage_bytes
-      ) VALUES (
-        $1,$2,$3,$4,$5::timestamptz,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16::text[],
+      )
+      SELECT
+        thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
+        job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, tags,
         GREATEST(1,
-          COALESCE(pg_column_size($13::jsonb),0)
-          + COALESCE(pg_column_size($14::text),0)
-          + COALESCE(pg_column_size($16::text[]),0)
-          + COALESCE(pg_column_size($1::text),0)
-          + COALESCE(pg_column_size($2::text),0)
-          + COALESCE(pg_column_size($4::text),0)
+          COALESCE(pg_column_size(raw_event),0)
+          + COALESCE(pg_column_size(raw_line),0)
+          + COALESCE(pg_column_size(tags),0)
+          + COALESCE(pg_column_size(thread_id),0)
+          + COALESCE(pg_column_size(file_identity),0)
+          + COALESCE(pg_column_size(line_sha256),0)
           + 2048
         )
-      )
+      FROM input
+      ORDER BY ordinality
       ON CONFLICT (thread_id, line_sha256) DO NOTHING
       RETURNING id, storage_bytes::text AS storage_bytes
-    `, [
-      message.thread_id, message.file_identity, message.source_offset, message.line_sha256, message.event_at,
-      message.event_type, message.role, message.job_id, message.task_index,
-      message.agent_id, message.model, message.provider, rawEvent.json, message.raw_line,
-      rawEventErrors.length > 0 ? rawEventErrors.join(',') : null, tags,
-    ]);
+    `, [JSON.stringify(input)]);
     return rows.rows;
   }
 
@@ -521,6 +567,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   }
 
   async listByThreadId(threadId: string): Promise<Record<string, unknown>[]> {
+    await this.flushThreadBeforeRead(threadId);
     return this.database.query(`
       SELECT id, thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
              job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at
@@ -529,12 +576,30 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   }
 
   async listByJobTask(jobId: string, taskIndex: number): Promise<Record<string, unknown>[]> {
+    await this.flushAllBeforeRead();
     return this.database.query(`
       SELECT id, thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
              job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at
       FROM agent_transcript_messages
       WHERE job_id = $1 AND task_index = $2 ORDER BY id
     `, [jobId, taskIndex]);
+  }
+
+  /** Transcript barriers are best-effort; committed rows remain readable if a flush stalls. */
+  private async flushThreadBeforeRead(threadId: string): Promise<void> {
+    try {
+      await this.readBarrier?.flushThread(threadId);
+    } catch {
+      // The durable spool remains responsible for replaying anything not committed yet.
+    }
+  }
+
+  private async flushAllBeforeRead(): Promise<void> {
+    try {
+      await this.readBarrier?.flushAll();
+    } catch {
+      // A slow lane must not make a committed transcript read fail.
+    }
   }
 
 }

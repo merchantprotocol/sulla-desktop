@@ -22,6 +22,14 @@ export interface PeerInboxMessageHandlerDependencies {
   resolver(): AgentInboxReceiverResolver;
   emit(channel: string, type: string, data: unknown): void;
   receiptStatus(receipt: PeerInboxReceipt): PeerDeliveryStatus;
+  /** Routes messages for the singleton Heartbeat thread into its own inbox. */
+  heartbeat?: PeerHeartbeatInboxPort;
+}
+
+export interface PeerHeartbeatInboxPort {
+  targetsSingleton(target: AgentInboxTarget): boolean;
+  /** Stores the entry for the Heartbeat singleton; wakes it only when `wake`. Returns false for a duplicate. */
+  enqueue(entry: AgentInboxEntry, wake: boolean): Promise<boolean>;
 }
 
 /**
@@ -72,7 +80,10 @@ export class PeerInboxMessageHandler {
 
     let receipt: PeerInboxReceipt;
     try {
-      receipt = exchange.wake
+      const heartbeat = this.dependencies.heartbeat;
+      receipt = heartbeat?.targetsSingleton(target)
+        ? (await heartbeat.enqueue({ envelope, target }, exchange.wake) ? 'queued' : 'duplicate')
+        : exchange.wake
         ? await this.dependencies.inbox().receive({ envelope, target })
         : (await this.dependencies.inbox().queue({ envelope, target }) ? 'queued' : 'duplicate');
     } catch (error) {

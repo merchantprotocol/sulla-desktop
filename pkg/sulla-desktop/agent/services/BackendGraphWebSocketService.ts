@@ -27,6 +27,8 @@ import { QuotaWaitNotifier } from './QuotaWaitNotifier';
 import { QuotaWaitParkingPolicy, type QuotaWaitContext } from './QuotaWaitParkingPolicy';
 import { QuotaWaitResumeCoordinator } from './QuotaWaitResumeCoordinator';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
+import { getHeartbeatService } from './HeartbeatService';
+import { HeartbeatThreadIdentity, type HeartbeatWakeRequester } from './HeartbeatThreadIdentity';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
 import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryService';
@@ -175,7 +177,9 @@ let backendGraphWebSocketServiceInstance: BackendGraphWebSocketService | null = 
 export function getBackendGraphWebSocketService(): BackendGraphWebSocketService {
   if (!backendGraphWebSocketServiceInstance) {
     if (agentExecutionReadiness.draining) throw executionAbort();
-    backendGraphWebSocketServiceInstance = new BackendGraphWebSocketService();
+    backendGraphWebSocketServiceInstance = new BackendGraphWebSocketService(undefined, {
+      heartbeatWakeRequester: getHeartbeatService(),
+    });
   }
   return backendGraphWebSocketServiceInstance;
 }
@@ -340,6 +344,8 @@ export class BackendGraphWebSocketService {
   private readonly completionWakeFlights = new Map<string, CompletionWakeFlight>();
   /** Keeps post-start receipt settlement visible to drain after coalescing is released. */
   private readonly completionWakeSettlements = new Set<Promise<void>>();
+  private readonly heartbeatThreadIdentity = new HeartbeatThreadIdentity();
+  private readonly heartbeatWakeRequester?: HeartbeatWakeRequester;
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
   private decisionAnswerRetrying = false;
   private decisionAnswerGeneration = 0;
@@ -1339,8 +1345,10 @@ export class BackendGraphWebSocketService {
       inboxRunGuard?: ReceiverRunGuard;
       chatRunLoopGuard?: ChatRunLoopGuard;
       parentInputWaitRecorderProvider?: ParentInputWaitRecorderProvider;
+      heartbeatWakeRequester?: HeartbeatWakeRequester;
     } = {},
   ) {
+    this.heartbeatWakeRequester = dependencies.heartbeatWakeRequester;
     const recorderProvider = dependencies.parentInputWaitRecorderProvider ?? sharedParentInputWaitRecorderProvider;
     this.parentInputWaitRecorder = recorderProvider.get();
     this.consumedInputRegistry = recorderProvider.getConsumedInputRegistry();
@@ -1711,6 +1719,10 @@ export class BackendGraphWebSocketService {
   }
 
   private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry, runGuardReserved: boolean): Promise<AgentInboxEntryDeliveryOutcome> {
+    if (this.heartbeatThreadIdentity.targetsSingleton(target.channel, target.threadId)) {
+      this.requestHeartbeatWake('channel-message');
+      return 'deferred';
+    }
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = threadId ? GraphRegistry.get(threadId)?.state : undefined;
     const activeThreadRun = !!threadId && (this.hasActiveRun(target.channel, threadId)
@@ -1806,6 +1818,10 @@ export class BackendGraphWebSocketService {
     entry: AgentInboxEntry,
     context?: AgentInboxWakeContext,
   ): Promise<AgentInboxEntryDeliveryOutcome> {
+    if (this.heartbeatThreadIdentity.targetsSingleton(target.channel, target.threadId)) {
+      this.requestHeartbeatWake('channel-message');
+      return 'deferred';
+    }
     const human = entry.envelope.kind === 'human';
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = target.threadId ? GraphRegistry.get(target.threadId)?.state : undefined;
@@ -1966,6 +1982,19 @@ export class BackendGraphWebSocketService {
 
   /** Drain one stable batch through the normal dispatcher; never bypass wake admission. */
   private async dispatchCompletionWakeBatch(channelId: string, threadId: string, flight: CompletionWakeFlight): Promise<void> {
+    if (this.isHeartbeatCompletionTarget(channelId, threadId)) {
+      if (!await agentCompletionProvider.heartbeatInbox.hasPending()) return;
+      if (!this.heartbeatWakeRequester) {
+        console.warn('[BackendGraphWS] Heartbeat completion is queued but no Heartbeat wake requester is wired; entries remain pending.');
+        return;
+      }
+      try {
+        this.heartbeatWakeRequester.requestWake('child-completion');
+      } catch (error) {
+        console.warn('[BackendGraphWS] Heartbeat completion wake request failed; entries remain pending:', error);
+      }
+      return;
+    }
     await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
     if (this.hasActiveRun(channelId, threadId)) {
       const claimed = takeAgentCompletions(channelId, threadId);
@@ -2061,6 +2090,11 @@ export class BackendGraphWebSocketService {
       await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
       console.error('[BackendGraphWS] Failed to dispatch completion batch:', error);
     }
+  }
+
+  private isHeartbeatCompletionTarget(channelId: string, threadId: string): boolean {
+    return this.heartbeatThreadIdentity.isHeartbeatChannel(channelId)
+      && this.heartbeatThreadIdentity.canonicalizeChannelThreadId(channelId, threadId) === HeartbeatThreadIdentity.THREAD_ID;
   }
 
   /** Release batch coalescing at graph start so later completions can steer the live owner. */
@@ -3346,6 +3380,17 @@ export class BackendGraphWebSocketService {
       resolver: () => this.inboxReceiverResolver,
       emit: (channel, type, data) => this.emitMessage(channel, type, data),
       receiptStatus: receipt => mapInboxReceiptToA2aStatus(receipt),
+      heartbeat: {
+        targetsSingleton: target => this.heartbeatThreadIdentity.targetsSingleton(target.channel, target.threadId),
+        enqueue: async (entry, wake) => {
+          const inserted = await agentCompletionProvider.heartbeatInbox.enqueueChannelMessage({
+            envelope: entry.envelope,
+            target: { ...entry.target, channel: HEARTBEAT_CHANNEL_ID, threadId: HeartbeatThreadIdentity.THREAD_ID, agentId: HeartbeatThreadIdentity.AGENT_ID },
+          });
+          if (wake) this.requestHeartbeatWake('channel-message');
+          return inserted;
+        },
+      },
     });
   }
 
@@ -3501,6 +3546,40 @@ export class BackendGraphWebSocketService {
     };
     // Stamped before the steer/fresh-dispatch split: both paths order the default-chat write by it.
     const humanTurnAcceptedSeq = this.humanTurnSequence?.next() ?? Date.now();
+
+    // Heartbeat-channel messages belong to the leased singleton cycle, never a
+    // direct graph dispatch or a steer into a stable `heartbeat` graph state.
+    // Only the singleton thread (or a bare/legacy heartbeat address) is intercepted;
+    // a Heartbeat child task thread on this channel takes the normal path below.
+    if (this.heartbeatThreadIdentity.targetsSingleton(channelId, humanThreadId)
+        && (msg.type === 'user_message' || msg.type === 'inject_message')) {
+      const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
+      const content = (data?.content ?? '').trim();
+      const metadata = data?.metadata as Record<string, unknown> | undefined;
+      const attachments = Array.isArray(metadata?.attachments) ? metadata.attachments : [];
+      const fileReferences = Array.isArray(metadata?.fileReferences) ? metadata.fileReferences : [];
+      const body = this.heartbeatChannelMessageBody(content, attachments, fileReferences);
+      if (!body) {
+        releaseInFlightSend(true);
+        return;
+      }
+      const messageThreadId = this.heartbeatThreadIdentity.canonicalizeChannelThreadId(HEARTBEAT_CHANNEL_ID,
+        typeof data?.threadId === 'string' ? data.threadId : HeartbeatThreadIdentity.THREAD_ID);
+      try {
+        await this.enqueueHeartbeatChannelMessage(body, {
+          messageId: send?.sendId,
+          from: 'human',
+          kind: 'human',
+          threadId: messageThreadId,
+        });
+      } catch (error) {
+        releaseInFlightSend(true);
+        throw error;
+      }
+      if (send) this.acceptHumanSend(channelId, humanThreadId || messageThreadId, { ...send, route: 'idle', path: 'queued' }, false);
+      else releaseInFlightSend(false);
+      return;
+    }
 
     // ── Inject message into running graph state (no execution trigger) ──
     const incomingMetadata = humanData?.metadata as Record<string, unknown> | undefined;
@@ -3743,6 +3822,52 @@ export class BackendGraphWebSocketService {
     }
   }
 
+  private heartbeatChannelMessageBody(content: string, attachments: unknown[], fileReferences: unknown[]): string {
+    const fileContext = fileReferences.length
+      ? `Attached files queued with this message:\n${ fileReferences.map(file => {
+        const value = file && typeof file === 'object' ? file as Record<string, unknown> : {};
+        return `- ${ String(value.name ?? value.path ?? 'file') } · file ${ String(value.fileId ?? 'unknown') } · version ${ String(value.versionId ?? 'unknown') } · path ${ String(value.path ?? 'unknown') }`;
+      }).join('\n') }`
+      : '';
+    const attachmentContext = attachments.length
+      ? `[${ attachments.length } attachment${ attachments.length === 1 ? '' : 's' } queued with this message.]`
+      : '';
+    return [content, fileContext, attachmentContext].filter(Boolean).join('\n\n').trim();
+  }
+
+  private async enqueueHeartbeatChannelMessage(message: string, options: {
+    messageId?: string;
+    from?: string;
+    kind?: AgentInboxEntry['envelope']['kind'];
+    threadId?: string;
+  } = {}): Promise<boolean> {
+    const threadId = this.heartbeatThreadIdentity.canonicalizeChannelThreadId(HEARTBEAT_CHANNEL_ID,
+      options.threadId || HeartbeatThreadIdentity.THREAD_ID);
+    const inserted = await agentCompletionProvider.heartbeatInbox.enqueueChannelMessage({
+      target: { channel: HEARTBEAT_CHANNEL_ID, threadId, agentId: HeartbeatThreadIdentity.AGENT_ID },
+      envelope: {
+        from: options.from || 'heartbeat-channel',
+        kind: options.kind || 'peer',
+        body: message,
+        ids: { messageId: options.messageId || nextMessageId(), threadId },
+      },
+    });
+    this.requestHeartbeatWake('channel-message');
+    return inserted;
+  }
+
+  private requestHeartbeatWake(reason: string): void {
+    if (!this.heartbeatWakeRequester) {
+      console.warn(`[BackendGraphWS] Heartbeat ${ reason } is queued but no Heartbeat wake requester is wired; entries remain pending.`);
+      return;
+    }
+    try {
+      this.heartbeatWakeRequester.requestWake(reason);
+    } catch (error) {
+      console.warn(`[BackendGraphWS] Heartbeat ${ reason } wake request failed; entries remain pending:`, error);
+    }
+  }
+
   /** Never run another conversation's turn inside the caller's container/transport scope. */
   dispatchToAgent(...args: DispatchToAgentArgs): Promise<AgentInboxDeliveryReceipt> {
     return AmbientAgentScope.active()
@@ -3751,6 +3876,13 @@ export class BackendGraphWebSocketService {
   }
 
   private dispatchToAgentInScope(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void): Promise<AgentInboxDeliveryReceipt> {
+    if (this.heartbeatThreadIdentity.targetsSingleton(channelId, threadIdFromMsg)) {
+      return this.enqueueHeartbeatChannelMessage(message, {
+        from: typeof metadata?.source === 'string' ? metadata.source : 'heartbeat-channel',
+        kind: 'peer',
+        threadId: threadIdFromMsg,
+      }).then(() => 'accepted');
+    }
     const threadId = threadIdFromMsg || nextThreadId();
     const key = this.abortKey(channelId, threadId);
     const controller = relayController ?? new AbortController();
