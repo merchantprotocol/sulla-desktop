@@ -10,10 +10,14 @@ import type { GuestIdentityProvider, WorkspaceGuestCommands } from '../../pkg/su
 
 const OUTPUT_LIMIT = 16 * 1024 * 1024;
 
-/** A command that exited non-zero (or timed out). Carries stderr so callers can explain it. */
+/**
+ * A command that exited non-zero (or timed out). `exitCode` has the same name
+ * the app's GuestCommandRunner failure uses, so GuestWorkspaceLock.translate
+ * still maps `flock -E 75` to WorkspaceLockTimeoutError.
+ */
 export class LocalCommandError extends Error {
-  constructor(readonly args: string[], readonly code: number | string | null, readonly stderr: string) {
-    super(`Command failed (${ code ?? 'signal' }): ${ args.slice(0, 3).join(' ') }${ stderr ? `: ${ stderr.trim().slice(-400) }` : '' }`);
+  constructor(readonly args: string[], readonly exitCode: number | null, readonly stderr: string) {
+    super(`Command failed (${ exitCode ?? 'killed/timeout' }): ${ args.slice(0, 3).join(' ') }${ stderr ? `: ${ stderr.trim().slice(-400) }` : '' }`);
   }
 }
 
@@ -29,11 +33,18 @@ export class LocalGuestCommands implements WorkspaceGuestCommands, GuestIdentity
   run(args: string[], input?: string | Buffer, timeoutMs?: number): Promise<string> {
     return new Promise((resolve, reject) => {
       const child = execFile(args[0], args.slice(1), {
-        timeout: timeoutMs ?? this.defaultTimeoutMs, maxBuffer: OUTPUT_LIMIT, encoding: 'utf8', env: { ...process.env, TERM: 'dumb' },
+        timeout: timeoutMs ?? this.defaultTimeoutMs, killSignal: 'SIGKILL', maxBuffer: OUTPUT_LIMIT, encoding: 'utf8', env: { ...process.env, TERM: 'dumb' },
       }, (error, stdout, stderr) => {
-        if (error) reject(new LocalCommandError(args, (error as NodeJS.ErrnoException & { code?: number | string }).code ?? null, String(stderr)));
-        else resolve(String(stdout));
+        if (!error) {
+          // Trimmed exactly like the app's GuestCommandRunner, so the S1 classes parse the same output.
+          resolve(String(stdout).trim());
+          return;
+        }
+        const code = (error as { code?: unknown }).code;
+        if (typeof code === 'string') reject(error);
+        else reject(new LocalCommandError(args, typeof code === 'number' ? code : null, String(stderr)));
       });
+      child.stdin?.on('error', () => { /* child exited before reading input */ });
       if (input !== undefined) child.stdin?.end(input);
       else child.stdin?.end();
     });

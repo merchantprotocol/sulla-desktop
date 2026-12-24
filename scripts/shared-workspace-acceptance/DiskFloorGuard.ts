@@ -21,11 +21,15 @@ export class DiskFloorGuard {
   constructor(private readonly guest: WorkspaceGuestCommands, private readonly minFreeBytes: number, private readonly dataPath = '/mnt/data') {}
 
   async readings(): Promise<DiskReading[]> {
-    const paths = [this.dataPath, await this.resolveDockerRoot()];
-    const unique = [...new Set(paths)];
-    const output = await this.guest.run(['df', '-Pk', ...unique]);
-    const rows = output.trim().split('\n').slice(1);
-    return rows.map((row, index) => ({ path: unique[index], freeBytes: Number(row.trim().split(/\s+/)[3]) * 1024 }));
+    const unique = [...new Set([this.dataPath, await this.resolveDockerRoot()])];
+    const readings: DiskReading[] = [];
+    for (const target of unique) {
+      // An unreadable path reads as 0 free, so the guard refuses rather than guessing.
+      const output = await this.guest.run(['df', '-Pk', target]).catch(() => '');
+      const row = output.trim().split('\n')[1]?.trim().split(/\s+/) ?? [];
+      readings.push({ path: target, freeBytes: (Number(row[3]) || 0) * 1024 });
+    }
+    return readings;
   }
 
   async assertRoom(when: string): Promise<DiskReading[]> {
