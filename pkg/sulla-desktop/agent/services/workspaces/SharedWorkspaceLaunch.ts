@@ -42,6 +42,8 @@ export interface SharedWorkspaceJoin {
   worktree:  AttachedWorktree;
   /** The session home did not exist: provider homes start empty, so stored provider session ids must be reset. */
   homeIsNew: boolean;
+  /** Env the shared package store sets at container create; sessions must not override it. */
+  storeEnv:  Record<string, string>;
   /** The decision that asked for this join (for the perf line). */
   decision:  Extract<WorkspaceNeedDecision, { mode: 'shared' }>;
   /** Phase timings for the `[WorkspaceJoin]` perf line (W2). */
@@ -203,7 +205,7 @@ export class SharedWorkspaceLaunch {
       if (!request.recoverExistingWorkspace) await services.worktrees.detach(session.holderId).catch(() => undefined);
       return { kind: 'sandboxed', reason: `session dirs for ${ session.sessionId } could not be created: ${ (error as Error).message }` };
     }
-    return { kind: 'joined', join: { session, workspace, worktree, homeIsNew, decision, timings } };
+    return { kind: 'joined', join: { session, workspace, worktree, homeIsNew, storeEnv: services.store.environment(), decision, timings } };
   }
 
   /** The workspace half of a session close (keep or detach); never touches the workspace container. */

@@ -165,8 +165,10 @@ export class SharedWorkspaceSessionEnvironment {
 
   build(session: SharedWorkspaceSession, input: SharedWorkspaceSessionEnvironmentInput): Record<string, string> {
     const env: Record<string, string> = {};
+    // npm reads `npm_config_*` case-insensitively, so `NPM_CONFIG_CACHE` would shadow the store's `npm_config_cache`.
+    const storeKeys = new Set(Object.keys(this.sharedStoreEnv).map(key => key.toLowerCase()));
     for (const [key, value] of Object.entries(this.runtimeBase)) {
-      if (key in this.sharedStoreEnv) continue;
+      if (storeKeys.has(key.toLowerCase())) continue;
       env[key] = this.relocate(session, value);
     }
     Object.assign(env, {

@@ -13,6 +13,18 @@ import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 import { launcherCapabilityLiveSet, type LiveCapabilityHold } from './LauncherCapabilityLiveSet';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
+import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
+import { agentExecutionReadiness } from './AgentExecutionReadiness';
+import { AgentRuntimeWorkloads } from './AgentRuntimeWorkloads';
+import { BranchWriterBusyError } from './workspaces/SharedWorkspaceErrors';
+import { SharedWorkspaceContainerSpec } from './workspaces/SharedWorkspaceContainerSpec';
+import type { SharedWorkspaceLayout } from './workspaces/SharedWorkspaceLayout';
+import type { SharedWorkspaceJoin, SharedWorkspaceJoinOutcome, SharedWorkspaceJoinRequest } from './workspaces/SharedWorkspaceLaunch';
+import {
+  AGENT_SECRETS_ROOT, SHARED_WORKSPACE_PROVIDER_FILES_MOUNT, SharedWorkspaceSessionEnvironment,
+} from './workspaces/SharedWorkspaceSession';
+import type { SharedWorkspaceSessionReleaseReport, WorkspaceDetachContext } from './workspaces/WorkspaceDetachPolicy';
+import type { WorkspaceNeedDecision } from './workspaces/WorkspaceNeedPolicy';
 import { AgentDefinitionToolPolicy } from './AgentDefinitionToolPolicy';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
 import {
@@ -330,6 +342,10 @@ export interface AgentContainerLifecycle {
   close(reason?: string, caller?: string): Promise<AgentContainerCleanupReceipt>;
   /** True once the lifecycle is closing or closed (aborted, container gone, secrets wiped). */
   readonly closed?: boolean;
+  /** `shared`: a session in the repo's workspace container. Otherwise today's own container. */
+  readonly workspaceMode?: 'shared' | 'sandboxed';
+  /** Set for `shared`: the repo, writer branch and the session's worktree (also `workspacePath`). */
+  readonly sharedWorkspace?: { readonly repo: string; readonly branch: string; readonly worktreePath: string };
 }
 
 export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'instructions'> & {
@@ -351,7 +367,20 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
    * failing the task with "cannot be resumed twice".
    */
   evictDuplicateOnResume?: boolean;
+  /**
+   * The caller's LaunchWorkspaceDecider decision. Missing = sandboxed:
+   * today's per-agent container, unchanged. `none` also keeps today's
+   * container (chats and tools still need a process host); only `shared`
+   * joins the repo's workspace container (or falls back, logged).
+   */
+  workspace?: WorkspaceNeedDecision;
 };
+
+/** Join/leave of a shared workspace session (SharedWorkspaceLaunch). */
+export interface SharedWorkspaceLaunchPort {
+  join(request: SharedWorkspaceJoinRequest): Promise<SharedWorkspaceJoinOutcome>;
+  leave(join: SharedWorkspaceJoin, reason: string | null | undefined, context?: WorkspaceDetachContext): Promise<SharedWorkspaceSessionReleaseReport>;
+}
 
 /** Optional start-path collaborators; omitted values keep the production defaults. */
 export interface AgentContainerLifecycleDependencies {
@@ -360,6 +389,10 @@ export interface AgentContainerLifecycleDependencies {
   /** Container liveness; defaults to the app-wide Docker events stream. */
   containerEvents?: Pick<AgentContainerEventStream, 'subscribe'>;
   preparation?: Partial<AgentContainerLifecyclePreparation>;
+  /** Shared-workspace join/leave; defaults to the app's one SharedWorkspaceLaunch (loaded only for a shared decision). */
+  sharedWorkspaces?: SharedWorkspaceLaunchPort;
+  /** App quit or interrupted run: a shared session then keeps its lease and home. Default: agentExecutionReadiness / metadata.runtimeInterrupted. */
+  runtimeDraining?: () => boolean;
 }
 
 /** Outer lifecycle I/O used to prepare guest-side launch dependencies. */
@@ -1007,9 +1040,13 @@ export function warmAgentLaunch(): Promise<void> {
 export function keepThreatProxyForRunningAgents(): void {
   setOnDemandServiceDemand('threat_proxy', async() => {
     if (!await egressEnforced()) return false;
-    const { stdout } = await guestExec(['docker', 'ps', '--quiet', '--filter', 'label=com.sulla.workload=agent']);
+    // Sandboxed agents and shared workspaces both run agent work (Docker ANDs label filters: one list per value).
+    for (const selector of AgentRuntimeWorkloads.ALL.labelSelectors) {
+      const { stdout } = await guestExec(['docker', 'ps', '--quiet', '--filter', `label=${ selector }`]);
 
-    return stdout.trim().length > 0;
+      if (stdout.trim().length > 0) return true;
+    }
+    return false;
   });
 }
 
@@ -1102,12 +1139,20 @@ async function ensureAgentImage(): Promise<TransportImage> {
   return imageReady;
 }
 
+/** The launcher's single-flighted agent image, for shared workspace containers (EnsuredAgentImageProvider checks its label). */
+export function ensureAgentImageForWorkspace(): Promise<{ image: string; version: '1' | '2' }> {
+  return ensureAgentImage();
+}
+
 async function provisionContainerSecrets(
   containerName: string,
   secrets: Record<string, string>,
   identity: GuestRuntimeIdentity,
+  /** Shared-workspace session: `<secrets root>/ws-<slug>/<sessionId>.<jti>` instead of a per-container dir. */
+  directory?: string,
 ): Promise<string> {
-  const secretDir = `/dev/shm/sulla-agent-secrets/${ containerName }`;
+  const secretDir = directory ?? `/dev/shm/sulla-agent-secrets/${ containerName }`;
+  if (directory && !GuestSessionLeaseFiles.validDirectory(directory)) throw new InfrastructureFailure('Invalid session secret directory');
   const encoded = Object.entries(secrets).map(([key, value]) => {
     if (!/^[A-Z][A-Z0-9_]*$/.test(key)) throw new InfrastructureFailure(`Invalid container secret name ${ key }`);
     return `${ key }\t${ Buffer.from(value).toString('base64') }`;
@@ -1208,23 +1253,34 @@ class GuestSessionLeaseFiles implements SessionLeaseFiles {
     // rename; never open a worker-provided link or recreate a retired mount.
     await guestExec(['python3', '-c', [
       'import os, sys, tempfile',
-      'target, uid, gid = sys.argv[1:]',
-      'fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.dirname(target)))',
+      'target, uid, gid, stage = sys.argv[1:]',
+      'fd, tmp = tempfile.mkstemp(dir=stage)',
       'try:',
       ' with os.fdopen(fd, "wb") as out:',
       '  out.write(sys.stdin.buffer.read()); os.fchmod(out.fileno(), 0o400); os.fchown(out.fileno(), int(uid), int(gid))',
       ' os.replace(tmp, target)',
       'finally:',
       ' if os.path.exists(tmp): os.unlink(tmp)',
-    ].join('\n'), target, String(this.identity.uid), String(this.identity.gid)], value);
+    ].join('\n'), target, String(this.identity.uid), String(this.identity.gid), AGENT_SECRETS_ROOT], value);
   }
 
   async remove(name: string): Promise<void> {
     await guestExec(['rm', '-f', '--', this.target(name)]);
   }
 
+  /**
+   * A per-container dir (`<root>/<name>-<jti>`) or a shared-workspace
+   * session dir (`<root>/ws-<slug>/<sessionId>.<jti>`), never `.`/`..`.
+   * Files are staged in the secrets root either way: outside every
+   * container mount, on the same tmpfs.
+   */
+  static validDirectory(directory: string): boolean {
+    const match = /^\/dev\/shm\/sulla-agent-secrets\/((ws-[A-Za-z0-9_.-]+)\/)?([A-Za-z0-9_.-]+)$/.exec(directory);
+    return Boolean(match) && ![match![2], match![3]].some(segment => segment === '.' || segment === '..');
+  }
+
   private target(name: string): string {
-    if (!/^\/dev\/shm\/sulla-agent-secrets\/[A-Za-z0-9_.-]+$/.test(this.directory) ||
+    if (!GuestSessionLeaseFiles.validDirectory(this.directory) ||
         !/^(SULLA_API_TOKEN|LEASE_[A-F0-9]{64})$/.test(name)) {
       throw new InfrastructureFailure('Invalid container lease destination');
     }
@@ -1236,6 +1292,10 @@ interface ContainerProviderTransportOptions {
   containerName: string;
   workspacePath: string;
   secretDir:     string;
+  /** In-container path of `secretDir`; default the per-container mount. */
+  secretMountPath?: string;
+  /** Shared-workspace session env (HOME, provider homes, tmp, session dir); passed as `docker exec --env` before the command's own env. */
+  sessionEnv?:   Readonly<Record<string, string>>;
   files:         ContainerProviderFileTransport;
   identity:      GuestRuntimeIdentity;
   bridgeFor(provider: ProviderName, launchModel?: string): Promise<ProviderCliBridgeLease>;
@@ -1326,7 +1386,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
     if (!/^[a-zA-Z0-9._/-]+$/.test(command.executable)) throw new Error('Container provider executable is invalid');
     const cwd = assertWorkspacePath(this.options.workspacePath, command.cwd ?? this.options.workspacePath);
     const pidFile = `/tmp/sulla-provider-${ crypto.randomUUID() }.pid`;
-    const args = ['exec', '--', 'docker', 'exec', '--interactive', '--workdir', cwd];
+    const args = ['exec', '--', 'docker', 'exec', '--interactive', '--workdir', cwd, ...this.sessionEnvFlags()];
     const environment: Record<string, string> = {};
     for (const [key, value] of Object.entries(command.env ?? {})) {
       if (!/^[A-Z][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || /[\0\r\n]/.test(value)) {
@@ -1364,6 +1424,18 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
     return proc;
   }
 
+  /** `--env K=V` for the session env (or a subset); none for a per-agent container. */
+  private sessionEnvFlags(keys?: readonly string[]): string[] {
+    const env = this.options.sessionEnv;
+    if (!env) return [];
+    return Object.entries(env)
+      .filter(([key]) => !keys || keys.includes(key))
+      .flatMap(([key, value]) => {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || /[\0\r\n]/.test(value)) throw new Error(`Container session environment contains invalid ${ key }`);
+        return ['--env', `${ key }=${ value }`];
+      });
+  }
+
   private assertLive(): void {
     if (this.options.lifecycle.aborted) {
       throw new ContainerLifecycleLostError(new Error(`Agent container ${ this.options.containerName } lifecycle already ended`));
@@ -1376,7 +1448,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
 
   private async configureCodexHome(): Promise<void> {
     await guestExec([
-      'docker', 'exec', this.options.containerName, '/bin/sh', '-c',
+      'docker', 'exec', ...this.sessionEnvFlags(['HOME', 'CODEX_HOME']), this.options.containerName, '/bin/sh', '-c',
       'codex features disable plugins >/dev/null; codex features disable remote_plugin >/dev/null',
     ]).catch(error => {
       // The container ended under us; the provider spawn reports that loss itself.
@@ -1387,7 +1459,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
 
   private cleanupCodexPluginTemp(): void {
     guestExec([
-      'docker', 'exec', this.options.containerName, '/bin/sh', '-c', [
+      'docker', 'exec', ...this.sessionEnvFlags(['HOME', 'CODEX_HOME']), this.options.containerName, '/bin/sh', '-c', [
         'if pgrep -x codex >/dev/null 2>&1; then exit 0; fi',
         'd="$CODEX_HOME/.tmp"',
         '[ ! -d "$d" ] || find "$d" -mindepth 1 -maxdepth 1 \\( -name "plugins-clone-*" -o -name plugins -o -name "git-*" \\) -exec rm -rf -- {} +',
@@ -1423,7 +1495,7 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
       const mcpUrl = agentContainerRelayUrl(getMCPServerHost().getVmReachableUrl());
       const ref = crypto.randomUUID();
       const configName = `mcp-${ ref }.json`;
-      const target = `/run/secrets/sulla-agent/${ configName }`;
+      const target = `${ this.options.secretMountPath ?? '/run/secrets/sulla-agent' }/${ configName }`;
       const payload = JSON.stringify({
         mcpServers: {
           // Claude expands ${VAR} references in MCP headers at process start.
@@ -1479,6 +1551,134 @@ class LaunchWakeFlowFactory {
   }
 }
 
+/**
+ * The launcher side of a shared-workspace container (SharedWorkspaceServicesFactory
+ * loads it through LauncherWorkspaceContainerHooks): the same egress, host
+ * gateway, memory seed and Files anchor a per-agent container gets, plus the
+ * workspace limits and session parent binds (SharedWorkspaceContainerSpec);
+ * after start, the service network and one Files actor for the workspace.
+ */
+class LauncherSharedWorkspaceContainerHooks {
+  private readonly spec = new SharedWorkspaceContainerSpec({ hostGateway: SULLA_RUNTIME_HOST_GATEWAY });
+
+  async extraCreateArgs(layout: SharedWorkspaceLayout): Promise<string[]> {
+    const [egress, memorySeed] = await Promise.all([
+      prepareAgentEgress(),
+      seedContentAddressedDirectoryIntoGuest(resolveMemorySeedDir(), `${ GUEST_RUNTIME_ROOT }/memory-seed`, 'memory-seed'),
+    ]);
+    return this.spec.args(layout, {
+      egressLabels: agentEgressLabels(egress),
+      egressEnv:    egress.env,
+      binds:        [`${ memorySeed }:/opt/sulla-memory-seed:ro`, ...sullaFilesGuestBinds(), ...egress.binds],
+    });
+  }
+
+  /**
+   * Idempotent. Files attributes by container id, so every session in the
+   * workspace is attributed to `sulla-ws:<owner>--<repo>` (known limit: the
+   * audit names the workspace, not the agent).
+   */
+  async afterStart(layout: SharedWorkspaceLayout): Promise<void> {
+    await connectServiceNetwork(layout.containerName);
+    const containerId = (await guestQuery(['docker', 'inspect', '--format', '{{.Id}}', layout.containerName])).stdout.trim();
+    await registerSullaFilesActor(containerId, 'sulla-ws', layout.slug);
+  }
+}
+
+/** Loaded by SharedWorkspaceServicesFactory (LauncherWorkspaceContainerHooks); never mutated. */
+export const sharedWorkspaceContainerHooks = new LauncherSharedWorkspaceContainerHooks();
+
+/**
+ * The one branch point between today's per-agent container and a shared
+ * workspace session, plus that session's close. A launch without a
+ * decision, or with `none`/`sandboxed`, never loads the workspace services.
+ */
+class LauncherSharedWorkspaceSessions {
+  private launch?: Promise<SharedWorkspaceLaunchPort>;
+
+  /** The factory's one SharedWorkspaceLaunch (same SharedWorkspaceServices as the workspace tools). */
+  private port(injected?: SharedWorkspaceLaunchPort): Promise<SharedWorkspaceLaunchPort> {
+    if (injected) return Promise.resolve(injected);
+    this.launch ??= import('./workspaces/SharedWorkspaceServicesFactory')
+      .then(module => module.sharedWorkspaceServicesFactory.launch())
+      .catch(error => { this.launch = undefined; throw error });
+    return this.launch;
+  }
+
+  /**
+   * `undefined`: run today's path (no decision, `none`, `sandboxed`, or a
+   * logged fallback). Throws only for a live writer on the branch.
+   */
+  async join(run: AgentContainerLifecycleRun, pinnedClis: number, injected?: SharedWorkspaceLaunchPort): Promise<{ join: SharedWorkspaceJoin; port: SharedWorkspaceLaunchPort } | undefined> {
+    const decision = run.workspace;
+    if (!decision) return undefined;
+    const startedAt = Date.now();
+    const line = (mode: string, reason: string, extra = '') => perf.log(`[WorkspaceJoin] mode=${ mode } rule=${ decision.rule } reason=${ JSON.stringify(reason) } job=${ run.jobId } task=${ run.taskIndex }${ extra } totalMs=${ Date.now() - startedAt }`);
+    if (decision.mode !== 'shared') {
+      log.info(`[WorkspaceDecision] mode=${ decision.mode } rule=${ decision.rule }: own container as today`);
+      line(decision.mode, decision.reason);
+      return undefined;
+    }
+    let port: SharedWorkspaceLaunchPort;
+    let outcome: SharedWorkspaceJoinOutcome;
+    try {
+      port = await this.port(injected);
+      outcome = await port.join({
+        jobId: run.jobId, taskIndex: run.taskIndex, provider: run.provider, decision, kind: run.kind, profile: run.profile,
+        pinnedClis, workspacePath: run.workspacePath, recoverExistingWorkspace: run.recoverExistingWorkspace,
+      });
+    } catch (error) {
+      if (error instanceof BranchWriterBusyError) {
+        line('shared', `branch busy: ${ error.message }`, ` repo=${ decision.repo }`);
+        throw new AgentLaunchError(`Branch ${ error.branch } of ${ error.repo } already has a live writer (${ error.holderJobId }); pick another branch or wait for it to finish.`, false, error.message);
+      }
+      outcome = { kind: 'sandboxed', reason: `join failed: ${ (error as Error)?.message ?? String(error) }` };
+    }
+    if (outcome.kind === 'sandboxed') {
+      log.warn(`[WorkspaceDecision] fallback=sandboxed repo=${ decision.repo } rule=${ decision.rule }: ${ outcome.reason }`);
+      line('sandboxed', `fallback: ${ outcome.reason }`, ` repo=${ decision.repo }`);
+      return undefined;
+    }
+    return { join: outcome.join, port };
+  }
+
+  /** Startup-path perf line once the session's first exec (the MCP probe in its worktree) succeeded. */
+  joined(run: AgentContainerLifecycleRun, join: SharedWorkspaceJoin, firstExecMs: number, totalMs: number): void {
+    const t = join.timings;
+    perf.log(`[WorkspaceJoin] mode=shared rule=${ join.decision.rule } reason=${ JSON.stringify(join.decision.reason) } job=${ run.jobId } task=${ run.taskIndex } repo=${ join.workspace.repo } branch=${ join.worktree.branch } session=${ join.session.sessionId } imageMs=${ t.imageMs } ensureMs=${ t.ensureMs } checkMs=${ t.checkMs } attachMs=${ t.attachMs } dirsMs=${ t.dirsMs } firstExecMs=${ firstExecMs } totalMs=${ totalMs }`);
+  }
+
+  /**
+   * A session close: this lifecycle's secret dir and provider files always
+   * go; the worktree, lease and home are kept or detached by
+   * WorkspaceDetachPolicy. Never stops or removes the workspace container,
+   * never unregisters the workspace Files actor.
+   */
+  async leave(port: SharedWorkspaceLaunchPort, join: SharedWorkspaceJoin, input: {
+    secretDir?: string; providerFiles?: ContainerProviderFileTransport; reason: string; context: WorkspaceDetachContext;
+  }): Promise<AgentContainerCleanupReceipt> {
+    const failures: unknown[] = [];
+    if (input.providerFiles) {
+      try { await input.providerFiles.dispose() } catch (error) { failures.push(error) }
+    }
+    if (input.secretDir) {
+      const secretDir = input.secretDir;
+      await cleanupOwner.run(`secrets:${ secretDir }`, () => removeContainerSecrets(secretDir)).catch(error => failures.push(error));
+    }
+    let summary = `shared workspace ${ join.workspace.repo }: release failed`;
+    try {
+      summary = (await port.leave(join, input.reason, input.context)).summary;
+    } catch (error) {
+      failures.push(error);
+    }
+    if (failures.length) throw new AggregateError(failures, 'Shared workspace session cleanup remains pending');
+    log.info(`[AgentContainer] ${ join.session.sessionId } left ${ join.workspace.containerName } (${ input.reason }): ${ summary }`);
+    return { removedGuestPaths: [], retainedGuestPaths: [], workspaceDecisionReason: summary };
+  }
+}
+
+const sharedWorkspaceSessions = new LauncherSharedWorkspaceSessions();
+
 export async function createAgentContainerLifecycle(
   run: AgentContainerLifecycleRun,
   dependencies: AgentContainerLifecycleDependencies = {},
@@ -1506,6 +1706,12 @@ export async function createAgentContainerLifecycle(
     error.name = 'AbortError';
     throw error;
   }
+  // The one branch point (S2-c): a `shared` decision joins the repo's
+  // workspace container; anything else, or a logged fallback, is today's path.
+  const shared = await sharedWorkspaceSessions.join(run, cliSettings.pinned.length, dependencies.sharedWorkspaces);
+  const sharedJoin = shared?.join;
+  const runtimeDraining = dependencies.runtimeDraining
+    ?? (() => agentExecutionReadiness.draining || (run.state.metadata as any).runtimeInterrupted === true);
   const runtime = dependencies.runtimeDriver ?? new GuestDockerRuntimeDriver();
   // Keep the admission and runtime start adapters co-located for the W3 start-path audit.
   const physicalStart = new AgentContainerPhysicalStart({ startAdmission: { admit: (kind, state, signal, start) => startAdmission.admit(kind, state, signal, start) }, runtimeDriverFor: containerId => ({ start: startSignal => runtime.start(containerId, startSignal) }) });
@@ -1523,7 +1729,8 @@ export async function createAgentContainerLifecycle(
   const wakeFlow = new LaunchWakeFlowFactory().create();
   // Holds the removal gate from inventory through container start; released after start or on failure.
   let launchGate: WorkspaceRemovalGateHold | undefined;
-  let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
+  // Shared: the physical workspace container; the session's logical pod id is `sharedJoin.session.sessionId`.
+  let containerName: string = sharedJoin ? sharedJoin.session.containerName : new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let capabilityJti: string = crypto.randomUUID();
   // Fresh per lifecycle run, even when a retained container reuses its jti: tokens of an earlier run stay dead.
   const capabilityRun: string = crypto.randomUUID();
@@ -1642,8 +1849,9 @@ export async function createAgentContainerLifecycle(
     // Wait for any in-flight removal of this workspace, then hold the gate
     // through inventory and start. A container removed while idle is never
     // restored: the wake simply gets a fresh container.
-    launchGate = await wakeFlow.holdRemovalGate(launchPersistence?.hash);
-    if (shouldRecoverExistingWorkspace) {
+    // Shared: no per-agent workspace to gate or recover; a resume re-attaches its own lease.
+    launchGate = sharedJoin ? undefined : await wakeFlow.holdRemovalGate(launchPersistence?.hash);
+    if (shouldRecoverExistingWorkspace && !sharedJoin) {
       const resumeLaunchKind: 'chat' | 'delegated' = run.kind === 'chat' ? 'chat' : 'delegated';
       try {
         const findForResume = () => wakeFlow.findRetained(() => workspaceRecovery.findForResume(
@@ -1697,14 +1905,14 @@ export async function createAgentContainerLifecycle(
     }
     const scopes = new AgentDefinitionToolPolicy().scopes(metadata);
     const toolBinding: AgentContainerRuntimeBinding = {
-      podId: containerName, subject, orgId: metadata.orgId, agentId, jobId: run.jobId,
-      taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: AgentContainerWorkspacePolicy.WORKSPACE_ROOT,
+      podId: sharedJoin ? sharedJoin.session.sessionId : containerName, subject, orgId: metadata.orgId, agentId, jobId: run.jobId,
+      taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: sharedJoin ? sharedJoin.worktree.path : AgentContainerWorkspacePolicy.WORKSPACE_ROOT,
       ...(run.kind === 'chat' ? { desktopChat: true as const } : {}),
     };
 
     const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
       scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LAUNCHER_CAPABILITY_LIFETIME_MS,
-      new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version,
+      new GuestSessionLeaseFiles(sharedJoin ? sharedJoin.session.secretGuestDir(capabilityJti) : `/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version,
       Infinity, capabilityRun);
     // The lifecycle's tokens verify only while this hold is open for this run; close and "gone" release it.
     const hold = capabilityHold = launcherCapabilityLiveSet.open(capabilityJti, capabilityRun);
@@ -1713,6 +1921,8 @@ export async function createAgentContainerLifecycle(
     const persistence = launchPersistence;
     const stableKey = persistence?.hash;
     const dirsTask = phase('dirs', async() => {
+      // Shared: the workspace root is the persistence; the agent works in its worktree.
+      if (sharedJoin) return { workspace: sharedJoin.worktree.path, persistentRoot: undefined };
       if (!stableKey) {
         return {
           workspace: AgentContainerWorkspacePolicy.WORKSPACE_ROOT, persistentRoot: undefined,
@@ -1731,19 +1941,24 @@ export async function createAgentContainerLifecycle(
       return { workspace: path.posix.join(persistentRoot, 'workspace'), persistentRoot };
     });
     const memorySeedMount = retainedContainer?.details?.Mounts?.find((mount: any) => mount.Destination === '/opt/sulla-memory-seed')?.Source;
-    const memorySeedTask = phase('memorySeed', () => isSubconsciousWriter
+    // Shared: the workspace container bound the memory seed at create.
+    const memorySeedTask = phase('memorySeed', () => isSubconsciousWriter || sharedJoin
       ? Promise.resolve('')
       : (memorySeedMount
         ? Promise.resolve(memorySeedMount)
         : seedContentAddressedDirectoryIntoGuest(resolveMemorySeedDir(), `${ GUEST_RUNTIME_ROOT }/memory-seed`, 'memory-seed')));
     const providerFilesMount = retainedContainer?.details?.Mounts?.find((mount: any) => mount.Destination === CONTAINER_PROVIDER_FILES_PATH)?.Source;
-    const providerFilesTask = phase('providerFiles', () => providerFilesMount
-      ? ContainerProviderFileTransport.reopen(providerFilesMount)
-      : ContainerProviderFileTransport.create())
+    const providerFilesTask = phase('providerFiles', () => sharedJoin
+      ? ContainerProviderFileTransport.create(sharedJoin.session.roots.providerFilesParent, {
+        containerParent: SHARED_WORKSPACE_PROVIDER_FILES_MOUNT, prefix: sharedJoin.session.providerFilesPrefix,
+      })
+      : providerFilesMount
+        ? ContainerProviderFileTransport.reopen(providerFilesMount)
+        : ContainerProviderFileTransport.create())
       .then(files => { providerFiles = files; return files });
     const secretsTask = phase('secrets', () => hold.published.then(() => provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, {
       SULLA_API_TOKEN: issuer.issue(toolSession!.id), SULLA_TOOL_SESSION: toolSession!.id,
-    }, identity))).then(directory => { secretDir = directory; return directory });
+    }, identity, sharedJoin?.session.secretGuestDir(capabilityJti)))).then(directory => { secretDir = directory; return directory });
     const egressTask = phase('egress', () => retainedContainer
       ? Promise.resolve({ binds: [], env: {}, caPresent: retainedContainer.details.Config?.Labels?.['sulla.threat-proxy.ca'] === 'present' })
       : prepareAgentEgress());
@@ -1783,13 +1998,17 @@ export async function createAgentContainerLifecycle(
     const conversationId = metadata.threadId ?? '__default__';
     const hasStoredProviderSession = await new ProviderWorkspaceSessionDetector(providerSessionStore)
       .hasExistingSession(run.provider, conversationId, run.model ?? undefined);
-    if (!retainedContainer && hasStoredProviderSession) workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
+    // Shared: the worktree and session home survive a park or restart, so nothing was lost.
+    if (!retainedContainer && hasStoredProviderSession && !sharedJoin) workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
     // Provider homes are container-local tmpfs, so they start empty in a fresh or a
     // restarted retained container. Drop stored Codex/Antigravity ids so the next turn
     // reseeds instead of resuming a rollout this container cannot see.
-    await new ContainerProviderSessionReset(providerSessionStore).reset(conversationId, run.model ?? undefined)
-      .then(() => log.info(`[AgentContainer] ${ containerName } starts with empty provider homes; stored Codex/Antigravity session ids dropped`))
-      .catch(error => log.warn(`[AgentContainer] ${ containerName } provider session reset failed: ${ (error as Error)?.message ?? String(error) }`));
+    // Shared: only when the session home was just created (a kept home still holds them).
+    if (!sharedJoin || sharedJoin.homeIsNew) {
+      await new ContainerProviderSessionReset(providerSessionStore).reset(conversationId, run.model ?? undefined)
+        .then(() => log.info(`[AgentContainer] ${ containerName } starts with empty provider homes; stored Codex/Antigravity session ids dropped`))
+        .catch(error => log.warn(`[AgentContainer] ${ containerName } provider session reset failed: ${ (error as Error)?.message ?? String(error) }`));
+    }
     const providerWorkspace = dirs.persistentRoot
       ? (await new AgentProviderWorkspaceLayoutPolicy(
         new AgentProviderWorkspaceResolver(),
@@ -1807,7 +2026,19 @@ export async function createAgentContainerLifecycle(
       })).providerWorkspacePath
       : dirs.workspace;
     workspacePath = providerWorkspace;
-    const binding = { ...toolBinding, workspacePath };
+    // Shared: every exec of this session (tools, provider CLIs) runs in its worktree with its own HOME, tmp and session dir.
+    const sharedSessionEnv = sharedJoin
+      ? new SharedWorkspaceSessionEnvironment(workspacePolicy.runtimeEnvironment(), sharedJoin.storeEnv).build(sharedJoin.session, {
+        secretMountPath: sharedJoin.session.secretMountPath(capabilityJti),
+        provider:        run.provider,
+        model:           run.model,
+        egressEnv:       { ...egress.env, ...cliSettings.env },
+      })
+      : undefined;
+    const sharedExec: AgentContainerExecTarget | undefined = sharedJoin && sharedSessionEnv
+      ? { container: sharedJoin.session.containerName, workdir: sharedJoin.worktree.path, env: sharedSessionEnv }
+      : undefined;
+    const binding: AgentContainerRuntimeBinding = { ...toolBinding, workspacePath, ...(sharedExec ? { exec: sharedExec } : {}) };
     // Hold the shared CLI cache lease from the version check until the
     // container exists; its mounts then protect the versions it uses.
     cliAdmission = cliCache ? await cliCache.fence.admit(cliSettings.pinned.length, launchSignal) : undefined;
@@ -1858,7 +2089,8 @@ export async function createAgentContainerLifecycle(
     const cpuLimit = isSubconsciousWriter
       ? (run.resourceLimits?.cpus ?? process.env.SULLA_WRITER_CONTAINER_CPUS ?? WRITER_DEFAULT_CPUS)
       : (run.resourceLimits?.cpus ?? CPUS);
-    if (!retainedContainer) {
+    // Shared: SharedWorkspaceLaunch already ran registry.ensure + worktrees.attach.
+    if (!retainedContainer && !sharedJoin) {
       const createSpec = workspacePolicy.apply({
         name:   containerName,
         image,
@@ -1910,13 +2142,16 @@ export async function createAgentContainerLifecycle(
     }
     // Released in the background; a slow database never delays the launch.
     cliAdmission?.release();
-    if (!retainedContainer) workspacePolicy.assertContainerMounts(await runtime.inspect(containerId!), { profile });
-    await Promise.all([
-      isSubconsciousWriter
-        ? Promise.resolve()
-        : phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
-      phase('network', () => connectServiceNetwork(containerName)),
-    ]);
+    // Shared: mounts, Files actor, service network and start were done once per workspace (ensure + afterStart).
+    if (!retainedContainer && !sharedJoin) workspacePolicy.assertContainerMounts(await runtime.inspect(containerId!), { profile });
+    if (!sharedJoin) {
+      await Promise.all([
+        isSubconsciousWriter
+          ? Promise.resolve()
+          : phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
+        phase('network', () => connectServiceNetwork(containerName)),
+      ]);
+    }
     const startWorker = () => phase('start', () => retryIdempotent(async() => {
       // Retained workspaces restart by id through the same gated start (#3854).
       await physicalStart.start({
@@ -1945,21 +2180,26 @@ export async function createAgentContainerLifecycle(
       }
     };
     const workspaceSeedSource = !retainedContainer && !run.recoverExistingWorkspace ? run.workspacePath : undefined;
-    await workspaceSeeder.startWithSeed(
-      containerId!, providerWorkspace, identity, startAndValidateWorker,
-      workspaceSeedSource,
-      workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
-      retainedContainer?.details?.Config?.WorkingDir,
-    );
+    if (!sharedJoin) {
+      await workspaceSeeder.startWithSeed(
+        containerId!, providerWorkspace, identity, startAndValidateWorker,
+        workspaceSeedSource,
+        workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
+        retainedContainer?.details?.Config?.WorkingDir,
+      );
+    }
     await launchGate?.release();
     launchGate = undefined;
     if (workspaceRecoveryNotice) {
       workspaceRecovery.appendNoticeToPrompt(run.state.messages as Array<{ role?: string; content?: unknown }>, workspaceRecoveryNotice);
     }
-    log.info(`[AgentContainer] ${ containerName } started on network ${ AGENT_NETWORK }`);
+    log.info(sharedJoin
+      ? `[AgentContainer] ${ sharedJoin.session.sessionId } joined ${ containerName } at ${ sharedJoin.worktree.path }`
+      : `[AgentContainer] ${ containerName } started on network ${ AGENT_NETWORK }`);
     const mcpUrl = new URL(agentContainerRelayUrl(getMCPServerHost().getVmReachableUrl()));
+    // Shared: the probe is the session's first exec in its worktree (W2's "first docker exec --workdir").
     const probeMcp = () => preparation.guestExec([
-      'docker', 'exec', containerName, 'curl', '--fail', '--silent', '--show-error', '--max-time', '2',
+      'docker', 'exec', ...(sharedJoin ? ['--workdir', sharedJoin.worktree.path] : []), containerName, 'curl', '--fail', '--silent', '--show-error', '--max-time', '2',
       `${ mcpUrl.origin }${ mcpUrl.pathname.replace(/\/mcp$/, '/healthz') }`,
     ]).then(() => undefined);
     await phase('mcpProbe', () => probeAgentMcpHost(
@@ -1968,10 +2208,14 @@ export async function createAgentContainerLifecycle(
       throw new Error(`Container cannot reach the graph MCP host ${ mcpUrl.hostname }: ${ (error as Error).message }`);
     });
     log.info(`[AgentContainer] ${ containerName } can reach graph MCP host`);
-    perf.log(`[ContainerStart] name=${ containerName } ${ [
-      'identity', 'vaultPrincipal', 'toolsService', 'dirs', 'memorySeed', 'chown', 'providerFiles', 'secrets',
-      'egress', 'create', 'filesActor', 'network', 'start', 'mcpProbe',
-    ].map(name => `${ name }Ms=${ phaseMs[name] ?? 0 }`).join(' ') } totalMs=${ Date.now() - launchStartedAt }`);
+    if (sharedJoin) {
+      sharedWorkspaceSessions.joined(run, sharedJoin, phaseMs.mcpProbe ?? 0, Date.now() - launchStartedAt);
+    } else {
+      perf.log(`[ContainerStart] name=${ containerName } ${ [
+        'identity', 'vaultPrincipal', 'toolsService', 'dirs', 'memorySeed', 'chown', 'providerFiles', 'secrets',
+        'egress', 'create', 'filesActor', 'network', 'start', 'mcpProbe',
+      ].map(name => `${ name }Ms=${ phaseMs[name] ?? 0 }`).join(' ') } totalMs=${ Date.now() - launchStartedAt }`);
+    }
     firstRunTrace('chat', 'agent container started', { provider: run.provider, ...phaseMs, totalMs: Date.now() - launchStartedAt });
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
     const abortGraph = (reason: string) => {
@@ -2046,7 +2290,7 @@ export async function createAgentContainerLifecycle(
             sub:              subject,
             org_id:           metadata.orgId,
             agent_id:         agentId,
-            pod_id:           containerName,
+            pod_id:           toolBinding.podId,
             thread_id:        metadata.threadId,
             job_id:           run.jobId,
             task_index:       run.taskIndex,
@@ -2106,6 +2350,9 @@ export async function createAgentContainerLifecycle(
       containerName,
       workspacePath:  providerWorkspace,
       secretDir,
+      ...(sharedJoin && sharedSessionEnv
+        ? { secretMountPath: sharedJoin.session.secretMountPath(capabilityJti), sessionEnv: sharedSessionEnv }
+        : {}),
       files:          providerFiles,
       identity,
       bridgeFor,
@@ -2122,6 +2369,9 @@ export async function createAgentContainerLifecycle(
       // The container is gone: its capability stops verifying now, before close() unwinds.
       void capabilityHold?.release();
       log.warn(`[AgentContainer] ${ containerName } liveness: source=${ detail.source } state=${ detail.status ?? (detail.missing ? 'missing' : 'unknown') } exitCode=${ detail.exitCode ?? '' } oomKilled=${ detail.oomKilled ?? false }`);
+      // Shared: the workspace died under every session in it. Close with a reason the detach
+      // policy keeps, so this session's worktree, lease and home are there when it comes back.
+      if (shared) void close('container-disappeared', 'createAgentContainerLifecycle.liveness').catch(() => {});
       abortGraph(detail.missing ? 'persistent runtime disappeared' : 'persistent runtime exited');
     });
     run.signal?.addEventListener('abort', () => lifecycleAbort.abort(), { once: true });
@@ -2146,6 +2396,12 @@ export async function createAgentContainerLifecycle(
           await bridge.value.close().catch(() => {});
         }
         providerBridgeRefs.clear();
+        if (shared) {
+          return await sharedWorkspaceSessions.leave(shared.port, shared.join, {
+            secretDir, providerFiles, reason: closeRemoval.reason,
+            context: { recoverExistingWorkspace: Boolean(run.recoverExistingWorkspace), runtimeDraining: runtimeDraining() },
+          });
+        }
         // While the container still runs: never blocks or fails close.
         await wakeFlow.beforeStop(agentContainerWakeBindings.beforeStopHook, containerId ? {
           containerName, persistenceHash: persistence?.hash ?? '', reason: new ContainerStopReasonPolicy().classify(closeRemoval.reason),
@@ -2169,6 +2425,10 @@ export async function createAgentContainerLifecycle(
       containerName,
       workspacePath,
       mountedContainerBinaries,
+      workspaceMode: sharedJoin ? 'shared' : 'sandboxed',
+      ...(sharedJoin
+        ? { sharedWorkspace: { repo: sharedJoin.workspace.repo, branch: sharedJoin.worktree.branch, worktreePath: sharedJoin.worktree.path } }
+        : {}),
       ...(workspaceRecoveryNotice ? { recoveryNotice: workspaceRecoveryNotice } : {}),
       execute<T>(action: () => T): T {
         return withAgentContainerRuntime(binding, () => withProviderExecutionTransport(providerTransport, action));
@@ -2193,7 +2453,10 @@ export async function createAgentContainerLifecycle(
       bridge.value.revoke();
       await bridge.value.close().catch(() => {});
     }
-    const receipt = await (closePromise ?? recordWorkspaceGitState().then(async gitState => withGitState(
+    const receipt = await (closePromise ?? (shared ? sharedWorkspaceSessions.leave(shared.port, shared.join, {
+      secretDir, providerFiles, reason: 'lifecycle-startup-failed',
+      context: { recoverExistingWorkspace: Boolean(run.recoverExistingWorkspace), runtimeDraining: runtimeDraining() },
+    }) : undefined) ?? recordWorkspaceGitState().then(async gitState => withGitState(
       await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
         name: containerName, reason: 'lifecycle-startup-failed', caller: 'createAgentContainerLifecycle.catch',
       }, { ephemeral: isSubconsciousWriter }), gitState))).catch(cleanupError => {
@@ -2211,6 +2474,8 @@ export async function reapOrphanAgentContainers(): Promise<void> {
   const runtime = new GuestDockerRuntimeDriver();
   let containers: any[];
   try {
+    // Per-agent containers only: shared workspace containers (`workload=shared-workspace`) outlive
+    // Sulla restarts and their sessions' leftovers are swept by SharedWorkspaceSessionSweeper.
     containers = await runtime.list('com.sulla.workload=agent');
   } catch (error) {
     log.warn(`[AgentContainer] startup orphan inventory failed: ${ (error as Error).message }`);
@@ -2229,7 +2494,9 @@ export async function reapOrphanAgentContainers(): Promise<void> {
     }
   }
   try {
-    await guestExec(['sh', '-c', 'sudo find /dev/shm/sulla-agent-secrets -mindepth 2 -maxdepth 2 -type f -delete 2>/dev/null || true; sudo find /dev/shm/sulla-agent-secrets -mindepth 1 -maxdepth 1 -type d -empty -delete 2>/dev/null || true']);
+    // Never `ws-*`: a workspace's secret parent is bind-mounted into its running container; deleting it would leave
+    // the bind on a dead inode, and its session dirs belong to SharedWorkspaceSessionSweeper.
+    await guestExec(['sh', '-c', "sudo find /dev/shm/sulla-agent-secrets -mindepth 2 -maxdepth 2 -type f -not -path '/dev/shm/sulla-agent-secrets/ws-*' -delete 2>/dev/null || true; sudo find /dev/shm/sulla-agent-secrets -mindepth 1 -maxdepth 1 -type d -empty -not -name 'ws-*' -delete 2>/dev/null || true"]);
   } catch (error) {
     log.error(`[AgentContainer] startup orphan secret cleanup failed: ${ (error as Error).message }`);
   }
