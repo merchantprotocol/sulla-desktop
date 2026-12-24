@@ -325,11 +325,15 @@ export class SpawnAgentWorker extends BaseTool {
     await Promise.all(tasks.map(task => safeRejectDelegation(this.delegationFor(task), reason)));
   }
 
-  private async isHeartbeatSpawnTarget(task: SpawnTask, parentChannel: string): Promise<boolean> {
+  /**
+   * Only an explicit agentId/agentName can target Heartbeat. A task with no
+   * selector inherits its parent's channel, so checking the inherited channel
+   * would block Heartbeat itself from delegating default workers.
+   */
+  private async isHeartbeatSpawnTarget(task: SpawnTask): Promise<boolean> {
     const selector = taskAgentSelector(task);
-    const channel = taskGraphAgentChannel(task, parentChannel);
-    if (channel === 'heartbeat') return true;
     if (!selector) return false;
+    if (selector === 'heartbeat') return true;
     const definition = await agentDefinitionService.findBySlug(selector);
     if (!definition) return false;
     const definitionChannel = (definition as typeof definition & { channel?: unknown }).channel;
@@ -351,7 +355,7 @@ export class SpawnAgentWorker extends BaseTool {
 
     const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
     for (const task of tasks) {
-      if (await this.isHeartbeatSpawnTarget(task, parentChannel)) {
+      if (await this.isHeartbeatSpawnTarget(task)) {
         await this.rejectTasks([task], SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION);
         return { successBoolean: false, responseString: SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION };
       }
@@ -423,7 +427,7 @@ export class SpawnAgentWorker extends BaseTool {
           task.label ||= taskAgentSelector(task) || parentChannel;
           task.agentId = settings.slug;
         }
-        if (await this.isHeartbeatSpawnTarget(task, parentChannel)) {
+        if (await this.isHeartbeatSpawnTarget(task)) {
           await this.rejectTasks([task], SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION);
           return { successBoolean: false, responseString: SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION };
         }
