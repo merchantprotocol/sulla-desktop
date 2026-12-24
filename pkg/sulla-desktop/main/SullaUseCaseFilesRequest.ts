@@ -11,6 +11,7 @@ export type FilesRequest = (endpoint:string, init?:RequestInit) => Promise<Respo
 export class SullaUseCaseFilesRequest {
   private static readonly SYSTEM_AREA_PATHS: ReadonlySet<string> = new Set([
     '/v1/local/system-areas',
+    '/v1/local/system-areas/use-case-content',
     '/v1/local/system-areas/ingest',
     '/v1/local/system-areas/move',
     '/v1/local/system-areas/audit',

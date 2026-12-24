@@ -295,7 +295,7 @@ export class FilesApplication {
     const { db, config, manager, search, indexer } = this.dependencies;
     const { store, transactions, shares, contentReadFailures, databaseFailures } = core;
     const { accessGate, requestAudit, managers, versionWriter, automergeTexts, liveText, textMerger, operationAccess, actorScope } = services;
-    new LocalSourceRoutes(db, config, accessGate, managers, versionWriter, transactions, new HomeSystemFileRepository(db), manager).register(app);
+    new LocalSourceRoutes(db, config, store, accessGate, managers, versionWriter, transactions, new HomeSystemFileRepository(db), manager).register(app);
     const fuseWrites = new FuseWriteRepository(db);
     const fuseFiles = new FuseFileRoutes(db, accessGate, managers, versionWriter, transactions, fuseWrites, requestAudit, operationAccess, core.metrics);
     fuseFiles.registerSnapshot(app);

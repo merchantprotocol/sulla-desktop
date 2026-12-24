@@ -47,5 +47,6 @@ describe('Heartbeat assigned-agent prompt', () => {
     expect(HeartbeatAgentDefinition.soul).toContain('never pretend to be my Human');
     expect(HeartbeatAgentDefinition.prompt).toContain('Every message you send');
     expect(HeartbeatAgentDefinition.prompt).toContain("You never write as your Human");
+    expect(HeartbeatAgentDefinition.prompt).toContain('Memory/MEMORY.md');
   });
 });
