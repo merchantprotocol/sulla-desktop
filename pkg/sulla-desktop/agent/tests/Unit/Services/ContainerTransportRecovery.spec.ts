@@ -307,9 +307,25 @@ describe('session registration authority', () => {
 });
 
 // Only the guest subprocess/clock are simulated; the launcher, registry and lease issuer are real.
+/**
+ * What `docker inspect` reports for a container created with these `docker create` args: binds and tmpfs echoed back,
+ * so the launcher's real mount-policy check (assertContainerMounts) runs against the mounts it asked for.
+ */
+function inspectCreated(args: string[]) {
+  const binds = args.flatMap((a, i) => args[i - 1] === '--volume' ? [a] : []);
+  const tmpfs = Object.fromEntries(args.flatMap((a, i) => args[i - 1] === '--tmpfs' ? [[a.slice(0, a.indexOf(':')), a.slice(a.indexOf(':') + 1)]] : []));
+  const bindMounts = binds.map(bind => {
+    const [source, destination, mode = 'rw'] = bind.split(':');
+    return { Type: 'bind', Source: source, Destination: destination, RW: mode !== 'ro', Mode: mode, Propagation: 'rprivate' };
+  });
+  const tmpfsMounts = Object.keys(tmpfs).map(destination => ({ Type: 'tmpfs', Destination: destination, RW: true }));
+  return { Id: 'a'.repeat(64), State: { Running: true }, HostConfig: { Binds: binds, Tmpfs: tmpfs }, Mounts: [...bindMounts, ...tmpfsMounts] };
+}
+
 function guestLauncher(version: '1' | '2') {
   const files = new Map<string, string>();
   let created = false;
+  let createArgs: string[] = [];
   let detach: (() => void) | undefined;
   let notifyAttached!: () => void;
   const attached = new Promise<void>(resolve => { notifyAttached = resolve });
@@ -339,11 +355,12 @@ function guestLauncher(version: '1' | '2') {
         p.stdout.write(JSON.stringify([{ Id: 'sha256:' + '1'.repeat(64), Config: { Labels: { 'com.sulla.agent.transport-version': version } } }]));
       } else if (args[0] === 'docker' && args[1] === 'create') {
         created = args.includes('sha256:' + '1'.repeat(64)) || args.includes('fixture:v1');
+        createArgs = args;
         p.stdout.write('a'.repeat(64));
       } else if (version === '1' && args[2]?.includes('files-fuse/actors;')) {
         p.emit('close', 1); return;
       } else if (args[0] === 'docker' && args[1] === 'inspect') {
-        p.stdout.write(JSON.stringify([{ State: { Running: true } }]));
+        p.stdout.write(JSON.stringify([inspectCreated(createArgs)]));
       }
       p.emit('close', 0);
     });
