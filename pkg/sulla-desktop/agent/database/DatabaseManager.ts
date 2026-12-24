@@ -19,6 +19,10 @@ import { postgresClient } from '@pkg/agent/database/PostgresClient';
 const MIGRATIONS_TABLE = 'sulla_migrations';
 const SEEDERS_TABLE = 'sulla_seeders';
 
+type MigrationEntry = typeof migrationsRegistry[number];
+/** Registry entries that opt out of the wrapping transaction (`transactional: false`). */
+type NonTransactionalMigration = Extract<MigrationEntry, { transactional: false }>;
+
 interface TrackedItem {
   id:          number;
   name:        string;
@@ -196,7 +200,7 @@ export class DatabaseManager {
 
       try {
         console.log(`[DB] Running migration: ${ mig.name }`);
-        if ('transactional' in mig && mig.transactional === false) {
+        if (DatabaseManager.runsOutsideTransaction(mig)) {
           // Another starter may have read the same stale ledger. The opt-in
           // migration must serialize its own work and recognize completed DDL;
           // the ledger INSERT below is independently idempotent.
@@ -233,6 +237,16 @@ export class DatabaseManager {
     }
 
     console.log('[DB] Migrations complete');
+  }
+
+  /**
+   * Type guard, so the transactional branch is narrowed to migrations whose
+   * `up` takes a PoolClient and returns nothing (an inline `&&` check does not
+   * narrow the else branch, which let a non-transactional `up` that can return
+   * MigrationDeferred leak into postgresClient.transaction()).
+   */
+  private static runsOutsideTransaction(mig: MigrationEntry): mig is NonTransactionalMigration {
+    return 'transactional' in mig && mig.transactional === false;
   }
 
   private async runSeeders(): Promise<void> {
