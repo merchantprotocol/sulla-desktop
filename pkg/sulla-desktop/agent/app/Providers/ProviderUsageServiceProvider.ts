@@ -32,7 +32,7 @@ import { ConversationTitleRepository } from '../Repositories/ConversationTitleRe
 import { TokenInsightsRepository } from '../Repositories/TokenInsightsRepository';
 import { TurnInsightsRepository } from '../Repositories/TurnInsightsRepository';
 import { AgentJobLabelSource } from '../Services/ProviderUsage/AgentJobLabelSource';
-import { NoRunawayIncidents } from '../Services/ProviderUsage/NoRunawayIncidents';
+import { LazyRunawayIncidents } from '../Services/ProviderUsage/LazyRunawayIncidents';
 import { QuotaFreshness } from '../Services/ProviderUsage/QuotaFreshness';
 import { QuotaInsightProjector } from '../Services/ProviderUsage/QuotaInsightProjector';
 import { RunawayIncidentMapper } from '../Services/ProviderUsage/RunawayIncidentMapper';
@@ -78,7 +78,7 @@ export class ProviderUsageServiceProvider {
   readonly ledger: ProviderUsageRecordRepository;
   readonly limits: ProviderLimitNormalizerRegistry;
   readonly insights: TokenInsightsService;
-  constructor(incidents: RunawayIncidentSource = new NoRunawayIncidents()) {
+  constructor(incidents: RunawayIncidentSource = new LazyRunawayIncidents(ProviderUsageServiceProvider.loadRunawayAlarms)) {
     const now = () => new Date();
     const codec = new UsageRecordCodec(now);
     const connection = new DesktopPostgresConnection(postgresClient);
@@ -141,6 +141,15 @@ export class ProviderUsageServiceProvider {
       narrator: new TokenInsightsNarrator(),
       now,
     });
+  }
+
+  /** Story D's RunawayAlarmService, resolved on first use; null when it isn't registered. */
+  private static async loadRunawayAlarms(): Promise<{ listIncidents(since: Date): Promise<unknown[]> } | null> {
+    const module: Record<string, unknown> = await import('../Services/RunawayAlarm/RunawayAlarmService');
+    const service = module.runawayAlarmService;
+    return service && typeof (service as { listIncidents?: unknown }).listIncidents === 'function'
+      ? service as { listIncidents(since: Date): Promise<unknown[]> }
+      : null;
   }
 
   dispose(): Promise<void> {

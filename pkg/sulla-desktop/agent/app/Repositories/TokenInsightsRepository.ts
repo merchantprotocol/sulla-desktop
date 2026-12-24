@@ -70,14 +70,10 @@ export class TokenInsightsRepository implements EmptyTurnTokensSource, WakeReaso
     const [ledger] = await this.connection.select<{ earliest: string | Date | null }>(
       'SELECT MIN(ts) AS earliest FROM provider_usage_records',
     );
-    const [linked] = await this.connection.select<{ earliest: string | Date | null }>(
-      `SELECT r.ts AS earliest
-         FROM provider_usage_records r
-         JOIN agent_turn_facts f ON f.turn_key = r.turn_key
-        ORDER BY r.ts ASC
-        LIMIT 1`,
+    const [facts] = await this.connection.select<{ earliest: string | Date | null }>(
+      'SELECT MIN(event_at) AS earliest FROM agent_turn_facts',
     );
-    return { ledgerSince: this.iso(ledger?.earliest), turnFactsSince: this.iso(linked?.earliest) };
+    return { ledgerSince: this.iso(ledger?.earliest), turnFactsSince: this.iso(facts?.earliest) };
   }
 
   private num(value: unknown): number {

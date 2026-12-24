@@ -73,7 +73,7 @@ export interface WakeReasonTokensSource {
 export interface RetainedHistoryHorizon {
   /** Earliest usage record in the ledger. */
   ledgerSince: string | null;
-  /** Earliest usage record that links to a stored turn (wake reason / empty-turn facts). */
+  /** Earliest stored turn fact (wake reason / empty turn). */
   turnFactsSince: string | null;
 }
 
