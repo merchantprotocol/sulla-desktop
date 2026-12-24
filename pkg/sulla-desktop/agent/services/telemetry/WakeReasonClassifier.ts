@@ -23,18 +23,19 @@ interface WakeMarkerRule {
  * prompt. Runs once per turn when the turn is stored; readers never re-guess.
  *
  * Markers are bracketed headers at the start of a line, wherever they sit in
- * the prompt (queued orchestrator messages come before the base prompt, inbox
- * blocks after it). Two things are removed before scanning so quoted mentions
- * never count: leading `<tag>…</tag>` context blocks (memory recall, turn
- * context, platform rules) and the fixed worker guidance, whose
+ * the prompt. Two things are removed before scanning so quoted mentions never
+ * count: `<tag>…</tag>` context blocks (memory recall, turn context, platform
+ * rules, subagent directory) and the fixed worker guidance, whose
  * `[How your job works]` block quotes "[Message from orchestrator]" mid-line.
  *
- * Precedence (first category with any marker wins):
- * orchestrator_message > peer_message > wait_complete > child_result >
- * reminder > heartbeat > human_message. Explicit non-wake framings (stop
- * requests, decisions, blockers, stall/lifecycle notices) map to `other`.
- * With no framing at all: a top-level chat (no job) is a human message; a
- * delegated job's unframed prompt (its first brief) is `other`.
+ * The LAST framed header in the prompt wins: it is the newest inbound message,
+ * the one that actually woke the turn. Queued or replayed older blocks (for
+ * example orchestrator messages re-fed by the silent wake loop) come before
+ * it and do not decide the reason. Explicit non-wake framings (stop requests,
+ * decisions, blockers, stall/lifecycle notices) map to `other`. A human
+ * framing inside a delegated job maps to `other`. With no framing at all: a
+ * top-level chat (no job) is a human message; a delegated job's unframed
+ * prompt (its first brief) is `other`.
  */
 export class WakeReasonClassifier {
   private static readonly contextBlock = /^<([a-z][a-z0-9_-]*)(?:\s[^>\n]*)?>[\s\S]*?^<\/\1>[ \t]*$/gim;
@@ -107,15 +108,25 @@ export class WakeReasonClassifier {
     /^\[REMOTE A2A (?:STOP|DELIVERY) NOTICE\]/m,
   ];
 
+  /** Every marker as a global pattern, paired with the reason it signals. */
+  private readonly scanners: ReadonlyArray<{ reason: WakeReason; pattern: RegExp }> = [
+    ...WakeReasonClassifier.rules.flatMap(rule => rule.markers.map(marker => ({ reason: rule.reason, marker }))),
+    ...WakeReasonClassifier.otherMarkers.map(marker => ({ reason: 'other' as WakeReason, marker })),
+  ].map(({ reason, marker }) => ({ reason, pattern: new RegExp(marker.source, `${ marker.flags.replace('g', '') }g`) }));
+
   classify(input: WakeReasonInput): WakeReason {
     const body = this.inboundBody(input.prompt ?? '');
-    for (const rule of WakeReasonClassifier.rules) {
-      if (!rule.markers.some(marker => marker.test(body))) continue;
-      // A human framing inside a delegated job is relayed, not the human waking this agent directly.
-      if (rule.reason === 'human_message' && input.hasJob) return 'other';
-      return rule.reason;
+    let last: { reason: WakeReason; index: number } | null = null;
+    for (const scanner of this.scanners) {
+      for (const match of body.matchAll(scanner.pattern)) {
+        const index = match.index ?? 0;
+        if (!last || index > last.index) last = { reason: scanner.reason, index };
+      }
     }
-    if (WakeReasonClassifier.otherMarkers.some(marker => marker.test(body))) return 'other';
+    if (last) {
+      // A human framing inside a delegated job is relayed, not the human waking this agent directly.
+      return last.reason === 'human_message' && input.hasJob ? 'other' : last.reason;
+    }
     if (!body.trim()) return 'other';
     return input.hasJob ? 'other' : 'human_message';
   }

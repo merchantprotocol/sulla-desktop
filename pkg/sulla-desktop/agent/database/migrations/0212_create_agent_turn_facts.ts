@@ -45,7 +45,7 @@ export class CreateAgentTurnFactsMigration {
     await client.query(`
       CREATE INDEX IF NOT EXISTS idx_agent_turn_facts_event_at
         ON agent_turn_facts (event_at)
-        INCLUDE (agent_id, job_id, thread_id, wake_reason, empty_turn)
+        INCLUDE (agent_id, job_id, task_index, thread_id, wake_reason, empty_turn)
     `);
     await client.query(`
       CREATE INDEX IF NOT EXISTS idx_agent_turn_facts_wake_reason
@@ -54,7 +54,7 @@ export class CreateAgentTurnFactsMigration {
     await client.query(`
       CREATE INDEX IF NOT EXISTS idx_agent_turn_facts_empty
         ON agent_turn_facts (event_at)
-        INCLUDE (agent_id, job_id, thread_id, wake_reason)
+        INCLUDE (agent_id, job_id, task_index, thread_id, wake_reason)
         WHERE empty_turn
     `);
     // Late job linking (a thread's rows predating its agent_job_tasks row) updates by thread.

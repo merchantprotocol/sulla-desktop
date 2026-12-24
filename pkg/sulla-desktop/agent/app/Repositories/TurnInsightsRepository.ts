@@ -26,10 +26,16 @@ export interface WakeReasonCounts {
   emptyTurns: number;
 }
 
-/** Same grouping as AgentTurnCounts; the dominant reason is taken over the group's empty turns (all turns when none are empty). */
+/**
+ * One alarm candidate: a delegated task grouped by (agentId, jobId, taskIndex)
+ * so the alarm can stop exactly one task, or a top-level chat grouped by
+ * (agentId, threadId) with jobId and taskIndex null. The dominant reason is
+ * taken over the group's empty turns (all turns when none are empty).
+ */
 export interface AgentWindowCounts {
   agentId: string | null;
   jobId: string | null;
+  taskIndex: number | null;
   threadId: string | null;
   turns: number;
   emptyTurns: number;
@@ -39,6 +45,7 @@ export interface AgentWindowCounts {
 interface AgentTurnRow {
   agent_id: string | null;
   job_id: string | null;
+  task_index?: number | null;
   thread_id: string | null;
   turns: string;
   empty_turns: string;
@@ -48,7 +55,7 @@ interface AgentTurnRow {
 /**
  * Read-side aggregates over agent_turn_facts (one row per stored turn). Every
  * query is bounded by [from, to) on event_at and is answered from the
- * (event_at) INCLUDE(agent_id, job_id, thread_id, wake_reason, empty_turn)
+ * (event_at) INCLUDE(agent_id, job_id, task_index, thread_id, wake_reason, empty_turn)
  * index, so a 7-day window over >100k turns stays an index-only scan plus a
  * hash aggregate.
  */
@@ -103,7 +110,10 @@ export class TurnInsightsRepository {
   /** Per-agent turns and empty turns in one window, most empty turns first (the runaway alarm's input). */
   async emptyTurnsPerAgentInWindow(from: Date, to: Date): Promise<AgentWindowCounts[]> {
     const rows = await this.database.query<AgentTurnRow>(`
-      SELECT ${ TurnInsightsRepository.groupSql },
+      SELECT agent_id,
+             job_id,
+             CASE WHEN job_id IS NOT NULL THEN task_index END AS task_index,
+             CASE WHEN job_id IS NULL THEN thread_id END AS thread_id,
              count(*)::text AS turns,
              count(*) FILTER (WHERE empty_turn)::text AS empty_turns,
              COALESCE(
@@ -112,12 +122,13 @@ export class TurnInsightsRepository {
              ) AS wake_reason
       FROM agent_turn_facts
       WHERE event_at >= $1 AND event_at < $2
-      GROUP BY 1, 2, 3
-      ORDER BY count(*) FILTER (WHERE empty_turn) DESC, count(*) DESC, agent_id NULLS LAST, job_id NULLS LAST, 3 NULLS LAST
+      GROUP BY 1, 2, 3, 4
+      ORDER BY count(*) FILTER (WHERE empty_turn) DESC, count(*) DESC, agent_id NULLS LAST, job_id NULLS LAST, 3 NULLS LAST, 4 NULLS LAST
     `, [from, to]);
     return rows.map(row => ({
       agentId:            row.agent_id,
       jobId:              row.job_id,
+      taskIndex:          row.task_index ?? null,
       threadId:           row.thread_id,
       turns:              Number(row.turns),
       emptyTurns:         Number(row.empty_turns),
