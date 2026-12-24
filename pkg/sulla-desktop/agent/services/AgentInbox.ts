@@ -66,14 +66,19 @@ export interface AgentInboxRepository {
   readonly consumedInputRegistry?: ConsumedInputRegistry;
   enqueue(entry: AgentInboxEntry): Promise<boolean>;
   claim(target: AgentInboxTarget, owner: string, options?: AgentInboxClaimOptions): Promise<AgentInboxClaim>;
-  renew(claim: AgentInboxClaim): Promise<void>;
   acknowledge(claim: AgentInboxClaim): Promise<void>;
   acknowledgeIds(target: AgentInboxTarget, messageIds: string[]): Promise<void>;
   release(claim: AgentInboxClaim): Promise<void>;
+  /**
+   * Release every claim still held on an undelivered row. Claims never expire,
+   * so Desktop's single inbox consumer calls this once at startup to free rows
+   * a previous process claimed and never released.
+   */
+  releaseAllClaims(): Promise<void>;
   pendingTargets(): Promise<AgentInboxTarget[]>;
   /** Unread lifecycle rows only; used on system resume without replaying unrelated messages. */
   pendingLifecycleTargets?(): Promise<AgentInboxTarget[]>;
-  /** Check whether any unleased, undelivered row matching options remains for this target. */
+  /** Check whether any unclaimed, undelivered row matching options remains for this target. */
   hasPending?(target: AgentInboxTarget, options?: AgentInboxClaimOptions): Promise<boolean>;
   retargetClaimEntries?(claim: AgentInboxClaim, entries: AgentInboxEntry[]): Promise<void>;
 }
@@ -94,7 +99,7 @@ class ImmediateAgentInboxScheduler implements AgentInboxScheduler {
 
 /**
  * Owns per-entry acknowledgement and live claim-subset tracking during a single
- * AgentInbox delivery pass so lease renewals only touch still-unacked entries,
+ * AgentInbox delivery pass so releases only touch still-unacked entries,
  * each accepted or obsolete row is acknowledged once through AgentInbox's
  * retrier, and partial deferrals report accurate delivered counts.
  */
@@ -106,8 +111,6 @@ class AgentInboxClaimSession {
   private acceptedCount = 0;
   private ackFailure = false;
   private perEntrySettlementUsed = false;
-  private beforeAcknowledge?: () => Promise<void>;
-  private hasLeaseLoss?: () => boolean;
 
   constructor(
     claim: AgentInboxClaim,
@@ -119,11 +122,6 @@ class AgentInboxClaimSession {
       const id = entry.envelope.ids?.messageId;
       if (id) this.remainingById.set(id, entry);
     }
-  }
-
-  setRenewalCoordinator(waitForRenewal: () => Promise<void>, hasLeaseLoss: () => boolean): void {
-    this.beforeAcknowledge = waitForRenewal;
-    this.hasLeaseLoss = hasLeaseLoss;
   }
 
   context(runGuardReserved: boolean): AgentInboxWakeContext {
@@ -148,13 +146,12 @@ class AgentInboxClaimSession {
   async settleEntry(entry: AgentInboxEntry, outcome: AgentInboxEntryDeliveryOutcome): Promise<boolean> {
     this.perEntrySettlementUsed = true;
     const id = entry.envelope.ids?.messageId;
-    if (!id || this.settledIds.has(id)) return !this.ackFailure && !(this.hasLeaseLoss?.() ?? false);
+    if (!id || this.settledIds.has(id)) return !this.ackFailure;
     this.settledIds.add(id);
     if (outcome === 'accepted' || outcome === 'obsolete') {
       const claimedEntry = this.remainingById.get(id);
-      if (!claimedEntry) return !this.ackFailure && !(this.hasLeaseLoss?.() ?? false);
+      if (!claimedEntry) return !this.ackFailure;
       this.remainingById.delete(id);
-      await this.beforeAcknowledge?.();
       const acknowledged = await this.acknowledgeEntries({
         owner: this.owner,
         target: this.target,
@@ -165,9 +162,9 @@ class AgentInboxClaimSession {
         this.ackFailure = true;
         return false;
       }
-      return !(this.hasLeaseLoss?.() ?? false);
+      return true;
     }
-    return !(this.hasLeaseLoss?.() ?? false);
+    return true;
   }
 
   async acknowledgeUnsettledEntries(entries: readonly AgentInboxEntry[]): Promise<boolean> {
@@ -182,7 +179,6 @@ class AgentInboxClaimSession {
       unsettled.push(claimedEntry);
     }
     if (!unsettled.length) return !this.ackFailure;
-    await this.beforeAcknowledge?.();
     const acknowledged = await this.acknowledgeEntries({
       owner: this.owner,
       target: this.target,
@@ -194,17 +190,22 @@ class AgentInboxClaimSession {
   }
 }
 
-/** Durable, leased, deduplicated mailbox. It never interrupts an active receiver. */
+/**
+ * Durable, claimed, deduplicated mailbox. It never interrupts an active receiver.
+ * Claims have no expiry: Desktop's main process is the only consumer, so a claim
+ * is held until the turn ends or fails, and claims left by a previous process are
+ * released once, before this instance's first claim or replay.
+ */
 export class AgentInbox {
   private readonly renderer = new AgentInboxRenderer();
   private readonly consumedInputs: ConsumedInputRegistry;
   private readonly acknowledgementRetrier: InputAcknowledgementRetrier;
+  private staleClaimRelease?: Promise<void>;
   constructor(
     private readonly repository: AgentInboxRepository,
     private readonly delivery: AgentInboxDeliveryPolicy,
     private readonly runGuard = new ReceiverRunGuard(),
     private readonly maxDrainTurns = 8,
-    private readonly leaseRenewIntervalMs = 30_000,
     private readonly scheduler: AgentInboxScheduler = new ImmediateAgentInboxScheduler(),
     private readonly legacyRemoteA2aTargetNormalizer = new LegacyRemoteA2aInboxTargetNormalizer(),
     consumedInputRegistry?: ConsumedInputRegistry,
@@ -303,9 +304,6 @@ export class AgentInbox {
       const deferredEntries: AgentInboxEntry[] = [];
       let session: AgentInboxClaimSession | undefined;
       let receipt: AgentInboxDeliveryReceipt = 'failed';
-      let renewalFailure: unknown;
-      let renewal = Promise.resolve();
-      let renewalTimer: ReturnType<typeof setInterval> | undefined;
       let handledAfterWake = false;
       let shouldContinue = false;
       try {
@@ -339,21 +337,7 @@ export class AgentInbox {
         const wakeClaim = { ...claim, entries: wakeEntries };
         session = this.createClaimSession(wakeClaim);
         const activeSession = session;
-        const renew = () => {
-          renewal = renewal.then(async() => {
-            const remaining = activeSession.remainingClaim();
-            if (!remaining.entries.length) return;
-            await this.repository.renew(remaining);
-          }).catch(error => { renewalFailure ??= error; });
-        };
-        activeSession.setRenewalCoordinator(() => renewal, () => renewalFailure !== undefined);
-        renewalTimer = setInterval(renew, this.leaseRenewIntervalMs);
-        renewalTimer.unref?.();
         receipt = await this.delivery.wake(target, this.render(wakeEntries), wakeEntries, activeSession.context(false));
-        clearInterval(renewalTimer);
-        renewalTimer = undefined;
-        await renewal;
-        if (renewalFailure) throw renewalFailure;
         if (receipt === 'accepted' && !activeSession.hasAcknowledgementFailure) {
           await activeSession.acknowledgeUnsettledEntries(wakeEntries);
         }
@@ -365,8 +349,6 @@ export class AgentInbox {
           shouldContinue = true;
         }
       } catch (error) {
-        if (renewalTimer) clearInterval(renewalTimer);
-        await renewal.catch(() => undefined);
         if (!handledAfterWake) {
           const toRelease = session ? session.remainingClaim() : claim;
           if (toRelease.entries.length) await this.repository.release(toRelease);
@@ -492,18 +474,6 @@ export class AgentInbox {
         let receipt: AgentInboxDeliveryReceipt = 'failed';
         let deferredAtBoundary = false;
         let boundaryShouldContinue = false;
-        let renewalFailure: unknown;
-        let renewal = Promise.resolve();
-        const renew = () => {
-          renewal = renewal.then(async() => {
-            const remaining = session.remainingClaim();
-            if (!remaining.entries.length) return;
-            await this.repository.renew(remaining);
-          }).catch(error => { renewalFailure ??= error; });
-        };
-        session.setRenewalCoordinator(() => renewal, () => renewalFailure !== undefined);
-        const renewalTimer = setInterval(renew, this.leaseRenewIntervalMs);
-        renewalTimer.unref?.();
         let shouldThrowFailedDelivery = false;
         try {
           if (retargetedEntries.length) {
@@ -527,8 +497,6 @@ export class AgentInbox {
             // Close the status-check-to-wake gap after the inbox claim and any
             // target normalization awaits have completed.
             if (!await this.canWake(target, preparedEntries)) {
-              clearInterval(renewalTimer);
-              await renewal;
               const remaining = session.remainingClaim();
               if (remaining.entries.length) await this.repository.release(remaining);
               boundaryShouldContinue = this.recordBoundaryDeferral(deferredMessageIds, preparedEntries, learnedNewDeferral);
@@ -537,9 +505,6 @@ export class AgentInbox {
               receipt = await this.delivery.wake(target, this.render(preparedEntries), preparedEntries, session.context(true));
             }
           }
-          clearInterval(renewalTimer);
-          await renewal;
-          if (renewalFailure) throw renewalFailure;
           if (deferredAtBoundary) {
             if (boundaryShouldContinue) continue;
             break;
@@ -565,8 +530,6 @@ export class AgentInbox {
             if (receipt === 'failed' && throwOnFailedDelivery) shouldThrowFailedDelivery = true;
           }
         } catch (error) {
-          clearInterval(renewalTimer);
-          await renewal.catch(() => undefined);
           const remaining = session.remainingClaim();
           if (remaining.entries.length) await this.repository.release(remaining);
           throw error;
@@ -609,10 +572,28 @@ export class AgentInbox {
     return entries.filter(entry => !consumedIds.has(entry.envelope.ids.messageId));
   }
 
-  private claimWithOptions(target: AgentInboxTarget, claimOptions?: AgentInboxClaimOptions): Promise<AgentInboxClaim> {
+  private async claimWithOptions(target: AgentInboxTarget, claimOptions?: AgentInboxClaimOptions): Promise<AgentInboxClaim> {
+    await this.releaseStaleClaims();
     return claimOptions
       ? this.repository.claim(target, randomUUID(), claimOptions)
       : this.repository.claim(target, randomUUID());
+  }
+
+  /**
+   * One query per process lifetime, run before this instance's first claim or
+   * replay: frees every claim a previous Desktop process left on undelivered rows.
+   * Concurrent first callers share the same in-flight query. A failed query is
+   * not remembered, so the next claim or replay runs it before claiming.
+   */
+  private releaseStaleClaims(): Promise<void> {
+    if (!this.staleClaimRelease) {
+      const release = this.repository.releaseAllClaims();
+      this.staleClaimRelease = release;
+      release.catch(() => {
+        if (this.staleClaimRelease === release) this.staleClaimRelease = undefined;
+      });
+    }
+    return this.staleClaimRelease;
   }
 
   private buildClaimOptions(
@@ -791,6 +772,7 @@ export class AgentInbox {
   }
 
   async replayPending(): Promise<number> {
+    await this.releaseStaleClaims();
     let delivered = 0;
     for (const target of await this.repository.pendingTargets()) if (!this.delivery.isRunning(target)) delivered += await this.flush(target);
     return delivered;
@@ -798,6 +780,7 @@ export class AgentInbox {
 
   /** Resume only lifecycle-notice inbox rows, leaving unrelated mail unread. */
   async replayLifecyclePending(): Promise<number> {
+    await this.releaseStaleClaims();
     let delivered = 0;
     const targets = await (this.repository.pendingLifecycleTargets?.() ?? this.repository.pendingTargets());
     for (const target of targets) delivered += await this.wakePending(target, { lifecycleOnly: true });

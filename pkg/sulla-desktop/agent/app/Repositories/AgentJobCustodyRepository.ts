@@ -54,8 +54,9 @@ export class AgentJobCustodyRepository {
       if(gated.retry)return {ok:false,code:'replacement-draining',message:'Destination lead is being replaced; retry after its replacement is persisted.',current,retryable:true};
       const effectiveInput={...input,to:gated.owner??input.to};
       const inbox = await client.query<any>(`${this.inboxScopeSql(input.taskIndex)} FOR UPDATE`, [input.jobId, input.taskIndex ?? null]);
-      const activeLease = inbox.rows.find(row => row.lease_owner && row.lease_expires_at && new Date(row.lease_expires_at) > changedAt);
-      if (activeLease) return { ok:false, code:'lease-active', message:'An inbox delivery lease is active; retry after it expires.', current, retryable:true };
+      // Inbox claims never expire; a held claim means a delivery turn is still running.
+      const activeLease = inbox.rows.find(row => row.lease_owner);
+      if (activeLease) return { ok:false, code:'lease-active', message:'An inbox delivery is in progress; retry after it finishes.', current, retryable:true };
 
       const nextVersion = current.version + 1;
       const row = await this.writeCustody(client, effectiveInput, current, nextVersion, changedAt);
