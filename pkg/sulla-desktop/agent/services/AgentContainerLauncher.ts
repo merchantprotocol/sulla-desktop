@@ -2123,7 +2123,7 @@ export async function createAgentContainerLifecycle(
       void capabilityHold?.release();
       log.warn(`[AgentContainer] ${ containerName } liveness: source=${ detail.source } state=${ detail.status ?? (detail.missing ? 'missing' : 'unknown') } exitCode=${ detail.exitCode ?? '' } oomKilled=${ detail.oomKilled ?? false }`);
       abortGraph(detail.missing ? 'persistent runtime disappeared' : 'persistent runtime exited');
-    });
+    }, { reused: Boolean(retainedContainer) });
     run.signal?.addEventListener('abort', () => lifecycleAbort.abort(), { once: true });
 
     const close = (reason = 'lifecycle-close', caller = 'createAgentContainerLifecycle.close'): Promise<AgentContainerCleanupReceipt> => {
