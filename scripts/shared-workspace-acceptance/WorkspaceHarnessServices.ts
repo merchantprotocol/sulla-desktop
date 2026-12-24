@@ -13,10 +13,11 @@ import type {
 import type { LocalGuestCommands } from './LocalGuestCommands';
 
 /**
- * The VM mirror as it already is. Production attach calls GitMirrorCache.ensure,
- * which fetches from GitHub at most every 15 minutes, so a warm join normally
- * pays only its fast check; the harness never fetches (no token in the VM
- * shell) and reports that the mirror refresh is excluded.
+ * The VM mirror as it already is. In production WorkspaceOriginRefresher
+ * calls GitMirrorCache.ensure (a GitHub fetch at most every 15 minutes) and
+ * then fetches the main checkout from the mirror. The harness never fetches
+ * from GitHub (no token in the VM shell), so a join pays the real
+ * workspace-from-mirror fetch but not the GitHub refresh, and the report says so.
  */
 export class ExistingVmMirror implements WorkspaceMirrorSource {
   constructor(private readonly guest: WorkspaceGuestCommands) {}
@@ -50,9 +51,10 @@ export class HarnessJobLiveness implements JobLivenessProbe {
 
 /**
  * Builds the real S1 composition root (`SharedWorkspaceServices`) around the
- * VM-local guest port. A fresh instance per W2 join, so the registry's
- * in-memory "verified" cache never hides the fast-path guest check a new
- * agent's ensure pays.
+ * VM-local guest port. A fresh instance per W2 join, so neither the
+ * registry's in-memory "verified" cache nor the origin refresher's TTL hides
+ * the fast-path probe and mirror fetch a new agent's join can pay (the
+ * pessimistic case: in the app one instance shares them across agents).
  */
 export class WorkspaceHarnessServices {
   readonly layout: SharedWorkspaceLayout;

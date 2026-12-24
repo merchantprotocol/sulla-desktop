@@ -61,10 +61,11 @@ export class SharedWorkspaceSessions {
     if (!agent.branch.startsWith(HARNESS_BRANCH_PREFIX)) throw new Error(`Refusing to delete non-harness branch ${ agent.branch }`);
     await services.worktrees.detach(agent.jobId, { force: true });
     const layout = this.factory.layout;
-    await this.shell.script(workspace.containerName, 'sulla-acceptance-branch-delete', [
+    // A reader of the reset gate like every other workspace change, so a reset never runs under it.
+    await services.gate.withReader(layout.repo, () => this.shell.script(workspace.containerName, 'sulla-acceptance-branch-delete', [
       'main="$1"; branch="$2"',
       'if git -C "$main" show-ref --verify --quiet "refs/heads/$branch"; then git -C "$main" branch -D -- "$branch" >/dev/null; fi',
       'git -C "$main" worktree prune',
-    ].join('\n'), [workspace.checkoutPath, agent.branch], { lock: { path: layout.gitLock, mode: 'exclusive', waitSeconds: 120 } });
+    ].join('\n'), [workspace.checkoutPath, agent.branch], { lock: { path: layout.gitLock, mode: 'exclusive', waitSeconds: 120 } }));
   }
 }

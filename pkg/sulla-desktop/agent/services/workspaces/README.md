@@ -225,12 +225,15 @@ job, worktree and harness branch it made in `finally` and on Ctrl-C.
 5. Delete the copy: `rm -rf /mnt/data/sulla-acceptance`.
 
 What each number is:
-- **W2**: fresh `SharedWorkspaceServices` → `registry.ensure` (fast path) →
-  `worktrees.attach` on a new branch → first `docker exec --workdir <worktree>`;
-  limit 5 s. No-clone/no-install evidence: install marker, main HEAD,
+- **W2**: fresh `SharedWorkspaceServices` → `registry.ensure` (fast path:
+  probe, origin refresh, main-is-current check) → `worktrees.attach` on a new
+  branch (lease, refresh, `worktree add`, module links) → first
+  `docker exec --workdir <worktree>`; limit 5 s. One untimed ensure runs first
+  so an origin move (main checkout sync) is not counted as a join. No-clone/no-install evidence: install marker, main HEAD,
   `main/.git` inode, `main/node_modules` inode+mtime and `main.tmp/` unchanged,
   plus a `docker top` watch of the workspace container during the join.
-  Excludes the S2 launcher and the `GitMirrorCache` refresh.
+  Excludes the S2 launcher and the `GitMirrorCache` GitHub fetch (the
+  workspace-from-mirror fetch is included).
 - **W3**: (`du -sxk` of the workspace root + container `SizeRw` + store
   volume) after N attaches minus before, divided by N; limit 50 MB.
   Sandboxed: per-agent container `SizeRw` of N sandboxed load agents.

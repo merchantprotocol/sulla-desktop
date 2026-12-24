@@ -51,6 +51,9 @@ export class W2JoinScenario {
   async run(joins: number, sparse: string[], label = 'w2'): Promise<W2Result> {
     const warm = await this.factory.isWarm();
     if (!warm.warm) throw new Error(`W2 needs an already-warm workspace for ${ this.factory.repo } (${ warm.detail }); run with --warm once, or open the repo in a shared-mode agent first`);
+    // Untimed: ensure also brings main to origin's default branch and reinstalls when its
+    // lockfiles moved. Doing that once here keeps an origin move out of the join samples.
+    await this.factory.create().registry.ensure(this.factory.repo);
     const samples: JoinSample[] = [];
     for (let index = 0; index < joins; index++) {
       await this.guard.assertRoom('attach another W2 worktree');
@@ -64,7 +67,7 @@ export class W2JoinScenario {
       joins:   samples,
       totalMs: totals.summary(),
       notes:   [
-        'Excludes the launcher (S2) and GitMirrorCache refresh; includes the guest round trips and git worktree add on a new branch.',
+        'Excludes the launcher (S2) and the GitHub fetch of GitMirrorCache; includes the ensure probe and main-is-current check, the workspace fetch from the VM mirror (WorkspaceOriginRefresher, fresh per join), the writer lease and git worktree add on a new branch.',
         sparse.length ? `Sparse worktree: ${ sparse.join(', ') }` : 'Full (non-sparse) worktree checkout.',
       ],
     };
