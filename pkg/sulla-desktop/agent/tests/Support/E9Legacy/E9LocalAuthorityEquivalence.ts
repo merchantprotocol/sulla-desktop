@@ -229,6 +229,7 @@ export class E9ScenarioRunner {
   async run(constructor: E9AuthorityConstructor, steps: E9Step[], prepare?: (database: LegacyVaultDatabase) => Promise<void>): Promise<E9Transcript> {
     const database = await new LegacyVaultDatabase().open();
     await E9ScenarioRunner.pinUuidDefaults(database);
+    await database.pinClock(E9Clock.START);
     await database.db.query(`ALTER TABLE users ALTER COLUMN id SET DEFAULT '${ E9_USER_ID }'::uuid`);
     if (prepare) await prepare(database);
     const determinism = E9NodeDeterminism.shared();

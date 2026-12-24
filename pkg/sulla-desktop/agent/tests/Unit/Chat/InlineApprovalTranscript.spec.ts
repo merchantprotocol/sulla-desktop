@@ -6,6 +6,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { createMessageDispatcher } from '../../../database/models/MessageDispatcher';
 import { PersonaAdapter } from '../../../../pages/chat/services/PersonaAdapter';
 
+// The suite installs without the Electron binary; the renderer IPC bridge is an external edge here.
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(() => Promise.resolve()), on: vi.fn(), once: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
+
 describe('inline approval transcript persistence', () => {
   it('persists the decision id, title and expiry once when a tool_approval event is replayed', () => {
     // risk: approval routing — reloads and WS replays must retain the exact decision and its expiry without duplicate cards.

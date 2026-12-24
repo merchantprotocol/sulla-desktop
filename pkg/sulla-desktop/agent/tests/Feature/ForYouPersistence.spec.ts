@@ -564,14 +564,14 @@ describe('Decision answer delivery behind blocked parent-lifecycle notice (PGlit
       CREATE TABLE conversation_history (
         id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, agent_id TEXT, hidden BOOLEAN DEFAULT FALSE,
         source TEXT, deleted_at TIMESTAMPTZ, last_active_at TIMESTAMPTZ DEFAULT now(),
-        message_count INTEGER DEFAULT 0, last_message_preview TEXT
+        message_count INTEGER DEFAULT 0, last_message_preview TEXT, thread_state JSONB, tags TEXT[] NOT NULL DEFAULT '{}'
       );
       CREATE TABLE human_decisions (
         id TEXT PRIMARY KEY, session_id TEXT, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT now()
       );
       CREATE TABLE conversation_messages (
         id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
-        kind TEXT NOT NULL, position INTEGER NOT NULL, payload JSONB, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL
+        kind TEXT NOT NULL, position INTEGER NOT NULL, payload JSONB, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, tags TEXT[] NOT NULL DEFAULT '{}'
       );
       CREATE TABLE agent_jobs (
         job_id TEXT PRIMARY KEY, status TEXT NOT NULL, task_count INTEGER NOT NULL DEFAULT 0,
