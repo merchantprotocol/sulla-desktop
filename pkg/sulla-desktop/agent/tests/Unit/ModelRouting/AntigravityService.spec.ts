@@ -9,7 +9,8 @@ import { PassThrough } from 'node:stream';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { AntigravityService } from '../../../languagemodels/AntigravityService';
+import { AntigravityQuotaNotice, AntigravityService } from '../../../languagemodels/AntigravityService';
+import { QuotaExceeded } from '../../../languagemodels/failures';
 import { withProviderExecutionTransport, type ProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { agentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
 import { injectSteer, isPendingSteer } from '../../../utils/steerChannel';
@@ -271,6 +272,30 @@ describe('Antigravity CLI turns', () => {
       }))).rejects.toThrow('requires an active Sulla Desktop chat or agent container');
     }
     expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it('rejects a reply that is only the agy quota notice instead of completing the turn', async() => {
+    const notice = '\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 16h8m49s.';
+    queueProcess([
+      { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: notice } },
+      { event: 'result', result: { status: 'SUCCESS', conversation_id: 'agy-session', response: notice } },
+    ]);
+    const service = new AntigravityService();
+
+    const failure = await desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Do the work' }], { onToken: vi.fn() }, { state })).catch(error => error);
+
+    expect(failure).toBeInstanceOf(QuotaExceeded);
+    expect(failure).toMatchObject({ providerId: 'antigravity', retryAfterSeconds: (16 * 3600) + (8 * 60) + 49 });
+  });
+
+  it('only treats a short reply that leads with the quota notice as a quota failure', () => {
+    const notice = new AntigravityQuotaNotice();
+
+    expect(notice.failureFor('Quota exceeded. Resets in 2d 3h')).toMatchObject({ retryAfterSeconds: (2 * 86_400) + (3 * 3600) });
+    expect(notice.failureFor('\u26a0\ufe0f Individual quota reached.')).toMatchObject({ retryAfterSeconds: undefined });
+    expect(notice.failureFor('The tests explain why the individual quota reached zero.')).toBeUndefined();
+    expect(notice.failureFor(`Quota reached ${ 'x'.repeat(500) }`)).toBeUndefined();
+    expect(notice.failureFor(undefined)).toBeUndefined();
   });
 
   it('does not replay a failed turn after a tool action', async() => {
