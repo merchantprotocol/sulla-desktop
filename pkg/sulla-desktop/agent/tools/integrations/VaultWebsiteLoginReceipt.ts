@@ -7,9 +7,10 @@ import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/lo
 
 /**
  * Tells the creating agent how to reuse a login it just saved. Vault stores an
- * http(s) URL as a website login on the creator's allow-list; its item UUID is
- * also the account ID used by the website-login list/autofill tools. This text
- * names only the site origin, never the username or the secret.
+ * http(s) URL as a website login; its optional agent allow-list is unrestricted
+ * when unset and enforced only when set. Its item UUID is also the account ID
+ * used by the website-login list/autofill tools. This text names only the site
+ * origin, never the username or the secret.
  */
 export class VaultWebsiteLoginReceipt {
   constructor(private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata()) {}
@@ -17,6 +18,6 @@ export class VaultWebsiteLoginReceipt {
   reuseHint(url: unknown): string {
     const origin = this.websiteLoginMetadata.originFrom(url);
     if (!origin) return '';
-    return ` It is a website login for ${ origin }: its item ID is also the account_id shown by vault/list; pass that account_id to vault/autofill with the tab's assetId. If you omit account_id, autofill prefers your own login for the page's host. Other agents can use this login only after the human adds them to its allow-list.`;
+    return ` It is a website login for ${ origin }: its item ID is also the account_id shown by vault/list; pass that account_id to vault/autofill with the tab's assetId. If you omit account_id, autofill prefers your own login for the page's host. Its agent allow-list is optional: when unset or null, any agent may use it; when set, only listed agents may use it.`;
   }
 }
