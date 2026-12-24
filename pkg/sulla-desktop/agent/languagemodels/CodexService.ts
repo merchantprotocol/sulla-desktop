@@ -1207,7 +1207,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           effort:     this.getEffort(),
           sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
         });
-        recordCliUsage('codex', { ...usage, model: this.launchModel() || this.getModel() }).catch(() => { /* ignore */ });
+        recordCliUsage('codex', {
+          ...usage,
+          model:                    this.launchModel() || this.getModel(),
+          // Ledger attribution + per-turn identity (cumulative snapshot) only; no session logic.
+          thread_id:                options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId,
+          cli_session_id:           capturedSessionId ?? null,
+          job_id:                   task?.jobId ?? null,
+          task_index:               task?.taskIndex ?? null,
+          agent_id:                 resolveAgentIdentity(options.state?.metadata ?? {} as any) || null,
+          cumulative_input_tokens:  usageSnapshot?.input_tokens,
+          cumulative_output_tokens: usageSnapshot?.output_tokens,
+        }).catch(() => { /* ignore */ });
         return usage;
       };
       let sawTerminalResult = false;

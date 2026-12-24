@@ -35,6 +35,7 @@ export class ModelsUsageWorker extends BaseTool {
       responseString: JSON.stringify({
         source: 'Local Sulla usage telemetry and meterable usage ledger',
         note: 'Costs are API-equivalent estimates, not subscription charges or a provider bill. A missing limit snapshot means the provider CLI has not emitted limit data yet.',
+        columns: 'Same meaning for every provider: inputTokens (= uncachedInputTokens) is input NOT served from cache; cacheReadTokens; cacheWriteTokens; outputTokens (includes reasoning). totalTokens = uncached + cache read + cache write + output. Codex rows are per-turn deltas. Daily buckets are America/Los_Angeles days.',
         filters: { provider: provider ?? null, model: model ?? null },
         ...summary,
         ...(pricing ? { pricing } : {}),
