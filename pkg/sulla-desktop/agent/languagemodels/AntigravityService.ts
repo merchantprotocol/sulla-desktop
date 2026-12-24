@@ -14,6 +14,7 @@ import {
 } from './antigravityCliConfig';
 import { antigravityConversationKey } from './antigravityProfile';
 import { antigravityToolProtocol } from './antigravityToolProtocol';
+import { QuotaExceeded } from './failures';
 import { InfrastructureFailure } from './providerRecovery';
 import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
 import { agentContainerOwnerStamp } from '../services/AgentContainerOwnership';
@@ -70,8 +71,41 @@ function parseAntigravityEvent(event: any): CliAgentEventResult {
   return {};
 }
 
+/**
+ * agy reports an exhausted plan ("⚠ Individual quota reached. Please upgrade
+ * your subscription to increase your limits. Resets in 16h8m49s.") as an
+ * ordinary agent reply and still ends the turn cleanly. Left alone, that
+ * notice is accepted as the model's answer: the worker "completes" in seconds
+ * with no work done and the quota gate never cools the provider. This turns a
+ * reply that is only that notice into a typed QuotaExceeded with its reset.
+ */
+export class AntigravityQuotaNotice {
+  private static readonly MAX_CHARS = 400;
+  private static readonly NOTICE = /^(?:\u26a0\ufe0f?\s*)?(?:individual |team |workspace )?quota (?:reached|exceeded)\b/i;
+  private static readonly RESET = /resets? in\s+((?:\d+\s*[dhms]\s*)+)/i;
+
+  failureFor(text: unknown): QuotaExceeded | undefined {
+    if (typeof text !== 'string') return undefined;
+    const reply = text.trim();
+    if (!reply || reply.length > AntigravityQuotaNotice.MAX_CHARS || !AntigravityQuotaNotice.NOTICE.test(reply)) return undefined;
+    const retryAfterSeconds = this.resetSeconds(reply);
+    const message = `Google Antigravity quota reached${ retryAfterSeconds === undefined ? '' : `; resets in ${ reply.match(AntigravityQuotaNotice.RESET)?.[1].trim() }` }.`;
+    return new QuotaExceeded('antigravity', retryAfterSeconds === undefined ? undefined : { retryAfterSeconds }, message);
+  }
+
+  private resetSeconds(reply: string): number | undefined {
+    const span = reply.match(AntigravityQuotaNotice.RESET)?.[1];
+    if (!span) return undefined;
+    const unit: Record<string, number> = { d: 86_400, h: 3_600, m: 60, s: 1 };
+    let total = 0;
+    for (const [, amount, key] of span.matchAll(/(\d+)\s*([dhms])/gi)) total += Number(amount) * unit[key.toLowerCase()];
+    return total > 0 ? total : undefined;
+  }
+}
+
 export class AntigravityService extends CliAgentService {
   private readonly quotaGate = new ModelCliQuotaGateService();
+  private readonly quotaNotice = new AntigravityQuotaNotice();
 
   constructor(model?: string, effort?: string, startDependencies: ConstructorParameters<typeof CliAgentService>[2] = {}) {
     super({
@@ -139,6 +173,8 @@ export class AntigravityService extends CliAgentService {
           : messages;
         return super.chatStream(effectiveMessages, callbacks, { ...options, conversationId });
       });
+      const quotaFailure = this.quotaNotice.failureFor(result?.content);
+      if (quotaFailure) throw quotaFailure;
       this.quotaGate.recordSuccess('antigravity', quota.accountKey);
       return result;
     } catch (error) {
