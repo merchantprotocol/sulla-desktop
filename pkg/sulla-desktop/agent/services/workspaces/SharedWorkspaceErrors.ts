@@ -46,3 +46,15 @@ export class WorkspaceResetImageUnavailableError extends Error {
     this.name = 'WorkspaceResetImageUnavailableError';
   }
 }
+
+/**
+ * run_branch_tests refused a command that would write to the tree it runs
+ * in (the writer's live worktree, or the shared packages): an install or a
+ * snapshot update. Nothing ran.
+ */
+export class BranchTestCommandRefusedError extends Error {
+  constructor(readonly command: string, readonly detail: string) {
+    super(`run_branch_tests refused "${ command }": ${ detail }. The command runs against the worker's own tree and must not write to it; run read-only test commands only (installs and snapshot updates belong to the worker).`);
+    this.name = 'BranchTestCommandRefusedError';
+  }
+}

@@ -6,16 +6,22 @@
 import { SharedWorkspaceLayout } from '../../services/workspaces/SharedWorkspaceLayout';
 import { sharedWorkspaceServicesFactory, type SharedWorkspaceServicesFactory } from '../../services/workspaces/SharedWorkspaceServicesFactory';
 import { BaseTool, type ToolResponse } from '../base';
+import { WorkspaceResetCallerPolicy } from './WorkspaceResetCallerPolicy';
 
 /**
  * `workspaces/reset_workspace`: the "Reset workspace" action (W4). Thin
  * wrapper over WorkspaceReset through the app's SharedWorkspaceServices.
+ * Any agent may preview; only manager agents may confirm
+ * (WorkspaceResetCallerPolicy).
  */
 export class ResetWorkspaceWorker extends BaseTool {
   name = '';
   description = '';
 
-  constructor(private readonly factory: SharedWorkspaceServicesFactory = sharedWorkspaceServicesFactory) { super(); }
+  constructor(
+    private readonly factory: SharedWorkspaceServicesFactory = sharedWorkspaceServicesFactory,
+    private readonly callers: WorkspaceResetCallerPolicy = new WorkspaceResetCallerPolicy(),
+  ) { super(); }
 
   protected async _validatedCall(input: { repo: string; confirm?: boolean }): Promise<ToolResponse> {
     let layout: SharedWorkspaceLayout;
@@ -40,6 +46,9 @@ export class ResetWorkspaceWorker extends BaseTool {
         return { successBoolean: false, responseString: `Not reset: pass confirm:true to reset ${ layout.repo }. (Could not read attached jobs: ${ (error as Error).message })` };
       }
     }
+
+    const caller = this.callers.decide(this.state?.metadata);
+    if (!caller.allowed) return { successBoolean: false, responseString: caller.reason, result: { repo: layout.repo, reset: false } };
 
     try {
       const report = await services.reset.reset(layout.repo);
