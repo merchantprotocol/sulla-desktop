@@ -12,7 +12,8 @@ import { QuotaWaitParkingPolicy } from '../services/QuotaWaitParkingPolicy';
 import { TurnOutputCounter } from '../services/TurnOutputCounter';
 import { OverheardTurnPolicy } from '../utils/OverheardTurnPolicy';
 import { isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, unwrapFormattedDoneReply } from '../utils/stripProtocolTags';
-import { requeuePendingSteers } from '../utils/steerChannel';
+import { DeliveredSteerLedger } from '../utils/DeliveredSteerLedger';
+import { markSteerDelivered, pendingSteers, requeuePendingSteers } from '../utils/steerChannel';
 import { logVoiceSpan } from '../utils/voiceTurn';
 import { TurnHopTiming } from '../utils/turnHopTiming';
 import Logging from '@pkg/utils/logging';
@@ -293,6 +294,18 @@ export class AgentNode extends BaseNode {
         this.bumpStateVersion(state);
       }
       // Text already dispatched to UI in executeAgent() before tool execution
+    }
+
+    // Backstop against replaying delivered input: a pending steer that is a
+    // copy of something an earlier prompt already delivered (same job message,
+    // inbox message, wait wake or human send id) is settled as
+    // delivered here instead of forcing another turn that re-sends it.
+    const deliveredSteers = DeliveredSteerLedger.of(state as any);
+    deliveredSteers.recordDelivered(state.messages as ChatMessage[]);
+    const { replayed } = deliveredSteers.partition(pendingSteers(state as any));
+    for (const steer of replayed) markSteerDelivered(steer);
+    if (replayed.length) {
+      console.log(`[AgentNode] ${ replayed.length } steer message(s) were already delivered in an earlier prompt — not replaying them`);
     }
 
     // A "Send now" steer the model never saw (it raced the final answer, or

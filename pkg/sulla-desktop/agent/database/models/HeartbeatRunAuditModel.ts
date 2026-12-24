@@ -22,6 +22,8 @@ export interface HeartbeatRunProvenance {
   deferred?: boolean;
   /** A picked route was unavailable, so HeartbeatService recorded a quiet skipped wake. */
   skipReason?: string;
+  /** No agent could run the wake (the shipped Heartbeat agent is unavailable); recorded as a failed wake. */
+  failureReason?: string;
 }
 
 export interface HeartbeatRunAuditInput {
