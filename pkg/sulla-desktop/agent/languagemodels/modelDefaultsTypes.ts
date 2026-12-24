@@ -10,7 +10,7 @@
 
 import type { AgentModelChoice } from './modelRoutingTypes';
 
-/** `agent`: that agent runs with its own Model setting. `model`: the row's shipped default agent runs on `choice`. */
+/** `agent`: that agent runs with its own Model setting, using modelChoice only if it has no own model. */
 export type ModelDefaultChoice =
  | { kind: 'agent'; agentId: string; modelChoice?: AgentModelChoice }
  | { kind: 'model'; choice: AgentModelChoice };

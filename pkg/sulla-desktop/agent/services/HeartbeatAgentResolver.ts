@@ -71,6 +71,16 @@ export class HeartbeatAgentResolver {
       if (!(error instanceof WorkerModelBindingPendingPublication)) throw error;
       return this.deferredForPendingPublication(assignedAgentId, heartbeatAgentId, startedAt, defaultModelChoice, 'assigned_agent_model_pending_publication');
     }
+    if (assigned.reason?.endsWith('_resolution_failed')) {
+      return this.deferredForAgentResolutionFailure(
+        assignedAgentId,
+        heartbeatAgentId,
+        startedAt,
+        defaultModelChoice,
+        choice.kind === 'agent' ? 'agent' : 'heartbeat_default',
+        assigned.reason,
+      );
+    }
     if (assigned.route) {
       // A model-mode default is the explicit pick for this row, so it wins over
       // any model that the shipped Heartbeat agent might own itself.
@@ -320,6 +330,37 @@ export class HeartbeatAgentResolver {
       modelChoice: heartbeatDefaultModelChoice,
       modelChoiceSource: 'agent',
       heartbeatDefaultModelChoice,
+      heartbeatRun,
+      deferred: true,
+    };
+  }
+
+  private deferredForAgentResolutionFailure(
+    assignedAgentId: string,
+    heartbeatAgentId: string,
+    startedAt: string,
+    modelChoice: AgentModelChoice,
+    modelChoiceSource: 'agent' | 'heartbeat_default',
+    fallbackReason: string,
+  ): HeartbeatAgentResolution {
+    const heartbeatRun: HeartbeatRunProvenance = {
+      assignedAgentId,
+      ranAsAgentId: assignedAgentId || heartbeatAgentId,
+      fellBack: false,
+      fallbackReason,
+      modelChoice,
+      modelChoiceSource,
+      startedAt,
+      resolvedProvider: null,
+      resolvedModel: null,
+      deferred: true,
+    };
+    return {
+      agentId: assignedAgentId || heartbeatAgentId,
+      agentConfig: undefined,
+      modelChoice,
+      modelChoiceSource,
+      heartbeatDefaultModelChoice: modelChoice,
       heartbeatRun,
       deferred: true,
     };

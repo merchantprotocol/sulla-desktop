@@ -30,6 +30,8 @@ import {
 } from '@pkg/agent/prompts/systemPromptSectionDefaults';
 
 import { postgresClient } from '../PostgresClient';
+import { SullaSettingsModel } from './SullaSettingsModel';
+import { HEARTBEAT_GOAL_UNTRACEABLE_RETIRED_DEFAULT_SHA256 } from '@pkg/agent/prompts/sections/heartbeatGoal';
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -142,6 +144,10 @@ export class SystemPromptSectionModel {
         const retired = !!existing.is_customized &&
           (def.retiredContentSha256 ?? []).includes(createHash('sha256').update(existing.content ?? '').digest('hex'));
         if (existing.is_builtin && (!existing.is_customized || retired)) {
+          if (def.id === 'heartbeat_goal'
+            && createHash('sha256').update(existing.content ?? '').digest('hex') === HEARTBEAT_GOAL_UNTRACEABLE_RETIRED_DEFAULT_SHA256) {
+            await SystemPromptSectionModel.backupRetiredHeartbeatGoal(existing.content);
+          }
           await postgresClient.query(
             `UPDATE ${ SystemPromptSectionModel.TABLE }
                SET content = $2, title = $3, priority = $4,
@@ -154,6 +160,17 @@ export class SystemPromptSectionModel {
         console.error(`[SystemPromptSectionModel] seedDefaults failed for '${ def.id }':`, err);
       }
     }
+  }
+
+  private static async backupRetiredHeartbeatGoal(content: string): Promise<void> {
+    const key = 'heartbeatGoalRetiredBackup';
+    if (await SullaSettingsModel.get(key, null)) return;
+    await SullaSettingsModel.set(key, {
+      content,
+      sha256: HEARTBEAT_GOAL_UNTRACEABLE_RETIRED_DEFAULT_SHA256,
+      backedUpAt: new Date().toISOString(),
+    }, 'json');
+    console.info('[SystemPromptSectionModel] Backed up the retired Heartbeat Goal content before refreshing its shipped default.');
   }
 
   // ──────────────────────────────────────────────

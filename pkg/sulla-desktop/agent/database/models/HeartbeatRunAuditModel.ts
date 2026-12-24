@@ -188,7 +188,9 @@ export class HeartbeatRunAuditModel {
            quota_data_state = COALESCE(EXCLUDED.quota_data_state, heartbeat_run_audit.quota_data_state),
            quota_captured_at = COALESCE(EXCLUDED.quota_captured_at, heartbeat_run_audit.quota_captured_at),
            heartbeat_run = COALESCE(EXCLUDED.heartbeat_run, heartbeat_run_audit.heartbeat_run),
-           updated_at = NOW()`,
+           updated_at = NOW()
+         WHERE heartbeat_run_audit.completed_at IS NULL
+            OR heartbeat_run_audit.completed_at < EXCLUDED.completed_at`,
         [
           input.runId,
           toAuditTimestamp(input.startedAt),
