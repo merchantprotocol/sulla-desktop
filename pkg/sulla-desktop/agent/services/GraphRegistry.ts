@@ -27,6 +27,7 @@ import { agentDefinitionService } from './AgentDefinitionService';
 import { HeartbeatAgentResolver } from './HeartbeatAgentResolver';
 import { HeartbeatToolResolver } from './HeartbeatToolResolver';
 import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
+import { HeartbeatThreadIdentity } from './HeartbeatThreadIdentity';
 import { BuiltinAgentHasher } from '../builtinAgents';
 import { turnProviderResolver } from '../nodes/TurnProviderResolver';
 import { installWorkerRoute, workerModelRouting } from './WorkerModelRouting';
@@ -592,10 +593,16 @@ export const GraphRegistry = {
   },
 
   findThreadsByChannel(channel: string): Array<{ channel: string; threadId: string; label: string; jobId?: string }> {
+    const heartbeatIdentity = new HeartbeatThreadIdentity();
     return [...registry.entries()].flatMap(([key, record]) => {
       const metadata = record.state?.metadata as any;
-      if (String(metadata?.agentId || metadata?.wsChannel || '').trim() !== channel) return [];
-      const threadId = String(metadata?.threadId || key || '').trim();
+      const isHeartbeatGraph = heartbeatIdentity.isHeartbeatGraphOnChannel(channel, metadata);
+      const belongsToHeartbeatChannel = metadata?.wsChannel === HeartbeatThreadIdentity.CHANNEL_ID && metadata?.isSubAgent !== true;
+      if (belongsToHeartbeatChannel ? !isHeartbeatGraph : String(metadata?.agentId || metadata?.wsChannel || '').trim() !== channel) return [];
+      const storedThreadId = String(metadata?.threadId || key || '').trim();
+      const threadId = isHeartbeatGraph
+        ? heartbeatIdentity.canonicalizeChannelThreadId(channel, storedThreadId)
+        : storedThreadId;
       if (!threadId) return [];
       // Only the task identity stamped on this exact thread can label it with a job.
       // delegatedJobId/jobId alone can be stale or describe a child launched by a parent.
@@ -733,8 +740,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   }
   const llmLocal = false;
 
-  const now = Date.now();
-  const threadId = `heartbeat_${ now }`;
+  const threadId = HeartbeatThreadIdentity.THREAD_ID;
 
   const heartbeatTools = heartbeatResolution.deferred
     ? { allowedToolNames: [], llmTools: [] }
