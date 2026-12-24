@@ -500,6 +500,7 @@ export class SpawnAgentWorker extends BaseTool {
       if (!workspaceFields.ok) {
         return { successBoolean: false, responseString: `Task ${ i }: ${ workspaceFields.error }` };
       }
+      for (const note of workspaceFields.notes) Logging.background.warn(`[spawn_agent] Task ${ i }: ${ note }`);
       this.workspaceLaunchFields.set(tasks[i], workspaceFields.fields);
       try {
         const hasOverride = Boolean(tasks[i].model?.trim() || tasks[i].provider?.trim());

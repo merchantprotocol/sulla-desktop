@@ -68,8 +68,9 @@ export type WorkspaceNeedDecision =
  *     subconscious type/slot (`none`) → `config.exclude_sections` contains
  *     `workspace` (`none`) → an explicit `allowed_tools` list (`code` only if
  *     it holds a git tool that changes a checkout: commit, push, checkout,
- *     clone, worktree...; read-only `git_status`/`git_log`/`git_diff`/
- *     `git_blame`, GitHub API tools and `exec` alone are not code work) →
+ *     clone, worktree..., or grants the whole `github` category; read-only
+ *     `git_status`/`git_log`/`git_diff`/`git_blame`, individual GitHub API
+ *     tools and `exec` alone are not code work) →
  *     CodeAgentCatalog (`code`) → otherwise `none`. So ordinary chats and
  *     non-code managers get nothing, even when their brief names a repo.
  *  5. `code` + a valid repo: `shared(repo, branch?)`. `code` without a repo:
@@ -79,10 +80,24 @@ export type WorkspaceNeedDecision =
  * Pure and synchronous: the caller passes facts; nothing is read or written.
  */
 export class WorkspaceNeedPolicy {
-  /** `git_<verb>` tools that change a local checkout, so the agent needs a worktree. */
+  /**
+   * `git_<verb>` tools that change a local checkout, so the agent needs a
+   * worktree. The registered ones (agent/tools/github, category `github`) are
+   * git_add, git_branch, git_checkout, git_clone, git_commit, git_pull,
+   * git_push, git_stash and git_worktree; the rest are kept for future tools.
+   */
   static readonly CHECKOUT_WRITING_GIT_VERBS: readonly string[] = Object.freeze([
-    'add', 'checkout', 'cherry_pick', 'clone', 'commit', 'merge', 'mv', 'pull',
+    'add', 'branch', 'checkout', 'cherry_pick', 'clone', 'commit', 'merge', 'mv', 'pull',
     'push', 'rebase', 'reset', 'restore', 'rm', 'stash', 'switch', 'worktree',
+  ]);
+
+  /**
+   * Allowlist entries that grant a whole category (or everything) holding the
+   * checkout-writing git tools: their real category is `github`; `git` is
+   * accepted too, and `*` covers every tool.
+   */
+  static readonly CHECKOUT_WRITING_WILDCARDS: readonly string[] = Object.freeze([
+    'github', 'github/*', 'git', 'git/*', '*', '*/*',
   ]);
 
   constructor(
@@ -162,14 +177,15 @@ export class WorkspaceNeedPolicy {
   }
 
   /**
-   * `git_commit`, `github/git_push`, the whole `git` category: a tool that
-   * writes to a local checkout. Read-only local git (`git_status`, `git_log`,
-   * `git_diff`, `git_blame`, `git_conflicts`) and GitHub API tools
+   * `git_commit`, `github/git_push`, the whole `github` category (`github`,
+   * `github/*`) or `*`: a tool that writes to a local checkout. Read-only
+   * local git (`git_status`, `git_log`, `git_diff`, `git_blame`,
+   * `git_conflicts`, `git_fetch`) and individual GitHub API tools
    * (`github_read_file`, `github_create_pr`) do not need a workspace.
    */
   private isCheckoutWritingGitTool(tool: string): boolean {
     const normalized = tool.trim().toLowerCase();
-    if (normalized === 'git' || normalized === 'git/*') return true;
+    if (WorkspaceNeedPolicy.CHECKOUT_WRITING_WILDCARDS.includes(normalized)) return true;
     const name = normalized.includes('/') ? normalized.slice(normalized.lastIndexOf('/') + 1) : normalized;
     return name.startsWith('git_') && WorkspaceNeedPolicy.CHECKOUT_WRITING_GIT_VERBS.includes(name.slice('git_'.length));
   }
