@@ -10,6 +10,12 @@ import type { HeartbeatWakeBatch } from './HeartbeatWakeCoalescer';
 
 export const HEARTBEAT_RUN_LEASE_TTL_MS = 60_000;
 export const HEARTBEAT_RUN_LEASE_RENEW_MS = 20_000;
+/**
+ * Hard cap on one leased Heartbeat cycle. Past this the owner stops renewing,
+ * aborts the cycle and releases the lease so a hung graph run cannot hold the
+ * singleton lock for the life of the process.
+ */
+export const HEARTBEAT_MAX_RUN_DURATION_MS = 45 * 60_000;
 const HEARTBEAT_RUN_LEASE_KEY = 'sulla:heartbeat:run_lease:v1';
 
 export interface HeartbeatRunLeaseOwner {
@@ -44,9 +50,11 @@ export interface HeartbeatLeaseHandoff {
 export interface HeartbeatRunLeaseStore {
   claim(owner: HeartbeatRunLeaseOwner, reason: string, initialWork: HeartbeatLeaseWork, ttlMs: number): Promise<boolean>;
   queueWake(reason: string, workflowRecovery: HeartbeatWorkflowRecoveryRequest | undefined, ttlMs: number): Promise<boolean>;
-  begin(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseWork | null>;
+  begin(owner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<HeartbeatLeaseWork | null>;
   renew(owner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<boolean>;
   complete(owner: HeartbeatRunLeaseOwner, nextOwner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<HeartbeatLeaseHandoff | null>;
+  /** Token-fenced delete. Returns the wakes queued on the record, or null when another owner holds it. */
+  release(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseWork | null>;
 }
 
 export interface HeartbeatLeaseProcessLiveness {
@@ -123,16 +131,20 @@ export class RedisHeartbeatRunLeaseStore implements HeartbeatRunLeaseStore {
     return Number(result) === 1;
   }
 
-  async begin(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseWork | null> {
+  async begin(owner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<HeartbeatLeaseWork | null> {
     const client = await this.client();
     const result = this.parseResult(await client.eval(RedisHeartbeatRunLeaseStore.BEGIN_SCRIPT, 1,
-      HEARTBEAT_RUN_LEASE_KEY, owner.token)) as { status?: string } & HeartbeatLeaseWork;
+      HEARTBEAT_RUN_LEASE_KEY, owner.token, String(ttlMs))) as { status?: string } & HeartbeatLeaseWork;
     if (result.status !== 'begun') return null;
-    return {
-      count: Number(result.count) || 0,
-      reasons: Array.isArray(result.reasons) ? result.reasons.map(String) : [],
-      workflowRecoveries: Array.isArray(result.workflowRecoveries) ? result.workflowRecoveries : [],
-    };
+    return this.toWork(result);
+  }
+
+  async release(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseWork | null> {
+    const client = await this.client();
+    const result = this.parseResult(await client.eval(RedisHeartbeatRunLeaseStore.RELEASE_SCRIPT, 1,
+      HEARTBEAT_RUN_LEASE_KEY, owner.token)) as { status?: string } & HeartbeatLeaseWork;
+    if (result.status !== 'released') return null;
+    return this.toWork(result);
   }
 
   async renew(owner: HeartbeatRunLeaseOwner, ttlMs: number): Promise<boolean> {
@@ -150,13 +162,14 @@ export class RedisHeartbeatRunLeaseStore implements HeartbeatRunLeaseStore {
         owner?: HeartbeatRunLeaseOwner | null;
       } & HeartbeatLeaseWork;
     if (result.status !== 'completed') return null;
+    return { owner: result.owner ?? null, work: this.toWork(result) };
+  }
+
+  private toWork(result: Partial<HeartbeatLeaseWork>): HeartbeatLeaseWork {
     return {
-      owner: result.owner ?? null,
-      work: {
-        count: Number(result.count) || 0,
-        reasons: Array.isArray(result.reasons) ? result.reasons.map(String) : [],
-        workflowRecoveries: Array.isArray(result.workflowRecoveries) ? result.workflowRecoveries : [],
-      },
+      count: Number(result.count) || 0,
+      reasons: Array.isArray(result.reasons) ? result.reasons.map(String) : [],
+      workflowRecoveries: Array.isArray(result.workflowRecoveries) ? result.workflowRecoveries : [],
     };
   }
 
@@ -276,8 +289,23 @@ record.pendingWakeCount = 0
 record.pendingWakeReasons = {}
 record.pendingWorkflowRecoveries = {}
 local remaining = redis.call('PTTL', key)
-redis.call('SET', key, cjson.encode(record), 'PX', remaining > 0 and remaining or 60000)
+redis.call('SET', key, cjson.encode(record), 'PX', remaining > 0 and remaining or tonumber(ARGV[2]))
 return cjson.encode(work)
+`;
+
+  private static readonly RELEASE_SCRIPT = `
+local key = KEYS[1]
+local raw = redis.call('GET', key)
+if not raw then return cjson.encode({ status = 'lost' }) end
+local record = cjson.decode(raw)
+if not record.owner or record.owner.token ~= ARGV[1] then return cjson.encode({ status = 'lost' }) end
+redis.call('DEL', key)
+return cjson.encode({
+  status = 'released',
+  count = record.pendingWakeCount or 0,
+  reasons = record.pendingWakeReasons or {},
+  workflowRecoveries = record.pendingWorkflowRecoveries or {}
+})
 `;
 
   private static readonly RENEW_SCRIPT = `
@@ -316,6 +344,66 @@ export interface HeartbeatLeaseRenewal {
   stop(): void;
 }
 
+/** Receives the two ways a leased cycle can end without its own completion. */
+export interface HeartbeatLeaseRenewalListener {
+  /** Redis no longer holds this owner's token (or renewal errored). */
+  onLeaseLost(error?: unknown): void;
+  /** The cycle ran past the max run duration; renewal has already stopped. */
+  onRunDurationExceeded(elapsedMs: number): void;
+}
+
+/** One cycle's renewal loop: renews every interval until stopped, lost, or capped. */
+export class HeartbeatLeaseRenewalLoop implements HeartbeatLeaseRenewal {
+  private stopped = false;
+  private inFlight = false;
+  private readonly startedMs: number;
+  private readonly renewTimer: ReturnType<typeof setInterval>;
+  private readonly capTimer: ReturnType<typeof setTimeout>;
+
+  constructor(
+    private readonly store: HeartbeatRunLeaseStore,
+    private readonly owner: HeartbeatRunLeaseOwner,
+    private readonly listener: HeartbeatLeaseRenewalListener,
+    private readonly ttlMs: number,
+    renewEveryMs: number,
+    maxRunMs: number,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.startedMs = this.now();
+    this.renewTimer = setInterval(() => this.renew(), renewEveryMs);
+    this.capTimer = setTimeout(() => this.expire(), maxRunMs);
+    (this.renewTimer as any).unref?.();
+    (this.capTimer as any).unref?.();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    clearInterval(this.renewTimer);
+    clearTimeout(this.capTimer);
+  }
+
+  private renew(): void {
+    if (this.stopped || this.inFlight) return;
+    this.inFlight = true;
+    void this.store.renew(this.owner, this.ttlMs)
+      .then(renewed => { if (!renewed) this.lose(new Error('Heartbeat run lease ownership was lost.')); })
+      .catch(error => this.lose(error))
+      .finally(() => { this.inFlight = false; });
+  }
+
+  private lose(error: unknown): void {
+    if (this.stopped) return;
+    this.stop();
+    this.listener.onLeaseLost(error);
+  }
+
+  private expire(): void {
+    if (this.stopped) return;
+    this.stop();
+    this.listener.onRunDurationExceeded(this.now() - this.startedMs);
+  }
+}
+
 /** Owns per-process identity and lease renewal policy; all expiry is Redis-side. */
 export class HeartbeatRunLease {
   private static readonly processBootId = randomUUID();
@@ -330,6 +418,7 @@ export class HeartbeatRunLease {
     private readonly processId = process.pid,
     private readonly ttlMs = HEARTBEAT_RUN_LEASE_TTL_MS,
     private readonly renewEveryMs = HEARTBEAT_RUN_LEASE_RENEW_MS,
+    readonly maxRunMs = HEARTBEAT_MAX_RUN_DURATION_MS,
   ) {}
 
   async claim(reason: string, initialWork: HeartbeatWakeBatch): Promise<HeartbeatLeaseClaim> {
@@ -353,7 +442,11 @@ export class HeartbeatRunLease {
   }
 
   begin(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseWork | null> {
-    return this.store.begin(owner);
+    return this.store.begin(owner, this.ttlMs);
+  }
+
+  release(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseWork | null> {
+    return this.store.release(owner);
   }
 
   complete(owner: HeartbeatRunLeaseOwner): Promise<HeartbeatLeaseHandoff | null> {
@@ -361,29 +454,7 @@ export class HeartbeatRunLease {
     return this.store.complete(owner, nextOwner, this.ttlMs);
   }
 
-  renewPeriodically(owner: HeartbeatRunLeaseOwner, onLost: (error?: unknown) => void): HeartbeatLeaseRenewal {
-    let stopped = false;
-    let lost = false;
-    let inFlight = false;
-    const lose = (error?: unknown): void => {
-      if (lost || stopped) return;
-      lost = true;
-      onLost(error);
-    };
-    const timer = setInterval(() => {
-      if (stopped || lost || inFlight) return;
-      inFlight = true;
-      void this.store.renew(owner, this.ttlMs)
-        .then(renewed => { if (!renewed) lose(new Error('Heartbeat run lease ownership was lost.')); })
-        .catch(error => lose(error))
-        .finally(() => { inFlight = false; });
-    }, this.renewEveryMs);
-    (timer as any).unref?.();
-    return {
-      stop: () => {
-        stopped = true;
-        clearInterval(timer);
-      },
-    };
+  renewPeriodically(owner: HeartbeatRunLeaseOwner, listener: HeartbeatLeaseRenewalListener): HeartbeatLeaseRenewal {
+    return new HeartbeatLeaseRenewalLoop(this.store, owner, listener, this.ttlMs, this.renewEveryMs, this.maxRunMs);
   }
 }

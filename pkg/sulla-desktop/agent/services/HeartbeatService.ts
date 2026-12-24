@@ -120,6 +120,8 @@ export class HeartbeatService implements HeartbeatWakeRequester {
   private isExecuting = false;
   private lastTriggerMs = 0; // simple in-memory last-run tracker
   private leaseLost = false;
+  /** Bumped per claimed run; a hung run detached by the max-duration cap sees a stale value and stops touching shared state. */
+  private runGeneration = 0;
 
   // ── Circular event history buffer ──
   private eventBuffer: (HeartbeatEvent | null)[] = new Array(MAX_EVENT_HISTORY).fill(null);
@@ -441,20 +443,28 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     }
 
     this.isExecuting = true;
+    const generation = ++this.runGeneration;
     let owner: HeartbeatRunLeaseOwner | null = claim.owner;
     let cycleReason = reason;
     let carriedWork: HeartbeatLeaseWork = { count: 0, reasons: [], workflowRecoveries: [] };
     try {
       while (owner) {
         this.leaseLost = false;
-        const renewal: HeartbeatLeaseRenewal = this.runLease.renewPeriodically(owner, error => {
-          this.leaseLost = true;
-          this.activeAbort?.abort();
-          const message = error instanceof Error ? error.message : String(error ?? 'lease ownership was lost');
-          this.recordEvent('heartbeat_error', `Heartbeat run lease lost; aborting active cycle: ${ message }`, { error: message });
+        const cycleOwner: HeartbeatRunLeaseOwner = owner;
+        const renewal: HeartbeatLeaseRenewal = this.runLease.renewPeriodically(cycleOwner, {
+          onLeaseLost: (error) => {
+            if (generation !== this.runGeneration) return;
+            this.leaseLost = true;
+            this.activeAbort?.abort();
+            const message = error instanceof Error ? error.message : String(error ?? 'lease ownership was lost');
+            this.recordEvent('heartbeat_error', `Heartbeat run lease lost; aborting active cycle: ${ message }`, { error: message });
+          },
+          onRunDurationExceeded: (elapsedMs) => {
+            void this.releaseHungRun(cycleOwner, generation, elapsedMs);
+          },
         });
         try {
-          await this.executeHeartbeatCycle(owner, cycleReason, carriedWork);
+          await this.executeHeartbeatCycle(cycleOwner, cycleReason, carriedWork);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           this.totalErrors++;
@@ -463,6 +473,10 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         } finally {
           renewal.stop();
         }
+
+        // The max-duration cap already released this owner's lease and handed
+        // the service to the next ping; a late-returning hung cycle stops here.
+        if (generation !== this.runGeneration) return;
 
         let handoff;
         try {
@@ -506,10 +520,47 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         }
       }
     } finally {
-      this.isExecuting = false;
-      this.executionStartedMs = 0;
-      if (this.wakeCoalescer.hasPending() && this.initialized) setImmediate(() => { void this.checkAndMaybeTrigger(); });
+      if (generation === this.runGeneration) {
+        this.isExecuting = false;
+        this.executionStartedMs = 0;
+        if (this.wakeCoalescer.hasPending() && this.initialized) setImmediate(() => { void this.checkAndMaybeTrigger(); });
+      }
     }
+  }
+
+  /**
+   * Max-run cap (HEARTBEAT_MAX_RUN_DURATION_MS): renewal has stopped. Detach the
+   * hung cycle, abort it, release the lease by token, and leave the service
+   * idle so the next ping claims a fresh run instead of waiting on the hang.
+   */
+  private async releaseHungRun(owner: HeartbeatRunLeaseOwner, generation: number, elapsedMs: number): Promise<void> {
+    if (generation !== this.runGeneration) return;
+    this.runGeneration++;
+    this.leaseLost = true;
+    this.activeAbort?.abort();
+    this.activeAbort = null;
+    this.isExecuting = false;
+    this.executionStartedMs = 0;
+    this.totalErrors++;
+    this.consecutiveFailures++;
+    const minutes = Math.round(elapsedMs / 60_000);
+    const capMinutes = Math.round(this.runLease.maxRunMs / 60_000);
+    this.recordEvent('heartbeat_error', `Heartbeat run exceeded the ${ capMinutes } min cap after ${ minutes } min; aborted the cycle and released the run lease.`, {
+      error: 'max run duration exceeded',
+      durationMs: elapsedMs,
+    });
+    try {
+      const queued = await this.runLease.release(owner);
+      if (!queued) {
+        this.recordEvent('heartbeat_error', 'Hung Heartbeat run lease was already held by another owner at release; left it untouched.');
+      } else if (queued.count || queued.workflowRecoveries.length) {
+        this.wakeCoalescer.restore(queued);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.recordEvent('heartbeat_error', `Could not release hung Heartbeat run lease (Redis TTL will expire it): ${ message }`, { error: message });
+    }
+    if (this.wakeCoalescer.hasPending() && this.initialized) void this.checkAndMaybeTrigger();
   }
 
   private async executeHeartbeatCycle(
@@ -538,9 +589,10 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     });
 
     // Create abort controller for this execution
-    this.activeAbort = new AbortController();
-    if (this.leaseLost) this.activeAbort.abort();
-    const { signal } = this.activeAbort;
+    const abort = new AbortController();
+    this.activeAbort = abort;
+    if (this.leaseLost) abort.abort();
+    const { signal } = abort;
 
     // Prevent Mac from sleeping while the heartbeat agent works
     startCaffeinate('heartbeat');
@@ -695,8 +747,11 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       }
       stopCaffeinate('heartbeat');
       this.recordEvent('sleep_prevention_stopped', 'caffeinate released after heartbeat execution');
-      this.activeAbort = null;
-      this.executionStartedMs = 0;
+      // A cycle detached by the max-run cap must not clear a newer cycle's state.
+      if (this.activeAbort === abort) {
+        this.activeAbort = null;
+        this.executionStartedMs = 0;
+      }
       try {
         const nextDecision = await this.refreshPaceDecision();
         this.paceDecision = nextDecision;
