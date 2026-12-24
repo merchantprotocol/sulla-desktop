@@ -16,6 +16,9 @@ agent works on. This folder holds the core classes only; the launcher,
 | `WorkspaceReset` | Dump and rebuild a repo's workspace without losing local work. |
 | `WorkspaceIsolationPolicy` | `launch override ?? agent definition runSandboxed ?? false` → `shared` or `sandboxed`. |
 | `GuestRuntimeWorkspaceCommands` | Adapter over the existing `runGuest` (`sulla-runtime exec --`) helper. |
+| `SharedWorkspaceServicesFactory` | Builds the app's one `SharedWorkspaceServices` (and `BranchTestRunner`) lazily with production adapters; the `workspaces/*` tools share it. |
+| `BranchTestRunner` | W5: `run({repo, branch, command})` attaches read-only, runs under `runShared`, returns exit code + bounded output tail, detaches. |
+| `PresentAgentImageProvider`, `ConservativeJobLiveness` | Interim adapters until the launcher wiring (S2): the agent image already in the guest; every job reported alive. |
 | `WorkspaceOriginRefresher` | One TTL'd (10 s), single-flighted mirror + workspace fetch per repo, outside `git.lock`. |
 | `WorkspaceContainerShell`, `ContainerCommandDeadline`, `GuestWorkspaceLock`, `WorkspaceConcurrency` | `docker exec` scripts with positional args, in-container `timeout -k` deadline and `flock` wrapping, in-process single-flight/serial queue/reader-writer reset gate. |
 
@@ -57,7 +60,21 @@ agent works on. This folder holds the core classes only; the launcher,
    Local state fails closed: only a path that does not exist is `missing`;
    any git error is `condition: 'unknown'`, which is kept like dirty work.
    The branch ref is never deleted. The lease is released either way.
+   `detachReadOnly(attached)` removes a `wt-ro/` tree afterwards (never the writer's).
 5. **Reset** (`WorkspaceReset.reset(repo)`): see failure modes.
+
+## Agent tools
+
+- `workspaces/reset_workspace {repo, confirm?}`: without `confirm: true` it only
+  lists attached writer jobs; with it, runs `WorkspaceReset.reset` and returns
+  `restored`, `rescued` (kind, bundle/patch/untracked paths), `rescuedStashes`,
+  `attachedJobs`, `preservedRoot` and `durationMs`.
+- `workspaces/run_branch_tests {repo, branch, command, timeoutSeconds?}`:
+  `BranchTestRunner.run`. Runs in the worker's own worktree when it exists (sees
+  uncommitted work), else a detached tree at `origin/<branch>`; output goes to a
+  temp file outside the worktree, the last 16 KB is returned, and
+  `worktreeChanged` flags a command that itself changed HEAD or `git status`.
+  Concurrent runs on one branch share one read-only tree; the last one removes it.
 
 ## Paths, names and locks (W8: shared and sandboxed side by side)
 
