@@ -1662,7 +1662,8 @@ class LauncherSharedWorkspaceSessions {
     }
     const startedAt = Date.now();
     const line = (mode: string, reason: string, extra = '') => perf.log(`[WorkspaceJoin] mode=${ mode } rule=${ decision.rule } reason=${ JSON.stringify(reason) } job=${ run.jobId } task=${ run.taskIndex }${ resuming ? ' resume=1' : '' }${ extra } totalMs=${ Date.now() - startedAt }`);
-    let port: SharedWorkspaceLaunchPort;
+    // Definitely assigned whenever outcome is a join: every throw or fallback in the try below ends in a sandboxed outcome.
+    let port!: SharedWorkspaceLaunchPort;
     let outcome: SharedWorkspaceJoinOutcome;
     try {
       port = await this.port(injected);
