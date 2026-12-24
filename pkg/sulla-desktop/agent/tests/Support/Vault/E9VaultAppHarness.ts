@@ -15,8 +15,25 @@ import type { VaultConfig } from '../../../../../../services/sulla-vault/src/con
 import type { Database } from '../../../../../../services/sulla-vault/src/db';
 import type { LocalVaultAuthority } from '../../../../../../services/sulla-vault/src/localAuthority';
 import type { AuditFileEvent } from '../../../../../../services/sulla-vault/src/auditFileSink';
+import { AdmissionController, type BrokerAdmissionController } from '../../../../../../services/sulla-vault/src/http/AdmissionController';
 
-export type VaultAppFactory = (db: Database, config: VaultConfig, options: { localAuthority?: LocalVaultAuthority }) => express.Express;
+export interface VaultAppOptions {
+  localAuthority?: LocalVaultAuthority;
+  admissionController?: BrokerAdmissionController;
+}
+
+export type VaultAppFactory = (db: Database, config: VaultConfig, options: VaultAppOptions) => express.Express;
+
+/**
+ * The real broker admission controller with the process measurements pinned. Without this it reads
+ * the test runner's own RSS against the default 768 MB container budget and sheds broker calls with
+ * VAULT_BUSY whenever the suite is large, which makes the comparison depend on the runner's memory.
+ */
+export class CharacterizationAdmission {
+  create(): BrokerAdmissionController {
+    return new AdmissionController({ rssBytes: () => 0, eventLoopLagP99Ms: () => 0 });
+  }
+}
 
 export interface RecordedCall { method: string; args: unknown[] }
 

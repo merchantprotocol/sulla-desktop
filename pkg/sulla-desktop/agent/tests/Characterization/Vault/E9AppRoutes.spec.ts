@@ -6,6 +6,8 @@
 // E9 app.ts characterization: the vault HTTP app must keep the exact route table, middleware
 // order and per-route HTTP behaviour (status, headers, body, error codes, authority calls) of the
 // frozen pre-refactor copy. Every case runs the legacy app and the current app side by side.
+// Changes made on purpose after the freeze are listed in IntendedDrift / IntendedRouteDrift with
+// the commit that made them; everything else must still match the legacy app exactly.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -13,7 +15,7 @@ import { createApp } from '../../../../../../services/sulla-vault/src/app';
 import { LocalVaultError } from '../../../../../../services/sulla-vault/src/localAuthority';
 import { createApp as createLegacyApp } from '../../Support/E9Legacy/app.legacy';
 import {
-  AuthorityDouble, DatabaseDouble, VaultAppConfigFactory, VaultAppProbe, VaultRouteTable,
+  AuthorityDouble, CharacterizationAdmission, DatabaseDouble, VaultAppConfigFactory, VaultAppProbe, VaultRouteTable,
   type HttpOutcome, type HttpRequestSpec, type RecordedCall, type VaultAppFactory,
 } from '../../Support/Vault/E9VaultAppHarness';
 
@@ -31,6 +33,72 @@ interface RouteCase {
   request: HttpRequestSpec;
   status: number;
   setup?: (authority: AuthorityDouble, database: DatabaseDouble) => void;
+  /** Turns the legacy outcome into the current app's outcome for a change made on purpose. */
+  drift?: (legacy: HttpOutcome) => HttpOutcome;
+}
+
+/** HTTP behaviour the current app changed on purpose after the E9 freeze, one rule per commit. */
+class IntendedDrift {
+  private static readonly legacyCorsHeaders = 'Authorization, Content-Type, X-Sulla-Accounts-Authorization, X-Sulla-Accounts-Authority-Id, X-Sulla-Authority-Id, X-Sulla-Organization-Id';
+  private static readonly currentCorsHeaders = 'Authorization, Content-Type, X-Sulla-Accounts-Authorization, X-Sulla-Accounts-Authority-Id, X-Sulla-Authority-Id, X-Sulla-Broker-Request, X-Sulla-Call-Id, X-Sulla-Organization-Id';
+
+  /** 31c5b38b (#3185): /healthz reports the build commit (unknown when none is injected). */
+  static healthzCommitSha(outcome: HttpOutcome): HttpOutcome {
+    return IntendedDrift.withJsonBody(outcome, { ...(outcome.body as Record<string, unknown>), commitSha: 'unknown' });
+  }
+
+  /** 8fd5bd3e (#3302): extension CORS also allows the broker-request and call-id headers. */
+  static corsCallHeaders(outcome: HttpOutcome): HttpOutcome {
+    expect(outcome.headers['access-control-allow-headers']).toBe(IntendedDrift.legacyCorsHeaders);
+    return { ...outcome, headers: { ...outcome.headers, 'access-control-allow-headers': IntendedDrift.currentCorsHeaders } };
+  }
+
+  /** 8fd5bd3e (#3302): a malformed JSON body is a 400 invalid_request_body instead of a 500. */
+  static malformedJsonIsBadRequest(outcome: HttpOutcome): HttpOutcome {
+    return IntendedDrift.withJsonBody({ ...outcome, status: 400 }, { error: 'invalid_request_body', code: 'invalid_request_body' });
+  }
+
+  static both(first: (o: HttpOutcome) => HttpOutcome, second: (o: HttpOutcome) => HttpOutcome): (o: HttpOutcome) => HttpOutcome {
+    return outcome => second(first(outcome));
+  }
+
+  private static withJsonBody(outcome: HttpOutcome, body: Record<string, unknown>): HttpOutcome {
+    return { ...outcome, body, headers: { ...outcome.headers, 'content-length': String(Buffer.byteLength(JSON.stringify(body))) } };
+  }
+}
+
+/** Route-table layers added on purpose after the E9 freeze, inserted where the current app mounts them. */
+class IntendedRouteDrift {
+  /**
+   * 31c5b38b (#3185) / 8fd5bd3e (#3302): call instrumentation and broker admission run as two more
+   * app-wide middleware ahead of the JSON parser.
+   */
+  private static readonly middlewareBeforeJsonParser = 2;
+  /** 3d8725db (#3270) agent-metadata, c28b1170 (#4355) presence, ce6fa808 website-login fill. */
+  private static readonly routesAfterMetadata = [
+    '/v1/broker/integrations/:integrationId/agent-metadata',
+    '/v1/broker/integrations/:integrationId/presence',
+    '/v1/broker/website-login/fill-action',
+  ];
+
+  apply(legacy: unknown[]): unknown[] {
+    const layers = legacy as Array<Record<string, unknown>>;
+    const parser = layers.findIndex(layer => layer.name === 'jsonParser');
+    expect(parser, 'legacy JSON parser layer').toBeGreaterThan(0);
+    const metadata = layers.findIndex(layer => layer.path === '/v1/broker/integrations/:integrationId/metadata');
+    expect(metadata, 'legacy integration metadata route').toBeGreaterThan(parser);
+    const appWide = layers[parser - 1];
+    const added = IntendedRouteDrift.routesAfterMetadata.map(path => ({
+      kind: 'route', name: 'handle', path, methods: ['post'], handlers: 1, matches: [],
+    }));
+    return [
+      ...layers.slice(0, parser),
+      ...Array.from({ length: IntendedRouteDrift.middlewareBeforeJsonParser }, () => ({ ...appWide })),
+      ...layers.slice(parser, metadata + 1),
+      ...added,
+      ...layers.slice(metadata + 1),
+    ];
+  }
 }
 
 const vaultError = (code: string, status: number, message: string, reason?: string) => () => { throw new LocalVaultError(code, status, message, reason) };
@@ -41,12 +109,13 @@ const throwing = (error: unknown) => async() => { throw error };
 class AppEquivalence {
   private readonly probe = new VaultAppProbe();
   private readonly config = new VaultAppConfigFactory();
+  private readonly admission = new CharacterizationAdmission();
 
   async run(factory: VaultAppFactory, routeCase: RouteCase): Promise<{ outcome: HttpOutcome; calls: RecordedCall[]; queries: unknown[] }> {
     const authority = new AuthorityDouble();
     const database = new DatabaseDouble();
     routeCase.setup?.(authority, database);
-    const app = factory(database.db, this.config.create(), { localAuthority: authority.authority });
+    const app = factory(database.db, this.config.create(), { localAuthority: authority.authority, admissionController: this.admission.create() });
     const outcome = await this.probe.send(app, routeCase.request);
     return { outcome, calls: authority.calls, queries: database.queries };
   }
@@ -58,7 +127,8 @@ class AppEquivalence {
     if (legacy.outcome.maxAge !== undefined || current.outcome.maxAge !== undefined) {
       expect(Math.abs((legacy.outcome.maxAge ?? -10) - (current.outcome.maxAge ?? 10)), `${ routeCase.name }: cookie Max-Age`).toBeLessThanOrEqual(1);
     }
-    expect({ ...current.outcome, maxAge: undefined }, routeCase.name).toEqual({ ...legacy.outcome, maxAge: undefined });
+    const expected = routeCase.drift ? routeCase.drift(legacy.outcome) : legacy.outcome;
+    expect({ ...current.outcome, maxAge: undefined }, routeCase.name).toEqual({ ...expected, maxAge: undefined });
     expect(current.calls, `${ routeCase.name }: authority calls`).toEqual(legacy.calls);
     expect(current.queries, `${ routeCase.name }: database queries`).toEqual(legacy.queries);
   }
@@ -66,14 +136,14 @@ class AppEquivalence {
 
 const cases: RouteCase[] = [
   // CORS preflight and headers
-  { name: 'preflight from a chrome extension', status: 204, request: { method: 'OPTIONS', path: '/v1/broker/status', headers: { origin: 'chrome-extension://abc' } } },
-  { name: 'preflight from a configured extension origin', status: 204, request: { method: 'OPTIONS', path: '/v1/human/items', headers: { origin: 'https://ext.example.test' } } },
+  { name: 'preflight from a chrome extension', status: 204, request: { method: 'OPTIONS', path: '/v1/broker/status', headers: { origin: 'chrome-extension://abc' } }, drift: IntendedDrift.corsCallHeaders },
+  { name: 'preflight from a configured extension origin', status: 204, request: { method: 'OPTIONS', path: '/v1/human/items', headers: { origin: 'https://ext.example.test' } }, drift: IntendedDrift.corsCallHeaders },
   { name: 'preflight from an unknown origin', status: 403, request: { method: 'OPTIONS', path: '/v1/broker/status', headers: { origin: 'https://evil.example.test' } } },
   { name: 'preflight without origin', status: 403, request: { method: 'OPTIONS', path: '/healthz' } },
-  { name: 'CORS headers on a normal extension request', status: 200, request: { method: 'GET', path: '/healthz', headers: { origin: 'chrome-extension://abc' } } },
+  { name: 'CORS headers on a normal extension request', status: 200, request: { method: 'GET', path: '/healthz', headers: { origin: 'chrome-extension://abc' } }, drift: IntendedDrift.both(IntendedDrift.corsCallHeaders, IntendedDrift.healthzCommitSha) },
   // health
-  { name: 'healthz with Postgres up', status: 200, request: { method: 'GET', path: '/healthz' } },
-  { name: 'healthz with Postgres down', status: 503, request: { method: 'GET', path: '/healthz' }, setup: (_a, db) => { db.failure = Object.assign(new Error('down'), { code: '57P01' }) } },
+  { name: 'healthz with Postgres up', status: 200, request: { method: 'GET', path: '/healthz' }, drift: IntendedDrift.healthzCommitSha },
+  { name: 'healthz with Postgres down', status: 503, request: { method: 'GET', path: '/healthz' }, setup: (_a, db) => { db.failure = Object.assign(new Error('down'), { code: '57P01' }) }, drift: IntendedDrift.healthzCommitSha },
   { name: 'healthz with a non-transient database error', status: 500, request: { method: 'GET', path: '/healthz' }, setup: (_a, db) => { db.failure = Object.assign(new Error('boom'), { code: '42P01' }) } },
   // desktop control
   { name: 'backup credentials with the wrong identity', status: 401, request: { method: 'POST', path: '/v1/desktop/backup-credentials', headers: SERVICE, body: { itemId: ITEM_ID, target: 'nas-1' } } },
@@ -83,7 +153,7 @@ const cases: RouteCase[] = [
   { name: 'bootstrap challenge', status: 200, request: { method: 'POST', path: '/v1/desktop/bootstrap/challenge', body: { callerId: 'c', clientNonce: 'n', clientProof: 'p' } } },
   { name: 'bootstrap challenge with an empty proof', status: 400, request: { method: 'POST', path: '/v1/desktop/bootstrap/challenge', body: { callerId: 'c', clientNonce: 'n', clientProof: '' } } },
   { name: 'bootstrap challenge with no body', status: 500, request: { method: 'POST', path: '/v1/desktop/bootstrap/challenge' } },
-  { name: 'bootstrap challenge with malformed JSON', status: 500, request: { method: 'POST', path: '/v1/desktop/bootstrap/challenge', rawBody: '{nope' } },
+  { name: 'bootstrap challenge with malformed JSON', status: 500, request: { method: 'POST', path: '/v1/desktop/bootstrap/challenge', rawBody: '{nope' }, drift: IntendedDrift.malformedJsonIsBadRequest },
   { name: 'bootstrap unlock', status: 200, request: { method: 'POST', path: '/v1/desktop/bootstrap/unlock', body: { callerId: 'c', challengeId: 'h', clientProof: 'p', sealedUnlock: 's', ignored: 1 } } },
   { name: 'bootstrap unlock rejected by the authority', status: 403, request: { method: 'POST', path: '/v1/desktop/bootstrap/unlock', body: { callerId: 'c', challengeId: 'h', clientProof: 'p', sealedUnlock: 's' } }, setup: a => { a.on('unlock', vaultError('invalid_proof', 403, 'Proof is invalid', 'proof')) } },
   { name: 'cache challenge', status: 200, request: { method: 'POST', path: '/v1/desktop/cache/challenge', body: { callerId: 'c', clientNonce: 'n', clientProof: 'p' } } },
@@ -198,7 +268,7 @@ describe('E9 app.ts characterization: route table', () => {
     const legacy = table.describe(createLegacyApp(new DatabaseDouble().db, config.create(), { localAuthority: new AuthorityDouble().authority }));
     const current = table.describe((createApp as VaultAppFactory)(new DatabaseDouble().db, config.create(), { localAuthority: new AuthorityDouble().authority }));
     expect(legacy.length).toBeGreaterThan(60);
-    expect(current).toEqual(legacy);
+    expect(current).toEqual(new IntendedRouteDrift().apply(legacy));
   });
 });
 
