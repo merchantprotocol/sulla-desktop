@@ -62,7 +62,9 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
 
   /**
    * The lifecycle's container is starting; its tokens verify until the hold is
-   * released. `published` settles once the Redis mirror has the key.
+   * released. `published` resolves once the Redis mirror has the key and
+   * rejects if that write fails: sulla-tools would refuse every token of this
+   * run, so the lifecycle start must fail loudly instead of running crippled.
    */
   open(jti: string, run: string): LiveCapabilityHold {
     if (!run) throw new Error('A lifecycle run nonce is required');
@@ -74,7 +76,7 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
     } else {
       this.live.set(jti, { run, holds: 1 });
     }
-    const published = changed ? this.enqueue(`publish ${ jti }`, () => this.store.set(this.key(jti), run)) : this.mirror;
+    const published = changed ? this.publish(jti, run) : this.mirror;
     return new LiveCapabilityHold(jti, published, this);
   }
 
@@ -109,7 +111,22 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
     return `${ LauncherCapabilityLiveSet.KEY_PREFIX }${ jti }`;
   }
 
-  /** Mirror failures never fail a lifecycle; the next Redis ready event rebuilds the mirror. */
+  /**
+   * Ordered like every mirror write, but the caller sees the failure: the chain
+   * itself still recovers so later writes and rebuilds keep running.
+   */
+  private publish(jti: string, run: string): Promise<void> {
+    const result = this.mirror.then(() => this.store.set(this.key(jti), run)).then(() => undefined, (error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`Agent container capability liveness could not be published to Redis (sulla-tools would refuse this container's tokens): ${ detail }`);
+    });
+    this.mirror = result.catch((error: unknown) => {
+      this.log.warn(`[LauncherCapabilityLiveSet] publish ${ jti } failed: ${ error instanceof Error ? error.message : String(error) }`);
+    });
+    return result;
+  }
+
+  /** Withdraw/rebuild failures never fail a lifecycle; the next Redis ready event rebuilds the mirror. */
   private enqueue(action: string, operation: () => Promise<unknown>): Promise<void> {
     this.mirror = this.mirror.then(operation).then(() => undefined, (error: unknown) => {
       this.log.warn(`[LauncherCapabilityLiveSet] ${ action } failed; Redis ready rebuilds it: ${ error instanceof Error ? error.message : String(error) }`);
