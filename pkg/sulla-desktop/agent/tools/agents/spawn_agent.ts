@@ -427,6 +427,9 @@ export class SpawnAgentWorker extends BaseTool {
         if (task.implementationSource !== undefined && (!workflowScope?.lead || task.workflowStep !== 'acceptance')) {
           throw new Error('Use implementationSource on a Product Owner acceptance handoff.');
         }
+        if (task.workflowStep !== undefined && !workflowScope) {
+          throw new Error(`Cannot route workflowStep "${ task.workflowStep }" without an active Product Owner workflow scope.`);
+        }
         const settings = workflowScope
           ? await workflow!.productOwnerDelegation(workflowScope, taskAgentSelector(task), task.workflowStep, task.followUpOf, task.implementationSource)
           : undefined;
