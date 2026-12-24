@@ -139,6 +139,8 @@ export class AgentContainerEventStream {
   /** Deaths seen for containers not yet subscribed (start/subscribe race); bounded and short-lived. */
   private readonly recentDeaths = new Map<string, number>();
   private readonly confirming = new Set<string>();
+  /** A death event that arrived while a confirm for the same name was in flight; re-checked once it settles. */
+  private readonly recheck = new Map<string, { source: string; exitCode?: string | number }>();
   private process: AgentContainerEventProcess | undefined;
   private reconnectHandle: unknown;
   private backoffMs: number;
@@ -296,7 +298,11 @@ export class AgentContainerEventStream {
 
   /** One inspect decides whether a death event is real for the container as it is now. */
   private async confirm(name: string, event: { source: string; exitCode?: string | number }): Promise<void> {
-    if (this.confirming.has(name)) return;
+    if (this.confirming.has(name)) {
+      // e.g. `kill` then `die` milliseconds apart: the first inspect can still see Running.
+      this.recheck.set(name, event);
+      return;
+    }
     this.confirming.add(name);
     const generation = this.generation;
     try {
@@ -324,6 +330,9 @@ export class AgentContainerEventStream {
       });
     } finally {
       this.confirming.delete(name);
+      const pending = this.recheck.get(name);
+      this.recheck.delete(name);
+      if (pending && this.subscriptions.has(name)) void this.confirm(name, pending);
     }
   }
 
