@@ -8,6 +8,7 @@
 // Tracks execution in postgres tables
 
 import { migrationsRegistry } from './migrations';
+import { MigrationDeferred } from './migrations/MigrationDeferred';
 import { SullaSettingsModel } from './models/SullaSettingsModel';
 import { serviceSecretProvider } from '../app/Providers/ServiceSecretServiceProvider';
 import { skillsRegistry } from './registry/SkillsRegistry';
@@ -201,12 +202,18 @@ export class DatabaseManager {
           // the ledger INSERT below is independently idempotent.
           const client = await postgresClient.getClient();
           let completed = false;
+          let outcome: unknown;
           try {
-            await mig.up(client);
+            outcome = await mig.up(client);
             completed = true;
           } finally {
             // A failed migration might not have released its session advisory lock.
             client.release(!completed);
+          }
+          if (outcome instanceof MigrationDeferred) {
+            // No ledger row: it runs again on the next start.
+            console.warn(`[DB] Migration deferred to the next start: ${ mig.name } (${ outcome.reason })`);
+            continue;
           }
         } else if (typeof mig.up === 'function') {
           await postgresClient.transaction(mig.up);
