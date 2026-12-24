@@ -132,11 +132,28 @@ when the runtime drains or the run was interrupted. The workspace container is
 never stopped or removed by an agent close.
 
 **How a launch gets here (S2-c).**
-- Callers decide: spawn_agent (once per task run, from the job record) and
-  BackendGraphWebSocketService's delegated wake (dormant/tab: the same job
-  task fields) call `LaunchWorkspaceDecider.decide` with the effective run
-  location and pass it as `AgentContainerLifecycleRun.workspace`. Ordinary
+- Callers decide once per TASK: spawn_agent and BackendGraphWebSocketService's
+  delegated wake (dormant/tab) go through `TaskWorkspacePin`. The first launch
+  calls `LaunchWorkspaceDecider.decide` (effective run location) and stores
+  the decision on the job task (`workspaceDecision`); every later launch of
+  that task (park/wake, dormant or tab wake, restart recovery, reopen) reuses
+  it. The mode the first lifecycle actually ran in (`shared`, or `sandboxed`
+  after a logged fallback) is stored as `workspaceMode` and passed as
+  `AgentContainerLifecycleRun.pinnedWorkspaceMode` on every resume. Ordinary
   chats and memory writers pass none.
+- **Resumes never fall back.** Pinned `sandboxed` skips the join (today's
+  path). Pinned `shared` (or an unpinned legacy `recoverExistingWorkspace`
+  with a shared decision) must rejoin: any fallback reason or join error, or
+  a stored decision that is no longer `shared`, becomes a retryable
+  `AgentLaunchError`, so spawn_agent re-parks and retries instead of moving
+  the task into a private container away from its worktree. Only a first
+  launch may fall back. A startup failure on a resume keeps the lease.
+- One live session per task: `SharedWorkspaceLiveSessions` refuses a second
+  join for the same `jobId#taskIndex` while the first is live
+  (`SharedWorkspaceSessionBusyError` → retryable `AgentLaunchError`); the
+  claim ends on close.
+- The `[Shared workspace]` / `[Container workspace]` prompt note is restated
+  for every lifecycle (`WorkspacePromptNote`).
 - `createAgentContainerLifecycle` has one branch point right after the image
   and host relay are ready: `SharedWorkspaceLaunch.join` (from
   `sharedWorkspaceServicesFactory.launch()`, so launches and tools share one
@@ -150,7 +167,26 @@ never stopped or removed by an agent close.
 - A joined run skips the per-agent removal gate, retained-container
   recovery, persistence dirs, memory seed, `docker create`/start, mount
   check, Files actor and network join (all once per workspace). It keeps
-  the leases, MCP session, egress env, bridges and MCP probe. The probe runs
+  the leases, MCP session, bridges and MCP probe.
+- **Egress.** CA trust env is container env, set when the workspace
+  container is created (`docker exec` cannot add a bind). So a session's
+  egress is derived from the container, like a retained per-agent
+  container: `caPresent` from its `sulla.threat-proxy.ca` label (and, with
+  egress enforced, its CA mount), no per-session egress binds or env. The
+  launcher still runs `prepareAgentEgress()` at join (it re-applies the
+  policy) but only to compare: with egress enforced,
+  `SharedWorkspaceContainerCompatibility` refuses a container whose CA label
+  differs from the CA state now, or that is labelled `present` without the CA
+  mount. A first launch then falls back (logged); a resume retries.
+- **Stale containers.** A workspace container created with the CA `absent`
+  while the CA is present now keeps the threat-proxy watcher in direct mode
+  for as long as it runs. We chose to recycle it rather than wait for a
+  reset: the check marks it stale, and `StaleWorkspaceContainerRecycler`
+  removes the container (only the container, under the closed reset gate and
+  `ensure.lock`: root, worktrees, leases, homes and session dirs are binds
+  and stay) as soon as no session of this process runs in it, at the join
+  that found it or at the last session's close. The next ensure recreates it
+  with current egress args; parked sessions resume into the new container. The probe runs
   with `--workdir <worktree>` and is the session's first exec.
 - Runtime binding: `podId` = session id, `workspacePath` = worktree,
   `exec = { container, workdir, env }`. `CommandRunner` (agent-local tools)
@@ -162,7 +198,12 @@ never stopped or removed by an agent close.
 - Close: session secret dir and provider files always go, then
   `SharedWorkspaceSessionRelease.release(session, reason, {
   recoverExistingWorkspace, runtimeDraining })` with `runtimeDraining =
-  agentExecutionReadiness.draining || metadata.runtimeInterrupted`.
+  agentExecutionReadiness.draining || metadata.runtimeInterrupted`. The
+  receipt carries `workspaceGitState` in the sandboxed close's shape
+  (`SharedWorkspaceGitStateSummary`: from the detach reports, or a fresh
+  worktree inspection when the worktree is kept; `receiptPath` is empty and
+  `written` false because no receipt file is written; `dirtyFiles` counts
+  dirty worktrees, not files).
   spawn_agent uses `runtime-shutdown-draining` only for shared sessions; a
   per-agent container still closes with `delegated-job-finished` (its
   before-stop hook runs as before).
@@ -372,6 +413,19 @@ running ones to drain.
   `git worktree repair` there to use them).
 
 ## Known limits
+
+- **Session secrets are not isolated from each other (accepted).** Every
+  session in a workspace container runs as the same uid, so an agent that
+  names another session's dir in `SULLA_AGENT_SESSION_DIR` (and drops its
+  own `SULLA_TOOL_SESSION`) can read that session's lease. Jonathon ruled
+  that all agents are one Sulla, so cross-session reads are an accepted
+  trade-off; real isolation needs a per-session uid. No extra CLI guard was
+  added: `load_sulla_api_token` already refuses a dir whose leases do not
+  match the caller's `SULLA_TOOL_SESSION` (exit 77, "No current lease"), and
+  any guard keyed on `SULLA_TOOL_SESSION` is bypassed by unsetting it, since
+  the walk only recovers it from ancestors that set it.
+- `SharedWorkspaceLiveSessions` and the stale recycler only see sessions of
+  this app process (one desktop app per VM).
 
 - Push detection reads the VM mirror, which `GitMirrorCache` refreshes at most
   every 15 minutes; a just-pushed branch can read as "unpushed". That errs on
