@@ -184,7 +184,8 @@ describe('forwarded Clerk session binding', () => {
     register?:      boolean;
     brokerSubject?: string;
     brokerOrgId?:   string;
-    leaseVersion?:  '1' | '2'
+    leaseVersion?:  '1' | '2';
+    lifecycle?:     boolean
   } = {}) {
     const host = new MCPServerHost();
     host['port'] = 1;
@@ -192,7 +193,7 @@ describe('forwarded Clerk session binding', () => {
     const unregister = options.register === false ? () => {} : registry.register(binding);
     const allowed = options.allowed ?? [name];
     const state = options.state ?? { metadata: { ...forwardedState.metadata, allowedToolNames: allowed } };
-    const session = host.registerSession(state, 60_000, binding);
+    const session = options.lifecycle ? host.registerLifecycleSession(state, binding) : host.registerSession(state, 60_000, binding);
     const leases = new ContainerSessionLeases(binding, host, options.scopes ?? [name], 'fixture-lifecycle', key, 60_000,
       { replace: async() => {}, remove: async() => {} }, options.leaseVersion ?? '2');
     const claims = await verifyCapabilityToken(leases.issue(session.id), key, { category: 'clerk', tool: name });
@@ -238,6 +239,23 @@ describe('forwarded Clerk session binding', () => {
       await expect(caller.revalidate?.()).rejects.toMatchObject({ status: 403, message: expect.stringContaining(CLERK_CONTAINER_DENIAL) });
       expect(f.issueLocalBrokerContext).toHaveBeenCalledTimes(2);
     } finally { await f.release(); }
+  });
+
+  // Story: A working agent container keeps its Clerk access for its whole life and loses it the moment it closes (no idle TTL)
+  // Asked: 2026-12-23 · Source: remove-the-band-aids brief B3/B4 + Opus r3 N1 (manager direction 2026-12-24)
+  // Catches: a lifecycle session (infinite expiry) refused by the Clerk finite-expiry guard, or still honoured after revoke
+  it('resolves a lifecycle-bound container session and denies it after revoke', async() => {
+    const f = await fixture({ lifecycle: true });
+    try {
+      expect(f.host.peekToolSession(f.session.id)!.expiresAt).toBe(Number.POSITIVE_INFINITY);
+      await expect(f.resolver.bindForwarded(f.worker, name, f.session.id, f.context, new AbortController().signal)).resolves.toBe(f.state);
+      const caller = f.worker.bindClerkCaller.mock.calls[0]?.[0] as ClerkCaller;
+      await expect(caller.revalidate?.()).resolves.toMatchObject({ pod_id: binding.podId, job_id: binding.jobId });
+      f.session.revoke();
+      await expect(f.resolver.bindForwarded({ bindClerkCaller: vi.fn() } as any, name, f.session.id, f.context, new AbortController().signal))
+        .rejects.toMatchObject({ status: 403 });
+      await expect(caller.revalidate?.()).rejects.toMatchObject({ status: 403 });
+    } finally { await f.release() }
   });
 
   it('binds a verified live v1 container lease without transport-v2 relaunch guidance', async() => {

@@ -329,6 +329,7 @@ describe('TwilioToolSessionResolver forwarded container session fencing', () => 
     brokerSubject?: string;
     brokerOrgId?:   string;
     sessionClerk?:  'ordinary' | 'local';
+    lifecycle?:     boolean;
   } = {}) {
     const host = new MCPServerHost();
     host['port'] = 1;
@@ -343,7 +344,7 @@ describe('TwilioToolSessionResolver forwarded container session fencing', () => 
         allowedToolNames: allowed,
       },
     } as unknown as BaseThreadState;
-    const session = host.registerSession(state, 60_000, binding);
+    const session = options.lifecycle ? host.registerLifecycleSession(state, binding) : host.registerSession(state, 60_000, binding);
     if (options.sessionClerk) {
       host.peekToolSession(session.id)!.clerk = options.sessionClerk;
     }
@@ -396,6 +397,23 @@ describe('TwilioToolSessionResolver forwarded container session fencing', () => 
     const release = async() => { session.revoke(); unregister(); await leases.close() };
     return { host, registry, unregister, session, state, leases, forwardedContext, issueLocalBrokerContext, resolver, worker, release };
   }
+
+  // Story: A working agent container keeps its Twilio access for its whole life and loses it the moment it closes (no idle TTL)
+  // Asked: 2026-12-23 · Source: remove-the-band-aids brief B3/B4 + Opus r3 N1 (manager direction 2026-12-24)
+  // Catches: a lifecycle session (infinite expiry) refused by the Twilio finite-expiry guard, or still honoured after revoke
+  it('resolves a lifecycle-bound container session and denies it after revoke', async() => {
+    const f = await makeForwardedFixture({ lifecycle: true });
+    try {
+      expect(f.host.peekToolSession(f.session.id)!.expiresAt).toBe(Number.POSITIVE_INFINITY);
+      await expect(f.resolver.bindForwarded(f.worker, toolName, f.session.id, f.forwardedContext, new AbortController().signal, 'alpha')).resolves.toBe(f.state);
+      const caller = f.worker.bindTwilioCaller.mock.calls[0]?.[0] as TwilioCaller;
+      await expect(caller.revalidate?.()).resolves.toMatchObject({ pod_id: binding.podId, job_id: binding.jobId });
+      f.session.revoke();
+      await expect(f.resolver.bindForwarded({ bindTwilioCaller: vi.fn() } as any, toolName, f.session.id, f.forwardedContext, new AbortController().signal, 'alpha'))
+        .rejects.toMatchObject({ status: 403 });
+      await expect(caller.revalidate?.()).rejects.toMatchObject({ status: 403 });
+    } finally { await f.release() }
+  });
 
   // Story: Container-forwarded Twilio calls bind to a live Desktop-owned session lease and reject rebinds or revocations on revalidation
   // Asked: 2026-12-17 · Source: /mnt/sulla-files/Projects/sulla-desktop/ACCEPTANCE-twilio-cli-tools.md (Criterion 8)

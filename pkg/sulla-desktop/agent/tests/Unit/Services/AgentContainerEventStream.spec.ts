@@ -43,7 +43,10 @@ function setup(rows: any[] = []) {
   };
   const warn = vi.fn();
   const stream = new AgentContainerEventStream(source, state, clock, { info: () => {}, warn });
-  const gone = (name: string) => {
+  // A healthy stream delivers the new container's own `start` event before its lifecycle subscribes; mirror that
+  // unless the case is about a silent stream.
+  const gone = (name: string, announce = true) => {
+    if (announce && stream.connected) source.last.onLine(event('start', name));
     const listener = vi.fn<(detail: AgentContainerGoneDetail) => void>();
     const unsubscribe = stream.subscribe(name, listener);
     return { listener, unsubscribe };
@@ -159,7 +162,7 @@ describe('AgentContainerEventStream liveness', () => {
     gone('other');
     await flush();
     source.last.onLine(event('die', 'late'));
-    const late = gone('late');
+    const late = gone('late', false);
     await flush();
     expect(state.inspect).toHaveBeenCalledWith('late');
     expect(late.listener).toHaveBeenCalledOnce();
@@ -168,10 +171,56 @@ describe('AgentContainerEventStream liveness', () => {
     state.inspect.mockClear();
     source.last.onLine(event('die', 'again'));
     source.last.onLine(event('start', 'again'));
-    const again = gone('again');
+    const again = gone('again', false);
     await flush();
     expect(state.inspect).not.toHaveBeenCalled();
     expect(again.listener).not.toHaveBeenCalled();
+  });
+
+  // Story: B1 — a dead container is noticed even when the event stream has silently hung
+  // Asked: 2026-12-23 · Source: remove-the-band-aids brief B1 + Opus r3 S-C (manager direction 2026-12-24)
+  // Catches: a hung `docker events` stream never restarted, so a container that died in the silence is never aborted
+  it('restarts a stream that stayed silent since the previous subscribe, and the reconcile ends a container that died meanwhile', async() => {
+    const { source, state, gone } = setup(running('a'));
+    const a = gone('a');
+    await flush();
+    const b = gone('b', false); // no line since the previous subscribe
+    await flush();
+    expect(source.opened[0].stopped).toBe(true);
+    expect(source.opened).toHaveLength(2);
+    expect(state.list).toHaveBeenCalledTimes(2);
+    expect(a.listener).not.toHaveBeenCalled();
+    expect(b.listener).toHaveBeenCalledOnce();
+    expect(b.listener.mock.calls[0][0]).toMatchObject({ source: 'reconcile', missing: true });
+
+    // A healthy stream (the new container's start event arrived) is left alone.
+    gone('c');
+    await flush();
+    expect(source.opened).toHaveLength(2);
+  });
+
+  // Story: B1 — a late answer about an earlier container never aborts a newer one of the same name
+  // Asked: 2026-12-23 · Source: remove-the-band-aids brief B1 + Opus r3 S-D (manager direction 2026-12-24)
+  // Catches: a confirm dropped by wake() still notifying the next subscription of that name
+  it.each([
+    ['an exited inspect', () => ({ State: { Running: false, Status: 'exited', ExitCode: 1 } })],
+    ['a no-such-container error', () => { throw new Error('No such container: a') }],
+  ])('does not notify when wake() dropped the confirm and %s arrives afterwards', async(_label, answer) => {
+    const { source, state, stream, gone } = setup(running('a'));
+    const { listener } = gone('a');
+    await flush();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve });
+    state.inspect.mockImplementation(async() => { await gate; return answer() });
+    source.last.onLine(event('die', 'a'));
+    await flush();
+    expect(state.inspect).toHaveBeenCalledOnce();
+
+    stream.wake('system resume'); // drops the in-flight confirm; the fresh reconcile sees 'a' running
+    await flush();
+    release();
+    await flush();
+    expect(listener).not.toHaveBeenCalled();
   });
 
   it('stops its one process when the last subscriber leaves', async() => {
