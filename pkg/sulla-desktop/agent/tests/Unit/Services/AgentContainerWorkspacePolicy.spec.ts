@@ -11,15 +11,15 @@ describe('agent container workspace policy', () => {
   it('ensures the shared Git-cache directory before either launcher creates a worker', async() => {
     // risk: docker create fails on a fresh VM because the read-only bind source does not exist yet
     const events: string[] = [];
-    const ensureDirectory = vi.fn(async(parent: string, name: string) => {
+    const ensureDirectory = vi.fn((parent: string, name: string) => {
       events.push('ensure:' + parent + '/' + name);
-      return parent + '/' + name;
+      return Promise.resolve(parent + '/' + name);
     });
     const policy = new AgentContainerWorkspacePolicy(ensureDirectory as any);
 
-    await policy.createAfterGitCacheReady(async() => {
+    await policy.createAfterGitCacheReady(() => {
       events.push('docker-create');
-      return 'container-id';
+      return Promise.resolve('container-id');
     });
 
     expect(ensureDirectory).toHaveBeenCalledExactlyOnceWith('/mnt/data/sulla/runtime', 'git-cache');
@@ -44,8 +44,11 @@ describe('agent container workspace policy', () => {
     const policy = new AgentContainerWorkspacePolicy();
     const name = kind === 'chat-lifecycle' ? 'sulla-agent-chat-1-a1b2c3d4' : 'sulla-agent-job-1-a1b2c3d4';
     const base = {
-      name, image: 'agent-image', workingDir: kind === 'chat-lifecycle' ? '/workspace/sulla-agents/abc' : '/workspace',
-      binds: launcherBinds(name), tmpfs: providerHomes,
+      name,
+      image: 'agent-image',
+      workingDir: kind === 'chat-lifecycle' ? '/workspace/sulla-agents/abc' : '/workspace',
+      binds: launcherBinds(name),
+      tmpfs: providerHomes,
     };
 
     const spec = policy.apply(base as any);
@@ -100,7 +103,8 @@ describe('agent container workspace policy', () => {
   it('refuses duplicate explicit mount targets', () => {
     const policy = new AgentContainerWorkspacePolicy();
     const base = {
-      name: 'sulla-agent-job-1-a1b2c3d4', image: 'agent-image',
+      name: 'sulla-agent-job-1-a1b2c3d4',
+      image: 'agent-image',
       binds: [...launcherBinds('sulla-agent-job-1-a1b2c3d4'), '/run/secrets/sulla-agent:/run/secrets/sulla-agent:ro'],
       tmpfs: providerHomes,
     };
@@ -121,9 +125,17 @@ describe('agent container workspace policy', () => {
     // risk: shared writable Yarn cache poisoning and cache growth in persistent provider homes
     const env = new AgentContainerWorkspacePolicy().runtimeEnvironment();
     expect(env).toMatchObject({
-      HOME: '/home/sulla', TMPDIR: '/tmp', TMP: '/tmp', TEMP: '/tmp', XDG_CACHE_HOME: '/tmp/.cache',
-      npm_config_cache: '/tmp/.npm', PIP_CACHE_DIR: '/tmp/.cache/pip', YARN_CACHE_FOLDER: '/tmp/.cache/yarn',
-      CODEX_HOME: '/home/sulla/.codex', CLAUDE_CONFIG_DIR: '/home/sulla/.claude', CLAUDE_CODE_TMPDIR: '/tmp',
+      HOME: '/home/sulla',
+      TMPDIR: '/tmp',
+      TMP: '/tmp',
+      TEMP: '/tmp',
+      XDG_CACHE_HOME: '/tmp/.cache',
+      npm_config_cache: '/tmp/.npm',
+      PIP_CACHE_DIR: '/tmp/.cache/pip',
+      YARN_CACHE_FOLDER: '/tmp/.cache/yarn',
+      CODEX_HOME: '/home/sulla/.codex',
+      CLAUDE_CONFIG_DIR: '/home/sulla/.claude',
+      CLAUDE_CODE_TMPDIR: '/tmp',
     });
     for (const value of Object.values(env)) {
       if (value.startsWith('/tmp')) expect(value).not.toContain('/home/sulla/.claude');

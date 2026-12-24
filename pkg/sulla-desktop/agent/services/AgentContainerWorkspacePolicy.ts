@@ -334,7 +334,7 @@ export class AgentContainerWorkspacePolicy {
       if (target === ANTIGRAVITY_CONTAINER_BIN_DIR && /^(?:\/root|\/home\/[A-Za-z0-9_.-]+)\/\.local\/share\/sulla\/antigravity\/bin$/.test(source)) {
         return descriptor('antigravity-cli', 'read-only', 'app-managed provider CLI binary');
       }
-      const provider = target.match(/^\/opt\/sulla-provider-clis\/(claude-code|codex)\/([^/]+)$/);
+      const provider = /^\/opt\/sulla-provider-clis\/(claude-code|codex)\/([^/]+)$/.exec(target);
       if (provider) {
         try {
           if (providerCliPrefix(provider[1], provider[2]) === source) {
