@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { NativeBitwardenCryptoPrimitives } from '../../../../../../services/sulla-vault/src/bitwarden/NativeBitwardenCryptoPrimitives';
 import { LocalVaultAuthority, LocalVaultError } from '../../../../../../services/sulla-vault/src/localAuthority';
+import { VaultRepositoriesWithOverrides } from '../../Support/Vault/VaultRepositoriesWithOverrides';
 
 const kat = JSON.parse(readFileSync(resolve(__dirname, 'fixtures/bitwarden-encrypted-kat.json'), 'utf8'));
 
@@ -59,7 +60,7 @@ class BitwardenImportFixture {
     const config = { mode:'desktop', brokerServiceId:'broker', brokerServiceToken:token(), bootstrapServiceToken:token(), controlServiceToken:token(), approvalServiceToken:token(), filesServiceToken:token() };
     const client = { query:async() => ({ rows:[], rowCount:0 }), release:() => undefined };
     const database = { query:async() => ({ rows:[], rowCount:0 }), connect:async() => client };
-    this.authority = new LocalVaultAuthority(database as never, config as never, undefined, undefined, this.items as never, this.audit as never);
+    this.authority = new LocalVaultAuthority(database as never, config as never, undefined, VaultRepositoriesWithOverrides.build(database as never, { items: this.items, auditLog: this.audit }));
     Object.assign(this.authority as object, {
       keys:{ userId:this.userId, publicKey:'pk', userKey:this.userKey, privateKey:new Uint8Array(32) },
       humanSessions:new Map([['session', { csrf:'csrf', expiresAt:Date.now() + 60_000, phase:'unlocked' }]]),
