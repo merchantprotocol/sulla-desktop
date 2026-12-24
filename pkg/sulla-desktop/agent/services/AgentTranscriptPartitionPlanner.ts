@@ -46,6 +46,8 @@ export class AgentTranscriptPartitionPlanner {
   static readonly LOOKAHEAD_HOURS = 48;
   static readonly SMALL_CAP_BYTES = 1024 ** 3;
   static readonly MEDIUM_CAP_BYTES = 8 * 1024 ** 3;
+  /** Width of the one partition a writer creates when its row has no home (retention then extends from it). */
+  static readonly FALLBACK_WIDTH_HOURS = 2;
 
   /** Effective age horizon: the setting, capped at the emergency horizon while the disk is low. */
   horizonDays(maxAgeDays: number, lowDisk: boolean): number {
@@ -76,6 +78,47 @@ export class AgentTranscriptPartitionPlanner {
       lower += stepMs;
     }
     return ranges;
+  }
+
+  /**
+   * The parts of [lowerAt, upperAt) no existing partition covers, in order.
+   * Creating only these never overlaps a partition another session attached
+   * meanwhile (the writer fallback and a retention run can race).
+   */
+  freeRanges(range: { lowerAt: Date; upperAt: Date }, partitions: readonly Pick<PlannedPartition, 'lowerAt' | 'upperAt'>[]): Array<{ lowerAt: Date; upperAt: Date }> {
+    const end = range.upperAt.getTime();
+    let cursor = range.lowerAt.getTime();
+    const free: Array<{ lowerAt: Date; upperAt: Date }> = [];
+    const sorted = [...partitions].sort((left, right) => left.lowerAt.getTime() - right.lowerAt.getTime());
+    for (const partition of sorted) {
+      if (cursor >= end) break;
+      const lower = partition.lowerAt.getTime();
+      const upper = partition.upperAt.getTime();
+      if (upper <= cursor || lower >= end) continue;
+      if (lower > cursor) free.push({ lowerAt: new Date(cursor), upperAt: new Date(lower) });
+      cursor = Math.max(cursor, upper);
+    }
+    if (cursor < end) free.push({ lowerAt: new Date(cursor), upperAt: new Date(end) });
+    return free;
+  }
+
+  /** The free range a writer creates so a row stamped `at` has a partition, or null when one already covers it. */
+  coveringRange(partitions: readonly Pick<PlannedPartition, 'lowerAt' | 'upperAt'>[], at: Date): { lowerAt: Date; upperAt: Date } | null {
+    const hour = AgentTranscriptPartitionPlanner.HOUR_MS;
+    const lower = Math.floor(at.getTime() / hour) * hour;
+    const candidate = { lowerAt: new Date(lower), upperAt: new Date(lower + AgentTranscriptPartitionPlanner.FALLBACK_WIDTH_HOURS * hour) };
+    return this.freeRanges(candidate, partitions)
+      .find(range => range.lowerAt.getTime() <= at.getTime() && at.getTime() < range.upperAt.getTime()) ?? null;
+  }
+
+  /**
+   * Byte ceiling for copying rows of live (queued/running/parked) jobs out of
+   * the legacy table before it is dropped: T2 keeps them until 2x the cap. No
+   * cap keeps all of them; a critical disk copies nothing.
+   */
+  liveJobCopyCeilingBytes(capBytes: number | null, pressure: 'normal' | 'emergency' | 'critical'): number | null {
+    if (pressure === 'critical') return 0;
+    return capBytes === null ? null : Math.floor(capBytes * AgentTranscriptStoragePolicy.LIVE_JOB_OVERRIDE_RATIO);
   }
 
   /**

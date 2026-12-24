@@ -5,6 +5,7 @@
 
 import type { PoolClient } from 'pg';
 
+import { AgentTranscriptPartitionPlanner } from '../../services/AgentTranscriptPartitionPlanner';
 import { postgresClient, type PostgresClient } from '../PostgresClient';
 
 export interface TranscriptPartition {
@@ -19,7 +20,8 @@ export interface TranscriptLegacyDrainState {
   legacyExists:  boolean;
   legacyBytes:   number;
   status:        'pending' | 'copying' | 'done' | 'missing';
-  cursorAt:      Date | null;
+  /** Postgres text form of the cursor timestamp (full microsecond precision). */
+  cursorAt:      string | null;
   cursorId:      string | null;
   copiedBytes:   number;
   copiedRows:    number;
@@ -29,6 +31,11 @@ export interface TranscriptLegacyCopyBatch {
   scannedRows:  number;
   copiedRows:   number;
   copiedBytes:  number;
+}
+
+export interface TranscriptLegacyLiveCopyBatch extends TranscriptLegacyCopyBatch {
+  /** Highest legacy id scanned; pass back as afterId for the next batch. */
+  lastId: string | null;
 }
 
 export interface TranscriptStorageUsageRow {
@@ -50,6 +57,8 @@ export interface AgentTranscriptStorageSessionPort {
   deleteRowsOlderThan(horizonDays: number, limit: number): Promise<number>;
   readLegacyDrain(): Promise<TranscriptLegacyDrainState>;
   copyLegacyBatch(input: { horizonDays: number; limit: number; minRetentionAt: Date }): Promise<TranscriptLegacyCopyBatch>;
+  listLiveJobIds(): Promise<string[]>;
+  copyLegacyLiveJobBatch(input: { jobIds: readonly string[]; afterId: string | null; limit: number; minRetentionAt: Date }): Promise<TranscriptLegacyLiveCopyBatch>;
   dropLegacy(): Promise<number>;
   recordPruneOutcome(rule: string, returnedBytes: number): Promise<void>;
 }
@@ -71,7 +80,10 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
   private static readonly LIVE_TASK_STATUSES = ['queued', 'running', 'parked'];
   private static readonly COLUMNS = 'id, thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role, job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at, storage_bytes, tags';
 
-  constructor(private readonly client: PoolClient) {}
+  constructor(
+    private readonly client: PoolClient,
+    private readonly planner: Pick<AgentTranscriptPartitionPlanner, 'freeRanges' | 'coveringRange'> = new AgentTranscriptPartitionPlanner(),
+  ) {}
 
   async configure(): Promise<void> {
     await this.client.query(`SET lock_timeout = '${ AgentTranscriptStorageSession.LOCK_TIMEOUT }'`);
@@ -149,25 +161,27 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
   }
 
   /**
-   * Creates and attaches one empty partition. ATTACH takes only SHARE UPDATE
-   * EXCLUSIVE on the parent (CREATE TABLE ... PARTITION OF would take ACCESS
-   * EXCLUSIVE), and the matching CHECK skips the validation scan.
+   * Creates and attaches empty partitions for the parts of [lowerAt, upperAt)
+   * no partition covers yet. ATTACH takes only SHARE UPDATE EXCLUSIVE on the
+   * parent (CREATE TABLE ... PARTITION OF would take ACCESS EXCLUSIVE), and
+   * the matching CHECK skips the validation scan. Creators serialize on one
+   * advisory lock, so a writer's fallback and a retention run never overlap.
    */
   async createPartition(lowerAt: Date, upperAt: Date): Promise<boolean> {
-    const name = this.partitionName(lowerAt);
-    const lower = lowerAt.toISOString();
-    const upper = upperAt.toISOString();
-    try {
-      await this.client.query('BEGIN');
-      await this.client.query(`CREATE TABLE IF NOT EXISTS ${ this.ident(name) } (LIKE ${ AgentTranscriptStorageSession.TABLE } INCLUDING DEFAULTS INCLUDING STORAGE)`);
-      await this.client.query(`ALTER TABLE ${ this.ident(name) } ADD CONSTRAINT ${ this.ident(`${ name }_bounds`) } CHECK (retention_at >= '${ lower }'::timestamptz AND retention_at < '${ upper }'::timestamptz)`);
-      await this.client.query(`ALTER TABLE ${ AgentTranscriptStorageSession.TABLE } ATTACH PARTITION ${ this.ident(name) } FOR VALUES FROM ('${ lower }') TO ('${ upper }')`);
-      await this.client.query('COMMIT');
-      return true;
-    } catch (error) {
-      await this.client.query('ROLLBACK');
-      throw error;
-    }
+    return this.inCreateTransaction(async() => {
+      const ranges = this.planner.freeRanges({ lowerAt, upperAt }, await this.listPartitions());
+      for (const range of ranges) await this.attachNewPartition(range.lowerAt, range.upperAt);
+      return ranges.length > 0;
+    });
+  }
+
+  /** Writer fallback: makes sure a row stamped `at` has a partition. True when one was created. */
+  async ensureCoveringPartition(at: Date): Promise<boolean> {
+    return this.inCreateTransaction(async() => {
+      const range = this.planner.coveringRange(await this.listPartitions(), at);
+      if (range) await this.attachNewPartition(range.lowerAt, range.upperAt);
+      return range !== null;
+    });
   }
 
   /** Moves rows of queued/running/parked jobs into the current partition so their old partition can be dropped. */
@@ -241,11 +255,11 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
 
   async readLegacyDrain(): Promise<TranscriptLegacyDrainState> {
     const { rows: [row] } = await this.client.query<{
-      legacy_bytes: string | null; status: string | null; cursor_at: Date | null; cursor_id: string | null;
+      legacy_bytes: string | null; status: string | null; cursor_at: string | null; cursor_id: string | null;
       copied_bytes: string | null; copied_rows: string | null;
     }>(`
       SELECT CASE WHEN to_regclass($1) IS NULL THEN NULL ELSE pg_total_relation_size(to_regclass($1))::text END AS legacy_bytes,
-             drain.status, drain.cursor_at, drain.cursor_id::text AS cursor_id,
+             drain.status, drain.cursor_at::text AS cursor_at, drain.cursor_id::text AS cursor_id,
              drain.copied_bytes::text AS copied_bytes, drain.copied_rows::text AS copied_rows
       FROM (SELECT 1) AS one
       LEFT JOIN agent_transcript_legacy_drain AS drain ON drain.singleton_id = 1
@@ -254,7 +268,7 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
       legacyExists: row?.legacy_bytes !== null && row?.legacy_bytes !== undefined,
       legacyBytes:  Number(row?.legacy_bytes ?? 0),
       status:       (row?.status as TranscriptLegacyDrainState['status'] | null) ?? 'missing',
-      cursorAt:     row?.cursor_at ? new Date(row.cursor_at) : null,
+      cursorAt:     row?.cursor_at ?? null,
       cursorId:     row?.cursor_id ?? null,
       copiedBytes:  Number(row?.copied_bytes ?? 0),
       copiedRows:   Number(row?.copied_rows ?? 0),
@@ -265,44 +279,25 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
    * Copies the next newest legacy rows (by event time) into the partitioned
    * table and advances the cursor in the same transaction, so a crash or DB
    * restart resumes exactly where the last committed batch ended.
+   *
+   * The scan is an index range scan on idx_agent_transcript_messages_event_retention_legacy
+   * ((COALESCE(event_at, ingested_at)), id), read backward: the first batch has no
+   * cursor predicate at all, later batches use a plain row comparison against
+   * bound parameters on exactly that expression and column order, so every batch
+   * starts where the last one ended instead of rescanning copied rows. The cursor
+   * stays Postgres text (microseconds intact); it never passes through a JS Date.
    */
   async copyLegacyBatch(input: { horizonDays: number; limit: number; minRetentionAt: Date }): Promise<TranscriptLegacyCopyBatch> {
-    const columns = AgentTranscriptStorageSession.COLUMNS;
-    const legacyColumns = columns.split(', ').map(column => `legacy.${ column }`).join(', ');
     try {
       await this.client.query('BEGIN');
       await this.lockShared();
-      const { rows: [result] } = await this.client.query<{ scanned: string; copied: string; copied_bytes: string; last_at: Date | null; last_id: string | null }>(`
-        WITH drain AS (
-          SELECT cursor_at, cursor_id FROM agent_transcript_legacy_drain WHERE singleton_id = 1 FOR UPDATE
-        ), batch AS (
-          SELECT ${ legacyColumns }, COALESCE(legacy.event_at, legacy.ingested_at) AS sort_at
-          FROM ${ AgentTranscriptStorageSession.LEGACY_TABLE } AS legacy, drain
-          WHERE COALESCE(legacy.event_at, legacy.ingested_at) >= now() - ($1::integer * interval '1 day')
-            AND (drain.cursor_at IS NULL OR (COALESCE(legacy.event_at, legacy.ingested_at), legacy.id) < (drain.cursor_at, drain.cursor_id))
-          ORDER BY COALESCE(legacy.event_at, legacy.ingested_at) DESC, legacy.id DESC
-          LIMIT $2
-        ), copied AS (
-          INSERT INTO ${ AgentTranscriptStorageSession.TABLE } (${ columns }, retention_at)
-          SELECT ${ columns }, LEAST(now(), GREATEST(batch.ingested_at, $3::timestamptz))
-          FROM batch
-          WHERE NOT EXISTS (
-            SELECT 1 FROM ${ AgentTranscriptStorageSession.TABLE } AS existing
-            WHERE existing.thread_id = batch.thread_id AND existing.line_sha256 = batch.line_sha256
-          )
-          RETURNING storage_bytes
-        ), last_row AS (
-          SELECT sort_at, id FROM batch ORDER BY sort_at, id LIMIT 1
-        )
-        SELECT (SELECT count(*) FROM batch)::text AS scanned,
-               (SELECT count(*) FROM copied)::text AS copied,
-               (SELECT COALESCE(sum(storage_bytes), 0) FROM copied)::text AS copied_bytes,
-               (SELECT sort_at FROM last_row) AS last_at,
-               (SELECT id::text FROM last_row) AS last_id
-      `, [input.horizonDays, input.limit, input.minRetentionAt.toISOString()]);
-      const scannedRows = Number(result.scanned);
-      const copiedRows = Number(result.copied);
-      const copiedBytes = Number(result.copied_bytes);
+      const { rows: [drain] } = await this.client.query<{ cursor_at: string | null; cursor_id: string | null }>(
+        'SELECT cursor_at::text AS cursor_at, cursor_id::text AS cursor_id FROM agent_transcript_legacy_drain WHERE singleton_id = 1 FOR UPDATE',
+      );
+      const cursor = drain?.cursor_at && drain.cursor_id ? { at: drain.cursor_at, id: drain.cursor_id } : null;
+      const selected = await this.selectLegacyBatch(input.horizonDays, input.limit, cursor);
+      const last = selected[selected.length - 1];
+      const copied = selected.length > 0 ? await this.copyLegacyIds(selected, input.minRetentionAt) : { rows: 0, bytes: 0 };
       await this.client.query(`
         UPDATE agent_transcript_legacy_drain
         SET status = 'copying',
@@ -311,14 +306,110 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
             copied_rows = copied_rows + $3,
             copied_bytes = copied_bytes + $4
         WHERE singleton_id = 1
-      `, [result.last_at ? new Date(result.last_at).toISOString() : null, result.last_id, copiedRows, copiedBytes]);
-      await this.recordDelta(copiedBytes, copiedRows);
+      `, [last?.sort_at ?? null, last?.id ?? null, copied.rows, copied.bytes]);
+      await this.recordDelta(copied.bytes, copied.rows);
       await this.client.query('COMMIT');
-      return { scannedRows, copiedRows, copiedBytes };
+      return { scannedRows: selected.length, copiedRows: copied.rows, copiedBytes: copied.bytes };
     } catch (error) {
       await this.client.query('ROLLBACK');
       throw error;
     }
+  }
+
+  /** Jobs whose transcripts must survive the legacy drop (T2: never removed while under 2x the cap). */
+  async listLiveJobIds(): Promise<string[]> {
+    const { rows } = await this.client.query<{ job_id: string }>(
+      'SELECT DISTINCT job_id FROM agent_job_tasks WHERE job_id IS NOT NULL AND task_status = ANY($1::text[]) ORDER BY job_id',
+      [AgentTranscriptStorageSession.LIVE_TASK_STATUSES],
+    );
+    return rows.map(row => row.job_id);
+  }
+
+  /**
+   * Copies legacy rows of the given live jobs, by id, through
+   * idx_agent_transcript_job_task_id_legacy (job_id, task_index, id). Rows already
+   * copied are skipped by the same per-thread dedupe the writers use.
+   */
+  async copyLegacyLiveJobBatch(input: { jobIds: readonly string[]; afterId: string | null; limit: number; minRetentionAt: Date }): Promise<TranscriptLegacyLiveCopyBatch> {
+    if (input.jobIds.length === 0) return { scannedRows: 0, copiedRows: 0, copiedBytes: 0, lastId: input.afterId };
+    try {
+      await this.client.query('BEGIN');
+      await this.lockShared();
+      const { rows: selected } = await this.client.query<{ id: string; thread_id: string }>(`
+        SELECT legacy.id::text AS id, legacy.thread_id
+        FROM ${ AgentTranscriptStorageSession.LEGACY_TABLE } AS legacy
+        WHERE legacy.job_id = ANY($1::text[])
+          AND legacy.id > $2::bigint
+        ORDER BY legacy.id
+        LIMIT $3
+      `, [input.jobIds, input.afterId ?? '0', input.limit]);
+      const copied = selected.length > 0 ? await this.copyLegacyIds(selected, input.minRetentionAt) : { rows: 0, bytes: 0 };
+      await this.client.query(`
+        UPDATE agent_transcript_legacy_drain
+        SET status = 'copying', copied_rows = copied_rows + $1, copied_bytes = copied_bytes + $2
+        WHERE singleton_id = 1
+      `, [copied.rows, copied.bytes]);
+      await this.recordDelta(copied.bytes, copied.rows);
+      await this.client.query('COMMIT');
+      return {
+        scannedRows: selected.length,
+        copiedRows:  copied.rows,
+        copiedBytes: copied.bytes,
+        lastId:      selected[selected.length - 1]?.id ?? input.afterId,
+      };
+    } catch (error) {
+      await this.client.query('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** Newest-first page of legacy rows; two shapes so the cursor predicate is always an index condition. */
+  private async selectLegacyBatch(horizonDays: number, limit: number, cursor: { at: string; id: string } | null): Promise<Array<{ id: string; thread_id: string; sort_at: string }>> {
+    const legacy = AgentTranscriptStorageSession.LEGACY_TABLE;
+    const select = `
+      SELECT legacy.id::text AS id, legacy.thread_id, COALESCE(legacy.event_at, legacy.ingested_at)::text AS sort_at
+      FROM ${ legacy } AS legacy
+      WHERE COALESCE(legacy.event_at, legacy.ingested_at) >= now() - ($1::integer * interval '1 day')`;
+    const order = `
+      ORDER BY COALESCE(legacy.event_at, legacy.ingested_at) DESC, legacy.id DESC
+      LIMIT $2`;
+    if (!cursor) {
+      const { rows } = await this.client.query<{ id: string; thread_id: string; sort_at: string }>(`${ select }${ order }`, [horizonDays, limit]);
+      return rows;
+    }
+    const { rows } = await this.client.query<{ id: string; thread_id: string; sort_at: string }>(`${ select }
+        AND (COALESCE(legacy.event_at, legacy.ingested_at), legacy.id) < ($3::timestamptz, $4::bigint)${ order }`,
+    [horizonDays, limit, cursor.at, cursor.id]);
+    return rows;
+  }
+
+  /**
+   * Inserts the given legacy rows that are not stored yet. Takes the writers'
+   * per-thread advisory lock (same key, same JS sort order as
+   * AgentTranscriptRepository.lockThreadsForDedupe) before the INSERT, in its
+   * own statement, so the NOT EXISTS check sees every committed write.
+   */
+  private async copyLegacyIds(selected: ReadonlyArray<{ id: string; thread_id: string }>, minRetentionAt: Date): Promise<{ rows: number; bytes: number }> {
+    const columns = AgentTranscriptStorageSession.COLUMNS;
+    const legacyColumns = columns.split(', ').map(column => `legacy.${ column }`).join(', ');
+    for (const threadId of [...new Set(selected.map(row => row.thread_id))].sort()) {
+      await this.client.query(`SELECT pg_advisory_xact_lock(hashtextextended('agent_transcript_messages.thread:' || $1, 0))`, [threadId]);
+    }
+    const result = await this.client.query<{ storage_bytes: string }>(`
+      INSERT INTO ${ AgentTranscriptStorageSession.TABLE } (${ columns }, retention_at)
+      SELECT ${ legacyColumns }, LEAST(now(), GREATEST(legacy.ingested_at, $2::timestamptz))
+      FROM ${ AgentTranscriptStorageSession.LEGACY_TABLE } AS legacy
+      WHERE legacy.id = ANY($1::bigint[])
+        AND NOT EXISTS (
+          SELECT 1 FROM ${ AgentTranscriptStorageSession.TABLE } AS existing
+          WHERE existing.thread_id = legacy.thread_id AND existing.line_sha256 = legacy.line_sha256
+        )
+      RETURNING storage_bytes::text AS storage_bytes
+    `, [selected.map(row => row.id), minRetentionAt.toISOString()]);
+    return {
+      rows:  result.rowCount ?? result.rows.length,
+      bytes: result.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0),
+    };
   }
 
   /** Drops the pre-partitioning table once the rows worth keeping are copied. Returns the bytes handed back. */
@@ -335,6 +426,28 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
       SET last_prune_at = now(), last_returned_bytes = $2, last_prune_rule = $1
       WHERE singleton_id = 1
     `, [rule, Math.max(0, Math.round(returnedBytes))]);
+  }
+
+  private async inCreateTransaction(work: () => Promise<boolean>): Promise<boolean> {
+    try {
+      await this.client.query('BEGIN');
+      await this.client.query(`SELECT pg_advisory_xact_lock(hashtextextended('agent_transcript_messages.partition_create', 0))`);
+      const created = await work();
+      await this.client.query('COMMIT');
+      return created;
+    } catch (error) {
+      await this.client.query('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private async attachNewPartition(lowerAt: Date, upperAt: Date): Promise<void> {
+    const name = this.partitionName(lowerAt);
+    const lower = lowerAt.toISOString();
+    const upper = upperAt.toISOString();
+    await this.client.query(`CREATE TABLE IF NOT EXISTS ${ this.ident(name) } (LIKE ${ AgentTranscriptStorageSession.TABLE } INCLUDING DEFAULTS INCLUDING STORAGE)`);
+    await this.client.query(`ALTER TABLE ${ this.ident(name) } ADD CONSTRAINT ${ this.ident(`${ name }_bounds`) } CHECK (retention_at >= '${ lower }'::timestamptz AND retention_at < '${ upper }'::timestamptz)`);
+    await this.client.query(`ALTER TABLE ${ AgentTranscriptStorageSession.TABLE } ATTACH PARTITION ${ this.ident(name) } FOR VALUES FROM ('${ lower }') TO ('${ upper }')`);
   }
 
   private async dropDetached(name: string): Promise<number> {
@@ -368,7 +481,35 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
 
 /** Opens retention sessions and serves the read-only usage readout. */
 export class AgentTranscriptPartitionRepository {
-  constructor(private readonly database: Pick<PostgresClient, 'getClient' | 'query'> = postgresClient) {}
+  constructor(
+    private readonly database: Pick<PostgresClient, 'getClient' | 'query'> = postgresClient,
+    private readonly planner: AgentTranscriptPartitionPlanner = new AgentTranscriptPartitionPlanner(),
+  ) {}
+
+  /**
+   * Writer fallback for "no partition of relation found for row" (23514):
+   * creates the partition covering `at` on its own short session (1 s lock
+   * wait), so the writer can retry once. False when the table is not
+   * partitioned or a partition already covers `at`.
+   */
+  async ensureCoveringPartition(at: Date): Promise<boolean> {
+    const client = await this.database.getClient();
+    const session = new AgentTranscriptStorageSession(client, this.planner);
+    let broken = false;
+    try {
+      await session.configure();
+      try {
+        return await session.isPartitioned() && await session.ensureCoveringPartition(at);
+      } finally {
+        await client.query('RESET ALL');
+      }
+    } catch (error) {
+      broken = true;
+      throw error;
+    } finally {
+      client.release(broken);
+    }
+  }
 
   /**
    * Runs `work` on a dedicated session holding the cluster-wide retention
@@ -376,7 +517,7 @@ export class AgentTranscriptPartitionRepository {
    */
   async withRunSession<T>(work: (session: AgentTranscriptStorageSession) => Promise<T>): Promise<T | null> {
     const client = await this.database.getClient();
-    const session = new AgentTranscriptStorageSession(client);
+    const session = new AgentTranscriptStorageSession(client, this.planner);
     let broken = false;
     try {
       await session.configure();
