@@ -112,6 +112,25 @@ export class BranchWorktreeManager {
   }
 
   /**
+   * Ends a reader attach. A detached `wt-ro/` tree (pushed branch, no local
+   * work by construction) is removed under git.lock; the writer's own
+   * worktree is never touched. Returns true when a tree was removed. The
+   * caller must make sure no other reader is still using the same tree.
+   */
+  async detachReadOnly(attached: AttachedWorktree): Promise<boolean> {
+    const layout = SharedWorkspaceLayout.forRepo(attached.workspace.repo);
+    if (!attached.readOnly || attached.path !== layout.readOnlyWorktreePath(attached.branch)) return false;
+    return this.deps.gate.withReader(layout.repo, async() => {
+      await this.deps.shell.script(attached.workspace.containerName, 'sulla-ws-detach-ro', [
+        'main="$1"; wt="$2"',
+        'git -C "$main" worktree remove --force "$wt" 2>/dev/null || rm -rf -- "$wt"',
+        'git -C "$main" worktree prune',
+      ].join('\n'), [attached.workspace.checkoutPath, attached.path], this.gitOptions(layout));
+      return true;
+    });
+  }
+
+  /**
    * Ends a job's writer leases in every shared workspace. A clean, pushed
    * worktree is removed (`worktree remove --force` + `prune`); one with
    * unpushed commits or uncommitted changes, or one git could not inspect,
