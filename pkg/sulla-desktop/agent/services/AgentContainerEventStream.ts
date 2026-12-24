@@ -262,7 +262,9 @@ export class AgentContainerEventStream {
     for (const name of [...this.subscriptions.keys()]) {
       const row = byName.get(name);
       const state = String(row?.State ?? '').toLowerCase();
-      if (row && state === 'running') continue;
+      // Older engines omit State; fall back to Status ("Up 3 minutes") so a format gap never reads as a death.
+      const running = state ? state === 'running' : /^up\b/i.test(String(row?.Status ?? ''));
+      if (row && running) continue;
       this.notify(name, { source: 'reconcile', status: row ? state || String(row?.Status ?? '') : undefined, missing: !row });
     }
   }
