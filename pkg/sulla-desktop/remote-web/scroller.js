@@ -19,7 +19,20 @@ export class TranscriptScroller {
     this.lastVvh = 0;
     this.lastVvt = -1;
     this.lastKbOpen = false;
+    this.lastFullH = 0;
     this.jumpingUntil = 0;
+  }
+
+  standaloneFullHeight(layoutH, kbOpen) {
+    if (kbOpen || typeof window === 'undefined' || typeof navigator === 'undefined') return 0;
+    const isStandalone = window.navigator.standalone === true || window.matchMedia?.('(display-mode: standalone)').matches === true;
+    const isIphone = /iPhone|iPod/i.test(navigator.userAgent || '');
+    const isPortrait = (window.innerWidth || 0) < (window.innerHeight || 0);
+    if (!isStandalone || !isIphone || !isPortrait) return 0;
+    const screenH = Math.max(window.screen?.height || 0, window.screen?.width || 0);
+    const gap = screenH - layoutH;
+    // Only compensate for the known iOS standalone safe-area-inset-top shortfall (typically 47–62px).
+    return gap > 2 && gap <= 100 ? Math.round(screenH) : 0;
   }
 
   bindVisualViewport() {
@@ -36,13 +49,16 @@ export class TranscriptScroller {
         const nextT = Math.max(0, Math.round(vv.offsetTop || 0));
         const layoutH = Math.max(window.innerHeight || 0, document.documentElement.clientHeight || 0);
         const kbOpen = layoutH > 0 && nextH < layoutH - 100;
+        const nextFullH = this.standaloneFullHeight(layoutH, kbOpen);
         const hChanged = Math.abs(nextH - this.lastVvh) >= 2;
         const tChanged = Math.abs(nextT - this.lastVvt) >= 2;
         const kbChanged = kbOpen !== this.lastKbOpen;
-        if (!hChanged && !tChanged && !kbChanged) return;
+        const fullHChanged = nextFullH !== this.lastFullH;
+        if (!hChanged && !tChanged && !kbChanged && !fullHChanged) return;
         this.lastVvh = nextH;
         this.lastVvt = nextT;
         this.lastKbOpen = kbOpen;
+        this.lastFullH = nextFullH;
         const root = document.documentElement;
         root.classList.toggle('kb-open', kbOpen);
         if (kbOpen) {
@@ -52,7 +68,10 @@ export class TranscriptScroller {
           root.style.removeProperty('--vvh');
           root.style.removeProperty('--vvt');
         }
-        if ((hChanged || kbChanged) && this.stickToBottom) {
+        root.classList.toggle('ios-standalone-fill', nextFullH > 0);
+        if (nextFullH > 0) root.style.setProperty('--app-full-h', `${ nextFullH }px`);
+        else root.style.removeProperty('--app-full-h');
+        if ((hChanged || kbChanged || fullHChanged) && this.stickToBottom) {
           const el = document.getElementById('transcript');
           if (el) el.scrollTop = el.scrollHeight;
         }

@@ -497,7 +497,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     await page.locator('form[data-form="pair"] button[type="submit"]').click();
 
     await page.locator('[data-action="refresh-pwa"]').waitFor({ state: 'visible' });
-    expect(await page.locator('[data-action="refresh-pwa"]').textContent()).toContain('v38');
+    expect(await page.locator('[data-action="refresh-pwa"]').textContent()).toContain('v39');
     await capture(page, '01-settings.png');
 
     await page.locator('[data-action="close-settings"]').click();
@@ -560,6 +560,36 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     expect(layoutMetrics.shellBottom).toBe(layoutMetrics.innerHeight);
     expect(layoutMetrics.shellHeight).toBe(layoutMetrics.innerHeight);
     expect(layoutMetrics.chevFontSize).toBe('36px');
+
+    // Simulate iOS 18/26 standalone safe-area-inset-top shortfall (screen=874, innerHeight=812) and verify full-height fill
+    const iosFill = await page.evaluate(async() => {
+      const { TranscriptScroller } = await new Function('return import("/scroller.js?v=39")')();
+      const scroller = new TranscriptScroller();
+      const origUA = navigator.userAgent;
+      const origStandalone = (navigator as any).standalone;
+      const origScreen = window.screen;
+      const origInnerW = window.innerWidth;
+      const origInnerH = window.innerHeight;
+      Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X)', configurable: true });
+      Object.defineProperty(navigator, 'standalone', { value: true, configurable: true });
+      Object.defineProperty(window, 'screen', { value: { width: 402, height: 874 }, configurable: true });
+      Object.defineProperty(window, 'innerWidth', { value: 402, configurable: true });
+      Object.defineProperty(window, 'innerHeight', { value: 812, configurable: true });
+      try {
+        return {
+          closed: scroller.standaloneFullHeight(812, false),
+          kbOpen: scroller.standaloneFullHeight(812, true),
+          noGap:  scroller.standaloneFullHeight(874, false),
+        };
+      } finally {
+        Object.defineProperty(navigator, 'userAgent', { value: origUA, configurable: true });
+        Object.defineProperty(navigator, 'standalone', { value: origStandalone, configurable: true });
+        Object.defineProperty(window, 'screen', { value: origScreen, configurable: true });
+        Object.defineProperty(window, 'innerWidth', { value: origInnerW, configurable: true });
+        Object.defineProperty(window, 'innerHeight', { value: origInnerH, configurable: true });
+      }
+    });
+    expect(iosFill).toEqual({ closed: 874, kbOpen: 0, noGap: 0 });
     await capture(page, '02-cardsniper-clean.png');
 
     // 3. Rich Markdown readability & Copy button
