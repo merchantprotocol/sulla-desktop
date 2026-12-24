@@ -25,7 +25,8 @@ export class AgentContainerStartAdmission {
    * Wait until the Mac is awake, without reserving a launch slot. A human launch
    * never waits: a person sending a chat is proof the Mac is awake, so it offers
    * that evidence (releasing a long-stuck dark-wake hold for background work) and
-   * returns at once.
+   * returns at once. A background launch awaits the gate's awake event; nothing
+   * here polls or sets a timer.
    */
   async waitUntilAwake(signal: AbortSignal | undefined, launch: { kind: AgentContainerLaunchKind; state: BaseThreadState }): Promise<void> {
     if (signal?.aborted) throw this.abortError(launch.kind, 'aborted-before-wake-check', signal.reason);
@@ -33,11 +34,7 @@ export class AgentContainerStartAdmission {
       this.admission.onHumanWakeEvidence();
       return;
     }
-    for (;;) {
-      if (signal?.aborted) throw this.abortError(launch.kind, 'aborted-while-waiting-for-wake', signal.reason);
-      if (this.admission.readiness().ready) return;
-      await this.waitBeforeReadinessCheck(launch.kind, signal);
-    }
+    await this.admission.waitUntilAwake('container', signal);
   }
 
   admit<T>(
@@ -47,10 +44,12 @@ export class AgentContainerStartAdmission {
     start: (startSignal: AbortSignal) => T | Promise<T>,
   ): Promise<T> {
     const memoryWaitSession = new MemoryWaitNoticeSession(this.memoryWaitNotice, state);
+    const key = this.queueKey(state);
     const request: WakeAdmissionRequest = {
       kind: 'container',
       priority: this.priority(kind, state),
       ...(signal ? { signal } : {}),
+      ...(key ? { key } : {}),
       onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
         memoryWaitSession.setWaiting(waiting, reason);
       },
@@ -151,20 +150,10 @@ export class AgentContainerStartAdmission {
       : undefined;
   }
 
-  private waitBeforeReadinessCheck(kind: AgentContainerLaunchKind, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) return Promise.reject(this.abortError(kind, 'aborted-while-waiting-for-wake', signal.reason));
-    return new Promise((resolve, reject) => {
-      const finish = (error?: Error) => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        if (error) reject(error);
-        else resolve();
-      };
-      const onAbort = () => finish(this.abortError(kind, 'aborted-while-waiting-for-wake', signal?.reason));
-      const timer = setTimeout(() => finish(), 1_000);
-      signal?.addEventListener('abort', onAbort, { once: true });
-      if (signal?.aborted) onAbort();
-    });
+  /** One queue entry per thread: a repeated start for the same thread joins the queued one. */
+  private queueKey(state: BaseThreadState): string | undefined {
+    const threadId = state.metadata?.threadId;
+    return typeof threadId === 'string' && threadId.length > 0 ? `thread:${ threadId }` : undefined;
   }
 
   private abortError(kind: AgentContainerLaunchKind, where: string, signalReason?: unknown): WakeAdmissionCancelledError {

@@ -31,10 +31,12 @@ export class ModelCliStartAdmission {
     state?: BaseThreadState,
   ): Promise<T> {
     const memoryWaitSession = new MemoryWaitNoticeSession(this.memoryWaitNotice, state);
+    const key = this.queueKey(state);
     const request: WakeAdmissionRequest = {
       kind: 'model-cli',
       priority,
       signal,
+      ...(key ? { key } : {}),
       onMemoryWait: (waiting, reason?: MemoryWaitReason) => {
         memoryWaitSession.setWaiting(waiting, reason);
       },
@@ -89,6 +91,12 @@ export class ModelCliStartAdmission {
         settleError(error);
       }
     })).finally(() => memoryWaitSession.clear());
+  }
+
+  /** One queue entry per thread: a repeated spawn request for the same thread joins the queued one. */
+  private queueKey(state: BaseThreadState | undefined): string | undefined {
+    const threadId = state?.metadata?.threadId;
+    return typeof threadId === 'string' && threadId.length > 0 ? `thread:${ threadId }` : undefined;
   }
 
   /** Neutral cancellation (never gate wording in a chat), with its cause named in the log. */
