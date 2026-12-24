@@ -78,16 +78,36 @@ describe('a worker looping on silent turns is stopped', () => {
     for (let i = 0; i < 40; i++) expect(turn(false, 60_000)).toBe('agent'); // one a minute
   });
 
-  // Story: an interactive chat is only ended, never parked or reported as a delegated task
-  // Catches: parking or a blocker for a chat that is not a delegated task
-  it('only ends the graph for a chat that is not a delegated task', async() => {
+  // Story: A human's own chat is never cut off by the runaway guard, only delegated workers are
+  // Asked: 2026-12-23 · Source: silent-wake-loop epic review fix R4 ("interactive runs are never cut off")
+  // Catches: a chat (including a Claude Code / Codex CLI chat whose tool calls the guard cannot see) being ended, parked or reported after 20 quiet turns
+  it('never ends, parks or reports a chat that is not a delegated task', async() => {
     const { guard, state, turn, parked, blockers } = setup({ delegatedJobId: undefined, delegatedTaskIndex: undefined });
     guard.beginRun(state.metadata);
-    for (let i = 0; i < 20; i++) turn();
-    expect(state.metadata.stopReason).toBe('no_tool_turns');
+    for (let i = 0; i < 60; i++) expect(turn()).toBe('agent');
+    expect(state.metadata.stopReason).toBeUndefined();
     await guard.endRun(state);
     expect(parked).toEqual([]);
     expect(blockers).toEqual([]);
+  });
+
+  // Story: A CLI worker (Claude Code / Codex) that runs tools inside its own turn is never cut off as "tool-less"
+  // Asked: 2026-12-23 · Source: silent-wake-loop epic review fix R4
+  // Catches: provider-managed tool starts not counting as progress, so a busy CLI worker is parked after 20 turns
+  it('counts a provider CLI tool start as a tool call and resets the count', () => {
+    const { guard, state, router } = (() => { const s = setup(); return { ...s, router: new AgentGraphRouter(s.guard) } })();
+    guard.beginRun(state.metadata);
+    const cliTurn = (providerTool: boolean) => {
+      state.metadata.agent = { status: 'continue' };
+      state.metadata.hadToolCalls = false; // no Sulla tool batch
+      state.metadata.providerToolCallsThisTurn = providerTool;
+      return router.route(state);
+    };
+    for (let i = 0; i < 19; i++) expect(cliTurn(false)).toBe('agent');
+    expect(cliTurn(true)).toBe('agent'); // the CLI ran a tool this turn
+    for (let i = 0; i < 19; i++) expect(cliTurn(false)).toBe('agent');
+    expect(cliTurn(false)).toBe('end'); // only the 20th tool-less turn since the tool start trips
+    expect(state.metadata.stopReason).toBe('no_tool_turns');
   });
 
   // Catches: the guard cutting a run that finishes normally on its own
