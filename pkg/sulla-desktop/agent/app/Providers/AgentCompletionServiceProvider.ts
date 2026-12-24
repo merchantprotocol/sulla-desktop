@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { AgentCompletionInboxService } from '../Services/AgentCompletionInboxService';
+import { HeartbeatCompletionInbox } from '../Services/HeartbeatCompletionInbox';
 import { AgentCompletionRecoveryService } from '../Services/AgentCompletionRecoveryService';
+import { CompletionKey } from '../Services/CompletionKey';
 import { CompletionFormatter } from '../Services/CompletionFormatter';
 import { CompletionIdleDispatcher } from '../Services/CompletionIdleDispatcher';
 import { PendingCompletionRegistrySource } from '../Services/PendingCompletionRegistrySource';
@@ -13,6 +15,7 @@ export const COMPLETION_RESULT_LIMIT = 8_000;
 export class AgentCompletionServiceProvider {
   readonly inbox: AgentCompletionInboxService;
   readonly recovery: AgentCompletionRecoveryService;
+  readonly heartbeatInbox: HeartbeatCompletionInbox;
 
   constructor() {
     const dispatcher = new CompletionIdleDispatcher();
@@ -20,6 +23,15 @@ export class AgentCompletionServiceProvider {
       dispatcher,
       new CompletionFormatter(COMPLETION_RESULT_LIMIT),
     );
+    this.heartbeatInbox = new HeartbeatCompletionInbox(this.inbox, {
+      acknowledge: async entry => {
+        const { agentJobProvider } = await import('./AgentJobServiceProvider');
+        if (CompletionKey.isTaskCompletion(entry)) {
+          await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+        }
+        await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+      },
+    });
     this.recovery = new AgentCompletionRecoveryService(new PendingCompletionRegistrySource(), this.inbox);
   }
 

@@ -27,6 +27,8 @@ import { QuotaWaitNotifier } from './QuotaWaitNotifier';
 import { QuotaWaitParkingPolicy, type QuotaWaitContext } from './QuotaWaitParkingPolicy';
 import { QuotaWaitResumeCoordinator } from './QuotaWaitResumeCoordinator';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
+import { getHeartbeatService } from './HeartbeatService';
+import { HeartbeatThreadIdentity, type HeartbeatWakeRequester } from './HeartbeatThreadIdentity';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
 import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryService';
@@ -172,7 +174,9 @@ let backendGraphWebSocketServiceInstance: BackendGraphWebSocketService | null = 
 export function getBackendGraphWebSocketService(): BackendGraphWebSocketService {
   if (!backendGraphWebSocketServiceInstance) {
     if (agentExecutionReadiness.draining) throw executionAbort();
-    backendGraphWebSocketServiceInstance = new BackendGraphWebSocketService();
+    backendGraphWebSocketServiceInstance = new BackendGraphWebSocketService(undefined, {
+      heartbeatWakeRequester: getHeartbeatService(),
+    });
   }
   return backendGraphWebSocketServiceInstance;
 }
@@ -337,6 +341,8 @@ export class BackendGraphWebSocketService {
   private readonly completionWakeFlights = new Map<string, CompletionWakeFlight>();
   /** Keeps post-start receipt settlement visible to drain after coalescing is released. */
   private readonly completionWakeSettlements = new Set<Promise<void>>();
+  private readonly heartbeatThreadIdentity = new HeartbeatThreadIdentity();
+  private readonly heartbeatWakeRequester?: HeartbeatWakeRequester;
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
   private decisionAnswerRetrying = false;
   private decisionAnswerGeneration = 0;
@@ -1322,8 +1328,10 @@ export class BackendGraphWebSocketService {
       inboxRunGuard?: ReceiverRunGuard;
       chatRunLoopGuard?: ChatRunLoopGuard;
       parentInputWaitRecorderProvider?: ParentInputWaitRecorderProvider;
+      heartbeatWakeRequester?: HeartbeatWakeRequester;
     } = {},
   ) {
+    this.heartbeatWakeRequester = dependencies.heartbeatWakeRequester;
     const recorderProvider = dependencies.parentInputWaitRecorderProvider ?? sharedParentInputWaitRecorderProvider;
     this.parentInputWaitRecorder = recorderProvider.get();
     this.consumedInputRegistry = recorderProvider.getConsumedInputRegistry();
@@ -1949,6 +1957,19 @@ export class BackendGraphWebSocketService {
 
   /** Drain one stable batch through the normal dispatcher; never bypass wake admission. */
   private async dispatchCompletionWakeBatch(channelId: string, threadId: string, flight: CompletionWakeFlight): Promise<void> {
+    if (this.isHeartbeatCompletionTarget(channelId, threadId)) {
+      if (!await agentCompletionProvider.heartbeatInbox.hasPending()) return;
+      if (!this.heartbeatWakeRequester) {
+        console.warn('[BackendGraphWS] Heartbeat completion is queued but no Heartbeat wake requester is wired; entries remain pending.');
+        return;
+      }
+      try {
+        this.heartbeatWakeRequester.requestWake('child-completion');
+      } catch (error) {
+        console.warn('[BackendGraphWS] Heartbeat completion wake request failed; entries remain pending:', error);
+      }
+      return;
+    }
     await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
     if (this.hasActiveRun(channelId, threadId)) {
       const claimed = takeAgentCompletions(channelId, threadId);
@@ -2044,6 +2065,11 @@ export class BackendGraphWebSocketService {
       await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
       console.error('[BackendGraphWS] Failed to dispatch completion batch:', error);
     }
+  }
+
+  private isHeartbeatCompletionTarget(channelId: string, threadId: string): boolean {
+    return this.heartbeatThreadIdentity.isHeartbeatChannel(channelId)
+      && this.heartbeatThreadIdentity.canonicalizeChannelThreadId(channelId, threadId) === HeartbeatThreadIdentity.THREAD_ID;
   }
 
   /** Release batch coalescing at graph start so later completions can steer the live owner. */

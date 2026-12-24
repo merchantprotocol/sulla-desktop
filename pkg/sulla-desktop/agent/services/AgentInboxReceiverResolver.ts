@@ -4,6 +4,7 @@
 
 import type { AgentInboxTarget } from './AgentInbox';
 import type { AgentJob } from '../tools/agents/jobRegistry';
+import { HeartbeatThreadIdentity } from './HeartbeatThreadIdentity';
 
 export interface AgentInboxReceiverResolver { resolve(channel: string, targetId?: string, replyToThreadId?: string): Promise<AgentInboxTarget> }
 export interface AgentInboxJobReader { activeJobs(): Promise<AgentJob[]> }
@@ -22,19 +23,29 @@ export class AmbiguousAgentInboxTargetError extends Error {
 
 /** Resolves only unique channel matches; precise selectors never depend on recency. */
 export class DurableAgentInboxReceiverResolver implements AgentInboxReceiverResolver {
-  constructor(private readonly jobs: AgentInboxJobReader, private readonly activeThreads: (channel: string) => AgentInboxCandidate[]) {}
+  constructor(
+    private readonly jobs: AgentInboxJobReader,
+    private readonly activeThreads: (channel: string) => AgentInboxCandidate[],
+    private readonly heartbeatThreadIdentity = new HeartbeatThreadIdentity(),
+  ) {}
 
   async resolve(channel: string, targetId?: string, replyToThreadId?: string): Promise<AgentInboxTarget> {
-    const candidates = [...this.activeThreads(channel)];
+    const candidates = this.activeThreads(channel).map(candidate => ({
+      ...candidate,
+      threadId: this.heartbeatThreadIdentity.canonicalizeChannelThreadId(channel, candidate.threadId),
+    }));
     const jobs = await this.jobs.activeJobs();
     jobs.sort((left, right) => Number(left.createdAt) - Number(right.createdAt));
     for (const job of jobs) {
       for (const task of job.tasks) {
         if (task.agentId === channel && ['running', 'parked'].includes(task.status) && task.threadId) candidates.push({ channel, threadId: task.threadId, label: task.label, jobId: job.jobId });
       }
-      if (job.parentAgentId === channel && ['running', 'parked'].includes(job.status) && job.parentThreadId) {
+      const heartbeatParent = this.heartbeatThreadIdentity.isHeartbeatParent(job.parentAgentId, job.parentChannel, job.parentThreadId);
+      if ((job.parentAgentId === channel || (this.heartbeatThreadIdentity.isHeartbeatChannel(channel) && heartbeatParent))
+          && ['running', 'parked'].includes(job.status) && job.parentThreadId) {
         // A child can help us discover its manager's thread, but its jobId does not own that thread.
-        candidates.push({ channel, threadId: job.parentThreadId, label: `manager (${job.parentAgentId})`, manager: true });
+        const parentThreadId = this.heartbeatThreadIdentity.canonicalizeParentThreadId(job.parentAgentId, job.parentChannel, job.parentThreadId);
+        candidates.push({ channel, threadId: parentThreadId ?? job.parentThreadId, label: `manager (${job.parentAgentId})`, manager: true });
       }
     }
     // Prefer job-bound records over cached graph copies of the same thread.
@@ -50,7 +61,8 @@ export class DurableAgentInboxReceiverResolver implements AgentInboxReceiverReso
     }
     const unique = [...byThread.values()];
     if (targetId) {
-      const matches = unique.filter(candidate => candidate.threadId === targetId || candidate.jobId === targetId);
+      const canonicalTargetId = this.heartbeatThreadIdentity.canonicalizeChannelThreadId(channel, targetId);
+      const matches = unique.filter(candidate => candidate.threadId === canonicalTargetId || candidate.jobId === targetId);
       if (!matches.length) throw new NoAgentInboxTargetError(channel, targetId);
       if (matches.length > 1) throw new AmbiguousAgentInboxTargetError(channel, matches);
       const match = matches[0];
@@ -58,7 +70,10 @@ export class DurableAgentInboxReceiverResolver implements AgentInboxReceiverReso
     }
     // A reply goes back to the exact instance that woke the sender when that thread belongs to this channel;
     // otherwise (the waker was a different channel) fall through to normal bare-name routing.
-    const replyMatch = replyToThreadId ? unique.find(candidate => candidate.threadId === replyToThreadId) : undefined;
+    const canonicalReplyToThreadId = replyToThreadId
+      ? this.heartbeatThreadIdentity.canonicalizeChannelThreadId(channel, replyToThreadId)
+      : undefined;
+    const replyMatch = canonicalReplyToThreadId ? unique.find(candidate => candidate.threadId === canonicalReplyToThreadId) : undefined;
     if (replyMatch) return { channel, threadId: replyMatch.threadId, agentId: channel, jobId: replyMatch.jobId, label: replyMatch.label };
     const bound = unique.filter(candidate => candidate.jobId || candidate.manager);
     const executing = unique.filter(candidate => candidate.executing);

@@ -10,6 +10,7 @@
 // Any agent can read this registry to know who's running where.
 
 import { redisClient } from '../database/RedisClient';
+import { HeartbeatThreadIdentity } from './HeartbeatThreadIdentity';
 
 // ============================================================================
 // TYPES
@@ -48,6 +49,8 @@ export function getActiveAgentsRegistry(): ActiveAgentsRegistry {
 }
 
 export class ActiveAgentsRegistry {
+  constructor(private readonly heartbeatThreadIdentity = new HeartbeatThreadIdentity()) {}
+
   private normalizeStatusNote(note: string): string {
     return String(note || '')
       .replace(/\s+/g, ' ')
@@ -223,7 +226,7 @@ export class ActiveAgentsRegistry {
       });
     const seenThreads = new Set<string>();
     const taskByThread = new Map<string, { task: any; job: any }>();
-    const managerByThread = new Map<string, string>();
+    const managerByThread = new Map<string, { agentId: string; channel: string }>();
     try {
       // Turn-context is rebuilt for every agent turn. Keep dismissed live work
       // visible without hydrating terminal history or result JSON.
@@ -233,9 +236,13 @@ export class ActiveAgentsRegistry {
           const previous = taskByThread.get(task.threadId);
           if (!previous || Number(job.createdAt) > Number(previous.job.createdAt)) taskByThread.set(task.threadId, { task, job });
         }
-        if (job.parentAgentId && job.parentThreadId && ['running', 'parked'].includes(job.status)
-            && !managerByThread.has(job.parentThreadId)) {
-          managerByThread.set(job.parentThreadId, job.parentAgentId);
+        const parentThreadId = this.heartbeatThreadIdentity.canonicalizeParentThreadId(job.parentAgentId, job.parentChannel, job.parentThreadId);
+        if (job.parentAgentId && parentThreadId && ['running', 'parked'].includes(job.status)
+            && !managerByThread.has(parentThreadId)) {
+          const channel = this.heartbeatThreadIdentity.isHeartbeatParent(job.parentAgentId, job.parentChannel, job.parentThreadId)
+            ? HeartbeatThreadIdentity.CHANNEL_ID
+            : job.parentAgentId;
+          managerByThread.set(parentThreadId, { agentId: job.parentAgentId, channel });
         }
       }
     } catch { /* delegated-job ownership unavailable */ }
@@ -257,9 +264,9 @@ export class ActiveAgentsRegistry {
       seenThreads.add(threadId);
       agentParts.push(`${item.task.label}@${item.task.agentId}#${threadId} (job ${item.job.jobId}, ${item.task.status})`);
     }
-    for (const [threadId, managerAgentId] of managerByThread) if (!seenThreads.has(threadId)) {
+    for (const [threadId, manager] of managerByThread) if (!seenThreads.has(threadId)) {
       // ParentThreadId is a manager relationship, not ownership of this job.
-      agentParts.push(`Manager ${managerAgentId}@${managerAgentId}#${threadId}`);
+      agentParts.push(`Manager ${manager.agentId}@${manager.channel}#${threadId}`);
     }
     if (agentParts.length > 0) {
       lines.push(`agents: ${ agentParts.join(' | ') }`);
