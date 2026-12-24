@@ -122,6 +122,22 @@ export class BranchWorktreeManager {
     return reports;
   }
 
+  /**
+   * WorkspaceReset only: recreate a branch worktree from origin after a
+   * rebuild, keeping whatever lease the branch had. Returns false when the
+   * branch was never pushed (its rescued bundle is all that remains).
+   */
+  async restore(workspace: SharedWorkspace, branch: string): Promise<boolean> {
+    const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
+    SharedWorkspaceLayout.assertBranch(branch);
+    const onOrigin = await this.deps.shell.script(workspace.containerName, 'sulla-ws-on-origin',
+      'git -C "$1" show-ref --verify --quiet "refs/remotes/origin/$2" && echo yes || echo no', [workspace.checkoutPath, branch]);
+    if (onOrigin.trim() !== 'yes') return false;
+    const path = await this.addWorktree(layout, workspace, branch, {}, false);
+    await this.deps.store.linkSharedModules(workspace, path);
+    return true;
+  }
+
   /** What a worktree holds that origin does not (after a mirror refresh). */
   async localState(workspace: SharedWorkspace, branch: string, path: string): Promise<WorktreeLocalState> {
     const output = await this.deps.shell.script(workspace.containerName, 'sulla-ws-local-state', [

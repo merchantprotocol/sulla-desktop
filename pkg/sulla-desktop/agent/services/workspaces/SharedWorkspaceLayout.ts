@@ -9,8 +9,6 @@ import { GUEST_RUNTIME_ROOT } from '../GuestRuntimeTransport';
 
 /** Guest root for shared workspaces. Per-agent sandboxes use `${GUEST_RUNTIME_ROOT}/agents`. */
 export const SHARED_WORKSPACES_ROOT = `${ GUEST_RUNTIME_ROOT }/shared-workspaces`;
-/** Local-only work copied out of a workspace before a reset; outside every repo root. */
-export const SHARED_WORKSPACES_RESCUE_ROOT = `${ SHARED_WORKSPACES_ROOT }/.rescue`;
 /** One package store for every workspace (and, later, sandboxed agent containers). */
 export const SHARED_PACKAGE_STORE_VOLUME = 'sulla-shared-pkg-store-v1';
 export const SHARED_PACKAGE_STORE_MOUNT = '/opt/sulla/pkg-store';
@@ -66,7 +64,8 @@ export class SharedWorkspaceLayout {
   get readOnlyWorktreesDir(): string { return `${ this.root }/wt-ro` }
   get stateDir(): string { return `${ this.root }/.sulla` }
   get leasesDir(): string { return `${ this.stateDir }/leases` }
-  get rescueDir(): string { return `${ SHARED_WORKSPACES_RESCUE_ROOT }/${ this.slug }` }
+  /** Local-only work copied out before a reset. Inside the state dir: visible in the container, never wiped. */
+  get rescueDir(): string { return `${ this.stateDir }/rescue` }
 
   get ensureLock(): string { return `${ this.stateDir }/ensure.lock` }
   get gitLock(): string { return `${ this.stateDir }/git.lock` }
