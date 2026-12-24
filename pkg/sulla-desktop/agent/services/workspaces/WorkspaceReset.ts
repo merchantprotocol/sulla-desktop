@@ -5,6 +5,7 @@
 
 import type { BranchWorktreeManager } from './BranchWorktreeManager';
 import type { BranchWriterLeases } from './BranchWriterLeases';
+import { WorkspaceResetImageUnavailableError } from './SharedWorkspaceErrors';
 import { SHARED_WORKSPACES_ROOT, SharedWorkspaceLayout } from './SharedWorkspaceLayout';
 import type { SharedWorkspaceRegistry } from './SharedWorkspaceRegistry';
 import type { WorkspaceResetGate } from './WorkspaceConcurrency';
@@ -65,6 +66,9 @@ export interface WorkspaceResetDependencies {
  * inspectable, local branches origin lacks, stashes) is bundled into the
  * state dir's rescue folder first and reported; if the old workspace cannot
  * even be inspected, the whole directory is moved aside rather than deleted.
+ * Before any of that, the agent image is resolved through the registry's
+ * image provider; if it is unavailable the reset aborts untouched with
+ * WorkspaceResetImageUnavailableError.
  */
 export class WorkspaceReset {
   private readonly now: () => number;
@@ -80,6 +84,7 @@ export class WorkspaceReset {
     const layout = SharedWorkspaceLayout.forRepo(repo);
     const open = await this.deps.gate.close(layout.repo);
     try {
+      await this.requireImage(layout);
       const workspace = this.deps.registry.describe(layout.repo);
       const attachedJobs = [...new Set((await this.deps.leases.list(layout)).map(lease => lease.jobId))];
       const stamp = String(started);
@@ -113,6 +118,22 @@ export class WorkspaceReset {
       return { repo: layout.repo, restored, rescued, attachedJobs, preservedRoot, durationMs: this.now() - started };
     } finally {
       open();
+    }
+  }
+
+  /**
+   * Pre-check, before rescue, removal or wipe: the rebuild must be able to
+   * create a container, so the image is resolved through the registry's own
+   * provider first. On failure the reset aborts with
+   * WorkspaceResetImageUnavailableError; the caller's `finally` reopens the
+   * gate and nothing was bundled, moved, removed or wiped. Rescue is skipped
+   * on purpose: it only matters when something is about to be deleted.
+   */
+  private async requireImage(layout: SharedWorkspaceLayout): Promise<void> {
+    try {
+      await this.deps.registry.resolveImage();
+    } catch (error) {
+      throw new WorkspaceResetImageUnavailableError(layout.repo, error);
     }
   }
 

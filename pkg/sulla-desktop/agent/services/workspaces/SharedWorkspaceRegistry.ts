@@ -108,6 +108,16 @@ export class SharedWorkspaceRegistry {
     return this.ensureNow(layout, true);
   }
 
+  /**
+   * Resolves the agent image through the same provider a slow-path ensure
+   * uses to create the container. WorkspaceReset calls it before it removes
+   * or wipes anything, so a reset never leaves a repo without a container
+   * because the image is not ready. Throws whatever the provider throws.
+   */
+  async resolveImage(): Promise<string> {
+    return this.deps.image.image();
+  }
+
   /** Forget the cached verification (after a reset removed the container). */
   invalidate(repo: string): void {
     const normalized = SharedWorkspaceLayout.forRepo(repo).repo;
