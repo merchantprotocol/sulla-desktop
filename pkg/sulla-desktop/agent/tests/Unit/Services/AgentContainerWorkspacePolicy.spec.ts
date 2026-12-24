@@ -178,13 +178,13 @@ describe('agent container generation and recovery', () => {
   };
   /** Docker inspect shape for a container the current launcher created (explicit binds mirrored in Mounts). */
   const inspected = (id: string, name: string, binds: string[]) => ({
-    Id: id,
-    Name: `/${ name }`,
-    Created: '2026-12-10T00:00:00Z',
-    State: { Running: false, Status: 'exited', Restarting: false },
-    Config: { Labels: retainedLabels, WorkingDir: '/workspace' },
+    Id:         id,
+    Name:       `/${ name }`,
+    Created:    '2026-12-10T00:00:00Z',
+    State:      { Running: false, Status: 'exited', Restarting: false },
+    Config:     { Labels: retainedLabels, WorkingDir: '/workspace' },
     HostConfig: { Binds: binds, Tmpfs: tmpfs },
-    Mounts: binds.map(bind => {
+    Mounts:     binds.map(bind => {
       const [source, destination, mode] = bind.split(':');
       return mode === 'rslave'
         ? { Type: 'bind', Source: source, Destination: destination, Mode: 'rslave', RW: true, Propagation: 'rslave' }
@@ -203,9 +203,9 @@ describe('agent container generation and recovery', () => {
     const id = 'c'.repeat(64);
     const name = 'sulla-agent-job-0-generation';
     const runtime = {
-      list: () => Promise.resolve([{ ID: id }]),
+      list:    () => Promise.resolve([{ ID: id }]),
       inspect: () => Promise.resolve(inspected(id, name, currentBinds(name))),
-      start: vi.fn(() => Promise.resolve()),
+      start:   vi.fn(() => Promise.resolve()),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime);
     const retained = await recovery.find(retainedIdentity);
@@ -223,11 +223,11 @@ describe('agent container generation and recovery', () => {
     const name = 'sulla-agent-job-0-legacy';
     const legacy = inspected(id, name, [...currentBinds(name), '/mnt/data/sulla/conversations/key/home/claude:/home/sulla/.claude:rw']);
     const runtime = {
-      list: () => Promise.resolve([{ ID: id }]),
+      list:    () => Promise.resolve([{ ID: id }]),
       inspect: () => Promise.resolve(legacy),
-      start: vi.fn(async() => {}),
-      remove: vi.fn(async() => {}),
-      stop: vi.fn(async() => {}),
+      start:   vi.fn(async() => {}),
+      remove:  vi.fn(async() => {}),
+      stop:    vi.fn(async() => {}),
     } as any;
     const log = { warn: vi.fn() };
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, log);
@@ -251,9 +251,9 @@ describe('agent container generation and recovery', () => {
     const details = inspected(id, name, currentBinds(name));
     const { 'com.sulla.workspace-mode': _mode, ...oldLabels } = retainedLabels;
     const runtime = {
-      list: () => Promise.resolve([{ ID: id }]),
+      list:    () => Promise.resolve([{ ID: id }]),
       inspect: () => Promise.resolve({ ...details, Config: { ...details.Config, Labels: oldLabels } }),
-      start: vi.fn(async() => {}),
+      start:   vi.fn(async() => {}),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
 
@@ -268,7 +268,7 @@ describe('agent container generation and recovery', () => {
     const legacy = { ...inspected(legacyId, 'sulla-agent-job-0-old', [...currentBinds('old'), '/mnt/worktrees:/mnt/worktrees:rw']), Created: '2026-12-09T00:00:00Z' };
     const current = { ...inspected(currentId, 'sulla-agent-job-0-new', currentBinds('sulla-agent-job-0-new')), Created: '2026-12-11T00:00:00Z' };
     const runtime = {
-      list: () => Promise.resolve([{ ID: legacyId }, { ID: currentId }]),
+      list:    () => Promise.resolve([{ ID: legacyId }, { ID: currentId }]),
       inspect: (listed: string) => Promise.resolve(listed === legacyId ? legacy : current),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
@@ -283,13 +283,13 @@ describe('agent container generation and recovery', () => {
     const messages = [{ role: 'user', content: 'Continue the task.' }];
     const notice = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
     const identity = {
-      jobId: 'job',
-      taskIndex: 0,
-      threadId: 'thread',
-      subject: 'subject',
-      deviceId: 'device',
+      jobId:      'job',
+      taskIndex:  0,
+      threadId:   'thread',
+      subject:    'subject',
+      deviceId:   'device',
       launchKind: 'delegated' as const,
-      agentId: 'agent',
+      agentId:    'agent',
     };
 
     await expect(recovery.findForResume(identity, messages, notice)).resolves.toBeUndefined();
