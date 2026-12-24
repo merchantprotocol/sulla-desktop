@@ -5,6 +5,7 @@
 
 import { postgresClient } from '../PostgresClient';
 import type { AgentModelChoice } from '../../languagemodels/modelRoutingTypes';
+import type { HeartbeatLastSkip } from '../../languagemodels/modelDefaultsTypes';
 
 export interface HeartbeatRunProvenance {
   assignedAgentId: string | null;
@@ -19,6 +20,8 @@ export interface HeartbeatRunProvenance {
   resolvedModel?: string | null;
   /** True when preflight deferred the wake to avoid silently using another model. */
   deferred?: boolean;
+  /** A picked route was unavailable, so HeartbeatService recorded a quiet skipped wake. */
+  skipReason?: string;
 }
 
 export interface HeartbeatRunAuditInput {
@@ -26,7 +29,7 @@ export interface HeartbeatRunAuditInput {
   startedAt:                 Date;
   completedAt?:              Date | null;
   durationMs?:               number | null;
-  eventType:                 'started' | 'completed' | 'error' | 'aborted';
+  eventType:                 'started' | 'completed' | 'skipped' | 'error' | 'aborted';
   status?:                   string | null;
   statusNote?:               string | null;
   blockerReason?:            string | null;
@@ -185,7 +188,9 @@ export class HeartbeatRunAuditModel {
            quota_data_state = COALESCE(EXCLUDED.quota_data_state, heartbeat_run_audit.quota_data_state),
            quota_captured_at = COALESCE(EXCLUDED.quota_captured_at, heartbeat_run_audit.quota_captured_at),
            heartbeat_run = COALESCE(EXCLUDED.heartbeat_run, heartbeat_run_audit.heartbeat_run),
-           updated_at = NOW()`,
+           updated_at = NOW()
+         WHERE heartbeat_run_audit.completed_at IS NULL
+            OR heartbeat_run_audit.completed_at < EXCLUDED.completed_at`,
         [
           input.runId,
           toAuditTimestamp(input.startedAt),
@@ -218,7 +223,11 @@ export class HeartbeatRunAuditModel {
         ],
       );
     } catch (err) {
-      console.warn('[HeartbeatRunAuditModel] Failed to record heartbeat run:', err);
+      console.error('[HeartbeatRunAuditModel] Failed to record heartbeat run audit', {
+        runId: input.runId,
+        eventType: input.eventType,
+        error: err,
+      });
     }
   }
 
@@ -235,6 +244,35 @@ export class HeartbeatRunAuditModel {
       return row?.actual_provider ?? null;
     } catch {
       return null;
+    }
+  }
+
+  static async latestSkipAfterLastCompletedRun(): Promise<HeartbeatLastSkip | undefined> {
+    try {
+      await HeartbeatRunAuditModel.ensureTable();
+      const row = await postgresClient.queryOne<{ started_at: string | Date; status_note: string | null }>(
+        `SELECT skipped.started_at, skipped.status_note
+         FROM heartbeat_run_audit AS skipped
+         WHERE skipped.event_type = 'skipped'
+           AND skipped.started_at > COALESCE(
+             (SELECT MAX(completed_at)
+              FROM heartbeat_run_audit
+              WHERE event_type = 'completed'),
+             '-infinity'::timestamptz
+           )
+         ORDER BY skipped.started_at DESC
+         LIMIT 1`,
+      );
+      if (!row) return undefined;
+      const at = toAuditTimestamp(row.started_at);
+      if (!at) return undefined;
+      const reason = row.status_note?.trim() || 'unspecified';
+      const providerId = reason.startsWith('picked_model_unavailable:')
+        ? reason.slice('picked_model_unavailable:'.length).trim()
+        : '';
+      return { at, reason, ...(providerId ? { providerId } : {}) };
+    } catch {
+      return undefined;
     }
   }
 }

@@ -21,7 +21,8 @@ import { CodexUsageAccounting } from '../../../languagemodels/CodexUsageAccounti
 import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { providerSessionStore } from '../../../languagemodels/providerSessionStore';
 import { UsageRecorder } from '../../../languagemodels/UsageRecorder';
-import { recordAgentThreadTokenUsage, recordCliUsage } from '../../../usage/providerUsage';
+import { recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../../../usage/providerUsage';
+import Logging from '@pkg/utils/logging';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('../../../languagemodels/ProviderExecutionTransport', () => ({
@@ -130,6 +131,34 @@ beforeEach(() => {
   });
   vi.mocked(recordAgentThreadTokenUsage).mockClear();
   vi.mocked(recordCliUsage).mockClear();
+});
+
+// Story: Jonathon's Codex quota reader treats a missing rollout as absence, never as quota content.
+// Asked: 2026-12-23 · Source: A3 coding-manager scope add after PR #4514
+// Catches: the not-found marker being parsed or persisted as a quota snapshot, or raw helper output reaching logs.
+it('records no snapshot and one quiet info line when the rollout helper reports not found', async() => {
+  const proc = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null as number | null, signalCode: null as NodeJS.Signals | null, kill: vi.fn(() => true),
+  });
+  const transport = {
+    runtime: 'container', context: vi.fn(async() => ({ runtime: 'container' })),
+    files: { write: vi.fn() }, spawn: vi.fn(() => proc), terminate: vi.fn(async() => {}),
+  };
+  const info = vi.spyOn(Logging.background, 'info').mockImplementation(() => undefined);
+  const service = new CodexService() as any;
+
+  const capture = service.captureRolloutLimitSnapshot(transport, { runtime: 'container' }, '/fixture/runtime', 'thread-fixture');
+  await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledOnce());
+  proc.stdout.write('__SULLA_CODEX_ROLLOUT_NOT_FOUND__\n');
+  proc.exitCode = 0;
+  proc.emit('close', 0, null);
+  await capture;
+
+  expect(recordCliLimitSnapshot).not.toHaveBeenCalled();
+  expect(info).toHaveBeenCalledOnce();
+  expect(info).toHaveBeenCalledWith('[CodexService] No Codex rollout file found for the active thread.');
+  expect(JSON.stringify(info.mock.calls)).not.toContain('__SULLA_CODEX_ROLLOUT_NOT_FOUND__');
 });
 
 describe('Codex usage and transcript reseeding', () => {

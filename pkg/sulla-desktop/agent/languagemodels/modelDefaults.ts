@@ -10,13 +10,14 @@
  */
 
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
+import { HeartbeatRunAuditModel } from '../database/models/HeartbeatRunAuditModel';
 import { agentDefinitionService } from '../services/AgentDefinitionService';
 import { resolveRoutableAgent, SULLA_ROUTE_AGENT_ID, DEFAULT_ROUTE_GRAPH_AGENT_ID, type RoutableAgent } from '../services/ChatAgentRouting';
 import { isKnownProvider, modelRouter } from './modelRouter';
 import { isAgentModelChoice } from './threadModelChoice';
 import { HeartbeatModelOwnershipPolicy } from './HeartbeatModelOwnershipPolicy';
 import { captureWorkerRoute } from './workerModelBindings';
-import { MODEL_DEFAULT_KEYS, type DefaultAgentOption, type HeartbeatDefaultChoice, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaultValue, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
+import { MODEL_DEFAULT_KEYS, sameModelDefault, type DefaultAgentOption, type LegacyHeartbeatDefaultChoice, type ModelDefaultChoice, type ModelDefaultKey, type ModelDefaults, type ModelDefaultsState } from './modelDefaultsTypes';
 import type { AgentModelChoice } from './modelRoutingTypes';
 
 export const MODEL_DEFAULTS_SETTING = 'modelDefaults';
@@ -34,12 +35,15 @@ const LEGACY_TIERS: Record<string, AgentModelChoice> = {
 /** Shape check only (no lookups): a saved value that fails it is replaced by the default. */
 export function isModelDefaultChoice(value: unknown): value is ModelDefaultChoice {
   const v = value as Record<string, unknown> | null | undefined;
-  if (v?.kind === 'agent') return typeof v.agentId === 'string' && !!v.agentId.trim();
+  if (v?.kind === 'agent') {
+    return typeof v.agentId === 'string' && !!v.agentId.trim()
+      && (v.modelChoice === undefined || isAgentModelChoice(v.modelChoice));
+  }
   return v?.kind === 'model' && isAgentModelChoice(v.choice);
 }
 
-/** Shape check for the Heartbeat's agent plus independent default model. */
-export function isHeartbeatDefaultChoice(value: unknown): value is HeartbeatDefaultChoice {
+/** Shape check for the legacy Heartbeat-only storage format. */
+export function isLegacyHeartbeatDefaultChoice(value: unknown): value is LegacyHeartbeatDefaultChoice {
   const v = value as Record<string, unknown> | null | undefined;
   return typeof v?.agentId === 'string' && !!v.agentId.trim() && isAgentModelChoice(v.modelChoice);
 }
@@ -62,7 +66,7 @@ export function legacyHeartbeatDefault(provider: unknown, model: unknown): Model
 export async function shippedModelDefaults(): Promise<ModelDefaults> {
   return {
     chat:      { kind: 'agent', agentId: SULLA_ROUTE_AGENT_ID },
-    heartbeat: { agentId: HEARTBEAT_AGENT_ID, modelChoice: { mode: 'list' } },
+    heartbeat: { kind: 'model', choice: { mode: 'list' } },
   };
 }
 
@@ -98,12 +102,10 @@ export class ModelDefaultsHeartbeatMigration {
         await this.settings.get('heartbeatProvider', 'default'),
         await this.settings.get('heartbeatModelId', ''),
       );
+      const modelChoice = legacy?.kind === 'model' ? legacy.choice : { mode: 'list' as const };
       const migrated = {
         ...saved,
-        heartbeat: {
-          agentId: HEARTBEAT_AGENT_ID,
-          modelChoice: legacy?.kind === 'model' ? legacy.choice : { mode: 'list' as const },
-        },
+        heartbeat: { kind: 'model' as const, choice: modelChoice },
       };
       if (!readOnly) {
         await this.settings.set(MODEL_DEFAULTS_SETTING, migrated, 'json');
@@ -116,14 +118,23 @@ export class ModelDefaultsHeartbeatMigration {
     return null;
   }
 
-  normalize(value: unknown, modelChoice: AgentModelChoice, logConversion: boolean): HeartbeatDefaultChoice | null {
-    if (isHeartbeatDefaultChoice(value)) return { agentId: value.agentId.trim(), modelChoice: value.modelChoice };
-    if (!isModelDefaultChoice(value)) return null;
-    if (value.kind === 'model') {
-      if (logConversion) console.info('[modelDefaults] Converted the legacy Heartbeat model default to the shipped heartbeat agent and kept its model choice.');
-      return { agentId: HEARTBEAT_AGENT_ID, modelChoice: value.choice };
+  normalize(value: unknown, logConversion: boolean): ModelDefaultChoice | null {
+    if (isModelDefaultChoice(value)) {
+      return value.kind === 'agent'
+        ? { kind: 'agent', agentId: value.agentId.trim(), ...(value.modelChoice ? { modelChoice: value.modelChoice } : {}) }
+        : value;
     }
-    return { agentId: value.agentId.trim(), modelChoice };
+    if (!isLegacyHeartbeatDefaultChoice(value)) return null;
+    if (value.agentId.trim() === HEARTBEAT_AGENT_ID) {
+      if (value.modelChoice.mode === 'list') {
+        if (logConversion) console.info('[modelDefaults] Converted the legacy Heartbeat list default to the Heartbeat agent choice.');
+        return { kind: 'agent', agentId: HEARTBEAT_AGENT_ID, modelChoice: value.modelChoice };
+      }
+      if (logConversion) console.info('[modelDefaults] Converted the legacy Heartbeat agent model choice to the model default shape.');
+      return { kind: 'model', choice: value.modelChoice };
+    }
+    if (logConversion) console.info('[modelDefaults] Converted the legacy Heartbeat assigned agent and model choice to the agent default shape.');
+    return { kind: 'agent', agentId: value.agentId.trim(), modelChoice: value.modelChoice };
   }
 }
 
@@ -137,9 +148,14 @@ export async function getModelDefaults(readOnly = false): Promise<ModelDefaults>
     await SullaSettingsModel.get('heartbeatModelId', ''),
   );
   const legacyModelChoice = legacy?.kind === 'model' ? legacy.choice : { mode: 'list' as const };
-  const heartbeat = heartbeatMigration.normalize(saved?.heartbeat, legacyModelChoice, !readOnly);
+  let heartbeat = heartbeatMigration.normalize(saved?.heartbeat, !readOnly);
+  if (heartbeat?.kind === 'agent' && !heartbeat.modelChoice && legacy?.kind === 'model') {
+    // Older agent assignments inherited the pre-modelDefaults Heartbeat provider/model settings.
+    heartbeat = { ...heartbeat, modelChoice: legacy.choice };
+  }
   if (saved && isModelDefaultChoice(saved.chat) && heartbeat) {
-    if (!readOnly && !heartbeatMigration.deferredLegacySullaMigration && !isHeartbeatDefaultChoice(saved.heartbeat)) {
+    if (!readOnly && !heartbeatMigration.deferredLegacySullaMigration
+      && (!isModelDefaultChoice(saved.heartbeat) || !sameModelDefault(saved.heartbeat, heartbeat))) {
       await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, { chat: saved.chat, heartbeat }, 'json');
     }
     return { chat: saved.chat, heartbeat };
@@ -148,7 +164,7 @@ export async function getModelDefaults(readOnly = false): Promise<ModelDefaults>
   // First read (or a damaged value): start from the shipped defaults, keep any valid saved row, and carry
   // over the old heartbeat model settings.
   const next = await shippedModelDefaults();
-  next.heartbeat.modelChoice = legacyModelChoice;
+  next.heartbeat = { kind: 'model', choice: legacyModelChoice };
   if (isModelDefaultChoice(saved?.chat)) next.chat = saved.chat;
   if (heartbeat) next.heartbeat = heartbeat;
   if (!readOnly && !heartbeatMigration.deferredLegacySullaMigration) await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, next, 'json');
@@ -156,23 +172,18 @@ export async function getModelDefaults(readOnly = false): Promise<ModelDefaults>
 }
 
 /** Full validation for a value the human picked: the agent must exist and be enabled; a pin needs a known provider. */
-export async function validateModelDefault(value: unknown, key?: ModelDefaultKey): Promise<ModelDefaultValue> {
-  if (key === 'heartbeat') {
-    if (!isHeartbeatDefaultChoice(value)) throw new Error('Invalid Heartbeat default');
-    const agentId = value.agentId.trim();
-    if (!await resolveRoutableAgent(agentId)) throw new Error('Default agent must exist and be enabled');
-    const choice = value.modelChoice;
-    if (choice.mode === 'pin') {
-      if (!isKnownProvider(choice.provider)) throw new Error(`Unknown model provider: ${ choice.provider }`);
-      return { agentId, modelChoice: { mode: 'pin', provider: choice.provider, model: choice.model.trim(), ...(choice.effort ? { effort: choice.effort } : {}) } };
-    }
-    return { agentId, modelChoice: choice.mode === 'class' ? { mode: 'class', class: choice.class } : { mode: 'list' } };
-  }
+export async function validateModelDefault(value: unknown, _key?: ModelDefaultKey): Promise<ModelDefaultChoice> {
   if (!isModelDefaultChoice(value)) throw new Error('Invalid model default');
   if (value.kind === 'agent') {
     const agentId = value.agentId.trim();
     if (!await resolveRoutableAgent(agentId)) throw new Error('Default agent must exist and be enabled');
-    return { kind: 'agent', agentId };
+    const modelChoice = value.modelChoice;
+    if (modelChoice?.mode === 'pin') {
+      if (!isKnownProvider(modelChoice.provider)) throw new Error(`Unknown model provider: ${ modelChoice.provider }`);
+      return { kind: 'agent', agentId, modelChoice: { mode: 'pin', provider: modelChoice.provider, model: modelChoice.model.trim(), ...(modelChoice.effort ? { effort: modelChoice.effort } : {}) } };
+    }
+    if (modelChoice?.mode === 'class') return { kind: 'agent', agentId, modelChoice: { mode: 'class', class: modelChoice.class } };
+    return { kind: 'agent', agentId, ...(modelChoice ? { modelChoice: { mode: 'list' as const } } : {}) };
   }
   const choice = value.choice;
   if (choice.mode === 'pin') {
@@ -187,14 +198,7 @@ export async function setModelDefaults(patch: Partial<ModelDefaults>): Promise<M
   const next: ModelDefaults = { ...current };
   for (const key of MODEL_DEFAULT_KEYS) {
     if (patch?.[key] === undefined) continue;
-    const value = await validateModelDefault(patch[key], key);
-    if (key === 'heartbeat') {
-      if (!isHeartbeatDefaultChoice(value)) throw new Error('Invalid Heartbeat default');
-      next.heartbeat = value;
-    } else {
-      if (!isModelDefaultChoice(value)) throw new Error('Invalid chat default');
-      next.chat = value;
-    }
+    next[key] = await validateModelDefault(patch[key], key);
   }
   await SullaSettingsModel.set(MODEL_DEFAULTS_SETTING, next, 'json');
   return next;
@@ -208,7 +212,7 @@ export async function resetModelDefaults(): Promise<ModelDefaults> {
 
 function firstClause(text: string): string { return text.split(/;\s*/)[0].trim() }
 
-/** Enabled agents for the dropdown: Sulla first, then the Agent Directory. */
+/** Enabled agents for the dropdown; the renderer applies each row's preferred first item. */
 export async function enabledDefaultAgents(): Promise<DefaultAgentOption[]> {
   const [definitions, routing] = await Promise.all([
     agentDefinitionService.list().catch(() => []),
@@ -236,8 +240,13 @@ export async function enabledDefaultAgents(): Promise<DefaultAgentOption[]> {
 }
 
 export async function modelDefaultsState(): Promise<ModelDefaultsState> {
-  const [defaults, recommended, agents] = await Promise.all([getModelDefaults(), shippedModelDefaults(), enabledDefaultAgents()]);
-  return { defaults, recommended, agents };
+  const [defaults, recommended, agents, heartbeatLastSkip] = await Promise.all([
+    getModelDefaults(),
+    shippedModelDefaults(),
+    enabledDefaultAgents(),
+    HeartbeatRunAuditModel.latestSkipAfterLastCompletedRun(),
+  ]);
+  return { defaults, recommended, agents, ...(heartbeatLastSkip ? { heartbeatLastSkip } : {}) };
 }
 
 export interface ResolvedDefault {

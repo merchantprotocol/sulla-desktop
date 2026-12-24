@@ -94,9 +94,11 @@ export class HeartbeatQuotaReader {
     try {
       const defaults = await this.getModelDefaults(true);
       const choice = defaults.heartbeat;
+      if (choice.kind === 'model' && choice.choice.mode === 'pin') return this.canonical(choice.choice.provider);
+      if (choice.kind === 'model') return this.canonical(await this.lastActualProvider().catch(() => null));
 
-      // Agent's own model wins; otherwise the Heartbeat default model applies (Jonathon, 2026-12-23 5:51 AM).
-      const resolved = await this.resolveDefaultChoice({ kind: 'agent', agentId: choice.agentId });
+      // Only agent mode consults the agent definition; its own model wins over any saved fallback.
+      const resolved = await this.resolveDefaultChoice(choice);
       const definition = await this.findAgentBySlug(resolved.agent.agentId).catch(() => null);
       if (definition?.model_choice?.mode === 'pin') return this.canonical(definition.model_choice.provider);
       if (typeof definition?.provider === 'string' && definition.provider.trim()) return this.canonical(definition.provider);

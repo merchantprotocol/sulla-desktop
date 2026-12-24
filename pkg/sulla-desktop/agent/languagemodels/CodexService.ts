@@ -42,6 +42,7 @@ import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import { CodexTurnOutcome } from './codexTurnOutcome';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { normalizeCodexLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
+import type { UsageLimitSnapshot } from '../usage/providerUsage';
 import { resolveCodexExecutionAuth, type CodexExecutionAuth } from './codexExecutionAuth';
 import { graphBrowserControllerContext } from '../utils/graphBrowserController';
 import { RecallDedupe } from '../utils/recallDedupe';
@@ -122,6 +123,10 @@ const CODEX_PID_MARKER = 'SULLA_CODEX_PID=';
 const STEER_INTERRUPT_GRACE_MS = 10_000;
 /** Quiet-only Codex runs are hard-stalled only after 15 minutes without real progress. */
 export const CODEX_STALL_TIMEOUT_MS = 15 * 60 * 1_000;
+/** Rollout logs can grow without bound; quota capture reads only this tail. */
+const CODEX_ROLLOUT_TAIL_BYTES = 256 * 1024;
+const CODEX_ROLLOUT_READ_TIMEOUT_MS = 2_500;
+const CODEX_ROLLOUT_NOT_FOUND_MARKER = '__SULLA_CODEX_ROLLOUT_NOT_FOUND__';
 
 /** Opening line of the resume prompt that delivers a steer to an interrupted codex turn. */
 const STEER_RESUME_NOTE = '[Steering message] The user sent the message below while you were working. Your turn was paused to deliver it. Take it into account and carry on with the task. Do not start over or repeat work that is already done.';
@@ -355,6 +360,116 @@ export class CodexService extends BaseLanguageModel {
     args.push('-');
 
     return { executable: 'codex', args, env: p.environment ? { ...p.environment } : undefined };
+  }
+
+  /**
+   * Best-effort quota fallback for Codex's rollout-only rate-limit data. The
+   * helper runs through the active provider transport, in the same guest or
+   * container as Codex, and emits only the bounded file tail (never logs it).
+   */
+  private async captureRolloutLimitSnapshot(
+    transport: ProviderExecutionTransport,
+    context: ProviderTransportContext,
+    runtimePath: string,
+    threadId: string,
+    state?: BaseThreadState,
+  ): Promise<void> {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(threadId)) return;
+    const quotedThreadId = `'${ threadId }'`;
+    const command = [
+      'export CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"',
+      `thread_id=${ quotedThreadId }`,
+      'sessions="$CODEX_HOME/sessions"',
+      `[ -d "$sessions" ] || { printf '${ CODEX_ROLLOUT_NOT_FOUND_MARKER }\\n'; exit 0; }`,
+      'rollout=$(find "$sessions" -type f -name "rollout-*-$thread_id.jsonl" -print0 2>/dev/null | xargs -0 -r ls -1t 2>/dev/null | head -n 1)',
+      `[ -n "$rollout" ] || { printf '${ CODEX_ROLLOUT_NOT_FOUND_MARKER }\\n'; exit 0; }`,
+      `tail -c ${ CODEX_ROLLOUT_TAIL_BYTES } "$rollout" 2>/dev/null || true`,
+    ].join('; ');
+    const launch = {
+      context,
+      providerCommand: {
+        executable: '/bin/sh',
+        args:       ['-c', command],
+        ...(context.workspaceRoot ? { cwd: context.workspaceRoot } : {}),
+      },
+      ...(context.runtime === 'guest'
+        ? { guestCommand: { executable: runtimePath, args: ['exec', '--', 'sh', '-c', command], env: { ...process.env, TERM: 'dumb' } } }
+        : {}),
+      stdio: ['pipe', 'pipe', 'pipe'] as childProcess.StdioOptions,
+    };
+    let reader: childProcess.ChildProcessWithoutNullStreams | undefined;
+    try {
+      reader = await this.spawnAdmission.start(
+        AbortSignal.timeout(CODEX_ROLLOUT_READ_TIMEOUT_MS),
+        'automatic',
+        () => transport.spawn(launch),
+        undefined,
+        state,
+      );
+      const tail = await new Promise<string>((resolve) => {
+        let settled = false;
+        let byteCount = 0;
+        const chunks: Buffer[] = [];
+        let timeout: NodeJS.Timeout | undefined;
+        const finish = (value: string) => {
+          if (settled) return;
+          settled = true;
+          if (timeout) clearTimeout(timeout);
+          resolve(value);
+        };
+        reader!.stdout.on('data', (chunk: Buffer | string) => {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (byteCount + buffer.length > CODEX_ROLLOUT_TAIL_BYTES) {
+            finish('');
+            try { reader!.kill('SIGTERM') } catch { /* best-effort helper cleanup */ }
+            return;
+          }
+          chunks.push(buffer);
+          byteCount += buffer.length;
+        });
+        reader!.stderr.resume();
+        reader!.stdin.on('error', () => { /* read helper does not consume input */ });
+        reader!.once('error', () => finish(''));
+        reader!.once('close', () => finish(Buffer.concat(chunks, byteCount).toString('utf8')));
+        timeout = setTimeout(() => {
+          finish('');
+        }, CODEX_ROLLOUT_READ_TIMEOUT_MS);
+        reader!.stdin.end();
+      });
+      if (tail.trim() === CODEX_ROLLOUT_NOT_FOUND_MARKER) {
+        log.info('[CodexService] No Codex rollout file found for the active thread.');
+        return;
+      }
+      const snapshot = this.latestRolloutLimitSnapshot(tail);
+      if (snapshot) await recordCliLimitSnapshot('codex', snapshot).catch(() => {});
+    } catch {
+      // Quota capture is never allowed to affect the Codex turn.
+    } finally {
+      if (reader && reader.exitCode === null && reader.signalCode === null) {
+        try { await transport.terminate({ context, process: reader, signal: 'TERM' }) } catch { /* best-effort helper cleanup */ }
+        try { reader.kill('SIGTERM') } catch { /* already closed */ }
+      }
+    }
+  }
+
+  private latestRolloutLimitSnapshot(tail: string): UsageLimitSnapshot | null {
+    const lines = tail.split(/\r?\n/);
+    for (let index = lines.length - 1; index >= 0; index--) {
+      let event: unknown;
+      try { event = JSON.parse(lines[index]) } catch { continue }
+      if (!this.isRolloutTokenCountEvent(event)) continue;
+      const snapshot = normalizeCodexLimitSnapshot(event);
+      if (snapshot) return snapshot;
+    }
+    return null;
+  }
+
+  private isRolloutTokenCountEvent(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const event = value as Record<string, any>;
+    const payload = event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload) ? event.payload : undefined;
+    const msg = event.msg && typeof event.msg === 'object' && !Array.isArray(event.msg) ? event.msg : undefined;
+    return event.type === 'token_count' || payload?.type === 'token_count' || msg?.type === 'token_count';
   }
 
   private cleanupGuestCodexPluginTemp(): void {
@@ -1073,6 +1188,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       let unsubscribeProviderBridgeDiagnosticEvidence = () => {};
       let usageSnapshot: CodexUsage | undefined;
       let sawModernCompletion = false;
+      let rolloutSnapshotCaptureStarted = false;
+      let stdoutLimitSnapshotCaptured = false;
+      const captureRolloutSnapshot = () => {
+        if (rolloutSnapshotCaptureStarted || stdoutLimitSnapshotCaptured || !capturedSessionId) return;
+        rolloutSnapshotCaptureStarted = true;
+        void this.captureRolloutLimitSnapshot(transport, transportContext, runtimePath, capturedSessionId, options.state).catch(() => {});
+      };
       const recordRunUsage = async(): Promise<CodexUsage | undefined> => {
         const usage = await this.usageAccounting.consume(convId, capturedSessionId, Boolean(existingSession), usageSnapshot);
         if (!usage) return undefined;
@@ -1350,7 +1472,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         transcriptRecorder.recordStdout(parsed);
         stallEvidence.event(typeof parsed.type === 'string' ? parsed.type : typeof parsed.msg?.type === 'string' ? parsed.msg.type : 'json_event');
         const limitSnapshot = normalizeCodexLimitSnapshot(parsed);
-        if (limitSnapshot) recordCliLimitSnapshot('codex', limitSnapshot).catch(() => {});
+        if (limitSnapshot) {
+          stdoutLimitSnapshotCaptured = true;
+          recordCliLimitSnapshot('codex', limitSnapshot).catch(() => {});
+        }
 
         // ── Thread-event schema (codex exec --json) ──────────────
         if (typeof parsed.type === 'string') {
@@ -1413,6 +1538,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             return;
           }
           if (parsed.type === 'turn.completed') {
+            captureRolloutSnapshot();
             assistantMessages.finishPendingMessage();
             sawTerminalResult = true;
             outcome.recordCompletion();
@@ -1423,6 +1549,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             return;
           }
           if (parsed.type === 'turn.failed') {
+            captureRolloutSnapshot();
             outcome.recordTurnFailed();
             const msg = parsed.error?.message;
             if (typeof msg === 'string' && msg) errorMessage = msg;
@@ -1472,6 +1599,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }
           break;
         case 'task_complete':
+          captureRolloutSnapshot();
           sawTerminalResult = true;
           outcome.recordCompletion();
           if (typeof msg.last_agent_message === 'string' && !assistantMessages.text.trim()) {

@@ -89,7 +89,7 @@ export class PublishedAgentRuntimeComparison {
   private comparableConfig(config: unknown): Record<string, unknown> {
     const value = this.object(config);
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-    const { removedFromEditor: _removed, ...rest } = value as Record<string, unknown>;
+    const { removedFromEditor: _removed, frontDoorChosen: _frontDoorChosen, ...rest } = value as Record<string, unknown>;
     return this.without(rest);
   }
 
