@@ -64,15 +64,42 @@ suite('PostgresAgentInboxRepository',()=>{
     expect([first.entries.length,second.entries.length].sort()).toEqual([0,1]);
     expect([...first.entries,...second.entries][0].queuedAtMs).toBeGreaterThan(0);
   });
-  it('renews an owned row after its original lease expires so it cannot be reclaimed',async()=>{ // risk: duplicate agent turns during long turns
+  // Story: A claimed inbox message is never delivered twice; its claim does not expire while the turn runs.
+  // Asked: 2026-12-23 · Source: Remove-the-band-aids brief, Phase 3 (Memory/sulla/remove-bandaids/BRIEF.md)
+  // Catches: the claim query treating an old lease timestamp as expired and handing a running turn's message to a second consumer
+  it('keeps an owned row claimed with no expiry so a second consumer can never take it mid-turn',async()=>{
     const target={channel:'researcher',threadId:'long-turn-thread',agentId:'researcher'};
-    const messageId=`renew-${Date.now()}`;
+    const messageId=`held-${Date.now()}`;
     await repository.enqueue({target,envelope:{from:'mobile-relay',kind:'peer',body:'long turn',ids:{messageId}}});
     const first=await repository.claim(target,'live-main-process');
     expect(first.entries).toHaveLength(1);
-    await database.query(`UPDATE agent_inbox_messages SET lease_expires_at=now()-interval '1 second' WHERE message_id=$1`,[messageId]);
-    await repository.renew(first);
+    expect((await database.query(`SELECT lease_owner,lease_expires_at FROM agent_inbox_messages WHERE message_id=$1`,[messageId]))[0]).toMatchObject({lease_owner:'live-main-process',lease_expires_at:null});
+    await database.query(`UPDATE agent_inbox_messages SET lease_expires_at=now()-interval '1 hour' WHERE message_id=$1`,[messageId]);
     expect((await repository.claim(target,'stale-reclaimer')).entries).toHaveLength(0);
+    expect(await repository.hasPending?.(target)).toBe(false);
+    await repository.release(first);
+  });
+  // Story: A claim left by a crashed process is released on next start and the message is delivered.
+  // Asked: 2026-12-23 · Source: Remove-the-band-aids brief, Phase 3 (Memory/sulla/remove-bandaids/BRIEF.md)
+  // Catches: releaseAllClaims missing a stranded row, or freeing a row that was already delivered
+  it('releases every undelivered claim left by a previous process in one call and leaves delivered rows alone',async()=>{
+    const target={channel:'researcher',threadId:`crash-thread-${Date.now()}`,agentId:'researcher'};
+    const stuckId=`stuck-${Date.now()}`;const doneId=`done-${Date.now()}`;
+    await repository.enqueue({target,envelope:{from:'mobile-relay',kind:'peer',body:'stuck',ids:{messageId:stuckId}}});
+    const stuck=await repository.claim(target,'crashed-process');
+    expect(stuck.entries.map(e=>e.envelope.ids.messageId)).toEqual([stuckId]);
+    await repository.enqueue({target,envelope:{from:'mobile-relay',kind:'peer',body:'done',ids:{messageId:doneId}}});
+    const done=await repository.claim(target,'finished-process');
+    await repository.acknowledge(done);
+    await database.query(`UPDATE agent_inbox_messages SET lease_owner='old-owner' WHERE message_id=$1`,[doneId]);
+    expect((await repository.claim(target,'new-process')).entries).toHaveLength(0);
+
+    await repository.releaseAllClaims();
+
+    const rows=await database.query(`SELECT message_id,lease_owner,delivered_at FROM agent_inbox_messages WHERE message_id=ANY($1::text[])`,[[stuckId,doneId]]);
+    expect(rows.find((r:any)=>r.message_id===stuckId)).toMatchObject({lease_owner:null,delivered_at:null});
+    expect(rows.find((r:any)=>r.message_id===doneId).delivered_at).not.toBeNull();
+    expect((await repository.claim(target,'new-process')).entries.map(e=>e.envelope.ids.messageId)).toEqual([stuckId]);
   });
   it('acknowledges only the exact provider-consumed IDs even while their original lease is held',async()=>{ // risk: duplicate peer delivery after an active-run steer
     const target={channel:'researcher',threadId:'active-steer-thread',agentId:'researcher'};
@@ -489,7 +516,7 @@ describe('PostgresAgentInboxRepository HOL deadlock prevention (PGlite)', () => 
         delivered.push(entries.map(entry => entry.envelope.ids.messageId));
         return 'accepted';
       },
-    }, undefined, 1, 30_000, scheduler);
+    }, undefined, 1, scheduler);
 
     expect(await inbox.flush(target)).toBe(1);
     expect(delivered).toEqual([['decision-answer:cap-2']]);
@@ -516,7 +543,7 @@ describe('PostgresAgentInboxRepository HOL deadlock prevention (PGlite)', () => 
         }
         return 'accepted';
       },
-    }, undefined, 1, 30_000, scheduler);
+    }, undefined, 1, scheduler);
 
     expect(await inboxWithLate.flush(target)).toBe(1);
     expect(scheduler.callbacks).toHaveLength(1);
