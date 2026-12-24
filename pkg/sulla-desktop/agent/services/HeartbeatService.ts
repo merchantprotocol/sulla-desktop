@@ -684,15 +684,10 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       startCaffeinate('heartbeat');
       this.recordEvent('sleep_prevention_started', 'caffeinate acquired for heartbeat execution');
 
-      // System prompt is now built by SystemPromptBuilder in HeartbeatNode.
-      // The user message is just a timestamp trigger for the heartbeat cycle.
-      const instructions = await SullaSettingsModel.get('heartbeatMobileInstructions', '');
-      const basePrompt = this.buildHeartbeatPrompt([
-        `Wake reason: ${ reason }`,
-        instructions ? `Current instructions from the human (existing approval boundaries still apply):\n${ instructions }` : '',
-      ].filter(Boolean).join('\n\n'),
-        paceAtStart?.workSize ?? 1,
-      );
+      // The assigned agent's own prompt (SystemPromptBuilder in HeartbeatNode)
+      // drives behaviour; the first user message is only a neutral trigger.
+      const instructions = String(await SullaSettingsModel.get('heartbeatMobileInstructions', '') ?? '');
+      const basePrompt = this.buildHeartbeatPrompt(reason, instructions, paceAtStart?.workSize ?? 1);
 
       console.log('[HeartbeatService] Dispatching to HeartbeatGraph via GraphRegistry');
 
@@ -1112,10 +1107,10 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     }
   }
 
-  private buildHeartbeatPrompt(base: string, workSize = 1): string {
-    const now = new Date();
+  /** The wake's first user message: a short neutral trigger, never a behaviour directive. */
+  private buildHeartbeatPrompt(reason: string, instructions: string, workSize = 1): string {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const timeStr = now.toLocaleString('en-US', {
+    const timeStr = new Date().toLocaleString('en-US', {
       timeZone: tz,
       weekday:  'long',
       year:     'numeric',
@@ -1125,18 +1120,14 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       minute:   '2-digit',
       hour12:   true,
     });
-
     const delegationLimit = Math.max(1, Math.min(4, Math.floor(workSize)));
-    const directive = `This is your scheduled autonomous work time.
 
-Current time: ${ timeStr }
-Timezone: ${ tz }
-
-This is your time to think, invent, and try. Read the north star and the idea lab, set aside anything waiting on your Human, brainstorm at least five fresh ideas that could move an active goal, and run a real reversible experiment on the best one. Record the idea, evidence, and verdict in the idea lab, then run the next one while time remains, unless you reached the delegation cap below. Do not end on "nothing changed"; when one lane is waiting, switch to a new idea.
-
-Take on at most ${ delegationLimit } parallel delegations this wake; stop after ${ delegationLimit } delegations even if time remains.${ base ? `\n\n${ base }` : '' }`;
-
-    return directive;
+    return [
+      `Heartbeat wake: ${ timeStr } (${ tz })`,
+      `Wake reason: ${ reason }`,
+      `Delegation cap: at most ${ delegationLimit } parallel delegations this wake.`,
+      instructions.trim() ? `\nCurrent instructions from the human (existing approval boundaries still apply):\n${ instructions.trim() }` : '',
+    ].filter(Boolean).join('\n');
   }
 
   /**
