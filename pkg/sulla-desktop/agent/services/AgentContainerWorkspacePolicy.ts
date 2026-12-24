@@ -29,10 +29,10 @@ export interface AgentContainerWorkspacePolicyOptions {
 export interface AgentContainerMountDescriptor {
   sourceClass: 'files-anchor' | 'agent-secret' | 'provider-input' | 'memory-seed' | 'git-cache' |
     'threat-proxy-ca' | 'provider-cli' | 'antigravity-cli' | 'custom-bind' | 'docker-runtime-metadata' | 'container-tmpfs';
-  target: string;
-  mode: string;
-  access: 'read-only' | 'read-write' | 'container-local';
-  lifecycle: string;
+  target:      string;
+  mode:        string;
+  access:      'read-only' | 'read-write' | 'container-local';
+  lifecycle:   string;
 }
 
 /** A worker container cannot start or resume until every effective mount is classified. */
@@ -46,15 +46,15 @@ export class AgentContainerMountCompatibilityError extends Error {
 interface ParsedBind {
   source: string;
   target: string;
-  mode: string;
+  mode:   string;
 }
 
 interface InspectedMount {
-  Type?: string;
-  Source?: string;
+  Type?:        string;
+  Source?:      string;
   Destination?: string;
-  Mode?: string;
-  RW?: boolean;
+  Mode?:        string;
+  RW?:          boolean;
   Propagation?: string;
 }
 
@@ -79,35 +79,35 @@ export class AgentContainerWorkspacePolicy {
 
   runtimeEnvironment(): Record<string, string> {
     return {
-      HOME:                '/home/sulla',
-      TMPDIR:              '/tmp',
-      TMP:                 '/tmp',
-      TEMP:                '/tmp',
-      XDG_CACHE_HOME:      '/tmp/.cache',
-      XDG_CONFIG_HOME:     '/tmp/.config',
-      npm_config_cache:    '/tmp/.npm',
-      NPM_CONFIG_CACHE:    '/tmp/.npm',
-      PIP_CACHE_DIR:       '/tmp/.cache/pip',
-      UV_CACHE_DIR:        '/tmp/.cache/uv',
-      POETRY_CACHE_DIR:    '/tmp/.cache/pypoetry',
+      HOME:                  '/home/sulla',
+      TMPDIR:                '/tmp',
+      TMP:                   '/tmp',
+      TEMP:                  '/tmp',
+      XDG_CACHE_HOME:        '/tmp/.cache',
+      XDG_CONFIG_HOME:       '/tmp/.config',
+      npm_config_cache:      '/tmp/.npm',
+      NPM_CONFIG_CACHE:      '/tmp/.npm',
+      PIP_CACHE_DIR:         '/tmp/.cache/pip',
+      UV_CACHE_DIR:          '/tmp/.cache/uv',
+      POETRY_CACHE_DIR:      '/tmp/.cache/pypoetry',
       // The worker-image wrapper clears this private Yarn Classic cache after
       // each command. Do not point untrusted workers at a shared writable cache.
-      YARN_CACHE_FOLDER:   '/tmp/.cache/yarn',
-      COREPACK_HOME:       '/tmp/.cache/corepack',
-      PNPM_HOME:           '/tmp/.local/share/pnpm',
-      npm_config_store_dir: '/tmp/.cache/pnpm/store',
+      YARN_CACHE_FOLDER:     '/tmp/.cache/yarn',
+      COREPACK_HOME:         '/tmp/.cache/corepack',
+      PNPM_HOME:             '/tmp/.local/share/pnpm',
+      npm_config_store_dir:  '/tmp/.cache/pnpm/store',
       pnpm_config_store_dir: '/tmp/.cache/pnpm/store',
-      CARGO_HOME:          '/tmp/.cargo',
-      GOCACHE:             '/tmp/.cache/go-build',
-      GOMODCACHE:          '/tmp/.cache/go-mod',
-      DENO_DIR:            '/tmp/.cache/deno',
-      GRADLE_USER_HOME:    '/tmp/.gradle',
-      GEM_HOME:            '/tmp/.gem',
-      BUNDLE_PATH:         '/tmp/.bundle',
-      COMPOSER_CACHE_DIR:  '/tmp/.cache/composer',
-      CLAUDE_CONFIG_DIR:   '/home/sulla/.claude',
-      CLAUDE_CODE_TMPDIR:  '/tmp',
-      CODEX_HOME:          '/home/sulla/.codex',
+      CARGO_HOME:            '/tmp/.cargo',
+      GOCACHE:               '/tmp/.cache/go-build',
+      GOMODCACHE:            '/tmp/.cache/go-mod',
+      DENO_DIR:              '/tmp/.cache/deno',
+      GRADLE_USER_HOME:      '/tmp/.gradle',
+      GEM_HOME:              '/tmp/.gem',
+      BUNDLE_PATH:           '/tmp/.bundle',
+      COMPOSER_CACHE_DIR:    '/tmp/.cache/composer',
+      CLAUDE_CONFIG_DIR:     '/home/sulla/.claude',
+      CLAUDE_CODE_TMPDIR:    '/tmp',
+      CODEX_HOME:            '/home/sulla/.codex',
     };
   }
 
