@@ -1523,6 +1523,8 @@ export async function createAgentContainerLifecycle(
   let launchGate: WorkspaceRemovalGateHold | undefined;
   let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let capabilityJti: string = crypto.randomUUID();
+  // Fresh per lifecycle run, even when a retained container reuses its jti: tokens of an earlier run stay dead.
+  const capabilityRun: string = crypto.randomUUID();
   let retainedContainer: RetainedAgentContainer | undefined;
   let workspaceRecoveryNotice: string | undefined;
   let workspaceRecoveryInventoryFailed = false;
@@ -1700,9 +1702,10 @@ export async function createAgentContainerLifecycle(
 
     const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
       scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LAUNCHER_CAPABILITY_LIFETIME_MS,
-      new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
-    // The lifecycle's tokens verify only while this hold is open; close and "gone" release it.
-    const hold = capabilityHold = launcherCapabilityLiveSet.open(capabilityJti);
+      new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version,
+      Infinity, capabilityRun);
+    // The lifecycle's tokens verify only while this hold is open for this run; close and "gone" release it.
+    const hold = capabilityHold = launcherCapabilityLiveSet.open(capabilityJti, capabilityRun);
     // Lifecycle-bound: no idle TTL, ended only by toolSession.revoke() on close or gone.
     toolSession = getMCPServerHost().registerLifecycleSession(run.state, toolBinding, version);
     const persistence = launchPersistence;
