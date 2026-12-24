@@ -37,6 +37,9 @@ const ds = ref<ModelDefaultsState | null>(null);
 const root = ref<HTMLElement | null>(null);
 const pop = ref<HTMLElement | null>(null);
 const openKey = ref<ModelDefaultKey | null>(null);
+type AgentDefaultChoice = Extract<ModelDefaultChoice, { kind: 'agent' }>;
+type ModelDefaultChoiceOption = Extract<ModelDefaultChoice, { kind: 'model' }>;
+const lastKindChoice = ref<Record<ModelDefaultKey, { agent?: AgentDefaultChoice; model?: ModelDefaultChoiceOption }>>({ chat: {}, heartbeat: {} });
 let snapshot = '';
 let saving = 0;
 
@@ -92,7 +95,18 @@ function shownAgent(key: ModelDefaultKey): DefaultAgentOption | undefined {
   return agentFor(agentIdOf(key)) ?? agentFor(row.defaultAgentId);
 }
 
-function adopt(next: ModelDefaultsState) { ds.value = next; snapshot = JSON.stringify(next); }
+function rememberChoice(key: ModelDefaultKey, value: ModelDefaultValue) {
+  const currentChoices = lastKindChoice.value[key];
+  lastKindChoice.value[key] = value.kind === 'agent'
+    ? { ...currentChoices, agent: clone(value) }
+    : { ...currentChoices, model: clone(value) };
+}
+
+function rememberDefaults(defaults: ModelDefaultsState['defaults']) {
+  for (const key of ['chat', 'heartbeat'] as const) rememberChoice(key, defaults[key]);
+}
+
+function adopt(next: ModelDefaultsState) { ds.value = next; snapshot = JSON.stringify(next); rememberDefaults(next.defaults); }
 
 async function load() {
   try {
@@ -106,6 +120,8 @@ async function load() {
 /** Changes show at once; the main process validates them, and a rejected save puts the last saved value back. */
 async function save(key: ModelDefaultKey, value: ModelDefaultValue) {
   if (!ds.value) return;
+  const previous = clone(current(key));
+  rememberChoice(key, value);
   ds.value.defaults[key] = clone(value as ModelDefaultChoice);
   const ticket = ++saving;
   try {
@@ -113,7 +129,10 @@ async function save(key: ModelDefaultKey, value: ModelDefaultValue) {
     if (ticket === saving) adopt(next); else snapshot = JSON.stringify(next);
     emit('saved');
   } catch (e) {
-    if (ticket === saving) ds.value = JSON.parse(snapshot);
+    if (ticket === saving) {
+      ds.value = JSON.parse(snapshot);
+      rememberChoice(key, previous);
+    }
     emit('error', e instanceof Error ? e.message : String(e));
   }
 }
@@ -121,9 +140,12 @@ async function save(key: ModelDefaultKey, value: ModelDefaultValue) {
 function setKind(key: ModelDefaultKey, kind: 'agent' | 'model') {
   if (!ds.value || currentKind(key) === kind) return;
   closeMenu();
-  void save(key, kind === 'agent'
+  rememberChoice(key, current(key));
+  const remembered = lastKindChoice.value[key][kind];
+  const next = remembered ?? (kind === 'agent'
     ? { kind, agentId: rowFor(key).defaultAgentId }
     : { kind, choice: { mode: 'list' } });
+  void save(key, next);
 }
 function onSegKey(e: KeyboardEvent, key: ModelDefaultKey) {
   if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
@@ -170,10 +192,10 @@ function resolution(key: ModelDefaultKey): DefaultResolution {
   if (key === 'heartbeat' && missingAgent(key)) {
     return { agent: agentIdOf(key), uses: 'Selected agent', text: 'unavailable; wakes are skipped', warn: false };
   }
-  const ownsModel = agent?.hasModelChoice === true;
-  const modelChoice = agent?.hasModelChoice
-    ? agent.modelChoice
-    : value.kind === 'model' ? value.choice : { mode: 'list' as const };
+  const ownsModel = value.kind === 'agent' && agent?.hasModelChoice === true;
+  const modelChoice = value.kind === 'model'
+    ? value.choice
+    : ownsModel ? agent!.modelChoice : value.modelChoice ?? { mode: 'list' as const };
   return defaultResolution(
     props.state,
     agent?.name ?? row.defaultAgentId,
@@ -190,6 +212,7 @@ async function reset() {
   try {
     const next: ModelDefaultsState = await ipcRenderer.invoke(MODEL_DEFAULTS_IPC.reset);
     saving++;
+    lastKindChoice.value = { chat: {}, heartbeat: {} };
     adopt(next);
     emit('saved');
     emit('toast', 'Defaults restored.');

@@ -129,6 +129,7 @@ export class HeartbeatService {
   private busySkipCount = 0;
   private busySkipExecutionStartedMs = 0;
   private busySkipFirstAtMs = 0;
+  private busySkipLastCompletedAtMs = 0;
 
   // ── Standing sleep-prevention (continuous, not per-cycle) ──
   // The per-execution caffeinate (startCaffeinate('heartbeat') in
@@ -451,6 +452,11 @@ export class HeartbeatService {
         await this.recordSkippedWakeAudit(triggerStart, heartbeatRun.skipReason, runId, heartbeatRun);
         return;
       }
+      if (heartbeatRun?.deferred) {
+        this.totalSkips++;
+        await this.recordSkippedWakeAudit(triggerStart, heartbeatRun.fallbackReason ?? 'heartbeat_route_temporarily_unavailable', runId, heartbeatRun);
+        return;
+      }
 
       // Reset for fresh run
       state.metadata.consecutiveSameNode = 0;
@@ -633,10 +639,11 @@ export class HeartbeatService {
       this.busySkipFirstAtMs = Date.now();
     }
     this.busySkipCount += 1;
+    this.busySkipLastCompletedAtMs = Math.max(Date.now(), this.busySkipLastCompletedAtMs + 1);
     await this.recordRunAudit({
       runId:       `heartbeat_skip_busy_${ this.executionStartedMs }`,
       startedAt:   new Date(this.busySkipFirstAtMs),
-      completedAt: new Date(),
+      completedAt: new Date(this.busySkipLastCompletedAtMs),
       durationMs:  0,
       eventType:   'skipped',
       status:      'skipped',

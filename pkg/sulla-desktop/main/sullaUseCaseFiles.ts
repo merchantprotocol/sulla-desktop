@@ -83,6 +83,8 @@ const publishedAgentId = (slug:string, fileId:string):string => `agent-${ crypto
 /** A lost pending registration whose exact mapping removal failed; its durable marker keeps it retryable. */
 class MappingCleanupPending extends Error {}
 
+class AgentDefinitionChangedDuringActivation extends Error {}
+
 class RenamedRootMismatch extends Error {
   constructor(readonly selected: FilesRow) {
     super('The selected manifest differs from the root checked for ownership; both definitions were preserved.');
@@ -686,17 +688,20 @@ export class SullaUseCaseFiles {
         const runLocation = content.runLocation ?? null;
         const registered = await client.query(`INSERT INTO agent_definitions(id,slug,name,description,system_prompt,soul_content,allowed_tools,skill_refs,routine_refs,model_priority,version,status,enabled,config,prompt_content,goals_content,prompt_files,provider,model,model_slot,source_kind,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door,use_case_file_id,use_case_version_id,agent_awareness,model_choice)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]','1.0.0','production',COALESCE($26,TRUE),$10,$5,$11,$12,$13,NULL,$14,'local',COALESCE($15,''),COALESCE($16,''),COALESCE($17,''),COALESCE($18,''),$19,COALESCE($20::text[],'{}'::text[]),$21,$22,$23,COALESCE($24,TRUE),$25)
-          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=CASE WHEN agent_definitions.use_case_file_id IS NULL THEN COALESCE($26,TRUE) ELSE COALESCE($26,agent_definitions.enabled) END,config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,source_kind=CASE WHEN agent_definitions.source_kind='marketplace' THEN EXCLUDED.source_kind ELSE agent_definitions.source_kind END,when_to_call=COALESCE($15,agent_definitions.when_to_call),when_not_to_call=COALESCE($16,agent_definitions.when_not_to_call),send=COALESCE($17,agent_definitions.send),returns=COALESCE($18,agent_definitions.returns),cost_tier=COALESCE($19,agent_definitions.cost_tier),can_call=COALESCE($20::text[],agent_definitions.can_call),front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),user_edited=FALSE,updated_at=NOW()` }
+          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=CASE WHEN agent_definitions.use_case_file_id IS NULL THEN COALESCE($26,TRUE) ELSE COALESCE($26,agent_definitions.enabled) END,config=CASE WHEN agent_definitions.config ? 'frontDoorChosen' THEN EXCLUDED.config || jsonb_build_object('frontDoorChosen',agent_definitions.config->'frontDoorChosen') ELSE EXCLUDED.config END,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,source_kind=CASE WHEN agent_definitions.source_kind='marketplace' THEN EXCLUDED.source_kind ELSE agent_definitions.source_kind END,when_to_call=COALESCE($15,agent_definitions.when_to_call),when_not_to_call=COALESCE($16,agent_definitions.when_not_to_call),send=COALESCE($17,agent_definitions.send),returns=COALESCE($18,agent_definitions.returns),cost_tier=COALESCE($19,agent_definitions.cost_tier),can_call=COALESCE($20::text[],agent_definitions.can_call),front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),user_edited=FALSE,updated_at=NOW()` }
           ${ !observedAgent ? '' : `WHERE agent_definitions.id=EXCLUDED.id
             AND agent_definitions.source_kind=$27
             AND agent_definitions.use_case_file_id IS NOT DISTINCT FROM $28
             AND agent_definitions.use_case_version_id IS NOT DISTINCT FROM $29
             AND (agent_definitions.source_kind <> 'marketplace' OR (NOT COALESCE(agent_definitions.user_edited,FALSE) AND agent_definitions.use_case_file_id IS NULL))
+            ${ observedAgent.user_edited === false ? 'AND NOT COALESCE(agent_definitions.user_edited,FALSE)' : '' }
             AND NOT COALESCE(agent_definitions.config @> '{"removedFromEditor":true}'::jsonb,FALSE)` }
           RETURNING id`,
         [agentId,slug,content.name,content.description,content.prompt,content.soul,content.tools,content.skills,content.routines,json(content.config),content.goals,json(content.promptFiles),spec.provider??null,agentModelSlot(spec.modelSlot, anchorName === 'config.yaml' ? spec.model ?? spec.config?.model : spec.model),content.whenToCall,content.whenNotToCall,content.send,content.returns,content.costTier,content.canCall,typeof spec.directory?.frontDoor==='boolean'?spec.directory.frontDoor:null,anchor.id,versionId,typeof spec.agentAwareness==='boolean'?spec.agentAwareness:null,category ? json(category) : null,spec.enabled??null,...(observedAgent ? [observedAgent.source_kind,observedAgent.use_case_file_id,observedAgent.use_case_version_id] : [])]);
         if (!registered.rows.length || String(registered.rows[0]?.id ?? '') !== agentId) {
-          throw new Error(`agents/${ slug } ${ pending ? 'was registered concurrently' : 'changed during activation' }; the newer definition was preserved`);
+          const message = `agents/${ slug } ${ pending ? 'was registered concurrently' : 'changed during activation' }; the newer definition was preserved`;
+          if (pending) throw new Error(message);
+          throw new AgentDefinitionChangedDuringActivation(message);
         }
         if (runLocation !== null) await AgentDefinitionModel.updateRunLocation(client, agentId, runLocation);
       } else if (kind === 'skill') {
@@ -983,6 +988,10 @@ export class SullaUseCaseFiles {
         projectedThisScan.set(key, versionKey);
       } catch (error) {
         if (this.isInfrastructureUnavailable(error)) throw error;
+        if (error instanceof AgentDefinitionChangedDuringActivation) {
+          this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'agent definition changed during activation; newer runtime state was preserved');
+          continue;
+        }
         const message = this.errorMessage(error);
         if (scheduleFailures && message !== STALE_PUBLICATION_MAPPING) this.schedulePackageRetry(new UseCasePackageIdentity(group.type, group.slug));
         if (message === STALE_PUBLICATION_MAPPING) unresolvedMappings.add('agents/' + group.slug);

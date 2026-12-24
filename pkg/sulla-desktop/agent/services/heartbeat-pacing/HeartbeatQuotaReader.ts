@@ -6,7 +6,7 @@ import { SullaSettingsModel } from '../../database/models/SullaSettingsModel';
 import { HeartbeatRunAuditModel } from '../../database/models/HeartbeatRunAuditModel';
 import { agentDefinitionService } from '../AgentDefinitionService';
 import { budgetPolicyService, type BudgetPolicyService, type ProviderPace } from '../BudgetPolicyService';
-import { getModelDefaults, HEARTBEAT_AGENT_ID, resolveDefaultChoice } from '../../languagemodels/modelDefaults';
+import { getModelDefaults, resolveDefaultChoice } from '../../languagemodels/modelDefaults';
 import { MeterableUsageNormalizer } from '../../app/Services/ProviderUsage/UsageSourceStrategies';
 import { QuotaFreshness } from '../../app/Services/ProviderUsage/QuotaFreshness';
 import { UsageRecordCodec } from '../../app/Services/ProviderUsage/UsageRecordCodec';
@@ -94,14 +94,15 @@ export class HeartbeatQuotaReader {
     try {
       const defaults = await this.getModelDefaults(true);
       const choice = defaults.heartbeat;
-      const agentId = choice.kind === 'agent' ? choice.agentId : HEARTBEAT_AGENT_ID;
+      if (choice.kind === 'model' && choice.choice.mode === 'pin') return this.canonical(choice.choice.provider);
+      if (choice.kind === 'model') return this.canonical(await this.lastActualProvider().catch(() => null));
 
-      // An agent's own model wins; a model default applies to the shipped Heartbeat agent.
-      const resolved = await this.resolveDefaultChoice({ kind: 'agent', agentId });
+      // Only agent mode consults the agent definition; its own model wins over any saved fallback.
+      const resolved = await this.resolveDefaultChoice(choice);
       const definition = await this.findAgentBySlug(resolved.agent.agentId).catch(() => null);
       if (definition?.model_choice?.mode === 'pin') return this.canonical(definition.model_choice.provider);
       if (typeof definition?.provider === 'string' && definition.provider.trim()) return this.canonical(definition.provider);
-      if (choice.kind === 'model' && choice.choice.mode === 'pin') return this.canonical(choice.choice.provider);
+      if (choice.modelChoice?.mode === 'pin') return this.canonical(choice.modelChoice.provider);
     } catch {
       // If current routing settings cannot be resolved, use only the last recorded actual provider.
     }
