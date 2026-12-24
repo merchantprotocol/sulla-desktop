@@ -9,6 +9,9 @@ import { CompletionKey } from '../Services/CompletionKey';
 import { CompletionFormatter } from '../Services/CompletionFormatter';
 import { CompletionIdleDispatcher } from '../Services/CompletionIdleDispatcher';
 import { PendingCompletionRegistrySource } from '../Services/PendingCompletionRegistrySource';
+import { PostgresAgentInboxRepository } from '../Repositories/PostgresAgentInboxRepository';
+import { DesktopPostgresConnection } from '../Database/DesktopPostgresConnection';
+import { postgresClient } from '../../database/PostgresClient';
 
 export const COMPLETION_RESULT_LIMIT = 8_000;
 
@@ -16,6 +19,7 @@ export class AgentCompletionServiceProvider {
   readonly inbox: AgentCompletionInboxService;
   readonly recovery: AgentCompletionRecoveryService;
   readonly heartbeatInbox: HeartbeatCompletionInbox;
+  private readonly heartbeatMessages: PostgresAgentInboxRepository;
 
   constructor() {
     const dispatcher = new CompletionIdleDispatcher();
@@ -23,6 +27,7 @@ export class AgentCompletionServiceProvider {
       dispatcher,
       new CompletionFormatter(COMPLETION_RESULT_LIMIT),
     );
+    this.heartbeatMessages = new PostgresAgentInboxRepository(new DesktopPostgresConnection(postgresClient));
     this.heartbeatInbox = new HeartbeatCompletionInbox(this.inbox, {
       acknowledge: async entry => {
         const { agentJobProvider } = await import('./AgentJobServiceProvider');
@@ -31,7 +36,7 @@ export class AgentCompletionServiceProvider {
         }
         await agentJobProvider.completionAcknowledgements.acknowledge(entry);
       },
-    });
+    }, this.heartbeatMessages);
     this.recovery = new AgentCompletionRecoveryService(new PendingCompletionRegistrySource(), this.inbox);
   }
 

@@ -218,6 +218,7 @@ interface TabPlan {
 // requested "tab" that can't open is downgraded by TabVisibilityResolver, and
 // the downgrade is recorded on the response and the task, never silent.
 export class SpawnAgentWorker extends BaseTool {
+  private static readonly HEARTBEAT_SINGLETON_REJECTION = 'Heartbeat is a singleton; message it with <channel:heartbeat> instead of spawning it.';
   private readonly workerRoutes = new WeakMap<SpawnTask, WorkerModelRoute>();
   private readonly modelDecisions = new WeakMap<SpawnTask, ModelDecision>();
   private readonly modelOverrides = new WeakMap<SpawnTask, { provider: string; model: string; connections?: Record<string, string> }>();
@@ -324,6 +325,19 @@ export class SpawnAgentWorker extends BaseTool {
     await Promise.all(tasks.map(task => safeRejectDelegation(this.delegationFor(task), reason)));
   }
 
+  private async isHeartbeatSpawnTarget(task: SpawnTask, parentChannel: string): Promise<boolean> {
+    const selector = taskAgentSelector(task);
+    const channel = taskGraphAgentChannel(task, parentChannel);
+    if (channel === 'heartbeat') return true;
+    if (!selector) return false;
+    const definition = await agentDefinitionService.findBySlug(selector);
+    if (!definition) return false;
+    const definitionChannel = (definition as typeof definition & { channel?: unknown }).channel;
+    return definition.slug === 'heartbeat'
+      || definitionChannel === 'heartbeat'
+      || definition.config?.channel === 'heartbeat';
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     // ── Validate tasks ──────────────────────────────────────────
     const tasks: SpawnTask[] = Array.isArray(input.tasks) ? input.tasks.map((task: SpawnTask) => ({ ...task })) : input.tasks;
@@ -333,6 +347,14 @@ export class SpawnAgentWorker extends BaseTool {
         successBoolean: false,
         responseString: 'tasks is required and must be a non-empty array of { prompt, agentId?, label?, contract?, visibility? } objects.',
       };
+    }
+
+    const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
+    for (const task of tasks) {
+      if (await this.isHeartbeatSpawnTarget(task, parentChannel)) {
+        await this.rejectTasks([task], SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION);
+        return { successBoolean: false, responseString: SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION };
+      }
     }
 
     const { agentLaunchPauseService } = await import('../../services/AgentLaunchPauseService');
@@ -348,7 +370,6 @@ export class SpawnAgentWorker extends BaseTool {
       };
     }
 
-    const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
     // The orchestrator's own conversation thread. Jobs use this to wake the
     // parent graph with their results when they finish, so an orchestrator
     // that fired-and-forgot doesn't sit thinking its sub-agents "died".
@@ -401,6 +422,10 @@ export class SpawnAgentWorker extends BaseTool {
           // Preserve implicit labels used by the existing spawn dedupe guard.
           task.label ||= taskAgentSelector(task) || parentChannel;
           task.agentId = settings.slug;
+        }
+        if (await this.isHeartbeatSpawnTarget(task, parentChannel)) {
+          await this.rejectTasks([task], SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION);
+          return { successBoolean: false, responseString: SpawnAgentWorker.HEARTBEAT_SINGLETON_REJECTION };
         }
         configuredRoute = settings?.route
           ? await workerModelRouting.applyWorkflowRequest(settings.route, task)

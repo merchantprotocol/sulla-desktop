@@ -11,7 +11,7 @@ import { CompletionIdleDispatcher } from '../app/Services/CompletionIdleDispatch
 
 export { COMPLETION_RESULT_LIMIT };
 export type { AgentTerminalNotice, PendingCompletion } from '../app/Services/AgentCompletionInboxService';
-export type { HeartbeatCompletionEntry } from '../app/Services/HeartbeatCompletionInbox';
+export type { HeartbeatChannelMessageEntry, HeartbeatCompletionEntry, HeartbeatInboxEntry } from '../app/Services/HeartbeatCompletionInbox';
 export { HeartbeatCompletionInbox };
 
 /** Backwards-compatible constructable inbox with instance-owned state. */
