@@ -51,6 +51,7 @@ vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPromp
 vi.mock('../../../utils/steerChannel', () => ({
   markSteerDelivered: (message: any, boundary?: string) => { steerHarness.delivered.push({ message, boundary }) },
   markSteerPending: vi.fn(),
+  markSteersInPrompt: vi.fn(),
   onSteer: vi.fn((_state: unknown, listener: (message: any) => boolean) => { steerHarness.listeners.push(listener); return () => {} }),
 }));
 // CLI start admission (#3854) is covered by WakeAdmission specs; these turns run on an awake host.
