@@ -39,8 +39,6 @@ export interface BranchWorktreeManagerDependencies {
 /** Index/HEAD locks younger than this may belong to a reader's `git status`; never removed. */
 const STALE_GIT_LOCK_MINUTES = 1;
 
-const ORIGIN_SYNC: ReadonlySet<string> = new Set<BranchOriginSync>(['current', 'fast-forwarded', 'ahead', 'diverged', 'behind', 'from-origin', 'new']);
-
 /**
  * Each branch an agent works on is a git worktree inside the shared
  * workspace: shared object store, shared node_modules (symlinks into the main
@@ -51,6 +49,8 @@ const ORIGIN_SYNC: ReadonlySet<string> = new Set<BranchOriginSync>(['current', '
  */
 export class BranchWorktreeManager {
   private readonly queue = new KeyedSerialQueue();
+  /** The `sync=` values the worktree script may report; anything else is ignored. */
+  private readonly originSyncValues: ReadonlySet<string> = new Set<BranchOriginSync>(['current', 'fast-forwarded', 'ahead', 'diverged', 'behind', 'from-origin', 'new']);
   private readonly gitLockWaitSeconds: number;
   private readonly gitTimeoutMs: number;
 
@@ -307,7 +307,7 @@ export class BranchWorktreeManager {
     ].join('\n'), [workspace.checkoutPath, path, branch, options.base ?? '', cleanLocks ? 'yes' : 'no', ...(options.sparse ?? [])],
     this.gitOptions(layout));
     const reported = /^sync=(\S+)$/m.exec(output)?.[1];
-    return { path, originSync: reported && ORIGIN_SYNC.has(reported) ? reported as BranchOriginSync : undefined };
+    return { path, originSync: reported && this.originSyncValues.has(reported) ? reported as BranchOriginSync : undefined };
   }
 
   private gitOptions(layout: SharedWorkspaceLayout) {
