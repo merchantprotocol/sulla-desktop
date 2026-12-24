@@ -14,7 +14,11 @@ export interface WorkspaceGuestCommands {
   run(args: string[], input?: string | Buffer, timeoutMs?: number): Promise<string>;
 }
 
-/** Resolves the agent image the per-agent launcher uses, already present in the guest. */
+/**
+ * Resolves the agent image for a workspace container: the same image the
+ * per-agent launcher ensures (see EnsuredAgentImageProvider). May throw
+ * SharedWorkspaceImageUnsupportedError; the launch then runs sandboxed.
+ */
 export interface AgentImageProvider {
   image(): Promise<string>;
 }
@@ -24,9 +28,13 @@ export interface GuestIdentityProvider {
   identity(): Promise<GuestRuntimeIdentity>;
 }
 
-/** Answers whether an agent job still exists; a writer lease of a dead job is stale. */
+/**
+ * Answers whether a writer-lease holder still exists; a lease of a dead
+ * holder is stale. Launches hold leases as `<jobId>#<taskIndex>`
+ * (SharedWorkspaceSession.holderId); a bare job id means the whole job.
+ */
 export interface JobLivenessProbe {
-  isJobAlive(jobId: string): Promise<boolean>;
+  isJobAlive(holderId: string): Promise<boolean>;
 }
 
 /** Token-free VM mirror of a GitHub repo (see gitCache/GitMirrorCache). Returns the guest mirror path. */

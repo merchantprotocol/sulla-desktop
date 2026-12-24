@@ -74,8 +74,23 @@ if [ "$WORKFLOW_RUN" != 1 ] && [ -z "$SULLA_TOOL_SESSION" ] && [ -r "/proc/$$/st
 fi
 if [ "$WORKFLOW_RUN" != 1 ] && [ "${SULLA_CONTAINER_CLI:-}" = 1 ]; then
   . /usr/local/libexec/sulla-secret-env.sh || exit 77
-  load_sulla_tool_session /run/secrets/sulla-agent &&
-    load_sulla_api_token /run/secrets/sulla-agent || { echo "No current lease for this tool session" >&2; exit 77; }
+  # A shared workspace container runs many agents; each exec names its own
+  # session secret dir. Accept only a direct child of /run/secrets/sulla-ws
+  # that is a directory; otherwise keep the per-container default.
+  _secret_dir=/run/secrets/sulla-agent
+  case "${SULLA_AGENT_SECRET_DIR:-}" in
+    /run/secrets/sulla-ws/*)
+      _name=${SULLA_AGENT_SECRET_DIR#/run/secrets/sulla-ws/}
+      case "$_name" in
+        ''|.|..|*[!A-Za-z0-9_.-]*) ;;
+        *) [ -d "$SULLA_AGENT_SECRET_DIR" ] && [ ! -L "$SULLA_AGENT_SECRET_DIR" ] && _secret_dir=$SULLA_AGENT_SECRET_DIR ;;
+      esac
+      unset _name
+      ;;
+  esac
+  load_sulla_tool_session "$_secret_dir" &&
+    load_sulla_api_token "$_secret_dir" || { echo "No current lease for this tool session" >&2; exit 77; }
+  unset _secret_dir
 fi
 SULLA_HOST="${SULLA_HOST:-host.sulla.internal}"
 SULLA_TOOL_API_URL="${SULLA_TOOL_API_URL%/}"

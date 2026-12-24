@@ -43,23 +43,41 @@ export function assertWorkspacePath(root: string, candidate: string): string {
  */
 export class ContainerProviderFileTransport implements ProviderFileTransport {
   readonly bindMount:   string;
+  /** Where the provider sees `storageRoot` inside the container. */
+  readonly containerPath: string;
   private readonly storageRoot: string;
   /** Content-addressed files live for the container lifecycle. This makes an
    * unchanged system prompt a zero-I/O cache hit on subsequent turns. */
   private readonly contentFiles = new Map<string, Promise<{ storageTarget: string; providerTarget: string }>>();
   private disposed = false;
 
-  private constructor(storageRoot: string) {
+  private constructor(storageRoot: string, containerPath: string = CONTAINER_PROVIDER_FILES_PATH) {
     this.storageRoot = storageRoot;
-    this.bindMount = `${ this.storageRoot }:${ CONTAINER_PROVIDER_FILES_PATH }:ro`;
+    this.containerPath = containerPath;
+    this.bindMount = `${ this.storageRoot }:${ this.containerPath }:ro`;
   }
 
-  static async create(storageParent = GUEST_PROVIDER_FILES_ROOT): Promise<ContainerProviderFileTransport> {
-    const storageRoot = await createGuestRuntimeDirectory(storageParent, 'container-');
+  /**
+   * Default (per-agent container): a `container-*` dir under the guest root,
+   * bind-mounted on its own at `/run/sulla-provider-files`.
+   *
+   * Shared workspace session: pass the workspace's provider-files parent
+   * (already bind-mounted read-only into the workspace container at
+   * `containerParent`) and a session prefix. The provider then sees this
+   * session's files at `<containerParent>/<dir>`; `bindMount` is unused.
+   */
+  static async create(
+    storageParent = GUEST_PROVIDER_FILES_ROOT,
+    options: { containerParent?: string; prefix?: string } = {},
+  ): Promise<ContainerProviderFileTransport> {
+    const storageRoot = await createGuestRuntimeDirectory(storageParent, options.prefix ?? 'container-');
     // The provider runs as a different UID. Allow traversal without directory
     // listing; the Docker bind remains read-only.
     await chmodGuestPath(storageRoot, 0o711);
-    return new ContainerProviderFileTransport(storageRoot);
+    if (!options.containerParent) return new ContainerProviderFileTransport(storageRoot);
+    const containerPath = path.posix.join(options.containerParent, path.posix.basename(storageRoot));
+    assertWorkspacePath(options.containerParent, containerPath);
+    return new ContainerProviderFileTransport(storageRoot, containerPath);
   }
 
   /** Reopens the exact bind source of a retained container after the guest was restarted. */
@@ -106,7 +124,7 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
   private targetsFor(name: string): { storageTarget: string; providerTarget: string } {
     return {
       storageTarget:  assertWorkspacePath(this.storageRoot, path.join(this.storageRoot, name)),
-      providerTarget: assertWorkspacePath(CONTAINER_PROVIDER_FILES_PATH, path.posix.join(CONTAINER_PROVIDER_FILES_PATH, name)),
+      providerTarget: assertWorkspacePath(this.containerPath, path.posix.join(this.containerPath, name)),
     };
   }
 

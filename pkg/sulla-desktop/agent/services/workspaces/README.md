@@ -20,7 +20,13 @@ agent works on. This folder holds the core classes only; the launcher,
 | `GuestRuntimeWorkspaceCommands` | Adapter over the existing `runGuest` (`sulla-runtime exec --`) helper. |
 | `SharedWorkspaceServicesFactory` | Builds the app's one `SharedWorkspaceServices` (and `BranchTestRunner`) lazily with production adapters; the `workspaces/*` tools share it. |
 | `BranchTestRunner` | W5: `run({repo, branch, command})` attaches read-only, runs under `runShared`, returns exit code + bounded output tail, detaches. |
-| `PresentAgentImageProvider`, `ConservativeJobLiveness` | Interim adapters until the launcher wiring (S2): the agent image already in the guest; every job reported alive. |
+| `EnsuredAgentImageProvider` | The launcher-ensured agent image (pull/load/build), accepted only with label `com.sulla.agent.shared-workspace=1`; otherwise `SharedWorkspaceImageUnsupportedError` (caller falls back to sandboxed). `LauncherAgentImageEnsure` is the default ensure: a lazy import of the launcher's `ensureAgentImageForWorkspace` (S2-c). |
+| `JobRegistryLiveness` | Writer-lease liveness from the agent job registry: holder `<jobId>#<taskIndex>` (bare job id = any task) is alive while `queued`/`running`/`parked`/`lost`; dead when terminal or missing; alive when the lookup throws. |
+| `LaunchWorkspaceDecider` | Per launch: loads the agent definition and asks `WorkspaceNeedPolicy` with the **effective** run location. A definition that cannot be loaded decides `sandboxed`. |
+| `SharedWorkspaceSession` (+ `SharedWorkspaceSessionId`, `SharedWorkspaceSessionRoots`, `SharedWorkspaceSessionEnvironment`, `SharedWorkspaceSessionDirectories`) | One agent's session in a workspace container: virtual pod id `sulla-wss-<jobId>-<taskIndex>`, lease holder `<jobId>#<taskIndex>`, home/tmp under `.sulla/agents/<sessionId>/`, secret dir `<sessionId>.<jti>`, provider-files prefix, and the per-exec env. |
+| `WorkspaceDetachPolicy`, `SharedWorkspaceSessionRelease` | Close reason → `keep` (parked, idle, provider switch, container gone, failed resume: worktree + lease + home kept) or `detach` (everything else: `worktrees.detach(holderId)`, then the session home is removed). |
+| `SharedWorkspaceContainerSpec`, `SharedWorkspaceResourceLimits` | Extra `docker create` args for a workspace: egress labels/env, `--add-host host.sulla.internal`, limits, the two read-only session parent binds, launcher binds. |
+| `SharedWorkspaceSessionSweeper` | Removes secret/provider-file/home dirs of sessions whose holder is dead; every slow-path ensure, at most every 10 min on the fast path, never awaited by the ensure. |
 | `WorkspaceOriginRefresher` | One TTL'd (10 s), single-flighted mirror + workspace fetch per repo, outside `git.lock`. |
 | `WorkspaceContainerShell`, `ContainerCommandDeadline`, `GuestWorkspaceLock`, `WorkspaceConcurrency` | `docker exec` scripts with positional args, in-container `timeout -k` deadline and `flock` wrapping, in-process single-flight/serial queue/reader-writer reset gate. |
 
@@ -64,6 +70,56 @@ agent works on. This folder holds the core classes only; the launcher,
    The branch ref is never deleted. The lease is released either way.
    `detachReadOnly(attached)` removes a `wt-ro/` tree afterwards (never the writer's).
 5. **Reset** (`WorkspaceReset.reset(repo)`): see failure modes.
+
+## Launcher wiring (S2)
+
+S2-a (this folder) adds the session plumbing; nothing on a launch path calls
+it yet, so every launch is unchanged (W8). S2-b teaches container-keyed
+consumers about workspace containers; S2-c wires the launcher, spawn_agent
+and the dormant-wake path. Plan: `Memory/sulla/shared-workspaces/S2-PLAN.md`.
+
+**Decision.** `LaunchWorkspaceDecider.decide({ kind, agentSlug, sandboxed,
+repo, branch, workspace, runLocation })` → `WorkspaceNeedDecision`. A launch
+without a decision is `sandboxed`. Subconscious writers and `standalone`
+launches are always sandboxed. In S2, `none` still gets today's per-agent
+container (a process host is still needed for CLI providers and agent-local
+tools); only `shared` changes anything.
+
+**Session.** A shared run joins `sulla-ws-<owner>--<repo>` (physical
+container) under a virtual pod id `sulla-wss-<jobId>-<taskIndex>`, so the
+runtime registry, leases and tool sessions stay one-per-agent. Per session:
+
+| What | Guest path | In the container |
+|---|---|---|
+| Secrets + lease files | `/dev/shm/sulla-agent-secrets/ws-<slug>/<sessionId>.<jti>` | `/run/secrets/sulla-ws/<sessionId>.<jti>` (`SULLA_AGENT_SECRET_DIR`) |
+| Provider files | `<provider-transport>/ws-<slug>/<sessionId>.XXXXXXXX` (`ContainerProviderFileTransport.create(parent, { containerParent, prefix })`) | `/run/sulla-provider-files-ws/<dir>` |
+| Home, tmp | `<root>/.sulla/agents/<sessionId>/{home,tmp}` | same path |
+
+The two parents are bind-mounted read-only once, at create
+(`SharedWorkspaceContainerSpec`), and created by `prepareDirectories` before
+any create/start (a missing bind source fails the start; `/dev/shm` is empty
+after a VM restart). Session dirs sit under `ws-<slug>/`, so the launcher's
+per-agent sweeps never match them. Job ids contain no `.`, so `.` separates
+a session id from its per-lifecycle suffix and the sweeper can always map a
+leftover dir back to its owner.
+
+**Image.** The in-container `sulla` CLI reads `SULLA_AGENT_SECRET_DIR` only
+when it is a directory directly under `/run/secrets/sulla-ws/` with a
+`[A-Za-z0-9_.-]` name; otherwise it keeps `/run/secrets/sulla-agent`. Images
+built with that CLI carry `com.sulla.agent.shared-workspace="1"`; until one is
+pinned, `EnsuredAgentImageProvider` refuses and every shared decision runs
+sandboxed.
+
+**Close.** `WorkspaceDetachPolicy.classify(reason, { recoverExistingWorkspace })`:
+`keep` for `delegated-task-parked`, `conversation-idle-timeout`,
+`provider-or-model-switch`, `container-disappeared`, and
+`lifecycle-startup-failed` on a resume; `detach` for everything else. The
+workspace container is never stopped or removed by an agent close.
+
+**Limits.** `SULLA_WORKSPACE_MEMORY` (default `12g`), `SULLA_WORKSPACE_CPUS`
+(default unset = all VM CPUs), `SULLA_WORKSPACE_PIDS` (default `8192`),
+`--oom-score-adj 500`. The defaults are an unverified proposal awaiting
+Jonathon's pick.
 
 ## Agent tools
 
