@@ -4,7 +4,7 @@ ARG CLAUDE_CODE_VERSION=2.1.347
 ARG CODEX_VERSION=0.177.4
 
 LABEL com.sulla.agent.transport-version="2"
-# This image's sulla CLI honours a per-session SULLA_AGENT_SECRET_DIR under
+# This image's sulla CLI honours a per-session SULLA_AGENT_SESSION_DIR under
 # /run/secrets/sulla-ws/, so agents can share one workspace container.
 LABEL com.sulla.agent.shared-workspace="1"
 

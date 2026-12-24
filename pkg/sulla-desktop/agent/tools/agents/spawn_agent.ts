@@ -79,6 +79,7 @@ import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTermi
 import { ContainerWorkspaceSeedRequest } from '../../services/ContainerWorkspaceSeedRequest';
 import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
+import { WorkspaceDetachPolicy } from '../../services/workspaces/WorkspaceDetachPolicy';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
@@ -499,6 +500,7 @@ export class SpawnAgentWorker extends BaseTool {
       if (!workspaceFields.ok) {
         return { successBoolean: false, responseString: `Task ${ i }: ${ workspaceFields.error }` };
       }
+      for (const note of workspaceFields.notes) Logging.background.warn(`[spawn_agent] Task ${ i }: ${ note }`);
       this.workspaceLaunchFields.set(tasks[i], workspaceFields.fields);
       try {
         const hasOverride = Boolean(tasks[i].model?.trim() || tasks[i].provider?.trim());
@@ -1403,9 +1405,12 @@ export class SpawnAgentWorker extends BaseTool {
         return taskResult;
       } finally {
         try {
+          // Draining (app quit) or an interrupted run is recovered on the next
+          // start: close with a reason the shared-workspace detach policy keeps.
+          const runtimeDraining = agentExecutionReadiness.draining || subStateRef?.metadata?.runtimeInterrupted === true;
           const cleanupReason = taskResult?.status === 'completed'
             ? 'delegated-job-completed'
-            : 'delegated-job-finished';
+            : runtimeDraining ? WorkspaceDetachPolicy.RUNTIME_DRAINING : 'delegated-job-finished';
           const cleanupReceipt = await containerLifecycle?.close(cleanupReason);
           if (taskResult && cleanupReceipt) {
             taskResult.cleanupReceipt = cleanupReceipt;

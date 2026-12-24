@@ -19,7 +19,9 @@ agent works on. This folder holds the core classes only; the launcher,
 | `CodeAgentCatalog` | The one fallback list of code-agent slugs, used only when a definition gives no signal. |
 | `GuestRuntimeWorkspaceCommands` | Adapter over the existing `runGuest` (`sulla-runtime exec --`) helper. |
 | `SharedWorkspaceServicesFactory` | Builds the app's one `SharedWorkspaceServices` (and `BranchTestRunner`) lazily with production adapters; the `workspaces/*` tools share it. |
-| `BranchTestRunner` | W5: `run({repo, branch, command})` attaches read-only, runs under `runShared`, returns exit code + bounded output tail, detaches. |
+| `FallbackAgentImageProvider`, `PresentAgentImageProvider` | The tools' default image: the labelled, launcher-ensured image first, else the agent image already in the guest with no label requirement (tools never host a session CLI). |
+| `BranchTestCommandPolicy` | Refuses run_branch_tests commands that write: installs (`npm`/`yarn`/`pnpm`/`bun` install/add/…, bare `yarn`/`pnpm`, `corepack`, `pip install`) and snapshot updates (`-u`, `--update`, `--updateSnapshot`). |
+| `BranchTestRunner` | W5: `run({repo, branch, command})` refuses writing commands, holds a reset-gate read token for the whole run, attaches read-only, runs under `runShared`, returns exit code + bounded output tail, detaches. |
 | `EnsuredAgentImageProvider` | The launcher-ensured agent image (pull/load/build), accepted only with label `com.sulla.agent.shared-workspace=1`; otherwise `SharedWorkspaceImageUnsupportedError` (caller falls back to sandboxed). `LauncherAgentImageEnsure` is the default ensure: a lazy import of the launcher's `ensureAgentImageForWorkspace` (S2-c). |
 | `JobRegistryLiveness` | Writer-lease liveness from the agent job registry: holder `<jobId>#<taskIndex>` (bare job id = any task) is alive while `queued`/`running`/`parked`/`lost`; dead when terminal or missing; alive when the lookup throws. |
 | `LaunchWorkspaceDecider` | Per launch: loads the agent definition and asks `WorkspaceNeedPolicy` with the **effective** run location. A definition that cannot be loaded decides `sandboxed`. |
@@ -91,11 +93,13 @@ runtime registry, leases and tool sessions stay one-per-agent. Per session:
 
 | What | Guest path | In the container |
 |---|---|---|
-| Secrets + lease files | `/dev/shm/sulla-agent-secrets/ws-<slug>/<sessionId>.<jti>` | `/run/secrets/sulla-ws/<sessionId>.<jti>` (`SULLA_AGENT_SECRET_DIR`) |
+| Secrets + lease files | `/dev/shm/sulla-agent-secrets/ws-<slug>/<sessionId>.<jti>` | `/run/secrets/sulla-ws/<sessionId>.<jti>` (`SULLA_AGENT_SESSION_DIR`) |
 | Provider files | `<provider-transport>/ws-<slug>/<sessionId>.XXXXXXXX` (`ContainerProviderFileTransport.create(parent, { containerParent, prefix })`) | `/run/sulla-provider-files-ws/<dir>` |
 | Home, tmp | `<root>/.sulla/agents/<sessionId>/{home,tmp}` | same path |
 
-The two parents are bind-mounted read-only once, at create
+The secret parent is root-owned `0711` (each session dir in it is `0700`,
+owned by the workspace user), so a session can reach its own dir by name but
+cannot list the others'. The two parents are bind-mounted read-only once, at create
 (`SharedWorkspaceContainerSpec`), and created by `prepareDirectories` before
 any create/start (a missing bind source fails the start; `/dev/shm` is empty
 after a VM restart). Session dirs sit under `ws-<slug>/`, so the launcher's
@@ -103,18 +107,45 @@ per-agent sweeps never match them. Job ids contain no `.`, so `.` separates
 a session id from its per-lifecycle suffix and the sweeper can always map a
 leftover dir back to its owner.
 
-**Image.** The in-container `sulla` CLI reads `SULLA_AGENT_SECRET_DIR` only
-when it is a directory directly under `/run/secrets/sulla-ws/` with a
-`[A-Za-z0-9_.-]` name; otherwise it keeps `/run/secrets/sulla-agent`. Images
+**Image.** The in-container `sulla` CLI reads `SULLA_AGENT_SESSION_DIR` from
+its own environment or, when an agent shell scrubbed it (Codex), from the
+nearest ancestor process's `/proc/<pid>/environ` (the same walk as
+`SULLA_TOOL_SESSION`). The name avoids `SECRET`/`KEY`/`TOKEN`, which shell
+environment policies drop. It must be a real directory (not a symlink)
+directly under `/run/secrets/sulla-ws/` with a `[A-Za-z0-9_.-]` name; a set
+but invalid value fails the call (exit 77) instead of falling back. Unset
+everywhere, the CLI keeps `/run/secrets/sulla-agent`. Images
 built with that CLI carry `com.sulla.agent.shared-workspace="1"`; until one is
 pinned, `EnsuredAgentImageProvider` refuses and every shared decision runs
 sandboxed.
 
-**Close.** `WorkspaceDetachPolicy.classify(reason, { recoverExistingWorkspace })`:
+**Close.** `WorkspaceDetachPolicy.classify(reason, { recoverExistingWorkspace, runtimeDraining })`:
 `keep` for `delegated-task-parked`, `conversation-idle-timeout`,
-`provider-or-model-switch`, `container-disappeared`, and
-`lifecycle-startup-failed` on a resume; `detach` for everything else. The
-workspace container is never stopped or removed by an agent close.
+`provider-or-model-switch`, `container-disappeared`, app quit
+(`service-dispose`, `runtime-shutdown-draining`, any `*shutdown*`/`*quit*`
+reason), any close with `runtimeDraining: true`, and
+`lifecycle-startup-failed` on a resume; `detach` for everything else. Tasks
+recovered on restart therefore keep their lease and session home. spawn_agent
+closes with `runtime-shutdown-draining` (`WorkspaceDetachPolicy.RUNTIME_DRAINING`)
+when the runtime drains or the run was interrupted. The workspace container is
+never stopped or removed by an agent close.
+
+**For S2-c (launcher wiring).**
+- Pass `runtimeDraining` (`agentExecutionReadiness.draining ||
+  metadata.runtimeInterrupted`) into `SharedWorkspaceSessionRelease.release`.
+  The launcher's close-reason type lives in AgentContainerLauncher.ts (not
+  edited here); `runtime-shutdown-draining` is a plain string, classified as
+  `shutdown` by `ContainerStopReasonPolicy` (no before-stop hook).
+- Share ONE `SharedWorkspaceServices` instance between the launcher and the
+  tools: `sharedWorkspaceServicesFactory` is still a module-level singleton
+  (review finding 8, left for S2-c). Pass the launcher's instance into the
+  factory, or move the factory into the launcher's service provider, so
+  launches and tools share one reset gate, ensure single-flight and fetch TTL.
+- Session launches must require the shared-workspace label
+  (`EnsuredAgentImageProvider`) before attaching. The tools' default provider
+  falls back to an unlabelled image, so a workspace container created by a
+  tool may run an image whose CLI cannot host sessions: check the container's
+  image label before joining it, and fall back to sandboxed if it lacks it.
 
 **Limits.** `SULLA_WORKSPACE_MEMORY` (default `12g`), `SULLA_WORKSPACE_CPUS`
 (default unset = all VM CPUs), `SULLA_WORKSPACE_PIDS` (default `8192`),
@@ -124,7 +155,9 @@ Jonathon's pick.
 ## Agent tools
 
 - `workspaces/reset_workspace {repo, confirm?}`: without `confirm: true` it only
-  lists attached writer jobs; with it, runs `WorkspaceReset.reset` and returns
+  lists attached writer jobs (any agent); with it, and only for manager agents
+  (`coding-manager`, `director`, `account-manager`, `project-manager`, from the
+  caller's graph metadata; `WorkspaceResetCallerPolicy`), runs `WorkspaceReset.reset` and returns
   `restored`, `rescued` (kind, bundle/patch/untracked paths), `rescuedStashes`,
   `attachedJobs`, `preservedRoot` and `durationMs`.
 - `workspaces/run_branch_tests {repo, branch, command, timeoutSeconds?}`:
@@ -132,6 +165,11 @@ Jonathon's pick.
   uncommitted work), else a detached tree at `origin/<branch>`; output goes to a
   temp file outside the worktree, the last 16 KB is returned, and
   `worktreeChanged` flags a command that itself changed HEAD or `git status`.
+  The command runs against the worker's own tree and must not write: installs
+  and snapshot updates are refused (`BranchTestCommandPolicy`; a text guard,
+  not a snapshot copy). The run holds a reset-gate read token from attach to
+  detach, so a reset waits for it (the gate is reentrant for readers, so the
+  nested ensure/attach/detach do not deadlock).
   Concurrent runs on one branch share one read-only tree; the last one removes it.
 
 ## Who gets a workspace (`WorkspaceNeedPolicy`)
@@ -152,7 +190,7 @@ chat | delegated | memory-writer`, `sandboxedOverride`, `workspaceOverride`,
 | 5 | `definition-config`: `config.workspace: code` or `none` (config.yaml) | that need |
 | 6 | `subconscious`: `config.type` or `model_slot` is `subconscious` | `none` |
 | 7 | `workspace-section-excluded`: `config.exclude_sections` has `workspace` | `none` |
-| 8 | `tool-list`: explicit `allowed_tools` | `code` only with a git tool that changes a checkout (`git_commit`, `git_push`, `git_checkout`, `git_clone`, `git_worktree`, …, or the `git` category); read-only git, GitHub API tools and `exec` alone are `none` |
+| 8 | `tool-list`: explicit `allowed_tools` | `code` only with a git tool that changes a checkout (`git_commit`, `git_push`, `git_checkout`, `git_clone`, `git_worktree`, `git_branch`, …, or a whole-category grant: `github`, `github/*`, `git`, `git/*`, `*`); read-only git, GitHub API tools and `exec` alone are `none` |
 | 9 | `code-agent-catalog`: slug in `CodeAgentCatalog` | `code` |
 | 10 | `default-none` (ordinary chats, managers, designers, lookups) | `none` |
 

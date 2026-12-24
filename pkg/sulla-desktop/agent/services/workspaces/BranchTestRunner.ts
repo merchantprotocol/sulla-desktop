@@ -3,16 +3,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { BranchTestCommandPolicy } from './BranchTestCommandPolicy';
 import type { BranchWorktreeManager } from './BranchWorktreeManager';
 import type { SharedPackageStore } from './SharedPackageStore';
 import { SharedWorkspaceLayout } from './SharedWorkspaceLayout';
 import type { SharedWorkspaceRegistry } from './SharedWorkspaceRegistry';
 import type { AttachedWorktree } from './SharedWorkspaceTypes';
+import type { WorkspaceResetGate } from './WorkspaceConcurrency';
 
 export interface BranchTestRunnerDependencies {
   registry:  Pick<SharedWorkspaceRegistry, 'ensure'>;
   worktrees: Pick<BranchWorktreeManager, 'attachReadOnly' | 'detachReadOnly'>;
   store:     Pick<SharedPackageStore, 'runShared'>;
+  /**
+   * The shared reset gate. The runner holds a read token for the whole run
+   * (ensure, attach, command, detach), so a reset never wipes `wt-ro` or the
+   * container mid-run. Optional only for callers without a gate.
+   */
+  gate?:     Pick<WorkspaceResetGate, 'withReader'>;
+  /** Default: BranchTestCommandPolicy (no installs, no snapshot updates). */
+  commands?: Pick<BranchTestCommandPolicy, 'assertReadOnly'>;
   now?:      () => number;
 }
 
@@ -79,6 +89,10 @@ const MARKER = '__SULLA_BRANCH_TEST__';
  *
  * Concurrent runs on the same branch share one read-only attachment; the
  * last one to finish detaches it, so a run never loses its tree under it.
+ * Each run holds a reset-gate read token from attach to detach, so a reset
+ * waits for it. The command runs in the writer's live worktree when the
+ * writer has one, so commands that write (installs, snapshot updates) are
+ * refused up front (BranchTestCommandPolicy); there is no snapshot copy.
  */
 export class BranchTestRunner {
   private readonly attachments = new Map<string, SharedAttachment>();
@@ -89,6 +103,7 @@ export class BranchTestRunner {
   private readonly maxTimeoutSeconds: number;
   private readonly tailBytes: number;
   private readonly graceSeconds: number;
+  private readonly commands: Pick<BranchTestCommandPolicy, 'assertReadOnly'>;
 
   constructor(private readonly deps: BranchTestRunnerDependencies, options: BranchTestRunnerOptions = {}) {
     this.now = deps.now ?? Date.now;
@@ -97,21 +112,25 @@ export class BranchTestRunner {
     this.maxTimeoutSeconds = options.maxTimeoutSeconds ?? 25 * 60;
     this.tailBytes = options.tailBytes ?? 16 * 1024;
     this.graceSeconds = options.graceSeconds ?? 2 * 60;
+    this.commands = deps.commands ?? new BranchTestCommandPolicy();
   }
 
   async run(request: BranchTestRunRequest): Promise<BranchTestRunReport> {
     const started = this.now();
     const command = request.command.trim();
     if (!command) throw new Error('command is required');
+    this.commands.assertReadOnly(command);
     SharedWorkspaceLayout.assertBranch(request.branch);
     const layout = SharedWorkspaceLayout.forRepo(request.repo);
     const timeoutSeconds = this.timeoutSeconds(request.timeoutSeconds);
 
-    const { attached, value: parsed, detached } = await this.withAttachment(layout.repo, request.branch, async attached => {
+    const runAttached = () => this.withAttachment(layout.repo, request.branch, async attached => {
       const output = await this.deps.store.runShared(attached.workspace, attached.path, this.script(),
         [command, String(timeoutSeconds), String(this.tailBytes)], (timeoutSeconds + this.graceSeconds) * 1000);
       return this.parse(output);
     });
+    // One read token for the whole run; the gate lets the nested ensure/attach/detach in without waiting.
+    const { attached, value: parsed, detached } = this.deps.gate ? await this.deps.gate.withReader(layout.repo, runAttached) : await runAttached();
     return {
       repo:            layout.repo,
       branch:          request.branch,

@@ -5,7 +5,7 @@
 
 import type { AgentImageProvider, WorkspaceGuestCommands } from './SharedWorkspaceTypes';
 
-/** Image label: the image's in-container `sulla` CLI accepts a per-session `SULLA_AGENT_SECRET_DIR`. */
+/** Image label: the image's in-container `sulla` CLI accepts a per-session `SULLA_AGENT_SESSION_DIR`. */
 export const SHARED_WORKSPACE_IMAGE_LABEL = 'com.sulla.agent.shared-workspace';
 
 /**

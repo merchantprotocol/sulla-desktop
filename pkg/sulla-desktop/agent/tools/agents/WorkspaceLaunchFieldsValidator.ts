@@ -22,23 +22,27 @@ export interface WorkspaceLaunchFields {
 }
 
 export type WorkspaceLaunchFieldsResult =
-  | { ok: true; fields: WorkspaceLaunchFields }
+  /** `notes`: fields that were supplied but ignored (e.g. a branch without a repo). */
+  | { ok: true; fields: WorkspaceLaunchFields; notes: string[] }
   | { ok: false; error: string };
 
 /**
  * Validates spawn_agent's `repo`, `branch` and `workspace` task fields so the
  * shared-workspace launcher can hand them to WorkspaceNeedPolicy. Uses the same
  * repo and branch rules as SharedWorkspaceLayout, so a value accepted here is
- * one the shared workspace can actually mount.
+ * one the shared workspace can actually mount. `null` and blank strings
+ * count as not supplied (callers often send empty fields), and a branch
+ * without a repo is ignored with a note: neither fails the spawn.
  */
 export class WorkspaceLaunchFieldsValidator {
   private static readonly WORKSPACE_NEEDS: readonly WorkspaceNeed[] = ['code', 'none'];
 
   validate(input: WorkspaceLaunchFieldsInput): WorkspaceLaunchFieldsResult {
     const fields: WorkspaceLaunchFields = {};
+    const notes: string[] = [];
 
-    if (input.repo !== undefined) {
-      if (typeof input.repo !== 'string' || !input.repo.trim()) {
+    if (!this.absent(input.repo)) {
+      if (typeof input.repo !== 'string') {
         return { ok: false, error: 'repo must be a GitHub owner/name or github.com URL.' };
       }
       try {
@@ -48,23 +52,32 @@ export class WorkspaceLaunchFieldsValidator {
       }
     }
 
-    if (input.branch !== undefined) {
+    if (!this.absent(input.branch)) {
       if (typeof input.branch !== 'string') return { ok: false, error: 'branch must be a string.' };
-      if (fields.repo === undefined) return { ok: false, error: 'branch requires repo.' };
-      try {
-        fields.branch = SharedWorkspaceLayout.assertBranch(input.branch.trim());
-      } catch (error) {
-        return { ok: false, error: `branch: ${ (error as Error).message }.` };
+      if (fields.repo === undefined) {
+        notes.push(`branch "${ input.branch.trim() }" ignored: no repo was given.`);
+      } else {
+        try {
+          fields.branch = SharedWorkspaceLayout.assertBranch(input.branch.trim());
+        } catch (error) {
+          return { ok: false, error: `branch: ${ (error as Error).message }.` };
+        }
       }
     }
 
-    if (input.workspace !== undefined) {
-      if (!WorkspaceLaunchFieldsValidator.WORKSPACE_NEEDS.includes(input.workspace as WorkspaceNeed)) {
+    if (!this.absent(input.workspace)) {
+      const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : input.workspace;
+      if (!WorkspaceLaunchFieldsValidator.WORKSPACE_NEEDS.includes(workspace as WorkspaceNeed)) {
         return { ok: false, error: 'workspace must be code or none.' };
       }
-      fields.workspace = input.workspace as WorkspaceNeed;
+      fields.workspace = workspace as WorkspaceNeed;
     }
 
-    return { ok: true, fields };
+    return { ok: true, fields, notes };
+  }
+
+  /** Not supplied: missing, `null`, or a blank string. */
+  private absent(value: unknown): boolean {
+    return value === undefined || value === null || (typeof value === 'string' && !value.trim());
   }
 }
