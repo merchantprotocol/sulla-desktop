@@ -28,6 +28,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const { AgentOrchestratorMessageFormatter } = await import('../../../services/AgentOrchestratorMessageFormatter');
   const { ChatHeartbeatServiceProvider } = await import('../../../app/Providers/ChatHeartbeatServiceProvider');
   const { Graph } = await import('../../../nodes/Graph');
+  const { HeartbeatThreadIdentity } = await import('../../../services/HeartbeatThreadIdentity');
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
   const { ChatRunLoopGuard } = await import('../../../services/ChatRunLoopGuard');
   const { ConsumedInputRegistry } = await import('../../../services/ConsumedInputRegistry');
@@ -74,6 +75,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const service: InstanceType<typeof backend.BackendGraphWebSocketService> = Object.assign(
     Object.create(backend.BackendGraphWebSocketService.prototype), {
       recoveryAbort: new AbortController(),
+      heartbeatThreadIdentity: new HeartbeatThreadIdentity(),
       activeAborts,
       orchestratorMessageFormatter: new AgentOrchestratorMessageFormatter(),
       readinessWaits: new Map(),

@@ -315,6 +315,34 @@ describe('durable pending work (review item 4)', () => {
   });
 });
 
+// Story: Echoed Heartbeat wake reasons never inflate the queued wake count (PR #4552)
+// Asked: 2026-12-23 · Source: Jonathon via PO brief (nothing lost, one run per wake) and review of the coalesced-claim fix
+// Catches: reason-only claims re-appending already-pending work, so one wake becomes many follow-ups
+describe('coalesced reason-only claims (PR #4552)', () => {
+  it('three reason-only claims echoing the pending reasons leave count and reasons unchanged', async () => {
+    const owner = makeProcess(1001);
+    assert.equal((await owner.lease.claim('scheduled', NO_WORK)).acquired, true);
+    await owner.lease.defer({ count: 2, reasons: ['a', 'b'], workflowRecoveries: [] });
+    const other = makeProcess(2002);
+    for (let i = 0; i < 3; i++) {
+      assert.equal((await other.lease.claim('a, b', NO_WORK)).acquired, false);
+    }
+    const pending = await other.lease.pending();
+    assert.equal(pending.count, 2);
+    assert.deepEqual(pending.reasons, ['a', 'b']);
+  });
+
+  it('with nothing pending, one coalesced reason-only claim records exactly one wake', async () => {
+    const owner = makeProcess(1001);
+    assert.equal((await owner.lease.claim('scheduled', NO_WORK)).acquired, true);
+    const other = makeProcess(2002);
+    assert.equal((await other.lease.claim('only ping', NO_WORK)).acquired, false);
+    const pending = await other.lease.pending();
+    assert.equal(pending.count, 1);
+    assert.deepEqual(pending.reasons, ['only ping']);
+  });
+});
+
 // Story: A hung Heartbeat is aborted and given a short grace to stop before its lock is released (review item 5)
 // Asked: 2026-12-23 · Source: Jonathon via PO brief (H4) and review of the hung-run fix
 // Catches: the grace period being removed or changed so a new cycle overlaps the old one on thread 'heartbeat'

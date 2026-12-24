@@ -11,7 +11,7 @@ const h = vi.hoisted(() => ({
 
 vi.mock('../../../tools/util/CommandRunner', () => ({ runCommand: vi.fn(async () => ({ stdout: '', stderr: '', exitCode: 1 })) }));
 vi.mock('../../../../main/SleepPreventionService', () => ({ startCaffeinate: vi.fn(), stopCaffeinate: vi.fn(), scheduleWake: vi.fn() }));
-vi.mock('../../../database/models/HeartbeatRunAuditModel', () => ({ HeartbeatRunAuditModel: { create: vi.fn() } }));
+vi.mock('../../../database/models/HeartbeatRunAuditModel', () => ({ HeartbeatRunAuditModel: { record: vi.fn(async () => undefined) } }));
 vi.mock('../../../database/models/SullaSettingsModel', () => ({
   SullaSettingsModel: { get: async (key: string, fallback: unknown) => (key in h.settings ? h.settings[key] : fallback), set: vi.fn() },
 }));
