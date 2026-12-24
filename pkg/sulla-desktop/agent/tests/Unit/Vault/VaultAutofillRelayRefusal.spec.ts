@@ -29,7 +29,7 @@ vi.mock('@pkg/utils/logging', () => ({ default: { background: console, sulla: { 
 vi.mock('@pkg/vault-broker', () => ({ usesContainerVaultAuthority: () => false, configuredVaultBrokerProvider: {} }));
 vi.mock('@pkg/utils/instance', () => ({ loopbackOrigin: () => 'http://localhost' }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
-vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
+vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn(() => ({ getWebContents: () => null })) } }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
 vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
 
@@ -44,10 +44,10 @@ const USERNAME = 'synthetic-relay-user';
 const PASSWORD = 'synthetic-relay-password';
 const autofillManifest = integrationsToolManifests.find(manifest => manifest.name === 'vault_autofill')!;
 
-/** One synthetic website login closed to every agent except "allowed-agent". */
+/** One synthetic website login whose AI access level forbids autofill. */
 class ClosedWebsiteLoginService {
   private readonly values: Record<string, string> = {
-    website_url: 'https://login.example.test/', llm_access: 'autofill', agents: JSON.stringify(['allowed-agent']),
+    website_url: 'https://login.example.test/', llm_access: 'none', agents: JSON.stringify(['allowed-agent']),
     username: USERNAME, password: PASSWORD,
   };
 
@@ -103,7 +103,7 @@ describe('vault/autofill refusals over the relay tunnel', () => {
 
     expect(result.success).toBe(false);
     const message = (result as any).error.message as string;
-    expect(message).toMatch(/^Not allowed: this agent may not autofill the saved login for https:\/\/login\.example\.test/);
+    expect(message).toMatch(/^Not allowed: this login's AI access level does not permit autofill for https:\/\/login\.example\.test/);
     expect(message).not.toContain(USERNAME);
     expect(message).not.toContain(PASSWORD);
     expect(message).not.toContain('synthetic-account');
