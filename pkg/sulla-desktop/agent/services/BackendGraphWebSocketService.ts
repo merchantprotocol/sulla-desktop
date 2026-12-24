@@ -4206,8 +4206,18 @@ export class BackendGraphWebSocketService {
       const graph = result.graph;
       state = result.state;
       if (recoveryRedispatch && this.activeAborts.get(abortKey)?.aborted === false) {
-        console.log(`[BackendGraphWS] Skipping ${ metadata?.source } redispatch for ${ threadId }: a run on this thread is already active.`);
-        return 'accepted';
+        // R4: never supersede the live run. A resume nudge is only 'accepted' once it is
+        // actually delivered into that run (the way handleParentInput steers it); otherwise
+        // it is 'deferred' and its coordinator keeps the target queued. No new run starts
+        // here and no timer is armed, so a deferred resume cannot spin into empty re-wakes.
+        if (restartTurn) {
+          console.log(`[BackendGraphWS] Skipping ${ metadata?.source } redispatch for ${ threadId }: a run on this thread is already active.`);
+          return 'accepted';
+        }
+        const delivered = message.trim().length > 0 && this.injectActiveParentInput(channelId, threadId, 'orchestrator', message,
+          { ...metadata, inputSource: metadata?.inputSource || 'system' }, []);
+        console.log(`[BackendGraphWS] ${ delivered ? 'Steered' : 'Deferred' } ${ metadata?.source } nudge for ${ threadId }: a run on this thread is already active.`);
+        return delivered ? 'accepted' : 'deferred';
       }
       if (decisionTurn || restartTurn) {
         if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
