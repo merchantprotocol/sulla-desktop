@@ -550,6 +550,11 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       const requeued = !cycle.succeeded && (this.leaseLost || cycle.aborted === true)
         && (cycle.work.count > 0 || cycle.work.workflowRecoveries.length > 0);
       if (requeued) await this.deferWork(cycle.work, 'unfinished cycle');
+      // A plain cycle failure keeps workflow recoveries (no wake count, so no
+      // immediate follow-up); the next allowed scheduler check retries them.
+      else if (!cycle.succeeded && cycle.work.workflowRecoveries.length > 0) {
+        await this.deferWork({ count: 0, reasons: [], workflowRecoveries: cycle.work.workflowRecoveries }, 'failed cycle');
+      }
       const pending = completion?.pending;
       const pendingQueued = !!pending && (pending.count > 0 || pending.workflowRecoveries.length > 0);
       if (pendingQueued) {
