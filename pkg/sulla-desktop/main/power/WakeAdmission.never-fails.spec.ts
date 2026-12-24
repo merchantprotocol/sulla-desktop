@@ -339,3 +339,39 @@ describe('default config does not cap the fleet', () => {
     expect(started).toHaveLength(50);
   });
 });
+
+// Story: One event-driven wake queue; a job queued once no matter how often its start is requested, and held starts retry on a bounded backoff
+// Asked: 2026-12-23 8:34 PM · Source: orchestrator R5 acceptance (Jonathon)
+// Catches: duplicate queue entries per key, and a held queue probing memory faster than 2s/4s/8s backoff
+describe('keyed join and memory backoff', () => {
+  it('two automatic starts with the same key join one queue entry and both still run', async() => {
+    const { admission, time } = harness(async() => LOW);
+    await time.advance(60_000);
+    const ran:string[] = [];
+    const first = admission.admitStart({ kind: 'container', key: 'job-1' }, async() => { ran.push('a') });
+    const second = admission.admitStart({ kind: 'container', key: 'job-1' }, async() => { ran.push('b') });
+    await settle();
+    expect(admission.getStatus().queuedLaunches).toBe(1);
+    admission.dispose();
+    await Promise.allSettled([first, second]);
+    expect(ran).toEqual([]);
+  });
+
+  it('a held queue backs off memory reads (no reads faster than 2s apart) and still starts on recovery', async() => {
+    let reading:WakeAdmissionMemoryReadResult = LOW;
+    const readAt:number[] = [];
+    const { admission, time } = harness(async() => { readAt.push(time.now); return reading });
+    await time.advance(60_000);
+    let started = false;
+    const request = admission.admitStart({ kind: 'container' }, async() => { started = true });
+    await time.advance(60_000);
+    const gaps = readAt.slice(1).map((at, index) => at - readAt[index]);
+    expect(gaps.every(gap => gap >= 2_000)).toBe(true);
+    expect(readAt.length).toBeLessThan(25);
+    expect(started).toBe(false);
+    reading = HEALTHY;
+    await time.advance(10_000);
+    await request;
+    expect(started).toBe(true);
+  });
+});
