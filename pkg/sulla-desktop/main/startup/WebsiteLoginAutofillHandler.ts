@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { randomUUID } from 'node:crypto';
+import type { WebContents } from 'electron';
 
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
@@ -11,6 +12,7 @@ import { HumanWebsiteLoginAutofillMetadata } from './HumanWebsiteLoginAutofillMe
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
 import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
+import { AgentTabWebContentsResolver } from '@pkg/main/browserTabs/AgentTabWebContentsResolver';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServiceProvider';
 import type { BrokerWebsiteLoginFillAction, LocalVaultBrokerClient } from '@pkg/vault-broker';
 
@@ -39,7 +41,7 @@ export interface WebsiteLoginAutofillInput {
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
 type WebsiteLoginFillBroker = Pick<LocalVaultBrokerClient, 'prepareWebsiteLoginFill'>;
-type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'wakeView'>;
+type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents'> & Partial<Pick<BrowserTabViewManager, 'wakeView'>>;
 
 /**
  * Shared implementation for the existing vault:autofill IPC handler and the
@@ -49,7 +51,7 @@ type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'wa
 export class WebsiteLoginAutofillHandler {
   constructor(
     private readonly serviceProvider: () => WebsiteLoginService,
-    private readonly tabViewManager: AutofillTabViewManager,
+    tabViewManager: AutofillTabViewManager,
     private readonly vaultIsUnlocked: () => boolean,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
     private readonly brokerProvider: () => WebsiteLoginFillBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker(),
@@ -61,32 +63,48 @@ export class WebsiteLoginAutofillHandler {
     private readonly pageScripts: WebsiteLoginPageScripts = new WebsiteLoginPageScripts(websiteLoginMetadata),
     private readonly outcomeObserver: WebsiteLoginFillOutcomeObserver = new WebsiteLoginFillOutcomeObserver(websiteLoginMetadata),
     private readonly resultFactory: WebsiteLoginAutofillResultFactory = new WebsiteLoginAutofillResultFactory(websiteLoginMetadata),
+    private readonly tabResolver: AgentTabWebContentsResolver = new AgentTabWebContentsResolver(tabViewManager),
   ) {}
 
-  async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
+  async handle(input: WebsiteLoginAutofillInput, expectedWebContents?: WebContents): Promise<WebsiteLoginAutofillResult> {
     const accountId = typeof input?.accountId === 'string' ? input.accountId.trim() : '';
     const tabId = typeof input?.tabId === 'string' ? input.tabId.trim() : '';
     if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
+    const resolvedTab = await this.tabResolver.resolve(tabId).catch(() => null);
+    const webContents = resolvedTab?.webContents;
+    if (!webContents || webContents.isDestroyed?.() || (expectedWebContents && expectedWebContents !== webContents)) {
+      return this.finish(accountId, true, false, false, 'tab_unavailable');
+    }
+
     // Same-tab writes are serialized so a second fill cannot overwrite the first.
     const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null]);
-    const outcome = await this.singleFlight.run(tabId, requestKey, (signal, deadline) => this.fillOnce(input, accountId, tabId, signal, deadline));
+    const outcome = await this.singleFlight.run(String(webContents.id), requestKey, (signal, deadline) =>
+      this.fillOnce(input, accountId, tabId, signal, deadline, webContents));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
     if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed', this.resultFactory.timedOutObservation());
     return outcome.result;
   }
 
   async inspectOutcome(tabId: string): Promise<WebsiteLoginFillObservation> {
-    const webContents = this.tabViewManager.getWebContents(tabId);
-    if (!webContents) return this.resultFactory.unknownObservation({ username: false, password: false });
-    this.tabViewManager.wakeView(tabId);
+    const resolvedTab = await this.tabResolver.resolve(tabId);
+    const webContents = resolvedTab?.webContents;
+    if (!webContents || webContents.isDestroyed?.()) return this.resultFactory.unknownObservation({ username: false, password: false });
+    resolvedTab.wake();
     const contextStore = WebsiteLoginOutcomeContextStore.forWebContents(webContents as any, this.websiteLoginMetadata);
     const context = contextStore.getLoginOutcomeContext();
     if (!context) return this.resultFactory.unknownObservation({ username: false, password: false });
     return this.outcomeObserver.read(webContents as any, contextStore, context);
   }
 
-  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal, deadline: number): Promise<WebsiteLoginAutofillResult> {
+  private async fillOnce(
+    input: WebsiteLoginAutofillInput,
+    accountId: string,
+    tabId: string,
+    signal: AbortSignal,
+    deadline: number,
+    expectedWebContents?: WebContents,
+  ): Promise<WebsiteLoginAutofillResult> {
     const humanLogin = input.humanItem === true;
     const agentId = typeof input.agentId === 'string' && input.agentId.trim()
       ? input.agentId.trim()
@@ -98,8 +116,11 @@ export class WebsiteLoginAutofillHandler {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const webContents = this.tabViewManager.getWebContents(tabId);
-      if (!webContents) return this.finish(accountId, true, false, false, 'tab_unavailable');
+      const resolvedTab = await this.tabResolver.resolve(tabId);
+      const webContents = resolvedTab?.webContents;
+      if (!webContents || webContents.isDestroyed?.() || (expectedWebContents && expectedWebContents !== webContents)) {
+        return this.finish(accountId, true, false, false, 'tab_unavailable');
+      }
       const targetUrl = webContents.getURL();
       const outcomeContext = WebsiteLoginOutcomeContextStore.forWebContents(webContents as any, this.websiteLoginMetadata);
       const fillEpoch = outcomeContext.beginFill();
@@ -140,11 +161,11 @@ export class WebsiteLoginAutofillHandler {
       // for main-process site matching, never serialized as page authority.
       const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(targetOrigin);
       if (!savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
+      resolvedTab.wake();
       // Plain-http pages have no WebCrypto, so the page-key exchange below cannot run there.
       // Those pages are filled from the trusted side instead; https keeps the page-key path.
       if (this.isInsecurePage(targetUrl)) {
-        // Same as the https path (executeJavaScript wakes the view): a slept tab cannot run the fill.
-        this.tabViewManager.wakeView(tabId);
+        // The view was woken above for both transports; plain HTTP uses the trusted side.
         return await this.fillFromTrustedSide(
           webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSite, savedSiteParts, targetOrigin,
           input.displayNameCandidate, signal, deadline, outcomeContext, fillEpoch, agentId || undefined, humanLogin,
