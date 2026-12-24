@@ -37,7 +37,7 @@
       "relayable": true
     },
     "desktopLocal": {
-      "categories": ["applescript", "desktop", "fs", "function", "kubectl", "pg", "redis", "support", "workspace"],
+      "categories": ["applescript", "desktop", "fs", "function", "kubectl", "pg", "redis", "support", "workspace", "workspaces"],
       "placements": ["desktop"],
       "relayable": false
     }
@@ -272,7 +272,9 @@
       "workflow/catch_up_schedules",
       "workflow/import_workflow",
       "workflow/refresh_schedules",
-      "workflow/set_workflow_status"
+      "workflow/set_workflow_status",
+      "workspaces/reset_workspace",
+      "workspaces/run_branch_tests"
     ],
     "irreversible": [
       "bookmarks/bookmarks_remove",
