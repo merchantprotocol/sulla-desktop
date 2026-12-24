@@ -1234,9 +1234,21 @@ export class BackendGraphWebSocketService {
     const graph = GraphRegistry.get(threadId);
     const state = graph?.state as AgentGraphState | undefined;
     if (!state || (!this.hasParentInputRun(channelId, threadId, state) && !allowHeldTurn)) return false;
-    // One input, one delivery: already-delivered or already-queued input is not injected again.
-    if (DeliveredSteerLedger.alreadyDeliveredOrQueued(state as any, kind, metadata, inputIds)) return true;
-    const ids = [...new Set(inputIds.filter(Boolean))];
+    // One input, one delivery, decided per id: ids an earlier prompt already
+    // delivered are acknowledged (so their source stops re-sending them) and
+    // dropped, ids already queued as a pending steer are dropped, and only the
+    // fresh ids go on. A batch that mixes old and new ids still injects the new.
+    const replaySplit = DeliveredSteerLedger.splitParentInput(state as any, kind, metadata, inputIds);
+    const deliveredIds = [...replaySplit.delivered];
+    if (deliveredIds.length && (kind === 'orchestrator' || kind === 'agent_inbox')) {
+      void this.parentInputWaitRecorder.acknowledgeConsumed(deliveredIds, () => (kind === 'orchestrator'
+        ? AgentJobMessagingModel.markMessagesDelivered(deliveredIds, threadId)
+        : this.agentInbox.acknowledgeEntries({ channel: channelId, threadId }, deliveredIds)))
+        .catch(error => console.warn(`[BackendGraphWS] Failed to acknowledge already-delivered ${ kind } input for ${ threadId }:`, error));
+    }
+    if (replaySplit.replay) return true;
+    metadata = replaySplit.metadataWithoutDropped(metadata);
+    const ids = [...new Set(inputIds.filter(Boolean))].filter(id => !replaySplit.dropped.includes(id));
     const existing = ids.filter(id => this.hasParentInput(state, kind, id));
     const newIds = ids.filter(id => !existing.includes(id));
     if (ids.length && !newIds.length) return existing.length > 0;

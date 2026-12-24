@@ -150,8 +150,13 @@ class AgentInboxClaimSession {
     return {
       owner: this.owner,
       target: this.target,
-      entries: [...this.remainingById.values()],
+      entries: AgentInboxClaimSession.withFoldedContext([...this.remainingById.values()]),
     };
+  }
+
+  /** Live entries plus the read-only context rows folded into them; both share one claim outcome. */
+  static withFoldedContext(entries: readonly AgentInboxEntry[]): AgentInboxEntry[] {
+    return entries.flatMap(entry => [entry, ...(entry.readOnlyContext ?? [])]);
   }
 
   get deliveredCount(): number { return this.acceptedCount; }
@@ -171,7 +176,7 @@ class AgentInboxClaimSession {
       const acknowledged = await this.acknowledgeEntries({
         owner: this.owner,
         target: this.target,
-        entries: [claimedEntry],
+        entries: AgentInboxClaimSession.withFoldedContext([claimedEntry]),
       });
       if (outcome === 'accepted') this.acceptedCount++;
       if (!acknowledged) {
@@ -199,7 +204,7 @@ class AgentInboxClaimSession {
     const acknowledged = await this.acknowledgeEntries({
       owner: this.owner,
       target: this.target,
-      entries: unsettled,
+      entries: AgentInboxClaimSession.withFoldedContext(unsettled),
     });
     this.acceptedCount += unsettled.length;
     if (!acknowledged) this.ackFailure = true;
@@ -351,7 +356,7 @@ export class AgentInbox {
         }
         if (!wakeEntries.length || !await this.canWake(target, wakeEntries)) {
           if (wakeEntries.length) {
-            await this.repository.release({ ...claim, entries: wakeEntries });
+            await this.repository.release({ ...claim, entries: AgentInboxClaimSession.withFoldedContext(wakeEntries) });
             if (this.recordBoundaryDeferral(deferredMessageIds, wakeEntries, learnedNewDeferral)) continue;
             return 0;
           }
@@ -390,7 +395,7 @@ export class AgentInbox {
         if (renewalTimer) clearInterval(renewalTimer);
         await renewal.catch(() => undefined);
         if (!handledAfterWake) {
-          const toRelease = session ? session.remainingClaim() : claim;
+          const toRelease = session ? session.remainingClaim() : { ...claim, entries: AgentInboxClaimSession.withFoldedContext(claim.entries) };
           if (toRelease.entries.length) await this.repository.release(toRelease);
         }
         throw error;
@@ -632,8 +637,10 @@ export class AgentInbox {
   /**
    * Hop-limited peer rows never start a turn. When the claim holds only such
    * rows they are released unread (and skipped for the rest of this pass);
-   * otherwise they are acknowledged and rendered as read-only context ahead
-   * of the first real entry, so the receiver still sees them on its next wake.
+   * otherwise they are folded into the first real entry and rendered as
+   * read-only context ahead of it. They are acknowledged together with that
+   * entry after a successful delivery and released with it otherwise, so a
+   * deferred or failed wake never loses them.
    */
   private async foldReadOnlyContext(
     claim: AgentInboxClaim,
@@ -646,11 +653,9 @@ export class AgentInbox {
       await this.repository.release({ ...claim, entries: context });
       return { claim: { ...claim, entries: [] }, learnedNewDeferral: this.recordDeferredEntries(deferredMessageIds, context) };
     }
-    const acknowledged = await this.acknowledgeClaim({ ...claim, entries: context });
-    if (!acknowledged) {
-      this.recordDeferredEntries(deferredMessageIds, context);
-      return { claim: { ...claim, entries: live }, learnedNewDeferral: false };
-    }
+    // The context rows stay claimed alongside the live entry they ride with:
+    // the claim session acknowledges them only when that entry is delivered,
+    // and releases them unread with it when delivery defers or fails.
     const [first, ...rest] = live;
     return {
       claim: { ...claim, entries: [{ ...first, readOnlyContext: [...(first.readOnlyContext ?? []), ...context] }, ...rest] },
