@@ -121,6 +121,28 @@ describe('provider usage ledger', () => {
       turn_key: turnKeys.codex('sess1', 1500, 160)! } as never, { source: 'live' });
     expect(await repo.insert(live)).toBe(false);
   });
+
+  // Story: a Codex session whose retained history starts mid-session does not dump its whole cumulative counter into one day
+  // Asked: 2026-12-24 · Source: Coding Manager brief for token-insights review fixes (backfill first-turn baseline)
+  // Catches: the first retained turn.completed (cumulative 5,000,000) being booked as a single 5M-token turn
+  it('inserts 0 tokens for a first retained turn whose cumulative counter is already 5,000,000', async() => {
+    const repo = await ledger();
+    const { codec, turnKeys, rows } = factory();
+    const events: TranscriptUsageEvent[] = [{
+      id: '1', threadId: 't1', ts: new Date('2026-12-22T10:00:00Z'), provider: 'codex', model: 'gpt-5', eventModel: 'gpt-5', modelUsageKey: null,
+      cliSessionId: 'sess-old', jobId: 'job-1', taskIndex: 0, agentId: 'agent-x', type: 'turn.completed', resultUuid: null,
+      usage: { input_tokens: 5_000_000, cached_input_tokens: 4_000_000, output_tokens: 50_000 },
+    }];
+    const source = {
+      earliestUsageEvent: async() => new Date('2026-12-22T10:00:00Z'), usageThreadIds: async() => ['t1'],
+      usageEvents: async() => events, legacyBlob: async() => null,
+    } as unknown as ProviderUsageBackfillSourceRepository;
+    await new ProviderUsageLedgerBackfill(source, repo, rows, codec, turnKeys, new CodexCumulativeDelta(), [],
+      [{ providerId: 'codex', eventType: 'turn.completed' }], () => NOW).run();
+    const totals = await repo.aggregateByProvider(new Date('2026-12-22T00:00:00Z'), NOW);
+    const sum = totals.reduce((n, t) => n + t.uncachedInputTokens + t.cacheReadTokens + t.outputTokens, 0);
+    expect(sum).toBe(0);
+  });
 });
 
 describe('one meaning per token column', () => {

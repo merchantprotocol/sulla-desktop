@@ -34,7 +34,7 @@ class FakeTurns {
   }
 }
 
-async function harness(options: { now: Date; settings?: Record<string, unknown>; agentThread?: boolean; stopThrows?: boolean; noJob?: boolean } ) {
+async function harness(options: { now: Date; settings?: Record<string, unknown>; agentThread?: boolean; stopThrows?: boolean; noJob?: boolean; decisionPort?: (decisions: any[]) => any } ) {
   const db = new PGlite();
   databases.push(db);
   await db.exec(CreateRunawayAlarmIncidentsMigration.up);
@@ -49,7 +49,7 @@ async function harness(options: { now: Date; settings?: Record<string, unknown>;
   const decisions: any[] = [];
   const presenter = new RunawayAlarmCardPresenter();
   const sender = new RunawayAlarmCardSender(
-    { requestQuestion: async(input: any) => { decisions.push(input); return { record: { id: `decision-${ decisions.length }` } as never } } },
+    options.decisionPort ? options.decisionPort(decisions) : { requestQuestion: async(input: any) => { decisions.push(input); return { record: { id: `decision-${ decisions.length }` } as never } } },
     { resolve: async() => ({ conversationId: 'human-chat', channel: 'sulla-desktop' }) },
     { taskForThread: async() => options.agentThread ? { jobId: 'x' } : undefined },
     presenter,
@@ -223,5 +223,34 @@ describe('the alarm cannot loop', () => {
     expect(found.map(c => c.agentKey).sort()).toEqual(['job:job-a#0', 'job:job-b#0']);
     expect(detector.incidentKey('agent_empty_turns', 'job:job-a#0', new Date('2026-12-23T11:10:00Z')))
       .toBe(detector.incidentKey('agent_empty_turns', 'job:job-a#0', new Date('2026-12-23T11:50:00Z')));
+  });
+});
+
+describe('the alarm card does not touch other open questions', () => {
+  // Story: an open plain question Jonathon has not answered stays pending when a runaway alarm card is raised in the same chat
+  // Asked: 2026-12-24 · Source: Coding Manager brief for token-insights review fixes (alarm card must not retire other questions)
+  // Catches: the alarm reusing/absorbing the open question (reuseOpenQuestion) so the question is lost or the alarm card never appears
+  it('raises its own card and leaves the other open question pending', async() => {
+    const open = { id: 'plain-q', status: 'pending', conversationId: 'human-chat', questions: [{ question: 'Which logo?' }] };
+    const store: any[] = [open];
+    // Models DecisionService.requestQuestion: an existing open question is reused unless reuseOpenQuestion === false;
+    // a saved alarm card never retires a question that is not an alarm card.
+    const port = (decisions: any[]) => ({
+      requestQuestion: async(input: any, _signal?: unknown, opts?: { reuseOpenQuestion?: boolean }) => {
+        decisions.push(input);
+        const existing = opts?.reuseOpenQuestion === false ? undefined : store.find(q => q.status === 'pending' && q.conversationId === input.conversationId);
+        if (existing) return { record: existing };
+        const record = { id: `alarm-${ store.length }`, status: 'pending', conversationId: input.conversationId, payload: input.payload, questions: input.questions };
+        store.push(record);
+        return { record };
+      },
+    });
+    const h = await harness({ now: new Date('2026-12-23T11:00:00Z'), decisionPort: port });
+    emptyBurst(h.turns, '2026-12-23T10:20:00Z', 30);
+    await h.service.tick();
+    const alarmCards = store.filter(q => q.payload?.runawayAlarm);
+    expect(alarmCards).toHaveLength(1);
+    expect(alarmCards[0].id).not.toBe('plain-q');
+    expect(open.status).toBe('pending');
   });
 });
