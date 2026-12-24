@@ -27,6 +27,18 @@ import {
   SettingsAgentThreadTokenUsageRepository,
 } from '../Services/ProviderUsage/AgentThreadTokenUsageService';
 import { postgresClient } from '../../database/PostgresClient';
+import { AgentJobRepository } from '../Repositories/AgentJobRepository';
+import { ConversationTitleRepository } from '../Repositories/ConversationTitleRepository';
+import { TokenInsightsRepository } from '../Repositories/TokenInsightsRepository';
+import { TurnInsightsRepository } from '../Repositories/TurnInsightsRepository';
+import { AgentJobLabelSource } from '../Services/ProviderUsage/AgentJobLabelSource';
+import { LazyRunawayIncidents } from '../Services/ProviderUsage/LazyRunawayIncidents';
+import { QuotaInsightProjector } from '../Services/ProviderUsage/QuotaInsightProjector';
+import { RunawayIncidentMapper } from '../Services/ProviderUsage/RunawayIncidentMapper';
+import { TokenInsightsNarrator } from '../Services/ProviderUsage/TokenInsightsNarrator';
+import { TokenInsightsService } from '../Services/ProviderUsage/TokenInsightsService';
+import type { RunawayIncidentSource } from '../Services/ProviderUsage/TokenInsightsTypes';
+import { ZonedDayWindows } from '../Services/ProviderUsage/ZonedDayWindows';
 
 export const USAGE_PROVIDER_REGISTRY: Readonly<Record<string, UsageProviderDefinition>> = {
   'claude-code': {
@@ -64,7 +76,8 @@ export class ProviderUsageServiceProvider {
   /** The provider usage ledger (`provider_usage_records`) for consumers outside the summary. */
   readonly ledger: ProviderUsageRecordRepository;
   readonly limits: ProviderLimitNormalizerRegistry;
-  constructor() {
+  readonly insights: TokenInsightsService;
+  constructor(incidents: RunawayIncidentSource = new LazyRunawayIncidents(ProviderUsageServiceProvider.loadRunawayAlarms)) {
     const now = () => new Date();
     const codec = new UsageRecordCodec(now);
     const connection = new DesktopPostgresConnection(postgresClient);
@@ -112,6 +125,27 @@ export class ProviderUsageServiceProvider {
       this.queue,
       pricing,
     );
+    this.insights = new TokenInsightsService({
+      ledger,
+      turns: new TurnInsightsRepository(postgresClient),
+      turnTokens: new TokenInsightsRepository(connection),
+      incidents,
+      threadTitles: new ConversationTitleRepository(connection),
+      jobLabels: new AgentJobLabelSource(new AgentJobRepository(connection)),
+      limits: this.usage,
+      providers: USAGE_PROVIDER_REGISTRY,
+      days: new ZonedDayWindows('America/Los_Angeles'),
+      quotas: new QuotaInsightProjector(),
+      incidentMapper: new RunawayIncidentMapper(),
+      narrator: new TokenInsightsNarrator(),
+      now,
+    });
+  }
+
+  /** Story D's alarm service (`runawayAlarmProvider.alarm`), resolved on first use. */
+  private static async loadRunawayAlarms(): Promise<RunawayIncidentSource> {
+    const { runawayAlarmProvider } = await import('./RunawayAlarmServiceProvider');
+    return runawayAlarmProvider.alarm;
   }
 
   dispose(): Promise<void> {

@@ -6,6 +6,7 @@
 import { providerUsageProvider, USAGE_PROVIDER_REGISTRY } from '../app/Providers/ProviderUsageServiceProvider';
 import type { LiveUsageRecord, UsageLimitSnapshot } from '../app/Services/ProviderUsage/ProviderUsageTypes';
 import type { AgentThreadTokenUsageSummary, AgentTokenUsageSample } from '@pkg/shared/agentThreadTokenUsage';
+import type { TokenInsights, TokenInsightsOptions } from '../app/Services/ProviderUsage/TokenInsightsTypes';
 
 export { USAGE_PROVIDER_REGISTRY };
 export { QuotaFreshness } from '../app/Services/ProviderUsage/QuotaFreshness';
@@ -31,6 +32,16 @@ export type {
   UsageSummary,
 } from '../app/Services/ProviderUsage/ProviderUsageTypes';
 export type { AgentThreadTokenUsageSummary, AgentTokenUsageSample } from '@pkg/shared/agentThreadTokenUsage';
+export type {
+  AgentInsight,
+  InsightsPeriod,
+  ProviderPeriodInsight,
+  ProviderQuotaInsight,
+  RunawayIncidentInsight,
+  TokenInsights,
+  TokenInsightsOptions,
+  WakeReasonInsight,
+} from '../app/Services/ProviderUsage/TokenInsightsTypes';
 
 export function recordCliUsage(
   providerId: string,
@@ -58,6 +69,9 @@ export function normalizeCodexLimitSnapshot(event: unknown): UsageLimitSnapshot 
 }
 export function getUsageSummary(hours = 24, profileId = 'default', providerFilter?: string) {
   return providerUsageProvider.usage.summary(hours, profileId, providerFilter);
+}
+export function getTokenInsights(options: TokenInsightsOptions = {}): Promise<TokenInsights> {
+  return providerUsageProvider.insights.build(options);
 }
 export function getAgentThreadTokenUsageSummary(threadId: string): Promise<AgentThreadTokenUsageSummary> {
   return providerUsageProvider.agentThreadUsage.summary(threadId);

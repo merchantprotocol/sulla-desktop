@@ -4,7 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ModelUsageSummary, UsagePricingCoverage, UsageSummary } from '../../app/Services/ProviderUsage/ProviderUsageTypes';
-import { getUsageSummary } from '../../usage/providerUsage';
+import { getTokenInsights, getUsageSummary } from '../../usage/providerUsage';
+import type { TokenInsights } from '../../usage/providerUsage';
 import { BaseTool, ToolResponse } from '../base';
 
 export class ModelsUsageWorker extends BaseTool {
@@ -24,7 +25,10 @@ export class ModelsUsageWorker extends BaseTool {
     const hours = typeof input.hours === 'number' && Number.isFinite(input.hours) && input.hours > 0
       ? input.hours
       : 24;
-    const summary = await getUsageSummary(hours, profileId, provider);
+    const [summary, insights] = await Promise.all([
+      getUsageSummary(hours, profileId, provider),
+      this.insights(hours, profileId),
+    ]);
     const filteredModels = model ? summary.models.filter(row => row.model === model) : summary.models;
     const pricing = summary.pricing
       ? this.pricingForModels(summary, filteredModels, model)
@@ -40,8 +44,19 @@ export class ModelsUsageWorker extends BaseTool {
         ...summary,
         ...(pricing ? { pricing } : {}),
         models: filteredModels,
+        // Append-only: "Where tokens went" (fleet-wide; provider/model filters don't apply).
+        insights,
       }, null, 2),
     };
+  }
+
+  private async insights(hours: number, profileId: string): Promise<TokenInsights | { unavailable: string }> {
+    try {
+      return await getTokenInsights({ windowHours: hours, profileId });
+    } catch (error) {
+      // Insights must never break the existing usage answer.
+      return { unavailable: error instanceof Error ? error.message : 'Token insights could not be computed.' };
+    }
   }
 
   private pricingForModels(
