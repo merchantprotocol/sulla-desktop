@@ -42,6 +42,14 @@ export interface WorkflowPlaybookState {
     nodeId:      string;
     subtype:     WorkflowNodeSubtype;
     prompt:      string;
+    /**
+     * For response nodes: the response text with every {{...}} reference resolved.
+     * Runtimes without a live chat emit this as the node output instead of
+     * starting an Agent.
+     */
+    renderedResponse?: string;
+    /** For response nodes: the author opted into Agent-written responses. */
+    respondWithAgent?: boolean;
     /** For user-input nodes: the human decision whose answer resumes this node. */
     humanDecisionId?: string;
     /** For routers: the available routes */
