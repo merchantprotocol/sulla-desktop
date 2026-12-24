@@ -7,7 +7,11 @@ import { RunActivity, type RunActivityChangeSource } from './RunActivity';
 
 /** What the router tells the guard about one finished model turn. */
 export interface NoToolTurnObservation {
-  /** A Sulla tool batch ran this turn (ToolExecutor's `metadata.hadToolCalls`, read before the router consumes it). */
+  /**
+   * A tool ran this turn: a Sulla tool batch (ToolExecutor's `metadata.hadToolCalls`,
+   * read before the router consumes it) or a provider-managed CLI tool start
+   * (`metadata[NoToolTurnGuard.PROVIDER_TOOL_KEY]`, set by BaseNode).
+   */
   hadToolCalls: boolean;
   /** The router is about to loop back to the agent node; only then can the turn be a runaway. */
   continuing:   boolean;
@@ -121,11 +125,17 @@ class NoToolTurnWindow {
  * guard trips: the router ends the graph, and when the run finishes a
  * delegated task is parked (no timer) and its manager gets ONE blocker.
  * Another blocker is only posted after the task has used a tool again.
- * Interactive chats only get the graph ended.
+ *
+ * Only delegated runs (`metadata.delegatedJobId`) are guarded. An
+ * interactive chat is never ended by this guard: its loops are bounded by
+ * the human, and a Claude Code / Codex CLI chat's tool calls are not always
+ * visible through RunActivity (no activity keys on an interactive thread).
  */
 export class NoToolTurnGuard {
   static readonly BLOCKER_POSTED_KEY = 'noToolTurnBlockerPostedAt';
   static readonly TRIP_KEY = 'noToolTurnGuard';
+  /** Per-turn flag BaseNode sets when a provider-managed (CLI) tool starts; reset with hadToolCalls. */
+  static readonly PROVIDER_TOOL_KEY = 'providerToolCallsThisTurn';
 
   private readonly limit: number;
   private readonly windowMs: number;
@@ -147,7 +157,7 @@ export class NoToolTurnGuard {
 
   /** Opens the run's window. A nested (playbook re-entry) run shares the outer window. */
   beginRun(metadata: any): void {
-    if (!metadata || typeof metadata !== 'object') return;
+    if (!this.guards(metadata)) return;
     const existing = this.windows.get(metadata);
     if (existing && existing.depth > 0) {
       existing.depth += 1;
@@ -163,7 +173,7 @@ export class NoToolTurnGuard {
    * instead of looping back to the agent.
    */
   recordTurn(metadata: any, turn: NoToolTurnObservation): boolean {
-    if (!metadata || typeof metadata !== 'object') return false;
+    if (!this.guards(metadata)) return false;
     let window = this.windows.get(metadata);
     if (!window) {
       // Router driven outside Graph.execute: count, but nothing to settle.
@@ -216,6 +226,12 @@ export class NoToolTurnGuard {
   /** The run failed or aborted: close the window, settle nothing. */
   abandonRun(metadata: any): void {
     this.release(metadata);
+  }
+
+  /** Only delegated runs are guarded; interactive chats are never ended here. */
+  private guards(metadata: any): boolean {
+    return Boolean(metadata) && typeof metadata === 'object'
+      && typeof metadata.delegatedJobId === 'string' && metadata.delegatedJobId.length > 0;
   }
 
   private release(metadata: any): NoToolTurnWindow | undefined {

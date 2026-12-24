@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { NoToolTurnGuard } from '../services/NoToolTurnGuard';
+import { NoToolTurnGuard } from '../services/NoToolTurnGuard';
 
 /**
  * Decides where the AgentGraph goes after the `agent` node: end the turn or
@@ -16,7 +16,8 @@ import type { NoToolTurnGuard } from '../services/NoToolTurnGuard';
  * whole chat turn.
  *
  * Every finished agent turn is reported to the optional NoToolTurnGuard
- * before `hadToolCalls` is consumed. When the guard trips (too many model
+ * before `hadToolCalls` is consumed; a provider-managed tool start on the
+ * turn counts as a tool call. The guard only acts on delegated runs. When the guard trips (too many model
  * turns in a row without a tool call) a loop back to the agent becomes an
  * end, so a runaway CONTINUE loop cannot stay inside one graph.execute.
  */
@@ -25,7 +26,9 @@ export class AgentGraphRouter {
 
   route(state: { metadata: any }): 'end' | 'agent' {
     const metadata = state.metadata;
-    const hadToolCalls = !!metadata?.hadToolCalls;
+    // Claude Code / Codex CLI tools run inside the model turn and never set
+    // hadToolCalls; BaseNode records their starts on the per-turn flag.
+    const hadToolCalls = !!metadata?.hadToolCalls || !!metadata?.[NoToolTurnGuard.PROVIDER_TOOL_KEY];
     const next = this.decide(metadata);
     if (!this.noToolTurns?.recordTurn(metadata, { hadToolCalls, continuing: next === 'agent' })) return next;
 

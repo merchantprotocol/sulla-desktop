@@ -942,8 +942,10 @@ export function createAgentGraph(): Graph<AgentGraphState> {
   graph.addEdge('input_handler', 'agent');
 
   // Agent routing: done/blocked → end, otherwise continue looping. The
-  // no-tool-turn guard ends a run that loops 20 model turns in 10 minutes
-  // without a tool call, then parks a delegated task with one blocker.
+  // no-tool-turn guard ends a DELEGATED run (metadata.delegatedJobId) that
+  // loops 20 model turns in 10 minutes without a Sulla or provider-managed
+  // tool call, then parks the task with one blocker. Interactive chats are
+  // never ended by it.
   const noToolTurns = new NoToolTurnGuard();
   const router = new AgentGraphRouter(noToolTurns);
   graph.addRunGuard(noToolTurns);

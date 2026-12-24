@@ -5,6 +5,8 @@
 
 import { DelegatedSilentTurnPolicy, type SilentTurnTaskFields, type SilentTurnTaskPatch } from './DelegatedSilentTurnPolicy';
 import { DelegatedTurnProgressProbe } from './DelegatedTurnProgressProbe';
+import { NoProgressParkDeadline } from './NoProgressParkDeadline';
+import { LazyStalledWorkBlockerPort, NoProgressParkNotifier } from './NoProgressParkNotifier';
 
 /** Persistence the dormant wake path supplies (BackendGraphWebSocketService.executeReadyTurn). */
 export interface DormantSilentTurnPorts {
@@ -21,6 +23,7 @@ export class DormantSilentTurn {
     private readonly priorTask: SilentTurnTaskFields | undefined,
     private readonly ports: DormantSilentTurnPorts,
     private readonly policy: DelegatedSilentTurnPolicy,
+    private readonly notifier: NoProgressParkNotifier,
   ) {}
 
   /** The turn's reply is only "[SILENT]" and it called no tool. */
@@ -34,7 +37,8 @@ export class DormantSilentTurn {
    * no_progress_park with this wake's ids recorded as consumed, so the same
    * re-delivered input is ignored next time. The live runner already spent
    * the one reminder, so the dormant path records it as sent rather than
-   * dispatching another model call.
+   * dispatching another model call. The first park of the task raises one
+   * blocker so its manager hears about it (deduped by the task's marker).
    */
   async settle(jobId: string, taskIndex: number): Promise<void> {
     const task = await this.ports.getTask(jobId, taskIndex);
@@ -50,6 +54,8 @@ export class DormantSilentTurn {
         ...(freshAfterPark ? { autoParkCount: 0 } : {}),
         ...this.policy.parkPatch(task, [...this.probe.turnInputIds, ...this.wakeInputIds]),
       });
+      const posted = await this.notifier.notifyOnce({ jobId, taskIndex, threadId: task.threadId ?? '' }, task);
+      if (posted) await this.ports.updateJobTask(jobId, taskIndex, posted);
       return;
     }
     const reset = this.probe.toolCallsMade() || freshAfterPark ? this.policy.resetPatch(task) : undefined;
@@ -68,6 +74,7 @@ export class DormantSilentTurnSettler {
     private readonly ports: DormantSilentTurnPorts,
     private readonly policy = new DelegatedSilentTurnPolicy(),
     private readonly probeFactory: (state: any) => DelegatedTurnProgressProbe = state => new DelegatedTurnProgressProbe(state),
+    private readonly notifier = new NoProgressParkNotifier(new LazyStalledWorkBlockerPort(), NoProgressParkDeadline.DEFAULT_MS / 60_000),
   ) {}
 
   /**
@@ -85,6 +92,6 @@ export class DormantSilentTurnSettler {
 
   /** Call before the graph runs; the returned turn settles after it. */
   begin(state: any, metadata: Record<string, any> | undefined, task: SilentTurnTaskFields | undefined): DormantSilentTurn {
-    return new DormantSilentTurn(this.probeFactory(state), this.policy.wakeInputIds(metadata), task, this.ports, this.policy);
+    return new DormantSilentTurn(this.probeFactory(state), this.policy.wakeInputIds(metadata), task, this.ports, this.policy, this.notifier);
   }
 }
