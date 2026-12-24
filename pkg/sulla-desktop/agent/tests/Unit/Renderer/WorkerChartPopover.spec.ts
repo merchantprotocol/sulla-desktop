@@ -76,8 +76,9 @@ describe('WorkerChartPopover', () => {
     // On-accent text now follows the active theme token instead of a hard-coded light/dark pair.
     expect(getComputedStyle(popover!).getPropertyValue('--mk-on-ac')).toBe('var(--text-on-accent)');
     expect(openButton).not.toBeNull();
-    expect(getComputedStyle(openButton!).height).toBe('32px');
-    expect(Number.parseFloat(getComputedStyle(openButton!).minHeight)).toBe(0);
+    // Open is at least 32px tall and grows to wrap a long label (#3076) instead of clipping it.
+    expect(getComputedStyle(openButton!).height).toBe('auto');
+    expect(getComputedStyle(openButton!).minHeight).toBe('32px');
     expect(Number.parseFloat(getComputedStyle(openButton!).margin)).toBe(0);
 
   });

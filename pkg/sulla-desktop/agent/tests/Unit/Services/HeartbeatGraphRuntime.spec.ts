@@ -107,6 +107,15 @@ vi.mock('../../../languagemodels/modelRouter', () => ({ modelRouter: {
   }]),
   workerLaunchCandidates: vi.fn(async(candidates: any[]) => candidates),
 } }));
+// Worker routes only run on subscription providers; let the synthetic fixture providers stand in for them.
+vi.mock('@pkg/shared/providerAccess', async(importOriginal) => {
+  const actual = await importOriginal<typeof import('@pkg/shared/providerAccess')>();
+  return {
+    ...actual,
+    supportsWorkerSubscription: (provider: string, method?: Parameters<typeof actual.supportsWorkerSubscription>[1]) =>
+      ['provider-alpha', 'provider-beta'].includes(provider) || actual.supportsWorkerSubscription(provider, method),
+  };
+});
 vi.mock('../../../tools/models/shared', () => ({
   getCliStatus: vi.fn(async() => fixture.providerAvailable
     ? { installed: true, authenticated: true, unavailable: false }
