@@ -112,7 +112,7 @@ describe('provider usage ledger', () => {
       usageEvents: async() => events, legacyBlob: async() => null,
     } as unknown as ProviderUsageBackfillSourceRepository;
     const backfill = new ProviderUsageLedgerBackfill(source, repo, rows, codec, turnKeys, new CodexCumulativeDelta(), [],
-      [{ providerId: 'codex', eventType: 'turn.completed' }], () => NOW);
+      [{ providerId: 'codex', eventType: 'turn.completed' }]);
     await backfill.importThreadBatch(['t1'], new Date('2026-12-01T00:00:00Z'));
     const [total] = await repo.aggregateByProvider(new Date('2026-12-22T00:00:00Z'), NOW);
     // First retained sample only seeds the baseline. delta 2: in 500 (cached 400), out 60; replay: 0; reset: in 300 (cached 100), out 40
@@ -139,7 +139,7 @@ describe('provider usage ledger', () => {
       usageEvents: async() => events, legacyBlob: async() => null,
     } as unknown as ProviderUsageBackfillSourceRepository;
     await new ProviderUsageLedgerBackfill(source, repo, rows, codec, turnKeys, new CodexCumulativeDelta(), [],
-      [{ providerId: 'codex', eventType: 'turn.completed' }], () => NOW).importThreadBatch(['t1'], new Date('2026-12-01T00:00:00Z'));
+      [{ providerId: 'codex', eventType: 'turn.completed' }]).importThreadBatch(['t1'], new Date('2026-12-01T00:00:00Z'));
     const totals = await repo.aggregateByProvider(new Date('2026-12-22T00:00:00Z'), NOW);
     const sum = totals.reduce((n, t) => n + t.uncachedInputTokens + t.cacheReadTokens + t.outputTokens, 0);
     expect(sum).toBe(0);
