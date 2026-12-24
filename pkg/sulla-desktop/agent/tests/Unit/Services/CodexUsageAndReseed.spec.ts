@@ -73,6 +73,40 @@ const context = {
 
 const usageCheckpoints = new Map<string, string>();
 
+/**
+ * Routes transport launches: the Codex CLI gets the scripted processes in order, while the
+ * best-effort rollout quota reader (a `/bin/sh` helper launched after turn.completed) gets a
+ * process that starts and closes empty, so it never consumes a scripted Codex process.
+ */
+class CodexLaunchRouter {
+  readonly codexLaunches: unknown[] = [];
+  readonly rolloutLaunches: unknown[] = [];
+
+  constructor(private readonly codexProcesses: EventEmitter[]) {}
+
+  readonly spawn = vi.fn((launch: { providerCommand?: { executable?: string } }) => {
+    if (launch?.providerCommand?.executable === '/bin/sh') {
+      this.rolloutLaunches.push(launch);
+      return this.rolloutReader();
+    }
+    this.codexLaunches.push(launch);
+    return this.codexProcesses.shift();
+  });
+
+  private rolloutReader(): EventEmitter {
+    const reader = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      exitCode: null as number | null, kill: vi.fn(() => true),
+    });
+    // Start, then close once the reader has attached its output listeners.
+    setImmediate(() => {
+      reader.emit('spawn');
+      setImmediate(() => { reader.exitCode = 0; reader.emit('close', 0, null) });
+    });
+    return reader;
+  }
+}
+
 class SyntheticCodexRunHarness {
   private nextProcess = 0;
   readonly processes = Array.from({ length: 8 }, () => Object.assign(new EventEmitter(), {
@@ -150,6 +184,9 @@ it('records no snapshot and one quiet info line when the rollout helper reports 
 
   const capture = service.captureRolloutLimitSnapshot(transport, { runtime: 'container' }, '/fixture/runtime', 'thread-fixture');
   await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledOnce());
+  // The reader goes through model-CLI start admission, which waits for the child's spawn event.
+  proc.emit('spawn');
+  await new Promise<void>(resolve => setImmediate(resolve));
   proc.stdout.write('__SULLA_CODEX_ROLLOUT_NOT_FOUND__\n');
   proc.exitCode = 0;
   proc.emit('close', 0, null);
@@ -457,11 +494,13 @@ describe('Codex usage and transcript reseeding', () => {
     });
     const first = makeProcess();
     const resumed = makeProcess();
+    // turn.completed also starts the rollout quota reader; it must not take the resumed Codex process.
+    const launches = new CodexLaunchRouter([first, resumed]);
     const transport = {
       runtime: 'container',
       context: vi.fn(() => Promise.resolve({ runtime: 'container' })),
       files: { write: vi.fn(() => Promise.resolve({ path: '/tmp/test-instructions.md', dispose: vi.fn() })) },
-      spawn: vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(resumed),
+      spawn: launches.spawn,
       terminate: vi.fn(() => Promise.resolve()),
     };
     vi.mocked(getProviderExecutionTransport).mockReturnValue(transport as any);
@@ -473,7 +512,7 @@ describe('Codex usage and transcript reseeding', () => {
       { role: 'system', content: 'Synthetic run instructions.' },
       { role: 'user', content: 'Start working.' },
     ], {}, { conversationId: 'conv-steer-usage', state });
-    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(launches.codexLaunches).toHaveLength(1));
     first.emit('spawn');
     await vi.waitFor(() => expect(steerHarness.listeners).toHaveLength(1));
     first.stderr.write('SULLA_CODEX_PID=201\n');
@@ -498,7 +537,7 @@ describe('Codex usage and transcript reseeding', () => {
     expect(steerHarness.listeners.at(-1)?.(steer)).toBe(true);
     first.emit('exit', 130, 'SIGINT');
     first.emit('close', 130, 'SIGINT');
-    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(launches.codexLaunches).toHaveLength(2));
 
     resumed.emit('spawn');
     resumed.stderr.write('SULLA_CODEX_PID=202\n');

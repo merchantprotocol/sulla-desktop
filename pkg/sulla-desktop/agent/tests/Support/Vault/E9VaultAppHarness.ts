@@ -53,6 +53,8 @@ export class AuthorityDouble {
       get: (_target, property) => {
         if (typeof property !== 'string' || property === 'then') return undefined;
         if (property === 'outboundAuditSink') return outboundAuditSink;
+        // A real getter, not a method: absent here so the app composes its repositories from the test database.
+        if (property === 'vaultRepositories') return undefined;
         return (...args: unknown[]) => {
           this.calls.push({ method: property, args: this.normaliser.normalise(args) as unknown[] });
           const override = this.overrides.get(property);
