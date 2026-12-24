@@ -70,6 +70,7 @@ export class LocalWorkspaceHarness {
     const registry: any = {
       describe: () => this.workspace,
       invalidate: () => undefined,
+      resolveImage: async() => 'sulla-agent:test',
       ensureDuringReset: async() => { await this.cloneMain(); return this.workspace },
     };
     this.store = new SharedPackageStore(guest, this.shell, locks, { minFreeBytes: 0, gate: this.gate, runWaitSeconds: storeOptions.runWaitSeconds ?? 1 });
