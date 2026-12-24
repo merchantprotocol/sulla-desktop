@@ -8,9 +8,9 @@ export type WorkspaceIsolationMode = 'shared' | 'sandboxed';
 
 export interface WorkspaceIsolationInputs {
   /** Per-launch override on a spawn_agent task (`sandboxed`), next to `runLocation`. */
-  launchSandboxed?:     boolean | null;
+  launchOverride?:         boolean | null;
   /** The agent definition's permanent `runSandboxed` flag. */
-  definitionSandboxed?: boolean | null;
+  definitionRunSandboxed?: boolean | null;
 }
 
 /**
@@ -22,7 +22,7 @@ export class WorkspaceIsolationPolicy {
   constructor(private readonly defaultMode: WorkspaceIsolationMode = 'shared') {}
 
   resolve(inputs: WorkspaceIsolationInputs = {}): WorkspaceIsolationMode {
-    const sandboxed = this.flag(inputs.launchSandboxed) ?? this.flag(inputs.definitionSandboxed);
+    const sandboxed = this.flag(inputs.launchOverride) ?? this.flag(inputs.definitionRunSandboxed);
     if (sandboxed === undefined) return this.defaultMode;
     return sandboxed ? 'sandboxed' : 'shared';
   }
