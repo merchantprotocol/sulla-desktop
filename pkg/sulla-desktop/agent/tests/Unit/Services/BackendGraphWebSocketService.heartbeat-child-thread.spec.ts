@@ -17,7 +17,7 @@ async function harness() {
   vi.spyOn(agentCompletionProvider.heartbeatInbox, 'enqueueChannelMessage').mockImplementation(async entry => { stored.push(entry); return true; });
   const requestWake = vi.fn();
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
-  service.heartbeatThreadIdentity = new HeartbeatThreadIdentity();
+  service.heartbeatThreadIdentityInstance = new HeartbeatThreadIdentity();
   service.heartbeatWakeRequester = { requestWake };
   service.emitMessage = vi.fn();
   return { service, stored, requestWake };
