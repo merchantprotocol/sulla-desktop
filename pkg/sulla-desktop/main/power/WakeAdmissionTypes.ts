@@ -11,6 +11,11 @@ export interface WakeAdmissionTimers {
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
 }
 
+/**
+ * Background pacing knobs. Each pacing limit (maxPhysicalLaunches,
+ * maxAutomaticContainerStartsPerWindow, automaticContainerWindowMs,
+ * startupProtectionMs, wakeProtectionMs) is disabled by 0 or Infinity.
+ */
 export interface WakeAdmissionConfiguration {
   maxPhysicalLaunches?: number;
   maxAutomaticContainerStartsPerWindow?: number;
@@ -44,6 +49,12 @@ export interface WakeAdmissionRequest {
   kind: WakeAdmissionLaunchKind;
   priority?: WakeAdmissionPriority;
   signal?: AbortSignal;
+  /**
+   * Job or thread identity. An automatic start whose key is already queued joins that
+   * entry instead of adding a second one; each joined caller still runs its own start
+   * inside the entry's one slot.
+   */
+  key?: string;
   onMemoryWait?: (waiting: boolean, reason?: WakeAdmissionMemoryWaitReason) => void;
 }
 
@@ -68,24 +79,6 @@ export interface WakeAdmissionStatus extends WakeAdmissionReadiness {
     defer: boolean;
     reasons: Array<'power' | 'wake-protection' | 'backlog' | 'launch-active' | 'memory'>;
   };
-}
-
-/** @internal Queued callback owns one slot from invocation through settlement. */
-export interface WakeAdmissionQueuedLaunch {
-  sequence: number;
-  kind: WakeAdmissionLaunchKind;
-  priority: WakeAdmissionPriority;
-  signal: AbortSignal;
-  onMemoryWait?: (waiting: boolean, reason?: WakeAdmissionMemoryWaitReason) => void;
-  memoryWaitNotified: boolean;
-  memoryWaitReason?: WakeAdmissionMemoryWaitReason;
-  abortListener?: () => void;
-  start(signal: AbortSignal): unknown;
-  resolve(value: unknown): void;
-  reject(error: unknown): void;
-  state: 'queued' | 'starting' | 'complete' | 'cancelled';
-  slotHeld: boolean;
-  holdTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** @internal Immutable defaults keep startup and wake throttling conservative. */
