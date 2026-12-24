@@ -1,0 +1,36 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+/** Another live agent job already holds the writer lease on this branch. */
+export class BranchWriterBusyError extends Error {
+  constructor(readonly repo: string, readonly branch: string, readonly holderJobId: string) {
+    super(`Branch ${ branch } of ${ repo } already has a writer (job ${ holderJobId }). Attach read-only, or pick another branch.`);
+    this.name = 'BranchWriterBusyError';
+  }
+}
+
+/** Package installs are paused because the guest disk is nearly full. */
+export class WorkspaceInstallPausedError extends Error {
+  constructor(readonly freeBytes: number, readonly requiredBytes: number) {
+    super(`Package installs are paused: the Sulla VM has ${ Math.floor(freeBytes / 1024 / 1024) } MB free and installs need at least ${ Math.floor(requiredBytes / 1024 / 1024) } MB. Free up space in the Sulla VM (old agent workspaces, Docker images) and try again.`);
+    this.name = 'WorkspaceInstallPausedError';
+  }
+}
+
+/** A guest lock could not be taken within its wait bound. */
+export class WorkspaceLockTimeoutError extends Error {
+  constructor(readonly lockPath: string, readonly waitSeconds: number) {
+    super(`Timed out after ${ waitSeconds }s waiting for workspace lock ${ lockPath }`);
+    this.name = 'WorkspaceLockTimeoutError';
+  }
+}
+
+/** A workspace command ran past its in-container deadline and was killed (with its whole process group). */
+export class WorkspaceCommandTimeoutError extends Error {
+  constructor(readonly label: string, readonly seconds: number) {
+    super(`Workspace command ${ label } ran longer than ${ seconds }s and was stopped inside the container`);
+    this.name = 'WorkspaceCommandTimeoutError';
+  }
+}
