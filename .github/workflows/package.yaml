@@ -8,17 +8,25 @@ on:
   push:
     tags:
     - 'v*'
-  # Manual dispatch can build artifacts only, stage a signed nightly, or
-  # publish a signed nightly directly to its public channel.
+  # Nightly: build the tip of main every night, sign it and stage it as
+  # v<next-patch>-nightly.<YYYYMMDD>.<run number>. When the whole run
+  # succeeds, update-feed.yaml promotes it to channels/nightly/ on its own.
+  schedule:
+  - cron: '17 10 * * *'
+  # One-time first run so the nightly path is proven the day it lands.
+  # Remove after 2026-12-24 (it would otherwise fire again next Dec 24).
+  - cron: '0 16 24 12 *'
+  # Manual dispatch can build artifacts only or stage a signed nightly. The
+  # public nightly channel is written only by update-feed.yaml.
   workflow_dispatch:
     inputs:
       publish_channel:
         description: 'Where to publish this build'
         type: choice
-        options: [artifacts-only, nightly-staged, nightly]
+        options: [artifacts-only, nightly-staged]
         default: artifacts-only
       nightly_version:
-        description: 'Exact nightly semver, e.g. 1.7.6-nightly.20261102.1 (required for nightly and nightly-staged)'
+        description: 'Exact nightly semver, e.g. 1.7.6-nightly.20261102.1 (required for nightly-staged)'
         type: string
         required: false
       arch:
@@ -53,7 +61,18 @@ jobs:
       contents: read
     outputs:
       matrix: ${{ steps.guard.outputs.matrix }}
+      # Effective channel and nightly version for every later job. Scheduled
+      # runs have no inputs, so they are derived here; dispatches pass theirs.
+      publish_channel: ${{ steps.guard.outputs.publish_channel }}
+      nightly_version: ${{ steps.guard.outputs.nightly_version }}
     steps:
+    - name: Read the base version from main
+      if: ${{ github.event_name == 'schedule' }}
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        persist-credentials: false
+        sparse-checkout: package.json
+        sparse-checkout-cone-mode: false
     - id: guard
       name: Reject non-release refs before packaging
       env:
@@ -74,6 +93,36 @@ jobs:
         else
           echo "::error::Package may run only from main or a versioned release tag (vX.Y.Z)."
           exit 1
+        fi
+
+        if [[ "$EVENT_NAME" == "schedule" ]]; then
+          # Nightly = next patch after the version on main, so it sorts above
+          # the current release and below the next one. Run number keeps two
+          # builds on the same day distinct and increasing.
+          BASE=$(node -p "require('./package.json').version")
+          if [[ ! "$BASE" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::package.json version '$BASE' is not a clean X.Y.Z; cannot derive a nightly version."
+            exit 1
+          fi
+          PUBLISH_CHANNEL="nightly-staged"
+          NIGHTLY_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))-nightly.$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
+          echo "Scheduled nightly: ${NIGHTLY_VERSION} (staged; update-feed promotes it after this run succeeds)"
+        fi
+        for value in "$PUBLISH_CHANNEL" "$NIGHTLY_VERSION" "$ARCH_INPUT" "$VERSION_OVERRIDE" "$MANUAL_UPLOAD_KEY"; do
+          if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+            echo "::error::Workflow inputs must not contain line breaks."
+            exit 1
+          fi
+        done
+        if [[ "$PUBLISH_CHANNEL" == "nightly" ]]; then
+          # The public nightly channel has one writer: update-feed.yaml, which
+          # holds the update-feed lock, refuses older versions and rolls the
+          # pair back on failure. Stage here, then promote there.
+          echo "::error::publish_channel=nightly is retired. Use nightly-staged, then promote with the Update feed workflow (channel=nightly). Scheduled nightlies are promoted automatically."
+          exit 1
+        fi
+        if [[ ! "$PUBLISH_CHANNEL" =~ ^nightly(-staged)?$ ]]; then
+          NIGHTLY_VERSION=""
         fi
 
         if [[ "$EVENT_NAME" != "workflow_dispatch" || -z "$ARCH_INPUT" ]]; then
@@ -98,7 +147,7 @@ jobs:
             ;;
         esac
 
-        if [[ "$EVENT_NAME" == "workflow_dispatch" && "$PUBLISH_CHANNEL" =~ ^nightly(-staged)?$ ]]; then
+        if [[ "$EVENT_NAME" =~ ^(workflow_dispatch|schedule)$ && "$PUBLISH_CHANNEL" =~ ^nightly(-staged)?$ ]]; then
           if [[ "$ARCH" != "all" ]]; then
             echo "::error::nightly builds require arch=all"
             exit 1
@@ -148,6 +197,9 @@ jobs:
         fi
 
         echo "Resolved build matrix for arch=${ARCH}"
+        # Outputs are written only after every check above has passed.
+        echo "publish_channel=${PUBLISH_CHANNEL}" >> "$GITHUB_OUTPUT"
+        echo "nightly_version=${NIGHTLY_VERSION}" >> "$GITHUB_OUTPUT"
         echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
 
   # Release freeze. While `.release-freeze` exists on main, no tag build and no
@@ -167,7 +219,7 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
-        IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') || inputs.publish_channel == 'nightly' || inputs.publish_channel == 'nightly-staged' }}
+        IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') || needs.ref-guard.outputs.publish_channel == 'nightly' || needs.ref-guard.outputs.publish_channel == 'nightly-staged' }}
       run: |
         set -uo pipefail
         if [[ "$IS_RELEASE" != "true" ]]; then echo "Not a release build; freeze does not apply."; exit 0; fi
@@ -209,8 +261,8 @@ jobs:
       name: Stamp version
       env:
         EVENT_NAME: ${{ github.event_name }}
-        PUBLISH_CHANNEL: ${{ inputs.publish_channel }}
-        NIGHTLY_VERSION: ${{ inputs.nightly_version }}
+        PUBLISH_CHANNEL: ${{ needs.ref-guard.outputs.publish_channel }}
+        NIGHTLY_VERSION: ${{ needs.ref-guard.outputs.nightly_version }}
         VERSION_OVERRIDE: ${{ inputs.version_override }}
       run: |
         set -euo pipefail
@@ -366,7 +418,7 @@ jobs:
   release:
     name: Publish release files
     needs: [ref-guard, package]
-    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_channel == 'nightly' || inputs.publish_channel == 'nightly-staged'
+    if: startsWith(github.ref, 'refs/tags/') || needs.ref-guard.outputs.publish_channel == 'nightly' || needs.ref-guard.outputs.publish_channel == 'nightly-staged'
     runs-on: ubuntu-latest
     # Two ~2.9 GB zips: artifact download, upload in 64 MiB parts and a
     # public HEAD check. Generous, but bounded well under the 6 h job limit.
@@ -406,7 +458,7 @@ jobs:
         RELEASES_UPLOAD_TOKEN: ${{ secrets.RELEASES_UPLOAD_TOKEN }}
       run: |
         set -euo pipefail
-        if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then version="${GITHUB_REF_NAME#v}"; else version="${{ inputs.nightly_version }}"; fi
+        if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then version="${GITHUB_REF_NAME#v}"; else version="${{ needs.ref-guard.outputs.nightly_version }}"; fi
         shopt -s nullglob globstar
         files=( artifacts/**/Sulla-Desktop-*-mac.zip artifacts/**/Sulla-Desktop-*-mac.zip.blockmap )
         if (( ${#files[@]} == 0 )); then
@@ -426,7 +478,7 @@ jobs:
         RELEASES_UPLOAD_TOKEN: ${{ secrets.RELEASES_UPLOAD_TOKEN }}
       run: |
         set -euo pipefail
-        if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then version="${GITHUB_REF_NAME#v}"; else version="${{ inputs.nightly_version }}"; fi
+        if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then version="${GITHUB_REF_NAME#v}"; else version="${{ needs.ref-guard.outputs.nightly_version }}"; fi
         shopt -s nullglob globstar
         zips=( artifacts/**/Sulla-Desktop-*-mac.zip )
         mkdir -p feed
@@ -443,25 +495,31 @@ jobs:
           node scripts/release/publish-to-releases.mjs "feed/$name" "releases/v${version}/$name" \
             --cache-control 'public, max-age=300'
         done
-        if [[ "${{ inputs.publish_channel }}" == "nightly" || "${{ inputs.publish_channel }}" == "nightly-staged" ]]; then
+        if [[ "${{ needs.ref-guard.outputs.publish_channel }}" == "nightly" || "${{ needs.ref-guard.outputs.publish_channel }}" == "nightly-staged" ]]; then
           # A pinned prerelease may be running a different channel (for
           # example, the test Mac is on -dev). Keep a nightly-named copy in the
           # version folder so both the explicit nightly channel and the pinned
           # feed can resolve the same verified artifacts.
           node scripts/release/publish-to-releases.mjs feed/latest-mac.yml "releases/v${version}/nightly-mac.yml" --cache-control 'public, max-age=300'
         fi
-        if [[ "${{ inputs.publish_channel }}" == "nightly" ]]; then
-          # Publish the manifest first and electron-updater feed last, so clients
-          # never see a feed whose immutable release files are incomplete.
-          node scripts/release/publish-to-releases.mjs feed/latest.json channels/nightly/latest.json --cache-control no-cache
-          node scripts/release/publish-to-releases.mjs feed/latest-mac.yml channels/nightly/latest-mac.yml --cache-control no-cache
-          # electron-updater on a -nightly build derives its channel from the version and
-          # requests nightly-mac.yml, so publish that public feed too.
-          node scripts/release/publish-to-releases.mjs feed/latest-mac.yml channels/nightly/nightly-mac.yml --cache-control no-cache
-          echo "Published nightly ${version}: ${RELEASES_BASE_URL%/}/channels/nightly/latest-mac.yml"
-        elif [[ "${{ inputs.publish_channel }}" == "nightly-staged" ]]; then
+        if [[ "${{ needs.ref-guard.outputs.publish_channel }}" == "nightly-staged" ]]; then
           echo "Staged nightly ${version}: ${RELEASES_BASE_URL%/}/releases/v${version}/latest-mac.yml"
         fi
+        if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+          # Handoff for update-feed.yaml (workflow_run): only scheduled
+          # nightlies carry it, so only they are promoted automatically.
+          # Manual nightly-staged dispatches stay staged until promoted by hand.
+          V="$version" node -e "require('fs').writeFileSync('nightly-promotion.json', JSON.stringify({version: process.env.V, tag: 'v' + process.env.V, sha: process.env.GITHUB_SHA}) + '\n')"
+          cat nightly-promotion.json
+        fi
+    - name: Hand the staged nightly to the Update feed workflow
+      if: ${{ github.event_name == 'schedule' }}
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+      with:
+        name: nightly-promotion
+        path: nightly-promotion.json
+        if-no-files-found: error
+        retention-days: 14
     - name: Write release notes header
       if: startsWith(github.ref, 'refs/tags/')
       run: |
