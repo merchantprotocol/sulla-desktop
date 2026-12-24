@@ -52,7 +52,6 @@ export interface AgentContainerRuntimeBinding {
 }
 export interface AgentContainerRuntimeSupervisor {
   liveBindings(): Promise<AgentContainerRuntimeBinding[]>;
-  recoveredLeases?(binding: AgentContainerRuntimeBinding, caller?: ToolExecutionContext): ContainerSessionLeases | undefined;
 }
 
 /** Injectible owner of container bindings and fail-closed boot rehydration. */
@@ -62,16 +61,12 @@ export class AgentContainerRuntimeRegistry {
   private readonly invalidationListeners = new WeakMap<AgentContainerRuntimeBinding, Set<() => void>>();
   // Keep signing authority out of serializable runtime bindings and snapshots.
   private readonly leases = new WeakMap<AgentContainerRuntimeBinding, ContainerSessionLeases>();
-  // Only recovered dispatches need a caller-bounded issuer. Ordinary workers never request it.
+  // Bindings rebuilt from Docker inventory after a restart. They never get a
+  // signing issuer: the capability live set starts empty, so any token signed
+  // for them could never verify. Their calls only pass the caller-expiry check.
   private readonly recovered = new WeakSet<AgentContainerRuntimeBinding>();
-  private readonly dispatches = new WeakMap<AgentContainerRuntimeBinding, { binding: AgentContainerRuntimeBinding; caller: ToolExecutionContext }>();
   sessionLeases(binding: AgentContainerRuntimeBinding) {
-    const dispatch = this.dispatches.get(binding);
-    if (dispatch) {
-      if (this.bindings.get(dispatch.binding.podId) !== dispatch.binding) throw new Error('Recovered container binding changed');
-      return this.supervisor?.recoveredLeases?.(dispatch.binding, dispatch.caller);
-    }
-    return this.leases.get(binding) ?? this.supervisor?.recoveredLeases?.(binding);
+    return this.leases.get(binding);
   }
 
   /** A displaced binding can still have an issuer until its cleanup runs. It no longer owns this pod. */
@@ -196,18 +191,12 @@ export class AgentContainerRuntimeRegistry {
     if (ctx.task_index !== binding.taskIndex || !Number.isFinite(ctx.exp) || ctx.exp <= Math.floor(Date.now() / 1000)) {
       throw new Error('Invalid identity or expiry for recovered container');
     }
-    // Never share a caller-bounded authority with a different concurrent dispatch.
-    const dispatch = { ...binding };
-    this.dispatches.set(dispatch, { binding, caller: structuredClone(ctx) });
-    return dispatch;
+    return binding;
   }
 }
 
 class DeferredAgentContainerRuntimeSupervisor implements AgentContainerRuntimeSupervisor {
   private source?: AgentContainerRuntimeSupervisor;
-  recoveredLeases(binding: AgentContainerRuntimeBinding, caller?: ToolExecutionContext) {
-    return this.source?.recoveredLeases?.(binding, caller);
-  }
   configure(source: AgentContainerRuntimeSupervisor): void { this.source = source }
   liveBindings(): Promise<AgentContainerRuntimeBinding[]> {
     if (!this.source) throw new Error('Agent container runtime supervisor is not configured');

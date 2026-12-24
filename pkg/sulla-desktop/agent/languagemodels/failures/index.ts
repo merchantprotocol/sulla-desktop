@@ -243,6 +243,36 @@ export class Unknown extends ProviderFailure {
   }
 }
 
+export type CandidateIncompatibleReason = 'input_limit' | 'runtime_unavailable';
+
+/**
+ * The selected candidate cannot accept this specific turn (for example, its
+ * encoded prompt exceeds the candidate's input limit or the candidate requires
+ * a container runtime this turn does not have). Unlike an InfrastructureFailure,
+ * advancing to another configured candidate is side-effect safe and does not
+ * mean this provider is unhealthy.
+ */
+export class CandidateIncompatible extends ProviderFailure {
+  readonly retryable = false;
+  readonly code = 'candidate_incompatible';
+
+  constructor(
+    providerId: string,
+    readonly reason: CandidateIncompatibleReason,
+    userMessage: string,
+    options?: ProviderFailureOptions,
+  ) {
+    super(providerId, userMessage, ...values(options));
+  }
+}
+
+function extractLeadingHttpStatus(message: string): number | undefined {
+  const match = /^\s*http\s+(\d{3})\b/i.exec(message);
+  if (!match) return undefined;
+  const parsed = Number(match[1]);
+  return Number.isInteger(parsed) && parsed >= 100 && parsed <= 599 ? parsed : undefined;
+}
+
 export function providerFailureFromHttp(providerId: string, status: number, cause?: unknown): ProviderFailure {
   const options = { status, cause };
   if (status === 401) return new AuthExpired(providerId, options);
@@ -256,15 +286,25 @@ export function providerFailureFromHttp(providerId: string, status: number, caus
 
 /** The sole compatibility classifier for boundaries that cannot expose structured status yet. */
 export function legacyProviderFailure(providerId: string, value: unknown, options?: ProviderFailureOptions): ProviderFailure {
-  const message = (value instanceof Error ? value.message : String(value ?? '')).toLowerCase();
-  const make = (Failure: FailureConstructor) => new Failure(providerId, { ...options, cause: options?.cause ?? value });
+  const rawMessage = value instanceof Error ? value.message : String(value ?? '');
+  const message = rawMessage.toLowerCase();
   const coded = value as { code?: unknown; status?: unknown } | null;
+  const codedStatus = typeof coded?.status === 'number' && Number.isInteger(coded.status) && coded.status >= 100 && coded.status <= 599
+    ? coded.status
+    : undefined;
+  const httpStatus = options?.status ?? codedStatus ?? extractLeadingHttpStatus(rawMessage);
+  const resolvedOptions: ProviderFailureOptions = {
+    ...options,
+    ...(httpStatus !== undefined ? { status: httpStatus } : {}),
+    cause: options?.cause ?? value,
+  };
+  const make = (Failure: FailureConstructor) => new Failure(providerId, resolvedOptions);
   if (coded && typeof coded === 'object' && (coded.code === 'vault_locked' || coded.status === 423)) return new VaultLocked('vault', { status: 423, cause: value });
   // Before the generic paths: this text can also carry a 4xx/5xx status or a bridge denial wrapper.
   const unavailable = ProviderModelAvailability.fromError(value);
-  if (unavailable) return new ModelUnavailable(providerId, unavailable.model, { ...options, cause: options?.cause ?? value });
+  if (unavailable) return new ModelUnavailable(providerId, unavailable.model, resolvedOptions);
   // A plan cap reads like a rate limit (HTTP 429) but never clears on a quick retry.
-  const usageLimit = UsageLimitReached.from(providerId, value, options);
+  const usageLimit = UsageLimitReached.from(providerId, value, resolvedOptions);
   if (usageLimit) return usageLimit;
   if (/timeout|timed out|etimedout|stalled/.test(message)) return make(TimedOut);
   if (/no response|empty response|returned empty|no extractable prompt/.test(message)) return make(EmptyResponse);
@@ -274,13 +314,35 @@ export function legacyProviderFailure(providerId: string, value: unknown, option
   if (message.includes('provider bridge request denied')) return make(Unknown);
   // Generic forbidden/access-denied transport text is not proof that credentials were revoked.
   if (/(?:oauth|credential|token|access) (?:was |has been )?revoked|revoked (?:oauth|credential|token|access)/.test(message)) return make(AuthRevoked);
-  if (/unauthorized|invalid api key|expired token|not logged in|sign.?in required|\b401\b/.test(message)) return make(AuthExpired);
-  if (/quota|usage balance|weekly limit|session limit|balance exhausted/.test(message)) return make(QuotaExceeded);
-  if (/rate limit|too many requests/.test(message)) {
-    const retryAfterSeconds = options?.retryAfterSeconds ?? ProviderLimitSignal.retryAfterFromText(message);
-    return new RateLimited(providerId, { ...options, cause: options?.cause ?? value, ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
+  // Explicit HTTP 401 is always an auth failure and must never leak into
+  // failover-eligible quota classification if the body mentions quota/limit text.
+  if (httpStatus === 401) return make(AuthExpired);
+  // Check quota exhaustion before rate limits: providers such as Grok report
+  // free/plan usage exhaustion on HTTP 429 (`subscription:free-usage-exhausted`),
+  // while short-window RPM caps return HTTP 429 (`resource-exhausted`).
+  if (
+    httpStatus === 402
+    || /quota|usage balance|weekly limit|session limit|balance exhausted|free-usage-exhausted|included free usage|free usage[^\n]{0,60}(?:exhausted|limit)/.test(message)
+  ) {
+    return make(QuotaExceeded);
   }
-  if (/event stream|dropped event|stream lag|exited with code null|econnreset|econnrefused|network|service unavailable|\b5\d\d\b/.test(message)) return make(Transient);
+  if (
+    /unauthorized|invalid api key|expired token|not logged in|sign.?in required/.test(message)
+    || (httpStatus === undefined && /\b401\b/.test(message))
+  ) {
+    return make(AuthExpired);
+  }
+  if (httpStatus === 429 || /rate limit|too many requests|requests per minute/.test(message)) {
+    const retryAfterSeconds = resolvedOptions.retryAfterSeconds ?? ProviderLimitSignal.retryAfterFromText(message);
+    return new RateLimited(providerId, { ...resolvedOptions, ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) });
+  }
+  if (
+    (httpStatus !== undefined && httpStatus >= 500)
+    || /event stream|dropped event|stream lag|exited with code null|econnreset|econnrefused|network|service unavailable/.test(message)
+    || (httpStatus === undefined && /\b5\d\d\b/.test(message))
+  ) {
+    return make(Transient);
+  }
   return make(Unknown);
 }
 

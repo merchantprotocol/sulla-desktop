@@ -24,6 +24,8 @@ vi.mock('@pkg/agent/services/WebSocketClientService', () => ({
 
 const dbMock = vi.hoisted(() => ({
   query: vi.fn(async() => []),
+  isConnected: () => true,
+  onAvailable: () => () => undefined,
 }));
 vi.mock('../../../database/PostgresClient', () => ({
   postgresClient: dbMock,

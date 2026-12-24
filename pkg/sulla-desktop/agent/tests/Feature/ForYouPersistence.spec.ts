@@ -362,7 +362,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'old-owner');
     await decisions.startAnswers(old, record.conversationId);
     expect(await decisions.recoverInterruptedAnswers()).toEqual([]);
-    await db.query("UPDATE agent_inbox_messages SET lease_expires_at=NOW()-interval '1 second' WHERE message_id=$1", [old[0].id]);
+    // Claims never expire; the next app start frees the dead process's claim once.
+    await inbox.releaseAllClaims();
     expect(await decisions.recoverInterruptedAnswers([record.conversationId])).toEqual([]);
     expect(await decisions.recoverInterruptedAnswers()).toEqual([expect.objectContaining({ attention: 'active', answerDelivery: 'interrupted', answers: first.answers })]);
     expect((await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'new-owner')).entries).toEqual([]);

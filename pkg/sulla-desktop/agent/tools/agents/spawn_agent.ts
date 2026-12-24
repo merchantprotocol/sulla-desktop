@@ -32,6 +32,7 @@ import {
   updateJobTask,
 } from './jobRegistry';
 import { agentJobLifecycle } from '../../services/AgentJobLifecycleService';
+import { AgentJobTaskStatusPolicy } from '../../services/AgentJobTaskStatusPolicy';
 import { agentWaitProvider } from '../../services/AgentWaitServices';
 import { AgentWaitRequest } from '../../services/AgentWaitRequest';
 import { QuotaWaitParkingPolicy } from '../../services/QuotaWaitParkingPolicy';
@@ -194,7 +195,10 @@ export function taskGraphAgentChannel(task: Pick<SpawnTask, 'agentId' | 'agentNa
   return taskAgentSelector(task as SpawnTask) || (typeof task.model === 'string' && task.model.trim() ? 'sulla-desktop' : parentChannel);
 }
 
-type ParentTaskLookup = (threadId: string) => Promise<{ job: { parentThreadId?: string }; taskIndex: number } | undefined>;
+type ParentTaskLookup = (threadId: string) => Promise<{
+  job: { parentThreadId?: string; parentJobDetached?: boolean; status?: string; tasks?: Array<{ status?: string }> };
+  taskIndex: number;
+} | undefined>;
 
 /** Carries browser identity through delegated state, resolving legacy parents through the saved job lineage. */
 export class SpawnAgentBrowserIdentity {
@@ -219,7 +223,13 @@ export class SpawnAgentBrowserIdentity {
     while (cursor && !visited.has(cursor)) {
       visited.add(cursor);
       const parentTask = await findTask(cursor);
+      const ownerTask = parentTask?.job.tasks?.[parentTask.taskIndex];
+      if (parentTask && ownerTask?.status && parentTask.job.status &&
+        new AgentJobTaskStatusPolicy().isCompletedDelegatedOwner(parentTask.job.status, ownerTask.status)) {
+        return cursor;
+      }
       const parentThread = this.firstText(parentTask?.job.parentThreadId);
+      if (parentTask?.job.parentJobDetached && parentThread) return parentThread;
       if (!parentThread || visited.has(parentThread)) {
         // Legacy worker metadata can still carry its direct manager thread even
         // after the durable job row was pruned. Prefer it only when the first
@@ -465,6 +475,9 @@ export class SpawnAgentWorker extends BaseTool {
         const task = tasks[i];
         if (task.implementationSource !== undefined && (!workflowScope?.lead || task.workflowStep !== 'acceptance')) {
           throw new Error('Use implementationSource on a Product Owner acceptance handoff.');
+        }
+        if (task.workflowStep !== undefined && !workflowScope) {
+          throw new Error(`Cannot route workflowStep "${ task.workflowStep }" without an active Product Owner workflow scope.`);
         }
         const settings = workflowScope
           ? await workflow!.productOwnerDelegation(workflowScope, taskAgentSelector(task), task.workflowStep, task.followUpOf, task.implementationSource)

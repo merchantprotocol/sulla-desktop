@@ -26,6 +26,7 @@ import * as runner from '../../../tools/util/CommandRunner';
 import { ClerkToolSessionResolver } from '@pkg/main/ClerkToolSessionResolver';
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { deriveCapabilitySigningKey, verifyCapabilityToken, issueCapabilityToken } from '@pkg/runtime/capabilityToken';
+import Logging from '@pkg/utils/logging';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
@@ -35,10 +36,10 @@ const edges = vi.hoisted(() => ({
   getApiToken: vi.fn(() => 'fixture-desktop'),
   getGuestRuntimeIdentity: vi.fn(async() => ({ uid: 1000, gid: 1000 })),
   createGuestRuntimeDirectory: vi.fn(async() => '/fixture/work'),
-  seedContentAddressedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
+  seedContentAddressedDirectoryIntoGuest: vi.fn(async() => `/mnt/data/sulla/runtime/memory-seed/memory-seed-${ 'a'.repeat(64) }`),
   seedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
   chownGuestPaths: vi.fn(async() => {}),
-  createProviderFiles: vi.fn(async() => ({ bindMount: 'fixture', dispose: async() => {} })),
+  createProviderFiles: vi.fn(async() => ({ bindMount: '/mnt/data/sulla/runtime/provider-transport/container-abcdef12:/run/sulla-provider-files:ro', dispose: async() => {} })),
 }));
 beforeEach(() => {
   edges.createGuestRuntimeDirectory.mockImplementation(async() => fixtureWorkspace());
@@ -50,6 +51,7 @@ vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: ()
 vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => ({
   readiness: () => ({ ready: true }),
   onHumanWakeEvidence: () => undefined,
+  waitUntilAwake: async() => undefined,
   admitStart: async(_request: unknown, start: (signal: AbortSignal) => unknown) => start(new AbortController().signal),
 }) }));
 vi.mock('../../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: async() => true }) }));
@@ -61,15 +63,15 @@ vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<ob
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
   getGuestRuntimeIdentity: edges.getGuestRuntimeIdentity, createGuestRuntimeDirectory: edges.createGuestRuntimeDirectory,
   seedContentAddressedDirectoryIntoGuest: edges.seedContentAddressedDirectoryIntoGuest, seedDirectoryIntoGuest: edges.seedDirectoryIntoGuest,
-  chownGuestPaths: edges.chownGuestPaths, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
+  chownGuestPaths: edges.chownGuestPaths, removeGuestPathAtomic: async() => {}, runGuest: async() => '', inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
 vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
-vi.mock('../../../services/ContainerProviderFileTransport', () => ({
+vi.mock('../../../services/ContainerProviderFileTransport', async original => ({ ...await original<object>(),
   ContainerProviderFileTransport: { create: edges.createProviderFiles },
 }));
 vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => false }));
 vi.mock('../../../database/models/WorkFileClaimModel', () => ({ WorkFileClaimModel: { listActive: async() => [] } }));
-vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {} } }));
+vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {}, del: async() => {}, onReady: () => () => {} } }));
 
 function fixtureWorkspace(): string { return `${ GUEST_AGENT_WORKSPACES_ROOT }/fixture`; }
 
@@ -106,7 +108,7 @@ const resolver = new ClerkToolSessionResolver(host, { issueLocalBrokerContext: l
 
 function liveLauncher() {
   const issuer = new ContainerSessionLeases(binding, host, ['clerk_get_user'], 'fixture', key, 60_000,
-    { replace: () => Promise.resolve(), remove: () => Promise.resolve() });
+    { replace: () => Promise.resolve(), remove: () => Promise.resolve() }, '2', Infinity, 'fixture-run');
   const unregister = agentContainerRuntimeRegistry.register(binding, issuer);
   const launcher = host.registerSession(state, 60_000, binding);
   return { issuer, unregister, launcher };
@@ -130,7 +132,7 @@ describe('session registration authority', () => {
         expect(session.transportVersion).toBe('2');
         expect(session.clerk).toBe('ordinary');
         const signed = issuer.issue(launcher.id);
-        const verify = (token: string) => verifyCapabilityToken(token, key, { category: 'clerk', tool: name });
+        const verify = (token: string) => verifyCapabilityToken(token, key, { category: 'clerk', tool: name, lifecycles: { isLive: async() => true } });
         const claims = await verify(signed);
         expect(claims.tool_session_generation).toBe(session.executionContext!.jti);
         const forwarded = async(token: string) => policy.bindForwarded(worker(), name, launcher.id,
@@ -230,7 +232,7 @@ describe('session registration authority', () => {
     const policy = new ClerkToolSessionResolver(host, local, () => null, new AgentAwarenessPolicy());
     const resolve = () => policy.resolveSession(root.id, 'clerk_get_user', new AbortController().signal);
     const issuer = new ContainerSessionLeases(binding, host, ['clerk_get_user'], 'fixture', key, 60_000,
-      { replace: () => Promise.resolve(), remove: () => Promise.resolve() });
+      { replace: () => Promise.resolve(), remove: () => Promise.resolve() }, '2', Infinity, 'fixture-run');
     const unregister = agentContainerRuntimeRegistry.register(binding, issuer);
     try {
       const caller = await resolve();
@@ -276,7 +278,7 @@ describe('session registration authority', () => {
       const signal = new AbortController().signal;
       const direct = await resolver.resolve({ headers: { authorization: child.header } }, 'clerk_get_user', signal);
       expect(direct.execution).toMatchObject({ agent_id: binding.agentId, pod_id: binding.podId, job_id: binding.jobId });
-      const forwarded = { ...await verifyCapabilityToken(issuer.issue(child.id), key, { category: 'clerk', tool: 'clerk_get_user' }), request_id: 'fixture' };
+      const forwarded = { ...await verifyCapabilityToken(issuer.issue(child.id), key, { category: 'clerk', tool: 'clerk_get_user', lifecycles: { isLive: async() => true } }), request_id: 'fixture' };
       await expect(resolver.bindForwarded(worker(), 'clerk_get_user', child.id, forwarded, signal)).resolves.toBe(state);
       // Keep the authority tied to a live Desktop registration, even when graph labels still match.
       unregister();
@@ -339,6 +341,9 @@ function guestLauncher(version: '1' | '2') {
   return { files, attached, detach: () => detach?.(), created: () => created };
 }
 
+// Liveness is one app-wide Docker events stream now; these specs are about transport and renewal, so it stays idle.
+const idleContainerEvents = { subscribe: () => () => {} };
+
 describe('launcher compatibility', () => {
   it('creates a persistent container on a v1-only image that can call Clerk', async() => {
     const { files, detach, created } = guestLauncher('1');
@@ -346,7 +351,7 @@ describe('launcher compatibility', () => {
     let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
     try {
       const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
-      lifecycle = await createAgentContainerLifecycle(run);
+      lifecycle = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
       expect(created()).toBe(true);
       const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
       expect(proof.tool_session_generation).toBeUndefined();
@@ -372,7 +377,7 @@ describe('launcher default transport ownership', () => {
     const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
     let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
     try {
-      lifecycle = await createAgentContainerLifecycle(run);
+      lifecycle = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
       const id = guest.files.get('SULLA_TOOL_SESSION')!;
       const verified = () => verifyCapabilityToken(guest.files.get('SULLA_API_TOKEN'), key, { category: 'clerk', tool: 'clerk_get_user' });
       const first = await verified();
@@ -388,7 +393,7 @@ describe('launcher default transport ownership', () => {
       const original = agentContainerRuntimeRegistry.require({ ...fresh, request_id: 'fixture' });
       const other = { ...binding }; // Replacement at the same pod, including identical identity labels.
       const issuer = new ContainerSessionLeases(other, host, ['meta/ping'], 'other', key, 60_000,
-        { replace: () => Promise.resolve(), remove: () => Promise.resolve() });
+        { replace: () => Promise.resolve(), remove: () => Promise.resolve() }, '2', Infinity, 'fixture-run');
       const unregister = agentContainerRuntimeRegistry.register(other, issuer);
       const otherDefault = host.registerSession(state, 60_000, other);
       try {
@@ -407,47 +412,6 @@ describe('launcher default transport ownership', () => {
         host['port'] = port; vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
       }
     }
-  });
-});
-
-describe('owned lease renewal', () => {
-  it('recovers a swept lease after 16 minutes and authorizes only live renewed sessions', async() => {
-    const clock = vi.spyOn(Date, 'now'); const start = Date.now();
-    const port = host['port']; host['port'] = 1;
-    const files = new Map<string, string>();
-    const leases = new ContainerSessionLeases(binding, host, ['meta/ping', 'clerk_get_user'], 'fixture', key, 900_000,
-      { replace: async(n, v) => { files.set(n, v); }, remove: async n => { files.delete(n); } });
-    const unregister = agentContainerRuntimeRegistry.register(binding, leases);
-    const a = host.registerSession(state, 900_000, binding);
-    const b = host.registerSession(state, 900_000, binding);
-    const renew = () => leases.renew(a.id, () => host.rebindSession(a.id, state, 900_000, binding));
-    try {
-      const proof = { ...await verifyCapabilityToken(leases.issue(a.id), key), request_id: 'held' };
-      const heldWorker = worker();
-      const bind = vi.spyOn(heldWorker, 'bindClerkCaller');
-      await expect(resolver.bindForwarded(heldWorker, heldWorker.name, a.id, proof, new AbortController().signal)).resolves.toBe(state);
-      const held = bind.mock.calls[0]?.[0];
-      if (!held) throw new Error('The live lease did not bind its Clerk caller.');
-      expect(await clerkAllowed(a.id)).toBe(true);
-      await leases.prepare(b.id);
-      expect(host.peekToolSession(b.id)?.clerk).toBe('ordinary');
-      expect(await clerkAllowed(b.id)).toBe(true);
-      b.revoke();
-      clock.mockReturnValue(start + 960_000);
-      expect(host.peekToolSession(a.id)).toBeNull(); // Sweep before timer callback.
-      await renew();
-      const fresh = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
-      expect(fresh.tool_session_generation).toBe(host.peekToolSession(a.id)?.executionContext?.jti);
-      expect(fresh.tool_session_generation).not.toBe(proof.tool_session_generation);
-      expect(host.peekToolSession(b.id)).toBeNull();
-      if (!held.revalidate) throw new Error('The Clerk caller did not retain lease revalidation.');
-      await expect(held.revalidate()).rejects.toMatchObject({ status: 403 });
-      expect(await clerkAllowed(a.id)).toBe(true);
-      expect(await clerkAllowed(b.id)).toBe(false);
-      a.revoke(); await expect(renew()).rejects.toThrow();
-      expect(host.peekToolSession(a.id)).toBeNull();
-      expect(await clerkAllowed(a.id)).toBe(false);
-    } finally { a.revoke(); b.revoke(); unregister(); await leases.close(); clock.mockRestore(); host['port'] = port; }
   });
 });
 
@@ -489,5 +453,49 @@ describe('cold container inventory', () => {
       expect(registry.probe(binding.jobId, binding.threadId, 'desktop')).toBe(false);
       expect(guest).not.toHaveBeenCalled();
     } finally { guest.mockRestore(); }
+  });
+});
+
+// Story: The human sees no new error text when an agent's container dies or its capability can no longer be renewed.
+// Asked: 2026-12-23 · Source: Remove-the-band-aids brief, B4 (Memory/sulla/remove-bandaids/BRIEF.md)
+// Catches: the abort reasons changing, or a dead container / failed renewal no longer ending the agent's run
+describe('launcher abort reasons', () => {
+  async function launch() {
+    const guest = guestLauncher('2');
+    const port = host['port']; host['port'] = 1;
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const warn = vi.spyOn(Logging.background, 'warn').mockImplementation(() => {});
+    const graphAbort = vi.fn();
+    let onGone: ((detail: { source: string; missing: boolean }) => void) | undefined;
+    const containerEvents = { subscribe: (_name: string, listener: typeof onGone) => { onGone = listener; return () => {} } };
+    const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state: { ...state, metadata: { ...state.metadata, options: { abort: { abort: graphAbort } as unknown as AbortController } } } as typeof state,
+      provider: 'codex' };
+    const lifecycle = await createAgentContainerLifecycle(run, { containerEvents });
+    const logged = () => warn.mock.calls.map(call => String(call[0])).join('\n');
+    const cleanup = async() => {
+      guest.detach();
+      try { await lifecycle.close() } finally {
+        warn.mockRestore(); host['port'] = port; vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      }
+    };
+    return { guest, lifecycle, graphAbort, gone: (detail: { source: string; missing: boolean }) => onGone!(detail), logged, cleanup };
+  }
+
+  it('ends the run with "persistent runtime exited" when the container stops', async() => {
+    const t = await launch();
+    try {
+      t.gone({ source: 'die', missing: false });
+      expect(t.graphAbort).toHaveBeenCalledOnce();
+      expect(t.logged()).toContain('failed: persistent runtime exited');
+    } finally { await t.cleanup() }
+  });
+
+  it('ends the run with "persistent runtime disappeared" when the container is gone', async() => {
+    const t = await launch();
+    try {
+      t.gone({ source: 'reconcile', missing: true });
+      expect(t.graphAbort).toHaveBeenCalledOnce();
+      expect(t.logged()).toContain('failed: persistent runtime disappeared');
+    } finally { await t.cleanup() }
   });
 });

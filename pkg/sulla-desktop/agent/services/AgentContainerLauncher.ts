@@ -10,7 +10,9 @@ import * as path from 'node:path';
 import Electron from 'electron';
 import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 
+import { launcherCapabilityLiveSet, type LiveCapabilityHold } from './LauncherCapabilityLiveSet';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
+import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
 import { AgentDefinitionToolPolicy } from './AgentDefinitionToolPolicy';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
 import {
@@ -89,7 +91,6 @@ import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
 import { getSullaFilesMountManager } from '@pkg/main/sullaFilesMountManager';
 import { filesGuestBindsForAnchor } from '@pkg/backend/guestMountInfo';
 import { applyCurrentEgressPolicy, egressEnforced } from '@pkg/main/threat-proxy';
-import { RecoveredContainerLeaseAuthority } from './RecoveredContainerLeaseAuthority';
 import { ContainerSessionLeases, type SessionLeaseFiles } from './ContainerSessionLeases';
 import { deriveCapabilitySigningKey } from '@pkg/runtime/capabilityToken';
 import type { ContainerRuntimeDriver, ContainerSpec } from '@pkg/runtime/containerRuntime';
@@ -105,8 +106,6 @@ import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 
 const log = Logging.background;
 const perf = Logging.perf;
-const IDLE_MS = 30 * 60_000;
-const LIVENESS_MAX_FAILURES = 3;
 const MEMORY = process.env.SULLA_AGENT_MEMORY ?? '4g';
 const CPUS = process.env.SULLA_AGENT_CPUS ?? '2';
 const WRITER_DEFAULT_MEMORY = '2g';
@@ -261,7 +260,14 @@ async function connectServiceNetwork(containerName: string): Promise<void> {
   }
 }
 
-const RENEW_MS = 5 * 60_000;
+/**
+ * Signed `exp` of launcher and process-lease capabilities. It matches the
+ * lifecycle execution-context lifetime (MCPServerHost LIFECYCLE_CONTEXT_TTL_MS)
+ * so it never ends a live agent: a v1 launcher token is signed once and never
+ * re-signed, and a turn can outlive any shorter bound. What ends a token is its
+ * lifecycle run closing (LauncherCapabilityLiveSet), checked online on every verify.
+ */
+const LAUNCHER_CAPABILITY_LIFETIME_MS = 365 * 24 * 60 * 60_000;
 const TRANSPORT_IMAGE_LABEL = 'com.sulla.agent.transport-version';
 const WORKSPACE_RECOVERY_NOTICE = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
 interface TransportImage { image: string; version: '1' | '2' }
@@ -350,6 +356,8 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
 export interface AgentContainerLifecycleDependencies {
   startAdmission?: AgentContainerStartAdmission;
   runtimeDriver?: ContainerRuntimeDriver;
+  /** Container liveness; defaults to the app-wide Docker events stream. */
+  containerEvents?: Pick<AgentContainerEventStream, 'subscribe'>;
   preparation?: Partial<AgentContainerLifecyclePreparation>;
 }
 
@@ -500,6 +508,17 @@ export class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
   }
 }
 
+/**
+ * The single app-wide liveness stream for agent containers: one `docker events`
+ * process while any lifecycle is open, reconciled against one list on every connect.
+ */
+export const sharedAgentContainerEvents = new AgentContainerEventStream(
+  new GuestDockerEventSource(),
+  new GuestDockerRuntimeDriver(),
+  undefined,
+  { info: message => log.info(message), warn: message => log.warn(message) },
+);
+
 export interface LegacyAgentContainerIdentityResolver {
   resolve(jobId: string, taskIndex: number): Promise<{ subject: string; deviceId: string; orgId?: string; agentId?: string; threadId?: string } | undefined>;
 }
@@ -509,23 +528,6 @@ export class GuestAgentContainerRuntimeSupervisor implements AgentContainerRunti
   constructor(private readonly runtime: ContainerRuntimeDriver = new GuestDockerRuntimeDriver(),
     private readonly legacyIdentity?: LegacyAgentContainerIdentityResolver, private readonly timeoutMs = 10_000,
     private readonly providerWorkspaceResolver = new AgentProviderWorkspaceResolver()) {}
-  private readonly recovered = new RecoveredContainerLeaseAuthority((binding, scopes, lifecycle, directory, uid, gid, ceiling, containerId) => {
-    const secret = getChatCompletionsServer().getApiToken();
-    if (!secret) throw new Error('Desktop tool API is not initialized');
-    const files = new GuestSessionLeaseFiles(directory, { uid, gid });
-    return new ContainerSessionLeases(binding, getMCPServerHost(), scopes, lifecycle, deriveCapabilitySigningKey(secret),
-      LEASE_MS, {
-        replace: async(name, value) => {
-          const current = await this.withTimeout(this.runtime.inspect(containerId), 'recover lease');
-          if (!current?.State?.Running || current.Config?.Labels?.['com.sulla.capability-jti'] !== lifecycle) {
-            throw new Error('Recovered container lifecycle ended');
-          }
-          await files.replace(name, value);
-        },
-        remove: name => files.remove(name),
-      }, '1', ceiling); // Cold inventory cannot prove a live parent session generation.
-  });
-  recoveredLeases(...args: Parameters<RecoveredContainerLeaseAuthority['issuer']>) { return this.recovered.issuer(...args); }
   private withTimeout<T>(operation: Promise<T>, action: string): Promise<T> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`Agent container inventory ${ action } timed out after ${ this.timeoutMs }ms; retry is required.`)), this.timeoutMs);
@@ -566,7 +568,6 @@ export class GuestAgentContainerRuntimeSupervisor implements AgentContainerRunti
         orgId: labels['com.sulla.org-id'] || legacy?.orgId, agentId: labels['com.sulla.agent-id'] || legacy?.agentId,
         jobId, taskIndex, threadId: labels['com.sulla.thread-id'] || legacy?.threadId, deviceId,
         workspacePath, origin: 'inventory' as const };
-      this.recovered.remember(binding, details, details.Id ?? container.ID ?? container.Id);
       bindings.push(binding);
     }
     return bindings;
@@ -1507,6 +1508,8 @@ export async function createAgentContainerLifecycle(
   let launchGate: WorkspaceRemovalGateHold | undefined;
   let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let capabilityJti: string = crypto.randomUUID();
+  // Fresh per lifecycle run, even when a retained container reuses its jti: tokens of an earlier run stay dead.
+  const capabilityRun: string = crypto.randomUUID();
   let retainedContainer: RetainedAgentContainer | undefined;
   let workspaceRecoveryNotice: string | undefined;
   let workspaceRecoveryInventoryFailed = false;
@@ -1520,10 +1523,9 @@ export async function createAgentContainerLifecycle(
   const providerBridgeRefs = new Set<string>();
   const providerBridgeAuth = new Map<string, { integration: string; account: string; mode?: string }>();
   let toolSession: ReturnType<ReturnType<typeof getMCPServerHost>['registerSession']> | undefined;
-  let renewTimer: ReturnType<typeof setInterval> | undefined;
-  let livenessTimer: ReturnType<typeof setInterval> | undefined;
-  let checkingLiveness = false;
-  let livenessFailures = 0;
+  const containerEvents = dependencies.containerEvents ?? sharedAgentContainerEvents;
+  let unwatchContainer: (() => void) | undefined;
+  let capabilityHold: LiveCapabilityHold | undefined;
   let closePromise: Promise<AgentContainerCleanupReceipt> | undefined;
   let closeRemoval = { reason: 'lifecycle-abort', caller: 'createAgentContainerLifecycle.abort' };
   let providerFiles: ContainerProviderFileTransport | undefined;
@@ -1684,9 +1686,13 @@ export async function createAgentContainerLifecycle(
     };
 
     const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
-      scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,
-      new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
-    toolSession = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
+      scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LAUNCHER_CAPABILITY_LIFETIME_MS,
+      new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version,
+      Infinity, capabilityRun);
+    // The lifecycle's tokens verify only while this hold is open for this run; close and "gone" release it.
+    const hold = capabilityHold = launcherCapabilityLiveSet.open(capabilityJti, capabilityRun);
+    // Lifecycle-bound: no idle TTL, ended only by toolSession.revoke() on close or gone.
+    toolSession = getMCPServerHost().registerLifecycleSession(run.state, toolBinding, version);
     const persistence = launchPersistence;
     const stableKey = persistence?.hash;
     const dirsTask = phase('dirs', async() => {
@@ -1718,9 +1724,9 @@ export async function createAgentContainerLifecycle(
       ? ContainerProviderFileTransport.reopen(providerFilesMount)
       : ContainerProviderFileTransport.create())
       .then(files => { providerFiles = files; return files });
-    const secretsTask = phase('secrets', () => provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, {
+    const secretsTask = phase('secrets', () => hold.published.then(() => provisionContainerSecrets(`${ containerName }-${ capabilityJti }`, {
       SULLA_API_TOKEN: issuer.issue(toolSession!.id), SULLA_TOOL_SESSION: toolSession!.id,
-    }, identity)).then(directory => { secretDir = directory; return directory });
+    }, identity))).then(directory => { secretDir = directory; return directory });
     const egressTask = phase('egress', () => retainedContainer
       ? Promise.resolve({ binds: [], env: {}, caPresent: retainedContainer.details.Config?.Labels?.['sulla.threat-proxy.ca'] === 'present' })
       : prepareAgentEgress());
@@ -2094,34 +2100,14 @@ export async function createAgentContainerLifecycle(
         assertWorkerSubscription(input.state, input.provider, auth?.integration ?? '', auth?.account ?? '', auth?.mode);
       },
     });
-    renewTimer = setInterval(() => {
-      issuer.renew(toolSession!.id, () => getMCPServerHost().extendLauncherSession(toolSession!.id, run.state, LEASE_MS, binding))
-        .catch(() => { if (!closePromise) abortGraph('capability renewal failed'); });
-    }, RENEW_MS);
-    renewTimer.unref();
-    livenessTimer = setInterval(() => {
-      if (checkingLiveness || closePromise) return;
-      checkingLiveness = true;
-      runtime.inspect(containerName).then(details => {
-        livenessFailures = 0;
-        if (!closePromise && details?.State?.Running !== true) {
-          log.warn(`[AgentContainer] ${ containerName } liveness: state=${ details?.State?.Status } exitCode=${ details?.State?.ExitCode } oomKilled=${ details?.State?.OOMKilled }`);
-          abortGraph('persistent runtime exited');
-        }
-      }).catch(error => {
-        if (closePromise) return;
-        // A failed inspect is not proof the container is gone: the guest exec path can
-        // hiccup under load. Only "No such container" or repeated failures end it.
-        const message = (error as Error)?.message ?? String(error);
-        const gone = /no such (container|object)/i.test(message);
-        livenessFailures++;
-        log.warn(`[AgentContainer] ${ containerName } liveness inspect failed (${ livenessFailures }/${ LIVENESS_MAX_FAILURES }): ${ message }`);
-        if (gone || livenessFailures >= LIVENESS_MAX_FAILURES) abortGraph('persistent runtime disappeared');
-      }).finally(() => {
-        checkingLiveness = false;
-      });
-    }, 15_000);
-    livenessTimer.unref();
+    // One shared Docker events stream for every agent container: no poll, no per-agent process.
+    unwatchContainer = containerEvents.subscribe(containerName, (detail: AgentContainerGoneDetail) => {
+      if (closePromise) return;
+      // The container is gone: its capability stops verifying now, before close() unwinds.
+      void capabilityHold?.release();
+      log.warn(`[AgentContainer] ${ containerName } liveness: source=${ detail.source } state=${ detail.status ?? (detail.missing ? 'missing' : 'unknown') } exitCode=${ detail.exitCode ?? '' } oomKilled=${ detail.oomKilled ?? false }`);
+      abortGraph(detail.missing ? 'persistent runtime disappeared' : 'persistent runtime exited');
+    }, { reused: Boolean(retainedContainer) });
     run.signal?.addEventListener('abort', () => lifecycleAbort.abort(), { once: true });
 
     const close = (reason = 'lifecycle-close', caller = 'createAgentContainerLifecycle.close'): Promise<AgentContainerCleanupReceipt> => {
@@ -2131,8 +2117,8 @@ export async function createAgentContainerLifecycle(
       // synchronous and otherwise re-enters close() before closePromise exists.
       closePromise = Promise.resolve().then(async() => {
         lifecycleAbort.abort();
-        if (renewTimer) clearInterval(renewTimer);
-        if (livenessTimer) clearInterval(livenessTimer);
+        void capabilityHold?.release();
+        unwatchContainer?.();
         unregisterRuntime?.();
         unregisterRuntime = undefined;
         toolSession?.revoke();
@@ -2180,8 +2166,8 @@ export async function createAgentContainerLifecycle(
     // The container (if any) is removed below; while it exists its mounts protect the versions.
     cliSnapshotHold?.release();
     lifecycleAbort.abort();
-    if (renewTimer) clearInterval(renewTimer);
-    if (livenessTimer) clearInterval(livenessTimer);
+    void capabilityHold?.release();
+    unwatchContainer?.();
     unregisterRuntime?.();
     toolSession?.revoke();
     await leases?.close();

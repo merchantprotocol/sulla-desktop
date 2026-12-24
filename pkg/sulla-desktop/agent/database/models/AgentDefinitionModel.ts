@@ -342,6 +342,7 @@ export function rowToDefinition(row: any): AgentDefinition {
     builtin_hash:            row.builtin_hash == null ? null : String(row.builtin_hash),
     run_location:            row.run_location === 'vm' ? 'vm' : DEFAULT_AGENT_RUN_LOCATION,
     run_sandboxed:           row.run_sandboxed === true,
+    user_edited:             row.user_edited === true,
     use_case_file_id:        row.use_case_file_id == null ? null : String(row.use_case_file_id),
     use_case_version_id:     row.use_case_version_id == null ? null : String(row.use_case_version_id),
     created_at:              toIso(row.created_at),
