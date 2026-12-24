@@ -112,7 +112,7 @@ import type { ModelCandidate } from '../languagemodels/modelRouter';
 
 import type { CalendarEventData } from './CalendarClient';
 import type { AgentGraphState } from '../nodes/Graph';
-import { StartCancellationPolicy } from './AgentContainerStartupRetry';
+import { TurnCancellationPolicy } from './AgentContainerStartupRetry';
 
 const HEARTBEAT_CHANNEL_ID = 'heartbeat';
 const RESUME_CONTINUE_DELAY_MS = 1_000;
@@ -3309,7 +3309,7 @@ export class BackendGraphWebSocketService {
     try {
       await this.handleChannelMessage(channelId, triggerType, msg);
     } catch (err: any) {
-      if (new StartCancellationPolicy().isCancellation(err) || agentExecutionReadiness.draining) return;
+      if (new TurnCancellationPolicy().isCancellation(err) || agentExecutionReadiness.draining) return;
       console.error(`[BackendGraphWS] ${ msg.type } on ${ channelId } failed before the agent started:`, err);
       if (msg.type !== 'user_message' && msg.type !== 'inject_message') return;
       const data = typeof msg.data === 'string' ? {} : (msg.data as any);
@@ -4206,8 +4206,18 @@ export class BackendGraphWebSocketService {
       const graph = result.graph;
       state = result.state;
       if (recoveryRedispatch && this.activeAborts.get(abortKey)?.aborted === false) {
-        console.log(`[BackendGraphWS] Skipping ${ metadata?.source } redispatch for ${ threadId }: a run on this thread is already active.`);
-        return 'accepted';
+        // R4: never supersede the live run. A resume nudge is only 'accepted' once it is
+        // actually delivered into that run (the way handleParentInput steers it); otherwise
+        // it is 'deferred' and its coordinator keeps the target queued. No new run starts
+        // here and no timer is armed, so a deferred resume cannot spin into empty re-wakes.
+        if (restartTurn) {
+          console.log(`[BackendGraphWS] Skipping ${ metadata?.source } redispatch for ${ threadId }: a run on this thread is already active.`);
+          return 'accepted';
+        }
+        const delivered = message.trim().length > 0 && this.injectActiveParentInput(channelId, threadId, 'orchestrator', message,
+          { ...metadata, inputSource: metadata?.inputSource || 'system' }, []);
+        console.log(`[BackendGraphWS] ${ delivered ? 'Steered' : 'Deferred' } ${ metadata?.source } nudge for ${ threadId }: a run on this thread is already active.`);
+        return delivered ? 'accepted' : 'deferred';
       }
       if (decisionTurn || restartTurn) {
         if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
@@ -4748,8 +4758,9 @@ export class BackendGraphWebSocketService {
       turnConsumedInput = true;
       completionConsumption.confirmSeen();
     } catch (err: any) {
-      // A cancelled run (Stop, superseded, shutdown) ends quietly: AbortError by name, in the cause chain, or an aborted run signal.
-      const runCancelled = new StartCancellationPolicy().isCancellation(err, runAbort?.signal);
+      // A cancelled run (Stop, superseded, shutdown) ends quietly: an aborted run signal, a top-level
+      // AbortError, or a wake-gate cancellation. A provider error wrapping an AbortError still surfaces.
+      const runCancelled = new TurnCancellationPolicy().isCancellation(err, runAbort?.signal);
       const quotaPolicy = state && !runCancelled
         ? this.ensureQuotaWaitPolicy()
         : undefined;
@@ -4804,8 +4815,9 @@ export class BackendGraphWebSocketService {
             channelId, threadId, agentId, state, wakeTurnJobId: wakeTurnToRepark?.jobId, wakeTurnTaskIdx: wakeTurnToRepark?.taskIndex,
           }),
         });
-        // A run that is no longer current was replaced; its failure is logged, never posted.
-        if (isCurrentRun()) {
+        // A run that registered an abort and was then replaced has its failure logged, never posted.
+        // A turn that never registered a runAbort cannot be superseded, so its failure always shows.
+        if (!runAbort || isCurrentRun()) {
           this.emitMessage(channelId, 'assistant_message', {
             content,
             role:      'assistant',
