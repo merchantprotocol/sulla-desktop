@@ -6,7 +6,7 @@
 import Redis from 'ioredis';
 import { Pool } from 'pg';
 
-import type { CapabilityRevocationStore } from '../../../packages/runtime-protocol/src/capabilityToken.js';
+import type { CapabilityLifecycleLiveness, CapabilityRevocationStore } from '../../../packages/runtime-protocol/src/capabilityToken.js';
 
 export class RedisRevocationStore implements CapabilityRevocationStore {
   constructor(private readonly redis: Redis) {}
@@ -18,6 +18,21 @@ export class RedisRevocationStore implements CapabilityRevocationStore {
   async revoke(jti: string, expiresAt: number): Promise<void> {
     const ttl = Math.max(1, expiresAt - Math.floor(Date.now() / 1000));
     await this.redis.set(`sulla:capability:revoked:${ jti }`, '1', 'EX', ttl);
+  }
+}
+
+/**
+ * Agent-container lifecycle allowlist written by Desktop: a lifecycle is live
+ * while `sulla:capability:live:<jti>` exists. Desktop sets it when the
+ * container lifecycle starts, deletes it on close or when the container is
+ * gone, and rewrites the whole set whenever its Redis connection becomes
+ * ready. A Redis error propagates, so verification fails closed.
+ */
+export class RedisLifecycleLiveness implements CapabilityLifecycleLiveness {
+  constructor(private readonly redis: Redis) {}
+
+  async isLive(jti: string): Promise<boolean> {
+    return await this.redis.exists(`sulla:capability:live:${ jti }`) === 1;
   }
 }
 

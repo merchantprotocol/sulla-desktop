@@ -43,6 +43,7 @@ import { AgentMailLaneSelector } from '@pkg/agent/tools/mail/AgentMailLaneSelect
 import { getWebSocketClientService, type WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
 import type { ToolResult as AgentToolResult } from '@pkg/agent/types';
 import { deriveCapabilitySigningKey, issueCapabilityToken, verifyCapabilityToken } from '@pkg/runtime/capabilityToken';
+import { launcherCapabilityLiveSet } from '@pkg/agent/services/LauncherCapabilityLiveSet';
 import { toolRequestRejectionStatus } from '@pkg/runtime/desktopExecutor';
 import paths from '@pkg/utils/paths';
 
@@ -460,12 +461,13 @@ export class ChatCompletionsServer {
           const internal = /^\/v1\/tools\/internal\/([^/]+)\/([^/]+)\/call$/.exec(req.path);
           if (internal) {
             await verifyCapabilityToken(token, deriveCapabilitySigningKey(this.apiToken), {
-              category: decodeURIComponent(internal[1]),
-              tool:     decodeURIComponent(internal[2]),
+              category:   decodeURIComponent(internal[1]),
+              tool:       decodeURIComponent(internal[2]),
+              lifecycles: launcherCapabilityLiveSet,
             });
             valid = true;
           } else if (req.path === '/v1/tools/help' || req.path.startsWith('/v1/tools/help/')) {
-            await verifyCapabilityToken(token, deriveCapabilitySigningKey(this.apiToken));
+            await verifyCapabilityToken(token, deriveCapabilitySigningKey(this.apiToken), { lifecycles: launcherCapabilityLiveSet });
             valid = true;
           } else {
             const proxyDecision = await this.integrationProxyCallerAuthenticator.authorizeMiddlewareCapability(req.path, token);
@@ -1766,7 +1768,7 @@ export class ChatCompletionsServer {
         if (canonicalCategory !== 'clerk' && canonicalCategory !== 'twilio' && bearer && bearer !== this.apiToken && bearer !== sessionToken) {
           try {
             bearerContext = {
-              ...await verifyCapabilityToken(bearer, deriveCapabilitySigningKey(this.apiToken!), { category: canonicalCategory, tool: toolName }),
+              ...await verifyCapabilityToken(bearer, deriveCapabilitySigningKey(this.apiToken!), { category: canonicalCategory, tool: toolName, lifecycles: launcherCapabilityLiveSet }),
               request_id: req.header('X-Request-Id') ?? crypto.randomUUID(),
             };
           } catch {

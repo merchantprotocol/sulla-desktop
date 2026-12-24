@@ -29,17 +29,6 @@ export const DEFAULT_SESSION_TTL_MS = 10 * 60 * 1000;
  */
 export type ClerkSessionAuthority = 'ordinary' | 'local';
 
-export interface ToolSessionBindingMatch {
-  sub:         string;
-  org_id?:     string;
-  agent_id?:   string;
-  pod_id?:     string;
-  job_id?:     string;
-  thread_id?:  string;
-  task_index?: number;
-  device_id?:  string;
-}
-
 export interface ToolSession {
   /** Never projected into tokens, graph metadata, or caller-supplied execution contexts. */
   clerk:             ClerkSessionAuthority;
@@ -52,7 +41,7 @@ export interface ToolSession {
   createdAt:         number;
   lastUsedAt:        number;
   expiresAt:         number;
-  /** Idle lifetime: every use slides `expiresAt` to `now + ttlMs`. */
+  /** Idle lifetime: every use slides `expiresAt` to `now + ttlMs`. Infinity = lifecycle-bound, ends only on revoke. */
   ttlMs:             number;
   /** Verified container identity projected into in-process tool dispatch. */
   executionContext?: ToolExecutionContext;
@@ -126,7 +115,8 @@ export class ToolSessionRegistry {
     }
     const now = Date.now();
     this.invalidate(id);
-    if (ttlMs !== undefined) session.ttlMs = ttlMs;
+    // A lifecycle-bound session (unbounded TTL) never gains an idle TTL on rebind.
+    if (ttlMs !== undefined && Number.isFinite(session.ttlMs)) session.ttlMs = ttlMs;
     // Losing a container binding must never turn its process into a trusted desktop root.
     session.clerk = this.initialAuthority(executionContext, session.clerk !== 'local' || !!session.executionContext);
     session.state = state;
@@ -138,45 +128,9 @@ export class ToolSessionRegistry {
     return true;
   }
 
-  /**
-   * Extend a live, ordinary container session's TTL and capability expiry in place
-   * without rotating `jti` / `clerkGeneration` or firing invalidation listeners.
-   * Fails closed unless the session is live, ordinary, pinned to the exact graph state,
-   * and matches every live container binding claim.
-   */
-  extendTtl(
-    id: string,
-    expectedState: BaseThreadState,
-    ttlMs: number,
-    expectedBinding: ToolSessionBindingMatch,
-  ): ToolSession | null {
-    if (!id || !Number.isFinite(ttlMs) || ttlMs <= 0 || !expectedBinding) return null;
-    const now = Date.now();
-    const session = this.peek(id, now);
-    if (!session) return null;
-    if (session.state !== expectedState || session.clerk !== 'ordinary') return null;
-    const ctx = session.executionContext;
-    if (!ctx || !ctx.jti || !Number.isFinite(ctx.exp) || ctx.exp * 1_000 <= now) return null;
-    if (
-      ctx.sub !== expectedBinding.sub
-      || ctx.org_id !== expectedBinding.org_id
-      || ctx.agent_id !== expectedBinding.agent_id
-      || ctx.pod_id !== expectedBinding.pod_id
-      || ctx.job_id !== expectedBinding.job_id
-      || ctx.thread_id !== expectedBinding.thread_id
-      || ctx.task_index !== expectedBinding.task_index
-      || ctx.device_id !== expectedBinding.device_id
-    ) {
-      return null;
-    }
-    session.lastUsedAt = now;
-    session.ttlMs = Math.max(session.ttlMs, ttlMs);
-    session.expiresAt = Math.max(session.expiresAt, now + ttlMs);
-    session.executionContext = {
-      ...ctx,
-      exp: Math.max(ctx.exp, Math.ceil((now + ttlMs) / 1000)),
-    };
-    return session;
+  /** A session registered with an unbounded TTL ends only when revoked (agent-container lifecycle). */
+  isLifecycleBound(id: string): boolean {
+    return this.sessions.get(id)?.ttlMs === Number.POSITIVE_INFINITY;
   }
 
   /** Maintenance lookup must not keep an idle provider session alive. */
