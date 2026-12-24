@@ -56,6 +56,11 @@ export interface ToolSession {
   ttlMs:             number;
   /** Verified container identity projected into in-process tool dispatch. */
   executionContext?: ToolExecutionContext;
+  /**
+   * Set once when the session is minted for a container binding and never cleared:
+   * a rebind that drops the binding must not turn it into a host-local caller.
+   */
+  containerBound?: true;
 }
 
 export class ToolSessionRegistry {
@@ -255,6 +260,7 @@ export class ToolSessionRegistry {
       expiresAt:       now + ttlMs,
       ttlMs,
       executionContext,
+      ...(executionContext ? { containerBound: true as const } : {}),
     });
   }
 }
