@@ -40,11 +40,20 @@ const edges = vi.hoisted(() => ({
   seedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
   chownGuestPaths: vi.fn(async() => {}),
   createProviderFiles: vi.fn(async() => ({ bindMount: '/mnt/data/sulla/runtime/provider-transport/container-abcdef12:/run/sulla-provider-files:ro', dispose: async() => {} })),
+  // GuestRuntimeTransport's own guest commands (the workspace seeder) call its module-internal runGuest, which
+  // execFiles the real runtime binary; the mocked runGuest export never reaches them, so fake execFile too.
+  execFile: vi.fn((_file: string, argv: string[], _options: unknown, done: (error: Error | null, stdout: string, stderr: string) => void) => {
+    const script = argv[4] ?? '';
+    const stdout = script.includes('mktemp -d') ? `/tmp/sulla-agent-workspace-directory-${ argv[6] ?? 'fixture' }-fixture\n` : '';
+    queueMicrotask(() => done(null, stdout, ''));
+    return new (require('node:events').EventEmitter)();
+  }),
 }));
 beforeEach(() => {
   edges.createGuestRuntimeDirectory.mockImplementation(async() => fixtureWorkspace());
 });
-vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
+// Guest commands run through the fake guest: spawn for the launcher, execFile for GuestRuntimeTransport.
+vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn, execFile: edges.execFile }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: edges.getApiToken }) }));
 // Admission itself is covered by WakeAdmission specs; these launches run on an awake host.
