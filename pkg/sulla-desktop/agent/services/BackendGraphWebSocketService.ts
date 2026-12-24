@@ -3040,7 +3040,7 @@ export class BackendGraphWebSocketService {
     await recoverPendingAgentCompletions();
     await this.parentLifecycleNotices.recover();
     // A failed release/replay must not skip decision retries and job restarts; the next claim releases stale claims again.
-    await this.agentInbox.replayPending().catch(error => console.warn('[BackendGraphWS] Inbox replay failed:', error));
+    await Promise.resolve().then(() => this.agentInbox.replayPending()).catch(error => console.warn('[BackendGraphWS] Inbox replay failed:', error));
     await this.retryDecisionAnswers();
     type Job = import('../tools/agents/jobRegistry').AgentJob;
     const keyOf = (task: Job['tasks'][number], index: number) => JSON.stringify([index, task.threadId, task.generation ?? 1]);
