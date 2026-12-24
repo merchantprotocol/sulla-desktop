@@ -25,12 +25,12 @@ import {
   cacheUpdateChallengeProofInput, cacheUpdateFetchProofInput, cacheUpdateSessionKeyInput,
 } from '../../../../../../services/sulla-vault/src/contracts';
 import type { BrokerRelaySendRequest } from '../../../../../../services/sulla-vault/src/contracts';
-import type { LocalVaultAuthority } from '../../../../../../services/sulla-vault/src/localAuthority';
+import { LocalVaultAuthority } from '../../../../../../services/sulla-vault/src/localAuthority';
 import { LocalVaultCrypto } from '../../../../../../services/sulla-vault/src/localCrypto/LocalVaultCrypto';
 import { LocalVaultCryptoProvider } from '../../../../../../services/sulla-vault/src/localCrypto/LocalVaultCryptoProvider';
 import type { VaultRelayEvent, VaultRelayHandle, VaultRelayManager, VaultRelayOpenRequest } from '../../../../../../services/sulla-vault/src/relays';
 import { LegacyVaultDatabase } from '../LegacyVaultHarness';
-import { E9Clock, E9CounterRandom, E9FakeUpstream, E9NodeDeterminism, E9SodiumDeterminism } from './E9TestDoubles';
+import { E9Clock, E9CounterRandom, E9DateClock, E9FakeUpstream, E9NodeDeterminism, E9SodiumDeterminism } from './E9TestDoubles';
 
 export const E9_USER_ID = 'e9a00000-0000-4000-8000-000000000001';
 
@@ -213,6 +213,19 @@ export class E9ScenarioRunner {
 
   constructor(private readonly config: Record<string, unknown> = {}) {}
 
+  /**
+   * Places the deterministic crypto provider where each constructor reads it. The legacy copy takes it
+   * as its 15th argument; since 817de071 (#2570) the current authority takes its repositories as one
+   * VaultRepositories bundle, so the provider is the 6th. Passing it positionally to the current class
+   * silently fell back to the real random source and made every generated key differ.
+   */
+  static constructorArguments(
+    constructor: E9AuthorityConstructor, db: unknown, config: unknown, relays: VaultRelayManager, provider: LocalVaultCryptoProvider,
+  ): unknown[] {
+    if (constructor === LocalVaultAuthority) return [db, config, relays, undefined, undefined, provider];
+    return [db, config, relays, ...Array.from({ length: 11 }, () => undefined), provider];
+  }
+
   async run(constructor: E9AuthorityConstructor, steps: E9Step[], prepare?: (database: LegacyVaultDatabase) => Promise<void>): Promise<E9Transcript> {
     const database = await new LegacyVaultDatabase().open();
     await E9ScenarioRunner.pinUuidDefaults(database);
@@ -232,10 +245,10 @@ export class E9ScenarioRunner {
     determinism.reset();
     determinism.enabled = true;
     const now = vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const restoreDate = new E9DateClock().install(clock);
     const transcript: E9Transcript = { steps: [], tables: {}, upstream: [], relays: [] };
     try {
-      const authority = new constructor(database.db, this.vaultConfig(), relays,
-        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, provider);
+      const authority = new constructor(...E9ScenarioRunner.constructorArguments(constructor, database.db, this.vaultConfig(), relays, provider));
       const context = new E9Context(authority, database, relays, upstream, clock);
       for (const step of steps) {
         try {
@@ -254,6 +267,7 @@ export class E9ScenarioRunner {
       await authority.lock().catch(() => undefined);
       return transcript;
     } finally {
+      restoreDate();
       now.mockRestore();
       sodiumRandom.restore();
       determinism.enabled = false;
