@@ -351,7 +351,7 @@ describe('keyed join and memory backoff', () => {
     const first = admission.admitStart({ kind: 'container', key: 'job-1' }, async() => { ran.push('a') });
     const second = admission.admitStart({ kind: 'container', key: 'job-1' }, async() => { ran.push('b') });
     await settle();
-    expect(admission.getStatus().queuedLaunches).toBe(1);
+    expect(admission.status().queuedLaunches).toBe(1);
     admission.dispose();
     await Promise.allSettled([first, second]);
     expect(ran).toEqual([]);
