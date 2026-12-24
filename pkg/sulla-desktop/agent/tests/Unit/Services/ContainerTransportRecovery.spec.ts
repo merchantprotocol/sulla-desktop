@@ -397,7 +397,7 @@ describe('launcher compatibility', () => {
 });
 
 describe('launcher default transport ownership', () => {
-  it('keeps the persistent verified v2 default at launch and on real timer renewal', async() => {
+  it('keeps the persistent verified v2 default at launch, with no renewal timer, until the lifecycle closes', async() => {
     const guest = guestLauncher('2');
     const port = host['port']; host['port'] = 1;
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
@@ -412,9 +412,14 @@ describe('launcher default transport ownership', () => {
       const first = await verified();
       expect(host.peekToolSession(id)?.transportVersion).toBe('2');
       expect(host.peekToolSession(id)?.executionContext?.jti).toBe(first.tool_session_generation);
+      // #4626 deleted the capability renewal timer: the launcher token is lifecycle-bound, so no
+      // interval re-signs it or rotates its generation. It stays the same, still verifies against
+      // the live set, and still binds the session's current generation.
+      const signed = guest.files.get('SULLA_API_TOKEN');
       await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(guest.files.get('SULLA_API_TOKEN')).toBe(signed);
       const fresh = await verified();
-      expect(fresh.tool_session_generation).not.toBe(first.tool_session_generation);
+      expect(fresh.tool_session_generation).toBe(first.tool_session_generation);
       expect(host.peekToolSession(id)?.executionContext?.jti).toBe(fresh.tool_session_generation);
       expect(host.peekToolSession(id)?.transportVersion).toBe('2');
 
@@ -435,6 +440,11 @@ describe('launcher default transport ownership', () => {
       // A copy of the labels does not own this session.
       host.rebindSession(id, state, 60_000, { ...binding });
       expect(host.peekToolSession(id)?.transportVersion).toBeUndefined();
+
+      // Closing the lifecycle is what ends the token (it replaced the timer as the bound).
+      const closing = lifecycle; lifecycle = undefined;
+      await closing.close();
+      await expect(verified()).rejects.toThrow();
     } finally {
       guest.detach();
       try { await lifecycle?.close() } finally {
