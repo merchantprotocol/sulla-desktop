@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vite
 const mocks = vi.hoisted(() => ({
   evalFn: vi.fn(), queryAll: vi.fn(),
   hget: vi.fn(), hgetall: vi.fn(), hset: vi.fn(), hdel: vi.fn(), del: vi.fn(),
-  pipelineExec: vi.fn(async() => []),
+  pipelineExec: vi.fn(async(): Promise<unknown[]> => []),
   query: vi.fn(<T = unknown>(_sql: string, _params?: unknown[]): Promise<T[]> => Promise.resolve([])),
 }));
 vi.mock('@pkg/agent/database/RedisClient', () => ({ redisClient: {
