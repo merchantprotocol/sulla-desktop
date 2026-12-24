@@ -41,13 +41,23 @@ export class KeyedSerialQueue {
   }
 }
 
+/** Releases one read token. Idempotent. */
+export type WorkspaceGateRelease = () => void;
+
 /**
- * Marks a repo's workspace as resetting. New ensures and attaches wait on
- * `whenOpen` until the reset finishes (successfully or not), so nobody
- * attaches to a container that is about to be removed.
+ * Reader/writer gate per repo. Ensure, attach, detach and install hold a
+ * read token for their whole run; a reset is the writer. `close` first stops
+ * new readers (writer preference, so a stream of attaches cannot starve a
+ * reset), then waits for the readers already inside to drain, so a reset
+ * never removes a container or checkout under a running ensure/attach/install.
+ *
+ * Code the reset itself calls (ensureDuringReset, restore) must not enter the
+ * gate: it would wait for the reset it is part of.
  */
 export class WorkspaceResetGate {
   private readonly closed = new Map<string, { done: Promise<void>; open: () => void }>();
+  private readonly readers = new Map<string, number>();
+  private readonly drained = new Map<string, () => void>();
 
   isResetting(repo: string): boolean {
     return this.closed.has(repo);
@@ -57,16 +67,53 @@ export class WorkspaceResetGate {
     while (this.closed.has(repo)) await this.closed.get(repo)!.done;
   }
 
-  /** Closes the gate and returns the function that reopens it. Throws if a reset already runs. */
-  close(repo: string): () => void {
+  /** Waits while a reset runs, then holds a read token until the returned release is called. */
+  async enter(repo: string): Promise<WorkspaceGateRelease> {
+    await this.whenOpen(repo);
+    this.readers.set(repo, (this.readers.get(repo) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (this.readers.get(repo) ?? 1) - 1;
+      if (left > 0) {
+        this.readers.set(repo, left);
+        return;
+      }
+      this.readers.delete(repo);
+      this.drained.get(repo)?.();
+    };
+  }
+
+  /** Runs `action` holding a read token. */
+  async withReader<T>(repo: string, action: () => Promise<T>): Promise<T> {
+    const release = await this.enter(repo);
+    try {
+      return await action();
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Closes the gate, waits until no reader is inside, and returns the
+   * function that reopens it. Throws if a reset already runs.
+   */
+  async close(repo: string): Promise<() => void> {
     if (this.closed.has(repo)) throw new Error(`Workspace ${ repo } is already resetting`);
     let open!: () => void;
     const done = new Promise<void>(resolve => { open = resolve });
     const entry = { done, open };
     this.closed.set(repo, entry);
-    return () => {
+    const reopen = () => {
       if (this.closed.get(repo) === entry) this.closed.delete(repo);
+      this.drained.delete(repo);
       open();
     };
+    if ((this.readers.get(repo) ?? 0) > 0) {
+      await new Promise<void>(resolve => this.drained.set(repo, resolve));
+      this.drained.delete(repo);
+    }
+    return reopen;
   }
 }

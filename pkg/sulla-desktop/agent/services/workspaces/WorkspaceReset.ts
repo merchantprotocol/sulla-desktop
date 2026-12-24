@@ -12,6 +12,12 @@ import type { WorkspaceContainerShell } from './WorkspaceContainerShell';
 import type { WorktreeLocalState } from './SharedWorkspaceTypes';
 
 export interface RescuedBranch extends WorktreeLocalState {
+  /**
+   * `worktree`: a checked-out branch (bundle + patch + untracked files).
+   * `branch`: a local branch with no worktree whose commits origin lacks.
+   * `stash`: a stash entry (`branch` is `stash@{n}`; in the bundle as `refs/sulla-rescue/stash-<n>`).
+   */
+  kind:           'worktree' | 'branch' | 'stash';
   /** `git bundle` of the commits origin does not have (fetch or clone from it). */
   bundlePath?:    string;
   /** `git diff HEAD --binary` of uncommitted tracked changes. */
@@ -41,30 +47,38 @@ export interface WorkspaceResetDependencies {
   leases:    BranchWriterLeases;
   gate:      WorkspaceResetGate;
   now?:      () => number;
+  /** How long the reset waits for ensure.lock/git.lock held by another Sulla process. */
+  lockWaitSeconds?: number;
 }
 
 /**
  * "Reset workspace": dump a repo's container, checkout and worktrees, and
  * rebuild from GitHub (the VM mirror) and the shared package store (kept).
  *
- * Attached agents are tolerated: the gate makes new ensures/attaches wait,
- * leases are kept, and worktree paths are derived from the branch, so a live
- * agent finds its branch at the same path afterwards. Every branch on origin
- * comes back (W4). Local-only work is bundled into the state dir's rescue
- * folder first and reported; if the old workspace cannot even be inspected,
- * the whole directory is moved aside rather than deleted.
+ * Attached agents are tolerated: the gate is a reader/writer gate, so the
+ * reset first stops new ensures/attaches/installs and then waits for the
+ * running ones to finish; the container removal and wipe run under the
+ * repo's ensure.lock and git.lock (against other Sulla processes). Leases are
+ * kept, and worktree paths are derived from the branch, so a live agent
+ * finds its branch at the same path afterwards. Every branch on origin comes
+ * back (W4). Local-only work (worktrees that are unpushed, dirty or not
+ * inspectable, local branches origin lacks, stashes) is bundled into the
+ * state dir's rescue folder first and reported; if the old workspace cannot
+ * even be inspected, the whole directory is moved aside rather than deleted.
  */
 export class WorkspaceReset {
   private readonly now: () => number;
+  private readonly lockWaitSeconds: number;
 
   constructor(private readonly deps: WorkspaceResetDependencies) {
     this.now = deps.now ?? Date.now;
+    this.lockWaitSeconds = deps.lockWaitSeconds ?? 5 * 60;
   }
 
   async reset(repo: string): Promise<WorkspaceResetReport> {
     const started = this.now();
     const layout = SharedWorkspaceLayout.forRepo(repo);
-    const open = this.deps.gate.close(layout.repo);
+    const open = await this.deps.gate.close(layout.repo);
     try {
       const workspace = this.deps.registry.describe(layout.repo);
       const attachedJobs = [...new Set((await this.deps.leases.list(layout)).map(lease => lease.jobId))];
@@ -76,16 +90,16 @@ export class WorkspaceReset {
         branches = await this.deps.worktrees.listWorktrees(workspace);
         for (const entry of branches) {
           const state = await this.deps.worktrees.localState(workspace, entry.branch, entry.path);
-          if (state.unpushedCommits > 0 || state.dirty) rescued.push(await this.rescue(layout, state, stamp));
+          if (this.deps.worktrees.holdsLocalWork(state)) rescued.push(await this.rescue(layout, state, stamp));
         }
+        rescued.push(...await this.rescueRefs(layout, workspace.checkoutPath, branches.map(entry => entry.branch), stamp));
       } catch {
         // Container gone or checkout broken: keep everything by moving it aside.
         preservedRoot = await this.preserveRoot(layout, stamp);
         branches = (await this.deps.leases.list(layout)).map(lease => ({ branch: lease.branch, path: layout.worktreePath(lease.branch) }));
       }
 
-      await this.deps.shell.guestScript('sulla-ws-reset-remove', 'docker rm --force "$1" >/dev/null 2>&1 || true', [layout.containerName]);
-      if (!preservedRoot) await this.wipe(layout);
+      if (!preservedRoot) await this.removeAndWipe(layout);
       this.deps.registry.invalidate(layout.repo);
       const rebuilt = await this.deps.registry.ensureDuringReset(layout.repo);
 
@@ -123,21 +137,82 @@ export class WorkspaceReset {
       patchPath:     made.has('patch') ? `${ base }.patch` : undefined,
       untrackedPath: made.has('untracked') ? `${ base }-untracked.tgz` : undefined,
       restored:      false,
+      kind:          'worktree',
     };
   }
 
-  /** Deletes only the rebuildable parts. `.sulla` (leases, rescue, git HOME) survives. */
-  private async wipe(layout: SharedWorkspaceLayout): Promise<void> {
+  /**
+   * Bundles, from the main checkout, every local branch not checked out in a
+   * worktree (those are rescued per worktree) whose commits origin lacks,
+   * plus every stash entry, into one `refs.bundle`. Throws when git cannot
+   * read the repo, which sends the reset down the move-aside path.
+   */
+  private async rescueRefs(layout: SharedWorkspaceLayout, checkoutPath: string, worktreeBranches: string[], stamp: string): Promise<RescuedBranch[]> {
+    const bundlePath = `${ layout.rescueDir }/${ stamp }/refs.bundle`;
+    const output = await this.deps.shell.script(layout.containerName, 'sulla-ws-rescue-refs', [
+      'set -eu',
+      'main="$1"; bundle="$2"; shift 2',
+      'skip=" $* "; refs=""',
+      'for r in $(git -C "$main" for-each-ref --format="%(refname)" refs/heads); do',
+      '  b=${r#refs/heads/}',
+      '  case "$skip" in *" $b "*) continue;; esac',
+      '  n=$(git -C "$main" rev-list --count "$r" --not --remotes=origin)',
+      '  [ "$n" -gt 0 ] || continue',
+      '  echo "branch $n $b"; refs="$refs $r"',
+      'done',
+      'if git -C "$main" rev-parse -q --verify refs/stash >/dev/null; then',
+      '  i=0',
+      '  for c in $(git -C "$main" reflog show --format=%H refs/stash); do',
+      '    git -C "$main" update-ref "refs/sulla-rescue/stash-$i" "$c"',
+      '    echo "stash 1 stash@{$i}"; refs="$refs refs/sulla-rescue/stash-$i"; i=$((i + 1))',
+      '  done',
+      'fi',
+      'if [ -n "$refs" ]; then',
+      '  mkdir -p "$(dirname "$bundle")"',
+      '  git -C "$main" bundle create --quiet "$bundle" $refs --not --remotes=origin',
+      '  echo bundle',
+      'fi',
+      'for r in $(git -C "$main" for-each-ref --format="%(refname)" refs/sulla-rescue); do git -C "$main" update-ref -d "$r"; done',
+    ].join('\n'), [checkoutPath, bundlePath, ...worktreeBranches], {
+      timeoutMs: 10 * 60_000,
+      lock:      { path: layout.gitLock, mode: 'exclusive', waitSeconds: this.lockWaitSeconds },
+    });
+    const lines = output.split('\n').map(line => line.trim());
+    if (!lines.includes('bundle')) return [];
+    return lines.flatMap(line => {
+      const match = /^(branch|stash) (\d+) (.+)$/.exec(line);
+      if (!match) return [];
+      return [{
+        kind: match[1] as 'branch' | 'stash', branch: match[3], path: checkoutPath,
+        unpushedCommits: Number(match[2]), dirty: false, condition: 'inspected' as const,
+        bundlePath, restored: false,
+      }];
+    });
+  }
+
+  /**
+   * Removes the container and deletes only the rebuildable parts, under the
+   * repo's ensure.lock and git.lock so no other Sulla process creates,
+   * clones or adds a worktree mid-wipe. `.sulla` (leases, rescue, git HOME) survives.
+   */
+  private async removeAndWipe(layout: SharedWorkspaceLayout): Promise<void> {
     await this.deps.shell.guestScript('sulla-ws-reset-wipe', [
       'set -eu',
       'root="$1"',
       'case "$root" in "$2"/*) ;; *) exit 73;; esac',
+      'docker rm --force "$4" >/dev/null 2>&1 || true',
       'sudo rm -rf -- "$root/main" "$root/main.tmp" "$root/wt" "$root/wt-ro" "$3"',
-    ].join('\n'), [layout.root, SHARED_WORKSPACES_ROOT, layout.installMarker],
-    { timeoutMs: 10 * 60_000 });
+    ].join('\n'), [layout.root, SHARED_WORKSPACES_ROOT, layout.installMarker, layout.containerName], {
+      timeoutMs: 10 * 60_000 + this.lockWaitSeconds * 1000,
+      lock:      this.resetLocks(layout),
+    });
   }
 
-  /** Moves main/wt/wt-ro intact (commits included) into the rescue folder; instant on the same disk. */
+  private resetLocks(layout: SharedWorkspaceLayout) {
+    return [layout.ensureLock, layout.gitLock].map(path => ({ path, mode: 'exclusive' as const, waitSeconds: this.lockWaitSeconds }));
+  }
+
+  /** Moves main/wt/wt-ro intact (commits included) into the rescue folder and removes the container, under ensure.lock + git.lock. */
   private async preserveRoot(layout: SharedWorkspaceLayout, stamp: string): Promise<string> {
     const target = `${ layout.rescueDir }/${ stamp }/workspace`;
     await this.deps.shell.guestScript('sulla-ws-reset-preserve', [
@@ -146,7 +221,11 @@ export class WorkspaceReset {
       'sudo mkdir -p "$target"',
       'for d in main wt wt-ro; do if [ -e "$root/$d" ]; then sudo mv -- "$root/$d" "$target/$d"; fi; done',
       'sudo rm -rf -- "$root/main.tmp" "$3"',
-    ].join('\n'), [layout.root, target, layout.installMarker]);
+      'docker rm --force "$4" >/dev/null 2>&1 || true',
+    ].join('\n'), [layout.root, target, layout.installMarker, layout.containerName], {
+      timeoutMs: 2 * 60_000 + this.lockWaitSeconds * 1000,
+      lock:      this.resetLocks(layout),
+    });
     return target;
   }
 }

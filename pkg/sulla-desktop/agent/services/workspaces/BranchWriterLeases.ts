@@ -18,7 +18,11 @@ export interface StoredLease extends WriterLease {
 
 export interface LeaseAcquisition {
   lease:     StoredLease;
-  /** No live writer held the branch (none, a dead job's, or this job's own earlier lease). */
+  /**
+   * True only when no valid lease existed, or another job held it and the
+   * liveness probe reported that job dead. False when this job re-acquires
+   * its own lease: its own writer may be mid-commit, so its git locks are live.
+   */
   tookOver:  boolean;
   /** This call created the lease; release it if the attach then fails. */
   created:   boolean;
@@ -50,7 +54,8 @@ export class BranchWriterLeases {
         acquiredAt: current.lease?.jobId === jobId ? current.lease.acquiredAt : this.now(),
       };
       if (await this.swap(layout, branch, current.hash, JSON.stringify(lease))) {
-        return { lease, tookOver: true, created: current.lease?.jobId !== jobId };
+        const own = current.lease?.jobId === jobId;
+        return { lease, tookOver: !own, created: !own };
       }
       // Another process changed it between read and swap; re-read and decide again.
     }

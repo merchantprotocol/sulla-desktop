@@ -11,6 +11,7 @@ import type { SharedPackageStore } from './SharedPackageStore';
 import { SHARED_WORKSPACES_ROOT, SharedWorkspaceLayout } from './SharedWorkspaceLayout';
 import { KeyedSingleFlight, WorkspaceResetGate } from './WorkspaceConcurrency';
 import type { WorkspaceContainerShell } from './WorkspaceContainerShell';
+import type { WorkspaceOriginRefresher } from './WorkspaceOriginRefresher';
 import type {
   AgentImageProvider, GuestIdentityProvider, SharedWorkspace, WorkspaceGuestCommands, WorkspaceMirrorSource,
 } from './SharedWorkspaceTypes';
@@ -22,7 +23,9 @@ export interface SharedWorkspaceRegistryDependencies {
   image:    AgentImageProvider;
   mirror:   WorkspaceMirrorSource;
   store:    SharedPackageStore;
-  /** Shared with BranchWorktreeManager and WorkspaceReset: ensures wait while a reset runs. */
+  /** Shared with BranchWorktreeManager: TTL'd mirror + workspace fetch, outside git.lock. */
+  refresher: WorkspaceOriginRefresher;
+  /** Shared with BranchWorktreeManager and WorkspaceReset: an ensure holds a read token; a reset waits for it. */
   gate:     WorkspaceResetGate;
   /** Extra `docker create` args (egress proxy env/labels, resource limits) supplied by the launcher wiring. */
   extraCreateArgs?: (layout: SharedWorkspaceLayout) => Promise<string[]>;
@@ -45,6 +48,10 @@ const KEEPALIVE = ['--init', '--entrypoint', 'sleep'];
  * - cross-process: container create/start and the first clone run under a
  *   guest flock on the repo's `ensure.lock`, and each step re-checks state
  *   inside the lock, so exactly one container, clone and install happen.
+ * Every ensure also brings the main checkout to origin's default branch
+ * (detached) and reinstalls when its lockfiles changed, so new worktrees
+ * never link to stale node_modules.
+ * An ensure holds a reset-gate read token; a reset waits for it to finish.
  * No restart policy: after a VM restart the next ensure starts it again.
  */
 export class SharedWorkspaceRegistry {
@@ -76,27 +83,34 @@ export class SharedWorkspaceRegistry {
 
   async ensure(repo: string): Promise<SharedWorkspace> {
     const layout = SharedWorkspaceLayout.forRepo(repo);
-    await this.deps.gate.whenOpen(layout.repo);
-    return this.ensureDuringReset(layout.repo);
+    return this.deps.gate.withReader(layout.repo, () => this.flights.run(layout.repo, () => this.ensureNow(layout, false)));
   }
 
-  /** For WorkspaceReset only: ensure while the reset gate is closed. */
-  ensureDuringReset(repo: string): Promise<SharedWorkspace> {
+  /**
+   * For WorkspaceReset only (it holds the gate as writer): a fresh ensure
+   * that bypasses both the in-process single-flight (an in-flight pre-reset
+   * promise must not be reused) and the verified-TTL cache.
+   */
+  async ensureDuringReset(repo: string): Promise<SharedWorkspace> {
     const layout = SharedWorkspaceLayout.forRepo(repo);
-    return this.flights.run(layout.repo, () => this.ensureNow(layout));
+    this.invalidate(layout.repo);
+    return this.ensureNow(layout, true);
   }
 
   /** Forget the cached verification (after a reset removed the container). */
   invalidate(repo: string): void {
-    this.verifiedAt.delete(SharedWorkspaceLayout.forRepo(repo).repo);
+    const normalized = SharedWorkspaceLayout.forRepo(repo).repo;
+    this.verifiedAt.delete(normalized);
+    this.deps.refresher.invalidate(normalized);
   }
 
-  private async ensureNow(layout: SharedWorkspaceLayout): Promise<SharedWorkspace> {
+  private async ensureNow(layout: SharedWorkspaceLayout, fresh: boolean): Promise<SharedWorkspace> {
     const workspace = this.describe(layout.repo);
     const verified = this.verifiedAt.get(layout.repo);
-    if (verified !== undefined && this.now() - verified < this.verifiedTtlMs) return workspace;
+    if (!fresh && verified !== undefined && this.now() - verified < this.verifiedTtlMs) return workspace;
 
-    if (await this.isReady(layout, workspace)) {
+    if (await this.isReady(layout)) {
+      await this.syncMainCheckout(workspace);
       this.verifiedAt.set(layout.repo, this.now());
       return workspace;
     }
@@ -108,20 +122,31 @@ export class SharedWorkspaceRegistry {
     await this.ensureContainer(layout, uid, gid);
     await this.deps.store.prepareOwnership(workspace, uid, gid);
     await this.ensureCheckout(layout, mirrorPath);
-    await this.deps.store.installIfNeeded(workspace);
+    await this.syncMainCheckout(workspace);
     this.verifiedAt.set(layout.repo, this.now());
     return workspace;
   }
 
-  /** Fast path for W2 (join in <5 s): one guest call, no clone, no install. */
-  private async isReady(layout: SharedWorkspaceLayout, workspace: SharedWorkspace): Promise<boolean> {
+  /**
+   * Main checkout to origin/HEAD and install current. Cheap when nothing
+   * changed: one TTL'd fetch (shared with attaches) and one probe; the
+   * checkout move and install run only when origin or the lockfiles moved,
+   * under git.lock and the packages locks.
+   */
+  private async syncMainCheckout(workspace: SharedWorkspace): Promise<void> {
+    await this.deps.refresher.refresh(workspace);
+    if (await this.deps.store.mainIsCurrent(workspace)) return;
+    await this.deps.store.syncMain(workspace);
+  }
+
+  /** Fast path for W2 (join in <5 s): one guest call, no clone. */
+  private async isReady(layout: SharedWorkspaceLayout): Promise<boolean> {
     const state = await this.deps.guest.run(['sh', '-c', [
       'running=$(docker inspect -f "{{.State.Running}}" "$1" 2>/dev/null || echo missing)',
       'mode=$(docker inspect -f "{{index .Config.Labels \\"com.sulla.workspace-mode\\"}}" "$1" 2>/dev/null || echo none)',
       'if [ "$running" = true ] && [ "$mode" = "$3" ] && [ -d "$2/.git" ]; then echo ready; else echo not-ready; fi',
     ].join('\n'), 'sulla-ws-probe', layout.containerName, layout.checkoutPath, layout.labels()['com.sulla.workspace-mode']]);
-    if (state.trim() !== 'ready') return false;
-    return this.deps.store.installIsCurrent(workspace);
+    return state.trim() === 'ready';
   }
 
   private async prepareDirectories(layout: SharedWorkspaceLayout, uid: number, gid: number): Promise<void> {

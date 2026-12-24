@@ -6,8 +6,9 @@
 import { GuestWorkspaceLock } from './GuestWorkspaceLock';
 import { WorkspaceInstallPausedError } from './SharedWorkspaceErrors';
 import { SHARED_PACKAGE_STORE_MOUNT, SHARED_PACKAGE_STORE_VOLUME, SharedWorkspaceLayout } from './SharedWorkspaceLayout';
+import type { WorkspaceResetGate } from './WorkspaceConcurrency';
 import type { WorkspaceContainerShell } from './WorkspaceContainerShell';
-import type { SharedWorkspace, WorkspaceGuestCommands } from './SharedWorkspaceTypes';
+import type { SharedWorkspace, WorkspaceGuestCommands, WorktreeDependencies } from './SharedWorkspaceTypes';
 
 export const INSTALL_MIN_FREE_BYTES = 5 * 1024 * 1024 * 1024;
 
@@ -21,7 +22,24 @@ export interface SharedPackageStoreOptions {
   runWaitSeconds?:     number;
   /** Guest paths whose free space gates installs (the workspace root's disk and Docker's). */
   diskPaths?:          (workspace: SharedWorkspace) => string[];
+  /** Shared reset gate: a public `install` holds a read token so a reset waits for it. */
+  gate?:               WorkspaceResetGate;
+  /** How long moving the main checkout waits for git.lock. */
+  gitLockWaitSeconds?: number;
 }
+
+export interface InstallOptions {
+  /** Re-checked under the exclusive lock: skip when the install marker already matches. */
+  skipIfCurrent?:    boolean;
+  /**
+   * Main checkout only: `git checkout --detach <ref>` first, under the repo's
+   * git.lock and the packages locks, so source and node_modules change together.
+   */
+  checkoutDetached?: string;
+}
+
+/** Marker a worktree's own install writes, so the next attach does not reinstall. */
+const WORKTREE_INSTALL_MARKER = 'node_modules/.sulla-install.sha256';
 
 /** The script that picks the repo's own package manager from its lockfile. Runs inside the container. */
 const INSTALL_SCRIPT = [
@@ -48,6 +66,8 @@ const LOCKFILE_HASH = 'cat package.json yarn.lock .yarnrc.yml pnpm-lock.yaml pac
  * test or run command takes it shared. A two-lock gate stops a steady stream
  * of test runs from starving an install: the installer holds the gate while it
  * waits, and readers pass the gate (briefly, shared) before taking their lock.
+ * Every lock is taken inside the container, around the yarn/test process
+ * itself, under an in-container deadline shorter than the host timeout.
  */
 export class SharedPackageStore {
   private readonly minFreeBytes: number;
@@ -55,6 +75,8 @@ export class SharedPackageStore {
   private readonly installWaitSeconds: number;
   private readonly runWaitSeconds: number;
   private readonly diskPaths: (workspace: SharedWorkspace) => string[];
+  private readonly gate?: WorkspaceResetGate;
+  private readonly gitLockWaitSeconds: number;
 
   constructor(
     private readonly guest: WorkspaceGuestCommands,
@@ -67,6 +89,8 @@ export class SharedPackageStore {
     this.installWaitSeconds = options.installWaitSeconds ?? 30 * 60;
     this.runWaitSeconds = options.runWaitSeconds ?? 30 * 60;
     this.diskPaths = options.diskPaths ?? (workspace => [SharedWorkspaceLayout.forRepo(workspace.repo).root, '/var/lib/docker']);
+    this.gate = options.gate;
+    this.gitLockWaitSeconds = options.gitLockWaitSeconds ?? 120;
   }
 
   get volume(): string { return SHARED_PACKAGE_STORE_VOLUME }
@@ -122,34 +146,26 @@ export class SharedPackageStore {
    * dependencies) under the exclusive lock. In a worktree the shared
    * node_modules symlinks are replaced first, so a branch's install can never
    * rewrite the main checkout's packages that other agents are using.
+   * Holds a reset-gate read token: a reset waits for a running install.
    */
-  async install(workspace: SharedWorkspace, cwd: string, skipIfCurrent = false): Promise<void> {
-    await this.assertDiskRoom(workspace);
-    const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
-    const script = [
-      'set -eu',
-      // Re-checked under the exclusive lock: a second Sulla process that raced here installs nothing.
-      `if [ "$5" = skip-if-current ] && [ -f "$4" ] && [ "$(cat "$4")" = "$(cd "$1" && ${ LOCKFILE_HASH })" ]; then exit 0; fi`,
-      'if [ "$1" != "$3" ]; then find "$1" -maxdepth 4 -name node_modules -type l -exec rm -f -- {} + ; fi',
-      `(\n${ INSTALL_SCRIPT }\n)`,
-      `if [ "$1" = "$3" ]; then (cd "$1" && ${ LOCKFILE_HASH }) > "$4.next" && mv -f "$4.next" "$4"; fi`,
-    ].join('\n');
-    const exec = ['docker', 'exec', '--workdir', cwd, workspace.containerName, 'sh', '-c', script, 'sulla-ws-install',
-      cwd, SHARED_PACKAGE_STORE_MOUNT, workspace.checkoutPath, layout.installMarker, skipIfCurrent ? 'skip-if-current' : 'always'];
-    // Gate first (held while waiting, so new readers queue behind this install), then the packages lock.
-    const locked = this.locks.wrap(layout.packagesGateLock, 'exclusive', this.installWaitSeconds,
-      this.locks.wrap(layout.packagesLock, 'exclusive', this.installWaitSeconds, exec));
-    try {
-      await this.guest.run(locked, undefined, this.installTimeoutMs);
-    } catch (error) {
-      throw this.locks.translate(error, layout.packagesLock, this.installWaitSeconds);
-    }
+  async install(workspace: SharedWorkspace, cwd: string, options: InstallOptions = {}): Promise<void> {
+    if (!this.gate) return this.installNow(workspace, cwd, options);
+    return this.gate.withReader(workspace.repo, () => this.installNow(workspace, cwd, options));
   }
 
-  /** Installs in the main checkout only when its lockfiles changed since the last install. */
+  /**
+   * Brings the main checkout to origin's default branch and installs when its
+   * lockfiles changed. Caller holds the reset gate (SharedWorkspaceRegistry)
+   * or is the reset itself.
+   */
+  async syncMain(workspace: SharedWorkspace): Promise<void> {
+    await this.installNow(workspace, workspace.checkoutPath, { skipIfCurrent: true, checkoutDetached: 'origin/HEAD' });
+  }
+
+  /** Installs in the main checkout only when its lockfiles changed since the last install. Caller holds the gate. */
   async installIfNeeded(workspace: SharedWorkspace): Promise<boolean> {
     if (await this.installIsCurrent(workspace)) return false;
-    await this.install(workspace, workspace.checkoutPath, true);
+    await this.installNow(workspace, workspace.checkoutPath, { skipIfCurrent: true });
     return true;
   }
 
@@ -163,20 +179,64 @@ export class SharedPackageStore {
     return state.trim() === 'current';
   }
 
+  /** True when the main checkout sits at origin's default branch and its install matches its lockfiles. */
+  async mainIsCurrent(workspace: SharedWorkspace): Promise<boolean> {
+    const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
+    const state = await this.shell.script(workspace.containerName, 'sulla-ws-main-current', [
+      'cd "$1" || { echo stale; exit 0; }',
+      'head=$(git rev-parse -q --verify HEAD 2>/dev/null || echo none)',
+      'want=$(git rev-parse -q --verify origin/HEAD 2>/dev/null || echo "$head")',
+      '[ "$head" = "$want" ] || { echo stale; exit 0; }',
+      'now=$(' + LOCKFILE_HASH + ')',
+      'if [ -f "$2" ] && [ "$(cat "$2")" = "$now" ]; then echo current; else echo stale; fi',
+    ].join('\n'), [workspace.checkoutPath, layout.installMarker]);
+    return state.trim() === 'current';
+  }
+
+  private async installNow(workspace: SharedWorkspace, cwd: string, options: InstallOptions): Promise<void> {
+    await this.assertDiskRoom(workspace);
+    const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
+    const isMain = cwd === workspace.checkoutPath;
+    const script = [
+      'set -eu',
+      // $6: main checkout only, moved to origin's default branch under the same locks as its install.
+      // git.lock only around the checkout: attaches are not held up for a whole install.
+      'if [ "$1" = "$3" ] && [ -n "$6" ]; then flock -x -w "$9" -E 75 "$8" git -C "$1" checkout --quiet --detach "$6"; fi',
+      'if [ "$1" = "$3" ]; then marker="$4"; else marker="$1/$7"; fi',
+      // Re-checked under the exclusive lock: a second Sulla process that raced here installs nothing.
+      `if [ "$5" = skip-if-current ] && [ -f "$marker" ] && [ "$(cat "$marker")" = "$(cd "$1" && ${ LOCKFILE_HASH })" ]; then exit 0; fi`,
+      'if [ "$1" != "$3" ]; then find "$1" -maxdepth 4 -name node_modules -type l -exec rm -f -- {} + ; fi',
+      `(\n${ INSTALL_SCRIPT }\n)`,
+      `if [ "$1" = "$3" ] || [ -d "$1/node_modules" ]; then (cd "$1" && ${ LOCKFILE_HASH }) > "$marker.next" && mv -f "$marker.next" "$marker"; fi`,
+    ].join('\n');
+    // Inside the container: the gate first (held while waiting, so new readers queue behind this
+    // install), then the packages lock; git.lock is taken last and only for the main checkout move.
+    // Nothing takes the packages locks while holding git.lock, so this order cannot deadlock.
+    const locks = [layout.packagesGateLock, layout.packagesLock]
+      .map(path => ({ path, mode: 'exclusive' as const, waitSeconds: this.installWaitSeconds }));
+    await this.shell.script(workspace.containerName, 'sulla-ws-install', script, [
+      cwd, SHARED_PACKAGE_STORE_MOUNT, workspace.checkoutPath, layout.installMarker,
+      options.skipIfCurrent ? 'skip-if-current' : 'always', isMain ? options.checkoutDetached ?? '' : '', WORKTREE_INSTALL_MARKER,
+      layout.gitLock, String(this.gitLockWaitSeconds),
+    ], { cwd, timeoutMs: this.installTimeoutMs, lock: locks });
+  }
+
   /**
    * Runs a test/run command under the shared packages lock: it waits while an
    * install runs and blocks a new install until it finishes. Returns stdout.
    */
   async runShared(workspace: SharedWorkspace, cwd: string, script: string, args: string[] = [], timeoutMs = 30 * 60_000): Promise<string> {
     const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
-    const exec = ['docker', 'exec', '--workdir', cwd, workspace.containerName, 'sh', '-c', script, 'sulla-ws-run', ...args];
-    const gated = ['sh', '-c',
+    // Both shared locks are taken inside the container, so they last as long as the test process itself.
+    const wait = Math.min(this.runWaitSeconds, Math.max(0, this.shell.deadlineSeconds(timeoutMs) - 1));
+    const command = ['sh', '-c',
       'w="$1"; gate="$2"; lock="$3"; shift 3; flock -s -w "$w" -E 75 "$gate" true || exit $?; exec flock -s -w "$w" -E 75 "$lock" "$@"',
-      'sulla-ws-shared-lock', String(this.runWaitSeconds), layout.packagesGateLock, layout.packagesLock, ...exec];
+      'sulla-ws-shared-lock', String(wait), layout.packagesGateLock, layout.packagesLock,
+      'sh', '-c', script, 'sulla-ws-run', ...args];
     try {
-      return await this.guest.run(gated, undefined, timeoutMs);
+      return await this.shell.containerRun(workspace.containerName, 'sulla-ws-run', command, { cwd, timeoutMs });
     } catch (error) {
-      throw this.locks.translate(error, layout.packagesLock, this.runWaitSeconds);
+      throw this.locks.translate(error, layout.packagesLock, wait);
     }
   }
 
@@ -185,20 +245,36 @@ export class SharedPackageStore {
    * main checkout's install: a new worktree costs only its source files.
    * `node_modules` (no slash) goes in the shared info/exclude because a
    * `node_modules/` gitignore rule does not match a symlink.
+   *
+   * Never links a branch to packages installed for different lockfiles: when
+   * the worktree's lockfile hash differs from the main install's marker, the
+   * worktree gets its own install instead (`installed`), and a worktree whose
+   * own install already matches is left alone (`own-install`). Caller holds
+   * the reset gate or is the reset.
    */
-  async linkSharedModules(workspace: SharedWorkspace, worktreePath: string): Promise<void> {
-    await this.shell.script(workspace.containerName, 'sulla-ws-link-modules', [
+  async linkSharedModules(workspace: SharedWorkspace, worktreePath: string): Promise<WorktreeDependencies> {
+    const layout = SharedWorkspaceLayout.forRepo(workspace.repo);
+    const output = await this.shell.script(workspace.containerName, 'sulla-ws-link-modules', [
       'set -eu',
-      'main="$1"; wt="$2"',
+      'main="$1"; wt="$2"; marker="$3"; own="$2/$4"',
       'exclude="$(git -C "$main" rev-parse --git-common-dir)/info/exclude"',
       'case "$exclude" in /*) ;; *) exclude="$main/$exclude";; esac',
       'mkdir -p "$(dirname "$exclude")"',
       'grep -qx node_modules "$exclude" 2>/dev/null || printf "node_modules\\n" >> "$exclude"',
+      `want=$(cd "$wt" && ${ LOCKFILE_HASH })`,
+      'if [ -f "$own" ] && [ "$(cat "$own")" = "$want" ]; then echo own-install; exit 0; fi',
+      'if [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$want" ]; then echo stale; exit 0; fi',
       'cd "$main"',
       'find . -maxdepth 4 -path ./.git -prune -o -name node_modules -type d -prune -print | while IFS= read -r rel; do',
       '  rel="${rel#./}"; target="$wt/$rel"; parent=$(dirname "$target")',
       '  if [ -d "$parent" ] && [ ! -e "$target" ] && [ ! -L "$target" ]; then ln -s "$main/$rel" "$target"; fi',
       'done',
-    ].join('\n'), [workspace.checkoutPath, worktreePath]);
+      'echo shared',
+    ].join('\n'), [workspace.checkoutPath, worktreePath, layout.installMarker, WORKTREE_INSTALL_MARKER]);
+    const state = output.trim().split('\n').pop();
+    if (state === 'own-install') return 'own-install';
+    if (state === 'shared') return 'shared';
+    await this.installNow(workspace, worktreePath, {});
+    return 'installed';
   }
 }

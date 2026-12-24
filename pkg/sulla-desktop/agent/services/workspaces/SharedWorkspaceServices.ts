@@ -12,6 +12,7 @@ import { SharedWorkspaceRegistry } from './SharedWorkspaceRegistry';
 import { WorkspaceResetGate } from './WorkspaceConcurrency';
 import { WorkspaceContainerShell } from './WorkspaceContainerShell';
 import { WorkspaceIsolationPolicy } from './WorkspaceIsolationPolicy';
+import { WorkspaceOriginRefresher } from './WorkspaceOriginRefresher';
 import { WorkspaceReset } from './WorkspaceReset';
 import type {
   AgentImageProvider, GuestIdentityProvider, JobLivenessProbe, WorkspaceGuestCommands, WorkspaceMirrorSource,
@@ -34,11 +35,13 @@ export interface SharedWorkspaceServicesInputs {
 /**
  * Composition root for the shared-workspace core: one instance per app
  * process, bound by the launcher wiring (a later story). All pieces share one
- * reset gate so ensures and attaches wait while a reset runs.
+ * reader/writer reset gate (ensures, attaches, detaches and installs are
+ * readers; a reset is the writer) and one origin refresher.
  */
 export class SharedWorkspaceServices {
   readonly gate = new WorkspaceResetGate();
   readonly store: SharedPackageStore;
+  readonly refresher: WorkspaceOriginRefresher;
   readonly registry: SharedWorkspaceRegistry;
   readonly leases: BranchWriterLeases;
   readonly worktrees: BranchWorktreeManager;
@@ -50,14 +53,15 @@ export class SharedWorkspaceServices {
     const guest = inputs.guest ?? adapter;
     const locks = new GuestWorkspaceLock();
     const shell = new WorkspaceContainerShell(guest, locks);
-    this.store = new SharedPackageStore(guest, shell, locks);
+    this.store = new SharedPackageStore(guest, shell, locks, { gate: this.gate });
+    this.refresher = new WorkspaceOriginRefresher(shell, inputs.mirror);
     this.registry = new SharedWorkspaceRegistry({
       guest, shell, identity: inputs.identity ?? adapter, image: inputs.image, mirror: inputs.mirror,
-      store: this.store, gate: this.gate, extraCreateArgs: inputs.extraCreateArgs,
+      store: this.store, refresher: this.refresher, gate: this.gate, extraCreateArgs: inputs.extraCreateArgs,
     });
     this.leases = new BranchWriterLeases(shell, inputs.liveness, inputs.instanceId);
     this.worktrees = new BranchWorktreeManager({
-      shell, leases: this.leases, store: this.store, mirror: inputs.mirror, gate: this.gate, describe: this.registry,
+      shell, leases: this.leases, store: this.store, refresher: this.refresher, gate: this.gate, describe: this.registry,
     });
     this.reset = new WorkspaceReset({
       shell, registry: this.registry, worktrees: this.worktrees, leases: this.leases, gate: this.gate,

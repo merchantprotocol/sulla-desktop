@@ -45,12 +45,30 @@ export interface SharedWorkspace {
   storeVolume:   string;
 }
 
+/**
+ * How a worktree got its node_modules: symlinks into the main install
+ * (lockfiles match), its own earlier install (still matching), or a fresh
+ * install because its lockfiles differ from the main checkout's.
+ */
+export type WorktreeDependencies = 'shared' | 'own-install' | 'installed';
+
+/**
+ * Local branch vs `origin/<branch>` at attach: `fast-forwarded` (local was
+ * behind and moved), `diverged` (both have commits; left alone), `ahead`
+ * (unpushed local commits), `current`, `from-origin` (new local branch
+ * tracking origin), `new` (not on origin).
+ */
+export type BranchOriginSync = 'current' | 'fast-forwarded' | 'ahead' | 'diverged' | 'behind' | 'from-origin' | 'new';
+
 /** A branch worktree an agent works in. */
 export interface AttachedWorktree {
-  workspace: SharedWorkspace;
-  branch:    string;
-  path:      string;
-  readOnly:  boolean;
+  workspace:     SharedWorkspace;
+  branch:        string;
+  path:          string;
+  readOnly:      boolean;
+  dependencies?: WorktreeDependencies;
+  /** Writer attach only. `behind` = a resumed worktree origin is ahead of (not moved: it may hold uncommitted work). */
+  originSync?:   BranchOriginSync;
 }
 
 /** Contents of a branch writer lease file. */
@@ -69,6 +87,12 @@ export interface WorktreeLocalState {
   unpushedCommits: number;
   /** Uncommitted tracked changes or untracked files. */
   dirty:           boolean;
+  /**
+   * `inspected`: the counts above are real. `missing`: the directory does not
+   * exist (nothing to lose). `unknown`: git could not read it (container
+   * down, broken worktree): treat as holding local work; never delete it.
+   */
+  condition:       'inspected' | 'missing' | 'unknown';
 }
 
 export interface DetachReport {

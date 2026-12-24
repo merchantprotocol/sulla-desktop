@@ -26,3 +26,11 @@ export class WorkspaceLockTimeoutError extends Error {
     this.name = 'WorkspaceLockTimeoutError';
   }
 }
+
+/** A workspace command ran past its in-container deadline and was killed (with its whole process group). */
+export class WorkspaceCommandTimeoutError extends Error {
+  constructor(readonly label: string, readonly seconds: number) {
+    super(`Workspace command ${ label } ran longer than ${ seconds }s and was stopped inside the container`);
+    this.name = 'WorkspaceCommandTimeoutError';
+  }
+}
