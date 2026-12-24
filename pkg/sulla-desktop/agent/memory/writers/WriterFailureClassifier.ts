@@ -5,6 +5,7 @@
 import {
   AuthExpired,
   AuthRevoked,
+  CandidateIncompatible,
   CliExhausted,
   ModelUnavailable,
   ProviderFailure,
@@ -105,6 +106,13 @@ export class WriterFailureClassifier implements WriterFailureClassifierPort {
   }
 
   private isDirectOutageError(error: object): boolean {
+    if (error instanceof CandidateIncompatible) {
+      // With encoded-byte range budgeting (fitPrefix) and candidate failover
+      // already breaking input-limit loops, any remaining CandidateIncompatible
+      // (e.g. accumulated writer session context or missing runtime container)
+      // must never burn thread attempts and silently park threads unreviewed.
+      return true;
+    }
     if (error instanceof InfrastructureFailure) return true;
     if (this.isOutageProviderFailure(error)) return true;
 

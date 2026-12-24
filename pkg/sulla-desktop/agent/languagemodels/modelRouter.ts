@@ -45,6 +45,8 @@ type Health = { status: 'cooling'|'error'; failures: number; until: number; last
 export const BACKOFF_FREE_FAILURES = 2;
 const BACKOFF_BASE_MS = 30_000;
 const BACKOFF_MAX_MS = 15 * 60_000;
+/** Verified quota exhaustion cools down immediately instead of spending free-failure probes. */
+const QUOTA_DEFAULT_COOLDOWN_MS = 5 * 60_000;
 /** A provider-stated reset (quota / rate limit) is honoured, but we still re-probe at least this often. */
 const PROVIDER_RESET_MAX_MS = 60 * 60_000;
 
@@ -445,13 +447,16 @@ export class ModelRouter {
   attemptToken(provider: string): number { return this.epochs.get(canonicalProviderId(provider)) || 0 }
   async markFailure(provider: string, error: unknown, headers?: Record<string, string>, attemptEpoch?: number): Promise<void> {
     await this.loadHealth(); provider = canonicalProviderId(provider); const failure = classifyLLMFailure(error); const text = redactLLMFailureMessage(error);
-    // A model the account cannot use says nothing about the provider's health.
-    if (failure.kind === 'interrupted' || failure.kind === 'infrastructure' || failure.kind === 'model_unavailable') return;
+    // A model or turn incompatibility says nothing about the provider's health.
+    if (failure.kind === 'interrupted' || failure.kind === 'infrastructure' || failure.kind === 'model_unavailable' || failure.kind === 'candidate_incompatible') return;
     if (attemptEpoch !== undefined && attemptEpoch !== (this.epochs.get(provider) || 0)) return;
     const usage = failure.kind === 'quota' || failure.kind === 'rate_limit';
     const failures = (this.health.get(provider)?.failures || 0) + 1;
     const now = Date.now();
-    let until = now + backoffMs(failures);
+    const baseDelay = failure.kind === 'quota'
+      ? Math.max(QUOTA_DEFAULT_COOLDOWN_MS, backoffMs(failures + BACKOFF_FREE_FAILURES))
+      : backoffMs(failures);
+    let until = now + baseDelay;
     if (usage) {
       const errorHeaders = (error as any)?.headers || (error as any)?.response?.headers || {};
       const readHeader = (name: string) => headers?.[name] || errorHeaders?.[name] || errorHeaders?.get?.(name);
@@ -472,6 +477,18 @@ export class ModelRouter {
     if (this.health.delete(provider)) { this.expire(); this.emit() }
   }
   async clear(provider: string): Promise<void> { await this.loadHealth(); provider = canonicalProviderId(provider); if (this.health.delete(provider)) { this.expire(); this.emit() } }
+  /** Clear in-memory backoff hints when provider credentials or accounts change so a fresh account does not inherit old cooldowns. */
+  private resetHealthOnProviderChange(): void {
+    const hadHealth = this.health.size > 0;
+    for (const provider of this.health.keys()) {
+      this.epochs.set(provider, (this.epochs.get(provider) || 0) + 1);
+    }
+    this.health.clear();
+    if (hadHealth) {
+      this.expire();
+      this.emit();
+    }
+  }
   /** True while the provider is backed off. Backed-off providers are still routed, just after the healthy ones. */
   async isUnavailable(provider: string): Promise<boolean> { await this.loadHealth(); return this.backedOff(provider) }
 
@@ -498,7 +515,10 @@ export class ModelRouter {
     const mps = (() => { try { return this.providerService ? this.providerService() : require('../services/ModelProviderService').getModelProviderService() } catch { return null } })();
     if (!this.providerListenerAttached && mps?.onChange) {
       this.providerListenerAttached = true;
-      mps.onChange(() => this.invalidateLiveProviders());
+      mps.onChange(() => {
+        this.resetHealthOnProviderChange();
+        this.invalidateLiveProviders();
+      });
     }
     let available = new Map<string, { connected: boolean; connectionUnknown: boolean; accessMethod?: ProviderAccessMethod; accessLabel?: string }>();
     try {
