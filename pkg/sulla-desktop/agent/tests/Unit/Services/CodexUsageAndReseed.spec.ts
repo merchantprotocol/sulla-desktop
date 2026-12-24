@@ -151,7 +151,9 @@ it('records no snapshot and one quiet info line when the rollout helper reports 
 
   const capture = service.captureRolloutLimitSnapshot(transport, { runtime: 'container' }, '/fixture/runtime', 'thread-fixture');
   await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledOnce());
+  proc.emit('spawn'); // start admission waits for the child's spawn event
   proc.stdout.write('__SULLA_CODEX_ROLLOUT_NOT_FOUND__\n');
+  await new Promise<void>(resolve => setImmediate(resolve)); // let the data event land before close
   proc.exitCode = 0;
   proc.emit('close', 0, null);
   await capture;
@@ -458,11 +460,20 @@ describe('Codex usage and transcript reseeding', () => {
     });
     const first = makeProcess();
     const resumed = makeProcess();
+    const runProcesses = [first, resumed];
     const transport = {
       runtime: 'container',
       context: vi.fn(() => Promise.resolve({ runtime: 'container' })),
       files: { write: vi.fn(() => Promise.resolve({ path: '/tmp/test-instructions.md', dispose: vi.fn() })) },
-      spawn: vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(resumed),
+      // The rollout-limit reader spawns through the same transport; route it away from the two run processes.
+      spawn: vi.fn((launch: any) => {
+        if (launch?.providerCommand?.args?.some?.((arg: string) => String(arg).includes('rollout'))) {
+          const reader = makeProcess();
+          setImmediate(() => { reader.emit('spawn'); reader.exitCode = 0; reader.emit('close', 0, null) });
+          return reader;
+        }
+        return runProcesses.shift();
+      }),
       terminate: vi.fn(() => Promise.resolve()),
     };
     vi.mocked(getProviderExecutionTransport).mockReturnValue(transport as any);
@@ -474,7 +485,7 @@ describe('Codex usage and transcript reseeding', () => {
       { role: 'system', content: 'Synthetic run instructions.' },
       { role: 'user', content: 'Start working.' },
     ], {}, { conversationId: 'conv-steer-usage', state });
-    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(runProcesses).toHaveLength(1));
     first.emit('spawn');
     await vi.waitFor(() => expect(steerHarness.listeners).toHaveLength(1));
     first.stderr.write('SULLA_CODEX_PID=201\n');
@@ -499,7 +510,7 @@ describe('Codex usage and transcript reseeding', () => {
     expect(steerHarness.listeners.at(-1)?.(steer)).toBe(true);
     first.emit('exit', 130, 'SIGINT');
     first.emit('close', 130, 'SIGINT');
-    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(runProcesses).toHaveLength(0));
 
     resumed.emit('spawn');
     resumed.stderr.write('SULLA_CODEX_PID=202\n');
