@@ -9,7 +9,7 @@ import { RunawayAlarmCardSender } from '../../../app/Services/RunawayAlarm/Runaw
 import { RunawayAlarmService } from '../../../app/Services/RunawayAlarm/RunawayAlarmService';
 import type { RunawayAgentWindowCounts } from '../../../app/Services/RunawayAlarm/RunawayAlarmTypes';
 import { RunawayDetector } from '../../../app/Services/RunawayAlarm/RunawayDetector';
-import { CreateRunawayAlarmIncidentsMigration } from '../../../database/migrations/0213_create_runaway_alarm_incidents';
+import { CreateRunawayAlarmIncidentsMigration } from '../../../database/migrations/0222_create_runaway_alarm_incidents';
 import { RunawayAlarmThresholds } from '../../../app/ValueObjects/RunawayAlarmThresholds';
 
 const JOB = 'agent-job-1797898453359-27';

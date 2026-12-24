@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../../database/PostgresClient', () => ({ postgresClient: { query: async() => [] } }));
 
 import { TurnInsightsRepository } from '../../../app/Repositories/TurnInsightsRepository';
-import { CreateAgentTurnFactsMigration } from '../../../database/migrations/0212_create_agent_turn_facts';
+import { CreateAgentTurnFactsMigration } from '../../../database/migrations/0221_create_agent_turn_facts';
 import { EmptyTurnPolicy } from '../../../database/models/AgentTurnFactsRepository';
 import { WakeReasonClassifier } from '../../../services/telemetry/WakeReasonClassifier';
 

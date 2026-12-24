@@ -22,7 +22,7 @@ afterEach(async() => { await Promise.all(databases.splice(0).map(db => db.close(
 async function ledger() {
   const db = new PGlite();
   databases.push(db);
-  // Same columns and unique dedupe key as migration 0211.
+  // Same columns and unique dedupe key as migration 0220.
   await db.exec(`CREATE TABLE provider_usage_records (
     id BIGSERIAL PRIMARY KEY, ts TIMESTAMPTZ NOT NULL, provider_id TEXT NOT NULL, model TEXT,
     uncached_input_tokens BIGINT NOT NULL DEFAULT 0, cache_read_tokens BIGINT NOT NULL DEFAULT 0,
@@ -146,7 +146,7 @@ describe('provider usage ledger', () => {
   });
 
   // Story: Jonathon's Codex history imports completely even if the app quits mid-import (no gaps, no double counting)
-  // Asked: 2026-12-24 · Source: Coding Manager brief for token-insights review fixes (0211 DDL-only, background backfill)
+  // Asked: 2026-12-24 · Source: Coding Manager brief for token-insights review fixes (0220 DDL-only, background backfill)
   // Catches: a resumed import restarting from scratch, skipping a thread batch, or re-importing the legacy blobs
   it('resumes the background import from its saved cursor and finishes once', async() => {
     const saved = { horizon: new Date('2026-12-01T00:00:00Z'), legacyDone: false, threadCursor: null as string | null, threadBatches: 0, rowsInserted: 0, completed: false };
