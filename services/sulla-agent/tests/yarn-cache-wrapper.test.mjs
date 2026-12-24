@@ -5,13 +5,17 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const wrapper = fileURLToPath(new URL('../yarn-cache-wrapper.sh', import.meta.url));
+
+function leftovers(cacheFolder) {
+  return existsSync(cacheFolder) ? readdirSync(cacheFolder) : [];
+}
 
 function fixture(version = '1.22.22', exitCode = 0) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'sulla-yarn-cache-wrapper-test-'));
@@ -29,7 +33,7 @@ mkdir -p -- "$YARN_CACHE_FOLDER"
 : > "$YARN_CACHE_FOLDER/cache-marker"
 if [ -n "\${SULLA_TEST_RUN_ID:-}" ]; then
   printf 'start:%s\\n' "$SULLA_TEST_RUN_ID" >> "$SULLA_TEST_LOG"
-  sleep 0.05
+  sleep \${SULLA_TEST_SLEEP:-0.05}
   printf 'end:%s\\n' "$SULLA_TEST_RUN_ID" >> "$SULLA_TEST_LOG"
 fi
 exit \${SULLA_TEST_EXIT_CODE:-${ exitCode }}
@@ -68,19 +72,18 @@ function runWrapperAsync(environment) {
   });
 }
 
-test('serializes Yarn Classic calls, passes its supported file mutex, and clears the private cache', () => {
-  // risk: disk exhaustion and cross-command cache races inside one worker
+test('passes Yarn Classic a private per-call cache and mutex, then clears it', () => {
+  // risk: disk exhaustion inside one worker
   const setup = fixture();
   try {
     const result = runWrapper(setup.env, ['install', '--frozen-lockfile']);
     assert.equal(result.status, 0, result.stderr);
     const args = readFileSync(setup.argsFile, 'utf8').split('\0').filter(Boolean);
-    assert.deepEqual(args, [
-      '--cache-folder', setup.cacheFolder,
-      '--mutex', `file:${ setup.cacheFolder }/.sulla-yarn-mutex`,
-      'install', '--frozen-lockfile',
-    ]);
-    assert.equal(existsSync(setup.cacheFolder), false);
+    assert.equal(args.length, 6);
+    assert.equal(args[0], '--cache-folder');
+    assert.match(args[1], new RegExp(`^${ setup.cacheFolder }/call\\.[A-Za-z0-9]{6}$`));
+    assert.deepEqual(args.slice(2), ['--mutex', `file:${ args[1] }/.sulla-yarn-mutex`, 'install', '--frozen-lockfile']);
+    assert.deepEqual(leftovers(setup.cacheFolder), []);
   } finally {
     rmSync(setup.root, { recursive: true, force: true });
   }
@@ -92,7 +95,7 @@ test('clears the cache even when Yarn Classic fails', () => {
   try {
     const result = runWrapper(setup.env);
     assert.equal(result.status, 17);
-    assert.equal(existsSync(setup.cacheFolder), false);
+    assert.deepEqual(leftovers(setup.cacheFolder), []);
   } finally {
     rmSync(setup.root, { recursive: true, force: true });
   }
@@ -106,7 +109,7 @@ test('does not add Yarn Classic flags to a non-classic Corepack Yarn', () => {
     assert.equal(result.status, 0, result.stderr);
     const args = readFileSync(setup.argsFile, 'utf8').split('\0').filter(Boolean);
     assert.deepEqual(args, ['install']);
-    assert.equal(existsSync(setup.cacheFolder), false);
+    assert.deepEqual(leftovers(setup.cacheFolder), []);
   } finally {
     rmSync(setup.root, { recursive: true, force: true });
   }
@@ -127,23 +130,19 @@ test('refuses a cache path outside the container-local temporary root', () => {
   }
 });
 
-test('keeps two simultaneous Yarn Classic processes from racing with cleanup', async() => {
-  // risk: concurrency — one install must not delete another install's active cache
+test('runs simultaneous Yarn Classic calls independently with separate caches', async() => {
+  // risk: a long-running yarn command (dev server, watcher) must not block or break another call
   const setup = fixture();
   try {
-    const [first, second] = await Promise.all([
-      runWrapperAsync({ ...setup.env, SULLA_TEST_RUN_ID: 'first' }),
-      runWrapperAsync({ ...setup.env, SULLA_TEST_RUN_ID: 'second' }),
-    ]);
-    assert.equal(first.code, 0, first.stderr);
-    assert.equal(second.code, 0, second.stderr);
-    const events = readFileSync(setup.logFile, 'utf8').trim().split('\n');
-    assert.equal(events.length, 4);
-    assert.match(events[0], /^start:/);
-    assert.equal(events[1], events[0].replace('start:', 'end:'));
-    assert.match(events[2], /^start:/);
-    assert.equal(events[3], events[2].replace('start:', 'end:'));
-    assert.equal(existsSync(setup.cacheFolder), false);
+    const long = runWrapperAsync({ ...setup.env, SULLA_TEST_RUN_ID: 'long', SULLA_TEST_SLEEP: '1' });
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const short = await runWrapperAsync({ ...setup.env, SULLA_TEST_RUN_ID: 'short', SULLA_TEST_ARGS_FILE: '' });
+    assert.equal(short.code, 0, short.stderr);
+    const midway = readFileSync(setup.logFile, 'utf8').trim().split('\n');
+    assert.deepEqual(midway, ['start:long', 'start:short', 'end:short']);
+    const finished = await long;
+    assert.equal(finished.code, 0, finished.stderr);
+    assert.deepEqual(leftovers(setup.cacheFolder), []);
   } finally {
     rmSync(setup.root, { recursive: true, force: true });
   }
