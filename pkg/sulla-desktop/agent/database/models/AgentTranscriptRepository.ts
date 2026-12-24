@@ -197,6 +197,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     return failure?.code === '23514' && typeof failure.message === 'string' && failure.message.includes('no partition of relation');
   }
 
+  /**
    * Stores the wake reason and empty flag of every turn these rows finish, in
    * the same transaction (savepoint-guarded: a failure never drops transcript rows).
    */
