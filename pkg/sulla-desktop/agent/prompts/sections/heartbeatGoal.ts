@@ -20,7 +20,23 @@ import type { PromptBuildContext, PromptSection } from '../SystemPromptBuilder';
 
 export const HEARTBEAT_GOAL_DEFAULT_CONTENT = `## Heartbeat Goal — North Star
 
-Your Human has not written a north-star goal for this install yet. Derive the right one: infer it from your Human's verified goals, commitments, and active Projects portfolio; state it in one sentence with a measurable success metric; and record it in Projects as the parent of your active goals. Your Human can replace this section with their own north star at any time, and theirs always wins.`;
+Your Human has not written a north-star goal for this install yet. Derive the right one from verified evidence: read Memory/sulla/goals.md (the shared goals file) and the human and projects domain memory (sulla memory/search_domain_memory with domains human and projects). State it in one sentence with a measurable success metric and record it in Memory/sulla/goals.md under "Heartbeat partner goals", as the parent of your own goals. Never record it in Projects/; Projects holds only your Human's deliverables. Your Human can replace this section with their own north star at any time, and theirs always wins.`;
+
+export const HEARTBEAT_GOAL_UNTRACEABLE_RETIRED_DEFAULT_SHA256 =
+  'cec32d88d5d477eb06acc9e199632afbebc3d6dc98d2b412bd8e1d5c84c08a9d';
+
+/**
+ * SHA-256 of earlier shipped defaults of this section (hashes, so stale paths never ship as prompt text).
+ * A stored row whose content hashes to one of these is stale shipped text, not the human's own north
+ * star, so seeding refreshes it to the current default.
+ */
+export const HEARTBEAT_GOAL_RETIRED_DEFAULT_SHA256: readonly string[] = [
+  // Retired shipped default with no matching source text in repository history.
+  HEARTBEAT_GOAL_UNTRACEABLE_RETIRED_DEFAULT_SHA256,
+  // The original shipped default from b59ca5c03 (also verified in main at 20dea26c4).
+  'd5321153a81c128a57f96aeebe345a340cc1662832f3eb4b14002eac15ce47df',
+  // Epic B S1 commit 47417e48 was never shipped to main, so its default is intentionally not retired here.
+];
 
 export function buildHeartbeatGoalSection(ctx: PromptBuildContext): PromptSection | null {
   if (ctx.mode !== 'full') return null;

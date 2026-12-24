@@ -521,6 +521,18 @@ export type PlaybookStepResult =
   | { action: 'transfer_workflow'; nodeId: string; targetWorkflowId: string; payload: unknown; updatedPlaybook: WorkflowPlaybookState }
   | { action: 'waiting_for_sub_agents'; blockedNodeIds: string[]; missingUpstream: string[]; updatedPlaybook: WorkflowPlaybookState };
 
+/** Build the engine's existing terminal failure action without advancing a node. */
+export function failWorkflow(
+  playbook: WorkflowPlaybookState,
+  error: string,
+): Extract<PlaybookStepResult, { action: 'workflow_failed' }> {
+  return {
+    action:          'workflow_failed',
+    error,
+    updatedPlaybook: { ...playbook, status: 'failed', error },
+  };
+}
+
 // ── Template resolution ──
 
 interface LoopTemplateContext {
