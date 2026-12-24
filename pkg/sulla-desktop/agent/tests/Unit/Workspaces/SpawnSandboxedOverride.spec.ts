@@ -47,21 +47,21 @@ describe('spawn_agent "sandboxed" override', () => {
   // Catches: spawn_agent rejecting a valid override, dropping it before launch, or inventing one when none was given
   it.each([true, false])('passes sandboxed:%s through to the launch', async(sandboxed) => {
     const { worker, launch } = harness();
-    const result = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'luna', sandboxed }] });
+    const result: any = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'luna', sandboxed }] });
     expect(result.success, JSON.stringify(result)).toBe(true);
     expect(launch.mock.calls[0][0][0].sandboxed).toBe(sandboxed);
   });
 
   it('leaves the override unset when the spawn does not give one', async() => {
     const { worker, launch } = harness();
-    const result = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'luna' }] });
+    const result: any = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'luna' }] });
     expect(result.success, JSON.stringify(result)).toBe(true);
     expect(launch.mock.calls[0][0][0].sandboxed).toBeUndefined();
   });
 
   it('refuses a non-boolean value and launches nothing', async() => {
     const { worker, launch } = harness();
-    const result = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'luna', sandboxed: 'yes' }] });
+    const result: any = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'luna', sandboxed: 'yes' }] });
     expect(result.success).toBe(false);
     expect(launch).not.toHaveBeenCalled();
   });
