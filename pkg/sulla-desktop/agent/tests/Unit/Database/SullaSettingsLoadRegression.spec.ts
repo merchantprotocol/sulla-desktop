@@ -3,18 +3,20 @@
 // @vitest-environment node
 
 import { PGlite } from '@electric-sql/pglite';
-import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  evalFn: vi.fn(), queryAll: vi.fn(),
   hget: vi.fn(), hgetall: vi.fn(), hset: vi.fn(), hdel: vi.fn(), del: vi.fn(),
   pipelineExec: vi.fn(async() => []),
   query: vi.fn(<T = unknown>(_sql: string, _params?: unknown[]): Promise<T[]> => Promise.resolve([])),
 }));
 vi.mock('@pkg/agent/database/RedisClient', () => ({ redisClient: {
   hget: mocks.hget, hgetall: mocks.hgetall,
+  getClient: () => ({ eval: mocks.evalFn }),
   pipeline: () => ({ hset: mocks.hset, hdel: mocks.hdel, del: mocks.del, exec: mocks.pipelineExec }),
 } }));
-vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { query: mocks.query } }));
+vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { query: mocks.query, queryAll: mocks.queryAll } }));
 vi.mock('@pkg/agent/services/WorkflowWriteAuthority', () => ({ assertWorkflowWrite: vi.fn() }));
 vi.mock('@pkg/agent/languagemodels/workerBindingAuthority', () => ({ assertWorkerBindingsUnchanged: vi.fn() }));
 vi.mock('@pkg/shared/providerCliUpdateAuthority', () => ({ assertConfirmedCliUpdate: vi.fn() }));
@@ -26,11 +28,17 @@ beforeAll(async() => {
   ({ SullaSettingsModel, CachedSettingRecord } = await import('@pkg/agent/database/models/SullaSettingsModel'));
   Object.defineProperty(SullaSettingsModel, 'isReady', { writable: true, value: true });
 });
+afterEach(() => { vi.restoreAllMocks() }); // earlier tests spy on SullaSettingsModel.all/find; don't leak them
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.pipelineExec.mockResolvedValue([]);
   mocks.hget.mockResolvedValue(null);
   mocks.hgetall.mockResolvedValue({});
+  mocks.evalFn.mockReset();
+  mocks.query.mockReset();
+  mocks.queryAll.mockReset();
+  mocks.queryAll.mockResolvedValue([]);
+  mocks.query.mockResolvedValue([]);
   (SullaSettingsModel as any).localCache.clear();
   (SullaSettingsModel as any).redisStale.clear();
 });
@@ -93,6 +101,94 @@ it('deletes sulla_settings_records during initialization', async() => {
   vi.spyOn(SullaSettingsModel as any, 'all').mockResolvedValue([]);
   await SullaSettingsModel.initialize();
   expect(mocks.del).toHaveBeenCalledWith('sulla_settings_records');
+});
+
+// ── A14 settings bootstrap marker (PR #4537) ──
+// Shared story source for the tests below: Jonathon, 2026-12-23, A14 acceptance line "the settings
+// full-list read must not hit Postgres on a hot path; settings served from the one Redis store, no second cache".
+const MARKER = '\u0000sulla_settings_pg_loaded_v1';
+const isClaim = (script: unknown) => String(script).includes('return 2');
+const isRelease = (script: unknown) => String(script).includes('HDEL');
+const isComplete = (script: unknown) => !isClaim(script) && !isRelease(script);
+const evalCalls = (kind: (script: unknown) => boolean) => mocks.evalFn.mock.calls.filter(call => kind(call[0]));
+const pgRows = () => mocks.queryAll.mockResolvedValue([
+  { property: 'a', value: '1', cast: 'number' },
+  { property: 'b', value: 'x', cast: null },
+]);
+
+// Story: Opening another app window does not re-read the whole settings table from PostgreSQL once Redis holds it
+// Asked: 2026-12-23 · Source: A14 acceptance line, slow-backend follow-ups epic, PR #4537
+// Catches: bootstrap ignoring the Redis `loaded` marker and running the 3.6 s full SELECT again
+it('skips the PostgreSQL full read when the Redis marker says loaded', async() => {
+  mocks.hget.mockImplementation(async(_hash: string, field: string) => (field === MARKER ? 'loaded' : null));
+  pgRows();
+  await SullaSettingsModel.initialize();
+  expect(mocks.queryAll).not.toHaveBeenCalled();
+  expect(mocks.hset).not.toHaveBeenCalled();
+});
+
+// Story: The first bootstrap copies every PostgreSQL setting into the one Redis hash, then marks it loaded
+// Asked: 2026-12-23 · Source: A14 acceptance line, PR #4537
+// Catches: marking loaded before/without the rows being written, or dropping rows, so later windows read an empty cache
+it('writes every row to Redis and only then completes the marker', async() => {
+  pgRows();
+  mocks.evalFn.mockResolvedValue(1);
+  await SullaSettingsModel.initialize();
+  expect(mocks.queryAll).toHaveBeenCalledOnce();
+  expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'a', CachedSettingRecord.encode('1', 'number'));
+  expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'b', CachedSettingRecord.encode('x', undefined));
+  expect(evalCalls(isComplete)).toHaveLength(1);
+  expect(evalCalls(isRelease)).toHaveLength(0);
+  const completeIndex = mocks.evalFn.mock.calls.findIndex(call => isComplete(call[0]));
+  expect(mocks.pipelineExec.mock.invocationCallOrder[0]).toBeLessThan(mocks.evalFn.mock.invocationCallOrder[completeIndex]);
+});
+
+// Story: A failed PostgreSQL load never leaves a stuck "loading" marker that blocks every later window
+// Asked: 2026-12-23 · Source: A14 acceptance line, PR #4537
+// Catches: swallowing the error or leaving the lease held so settings never load until it expires
+it('releases the claimed marker and rethrows when PostgreSQL fails', async() => {
+  mocks.queryAll.mockRejectedValue(new Error('pg down'));
+  mocks.evalFn.mockResolvedValue(1);
+  await expect(SullaSettingsModel.initialize()).rejects.toThrow(/pg down/);
+  expect(evalCalls(isRelease)).toHaveLength(1);
+  expect(evalCalls(isComplete)).toHaveLength(0);
+});
+
+// Story: Settings still load from PostgreSQL when Redis marker commands fail
+// Asked: 2026-12-23 · Source: A14 acceptance line, PR #4537
+// Catches: a marker read/claim error turning into a skipped load, leaving the cache empty
+it.each([
+  ['marker read fails', () => mocks.hget.mockRejectedValue(new Error('hget down'))],
+  ['marker claim fails', () => mocks.evalFn.mockRejectedValue(new Error('NOPERM eval'))],
+])('still loads every row from PostgreSQL when the %s', async(_name, breakIt) => {
+  pgRows();
+  breakIt();
+  await SullaSettingsModel.initialize();
+  expect(mocks.queryAll).toHaveBeenCalledOnce();
+  expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'a', CachedSettingRecord.encode('1', 'number'));
+  expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'b', CachedSettingRecord.encode('x', undefined));
+});
+
+// Story: The internal marker never shows up as a user setting
+// Asked: 2026-12-23 · Source: A14 acceptance line, PR #4537
+// Catches: getByPattern('*') returning the marker field (or its envelope-less value) to callers
+it("getByPattern('*') excludes the bootstrap marker", async() => {
+  mocks.hgetall.mockResolvedValue({
+    [MARKER]: 'loaded',
+    real: CachedSettingRecord.encode('5', 'number'),
+  });
+  await expect(SullaSettingsModel.getByPattern('*')).resolves.toEqual({ real: 5 });
+});
+
+// Story: Nothing can overwrite or delete the bootstrap marker through the settings API
+// Asked: 2026-12-23 · Source: A14 acceptance line, PR #4537
+// Catches: a caller clobbering the marker, forcing a full reload or faking "loaded" with an empty cache
+it('rejects setSetting and delete on the reserved marker key', async() => {
+  await expect(SullaSettingsModel.setSetting(MARKER, 'loaded', 'string')).rejects.toThrow(/reserved/);
+  await expect(SullaSettingsModel.delete(MARKER)).rejects.toThrow(/reserved/);
+  expect(mocks.query).not.toHaveBeenCalled();
+  expect(mocks.hset).not.toHaveBeenCalled();
+  expect(mocks.hdel).not.toHaveBeenCalled();
 });
 
 
