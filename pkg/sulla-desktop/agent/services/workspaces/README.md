@@ -16,7 +16,8 @@ agent works on. This folder holds the core classes only; the launcher,
 | `WorkspaceReset` | Dump and rebuild a repo's workspace without losing local work. |
 | `WorkspaceIsolationPolicy` | `launch override ?? agent definition runSandboxed ?? false` → `shared` or `sandboxed`. |
 | `GuestRuntimeWorkspaceCommands` | Adapter over the existing `runGuest` (`sulla-runtime exec --`) helper. |
-| `WorkspaceContainerShell`, `GuestWorkspaceLock`, `WorkspaceConcurrency` | `docker exec` scripts with positional args, guest `flock` wrapping, in-process single-flight/serial queue/reset gate. |
+| `WorkspaceOriginRefresher` | One TTL'd (10 s), single-flighted mirror + workspace fetch per repo, outside `git.lock`. |
+| `WorkspaceContainerShell`, `ContainerCommandDeadline`, `GuestWorkspaceLock`, `WorkspaceConcurrency` | `docker exec` scripts with positional args, in-container `timeout -k` deadline and `flock` wrapping, in-process single-flight/serial queue/reader-writer reset gate. |
 
 ## Lifecycle
 
@@ -25,6 +26,11 @@ agent works on. This folder holds the core classes only; the launcher,
    matches the lockfiles; then the workspace is returned (W2, no clone, no
    install). Otherwise: guest dirs, VM git mirror refresh (`GitMirrorCache`,
    token-free), store volume, container create/start, first clone, install.
+   Both paths then bring the main checkout to `origin/HEAD` (one TTL'd fetch;
+   when origin moved, `checkout --detach origin/HEAD` under `git.lock` inside
+   the packages locks, then an install if the lockfiles changed), so new
+   worktrees never link to a stale install. An ensure holds a reset-gate
+   read token.
    The container runs `sleep infinity` under `--init`, **no restart policy**;
    after a VM restart the next ensure starts it again.
 2. **Clone**: `git clone --shared` from the VM mirror (bind-mounted read-only
@@ -33,15 +39,23 @@ agent works on. This folder holds the core classes only; the launcher,
    `mirror` fetches into `refs/remotes/origin/*` with no credentials in the
    workspace. The main checkout is detached so every branch is free.
 3. **Attach** (`BranchWorktreeManager.attach(workspace, branch, jobId)`):
-   take the writer lease, refresh the mirror, `git worktree add` at
-   `<root>/wt/<branch-slug>` (existing local branch, else tracked from
-   origin, else new from `base`/origin's default), then symlink node_modules.
+   take the writer lease, refresh origin refs (`WorkspaceOriginRefresher`,
+   outside any lock), then under `git.lock` only `git worktree add` at
+   `<root>/wt/<branch-slug>` (existing local branch, fast-forwarded first
+   when origin is strictly ahead, left alone and reported `diverged` when
+   both moved; else tracked from origin; else new from `base`/origin's
+   default), then node_modules: symlinks into the main install when the
+   worktree's lockfiles hash to the main install marker, otherwise the
+   worktree gets its own install (`dependencies: 'installed'`). The result
+   reports `originSync` and `dependencies`.
    Managers use `attachReadOnly` (W5): the writer's own worktree if there is
    one (tests see uncommitted work, no push), else a detached `wt-ro/` tree
    at the pushed branch. No lease.
 4. **Detach** (`detach(jobId)`): for each lease the job holds, remove the
    worktree (`worktree remove --force` + `prune`) only when clean and pushed,
    or when `force`. Otherwise keep it and report `unpushedCommits`/`dirty`.
+   Local state fails closed: only a path that does not exist is `missing`;
+   any git error is `condition: 'unknown'`, which is kept like dirty work.
    The branch ref is never deleted. The lease is released either way.
 5. **Reset** (`WorkspaceReset.reset(repo)`): see failure modes.
 
@@ -73,30 +87,49 @@ bind-mounted at the **same path** inside the container, because git worktree
 metadata stores absolute paths. Branch slugs are readable plus an 8-char hash,
 so `feature/a` and `feature-a` never collide.
 
-Locks are kernel `flock`s held by the guest process that wraps one command
-(`flock -w <s> -E 75 <lockfile> docker exec …`). A Sulla crash, a lost exec
-channel or a VM stop releases them; there is never a lock file to go stale.
+Locks are kernel `flock`s. For anything that runs in the workspace
+container they are taken **inside the container**, around the git/yarn
+process itself: `docker exec <c> timeout -k 5 <s> flock -w <w> -E 75
+<lockfile> sh -c …`. The lock lasts exactly as long as that process (and any
+child holding the fd), never just as long as the `docker exec` client, and
+the in-container `timeout` kills the whole process group a few seconds
+before the host timeout, so a host timeout, a Sulla crash or a lost exec
+channel cannot leave yarn running under a released lock. The state dir is
+bind-mounted at the same path, so the few guest-side locks (lease swaps,
+reset wipe) are the same kernel locks. There is never a lock file to go
+stale. A deadline hit surfaces as `WorkspaceCommandTimeoutError`.
+
+Lock order, always outermost first: `ensure.lock` < `git.lock` <
+`packages-gate.lock` < `packages.lock`, except that moving the main
+checkout takes `git.lock` briefly inside the packages locks (nothing takes
+a packages lock while holding `git.lock`).
 
 | Lock | Held by | Mode |
 |---|---|---|
-| `ensure.lock` | container create/start, first clone | exclusive |
-| `git.lock` | `worktree add/remove/prune`, read-only refresh | exclusive |
+| `ensure.lock` | container create/start, first clone, reset remove/wipe | exclusive |
+| `git.lock` | `worktree add/remove/prune`, branch fast-forward, read-only refresh, main checkout move, reset ref rescue and wipe (fetches are **not** under it) | exclusive |
 | `leases.lock` | lease compare-and-swap | exclusive |
 | `packages.lock` | install: exclusive; test/run (`runShared`): shared | both |
 | `packages-gate.lock` | installer holds it exclusively while waiting; readers pass it briefly | anti-starvation |
 
-In-process, `ensure` is single-flighted per repo, and lease decisions are
-serialized per repo+branch.
+In-process, `ensure` and origin fetches are single-flighted per repo, lease
+decisions are serialized per repo+branch, and the reset gate is a
+reader/writer gate: ensure, attach, attachReadOnly, detach and `install`
+hold a read token; a reset closes the gate to new readers and waits for the
+running ones to drain.
 
 ## Disk budget per agent (W3)
 
 - **node_modules**: 0. A worktree's `node_modules` (root and each workspace
   package, depth ≤ 4) are symlinks into the main checkout's single install.
   `node_modules` (no slash) is added to the shared `info/exclude`, because a
-  `node_modules/` gitignore rule does not match a symlink. A branch that
-  changes dependencies runs `SharedPackageStore.install(workspace,
-  worktreePath)`: the symlinks are replaced by a real install for that
-  worktree only, so the main install other agents use is never rewritten.
+  `node_modules/` gitignore rule does not match a symlink. Attach compares
+  the worktree's lockfile hash with the main install marker; a branch whose
+  lockfiles differ is never linked to the main install but gets its own
+  install for that worktree only (marker `node_modules/.sulla-install.sha256`,
+  so the next attach reuses it), and the main install other agents use is
+  never rewritten. `SharedPackageStore.install(workspace, worktreePath)`
+  does the same on demand.
 - **git objects**: ~0. Worktrees share the main checkout's object store,
   which borrows the mirror's.
 - **source files**: the size of the working tree. Small repos fit in 50 MB;
@@ -117,22 +150,31 @@ serialized per repo+branch.
 - **Workspace disk full**: installs refuse with `WorkspaceInstallPausedError`
   when the workspace disk or Docker's has < 5 GB free. Any other guest
   `ENOSPC` surfaces as the existing `GuestDiskFullError`.
-- **Sulla killed mid-commit**: the flocks die with their processes. On the
-  next writer attach (only once no live writer holds the lease) an
-  `index.lock`/`HEAD.lock` older than a minute is removed. A worktree left
+- **Sulla killed mid-commit**: the in-container git process finishes or is
+  killed by its deadline; its flock goes with it. On the next writer attach
+  that takes the lease over (no lease, or a lease of a job the probe reports
+  dead; never a job re-acquiring its own lease) an `index.lock`/`HEAD.lock`
+  older than a minute is removed, unless a git process is still running in
+  that worktree. A worktree left
   half-created by a crash during `worktree add` is unlocked, pruned and
   rebuilt; a killed clone leaves only `main.tmp/`, discarded next ensure.
 - **150 agents joining within 10 s**: one in-flight ensure per repo per
   process, plus `ensure.lock` and re-checks inside it across processes:
   exactly one container, one clone, one install (the install re-checks its
-  marker under the exclusive lock).
-- **Dump a workspace while agents are attached** (`WorkspaceReset`): new
-  ensures/attaches wait on the gate. Every worktree's branch is recorded;
-  local-only work is saved to `.sulla/rescue/<timestamp>/` (a `git bundle` of
-  unpushed commits, a binary patch of uncommitted changes, a tarball of
-  untracked files) and reported. Then the container is removed (the store
-  volume is kept), `main/`, `wt/`, `wt-ro/` and the install marker are
-  deleted, the workspace is re-ensured, and every branch on origin is
+  marker under the exclusive lock). Attaches share one fetch per repo per
+  10 s, outside `git.lock`; only the short `worktree add` is serialized.
+- **Dump a workspace while agents are attached** (`WorkspaceReset`): the
+  gate stops new ensures/attaches/installs and waits for running ones to
+  finish. Every worktree's branch is recorded; local-only work (worktrees
+  unpushed, dirty or not inspectable) is saved to
+  `.sulla/rescue/<timestamp>/` (a `git bundle` of unpushed commits, a binary
+  patch of uncommitted changes, a tarball of untracked files), and every
+  other local branch origin lacks plus every stash entry goes into
+  `refs.bundle` (stashes as `refs/sulla-rescue/stash-<n>`); all are
+  reported in `rescued` (`kind: worktree | branch | stash`). Then, under
+  `ensure.lock` and `git.lock`, the container is removed (the store volume
+  is kept) and `main/`, `wt/`, `wt-ro/` and the install marker are deleted;
+  the workspace is re-ensured fresh (no single-flight or cache reuse), and every branch on origin is
   re-attached at the same path (W4). Leases are kept, so attached agents
   find their branch where it was; their in-flight commands fail when the
   container goes. If the old workspace cannot even be inspected, the whole
@@ -147,5 +189,15 @@ serialized per repo+branch.
 - `flock -E 75` reports a lock timeout; a wrapped command that itself exits 75
   would be reported as a timeout too.
 - The reset gate is in-process; a second Sulla process is protected by the
-  guest locks, not by the gate.
+  guest locks (`ensure.lock`/`git.lock` around remove and wipe), not by the
+  gate.
+- `runShared` (test/run commands) does not hold a gate token, so a long
+  test run cannot block a reset; it fails when the container goes.
+- The workspace image must provide `flock` (util-linux) and `timeout`
+  (coreutils or busybox); `node:22-bookworm-slim` does.
+- The worktree lockfile check hashes root lockfiles only (`package.json`,
+  `yarn.lock`, `.yarnrc.yml`, `pnpm-lock.yaml`, `package-lock.json`), like
+  the main install marker.
+- The running-git check before removing a stale `index.lock` sees only
+  processes in the workspace container.
 - Sparse paths are not re-applied on reset.

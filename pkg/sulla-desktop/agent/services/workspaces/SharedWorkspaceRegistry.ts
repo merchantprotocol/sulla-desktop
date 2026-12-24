@@ -153,8 +153,13 @@ export class SharedWorkspaceRegistry {
     await this.deps.guest.run(['sh', '-c', [
       'set -eu', 'umask 077',
       'for d in "$3" "$4" "$5" "$6" "$7"; do [ ! -L "$d" ]; sudo install -d -m 0700 -o "$1" -g "$2" "$d"; done',
+      // Locks taken inside the container (as the workspace user) and on the guest (as root) are the
+      // same files: create them owned by the workspace user so a root-created one never locks it out.
+      'uid="$1"; gid="$2"; shift 7',
+      'for f in "$@"; do [ ! -L "$f" ]; [ -e "$f" ] || sudo install -m 0600 -o "$uid" -g "$gid" /dev/null "$f"; sudo chown "$uid:$gid" "$f"; done',
     ].join('\n'), 'sulla-ws-dirs', String(uid), String(gid),
-    SHARED_WORKSPACES_ROOT, layout.root, layout.stateDir, layout.leasesDir, `${ layout.stateDir }/home`]);
+    SHARED_WORKSPACES_ROOT, layout.root, layout.stateDir, layout.leasesDir, `${ layout.stateDir }/home`,
+    layout.ensureLock, layout.gitLock, layout.packagesGateLock, layout.packagesLock]);
   }
 
   private containerMirrorPath(guestMirror: string): string {

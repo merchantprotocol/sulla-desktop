@@ -201,7 +201,7 @@ export class SharedPackageStore {
       'set -eu',
       // $6: main checkout only, moved to origin's default branch under the same locks as its install.
       // git.lock only around the checkout: attaches are not held up for a whole install.
-      'if [ "$1" = "$3" ] && [ -n "$6" ]; then flock -x -w "$9" -E 75 "$8" git -C "$1" checkout --quiet --detach "$6"; fi',
+      'if [ "$1" = "$3" ] && [ -n "$6" ] && git -C "$1" rev-parse -q --verify "$6" >/dev/null; then flock -x -w "$9" -E 75 "$8" git -C "$1" checkout --quiet --detach "$6"; fi',
       'if [ "$1" = "$3" ]; then marker="$4"; else marker="$1/$7"; fi',
       // Re-checked under the exclusive lock: a second Sulla process that raced here installs nothing.
       `if [ "$5" = skip-if-current ] && [ -f "$marker" ] && [ "$(cat "$marker")" = "$(cd "$1" && ${ LOCKFILE_HASH })" ]; then exit 0; fi`,
