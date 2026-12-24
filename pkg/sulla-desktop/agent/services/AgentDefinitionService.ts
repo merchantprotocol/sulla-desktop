@@ -162,6 +162,7 @@ export class AgentDefinitionService {
       [patch.modelChoice, current.model_choice],
       [patch.agentAwareness, current.agent_awareness],
       [patch.runLocation, current.run_location],
+      [patch.runSandboxed, current.run_sandboxed],
       [patch.whenToCall, current.when_to_call],
       [patch.whenNotToCall, current.when_not_to_call],
       [patch.send, current.send],

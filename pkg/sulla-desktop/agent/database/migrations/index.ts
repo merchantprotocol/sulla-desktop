@@ -199,6 +199,7 @@ import { AgentTaskAgentThreadSearchIndex } from './0207_agent_task_agent_thread_
 import { up as up_0208, down as down_0208 } from './0208_heartbeat_history_tags';
 import { AgentTranscriptStorageDeltasMigration } from './0208_agent_transcript_storage_deltas';
 import { HeartbeatQuotaPacingMigration } from './0210_heartbeat_quota_pacing';
+import { up as up_0211, down as down_0211 } from './0211_add_agent_run_sandboxed';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -393,4 +394,5 @@ export const migrationsRegistry = [
   { name: '0208_heartbeat_history_tags', up: up_0208, down: down_0208 },
   { name: '0208_agent_transcript_storage_deltas', up: AgentTranscriptStorageDeltasMigration.up, down: AgentTranscriptStorageDeltasMigration.down },
   { name: '0210_heartbeat_quota_pacing', up: HeartbeatQuotaPacingMigration.up, down: HeartbeatQuotaPacingMigration.down },
+  { name: '0211_add_agent_run_sandboxed', up: up_0211, down: down_0211 },
 ] as const;
