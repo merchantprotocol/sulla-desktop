@@ -19,15 +19,18 @@ let db: PGlite;
 const FIXTURE = `
   CREATE TABLE conversation_history (
     id text PRIMARY KEY, thread_id text, type text, agent_id text, title text,
-    last_active_at timestamptz, deleted_at timestamptz, thread_state jsonb
+    last_active_at timestamptz, deleted_at timestamptz, thread_state jsonb,
+    tags text[] NOT NULL DEFAULT '{}' -- migration 0208
   );
   CREATE TABLE conversation_messages (
     id text PRIMARY KEY, conversation_id text, role text, content text, tool_name text, tool_call_id text,
-    tool_result jsonb, tool_calls jsonb, created_at timestamptz, seq bigint, deleted_at timestamptz
+    tool_result jsonb, tool_calls jsonb, created_at timestamptz, seq bigint, deleted_at timestamptz,
+    tags text[] NOT NULL DEFAULT '{}' -- migration 0208
   );
   CREATE TABLE agent_transcript_messages (
     id bigserial PRIMARY KEY, thread_id text, job_id text, agent_id text, provider text, role text,
-    event_type text, event_at timestamptz, ingested_at timestamptz DEFAULT now(), raw_event jsonb
+    event_type text, event_at timestamptz, ingested_at timestamptz DEFAULT now(), raw_event jsonb,
+    tags text[] NOT NULL DEFAULT '{}' -- migration 0208
   );
   CREATE TABLE agent_transcript_cursors (thread_id text PRIMARY KEY, wallet_call_ids text[]);
   CREATE TABLE agent_job_tasks (job_id text, thread_id text, agent_id text, label text);
