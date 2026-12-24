@@ -127,7 +127,7 @@ export class ProviderUsageServiceProvider {
     );
     this.insights = new TokenInsightsService({
       ledger,
-      turns: new TurnInsightsRepository(connection),
+      turns: new TurnInsightsRepository(postgresClient),
       turnTokens: new TokenInsightsRepository(connection),
       incidents,
       threadTitles: new ConversationTitleRepository(connection),
@@ -142,13 +142,10 @@ export class ProviderUsageServiceProvider {
     });
   }
 
-  /** Story D's RunawayAlarmService, resolved on first use; null when it isn't registered. */
-  private static async loadRunawayAlarms(): Promise<{ listIncidents(since: Date): Promise<unknown[]> } | null> {
-    const module: Record<string, unknown> = await import('../Services/RunawayAlarm/RunawayAlarmService');
-    const service = module.runawayAlarmService;
-    return service && typeof (service as { listIncidents?: unknown }).listIncidents === 'function'
-      ? service as { listIncidents(since: Date): Promise<unknown[]> }
-      : null;
+  /** Story D's alarm service (`runawayAlarmProvider.alarm`), resolved on first use. */
+  private static async loadRunawayAlarms(): Promise<RunawayIncidentSource> {
+    const { runawayAlarmProvider } = await import('./RunawayAlarmServiceProvider');
+    return runawayAlarmProvider.alarm;
   }
 
   dispose(): Promise<void> {

@@ -2,25 +2,21 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { RunawayIncident } from '../RunawayAlarm/RunawayAlarmTypes';
 import type { RunawayIncidentSource } from './TokenInsightsTypes';
 
-type IncidentReader = { listIncidents(since: Date): Promise<unknown[]> };
-
 /**
- * Binds the runaway-alarm incident reader (RunawayAlarmService.listIncidents) on first use.
- * Loading lazily avoids an import cycle (the alarm service consumes the same ledger and turn
- * repositories). If the alarm service isn't registered, the view reports no incidents rather than failing.
+ * Binds story D's incident reader (`runawayAlarmProvider.alarm.listIncidents`) on first use.
+ * Lazy because RunawayAlarmServiceProvider builds its own ledger and turn repositories and
+ * reaches the job provider; importing it eagerly here would put it in this provider's load order.
  */
 export class LazyRunawayIncidents implements RunawayIncidentSource {
-  private reader: Promise<IncidentReader | null> | null = null;
+  private reader: Promise<RunawayIncidentSource> | null = null;
 
-  constructor(private readonly load: () => Promise<IncidentReader | null>) {}
+  constructor(private readonly load: () => Promise<RunawayIncidentSource>) {}
 
-  async listIncidents(since: Date): Promise<unknown[]> {
-    this.reader ??= this.load().catch(() => null);
-    const reader = await this.reader;
-    if (!reader) return [];
-    const rows = await reader.listIncidents(since);
-    return Array.isArray(rows) ? rows : [];
+  async listIncidents(since: Date, limit?: number): Promise<RunawayIncident[]> {
+    this.reader ??= this.load();
+    return (await this.reader).listIncidents(since, limit);
   }
 }

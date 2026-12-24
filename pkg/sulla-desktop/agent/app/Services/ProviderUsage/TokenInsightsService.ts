@@ -51,6 +51,7 @@ const MIN_TURN_LINK_COVERAGE = 0.9;
 const MAX_WINDOW_HOURS = 24 * 31;
 const AGENT_ROW_LIMIT = 500;
 const INCIDENT_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+const INCIDENT_LIMIT = 20;
 
 interface MergedAgent {
   key: string;
@@ -88,7 +89,7 @@ export class TokenInsightsService extends Service {
       this.period('yesterday', 'Yesterday', this.deps.days.yesterday(now), topN),
       this.period('window', this.windowLabel(windowHours), windowRange, topN),
       this.deps.limits.summary(1, options.profileId ?? 'default'),
-      this.deps.incidents.listIncidents(incidentsSince).catch(() => [] as unknown[]),
+      this.deps.incidents.listIncidents(incidentsSince, INCIDENT_LIMIT).catch(() => []),
       this.deps.turnTokens.horizon().catch(() => ({ ledgerSince: null, turnFactsSince: null })),
     ]);
     const quotas = this.deps.quotas.project(summary.limits, summary.providers);
@@ -168,7 +169,7 @@ export class TokenInsightsService extends Service {
       merged.set(key, entry);
     }
     for (const row of turnRows) {
-      const entry = merged.get(this.agentKey(row)) ?? this.byJob(merged, row.jobId);
+      const entry = merged.get(this.agentKey(row));
       if (!entry) continue; // turns that spent no recorded tokens can't rank by tokens
       entry.turns += row.turns;
       entry.emptyTurns += row.emptyTurns;
@@ -243,17 +244,11 @@ export class TokenInsightsService extends Service {
   }
 
   private agentKey(row: { agentId: string | null; jobId: string | null; threadId: string | null }): string {
-    if (row.jobId) return `job:${row.jobId}|${row.threadId ?? ''}`;
+    // Story C groups delegated turns per job (thread null); the ledger splits a job by task thread. Key jobs by job id so both meet.
+    if (row.jobId) return `job:${row.jobId}`;
     if (row.threadId) return `thread:${row.threadId}`;
     if (row.agentId) return `agent:${row.agentId}`;
     return 'unattributed';
-  }
-
-  /** A turn row whose thread id is missing on one side still belongs to its job when the job has one token row. */
-  private byJob(merged: Map<string, MergedAgent>, jobId: string | null): MergedAgent | undefined {
-    if (!jobId) return undefined;
-    const matches = [...merged.values()].filter((row) => row.jobId === jobId);
-    return matches.length === 1 ? matches[0] : undefined;
   }
 
   private emptyAgent(key: string, row: AgentTokenTotals): MergedAgent {

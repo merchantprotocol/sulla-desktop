@@ -4,6 +4,7 @@
 
 import type { WakeReason } from '../../../services/telemetry/TelemetryTypes';
 import type { AgentTokenTotals, ProviderTokenTotals, UsageLimitStaleReason } from './ProviderUsageTypes';
+import type { RunawayIncident } from '../RunawayAlarm/RunawayAlarmTypes';
 
 /** The eight stored wake reasons, in display order. Classified at write time (story C). */
 export const INSIGHT_WAKE_REASONS: readonly WakeReason[] = [
@@ -81,9 +82,9 @@ export interface HistoryHorizonSource {
   horizon(): Promise<RetainedHistoryHorizon>;
 }
 
-/** Story D's incident reader. Rows are mapped defensively by RunawayIncidentMapper. */
+/** Story D's incident reader (`RunawayAlarmService.listIncidents`). */
 export interface RunawayIncidentSource {
-  listIncidents(since: Date): Promise<unknown[]>;
+  listIncidents(since: Date, limit?: number): Promise<RunawayIncident[]>;
 }
 
 export interface ThreadTitleSource {
