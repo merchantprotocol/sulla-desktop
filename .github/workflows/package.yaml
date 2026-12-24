@@ -16,17 +16,17 @@ on:
   # One-time first run so the nightly path is proven the day it lands.
   # Remove after 2026-12-24 (it would otherwise fire again next Dec 24).
   - cron: '0 16 24 12 *'
-  # Manual dispatch can build artifacts only, stage a signed nightly, or
-  # publish a signed nightly directly to its public channel.
+  # Manual dispatch can build artifacts only or stage a signed nightly. The
+  # public nightly channel is written only by update-feed.yaml.
   workflow_dispatch:
     inputs:
       publish_channel:
         description: 'Where to publish this build'
         type: choice
-        options: [artifacts-only, nightly-staged, nightly]
+        options: [artifacts-only, nightly-staged]
         default: artifacts-only
       nightly_version:
-        description: 'Exact nightly semver, e.g. 1.7.6-nightly.20261102.1 (required for nightly and nightly-staged)'
+        description: 'Exact nightly semver, e.g. 1.7.6-nightly.20261102.1 (required for nightly-staged)'
         type: string
         required: false
       arch:
@@ -100,7 +100,7 @@ jobs:
           # the current release and below the next one. Run number keeps two
           # builds on the same day distinct and increasing.
           BASE=$(node -p "require('./package.json').version")
-          if [[ ! "$BASE" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+          if [[ ! "$BASE" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::package.json version '$BASE' is not a clean X.Y.Z; cannot derive a nightly version."
             exit 1
           fi
@@ -108,8 +108,22 @@ jobs:
           NIGHTLY_VERSION="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))-nightly.$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
           echo "Scheduled nightly: ${NIGHTLY_VERSION} (staged; update-feed promotes it after this run succeeds)"
         fi
-        echo "publish_channel=${PUBLISH_CHANNEL}" >> "$GITHUB_OUTPUT"
-        echo "nightly_version=${NIGHTLY_VERSION}" >> "$GITHUB_OUTPUT"
+        for value in "$PUBLISH_CHANNEL" "$NIGHTLY_VERSION" "$ARCH_INPUT" "$VERSION_OVERRIDE" "$MANUAL_UPLOAD_KEY"; do
+          if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+            echo "::error::Workflow inputs must not contain line breaks."
+            exit 1
+          fi
+        done
+        if [[ "$PUBLISH_CHANNEL" == "nightly" ]]; then
+          # The public nightly channel has one writer: update-feed.yaml, which
+          # holds the update-feed lock, refuses older versions and rolls the
+          # pair back on failure. Stage here, then promote there.
+          echo "::error::publish_channel=nightly is retired. Use nightly-staged, then promote with the Update feed workflow (channel=nightly). Scheduled nightlies are promoted automatically."
+          exit 1
+        fi
+        if [[ ! "$PUBLISH_CHANNEL" =~ ^nightly(-staged)?$ ]]; then
+          NIGHTLY_VERSION=""
+        fi
 
         if [[ "$EVENT_NAME" != "workflow_dispatch" || -z "$ARCH_INPUT" ]]; then
           ARCH="all"
@@ -183,6 +197,9 @@ jobs:
         fi
 
         echo "Resolved build matrix for arch=${ARCH}"
+        # Outputs are written only after every check above has passed.
+        echo "publish_channel=${PUBLISH_CHANNEL}" >> "$GITHUB_OUTPUT"
+        echo "nightly_version=${NIGHTLY_VERSION}" >> "$GITHUB_OUTPUT"
         echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
 
   # Release freeze. While `.release-freeze` exists on main, no tag build and no
@@ -485,16 +502,7 @@ jobs:
           # feed can resolve the same verified artifacts.
           node scripts/release/publish-to-releases.mjs feed/latest-mac.yml "releases/v${version}/nightly-mac.yml" --cache-control 'public, max-age=300'
         fi
-        if [[ "${{ needs.ref-guard.outputs.publish_channel }}" == "nightly" ]]; then
-          # Publish the manifest first and electron-updater feed last, so clients
-          # never see a feed whose immutable release files are incomplete.
-          node scripts/release/publish-to-releases.mjs feed/latest.json channels/nightly/latest.json --cache-control no-cache
-          node scripts/release/publish-to-releases.mjs feed/latest-mac.yml channels/nightly/latest-mac.yml --cache-control no-cache
-          # electron-updater on a -nightly build derives its channel from the version and
-          # requests nightly-mac.yml, so publish that public feed too.
-          node scripts/release/publish-to-releases.mjs feed/latest-mac.yml channels/nightly/nightly-mac.yml --cache-control no-cache
-          echo "Published nightly ${version}: ${RELEASES_BASE_URL%/}/channels/nightly/latest-mac.yml"
-        elif [[ "${{ needs.ref-guard.outputs.publish_channel }}" == "nightly-staged" ]]; then
+        if [[ "${{ needs.ref-guard.outputs.publish_channel }}" == "nightly-staged" ]]; then
           echo "Staged nightly ${version}: ${RELEASES_BASE_URL%/}/releases/v${version}/latest-mac.yml"
         fi
         if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then

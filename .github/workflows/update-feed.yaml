@@ -134,7 +134,7 @@ jobs:
       group: update-feed
       cancel-in-progress: false
     # A rehash downloads two ~2.9 GB zips.
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       RELEASES_UPLOAD_URL: ${{ vars.RELEASES_UPLOAD_URL }}
       RELEASES_BASE_URL: ${{ vars.RELEASES_BASE_URL }}
@@ -327,30 +327,41 @@ jobs:
         })().catch(error => { console.error(error); process.exit(1); });
         NODE
     - name: Roll the channel back to the snapshot
-      if: ${{ failure() && steps.snapshot.outcome == 'success' && (steps.publish.outcome == 'failure' || steps.verify.outcome == 'failure') }}
+      if: ${{ (failure() || cancelled()) && steps.snapshot.outcome == 'success' && steps.publish.outcome != 'skipped' && steps.verify.outcome != 'success' }}
+      timeout-minutes: 15
       env:
         RELEASES_UPLOAD_TOKEN: ${{ secrets.RELEASES_UPLOAD_TOKEN }}
       run: |
-        set -euo pipefail
+        set -uo pipefail
         base="${RELEASES_BASE_URL%/}/channels/${CHANNEL}"
         # Feeds first, manifest last: the reverse of the publish order.
         names=(latest-mac.yml latest.json)
         [[ "$CHANNEL" == "nightly" ]] && names=(nightly-mac.yml "${names[@]}")
+        failed=()
+        # Try every file even if one fails, so a single bad upload never
+        # leaves the channel half restored.
         for name in "${names[@]}"; do
-          if [[ -f "feed/previous/$name" ]]; then
-            node scripts/release/publish-to-releases.mjs "feed/previous/$name" "channels/${CHANNEL}/$name" --cache-control no-cache
-          else
+          if [[ ! -f "feed/previous/$name" ]]; then
             echo "::warning::channels/${CHANNEL}/$name did not exist before this run; it cannot be deleted from here and may now point at ${TAG}."
+            continue
           fi
+          restored=""
+          for attempt in 1 2 3; do
+            if node scripts/release/publish-to-releases.mjs "feed/previous/$name" "channels/${CHANNEL}/$name" --cache-control no-cache \
+              && curl -fsSL --retry 5 --retry-all-errors -H 'Cache-Control: no-cache' \
+                   -o "feed/rolled-back-$name" "$base/$name?rollback=${GITHUB_RUN_ID}-${attempt}" \
+              && cmp -s "feed/previous/$name" "feed/rolled-back-$name"; then
+              restored=1
+              echo "rolled back $name: live copy matches the snapshot"
+              break
+            fi
+            echo "::warning::rollback of $name attempt $attempt failed"
+            sleep $((attempt * 10))
+          done
+          [[ -n "$restored" ]] || failed+=("$name")
         done
-        for name in "${names[@]}"; do
-          [[ -f "feed/previous/$name" ]] || continue
-          curl -fsSL --retry 5 --retry-all-errors -H 'Cache-Control: no-cache' \
-            -o "feed/rolled-back-$name" "$base/$name?rollback=${GITHUB_RUN_ID}"
-          if ! cmp -s "feed/previous/$name" "feed/rolled-back-$name"; then
-            echo "::error::channels/${CHANNEL}/$name does not match the snapshot after rollback."
-            exit 1
-          fi
-          echo "rolled back $name: live copy matches the snapshot"
-        done
+        if (( ${#failed[@]} )); then
+          echo "::error::Rollback incomplete. These channels/${CHANNEL} files do not match the snapshot: ${failed[*]}. Re-run Update feed with tag=<previous tag> channel=${CHANNEL} allow_older=true to repair."
+          exit 1
+        fi
         echo "::error::Promotion of ${TAG} failed; channels/${CHANNEL} restored to its previous version."
