@@ -108,7 +108,6 @@ export class GuestDockerEventSource implements AgentContainerEventSource {
     proc.stderr?.on('data', (chunk: Buffer | string) => { stderr = (stderr + String(chunk)).slice(-500) });
     proc.once('error', error => end(`failed to start: ${ error.message }`));
     proc.once('close', (code, signal) => end(`exited ${ code ?? signal }${ stderr.trim() ? `: ${ stderr.trim() }` : '' }`));
-    proc.unref();
     return {
       stop: () => {
         ended = true;
@@ -270,7 +269,7 @@ export class AgentContainerEventStream {
     let event: any;
     try { event = JSON.parse(line) } catch { return }
     const action = String(event?.Action ?? event?.status ?? '');
-    const name = String(event?.Actor?.Attributes?.name ?? event?.from ?? '').replace(/^\//, '');
+    const name = String(event?.Actor?.Attributes?.name ?? '').replace(/^\//, '');
     if (!name) return;
     if (action === 'start') {
       this.recentDeaths.delete(name);
