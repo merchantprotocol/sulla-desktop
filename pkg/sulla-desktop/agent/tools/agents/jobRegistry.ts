@@ -113,6 +113,8 @@ export interface AgentJobTask extends ResultTracking {
   /** Route-independent exact override marker, including Grok's approved subscription identity. */
   modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
   runLocation?: 'vm' | 'container';
+  /** Per-launch "Run sandboxed" override; undefined defers to the agent definition. */
+  sandboxed?: boolean;
   workspacePath?: string;
   /** Git branch observed for workspacePath when the task was launched. */
   branch?: string;

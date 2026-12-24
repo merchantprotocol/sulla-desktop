@@ -85,8 +85,8 @@ export interface AgentDefinition {
   /** Hash of the managed content the built-in seeder last wrote. */
   builtin_hash:            string | null;
   run_location:            AgentRunLocation;
-  /** Opt-in "Run sandboxed": own private container instead of the shared repo workspace. Default false. */
-  run_sandboxed:           boolean;
+  /** Opt-in "Run sandboxed": own private container instead of the shared repo workspace. Always set by rowToDefinition; optional so older fixtures stay valid. */
+  run_sandboxed?:          boolean;
   /** Files identity of the published package currently projected into this row. */
   use_case_file_id?:       string | null;
   use_case_version_id?:    string | null;
@@ -194,7 +194,7 @@ export interface AgentRuntimeContentRow {
   soul_content: string | null; goals_content: string | null; allowed_tools: string[] | null; skill_refs: string[] | null;
   routine_refs: string[] | null; prompt_files: unknown; config: unknown; when_to_call: string | null; when_not_to_call: string | null;
   send: string | null; returns: string | null; cost_tier: string | null; can_call: string[] | null; agent_awareness: boolean | null;
-  run_location: string | null; run_sandboxed: boolean | null; model_slot: string | null;
+  run_location: string | null; run_sandboxed?: boolean | null; model_slot: string | null;
 }
 
 export interface SubconsciousSlotResolution {

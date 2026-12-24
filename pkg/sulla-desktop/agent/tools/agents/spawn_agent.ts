@@ -84,6 +84,7 @@ import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
 
 import type { AgentJobResult, AgentJobTask, AgentJobVisibility } from './jobRegistry';
+import type { AgentContainerLifecycleRun } from '../../services/AgentContainerLauncher';
 import type { ResultReference } from '../../../shared/agentResults/AgentResultCard';
 import type { WorkerModelRoute } from '../../languagemodels/workerModelBindings';
 import type { ModelDecision } from '../../languagemodels/modelPrecedence';
@@ -108,6 +109,15 @@ const CONTRACT_REMINDER = '[Return contract reminder]\nYou ended your turn witho
 
 type DelegatedWorkflowStep = import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
 
+/**
+ * Container lifecycle options plus the task's raw "Run sandboxed" override.
+ * Declared here because AgentContainerLauncher.ts owns the base type and is
+ * not edited by this change. The launcher ignores the field today, so every
+ * launch stays per-agent; the shared-workspace launcher resolves it with the
+ * agent definition's run_sandboxed through WorkspaceIsolationPolicy.
+ */
+type SandboxedOverrideLifecycleRun = AgentContainerLifecycleRun & { sandboxed?: boolean };
+
 interface SpawnTask {
   inputProducerId?: string;
   workflowStep?: DelegatedWorkflowStep;
@@ -118,6 +128,8 @@ interface SpawnTask {
   effort?:        string;
   provider?: string;
   runLocation?: 'vm' | 'container';
+  /** Per-launch "Run sandboxed" override: true = own private container, false = shared repo workspace. */
+  sandboxed?: boolean;
   /** Alias for agentId — the database-backed custom agent slug.
    *  Accepted because callers routinely reach for "agentName"; resolved to the
    *  same selector so a natural-but-wrong key no longer silently no-ops. */
@@ -453,6 +465,9 @@ export class SpawnAgentWorker extends BaseTool {
       }
       if (tasks[i].runLocation !== undefined && !['vm', 'container'].includes(tasks[i].runLocation!)) {
         return { successBoolean: false, responseString: `Task ${ i }: runLocation must be vm or container.` };
+      }
+      if (tasks[i].sandboxed !== undefined && typeof tasks[i].sandboxed !== 'boolean') {
+        return { successBoolean: false, responseString: `Task ${ i }: sandboxed must be true or false.` };
       }
       try {
         const hasOverride = Boolean(tasks[i].model?.trim() || tasks[i].provider?.trim());
@@ -797,6 +812,7 @@ export class SpawnAgentWorker extends BaseTool {
         model:      task.model?.trim() || undefined,
         ...(task.effort !== undefined ? { effort: task.effort } : {}),
         runLocation: task.runLocation,
+        ...(task.sandboxed !== undefined ? { sandboxed: task.sandboxed } : {}),
         workspacePath: task.workspacePath,
         ...(workspaceBranches[index] ? { branch: workspaceBranches[index] } : {}),
         taskId:           task.projectTaskId?.trim(),
@@ -1029,7 +1045,7 @@ export class SpawnAgentWorker extends BaseTool {
           const createLifecycle = () => {
             const recoverExistingWorkspace = lifecycleCreated;
             lifecycleCreated = true;
-            return createAgentContainerLifecycle({
+            const lifecycleRun: SandboxedOverrideLifecycleRun = {
               kind: 'delegated',
               jobId: activityJobId!,
               taskIndex: index,
@@ -1049,7 +1065,9 @@ export class SpawnAgentWorker extends BaseTool {
               // on resume is a stray duplicate, evicted rather than fatal.
               evictDuplicateOnResume: recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
-            });
+              ...(task.sandboxed !== undefined ? { sandboxed: task.sandboxed } : {}),
+            };
+            return createAgentContainerLifecycle(lifecycleRun);
           };
           containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
         }
