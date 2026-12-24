@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@pkg/agent/database/RedisClient', () => ({ redisClient: {
   hget: mocks.hget, hgetall: mocks.hgetall,
   getClient: () => ({ eval: mocks.evalFn }),
-  pipeline: () => ({ hset: mocks.hset, hdel: mocks.hdel, del: mocks.del, exec: mocks.pipelineExec }),
+  pipeline: () => ({ hset: mocks.hset, hdel: mocks.hdel, del: mocks.del, exec: mocks.pipelineExec, length: 1 }),
 } }));
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { query: mocks.query, queryAll: mocks.queryAll } }));
 vi.mock('@pkg/agent/services/WorkflowWriteAuthority', () => ({ assertWorkflowWrite: vi.fn() }));
@@ -107,10 +107,12 @@ it('deletes sulla_settings_records during initialization', async() => {
 // Shared story source for the tests below: Jonathon, 2026-12-23, A14 acceptance line "the settings
 // full-list read must not hit Postgres on a hot path; settings served from the one Redis store, no second cache".
 const MARKER = '\u0000sulla_settings_pg_loaded_v1';
-const isClaim = (script: unknown) => String(script).includes('return 2');
+const isClaim = (script: unknown) => String(script).includes("redis.call('TIME')");
 const isRelease = (script: unknown) => String(script).includes('HDEL');
 const isComplete = (script: unknown) => !isClaim(script) && !isRelease(script);
 const evalCalls = (kind: (script: unknown) => boolean) => mocks.evalFn.mock.calls.filter(call => kind(call[0]));
+const TOKEN = 'loading:1:nonce';
+const claimed = () => mocks.evalFn.mockImplementation(async(script: unknown) => (isClaim(script) ? [1, TOKEN] : 1));
 const pgRows = () => mocks.queryAll.mockResolvedValue([
   { property: 'a', value: '1', cast: 'number' },
   { property: 'b', value: 'x', cast: null },
@@ -132,12 +134,13 @@ it('skips the PostgreSQL full read when the Redis marker says loaded', async() =
 // Catches: marking loaded before/without the rows being written, or dropping rows, so later windows read an empty cache
 it('writes every row to Redis and only then completes the marker', async() => {
   pgRows();
-  mocks.evalFn.mockResolvedValue(1);
+  claimed();
   await SullaSettingsModel.initialize();
   expect(mocks.queryAll).toHaveBeenCalledOnce();
   expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'a', CachedSettingRecord.encode('1', 'number'));
   expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'b', CachedSettingRecord.encode('x', undefined));
   expect(evalCalls(isComplete)).toHaveLength(1);
+  expect(evalCalls(isComplete)[0]).toContain(TOKEN); // completes with the token the claim returned
   expect(evalCalls(isRelease)).toHaveLength(0);
   const completeIndex = mocks.evalFn.mock.calls.findIndex(call => isComplete(call[0]));
   expect(mocks.pipelineExec.mock.invocationCallOrder[0]).toBeLessThan(mocks.evalFn.mock.invocationCallOrder[completeIndex]);
@@ -148,8 +151,22 @@ it('writes every row to Redis and only then completes the marker', async() => {
 // Catches: swallowing the error or leaving the lease held so settings never load until it expires
 it('releases the claimed marker and rethrows when PostgreSQL fails', async() => {
   mocks.queryAll.mockRejectedValue(new Error('pg down'));
-  mocks.evalFn.mockResolvedValue(1);
+  claimed();
   await expect(SullaSettingsModel.initialize()).rejects.toThrow(/pg down/);
+  expect(evalCalls(isRelease)).toHaveLength(1);
+  expect(evalCalls(isRelease)[0]).toContain(TOKEN);
+  expect(evalCalls(isComplete)).toHaveLength(0);
+});
+
+// Story: A Redis write failure during the first load never marks settings as loaded
+// Asked: 2026-12-23 · Source: A14 acceptance line, PR #4545 hardening
+// Catches: marking `loaded` over a partial hash so later windows skip PostgreSQL and read missing settings
+it('releases the marker without marking loaded when a settings HSET is rejected', async() => {
+  pgRows();
+  claimed();
+  mocks.pipelineExec.mockResolvedValue([[null, 1], [new Error('OOM command not allowed'), null]]);
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  await expect(SullaSettingsModel.initialize()).resolves.toBeUndefined();
   expect(evalCalls(isRelease)).toHaveLength(1);
   expect(evalCalls(isComplete)).toHaveLength(0);
 });
