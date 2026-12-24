@@ -133,12 +133,10 @@ export class RetireHeartbeatPromptSettingMigration {
    */
   private static isShippedDefault(value: string): boolean {
     const unixLines = value.replace(/\r\n?/g, '\n');
-    const forms = [
-      value,
-      unixLines.trim(),
-      unixLines.split('\n').map(line => line.trimEnd()).join('\n').trim(),
-    ];
-    if (forms.some(form => this.SHIPPED_DEFAULT_SHA256.has(this.sha256(form)))) return true;
+    const strippedLines = unixLines.split('\n').map(line => line.trimEnd()).join('\n');
+    // Shipped defaults may end with a newline, so try each normalization both untrimmed and trimmed.
+    const forms = new Set([value, value.trim(), unixLines, unixLines.trim(), strippedLines, strippedLines.trim(), `${ strippedLines.trim() }\n`]);
+    if ([...forms].some(form => this.SHIPPED_DEFAULT_SHA256.has(this.sha256(form)))) return true;
     const prose = unixLines.replace(/\s+/g, ' ').toLowerCase();
     return this.SHIPPED_DEFAULT_PHRASES.some(phrase => prose.includes(phrase));
   }
