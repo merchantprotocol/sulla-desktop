@@ -29,10 +29,10 @@ export interface AgentContainerWorkspacePolicyOptions {
 export interface AgentContainerMountDescriptor {
   sourceClass: 'files-anchor' | 'agent-secret' | 'provider-input' | 'memory-seed' | 'git-cache' |
     'threat-proxy-ca' | 'provider-cli' | 'antigravity-cli' | 'custom-bind' | 'docker-runtime-metadata' | 'container-tmpfs';
-  target:      string;
-  mode:        string;
-  access:      'read-only' | 'read-write' | 'container-local';
-  lifecycle:   string;
+  target: string;
+  mode: string;
+  access: 'read-only' | 'read-write' | 'container-local';
+  lifecycle: string;
 }
 
 /** A worker container cannot start or resume until every effective mount is classified. */
@@ -140,12 +140,12 @@ export class AgentContainerWorkspacePolicy {
   assertContainerMounts(details: unknown, options?: AgentContainerWorkspacePolicyOptions): void {
     const profile: AgentContainerProfile = options?.profile ?? 'standard';
     const inventory = details as {
-      Id?: unknown;
-      HostsPath?: unknown;
-      HostnamePath?: unknown;
+      Id?:             unknown;
+      HostsPath?:      unknown;
+      HostnamePath?:   unknown;
       ResolvConfPath?: unknown;
-      HostConfig?: { Binds?: unknown; Tmpfs?: unknown };
-      Mounts?: unknown;
+      HostConfig?:     { Binds?: unknown; Tmpfs?: unknown };
+      Mounts?:         unknown;
     } | null;
     if (!Array.isArray(inventory?.HostConfig?.Binds) || !inventory.HostConfig.Tmpfs ||
       typeof inventory.HostConfig.Tmpfs !== 'object' || Array.isArray(inventory.HostConfig.Tmpfs) || !Array.isArray(inventory.Mounts)) {
@@ -170,7 +170,7 @@ export class AgentContainerWorkspacePolicy {
       }
       tmpfsTargets.add(target);
       effective.push({
-        source: 'tmpfs',
+        source:     'tmpfs',
         target,
         descriptor: {
           sourceClass: 'container-tmpfs', target, mode: options, access: 'container-local', lifecycle: 'container lifetime only',
