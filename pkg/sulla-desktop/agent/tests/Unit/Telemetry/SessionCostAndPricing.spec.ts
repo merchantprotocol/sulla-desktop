@@ -599,8 +599,9 @@ describe('PricingCatalog, ClaudeCodeService & models/usage (T8 & T12)', () => {
     const ledger = new ProviderUsageRecordRepository(connection);
     const base = { cacheWriteTokens: 0, costUsd: null, agentId: null, jobId: null, taskIndex: null, threadId: null, cliSessionId: null, transcriptMessageId: null, source: 'live' as const };
     await ledger.insert({ ...base, ts: new Date('2026-12-16T17:00:00.000Z'), providerId: 'claude-code', model: 'haiku', uncachedInputTokens: 100_000, cacheReadTokens: 0, outputTokens: 20_000, dedupeKey: 'claude:s:1' });
+    // Live writes store the priced cost per row (ProviderUsageRowFactory); the aggregator sums cost_usd.
     // Codex cached input is a separate column: uncached 0, cache read 50k, output 10k (never negative fresh input).
-    await ledger.insert({ ...base, ts: new Date('2026-12-16T17:10:00.000Z'), providerId: 'codex', model: 'gpt-6-sol', uncachedInputTokens: 0, cacheReadTokens: 50_000, outputTokens: 10_000, dedupeKey: 'codex:s:1:1' });
+    await ledger.insert({ ...base, ts: new Date('2026-12-16T17:10:00.000Z'), providerId: 'codex', model: 'gpt-6-sol', costUsd: 0.25, uncachedInputTokens: 0, cacheReadTokens: 50_000, outputTokens: 10_000, dedupeKey: 'codex:s:1:1' });
     await ledger.insert({ ...base, ts: new Date('2026-12-16T17:20:00.000Z'), providerId: 'antigravity', model: 'gemini-4-neon', uncachedInputTokens: 80_000, cacheReadTokens: 0, outputTokens: 20_000, dedupeKey: 'ag:s:1' });
     const codec = new UsageRecordCodec(() => new Date());
     const meterable = new MeterableUsageNormalizer(codec);
