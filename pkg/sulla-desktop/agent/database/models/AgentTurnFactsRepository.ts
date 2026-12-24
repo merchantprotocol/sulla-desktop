@@ -97,7 +97,7 @@ export class EmptyTurnPolicy {
  *
  * The turn_key is the key the usage ledger shares:
  * `codex:<session>:<cumulative input>:<cumulative output>` and
- * `claude:<session>:<result uuid>`; graph turns use `graph:<thread>:<row sha>`.
+ * `claude:<session>:<result uuid>` (with the ledger's fallbacks); graph turns use `graph:<thread>:<row sha>`.
  * Inserts are ON CONFLICT DO NOTHING, so replays and the backfill are idempotent.
  */
 export class AgentTurnFactsRepository {
@@ -309,16 +309,26 @@ export class AgentTurnFactsRepository {
     };
   }
 
-  /** Shared with the usage ledger's dedupe key. Falls back to the row hash when the session or usage is missing. */
+  /**
+   * Same key as the usage ledger's dedupe_key (UsageTurnKey and ProviderUsageLedgerBackfill),
+   * including its fallbacks: Codex without a session uses `thread:<thread_id>` as the
+   * session; Claude without session or uuid uses `transcript:<terminal row id>`.
+   */
   private cliTurnKey(terminal: TerminalRow): string {
-    const session = terminal.session_id;
-    if (terminal.terminal_type === 'turn.completed' && session && terminal.cum_input !== null && terminal.cum_output !== null) {
-      return `codex:${ session }:${ terminal.cum_input }:${ terminal.cum_output }`;
+    const session = terminal.session_id?.trim() || null;
+    if (terminal.terminal_type === 'turn.completed') {
+      const input = this.count(terminal.cum_input);
+      const output = this.count(terminal.cum_output);
+      return `codex:${ session ?? `thread:${ terminal.thread_id }` }:${ input }:${ output }`;
     }
-    if (terminal.terminal_type === 'result' && session && terminal.result_uuid) {
-      return `claude:${ session }:${ terminal.result_uuid }`;
-    }
-    return `row:${ terminal.thread_id }:${ terminal.line_sha256 }`;
+    const uuid = terminal.result_uuid?.trim() || null;
+    return session && uuid ? `claude:${ session }:${ uuid }` : `transcript:${ terminal.id }`;
+  }
+
+  /** Token counts as the ledger reads them: a non-negative safe integer, else 0. */
+  private count(value: string | null): number {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
   }
 
   private async loadTerminal(client: Queryable, terminalId: string): Promise<TerminalRow | null> {
