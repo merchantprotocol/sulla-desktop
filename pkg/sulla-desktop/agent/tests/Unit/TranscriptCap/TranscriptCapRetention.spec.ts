@@ -29,15 +29,19 @@ class FakeSession implements AgentTranscriptStorageSessionPort {
   legacy = { exists: false, bytes: 0, dropped: false };
   throwOn: { step: keyof AgentTranscriptStorageSessionPort; code: string } | null = null;
   calls: string[] = [];
+  created = 0;
+  liveJobIds: string[] = [];
+  liveBatches: Array<{ scannedRows: number; copiedRows: number; copiedBytes: number }> = [];
+  onLiveBatch: () => void = () => {};
   constructor(public partitions: TranscriptPartition[]) {}
   private maybeThrow(step: keyof AgentTranscriptStorageSessionPort) {
     this.calls.push(step);
     if (this.throwOn?.step === step) throw Object.assign(new Error('db'), { code: this.throwOn.code });
   }
   async listPartitions() { this.calls.push('listPartitions'); return this.partitions.map(p => ({ ...p })); }
-  async finalizePendingDetaches() { return 0; }
-  async dropOrphanPartitions() { return 0; }
-  async createPartition() { this.maybeThrow('createPartition'); return false; }
+  async finalizePendingDetaches() { this.maybeThrow('finalizePendingDetaches'); return 0; }
+  async dropOrphanPartitions() { this.maybeThrow('dropOrphanPartitions'); return 0; }
+  async createPartition() { this.maybeThrow('createPartition'); this.created += 1; return true; }
   async moveLiveJobRowsForward(partition: TranscriptPartition) {
     if (this.lockedLive.has(partition.name)) return 0;
     const rows = this.liveRows.get(partition.name) ?? 0;
@@ -55,8 +59,14 @@ class FakeSession implements AgentTranscriptStorageSessionPort {
   async readLegacyDrain() {
     return { legacyExists: this.legacy.exists, legacyBytes: this.legacy.bytes, status: 'pending' as const, cursorAt: null, cursorId: null, copiedBytes: 0, copiedRows: 0 };
   }
-  async copyLegacyBatch() { return { scannedRows: 0, copiedRows: 0, copiedBytes: 0 }; }
-  async dropLegacy() { this.legacy.dropped = true; this.legacy.exists = false; return this.legacy.bytes; }
+  async copyLegacyBatch() { this.calls.push('copyLegacyBatch'); return { scannedRows: 0, copiedRows: 0, copiedBytes: 0 }; }
+  async listLiveJobIds() { return this.liveJobIds; }
+  async copyLegacyLiveJobBatch() {
+    this.calls.push('copyLegacyLiveJobBatch');
+    this.onLiveBatch();
+    return this.liveBatches.shift() ?? { scannedRows: 0, copiedRows: 0, copiedBytes: 0 };
+  }
+  async dropLegacy() { this.calls.push('dropLegacy'); this.legacy.dropped = true; this.legacy.exists = false; return this.legacy.bytes; }
   async recordPruneOutcome() {}
 }
 
@@ -227,5 +237,64 @@ describe('S3/S5 retention service reads settings each run and defers to the run 
     const result = await service(session, { capBytes: GB }, true).runOnce();
     expect(result.deletedRows).toBe(0);
     expect(session.dropped).toEqual([]);
+  });
+});
+
+// Story: Transcript inserts never start failing because the next partitions were not created in time
+// Asked: 2026-12-23 · Source: Feature Brief T3/T5 + Opus epic review (partitions-ahead must not depend on later steps)
+// Catches: a lock timeout while finishing a detach or dropping an orphan skipping partition creation, so every insert fails once the lookahead runs out
+describe('S5 partitions ahead are created first and isolated from later steps', () => {
+  it.each(['finalizePendingDetaches', 'dropOrphanPartitions'] as const)('creates partitions before, and despite, a 55P03 in %s', async step => {
+    const session = new FakeSession([part(12, 0.1 * GB)]);
+    session.throwOn = { step, code: '55P03' };
+    const outcome = await run(session);
+    expect(session.created).toBeGreaterThan(0);
+    expect(outcome.partitionsCreated).toBe(session.created);
+    expect(session.calls.indexOf('createPartition')).toBeLessThan(session.calls.indexOf(step));
+    expect(outcome.deferredReason).toBe('db_55P03');
+    expect(outcome.partitionsAheadError).toBeNull();
+  });
+
+  it('a failure creating partitions is reported loudly and does not stop the cap/age steps', async() => {
+    const session = new FakeSession([part(30, 3 * GB), part(12, GB)]);
+    session.throwOn = { step: 'createPartition', code: '55P03' };
+    const logged: string[] = [];
+    const outcome = await new AgentTranscriptRetentionRun(session, planner, {
+      capBytes: 2 * GB, maxAgeDays: 7, horizonDays: 7, pressure: 'normal', rowBatchSize: 2000,
+      now: () => NOW, elapsedNow: () => 0, deadline: 1e9, yieldBetween: async() => {},
+    }, { warn: message => logged.push(message), error: message => logged.push(message) }).execute();
+    expect(outcome.partitionsAheadError).toBe('55P03');
+    expect(logged).toHaveLength(1);
+    expect(session.dropped).toEqual(['p30']);
+  });
+});
+
+// Story: Transcripts of queued/running/parked jobs survive the move off the old table; the old table is only dropped once they are copied
+// Asked: 2026-12-23 · Source: Feature Brief S1/T2 + Opus epic review (live-job rows copied before legacy drop)
+// Catches: dropping the legacy table while a running job's older transcript lines were not copied yet
+describe('S1/S4 live-job rows are copied before the legacy table is dropped', () => {
+  it('copies live-job rows first, then drains and drops the legacy table', async() => {
+    const session = new FakeSession([part(12, 0.1 * GB)]);
+    session.legacy = { exists: true, bytes: 6 * GB, dropped: false };
+    session.liveJobIds = ['job-live'];
+    session.liveBatches = [{ scannedRows: 3, copiedRows: 3, copiedBytes: 1000 }];
+    await run(session);
+    const calls = session.calls;
+    expect(calls.indexOf('copyLegacyLiveJobBatch')).toBeGreaterThan(-1);
+    expect(calls.indexOf('copyLegacyLiveJobBatch')).toBeLessThan(calls.indexOf('dropLegacy'));
+    expect(session.legacy.dropped).toBe(true);
+  });
+
+  it('keeps the legacy table (retries next run) when the run ran out of time during the live-job copy', async() => {
+    const session = new FakeSession([part(12, 0.1 * GB)]);
+    session.legacy = { exists: true, bytes: 6 * GB, dropped: false };
+    session.liveJobIds = ['job-live'];
+    session.liveBatches = [{ scannedRows: 500, copiedRows: 500, copiedBytes: 1000 }, { scannedRows: 500, copiedRows: 500, copiedBytes: 1000 }];
+    let now = 0;
+    session.onLiveBatch = () => { now = 100; };
+    const outcome = await run(session, { elapsedNow: () => now, deadline: 50 });
+    expect(session.legacy.dropped).toBe(false);
+    expect(outcome.legacyDropped).toBe(false);
+    expect(outcome.budgetYielded).toBe(true);
   });
 });

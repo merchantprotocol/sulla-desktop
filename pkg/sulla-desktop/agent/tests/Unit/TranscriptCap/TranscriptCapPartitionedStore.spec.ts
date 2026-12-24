@@ -50,7 +50,7 @@ async function fixture(partitioned = true) {
       return { ...result, rowCount: result.affectedRows ?? result.rows.length };
     },
   } as never);
-  return { db, repository: new AgentTranscriptRepository(client as never), session };
+  return { db, client, repository: new AgentTranscriptRepository(client as never), session };
 }
 
 function message(offset: number, content: string, extra: Partial<AgentTranscriptMessageInput> = {}): AgentTranscriptMessageInput {
@@ -141,5 +141,99 @@ describe('S1 live jobs vs finished jobs', { timeout: 60_000 }, () => {
     expect(await session.hasLiveJobRows(old)).toBe(false);
     expect(await count(db, "job_id='job-live' AND retention_at > now() - interval '1 minute'")).toBe(1);
     expect(await count(db, "retention_at = '" + new Date(old.lowerAt.getTime() + 1000).toISOString() + "'")).toBe(2);
+  });
+});
+
+// Story: A transcript line is never lost when the retention job could not create the next partition in time
+// Asked: 2026-12-23 · Source: Feature Brief T5 (writers never blocked) + Opus epic review (writer creates the partition and retries)
+// Catches: appends failing for good with "no partition of relation", or the retry running for unrelated check violations or twice
+describe('S5 writer recovers from a missing partition exactly once', { timeout: 60_000 }, () => {
+  const missing = () => Object.assign(new Error('no partition of relation "agent_transcript_messages" found for row'), { code: '23514' });
+  function failingFirst(client: any, error: () => Error) {
+    const state = { attempts: 0 };
+    return { state, database: { query: client.query, transaction: async(work: any) => { state.attempts += 1; if (state.attempts === 1) throw error(); return client.transaction(work); } } };
+  }
+
+  it('creates the covering partition and retries the whole write once, storing the line once', async() => {
+    const { db, client } = await fixture();
+    const { state, database } = failingFirst(client, missing);
+    let provisioned = 0;
+    const repository = new AgentTranscriptRepository(database as never, null, { ensureCoveringPartition: async() => { provisioned += 1; } } as never);
+    await append(repository, [message(0, 'a')]);
+    expect(provisioned).toBe(1);
+    expect(state.attempts).toBe(2);
+    expect(await count(db)).toBe(1);
+  });
+
+  it('does not retry other 23514 check violations', async() => {
+    const { client } = await fixture();
+    const { state, database } = failingFirst(client, () => Object.assign(new Error('violates check constraint "x"'), { code: '23514' }));
+    let provisioned = 0;
+    const repository = new AgentTranscriptRepository(database as never, null, { ensureCoveringPartition: async() => { provisioned += 1; } } as never);
+    await expect(append(repository, [message(0, 'a')])).rejects.toThrow('check constraint');
+    expect(provisioned).toBe(0);
+    expect(state.attempts).toBe(1);
+  });
+
+  it('gives up after one retry when the partition is still missing', async() => {
+    const { client } = await fixture();
+    const attempts = { n: 0 };
+    const database = { query: client.query, transaction: async() => { attempts.n += 1; throw missing(); } };
+    const repository = new AgentTranscriptRepository(database as never, null, { ensureCoveringPartition: async() => {} } as never);
+    await expect(append(repository, [message(0, 'a')])).rejects.toThrow('no partition');
+    expect(attempts.n).toBe(2);
+  });
+});
+
+// Story: Space really comes back without losing recent history: the legacy table drains newest-first in pages, every page continuing exactly where the last stopped
+// Asked: 2026-12-23 · Source: Feature Brief T3 + Opus epic review (cursor query must be index-friendly: no OR, cursor kept as text)
+// Catches: a second page that repeats or skips rows (cursor rounded through a JS Date), or a cursor query the planner scans the whole table for
+describe('S4 legacy drain pages with a text cursor', { timeout: 60_000 }, () => {
+  it('copies every recent row exactly once across pages of one row, cursor stays microsecond-exact text', async() => {
+    const { db, repository, session } = await fixture(false);
+    await append(repository, [message(0, 'r1'), message(10, 'r2'), message(20, 'r3')]);
+    // identical millisecond, different microseconds: a JS Date cursor would repeat or skip these
+    await db.exec("UPDATE agent_transcript_messages SET event_at = '2026-12-20 10:00:00.123456+00' WHERE raw_event->>'content'='r1'");
+    await db.exec("UPDATE agent_transcript_messages SET event_at = '2026-12-20 10:00:00.123789+00' WHERE raw_event->>'content'='r2'");
+    await db.exec("UPDATE agent_transcript_messages SET event_at = '2026-12-20 10:00:00.123000+00' WHERE raw_event->>'content'='r3'");
+    await partition(sql(db) as never);
+    const first = (await session.listPartitions())[0];
+    const statements: string[] = [];
+    const recording = new AgentTranscriptStorageSession({ query: async(text: string, params: unknown[] = []) => { statements.push(text); const result = await db.query(text, params); return { ...result, rowCount: result.affectedRows ?? result.rows.length }; } } as never);
+    let copied = 0;
+    for (let page = 0; page < 5; page += 1) {
+      const batch = await recording.copyLegacyBatch({ horizonDays: 36500, limit: 1, minRetentionAt: first.lowerAt });
+      copied += batch.copiedRows;
+      if (batch.scannedRows === 0) break;
+    }
+    expect(copied).toBe(3);
+    expect(await count(db)).toBe(3);
+    const drain = await recording.readLegacyDrain();
+    expect(typeof drain.cursorAt).toBe('string');
+    const keyset = statements.filter(text => text.includes('legacy.id) <')); // pages after the first
+    expect(keyset.length).toBeGreaterThan(0);
+    expect(keyset.every(text => !/\bOR\b/i.test(text))).toBe(true);
+  });
+});
+
+// Story: Transcripts of running jobs older than the age limit still move to the new table before the old one is dropped
+// Asked: 2026-12-23 · Source: Feature Brief S1/T2 + Opus epic review
+// Catches: a running agent's older transcript lines being lost when the legacy table is dropped, or finished jobs' old lines being resurrected
+describe('S1/S4 legacy live-job copy', { timeout: 60_000 }, () => {
+  it('copies only live-job legacy rows, once, even past the age horizon', async() => {
+    const { db, repository, session } = await fixture(false);
+    await append(repository, [message(0, 'live-old', { job_id: 'job-live' }), message(10, 'done-old', { job_id: 'job-done' })]);
+    await db.exec("UPDATE agent_transcript_messages SET event_at = now() - interval '30 days', ingested_at = now() - interval '30 days'");
+    await db.exec("INSERT INTO agent_job_tasks (job_id, task_index, task_status) VALUES ('job-live',0,'running'),('job-done',0,'completed')");
+    await partition(sql(db) as never);
+    const first = (await session.listPartitions())[0];
+    const jobIds = await session.listLiveJobIds();
+    expect(jobIds).toEqual(['job-live']);
+    const one = await session.copyLegacyLiveJobBatch({ jobIds, limit: 500, minRetentionAt: first.lowerAt });
+    expect(one.copiedRows).toBe(1);
+    const again = await session.copyLegacyLiveJobBatch({ jobIds, limit: 500, minRetentionAt: first.lowerAt });
+    expect(again.scannedRows).toBe(0);
+    expect(await count(db, "job_id='job-live'")).toBe(1);
+    expect(await count(db, "job_id='job-done'")).toBe(0);
   });
 });
