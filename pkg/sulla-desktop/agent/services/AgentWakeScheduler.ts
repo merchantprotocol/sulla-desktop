@@ -32,12 +32,13 @@ interface InFlightDelivery {
 export class AgentWakeScheduler {
   static readonly RETRY_DELAY_MS = 30_000;
   /**
-   * Deferred deliveries (the thread was busy) retried per wait before the
-   * scheduler stops re-arming it. The wait is then left scheduled and due, so
-   * the next scheduler start (app resume/restart) or a new park claims it;
-   * it is never re-fired forever. Linear backoff: ~18 minutes in total.
+   * Upper bound on the backoff between deferred deliveries (the thread was
+   * busy). The delay grows linearly (30s, 60s, ...) and then holds at this cap,
+   * so a due wait always has a timer re-armed and is retried at least every
+   * five minutes until it is delivered or cancelled. There is no attempt cap:
+   * a wait that stops being retried strands its parked task until restart.
    */
-  static readonly MAX_DEFERRED_ATTEMPTS = 8;
+  static readonly MAX_RETRY_DELAY_MS = 5 * 60_000;
   static readonly SKEW_CUSHION_MS = WakeClockSkewPolicy.DEFAULT_SKEW_CUSHION_MS;
   private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
@@ -299,21 +300,17 @@ export class AgentWakeScheduler {
     // A claimed wake that was not delivered must go back on the schedule;
     // keeping it claimed strands the parked task with nothing left to wake it.
     const attempts = (this.failedAttempts.get(attemptKey) ?? 0) + 1;
-    const exhausted = attempts >= AgentWakeScheduler.MAX_DEFERRED_ATTEMPTS;
-    // Exhausted: release it due now (claimable) but do not re-arm a timer.
-    const retryDelayMs = exhausted ? 0 : AgentWakeScheduler.RETRY_DELAY_MS * attempts;
+    const retryDelayMs = Math.min(AgentWakeScheduler.RETRY_DELAY_MS * attempts, AgentWakeScheduler.MAX_RETRY_DELAY_MS);
     const retryAt = new Date(this.now() + retryDelayMs);
     const released = claimed.claimedUntil
       ? await this.waits.release(jobId, taskIndex, retryAt, claimed.claimedUntil, claimed.waitId, retryDelayMs)
       : null;
     if (released) {
       this.clearClaimLeaseIfOwned(jobId, taskIndex, claimed.claimedUntil);
-      if (exhausted) {
-        this.failedAttempts.delete(attemptKey);
-        console.warn(`[AgentWakeScheduler] Wake for ${ key } deferred ${ attempts } times; leaving wait ${ claimed.waitId ?? '' } scheduled for the next resume instead of retrying.`);
-        return true;
-      }
       this.failedAttempts.set(attemptKey, attempts);
+      if (retryDelayMs === AgentWakeScheduler.MAX_RETRY_DELAY_MS && AgentWakeScheduler.RETRY_DELAY_MS * (attempts - 1) < retryDelayMs) {
+        console.warn(`[AgentWakeScheduler] Wake for ${ key } deferred ${ attempts } times; retrying wait ${ claimed.waitId ?? '' } every ${ retryDelayMs / 1000 }s until it is delivered.`);
+      }
       if (!signal.aborted && this.deliveryGenerations.get(key) === generation) this.schedule(released);
     }
     return true;
