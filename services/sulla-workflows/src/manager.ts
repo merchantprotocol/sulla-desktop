@@ -151,7 +151,15 @@ async function launchUnchecked(executionId: string): Promise<string> {
     if (!assignment.rowCount) throw new Error(`workflow execution ${ executionId } became inactive before runner assignment`);
     assigned = true;
     await launcher.startRunner(runnerId, { executionId, runToken: token });
-    await waitForRunnerHandshake({ db: pool, launcher, emit: emitEvent, executionId, runnerId });
+    await waitForRunnerHandshake({
+      db: pool,
+      launcher,
+      emit: emitEvent,
+      executionId,
+      runnerId,
+      timeoutMs: config.runnerHandshakeTimeoutMs,
+      logger: console,
+    });
     return runnerId;
   } catch (error) {
     if (runnerId) await launcher.stopRunner(runnerId).catch(() => {});

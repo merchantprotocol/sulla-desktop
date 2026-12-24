@@ -17,10 +17,10 @@ images:
   - { name: sulla-accounts, source: ghcr.io/merchantprotocol/sulla-accounts:sha-59f2d06f4e152b9feb87cbe9dbe4325c43a59785 }
   - { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:sha-acf85326cf623d383e596001c2bbd82866430396 }
   - { name: sulla-relay, source: ghcr.io/merchantprotocol/sulla-relay:sha-ebcb485f4708e24ec5a29ff719817b29ba5cc6a7 }
-  - { name: sulla-files, source: ghcr.io/merchantprotocol/sulla-files:sha-be66bbd8389ef36da24df25c7946a91864871bb2 }
+  - { name: sulla-files, source: ghcr.io/merchantprotocol/sulla-files:sha-a762b468a5b99bd76eb9328604813095b7da70cd }
   - { name: sulla-files-fuse, source: ghcr.io/merchantprotocol/sulla-files-fuse:sha-271db4be60308ff2ff56c57f1bb8e7d62502bcdd }
   - { name: sulla-tools, source: ghcr.io/merchantprotocol/sulla-tools:sha-c28b1170094e2a65f9abedd545ae677b0bf0d13f }
-  - { name: sulla-workflows, source: ghcr.io/merchantprotocol/sulla-workflows:sha-f12618ebd00a75030644e103dc8f4f86e5e01224 }
+  - { name: sulla-workflows, source: ghcr.io/merchantprotocol/sulla-workflows:sha-821378f5716801f4489426aec7729faf3d00263a }
   - { name: sulla-threat-proxy, source: ghcr.io/merchantprotocol/sulla-threat-proxy:sha-e2628eb3c0735cb92e15d4c8fcb0c394b640f661 }
   - { name: sulla-python-runtime, source: ghcr.io/merchantprotocol/sulla-python-runtime:latest }
   - { name: sulla-shell-runtime, source: ghcr.io/merchantprotocol/sulla-shell-runtime:latest }

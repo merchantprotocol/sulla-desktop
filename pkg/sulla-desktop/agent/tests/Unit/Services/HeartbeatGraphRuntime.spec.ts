@@ -4,6 +4,7 @@ import '../../Support/TestHomeEnv';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkerCatalogUnavailable } from '../../../languagemodels/workerModelBindings';
 import { AccountAuthorityUnavailable } from '../../../services/WorkerModelRoutingPolicy';
+import { workerModelRouting } from '../../../services/WorkerModelRouting';
 
 const fixture = vi.hoisted(() => {
   class HeartbeatWakeFixture {
@@ -51,7 +52,7 @@ const fixture = vi.hoisted(() => {
       };
     }
 
-    bind(slug: string, provider = 'antigravity', model = 'gemini-4-neon'): void {
+    bind(slug: string, provider = 'provider-alpha', model = 'model-alpha-1'): void {
       this.bindings[slug] = {
         agentId: `agent-${slug}`,
         revision: 1,
@@ -93,15 +94,15 @@ vi.mock('../../../languagemodels/modelDefaults', () => ({
     if (fixture.defaultsFailure) throw fixture.defaultsFailure;
     return ({
     chat: { kind: 'agent', agentId: 'sulla' },
-    heartbeat: { agentId: fixture.assigned, modelChoice: { mode: 'pin', provider: 'codex', model: 'gpt-6.2-sol' } },
+    heartbeat: { agentId: fixture.assigned, modelChoice: { mode: 'pin', provider: 'provider-beta', model: 'model-beta-1' } },
     });
   }),
 }));
 vi.mock('../../../languagemodels/modelRouter', () => ({ modelRouter: {
   getEditableState: vi.fn(async() => ({ workerBindings: fixture.bindings, neverUse: [] })),
   providerInfo: vi.fn(async() => [{
-    id: 'antigravity', name: 'Google Antigravity', connected: true, status: 'connected',
-    models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon' }],
+    id: 'provider-alpha', name: 'Fixture Provider Alpha', connected: true, status: 'connected',
+    models: [{ id: 'model-alpha-1', label: 'Fixture Model Alpha' }],
   }]),
   workerLaunchCandidates: vi.fn(async(candidates: any[]) => candidates),
 } }));
@@ -112,11 +113,11 @@ vi.mock('../../../tools/models/shared', () => ({
 }));
 vi.mock('../../../languagemodels/antigravityProfile', () => ({ antigravityProfileAccountId: vi.fn(async() => 'synthetic-account') }));
 vi.mock('../../../languagemodels', () => ({
-  PROVIDER_FACTORIES: { codex: vi.fn(), antigravity: vi.fn() },
-  getCurrentModel: vi.fn(async() => 'gpt-6.2-sol'),
+  PROVIDER_FACTORIES: { 'provider-alpha': vi.fn(), 'provider-beta': vi.fn() },
+  getCurrentModel: vi.fn(async() => 'model-beta-1'),
   modelRouteService: { resolve: vi.fn(async(_target: string, choice: any) => ({
-    candidates: [{ provider: choice?.provider ?? 'codex', model: choice?.model ?? 'gpt-6.2-sol' }],
-    service: { getProviderName: () => choice?.provider ?? 'codex', getModel: () => choice?.model ?? 'gpt-6.2-sol' },
+    candidates: [{ provider: choice?.provider ?? 'provider-beta', model: choice?.model ?? 'model-beta-1' }],
+    service: { getProviderName: () => choice?.provider ?? 'provider-beta', getModel: () => choice?.model ?? 'model-beta-1' },
   })) },
   getPrimaryService: vi.fn(), getSubconsciousService: vi.fn(),
 }));
@@ -149,18 +150,21 @@ async function buildWakeThroughRetry(): Promise<any> {
   }
 }
 
-const heartbeatDefault = { mode: 'pin', provider: 'codex', model: 'gpt-6.2-sol' };
-const neon = { provider: 'antigravity', model: 'gemini-4-neon' };
+const heartbeatDefault = { mode: 'pin', provider: 'provider-beta', model: 'model-beta-1' };
+const neon = { provider: 'provider-alpha', model: 'model-alpha-1' };
 
 describe('Heartbeat real scheduler wake model routing', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     fixture.reset();
+    vi.spyOn(workerModelRouting, 'subscriptionConnections').mockImplementation(async(candidates) =>
+      Object.fromEntries(candidates.map(({ provider }) => [provider, 'synthetic-account'])),
+    );
   });
 
   // Story: A published Use Cases Heartbeat agent runs a wake on its saved AI Team model instead of the Heartbeat default.
   // Asked: 2026-12-23 · Source: Epic A real-wake-path correction brief, acceptance 1 and Opus M2
-  // Catches: stored rows normalizing their raw pin away while a fake resolver test still reports that Gemini Neon won.
+  // Catches: stored rows normalizing their raw pin away while a fake resolver test still reports that the assigned fixture model won.
   it('runs the published heartbeat Use Case through its real worker binding', async() => {
     fixture.bind('heartbeat');
     const state = await buildWake();
@@ -168,7 +172,7 @@ describe('Heartbeat real scheduler wake model routing', () => {
     expect(state.metadata.workerModelRoute).toMatchObject({ slug: 'heartbeat', agentId: 'agent-heartbeat', candidates: [neon] });
     expect(state.metadata.heartbeatRun).toMatchObject({
       assignedAgentId: 'heartbeat', ranAsAgentId: 'heartbeat', modelChoiceSource: 'agent', fellBack: false,
-      resolvedProvider: 'antigravity', resolvedModel: 'gemini-4-neon', modelChoice: { mode: 'pin', ...neon },
+      resolvedProvider: 'provider-alpha', resolvedModel: 'model-alpha-1', modelChoice: { mode: 'pin', ...neon },
     });
     expect(state.metadata.modelChoice).toBeUndefined();
   });
@@ -180,7 +184,7 @@ describe('Heartbeat real scheduler wake model routing', () => {
     const state = await buildWake();
     expect(state.metadata.workerModelRoute).toBeUndefined();
     expect(state.metadata.modelChoice).toEqual(heartbeatDefault);
-    expect(state.metadata.heartbeatRun).toMatchObject({ ranAsAgentId: 'heartbeat', modelChoiceSource: 'heartbeat_default', fellBack: false, resolvedProvider: 'codex', resolvedModel: 'gpt-6.2-sol' });
+    expect(state.metadata.heartbeatRun).toMatchObject({ ranAsAgentId: 'heartbeat', modelChoiceSource: 'heartbeat_default', fellBack: false, resolvedProvider: 'provider-beta', resolvedModel: 'model-beta-1' });
   });
 
   // Story: A custom assigned agent's saved AI Team model wins over the Heartbeat default on a scheduler wake.
@@ -195,7 +199,7 @@ describe('Heartbeat real scheduler wake model routing', () => {
     expect(state.metadata.agent.prompt).toBe('CUSTOM OPERATOR\n\nLOCKED SAFETY BASE');
     expect(state.metadata.workerModelRoute).toMatchObject({ slug: 'custom', candidates: [neon] });
     expect(state.metadata.modelChoice).toBeUndefined();
-    expect(state.metadata.heartbeatRun).toMatchObject({ assignedAgentId: 'custom', ranAsAgentId: 'custom', modelChoiceSource: 'agent', fellBack: false, resolvedProvider: 'antigravity', resolvedModel: 'gemini-4-neon' });
+    expect(state.metadata.heartbeatRun).toMatchObject({ assignedAgentId: 'custom', ranAsAgentId: 'custom', modelChoiceSource: 'agent', fellBack: false, resolvedProvider: 'provider-alpha', resolvedModel: 'model-alpha-1' });
   });
 
   // Story: A custom assigned agent without its own model keeps its persona and receives the Heartbeat default.
@@ -209,10 +213,10 @@ describe('Heartbeat real scheduler wake model routing', () => {
     expect(state.metadata.agent.prompt).toBe('CUSTOM OPERATOR');
     expect(state.metadata.workerModelRoute).toBeUndefined();
     expect(state.metadata.modelChoice).toEqual(heartbeatDefault);
-    expect(state.metadata.heartbeatRun).toMatchObject({ assignedAgentId: 'custom', ranAsAgentId: 'custom', modelChoiceSource: 'heartbeat_default', fellBack: false, resolvedProvider: 'codex', resolvedModel: 'gpt-6.2-sol' });
+    expect(state.metadata.heartbeatRun).toMatchObject({ assignedAgentId: 'custom', ranAsAgentId: 'custom', modelChoiceSource: 'heartbeat_default', fellBack: false, resolvedProvider: 'provider-beta', resolvedModel: 'model-beta-1' });
   });
 
-  // Story: If an assigned Gemini Neon subscription is unavailable, the wake falls back to shipped Heartbeat and its default with explicit provenance.
+  // Story: If an assigned fixture model subscription is unavailable, the wake falls back to shipped Heartbeat and its default with explicit provenance.
   // Asked: 2026-12-23 · Source: Epic A real-wake-path correction brief, acceptance 4
   // Catches: aborting the wake, retaining the dead route, or silently substituting a model.
   it('falls back after the real assigned worker route cannot resolve', async() => {
@@ -228,14 +232,14 @@ describe('Heartbeat real scheduler wake model routing', () => {
     expect(state.metadata.modelChoice).toEqual(heartbeatDefault);
     expect(state.metadata.heartbeatRun).toMatchObject({
       assignedAgentId: 'custom', ranAsAgentId: 'heartbeat', modelChoiceSource: 'heartbeat_default', fellBack: true,
-      fallbackReason: expect.stringContaining('assigned_agent_model_unavailable'), resolvedProvider: 'codex', resolvedModel: 'gpt-6.2-sol',
+      fallbackReason: expect.stringContaining('assigned_agent_model_unavailable'), resolvedProvider: 'provider-beta', resolvedModel: 'model-beta-1',
     });
   });
 
   // Story: A brief provider-catalog outage retries the exact assigned route once instead of silently changing models.
   // Asked: 2026-12-23 · Source: Epic A A-7 route-hardening brief, story 1
   // Catches: the first transient catalog error installing the Heartbeat default or deferring a route that recovered.
-  it('keeps the assigned Gemini Neon route when transient preflight recovers', async() => {
+  it('keeps the assigned fixture model route when transient preflight recovers', async() => {
     fixture.bind('heartbeat');
     const { workerModelRouting } = await import('../../../services/WorkerModelRouting');
     vi.spyOn(workerModelRouting, 'resolveRoute')
@@ -245,7 +249,7 @@ describe('Heartbeat real scheduler wake model routing', () => {
     const state = await buildWakeThroughRetry();
 
     expect(state.metadata.workerModelRoute).toMatchObject({ slug: 'heartbeat', candidates: [neon] });
-    expect(state.metadata.heartbeatRun).toMatchObject({ fellBack: false, resolvedProvider: 'antigravity', resolvedModel: 'gemini-4-neon' });
+    expect(state.metadata.heartbeatRun).toMatchObject({ fellBack: false, resolvedProvider: 'provider-alpha', resolvedModel: 'model-alpha-1' });
     expect(state.metadata.heartbeatRun.deferred).toBeUndefined();
   });
 
@@ -276,7 +280,7 @@ describe('Heartbeat real scheduler wake model routing', () => {
 
   // Story: A Heartbeat AI Team binding awaiting publication cannot be bypassed by any fallback model.
   // Asked: 2026-12-23 · Source: Epic A A-7 route-hardening brief, story 3
-  // Catches: pending publication running stale Gemini credentials or the Heartbeat default.
+  // Catches: pending publication running stale fixture-provider credentials or the Heartbeat default.
   it('defers a pending-publication worker binding through the graph end', async() => {
     fixture.bind('heartbeat');
     fixture.bindings.heartbeat.pendingPublication = { fileId: 'use-case-heartbeat', versionId: 'version-next' };
@@ -306,7 +310,7 @@ describe('Heartbeat real scheduler wake model routing', () => {
     const owned = await buildWake();
     expect(owned.metadata.workerModelRoute).toMatchObject({ candidates: [neon] });
     expect(owned.metadata.modelChoice).toBeUndefined();
-    expect(owned.metadata.heartbeatRun).toMatchObject({ modelChoiceSource: 'agent', resolvedProvider: 'antigravity', resolvedModel: 'gemini-4-neon' });
+    expect(owned.metadata.heartbeatRun).toMatchObject({ modelChoiceSource: 'agent', resolvedProvider: 'provider-alpha', resolvedModel: 'model-alpha-1' });
   });
 
   // Story: A failed load of the assigned heartbeat slug falls back once without duplicating provenance or I/O.
