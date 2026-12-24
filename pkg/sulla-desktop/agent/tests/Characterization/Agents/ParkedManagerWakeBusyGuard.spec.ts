@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import '../../Support/TestHomeEnv';
+import { HeartbeatThreadIdentity } from '../../../services/HeartbeatThreadIdentity';
 
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -95,6 +96,7 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     instance.readinessWaits = new Map();
     instance.dispatchedRuns = new Set();
     (instance as any).activeAborts = new Map();
+    (instance as any).heartbeatThreadIdentity = new HeartbeatThreadIdentity();
     (instance as any).activeCompletionConsumptions = new Map();
     (instance as any).orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
     (instance as any).resumeContexts = new Map();

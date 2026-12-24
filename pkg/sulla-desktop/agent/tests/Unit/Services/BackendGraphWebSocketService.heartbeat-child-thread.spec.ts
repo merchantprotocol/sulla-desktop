@@ -56,7 +56,7 @@ describe('heartbeat intercept sites leave child threads alone', () => {
     service.agentInbox = { receive: vi.fn(async () => 'queued') };
     service.inboxReceiverResolver = { resolve: vi.fn(async () => ({ channel: 'heartbeat', threadId: 'child-1', agentId: 'heartbeat' })) };
     await settle(service.handleChannelMessage('heartbeat', 'heartbeat', { type: 'agent_inbox_message', data: { envelope } }));
-    expect(service.agentInbox.receive).toHaveBeenCalledWith({ envelope, target: expect.objectContaining({ threadId: 'child-1' }) });
+    expect(service.agentInbox.receive).toHaveBeenCalledWith({ envelope: expect.objectContaining({ body: 'status?', ids: expect.objectContaining({ messageId: 'm2' }) }), target: expect.objectContaining({ threadId: 'child-1' }) });
     expect(stored).toHaveLength(0);
     expect(requestWake).not.toHaveBeenCalled();
 
