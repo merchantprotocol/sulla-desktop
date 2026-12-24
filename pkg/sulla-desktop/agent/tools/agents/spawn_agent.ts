@@ -85,6 +85,8 @@ import Logging from '@pkg/utils/logging';
 
 import type { AgentJobResult, AgentJobTask, AgentJobVisibility } from './jobRegistry';
 import type { AgentContainerLifecycleRun } from '../../services/AgentContainerLauncher';
+import type { WorkspaceNeed } from '../../services/workspaces/WorkspaceNeedPolicy';
+import { WorkspaceLaunchFieldsValidator, type WorkspaceLaunchFields } from './WorkspaceLaunchFieldsValidator';
 import type { ResultReference } from '../../../shared/agentResults/AgentResultCard';
 import type { WorkerModelRoute } from '../../languagemodels/workerModelBindings';
 import type { ModelDecision } from '../../languagemodels/modelPrecedence';
@@ -110,13 +112,19 @@ const CONTRACT_REMINDER = '[Return contract reminder]\nYou ended your turn witho
 type DelegatedWorkflowStep = import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
 
 /**
- * Container lifecycle options plus the task's raw "Run sandboxed" override.
- * Declared here because AgentContainerLauncher.ts owns the base type and is
- * not edited by this change. The launcher ignores the field today, so every
- * launch stays per-agent; the shared-workspace launcher resolves it with the
- * agent definition's run_sandboxed through WorkspaceIsolationPolicy.
+ * Container lifecycle options plus the task's raw per-launch workspace
+ * overrides: "Run sandboxed", repo, branch and workspace need. Declared here
+ * because AgentContainerLauncher.ts owns the base type and is not edited by
+ * this change. The launcher ignores these fields today, so every launch stays
+ * per-agent; the shared-workspace launcher feeds them to WorkspaceNeedPolicy
+ * (sandboxedOverride, repo, branch, workspaceOverride).
  */
-type SandboxedOverrideLifecycleRun = AgentContainerLifecycleRun & { sandboxed?: boolean };
+type WorkspaceLaunchOverrides = AgentContainerLifecycleRun & {
+  sandboxed?: boolean;
+  repo?:      string;
+  branch?:    string;
+  workspace?: WorkspaceNeed;
+};
 
 interface SpawnTask {
   inputProducerId?: string;
@@ -130,6 +138,12 @@ interface SpawnTask {
   runLocation?: 'vm' | 'container';
   /** Per-launch "Run sandboxed" override: true = own private container, false = shared repo workspace. */
   sandboxed?: boolean;
+  /** Per-launch repo for a shared workspace: GitHub owner/name or github.com URL. */
+  repo?:      string;
+  /** Per-launch branch in that repo; requires repo. */
+  branch?:    string;
+  /** Per-launch workspace need override: code or none. */
+  workspace?: WorkspaceNeed;
   /** Alias for agentId — the database-backed custom agent slug.
    *  Accepted because callers routinely reach for "agentName"; resolved to the
    *  same selector so a natural-but-wrong key no longer silently no-ops. */
@@ -236,6 +250,7 @@ export class SpawnAgentWorker extends BaseTool {
   private readonly modelOverrides = new WeakMap<SpawnTask, { provider: string; model: string; connections?: Record<string, string> }>();
   private readonly inlineAcceptanceSources = new WeakMap<SpawnTask, ResultReference & { digest: string }>();
   private readonly inlineReviewDigests = new WeakMap<SpawnTask, string>();
+  private readonly workspaceLaunchFields = new WeakMap<SpawnTask, WorkspaceLaunchFields>();
   private readonly workspaceInspector: AgentTaskWorkspaceInspector;
   private readonly lastStateSnapshot: AgentTaskLastStateSnapshot;
   private readonly terminalErrors: AgentJobTerminalErrorFormatter;
@@ -258,11 +273,22 @@ export class SpawnAgentWorker extends BaseTool {
     lastStateSnapshot = new AgentTaskLastStateSnapshot(),
     terminalErrors = new AgentJobTerminalErrorFormatter(),
     private readonly workspaceSeedRequest = new ContainerWorkspaceSeedRequest(currentAgentContainerRuntime),
+    private readonly workspaceLaunchFieldsValidator = new WorkspaceLaunchFieldsValidator(),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
     this.lastStateSnapshot = lastStateSnapshot;
     this.terminalErrors = terminalErrors;
+  }
+
+  /** Validated repo/branch/workspace for the job record; the launcher ignores them until shared workspaces ship. */
+  private jobTaskWorkspaceFields(task: SpawnTask): Pick<AgentJobTask, 'workspaceRepo' | 'workspaceBranch' | 'workspaceNeed'> {
+    const fields = this.workspaceLaunchFields.get(task);
+    return {
+      ...(fields?.repo !== undefined ? { workspaceRepo: fields.repo } : {}),
+      ...(fields?.branch !== undefined ? { workspaceBranch: fields.branch } : {}),
+      ...(fields?.workspace !== undefined ? { workspaceNeed: fields.workspace } : {}),
+    };
   }
 
   private async operationalSnapshot(workspacePath: string | undefined, state: unknown, containerWorkspace = false): Promise<{
@@ -469,6 +495,11 @@ export class SpawnAgentWorker extends BaseTool {
       if (tasks[i].sandboxed !== undefined && typeof tasks[i].sandboxed !== 'boolean') {
         return { successBoolean: false, responseString: `Task ${ i }: sandboxed must be true or false.` };
       }
+      const workspaceFields = this.workspaceLaunchFieldsValidator.validate(tasks[i]);
+      if (!workspaceFields.ok) {
+        return { successBoolean: false, responseString: `Task ${ i }: ${ workspaceFields.error }` };
+      }
+      this.workspaceLaunchFields.set(tasks[i], workspaceFields.fields);
       try {
         const hasOverride = Boolean(tasks[i].model?.trim() || tasks[i].provider?.trim());
         const channel = taskGraphAgentChannel(tasks[i], parentChannel);
@@ -813,6 +844,7 @@ export class SpawnAgentWorker extends BaseTool {
         ...(task.effort !== undefined ? { effort: task.effort } : {}),
         runLocation: task.runLocation,
         ...(task.sandboxed !== undefined ? { sandboxed: task.sandboxed } : {}),
+        ...this.jobTaskWorkspaceFields(task),
         workspacePath: task.workspacePath,
         ...(workspaceBranches[index] ? { branch: workspaceBranches[index] } : {}),
         taskId:           task.projectTaskId?.trim(),
@@ -1045,7 +1077,7 @@ export class SpawnAgentWorker extends BaseTool {
           const createLifecycle = () => {
             const recoverExistingWorkspace = lifecycleCreated;
             lifecycleCreated = true;
-            const lifecycleRun: SandboxedOverrideLifecycleRun = {
+            const lifecycleRun: WorkspaceLaunchOverrides = {
               kind: 'delegated',
               jobId: activityJobId!,
               taskIndex: index,
@@ -1066,6 +1098,11 @@ export class SpawnAgentWorker extends BaseTool {
               evictDuplicateOnResume: recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
               ...(task.sandboxed !== undefined ? { sandboxed: task.sandboxed } : {}),
+              // The job record, not the rebuilt SpawnTask: its `branch` is the
+              // observed workspacePath branch, not the requested launch branch.
+              ...(input.task.workspaceRepo !== undefined ? { repo: input.task.workspaceRepo } : {}),
+              ...(input.task.workspaceBranch !== undefined ? { branch: input.task.workspaceBranch } : {}),
+              ...(input.task.workspaceNeed !== undefined ? { workspace: input.task.workspaceNeed } : {}),
             };
             return createAgentContainerLifecycle(lifecycleRun);
           };
