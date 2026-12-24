@@ -27,6 +27,8 @@ export class WakeStartEntry {
   /** Clock time after which the drainer reclaims this entry's slot. */
   holdDeadlineMs = Number.POSITIVE_INFINITY;
   private readonly members: WakeStartWaiter[] = [];
+  /** Admitted waiters whose own start has not begun yet (state 'starting'). */
+  private readonly starters: WakeStartWaiter[] = [];
 
   constructor(
     readonly key: string | undefined,
@@ -56,6 +58,29 @@ export class WakeStartEntry {
     if (index < 0) return false;
     this.members.splice(index, 1);
     return true;
+  }
+
+  /** Admission: move every queued waiter into the start line and return them. */
+  beginStarting(): readonly WakeStartWaiter[] {
+    this.starters.push(...this.members.splice(0));
+    return this.starters;
+  }
+
+  /** The next admitted waiter to start, in join order. */
+  nextStarter(): WakeStartWaiter | undefined {
+    return this.starters.shift();
+  }
+
+  removeStarter(waiter: WakeStartWaiter): boolean {
+    const index = this.starters.indexOf(waiter);
+    if (index < 0) return false;
+    this.starters.splice(index, 1);
+    return true;
+  }
+
+  /** Detach every admitted waiter not yet started (slot reclaimed); the caller requeues them. */
+  takeStarters(): WakeStartWaiter[] {
+    return this.starters.splice(0);
   }
 
   /** Detach every waiter at once (launch or shutdown); the caller settles them. */

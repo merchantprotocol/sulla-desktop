@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { WakeAdmissionCancelledError } from '@pkg/main/power/WakeAdmissionTypes';
+
 export const STARTUP_RETRY_DELAYS_MS = [0, 250, 500, 1_000, 2_000, 4_000] as const;
 export const MCP_PROBE_RETRY_DELAYS_MS = [0, 250, 500, 1_000, 1_500, 2_000] as const;
 
@@ -33,6 +35,31 @@ export class StartCancellationPolicy {
       current = typeof current === 'object' && current !== null ? (current as { cause?: unknown }).cause : undefined;
     }
     return undefined;
+  }
+}
+
+/**
+ * Cancellation test for a whole chat turn. Narrower than StartCancellationPolicy: a
+ * provider error that merely wraps some internal AbortError is a real failure and must
+ * reach the chat. A turn counts as cancelled only when its run signal aborted, the
+ * thrown error itself is an AbortError, or the wake gate cancelled the start.
+ */
+export class TurnCancellationPolicy {
+  private static readonly MAX_CAUSE_DEPTH = 8;
+
+  isCancellation(error: unknown, signal?: AbortSignal): boolean {
+    if (signal?.aborted) return true;
+    if (typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError') return true;
+    return this.hasWakeAdmissionCancellation(error);
+  }
+
+  private hasWakeAdmissionCancellation(error: unknown): boolean {
+    let current: unknown = error;
+    for (let depth = 0; depth < TurnCancellationPolicy.MAX_CAUSE_DEPTH && current; depth++) {
+      if (current instanceof WakeAdmissionCancelledError) return true;
+      current = typeof current === 'object' && current !== null ? (current as { cause?: unknown }).cause : undefined;
+    }
+    return false;
   }
 }
 
