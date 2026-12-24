@@ -7,6 +7,19 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// The default tab resolver reaches Electron-backed registries. These unit specs
+// supply their own synthetic tab boundary, so keep those outside dependencies inert.
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  inlineBrowserSessionService: {
+    listForAgents: vi.fn(async () => []),
+    getWebContents: vi.fn(() => null),
+    waitForAgent: vi.fn(async () => false),
+  },
+}));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({
+  getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: vi.fn(() => null) })),
+}));
+
 import type { RelayToolResult } from '@pkg/runtime/relayProtocol';
 
 const fixture = vi.hoisted(() => ({
