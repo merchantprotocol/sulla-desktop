@@ -13,6 +13,7 @@ import { AgentJobTerminalErrorFormatter } from '../../../app/Services/AgentJobTe
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 import { TestDatabase } from '../../Support/TestDatabase';
 import { up as normalizeTasks } from '../../../database/migrations/0155_normalize_agent_job_tasks';
+import { up as detachedParent } from '../../../database/migrations/0224_agent_job_detached_parent';
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
@@ -345,6 +346,8 @@ dbDescribe('AgentJobRepository', () => {
     await database.query(`DELETE FROM agent_job_tasks WHERE job_id = $1`, [ancestor.jobId]);
     await database.query(normalizeTasks);
     await database.query(normalizeTasks);
+    // 0155 reinstalls the pre-detached trigger function on the shared DB; restore the later migration's version.
+    await database.query(detachedParent);
     expect(await database.query(`SELECT thread_id FROM agent_job_tasks WHERE job_id = $1`, [ancestor.jobId]))
       .toEqual([{ thread_id: 'projection-root-thread' }]);
 

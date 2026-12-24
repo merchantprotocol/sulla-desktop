@@ -347,7 +347,6 @@ describe('authoritative live agent state', () => {
     expect(cache.jobs.has('old')).toBe(true);
     // An unchanged poll reuses the same live snapshot instead of querying storage again.
     cache.jobs.set('gone', job('gone', [task()]));
-    states.touch();
     await states.refreshLive();
     expect(cache.jobs.has('gone')).toBe(true);
     // Once a write invalidates that snapshot, the next changed poll evicts jobs
@@ -383,7 +382,6 @@ describe('authoritative live agent state', () => {
     expect(read).toHaveBeenCalledTimes(1);
     release(durable);
     expect(await first).toEqual(await second);
-    states.touch();
     await states.jobsBeforeReady();
     expect(read).toHaveBeenCalledTimes(1);
   });
