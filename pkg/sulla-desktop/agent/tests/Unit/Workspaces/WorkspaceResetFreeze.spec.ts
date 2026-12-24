@@ -13,7 +13,7 @@ const layout = SharedWorkspaceLayout.forRepo(REPO);
 function build(opts: { freezeFails?: boolean; wipeFails?: boolean; thawFails?: boolean } = {}) {
   const order: string[] = [];
   let frozen = false;
-  const guestScript = vi.fn(async(label: string, _script: string, args: string[] = []) => {
+  const guestScript = vi.fn(async(label: string, _script: string, args: string[] = [], _opts?: unknown) => {
     order.push(label);
     if (label === 'sulla-ws-reset-freeze') {
       if (opts.freezeFails) throw new Error('No such container');

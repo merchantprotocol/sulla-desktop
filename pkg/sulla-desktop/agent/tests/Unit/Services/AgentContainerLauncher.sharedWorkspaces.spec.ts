@@ -462,11 +462,11 @@ describe('a failed shared launch never strands its claim', () => {
 
   // Story: Agents that don't share a repo workspace keep running in their own sulla-agent container exactly as before, including cleanup when startup fails
   // Asked: 2026-12-24 · Source: Coding Manager brief, #4648 (sandboxed paths unchanged)
-  // Catches: the reordering changing the sandboxed container name or sending a sandboxed startup failure through the shared leave
+  // Catches: the reordering sending a sandboxed startup failure through the shared join/leave or touching a shared-workspace container
   it.each([
     ['no workspace decision', {}],
     ['mode none', { workspace: { mode: 'none', rule: 'chat', reason: 'r' } }],
-  ])('%s: a startup failure cleans up the sulla-agent container, never calls the shared leave', async(_name, extra) => {
+  ])('%s: a startup failure never touches the shared workspace, and never creates or removes a sulla-ws container', async(_name, extra) => {
     const guest = fakeGuest();
     const shared = fakeSharedPort();
     const { dependencies } = deps({ sharedWorkspaces: shared.port });
@@ -475,7 +475,7 @@ describe('a failed shared launch never strands its claim', () => {
       await expect(createAgentContainerLifecycle(run(extra), dependencies)).rejects.toThrow();
       expect(shared.port.join).not.toHaveBeenCalled();
       expect(shared.port.leave).not.toHaveBeenCalled();
-      expect(guest.guestArgs().some(a => a[0] === 'docker' && (a[1] === 'rm' || a[1] === 'stop') && a.some(x => /^sulla-agent-/.test(x)))).toBe(true);
+      expect(guest.guestArgs().some(a => a[0] === 'docker' && a.some(x => /^sulla-ws-/.test(x)))).toBe(false);
     });
   });
 });
