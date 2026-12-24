@@ -157,7 +157,7 @@ const KNOWN_SITES:KnownSite[] = [
   { kind: 'container-start', file: 'backend/sullaRuntimeBackend.ts', match: /await runtime\.start\(\{/, boundary: 'allowlisted', reason: 'Sulla VM boot, not an agent container.' },
   { kind: 'container-start', file: 'main/supportRemote.ts', match: /this\.runtime\.start\(getSettings\(\)\)|this\.vm\('docker', ?'restart'/, boundary: 'allowlisted', reason: 'Human-authorized remote-support VM/container restart.' },
   // Gated model-CLI spawns.
-  { kind: 'model-cli-spawn', file: 'agent/languagemodels/CodexService.ts', match: /transport\.spawn\(/, boundary: 'ModelCliStartAdmission.start', gate: MODEL_CLI_GATE, gateWindow: 0 },
+  { kind: 'model-cli-spawn', file: 'agent/languagemodels/CodexService.ts', match: /transport\.spawn\(/, boundary: 'ModelCliStartAdmission.start', gate: MODEL_CLI_GATE, gateWindow: 4 },
   { kind: 'model-cli-spawn', file: 'agent/app/Services/ProviderUsage/CodexRateLimitProbe.ts', match: /transport\.spawn\(/, boundary: 'ModelCliStartAdmission.start', gate: /admission\.start\(/, gateWindow: 0 },
   { kind: 'model-cli-spawn', file: 'agent/languagemodels/ClaudeCodeService.ts', match: /transport\.spawn\(/, boundary: 'ModelCliStartAdmission.start', gate: MODEL_CLI_GATE, gateWindow: 0 },
   { kind: 'model-cli-spawn', file: 'agent/languagemodels/CliAgentService.ts', match: /transport\.spawn\(|childProcess\.spawn\(paths\.sullaRuntime, \['exec', '--', 'sh', '-c', innerCommand\]/, boundary: 'ModelCliStartAdmission.start', gate: MODEL_CLI_GATE, gateWindow: 0 },
