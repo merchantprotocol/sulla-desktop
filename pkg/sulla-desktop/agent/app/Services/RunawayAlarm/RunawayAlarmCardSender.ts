@@ -16,7 +16,7 @@ export interface RunawayAgentThreadCheck { taskForThread(threadId: string): Prom
 
 export interface RunawayCardDecisions {
   requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>,
-    signal?: AbortSignal, options?: { reuseOpenQuestion?: boolean }): Promise<{ record: DecisionRecord }>;
+    signal?: AbortSignal, options?: { reuseOpenQuestion?: boolean; retireSuperseded?: boolean }): Promise<{ record: DecisionRecord }>;
 }
 
 /**
@@ -58,7 +58,9 @@ export class RunawayAlarmCardSender {
         ],
       }],
       payload: { runawayAlarm: { incidentId: incident.id, rule: incident.rule, jobId: incident.jobId, threadId: incident.threadId } },
-    }, undefined, { reuseOpenQuestion: true });
+    // retireSuperseded:false — this card is a system notice in the human's Sulla chat; it must
+    // never auto-close an unrelated open question there (QuestionChatSyncService.retireSuperseded).
+    }, undefined, { reuseOpenQuestion: true, retireSuperseded: false });
     return record.id;
   }
 }

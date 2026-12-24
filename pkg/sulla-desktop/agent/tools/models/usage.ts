@@ -25,9 +25,11 @@ export class ModelsUsageWorker extends BaseTool {
     const hours = typeof input.hours === 'number' && Number.isFinite(input.hours) && input.hours > 0
       ? input.hours
       : 24;
+    // TokenInsights is a separate, heavier fleet-wide query: build it only on request.
+    const wantsInsights = input.view === 'insights' || input.include_insights === true;
     const [summary, insights] = await Promise.all([
       getUsageSummary(hours, profileId, provider),
-      this.insights(hours, profileId),
+      wantsInsights ? this.insights(hours, profileId) : Promise.resolve(undefined),
     ]);
     const filteredModels = model ? summary.models.filter(row => row.model === model) : summary.models;
     const pricing = summary.pricing
@@ -44,8 +46,9 @@ export class ModelsUsageWorker extends BaseTool {
         ...summary,
         ...(pricing ? { pricing } : {}),
         models: filteredModels,
-        // Append-only: "Where tokens went" (fleet-wide; provider/model filters don't apply).
-        insights,
+        // Append-only, opt-in (view:'insights' or include_insights:true): "Where tokens went"
+        // (fleet-wide; provider/model filters don't apply).
+        ...(insights ? { insights } : {}),
       }, null, 2),
     };
   }

@@ -90,7 +90,7 @@ export class ProviderUsageServiceProvider {
     const turnKeys = new UsageTurnKey();
     const rows = new ProviderUsageRowFactory(split, pricing, codec, turnKeys, now);
     const aggregator = new UsageAggregator(pricing, codec, now, split);
-    // The settings-blob usage keys are retired (imported once by migration 0211);
+    // The settings-blob usage keys are retired (imported once by ProviderUsageLedgerBackfillService);
     // only meterable API rows are still normalized from their own table.
     const sources = new UsageSourceNormalizerRegistry([meterable]);
     const summaryBuilder = new UsageSummaryBuilder(
