@@ -510,7 +510,7 @@ export class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
  * The single app-wide liveness stream for agent containers: one `docker events`
  * process while any lifecycle is open, reconciled against one list on every connect.
  */
-const sharedAgentContainerEvents = new AgentContainerEventStream(
+export const sharedAgentContainerEvents = new AgentContainerEventStream(
   new GuestDockerEventSource(),
   new GuestDockerRuntimeDriver(),
   undefined,

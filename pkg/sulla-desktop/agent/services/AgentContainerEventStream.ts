@@ -20,8 +20,13 @@ import paths from '@pkg/utils/paths';
  * Every (re)connect reconciles once against a single container list: a
  * subscribed container that is missing or not running is reported gone. A
  * broken stream (VM restart, daemon restart, network drop to the VM) reports
- * nothing by itself; it reconnects with bounded backoff and that reconcile
- * decides.
+ * nothing by itself. It reconnects once at once, and that reconcile decides.
+ * If that reconnect fails too, the stream does not retry on a timer: it waits
+ * for a real event (system resume, screen unlock, VM ready, a new
+ * subscription) and `wake()` restarts it. `wake()` also force-restarts a
+ * stream that still looks connected (a `docker events` exec hung across sleep
+ * or a VM network drop) and drops in-flight confirms (a hung inspect).
+ * No timer, poll or backoff anywhere.
  */
 
 /** Why a subscribed container was reported gone; logged by the subscriber. */
@@ -59,9 +64,8 @@ export interface AgentContainerEventLogger {
   warn(message: string): void;
 }
 
+/** Wall clock for the bounded recent-death memory. Reads only; schedules nothing. */
 export interface AgentContainerEventClock {
-  setTimeout(callback: () => void, ms: number): unknown;
-  clearTimeout(handle: unknown): void;
   now(): number;
 }
 
@@ -117,15 +121,7 @@ export class GuestDockerEventSource implements AgentContainerEventSource {
   }
 }
 
-/** The node timer functions; the event stream's only timer is its reconnect backoff. */
 export class SystemEventClock implements AgentContainerEventClock {
-  setTimeout(callback: () => void, ms: number): unknown {
-    const handle = setTimeout(callback, ms);
-    handle.unref?.();
-    return handle;
-  }
-
-  clearTimeout(handle: unknown): void { clearTimeout(handle as ReturnType<typeof setTimeout>) }
   now(): number { return Date.now() }
 }
 
@@ -138,13 +134,19 @@ export class AgentContainerEventStream {
   private readonly subscriptions = new Map<string, Set<Subscription>>();
   /** Deaths seen for containers not yet subscribed (start/subscribe race); bounded and short-lived. */
   private readonly recentDeaths = new Map<string, number>();
-  private readonly confirming = new Set<string>();
+  /** In-flight confirms by name; the token lets wake() drop a hung one without a late finally clobbering its successor. */
+  private readonly confirming = new Map<string, symbol>();
   /** A death event that arrived while a confirm for the same name was in flight; re-checked once it settles. */
   private readonly recheck = new Map<string, { source: string; exitCode?: string | number }>();
   private process: AgentContainerEventProcess | undefined;
-  private reconnectHandle: unknown;
-  private backoffMs: number;
-  private connectedAt = 0;
+  /**
+   * One immediate reconnect is allowed per failure episode. It is spent when a
+   * stream ends and given back only by evidence the path works again: a line
+   * from the stream, or an external wake event.
+   */
+  private immediateReconnectAvailable = true;
+  /** Set by shutdown(): app quit; nothing may reopen the child afterwards. */
+  private shutDown = false;
   /** Bumped per connection so a late reconcile or end from an old process is ignored. */
   private generation = 0;
 
@@ -153,19 +155,18 @@ export class AgentContainerEventStream {
     private readonly state: AgentContainerStateReader,
     private readonly clock: AgentContainerEventClock = new SystemEventClock(),
     private readonly logger: AgentContainerEventLogger = { info: () => {}, warn: () => {} },
-    private readonly minBackoffMs = 1_000,
-    private readonly maxBackoffMs = 30_000,
     private readonly recentDeathWindowMs = 60_000,
     private readonly recentDeathLimit = 512,
-  ) {
-    this.backoffMs = minBackoffMs;
-  }
+  ) {}
 
   /** Number of watched container names (diagnostics). */
   get size(): number { return this.subscriptions.size }
 
   /** True while the single `docker events` process is open. */
   get connected(): boolean { return this.process !== undefined }
+
+  /** True when the stream gave up its immediate reconnect and waits for a wake event. */
+  get waitingForWake(): boolean { return !this.process && this.subscriptions.size > 0 && !this.shutDown }
 
   /**
    * Watch one container by name. The listener fires at most once, when the
@@ -179,7 +180,8 @@ export class AgentContainerEventStream {
       this.subscriptions.set(name, set);
     }
     set.add(subscription);
-    if (!this.process && this.reconnectHandle === undefined) {
+    if (!this.process) {
+      // A new lifecycle is itself an event: connect (or reconnect after a failed episode) now.
       this.connect();
     } else if (this.recentDeaths.has(name)) {
       // It died (or a previous run of the same name stopped) before this subscription.
@@ -189,14 +191,35 @@ export class AgentContainerEventStream {
     return () => this.unsubscribe(subscription);
   }
 
-  /** Stop the process and any pending reconnect (app shutdown / tests). */
+  /** Stop the process (last unsubscribe / tests). A later subscribe or wake reconnects. */
   stop(): void {
     this.generation++;
     this.process?.stop();
     this.process = undefined;
-    if (this.reconnectHandle !== undefined) this.clock.clearTimeout(this.reconnectHandle);
-    this.reconnectHandle = undefined;
-    this.backoffMs = this.minBackoffMs;
+    this.immediateReconnectAvailable = true;
+  }
+
+  /** App quit: stop the child for good so it never outlives Electron. */
+  shutdown(): void {
+    this.shutDown = true;
+    this.stop();
+  }
+
+  /**
+   * An external event says the VM path may be healthy again (system resume,
+   * screen unlock, VM ready). Force-restart the stream even if it looks
+   * connected, drop in-flight confirms, and reconcile on the fresh connection.
+   */
+  wake(reason: string): void {
+    if (this.shutDown || this.subscriptions.size === 0) return;
+    this.logger.info(`[AgentContainerEvents] ${ reason }: restarting event stream and reconciling`);
+    this.generation++;
+    this.process?.stop();
+    this.process = undefined;
+    this.confirming.clear();
+    this.recheck.clear();
+    this.immediateReconnectAvailable = true;
+    this.connect();
   }
 
   private unsubscribe(subscription: Subscription): void {
@@ -207,12 +230,14 @@ export class AgentContainerEventStream {
   }
 
   private connect(): void {
-    this.reconnectHandle = undefined;
-    if (this.subscriptions.size === 0) return;
+    if (this.shutDown || this.subscriptions.size === 0) return;
     const generation = ++this.generation;
-    this.connectedAt = this.clock.now();
     this.process = this.source.open(
-      line => { if (generation === this.generation) this.handleLine(line) },
+      line => {
+        if (generation !== this.generation) return;
+        this.immediateReconnectAvailable = true;
+        this.handleLine(line);
+      },
       reason => { if (generation === this.generation) this.handleEnd(reason) },
     );
     void this.reconcile(generation);
@@ -220,18 +245,14 @@ export class AgentContainerEventStream {
 
   private handleEnd(reason: string): void {
     this.process = undefined;
-    if (this.subscriptions.size === 0) return;
-    // Only a connection that stayed up resets the backoff; one that fails at once keeps doubling.
-    if (this.clock.now() - this.connectedAt >= this.maxBackoffMs) this.backoffMs = this.minBackoffMs;
-    this.logger.warn(`[AgentContainerEvents] event stream ended (${ reason }); reconnecting in ${ this.backoffMs }ms`);
-    this.scheduleReconnect();
-  }
-
-  private scheduleReconnect(): void {
-    if (this.reconnectHandle !== undefined) return;
-    const delay = this.backoffMs;
-    this.backoffMs = Math.min(this.maxBackoffMs, this.backoffMs * 2);
-    this.reconnectHandle = this.clock.setTimeout(() => this.connect(), delay);
+    if (this.shutDown || this.subscriptions.size === 0) return;
+    if (this.immediateReconnectAvailable) {
+      this.immediateReconnectAvailable = false;
+      this.logger.warn(`[AgentContainerEvents] event stream ended (${ reason }); reconnecting once now`);
+      this.connect();
+      return;
+    }
+    this.logger.warn(`[AgentContainerEvents] event stream ended again (${ reason }); waiting for resume, unlock, VM ready or a new agent`);
   }
 
   /** Drop the current connection and reconnect; the reconnect's reconcile decides. */
@@ -305,7 +326,8 @@ export class AgentContainerEventStream {
       this.recheck.set(name, event);
       return;
     }
-    this.confirming.add(name);
+    const token = Symbol(name);
+    this.confirming.set(name, token);
     const generation = this.generation;
     try {
       let details: any;
@@ -331,10 +353,13 @@ export class AgentContainerEventStream {
         missing:   !details,
       });
     } finally {
-      this.confirming.delete(name);
-      const pending = this.recheck.get(name);
-      this.recheck.delete(name);
-      if (pending && this.subscriptions.has(name)) void this.confirm(name, pending);
+      // A wake() dropped this confirm as hung; its successor owns the name now.
+      if (this.confirming.get(name) === token) {
+        this.confirming.delete(name);
+        const pending = this.recheck.get(name);
+        this.recheck.delete(name);
+        if (pending && this.subscriptions.has(name)) void this.confirm(name, pending);
+      }
     }
   }
 
@@ -348,5 +373,45 @@ export class AgentContainerEventStream {
       }
     }
     if (this.subscriptions.size === 0) this.stop();
+  }
+}
+
+/** The existing app events the stream recovers on; each port is a plain `on` emitter. */
+export interface AgentContainerEventWakePorts {
+  /** Electron `powerMonitor`. */
+  readonly power:   { on(event: 'resume' | 'unlock-screen', listener: () => void): unknown };
+  /** `mainEvents`: `k8s-check-state` fires on every VM backend state change. */
+  readonly runtime: { on(event: 'k8s-check-state', listener: (backend: { state?: unknown }) => void): unknown };
+  /** Electron `app`. */
+  readonly app:     { once(event: 'will-quit', listener: () => void): unknown };
+}
+
+/**
+ * Connects the event stream to real app events instead of a reconnect timer:
+ * system resume, screen unlock and the VM becoming ready restart and reconcile
+ * it; app quit stops the long-lived `docker events` child for good.
+ */
+export class AgentContainerEventStreamWakeBinding {
+  private runtimeReady = false;
+
+  constructor(
+    private readonly stream: Pick<AgentContainerEventStream, 'wake' | 'shutdown'>,
+    /** Backend `State` values that mean the VM runtime is usable (see backend.ts State). */
+    private readonly readyStates: readonly string[] = ['STARTED', 'DISABLED'],
+  ) {}
+
+  attach(ports: AgentContainerEventWakePorts): void {
+    ports.power.on('resume', () => this.stream.wake('system resume'));
+    ports.power.on('unlock-screen', () => this.stream.wake('screen unlock'));
+    ports.runtime.on('k8s-check-state', backend => this.runtimeStateChanged(backend?.state));
+    ports.app.once('will-quit', () => this.stream.shutdown());
+  }
+
+  /** Only a transition into a ready state wakes; repeated ready emissions (e.g. settings changes) do not. */
+  runtimeStateChanged(state: unknown): void {
+    const ready = this.readyStates.includes(String(state));
+    const becameReady = ready && !this.runtimeReady;
+    this.runtimeReady = ready;
+    if (becameReady) this.stream.wake('VM runtime ready');
   }
 }
