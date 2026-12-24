@@ -47,6 +47,8 @@ export class CheckAgentJobsWorker extends BaseTool {
       callerThreadId,
       limit: Math.min(100, Math.max(1, Math.trunc(Number(input.limit)) || 25)),
       includeFinished: input.includeFinished !== false,
+      // List view is presentation; by-jobId reads above stay fresh.
+      presentation: true,
     });
     if (jobs.length === 0) return { successBoolean: true, responseString: 'No active or recent async agent jobs.' };
     if (input.view === 'tree') return { successBoolean: true, responseString: JSON.stringify(this.tree.format(jobs), null, 2) };
