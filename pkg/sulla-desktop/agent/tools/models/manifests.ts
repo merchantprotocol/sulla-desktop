@@ -39,4 +39,18 @@ export const modelsToolManifests: ToolManifest[] = [
     operationTypes: ['read'],
     loader:         () => import('./usage'),
   },
+  {
+    name:        'models_usage_alarm_replay',
+    description: 'Dry-run the runaway alarm over stored history: returns which incidents (one agent over N empty turns in an hour, or the fleet over its turns/hour limit) would have fired and when. Reads only; never stops, messages or records anything.',
+    category:    'models',
+    schemaDef:   {
+      from:                       { type: 'string', description: 'Start of the replay, ISO date, e.g. 2026-12-22T00:00:00Z.' },
+      to:                         { type: 'string', optional: true, description: 'End of the replay, ISO date. Defaults to now. At most 8 days after from.' },
+      step_minutes:               { type: 'number', optional: true, description: 'Minutes between evaluated windows (1-60). Defaults to 5, the live alarm interval.' },
+      empty_turns_per_agent_hour: { type: 'number', optional: true, description: 'Override the per-agent empty-turns limit for this replay. Defaults to the Settings value (20). 0 switches the rule off.' },
+      fleet_turns_per_hour:       { type: 'number', optional: true, description: 'Override the fleet turns/hour limit for this replay. Defaults to the Settings value (1500). 0 switches the rule off.' },
+    },
+    operationTypes: ['read'],
+    loader:         () => import('./usage_alarm_replay'),
+  },
 ];
