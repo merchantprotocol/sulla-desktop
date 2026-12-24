@@ -223,8 +223,8 @@ describe('agent container generation and recovery', () => {
     const name = 'sulla-agent-job-0-legacy';
     const legacy = inspected(id, name, [...currentBinds(name), '/mnt/data/sulla/conversations/key/home/claude:/home/sulla/.claude:rw']);
     const runtime = {
-      list: async() => [{ ID: id }],
-      inspect: async() => legacy,
+      list: () => Promise.resolve([{ ID: id }]),
+      inspect: () => Promise.resolve(legacy),
       start: vi.fn(async() => {}),
       remove: vi.fn(async() => {}),
       stop: vi.fn(async() => {}),
@@ -251,8 +251,8 @@ describe('agent container generation and recovery', () => {
     const details = inspected(id, name, currentBinds(name));
     const { 'com.sulla.workspace-mode': _mode, ...oldLabels } = retainedLabels;
     const runtime = {
-      list: async() => [{ ID: id }],
-      inspect: async() => ({ ...details, Config: { ...details.Config, Labels: oldLabels } }),
+      list: () => Promise.resolve([{ ID: id }]),
+      inspect: () => Promise.resolve({ ...details, Config: { ...details.Config, Labels: oldLabels } }),
       start: vi.fn(async() => {}),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
@@ -268,8 +268,8 @@ describe('agent container generation and recovery', () => {
     const legacy = { ...inspected(legacyId, 'sulla-agent-job-0-old', [...currentBinds('old'), '/mnt/worktrees:/mnt/worktrees:rw']), Created: '2026-12-09T00:00:00Z' };
     const current = { ...inspected(currentId, 'sulla-agent-job-0-new', currentBinds('sulla-agent-job-0-new')), Created: '2026-12-11T00:00:00Z' };
     const runtime = {
-      list: async() => [{ ID: legacyId }, { ID: currentId }],
-      inspect: async(listed: string) => (listed === legacyId ? legacy : current),
+      list: () => Promise.resolve([{ ID: legacyId }, { ID: currentId }]),
+      inspect: (listed: string) => Promise.resolve(listed === legacyId ? legacy : current),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
 
@@ -278,13 +278,18 @@ describe('agent container generation and recovery', () => {
 
   it('starts fresh after pruning and tells the resumed task to use its GitHub branch', async() => {
     // risk: a resumed task silently assumes a pruned writable layer still exists
-    const runtime = { list: vi.fn(async() => []), start: vi.fn(async() => {}) } as any;
+    const runtime = { list: vi.fn(() => Promise.resolve([])), start: vi.fn(async() => {}) } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime);
     const messages = [{ role: 'user', content: 'Continue the task.' }];
     const notice = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
     const identity = {
-      jobId: 'job', taskIndex: 0, threadId: 'thread', subject: 'subject', deviceId: 'device',
-      launchKind: 'delegated' as const, agentId: 'agent',
+      jobId: 'job',
+      taskIndex: 0,
+      threadId: 'thread',
+      subject: 'subject',
+      deviceId: 'device',
+      launchKind: 'delegated' as const,
+      agentId: 'agent',
     };
 
     await expect(recovery.findForResume(identity, messages, notice)).resolves.toBeUndefined();
