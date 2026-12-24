@@ -8,7 +8,7 @@ import type { ToolManifest } from '../registry';
 export const workspacesToolManifests: ToolManifest[] = [
   {
     name:        'reset_workspace',
-    description: 'Reset a repo\'s shared workspace: dump its container, checkout and worktrees and rebuild them from GitHub and the shared package store. Every branch on origin comes back at the same path; local-only work (unpushed commits, uncommitted changes, untracked files, local branches, stashes) is saved to rescue bundles first and listed. Attached agents\' running commands fail. Without confirm:true it only reports which jobs are attached.',
+    description: 'Reset a repo\'s shared workspace: dump its container, checkout and worktrees and rebuild them from GitHub and the shared package store. Every branch on origin comes back at the same path; local-only work (unpushed commits, uncommitted changes, untracked files, local branches, stashes) is saved to rescue bundles first and listed. Attached agents\' running commands fail. Without confirm:true it only reports which jobs are attached. Only manager agents (coding-manager, director, account-manager, project-manager) may confirm; others are refused.',
     category:    'workspaces',
     schemaDef:   {
       repo:    { type: 'string', description: 'GitHub repo as owner/name' },
