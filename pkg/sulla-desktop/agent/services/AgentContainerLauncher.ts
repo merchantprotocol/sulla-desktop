@@ -1745,14 +1745,6 @@ export async function createAgentContainerLifecycle(
     error.name = 'AbortError';
     throw error;
   }
-  // The one branch point (S2-c): a `shared` decision joins the repo's
-  // workspace container; anything else, or a logged fallback, is today's path.
-  // Shared only: the container's CA trust must match the egress state now (sessions inherit its create-time env).
-  const shared = await sharedWorkspaceSessions.join(run, cliSettings.pinned.length, dependencies.sharedWorkspaces, async() => {
-    const egressNow = await prepareAgentEgress();
-    return { enforced: await egressEnforced(), caPresent: egressNow.caPresent, caMountPath: AGENT_CA_MOUNT };
-  });
-  const sharedJoin = shared?.join;
   const runtimeDraining = dependencies.runtimeDraining
     ?? (() => agentExecutionReadiness.draining || (run.state.metadata as any).runtimeInterrupted === true);
   const runtime = dependencies.runtimeDriver ?? new GuestDockerRuntimeDriver();
@@ -1772,8 +1764,6 @@ export async function createAgentContainerLifecycle(
   const wakeFlow = new LaunchWakeFlowFactory().create();
   // Holds the removal gate from inventory through container start; released after start or on failure.
   let launchGate: WorkspaceRemovalGateHold | undefined;
-  // Shared: the physical workspace container; the session's logical pod id is `sharedJoin.session.sessionId`.
-  let containerName: string = sharedJoin ? sharedJoin.session.containerName : new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let capabilityJti: string = crypto.randomUUID();
   // Fresh per lifecycle run, even when a retained container reuses its jti: tokens of an earlier run stay dead.
   const capabilityRun: string = crypto.randomUUID();
@@ -1823,6 +1813,26 @@ export async function createAgentContainerLifecycle(
   const cliCache = cliSettings.pinned.length ? (await import('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime')).providerCliCacheRuntime : undefined;
   const cliSnapshotHold = cliCache?.liveSnapshots.hold(run.providerCliSnapshot);
   let cliAdmission: import('@pkg/backend/ProviderCliCacheLiveOwners').ProviderCliLaunchAdmission | undefined;
+  // The one branch point (S2-c): a `shared` decision joins the repo's
+  // workspace container; anything else, or a logged fallback, is today's path.
+  // Shared only: the container's CA trust must match the egress state now (sessions inherit its create-time env).
+  // The join is the last step before the try: its live claim and writer lease
+  // are released by the catch's leave('lifecycle-startup-failed'), so nothing
+  // that can throw may run between them. A failed join (or sandboxed name) holds no claim.
+  let shared: Awaited<ReturnType<LauncherSharedWorkspaceSessions['join']>>;
+  let containerName: string;
+  try {
+    shared = await sharedWorkspaceSessions.join(run, cliSettings.pinned.length, dependencies.sharedWorkspaces, async() => {
+      const egressNow = await prepareAgentEgress();
+      return { enforced: await egressEnforced(), caPresent: egressNow.caPresent, caMountPath: AGENT_CA_MOUNT };
+    });
+    // Shared: the physical workspace container; the session's logical pod id is `sharedJoin.session.sessionId`.
+    containerName = shared ? shared.join.session.containerName : new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
+  } catch (error) {
+    cliSnapshotHold?.release();
+    throw error;
+  }
+  const sharedJoin = shared?.join;
   try {
     const launchStartedAt = Date.now();
     const phaseMs: Record<string, number> = {};
