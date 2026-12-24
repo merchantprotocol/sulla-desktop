@@ -262,11 +262,13 @@ async function connectServiceNetwork(containerName: string): Promise<void> {
 }
 
 /**
- * Defence-in-depth `exp` bound of launcher and process-lease capabilities. A
- * token ends when its lifecycle closes (LauncherCapabilityLiveSet), not here;
- * the launcher token is re-signed on the use path before this bound is reached.
+ * Signed `exp` of launcher and process-lease capabilities. It matches the
+ * lifecycle execution-context lifetime (MCPServerHost LIFECYCLE_CONTEXT_TTL_MS)
+ * so it never ends a live agent: a v1 launcher token is signed once and never
+ * re-signed, and a turn can outlive any shorter bound. What ends a token is its
+ * lifecycle run closing (LauncherCapabilityLiveSet), checked online on every verify.
  */
-const LAUNCHER_CAPABILITY_LIFETIME_MS = 24 * 60 * 60_000;
+const LAUNCHER_CAPABILITY_LIFETIME_MS = 365 * 24 * 60 * 60_000;
 const TRANSPORT_IMAGE_LABEL = 'com.sulla.agent.transport-version';
 const WORKSPACE_RECOVERY_NOTICE = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
 interface TransportImage { image: string; version: '1' | '2' }

@@ -20,8 +20,10 @@ export interface SessionLeaseFiles {
  * id as `jti` and the run nonce as `lifecycle_run`, so verifiers accept it only
  * while that run of the lifecycle is live (see
  * LauncherCapabilityLiveSet); closing the lifecycle is what ends the token.
- * `ttlMs` is only a defence-in-depth bound on `exp`, never the thing that ends a
- * live agent: the launcher token is re-signed on the use path (each process
+ * `ttlMs` only sets `exp` and is lifecycle-length (AgentContainerLauncher
+ * LAUNCHER_CAPABILITY_LIFETIME_MS), so it never ends a live agent, including a
+ * v1 launcher token that is never re-signed or a turn spanning the signing
+ * time. The launcher token is still re-signed on the use path (each process
  * lease prepared for a provider turn) once half of that bound has passed.
  */
 export class ContainerSessionLeases {
