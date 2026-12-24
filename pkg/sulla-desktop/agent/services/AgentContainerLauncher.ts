@@ -91,7 +91,6 @@ import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
 import { getSullaFilesMountManager } from '@pkg/main/sullaFilesMountManager';
 import { filesGuestBindsForAnchor } from '@pkg/backend/guestMountInfo';
 import { applyCurrentEgressPolicy, egressEnforced } from '@pkg/main/threat-proxy';
-import { RecoveredContainerLeaseAuthority } from './RecoveredContainerLeaseAuthority';
 import { ContainerSessionLeases, type SessionLeaseFiles } from './ContainerSessionLeases';
 import { deriveCapabilitySigningKey } from '@pkg/runtime/capabilityToken';
 import type { ContainerRuntimeDriver, ContainerSpec } from '@pkg/runtime/containerRuntime';
@@ -529,23 +528,6 @@ export class GuestAgentContainerRuntimeSupervisor implements AgentContainerRunti
   constructor(private readonly runtime: ContainerRuntimeDriver = new GuestDockerRuntimeDriver(),
     private readonly legacyIdentity?: LegacyAgentContainerIdentityResolver, private readonly timeoutMs = 10_000,
     private readonly providerWorkspaceResolver = new AgentProviderWorkspaceResolver()) {}
-  private readonly recovered = new RecoveredContainerLeaseAuthority((binding, scopes, lifecycle, directory, uid, gid, ceiling, containerId) => {
-    const secret = getChatCompletionsServer().getApiToken();
-    if (!secret) throw new Error('Desktop tool API is not initialized');
-    const files = new GuestSessionLeaseFiles(directory, { uid, gid });
-    return new ContainerSessionLeases(binding, getMCPServerHost(), scopes, lifecycle, deriveCapabilitySigningKey(secret),
-      LAUNCHER_CAPABILITY_LIFETIME_MS, {
-        replace: async(name, value) => {
-          const current = await this.withTimeout(this.runtime.inspect(containerId), 'recover lease');
-          if (!current?.State?.Running || current.Config?.Labels?.['com.sulla.capability-jti'] !== lifecycle) {
-            throw new Error('Recovered container lifecycle ended');
-          }
-          await files.replace(name, value);
-        },
-        remove: name => files.remove(name),
-      }, '1', ceiling); // Cold inventory cannot prove a live parent session generation.
-  });
-  recoveredLeases(...args: Parameters<RecoveredContainerLeaseAuthority['issuer']>) { return this.recovered.issuer(...args); }
   private withTimeout<T>(operation: Promise<T>, action: string): Promise<T> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`Agent container inventory ${ action } timed out after ${ this.timeoutMs }ms; retry is required.`)), this.timeoutMs);
@@ -586,7 +568,6 @@ export class GuestAgentContainerRuntimeSupervisor implements AgentContainerRunti
         orgId: labels['com.sulla.org-id'] || legacy?.orgId, agentId: labels['com.sulla.agent-id'] || legacy?.agentId,
         jobId, taskIndex, threadId: labels['com.sulla.thread-id'] || legacy?.threadId, deviceId,
         workspacePath, origin: 'inventory' as const };
-      this.recovered.remember(binding, details, details.Id ?? container.ID ?? container.Id);
       bindings.push(binding);
     }
     return bindings;
