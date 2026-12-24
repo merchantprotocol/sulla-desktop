@@ -233,7 +233,7 @@ spec:
     const v3 = randomUUID();
     publish(ownFile, name, v3, tierText(grok));
     await service.scan();
-    expect((await databaseRouting()).workerInheritance[name]).toBeUndefined();
+    expect((await databaseRouting()).workerInheritance?.[name]).toBeUndefined();
     expect(await readBinding(name)).toMatchObject({ candidates: [grok], filePublication: { versionId: v3 } });
     await expect(withWorkerBindingWrite(() => modelRouter.replaceWorkerBinding(name, agentId, { token: '', revision: 0 }, {
       editToken: 'stale-tab', candidates: [grok], connections: { grok: 'oauth' },

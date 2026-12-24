@@ -76,10 +76,11 @@ describe('Claude quota windows keep one stable id each', () => {
 
 describe('Stored quota snapshot', () => {
   const service = (stored: unknown) => {
-    const settings = new Map<string, unknown>([['claudeCodeLimitSnapshot', stored]]);
+    const key = 'claudeCodeLimitSnapshot';
+    const settings = new Map<string, unknown>([[key, stored]]);
     const repository = { setting: vi.fn(async(key: string, fallback: unknown) => settings.get(key) ?? fallback), saveSetting: vi.fn(async(key: string, value: string) => { settings.set(key, JSON.parse(value)) }) };
     const queue = { enqueue: async(_key: string, task: () => Promise<void>) => task() };
-    const usage = new ProviderUsageService(repository as any, queue as any, {} as any, new UsageRecordCodec(), {}, now);
+    const usage = new ProviderUsageService(repository as any, queue as any, {} as any, new UsageRecordCodec(), { 'claude-code': { limitSource: { kind: 'settings', key } } } as any, now);
     return { usage, read: () => settings.get('claudeCodeLimitSnapshot') as { windows: Array<{ id: string; capturedAt: string }> } };
   };
   const window = (id: string, windowMinutes: number | null, capturedAt = NOW.toISOString()) =>
