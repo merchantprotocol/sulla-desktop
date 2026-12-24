@@ -6,14 +6,29 @@
 // HeartbeatService.ts
 
 import { startCaffeinate, stopCaffeinate, scheduleWake } from '../../main/SleepPreventionService';
+import { redisClient } from '../database/RedisClient';
 import { HeartbeatRunAuditModel, type HeartbeatRunProvenance } from '../database/models/HeartbeatRunAuditModel';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import { runCommand } from '../tools/util/CommandRunner';
 import { HeartbeatQuotaPacer, type HeartbeatQuotaPaceDecision } from './heartbeat-pacing/HeartbeatQuotaPacer';
 import { HeartbeatQuotaReader } from './heartbeat-pacing/HeartbeatQuotaReader';
 import { HeartbeatPaceStateStore } from './heartbeat-pacing/HeartbeatPaceStateStore';
+import {
+  HeartbeatRunLease,
+  type HeartbeatLeaseClaim,
+  type HeartbeatRunLeaseOwner,
+  type HeartbeatLeaseWork,
+  type HeartbeatLeaseRenewal,
+  type HeartbeatWorkflowRecoveryRequest,
+} from './HeartbeatRunLease';
+import { HeartbeatThreadIdentity, type HeartbeatWakeRequester } from './HeartbeatThreadIdentity';
+import { HeartbeatWakeCoalescer, type HeartbeatWakeBatch } from './HeartbeatWakeCoalescer';
+import { formatCompletionBatch, requeueAgentCompletionQuietly, takeAgentCompletions, type PendingCompletion } from './AgentCompletionInbox';
 
 import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
+
+const HEARTBEAT_CHANNEL = HeartbeatThreadIdentity.CHANNEL_ID;
+const HEARTBEAT_THREAD_ID = HeartbeatThreadIdentity.THREAD_ID;
 
 // ── Event History Types ──
 
@@ -83,8 +98,9 @@ export function getHeartbeatService(): HeartbeatService {
   return heartbeatServiceInstance;
 }
 
-export class HeartbeatService {
+export class HeartbeatService implements HeartbeatWakeRequester {
   private readonly dockerEnv: SullaDockerEnvironment;
+  private readonly wakeCoalescer = new HeartbeatWakeCoalescer();
   private paceDecision: HeartbeatQuotaPaceDecision | null = null;
   private lastScheduledWakeAt: string | null = null;
   private refreshPaceOnNextCheck = false;
@@ -94,6 +110,7 @@ export class HeartbeatService {
     private readonly quotaReader: HeartbeatQuotaReader = new HeartbeatQuotaReader(),
     private readonly paceStateStore: HeartbeatPaceStateStore = new HeartbeatPaceStateStore(),
     private readonly quotaPacer: HeartbeatQuotaPacer = new HeartbeatQuotaPacer(),
+    private readonly runLease: HeartbeatRunLease = HeartbeatRunLease.withRedis(redisClient),
   ) {
     this.dockerEnv = dockerEnv;
   }
@@ -103,7 +120,7 @@ export class HeartbeatService {
   private alignTimerId: ReturnType<typeof setTimeout> | null = null;
   private isExecuting = false;
   private lastTriggerMs = 0; // simple in-memory last-run tracker
-  private wakeRequested: string | null = null; // reason for an early run at the next minute check
+  private leaseLost = false;
 
   // ── Circular event history buffer ──
   private eventBuffer: (HeartbeatEvent | null)[] = new Array(MAX_EVENT_HISTORY).fill(null);
@@ -155,6 +172,7 @@ export class HeartbeatService {
       ? `Heartbeat scheduler initialized (last run ${ new Date(persisted).toISOString() })`
       : 'Heartbeat scheduler initialized');
     this.startScheduler();
+    if (this.wakeCoalescer.hasPending()) void this.checkAndMaybeTrigger();
   }
 
   // ── Public status API ──
@@ -236,6 +254,12 @@ export class HeartbeatService {
       // Run independently of the heartbeat enable/window settings. A disabled
       // autonomous operator must not make a crashing service invisible.
       await this.checkContainerHealth();
+      const pendingWork = this.wakeCoalescer.peek();
+      if (!this.isExecuting && pendingWork.workflowRecoveries.length) {
+        const batch = this.wakeCoalescer.take();
+        await this.triggerHeartbeat('workflow recovery queued', batch);
+        return;
+      }
       const enabled = await SullaSettingsModel.get('heartbeatEnabled', false);
       if (!enabled) {
         this.totalSkips++;
@@ -275,7 +299,15 @@ export class HeartbeatService {
         }
       }
 
-      const wake = this.isExecuting ? null : this.wakeRequested;
+      if (this.isExecuting) {
+        // A scheduler tick is a wake too. Queue it at the lease store rather
+        // than competing with the active graph or silently dropping it.
+        if (!this.wakeCoalescer.hasPending()) await this.queueWakeWhileActive('scheduled interval check');
+        return;
+      }
+
+      const wakeBatch = this.wakeCoalescer.peek();
+      const wake = wakeBatch.count ? wakeBatch.reasons.join(', ') || 'queued wake' : null;
       let decision = this.paceDecision ?? await this.paceStateStore.readDecision();
       const savedDueAt = decision ? Date.parse(decision.nextDueAt) : Number.NaN;
       const decisionAt = decision ? Date.parse(decision.decidedAt) : Number.NaN;
@@ -296,18 +328,18 @@ export class HeartbeatService {
         // A manual/container wake cannot bypass a quota hold. Drop it; the
         // stored nextDueAt owns the next attempt after the block expires.
         if (wake) {
-          this.wakeRequested = null;
-          this.recordEvent('heartbeat_skipped', `Wake deferred by quota ${ decision.mode }: ${ decision.reason }`);
+          const deferred = this.wakeCoalescer.take();
+          this.recordEvent('heartbeat_skipped', `Wake deferred by quota ${ decision.mode }: ${ decision.reason } (coalesced ${ deferred.count }; ${ deferred.reasons.join(', ') })`);
         }
         this.schedulePacedWake(decision);
         return;
       }
 
       if (due) {
-        if (wake) this.wakeRequested = null;
         console.log(`[HeartbeatService] ⏰ Heartbeat ${ wake ? `woken (${ wake })` : `due (${ decision.intervalMinutes } min)` } — triggering`);
         this.recordEvent('scheduler_check', wake ? `Heartbeat woken early: ${ wake } — triggering` : `Heartbeat due (${ decision.intervalMinutes }min paced interval) — triggering`);
-        await this.triggerHeartbeat();
+        const batch = wake ? this.wakeCoalescer.take() : { count: 0, reasons: [], workflowRecoveries: [] };
+        await this.triggerHeartbeat(wake ?? `scheduled due (${ decision.intervalMinutes } min)`, batch);
       } else {
         this.schedulePacedWake(decision);
         const remainingMs = Math.max(0, Date.parse(decision.nextDueAt) - Date.now());
@@ -368,7 +400,7 @@ export class HeartbeatService {
       const detail = lastError || `container state: ${ state.Status || 'unknown' }`;
       const message = `Container ${ name } is unhealthy: ${ reason }; restart count ${ restartCount }; last error: ${ detail.slice(-500) }`;
       this.recordEvent('container_alert', message, { error: detail, meta: { container: name, restartCount, oomKilled: Boolean(state.OOMKilled) } });
-      this.wakeRequested = `container alert: ${ name }`;
+      this.wakeCoalescer.request(`container alert: ${ name }`);
       try {
         const { getChromeApi } = await import('@pkg/main/chromeApi');
         await getChromeApi().notifications.create(`container-health-${ name }`, { title: `Sulla container alert: ${ name }`, message });
@@ -385,15 +417,107 @@ export class HeartbeatService {
     }
   }
 
-  private async triggerHeartbeat(): Promise<void> {
+  private async triggerHeartbeat(reason: string, initialWork: HeartbeatWakeBatch): Promise<void> {
     if (this.isExecuting) {
-      console.log('[HeartbeatService] Already executing — skip');
+      if (initialWork.count || initialWork.workflowRecoveries.length) this.wakeCoalescer.restore(initialWork);
+      else this.wakeCoalescer.request(reason);
+      this.recordEvent('heartbeat_already_running', `Heartbeat wake coalesced while local run is active: ${ reason }`);
+      return;
+    }
+
+    let claim: HeartbeatLeaseClaim;
+    try {
+      claim = await this.runLease.claim(reason, initialWork);
+    } catch (error) {
+      if (initialWork.count || initialWork.workflowRecoveries.length) this.wakeCoalescer.restore(initialWork);
+      const message = error instanceof Error ? error.message : String(error);
+      this.totalErrors++;
+      this.recordEvent('heartbeat_error', `Could not claim Heartbeat run lease: ${ message }`, { error: message });
+      return;
+    }
+    if (!claim.acquired) {
       this.totalSkips++;
-      this.recordEvent('heartbeat_already_running', 'Heartbeat already executing — skipped');
+      this.recordEvent('heartbeat_already_running', `Heartbeat run already owned; wake coalesced: ${ reason }`);
       return;
     }
 
     this.isExecuting = true;
+    let owner: HeartbeatRunLeaseOwner | null = claim.owner;
+    let cycleReason = reason;
+    let carriedWork: HeartbeatLeaseWork = { count: 0, reasons: [], workflowRecoveries: [] };
+    try {
+      while (owner) {
+        this.leaseLost = false;
+        const renewal: HeartbeatLeaseRenewal = this.runLease.renewPeriodically(owner, error => {
+          this.leaseLost = true;
+          this.activeAbort?.abort();
+          const message = error instanceof Error ? error.message : String(error ?? 'lease ownership was lost');
+          this.recordEvent('heartbeat_error', `Heartbeat run lease lost; aborting active cycle: ${ message }`, { error: message });
+        });
+        try {
+          await this.executeHeartbeatCycle(owner, cycleReason, carriedWork);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.totalErrors++;
+          this.consecutiveFailures++;
+          this.recordEvent('heartbeat_error', `Heartbeat cycle setup failed: ${ message }`, { error: message });
+        } finally {
+          renewal.stop();
+        }
+
+        let handoff;
+        try {
+          handoff = await this.runLease.complete(owner);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          this.recordEvent('heartbeat_error', `Could not release Heartbeat run lease: ${ message }`, { error: message });
+          break;
+        }
+        if (!handoff) {
+          this.recordEvent('heartbeat_error', 'Heartbeat run lease ownership changed before cycle release');
+          break;
+        }
+
+        owner = handoff.owner;
+        carriedWork = handoff.work;
+        if (owner) {
+          this.recordEvent('heartbeat_already_running', `Coalesced ${ carriedWork.count } wake(s) during the run; starting one follow-up cycle (${ carriedWork.reasons.join(', ') || 'queued work' })`);
+          cycleReason = `coalesced follow-up: ${ carriedWork.reasons.join(', ') || 'queued wake' }`;
+          continue;
+        }
+
+        // A wake can race the final Redis delete. Keep local requests made in
+        // that tiny gap from being stranded after this owner's release.
+        if (!this.wakeCoalescer.hasPending()) break;
+        const localWork = this.wakeCoalescer.take();
+        try {
+          const nextClaim = await this.runLease.claim('coalesced local wake', localWork);
+          if (!nextClaim.acquired) {
+            this.recordEvent('heartbeat_already_running', `Coalesced ${ localWork.count } local wake(s) into the current lease owner`);
+            break;
+          }
+          owner = nextClaim.owner;
+          carriedWork = { count: 0, reasons: [], workflowRecoveries: [] };
+          cycleReason = `coalesced follow-up: ${ localWork.reasons.join(', ') || 'queued wake' }`;
+        } catch (error) {
+          this.wakeCoalescer.restore(localWork);
+          const message = error instanceof Error ? error.message : String(error);
+          this.recordEvent('heartbeat_error', `Could not claim follow-up Heartbeat lease: ${ message }`, { error: message });
+          break;
+        }
+      }
+    } finally {
+      this.isExecuting = false;
+      this.executionStartedMs = 0;
+      if (this.wakeCoalescer.hasPending() && this.initialized) setImmediate(() => { void this.checkAndMaybeTrigger(); });
+    }
+  }
+
+  private async executeHeartbeatCycle(
+    owner: HeartbeatRunLeaseOwner,
+    reason: string,
+    handoffWork: HeartbeatLeaseWork,
+  ): Promise<void> {
     this.totalTriggers++;
     const triggerStart = Date.now();
     this.lastTriggerMs = triggerStart;
@@ -404,8 +528,9 @@ export class HeartbeatService {
     const paceAudit = this.paceAuditFields(paceAtStart);
     let runState: { metadata?: Record<string, any> } | null = null;
     let actualProviderId: string | null = null;
+    let completionEntries: PendingCompletion[] = [];
     this.executionStartedMs = triggerStart;
-    this.recordEvent('heartbeat_triggered', 'Heartbeat execution started');
+    this.recordEvent('heartbeat_triggered', `Heartbeat execution started: ${ reason }`);
     await this.recordRunAudit({
       runId,
       startedAt,
@@ -415,6 +540,7 @@ export class HeartbeatService {
 
     // Create abort controller for this execution
     this.activeAbort = new AbortController();
+    if (this.leaseLost) this.activeAbort.abort();
     const { signal } = this.activeAbort;
 
     // Prevent Mac from sleeping while the heartbeat agent works
@@ -425,16 +551,36 @@ export class HeartbeatService {
       // System prompt is now built by SystemPromptBuilder in HeartbeatNode.
       // The user message is just a timestamp trigger for the heartbeat cycle.
       const instructions = await SullaSettingsModel.get('heartbeatMobileInstructions', '');
-      const fullPrompt = this.buildHeartbeatPrompt(
+      const basePrompt = this.buildHeartbeatPrompt([
+        `Wake reason: ${ reason }`,
         instructions ? `Current instructions from the human (existing approval boundaries still apply):\n${ instructions }` : '',
+      ].filter(Boolean).join('\n\n'),
         paceAtStart?.workSize ?? 1,
       );
 
       console.log('[HeartbeatService] Dispatching to HeartbeatGraph via GraphRegistry');
 
       const { GraphRegistry } = await import('./GraphRegistry');
-      const { graph, state } = await GraphRegistry.getOrCreateOverlordGraph('heartbeat', fullPrompt);
+      const { graph, state } = await GraphRegistry.getOrCreateOverlordGraph(HEARTBEAT_CHANNEL, basePrompt);
       runState = state;
+
+      // The atomic begin point divides wakes that the first cycle can absorb
+      // from wakes that must produce one follow-up. Drain the inbox immediately
+      // after it so an enqueue-before-wake cannot be acknowledged or stranded.
+      const pendingWork = await this.runLease.begin(owner);
+      if (!pendingWork) {
+        this.leaseLost = true;
+        this.activeAbort?.abort();
+        throw new Error('Heartbeat run lease was lost before cycle start.');
+      }
+      const cycleWork = this.mergeLeaseWork(handoffWork, pendingWork);
+      completionEntries = takeAgentCompletions(HEARTBEAT_CHANNEL, HEARTBEAT_THREAD_ID);
+      const completionText = completionEntries.length ? formatCompletionBatch(completionEntries) : '';
+      const fullPrompt = [
+        basePrompt,
+        cycleWork.count ? `Coalesced wake requests (${ cycleWork.count }): ${ cycleWork.reasons.join(', ') || 'multiple wake signals'}.` : '',
+        completionText ? `Child-agent completion inbox:\n${ completionText }` : '',
+      ].filter(Boolean).join('\n\n');
 
       // Reset for fresh run
       state.metadata.consecutiveSameNode = 0;
@@ -454,6 +600,17 @@ export class HeartbeatService {
         metadata: { source: 'heartbeat' },
       }];
 
+      if (cycleWork.workflowRecoveries.length) {
+        const { activateWorkflowOnState } = await import('../tools/workflow/execute_workflow');
+        for (const recovery of cycleWork.workflowRecoveries) {
+          const activated = await activateWorkflowOnState(state, {
+            workflowId: recovery.workflowId,
+            resumeExecutionId: recovery.executionId,
+          });
+          this.recordEvent('scheduler_check', `Queued workflow recovery ${ recovery.workflowName } (${ recovery.executionId }): ${ activated.ok ? 'activated' : activated.responseString }`);
+        }
+      }
+
       // Check abort before executing
       if (signal.aborted) {
         this.recordEvent('heartbeat_aborted', 'Heartbeat aborted before graph execution');
@@ -461,6 +618,8 @@ export class HeartbeatService {
       }
 
       await graph.execute(state, 'input_handler');
+      await this.acknowledgeHeartbeatCompletions(completionEntries);
+      completionEntries = [];
       actualProviderId = this.actualProviderId(state);
       this.consecutiveFailures = 0;
       const durationMs = Date.now() - triggerStart;
@@ -531,10 +690,10 @@ export class HeartbeatService {
         await this.escalateIfFailuresPersist(msg);
       }
     } finally {
+      if (completionEntries.length) this.returnHeartbeatCompletions(completionEntries);
       stopCaffeinate('heartbeat');
       this.recordEvent('sleep_prevention_stopped', 'caffeinate released after heartbeat execution');
       this.activeAbort = null;
-      this.isExecuting = false;
       this.executionStartedMs = 0;
       try {
         const nextDecision = await this.refreshPaceDecision();
@@ -542,6 +701,46 @@ export class HeartbeatService {
         this.schedulePacedWake(nextDecision);
       } catch (error) {
         this.recordEvent('heartbeat_error', `Could not refresh quota pace after run: ${ error instanceof Error ? error.message : String(error) }`);
+      }
+    }
+  }
+
+  private mergeLeaseWork(left: HeartbeatLeaseWork, right: HeartbeatLeaseWork): HeartbeatLeaseWork {
+    const workflowRecoveries = [...left.workflowRecoveries];
+    for (const recovery of right.workflowRecoveries) {
+      if (!workflowRecoveries.some(item => item.executionId === recovery.executionId)) workflowRecoveries.push(recovery);
+    }
+    return {
+      count: left.count + right.count,
+      reasons: [...new Set([...left.reasons, ...right.reasons])],
+      workflowRecoveries,
+    };
+  }
+
+  private async acknowledgeHeartbeatCompletions(entries: PendingCompletion[]): Promise<void> {
+    if (!entries.length) return;
+    try {
+      const { agentJobProvider } = await import('../app/Providers/AgentJobServiceProvider');
+      for (const entry of entries) {
+        try {
+          await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+        } catch (error) {
+          this.returnHeartbeatCompletions([entry]);
+          this.recordEvent('heartbeat_error', `Could not acknowledge consumed child completion ${ entry.jobId }: ${ error instanceof Error ? error.message : String(error) }`);
+        }
+      }
+    } catch (error) {
+      this.returnHeartbeatCompletions(entries);
+      this.recordEvent('heartbeat_error', `Could not load child completion acknowledger: ${ error instanceof Error ? error.message : String(error) }`);
+    }
+  }
+
+  private returnHeartbeatCompletions(entries: PendingCompletion[]): void {
+    for (const entry of entries) {
+      try {
+        requeueAgentCompletionQuietly(HEARTBEAT_CHANNEL, HEARTBEAT_THREAD_ID, entry);
+      } catch (error) {
+        this.recordEvent('heartbeat_error', `Could not requeue child completion ${ entry.jobId }: ${ error instanceof Error ? error.message : String(error) }`);
       }
     }
   }
@@ -726,14 +925,61 @@ Take on at most ${ delegationLimit } parallel delegations this wake; stop after 
   }
 
   /**
-   * Run at the next minute check instead of waiting out the interval (e.g. the
-   * human just commented on a ticket). Still honours the enabled switch and the
-   * time window; a request made during a run fires once that run ends.
+   * Request a wake through the same run lease as scheduled cycles. Active-run
+   * wakes are atomically coalesced; idle wakes enter the pacing check.
    */
   requestWake(reason: string): void {
-    if (!this.initialized) return;
-    this.wakeRequested = reason;
-    this.recordEvent('scheduler_check', `Early wake requested: ${ reason }`);
+    const normalizedReason = reason.trim() || 'unspecified wake';
+    this.recordEvent('scheduler_check', `Early wake requested: ${ normalizedReason }`);
+    if (!this.initialized) {
+      this.wakeCoalescer.request(normalizedReason);
+      return;
+    }
+    void this.enqueueWake(normalizedReason);
+  }
+
+  /** Workflow recovery is a cycle payload, not a second GraphRegistry start. */
+  requestWorkflowRecovery(recovery: HeartbeatWorkflowRecoveryRequest): void {
+    const reason = `workflow recovery: ${ recovery.workflowName } (${ recovery.executionId })`;
+    this.recordEvent('scheduler_check', `Workflow recovery queued: ${ recovery.workflowName } (${ recovery.executionId })`);
+    void this.enqueueWake(reason, recovery);
+  }
+
+  private async enqueueWake(reason: string, workflowRecovery?: HeartbeatWorkflowRecoveryRequest): Promise<void> {
+    try {
+      if (await this.runLease.queueWake(reason, workflowRecovery)) {
+        this.totalSkips++;
+        this.recordEvent('heartbeat_already_running', `Wake coalesced into active Heartbeat run: ${ reason }`);
+        return;
+      }
+    } catch (error) {
+      this.recordEvent('heartbeat_error', `Could not publish Heartbeat wake to run lease: ${ error instanceof Error ? error.message : String(error) }`);
+    }
+
+    this.wakeCoalescer.request(reason, workflowRecovery);
+    if (this.initialized) void this.checkAndMaybeTrigger();
+  }
+
+  private async queueWakeWhileActive(reason: string): Promise<void> {
+    try {
+      if (await this.runLease.queueWake(reason)) {
+        this.totalSkips++;
+        this.recordEvent('heartbeat_already_running', `Wake coalesced into active Heartbeat run: ${ reason }`);
+        return;
+      }
+    } catch (error) {
+      this.recordEvent('heartbeat_error', `Could not publish active-run wake: ${ error instanceof Error ? error.message : String(error) }`);
+    }
+    this.wakeCoalescer.request(reason);
+    // The active owner may have deleted its lease while queueWake was in
+    // flight. If its finally block already checked the local coalescer, make
+    // one deferred check after the execution flag settles; otherwise that
+    // wake would wait for the next minute tick.
+    if (this.initialized) {
+      setImmediate(() => {
+        if (!this.isExecuting) void this.checkAndMaybeTrigger();
+      });
+    }
   }
 
   /** Call from UI after settings change to force immediate check */
