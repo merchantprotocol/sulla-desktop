@@ -29,7 +29,7 @@ vi.mock('@pkg/agent/database/models/MeterableUsageModel', () => ({
 }));
 
 import { PricingCatalog } from '@pkg/agent/app/Services/ProviderUsage/PricingCatalog';
-import { UsageAggregator } from '@pkg/agent/app/Services/ProviderUsage/UsageAggregator';
+import { UsageTokenSplit } from '@pkg/agent/app/Services/ProviderUsage/UsageTokenSplit';
 import { UsageRecordCodec } from '@pkg/agent/app/Services/ProviderUsage/UsageRecordCodec';
 import {
   SessionCostRepository,
@@ -613,19 +613,16 @@ describe('PricingCatalog, ClaudeCodeService & models/usage (T8 & T12)', () => {
     expect(filteredParsed.pricing.unpricedTokens).toBe(25_000);
     expect(filteredParsed.pricing.pricingCoverageRatio).toBe(0);
 
-    // Direct UsageAggregator check on Codex cache clamp
-    const agg = new UsageAggregator(new PricingCatalog(), new UsageRecordCodec(), () => new Date('2026-12-16T18:00:00.000Z'));
-    const codexAgg = agg.models([{
-      providerId:          'codex',
-      providerLabel:       'OpenAI Codex',
+    // Codex cache clamp: cached input larger than input is clamped to input (cache-inclusive provider)
+    const split = new UsageTokenSplit(new UsageRecordCodec()).split('codex', {
       ts:                  '2026-12-16T17:10:00.000Z',
       model:               'gpt-6-sol',
       input_tokens:        50_000,
       cached_input_tokens: 90_000,
       output_tokens:       10_000,
       total_tokens:        60_000,
-    }]);
-    expect(codexAgg[0].cacheReadTokens).toBe(50_000);
-    expect(codexAgg[0].cacheHitRate).toBe(1);
+    } as any);
+    expect(split.cacheReadTokens).toBe(50_000);
+    expect(split.uncachedInputTokens).toBe(0);
   });
 });

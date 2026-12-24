@@ -9,7 +9,7 @@ const NOW = new Date('2026-12-23T12:00:00.000Z');
 const freshness = new QuotaFreshness(() => NOW);
 const iso = (minutesFromNow: number) => new Date(NOW.getTime() + minutesFromNow * 60_000).toISOString();
 const window = (capturedMinutesAgo: number, resetsInMinutes: number, windowMinutes = 300) => ({
-  usedPercent: 40, windowMinutes, resetsAt: iso(resetsInMinutes), capturedAt: iso(-capturedMinutesAgo), source: 'live' as const,
+  id: 'w', label: 'window', usedPercent: 40, windowMinutes, resetsAt: iso(resetsInMinutes), capturedAt: iso(-capturedMinutesAgo), source: 'live' as const,
 });
 
 describe('limit windows are never shown as live when they are not', () => {
