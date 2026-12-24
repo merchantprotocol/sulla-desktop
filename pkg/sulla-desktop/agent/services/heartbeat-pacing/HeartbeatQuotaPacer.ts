@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { QuotaFreshness } from '../../app/Services/ProviderUsage/QuotaFreshness';
+
 export type HeartbeatPaceMode = 'pause' | 'hold' | 'slow' | 'accelerate' | 'steady';
 export type QuotaDataState = 'fresh' | 'stale' | 'missing';
 export type HeartbeatBudgetPace = 'spend' | 'steady' | 'conserve' | 'hard-conserve' | null;
@@ -63,7 +65,10 @@ export class HeartbeatQuotaPacer {
   private static readonly forecastHoldSafetyMargin = 0.01;
   private static readonly lateWindowFraction = 1 / 14;
 
-  constructor(private readonly clock: () => number = Date.now) {}
+  constructor(
+    private readonly clock: () => number = Date.now,
+    private readonly freshness: QuotaFreshness = new QuotaFreshness(() => new Date(clock())),
+  ) {}
 
   decide(input: HeartbeatQuotaPaceInput): HeartbeatQuotaPaceDecision {
     const nowMs = this.clock();
@@ -142,6 +147,17 @@ export class HeartbeatQuotaPacer {
           `${ staleWeeklyNote }; stale readings are below the pause and hold guards; steady pace at ${ intervalMinutes }m, work size 1.${ sourceNote }`,
           intervalMinutes, 1, staleWeeklyUsed, null, null, 'stale', null, null, weekly.capturedAt,
           input.previousBurnEstimate, undefined, input.previousSnapshot);
+      }
+
+      // No usable weekly reading (often 5-hour only): a 5-hour reading still
+      // inside its window is a lower bound, so the 90% guard still holds.
+      const guardFiveHourUsed = currentFiveHour ? this.clamp(currentFiveHour.usedPercent, 0, 100) : null;
+      if (currentFiveHour && guardFiveHourUsed !== null && guardFiveHourUsed >= 90) {
+        const guardHoldUntil = this.iso(Date.parse(currentFiveHour.resetsAt!));
+        return this.makeDecision(input, nowMs, decidedAt, 'hold',
+          `No usable weekly quota reading; 5-hour quota is ${ this.percent(guardFiveHourUsed) }% used (90% guard); hold until ${ guardHoldUntil }${ currentFiveHour.source === 'estimated' ? '; 5-hour quota snapshot is estimated' : '' }.`,
+          currentInterval, 1, weekly?.usedPercent ?? null, null, null, dataState, null, guardHoldUntil, weekly?.capturedAt ?? currentFiveHour.capturedAt,
+          input.previousBurnEstimate, guardHoldUntil, input.previousSnapshot);
       }
 
       const intervalMinutes = Math.max(baseInterval, currentInterval);
@@ -226,8 +242,11 @@ export class HeartbeatQuotaPacer {
     }
 
     const lastDay = remainingFraction < 1 / 7;
-    // Never speed up blind: without a current 5-hour reading, hold steady instead of accelerating.
-    const shouldAccelerate = error < -0.03 && projectedEnd < target - 0.02 && input.budgetPace !== 'hard-conserve' && fiveHourUsed !== null && fiveHourUsed < 75 && (!lastDay || projectedEnd <= 0.93);
+    // Never speed up blind: without a fresh 5-hour reading, hold steady instead
+    // of accelerating. A current-but-stale reading still feeds the 90% hold above.
+    const fiveHourFresh = !!currentFiveHour && this.isFresh(currentFiveHour);
+    const shouldAccelerate = error < -0.03 && projectedEnd < target - 0.02 && input.budgetPace !== 'hard-conserve' &&
+      fiveHourFresh && fiveHourUsed !== null && fiveHourUsed < 75 && (!lastDay || projectedEnd <= 0.93);
     if (!shouldAccelerate && !shouldSlow) {
       const reason = `Used ${ this.percent(usedPct) }% vs fair ${ this.percent(fairSharePct) }% (f=${ this.percent(elapsedFraction * 100) / 100 }), projected ${ this.percent(projectedEndPct) }% vs target ${ this.percent(targetPct) }%; within the ±3pt band, steady at ${ currentInterval }m, work ${ currentWorkSize}${ sourceNote}.`;
       return this.makeDecision(input, nowMs, decidedAt, 'steady', reason, currentInterval, currentWorkSize, usedPct, fairSharePct, projectedEndPct, 'fresh', null, null, weekly.capturedAt, burnEstimate, undefined, burn.nextSnapshot);
@@ -329,6 +348,11 @@ export class HeartbeatQuotaPacer {
     if (pace === 'spend') return 0.93;
     if (pace === 'conserve' || pace === 'hard-conserve') return 0.80;
     return 0.90;
+  }
+
+  /** The same freshness rule budget/status reports use (QuotaFreshness.classify). */
+  private isFresh(window: HeartbeatQuotaWindow): boolean {
+    return this.freshness.classify({ ...window, label: window.id, capturedAt: window.capturedAt ?? '' }) === 'fresh';
   }
 
   private usableWindow(window: HeartbeatQuotaWindow | null): boolean {
