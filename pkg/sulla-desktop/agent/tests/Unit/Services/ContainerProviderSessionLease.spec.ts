@@ -151,8 +151,8 @@ describe('Container per-session CLI lease lifecycle', () => {
     const turn1 = agentContainerRuntimeRegistry.withRuntime(binding, () => host.acquireContainerSession(state1, 60_000));
     await turn1.session.prepareCliLease!();
 
-    // Periodic renewal updates the existing lease file in place.
-    await leases.renew(launcherId, () => host.rebindSession(launcherId, state1, 60_000, binding));
+    // Rebinding keeps the existing lease file.
+    host.rebindSession(launcherId, state1, 60_000, binding);
     expect(readdirSync(dir).filter(f => f.startsWith('LEASE_'))).toHaveLength(1);
     expect(runSecretEnv(dir, turn1.session.id).ok).toBe(true);
 

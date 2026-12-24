@@ -414,47 +414,6 @@ describe('launcher default transport ownership', () => {
   });
 });
 
-describe('owned lease renewal', () => {
-  it('recovers a swept lease after 16 minutes and authorizes only live renewed sessions', async() => {
-    const clock = vi.spyOn(Date, 'now'); const start = Date.now();
-    const port = host['port']; host['port'] = 1;
-    const files = new Map<string, string>();
-    const leases = new ContainerSessionLeases(binding, host, ['meta/ping', 'clerk_get_user'], 'fixture', key, 900_000,
-      { replace: async(n, v) => { files.set(n, v); }, remove: async n => { files.delete(n); } });
-    const unregister = agentContainerRuntimeRegistry.register(binding, leases);
-    const a = host.registerSession(state, 900_000, binding);
-    const b = host.registerSession(state, 900_000, binding);
-    const renew = () => leases.renew(a.id, () => host.rebindSession(a.id, state, 900_000, binding));
-    try {
-      const proof = { ...await verifyCapabilityToken(leases.issue(a.id), key), request_id: 'held' };
-      const heldWorker = worker();
-      const bind = vi.spyOn(heldWorker, 'bindClerkCaller');
-      await expect(resolver.bindForwarded(heldWorker, heldWorker.name, a.id, proof, new AbortController().signal)).resolves.toBe(state);
-      const held = bind.mock.calls[0]?.[0];
-      if (!held) throw new Error('The live lease did not bind its Clerk caller.');
-      expect(await clerkAllowed(a.id)).toBe(true);
-      await leases.prepare(b.id);
-      expect(host.peekToolSession(b.id)?.clerk).toBe('ordinary');
-      expect(await clerkAllowed(b.id)).toBe(true);
-      b.revoke();
-      clock.mockReturnValue(start + 960_000);
-      expect(host.peekToolSession(a.id)).toBeNull(); // Sweep before timer callback.
-      await renew();
-      const fresh = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
-      expect(fresh.tool_session_generation).toBe(host.peekToolSession(a.id)?.executionContext?.jti);
-      expect(fresh.tool_session_generation).not.toBe(proof.tool_session_generation);
-      expect(host.peekToolSession(b.id)).toBeNull();
-      if (!held.revalidate) throw new Error('The Clerk caller did not retain lease revalidation.');
-      await expect(held.revalidate()).rejects.toMatchObject({ status: 403 });
-      expect(await clerkAllowed(a.id)).toBe(true);
-      expect(await clerkAllowed(b.id)).toBe(false);
-      a.revoke(); await expect(renew()).rejects.toThrow();
-      expect(host.peekToolSession(a.id)).toBeNull();
-      expect(await clerkAllowed(a.id)).toBe(false);
-    } finally { a.revoke(); b.revoke(); unregister(); await leases.close(); clock.mockRestore(); host['port'] = port; }
-  });
-});
-
 async function inventory(scoped: boolean) {
   const lifecycle = 'a6d55df4-acbf-412d-baea-b91ee1f24a2a';
   const directory = '/dev/shm/sulla-agent-secrets/' + binding.podId + '-' + lifecycle;
@@ -536,16 +495,6 @@ describe('launcher abort reasons', () => {
       t.gone({ source: 'reconcile', missing: true });
       expect(t.graphAbort).toHaveBeenCalledOnce();
       expect(t.logged()).toContain('failed: persistent runtime disappeared');
-    } finally { await t.cleanup() }
-  });
-
-  it('ends the run with "capability renewal failed" when the tool session is no longer live', async() => {
-    const t = await launch();
-    try {
-      host.revokeSession(t.guest.files.get('SULLA_TOOL_SESSION')!);
-      await vi.advanceTimersByTimeAsync(5 * 60_000);
-      expect(t.graphAbort).toHaveBeenCalledOnce();
-      expect(t.logged()).toContain('failed: capability renewal failed');
     } finally { await t.cleanup() }
   });
 });

@@ -38,3 +38,28 @@ describe('capability token clock tolerance', () => {
     } satisfies Partial<CapabilityTokenError>);
   });
 });
+
+// Story: A killed agent container's capability stops working everywhere, with no renewal timer
+// Asked: 2026-12-24 · Source: remove-the-band-aids brief B4 + Opus must-fix M2 (manager direction 2026-12-24)
+// Catches: a container-lifecycle token that still verifies after its lifecycle ended, or verifies with no liveness source
+describe('agent-container lifecycle capability', () => {
+  const lifecycleToken = () => issueCapabilityToken(
+    { sub: 'test-user', scopes: ['files/*'], lifecycle: 'agent-container', jti: 'life-1', expiresInSeconds: 86_400, lifetimeCapSeconds: 86_400 }, key);
+
+  it('verifies while its lifecycle is live and is rejected once it is not', async () => {
+    const live = new Set(['life-1']);
+    const lifecycles = { isLive: (jti: string) => live.has(jti) };
+    await expect(verifyCapabilityToken(lifecycleToken(), key, { lifecycles })).resolves.toMatchObject({ jti: 'life-1' });
+    live.delete('life-1');
+    await expect(verifyCapabilityToken(lifecycleToken(), key, { lifecycles })).rejects.toMatchObject({ code: 'revoked' });
+  });
+
+  it('is rejected when the verifier has no liveness source', async () => {
+    await expect(verifyCapabilityToken(lifecycleToken(), key)).rejects.toMatchObject({ code: 'revoked' });
+  });
+
+  it('fails closed when the liveness check errors (Redis down)', async () => {
+    const lifecycles = { isLive: async () => { throw new Error('redis unavailable') } };
+    await expect(verifyCapabilityToken(lifecycleToken(), key, { lifecycles })).rejects.toThrow();
+  });
+});

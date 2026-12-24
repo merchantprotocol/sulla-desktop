@@ -783,7 +783,7 @@ describe('Clerk guarded egress', () => {
       await expect(call(first, serviceBearer)).resolves.toMatchObject(forbidden);
       const legacy = issueCapabilityToken({ sub: binding.subject, scopes: [name] }, key);
       await expect(call(legacy, a.id)).resolves.toMatchObject(forbidden);
-      await leases.renew(a.id, () => host.rebindSession(a.id, state, 120_000, binding));
+      host.rebindSession(a.id, state, 120_000, binding);
       await expect(call(first, a.id)).resolves.toMatchObject(forbidden);
       expect(f.requests).toHaveLength(0);
       expect(f.send).not.toHaveBeenCalled();
@@ -853,11 +853,11 @@ describe('Clerk guarded egress', () => {
       } finally { guest.mockRestore(); }
 
       host.rebindSession('nested', state, 120_000, binding);
-      await leases.renew('launcher', () => host.rebindSession('launcher', state, 120_000, binding));
+      host.rebindSession('launcher', state, 120_000, binding);
       expect(await generation('nested')).toBe(host.peekToolSession('nested')!.executionContext!.jti);
       expect(await generation('provider')).toBe(provider);
       host.revokeSession('nested');
-      await leases.renew('launcher', () => host.rebindSession('launcher', state, 120_000, binding));
+      host.rebindSession('launcher', state, 120_000, binding);
       expect(read('nested').status).not.toBe(0);
       await leases.close();
       expect(host.peekToolSession('provider')).toBeNull();
