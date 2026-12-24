@@ -157,11 +157,13 @@ function makePruner(input: {
 describe('AgentContainerPruneEligibilityPolicy', () => {
   const policy = new AgentContainerPruneEligibilityPolicy();
 
-  // risk: data loss — a live worker may be pushing or committing even when disk pressure is high.
-  it('never prunes a running container', () => {
-    const decision = policy.assess(container({ running: true, status: 'running' }), TERMINAL, NOW, 'pressure');
+  // risk: data loss — live containers require durable terminal state and the durable finish timestamp, not Docker liveness alone.
+  it('permits a running container only after its durable terminal finish grace', () => {
+    const running = container({ running: true, status: 'running', finishedAtMs: null });
+    const oldTerminal = { ...TERMINAL, finishedAtMs: NOW - 7 * HOUR };
 
-    expect(decision).toMatchObject({ eligible: false, reason: 'container-running' });
+    expect(policy.assess(running, oldTerminal, NOW, 'timer')).toMatchObject({ eligible: true, reason: 'eligible' });
+    expect(policy.assess(running, TERMINAL, NOW, 'timer')).toMatchObject({ eligible: false, reason: 'invalid-finished-at' });
   });
 
   // risk: restart recovery — queued, running, parked, or resuming durable work must retain its workspace.
@@ -505,7 +507,7 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     const result = await pruner.runScheduledPass();
 
     expect(inventory.removed).toHaveLength(0);
-    expect(result.skippedCounts['recheck-container-running']).toBe(1);
+    expect(result.skippedCounts['recheck-job-not-terminal']).toBe(1);
   });
 
   // risk: accidental deletion — manual dry runs list exact eligible containers but never call Docker rm.
@@ -649,7 +651,7 @@ describe('AgentContainerPruner chat-lifecycle containers', () => {
     const result = await pruner.runScheduledPass();
 
     expect(inventory.removed).toHaveLength(0);
-    expect(result.skippedCounts['container-running']).toBe(1);
+    expect(result.skippedCounts['chat-never-removed']).toBe(1);
   });
 
   // risk: service data loss — compose-owned containers remain protected even when carrying a chat job-id.

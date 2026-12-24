@@ -88,6 +88,8 @@ export interface AgentContainerDependencyReclaimResult {
 
 export interface AgentContainerDependencyReclaimerPort {
   reclaim(target: AgentContainerDependencyReclaimTarget): Promise<AgentContainerDependencyReclaimResult>;
+  /** Safe pressure-only cleanup of the Yarn download cache in a parked or terminal live container. */
+  reclaimYarnCache?(target: AgentContainerDependencyReclaimTarget): Promise<AgentContainerDependencyReclaimResult>;
 }
 
 /** A container the pass decided to remove, with its decision. */

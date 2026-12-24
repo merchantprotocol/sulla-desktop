@@ -33,6 +33,8 @@ export interface AgentContainerGitSafetyGateDependencies {
    * container can be proven clean, so every one is kept.
    */
   stoppedProbe?: StoppedAgentContainerGitStatePort;
+  /** A live container is inspected with docker exec against that ID, never via shared-hash receipts. */
+  runningProbe?: Pick<import('./RunningAgentContainerGitStateProbe').RunningAgentContainerGitStateProbe, 'check'>;
 }
 
 /**
@@ -69,6 +71,11 @@ export class AgentContainerGitSafetyGate implements AgentContainerGitSafetyPort 
   ) {}
 
   async check(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict> {
+    if (container.running) {
+      return this.dependencies.runningProbe
+        ? this.dependencies.runningProbe.check(container)
+        : this.unknown(container, 'no docker-exec Git probe is wired for a running container');
+    }
     const receipt = await this.checkReceipt(container);
     // A receipt only ever KEEPS on its own (proven unpushed or dirty work); it never removes on its own.
     if (receipt.safe === false && receipt.reason !== 'git-state-unknown') return receipt;

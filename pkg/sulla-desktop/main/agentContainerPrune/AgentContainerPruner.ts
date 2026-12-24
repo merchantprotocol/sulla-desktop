@@ -227,7 +227,10 @@ export class AgentContainerPruner {
         const outcome = await this.remover.remove({
           container: current.container,
           reason: path === 'pressure' ? 'low-disk' : lifecycle?.policy.stateFor(await this.readPruneEvidence(current.container)) ?? 'finished',
-          stillRemovable: async latest => this.dependencies.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), path).eligible,
+          stillRemovable: async(latest, requireGrace = true) => {
+            const evidence = await this.readPruneEvidence(latest);
+            return requireGrace ? this.dependencies.policy.assess(latest, evidence, this.now(), path).eligible : this.dependencies.policy.isTerminalEvidence(evidence);
+          },
         });
         if (outcome.status === 'skipped') {
           this.increment(skippedCounts, outcome.reason);
@@ -339,8 +342,12 @@ export class AgentContainerPruner {
         const outcome = await this.remover.remove({
           container: candidate.container,
           reason: candidate.decision.reason,
-          stillRemovable: async latest => lifecycle.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), mode,
-            { supersededBy: await this.confirmSupersededBy(supersession, latest) }).action === 'remove',
+          stillRemovable: async(latest, requireGrace = true) => {
+            const evidence = await this.readPruneEvidence(latest);
+            if (!requireGrace) return lifecycle.policy.isTerminalEvidence(evidence);
+            return lifecycle.policy.assess(latest, evidence, this.now(), mode,
+              { supersededBy: await this.confirmSupersededBy(supersession, latest) }).action === 'remove';
+          },
         });
         if (outcome.status === 'skipped') {
           this.increment(skippedCounts, outcome.reason);
@@ -380,7 +387,7 @@ export class AgentContainerPruner {
     return result;
   }
 
-  /** C6 step 1: reclaim deps/build output from every non-running agent container (chats included, C8). */
+  /** C6 step 1: reclaim safe caches before removing containers; running containers get only the exact YARN download cache. */
   private async reclaimDependencies(
     inventory: AgentContainerInventoryItem[],
     lifecycle: AgentContainerLifecycleDependencies,
@@ -392,9 +399,25 @@ export class AgentContainerPruner {
       this.dependencies.logger.warn('Low disk: no dependency reclaimer is wired; skipping the deps step.');
       return current;
     }
+    let yarnBytes = 0;
+    const yarnTargets = inventory.filter(container => container.running && container.labels['com.sulla.workload'] === 'agent' &&
+      container.name.startsWith('sulla-agent-') && container.labels['com.docker.compose.project'] !== 'sulla');
+    if (reclaimer.reclaimYarnCache) {
+      for (const container of yarnTargets) {
+        const evidence = await this.readPruneEvidence(container);
+        if (!this.isParkedOrTerminal(evidence)) continue;
+        try {
+          const result = await reclaimer.reclaimYarnCache({ containerId: container.id, containerName: container.name, persistenceHash: container.persistenceHash ?? null });
+          yarnBytes += Math.max(0, result.bytesFreed);
+          this.dependencies.logger.info(`Low disk: YARN download cache in ${ container.name } job=${ container.labels['com.sulla.job-id'] ?? 'unknown' } freed ${(result.bytesFreed / (1024 ** 2)).toFixed(1)} MB${ result.skippedReason ? `; skipped: ${ result.skippedReason }` : '' }.`);
+        } catch (error) {
+          this.dependencies.logger.warn(`Low disk: YARN cache reclaim failed for ${ container.name }: ${ String(error) }`);
+        }
+      }
+    }
     const targets = inventory.filter(container => !container.running && container.labels['com.sulla.workload'] === 'agent' &&
       container.name.startsWith('sulla-agent-') && container.labels['com.docker.compose.project'] !== 'sulla');
-    let total = 0;
+    let total = yarnBytes;
     await new AgentContainerPruneWorkQueue(lifecycle.concurrency ?? 2).run(targets, async container => {
       try {
         const result = await reclaimer.reclaim({ containerId: container.id, containerName: container.name, persistenceHash: container.persistenceHash ?? null });
@@ -408,6 +431,12 @@ export class AgentContainerPruner {
     this.dependencies.logger.info(`Low disk: dependency reclaim freed ${ total } bytes across ${ targets.length } containers; VM free now ${ String(this.vmFreeBytes(after)) } bytes.`);
 
     return after;
+  }
+
+  private isParkedOrTerminal(evidence: AgentContainerPruneEvidence | undefined): boolean {
+    if (evidence?.status !== 'found') return false;
+    if (['parked', 'waiting', 'idle'].includes(evidence.jobStatus) || ['parked', 'waiting', 'idle'].includes(evidence.taskStatus)) return true;
+    return this.dependencies.lifecycle?.policy.isTerminalEvidence(evidence) ?? this.dependencies.policy.isTerminalEvidence(evidence);
   }
 
   /**
@@ -561,7 +590,7 @@ export class AgentContainerPruner {
   }
 
   private isActive(container: AgentContainerInventoryItem, evidence?: AgentContainerPruneEvidence): boolean {
-    if (container.running || !evidence || evidence.status === 'unknown') return true;
+    if (!evidence || evidence.status === 'unknown') return true;
     if (evidence.status === 'chat-lifecycle' || evidence.status === 'missing-job') return false;
     const terminalJob = ['completed', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.jobStatus);
     const terminalTask = ['completed', 'failed', 'error', 'stopped', 'cancelled', 'canceled'].includes(evidence.taskStatus);

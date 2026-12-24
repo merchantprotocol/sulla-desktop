@@ -38,12 +38,14 @@ export interface AgentContainerInventoryItem {
   sizeRwBytes: number | null;
   /** Absolute bind-mount sources; optional so legacy fixtures stay valid. */
   mountSources?: string[];
+  /** Docker Config.WorkingDir, used only for docker-exec inspection while a terminal container is still running. */
+  workingDir?: string | null;
   /** Conversation workspace hash from com.sulla.persistence-hash, or a /conversations/<hash>/ mount. */
   persistenceHash?: string | null;
 }
 
 export type AgentContainerJobState =
-  | { status: 'found'; jobStatus: string; taskStatus: string }
+  | { status: 'found'; jobStatus: string; taskStatus: string; finishedAtMs?: number }
   | { status: 'missing-job' }
   | { status: 'unknown' };
 

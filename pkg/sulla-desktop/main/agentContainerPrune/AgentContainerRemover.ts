@@ -15,7 +15,8 @@ export interface AgentContainerRemovalRequest {
   /** Why the pass removes it (parked/finished/stopped/failed/low-disk/legacy path); logged only. */
   reason: string;
   /** Re-reads durable job state for the re-inspected container under the gate; false = it changed, keep it. */
-  stillRemovable(current: AgentContainerInventoryItem): Promise<boolean>;
+  /** requireGrace=false rechecks durable terminal status after this pass itself stops a terminal runner. */
+  stillRemovable(current: AgentContainerInventoryItem, requireGrace?: boolean): Promise<boolean>;
 }
 
 export interface AgentContainerRecoveryBackupPort {
@@ -29,7 +30,7 @@ export interface AgentContainerRemoverDependencies {
   gate: Pick<AgentWorkspaceRemovalGate, 'hasWaiter' | 'tryRunExclusive'>;
   logger: AgentContainerPruneLogger;
   /** Needed for container removal; the workspace sweep only uses the gate. */
-  inventory?: Pick<AgentContainerInventoryPort, 'inspect' | 'removeStopped'>;
+  inventory?: Pick<AgentContainerInventoryPort, 'inspect' | 'removeStopped' | 'stopRunning'>;
   /**
    * Proves the container's git work is pushed before `docker rm -v` destroys
    * its writable layer. Absent = git state unknown = every container is kept.
@@ -68,6 +69,19 @@ export class AgentContainerRemover {
     if (this.dependencies.gate.hasWaiter(key)) {
       this.dependencies.logger.info(`Kept ${ name }: a launch is waiting on its workspace; retrying next pass.`);
       return { status: 'skipped', reason: 'launch-waiting' };
+    }
+    if (request.container.running) {
+      // A terminal job can leave a stray worker container running. Inspect that exact container
+      // with docker exec first; after stopping it, the regular offline verifier/bundler takes over.
+      const liveVerdict = await this.checkGitSafety(request.container);
+      if (liveVerdict.safe) this.dependencies.logger.info(`Terminal running container ${ name } passed ${ liveVerdict.proof ?? 'docker-exec Git inspection'}.`);
+      else this.dependencies.logger.warn(`Terminal running container ${ name } needs a post-stop recovery check (${ liveVerdict.reason }): ${ liveVerdict.message }`);
+      const attempt = await this.dependencies.gate.tryRunExclusive(key, () => this.stopAndRemoveHeld(request, key), 'removal');
+      if (!attempt.ran) {
+        this.dependencies.logger.info(`Kept ${ name }: its workspace is held by a ${ attempt.heldBy } in progress; retrying next pass.`);
+        return { status: 'skipped', reason: `gate-held-by-${ attempt.heldBy }` };
+      }
+      return attempt.value;
     }
     // Slow proof outside the gate; the offline probe caches its answer for this exact stopped run.
     const early = await this.prepareSafety(request.container);
@@ -156,6 +170,52 @@ export class AgentContainerRemover {
     return { status: 'removed', sizeRwBytes, ...(backupPath ? { backupPath } : {}) };
   }
 
+  /** Stops only a still-terminal running generation, then requires a stopped-state proof or backup before rm. */
+  private async stopAndRemoveHeld(request: AgentContainerRemovalRequest, key: string): Promise<AgentContainerRemovalOutcome> {
+    const inventory = this.dependencies.inventory;
+    const name = request.container.name;
+    if (!inventory?.stopRunning) return { status: 'skipped', reason: 'running-container-stop-not-wired' };
+    const current = await this.reinspect(request.container);
+    if (!current || !current.running || !this.sameInspectedRun(request.container, current) || !await request.stillRemovable(current)) {
+      return { status: 'skipped', reason: 'recheck-not-removable' };
+    }
+    try {
+      await inventory.stopRunning(current.id);
+    } catch (error) {
+      this.dependencies.logger.warn(`Kept ${ name }: docker stop failed: ${ String(error) }`);
+      return { status: 'skipped', reason: 'stop-failed' };
+    }
+    const stopped = await this.reinspect(current);
+    if (!stopped || stopped.running || !['exited', 'dead'].includes(stopped.status) || !this.sameInspectedRun(current, stopped)) {
+      this.dependencies.logger.warn(`Kept ${ name }: container did not stop as the same generation; no removal attempted.`);
+      return { status: 'skipped', reason: 'stop-recheck-failed' };
+    }
+    if (!await request.stillRemovable(stopped, false)) {
+      this.dependencies.logger.warn(`Kept ${ name }: durable job/task state changed before removal after stop.`);
+      return { status: 'skipped', reason: 'job-state-changed-after-stop' };
+    }
+    const safety = await this.prepareSafety(stopped);
+    if (!safety.safe) {
+      this.dependencies.logger.warn(`Kept stopped terminal container ${ name } (${ safety.reason }): ${ safety.message }`);
+      return { status: 'skipped', reason: safety.reason };
+    }
+    const confirmed = await this.reinspect(stopped);
+    if (!confirmed || confirmed.running || !this.sameInspectedRun(stopped, confirmed) || !await request.stillRemovable(confirmed, false)) {
+      return { status: 'skipped', reason: 'recheck-not-removable' };
+    }
+    if (this.dependencies.gate.hasWaiter(key)) return { status: 'skipped', reason: 'launch-waiting' };
+    try {
+      await inventory.removeStopped(confirmed.id);
+    } catch (error) {
+      this.dependencies.logger.warn(`Kept ${ name }: docker rm -v failed after stop: ${ String(error) }`);
+      return { status: 'skipped', reason: 'remove-failed' };
+    }
+    const sizeRwBytes = confirmed.sizeRwBytes ?? request.container.sizeRwBytes;
+    const jobId = confirmed.labels['com.sulla.job-id'] ?? 'unknown';
+    this.dependencies.logger.info(`Stopped and removed terminal agent container name=${ name } job=${ jobId } freedBytes=${ String(sizeRwBytes) } backupPath=${ safety.backupPath ?? 'none (git clean)' }`);
+    return { status: 'removed', sizeRwBytes, ...(safety.backupPath ? { backupPath: safety.backupPath } : {}) };
+  }
+
   /** Unsafe or unknown Git state can be removed only after every listed repository is backed up and verified. */
   private async prepareSafety(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict & { backupPath?: string }> {
     const verdict = await this.checkGitSafety(container);
@@ -192,6 +252,7 @@ export class AgentContainerRemover {
 
   /** Same container run as when the pass assessed it: a restart in between changes StartedAt/FinishedAt. */
   private sameInspectedRun(before: AgentContainerInventoryItem, after: AgentContainerInventoryItem): boolean {
+    if (before.running && !after.running) return before.startedAt === after.startedAt;
     const sameFinishedAt = before.finishedAt !== undefined || after.finishedAt !== undefined
       ? before.finishedAt === after.finishedAt
       : before.finishedAtMs === after.finishedAtMs;

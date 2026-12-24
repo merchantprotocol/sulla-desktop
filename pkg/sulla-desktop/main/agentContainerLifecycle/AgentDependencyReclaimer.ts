@@ -14,6 +14,7 @@ import type {
   DependencyReclaimer,
 } from './AgentDependencyReclaimTypes';
 import { DependencyReclaimShellScript } from './DependencyReclaimShellScript';
+import { YarnCacheReclaimShellScript } from './YarnCacheReclaimShellScript';
 
 export type {
   DependencyReclaimer,
@@ -47,6 +48,7 @@ export class AgentDependencyReclaimer implements DependencyReclaimer {
     private readonly timeoutMs = AgentDependencyReclaimer.DEFAULT_TIMEOUT_MS,
     /** Where the in-container busy guard reads process command lines. */
     private readonly procRoot = '/proc',
+    private readonly yarnCacheScript = new YarnCacheReclaimShellScript(),
   ) {}
 
   async reclaim(target: DependencyReclaimTarget, options: DependencyReclaimOptions = {}): Promise<DependencyReclaimResult> {
@@ -72,6 +74,40 @@ export class AgentDependencyReclaimer implements DependencyReclaimer {
       return { bytesFreed: 0, removedPaths: [], skippedReason: 'error', error: message };
     }
     return this.resultOf(label, this.script.parse(stdout));
+  }
+
+  /** Removes only Yarn's tarball download cache from one freshly inspected running container. */
+  async reclaimYarnCache(target: DependencyReclaimTarget): Promise<DependencyReclaimResult> {
+    if (target.kind !== 'container') return { bytesFreed: 0, removedPaths: [], skippedReason: 'unavailable' };
+    const label = target.label ?? target.containerName;
+    let stdout: string;
+    try {
+      stdout = await this.withDeadline(
+        this.containerExec.exec(target.containerName, this.yarnCacheScript.argv(this.scriptSecondsFor(this.timeoutMs)), this.timeoutMs),
+        this.timeoutMs,
+      );
+    } catch (error) {
+      const message = ((error as Error)?.message ?? String(error)).slice(0, 300);
+      this.logger.warn(`[AgentDependencyReclaim] ${ label } Yarn cache reclaim failed: ${ message }`);
+      return { bytesFreed: 0, removedPaths: [], skippedReason: 'error', error: message };
+    }
+    const report = this.yarnCacheScript.parse(stdout);
+    const result: DependencyReclaimResult = {
+      bytesFreed: report.bytesFreed,
+      removedPaths: report.removed ? [YarnCacheReclaimShellScript.CACHE_PATH] : [],
+      ...(report.skippedReason ? { skippedReason: report.skippedReason } : {}),
+      ...(report.detail ? { error: report.detail } : {}),
+    };
+    const freedMb = (result.bytesFreed / (1024 ** 2)).toFixed(1);
+    if (report.skippedReason === 'busy') {
+      this.logger.info(`[AgentDependencyReclaim] ${ label } Yarn cache skipped: install process running (${ report.detail ?? 'package manager' })`);
+    } else if (report.skippedReason === 'error') {
+      this.logger.warn(`[AgentDependencyReclaim] ${ label } Yarn cache reclaim failed: ${ report.detail ?? 'invalid report' }`);
+    } else if (report.removed) {
+      this.logger.info(`[AgentDependencyReclaim] ${ label } Yarn cache freed=${ freedMb } MB`);
+    }
+
+    return result;
   }
 
   private resultOf(label: string, report: ReturnType<DependencyReclaimShellScript['parse']>): DependencyReclaimResult {

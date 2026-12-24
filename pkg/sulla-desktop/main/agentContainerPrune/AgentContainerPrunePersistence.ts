@@ -29,7 +29,7 @@ export class DurableAgentContainerJobRegistry implements AgentContainerJobRegist
     const task = job.tasks.find(candidate => candidate.threadId === threadId);
     if (!task || typeof job.status !== 'string' || typeof task.status !== 'string') return { status: 'unknown' };
 
-    return { status: 'found', jobStatus: job.status, taskStatus: task.status };
+    return { status: 'found', jobStatus: job.status, taskStatus: task.status, ...(task.finishedAt ?? job.finishedAt ? { finishedAtMs: task.finishedAt ?? job.finishedAt ?? undefined } : {}) };
   }
 
   async getTaskState(jobId: string, taskIndex: number): Promise<AgentContainerJobState> {
@@ -39,7 +39,7 @@ export class DurableAgentContainerJobRegistry implements AgentContainerJobRegist
     const task = job.tasks[taskIndex];
     if (!task || typeof job.status !== 'string' || typeof task.status !== 'string') return { status: 'unknown' };
 
-    return { status: 'found', jobStatus: job.status, taskStatus: task.status };
+    return { status: 'found', jobStatus: job.status, taskStatus: task.status, ...(task.finishedAt ?? job.finishedAt ? { finishedAtMs: task.finishedAt ?? job.finishedAt ?? undefined } : {}) };
   }
 }
 

@@ -59,6 +59,7 @@ import { AgentContainerLifecyclePolicy } from './AgentContainerLifecyclePolicy';
 import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from './AgentContainerLifecycleTypes';
 import { AgentContainerRemover } from './AgentContainerRemover';
 import { AgentContainerRecoveryBackup } from './AgentContainerRecoveryBackup';
+import { RunningAgentContainerGitStateProbe } from './RunningAgentContainerGitStateProbe';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
@@ -107,6 +108,7 @@ export class AgentContainerPruneRuntimeFactory {
     const gitSafety = new AgentContainerGitSafetyGate({
       directories:  new GuestConversationWorkspaceRemover(this.guestScript, this.conversationsRoot),
       stoppedProbe: this.stoppedContainerGitProbe(),
+      runningProbe: new RunningAgentContainerGitStateProbe(this.guestScript),
     });
     const stoppedProbe = this.stoppedContainerGitProbe();
     const remover = new AgentContainerRemover({

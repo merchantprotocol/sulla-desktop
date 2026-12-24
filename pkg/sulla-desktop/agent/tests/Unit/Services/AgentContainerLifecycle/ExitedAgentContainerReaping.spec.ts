@@ -99,6 +99,8 @@ class FakeDocker implements AgentContainerInventoryPort {
   readonly threads = new Map<string, AgentContainerJobState>();
   readonly receipts = new Map<string, AgentWorkspaceGitStateReading>();
   readonly removed: string[] = [];
+  readonly stopped: string[] = [];
+  readonly events: string[] = [];
   readonly reclaimed: string[] = [];
   freeBytes = 60 * GB;
   onInspect?: (id: string) => void;
@@ -156,7 +158,16 @@ class FakeDocker implements AgentContainerInventoryPort {
     if (found.running) throw new Error(`cannot remove running container ${ id }`);
     this.containers.delete(id);
     this.removed.push(id);
+    this.events.push(`remove:${ id }`);
     this.freeBytes += found.sizeRwBytes ?? 0;
+  }
+
+  async stopRunning(id: string): Promise<void> {
+    const found = this.containers.get(id);
+    if (!found?.running) throw new Error(`container is not running: ${ id }`);
+    this.containers.set(id, { ...found, running: false, status: 'exited', finishedAtMs: NOW, finishedAt: new Date(NOW).toISOString() });
+    this.stopped.push(id);
+    this.events.push(`stop:${ id }`);
   }
 
   snapshot(): DiskUsageSnapshot {
@@ -356,6 +367,30 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
     expect(result.removed[0]?.backupPath).toContain('/mnt/data/sulla-agent-recovery-backups/');
   });
 
+  // risk: data loss — a terminal running container is stopped, but its dirty checkout is backed up and verified before docker rm.
+  it('backs up a dirty terminal running container after stop and before removal', async() => {
+    const container = generation('running-dirty', 'agent-job-running-dirty', 0, { running: true, status: 'running', finishedAtMs: null, finishedAt: null });
+    const terminal = { ...COMPLETED, finishedAtMs: NOW - 7 * HOUR };
+    const order: string[] = [];
+    docker.add(container, terminal).receipt(container, {
+      repos: [{ path: '/workspace/repo', branch: 'feature', head: 'abc123', dirtyFiles: 1, unpushedCommits: 1, upstream: 'origin/feature' }],
+    });
+    const backup: AgentContainerRecoveryBackupPort = {
+      create: async() => {
+        order.push('bundle-and-dirty-tar-verified');
+        docker.events.push('backup-verified');
+        return { path: '/mnt/data/sulla-agent-recovery-backups/running-dirty', repositories: 1 };
+      },
+    };
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, backup).runScheduledPass();
+
+    expect(docker.events).toEqual(['stop:running-dirty', 'backup-verified', 'remove:running-dirty']);
+    expect(order).toEqual(['bundle-and-dirty-tar-verified']);
+    expect(docker.removed).toEqual(['running-dirty']);
+    expect(result.removed[0]?.backupPath).toBe('/mnt/data/sulla-agent-recovery-backups/running-dirty');
+  });
+
   // risk: data loss — an unverifiable bundle must leave the only original container layer intact.
   it('keeps an unpushed-work container when the recovery backup cannot be verified', async() => {
     const container = generation('backup-fails', 'agent-job-backup-fails', 7 * HOUR);
@@ -456,8 +491,7 @@ describe('never removed', () => {
     const result = await pruner(docker).runScheduledPass();
 
     expect(docker.removed).toEqual([]);
-    expect(result.skippedCounts['container-running']).toBe(1);
-    expect(result.skippedCounts['task-not-terminal']).toBe(1);
+    expect(result.skippedCounts['job-not-terminal']).toBe(2);
   });
 
   // risk: deleting someone else's container — no agent label or no sulla-agent- name is never touched, even superseded-looking.

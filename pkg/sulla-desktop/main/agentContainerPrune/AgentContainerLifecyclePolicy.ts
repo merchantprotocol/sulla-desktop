@@ -53,14 +53,14 @@ export class AgentContainerLifecyclePolicy {
     if (container.labels['com.sulla.workload'] !== 'agent') return this.keep('not-agent-labelled');
     if (this.protectedNames.has(container.name) || container.labels['com.docker.compose.project'] === 'sulla') return this.keep('protected-container');
     if (!container.name.startsWith('sulla-agent-')) return this.keep('name-prefix-mismatch');
-    if (container.running) return this.keep('container-running');
     const jobId = container.labels['com.sulla.job-id'];
     // Spawned tab leads (chat-spawn-*) are delegated tasks and follow their job's state like any job.
     const isChat = new AgentContainerJobIdentity(jobId).isPlainChat();
     if (isChat && !context.supersededBy) return this.keep('chat-never-removed', jobId);
-    if (!['exited', 'dead'].includes(container.status)) return this.keep('container-state-not-prunable');
+    if (container.running ? container.status !== 'running' : !['exited', 'dead'].includes(container.status)) {
+      return this.keep('container-state-not-prunable');
+    }
     const idleSinceMs = container.finishedAtMs;
-    if (idleSinceMs === null || !Number.isFinite(idleSinceMs) || idleSinceMs <= 0 || idleSinceMs > now) return this.keep('invalid-finished-at');
     const taskText = container.labels['com.sulla.task-index'];
     const taskIndex = taskText !== undefined && /^\d+$/.test(taskText) ? Number(taskText) : Number.NaN;
     if (!container.id || !jobId || !Number.isSafeInteger(taskIndex)) return this.keep('job-identity-missing');
@@ -68,11 +68,17 @@ export class AgentContainerLifecyclePolicy {
     // removal could race a relaunch. Kept in every mode; the low-disk deps step still reclaims it.
     if (!container.persistenceHash) return this.keep('persistence-hash-missing', jobId, taskIndex);
 
-    const ageMs = now - idleSinceMs;
     // A parked or waiting job will wake again: its containers are never removed, in any mode.
     if (this.parkedRule.isParked(evidence)) return this.keep('job-parked', jobId, taskIndex);
     const state = this.stateOf(evidence);
     if (typeof state === 'object') return this.keep(state.keep, jobId, taskIndex);
+    // A terminal task can leave its worker container running. Its durable finish time is the only
+    // valid idle clock in that case; stopped containers use Docker's FinishedAt as before.
+    const eligibleSinceMs = container.running && evidence?.status === 'found' ? evidence.finishedAtMs : idleSinceMs;
+    if (eligibleSinceMs === undefined || eligibleSinceMs === null || !Number.isFinite(eligibleSinceMs) || eligibleSinceMs <= 0 || eligibleSinceMs > now) {
+      return this.keep('invalid-finished-at', jobId, taskIndex);
+    }
+    const ageMs = now - eligibleSinceMs;
     const requiredAgeMs = this.timerRetentionMs(state, evidence, mode);
     if (ageMs < requiredAgeMs) return this.keep(`${ mode === 'low-disk' ? 'low-disk' : state }-grace-not-met`, jobId, taskIndex);
 
@@ -80,7 +86,7 @@ export class AgentContainerLifecyclePolicy {
       action: 'remove',
       state: context.supersededBy ? 'superseded' : state,
       reason: mode === 'low-disk' ? 'low-disk' : context.supersededBy ? 'superseded' : state,
-      idleSinceMs,
+      idleSinceMs: eligibleSinceMs,
       jobId,
       taskIndex,
     };
@@ -102,6 +108,11 @@ export class AgentContainerLifecyclePolicy {
   stateFor(evidence: AgentContainerPruneEvidence | undefined): AgentContainerLifecycleState {
     const state = this.stateOf(evidence);
     return typeof state === 'object' ? 'finished' : state;
+  }
+
+  /** Rechecks terminal DB evidence after stopping an already-eligible running container. */
+  isTerminalEvidence(evidence: AgentContainerPruneEvidence | undefined): boolean {
+    return typeof this.stateOf(evidence) === 'string';
   }
 
   private stateOf(evidence: AgentContainerPruneEvidence | undefined): AgentContainerLifecycleState | { keep: string } {
