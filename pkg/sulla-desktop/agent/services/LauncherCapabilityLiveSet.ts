@@ -26,7 +26,8 @@ export interface RedisReadySource {
  * the container: the launcher opens a hold when the container lifecycle
  * starts and releases it on lifecycle close (including the event-stream "gone"
  * path). Desktop verifiers read this in-process set. sulla-tools verifies out of
- * process, so every change is mirrored to Redis as `sulla:capability:live:<jti>`.
+ * process, so every change is mirrored to Redis as `sulla:capability:live:<jti>`
+ * whose value is the current run nonce.
  *
  * Redis is not persistent and a crashed Desktop never closes its lifecycles, so
  * on every Redis "ready" event the mirror is rebuilt from this set: all live
@@ -35,11 +36,15 @@ export interface RedisReadySource {
  * the new process connects. Mirror writes are ordered through one chain so a
  * rebuild can never re-add a lifecycle that closed while it ran.
  *
- * Refcounted because a retained container keeps its jti from one run to the next.
+ * A retained container keeps its jti from one run to the next, so liveness is
+ * bound to the run as well: each lifecycle run opens with a fresh nonce that
+ * its tokens carry as `lifecycle_run`, and only the most recently opened run
+ * of a jti verifies. Tokens signed by an earlier run stay dead. Holds are
+ * refcounted per jti so an older run releasing late never withdraws a newer one.
  */
 export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
   static readonly KEY_PREFIX = 'sulla:capability:live:';
-  private readonly live = new Map<string, number>();
+  private readonly live = new Map<string, { run: string; holds: number }>();
   private mirror: Promise<void> = Promise.resolve();
 
   constructor(
@@ -50,27 +55,37 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
     ready.onReady(() => { void this.republish() });
   }
 
-  isLive(jti: string): boolean {
-    return (this.live.get(jti) ?? 0) > 0;
+  isLive(jti: string, run: string): boolean {
+    const entry = this.live.get(jti);
+    return !!entry && entry.holds > 0 && !!run && entry.run === run;
   }
 
   /**
    * The lifecycle's container is starting; its tokens verify until the hold is
-   * released. `published` settles once the Redis mirror has the key.
+   * released. `published` resolves once the Redis mirror has the key and
+   * rejects if that write fails: sulla-tools would refuse every token of this
+   * run, so the lifecycle start must fail loudly instead of running crippled.
    */
-  open(jti: string): LiveCapabilityHold {
-    const count = (this.live.get(jti) ?? 0) + 1;
-    this.live.set(jti, count);
-    const published = count === 1 ? this.enqueue(`publish ${ jti }`, () => this.store.set(this.key(jti), '1')) : this.mirror;
+  open(jti: string, run: string): LiveCapabilityHold {
+    if (!run) throw new Error('A lifecycle run nonce is required');
+    const entry = this.live.get(jti);
+    const changed = entry?.run !== run;
+    if (entry) {
+      entry.holds += 1;
+      entry.run = run;
+    } else {
+      this.live.set(jti, { run, holds: 1 });
+    }
+    const published = changed ? this.publish(jti, run) : this.mirror;
     return new LiveCapabilityHold(jti, published, this);
   }
 
   /** Called once per hold: the lifecycle ended, so its tokens stop verifying everywhere. */
   withdraw(jti: string): Promise<void> {
-    const count = this.live.get(jti) ?? 0;
-    if (count === 0) return this.mirror;
-    if (count > 1) {
-      this.live.set(jti, count - 1);
+    const entry = this.live.get(jti);
+    if (!entry) return this.mirror;
+    if (entry.holds > 1) {
+      entry.holds -= 1;
       return this.mirror;
     }
     this.live.delete(jti);
@@ -88,7 +103,7 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
         cursor = next;
       } while (cursor !== '0');
       if (stale.length) await this.store.del(stale);
-      for (const jti of this.live.keys()) await this.store.set(this.key(jti), '1');
+      for (const [jti, entry] of this.live) await this.store.set(this.key(jti), entry.run);
     });
   }
 
@@ -96,7 +111,22 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
     return `${ LauncherCapabilityLiveSet.KEY_PREFIX }${ jti }`;
   }
 
-  /** Mirror failures never fail a lifecycle; the next Redis ready event rebuilds the mirror. */
+  /**
+   * Ordered like every mirror write, but the caller sees the failure: the chain
+   * itself still recovers so later writes and rebuilds keep running.
+   */
+  private publish(jti: string, run: string): Promise<void> {
+    const result = this.mirror.then(() => this.store.set(this.key(jti), run)).then(() => undefined, (error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`Agent container capability liveness could not be published to Redis (sulla-tools would refuse this container's tokens): ${ detail }`);
+    });
+    this.mirror = result.catch((error: unknown) => {
+      this.log.warn(`[LauncherCapabilityLiveSet] publish ${ jti } failed: ${ error instanceof Error ? error.message : String(error) }`);
+    });
+    return result;
+  }
+
+  /** Withdraw/rebuild failures never fail a lifecycle; the next Redis ready event rebuilds the mirror. */
   private enqueue(action: string, operation: () => Promise<unknown>): Promise<void> {
     this.mirror = this.mirror.then(operation).then(() => undefined, (error: unknown) => {
       this.log.warn(`[LauncherCapabilityLiveSet] ${ action } failed; Redis ready rebuilds it: ${ error instanceof Error ? error.message : String(error) }`);

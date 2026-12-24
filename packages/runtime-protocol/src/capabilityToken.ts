@@ -24,6 +24,12 @@ export interface CapabilityTokenClaims {
    * verifier must supply a `lifecycles` liveness check or it rejects the token.
    */
   lifecycle?:             'agent-container';
+  /**
+   * Per-run nonce of a lifecycle-bound token. A retained container keeps its
+   * `jti` across runs; this claim binds the token to the run that signed it,
+   * so a token from an earlier run stays dead when the container is reused.
+   */
+  lifecycle_run?:         string;
   workflow_execution_id?: string;
   device_id?:             string;
   credential_scope?:      {
@@ -48,9 +54,9 @@ export interface CapabilityTokenInput extends Omit<CapabilityTokenClaims, 'v' | 
   jti?:                string;
 }
 
-/** Online liveness of container lifecycles; answers for the token's `jti`. */
+/** Online liveness of container lifecycles; answers for the token's `jti` and the run (`lifecycle_run`) that signed it. */
 export interface CapabilityLifecycleLiveness {
-  isLive(jti: string): Promise<boolean> | boolean;
+  isLive(jti: string, run: string): Promise<boolean> | boolean;
 }
 
 export interface CapabilityRevocationStore {
@@ -153,7 +159,9 @@ export async function verifyCapabilityToken(
   }
   if (options.revocations && await options.revocations.isRevoked(claims.jti)) throw new CapabilityTokenError('revoked', 'Capability token has been revoked');
   // A container-lifecycle token dies with its container: no liveness source, or not live, is a rejection.
-  if (claims.lifecycle !== undefined && (claims.lifecycle !== 'agent-container' || !options.lifecycles || !await options.lifecycles.isLive(claims.jti))) {
+  // The token must also name the current run of that lifecycle; a token signed by an earlier run is refused.
+  if (claims.lifecycle !== undefined && (claims.lifecycle !== 'agent-container' || !options.lifecycles ||
+      typeof claims.lifecycle_run !== 'string' || !claims.lifecycle_run || !await options.lifecycles.isLive(claims.jti, claims.lifecycle_run))) {
     throw new CapabilityTokenError('revoked', 'Capability token belongs to an agent container lifecycle that is no longer live');
   }
   if (options.category && options.tool && !scopeAllows(claims.scopes, options.category, options.tool)) {

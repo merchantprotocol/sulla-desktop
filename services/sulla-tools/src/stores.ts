@@ -23,16 +23,20 @@ export class RedisRevocationStore implements CapabilityRevocationStore {
 
 /**
  * Agent-container lifecycle allowlist written by Desktop: a lifecycle is live
- * while `sulla:capability:live:<jti>` exists. Desktop sets it when the
- * container lifecycle starts, deletes it on close or when the container is
- * gone, and rewrites the whole set whenever its Redis connection becomes
- * ready. A Redis error propagates, so verification fails closed.
+ * while `sulla:capability:live:<jti>` exists, and its value is the current
+ * run nonce. A token is accepted only when its `lifecycle_run` equals that
+ * value, so a token signed by an earlier run of a retained container stays
+ * dead. Desktop sets the key when the container lifecycle starts, deletes it
+ * on close or when the container is gone, and rewrites the whole set whenever
+ * its Redis connection becomes ready. A Redis error propagates, so
+ * verification fails closed.
  */
 export class RedisLifecycleLiveness implements CapabilityLifecycleLiveness {
   constructor(private readonly redis: Redis) {}
 
-  async isLive(jti: string): Promise<boolean> {
-    return await this.redis.exists(`sulla:capability:live:${ jti }`) === 1;
+  async isLive(jti: string, run: string): Promise<boolean> {
+    if (!run) return false;
+    return await this.redis.get(`sulla:capability:live:${ jti }`) === run;
   }
 }
 
