@@ -7,8 +7,10 @@ import { GitMirrorCache } from '../gitCache/GitMirrorCache';
 
 import { BranchTestRunner } from './BranchTestRunner';
 import { EnsuredAgentImageProvider, LauncherAgentImageEnsure } from './EnsuredAgentImageProvider';
+import { FallbackAgentImageProvider } from './FallbackAgentImageProvider';
 import { GuestRuntimeWorkspaceCommands } from './GuestRuntimeWorkspaceCommands';
 import { JobRegistryLiveness, type LivenessJobLookup } from './JobRegistryLiveness';
+import { PresentAgentImageProvider } from './PresentAgentImageProvider';
 import { SharedWorkspaceServices } from './SharedWorkspaceServices';
 import { SharedWorkspaceSessionSweeper, type SharedWorkspaceSessionSweep } from './SharedWorkspaceSessionSweeper';
 import type { SharedWorkspaceLayout } from './SharedWorkspaceLayout';
@@ -16,10 +18,13 @@ import type { AgentImageProvider, JobLivenessProbe, WorkspaceMirrorSource } from
 
 export interface SharedWorkspaceServicesFactoryInputs {
   /**
-   * Default: EnsuredAgentImageProvider over the launcher's
-   * `ensureAgentImageForWorkspace` (S2-c export). Until that export exists,
-   * or while the ensured image lacks `com.sulla.agent.shared-workspace=1`,
-   * creating a workspace container throws SharedWorkspaceImageUnsupportedError.
+   * Default (the workspace tools' provider): FallbackAgentImageProvider that
+   * first tries EnsuredAgentImageProvider over the launcher's
+   * `ensureAgentImageForWorkspace` (S2-c export; requires
+   * `com.sulla.agent.shared-workspace=1`), then falls back to
+   * PresentAgentImageProvider (the agent image already in the guest, no label
+   * requirement). The tools never host a session CLI, so they need no label;
+   * session launches (S2-c) must pass or check the labelled provider themselves.
    */
   image?:      AgentImageProvider;
   /** Default: JobRegistryLiveness over the agent job registry. */
@@ -45,7 +50,8 @@ export interface SharedWorkspaceServicesFactoryInputs {
  * Wired the way scripts/shared-workspace-acceptance/WorkspaceHarnessServices
  * builds it, with production adapters: the `sulla-runtime exec` guest
  * channel (guest commands and identity), GitMirrorCache, the launcher-ensured
- * agent image (EnsuredAgentImageProvider), job-registry liveness
+ * agent image with a present-image fallback for the tools
+ * (FallbackAgentImageProvider), job-registry liveness
  * (JobRegistryLiveness) and the dead-session sweeper.
  *
  * TODO(shared-workspaces S2-c, launcher wiring): when the launcher builds its
@@ -72,7 +78,10 @@ export class SharedWorkspaceServicesFactory {
     const liveness = this.inputs.liveness ?? new JobRegistryLiveness(this.jobLookup());
     const launcherImage = new LauncherAgentImageEnsure();
     const services = new SharedWorkspaceServices({
-      image:           this.inputs.image ?? new EnsuredAgentImageProvider(() => launcherImage.ensure(), guest),
+      image:           this.inputs.image ?? new FallbackAgentImageProvider(
+        new EnsuredAgentImageProvider(() => launcherImage.ensure(), guest),
+        new PresentAgentImageProvider(guest),
+      ),
       liveness,
       instanceId:      this.inputs.instanceId ?? `desktop-${ process.pid }`,
       mirror:          this.inputs.mirror ?? new GitMirrorCache(),

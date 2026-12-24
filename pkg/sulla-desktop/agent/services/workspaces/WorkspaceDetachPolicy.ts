@@ -19,6 +19,12 @@ export type WorkspaceDetachAction = 'keep' | 'detach';
 export interface WorkspaceDetachContext {
   /** The run was resuming an existing workspace (`AgentContainerLifecycleRun.recoverExistingWorkspace`). */
   recoverExistingWorkspace?: boolean;
+  /**
+   * The runtime is draining (app quit) or the run was interrupted
+   * (`metadata.runtimeInterrupted`). The task is recovered on the next start,
+   * so whatever the close reason says, its lease and session home must stay.
+   */
+  runtimeDraining?: boolean;
 }
 
 /**
@@ -34,13 +40,28 @@ export class WorkspaceDetachPolicy {
     'conversation-idle-timeout',
     'provider-or-model-switch',
     'container-disappeared',
+    // App quit / runtime shutdown: the task is recovered on the next start.
+    'service-dispose',
+    'runtime-shutdown-draining',
   ]);
+
+  /**
+   * The reason spawn_agent closes with when the runtime is draining or the
+   * run was interrupted. It contains "shutdown", so the launcher's
+   * ContainerStopReasonPolicy also treats it as a shutdown (no before-stop hook).
+   */
+  static readonly RUNTIME_DRAINING = 'runtime-shutdown-draining';
 
   static readonly STARTUP_FAILED = 'lifecycle-startup-failed';
 
+  /** Any app-quit / shutdown reason keeps, matching ContainerStopReasonPolicy's shutdown kind. */
+  static readonly SHUTDOWN_PATTERN = /shutdown|quit/i;
+
   classify(reason: string | null | undefined, context: WorkspaceDetachContext = {}): WorkspaceDetachAction {
+    if (context.runtimeDraining === true) return 'keep';
     const normalized = typeof reason === 'string' ? reason.trim() : '';
     if (WorkspaceDetachPolicy.KEEP_REASONS.includes(normalized)) return 'keep';
+    if (WorkspaceDetachPolicy.SHUTDOWN_PATTERN.test(normalized)) return 'keep';
     if (normalized === WorkspaceDetachPolicy.STARTUP_FAILED && context.recoverExistingWorkspace === true) return 'keep';
     return 'detach';
   }
