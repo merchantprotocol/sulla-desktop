@@ -11,10 +11,11 @@ import type { PoolClient } from 'pg';
  * Heartbeat started running its assigned agent's own prompt (#4398), but every
  * install still carries the old ~10 KB idea-lab directive in PostgreSQL.
  *
- * A row that holds any shipped default verbatim is deleted. A row the human
- * edited is kept by appending it to `heartbeatMobileInstructions`, the
- * human-instructions setting every wake message already carries, so nothing
- * the human wrote is lost. SullaSettingsModel's legacy cache cleanup evicts
+ * A row that holds any shipped default (verbatim, differing only in line
+ * endings or trailing whitespace, or carrying a stable shipped phrase) is
+ * deleted. Any other row the human wrote is kept by appending it to
+ * `heartbeatMobileInstructions`, the human-instructions setting every wake
+ * message already carries, so nothing the human wrote is lost. SullaSettingsModel's legacy cache cleanup evicts
  * both keys from Redis on the same boot.
  */
 export class RetireHeartbeatPromptSettingMigration {
@@ -118,8 +119,32 @@ export class RetireHeartbeatPromptSettingMigration {
   /** The retired setting has no reader, so there is nothing to restore. */
   static async down(): Promise<void> {}
 
+  /** Stable phrases only the shipped idea-lab defaults carry. */
+  static readonly SHIPPED_DEFAULT_PHRASES: readonly string[] = [
+    'brainstorm at least five fresh ideas',
+    'this is your time to think, invent, and try',
+  ];
+
+  /**
+   * A shipped default survives as the retired default even after CRLF line
+   * endings or trailing whitespace changed its bytes; a value is treated as
+   * the default when any normalized form hashes into the set or it carries a
+   * stable shipped phrase.
+   */
   private static isShippedDefault(value: string): boolean {
-    return this.SHIPPED_DEFAULT_SHA256.has(createHash('sha256').update(value).digest('hex'));
+    const unixLines = value.replace(/\r\n?/g, '\n');
+    const forms = [
+      value,
+      unixLines.trim(),
+      unixLines.split('\n').map(line => line.trimEnd()).join('\n').trim(),
+    ];
+    if (forms.some(form => this.SHIPPED_DEFAULT_SHA256.has(this.sha256(form)))) return true;
+    const prose = unixLines.replace(/\s+/g, ' ').toLowerCase();
+    return this.SHIPPED_DEFAULT_PHRASES.some(phrase => prose.includes(phrase));
+  }
+
+  private static sha256(text: string): string {
+    return createHash('sha256').update(text).digest('hex');
   }
 }
 
