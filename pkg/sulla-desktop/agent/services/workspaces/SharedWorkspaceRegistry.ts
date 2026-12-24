@@ -184,22 +184,27 @@ export class SharedWorkspaceRegistry {
    * Also creates the shared-session parents: the secret and provider-files
    * parents must exist before `docker create`/`start` binds them (a missing
    * bind source fails the start, and /dev/shm is empty after a VM restart),
-   * and `.sulla/agents` holds the session homes.
+   * and `.sulla/agents` holds the session homes. The secret parent is
+   * root-owned 0711: the workspace user can reach its own session dir (0700,
+   * owned by the user) by name but cannot list the other sessions' dirs.
+   * Every write under it runs as root (sudo) in the guest.
    */
   private async prepareDirectories(layout: SharedWorkspaceLayout, uid: number, gid: number): Promise<void> {
     const sessions = SharedWorkspaceSessionRoots.forLayout(layout);
     const dirs = [
       SHARED_WORKSPACES_ROOT, layout.root, layout.stateDir, layout.leasesDir, `${ layout.stateDir }/home`,
-      sessions.sessionsDir, sessions.secretsParent, sessions.providerFilesParent,
+      sessions.sessionsDir, sessions.providerFilesParent,
     ];
     await this.deps.guest.run(['sh', '-c', [
       'set -eu', 'umask 077',
-      'uid="$1"; gid="$2"; count="$3"; shift 3',
+      'uid="$1"; gid="$2"; secrets="$3"; count="$4"; shift 4',
+      // install -d does not always re-own an existing dir, so chown/chmod explicitly (an older parent was user-owned 0700).
+      '[ ! -L "$secrets" ]; sudo install -d -m 0711 -o 0 -g 0 "$secrets"; sudo chown 0:0 "$secrets"; sudo chmod 0711 "$secrets"',
       'i=0; while [ "$i" -lt "$count" ]; do d="$1"; shift; i=$((i + 1)); [ ! -L "$d" ]; sudo install -d -m 0700 -o "$uid" -g "$gid" "$d"; done',
       // Locks taken inside the container (as the workspace user) and on the guest (as root) are the
       // same files: create them owned by the workspace user so a root-created one never locks it out.
       'for f in "$@"; do [ ! -L "$f" ]; [ -e "$f" ] || sudo install -m 0600 -o "$uid" -g "$gid" /dev/null "$f"; sudo chown "$uid:$gid" "$f"; done',
-    ].join('\n'), 'sulla-ws-dirs', String(uid), String(gid), String(dirs.length), ...dirs,
+    ].join('\n'), 'sulla-ws-dirs', String(uid), String(gid), sessions.secretsParent, String(dirs.length), ...dirs,
     layout.ensureLock, layout.gitLock, layout.packagesGateLock, layout.packagesLock]);
   }
 
