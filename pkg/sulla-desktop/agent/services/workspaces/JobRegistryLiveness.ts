@@ -39,7 +39,7 @@ export class JobRegistryLiveness implements JobLivenessProbe {
     } catch {
       return true;
     }
-    const tasks = Array.isArray(job?.tasks) ? job.tasks : [];
+    const tasks = job && Array.isArray(job.tasks) ? job.tasks : [];
     if (holder.taskIndex === undefined) return tasks.some(task => this.isAlive(task?.status));
     return this.isAlive(tasks[holder.taskIndex]?.status);
   }
