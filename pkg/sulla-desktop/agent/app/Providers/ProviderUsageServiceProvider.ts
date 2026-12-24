@@ -33,7 +33,6 @@ import { TokenInsightsRepository } from '../Repositories/TokenInsightsRepository
 import { TurnInsightsRepository } from '../Repositories/TurnInsightsRepository';
 import { AgentJobLabelSource } from '../Services/ProviderUsage/AgentJobLabelSource';
 import { LazyRunawayIncidents } from '../Services/ProviderUsage/LazyRunawayIncidents';
-import { QuotaFreshness } from '../Services/ProviderUsage/QuotaFreshness';
 import { QuotaInsightProjector } from '../Services/ProviderUsage/QuotaInsightProjector';
 import { RunawayIncidentMapper } from '../Services/ProviderUsage/RunawayIncidentMapper';
 import { TokenInsightsNarrator } from '../Services/ProviderUsage/TokenInsightsNarrator';
@@ -136,7 +135,7 @@ export class ProviderUsageServiceProvider {
       limits: this.usage,
       providers: USAGE_PROVIDER_REGISTRY,
       days: new ZonedDayWindows('America/Los_Angeles'),
-      quotas: new QuotaInsightProjector(new QuotaFreshness(now)),
+      quotas: new QuotaInsightProjector(),
       incidentMapper: new RunawayIncidentMapper(),
       narrator: new TokenInsightsNarrator(),
       now,

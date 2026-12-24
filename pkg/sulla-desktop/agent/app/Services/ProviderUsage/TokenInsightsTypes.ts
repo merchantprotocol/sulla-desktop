@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { WakeReason } from '../../../services/telemetry/TelemetryTypes';
-import type { AgentTokenTotals, ProviderTokenTotals } from './ProviderUsageTypes';
+import type { AgentTokenTotals, ProviderTokenTotals, UsageLimitStaleReason } from './ProviderUsageTypes';
 
 /** The eight stored wake reasons, in display order. Classified at write time (story C). */
 export const INSIGHT_WAKE_REASONS: readonly WakeReason[] = [
@@ -178,6 +178,8 @@ export interface ProviderQuotaInsight {
   resetsAt: string | null;
   capturedAt: string | null;
   state: QuotaState;
+  /** Why a window isn't live (from ProviderUsageService.limits()); null when live or not reported. */
+  staleReason: UsageLimitStaleReason | null;
 }
 
 export interface RunawayIncidentInsight {

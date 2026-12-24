@@ -2,27 +2,25 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { ProviderUsageSummary, UsageLimitSnapshot, UsageLimitWindow } from './ProviderUsageTypes';
-import { QuotaFreshness } from './QuotaFreshness';
-import type { ProviderQuotaInsight, QuotaState } from './TokenInsightsTypes';
+import type { ProviderUsageSummary, UsageLimitReport } from './ProviderUsageTypes';
+import type { ProviderQuotaInsight } from './TokenInsightsTypes';
 
 /**
- * Turns the existing limit snapshots into per-provider quota rows.
- * A window is "live" only when proven fresh; anything unproven is "stale", never live.
- * A provider with a limit source but no snapshot is "not_reported".
+ * Turns the limit reports from ProviderUsageService.limits() into per-provider quota rows.
+ * State (live / stale / not_reported) is decided once by that service; this class never
+ * re-classifies it, so the insights section and the limit cards can't disagree.
+ * A null report means the provider has no limit source and gets no row, matching the limit cards.
  */
 export class QuotaInsightProjector {
-  constructor(private readonly freshness: QuotaFreshness) {}
-
   project(
-    limits: Readonly<Record<string, UsageLimitSnapshot | null>>,
+    limits: Readonly<Record<string, UsageLimitReport | null>>,
     providers: readonly ProviderUsageSummary[],
   ): ProviderQuotaInsight[] {
     const rows: ProviderQuotaInsight[] = [];
-    for (const [providerId, snapshot] of Object.entries(limits)) {
+    for (const [providerId, report] of Object.entries(limits)) {
+      if (!report) continue;
       const providerLabel = providers.find((provider) => provider.id === providerId)?.label ?? providerId;
-      const windows = snapshot?.windows ?? [];
-      if (!windows.length) {
+      if (report.state === 'not_reported' || !report.windows.length) {
         rows.push({
           key: `${providerId}:not_reported`,
           providerId,
@@ -31,12 +29,13 @@ export class QuotaInsightProjector {
           windowLabel: 'Quota',
           usedPercent: null,
           resetsAt: null,
-          capturedAt: snapshot?.capturedAt ?? null,
+          capturedAt: report.capturedAt,
           state: 'not_reported',
+          staleReason: null,
         });
         continue;
       }
-      for (const window of windows) {
+      for (const window of report.windows) {
         rows.push({
           key: `${providerId}:${window.id}`,
           providerId,
@@ -46,17 +45,11 @@ export class QuotaInsightProjector {
           usedPercent: Number.isFinite(window.usedPercent) ? Math.max(0, Math.min(100, window.usedPercent)) : null,
           resetsAt: window.resetsAt,
           capturedAt: window.capturedAt ?? null,
-          state: this.state(window),
+          state: window.state,
+          staleReason: window.staleReason,
         });
       }
     }
     return rows;
-  }
-
-  private state(window: UsageLimitWindow): QuotaState {
-    // Story B attaches an explicit state; honour it when present.
-    const explicit = (window as UsageLimitWindow & { state?: unknown }).state;
-    if (explicit === 'live' || explicit === 'stale' || explicit === 'not_reported') return explicit;
-    return this.freshness.classify(window) === 'fresh' ? 'live' : 'stale';
   }
 }

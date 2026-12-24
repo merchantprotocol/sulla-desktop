@@ -45,7 +45,7 @@
             <div v-for="quota in insights.quotas" :key="quota.key">
               <div class="top"><b>{{ quota.providerLabel }} · {{ quota.windowLabel }}</b><span v-if="quota.state === 'not_reported'" class="tag">not reported</span><span v-else :class="['st', quota.state === 'live' ? 'ok' : 'warn']"><i />{{ quota.state }}</span></div>
               <div class="bar"><i :class="{ warn: (quota.usedPercent ?? 0) > 75 }" :style="{ width: `${quota.usedPercent ?? 0}%` }" /></div>
-              <small>{{ quotaDetail(quota) }}</small>
+              <small :title="staleReasonText(quota.staleReason)">{{ quotaDetail(quota) }}</small>
             </div>
           </div>
           <div v-else class="empty-cell">No provider reports a quota.</div>
@@ -94,6 +94,8 @@ function quotaDetail(quota: ProviderQuotaInsight) {
   if (quota.state === 'stale') return `${used} when last seen${quota.capturedAt ? ` ${dateLabel(quota.capturedAt)}` : ''} · may be out of date`;
   return `${used} · ${quota.resetsAt ? `resets ${new Date(quota.resetsAt).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : 'reset not reported'}`;
 }
+const staleReasonWords: Record<string, string> = { reset_passed: 'Its reset time has passed', captured_over_1h: 'Captured more than an hour ago', captured_before_window: 'Captured before this window started', captured_in_future: 'Capture time is in the future', capture_time_unknown: 'Capture time unknown' };
+function staleReasonText(reason: ProviderQuotaInsight['staleReason']) { return reason ? staleReasonWords[reason] ?? reason : undefined }
 function incidentDetail(incident: RunawayIncidentInsight) {
   const parts: string[] = [];
   if (incident.emptyTurns != null) parts.push(`${count(incident.emptyTurns)} empty turns`);
