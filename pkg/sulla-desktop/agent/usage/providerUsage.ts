@@ -16,8 +16,12 @@ export type {
   ModelUsageSummary,
   ProviderUsageSummary,
   UsageAggregate,
+  UsageLimitReport,
   UsageLimitSnapshot,
+  UsageLimitStaleReason,
+  UsageLimitState,
   UsageLimitWindow,
+  UsageLimitWindowReport,
   UsageProviderDefinition,
   UsageSummary,
 } from '../app/Services/ProviderUsage/ProviderUsageTypes';
