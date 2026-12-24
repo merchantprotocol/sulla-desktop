@@ -10,7 +10,9 @@ import * as path from 'node:path';
 import Electron from 'electron';
 import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 
+import { AgentCapabilityRenewalSchedule } from './AgentCapabilityRenewalSchedule';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
+import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
 import { AgentDefinitionToolPolicy } from './AgentDefinitionToolPolicy';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
 import {
@@ -106,7 +108,6 @@ import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 const log = Logging.background;
 const perf = Logging.perf;
 const IDLE_MS = 30 * 60_000;
-const LIVENESS_MAX_FAILURES = 3;
 const MEMORY = process.env.SULLA_AGENT_MEMORY ?? '4g';
 const CPUS = process.env.SULLA_AGENT_CPUS ?? '2';
 const WRITER_DEFAULT_MEMORY = '2g';
@@ -261,7 +262,8 @@ async function connectServiceNetwork(containerName: string): Promise<void> {
   }
 }
 
-const RENEW_MS = 5 * 60_000;
+/** Re-sign cadence for open lifecycles' capabilities; well under LEASE_MS. One app-wide schedule, not a timer per agent. */
+const CAPABILITY_RESIGN_INTERVAL_MS = 5 * 60_000;
 const TRANSPORT_IMAGE_LABEL = 'com.sulla.agent.transport-version';
 const WORKSPACE_RECOVERY_NOTICE = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
 interface TransportImage { image: string; version: '1' | '2' }
@@ -273,6 +275,8 @@ const HOST_RELAY_SOCKET = '/run/sulla-host-relay/relay.sock';
 const HOST_RELAY_VERSION_LABEL = 'com.sulla.host-relay.version';
 // The Mac's loopback as seen from containers on the Sulla runtime.
 const SULLA_RUNTIME_HOST_GATEWAY = '192.168.5.2';
+/** One app-wide schedule re-signs every open lifecycle's offline-verified capability before LEASE_MS runs out. */
+const capabilityRenewals = new AgentCapabilityRenewalSchedule(CAPABILITY_RESIGN_INTERVAL_MS);
 const cleanupOwner = new AgentContainerCleanupOwner(message => log.error(`[AgentContainer] ${ message }`));
 // Low disk never holds a launch: warn once per launch and nudge the existing retention pass.
 const launchDiskPressureNotice = new AgentLaunchDiskPressureNotice({
@@ -350,6 +354,8 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
 export interface AgentContainerLifecycleDependencies {
   startAdmission?: AgentContainerStartAdmission;
   runtimeDriver?: ContainerRuntimeDriver;
+  /** Container liveness; defaults to the app-wide Docker events stream. */
+  containerEvents?: Pick<AgentContainerEventStream, 'subscribe'>;
   preparation?: Partial<AgentContainerLifecyclePreparation>;
 }
 
@@ -499,6 +505,17 @@ export class GuestDockerRuntimeDriver implements ContainerRuntimeDriver {
     return output ? output.split('\n').map(line => JSON.parse(line)) : [];
   }
 }
+
+/**
+ * The single app-wide liveness stream for agent containers: one `docker events`
+ * process while any lifecycle is open, reconciled against one list on every connect.
+ */
+const sharedAgentContainerEvents = new AgentContainerEventStream(
+  new GuestDockerEventSource(),
+  new GuestDockerRuntimeDriver(),
+  undefined,
+  { info: message => log.info(message), warn: message => log.warn(message) },
+);
 
 export interface LegacyAgentContainerIdentityResolver {
   resolve(jobId: string, taskIndex: number): Promise<{ subject: string; deviceId: string; orgId?: string; agentId?: string; threadId?: string } | undefined>;
@@ -1518,10 +1535,9 @@ export async function createAgentContainerLifecycle(
   const providerBridgeRefs = new Set<string>();
   const providerBridgeAuth = new Map<string, { integration: string; account: string; mode?: string }>();
   let toolSession: ReturnType<ReturnType<typeof getMCPServerHost>['registerSession']> | undefined;
-  let renewTimer: ReturnType<typeof setInterval> | undefined;
-  let livenessTimer: ReturnType<typeof setInterval> | undefined;
-  let checkingLiveness = false;
-  let livenessFailures = 0;
+  const containerEvents = dependencies.containerEvents ?? sharedAgentContainerEvents;
+  let unwatchContainer: (() => void) | undefined;
+  let unregisterRenewal: (() => void) | undefined;
   let closePromise: Promise<AgentContainerCleanupReceipt> | undefined;
   let closeRemoval = { reason: 'lifecycle-abort', caller: 'createAgentContainerLifecycle.abort' };
   let providerFiles: ContainerProviderFileTransport | undefined;
@@ -2091,34 +2107,16 @@ export async function createAgentContainerLifecycle(
         assertWorkerSubscription(input.state, input.provider, auth?.integration ?? '', auth?.account ?? '', auth?.mode);
       },
     });
-    renewTimer = setInterval(() => {
-      issuer.renew(toolSession!.id, () => getMCPServerHost().extendLauncherSession(toolSession!.id, run.state, LEASE_MS, binding))
-        .catch(() => { if (!closePromise) abortGraph('capability renewal failed'); });
-    }, RENEW_MS);
-    renewTimer.unref();
-    livenessTimer = setInterval(() => {
-      if (checkingLiveness || closePromise) return;
-      checkingLiveness = true;
-      runtime.inspect(containerName).then(details => {
-        livenessFailures = 0;
-        if (!closePromise && details?.State?.Running !== true) {
-          log.warn(`[AgentContainer] ${ containerName } liveness: state=${ details?.State?.Status } exitCode=${ details?.State?.ExitCode } oomKilled=${ details?.State?.OOMKilled }`);
-          abortGraph('persistent runtime exited');
-        }
-      }).catch(error => {
-        if (closePromise) return;
-        // A failed inspect is not proof the container is gone: the guest exec path can
-        // hiccup under load. Only "No such container" or repeated failures end it.
-        const message = (error as Error)?.message ?? String(error);
-        const gone = /no such (container|object)/i.test(message);
-        livenessFailures++;
-        log.warn(`[AgentContainer] ${ containerName } liveness inspect failed (${ livenessFailures }/${ LIVENESS_MAX_FAILURES }): ${ message }`);
-        if (gone || livenessFailures >= LIVENESS_MAX_FAILURES) abortGraph('persistent runtime disappeared');
-      }).finally(() => {
-        checkingLiveness = false;
-      });
-    }, 15_000);
-    livenessTimer.unref();
+    unregisterRenewal = capabilityRenewals.register({
+      renew:  () => issuer.renew(toolSession!.id, () => getMCPServerHost().extendLauncherSession(toolSession!.id, run.state, LEASE_MS, binding)),
+      failed: () => { if (!closePromise) abortGraph('capability renewal failed'); },
+    });
+    // One shared Docker events stream for every agent container: no poll, no per-agent process.
+    unwatchContainer = containerEvents.subscribe(containerName, (detail: AgentContainerGoneDetail) => {
+      if (closePromise) return;
+      log.warn(`[AgentContainer] ${ containerName } liveness: source=${ detail.source } state=${ detail.status ?? (detail.missing ? 'missing' : 'unknown') } exitCode=${ detail.exitCode ?? '' } oomKilled=${ detail.oomKilled ?? false }`);
+      abortGraph(detail.missing ? 'persistent runtime disappeared' : 'persistent runtime exited');
+    });
     run.signal?.addEventListener('abort', () => lifecycleAbort.abort(), { once: true });
 
     const close = (reason = 'lifecycle-close', caller = 'createAgentContainerLifecycle.close'): Promise<AgentContainerCleanupReceipt> => {
@@ -2128,8 +2126,8 @@ export async function createAgentContainerLifecycle(
       // synchronous and otherwise re-enters close() before closePromise exists.
       closePromise = Promise.resolve().then(async() => {
         lifecycleAbort.abort();
-        if (renewTimer) clearInterval(renewTimer);
-        if (livenessTimer) clearInterval(livenessTimer);
+        unregisterRenewal?.();
+        unwatchContainer?.();
         unregisterRuntime?.();
         unregisterRuntime = undefined;
         toolSession?.revoke();
@@ -2177,8 +2175,8 @@ export async function createAgentContainerLifecycle(
     // The container (if any) is removed below; while it exists its mounts protect the versions.
     cliSnapshotHold?.release();
     lifecycleAbort.abort();
-    if (renewTimer) clearInterval(renewTimer);
-    if (livenessTimer) clearInterval(livenessTimer);
+    unregisterRenewal?.();
+    unwatchContainer?.();
     unregisterRuntime?.();
     toolSession?.revoke();
     await leases?.close();
