@@ -58,3 +58,11 @@ export class BranchTestCommandRefusedError extends Error {
     this.name = 'BranchTestCommandRefusedError';
   }
 }
+
+/** The same job task already has a live session in this workspace; a second one would share its worktree, lease and home. */
+export class SharedWorkspaceSessionBusyError extends Error {
+  constructor(readonly holderId: string, readonly containerName: string) {
+    super(`Job task ${ holderId } already has a live session in ${ containerName }; close it before starting another.`);
+    this.name = 'SharedWorkspaceSessionBusyError';
+  }
+}

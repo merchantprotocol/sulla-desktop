@@ -125,6 +125,30 @@ export class SharedWorkspaceRegistry {
     this.deps.refresher.invalidate(normalized);
   }
 
+  /**
+   * Removes only the workspace container, so the next ensure recreates it
+   * with the current create args (StaleWorkspaceContainerRecycler). The
+   * root, checkout, worktrees, leases, homes and session dirs are binds and
+   * stay. Holds the reset gate closed (no ensure or attach runs meanwhile,
+   * and launches see it as resetting) and the repo's ensure.lock (no other
+   * Sulla process creates it mid-removal). Throws when a reset already runs.
+   */
+  async recycleContainer(repo: string): Promise<void> {
+    const layout = SharedWorkspaceLayout.forRepo(repo);
+    const reopen = await this.deps.gate.close(layout.repo);
+    try {
+      await this.deps.shell.guestScript('sulla-ws-recycle', [
+        'set -eu',
+        'docker rm --force "$1" >/dev/null 2>&1 || true',
+      ].join('\n'), [layout.containerName], {
+        lock: { path: layout.ensureLock, mode: 'exclusive', waitSeconds: this.ensureWaitSeconds },
+      });
+      this.invalidate(layout.repo);
+    } finally {
+      reopen();
+    }
+  }
+
   private async ensureNow(layout: SharedWorkspaceLayout, fresh: boolean): Promise<SharedWorkspace> {
     const workspace = this.describe(layout.repo);
     const verified = this.verifiedAt.get(layout.repo);
