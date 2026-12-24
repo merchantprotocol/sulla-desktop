@@ -76,11 +76,22 @@ class ClosedWebsiteLoginService {
   }
 }
 
+const relayWebContents = {
+  id: 92,
+  getURL: () => 'https://login.example.test/',
+  mainFrame: { origin: 'https://login.example.test' },
+};
+const relayTabs = {
+  getWebContents: () => relayWebContents,
+  executeJavaScript: vi.fn(),
+  wakeView: vi.fn(),
+};
+
 class RelayedVaultAutofillWorker extends VaultAutofillWorker {
   constructor(service: ClosedWebsiteLoginService) {
     super(() => service as any, (websiteService, access) => new WebsiteLoginAutofillHandler(
-      () => websiteService, { getWebContents: () => null, executeJavaScript: vi.fn() } as any, () => true, access, () => ({}) as any,
-    ), new AgentCredentialAccess());
+      () => websiteService, relayTabs as any, () => true, access, () => ({}) as any,
+    ), new AgentCredentialAccess(), undefined, undefined, relayTabs as any);
     this.name = autofillManifest.name;
     this.schemaDef = autofillManifest.schemaDef ?? {};
     this.metadata = { category: 'vault', operationTypes: autofillManifest.operationTypes };

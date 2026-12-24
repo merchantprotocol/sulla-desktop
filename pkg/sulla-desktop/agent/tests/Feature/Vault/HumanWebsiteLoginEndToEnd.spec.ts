@@ -497,7 +497,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
       () => fixture.authority.status().unlocked,
       credentialAccess,
       () => fillBroker,
-    ), access);
+    ), access, undefined, undefined, tabs as any);
   }
 
   fill(agentId: string, accountId: string | undefined, tabUrl: string, context = agentContext(agentId)) {
