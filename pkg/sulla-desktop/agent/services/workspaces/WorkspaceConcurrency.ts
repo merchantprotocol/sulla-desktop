@@ -66,8 +66,12 @@ export class WorkspaceResetGate {
   private readonly closed = new Map<string, { done: Promise<void>; open: () => void }>();
   private readonly readers = new Map<string, number>();
   private readonly drained = new Map<string, () => void>();
-  /** The repos the current async context already holds a read token for. */
-  private readonly held = new AsyncLocalStorage<ReadonlySet<string>>();
+  /**
+   * The read tokens the current async context holds, per repo. A token is
+   * marked dead on release, so work the reader left running (an un-awaited
+   * sweep, a timer) inherits the context but waits like any other reader.
+   */
+  private readonly held = new AsyncLocalStorage<ReadonlyMap<string, { live: boolean }>>();
 
   isResetting(repo: string): boolean {
     return this.closed.has(repo);
@@ -79,7 +83,7 @@ export class WorkspaceResetGate {
 
   /** Waits while a reset runs, then holds a read token until the returned release is called. */
   async enter(repo: string): Promise<WorkspaceGateRelease> {
-    if (!this.held.getStore()?.has(repo)) await this.whenOpen(repo);
+    if (!this.held.getStore()?.get(repo)?.live) await this.whenOpen(repo);
     this.readers.set(repo, (this.readers.get(repo) ?? 0) + 1);
     let released = false;
     return () => {
@@ -98,11 +102,13 @@ export class WorkspaceResetGate {
   /** Runs `action` holding a read token; nested enters for `repo` inside it do not wait. */
   async withReader<T>(repo: string, action: () => Promise<T>): Promise<T> {
     const release = await this.enter(repo);
+    const token = { live: true };
     try {
-      const held = new Set(this.held.getStore() ?? []);
-      held.add(repo);
+      const held = new Map(this.held.getStore() ?? []);
+      held.set(repo, token);
       return await this.held.run(held, action);
     } finally {
+      token.live = false;
       release();
     }
   }
