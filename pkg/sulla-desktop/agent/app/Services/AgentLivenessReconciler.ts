@@ -45,16 +45,19 @@ export class AgentLivenessReconciler {
     const jobs = await this.states.jobsBeforeReady();
     for (const job of jobs) for (const [taskIndex, task] of job.tasks.entries()) {
       const isTab = job.visibility === 'tab' || task.visibility === 'tab' || task.promotedToTab === true;
-      // Only open work can be lost. A task that already returned or finished (for
-      // example a BLOCKED result waiting on the human's decision) is never lost.
-      if (!this.liveTasks.isLive(task)) {
-        // A return nobody settled, with no runner, graph or container left to settle
-        // it, would otherwise sit open forever: hand it to the parent instead.
-        if (!isTab && ReturnedTaskSettlement.isUnsettledReturn(task) && !this.probe.graph(task)
-          && await this.probe.container(task) === false) {
+      // A returned hidden task is terminal even when its stale durable state is
+      // still parked. Settle it once no graph owns the turn; ReturnedTaskSettlement
+      // independently checks live-runner ownership and preserves delivery CAS.
+      if (!isTab && ReturnedTaskSettlement.isUnsettledReturn(task)) {
+        if (!this.probe.graph(task)) {
           await this.returnedTasks?.settle(job.jobId, taskIndex)
             .catch(error => console.warn(`[AgentLivenessReconciler] could not settle returned task ${ job.jobId }#${ taskIndex }:`, error));
         }
+        continue;
+      }
+      // Only open work can be lost. Finished and returned BLOCKED work (for
+      // example, a contract waiting on the human's decision) is not reclassified.
+      if (!this.liveTasks.isLive(task)) {
         continue;
       }
       // Parked includes agents/wait with a durable future wake. It is an

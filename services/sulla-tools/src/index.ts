@@ -20,6 +20,7 @@ import { DatabaseHealthRepository } from './Repositories/DatabaseHealthRepositor
 import { StartupDatabaseWait } from './StartupDatabaseWait.js';
 import { CapabilityTokenClockRecovery } from './CapabilityTokenClockRecovery.js';
 import { HostClockSyncClient } from './HostClockSyncClient.js';
+import { IntegrationProxyRouteHandler, ToolsProxyTargetError } from './IntegrationProxyRouteHandler.js';
 import { CapabilityTokenError } from '../../../packages/runtime-protocol/src/capabilityToken.js';
 import { RelayDesktopExecutor } from '../../../packages/relay-protocol/src/relayDesktopExecutor.js';
 import { HttpDesktopExecutor, toolRequestRejectionStatus } from '../../../packages/runtime-protocol/src/desktopExecutor.js';
@@ -84,6 +85,17 @@ async function assertAgentContainerCaller(request: express.Request, ctx: ToolExe
   if (!source || !callers.has(source)) throw new Error('Agent-local capability does not belong to the calling container');
 }
 
+const integrationProxyRouteHandler = new IntegrationProxyRouteHandler({
+  signingKey:            () => config.signingKey,
+  requestTimeoutMs:      () => config.requestTimeoutMs,
+  allowRemoteIssuers:    () => Boolean(config.relayUrl) && !config.relayLocalMode,
+  revocations,
+  desktop,
+  verifyToken:           (token, key, options) => capabilityTokenRecovery.verify(token, key, options),
+  assertContainerCaller: assertAgentContainerCaller,
+  persistAudit:          row => requests.audit(row),
+});
+
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
 // Unhealthy while Redis or Postgres is unreachable; Desktop restarts the container if it stays that way.
@@ -117,8 +129,27 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
   // Track the caller from route entry, so a disconnect during verification is not missed.
   const callerGone = new AbortController();
   response.on('close', () => { if (!response.writableEnded) callerGone.abort() });
-  if (request.params.slug !== 'clerk') {
-    return response.status(501).json({ success: false, error: { code: 'proxy_unavailable', message: 'Generic integration proxy is unavailable from this tool endpoint; use sulla slack/* for Slack Web API calls.' }, request_id: requestId });
+  let slugClassification: ReturnType<IntegrationProxyRouteHandler['classifySlug']>;
+  try {
+    slugClassification = integrationProxyRouteHandler.classifySlug(
+      request.params.slug,
+      typeof request.path === 'string' ? request.path : undefined,
+    );
+  } catch (error) {
+    const status = error instanceof ToolsProxyTargetError ? error.statusCode : 400;
+    const code = error instanceof ToolsProxyTargetError ? error.code : 'invalid_proxy_target';
+    const message = error instanceof Error ? error.message : 'Proxy target is invalid';
+    return response.status(status).json({ success: false, error: { code, message }, request_id: requestId });
+  }
+  if (slugClassification.kind !== 'clerk') {
+    await integrationProxyRouteHandler.handleNonClerk(
+      request,
+      response,
+      requestId,
+      callerGone,
+      { canonicalSlug: slugClassification.canonicalSlug, kind: slugClassification.kind },
+    );
+    return;
   }
   const tool = resolveTool('clerk', 'raw_request');
   if (!tool) return response.status(503).json({ success: false, error: { code: 'clerk_unavailable', message: 'Clerk is not available in this tool catalog.' }, request_id: requestId });

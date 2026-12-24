@@ -70,7 +70,7 @@ interface CachedGuestMemory {
  * single-flight, runs guest `/proc/meminfo` and Darwin `ps` concurrently, and
  * reuses the scalar flight also exposed by `readGuestMemory(signal)`. Successful
  * guest values are cached for two seconds. Aborting the caller signal SIGKILLs
- * and reaps the bounded subprocesses.
+ * the bounded subprocess and settles the read without depending on a `close` event.
  */
 export class GuestMemoryReader {
   /**
@@ -310,16 +310,27 @@ export class GuestMemoryReader {
       const chunks: Buffer[] = [];
       let outputBytes = 0;
       let failureReason: string | null = null;
-      const terminate = (reason: string): void => {
-        if (failureReason) return;
-        failureReason = reason;
-        try { child.kill('SIGKILL'); } catch { /* close settles the bounded probe */ }
-      };
+      let settled = false;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let terminate: (reason: string) => void = () => undefined;
       const onAbort = (): void => terminate('aborted');
-      const timeout = setTimeout(() => terminate('timeout'), timeoutMs);
+      const finish = (result: CommandResult): void => {
+        if (settled) return;
+        settled = true;
+        if (timeout !== undefined) clearTimeout(timeout);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(result);
+      };
+      terminate = (reason: string): void => {
+        if (settled || failureReason) return;
+        failureReason = reason;
+        try { child.kill('SIGKILL'); } catch { /* the bounded probe has already settled */ }
+        finish({ status: 'unavailable', reason });
+      };
+      timeout = setTimeout(() => terminate('timeout'), timeoutMs);
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
-        if (failureReason) return;
+        if (settled || failureReason) return;
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         if (outputBytes + buffer.length > maxOutputBytes) {
           terminate('output_limit');
@@ -329,16 +340,14 @@ export class GuestMemoryReader {
         chunks.push(buffer);
       });
       child.stdout?.on('error', () => terminate('stdout_unavailable'));
-      child.once('error', () => { failureReason ??= 'spawn_failed'; });
+      child.once('error', () => terminate('spawn_failed'));
       child.once('close', (code, childSignal) => {
-        clearTimeout(timeout);
-        signal?.removeEventListener('abort', onAbort);
         if (failureReason) {
-          resolve({ status: 'unavailable', reason: failureReason });
+          finish({ status: 'unavailable', reason: failureReason });
         } else if (code !== 0 || childSignal) {
-          resolve({ status: 'unavailable', reason: 'command_failed' });
+          finish({ status: 'unavailable', reason: 'command_failed' });
         } else {
-          resolve({ status: 'available', output: Buffer.concat(chunks, outputBytes).toString('utf8') });
+          finish({ status: 'available', output: Buffer.concat(chunks, outputBytes).toString('utf8') });
         }
       });
       signal?.addEventListener('abort', onAbort, { once: true });

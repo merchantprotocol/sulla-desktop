@@ -13,13 +13,16 @@ import { ReturnAgentTabContractWorker } from '../../../tools/chat/return_contrac
 import { CheckAgentJobsWorker } from '../../../tools/agents/check_agent_jobs';
 import { buildSubagentDirectoryContext } from '../../../services/SubagentDirectory';
 
-const { wakeParkedAgent, steerOrchestratorMessageIfBusy } = vi.hoisted(() => ({
-  wakeParkedAgent: vi.fn(async() => undefined),
-  steerOrchestratorMessageIfBusy: vi.fn(() => false),
+const { wakeParkedAgentForMessage, steerOrchestratorMessageForMessageIfBusy } = vi.hoisted(() => ({
+  wakeParkedAgentForMessage: vi.fn(async() => ({ disposition: 'woken_now' as const })),
+  steerOrchestratorMessageForMessageIfBusy: vi.fn((): undefined => undefined),
 }));
 vi.mock('../../../services/BackendGraphWebSocketService', () => ({
-  getBackendGraphWebSocketService: () => ({ wakeParkedAgent, steerOrchestratorMessageIfBusy }),
+  getBackendGraphWebSocketService: () => ({ wakeParkedAgentForMessage, steerOrchestratorMessageForMessageIfBusy }),
 }));
+
+// Tab settlement confirms the tab through the Electron-bound opener, which cannot load in CI.
+vi.mock('../../../services/AgentTabOpener', () => ({ confirmAgentTabReturn: vi.fn() }));
 
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
   runHarness(input: unknown) { return this._validatedCall(input); }
@@ -83,7 +86,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
   afterAll(async() => database.dispose());
   afterEach(async() => {
     inbox.clearCompletionInboxes();
-    wakeParkedAgent.mockClear();
+    wakeParkedAgentForMessage.mockClear();
     // Keep the shared migrated schema fast while isolating restart sweeps from
     // running jobs intentionally left behind by earlier lifecycle scenarios.
     await database.query('TRUNCATE TABLE agent_jobs CASCADE');
@@ -143,7 +146,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     const siblingBarrier = new Promise<void>(resolve => { releaseSibling = resolve; });
     const wakeHints: string[] = [];
     inbox.registerCompletionIdleDispatcher((channel, threadId) => wakeHints.push(`${ channel }/${ threadId }`));
-    const returnCall = new ReturnResultHarness().runHarness('immediate-first-thread', { result: { accepted: 'first-result' } });
+    const returnCall = new ReturnResultHarness().runHarness('immediate-first-thread', { status: 'completed', summary: 'first done', output: { accepted: 'first-result' } });
     // Model the runner's post-return cleanup and the sibling execution with explicit
     // barriers: neither lifecycle can settle before the parent receipt assertions.
     const runner = (async() => { await returnCall; await runnerBarrier; runnerSettled = true; })();
@@ -158,12 +161,12 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
       expect(wakeHints).toEqual(['sulla-desktop/immediate-parent-thread']);
       expect(queued).toHaveLength(1);
       expect(queued[0]).toMatchObject({ jobId: job.jobId, taskIndex: 0, acceptedResult: true });
-      expect(queued[0].results[0].result).toEqual({ accepted: 'first-result' });
+      expect(queued[0].results[0].result).toEqual({ status: 'completed', summary: 'first done', output: { accepted: 'first-result' } });
       expect(runnerSettled).toBe(false);
       expect(siblingSettled).toBe(false);
       expect(persisted?.tasks.map(task => task.status)).toEqual(['running', 'running']);
       expect(persisted?.tasks[0].completion).toBeUndefined();
-      expect(persisted?.tasks[0].acceptedResult?.result).toEqual({ accepted: 'first-result' });
+      expect(persisted?.tasks[0].acceptedResult?.result).toEqual({ status: 'completed', summary: 'first done', output: { accepted: 'first-result' } });
     } finally {
       // The barriers are released only after the parent receipt assertions above.
       releaseRunner();
@@ -179,7 +182,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
       { agentId: 'codex-sol-worker', label: 'second', prompt: 'second', status: 'queued', threadId: 'sequential-second-thread' },
     ], 'sulla-desktop', 'sequential-parent-thread');
 
-    const returned = await new ReturnResultHarness().runHarness('sequential-first-thread', { result: { accepted: 'first' } });
+    const returned = await new ReturnResultHarness().runHarness('sequential-first-thread', { status: 'completed', summary: 'first done', output: { accepted: 'first' } });
     const queued = inbox.takeAgentCompletions('sulla-desktop', 'sequential-parent-thread');
     const persisted = await registry.getJob(job.jobId);
 
@@ -196,14 +199,14 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
       { agentId: 'codex-sol-worker', label: 'tab worker', prompt: 'return', status: 'running', threadId: 'immediate-tab-thread' },
     ], 'sulla-desktop', 'immediate-tab-parent', { visibility: 'tab' });
 
-    const returned = await new ReturnContractAliasHarness().runHarness('immediate-tab-thread', { result: { accepted: true } });
+    const returned = await new ReturnContractAliasHarness().runHarness('immediate-tab-thread', { status: 'completed', summary: 'tab done', output: { accepted: true } });
     const queued = inbox.takeAgentCompletions('sulla-desktop', 'immediate-tab-parent');
     const settled = await registry.getJob(tab.jobId);
 
     expect(returned.successBoolean).toBe(true);
     expect(queued).toHaveLength(1);
     expect(queued[0]).toMatchObject({ jobId: tab.jobId, taskIndex: 0, acceptedResult: true });
-    expect(queued[0].results[0].result).toEqual({ accepted: true });
+    expect(queued[0].results[0].result).toEqual({ status: 'completed', summary: 'tab done', output: { accepted: true } });
     expect(settled?.status).toBe('completed');
   });
 
@@ -232,7 +235,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     const job = await registry.createJob([
       { agentId: 'codex-sol-worker', label: 'recovered', prompt: 'work', status: 'running', threadId: 'accepted-recovery-thread' },
     ], 'recovery-parent', 'accepted-recovery-parent-thread');
-    const returned = await new ReturnResultHarness().runHarness('accepted-recovery-thread', { result: { winner: 'accepted' } });
+    const returned = await new ReturnResultHarness().runHarness('accepted-recovery-thread', { status: 'completed', summary: 'winner done', output: { winner: 'accepted' } });
     expect(returned.successBoolean).toBe(true);
     expect(inbox.takeAgentCompletions('recovery-parent', 'accepted-recovery-parent-thread')).toHaveLength(1);
     expect(await registry.stopJobTask(job.jobId, 0, StopPrincipal.human(), 'runner stopped after return')).toBe('stopped');
@@ -244,12 +247,12 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     const replayed = inbox.takeAgentCompletions('recovery-parent', 'accepted-recovery-parent-thread');
     expect(replayed).toHaveLength(1);
     expect(replayed[0]).toMatchObject({ jobId: job.jobId, taskIndex: 0, acceptedResult: true });
-    expect(replayed[0].results[0].result).toEqual({ winner: 'accepted' });
+    expect(replayed[0].results[0].result).toEqual({ status: 'completed', summary: 'winner done', output: { winner: 'accepted' } });
 
     const lateFailure = { label: 'recovered', status: 'error' as const, output: 'runner failed after return', threadId: 'accepted-recovery-thread' };
     await registry.completeJob(job.jobId, [lateFailure]);
     await jobDelivery.deliverJobCompletion(await registry.getJob(job.jobId) as any, [lateFailure]);
-    expect((await registry.getJob(job.jobId))?.results[0].result).toEqual({ winner: 'accepted' });
+    expect((await registry.getJob(job.jobId))?.results[0].result).toEqual({ status: 'completed', summary: 'winner done', output: { winner: 'accepted' } });
     expect(inbox.takeAgentCompletions('recovery-parent', 'accepted-recovery-parent-thread')).toEqual([]);
   });
 
@@ -408,7 +411,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
 
     const response = await sendJobMessage({ jobId: manager.jobId, message: 'continue the same goal' });
     expect(response.successBoolean).toBe(true);
-    expect(wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'wake-c-manager-thread', 'continue the same goal', 'coding-manager', expect.objectContaining({ jobId: manager.jobId, taskIndex: 0 }));
+    expect(wakeParkedAgentForMessage).toHaveBeenCalledWith('sulla-desktop', 'wake-c-manager-thread', 'continue the same goal', 'coding-manager', expect.objectContaining({ jobId: manager.jobId, taskIndex: 0 }));
 
     // send_job_message must NOT have acked yet — only dispatchToAgent's
     // finally block does, once the woken turn actually ran.
@@ -490,7 +493,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
   });
 
   it('e) a stale wake target does not abort send_job_message, and the other task is still woken', async() => {
-    // risk: wakeParkedAgent throwing for one target (job finished/stopped, or
+    // risk: wakeParkedAgentForMessage throwing for one target (job finished/stopped, or
     // its agent definition went missing, between targetsForJob and the wake)
     // aborts the whole tool call, stranding the message queued for every
     // other target in the same send_job_message call
@@ -505,26 +508,27 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     // already created 'parked' above so both read as parked task targets.
     await registry.parkJobTask(manager.jobId, 0, 1);
 
-    wakeParkedAgent.mockImplementation((async(_channel: string, threadId: string) => {
-      if (threadId === 'wake-e-thread-a') throw new Error(`Thread ${ threadId } is not a parked agent job.`);
-      return true;
+    wakeParkedAgentForMessage.mockImplementation((async(_channel: string, threadId: string) => {
+      if (threadId === 'wake-e-thread-a') return { disposition: 'could_not_wake', reason: `Thread ${ threadId } is not a parked agent job.` };
+      return { disposition: 'woken_now' };
     }) as any);
 
     const response = await sendJobMessage({ jobId: manager.jobId, message: 'continue the same goal' });
 
     expect(response.successBoolean).toBe(true);
-    const parsed = JSON.parse(response.responseString!);
-    expect(parsed.deliveredLive).toBe(1);
-    expect(parsed.notWoken).toEqual([{ taskIndex: 0, reason: expect.stringContaining('not a parked agent job') }]);
-    expect(wakeParkedAgent).toHaveBeenCalledTimes(2);
-    expect(wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'wake-e-thread-b', 'continue the same goal', 'coding-manager', expect.objectContaining({ taskIndex: 1 }));
+    expect((response.result as any).outcomes).toEqual([
+      expect.objectContaining({ taskIndex: 0, disposition: 'could_not_wake', queued: true, reason: expect.stringContaining('not a parked agent job') }),
+      expect.objectContaining({ taskIndex: 1, disposition: 'woken_now', queued: true }),
+    ]);
+    expect(wakeParkedAgentForMessage).toHaveBeenCalledTimes(2);
+    expect(wakeParkedAgentForMessage).toHaveBeenCalledWith('sulla-desktop', 'wake-e-thread-b', 'continue the same goal', 'coding-manager', expect.objectContaining({ taskIndex: 1 }));
 
     // The failed target's message is untouched — still pending, job not
     // resurrected or otherwise mutated by the failure.
     expect(await messaging.AgentJobMessagingModel.pendingMessagesForThread('wake-e-thread-a')).toHaveLength(1);
     expect((await registry.getJob(manager.jobId))?.status).toBe('parked');
 
-    wakeParkedAgent.mockImplementation(async() => undefined);
+    wakeParkedAgentForMessage.mockImplementation((async() => ({ disposition: 'woken_now' })) as any);
   });
 
   it('f) a multi-task job keeps its still-running sibling claimable for restart recovery even after another task in the same job parks', async() => {
@@ -834,7 +838,7 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     expect(inbox.takeAgentCompletions('coding-manager', managerThreadId).map(entry => entry.jobId).sort())
       .toEqual(children.map(child => child.jobId).sort());
     expect(await messaging.AgentJobMessagingModel.pendingMessagesForThread(managerThreadId)).toHaveLength(1);
-    expect(wakeParkedAgent).toHaveBeenCalledTimes(1);
+    expect(wakeParkedAgentForMessage).toHaveBeenCalledTimes(1);
   });
 
 });

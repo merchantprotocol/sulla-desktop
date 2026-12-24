@@ -55,7 +55,18 @@ import { ApiChatRunFactory, OwnerIdentityUnavailableError } from './ApiChatRunFa
 import { getCurrentUserId } from './sullaCloudAuth';
 import { getBackendGraphWebSocketService } from '@pkg/agent/services/BackendGraphWebSocketService';
 import { RemovedObservationCommand } from './RemovedObservationCommand';
-import { DesktopExecutorRoute } from './DesktopExecutorRoute';
+import { DesktopExecutorRoute, type ApprovalAwareTool } from './DesktopExecutorRoute';
+import { IntegrationProxyCallerAuthenticator } from './IntegrationProxyCallerAuthenticator';
+import { IntegrationProxyDestinationResolver } from './IntegrationProxyDestinationResolver';
+import {
+  IntegrationProxyExecutionHandler,
+  type IntegrationProxyExecutionOutcome,
+} from './IntegrationProxyExecutionHandler';
+import { IntegrationProxyHeaderSanitizer } from './IntegrationProxyHeaderSanitizer';
+import {
+  IntegrationProxySlugPolicy,
+  IntegrationProxySlugPolicyError,
+} from './IntegrationProxySlugPolicy';
 
 const CHAT_COMPLETIONS_PORT = parseInt('3000', 10);
 /** Tried in order when another Mac app already listens on the chat API port. */
@@ -145,17 +156,6 @@ function narrowCredentialScope(
   return { ...left, repository: left.repository ?? right.repository };
 }
 
-// Shipped proxy defaults for integrations whose upstream API host is fixed.
-// grok: OAuth tokens only work on the grok-cli subscription proxy, never on
-// api.x.ai (separate billing lane) — see GrokService for the full contract.
-const DEFAULT_INTEGRATION_BASE_URLS: Record<string, string> = {
-  grok:      'https://cli-chat-proxy.grok.com',
-  gitlab:    'https://gitlab.com/api/v4',
-  bitbucket: 'https://api.bitbucket.org/2.0',
-  forgejo:   'https://codeberg.org/api/v1',
-  slack:     'https://slack.com/api',
-};
-
 export class ChatCompletionsServer {
   private readonly apiChatRunFactory = new ApiChatRunFactory(
     getCurrentUserId,
@@ -171,6 +171,11 @@ export class ChatCompletionsServer {
   private readonly containerToolPolicy = new AgentDefinitionToolPolicy();
   private readonly desktopExecutorRoute = new DesktopExecutorRoute();
   private readonly birchExecutionContextScoper = new BirchExecutionContextScoper();
+  private readonly integrationProxySlugPolicy = new IntegrationProxySlugPolicy();
+  private readonly integrationProxyDestinationResolver = new IntegrationProxyDestinationResolver();
+  private readonly integrationProxyHeaderSanitizer = new IntegrationProxyHeaderSanitizer();
+  private readonly integrationProxyCallerAuthenticator: IntegrationProxyCallerAuthenticator;
+  private readonly integrationProxyExecutionHandler: IntegrationProxyExecutionHandler;
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
   /** Grace for in-flight responses before open sockets are cut on stop. */
   static readonly CONNECTION_DRAIN_MS = 1_000;
@@ -199,6 +204,18 @@ export class ChatCompletionsServer {
         if (!this.guestClockSyncHandler) throw new Error('Guest clock sync is unavailable');
         await this.guestClockSyncHandler();
       },
+    );
+    this.integrationProxyCallerAuthenticator = new IntegrationProxyCallerAuthenticator({
+      sessions:          { getToolSession: token => getMCPServerHost().getToolSession(token) },
+      installationToken: () => this.apiToken,
+      slugPolicy:        this.integrationProxySlugPolicy,
+    });
+    this.integrationProxyExecutionHandler = new IntegrationProxyExecutionHandler(
+      this.integrationProxySlugPolicy,
+      this.integrationProxyDestinationResolver,
+      this.integrationProxyHeaderSanitizer,
+      this.integrationProxyCallerAuthenticator,
+      this.vaultAskFirstBridge,
     );
     this.initializeTaskerWebSocketListener();
     this.setupMiddleware();
@@ -357,6 +374,11 @@ export class ChatCompletionsServer {
     return this.apiToken;
   }
 
+  /** Shared generic integration proxy handler reused by relayToolTunnel for identical security invariants. */
+  getIntegrationProxyExecutionHandler(): IntegrationProxyExecutionHandler {
+    return this.integrationProxyExecutionHandler;
+  }
+
   /**
    * Setup the middleware for the chat completions server.
    */
@@ -445,6 +467,11 @@ export class ChatCompletionsServer {
           } else if (req.path === '/v1/tools/help' || req.path.startsWith('/v1/tools/help/')) {
             await verifyCapabilityToken(token, deriveCapabilitySigningKey(this.apiToken));
             valid = true;
+          } else {
+            const proxyDecision = await this.integrationProxyCallerAuthenticator.authorizeMiddlewareCapability(req.path, token);
+            if (proxyDecision.matched) {
+              valid = proxyDecision.allowed;
+            }
           }
         } catch { /* invalid capability */ }
       }
@@ -545,6 +572,36 @@ export class ChatCompletionsServer {
       // the budget actually handed to the worker, not merely the request hint.
       let deadlineMs = requestedDeadlineMs;
       try {
+        if (category === 'integration_proxy' && requested === 'request') {
+          const adapter: ApprovalAwareTool<IntegrationProxyExecutionOutcome> = {
+            call: () => this.integrationProxyExecutionHandler.executeForwarded({
+              rawArgs:           args,
+              rawCallerContext:  ctx,
+              callerKind:        'desktop_executor',
+              fallbackRequestId: req.header('X-Sulla-Request-Id') ?? req.header('X-Request-Id'),
+              disconnectSignal:  call.callerSignal,
+              dispatchSignal:    adapter.approvalSignal,
+              humanWaitScope:    adapter.humanWaitScope,
+            }),
+          };
+          const outcome = await call.run(adapter, args, deadlineMs);
+          if (call.callerSignal.aborted || outcome.cancelled || res.writableEnded) {
+            return;
+          }
+          if (outcome.ok) {
+            return reply.send(200, { success: true, status: outcome.status, result: outcome.result });
+          }
+          return reply.send(outcome.status, {
+            success: false,
+            status:  outcome.status,
+            ...(outcome.result !== undefined ? { result: outcome.result } : {}),
+            error:   {
+              code:    outcome.errorCode ?? 'proxy_failed',
+              message: outcome.errorMessage ?? 'Generic integration proxy failed',
+              details: { httpStatus: outcome.status },
+            },
+          });
+        }
         const { toolRegistry } = await import('@pkg/agent/tools/registry');
         // The registry returns `any`; typing the BaseTool it builds lets run() infer ToolResult.
         const worker: BaseTool = await toolRegistry.createToolForCategory(category, requested);
@@ -695,6 +752,9 @@ export class ChatCompletionsServer {
         if (sendToolRejection(reply, result)) return;
         return reply.send(200, { success: true, result });
       } catch (error) {
+        if (call.callerSignal.aborted || res.writableEnded) {
+          return;
+        }
         if (error instanceof ToolInputValidationError) {
           return reply.send(400, { success: false, error: { code: 'invalid_tool_input', message: error.message,
             // A committed human-wait reply keeps its 200, so Clerk and Twilio callers read the logical status from the body.
@@ -1724,6 +1784,22 @@ export class ChatCompletionsServer {
           ? { ...bearerContext, credential_scope: narrowCredentialScope(sessionContext.credential_scope, bearerContext.credential_scope) }
           : bearerContext ?? sessionContext;
 
+        const workflowRunnerCredential = req.header('X-Sulla-Workflow-Runner-Credential');
+        const workflowExecutionId = executionContext?.workflow_execution_id;
+        const isWorkflowCapability = executionContext?.iss === 'sulla-workflow-manager';
+        const isWorkflowRunCapability = isWorkflowCapability && typeof workflowExecutionId === 'string' &&
+          executionContext?.agent_id === `workflow:${ workflowExecutionId }` &&
+          req.header('X-Sulla-Workflow-Execution') === workflowExecutionId;
+        const isWorkflowExec = isWorkflowCapability && canonicalCategory === 'meta' && toolName === 'exec';
+        const isWorkflowVmExec = isWorkflowRunCapability && isWorkflowExec && params.target === 'vm';
+        if (workflowRunnerCredential !== undefined || isWorkflowExec) {
+          const bindWorkflowRunnerCredential = (tool as { bindWorkflowRunnerCredential?: (credential: string) => void }).bindWorkflowRunnerCredential;
+          if (!isWorkflowVmExec || !/^[A-Za-z0-9_-]{43}$/.test(workflowRunnerCredential ?? '') || typeof bindWorkflowRunnerCredential !== 'function') {
+            return res.status(403).json({ success: false, error: 'Workflow runner credential is not valid for this VM exec call' });
+          }
+          bindWorkflowRunnerCredential.call(tool, workflowRunnerCredential!);
+        }
+
         // GitHub sessions must retain a verified execution identity; never
         // substitute request-controlled arguments or a generic Desktop caller.
         if (session && needsGitHubCredential && usesContainerVaultAuthority() && !executionContext && !allowUnscopedGitHubStarFallback) {
@@ -2042,246 +2118,59 @@ export class ChatCompletionsServer {
    * The model never sees credentials — they are injected at this layer.
    */
   private async handleProxyCall(req: Request, res: Response) {
-    const accountId = String(req.params.accountId);
-    const slug = String(req.params.slug);
-    if (slug === 'clerk') return this.clerkRoute().handle(req, res);
-    if (slug === 'twilio') return this.twilioRoute().handle(req, res);
-
-    const {
-      method = 'GET',
-      path: reqPath,
-      body,
-      query,
-      headers: extraHeaders,
-    } = req.body || {};
-
-    if (!reqPath) {
-      return res.status(400).json({ success: false, error: 'Missing required field "path" (e.g. "/rest/companies", "/graphql")' });
+    let classified: ReturnType<IntegrationProxySlugPolicy['classifySlug']>;
+    try {
+      this.integrationProxySlugPolicy.assertRawProxyPathClean(req.path);
+      classified = this.integrationProxySlugPolicy.classifySlug(req.params.slug);
+    } catch (error) {
+      const status = error instanceof IntegrationProxySlugPolicyError ? error.statusCode : 400;
+      const message = error instanceof Error ? error.message : 'Proxy target is invalid';
+      return res.status(status).json({ success: false, status, error: message });
     }
 
-    try {
-      const { getIntegrationService } = await import('@pkg/agent/services/IntegrationService');
-      const svc = getIntegrationService();
-      await svc.initialize();
+    if (classified.kind === 'clerk') return this.clerkRoute().handle(req, res);
+    if (classified.kind === 'twilio') return this.twilioRoute().handle(req, res);
+    if (classified.kind === 'sealed') {
+      return res.status(403).json({
+        success: false,
+        status:  403,
+        error:   `Integration "${ classified.canonicalSlug }" is sealed and cannot be accessed through the generic proxy`,
+      });
+    }
 
-      // Resolve base_url from the integration's stored credentials, falling
-      // back to the shipped default for integrations whose upstream host is
-      // fixed — fresh installs shouldn't need to hand-enter it.
-      const baseUrlValue = await svc.getIntegrationValue(slug, 'base_url', accountId);
-      const resolvedBaseUrl = baseUrlValue?.value || DEFAULT_INTEGRATION_BASE_URLS[slug];
-      if (!resolvedBaseUrl) {
-        return res.status(400).json({
-          success: false,
-          error:   `No base_url configured for integration "${ slug }" account "${ accountId }". Set it via Settings → Integrations.`,
+    const disconnect = new AbortController();
+    const cancelOnClose = () => { if (!res.writableEnded) disconnect.abort(); };
+    res.once('close', cancelOnClose);
+    try {
+      const outcome = await this.integrationProxyExecutionHandler.executeHttp({
+        request:          req,
+        accountId:        req.params.accountId,
+        slug:             classified.canonicalSlug,
+        requestBody:      req.body,
+        disconnectSignal: disconnect.signal,
+      });
+      if (disconnect.signal.aborted || outcome.cancelled || res.writableEnded) return;
+      if (outcome.ok) {
+        return res.status(outcome.status).json({
+          success: true,
+          status:  outcome.status,
+          result:  outcome.result,
         });
       }
-      const baseUrl = resolvedBaseUrl.replace(/\/+$/, '');
-
-      // Build the target URL
-      const url = new URL(baseUrl + reqPath);
-      if (query && typeof query === 'object') {
-        for (const [k, v] of Object.entries(query)) {
-          if (v != null) url.searchParams.set(k, String(v));
-        }
+      if (outcome.result !== undefined) {
+        return res.status(outcome.status).json({
+          success: false,
+          status:  outcome.status,
+          result:  outcome.result,
+        });
       }
-
-      // Build headers — inject auth credentials without exposing them
-      const headers: Record<string, string> = {
-        'Content-Type':  'application/json',
-        Accept:          'application/json',
-        ...extraHeaders,
-      };
-
-      // Grok's subscription proxy 426s any request that lacks the grok-cli
-      // identification headers — inject them so proxy callers work without
-      // knowing that contract. Caller-supplied headers win.
-      if (slug === 'grok') {
-        const { grokCliHeaders } = await import('@pkg/agent/languagemodels/GrokService');
-        for (const [k, v] of Object.entries(grokCliHeaders())) {
-          if (!(k in headers)) {
-            headers[k] = v;
-          }
-        }
-      }
-
-      const broker = configuredVaultBrokerProvider.getConfiguredCredentialBroker();
-      if (broker) {
-        const disconnect = new AbortController();
-        const cancelOnClose = () => { if (!res.writableEnded) disconnect.abort(); };
-        res.once('close', cancelOnClose);
-        try {
-          const { sessionToken, bearer } = new ChatToolRequestSecurity(req);
-          const host = getMCPServerHost();
-          const session = sessionToken
-            ? host.getToolSession(sessionToken)
-            : (bearer && bearer !== this.apiToken ? host.getToolSession(bearer) : null);
-          if (sessionToken && !session) {
-            return res.status(403).json({ success: false, error: 'Expired tool session' });
-          }
-          const sessionMetadata = session?.state?.metadata as {
-            threadId?: string;
-            wsChannel?: string;
-            agentId?: string;
-            jobId?: string;
-          } | undefined;
-          const verifiedThreadId = session
-            ? (session.executionContext?.thread_id?.trim()
-              || (typeof sessionMetadata?.threadId === 'string' ? sessionMetadata.threadId.trim() : ''))
-            : (req.header('X-Sulla-Thread-Id')?.trim() || '');
-          const verifiedChannel = session
-            ? ((typeof sessionMetadata?.wsChannel === 'string' ? sessionMetadata.wsChannel.trim() : '') || 'sulla-desktop')
-            : (req.header('X-Sulla-Channel')?.trim() || 'sulla-desktop');
-          const verifiedAgentId = session?.executionContext?.agent_id?.trim()
-            || (typeof sessionMetadata?.agentId === 'string' ? sessionMetadata.agentId.trim() : '')
-            || 'desktop-proxy-api';
-          const verifiedPodId = session?.executionContext?.pod_id?.trim() || 'desktop-main';
-          const verifiedJobId = session?.executionContext?.job_id?.trim()
-            || (typeof sessionMetadata?.jobId === 'string' ? sessionMetadata.jobId.trim() : undefined);
-
-          const { getIntegrationConfigLoader } = await import('@pkg/agent/integrations/configApi');
-          const auth = getIntegrationConfigLoader().getClient(slug)?.getIntegration().auth;
-          const injections: import('../vault-broker').BrokerInjection[] = [];
-          if (slug === 'slack') injections.push({ field: 'bot_token', target: 'header', name: 'authorization', scheme: 'Bearer' });
-          if (auth?.auth.type === 'oauth2' || slug === 'grok') {
-            injections.push({ field: 'access_token', target: 'header', name: 'authorization', scheme: 'Bearer' });
-          } else if (auth?.auth.type === 'bearer' || slug === 'cloudflare') {
-            injections.push({ field: slug === 'cloudflare' ? 'api_token' : 'bearer_token', target: 'header', name: 'authorization', scheme: 'Bearer' });
-          } else if (auth?.auth.type === 'apiKey' && auth.auth.header) {
-            injections.push({ field: 'api_key', target: 'header', name: auth.auth.header, scheme: 'raw' });
-          } else if (auth?.api_key_fallback?.enabled) {
-            injections.push({ field: 'api_key', target: 'query', name: auth.api_key_fallback.param_name, scheme: 'raw' });
-          }
-          const ctx = await configuredVaultBrokerProvider.issueLocalBrokerContext({
-            agentId:         verifiedAgentId,
-            podId:           verifiedPodId,
-            jobId:           verifiedJobId,
-            threadId:        verifiedThreadId || undefined,
-            credentialScope: { integration_id: slug, account_id: accountId },
-            requestId:       req.header('X-Request-Id') ?? crypto.randomUUID(),
-            signal:          AbortSignal.any([disconnect.signal, AbortSignal.timeout(60_000)]),
-          });
-          if (!injections.length) {
-            const direct = await fetch(url, {
-              method: method.toUpperCase(), headers,
-              body: body && ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase()) ? JSON.stringify(body) : undefined,
-            });
-            const result = await direct.json().catch(() => null);
-            return res.status(direct.status).json({ success: direct.ok, status: direct.status, result });
-          }
-          const upperMethod = method.toUpperCase();
-          const forwarded = await this.vaultAskFirstBridge.executeWithApproval({
-            conversationId:   verifiedThreadId || undefined,
-            channel:          verifiedChannel,
-            toolName:         `proxy_${ slug }`,
-            integrationLabel: slug,
-            signal:           disconnect.signal,
-            fallbackRequest:  {
-              method: upperMethod,
-              url:    url.toString(),
-              ref:    { integrationId: slug, accountId },
-            },
-            execute: approvalId => broker.execute(broker.requestFor(ctx, {
-              operation:    slug === 'slack' ? 'slack.web-api' : 'catalog.http',
-              ref:          { integrationId: slug, accountId },
-              url:          url.toString(),
-              method:       upperMethod,
-              headers,
-              body,
-              injections,
-              responseType: 'json',
-              ...(approvalId ? { approvalId } : {}),
-            }), disconnect.signal),
-          });
-          return res.status(forwarded.status).json({ success: forwarded.status < 400, status: forwarded.status, result: forwarded.body });
-        } catch (error) {
-          if (disconnect.signal.aborted || res.writableEnded) return;
-          const message = error instanceof Error ? error.message : 'Credential broker failed';
-          return res.status(403).json({ success: false, error: message });
-        } finally {
-          res.off('close', cancelOnClose);
-        }
-      }
-
-      if (usesContainerVaultAuthority()) {
-        return res.status(503).json({ success: false, error: 'Vault broker service identity is not configured' });
-      }
-
-      // Resolve auth — skip if caller already provided an Authorization header
-      if (!headers.Authorization) {
-        const bearerValue = await svc.getIntegrationValue(slug, 'bearer_token', accountId);
-        if (bearerValue?.value) {
-          headers.Authorization = `Bearer ${ bearerValue.value }`;
-        } else {
-          // Try OAuth access token
-          try {
-            const oauthToken = await svc.getOAuthAccessToken(slug, accountId);
-            if (oauthToken) {
-              headers.Authorization = `Bearer ${ oauthToken }`;
-            }
-          } catch { /* no oauth configured */ }
-
-          // Cloudflare's credentials form stores a pasted token as `api_token`
-          // and the API expects it as a Bearer header, not a `key` param.
-          if (!headers.Authorization && slug === 'cloudflare') {
-            const apiToken = await svc.getIntegrationValue(slug, 'api_token', accountId);
-            if (apiToken?.value) {
-              headers.Authorization = `Bearer ${ apiToken.value }`;
-            }
-          }
-
-          // Basic auth (Azure DevOps PATs, Atlassian email + API token)
-          if (!headers.Authorization) {
-            const [basicUser, basicPass] = await Promise.all([
-              svc.getIntegrationValue(slug, 'basic_username', accountId),
-              svc.getIntegrationValue(slug, 'basic_password', accountId),
-            ]);
-            if (basicPass?.value) {
-              headers.Authorization = `Basic ${ Buffer.from(`${ basicUser?.value ?? '' }:${ basicPass.value }`).toString('base64') }`;
-            }
-          }
-
-          // Try API key (stored as api_key, injected as query param "key")
-          if (!headers.Authorization) {
-            const apiKeyValue = await svc.getIntegrationValue(slug, 'api_key', accountId);
-            if (apiKeyValue?.value) {
-              url.searchParams.set('key', apiKeyValue.value);
-            }
-          }
-        }
-      }
-
-      console.log(`[Proxy] ${ method } ${ url.origin }${ url.pathname }`);
-
-      // Forward the request
-      const fetchInit: RequestInit = {
-        method: method.toUpperCase(),
-        headers,
-      };
-
-      if (body && ['POST', 'PUT', 'PATCH'].includes(method.toUpperCase())) {
-        fetchInit.body = JSON.stringify(body);
-      }
-
-      const upstream = await fetch(url.toString(), fetchInit);
-      const responseText = await upstream.text();
-
-      // Parse response if JSON, otherwise return as text
-      let responseData: any;
-      try {
-        responseData = JSON.parse(responseText);
-      } catch {
-        responseData = responseText;
-      }
-
-      // Return the raw upstream response — let the model see exactly what came back
-      res.status(upstream.status).json({
-        success:    upstream.ok,
-        status:     upstream.status,
-        result:     responseData,
+      return res.status(outcome.status).json({
+        success: false,
+        status:  outcome.status,
+        error:   outcome.errorMessage ?? 'Proxy call failed',
       });
-    } catch (error: any) {
-      console.error(`[Proxy] ${ slug } failed:`, error);
-      res.status(500).json({ success: false, error: error.message || 'Proxy call failed' });
+    } finally {
+      res.off('close', cancelOnClose);
     }
   }
 

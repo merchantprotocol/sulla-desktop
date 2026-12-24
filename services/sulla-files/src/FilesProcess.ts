@@ -237,7 +237,8 @@ export class FilesProcess {
       : undefined;
     if (manager && cloudSync) manager.setCloudCommitWakeup(collectionId => cloudSync.versionCommitted(collectionId));
     if (chunkStore instanceof CachingStore) await chunkStore.start();
-    const app = new FilesApplication({ db, config, manager, search, residency, filesLifecycle: lifecycle, bootstrapAuthority, indexer, chunkStore, cloudSync, profileCaches }).build();
+    const application = new FilesApplication({ db, config, manager, search, residency, filesLifecycle: lifecycle, bootstrapAuthority, indexer, chunkStore, cloudSync, profileCaches });
+    const app = application.build();
     const memoryTelemetry = new MemoryTelemetry(() => ({
       requests: Object.fromEntries(app.locals.inFlightRequests ?? []),
       indexer: indexer.diagnosticJob,
@@ -267,6 +268,9 @@ export class FilesProcess {
         app.locals.desktopRequests.stop();
         app.locals.backupRuntime.stop();
         try{await app.locals.liveTextSessions.close();}catch(error){console.error('[SullaFiles] live flush failed; refusing shutdown before persistence',error);return;}
+        try { await app.locals.collectionJournalWakeup?.close() }
+        catch (error) { console.warn('[SullaFiles] collection journal listener close failed:', error) }
+        application.stop();
         server.closeAllConnections();
         server.close(() => {
           lifecycle.lock().finally(() => {

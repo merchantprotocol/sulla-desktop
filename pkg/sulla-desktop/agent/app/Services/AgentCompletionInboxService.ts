@@ -8,6 +8,7 @@ import { CompletionFormatter } from './CompletionFormatter';
 import { CompletionIdleDispatcher, type CompletionDispatch } from './CompletionIdleDispatcher';
 import { CompletionKey } from './CompletionKey';
 import { CompletionRequeueBackoff } from './CompletionRequeueBackoff';
+import { HeartbeatThreadIdentity } from '../../services/HeartbeatThreadIdentity';
 
 
 
@@ -84,6 +85,7 @@ export class AgentCompletionInboxService extends Service {
     private readonly formatter: CompletionFormatter,
     private readonly backoff: CompletionRequeueBackoff = new CompletionRequeueBackoff(),
     private readonly clock: () => number = Date.now,
+    private readonly heartbeatThreadIdentity = new HeartbeatThreadIdentity(),
   ) {
     super();
   }
@@ -136,6 +138,7 @@ export class AgentCompletionInboxService extends Service {
     minimumAgeMs = AgentCompletionInboxService.CLAIM_RECOVERY_MINIMUM_AGE_MS,
     notify = false,
   ): boolean {
+    threadId = this.canonicalThreadId(channel, threadId);
     const key = this.entryKey(completion);
     const claim = this.claimedKeys.get(key);
     if (
@@ -195,15 +198,17 @@ export class AgentCompletionInboxService extends Service {
    * already consumed, or one claimed by some other thread, is never moved.
    */
   transfer(source: CompletionTransferSource, channel: string, threadId: string, completion: PendingCompletion): boolean {
+    threadId = this.canonicalThreadId(channel, threadId);
+    const sourceThreadId = source.threadId ? this.canonicalThreadId(channel, source.threadId) : undefined;
     const key = this.entryKey(completion);
     if (this.acknowledgedKeys.has(key)) return false;
     const claim = this.claimedKeys.get(key);
     if (claim && !this.releaseOwnedClaim(source.claimed ?? completion, key)) {
-      if (!source.threadId || claim.threadId !== source.threadId) return false;
+      if (!sourceThreadId || claim.threadId !== sourceThreadId) return false;
       this.claimedKeys.delete(key);
       this.claimTokens.delete(claim.owner);
     }
-    if (source.threadId) this.dropQueued(source.threadId, key);
+    if (sourceThreadId) this.dropQueued(sourceThreadId, key);
     return this.enqueueInternal(channel, threadId, completion, true);
   }
 
@@ -216,6 +221,7 @@ export class AgentCompletionInboxService extends Service {
   }
 
   private enqueueInternal(channel: string, threadId: string, completion: PendingCompletion, dispatch: boolean): boolean {
+    threadId = this.canonicalThreadId(channel, threadId);
     const key = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(key) ?? { entries: [], stopped: false };
     const queuedCompletion = {
@@ -239,6 +245,7 @@ export class AgentCompletionInboxService extends Service {
   }
 
   notifyReady(channel: string, threadId: string): void {
+    threadId = this.canonicalThreadId(channel, threadId);
     const inbox = this.inboxes.get(this.keyFor(channel, threadId));
     if (!inbox?.stopped && inbox?.entries.length) this.idleDispatcher.dispatch(channel, threadId);
   }
@@ -249,6 +256,7 @@ export class AgentCompletionInboxService extends Service {
   }
 
   take(channel: string, threadId: string): PendingCompletion[] {
+    threadId = this.canonicalThreadId(channel, threadId);
     const key = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(key);
     if (!inbox?.entries.length) return [];
@@ -276,9 +284,32 @@ export class AgentCompletionInboxService extends Service {
     return (this.inboxes.get(this.keyFor(channel, threadId))?.entries.length ?? 0) > 0;
   }
 
+  /** Read a stable snapshot without claiming or removing queued entries. */
+  peek(channel: string, threadId: string, limit: number): PendingCompletion[] {
+    const entries = this.inboxes.get(this.keyFor(channel, threadId))?.entries ?? [];
+    return entries.slice(0, Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : entries.length);
+  }
+
+  /** Remove only the requested queued identities after their durable ack succeeds. */
+  acknowledgePending(channel: string, threadId: string, ids: string[]): void {
+    const key = this.keyFor(channel, threadId), inbox = this.inboxes.get(key), requested = new Set(ids);
+    if (!inbox || !requested.size) return;
+    inbox.entries = inbox.entries.filter(entry => {
+      const key = this.entryKey(entry);
+      if (!requested.has(key)) return true;
+      this.rememberAcknowledged(key);
+      return false;
+    });
+    if (!inbox.entries.length && !inbox.stopped) this.inboxes.delete(key);
+  }
+
   acknowledge(entry: PendingCompletion): void {
     const key = this.entryKey(entry);
     if (!this.releaseOwnedClaim(entry, key)) return;
+    this.rememberAcknowledged(key);
+  }
+
+  private rememberAcknowledged(key: string): void {
     this.acknowledgedKeys.delete(key);
     this.acknowledgedKeys.add(key);
     while (this.acknowledgedKeys.size > AgentCompletionInboxService.ACKNOWLEDGED_KEY_LIMIT) {
@@ -372,6 +403,9 @@ export class AgentCompletionInboxService extends Service {
     key: string,
     route?: Pick<CompletionClaim, 'channel' | 'threadId'>,
   ): boolean {
+    const canonicalRoute = route
+      ? { channel: route.channel, threadId: this.canonicalThreadId(route.channel, route.threadId) }
+      : undefined;
     const generation = this.claimTokens.get(entry);
     const claim = this.claimedKeys.get(key);
     if (
@@ -379,7 +413,7 @@ export class AgentCompletionInboxService extends Service {
       !claim ||
       claim.generation !== generation ||
       claim.owner !== entry ||
-      (route && (claim.channel !== route.channel || claim.threadId !== route.threadId))
+      (canonicalRoute && (claim.channel !== canonicalRoute.channel || claim.threadId !== canonicalRoute.threadId))
     ) return false;
     this.claimedKeys.delete(key);
     this.claimTokens.delete(entry);
@@ -387,6 +421,10 @@ export class AgentCompletionInboxService extends Service {
   }
 
   private keyFor(channel: string, threadId: string): string {
-    return `${ channel }|${ threadId }`;
+    return `${ channel }|${ this.canonicalThreadId(channel, threadId) }`;
+  }
+
+  private canonicalThreadId(channel: string, threadId: string): string {
+    return this.heartbeatThreadIdentity.canonicalizeChannelThreadId(channel, threadId);
   }
 }

@@ -9,6 +9,7 @@ import type { IncomingMessage } from 'node:http';
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import { AgentPolicyGate } from './AgentPolicyGate.js';
+import { BrokerResponseRedactor } from './BrokerResponseRedactor.js';
 import { ClerkAuthority } from './ClerkAuthority.js';
 import { TwilioAuthority } from './TwilioAuthority.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
@@ -35,7 +36,11 @@ export class BrokerExecutionService {
     'upstream_unavailable',
   ]);
   private readonly staleRefreshWarnings = new Set<string>();
-  constructor(private readonly host: LocalAuthorityHost, private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly host: LocalAuthorityHost,
+    private readonly now: () => number = Date.now,
+    private readonly responseRedactor: BrokerResponseRedactor = new BrokerResponseRedactor(),
+  ) {}
 
   approve(callerId: string, token: string | undefined, operationId: string): { approvalId: string; expiresAt: number } {
     if (callerId !== this.host.config.approvalServiceId || !LocalAuthorityCrypto.constantEqual(token, this.host.config.approvalServiceToken)) {
@@ -72,25 +77,37 @@ export class BrokerExecutionService {
       const brokerInput = input;
       // An unrelated Vault transaction can make the prepared credential
       // generation-stale before dispatch; re-prepare once, never after dispatch.
-      const { prepared, result } = await new BrokerPreDispatchStaleRecovery(this.host).run(async attempt => {
-        const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(brokerInput, serviceId, token, timeline, signal);
-        this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+      let preparedForCleanup: PreparedBrokerRequest | undefined;
+      try {
+        const { prepared, result } = await new BrokerPreDispatchStaleRecovery(this.host).run(async attempt => {
+          const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(brokerInput, serviceId, token, timeline, signal);
+          preparedForCleanup = prepared;
+          try {
+            this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared);
+            signal?.throwIfAborted();
+            attempt.markSending();
+            const result = await this.host.parts.upstream.send(
+              prepared.target, brokerInput.method, prepared.headers, prepared.body,
+              responseType, prepared.generation, prepared.maxRequestBytes, timeline, signal, true,
+              attempt.guardBeforeAttempt(() => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared)),
+            );
+            return { prepared, result };
+          } catch (error) {
+            const scrubbedError = this.scrubErrorForGenericProxy(brokerInput, prepared, error, signal);
+            this.clearInjectedCredentials(prepared);
+            throw scrubbedError;
+          }
+        }, signal);
+        upstreamCompleted = true;
+        // The credential has been used upstream: record that use before any
+        // post-dispatch custody check can throw, so every sent credential is audited.
+        if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
+        this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
         signal?.throwIfAborted();
-        attempt.markSending();
-        const result = await this.host.parts.upstream.send(
-          prepared.target, brokerInput.method, prepared.headers, prepared.body,
-          responseType, prepared.generation, prepared.maxRequestBytes, timeline, signal, true,
-          attempt.guardBeforeAttempt(() => this.host.parts.brokerRequests.assertPreparedCredentialContextCurrent(prepared)),
-        );
-        return { prepared, result };
-      }, signal);
-      upstreamCompleted = true;
-      // The credential has been used upstream: record that use before any
-      // post-dispatch custody check can throw, so every sent credential is audited.
-      if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
-      this.host.parts.brokerRequests.assertPreparedCredentialAuthorityAndProfileCurrent(prepared);
-      signal?.throwIfAborted();
-      return result;
+        return this.redactInjectedCredentialEcho(input, prepared, result);
+      } finally {
+        if (preparedForCleanup) this.clearInjectedCredentials(preparedForCleanup);
+      }
     } catch (error) {
       timeline?.fail(error);
       if (!upstreamCompleted && error instanceof LocalVaultError && error !== signal?.reason) {
@@ -153,6 +170,9 @@ export class BrokerExecutionService {
     };
     let streamCompleted = false;
     try {
+      if (input.authenticatedRoute === 'generic-integration-proxy') {
+        throw new LocalVaultError('invalid_operation', 400, 'Generic integration proxy requests do not support streaming execution.');
+      }
       if (input.operation === 'twilio.api') {
         throw new LocalVaultError('invalid_operation', 400, 'Twilio operations do not support streaming execution.');
       }
@@ -276,6 +296,52 @@ export class BrokerExecutionService {
         pod_id: input.claims?.pod_id || serviceId || 'desktop-main',
       },
     };
+  }
+
+  /**
+   * Scrubs only buffered responses explicitly marked by the authenticated generic integration-proxy
+   * route (both 2xx and non-2xx bodies plus headers). Other operations keep their existing behavior.
+   */
+  private redactInjectedCredentialEcho(
+    input: BrokerExecuteRequest,
+    prepared: Pick<PreparedBrokerRequest, 'injectedCredentialValues'>,
+    response: BrokerExecuteResponse,
+  ): BrokerExecuteResponse {
+    if (input.authenticatedRoute !== 'generic-integration-proxy' || input.injections.length === 0) return response;
+
+    try {
+      const secrets = prepared.injectedCredentialValues;
+      if (!Array.isArray(secrets)) throw new Error('Injected credentials were not recorded for redaction');
+      return this.responseRedactor.redactResponse(response, input.responseType ?? 'json', secrets);
+    } catch {
+      // Never attach upstream or credential values to the error or logs.
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Broker response could not be safely redacted');
+    }
+  }
+
+  private scrubErrorForGenericProxy(
+    input: BrokerExecuteRequest,
+    prepared: Pick<PreparedBrokerRequest, 'injectedCredentialValues'>,
+    error: unknown,
+    signal?: AbortSignal,
+  ): unknown {
+    if (input.authenticatedRoute !== 'generic-integration-proxy' || input.injections.length === 0) return error;
+    if (error === signal?.reason) return error;
+    const secrets = prepared.injectedCredentialValues;
+    if (!Array.isArray(secrets) || secrets.length === 0) return error;
+    try {
+      return this.responseRedactor.redactError(error, secrets);
+    } catch {
+      return new LocalVaultError('invalid_upstream_response', 502, 'Broker upstream error could not be safely redacted');
+    }
+  }
+
+  private clearInjectedCredentials(prepared: PreparedBrokerRequest): void {
+    if (Array.isArray(prepared.injectedCredentialValues)) {
+      prepared.injectedCredentialValues.fill('');
+      prepared.injectedCredentialValues.length = 0;
+    }
+    prepared.injectedCredentialValues = undefined;
   }
 
   /** Serialize token mutations per integration account (refresh tokens rotate). */

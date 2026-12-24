@@ -14,6 +14,8 @@ import {
 
 const SAMPLE_INTERVAL_MS = 60_000;
 const TERM_GRACE_MS = 10_000;
+// BusyBox ps inside the guest VM lacks -axo, -p, and lstart=; read /proc directly instead.
+const VM_PROCESS_LIST_SCRIPT = 'ticks=$(getconf CLK_TCK 2>/dev/null || echo 100); for d in /proc/[0-9]*; do pid=${d#/proc/}; [ -r "$d/stat" ] && [ -r "$d/cmdline" ] || continue; stat=$(cat "$d/stat" 2>/dev/null) || continue; rest=${stat##*) }; [ "$rest" = "$stat" ] && continue; set -- $rest; ppid=$2; utime=${12}; stime=${13}; start=${20}; args=$(LC_ALL=C tr "\\000-\\037" " " < "$d/cmdline" 2>/dev/null); [ -n "${args% }" ] || continue; printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$pid" "$ppid" "$utime" "$stime" "$ticks" "$start" "$args"; done';
 
 interface ProcessRecord {
   pid: number;
@@ -46,7 +48,7 @@ export class HeadlessBrowserReaper {
   private readonly observations = new Map<string, CpuObservation>();
 
   constructor(
-    private readonly command: (command: string, args: string[], target: ProcessTarget) => Promise<ProcessCommandResult> = (name, args, target) => runCommand(name, args, { runInGuest: target === 'vm', timeoutMs: 20_000 }),
+    private readonly command: (command: string, args: string[], target: ProcessTarget) => Promise<ProcessCommandResult> = (name, args, target) => runCommand(name, args, { runInGuest: target === 'vm', timeoutMs: 20_000, maxOutputChars: 1_000_000 }),
     private readonly now: () => number = Date.now,
   ) {}
 
@@ -67,21 +69,39 @@ export class HeadlessBrowserReaper {
     if (this.running) return;
     this.running = true;
     try {
-      await Promise.all((['host', 'vm'] as const).map(target => this.sampleTarget(target)));
-    } catch (error) {
-      console.warn(`[HeadlessBrowserReaper] Process scan failed: ${ error instanceof Error ? error.message : String(error) }`);
+      await Promise.all((['host', 'vm'] as const).map(async target => {
+        try {
+          await this.sampleTarget(target);
+        } catch (error) {
+          console.warn(`[HeadlessBrowserReaper] Process scan failed (${ target }): ${ error instanceof Error ? error.message : String(error) }`);
+        }
+      }));
     } finally {
       this.running = false;
     }
   }
 
-  private async sampleTarget(target: ProcessTarget): Promise<void> {
+  private async listProcesses(target: ProcessTarget): Promise<ProcessRecord[]> {
+    if (target === 'vm') {
+      const listing = await this.command('sh', ['-c', VM_PROCESS_LIST_SCRIPT], target);
+      if (listing.exitCode !== 0) throw new Error(listing.stderr || `proc scan exited ${ listing.exitCode } (${ target })`);
+      if (listing.stdout.endsWith('\n[truncated]') || listing.stdout.endsWith('\n[timeout truncated]')) {
+        throw new Error(`proc listing truncated (${ target })`);
+      }
+      return this.parseVmProcessList(listing.stdout);
+    }
     const listing = await this.command('ps', [process.platform === 'darwin'
       ? '-axo pid=,ppid=,time=,lstart=,args='
       : '-eo pid=,ppid=,time=,lstart=,args='], target);
     if (listing.exitCode !== 0) throw new Error(listing.stderr || `ps exited ${ listing.exitCode } (${ target })`);
+    if (listing.stdout.endsWith('\n[truncated]') || listing.stdout.endsWith('\n[timeout truncated]')) {
+      throw new Error(`ps listing truncated (${ target })`);
+    }
+    return this.parseProcessList(listing.stdout);
+  }
 
-    const processes = this.parseProcessList(listing.stdout);
+  private async sampleTarget(target: ProcessTarget): Promise<void> {
+    const processes = await this.listProcesses(target);
     const byPid = new Map(processes.map(proc => [proc.pid, proc]));
     const children = new Map<number, number[]>();
     for (const proc of processes) children.set(proc.ppid, [...(children.get(proc.ppid) ?? []), proc.pid]);
@@ -114,6 +134,34 @@ export class HeadlessBrowserReaper {
       if (decision.reap) await this.terminateTree(target, root.pid, pids.map(pid => byPid.get(pid)!).filter(Boolean), Math.round(idleForMs / 1000), decision.reason!);
     }
     for (const key of this.observations.keys()) if (key.startsWith(`${ target }:`) && !seen.has(key)) this.observations.delete(key);
+  }
+
+  private parseVmProcessList(output: string): ProcessRecord[] {
+    const records: ProcessRecord[] = [];
+    const seenPids = new Set<number>();
+
+    for (const line of output.split('\n')) {
+      const match = /^(\d+)\t(\d+)\t(\d+)\t(\d+)\t(\d+)\t(\d+)\t(.+)$/.exec(line);
+      if (!match) continue;
+      const [, pidText, ppidText, utimeText, stimeText, ticksText, startTicks, rawArgs] = match;
+      const pid = Number(pidText);
+      const ticks = Number(ticksText);
+      const args = rawArgs.trim();
+      if (!Number.isFinite(ticks) || ticks <= 0 || !args) continue;
+      // Reject listings with duplicate PIDs (e.g. a forged process record).
+      if (seenPids.has(pid)) throw new Error(`duplicate pid ${ pid } in vm process listing`);
+      seenPids.add(pid);
+      const command = /^"([^"]+)"|^(\S+)/.exec(args)?.slice(1).find(Boolean) ?? '';
+      records.push({
+        pid,
+        ppid: Number(ppidText),
+        cpuSeconds: (Number(utimeText) + Number(stimeText)) / ticks,
+        startedAt: startTicks,
+        command,
+        args,
+      });
+    }
+    return records;
   }
 
   private parseProcessList(output: string): ProcessRecord[] {
@@ -159,9 +207,16 @@ export class HeadlessBrowserReaper {
 
   private async terminateTree(target: ProcessTarget, rootPid: number, processes: ProcessRecord[], ageSeconds: number, reason: string): Promise<void> {
     console.warn(`[HeadlessBrowserReaper] Reaping pid=${ rootPid } target=${ target } age=${ ageSeconds}s reason=${ reason }`);
-    const pidList = processes.map(proc => proc.pid).join(' ');
-    const identityList = processes.map(proc => `'${ proc.pid }|${ proc.startedAt }'`).join(' ');
-    const script = `for pid in ${ pidList }; do kill -TERM "$pid" 2>/dev/null || true; done; sleep ${ TERM_GRACE_MS / 1000 }; for identity in ${ identityList }; do pid="\${identity%%|*}"; expected="\${identity#*|}"; actual=$(ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^ *//;s/  */ /g;s/ *$//'); [ "$actual" = "$expected" ] && kill -KILL "$pid" 2>/dev/null || true; done`;
+    const pidList = processes.map(proc => proc.pid).filter(pid => Number.isInteger(pid) && pid > 0).join(' ');
+    const safeQuote = (value: string) => `'${ value.replace(/'/g, "'\\''") }'`;
+    const identityList = processes
+      .filter(proc => Number.isInteger(proc.pid) && proc.pid > 0 && (target !== 'vm' || /^\d+$/.test(proc.startedAt)))
+      .map(proc => safeQuote(`${ proc.pid }|${ proc.startedAt }`))
+      .join(' ');
+    const verifyAndKill = target === 'vm'
+      ? `stat=$(cat "/proc/$pid/stat" 2>/dev/null) || continue; rest=\${stat##*) }; set -- $rest; actual=\${20}; [ "$actual" = "$expected" ] && kill -KILL "$pid" 2>/dev/null || true;`
+      : `actual=$(ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^ *//;s/  */ /g;s/ *$//'); [ "$actual" = "$expected" ] && kill -KILL "$pid" 2>/dev/null || true;`;
+    const script = `for pid in ${ pidList }; do kill -TERM "$pid" 2>/dev/null || true; done; sleep ${ TERM_GRACE_MS / 1000 }; for identity in ${ identityList }; do pid="\${identity%%|*}"; expected="\${identity#*|}"; ${ verifyAndKill } done`;
     const result = await this.command('sh', ['-c', script], target);
     if (result.exitCode !== 0) console.warn(`[HeadlessBrowserReaper] Could not finish terminating pid=${ rootPid } target=${ target }: ${ result.stderr }`);
     this.observations.delete(`${ target }:${ rootPid }`);

@@ -5,6 +5,7 @@
 import { performance } from 'node:perf_hooks';
 
 import { redactLLMFailureMessage } from '../languagemodels/providerRecovery';
+import { ProviderResolutionStepTimer, type ProviderResolutionStepTiming } from '../services/ProviderResolutionStepTimer';
 
 export interface LoopProviderResolutionOptions {
   /** Maximum active time spent resolving the provider, including retries. */
@@ -17,6 +18,7 @@ export interface LoopProviderResolutionOptions {
 
 export interface LoopProviderResolutionAttempt {
   signal: AbortSignal;
+  timer: ProviderResolutionStepTimer;
   stage<T>(name: string, work: () => Promise<T>): Promise<T>;
 }
 
@@ -37,9 +39,11 @@ export class LoopProviderResolutionError extends Error {
     readonly timeoutMs: number,
     readonly timedOut: boolean,
     cause?: unknown,
+    readonly slowestStep?: ProviderResolutionStepTiming,
   ) {
     const reason = LoopProviderResolutionError.describe(cause);
-    super(`Loop provider resolution ${ timedOut ? 'timed out' : 'failed' } at ${ stage } after ${ attempts } attempt(s) (budget ${ timeoutMs } ms)${ reason ? `: ${ reason }` : '.' }`, cause === undefined ? undefined : { cause });
+    const slowest = slowestStep ? ` (slowest step: ${ slowestStep.step } ${ slowestStep.durationMs } ms)` : '';
+    super(`Loop provider resolution ${ timedOut ? 'timed out' : 'failed' } at ${ stage }${ slowest } after ${ attempts } attempt(s) (budget ${ timeoutMs } ms)${ reason ? `: ${ reason }` : '.' }`, cause === undefined ? undefined : { cause });
     this.name = 'LoopProviderResolutionError';
     this.reason = reason;
   }
@@ -75,9 +79,11 @@ export class LoopProviderResolution {
   async run<T>(
     resolve: (attempt: LoopProviderResolutionAttempt) => Promise<T>,
     externalSignal?: AbortSignal,
+    timer?: ProviderResolutionStepTimer,
   ): Promise<T> {
     if (externalSignal?.aborted) throw externalSignal.reason ?? new DOMException('Aborted', 'AbortError');
 
+    const stepTimer = timer ?? new ProviderResolutionStepTimer('unknown');
     const deadline = this.monotonicNow() + this.options.timeoutMs;
     let activeStage = 'provider selection';
     let currentAttempt = 0;
@@ -95,7 +101,7 @@ export class LoopProviderResolution {
         }
         expired = true;
         activeController?.abort();
-        reject(new LoopProviderResolutionError(activeStage, Math.max(currentAttempt, 1), this.options.timeoutMs, true));
+        reject(new LoopProviderResolutionError(activeStage, Math.max(currentAttempt, 1), this.options.timeoutMs, true, undefined, stepTimer?.slowest()));
       };
       timeoutTimer = setTimeout(enforceDeadline, this.options.timeoutMs);
     });
@@ -110,14 +116,13 @@ export class LoopProviderResolution {
       activeController = controller;
       currentAttempt = attempt;
       activeStage = stage;
-    }, () => expired);
+    }, () => expired, stepTimer);
 
     try {
       return await Promise.race([attempts, deadlineFailure, abortFailure]);
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       externalSignal?.removeEventListener('abort', abort);
-      activeController?.abort();
     }
   }
 
@@ -127,6 +132,7 @@ export class LoopProviderResolution {
     externalSignal: AbortSignal | undefined,
     setActive: (controller: AbortController, attempt: number, stage: string) => void,
     isExpired: () => boolean,
+    timer: ProviderResolutionStepTimer,
   ): Promise<T> {
     let lastStage = 'provider selection';
     let lastTimedOut = false;
@@ -150,17 +156,28 @@ export class LoopProviderResolution {
         return await this.withTimeout(
           () => resolve({
             signal: controller.signal,
+            timer,
             stage: <T>(name: string, work: () => Promise<T>) => {
+              if (controller.signal.aborted) return Promise.reject(controller.signal.reason ?? new DOMException('Aborted', 'AbortError'));
               currentStage = name;
               lastStage = name;
               setActive(controller, attempt, name);
-              return this.withTimeout(work, name, Math.min(deadline, attemptDeadline) - this.monotonicNow());
+              timer.reset();
+              const stop = timer.start(name, controller.signal, 0);
+              return this.withTimeout(() => {
+                if (controller.signal.aborted) throw controller.signal.reason ?? new DOMException('Aborted', 'AbortError');
+                return work();
+              }, name, Math.min(deadline, attemptDeadline) - this.monotonicNow(), () => {
+                controller.abort(new LoopProviderStageTimeoutError(name));
+              }).finally(() => stop?.());
             },
           }),
           () => currentStage,
           attemptDeadline - this.monotonicNow(),
+          () => controller.abort(new LoopProviderStageTimeoutError(currentStage)),
         );
       } catch (error) {
+        if (error && typeof error === 'object' && (error as { providerQuotaWaitActive?: unknown }).providerQuotaWaitActive === true) throw error;
         if (isExpired() || externalSignal?.aborted) throw error;
         const delegatedTimeoutStage = error instanceof Error
           && (error as Error & { timedOut?: boolean; stage?: unknown }).timedOut === true
@@ -182,12 +199,12 @@ export class LoopProviderResolution {
       }
     }
 
-    const failure = new LoopProviderResolutionError(lastStage, attemptsUsed, this.options.timeoutMs, lastTimedOut, lastError);
+    const failure = new LoopProviderResolutionError(lastStage, attemptsUsed, this.options.timeoutMs, lastTimedOut, lastError, timer?.slowest());
     console.warn(`[LoopProviderResolution] ${ failure.message }`);
     throw failure;
   }
 
-  private async withTimeout<T>(work: () => Promise<T>, stage: string | (() => string), timeoutMs: number): Promise<T> {
+  private async withTimeout<T>(work: () => Promise<T>, stage: string | (() => string), timeoutMs: number, onTimeout?: () => void): Promise<T> {
     const stageName = typeof stage === 'function' ? stage() : stage;
     if (timeoutMs <= 0) throw new LoopProviderStageTimeoutError(stageName);
     const deadline = this.monotonicNow() + timeoutMs;
@@ -202,7 +219,9 @@ export class LoopProviderResolution {
               timer = setTimeout(enforceDeadline, remaining);
               return;
             }
-            reject(new LoopProviderStageTimeoutError(typeof stage === 'function' ? stage() : stage));
+            const failure = new LoopProviderStageTimeoutError(typeof stage === 'function' ? stage() : stage);
+            onTimeout?.();
+            reject(failure);
           };
           timer = setTimeout(enforceDeadline, timeoutMs);
         }),

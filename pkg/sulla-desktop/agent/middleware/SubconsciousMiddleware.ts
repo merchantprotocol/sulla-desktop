@@ -203,6 +203,8 @@ class FilesMemoryIndexRequestBuilder {
   }
 }
 
+import type { UseCaseSuggestionQuery } from '../services/UseCaseSuggestionQueryClient';
+
 export interface SubconsciousMiddlewareOptions {
   /** Whether memory and skill recall run (false for planning agents). */
   includeObservations: boolean;
@@ -210,6 +212,8 @@ export interface SubconsciousMiddlewareOptions {
   multiDomainMemoryRecall?: MultiDomainMemoryRecallPort;
   /** Optional caller-owned Files-backed Memory/MEMORY.md index reader; production uses FilesMemoryIndexService. */
   filesMemoryIndex?: FilesMemoryIndexPort;
+  /** Optional caller-owned Use Case suggestion query; production resolves IPC in renderer or direct watcher query in main. */
+  useCaseSuggestionQuery?: UseCaseSuggestionQuery;
   /**
    * Live progress sink. The awaited subconscious phase blocks the primary
    * agent (recall is never time-limited by design), so without a signal the
@@ -336,10 +340,13 @@ export async function runSubconsciousMiddleware(
   // takes so we can see WHICH one (recall, obs-recall, summarizer, digester)
   // dominates the blocking prelude. Settles even on rejection.
   const timings: Record<string, number> = {};
-  const timed = (name: string, label: string, p: Promise<void>): Promise<void> => {
+  let softFailures = 0;
+  const timed = (name: string, label: string, p: Promise<void | boolean>): Promise<void> => {
     const t0 = Date.now();
     progress(`${ label }…`);
-    return p.finally(() => {
+    return p.then(ok => {
+      if (ok === false) softFailures++;
+    }).finally(() => {
       timings[name] = Date.now() - t0;
       perf.log(`[SubconsciousTaskTiming] threadId=${ meta.threadId } task=${ name } durationMs=${ timings[name] }`);
       progress(`${ label } done (${ ((Date.now() - t0) / 1000).toFixed(1) }s)`);
@@ -504,7 +511,7 @@ export async function runSubconsciousMiddleware(
   if (teamAgentSlug && (!canSeeOtherAgents || conversationalistVoice)) skipped.push('team-recall');
   if (teamAgentSlug && canSeeOtherAgents && !conversationalistVoice) {
     launched.push('team-recall');
-    awaitedTasks.push(timed('team-recall', 'Recalling team', runTeamRecall(recallState, teamAgentSlug)));
+    awaitedTasks.push(timed('team-recall', 'Recalling team', runTeamRecall(recallState, teamAgentSlug, options.useCaseSuggestionQuery)));
   }
 
   // R12. Skill recall — installed skills (skill_definitions) whose title,
@@ -514,7 +521,7 @@ export async function runSubconsciousMiddleware(
   if (options.includeObservations && analyzable && conversationalistVoice) skipped.push('skill-recall');
   if (options.includeObservations && analyzable && !conversationalistVoice) {
     launched.push('skill-recall');
-    awaitedTasks.push(timed('skill-recall', 'Recalling skills', runSkillRecall(recallState)));
+    awaitedTasks.push(timed('skill-recall', 'Recalling skills', runSkillRecall(recallState, options.useCaseSuggestionQuery)));
   }
 
   // R11. Subagent directory — any agent with children on this thread sees each
@@ -542,9 +549,10 @@ export async function runSubconsciousMiddleware(
     }
   }
 
+  const failedCount = failures.length + softFailures;
   const brainRecallLen = ((state.metadata as any).brainMemoryContext || '').length;
   const fileMemoryIndexChars = ((state.metadata as any).fileMemoryIndexContext || '').length;
-  console.log(`[SubconsciousMiddleware] Complete in ${ elapsed }ms | ${ settledResults.length - failures.length }/${ settledResults.length } succeeded | brainMemoryContext: ${ brainRecallLen } chars | fileMemoryIndexContext: ${ fileMemoryIndexChars } chars`);
+  console.log(`[SubconsciousMiddleware] Complete in ${ elapsed }ms | ${ settledResults.length - failedCount }/${ settledResults.length } succeeded | brainMemoryContext: ${ brainRecallLen } chars | fileMemoryIndexContext: ${ fileMemoryIndexChars } chars`);
 
   // Perf: total blocking prelude + per-sub-agent breakdown (which one dominates).
   const breakdown = Object.entries(timings).map(([n, ms]) => `${ n }=${ ms }ms`).join(', ');
@@ -762,36 +770,39 @@ function recentUserTexts(state: BaseThreadState, count: number): string[] {
 }
 
 /** Best effort: a query failure just means no team block this turn. */
-async function runTeamRecall(state: BaseThreadState, agentSlug: string): Promise<void> {
+async function runTeamRecall(state: BaseThreadState, agentSlug: string, queryOverride?: UseCaseSuggestionQuery): Promise<boolean> {
   try {
-    const [{ buildTeamRecallContext }, { IpcUseCaseSuggestionQuery }] = await Promise.all([
+    const [{ buildTeamRecallContext }, { UseCaseSuggestionQueryResolver }] = await Promise.all([
       import('../services/AgentTeamRecall'), import('../services/UseCaseSuggestionQueryClient'),
     ]);
     const { resolveAgentDepth } = await import('../tools/agents/jobRegistry');
-    // Lazy: the renderer IPC bridge only exists inside the app, so loading this middleware must not require it.
-    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
+    const query = queryOverride ?? await new UseCaseSuggestionQueryResolver().resolve();
     const meta = state.metadata as any;
     (state.metadata as any).teamDirectoryContext = await buildTeamRecallContext({
       agentSlug,
       text:  latestUserText(state.messages),
       depth: await resolveAgentDepth(meta.subAgentDepth, meta.threadId),
-    }, new IpcUseCaseSuggestionQuery(ipcRenderer as any));
+    }, query);
+    return true;
   } catch (err) {
     console.warn('[SubconsciousMiddleware] team recall failed:', err instanceof Error ? err.message : err);
+    return false;
   }
 }
 
 /** Best effort: a suggestion query failure just means no installed-skills block this turn. */
-async function runSkillRecall(state: BaseThreadState): Promise<void> {
+async function runSkillRecall(state: BaseThreadState, queryOverride?: UseCaseSuggestionQuery): Promise<boolean> {
   try {
-    const [{ SkillRecallService }, { IpcUseCaseSuggestionQuery }] = await Promise.all([
+    const [{ SkillRecallService }, { UseCaseSuggestionQueryResolver }] = await Promise.all([
       import('../services/SkillRecall'), import('../services/UseCaseSuggestionQueryClient'),
     ]);
-    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
-    (state.metadata as any).skillRecallContext = await new SkillRecallService(new IpcUseCaseSuggestionQuery(ipcRenderer as any))
+    const query = queryOverride ?? await new UseCaseSuggestionQueryResolver().resolve();
+    (state.metadata as any).skillRecallContext = await new SkillRecallService(query)
       .buildContext(recentUserTexts(state, 2).join('\n'));
+    return true;
   } catch (err) {
     console.warn('[SubconsciousMiddleware] skill recall failed:', err instanceof Error ? err.message : err);
+    return false;
   }
 }
 

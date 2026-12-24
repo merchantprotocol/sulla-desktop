@@ -219,7 +219,7 @@ export class TranscriptReporting {
       return;
     }
     yield { ...base, ...report, label, kind: 'card', message,
-      ...(message.kind === 'notice' && message.action ? { essential: true } : {}) };
+      ...(message.kind === 'notice' && (message.action || message.memoryWait) ? { essential: true } : {}) };
   }
 
   private toolText(message: ToolMessage, level: ReportingLevel): string | undefined {

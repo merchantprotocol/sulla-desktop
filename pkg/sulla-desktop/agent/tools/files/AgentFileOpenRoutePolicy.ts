@@ -34,8 +34,12 @@ export type FileOpenIneligibleReason =
   | 'chat-muted'
   | 'no-chat-transport';
 
+export interface FileOpenRouteOptions {
+  isHtmlFile?: boolean;
+}
+
 export type FileOpenRouteDecision =
-  | { kind: 'inline'; threadId: string; onFailure: 'propagate' }
+  | { kind: 'inline'; threadId: string; onFailure: 'propagate'; mirrorToPane?: true }
   | { kind: 'pane'; threadId: string }
   | { kind: 'legacy-tab'; reason: FileOpenIneligibleReason | 'requested-tab' }
   | { kind: 'reject'; reason: 'invalid-placement' | FileOpenIneligibleReason; message: string };
@@ -55,7 +59,7 @@ const REASON_TEXT: Record<FileOpenIneligibleReason, string> = {
  * for a thread id. Callers must supply only the invocation's trusted context.
  */
 export class AgentFileOpenRoutePolicy {
-  route(placement: unknown, context: TrustedFileOpenContext): FileOpenRouteDecision {
+  route(placement: unknown, context: TrustedFileOpenContext, options?: FileOpenRouteOptions): FileOpenRouteDecision {
     if (placement === 'tab') return { kind: 'legacy-tab', reason: 'requested-tab' };
     if (placement === 'pane') return this.routePane(context);
     if (placement !== undefined && placement !== 'inline') {
@@ -64,7 +68,12 @@ export class AgentFileOpenRoutePolicy {
 
     const threadId = typeof context.threadId === 'string' ? context.threadId.trim() : '';
     const reason = this.ineligibleReason(threadId, context);
-    if (!reason) return { kind: 'inline', threadId, onFailure: 'propagate' };
+    if (!reason) {
+      if (placement === undefined && options?.isHtmlFile === true) {
+        return { kind: 'inline', threadId, onFailure: 'propagate', mirrorToPane: true };
+      }
+      return { kind: 'inline', threadId, onFailure: 'propagate' };
+    }
     if (placement === 'inline') {
       return { kind: 'reject', reason, message: `Inline file cards need a visible Desktop chat; this call came from ${ REASON_TEXT[reason] }. Use placement:"tab" to open the Files tab.` };
     }

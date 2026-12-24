@@ -20,6 +20,7 @@
 */
 
 import { reactive, ref, computed, type Ref, type ComputedRef } from 'vue';
+import { MemoryWaitNoticeStatus } from '@pkg/shared/agentReadinessStatus';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
 
 import { EventBus, type ChatEvent, type Unsubscribe, type VoiceCommand } from './events';
@@ -1813,9 +1814,10 @@ export class ChatController {
   }
 
   private snapshotCacheTail(metadata = this.snapshotMetadata()): ThreadState {
+    const durableMessages = MemoryWaitNoticeStatus.filterTransient(this.thread.value.messages);
     const allMessages = this.thread.value.remote
-      ? this.thread.value.messages.filter(message => message.kind !== 'streaming' || message.superseded === true)
-      : this.thread.value.messages;
+      ? durableMessages.filter(message => message.kind !== 'streaming' || message.superseded === true)
+      : durableMessages;
     const tail = allMessages.slice(-CACHE_TAIL_MESSAGES);
     const cacheIsPartial = this.partialHistory || tail.length < allMessages.length;
     return {
@@ -1850,7 +1852,7 @@ export class ChatController {
     const dirty = this.dirtySet.snapshot();
     const messages: Message[] = [];
     for (const message of dirty.messages) {
-      if (message.kind === 'tts' || message.kind === 'interim') {
+      if (message.kind === 'tts' || message.kind === 'interim' || MemoryWaitNoticeStatus.isTransientMessage(message)) {
         this.dirtySet.discardMessage(message.id);
         continue;
       }

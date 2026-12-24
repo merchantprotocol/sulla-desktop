@@ -100,7 +100,7 @@ export function parseCursorEvent(event: any): CliAgentEventResult {
 }
 
 export class CursorAgentService extends CliAgentService {
-  constructor(diagnostics?: ModelCliErrorDiagnostics) {
+  constructor(diagnostics?: ModelCliErrorDiagnostics, startDependencies: ConstructorParameters<typeof CliAgentService>[2] = {}) {
     super({
       id:                        'cursor',
       name:                      'Cursor Agent',
@@ -112,7 +112,7 @@ export class CursorAgentService extends CliAgentService {
       parseEvent:                parseCursorEvent,
       writeMcpConfig:            session => writeCursorMcpPlugin(session),
       isResumeFailure:           message => /(?:failed|unable) to (?:load|resume|find).*(?:session|chat)|(?:session|chat).*(?:not found|does not exist|invalid|expired)/i.test(message),
-    }, diagnostics);
+    }, diagnostics, startDependencies);
   }
 }
 

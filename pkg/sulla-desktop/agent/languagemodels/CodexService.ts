@@ -13,6 +13,7 @@ import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
   requireContainerToolConfig,
+  type ProviderExecutionTransport,
   type ProviderFileRef,
   type ProviderTransportContext,
 } from './ProviderExecutionTransport';
@@ -41,12 +42,14 @@ import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import { CodexTurnOutcome } from './codexTurnOutcome';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { normalizeCodexLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
+import type { UsageLimitSnapshot } from '../usage/providerUsage';
 import { resolveCodexExecutionAuth, type CodexExecutionAuth } from './codexExecutionAuth';
 import { graphBrowserControllerContext } from '../utils/graphBrowserController';
 import { RecallDedupe } from '../utils/recallDedupe';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
-import { markSteerDelivered, markSteerPending, onSteer } from '../utils/steerChannel';
+import { markSteerDelivered, markSteerPending, markSteersInPrompt, onSteer } from '../utils/steerChannel';
 import { UsageRecorder } from './UsageRecorder';
+import { CodexUsageAccounting, type CodexUsage } from './CodexUsageAccounting';
 import { CliTranscriptRecorder, type CliTranscriptLogger } from './CliTranscriptRecorder';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -120,6 +123,10 @@ const CODEX_PID_MARKER = 'SULLA_CODEX_PID=';
 const STEER_INTERRUPT_GRACE_MS = 10_000;
 /** Quiet-only Codex runs are hard-stalled only after 15 minutes without real progress. */
 export const CODEX_STALL_TIMEOUT_MS = 15 * 60 * 1_000;
+/** Rollout logs can grow without bound; quota capture reads only this tail. */
+const CODEX_ROLLOUT_TAIL_BYTES = 256 * 1024;
+const CODEX_ROLLOUT_READ_TIMEOUT_MS = 2_500;
+const CODEX_ROLLOUT_NOT_FOUND_MARKER = '__SULLA_CODEX_ROLLOUT_NOT_FOUND__';
 
 /** Opening line of the resume prompt that delivers a steer to an interrupted codex turn. */
 const STEER_RESUME_NOTE = '[Steering message] The user sent the message below while you were working. Your turn was paused to deliver it. Take it into account and carry on with the task. Do not start over or repeat work that is already done.';
@@ -160,8 +167,10 @@ const STEER_RESUME_NOTE = '[Steering message] The user sent the message below wh
  */
 export class CodexService extends BaseLanguageModel {
   private readonly toolEventEmitter = new CodexToolEventEmitter();
-  private readonly spawnAdmission = new ModelCliStartAdmission();
+  private readonly spawnAdmission: ModelCliStartAdmission;
+  private readonly transportProvider: () => ProviderExecutionTransport;
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
+  private readonly usageAccounting = new CodexUsageAccounting(providerSessionStore);
   private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
   override managesOwnLoop(): boolean {
     return true;
@@ -203,7 +212,12 @@ export class CodexService extends BaseLanguageModel {
    * resuming that id from memory. The in-memory copy is only a fallback when the store
    * is unavailable.
    */
+  private isStatelessConversation(convId: string): boolean {
+    return convId === '__default__';
+  }
+
   private async getSession(convId: string): Promise<string | undefined> {
+    if (this.isStatelessConversation(convId)) return undefined;
     const key = this.sessionKey(convId);
     try {
       const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ key }`);
@@ -215,6 +229,7 @@ export class CodexService extends BaseLanguageModel {
   }
 
   private async setSession(convId: string, sessionId: string): Promise<void> {
+    if (this.isStatelessConversation(convId)) return;
     const key = this.sessionKey(convId);
     this.sessions.set(key, sessionId);
     try {
@@ -223,6 +238,7 @@ export class CodexService extends BaseLanguageModel {
   }
 
   private async deleteSession(convId: string): Promise<void> {
+    if (this.isStatelessConversation(convId)) return;
     const key = this.sessionKey(convId);
     this.sessions.delete(key);
     this.recallDedupe.reset(convId);
@@ -346,6 +362,116 @@ export class CodexService extends BaseLanguageModel {
     return { executable: 'codex', args, env: p.environment ? { ...p.environment } : undefined };
   }
 
+  /**
+   * Best-effort quota fallback for Codex's rollout-only rate-limit data. The
+   * helper runs through the active provider transport, in the same guest or
+   * container as Codex, and emits only the bounded file tail (never logs it).
+   */
+  private async captureRolloutLimitSnapshot(
+    transport: ProviderExecutionTransport,
+    context: ProviderTransportContext,
+    runtimePath: string,
+    threadId: string,
+    state?: BaseThreadState,
+  ): Promise<void> {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(threadId)) return;
+    const quotedThreadId = `'${ threadId }'`;
+    const command = [
+      'export CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"',
+      `thread_id=${ quotedThreadId }`,
+      'sessions="$CODEX_HOME/sessions"',
+      `[ -d "$sessions" ] || { printf '${ CODEX_ROLLOUT_NOT_FOUND_MARKER }\\n'; exit 0; }`,
+      'rollout=$(find "$sessions" -type f -name "rollout-*-$thread_id.jsonl" -print0 2>/dev/null | xargs -0 -r ls -1t 2>/dev/null | head -n 1)',
+      `[ -n "$rollout" ] || { printf '${ CODEX_ROLLOUT_NOT_FOUND_MARKER }\\n'; exit 0; }`,
+      `tail -c ${ CODEX_ROLLOUT_TAIL_BYTES } "$rollout" 2>/dev/null || true`,
+    ].join('; ');
+    const launch = {
+      context,
+      providerCommand: {
+        executable: '/bin/sh',
+        args:       ['-c', command],
+        ...(context.workspaceRoot ? { cwd: context.workspaceRoot } : {}),
+      },
+      ...(context.runtime === 'guest'
+        ? { guestCommand: { executable: runtimePath, args: ['exec', '--', 'sh', '-c', command], env: { ...process.env, TERM: 'dumb' } } }
+        : {}),
+      stdio: ['pipe', 'pipe', 'pipe'] as childProcess.StdioOptions,
+    };
+    let reader: childProcess.ChildProcessWithoutNullStreams | undefined;
+    try {
+      reader = await this.spawnAdmission.start(
+        AbortSignal.timeout(CODEX_ROLLOUT_READ_TIMEOUT_MS),
+        'automatic',
+        () => transport.spawn(launch),
+        undefined,
+        state,
+      );
+      const tail = await new Promise<string>((resolve) => {
+        let settled = false;
+        let byteCount = 0;
+        const chunks: Buffer[] = [];
+        let timeout: NodeJS.Timeout | undefined;
+        const finish = (value: string) => {
+          if (settled) return;
+          settled = true;
+          if (timeout) clearTimeout(timeout);
+          resolve(value);
+        };
+        reader!.stdout.on('data', (chunk: Buffer | string) => {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (byteCount + buffer.length > CODEX_ROLLOUT_TAIL_BYTES) {
+            finish('');
+            try { reader!.kill('SIGTERM') } catch { /* best-effort helper cleanup */ }
+            return;
+          }
+          chunks.push(buffer);
+          byteCount += buffer.length;
+        });
+        reader!.stderr.resume();
+        reader!.stdin.on('error', () => { /* read helper does not consume input */ });
+        reader!.once('error', () => finish(''));
+        reader!.once('close', () => finish(Buffer.concat(chunks, byteCount).toString('utf8')));
+        timeout = setTimeout(() => {
+          finish('');
+        }, CODEX_ROLLOUT_READ_TIMEOUT_MS);
+        reader!.stdin.end();
+      });
+      if (tail.trim() === CODEX_ROLLOUT_NOT_FOUND_MARKER) {
+        log.info('[CodexService] No Codex rollout file found for the active thread.');
+        return;
+      }
+      const snapshot = this.latestRolloutLimitSnapshot(tail);
+      if (snapshot) await recordCliLimitSnapshot('codex', snapshot).catch(() => {});
+    } catch {
+      // Quota capture is never allowed to affect the Codex turn.
+    } finally {
+      if (reader && reader.exitCode === null && reader.signalCode === null) {
+        try { await transport.terminate({ context, process: reader, signal: 'TERM' }) } catch { /* best-effort helper cleanup */ }
+        try { reader.kill('SIGTERM') } catch { /* already closed */ }
+      }
+    }
+  }
+
+  private latestRolloutLimitSnapshot(tail: string): UsageLimitSnapshot | null {
+    const lines = tail.split(/\r?\n/);
+    for (let index = lines.length - 1; index >= 0; index--) {
+      let event: unknown;
+      try { event = JSON.parse(lines[index]) } catch { continue }
+      if (!this.isRolloutTokenCountEvent(event)) continue;
+      const snapshot = normalizeCodexLimitSnapshot(event);
+      if (snapshot) return snapshot;
+    }
+    return null;
+  }
+
+  private isRolloutTokenCountEvent(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const event = value as Record<string, any>;
+    const payload = event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload) ? event.payload : undefined;
+    const msg = event.msg && typeof event.msg === 'object' && !Array.isArray(event.msg) ? event.msg : undefined;
+    return event.type === 'token_count' || payload?.type === 'token_count' || msg?.type === 'token_count';
+  }
+
   private cleanupGuestCodexPluginTemp(): void {
     const cleanup = [
       'if pgrep -x codex >/dev/null 2>&1; then exit 0; fi',
@@ -401,9 +527,15 @@ export class CodexService extends BaseLanguageModel {
     private readonly modelResolver: CodexModelResolver = new CodexModelResolver(CODEX_SAFE_DEFAULT_MODEL, line => log.info(line)),
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
     private readonly transcriptLogger: CliTranscriptLogger = getSullaLogger(),
+    startDependencies: {
+      spawnAdmission?: ModelCliStartAdmission;
+      transportProvider?: () => ProviderExecutionTransport;
+    } = {},
   ) {
     super({ id: 'codex', model: 'codex', baseUrl: 'local-vm' });
     this.agentAwarenessPolicy = agentAwarenessPolicy;
+    this.spawnAdmission = startDependencies.spawnAdmission ?? new ModelCliStartAdmission();
+    this.transportProvider = startDependencies.transportProvider ?? getProviderExecutionTransport;
   }
 
   /** Non-streaming chat — buffers the whole response and returns it. */
@@ -527,7 +659,7 @@ export class CodexService extends BaseLanguageModel {
       const ext = mediaType.split('/')[1]?.split('+')[0] || 'png';
       const filename = `attachment-${ Date.now() }-${ crypto.randomBytes(4).toString('hex') }.${ ext }`;
       if (context) {
-        const ref = await getProviderExecutionTransport().files.write({
+        const ref = await this.transportProvider().files.write({
           context, purpose: 'attachment', suggestedName: filename, data: Buffer.from(data, 'base64'), mode: 0o600,
         });
         refs?.push(ref);
@@ -769,7 +901,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       onVaultPodId?: (podId?: string) => void;
     },
     retryWithoutSession = false,
-  ): Promise<{ text: string; usage?: any }> {
+  ): Promise<{ text: string; usage?: CodexUsage }> {
     if (options.state?.metadata?.supportSessionId) {
       throw new Error('Codex native tools are unavailable in remote support chat. Select a provider with scoped support tools.');
     }
@@ -801,7 +933,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     mark('session');
     // Refuse a foreign turn before transport.context() touches the other pod's bridge/Codex home.
     agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
-    const transport = getProviderExecutionTransport();
+    const transport = this.transportProvider();
     const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
     if (mcpOnlyTools && transport.runtime === 'guest') {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
@@ -996,7 +1128,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       }), (_process, startedAtMs) => {
         spawnedAt = startedAtMs;
         options.diagnosticRun?.processStarted();
-      });
+      }, options.state);
     } catch (error) {
       cleanupMcp(true);
       instructionsFile.dispose();
@@ -1031,8 +1163,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         if (existingSession) {
           for (let index = messages.length - 1; index >= 0 && messages[index].role === 'user'; index--) {
             const message = messages[index] as any;
-            if (message.metadata?.steerPending === true
-                && (Array.isArray(message.metadata.parentInputWait) || typeof message.metadata.jobMessageId === 'string')) {
+            const takenByListener = message.metadata?.steerPending !== true && typeof message.metadata?.steerDeliveredAt === 'number'
+              && typeof message.metadata?.steerPromptIncludedAt !== 'number';
+            if ((message.metadata?.steerPending === true
+                && (Array.isArray(message.metadata.parentInputWait) || typeof message.metadata.jobMessageId === 'string'))
+                || takenByListener) {
               resumeSteerMessages.push(message);
             }
           }
@@ -1054,7 +1189,41 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       let latestRateLimitReason: string | undefined;
       let unsubscribeProviderBridgeRetryStatus = () => {};
       let unsubscribeProviderBridgeDiagnosticEvidence = () => {};
-      let lastUsage: any = null;
+      let usageSnapshot: CodexUsage | undefined;
+      let sawModernCompletion = false;
+      let rolloutSnapshotCaptureStarted = false;
+      let stdoutLimitSnapshotCaptured = false;
+      const captureRolloutSnapshot = () => {
+        if (rolloutSnapshotCaptureStarted || stdoutLimitSnapshotCaptured || !capturedSessionId) return;
+        rolloutSnapshotCaptureStarted = true;
+        void this.captureRolloutLimitSnapshot(transport, transportContext, runtimePath, capturedSessionId, options.state).catch(() => {});
+      };
+      const recordRunUsage = async(): Promise<CodexUsage | undefined> => {
+        const usage = await this.usageAccounting.consume(convId, capturedSessionId, Boolean(existingSession), usageSnapshot);
+        if (!usage) return undefined;
+        this.usageRecorder.recordCodex(usage, {
+          runId:      options.state?.metadata?.runId,
+          convId,
+          threadId:   task?.threadId ?? options.state?.metadata?.threadId ?? convId,
+          sessionId:  capturedSessionId,
+          model:      this.launchModel() || this.getModel(),
+          effort:     this.getEffort(),
+          sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
+        });
+        recordCliUsage('codex', {
+          ...usage,
+          model:                    this.launchModel() || this.getModel(),
+          // Ledger attribution + per-turn identity (cumulative snapshot) only; no session logic.
+          thread_id:                options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId,
+          cli_session_id:           capturedSessionId ?? null,
+          job_id:                   task?.jobId ?? null,
+          task_index:               task?.taskIndex ?? null,
+          agent_id:                 resolveAgentIdentity(options.state?.metadata ?? {} as any) || null,
+          cumulative_input_tokens:  usageSnapshot?.input_tokens,
+          cumulative_output_tokens: usageSnapshot?.output_tokens,
+        }).catch(() => { /* ignore */ });
+        return usage;
+      };
       let sawTerminalResult = false;
       // Whole-loop liveness: stdout/stderr, every JSONL event, tool start and
       // result, and provider stream chunks relayed by the bridge (reasoning
@@ -1317,7 +1486,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         transcriptRecorder.recordStdout(parsed);
         stallEvidence.event(typeof parsed.type === 'string' ? parsed.type : typeof parsed.msg?.type === 'string' ? parsed.msg.type : 'json_event');
         const limitSnapshot = normalizeCodexLimitSnapshot(parsed);
-        if (limitSnapshot) recordCliLimitSnapshot('codex', limitSnapshot).catch(() => {});
+        if (limitSnapshot) {
+          stdoutLimitSnapshotCaptured = true;
+          recordCliLimitSnapshot('codex', limitSnapshot).catch(() => {});
+        }
 
         // ── Thread-event schema (codex exec --json) ──────────────
         if (typeof parsed.type === 'string') {
@@ -1336,9 +1508,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // A Codex resume prompt can contain a steer that arrived after the
             // graph's original snapshot. Do not acknowledge it merely because
             // stdin accepted bytes; wait until the resumed model call starts.
-            for (const message of resumeSteerMessages) {
-              if (message.metadata?.steerPending === true) markSteerDelivered(message, 'codex_resume');
-            }
+            // markSteerDelivered also finalizes a steer a listener took earlier, so
+            // it can no longer be handed back as pending and replayed.
+            for (const message of resumeSteerMessages) markSteerDelivered(message, 'codex_resume');
           }
           if (parsed.type === 'item.started' || parsed.type === 'item.completed') {
             const item = parsed.item ?? {};
@@ -1380,24 +1552,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             return;
           }
           if (parsed.type === 'turn.completed') {
+            captureRolloutSnapshot();
             assistantMessages.finishPendingMessage();
             sawTerminalResult = true;
             outcome.recordCompletion();
-            // Keep the last snapshot for the usage registry; Codex can emit
-            // several cumulative usage events (one per model call) per run.
-            lastUsage = parsed.usage;
-            this.usageRecorder.recordCodex(lastUsage, {
-              runId:      options.state?.metadata?.runId,
-              convId,
-              threadId:   task?.threadId ?? options.state?.metadata?.threadId ?? convId,
-              sessionId:  capturedSessionId ?? existingSession,
-              model:      this.launchModel() || this.getModel(),
-              effort:     this.getEffort(),
-              sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
-            });
+            // Codex exec 0.170 emits thread totals even on turn.completed.
+            const totals = this.usageAccounting.snapshot(parsed.usage);
+            if (totals && totals.input_tokens + totals.output_tokens > 0) usageSnapshot = totals;
+            sawModernCompletion = true;
             return;
           }
           if (parsed.type === 'turn.failed') {
+            captureRolloutSnapshot();
             outcome.recordTurnFailed();
             const msg = parsed.error?.message;
             if (typeof msg === 'string' && msg) errorMessage = msg;
@@ -1439,10 +1605,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           break;
         }
         case 'token_count':
-          // Cumulative running total — keep the latest, record once on close.
-          lastUsage = msg.info?.total_token_usage ?? msg.info;
+          // Legacy last_token_usage is one model response, not a full turn.
+          // Use only the explicitly named cumulative snapshot, once per run.
+          if (!sawModernCompletion) {
+            const totals = this.usageAccounting.snapshot(msg.info?.total_token_usage);
+            if (totals && totals.input_tokens + totals.output_tokens > 0) usageSnapshot = totals;
+          }
           break;
         case 'task_complete':
+          captureRolloutSnapshot();
           sawTerminalResult = true;
           outcome.recordCompletion();
           if (typeof msg.last_agent_message === 'string' && !assistantMessages.text.trim()) {
@@ -1548,7 +1719,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         if (steered.length && interruptSent && capturedSessionId && !options.signal?.aborted) {
           this.setSession(convId, capturedSessionId).catch(() => {});
           this.lastStableContextHash.set(convId, stableHash);
-          if (lastUsage) recordUsage(lastUsage, this.getModel()).catch(() => { /* ignore */ });
+          const leadUsage = await recordRunUsage();
           const lead = assistantMessages.text.trim() ? `${ assistantMessages.text }\n\n` : '';
           if (lead) {
             try { callbacks.onToken?.('\n\n') } catch { /* ignore */ }
@@ -1559,14 +1730,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // steer is delivered (which killed steered sub-agents).
           const systemMessages = messages.filter(m => m.role === 'system');
           const steerTurn: ChatMessage[] = [...systemMessages, { role: 'user', content: STEER_RESUME_NOTE } as ChatMessage, ...steered];
+          // These steers are this resume's prompt: its listener must not take them again.
+          markSteersInPrompt(steered);
           this.runCodex(steerTurn, callbacks, options).then(
-            r => resolve({ text: `${ lead }${ r.text }`, usage: r.usage }),
+            r => resolve({ text: `${ lead }${ r.text }`, usage: this.usageAccounting.combine(leadUsage, r.usage) }),
             reject,
           );
           return;
         }
-        // Steers taken but never delivered (the run ended first) go back to
-        // the graph, which runs another turn for them.
+        // Steers taken mid-turn but never delivered (the run ended first) go
+        // back to the graph, which runs another turn for them. A steer that was
+        // already in this turn's prompt is refused by markSteerPending: handing
+        // it back is what replayed delivered messages into every later prompt.
         for (const m of steered) markSteerPending(m);
 
         // Aborted by the caller (Stop, or a new/steering message superseding
@@ -1662,37 +1837,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         }
 
         // Success: commit the stable-context hash (the context was actually
-        // delivered) and record this run's final usage snapshot.
+        // delivered) and record only the delta of this run's final snapshot.
         this.lastStableContextHash.set(convId, stableHash);
-        if (lastUsage) {
-          recordUsage(lastUsage, this.getModel()).catch(() => { /* ignore */ });
-        }
+        const usage = await recordRunUsage();
 
         log.log(`[CodexService] runCodex ok: ${ assistantMessages.text.length } chars, session=${ capturedSessionId ?? '(none)' }`);
-        resolve({ text: assistantMessages.text, usage: lastUsage });
+        resolve({ text: assistantMessages.text, usage });
       });
     });
   }
-}
-
-// ─────────────────────────────────────────────────────────────
-// Usage capture
-// ─────────────────────────────────────────────────────────────
-
-/**
- * Append a single usage sample from codex's turn.completed / token_count
- * events to the shared provider usage registry.
- */
-async function recordUsage(usage: any, model: string): Promise<void> {
-  if (!usage || typeof usage !== 'object') return;
-  await recordCliUsage('codex', {
-    input_tokens:        typeof usage.input_tokens === 'number' ? usage.input_tokens : undefined,
-    output_tokens:       typeof usage.output_tokens === 'number' ? usage.output_tokens : undefined,
-    cached_input_tokens: typeof usage.cached_input_tokens === 'number'
-      ? usage.cached_input_tokens
-      : typeof usage.input_tokens_details?.cached_tokens === 'number' ? usage.input_tokens_details.cached_tokens : undefined,
-    model,
-  });
 }
 
 // ─────────────────────────────────────────────────────────────

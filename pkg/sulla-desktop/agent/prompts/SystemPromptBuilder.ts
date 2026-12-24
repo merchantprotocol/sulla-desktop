@@ -14,7 +14,7 @@
  * - Cache boundary splits stable vs dynamic content for Anthropic KV cache
  * - Prompt modes (full/minimal/none) control which sections are included
  * - Agent config .md files can override sections by matching the section ID
- *   (except Heartbeat's frozen operator contract)
+ *   (except Heartbeat's protected base and shared-goals sections)
  */
 
 import { checkHeartbeatPromptInvariants, type HeartbeatInvariantResult } from './heartbeatInvariants';
@@ -81,6 +81,7 @@ export interface PromptBuildContext {
    * editable CORE layer. Enabled rows only. For any REGISTERED section id the
    * content replaces the baked factory content (unless an agent .md override is
    * present, which still wins, or the section is generated — see isGenerated).
+   * Heartbeat's fixed base is source-owned and ignores both override layers.
    * A row whose id has no registered factory is injected as a NEW section using
    * its own priority/cacheStability. Optional: when undefined (empty/unreachable
    * DB, or a caller/test that doesn't set it) the baked factories are used.
@@ -123,9 +124,9 @@ export interface BuiltPrompt {
   /** Contextual sections delivered as assistant-role context, not system instructions. */
   assistantContextSections: PromptSection[];
   /**
-   * Heartbeat-only: runtime invariant check of the composed prompt — confirms
-   * the deployed continuous-operator wording is present and the #581 STOP-ceiling
-   * framing is absent. Undefined for non-heartbeat builds. See heartbeatInvariants.
+   * Heartbeat-only: runtime invariant check that the exact fixed base is
+   * included in the composed prompt. Phrase checks are scoped to that base,
+   * not the assigned agent prompt or other sections. Undefined otherwise.
    */
   heartbeatInvariants?:     HeartbeatInvariantResult;
   /** Section factory wall time, in registration order, for pre-model diagnostics. */
@@ -139,8 +140,8 @@ export interface AnthropicSystemBlock {
 }
 
 /**
- * Raised before a Heartbeat wake can receive a prompt whose ownership or
- * continuous-operation contract has drifted from the compiled invariants.
+ * Raised before a Heartbeat wake can receive a prompt missing its fixed base
+ * rules or reintroducing a removed prompt doctrine.
  */
 export class HeartbeatPromptInvariantError extends Error {
   constructor(public readonly invariants: HeartbeatInvariantResult) {
@@ -174,11 +175,16 @@ interface RegisteredSection {
 
 class SystemPromptBuilderImpl {
   private sections = new Map<string, RegisteredSection>();
+  private readonly protectedHeartbeatSectionIds: ReadonlySet<string> = new Set(['heartbeat', 'heartbeat_goals']);
   constructor(private readonly agentAwarenessPolicy = new AgentAwarenessPolicy()) {}
   // Stable sections can still read state outside ctx (DB agent prompts, tool catalog,
   // installed skills), so a cached section also expires after a short TTL.
   private static readonly STABLE_SECTION_TTL_MS = 60_000;
   private stableSectionCache = new Map<string, { key: string; section: PromptSection | null; at: number }>();
+
+  private isProtectedHeartbeatSection(ctx: PromptBuildContext, id: string): boolean {
+    return ctx.isHeartbeat && this.protectedHeartbeatSectionIds.has(id);
+  }
 
   /**
    * Register a section factory.
@@ -226,8 +232,8 @@ class SystemPromptBuilderImpl {
     const registrations = [...this.sections.entries()];
     const factoryResults = await Promise.all(registrations.map(async ([id, reg]) => {
       if (!reg.modes.has(ctx.mode)) return { id, reg, section: null, elapsed: 0, error: undefined as unknown };
-      const frozenHeartbeat = ctx.isHeartbeat && id === 'heartbeat';
-      if ((ctx.isHeartbeat && id === 'agent_prompt') || (ctx.excludeSections.has(id) && !frozenHeartbeat) ||
+      const protectedHeartbeatSection = this.isProtectedHeartbeatSection(ctx, id);
+      if ((ctx.excludeSections.has(id) && !protectedHeartbeatSection) ||
           (id === 'channel_awareness' && !includeAgentAwareness)) {
         return { id, reg, section: null, elapsed: 0, error: undefined as unknown };
       }
@@ -259,21 +265,17 @@ class SystemPromptBuilderImpl {
       if (!reg.modes.has(ctx.mode)) continue;
       if (id === 'channel_awareness' && !includeAgentAwareness) continue;
 
-      // Heartbeat's operator contract is frozen and DB-backed. Legacy files in
-      // ~/sulla/agents/heartbeat previously leaked in through two paths:
-      // heartbeat.md replaced the registered heartbeat section, while files
-      // such as PLAYBOOK.md were concatenated into agent_prompt. Both paths
-      // made stale install-local doctrine outrank the shipped contract.
-      if (ctx.isHeartbeat && id === 'agent_prompt') continue;
-      const isFrozenHeartbeatSection = ctx.isHeartbeat && id === 'heartbeat';
+      // Heartbeat's base and shared-goals sections are protected from agent
+      // exclusions and override layers. The safety base remains source-owned.
+      const isProtectedHeartbeatSection = this.isProtectedHeartbeatSection(ctx, id);
 
       // Skip if agent config excludes this section
-      if (ctx.excludeSections.has(id) && !isFrozenHeartbeatSection) continue;
+      if (ctx.excludeSections.has(id) && !isProtectedHeartbeatSection) continue;
       const result = resultById.get(id)!;
       sectionTimings.push({ id, durationMs: result.elapsed });
 
       // Check for agent config override
-      const override = isFrozenHeartbeatSection
+      const override = isProtectedHeartbeatSection
         ? undefined
         : ctx.agentSectionOverrides.get(id);
       if (override !== undefined) {
@@ -323,10 +325,9 @@ class SystemPromptBuilderImpl {
       // factory's priority/cacheStability. Generated sections and soul stay
       // factory-owned — soul normalizes legacy rows before policy is applied.
       // Other generated sections compose DB content with their live runtime tails.
-      // The compiled Heartbeat contract is replace-only from source control.
-      // A DB row is install-local state just like an agent markdown override;
-      // accepting it here would silently bypass the frozen section guard above.
-      const dbRow = isFrozenHeartbeatSection ? undefined : ctx.dbSections?.get(id);
+      // Heartbeat's protected sections ignore DB rows just like agent markdown
+      // overrides. This also covers heartbeat_goals before Epic B registers it.
+      const dbRow = isProtectedHeartbeatSection ? undefined : ctx.dbSections?.get(id);
       const content = id !== 'soul' && dbRow && !dbRow.isGenerated && dbRow.content?.trim()
         ? dbRow.content
         : section.content;
@@ -342,6 +343,7 @@ class SystemPromptBuilderImpl {
     if (ctx.dbSections && (ctx.mode === 'full' || ctx.mode === 'local')) {
       for (const [id, row] of ctx.dbSections) {
         if (this.sections.has(id)) continue;
+        if (this.isProtectedHeartbeatSection(ctx, id)) continue;
         if (ctx.excludeSections.has(id)) continue;
         if (!row.content?.trim()) continue;
         const section = {
@@ -425,15 +427,12 @@ class SystemPromptBuilderImpl {
       }
     }
 
-    // Heartbeat self-verification: on the autonomous wake path, confirm the
-    // DEPLOYED prompt still carries the continuous-operator invariants. A stale
-    // binary running reverted prompt code (e.g. PR #581's pick-one/STOP ceiling)
-    // passes the source-level tests on main but fails here at runtime — turning
-    // the manual "rebuild + eyeball the live prompt" gate into an automatic
-    // signal. Fail closed before BaseNode can hand a stale prompt to the LLM.
+    // Heartbeat self-verification requires the source-owned base to remain in
+    // the full composition. Phrase checks run only against that base so
+    // assigned-agent instructions, soul, or learned goals cannot brick a wake.
     let heartbeatInvariants: HeartbeatInvariantResult | undefined;
     if (ctx.isHeartbeat) {
-      heartbeatInvariants = checkHeartbeatPromptInvariants(text);
+      heartbeatInvariants = checkHeartbeatPromptInvariants(text, includedSections);
       if (!heartbeatInvariants.ok) {
         throw new HeartbeatPromptInvariantError(heartbeatInvariants);
       }

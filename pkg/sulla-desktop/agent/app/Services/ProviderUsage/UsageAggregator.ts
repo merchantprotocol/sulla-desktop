@@ -5,10 +5,11 @@
 import { Service } from '@sulla/foundation';
 import { PricingCatalog } from './PricingCatalog';
 import type {
-  CliUsageRecord,
+  DailyProviderTokenTotals,
   DailyUsageSummary,
   ModelUsageSummary,
   NormalizedUsageRecord,
+  ProviderModelTokenTotals,
   ProviderUsageSummary,
   UnpricedModelUsage,
   UsageAggregate,
@@ -16,35 +17,101 @@ import type {
   UsageProviderDefinition,
 } from './ProviderUsageTypes';
 import { UsageRecordCodec } from './UsageRecordCodec';
+import { UsageTokenSplit } from './UsageTokenSplit';
 
-interface MeasuredUsageRecord {
-  total: number;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
+/**
+ * One aggregated bucket of usage (a provider + model, optionally a day) in T3 columns.
+ * Ledger buckets come from SQL aggregates; meterable API rows become one bucket each.
+ */
+export interface UsageGroup {
+  providerId: string;
+  providerLabel: string;
+  model: string | null;
+  date: string | null;
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
   estimatedCostUsd: number;
+  records: number;
+}
+
+interface MeasuredGroup {
+  total: number;
   cacheSavingsUsd: number;
   priced: boolean;
 }
 
+/** Builds the `models/usage` aggregates from usage buckets without ever loading ledger rows. */
 export class UsageAggregator extends Service {
   constructor(
     private readonly pricing: PricingCatalog,
     private readonly codec: UsageRecordCodec,
     private readonly now: () => Date,
+    private readonly split: UsageTokenSplit = new UsageTokenSplit(codec),
+    private readonly timeZone = 'America/Los_Angeles',
   ) {
     super();
   }
 
-  provider(provider: UsageProviderDefinition, records: NormalizedUsageRecord[]): ProviderUsageSummary {
-    return { id: provider.id, label: provider.label, records: records.length, ...this.aggregate(records) };
+  /** Wraps ledger SQL aggregates (by provider/model or by day/provider/model) as buckets. */
+  fromLedger(
+    totals: ReadonlyArray<ProviderModelTokenTotals | DailyProviderTokenTotals>,
+    label: (providerId: string) => string,
+  ): UsageGroup[] {
+    return totals.map((item) => ({
+      providerId: item.providerId,
+      providerLabel: label(item.providerId),
+      model: item.model,
+      date: 'date' in item ? item.date : null,
+      uncachedInputTokens: item.uncachedInputTokens,
+      cacheReadTokens: item.cacheReadTokens,
+      cacheWriteTokens: item.cacheWriteTokens,
+      outputTokens: item.outputTokens,
+      estimatedCostUsd: item.estimatedCostUsd,
+      records: item.records,
+    }));
   }
 
-  aggregate(records: ReadonlyArray<CliUsageRecord | NormalizedUsageRecord>): UsageAggregate {
+  /** Converts meterable API rows (not mirrored into the ledger) into buckets with the same T3 split. */
+  fromRecords(records: ReadonlyArray<NormalizedUsageRecord>): UsageGroup[] {
+    return records.map((record) => {
+      const columns = this.split.split(record.providerId, record);
+      const estimate = this.pricing.estimate(
+        record,
+        this.split.total(columns),
+        columns.uncachedInputTokens,
+        columns.outputTokens,
+        columns.cacheReadTokens,
+        columns.cacheWriteTokens,
+      );
+      return {
+        providerId: record.providerId,
+        providerLabel: record.providerLabel,
+        model: record.model || null,
+        date: this.dateKey(new Date(record.ts)),
+        ...columns,
+        estimatedCostUsd: estimate.priced ? estimate.cost : 0,
+        records: 1,
+      };
+    });
+  }
+
+  provider(provider: UsageProviderDefinition, groups: ReadonlyArray<UsageGroup>): ProviderUsageSummary {
+    const aggregate = this.aggregate(groups);
+    return {
+      id: provider.id,
+      label: provider.label,
+      records: groups.reduce((sum, group) => sum + group.records, 0),
+      ...aggregate,
+    };
+  }
+
+  aggregate(groups: ReadonlyArray<UsageGroup>): UsageAggregate {
     const result: UsageAggregate = {
       totalTokens: 0,
       inputTokens: 0,
+      uncachedInputTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
@@ -52,45 +119,46 @@ export class UsageAggregator extends Service {
       cacheSavingsUsd: 0,
       pricedTokens: 0,
     };
-    for (const record of records) {
-      const measured = this.measureRecord(record);
+    for (const group of groups) {
+      const measured = this.measure(group);
       result.totalTokens += measured.total;
-      result.inputTokens += measured.input;
-      result.outputTokens += measured.output;
-      result.cacheReadTokens += measured.cacheRead;
-      result.cacheWriteTokens += measured.cacheWrite;
-      result.estimatedCostUsd += measured.estimatedCostUsd;
+      result.inputTokens += group.uncachedInputTokens;
+      result.uncachedInputTokens += group.uncachedInputTokens;
+      result.outputTokens += group.outputTokens;
+      result.cacheReadTokens += group.cacheReadTokens;
+      result.cacheWriteTokens += group.cacheWriteTokens;
+      result.estimatedCostUsd += group.estimatedCostUsd;
       result.cacheSavingsUsd += measured.cacheSavingsUsd;
       result.pricedTokens += measured.priced ? measured.total : 0;
     }
     return result;
   }
 
-  pricingCoverage(records: ReadonlyArray<NormalizedUsageRecord>, referenceTime: string): UsagePricingCoverage {
+  pricingCoverage(groups: ReadonlyArray<UsageGroup>, referenceTime: string): UsagePricingCoverage {
     let pricedTokens = 0;
     let unpricedTokens = 0;
     const unpricedGroups = new Map<string, UnpricedModelUsage>();
 
-    for (const record of records) {
-      const measured = this.measureRecord(record);
+    for (const group of groups) {
+      const measured = this.measure(group);
       if (measured.priced) {
         pricedTokens += measured.total;
+        continue;
+      }
+      unpricedTokens += measured.total;
+      const model = group.model || '(unknown model)';
+      const key = `${group.providerId}\u0000${model}`;
+      const existing = unpricedGroups.get(key);
+      if (existing) {
+        existing.totalTokens += measured.total;
+        existing.requestCount += group.records;
       } else {
-        unpricedTokens += measured.total;
-        const model = record.model || '(unknown model)';
-        const key = `${record.providerId}\u0000${model}`;
-        const existing = unpricedGroups.get(key);
-        if (existing) {
-          existing.totalTokens += measured.total;
-          existing.requestCount += 1;
-        } else {
-          unpricedGroups.set(key, {
-            providerId: record.providerId,
-            model,
-            totalTokens: measured.total,
-            requestCount: 1,
-          });
-        }
+        unpricedGroups.set(key, {
+          providerId: group.providerId,
+          model,
+          totalTokens: measured.total,
+          requestCount: group.records,
+        });
       }
     }
 
@@ -117,27 +185,24 @@ export class UsageAggregator extends Service {
     };
   }
 
-  models(records: NormalizedUsageRecord[]): ModelUsageSummary[] {
-    const groups = new Map<string, NormalizedUsageRecord[]>();
-    for (const record of records) {
-      const model = record.model || '(unknown model)';
-      const key = `${record.providerId}\u0000${model}`;
-      const group = groups.get(key) ?? [];
-      group.push(record);
-      groups.set(key, group);
+  models(groups: ReadonlyArray<UsageGroup>): ModelUsageSummary[] {
+    const byModel = new Map<string, UsageGroup[]>();
+    for (const group of groups) {
+      const key = `${group.providerId}\u0000${group.model || '(unknown model)'}`;
+      const bucket = byModel.get(key) ?? [];
+      bucket.push(group);
+      byModel.set(key, bucket);
     }
-    return [...groups.values()]
-      .map((group) => {
-        const aggregate = this.aggregate(group);
-        const providerId = group[0].providerId;
-        const eligible = providerId === 'codex'
-          ? aggregate.inputTokens
-          : aggregate.inputTokens + aggregate.cacheReadTokens;
+    return [...byModel.values()]
+      .map((bucket) => {
+        const aggregate = this.aggregate(bucket);
+        // Same definition for every provider: cache reads over all non-written input.
+        const eligible = aggregate.uncachedInputTokens + aggregate.cacheReadTokens;
         return {
-          providerId,
-          providerLabel: group[0].providerLabel,
-          model: group[0].model || '(unknown model)',
-          records: group.length,
+          providerId: bucket[0].providerId,
+          providerLabel: bucket[0].providerLabel,
+          model: bucket[0].model || '(unknown model)',
+          records: bucket.reduce((sum, group) => sum + group.records, 0),
           ...aggregate,
           cacheHitRate: eligible > 0 ? aggregate.cacheReadTokens / eligible : 0,
           estimatedCostPerMillionTokens:
@@ -147,68 +212,66 @@ export class UsageAggregator extends Service {
       .sort((a, b) => b.totalTokens - a.totalTokens);
   }
 
-  private measureRecord(record: CliUsageRecord | NormalizedUsageRecord): MeasuredUsageRecord {
-    const input = this.codec.finite(record.input_tokens);
-    const output = this.codec.finite(record.output_tokens);
-    const rawCacheRead = this.codec.finite(record.cache_read_input_tokens ?? record.cached_input_tokens);
-    const cacheWrite = this.codec.finite(record.cache_creation_input_tokens);
-    const total = this.codec.finite(record.total_tokens) || input + output;
-    const providerId = 'providerId' in record ? record.providerId : undefined;
-    const isCodex = providerId === 'codex';
-    const cacheRead = isCodex ? Math.min(input, rawCacheRead) : rawCacheRead;
-    const billingInput = isCodex ? Math.max(0, input - cacheRead) : input;
-    const estimate = this.pricing.estimate(record, total, billingInput, output, cacheRead, cacheWrite);
-    return {
-      total,
-      input,
-      output,
-      cacheRead,
-      cacheWrite,
-      estimatedCostUsd: estimate.cost,
-      cacheSavingsUsd: estimate.cacheSavings,
-      priced: estimate.priced,
-    };
-  }
-
-  daily(records: NormalizedUsageRecord[], since: Date): DailyUsageSummary[] {
-    const days = this.daysSince(since);
-    for (const record of records) {
-      days.get(this.dateKey(new Date(record.ts)))?.push(record);
+  /** Daily buckets (calendar days in America/Los_Angeles) from `since` through today; empty days stay zero. */
+  daily(groups: ReadonlyArray<UsageGroup>, since: Date): DailyUsageSummary[] {
+    const days = new Map<string, UsageGroup[]>();
+    for (const date of this.daysSince(since)) days.set(date, []);
+    for (const group of groups) {
+      if (group.date) days.get(group.date)?.push(group);
     }
-    return [...days].map(([date, group]) => ({
+    return [...days].map(([date, bucket]) => ({
       date,
-      ...this.aggregate(group),
-      providers: this.dailyProviders(group),
+      ...this.aggregate(bucket),
+      providers: this.dailyProviders(bucket),
     }));
   }
 
-  private daysSince(since: Date): Map<string, NormalizedUsageRecord[]> {
-    const days = new Map<string, NormalizedUsageRecord[]>();
-    const cursor = new Date(since);
-    cursor.setHours(0, 0, 0, 0);
-    const today = this.now();
-    today.setHours(0, 0, 0, 0);
-    while (cursor <= today) {
-      days.set(this.dateKey(cursor), []);
-      cursor.setDate(cursor.getDate() + 1);
+  dateKey(date: Date): string {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: this.timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+    const part = (type: string) => parts.find((item) => item.type === type)?.value ?? '';
+    return `${part('year')}-${part('month')}-${part('day')}`;
+  }
+
+  get dayTimeZone(): string {
+    return this.timeZone;
+  }
+
+  private measure(group: UsageGroup): MeasuredGroup {
+    const total = group.uncachedInputTokens + group.cacheReadTokens + group.cacheWriteTokens + group.outputTokens;
+    const estimate = this.pricing.estimate(
+      { ts: '', model: group.model ?? undefined, cost_usd: group.estimatedCostUsd },
+      total,
+      group.uncachedInputTokens,
+      group.outputTokens,
+      group.cacheReadTokens,
+      group.cacheWriteTokens,
+    );
+    return { total, cacheSavingsUsd: estimate.cacheSavings, priced: estimate.priced };
+  }
+
+  private daysSince(since: Date): string[] {
+    const keys = new Set<string>();
+    const end = this.now().getTime();
+    // Step half a day so DST's 23h/25h days can never skip a calendar date.
+    for (let cursor = since.getTime(); cursor <= end; cursor += 12 * 60 * 60 * 1000) {
+      keys.add(this.dateKey(new Date(cursor)));
     }
-    return days;
+    keys.add(this.dateKey(new Date(end)));
+    return [...keys];
   }
 
-  private dailyProviders(records: NormalizedUsageRecord[]) {
-    return [...new Set(records.map((record) => record.providerId))]
-      .map((id) => ({
-        id,
-        label: records.find((record) => record.providerId === id)?.providerLabel ?? this.codec.humanize(id),
-        totalTokens: this.aggregate(records.filter((record) => record.providerId === id)).totalTokens,
-      }))
-      .sort((a, b) => b.totalTokens - a.totalTokens);
-  }
-
-  private dateKey(date: Date): string {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
+  private dailyProviders(groups: ReadonlyArray<UsageGroup>) {
+    const totals = new Map<string, { id: string; label: string; totalTokens: number }>();
+    for (const group of groups) {
+      const entry = totals.get(group.providerId) ?? { id: group.providerId, label: group.providerLabel, totalTokens: 0 };
+      entry.totalTokens += group.uncachedInputTokens + group.cacheReadTokens + group.cacheWriteTokens + group.outputTokens;
+      totals.set(group.providerId, entry);
+    }
+    return [...totals.values()].sort((a, b) => b.totalTokens - a.totalTokens);
   }
 }

@@ -30,6 +30,7 @@ class FleetStateReader {
     return new AgentLineageIndex(this.values).descendants(parentThreadId);
   }
   async job(jobId: string) { return this.values.find(value => value.jobId === jobId); }
+  async jobForPresentation(jobId: string) { return this.job(jobId); }
 }
 class FleetTelemetryReader {
   async telemetryForJob() { return {}; }
@@ -72,6 +73,25 @@ describe('AgentFleetProjectionService', () => {
 
     expect(projected.tasks[0]).toMatchObject({ result: { value: 7 }, completion });
     expect(stateReader.listReads).toEqual([[25, true, true]]);
+  });
+
+  // Story: The per-turn sub-agent directory and the check_agent_jobs list stay fast, while looking up one job by id is always fresh
+  // Asked: 2026-12-23 · Source: A14c job-status directory cache, slow-backend follow-ups epic, PR #4543
+  // Catches: presentation list reads losing the 5 s stale bound (a lineage query every turn), or by-id reads becoming stale
+  it('lets presentation lists reuse a 5 s lineage snapshot but keeps plain lists and by-id reads strict', async() => {
+    const running = job('stale-job', 'stale-root', [task('stale-thread')], 1_000);
+    const stateReader = new FleetStateReader([running]);
+    const fleet = new AgentFleetProjectionService(stateReader as any, new FleetTelemetryReader(), new FleetTitleReader() as any, () => 3_000);
+
+    await fleet.list({ scope: 'mine', callerThreadId: 'stale-root', presentation: true });
+    expect(stateReader.lineageReadOptions.at(-1)?.maxStaleMs).toBe(5_000);
+
+    await fleet.list({ scope: 'mine', callerThreadId: 'stale-root' });
+    expect(stateReader.lineageReadOptions.at(-1)?.maxStaleMs).toBeUndefined();
+
+    stateReader.lineageReadOptions.length = 0;
+    await fleet.job('stale-job');
+    expect(stateReader.lineageReadOptions.every(options => options?.maxStaleMs === undefined)).toBe(true);
   });
 
   it('isolates recursive descendants by calling thread and enriches every job and task from one bulk title read', async() => {

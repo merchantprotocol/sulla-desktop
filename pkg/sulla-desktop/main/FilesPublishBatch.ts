@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { PublishBatch, PublishBatchItem, PublishBatchResult, PublishBatchSelection } from '@pkg/shared/publishBatch';
+import { UseCasePackageIdentity } from './UseCasePackageActivationRetrier';
 
 interface BatchDecisions {
   find(id: string): Promise<DecisionRecord | undefined>;
@@ -33,7 +34,11 @@ export class FilesPublishBatch {
   private static readonly ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
   private readonly running = new Map<string, { promise: Promise<void>; retry: boolean }>();
 
-  constructor(private readonly decisions: BatchDecisions, private readonly files: BatchFiles) {}
+  constructor(
+    private readonly decisions: BatchDecisions,
+    private readonly files: BatchFiles,
+    private readonly activatePackage: (identity: UseCasePackageIdentity) => Promise<void> = async() => undefined,
+  ) {}
 
   async request(selection: unknown): Promise<{ decisionId: string; status: DecisionRecord['status'] }> {
     const items = this.selection(selection);
@@ -105,7 +110,10 @@ export class FilesPublishBatch {
     if (retry) await this.requireAuthority(batch.authorityId);
     for (const item of batch.items) {
       const previous = batch.results[item.fileId];
-      if (previous && (!retry || previous.state !== 'failed' || !previous.retryable)) continue;
+      if (previous && (!retry || previous.state !== 'failed' || !previous.retryable)) {
+        if (previous.state === 'published') await this.activatePublishedPackage(item);
+        continue;
+      }
       let result: PublishBatchResult;
       try {
         await this.requireAuthority(batch.authorityId);
@@ -117,12 +125,18 @@ export class FilesPublishBatch {
           : { state: 'failed', error: 'Files could not confirm publication. Retry to check this version again.', retryable: true };
       }
       await this.decisions.recordPublishBatchItem(id, item.fileId, result);
+      if (result.state === 'published') await this.activatePublishedPackage(item);
     }
+  }
+
+  private async activatePublishedPackage(item: PublishBatchItem): Promise<void> {
+    const identity = UseCasePackageIdentity.fromPath(item.path);
+    if (identity) await this.activatePackage(identity);
   }
 
   private async publish(item: PublishBatchItem, authorityId: string): Promise<void> {
     const file = await this.details(item.fileId);
-    // A crash after Files committed but before the Decide result was saved must not replay activation.
+    // A committed Files approval can be replayed here; applyStored still activates the package afterward.
     if (await this.wasApproved(item)) return;
     if (file.deleted_at || file.path !== item.path || file.draft_version_id !== item.versionId || file.published_version_id !== item.publishedVersionId) {
       throw new PublishBatchFailure('The reviewed draft or its published base changed. Request approval for the current draft.', false);

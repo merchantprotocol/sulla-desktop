@@ -209,6 +209,14 @@ onBeforeUnmount(() => ipcRenderer.removeListener('updater:state', onState));
           @update:model-value="set('application.updater.enabled', $event)"
         />
       </PrefRow>
+      <PrefRow title="Install updates automatically and restart">
+        <PrefToggle
+          :model-value="get('application.updater.autoInstall')"
+          :disabled="isLocked('application.updater.autoInstall')"
+          label="Install updates automatically and restart"
+          @update:model-value="set('application.updater.autoInstall', $event)"
+        />
+      </PrefRow>
       <PrefRow
         title="Release notes"
         :subtitle="`See what changed in ${ update?.availableVersion || update?.currentVersion || 'this version' }.`"

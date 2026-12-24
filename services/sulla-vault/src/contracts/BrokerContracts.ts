@@ -74,6 +74,8 @@ export interface BrokerTwilioOptions {
 export interface BrokerExecuteRequest {
   claims:        BrokerClaims;
   operation:     string;
+  /** Set only by the authenticated Desktop generic integration-proxy route; never copied from caller input. */
+  authenticatedRoute?: 'generic-integration-proxy';
   ref:           BrokerCredentialRef;
   url:           string;
   method:        string;
@@ -132,6 +134,22 @@ export interface BrokerIntegrationMetadataResponse {
 export interface BrokerAgentIntegrationMetadataRequest {
   claims: BrokerClaims;
   accountId?: string;
+}
+
+/** Exact-account dynamic property presence (strictly booleans, never secret values). */
+export interface BrokerIntegrationPresenceResponse {
+  integrationId: string;
+  accounts: Array<{
+    accountId:  string;
+    properties: Record<string, boolean>;
+  }>;
+}
+
+/** Agent-mode, caller-bound presence read for one exact integration account. */
+export interface BrokerAgentIntegrationPresenceRequest {
+  claims:                 BrokerClaims;
+  accountId:              string;
+  excludedPropertyNames?: string[];
 }
 
 /**

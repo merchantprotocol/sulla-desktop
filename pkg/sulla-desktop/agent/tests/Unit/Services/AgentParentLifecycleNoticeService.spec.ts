@@ -4,6 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { AgentParentLifecycleNoticeService } from '../../../app/Services/AgentParentLifecycleNoticeService';
+import { AgentParentLifecycleStalenessPolicy } from '../../../app/Services/AgentParentLifecycleStalenessPolicy';
 import { AgentParentLifecycleWakePolicy } from '../../../app/Services/AgentParentLifecycleWakePolicy';
 import { AgentStateService, type AgentStateStore } from '../../../app/Services/AgentStateService';
 import type { AgentJob, AgentJobTask } from '../../../tools/agents/jobRegistry';
@@ -137,7 +138,10 @@ class RecordingDelivery implements AgentInboxDeliveryPolicy {
   private wakeWaiters: Array<() => void> = [];
   private failureWaiters: Array<() => void> = [];
 
-  constructor(private readonly wakeAllowed?: AgentInboxDeliveryPolicy['canWake']) {}
+  constructor(
+    private readonly wakeAllowed?: AgentInboxDeliveryPolicy['canWake'],
+    readonly isObsolete?: AgentInboxDeliveryPolicy['isObsolete'],
+  ) {}
   isRunning(): boolean { return this.running; }
   canWake(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<boolean> | boolean {
     return this.wakeAllowed?.(target, entries) ?? true;
@@ -174,6 +178,7 @@ function makeInbox(repository: MemoryAgentInboxRepository, delivery: RecordingDe
     isRunning: () => delivery.isRunning(),
     wake: (target, batch, entries) => delivery.wake(target, batch, entries),
     canWake: (target, entries) => delivery.canWake(target, entries),
+    isObsolete: delivery.isObsolete ? (target, entry) => delivery.isObsolete!(target, entry) : undefined,
   }, undefined, 8, 30_000);
 }
 
@@ -183,15 +188,16 @@ describe('direct-parent lifecycle notices', () => {
     const original = job('child-job', [task()]);
     const { store, states } = stateHarness([original]);
 
-    await states.transition(original.jobId, 0, { status: 'parked', waitReason: 'empty wake turn; parked with 2 live children' });
+    await states.transition(original.jobId, 0, { status: 'blocked', waitReason: 'secret-bearing wait text must stay private' });
     const persisted = store.writes.at(-1)!;
     const notice = persisted.tasks[0].parentLifecycleNotices?.[0];
 
-    expect(persisted.tasks[0].status).toBe('parked');
-    expect(notice).toMatchObject({ state: 'parked', reason: 'waiting-on-children', dependency: { kind: 'live-children', count: 2 }, channel: 'sulla-desktop', threadId: 'parent-thread' });
+    expect(persisted.tasks[0].status).toBe('blocked');
+    expect(notice).toMatchObject({ state: 'blocked', reason: 'blocked', channel: 'sulla-desktop', threadId: 'parent-thread' });
     expect(JSON.stringify(notice)).not.toContain('private data');
+    expect(JSON.stringify(notice)).not.toContain('secret-bearing');
 
-    await states.transition(original.jobId, 0, { status: 'parked', waitReason: 'secret-bearing wait text must stay private' });
+    await states.transition(original.jobId, 0, { status: 'blocked', waitReason: 'second secret-bearing wait text' });
     expect((await states.job(original.jobId))?.tasks[0].parentLifecycleNotices).toHaveLength(1);
     expect(JSON.stringify((await states.job(original.jobId))?.tasks[0].parentLifecycleNotices)).not.toContain('secret-bearing');
   });
@@ -334,23 +340,30 @@ describe('direct-parent lifecycle notices', () => {
     service.stop();
   });
 
-  it('records scheduled and intentional parks with safe reason codes only', async() => {
-    // risk: lifecycle reasons must explain safe wait classes without forwarding arbitrary wait text.
-    const { states } = stateHarness([job('scheduled', [task()]), job('intentional', [task()])]);
+  it('suppresses routine self-waking parks while capturing unexplained parks with safe reason codes only', async() => {
+    // risk: routine scheduled waits and live-child waits flood parents while waiting on decisions; only unexplained parks notify.
+    const { states } = stateHarness([
+      job('scheduled', [task()]),
+      job('waiting-children-reason', [task()]),
+      job('waiting-children-count', [task()], { waitingOnChildren: 2 }),
+      job('intentional', [task()]),
+    ]);
     await states.transition('scheduled', 0, { status: 'parked', waitReason: 'CI secret=never-copy', wakeAt: 20_000 });
+    await states.transition('waiting-children-reason', 0, { status: 'parked', waitReason: 'empty wake turn; parked with 2 live children' });
+    await states.transition('waiting-children-count', 0, { status: 'parked', waitReason: 'waiting on child' });
     await states.transition('intentional', 0, { status: 'parked', waitReason: 'private user-provided pause text' });
 
-    const notices = [
-      ...((await states.job('scheduled'))?.tasks[0].parentLifecycleNotices ?? []),
-      ...((await states.job('intentional'))?.tasks[0].parentLifecycleNotices ?? []),
-    ];
-    expect(notices.map(notice => notice.reason)).toEqual(['scheduled-wait', 'unknown']);
-    expect(JSON.stringify(notices)).not.toContain('secret');
-    expect(JSON.stringify(notices)).not.toContain('private user-provided');
+    expect((await states.job('scheduled'))?.tasks[0].parentLifecycleNotices).toBeUndefined();
+    expect((await states.job('waiting-children-reason'))?.tasks[0].parentLifecycleNotices).toBeUndefined();
+    expect((await states.job('waiting-children-count'))?.tasks[0].parentLifecycleNotices).toBeUndefined();
+
+    const intentionalNotices = (await states.job('intentional'))?.tasks[0].parentLifecycleNotices ?? [];
+    expect(intentionalNotices.map(notice => notice.reason)).toEqual(['unknown']);
+    expect(JSON.stringify(intentionalNotices)).not.toContain('private user-provided');
   });
 
-  it('emits one new notice when a child resumes and parks again', async() => {
-    // risk: a real resume-repark cycle must not be collapsed into the earlier parked transition.
+  it('emits one new notice when a child resumes and re-enters a nonprogressing state', async() => {
+    // risk: a real resume-repark cycle must not be collapsed into the earlier transition.
     const { states } = stateHarness([job('child-job', [task()])]);
     const repository = new MemoryAgentInboxRepository();
     const delivery = new RecordingDelivery();
@@ -358,11 +371,11 @@ describe('direct-parent lifecycle notices', () => {
     service.start();
     let delivered = repository.watchNextDelivered();
 
-    await states.transition('child-job', 0, { status: 'parked', wakeAt: 10_000 });
+    await states.transition('child-job', 0, { status: 'parked' });
     await delivered;
     await states.transition('child-job', 0, { status: 'running' });
     delivered = repository.watchNextDelivered();
-    await states.transition('child-job', 0, { status: 'parked', wakeAt: 20_000 });
+    await states.transition('child-job', 0, { status: 'parked' });
     await delivered;
 
     expect(delivery.wakes).toHaveLength(2);
@@ -555,6 +568,89 @@ describe('direct-parent lifecycle notices', () => {
 
     expect((await states.job('no-parent'))?.tasks[0].parentLifecycleNotices).toBeUndefined();
     expect((await states.job('completed-result'))?.tasks[0].parentLifecycleNotices).toBeUndefined();
+  });
+
+  it('drops obsolete outbox notices during recovery when the child already resumed or completed', async() => {
+    // risk: queued outbox notices from before a restart must not wake the parent once the child moved on.
+    const resumed = job('resumed-child', [task({
+      status: 'running',
+      parentLifecycleNotices: [{ id: 'n-resumed', channel: 'sulla-desktop', threadId: 'parent-thread', state: 'blocked', reason: 'blocked', generation: 1, createdAt: 1_000 }],
+    })]);
+    const completed = job('completed-child', [task({
+      status: 'completed',
+      parentLifecycleNotices: [{ id: 'n-completed', channel: 'sulla-desktop', threadId: 'parent-thread', state: 'parked', reason: 'scheduled-wait', generation: 1, createdAt: 1_000 }],
+    })], { status: 'completed' });
+    const { states } = stateHarness([resumed, completed]);
+    const repository = new MemoryAgentInboxRepository();
+    const delivery = new RecordingDelivery();
+    const service = new AgentParentLifecycleNoticeService(states, makeInbox(repository, delivery));
+    service.start();
+
+    await service.recover();
+
+    expect(delivery.wakes).toHaveLength(0);
+    expect(repository.rows.size).toBe(0);
+    expect((await states.job('resumed-child'))?.tasks[0].parentLifecycleNotices).toBeUndefined();
+    expect((await states.job('completed-child'))?.tasks[0].parentLifecycleNotices).toBeUndefined();
+    service.stop();
+  });
+});
+
+describe('parent lifecycle staleness policy and inbox pruning', () => {
+  it('silently acknowledges obsolete lifecycle entries in flush and wakePending without waking while keeping live notices', async() => {
+    // risk: stale parked/blocked notices from finished or pruned jobs create phantom spinner flashes.
+    const completedJob = job('done-job', [task({ status: 'completed' })], { status: 'completed' });
+    const resumedJob = job('resumed-job', [task({ status: 'running' })]);
+    const liveBlockedJob = job('live-blocked-job', [task({ status: 'blocked' })]);
+    const { states } = stateHarness([completedJob, resumedJob, liveBlockedJob]);
+    const staleness = new AgentParentLifecycleStalenessPolicy(states);
+
+    const repository = new MemoryAgentInboxRepository();
+    const delivery = new RecordingDelivery(undefined, (_target, entry) => staleness.isInboxEntryObsolete(entry));
+    const inbox = makeInbox(repository, delivery);
+    const target = { channel: 'sulla-desktop', threadId: 'parent-thread' };
+
+    const makeNotice = (id: string, jobId: string, state: string): AgentInboxEntry => ({
+      target,
+      envelope: {
+        from: 'sulla-desktop',
+        kind: 'parent',
+        body: `[Direct child lifecycle notice]\nA child agent entered the ${ state } state.\nReason: ${ state }.\nChild job: ${ jobId }; task: 0; generation: 1.`,
+        ids: { messageId: id, jobId, taskIndex: 0, parentLifecycleNotice: true },
+      },
+    });
+
+    await inbox.queue(makeNotice('obs-completed', 'done-job', 'parked'));
+    await inbox.queue(makeNotice('obs-missing', 'pruned-job', 'parked'));
+    await inbox.queue(makeNotice('obs-resumed', 'resumed-job', 'blocked'));
+    await inbox.queue(makeNotice('live-blocked', 'live-blocked-job', 'blocked'));
+
+    expect(await inbox.flush(target)).toBe(1);
+    expect(delivery.wakes).toHaveLength(1);
+    expect(delivery.wakes[0].entries.map(entry => entry.envelope.ids.messageId)).toEqual(['live-blocked']);
+    expect([...repository.rows.values()].every(row => row.delivered)).toBe(true);
+
+    delivery.running = true;
+    await inbox.queue(makeNotice('obs-active-wake', 'done-job', 'parked'));
+    expect(await inbox.wakePending(target, { lifecycleOnly: true })).toBe(0);
+    expect(delivery.wakes).toHaveLength(1);
+    expect(repository.rows.get('obs-active-wake')?.delivered).toBe(true);
+  });
+
+  it('fails open when child job storage throws so transient errors never drop live notices', async() => {
+    const staleness = new AgentParentLifecycleStalenessPolicy({
+      job: async() => { throw new Error('postgres unavailable'); },
+    });
+    const entry: AgentInboxEntry = {
+      target: { channel: 'sulla-desktop', threadId: 'parent-thread' },
+      envelope: {
+        from: 'sulla-desktop',
+        kind: 'parent',
+        body: '[Direct child lifecycle notice]\nA child agent entered the blocked state.\nChild job: job-1; task: 0; generation: 1.',
+        ids: { messageId: 'lc-err', jobId: 'job-1', taskIndex: 0, parentLifecycleNotice: true },
+      },
+    };
+    await expect(staleness.isInboxEntryObsolete(entry)).resolves.toBe(false);
   });
 });
 

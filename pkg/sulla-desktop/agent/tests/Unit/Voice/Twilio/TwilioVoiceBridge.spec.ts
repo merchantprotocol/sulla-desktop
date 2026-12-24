@@ -767,8 +767,8 @@ describe('Epic F Story 4b, 5b, 6 & 8b — TwilioCallSessionController', () => {
         vadInFlight -= 1;
 
         const idx = vadFrameIdx++;
-        if (idx === 0 || idx === 2 || idx === 4) return [{ kind: 'speech-start', sequenceId: 1 }];
-        if (idx === 1 || idx === 3 || idx === 5) return [{ kind: 'speech-end', sequenceId: 1 }];
+        if (idx === 0 || idx === 2 || idx === 4) return [{ kind: 'speech-start', sequenceId: 1, timestampMs: 0 }];
+        if (idx === 1 || idx === 3 || idx === 5) return [{ kind: 'speech-end', sequenceId: 1, timestampMs: 0 }];
         return [];
       }),
       reset: vi.fn(),
@@ -893,8 +893,8 @@ describe('Epic F Story 4b, 5b, 6 & 8b — TwilioCallSessionController', () => {
     const vad: TwilioCallVadPort = {
       process: vi.fn(async (): Promise<VadEvent[]> => {
         const i = vadIndex++;
-        if (i === 0 || i === 2 || i === 3) return [{ kind: 'speech-start', sequenceId: 1 }];
-        if (i === 1 || i === 5) return [{ kind: 'speech-end', sequenceId: 1 }];
+        if (i === 0 || i === 2 || i === 3) return [{ kind: 'speech-start', sequenceId: 1, timestampMs: 0 }];
+        if (i === 1 || i === 5) return [{ kind: 'speech-end', sequenceId: 1, timestampMs: 0 }];
         return [];
       }),
     };
@@ -1014,7 +1014,7 @@ describe('Epic F Story 4b, 5b, 6 & 8b — TwilioCallSessionController', () => {
       process: vi.fn(async (): Promise<VadEvent[]> => {
         if (firstFrame) {
           firstFrame = false;
-          return [{ kind: 'speech-start', sequenceId: 1 }];
+          return [{ kind: 'speech-start', sequenceId: 1, timestampMs: 0 }];
         }
         return [];
       }),
@@ -1153,7 +1153,7 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
         starts += 1;
         running = true;
         exitCallback = options?.onUnexpectedExit;
-        return { publicOrigin: PUBLIC_ORIGIN };
+        return { publicOrigin: PUBLIC_ORIGIN } as any;
       }),
       stop: vi.fn(async () => {
         stops += 1;
@@ -1195,8 +1195,8 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
           vad: {
             process: vi.fn(async (): Promise<VadEvent[]> => {
               const i = frameCounter++;
-              if (i === 0) return [{ kind: 'speech-start', sequenceId: 1 }];
-              if (i === 1) return [{ kind: 'speech-end', sequenceId: 1 }];
+              if (i === 0) return [{ kind: 'speech-start', sequenceId: 1, timestampMs: 0 }];
+              if (i === 1) return [{ kind: 'speech-end', sequenceId: 1, timestampMs: 0 }];
               return [];
             }),
             reset: vi.fn(),
@@ -1548,7 +1548,7 @@ describe('Epic F Story 3, 4b, 5b, 6, 7b & 8b — TwilioVoiceBridgeService & Boot
     const bootstrap = new TwilioVoiceBridgeBootstrap({
       twilioApi: api,
       runtimeFactory: { createSessionRuntime: vi.fn() },
-      brokerProvider,
+      brokerProvider: brokerProvider as any,
       shutdownRegistry,
       portRegistry,
       providerRegistry,

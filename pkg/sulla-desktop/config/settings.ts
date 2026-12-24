@@ -11,14 +11,10 @@
 
 import os from 'os';
 
-import { heartbeatPrompt } from '../agent/prompts/heartbeat';
-
 import { PathManagementStrategy } from '@pkg/integrations/pathManager';
 import { RecursivePartial } from '@pkg/utils/typeUtils';
 
-// Import heartbeat prompt from TypeScript file
-
-export const CURRENT_SETTINGS_VERSION = 19 as const;
+export const CURRENT_SETTINGS_VERSION = 20 as const;
 
 export enum VMType {
   QEMU = 'qemu',
@@ -92,8 +88,8 @@ export const defaultSettings = {
     },
     pathManagementStrategy: PathManagementStrategy.RcFiles,
     telemetry:              { enabled: true },
-    /** Whether we should check for updates and apply them. */
-    updater:                { enabled: true },
+    /** Whether we should check for and download updates. */
+    updater:                { enabled: true, autoInstall: false },
     autoStart:              false,
     startInBackground:      false,
     hideNotificationIcon:   false,
@@ -166,7 +162,6 @@ export const defaultSettings = {
     /** Heartbeat settings */
     heartbeatEnabled:          false,
     heartbeatDelayMinutes:     15,
-    heartbeatPrompt,
     /** Durable external waits run in shadow mode until comment suppression is enabled. */
     externalWaitMonitorEnabled:          true,
     externalWaitCommentSuppressionEnabled: false,

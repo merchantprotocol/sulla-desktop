@@ -12,13 +12,15 @@ interface TurnProvider { userMessage: unknown; provider: BaseLanguageModel; cand
 export class TurnProviderMemo {
   private readonly turns = new WeakMap<BaseThreadState, TurnProvider>();
 
-  get(state: BaseThreadState): TurnProvider | undefined {
+  get(state: BaseThreadState, signal?: AbortSignal): TurnProvider | undefined {
+    if (signal?.aborted) return undefined;
     const userMessage = [...state.messages].reverse().find(message => message.role === 'user');
     const turn = this.turns.get(state);
     return turn && turn.userMessage === userMessage ? turn : undefined;
   }
 
-  set(state: BaseThreadState, provider: BaseLanguageModel, candidates: ModelCandidate[]): void {
+  set(state: BaseThreadState, provider: BaseLanguageModel, candidates: ModelCandidate[], signal?: AbortSignal): void {
+    if (signal?.aborted) return;
     const userMessage = [...state.messages].reverse().find(message => message.role === 'user');
     this.turns.set(state, { userMessage, provider, candidates: [...candidates] });
   }
