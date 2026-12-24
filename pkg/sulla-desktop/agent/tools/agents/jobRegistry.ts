@@ -115,6 +115,12 @@ export interface AgentJobTask extends ResultTracking {
   runLocation?: 'vm' | 'container';
   /** Per-launch "Run sandboxed" override; undefined defers to the agent definition. */
   sandboxed?: boolean;
+  /** Per-launch shared-workspace repo (canonical owner/name); the launcher ignores it until shared workspaces ship. */
+  workspaceRepo?: string;
+  /** Per-launch requested branch in workspaceRepo. Distinct from `branch`, the branch observed for workspacePath. */
+  workspaceBranch?: string;
+  /** Per-launch workspace need override (spawn_agent `workspace`): code or none. */
+  workspaceNeed?: import('../../services/workspaces/WorkspaceNeedPolicy').WorkspaceNeed;
   workspacePath?: string;
   /** Git branch observed for workspacePath when the task was launched. */
   branch?: string;
