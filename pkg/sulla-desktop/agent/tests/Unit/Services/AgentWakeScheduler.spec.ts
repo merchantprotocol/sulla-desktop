@@ -229,28 +229,44 @@ describe('AgentWakeScheduler', () => {
     vi.useRealTimers();
   });
 
-  // Story: A wait that cannot be delivered is retried a bounded number of times, then left for the next resume
-  // Asked: 2026-12-23 · Source: S3 of the "Stop the silent wake loop" epic acceptance list
-  // Catches: an undeliverable wake re-armed forever (30 s to 2 min loop) instead of stopping after 8 deferrals
-  it('stops re-arming a wait after 8 deferred deliveries and leaves it due without a timer', async() => {
+  // Story: A parked manager's wake is never abandoned: a wake deferred for 30+ minutes still completes, exactly once
+  // Asked: 2026-12-23 · Source: silent-wake-loop epic review fix R2 (supersedes the earlier "stop after 8 deferrals" idea)
+  // Catches: a retry cap that leaves a due wait without a timer, stranding the parked task until restart; or retries slower than 5 min / delivery twice
+  it('keeps retrying a deferred wake every 5 minutes at most and delivers it exactly once when the thread frees up', async() => {
     vi.useFakeTimers();
     let now = 2;
     const clock = () => now;
     const repository = new MemoryWaitRepository(wait('job-1'), clock);
-    const wake = vi.fn(async() => false);
+    let busy = true;
+    const callTimes: number[] = [];
+    const wake = vi.fn(async() => { callTimes.push(now); return !busy });
     const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
     await scheduler.start();
     await vi.advanceTimersByTimeAsync(0);
-    for (let attempt = 2; attempt <= 8; attempt++) {
-      const delay = AgentWakeScheduler.RETRY_DELAY_MS * (attempt - 1);
-      now += delay;
-      await vi.advanceTimersByTimeAsync(delay);
+    const thirtyFiveMinutes = 35 * 60_000;
+    const step = 1_000;
+    for (let elapsed = 0; elapsed < thirtyFiveMinutes; elapsed += step) {
+      now += step;
+      await vi.advanceTimersByTimeAsync(step);
     }
-    expect(wake).toHaveBeenCalledTimes(8);
-    now += 24 * 60 * 60 * 1_000;
-    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1_000);
-    expect(wake).toHaveBeenCalledTimes(8); // no further wake without a new resume
-    expect(repository.row('job-1', 0)?.state).toBe('scheduled'); // still due, not lost
+    expect(repository.row('job-1', 0)?.state).toBe('scheduled'); // still due, still armed
+    const gaps = callTimes.slice(1).map((time, index) => time - callTimes[index]);
+    expect(gaps.length).toBeGreaterThan(8);
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(AgentWakeScheduler.MAX_RETRY_DELAY_MS + step);
+    const callsWhileBusy = wake.mock.calls.length;
+
+    busy = false; // the thread is free: the next retry delivers
+    for (let elapsed = 0; elapsed < AgentWakeScheduler.MAX_RETRY_DELAY_MS + step; elapsed += step) {
+      now += step;
+      await vi.advanceTimersByTimeAsync(step);
+    }
+    expect(wake).toHaveBeenCalledTimes(callsWhileBusy + 1);
+    expect(repository.row('job-1', 0)?.state).not.toBe('scheduled');
+    for (let elapsed = 0; elapsed < 15 * 60_000; elapsed += 5_000) {
+      now += 5_000;
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    expect(wake).toHaveBeenCalledTimes(callsWhileBusy + 1); // delivered exactly once
     scheduler.stop();
     vi.useRealTimers();
   });

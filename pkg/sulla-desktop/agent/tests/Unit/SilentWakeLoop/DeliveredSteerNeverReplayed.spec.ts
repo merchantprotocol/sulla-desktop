@@ -194,3 +194,36 @@ describe('a completed wait is delivered once', () => {
     expect(DeliveredSteerLedger.alreadyDeliveredOrQueued(state, 'completion', {}, ['completion:job:0'])).toBe(false);
   });
 });
+
+describe('the ledger sorts input ids one by one', () => {
+  // Story: A manager message that arrives with an already-delivered one is still delivered
+  // Asked: 2026-12-23 · Source: S1 / review fix R1
+  // Catches: one delivered id hiding a new id in the same steer, or an id-less input called a replay
+  it('splits ids into fresh, delivered and queued and only calls it a replay when nothing is fresh', () => {
+    const state = newState();
+    state.messages.push(
+      steer('first', { jobMessageIds: ['m1'], steerPromptIncludedAt: Date.now() }), // already in a prompt
+      steer('queued', { jobMessageIds: ['m3'], steerPending: true }), // waiting for its turn
+    );
+
+    const split = DeliveredSteerLedger.splitParentInput(state, 'orchestrator', {}, ['m1', 'm2', 'm3']);
+    expect(split.delivered).toEqual(['m1']);
+    expect(split.queued).toEqual(['m3']);
+    expect(split.fresh).toEqual(['m2']);
+    expect(split.replay).toBe(false);
+    expect(split.metadataWithoutDropped({ jobMessageIds: ['m1', 'm2', 'm3'] }).jobMessageIds).toEqual(['m2']);
+
+    expect(DeliveredSteerLedger.splitParentInput(state, 'orchestrator', {}, ['m1']).replay).toBe(true);
+    expect(DeliveredSteerLedger.splitParentInput(state, 'orchestrator', {}, []).replay).toBe(false); // no identity: never a replay
+  });
+
+  it('counts a steer as delivered only by its own id or when ALL its input ids are known', () => {
+    const state = newState();
+    state.messages.push(steer('first', { jobMessageIds: ['m1'], steerPromptIncludedAt: Date.now() }));
+    const ledger = DeliveredSteerLedger.of(state);
+    ledger.recordDelivered(state.messages);
+    expect(ledger.wasDelivered(steer('mixed', { jobMessageIds: ['m1', 'm2'] }))).toBe(false);
+    expect(ledger.wasDelivered(steer('copy', { jobMessageIds: ['m1'] }))).toBe(true);
+    expect(ledger.wasDelivered(steer('anonymous'))).toBe(false);
+  });
+});

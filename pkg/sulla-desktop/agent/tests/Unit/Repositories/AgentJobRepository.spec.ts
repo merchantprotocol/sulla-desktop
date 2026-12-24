@@ -208,6 +208,22 @@ dbDescribe('AgentJobRepository', () => {
     expect(rows.map(row => row.jobId)).not.toContain(unrelated.jobId);
   });
 
+  // Story: A reopened worker starts with fresh "[SILENT]" settlement state (no inherited reminder, park or blocker marker)
+  // Asked: 2026-12-23 · Source: silent-wake-loop epic review fix R6
+  // Catches: a reopened generation inheriting reminderSent/autoParkCount/silentTurnCount/consumedInputIds/noProgressBlockerPostedAt/waitReason, so it parks at once or never alerts its manager again
+  it('strips the silent-turn counters and park markers when a task is reopened', async() => {
+    const input = job('repository-reopen-strips-silent-state');
+    input.tasks[0] = { ...input.tasks[0], status: 'completed', generation: 1, reminderSent: true, autoParkCount: 2, silentTurnCount: 3,
+      consumedInputIds: ['m-old'], noProgressBlockerPostedAt: 123, waitReason: 'no_progress_park', status_note: 'keep' } as any;
+    await repository.insertJob(input);
+    await repository.complete({ ...input, status: 'completed', finishedAt: Date.now() });
+    expect(await repository.claimReopen(input.jobId, 0, 1)).toMatchObject({ generation: 2 });
+    const [row] = await database.query<any>('SELECT tasks FROM agent_jobs WHERE job_id=$1', [input.jobId]);
+    const task = row.tasks[0];
+    for (const key of ['reminderSent', 'autoParkCount', 'silentTurnCount', 'consumedInputIds', 'noProgressBlockerPostedAt', 'waitReason']) expect(task).not.toHaveProperty(key);
+    expect(task).toMatchObject({ status: 'running', generation: 2, label: 'lane', status_note: 'keep' });
+  });
+
   it('refuses reopen claims for stopped, failed, over-limit, and actively leased tasks', async() => {
     // risk: replaying terminal work or running two generations concurrently
     const createSettled = async(id: string, taskStatus: 'completed' | 'blocked' | 'error' | 'stopped', jobStatus: AgentJob['status']) => {
