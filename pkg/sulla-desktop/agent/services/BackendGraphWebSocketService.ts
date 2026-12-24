@@ -115,6 +115,7 @@ import type { ModelCandidate } from '../languagemodels/modelRouter';
 
 import type { CalendarEventData } from './CalendarClient';
 import type { AgentGraphState } from '../nodes/Graph';
+import { TurnCancellationPolicy } from './AgentContainerStartupRetry';
 
 const HEARTBEAT_CHANNEL_ID = 'heartbeat';
 const RESUME_CONTINUE_DELAY_MS = 1_000;
@@ -344,7 +345,14 @@ export class BackendGraphWebSocketService {
   private readonly completionWakeFlights = new Map<string, CompletionWakeFlight>();
   /** Keeps post-start receipt settlement visible to drain after coalescing is released. */
   private readonly completionWakeSettlements = new Set<Promise<void>>();
-  private readonly heartbeatThreadIdentity = new HeartbeatThreadIdentity();
+  private heartbeatThreadIdentityInstance?: HeartbeatThreadIdentity;
+  /**
+   * Stateless identity helper, created on first use so a prototype-built service
+   * (no constructor/field initializers) still routes Heartbeat messages.
+   */
+  private get heartbeatThreadIdentity(): HeartbeatThreadIdentity {
+    return this.heartbeatThreadIdentityInstance ??= new HeartbeatThreadIdentity();
+  }
   private readonly heartbeatWakeRequester?: HeartbeatWakeRequester;
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
   private decisionAnswerRetrying = false;
@@ -2174,7 +2182,7 @@ export class BackendGraphWebSocketService {
     const stopMemoryWriters = import('../app/Providers/MemoryWriterInboxServiceProvider')
       .then(({ memoryWriterInboxProvider }) => memoryWriterInboxProvider.stopWriters(10_000))
       .catch(error => console.warn('[BackendGraphWS] Memory writers failed to stop:', error));
-    for (const abort of this.activeAborts.values()) abort.abort();
+    for (const abort of this.activeAborts.values()) abort.abort('dispose');
     GraphRegistry.abortRuntimeRuns();
     await Promise.all([
       (async() => {
@@ -2207,7 +2215,7 @@ export class BackendGraphWebSocketService {
     this.unsubscribes.forEach(unsub => unsub());
     this.unsubscribes = [];
     for (const [, abort] of this.activeAborts) {
-      abort.abort();
+      abort.abort('dispose');
     }
     for (const key of this.activeAborts.keys()) { releaseChatActivity(`graph:${ key }`); agentJobProvider.workSleepPrevention.chatRunEnded(key); }
     this.activeAborts.clear();
@@ -3318,7 +3326,7 @@ export class BackendGraphWebSocketService {
     try {
       await this.handleChannelMessage(channelId, triggerType, msg);
     } catch (err: any) {
-      if (err?.name === 'AbortError' || agentExecutionReadiness.draining) return;
+      if (new TurnCancellationPolicy().isCancellation(err) || agentExecutionReadiness.draining) return;
       console.error(`[BackendGraphWS] ${ msg.type } on ${ channelId } failed before the agent started:`, err);
       if (msg.type !== 'user_message' && msg.type !== 'inject_message') return;
       const data = typeof msg.data === 'string' ? {} : (msg.data as any);
@@ -4023,6 +4031,9 @@ export class BackendGraphWebSocketService {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
+    // Wake-time recovery redispatches only nudge a thread to continue. A live run on
+    // the thread already is that continuation, so they never supersede it.
+    const recoveryRedispatch = metadata?.source === 'system_resume' || metadata?.source === 'provider_quota_resume' || restartTurn;
     const guardInputSource = typeof inputSource === 'string' && inputSource
       ? inputSource
       : typeof metadata?.inputSource === 'string' && metadata.inputSource
@@ -4165,6 +4176,20 @@ export class BackendGraphWebSocketService {
       const result = await GraphRegistry.getOrCreateAgentGraph(parkedIdentity?.agentId ?? agentId, threadId) as { graph: any; state: AgentGraphState };
       const graph = result.graph;
       state = result.state;
+      if (recoveryRedispatch && this.activeAborts.get(abortKey)?.aborted === false) {
+        // R4: never supersede the live run. A resume nudge is only 'accepted' once it is
+        // actually delivered into that run (the way handleParentInput steers it); otherwise
+        // it is 'deferred' and its coordinator keeps the target queued. No new run starts
+        // here and no timer is armed, so a deferred resume cannot spin into empty re-wakes.
+        if (restartTurn) {
+          console.log(`[BackendGraphWS] Skipping ${ metadata?.source } redispatch for ${ threadId }: a run on this thread is already active.`);
+          return 'accepted';
+        }
+        const delivered = message.trim().length > 0 && this.injectActiveParentInput(channelId, threadId, 'orchestrator', message,
+          { ...metadata, inputSource: metadata?.inputSource || 'system' }, []);
+        console.log(`[BackendGraphWS] ${ delivered ? 'Steered' : 'Deferred' } ${ metadata?.source } nudge for ${ threadId }: a run on this thread is already active.`);
+        return delivered ? 'accepted' : 'deferred';
+      }
       if (decisionTurn || restartTurn) {
         if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
         if (restartTurn && (this.recoveryAbort.signal.aborted || this.deliveringDecisionThreads.has(threadId))) return 'deferred';
@@ -4372,9 +4397,17 @@ export class BackendGraphWebSocketService {
       // they share a thread id.
       if ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted)) return 'deferred';
       const prior = this.activeAborts.get(abortKey);
+      if (recoveryRedispatch && prior && prior !== runAbort && !prior.aborted) {
+        if (wakeTurnToRepark) {
+          const claim = wakeTurnToRepark;
+          wakeTurnToRepark = undefined;
+          await agentJobLifecycle.endDormantWakeTurn(claim.jobId, claim.taskIndex);
+        }
+        return 'accepted';
+      }
       if (prior && prior !== runAbort) {
         try {
-          prior.abort();
+          prior.abort(`superseded-by:${ metadata?.source ?? inputSource ?? 'new-turn' }`);
         } catch {
           // already aborted
         }
@@ -4700,7 +4733,10 @@ export class BackendGraphWebSocketService {
       turnConsumedInput = true;
       completionConsumption.confirmSeen();
     } catch (err: any) {
-      const quotaPolicy = state && !runAbort?.signal.aborted && err?.name !== 'AbortError'
+      // A cancelled run (Stop, superseded, shutdown) ends quietly: an aborted run signal, a top-level
+      // AbortError, or a wake-gate cancellation. A provider error wrapping an AbortError still surfaces.
+      const runCancelled = new TurnCancellationPolicy().isCancellation(err, runAbort?.signal);
+      const quotaPolicy = state && !runCancelled
         ? this.ensureQuotaWaitPolicy()
         : undefined;
       const quotaWait = quotaPolicy?.hasActiveWaitRefusal(err)
@@ -4720,7 +4756,7 @@ export class BackendGraphWebSocketService {
         }
         parkedForQuotaWait = true;
         turnConsumedInput = true;
-      } else if (err?.name === 'AbortError') {
+      } else if (runCancelled) {
         turnOutcome = 'aborted';
         turnTimingLifecycle?.setOutcome(turnOutcome);
         if (isCurrentRun()) {
@@ -4754,12 +4790,16 @@ export class BackendGraphWebSocketService {
             channelId, threadId, agentId, state, wakeTurnJobId: wakeTurnToRepark?.jobId, wakeTurnTaskIdx: wakeTurnToRepark?.taskIndex,
           }),
         });
-        this.emitMessage(channelId, 'assistant_message', {
-          content,
-          role:      'assistant',
-          thread_id: threadId,
-          runEnded:  true,
-        });
+        // A run that registered an abort and was then replaced has its failure logged, never posted.
+        // A turn that never registered a runAbort cannot be superseded, so its failure always shows.
+        if (!runAbort || isCurrentRun()) {
+          this.emitMessage(channelId, 'assistant_message', {
+            content,
+            role:      'assistant',
+            thread_id: threadId,
+            runEnded:  true,
+          });
+        }
       }
     } finally {
       try { turnTimingLifecycle?.finish() } catch { /* perf logging must not change turn settlement */ }
