@@ -9,9 +9,9 @@ vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { g
 import { AgentTabWebContentsResolver } from '../../../../main/browserTabs/AgentTabWebContentsResolver';
 
 const contents = (url: string, destroyed = false) => ({ getURL: () => url, isDestroyed: () => destroyed }) as any;
-const record = (assetId: string, sessionId: string, createdAt: number) => ({
+const record = (assetId: string, sessionId: string, createdAt: number, status: 'idle' | 'closed' = 'idle') => ({
   assetId,
-  snapshot: { sessionId, createdAt },
+  snapshot: { sessionId, createdAt, status },
 }) as any;
 
 function harness(options: {
@@ -20,6 +20,7 @@ function harness(options: {
   inline?: Record<string, any>;
   hidden?: Record<string, any>;
   unavailableSessions?: string[];
+  waitForAgent?: (sessionId: string) => Promise<boolean>;
 } = {}) {
   const managed = options.managed ?? {};
   const records = options.records ?? [];
@@ -29,7 +30,7 @@ function harness(options: {
   const tabViews = { getWebContents: vi.fn((id: string) => managed[id] ?? null), wakeView };
   const inlineSessions = {
     listForAgents: vi.fn(async() => records),
-    waitForAgent: vi.fn(async(id: string) => !(options.unavailableSessions ?? []).includes(id)),
+    waitForAgent: vi.fn(options.waitForAgent ?? (async(id: string) => !(options.unavailableSessions ?? []).includes(id))),
     getWebContents: vi.fn((id: string) => inline[id] ?? null),
   };
   const hiddenTabs = { getHiddenTabWebContents: vi.fn((id: string) => hidden[id] ?? null) };
@@ -76,10 +77,10 @@ describe('AgentTabWebContentsResolver', () => {
     }).resolver.resolve('chrome-tab-collision')).toBeNull();
   });
 
-  // Story: Jonathon's exact inline-session semantics select the newest matching session, even when another agent reused the same public id.
-  // Asked: 2026-12-23 · Source: issue #4519 break-it acceptance
-  // Catches: an older same-id inline session being filled instead of the newest exact match.
-  it('selects the newest exact inline match and never falls back by origin', async() => {
+  // Story: Jonathon gets tab_unavailable rather than filling an arbitrary owner's tab when exact public ids collide.
+  // Asked: 2026-12-23 · Source: issue #4519 independent review follow-up
+  // Catches: two open inline sessions with one public asset id silently selecting one credential target.
+  it('refuses ambiguous open inline matches and never falls back by origin', async() => {
     const oldTab = contents('https://same.example.test/login');
     const newestTab = contents('https://same.example.test/login');
     const sameOriginButDifferentId = contents('https://same.example.test/login');
@@ -88,8 +89,43 @@ describe('AgentTabWebContentsResolver', () => {
       inline: { 'old-session': oldTab, 'new-session': newestTab, 'other-session': sameOriginButDifferentId },
     });
 
-    expect((await resolver.resolve('shared-id'))?.webContents).toBe(newestTab);
+    expect(await resolver.resolve('shared-id')).toBeNull();
     expect((await resolver.resolve('different-id'))?.webContents).toBe(sameOriginButDifferentId);
     expect(await resolver.resolve('https://same.example.test/login')).toBeNull();
   });
+
+  // Story: Jonathon can still autofill an open inline tab after a newer, closed record reused its public id.
+  // Asked: 2026-12-23 · Source: issue #4519 independent review follow-up
+  // Catches: a closed newest record shadowing the only live exact match.
+  it('ignores a closed newest record when one open exact match remains', async() => {
+    const openTab = contents('https://same.example.test/login');
+    const { resolver, inlineSessions } = harness({
+      records: [record('shared-id', 'open-session', 1), record('shared-id', 'closed-session', 2, 'closed')],
+      inline: { 'open-session': openTab, 'closed-session': contents('https://closed.example.test/login') },
+    });
+
+    expect((await resolver.resolve('shared-id'))?.webContents).toBe(openTab);
+    expect(inlineSessions.waitForAgent).toHaveBeenCalledWith('open-session');
+  });
+
+  // Story: Jonathon gets a bounded tab_unavailable refusal when an inline tab never becomes ready.
+  // Asked: 2026-12-23 · Source: issue #4519 independent review follow-up
+  // Catches: vault/autofill hanging forever inside waitForAgent.
+  it('returns unavailable when waitForAgent exceeds its bounded timeout', async() => {
+    vi.useFakeTimers();
+    try {
+      const { resolver } = harness({
+        records: [record('slow-asset', 'slow-session', 1)],
+        inline: { 'slow-session': contents('https://slow.example.test/login') },
+        waitForAgent: async() => new Promise<boolean>(() => undefined),
+      });
+
+      const pending = resolver.resolve('slow-asset');
+      await vi.advanceTimersByTimeAsync(6_000);
+      await expect(pending).resolves.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
 });
