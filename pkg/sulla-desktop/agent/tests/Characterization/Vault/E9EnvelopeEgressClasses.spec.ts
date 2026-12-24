@@ -17,6 +17,7 @@ import { UpstreamEgressDiagnostics } from '../../../../../../services/sulla-vaul
 import { registerCloudSyncRoutes as legacyRegisterCloudSyncRoutes } from '../../Support/E9Legacy/routes.legacy';
 import { SYNC_SCHEMA_SQL as LEGACY_SYNC_SCHEMA_SQL } from '../../Support/E9Legacy/schema.legacy';
 import * as legacyEgress from '../../Support/E9Legacy/upstreamEgress.legacy';
+import { E9CloudSyncRouteDrift } from '../../Support/Vault/E9CloudSyncRouteDrift';
 
 type RouteHandler = (request: unknown, response: unknown) => Promise<void>;
 
@@ -50,8 +51,12 @@ class RouteProbe {
     return res;
   }
 
+  /** Hits every registered route except the ones added after the legacy freeze (the legacy copy has none of them). */
   async hitAll(body: unknown) {
-    for (const route of this.posts) await route.handler({ body }, this.response());
+    for (const route of this.posts) {
+      if (E9CloudSyncRouteDrift.addedPaths.includes(route.path)) continue;
+      await route.handler({ body }, this.response());
+    }
     return { paths: this.posts.map(route => route.path), answers: this.answers, runnerCalls: this.runnerCalls };
   }
 }
@@ -74,7 +79,8 @@ describe('E9 new classes equal legacy behaviour', () => {
           legacyRegisterCloudSyncRoutes(legacy.app() as never, legacy.runner(failure) as never, identity);
           const current = new RouteProbe();
           new CloudSyncRoutes(current.runner(failure) as never, identity).register(current.app() as never);
-          expect(await current.hitAll(body)).toEqual(await legacy.hitAll(body));
+          const legacyOutcome = await legacy.hitAll(body);
+          expect(await current.hitAll(body)).toEqual({ ...legacyOutcome, paths: E9CloudSyncRouteDrift.currentPaths(legacyOutcome.paths) });
         }
       }
     }

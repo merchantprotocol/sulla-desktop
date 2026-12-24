@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 
 import { VaultApplication } from '../../../../../../services/sulla-vault/src/app';
 import { createApp as createLegacyApp } from '../../Support/E9Legacy/app.legacy';
-import { AuthorityDouble, DatabaseDouble, VaultAppConfigFactory, VaultAppProbe, VaultRouteTable } from '../../Support/Vault/E9VaultAppHarness';
+import { AuthorityDouble, DatabaseDouble, IntendedRouteDrift, VaultAppConfigFactory, VaultAppProbe, VaultRouteTable } from '../../Support/Vault/E9VaultAppHarness';
 
 describe('E9 VaultApplication', () => {
   const config = new VaultAppConfigFactory();
@@ -20,7 +20,8 @@ describe('E9 VaultApplication', () => {
     const table = new VaultRouteTable();
     const legacy = table.describe(createLegacyApp(new DatabaseDouble().db, config.create(), { localAuthority: new AuthorityDouble().authority }));
     const current = table.describe(new VaultApplication(new DatabaseDouble().db, config.create(), { localAuthority: new AuthorityDouble().authority }).build());
-    expect(current).toEqual(legacy);
+    // Layers added on purpose after the E9 freeze, each tied to its commit in IntendedRouteDrift.
+    expect(current).toEqual(new IntendedRouteDrift().apply(legacy));
   });
 
   it('serves the enrollment routes from its declared paths', () => { // risk: bundled image missing Desktop enrollment routes

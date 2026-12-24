@@ -10,6 +10,7 @@
 import http from 'node:http';
 
 import type express from 'express';
+import { expect } from 'vitest';
 
 import type { VaultConfig } from '../../../../../../services/sulla-vault/src/config';
 import type { Database } from '../../../../../../services/sulla-vault/src/db';
@@ -221,5 +222,39 @@ export class VaultRouteTable {
       handlers: layer.route ? layer.route.stack.length : undefined,
       matches: VaultRouteTable.probes.filter(probe => layer.match(probe)),
     }));
+  }
+}
+
+/** Route-table layers added on purpose after the E9 freeze, inserted where the current app mounts them. */
+export class IntendedRouteDrift {
+  /**
+   * 31c5b38b (#3185) / 8fd5bd3e (#3302): call instrumentation and broker admission run as two more
+   * app-wide middleware ahead of the JSON parser.
+   */
+  private static readonly middlewareBeforeJsonParser = 2;
+  /** 3d8725db (#3270) agent-metadata, c28b1170 (#4355) presence, ce6fa808 website-login fill. */
+  private static readonly routesAfterMetadata = [
+    '/v1/broker/integrations/:integrationId/agent-metadata',
+    '/v1/broker/integrations/:integrationId/presence',
+    '/v1/broker/website-login/fill-action',
+  ];
+
+  apply(legacy: unknown[]): unknown[] {
+    const layers = legacy as Array<Record<string, unknown>>;
+    const parser = layers.findIndex(layer => layer.name === 'jsonParser');
+    expect(parser, 'legacy JSON parser layer').toBeGreaterThan(0);
+    const metadata = layers.findIndex(layer => layer.path === '/v1/broker/integrations/:integrationId/metadata');
+    expect(metadata, 'legacy integration metadata route').toBeGreaterThan(parser);
+    const appWide = layers[parser - 1];
+    const added = IntendedRouteDrift.routesAfterMetadata.map(path => ({
+      kind: 'route', name: 'handle', path, methods: ['post'], handlers: 1, matches: [],
+    }));
+    return [
+      ...layers.slice(0, parser),
+      ...Array.from({ length: IntendedRouteDrift.middlewareBeforeJsonParser }, () => ({ ...appWide })),
+      ...layers.slice(parser, metadata + 1),
+      ...added,
+      ...layers.slice(metadata + 1),
+    ];
   }
 }
