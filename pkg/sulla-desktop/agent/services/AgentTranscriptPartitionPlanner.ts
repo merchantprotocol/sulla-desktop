@@ -108,6 +108,18 @@ export class AgentTranscriptPartitionPlanner {
     return input.totalBytes > threshold;
   }
 
+  /**
+   * How much of the pre-partitioning table to copy forward before dropping
+   * it: up to 90% of the cap (everything when there is no cap). A low disk
+   * halves that (1 GB without a cap); a critical disk copies nothing.
+   */
+  legacyCopyBudgetBytes(capBytes: number | null, pressure: 'normal' | 'emergency' | 'critical'): number | null {
+    if (pressure === 'critical') return 0;
+    const target = this.capTargetBytes(capBytes);
+    if (pressure === 'emergency') return target === null ? AgentTranscriptPartitionPlanner.SMALL_CAP_BYTES : Math.floor(target / 2);
+    return target;
+  }
+
   capTargetBytes(capBytes: number | null): number | null {
     return capBytes === null ? null : Math.floor(capBytes * AgentTranscriptStoragePolicy.CAP_TARGET_RATIO);
   }
