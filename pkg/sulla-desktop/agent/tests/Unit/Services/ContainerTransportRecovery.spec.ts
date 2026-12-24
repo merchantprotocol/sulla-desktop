@@ -425,7 +425,9 @@ describe('launcher default transport ownership', () => {
 
       // A different verified v2 issuer owns its own default, not this one.
       const original = agentContainerRuntimeRegistry.require({ ...fresh, request_id: 'fixture' });
-      const other = { ...binding }; // Replacement at the same pod, including identical identity labels.
+      // The launcher names pods with a generation suffix (AgentContainerNameGenerator), so the
+      // replacement must take the launcher's real pod id to actually displace it.
+      const other = { ...binding, podId: original.podId }; // Replacement at the same pod, including identical identity labels.
       const issuer = new ContainerSessionLeases(other, host, ['meta/ping'], 'other', key, 60_000,
         { replace: () => Promise.resolve(), remove: () => Promise.resolve() }, '2', Infinity, 'fixture-run');
       const unregister = agentContainerRuntimeRegistry.register(other, issuer);
@@ -438,7 +440,7 @@ describe('launcher default transport ownership', () => {
         expect(host.peekToolSession(id)?.transportVersion).toBeUndefined();
       } finally { otherDefault.revoke(); unregister(); await issuer.close() }
       // A copy of the labels does not own this session.
-      host.rebindSession(id, state, 60_000, { ...binding });
+      host.rebindSession(id, state, 60_000, { ...binding, podId: original.podId });
       expect(host.peekToolSession(id)?.transportVersion).toBeUndefined();
 
       // Closing the lifecycle is what ends the token (it replaced the timer as the bound).
