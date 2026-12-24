@@ -21,8 +21,8 @@ const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
   createView: viewManager.createView,
   destroyView: viewManager.destroyView,
-  getWebContents: (assetId: string) => assetId === 'caller-own-login'
-    ? { getURL: () => 'https://login.example.test/' }
+  getWebContents: (assetId: string) => ['human-login', 'other-agent-login', 'caller-own-login'].includes(assetId)
+    ? { id: assetId, getURL: () => 'https://login.example.test/', isDestroyed: () => false }
     : null,
   wakeView: vi.fn(),
 }) } }));
