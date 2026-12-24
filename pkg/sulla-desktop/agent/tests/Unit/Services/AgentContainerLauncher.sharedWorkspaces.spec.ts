@@ -19,6 +19,7 @@ import { GUEST_AGENT_WORKSPACES_ROOT, GUEST_PROVIDER_FILES_ROOT, GUEST_RUNTIME_R
 import { SharedWorkspaceLayout } from '../../../services/workspaces/SharedWorkspaceLayout';
 import { SharedWorkspaceSession } from '../../../services/workspaces/SharedWorkspaceSession';
 import { SharedWorkspaceSessionBusyError } from '../../../services/workspaces/SharedWorkspaceErrors';
+import { providerCliSnapshotForSelection } from '@pkg/shared/providerCliSelection';
 import { runCommand } from '../../../tools/util/CommandRunner';
 
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
@@ -36,6 +37,7 @@ const edges = vi.hoisted(() => ({
   chownGuestPaths: vi.fn(async() => {}),
   providerFilesDispose: vi.fn(async() => {}),
   createProviderFiles: vi.fn(),
+  cliHold: vi.fn(),
 }));
 beforeEach(() => {
   edges.seedContentAddressedDirectoryIntoGuest.mockImplementation(async() => `${ GUEST_RUNTIME_ROOT }/memory-seed/memory-seed-${ 'a'.repeat(64) }`);
@@ -65,6 +67,7 @@ vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: a
 vi.mock('../../../services/ContainerProviderFileTransport', async original => ({ ...await original<object>(),
   ContainerProviderFileTransport: { create: edges.createProviderFiles },
 }));
+vi.mock('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime', () => ({ providerCliCacheRuntime: { liveSnapshots: { hold: edges.cliHold }, fence: { admit: async() => ({ release: () => {} }) } } }));
 vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => false }));
 vi.mock('../../../database/models/WorkFileClaimModel', () => ({ WorkFileClaimModel: { listActive: async() => [] } }));
 vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {}, del: async() => {}, scan: async() => ['0', []], onReady: () => {} } }));
@@ -386,5 +389,93 @@ describe('startup orphan secret sweep', () => {
       expect(existsSync(path.join(root, 'sulla-agent-a-0-gen-jti2/SULLA_API_TOKEN'))).toBe(false);
       expect(existsSync(path.join(root, 'empty-agent-dir'))).toBe(false);
     } finally { rmSync(root, { recursive: true, force: true }) }
+  });
+});
+
+/** A launch port that behaves like the real one about claims: one live session per job#task until it leaves. */
+function claimingPort() {
+  const base = fakeSharedPort();
+  const live = new Set<string>();
+  const port = {
+    join: vi.fn(async(req: { jobId: string; taskIndex: number }) => {
+      const key = `${ req.jobId }#${ req.taskIndex }`;
+      if (live.has(key)) throw new SharedWorkspaceSessionBusyError(key, 'sulla-ws-acme--widgets');
+      live.add(key);
+      return { kind: 'joined' as const, join: base.join };
+    }),
+    leave: vi.fn(async(join: { session: { sessionId: string } }) => { live.clear(); return { action: 'keep', reports: [], summary: 'kept', workspaceGitState: undefined } as any }),
+  };
+  return { port, live, base };
+}
+
+describe('a failed shared launch never strands its claim', () => {
+  // Story: A shared-workspace task that fails while starting can be retried straight away (no "already has a live session" until Sulla restarts)
+  // Asked: 2026-12-24 · Source: Coding Manager brief, #4648 (join is the last step before the lifecycle try)
+  // Catches: a throw after the join but outside the lifecycle catch leaving the live claim, so every retry is refused as busy
+  it('releases the claim when startup fails after the join, and the same task joins again', async() => {
+    fakeGuest();
+    const { port, live } = claimingPort();
+    const { dependencies } = deps({ sharedWorkspaces: port });
+    edges.createProviderFiles.mockRejectedValueOnce(new Error('provider files unavailable'));
+    await withHost(async() => {
+      await expect(createAgentContainerLifecycle(run({ workspace: sharedDecision }), dependencies)).rejects.toThrow();
+      expect(port.leave).toHaveBeenCalledWith(expect.anything(), 'lifecycle-startup-failed', expect.anything());
+      expect(live.size).toBe(0);
+      const again = await createAgentContainerLifecycle(run({ workspace: sharedDecision }), dependencies);
+      try { expect(again.workspaceMode).toBe('shared') } finally { await again.close('delegated-job-finished') }
+    });
+  });
+
+  // Story: same as above
+  // Catches: setup that runs before the join (CLI snapshot hold) throwing after a claim was already taken
+  it('takes no claim when setup before the join throws', async() => {
+    fakeGuest();
+    const { port, live } = claimingPort();
+    const { dependencies } = deps({ sharedWorkspaces: port });
+    edges.cliHold.mockImplementationOnce(() => { throw new Error('inventory offline') });
+    await withHost(async() => {
+      await expect(createAgentContainerLifecycle(run({ workspace: sharedDecision, providerCliSnapshot: providerCliSnapshotForSelection({ codex: '0.163.0' }) }), dependencies)).rejects.toThrow('inventory offline');
+      expect(port.join).not.toHaveBeenCalled();
+      expect(live.size).toBe(0);
+    });
+  });
+
+  // Story: Pinned provider CLI versions are released when a launch is refused at the join, so retention can prune them later
+  // Asked: 2026-12-24 · Source: Coding Manager brief, #4648 (cliSnapshotHold release on join failure)
+  // Catches: a refused join (task already live) leaving the CLI snapshot hold in the live inventory forever, and the refusal being turned into a different error or a container cleanup
+  it('releases the CLI snapshot hold and rethrows the retryable refusal when the join is busy', async() => {
+    const guest = fakeGuest();
+    const release = vi.fn();
+    edges.cliHold.mockReturnValue({ release });
+    const shared = fakeSharedPort({ outcome: 'throw', error: new SharedWorkspaceSessionBusyError('job1#0', 'sulla-ws-acme--widgets') });
+    const { dependencies } = deps({ sharedWorkspaces: shared.port });
+    await withHost(async() => {
+      const error = await createAgentContainerLifecycle(run({ workspace: sharedDecision, providerCliSnapshot: providerCliSnapshotForSelection({ codex: '0.163.0' }) }), dependencies).catch(e => e);
+      expect(error).toBeInstanceOf(AgentLaunchError);
+      expect(error.retryable).toBe(true);
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(shared.port.leave).not.toHaveBeenCalled();
+      expect(guest.created()).toBeUndefined();
+      expect(guest.guestArgs().some(a => a[0] === 'docker' && (a[1] === 'stop' || a[1] === 'rm'))).toBe(false);
+    });
+  });
+
+  // Story: Agents that don't share a repo workspace keep running in their own sulla-agent container exactly as before, including cleanup when startup fails
+  // Asked: 2026-12-24 · Source: Coding Manager brief, #4648 (sandboxed paths unchanged)
+  // Catches: the reordering changing the sandboxed container name or sending a sandboxed startup failure through the shared leave
+  it.each([
+    ['no workspace decision', {}],
+    ['mode none', { workspace: { mode: 'none', rule: 'chat', reason: 'r' } }],
+  ])('%s: a startup failure cleans up the sulla-agent container, never calls the shared leave', async(_name, extra) => {
+    const guest = fakeGuest();
+    const shared = fakeSharedPort();
+    const { dependencies } = deps({ sharedWorkspaces: shared.port });
+    edges.createProviderFiles.mockRejectedValueOnce(new Error('provider files unavailable'));
+    await withHost(async() => {
+      await expect(createAgentContainerLifecycle(run(extra), dependencies)).rejects.toThrow();
+      expect(shared.port.join).not.toHaveBeenCalled();
+      expect(shared.port.leave).not.toHaveBeenCalled();
+      expect(guest.guestArgs().some(a => a[0] === 'docker' && (a[1] === 'rm' || a[1] === 'stop') && a.some(x => /^sulla-agent-/.test(x)))).toBe(true);
+    });
   });
 });
