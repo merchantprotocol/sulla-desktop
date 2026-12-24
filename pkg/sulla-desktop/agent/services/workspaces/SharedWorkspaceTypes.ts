@@ -1,0 +1,81 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import type { GuestRuntimeIdentity } from '../GuestRuntimeTransport';
+
+/**
+ * Runs one bounded command in the Sulla guest VM (the `sulla-runtime exec --`
+ * channel). `GuestRuntimeWorkspaceCommands` adapts the existing `runGuest`
+ * helper; tests pass a fake.
+ */
+export interface WorkspaceGuestCommands {
+  run(args: string[], input?: string | Buffer, timeoutMs?: number): Promise<string>;
+}
+
+/** Resolves the agent image the per-agent launcher uses, already present in the guest. */
+export interface AgentImageProvider {
+  image(): Promise<string>;
+}
+
+/** The guest login identity every workspace process runs as. */
+export interface GuestIdentityProvider {
+  identity(): Promise<GuestRuntimeIdentity>;
+}
+
+/** Answers whether an agent job still exists; a writer lease of a dead job is stale. */
+export interface JobLivenessProbe {
+  isJobAlive(jobId: string): Promise<boolean>;
+}
+
+/** Token-free VM mirror of a GitHub repo (see gitCache/GitMirrorCache). Returns the guest mirror path. */
+export interface WorkspaceMirrorSource {
+  ensure(owner: string, repo: string): Promise<string>;
+}
+
+/** One long-lived per-repo workspace: a container, one main checkout, one install. */
+export interface SharedWorkspace {
+  /** Normalized `owner/name`, lower case. */
+  repo:          string;
+  containerName: string;
+  /** Main checkout (detached at the default branch); worktrees live in its sibling `wt/`. */
+  checkoutPath:  string;
+  /** Named Docker volume holding the shared package caches. */
+  storeVolume:   string;
+}
+
+/** A branch worktree an agent works in. */
+export interface AttachedWorktree {
+  workspace: SharedWorkspace;
+  branch:    string;
+  path:      string;
+  readOnly:  boolean;
+}
+
+/** Contents of a branch writer lease file. */
+export interface WriterLease {
+  jobId:      string;
+  instance:   string;
+  branch:     string;
+  acquiredAt: number;
+}
+
+/** What a worktree holds that GitHub does not. */
+export interface WorktreeLocalState {
+  branch:          string;
+  path:            string;
+  /** Commits on the branch that are not on any origin ref the mirror knows. */
+  unpushedCommits: number;
+  /** Uncommitted tracked changes or untracked files. */
+  dirty:           boolean;
+}
+
+export interface DetachReport {
+  jobId:    string;
+  branch:   string;
+  path:     string;
+  removed:  boolean;
+  /** Set when the worktree was kept (or removed under force) with local-only work. */
+  localState: WorktreeLocalState;
+}
