@@ -11,6 +11,7 @@ type Client = Pick<PoolClient, 'query'>;
 interface IndexDefinition {
   name:       string;
   definition: string;
+  valid:      boolean;
 }
 
 /**
@@ -23,7 +24,7 @@ interface IndexDefinition {
  * suffix), and an empty partitioned table takes over the name, the id
  * sequence and every index definition. Nothing is copied here, so the
  * migration needs no free disk and never holds startup on a 6 GB table.
- * AgentTranscriptLegacyDrain later copies only the newest rows that fit under
+ * AgentTranscriptRetentionRun later copies only the newest rows that fit under
  * the cap, in small resumable batches, and then drops the legacy table.
  *
  * A partitioned table cannot keep the global UNIQUE (thread_id, line_sha256);
@@ -45,7 +46,7 @@ export class PartitionAgentTranscriptMessagesMigration {
   private static readonly LOCK_WAIT_MS = 15 * 60_000;
   private static readonly LOCK_POLL_MS = 250;
   private static readonly SWAP_ATTEMPTS = 40;
-  private static readonly SWAP_LOCK_TIMEOUT = '2s';
+  private static readonly SWAP_LOCK_TIMEOUT = '1s';
 
   static up(client: Client): Promise<void> {
     return new PartitionAgentTranscriptMessagesMigration(client).run('up');
@@ -102,14 +103,15 @@ export class PartitionAgentTranscriptMessagesMigration {
     return row?.relkind ?? null;
   }
 
+  /** Non-primary indexes; `valid` is false for a concurrent-build remnant, which is renamed but never copied. */
   private async indexDefinitions(table: string): Promise<IndexDefinition[]> {
-    const { rows } = await this.client.query<{ name: string; definition: string }>(`
-      SELECT index_class.relname AS name, pg_get_indexdef(index_data.indexrelid) AS definition
+    const { rows } = await this.client.query<{ name: string; definition: string; valid: boolean }>(`
+      SELECT index_class.relname AS name, pg_get_indexdef(index_data.indexrelid) AS definition,
+             index_data.indisvalid AND index_data.indisready AS valid
       FROM pg_index AS index_data
       JOIN pg_class AS index_class ON index_class.oid = index_data.indexrelid
       WHERE index_data.indrelid = to_regclass($1)
         AND NOT index_data.indisprimary
-        AND index_data.indisvalid
       ORDER BY index_class.relname
     `, [table]);
     return rows;
@@ -171,7 +173,7 @@ export class PartitionAgentTranscriptMessagesMigration {
     await this.client.query(`ALTER SEQUENCE ${ SEQUENCE } OWNED BY ${ TABLE }.id`);
 
     // Same names and definitions as before (0187/0191/0192/0201/0203/0208), so their readers and down migrations still match.
-    for (const index of indexes) {
+    for (const index of indexes.filter(item => item.valid)) {
       const definition = index.name === DEDUPE_INDEX || /^CREATE UNIQUE INDEX/i.test(index.definition)
         ? index.definition.replace(/^CREATE UNIQUE INDEX/i, 'CREATE INDEX')
         : index.definition;
@@ -188,10 +190,10 @@ export class PartitionAgentTranscriptMessagesMigration {
     // Legacy rows stop counting toward the live counter; the drain adds back what it copies.
     await this.client.query(`
       INSERT INTO agent_transcript_legacy_drain (singleton_id, status, legacy_live_bytes, legacy_live_rows)
-      SELECT 1, 'pending', COALESCE(state.live_bytes, 0) + COALESCE(deltas.bytes, 0), COALESCE(state.live_rows, 0) + COALESCE(deltas.rows, 0)
+      SELECT 1, 'pending', COALESCE(state.live_bytes, 0) + COALESCE(deltas.delta_bytes, 0), COALESCE(state.live_rows, 0) + COALESCE(deltas.delta_rows, 0)
       FROM (SELECT 1) AS one
       LEFT JOIN agent_transcript_storage_state AS state ON state.singleton_id = 1
-      CROSS JOIN (SELECT sum(delta_bytes)::bigint AS bytes, sum(delta_rows)::bigint AS rows FROM agent_transcript_storage_deltas) AS deltas
+      CROSS JOIN (SELECT sum(delta_bytes)::bigint AS delta_bytes, sum(delta_rows)::bigint AS delta_rows FROM agent_transcript_storage_deltas) AS deltas
       ON CONFLICT (singleton_id) DO UPDATE SET status = 'pending', cursor_at = NULL, cursor_id = NULL,
         legacy_live_bytes = EXCLUDED.legacy_live_bytes, legacy_live_rows = EXCLUDED.legacy_live_rows,
         copied_bytes = 0, copied_rows = 0, started_at = now(), finished_at = NULL
@@ -244,7 +246,7 @@ export class PartitionAgentTranscriptMessagesMigration {
     const { TABLE, LEGACY_TABLE, SEQUENCE, DEDUPE_INDEX, RETENTION_INDEX } = PartitionAgentTranscriptMessagesMigration;
     if (await this.relkind(TABLE) !== 'p') return;
     const columns = 'id, thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role, job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at, storage_bytes, tags';
-    const indexes = (await this.indexDefinitions(TABLE)).filter(index => index.name !== RETENTION_INDEX);
+    const indexes = (await this.indexDefinitions(TABLE)).filter(index => index.name !== RETENTION_INDEX && index.valid);
     await this.client.query(`LOCK TABLE ${ TABLE } IN ACCESS EXCLUSIVE MODE`);
 
     if (await this.relkind(LEGACY_TABLE) === 'r') {
@@ -306,8 +308,8 @@ export class PartitionAgentTranscriptMessagesMigration {
 
     await this.client.query(`
       UPDATE agent_transcript_storage_state
-      SET live_bytes = totals.bytes, live_rows = totals.rows, updated_at = now()
-      FROM (SELECT COALESCE(sum(storage_bytes), 0)::bigint AS bytes, count(*)::bigint AS rows FROM ${ TABLE }) AS totals
+      SET live_bytes = totals.total_bytes, live_rows = totals.total_rows, updated_at = now()
+      FROM (SELECT COALESCE(sum(storage_bytes), 0)::bigint AS total_bytes, count(*)::bigint AS total_rows FROM ${ TABLE }) AS totals
       WHERE singleton_id = 1
     `);
     await this.client.query('DELETE FROM agent_transcript_storage_deltas');

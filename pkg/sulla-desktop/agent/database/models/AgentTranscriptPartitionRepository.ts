@@ -198,8 +198,8 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
 
   /** Removes a whole partition: its files go straight back to the disk. */
   async dropPartition(partition: TranscriptPartition): Promise<{ rows: number; bytes: number }> {
-    const { rows: [totals] } = await this.client.query<{ rows: string; storage_bytes: string }>(
-      `SELECT count(*)::text AS rows, COALESCE(sum(storage_bytes), 0)::text AS storage_bytes FROM ${ this.ident(partition.name) }`,
+    const { rows: [totals] } = await this.client.query<{ row_count: string; storage_bytes: string }>(
+      `SELECT count(*)::text AS row_count, COALESCE(sum(storage_bytes), 0)::text AS storage_bytes FROM ${ this.ident(partition.name) }`,
     );
     await this.client.query(`SET statement_timeout = '${ AgentTranscriptStorageSession.DETACH_STATEMENT_TIMEOUT }'`);
     try {
@@ -208,8 +208,8 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
       await this.client.query(`SET statement_timeout = '${ AgentTranscriptStorageSession.STATEMENT_TIMEOUT }'`);
     }
     const bytes = await this.dropDetached(partition.name);
-    await this.recordDelta(-Number(totals.storage_bytes), -Number(totals.rows));
-    return { rows: Number(totals.rows), bytes };
+    await this.recordDelta(-Number(totals.storage_bytes), -Number(totals.row_count));
+    return { rows: Number(totals.row_count), bytes };
   }
 
   /** The age rule by event time inside the boundary partition (whole old partitions are dropped instead). */
