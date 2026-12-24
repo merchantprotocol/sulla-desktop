@@ -95,4 +95,14 @@ describe('Retiring the heartbeatPrompt setting', () => {
     expect((await run('   ')).writes).toHaveLength(0);
     expect((await run(null)).writes).toHaveLength(0);
   });
+  // Story: A stored copy of the old idea-lab default is retired even when line endings or trailing spaces changed its bytes, so it never becomes the human's instructions.
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md, live acceptance round 3 (#4582)
+  // Catches: a CRLF or whitespace-padded copy of the shipped default being appended to heartbeatMobileInstructions.
+  it.each([
+    ['CRLF line endings', (v: string) => v.replace(/\n/g, '\r\n')],
+    ['trailing whitespace on lines', (v: string) => v.split('\n').map(l => `${ l }  `).join('\n') + '\n\n'],
+    ['the shipped idea-lab phrase inside edited text', () => 'Be nice.\nBrainstorm at least five fresh ideas every wake.'],
+  ])('retires a default variant with %s without saving it as instructions', async(_name, mutate) => {
+    expect((await run(mutate(legacyDefault))).writes).toHaveLength(0);
+  });
 });

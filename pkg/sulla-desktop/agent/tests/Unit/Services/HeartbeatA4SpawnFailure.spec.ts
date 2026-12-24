@@ -3,7 +3,8 @@
 import '../../Support/TestHomeEnv';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { graphExecute, auditRecord, ack } = vi.hoisted(() => ({
+const { graphExecute, auditRecord, ack, notify } = vi.hoisted(() => ({
+  notify:       vi.fn(async(..._args: unknown[]) => undefined),
   graphExecute: vi.fn(async(_state: any, _entry: string) => undefined),
   auditRecord:  vi.fn(async(_row: any) => undefined),
   ack:          vi.fn(async(_ids: unknown) => undefined),
@@ -14,10 +15,12 @@ vi.mock('../../../database/models/SullaSettingsModel', () => ({ SullaSettingsMod
 vi.mock('../../../services/GraphRegistry', () => ({ GraphRegistry: { getOrCreateOverlordGraph: vi.fn(async() => ({ graph: { execute: graphExecute }, state: { metadata: {}, messages: [] } })) } }));
 vi.mock('../../../tools/util/CommandRunner', () => ({ runCommand: vi.fn(async() => ({ stdout: '', stderr: '', exitCode: 1 })) }));
 vi.mock('../../../middleware/SubconsciousMiddleware', () => ({ runSubconsciousMiddleware: vi.fn(async() => undefined) }));
+vi.mock('@pkg/main/chromeApi', () => ({ getChromeApi: () => ({ notifications: { create: notify } }) }));
 vi.mock('../../../tools/workflow/routines_digest', () => ({ buildRoutinesDigest: vi.fn(async() => '') }));
 
 import { GraphRegistry } from '../../../services/GraphRegistry';
 import { CliFaultError } from '../../../languagemodels/cliFaultRecovery';
+import { ProviderQuotaWaitActive, ProviderRateLimitWaitActive } from '../../../languagemodels/quota/ProviderQuotaWaitActive';
 import { InfrastructureFailure } from '../../../languagemodels/providerRecovery';
 import { HeartbeatNode } from '../../../nodes/HeartbeatNode';
 import { HeartbeatRunLease, type HeartbeatLeaseWork, type HeartbeatRunLeaseOwner, type HeartbeatRunLeaseStore } from '../../../services/HeartbeatRunLease';
@@ -61,7 +64,7 @@ function nodeWithReply(chat: () => Promise<any>): HeartbeatNode {
 const freshState = () => ({ metadata: { consecutiveSameNode: 0 }, messages: [{ role: 'user', content: 'wake' }] }) as any;
 
 describe('Heartbeat A4: a wake whose model cannot start is a failed wake', () => {
-  beforeEach(() => { graphExecute.mockReset(); auditRecord.mockClear(); ack.mockClear(); });
+  beforeEach(() => { graphExecute.mockReset(); auditRecord.mockClear(); ack.mockClear(); notify.mockClear(); });
 
   // Story: When the heartbeat's model CLI fails to spawn, the audit says failed with the reason, instead of done.
   // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md C1, live acceptance round 3
@@ -131,5 +134,35 @@ describe('Heartbeat A4: a wake whose model cannot start is a failed wake', () =>
     expect(rows.some(r => r.status === 'skipped' || r.status === 'done')).toBe(false);
     expect(graphExecute).not.toHaveBeenCalled();
     expect(service.getStatus().consecutiveFailures).toBe(1);
+  });
+  // Story: A heartbeat that keeps failing is recorded in the audit, and never raises an OS "operator is down" popup.
+  // Asked: 2026-12-23 · Source: Jonathon's rule: failures go to heartbeat_run_audit, no popups (live acceptance round 3, #4582)
+  // Catches: the failure-streak notification coming back after three failed wakes.
+  it('records repeated failures without any notification', async() => {
+    graphExecute.mockRejectedValue(new CliFaultError('spawn', 'synthetic cli spawn ENOENT'));
+    const service = wakeService();
+    for (let i = 0; i < 4; i++) await (service as any).triggerHeartbeat();
+    expect(service.getStatus().consecutiveFailures).toBe(4);
+    expect(auditRecord.mock.calls.filter(c => c[0].status === 'failed')).toHaveLength(4);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  // Story: When the provider's quota or rate-limit wait refuses the run, the wake is a planned skip with the provider named, not a failure.
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md C5, live acceptance round 3 (#4582)
+  // Catches: a quota wait being recorded failed and counted toward the failure streak.
+  it.each([
+    ['quota refusal', () => new ProviderQuotaWaitActive('codex', undefined, Date.now() + 3_600_000, 'synthetic quota wait')],
+    ['rate-limit refusal', () => new ProviderRateLimitWaitActive('codex', undefined, Date.now() + 60_000, 'synthetic rate limit')],
+    ['refusal as a cause', () => Object.assign(new Error('graph step failed'), { cause: new ProviderQuotaWaitActive('codex', undefined, Date.now() + 3_600_000, 'synthetic quota wait') })],
+  ])('records a %s as skipped with picked_model_quota_blocked and no failure', async(_name, makeError) => {
+    graphExecute.mockRejectedValue(makeError());
+    const service = wakeService();
+    await (service as any).triggerHeartbeat();
+    const rows = auditRecord.mock.calls.map(c => c[0]);
+    const last = rows[rows.length - 1];
+    expect(last.status).toBe('skipped');
+    expect(last.statusNote).toContain('picked_model_quota_blocked:codex');
+    expect(rows.some(r => r.status === 'failed')).toBe(false);
+    expect(service.getStatus().consecutiveFailures).toBe(0);
   });
 });
