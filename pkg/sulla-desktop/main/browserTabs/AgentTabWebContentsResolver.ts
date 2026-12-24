@@ -25,14 +25,23 @@ export class AgentTabWebContentsResolver {
     private readonly tabViews: BrowserTabViewSource = BrowserTabViewManager.getInstance(),
     private readonly inlineSessions: InlineBrowserSessionSource = inlineBrowserSessionService,
     private readonly hiddenTabs: () => HiddenChromeTabSource = () => getChromeApi(),
+    private readonly inlineWaitTimeoutMs = 5_000,
   ) {}
 
   async resolve(assetId: string): Promise<ResolvedAgentTabWebContents | null> {
     const matches: ResolvedAgentTabWebContents[] = [];
 
     const inlineRecords = await this.inlineSessions.listForAgents();
-    const inlineRecord = this.newestExactInlineRecord(inlineRecords, assetId);
-    if (inlineRecord && !await this.inlineSessions.waitForAgent(inlineRecord.snapshot.sessionId)) return null;
+    const inlineRecordsByWebContents = new Map<WebContents, InlineBrowserSessionRecord>();
+    for (const record of this.exactOpenInlineRecords(inlineRecords, assetId)) {
+      const webContents = this.live(this.inlineSessions.getWebContents(record.snapshot.sessionId));
+      if (webContents) inlineRecordsByWebContents.set(webContents, record);
+    }
+    if (inlineRecordsByWebContents.size > 1) return null;
+
+    const inlineMatch = [...inlineRecordsByWebContents.entries()][0];
+    const inlineRecord = inlineMatch?.[1] ?? null;
+    if (inlineRecord && !await this.waitForInlineAgent(inlineRecord.snapshot.sessionId)) return null;
     const managed = this.live(this.tabViews.getWebContents(assetId));
     if (managed) matches.push({ webContents: managed, wake: () => this.tabViews.wakeView?.(assetId) });
 
@@ -52,11 +61,25 @@ export class AgentTabWebContentsResolver {
     return uniqueMatches.size === 1 ? [...uniqueMatches.values()][0] ?? null : null;
   }
 
-  private newestExactInlineRecord(records: InlineBrowserSessionRecord[], assetId: string): InlineBrowserSessionRecord | null {
-    return records.reduce<InlineBrowserSessionRecord | null>((newest, record) => {
-      if (record.assetId !== assetId && record.snapshot.sessionId !== assetId) return newest;
-      return !newest || record.snapshot.createdAt >= newest.snapshot.createdAt ? record : newest;
-    }, null);
+  private exactOpenInlineRecords(records: InlineBrowserSessionRecord[], assetId: string): InlineBrowserSessionRecord[] {
+    return records.filter(record => record.snapshot.status !== 'closed'
+      && (record.assetId === assetId || record.snapshot.sessionId === assetId));
+  }
+
+  private async waitForInlineAgent(sessionId: string): Promise<boolean> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.inlineSessions.waitForAgent(sessionId),
+        new Promise<boolean>(resolve => {
+          timeout = setTimeout(() => resolve(false), this.inlineWaitTimeoutMs);
+        }),
+      ]);
+    } catch {
+      return false;
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
   }
 
   private live(webContents: WebContents | null): WebContents | null {

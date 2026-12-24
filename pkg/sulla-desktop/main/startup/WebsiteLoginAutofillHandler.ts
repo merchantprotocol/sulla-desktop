@@ -71,10 +71,16 @@ export class WebsiteLoginAutofillHandler {
     const tabId = typeof input?.tabId === 'string' ? input.tabId.trim() : '';
     if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
+    const resolvedTab = await this.tabResolver.resolve(tabId).catch(() => null);
+    const webContents = resolvedTab?.webContents;
+    if (!webContents || webContents.isDestroyed?.() || (expectedWebContents && expectedWebContents !== webContents)) {
+      return this.finish(accountId, true, false, false, 'tab_unavailable');
+    }
+
     // Same-tab writes are serialized so a second fill cannot overwrite the first.
     const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null]);
-    const outcome = await this.singleFlight.run(tabId, requestKey, (signal, deadline) =>
-      this.fillOnce(input, accountId, tabId, signal, deadline, expectedWebContents));
+    const outcome = await this.singleFlight.run(String(webContents.id), requestKey, (signal, deadline) =>
+      this.fillOnce(input, accountId, tabId, signal, deadline, webContents));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
     if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed', this.resultFactory.timedOutObservation());
     return outcome.result;
@@ -115,7 +121,6 @@ export class WebsiteLoginAutofillHandler {
       if (!webContents || webContents.isDestroyed?.() || (expectedWebContents && expectedWebContents !== webContents)) {
         return this.finish(accountId, true, false, false, 'tab_unavailable');
       }
-      resolvedTab.wake();
       const targetUrl = webContents.getURL();
       const outcomeContext = WebsiteLoginOutcomeContextStore.forWebContents(webContents as any, this.websiteLoginMetadata);
       const fillEpoch = outcomeContext.beginFill();
@@ -156,10 +161,11 @@ export class WebsiteLoginAutofillHandler {
       // for main-process site matching, never serialized as page authority.
       const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(targetOrigin);
       if (!savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
+      resolvedTab.wake();
       // Plain-http pages have no WebCrypto, so the page-key exchange below cannot run there.
       // Those pages are filled from the trusted side instead; https keeps the page-key path.
       if (this.isInsecurePage(targetUrl)) {
-        // Same as the https path (executeJavaScript wakes the view): a slept tab cannot run the fill.
+        // The view was woken above for both transports; plain HTTP uses the trusted side.
         return await this.fillFromTrustedSide(
           webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSite, savedSiteParts, targetOrigin,
           input.displayNameCandidate, signal, deadline, outcomeContext, fillEpoch, agentId || undefined, humanLogin,
