@@ -4,8 +4,10 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const queries: Array<{ text: string; params?: unknown[] }> = [];
-const registry: any[] = [];
+const { queries, registry } = vi.hoisted(() => ({
+  queries:  [] as Array<{ text: string; params?: unknown[] }>,
+  registry: [] as any[],
+}));
 
 vi.mock('@pkg/agent/database/PostgresClient', () => ({
   postgresClient: {
