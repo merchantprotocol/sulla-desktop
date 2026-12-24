@@ -174,7 +174,12 @@ describe('write provenance of a tail-only browser-cache view', () => {
   // Since #3666 a save is a delta { state, messages, removedMessageIds }, debounced; state never carries the transcript.
   const deltas = () => vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:save').map(([, , delta]) => delta as any);
   const saves = () => deltas().map(delta => delta.state);
-  const settleSaves = async() => { await new Promise(resolve => setTimeout(resolve, 50)); await flushPromises(); };
+  // Saves are debounced and serialized; wait for the save that carries the change under test rather than a fixed delay.
+  const saveWhere = (match: (state: any) => boolean) => vi.waitFor(() => {
+    const save = saves().filter(match).at(-1);
+    expect(save).toBeDefined();
+    return save;
+  }, { timeout: 2_000 });
 
   it('marks every save made while the full read is pending as partial, then saves complete after the merge', async() => {
     const full = canonicalThread(981);
@@ -183,8 +188,7 @@ describe('write provenance of a tail-only browser-cache view', () => {
     const controller = mountChat();
     await flushPromises();
     controller().selectForChat({ id: 'grok-4.7', name: 'Grok 4.7', tier: 'hosted', ctx: '' }, 'grok', null);
-    await settleSaves();
-    expect(saves().at(-1)).toMatchObject({ partialHistory: true });
+    expect(await saveWhere(state => state.model?.id === 'grok-4.7')).toMatchObject({ partialHistory: true });
     // A partial view never asks the database to delete the history it has not loaded.
     expect(deltas().every(delta => delta.removedMessageIds.length === 0)).toBe(true);
 
@@ -193,9 +197,7 @@ describe('write provenance of a tail-only browser-cache view', () => {
     expect(controller().serialize()).not.toHaveProperty('partialHistory');
     expect(controller().serialize().thread.messages).toHaveLength(981);
     controller().renameThread('Renamed after merge');
-    await settleSaves();
-    expect(saves().at(-1)).not.toHaveProperty('partialHistory');
-    expect(saves().at(-1)).toMatchObject({ thread: { title: 'Renamed after merge' } });
+    expect(await saveWhere(state => state.thread?.title === 'Renamed after merge')).not.toHaveProperty('partialHistory');
   });
 
   it('clears partial provenance after a complete read even when it adds no messages', async() => {
@@ -229,8 +231,6 @@ describe('write provenance of a tail-only browser-cache view', () => {
     const controller = mountChat();
     await flushPromises();
     controller().renameThread('Fresh');
-    await settleSaves();
-    expect(saves().at(-1)).toMatchObject({ thread: { title: 'Fresh' } });
-    expect(saves().at(-1)).not.toHaveProperty('partialHistory');
+    expect(await saveWhere(state => state.thread?.title === 'Fresh')).not.toHaveProperty('partialHistory');
   });
 });

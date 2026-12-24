@@ -13,6 +13,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
 import { createAgentContainerLifecycle, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
+import { launcherCapabilityLiveSet } from '../../../services/LauncherCapabilityLiveSet';
 import { agentContainerRuntimeRegistry, AgentContainerRuntimeRegistry, ContainerExecutionContextFactory } from '../../../services/AgentContainerRuntimeRegistry';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
 import { toolSessionOrigin } from '../../../services/ToolSessionOrigin';
@@ -357,8 +358,6 @@ function guestLauncher(version: '1' | '2') {
         created = args.includes('sha256:' + '1'.repeat(64)) || args.includes('fixture:v1');
         createArgs = args;
         p.stdout.write('a'.repeat(64));
-      } else if (version === '1' && args[2]?.includes('files-fuse/actors;')) {
-        p.emit('close', 1); return;
       } else if (args[0] === 'docker' && args[1] === 'inspect') {
         p.stdout.write(JSON.stringify([inspectCreated(createArgs)]));
       }
@@ -381,7 +380,7 @@ describe('launcher compatibility', () => {
       const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
       lifecycle = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
       expect(created()).toBe(true);
-      const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
+      const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping', lifecycles: launcherCapabilityLiveSet });
       expect(proof.tool_session_generation).toBeUndefined();
       const caller = worker();
       const bind = vi.spyOn(caller, 'bindClerkCaller');
@@ -407,7 +406,9 @@ describe('launcher default transport ownership', () => {
     try {
       lifecycle = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
       const id = guest.files.get('SULLA_TOOL_SESSION')!;
-      const verified = () => verifyCapabilityToken(guest.files.get('SULLA_API_TOKEN'), key, { category: 'clerk', tool: 'clerk_get_user' });
+      // Lifecycle-bound tokens verify only against the launcher's real live set (no liveness source is a rejection).
+      const verified = () => verifyCapabilityToken(guest.files.get('SULLA_API_TOKEN'), key,
+        { category: 'clerk', tool: 'clerk_get_user', lifecycles: launcherCapabilityLiveSet });
       const first = await verified();
       expect(host.peekToolSession(id)?.transportVersion).toBe('2');
       expect(host.peekToolSession(id)?.executionContext?.jti).toBe(first.tool_session_generation);
