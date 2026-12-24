@@ -130,7 +130,7 @@ const SCHEMA = `
     soul_content TEXT NOT NULL DEFAULT '', allowed_tools TEXT[] NOT NULL DEFAULT '{}', skill_refs TEXT[] NOT NULL DEFAULT '{}', routine_refs TEXT[] NOT NULL DEFAULT '{}',
     model_priority JSONB NOT NULL DEFAULT '[]'::jsonb, version TEXT, status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','production','archive')),
     enabled BOOLEAN NOT NULL DEFAULT TRUE, config JSONB NOT NULL DEFAULT '{}'::jsonb, prompt_content TEXT NOT NULL DEFAULT '', goals_content TEXT NOT NULL DEFAULT '',
-    prompt_files JSONB NOT NULL DEFAULT '{}'::jsonb, provider TEXT, model TEXT, model_slot TEXT, model_choice JSONB, agent_awareness BOOLEAN NOT NULL DEFAULT TRUE,
+    prompt_files JSONB NOT NULL DEFAULT '{}'::jsonb, provider TEXT, model TEXT, model_slot TEXT, model_choice JSONB, agent_awareness BOOLEAN NOT NULL DEFAULT TRUE, run_location TEXT NOT NULL DEFAULT 'container',
     source_kind TEXT NOT NULL DEFAULT 'local' CHECK (source_kind IN ('local','filesystem-import','marketplace')), user_edited BOOLEAN NOT NULL DEFAULT FALSE,
     when_to_call TEXT NOT NULL DEFAULT '', when_not_to_call TEXT NOT NULL DEFAULT '', send TEXT NOT NULL DEFAULT '', returns TEXT NOT NULL DEFAULT '',
     cost_tier TEXT CHECK (cost_tier IS NULL OR cost_tier IN ('low','medium','high')), can_call TEXT[] NOT NULL DEFAULT '{}', front_door BOOLEAN,
@@ -683,7 +683,8 @@ describe('Use Cases scan while the one-time migration is pending', () => {
       await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind) VALUES ('agent-racer','${ SLUG }','Racer','draft',FALSE,'grok-4.5','local')`);
     };
     const racer = { id: 'agent-racer', slug: SLUG, enabled: false, status: 'draft', model: 'grok-4.5' };
-    await expect(service.scan()).rejects.toThrow('activation will retry');
+    // A row that changed mid-activation is a logged skip, not a scan failure (#4499); it must stay untouched.
+    await expect(service.scan()).resolves.toBeUndefined();
     expect(await agent()).toMatchObject({ ...racer, use_case_file_id: null });
     expect(f.removed).toEqual([]);
     expect(f.owned.has(SLUG)).toBe(false);
@@ -703,7 +704,7 @@ describe('Use Cases scan while the one-time migration is pending', () => {
       f.beforeTransaction = undefined;
       await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind) VALUES ($1,'${ SLUG }','Owner edited','draft',FALSE,NULL,'local')`, [id]);
     };
-    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('activation will retry');
+    await expect(new SullaUseCaseFiles(files).scan()).resolves.toBeUndefined();
     expect(await agent()).toMatchObject({ id, enabled: false, status: 'draft', system_prompt: '', use_case_file_id: null });
   });
 
