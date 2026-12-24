@@ -85,6 +85,8 @@ export interface AgentDefinition {
   /** Hash of the managed content the built-in seeder last wrote. */
   builtin_hash:            string | null;
   run_location:            AgentRunLocation;
+  /** Opt-in "Run sandboxed": own private container instead of the shared repo workspace. Always set by rowToDefinition; optional so older fixtures stay valid. */
+  run_sandboxed?:          boolean;
   /** Files identity of the published package currently projected into this row. */
   use_case_file_id?:       string | null;
   use_case_version_id?:    string | null;
@@ -130,6 +132,7 @@ export interface AgentDefinitionInput {
   isBuiltin?:             boolean;
   builtinHash?:           string | null;
   runLocation?:           AgentRunLocation;
+  runSandboxed?:          boolean;
 }
 
 export interface AgentDefinitionPatch {
@@ -169,6 +172,7 @@ export interface AgentDefinitionPatch {
   isBuiltin?:             boolean;
   builtinHash?:           string | null;
   runLocation?:           AgentRunLocation;
+  runSandboxed?:          boolean;
 }
 
 function toStringArray(value: unknown): string[] {
@@ -190,7 +194,7 @@ export interface AgentRuntimeContentRow {
   soul_content: string | null; goals_content: string | null; allowed_tools: string[] | null; skill_refs: string[] | null;
   routine_refs: string[] | null; prompt_files: unknown; config: unknown; when_to_call: string | null; when_not_to_call: string | null;
   send: string | null; returns: string | null; cost_tier: string | null; can_call: string[] | null; agent_awareness: boolean | null;
-  run_location: string | null; model_slot: string | null;
+  run_location: string | null; run_sandboxed?: boolean | null; model_slot: string | null;
 }
 
 export interface SubconsciousSlotResolution {
@@ -337,6 +341,7 @@ export function rowToDefinition(row: any): AgentDefinition {
     is_builtin:              row.is_builtin === true,
     builtin_hash:            row.builtin_hash == null ? null : String(row.builtin_hash),
     run_location:            row.run_location === 'vm' ? 'vm' : DEFAULT_AGENT_RUN_LOCATION,
+    run_sandboxed:           row.run_sandboxed === true,
     user_edited:             row.user_edited === true,
     use_case_file_id:        row.use_case_file_id == null ? null : String(row.use_case_file_id),
     use_case_version_id:     row.use_case_version_id == null ? null : String(row.use_case_version_id),
@@ -393,7 +398,7 @@ export class AgentDefinitionModel {
   static async findRuntimeContent(slug: string): Promise<AgentRuntimeContentRow | null> {
     return postgresClient.queryOne<AgentRuntimeContentRow>(`SELECT name,description,system_prompt,prompt_content,soul_content,goals_content,
       allowed_tools,skill_refs,routine_refs,prompt_files,config,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,
-      agent_awareness,run_location,model_slot FROM agent_definitions WHERE slug=$1 LIMIT 1`, [slug]);
+      agent_awareness,run_location,run_sandboxed,model_slot FROM agent_definitions WHERE slug=$1 LIMIT 1`, [slug]);
   }
 
   static async findBySlug(slug: string): Promise<AgentDefinition | null> {
@@ -452,10 +457,10 @@ export class AgentDefinitionModel {
         version, status, enabled, source_template_slug, content_hash,
         config, prompt_content, goals_content, prompt_files, provider, model, model_slot, model_choice,
         source_kind, marketplace_template_id, marketplace_slug, marketplace_version, marketplace_author,
-        when_to_call, when_not_to_call, send, returns, cost_tier, can_call, is_builtin, builtin_hash, front_door, agent_awareness, run_location
+        when_to_call, when_not_to_call, send, returns, cost_tier, can_call, is_builtin, builtin_hash, front_door, agent_awareness, run_location, run_sandboxed
       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,
         $16::jsonb,$17,$18,$19::jsonb,$20,$21,$22,$23::jsonb,$24,$25,$26,$27,$28,
-        $29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
+        $29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40)
       RETURNING *
     `;
     const params = [
@@ -470,7 +475,7 @@ export class AgentDefinitionModel {
       input.whenToCall ?? '', input.whenNotToCall ?? '', input.send ?? '', input.returns ?? '',
       toCostTier(input.costTier), toStringArray(input.canCall), input.isBuiltin === true, input.builtinHash ?? null,
       typeof input.frontDoor === 'boolean' ? input.frontDoor : null, input.agentAwareness !== false,
-      input.runLocation ?? DEFAULT_AGENT_RUN_LOCATION,
+      input.runLocation ?? DEFAULT_AGENT_RUN_LOCATION, input.runSandboxed === true,
     ];
     const row = transaction ? (await transaction.client.query(sql, params)).rows[0] : await postgresClient.queryOne(sql, params);
     if (!row) throw new Error(`Failed to create agent definition ${ slug }.`);
@@ -572,6 +577,7 @@ export class AgentDefinitionModel {
     if (patch.isBuiltin !== undefined) add('is_builtin', patch.isBuiltin);
     if (patch.builtinHash !== undefined) add('builtin_hash', patch.builtinHash);
     if (patch.runLocation !== undefined) add('run_location', patch.runLocation === 'container' ? 'container' : 'vm');
+    if (patch.runSandboxed !== undefined) add('run_sandboxed', patch.runSandboxed === true);
     if (sets.length === 0) return AgentDefinitionModel.get(id);
     sets.push(options.markLinkedOwnerEdited
       ? "user_edited = CASE WHEN source_kind = 'marketplace' OR use_case_file_id IS NOT NULL THEN true ELSE user_edited END"
@@ -593,6 +599,11 @@ export class AgentDefinitionModel {
   /** Persist a Files manifest's explicit run location inside the activation transaction. */
   static async updateRunLocation(client: PoolClient, id: string, runLocation: AgentRunLocation): Promise<void> {
     await client.query('UPDATE agent_definitions SET run_location=$2 WHERE id=$1', [id,runLocation]);
+  }
+
+  /** Persist a Files manifest's explicit "Run sandboxed" choice inside the activation transaction. */
+  static async updateRunSandboxed(client: PoolClient, id: string, runSandboxed: boolean): Promise<void> {
+    await client.query('UPDATE agent_definitions SET run_sandboxed=$2 WHERE id=$1', [id,runSandboxed]);
   }
 
   /**

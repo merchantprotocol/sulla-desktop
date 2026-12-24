@@ -7,8 +7,14 @@ import * as childProcess from 'node:child_process';
 
 import paths from '@pkg/utils/paths';
 
+import { AgentRuntimeWorkloads } from './AgentRuntimeWorkloads';
+
 /**
  * Liveness for every running agent container from ONE `docker events` process.
+ * "Agent container" means every workload in AgentRuntimeWorkloads: a
+ * sandboxed `workload=agent` container and a `workload=shared-workspace`
+ * container that several agents share. Both are watched and reconciled the
+ * same way, so a shared lifecycle is never reported missing.
  *
  * Replaces the per-lifecycle 15 s `docker inspect` poll. Subscribing is O(1):
  * no process, timer or guest call per agent. Docker events are advisory; the
@@ -54,7 +60,7 @@ export interface AgentContainerEventSource {
 
 /** Ground truth for reconciling and confirming. */
 export interface AgentContainerStateReader {
-  /** One listing of all agent containers (`docker ps --all` rows). */
+  /** One listing of the containers carrying one exact label (`docker ps --all` rows). */
   list(label: string): Promise<any[]>;
   inspect(id: string): Promise<any>;
 }
@@ -69,7 +75,6 @@ export interface AgentContainerEventClock {
   now(): number;
 }
 
-const AGENT_LABEL = 'com.sulla.workload=agent';
 const DEATH_ACTIONS: readonly string[] = ['die', 'oom', 'kill', 'stop', 'destroy'];
 const WATCHED_ACTIONS = [...DEATH_ACTIONS, 'start'];
 
@@ -80,11 +85,13 @@ export class GuestDockerEventSource implements AgentContainerEventSource {
     private readonly spawn: typeof childProcess.spawn = childProcess.spawn,
     /** Replay window on (re)connect, by the daemon's own clock; closes the connect-vs-reconcile gap. */
     private readonly replaySince = '10s',
+    /** Docker ANDs repeated label filters, so the stream filters on the key and keeps these values here. */
+    private readonly workloads: AgentRuntimeWorkloads = AgentRuntimeWorkloads.ALL,
   ) {}
 
   open(onLine: (line: string) => void, onEnd: (reason: string) => void): AgentContainerEventProcess {
     const args = ['exec', '--', 'docker', 'events', '--since', this.replaySince,
-      '--filter', 'type=container', '--filter', `label=${ AGENT_LABEL }`,
+      '--filter', 'type=container', '--filter', this.workloads.keyFilter,
       ...WATCHED_ACTIONS.flatMap(action => ['--filter', `event=${ action }`]),
       '--format', '{{json .}}'];
     const proc = this.spawn(this.runtimeBinary(), args, {
@@ -105,7 +112,7 @@ export class GuestDockerEventSource implements AgentContainerEventSource {
       while (newline >= 0) {
         const line = buffered.slice(0, newline).trim();
         buffered = buffered.slice(newline + 1);
-        if (line) onLine(line);
+        if (line && this.watches(line)) onLine(line);
         newline = buffered.indexOf('\n');
       }
     });
@@ -118,6 +125,17 @@ export class GuestDockerEventSource implements AgentContainerEventSource {
         if (proc.exitCode === null && !proc.killed) proc.kill('SIGTERM');
       },
     };
+  }
+
+  /**
+   * Drops events from other workloads (CLI version checks, …) the key-only
+   * filter lets through, so the stream sees exactly the watched workloads'
+   * events. A line that is not JSON passes through unchanged, as before.
+   */
+  private watches(line: string): boolean {
+    let event: any;
+    try { event = JSON.parse(line) } catch { return true }
+    return this.workloads.matchesLabels(event?.Actor?.Attributes);
   }
 }
 
@@ -172,6 +190,8 @@ export class AgentContainerEventStream {
     private readonly logger: AgentContainerEventLogger = { info: () => {}, warn: () => {} },
     private readonly recentDeathWindowMs = 60_000,
     private readonly recentDeathLimit = 512,
+    /** Each workload is listed by its exact label on every reconcile; the rows are merged by name. */
+    private readonly workloads: AgentRuntimeWorkloads = AgentRuntimeWorkloads.ALL,
   ) {}
 
   /** Number of watched container names (diagnostics). */
@@ -302,7 +322,7 @@ export class AgentContainerEventStream {
   private async reconcile(generation: number): Promise<void> {
     let rows: any[];
     try {
-      rows = await this.state.list(AGENT_LABEL);
+      rows = (await Promise.all(this.workloads.labelSelectors.map(label => this.state.list(label)))).flat();
     } catch (error) {
       if (generation !== this.generation) return;
       // Without ground truth nothing is aborted; retry the whole connect.

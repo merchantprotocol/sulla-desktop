@@ -74,8 +74,44 @@ if [ "$WORKFLOW_RUN" != 1 ] && [ -z "$SULLA_TOOL_SESSION" ] && [ -r "/proc/$$/st
 fi
 if [ "$WORKFLOW_RUN" != 1 ] && [ "${SULLA_CONTAINER_CLI:-}" = 1 ]; then
   . /usr/local/libexec/sulla-secret-env.sh || exit 77
-  load_sulla_tool_session /run/secrets/sulla-agent &&
-    load_sulla_api_token /run/secrets/sulla-agent || { echo "No current lease for this tool session" >&2; exit 77; }
+  # A shared workspace container runs many agents; each exec names its own
+  # session dir in SULLA_AGENT_SESSION_DIR. Agent shells may scrub the
+  # environment (Codex's exec kernel), so like SULLA_TOOL_SESSION take it from
+  # the nearest ancestor process that has it. Unset everywhere: the
+  # per-container default. Set but not a real directory directly under
+  # /run/secrets/sulla-ws: fail loudly, never fall back to another identity.
+  _secret_dir=/run/secrets/sulla-agent
+  if [ -z "${SULLA_AGENT_SESSION_DIR:-}" ] && [ -r "/proc/$$/status" ]; then
+    _p=$PPID; _n=0
+    while [ -n "$_p" ] && [ "$_p" -gt 1 ] && [ "$_n" -lt 25 ]; do
+      _s=$(tr '\0' '\n' < "/proc/$_p/environ" 2>/dev/null | sed -n 's/^SULLA_AGENT_SESSION_DIR=//p' | head -n 1)
+      if [ -n "$_s" ]; then SULLA_AGENT_SESSION_DIR="$_s"; export SULLA_AGENT_SESSION_DIR; break; fi
+      _p=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$_p/status" 2>/dev/null); _n=$((_n + 1))
+    done
+    unset _p _n _s
+  fi
+  if [ -n "${SULLA_AGENT_SESSION_DIR:-}" ]; then
+    _valid=0
+    case "$SULLA_AGENT_SESSION_DIR" in
+      /run/secrets/sulla-ws/*)
+        _name=${SULLA_AGENT_SESSION_DIR#/run/secrets/sulla-ws/}
+        case "$_name" in
+          ''|.|..|*[!A-Za-z0-9_.-]*) ;;
+          *) [ -d "$SULLA_AGENT_SESSION_DIR" ] && [ ! -L "$SULLA_AGENT_SESSION_DIR" ] && _valid=1 ;;
+        esac
+        unset _name
+        ;;
+    esac
+    if [ "$_valid" != 1 ]; then
+      printf '%s\n' "SULLA_AGENT_SESSION_DIR is set but is not a session directory directly under /run/secrets/sulla-ws: $SULLA_AGENT_SESSION_DIR" >&2
+      exit 77
+    fi
+    _secret_dir=$SULLA_AGENT_SESSION_DIR
+    unset _valid
+  fi
+  load_sulla_tool_session "$_secret_dir" &&
+    load_sulla_api_token "$_secret_dir" || { echo "No current lease for this tool session" >&2; exit 77; }
+  unset _secret_dir
 fi
 SULLA_HOST="${SULLA_HOST:-host.sulla.internal}"
 SULLA_TOOL_API_URL="${SULLA_TOOL_API_URL%/}"
