@@ -1,0 +1,237 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { describe, expect, it } from 'vitest';
+
+import { AgentContainerStartAdmission } from '../../agent/services/AgentContainerStartAdmission';
+import { retryIdempotent } from '../../agent/services/AgentContainerStartupRetry';
+import { WakeAdmission } from './WakeAdmission';
+import type { WakeAdmissionMemoryReadResult, WakeAdmissionTimers } from './WakeAdmissionTypes';
+
+class ManualTime {
+  now = 0;
+  private sequence = 0;
+  private readonly pending = new Map<number, { at:number; callback:() => void }>();
+
+  readonly timers:WakeAdmissionTimers = {
+    setTimeout: (callback, milliseconds) => {
+      const id = ++this.sequence;
+      this.pending.set(id, { at: this.now + milliseconds, callback });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimeout: timer => { this.pending.delete(timer as unknown as number) },
+  };
+
+  async advance(milliseconds:number):Promise<void> {
+    const target = this.now + milliseconds;
+    while (true) {
+      const next = [...this.pending.entries()].sort((left, right) => left[1].at - right[1].at || left[0] - right[0])[0];
+      if (!next || next[1].at > target) break;
+      this.now = next[1].at;
+      this.pending.delete(next[0]);
+      next[1].callback();
+      await settle();
+    }
+    this.now = target;
+    await settle();
+  }
+}
+
+async function settle():Promise<void> {
+  for (let index = 0; index < 60; index++) await Promise.resolve();
+}
+
+function harness(read?:(signal?:AbortSignal) => Promise<WakeAdmissionMemoryReadResult>) {
+  const time = new ManualTime();
+  const admission = new WakeAdmission({
+    maxPhysicalLaunches: 3,
+    maxAutomaticContainerStartsPerWindow: 2,
+    automaticContainerWindowMs: 10_000,
+    startupProtectionMs: 60_000,
+    wakeProtectionMs: 60_000,
+  }, { now: () => time.now }, time.timers, { warn: () => undefined }, read ? { read } : undefined);
+  return { admission, time };
+}
+
+const LOW:WakeAdmissionMemoryReadResult = { status: 'available', availableBytes: 50 * 1024 * 1024, ageMs: 0 };
+const HEALTHY:WakeAdmissionMemoryReadResult = { status: 'available', availableBytes: 19 * 1024 ** 3, ageMs: 0 };
+
+// Story: A chat Jonathon starts is never queued behind the wake gate and never fails because of it
+// Asked: 2026-12-23 · Source: wake-safeguards REVISION-2-no-failing-guardrail.md R1
+// Catches: a human start waiting on the concurrency ceiling, the wake-rate window or a low/unreadable memory reading
+describe('human starts bypass every wake hold', () => {
+  it('starts while all three physical slots are busy', async() => {
+    const { admission } = harness();
+    const releases:Array<() => void> = [];
+    for (let index = 0; index < 3; index++) {
+      void admission.admitStart({ kind: 'container' }, () => new Promise<void>(resolve => releases.push(resolve)));
+    }
+    await settle();
+    let started = false;
+    await admission.admitStart({ kind: 'container', priority: 'human' }, async() => { started = true });
+    expect(started).toBe(true);
+    releases.forEach(release => release());
+  });
+
+  it('starts when the automatic wake window is spent', async() => {
+    const { admission, time } = harness();
+    await time.advance(60_000);
+    admission.onResume();
+    await Promise.all([
+      admission.admitStart({ kind: 'container' }, async() => undefined),
+      admission.admitStart({ kind: 'container' }, async() => undefined),
+    ]);
+    let started = false;
+    await admission.admitStart({ kind: 'container', priority: 'human' }, async() => { started = true });
+    expect(started).toBe(true);
+  });
+
+  it('starts when VM memory is low, throws or times out, with no memory-wait notice', async() => {
+    for (const read of [
+      async() => LOW,
+      async() => { throw new Error('probe exploded') },
+      async() => ({ status: 'unavailable', reason: 'probe_failed' }) as WakeAdmissionMemoryReadResult,
+    ]) {
+      const { admission } = harness(read);
+      const notices:boolean[] = [];
+      let started = false;
+      await admission.admitStart({ kind: 'container', priority: 'human', onMemoryWait: waiting => notices.push(waiting) }, async() => { started = true });
+      expect(started).toBe(true);
+      expect(notices).not.toContain(true);
+    }
+  });
+
+  // Break-it: a second message while the first is still queued must not wait or fail either
+  it('starts a second human request while the first human start is still running', async() => {
+    const { admission } = harness(async() => LOW);
+    let releaseFirst:() => void = () => undefined;
+    const first = admission.admitStart({ kind: 'container', priority: 'human' }, () => new Promise<void>(resolve => { releaseFirst = resolve }));
+    await settle();
+    let secondStarted = false;
+    await admission.admitStart({ kind: 'container', priority: 'human' }, async() => { secondStarted = true });
+    expect(secondStarted).toBe(true);
+    releaseFirst();
+    await first;
+  });
+});
+
+// Story: A background (automatic) start held by the wake gate waits and starts later instead of failing; no wake-admission error can reach a chat
+// Asked: 2026-12-23 · Source: wake-safeguards REVISION-2-no-failing-guardrail.md R3
+// Catches: an automatic start rejecting (with wake-admission text) because of memory, a failing probe, rate or a long wait
+describe('automatic starts wait and never reject', () => {
+  it('6 starts at once right after wake all start, 2 per 10 seconds, none rejected', async() => {
+    const { admission, time } = harness();
+    admission.onSuspend();
+    const startedAt:number[] = [];
+    const results = Array.from({ length: 6 }, () => admission.admitStart({ kind: 'container' }, async() => { startedAt.push(time.now) }).then(() => 'ok', (error:Error) => error.message));
+    admission.onResume();
+    await settle();
+    for (let step = 0; step < 4; step++) await time.advance(10_000);
+    expect(await Promise.all(results)).toEqual(Array(6).fill('ok'));
+    expect(startedAt).toHaveLength(6);
+    for (let index = 0; index < startedAt.length; index++) {
+      const inWindow = startedAt.filter(at => at > startedAt[index] - 10_000 && at <= startedAt[index]);
+      expect(inWindow.length).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it('keeps waiting through a long low-memory spell and starts once memory recovers', async() => {
+    let reading:WakeAdmissionMemoryReadResult = LOW;
+    const { admission, time } = harness(async() => reading);
+    let outcome = 'pending';
+    const request = admission.admitStart({ kind: 'container' }, async() => { outcome = 'started' }).catch((error:Error) => { outcome = `rejected: ${ error.message }` });
+    await time.advance(15 * 60_000);
+    expect(outcome).toBe('pending');
+    reading = HEALTHY;
+    await time.advance(2_000);
+    await request;
+    expect(outcome).toBe('started');
+  });
+
+  it('keeps waiting while the memory probe throws, and starts when it recovers', async() => {
+    let broken = true;
+    const { admission, time } = harness(async() => {
+      if (broken) throw new Error('probe exploded');
+      return HEALTHY;
+    });
+    let outcome = 'pending';
+    const request = admission.admitStart({ kind: 'container' }, async() => { outcome = 'started' }).catch((error:Error) => { outcome = `rejected: ${ error.message }` });
+    await time.advance(5 * 60_000);
+    expect(outcome).toBe('pending');
+    broken = false;
+    await time.advance(2_000);
+    await request;
+    expect(outcome).toBe('started');
+  });
+});
+
+// Story: Any cancelled start (Stop, superseded, shutdown) ends quietly: it never starts, is not retried, and shows no Agent error
+// Asked: 2026-12-23 · Source: wake-safeguards REVISION-2-no-failing-guardrail.md R2
+// Catches: a cancelled queued start still launching, rejecting with something other than AbortError, or being retried
+describe('cancelled starts end as plain cancellation', () => {
+  it('Stop while queued rejects with AbortError, never starts, and leaves other starts alone', async() => {
+    const { admission, time } = harness();
+    admission.onSuspend();
+    const controller = new AbortController();
+    let stoppedStarted = false;
+    let otherStarted = false;
+    const stopped = admission.admitStart({ kind: 'container', signal: controller.signal }, async() => { stoppedStarted = true }).catch((error:Error) => error);
+    const other = admission.admitStart({ kind: 'container' }, async() => { otherStarted = true });
+    controller.abort();
+    expect(await stopped).toMatchObject({ name: 'AbortError' });
+    admission.onResume();
+    await time.advance(10_000);
+    await other;
+    expect(stoppedStarted).toBe(false);
+    expect(otherStarted).toBe(true);
+  });
+
+  it('dispose with starts queued rejects every one with AbortError and starts none', async() => {
+    const { admission } = harness();
+    admission.onSuspend();
+    let starts = 0;
+    const results = [
+      admission.admitStart({ kind: 'container' }, async() => { starts++ }),
+      admission.admitStart({ kind: 'container', priority: 'human' }, async() => { starts++ }),
+      admission.admitStart({ kind: 'model-cli' }, async() => { starts++ }),
+    ].map(request => request.catch((error:Error) => error));
+    admission.dispose();
+    for (const result of await Promise.all(results)) expect(result).toMatchObject({ name: 'AbortError' });
+    expect(starts).toBe(0);
+    await expect(admission.admitStart({ kind: 'container' }, async() => { starts++ })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(starts).toBe(0);
+  });
+
+  it('a start cancelled at the container admission layer surfaces AbortError, not a wrapped or wake-admission error', async() => {
+    const { admission } = harness();
+    admission.onSuspend();
+    const gate = new AgentContainerStartAdmission(admission);
+    const controller = new AbortController();
+    const state = { metadata: {}, messages: [] } as never;
+    const request = gate.admit('chat', state, controller.signal, async() => 'started').catch((error:Error) => error);
+    controller.abort();
+    expect(await request).toMatchObject({ name: 'AbortError' });
+  });
+
+  it('retryIdempotent rethrows AbortError at once, unwrapped, without retrying', async() => {
+    const abort = Object.assign(new Error('Wake-admission request was cancelled.'), { name: 'AbortError' });
+    let attempts = 0;
+    const retries:string[] = [];
+    const outcome = await retryIdempotent(async() => { attempts++; throw abort }, [0, 0, 0], 'container start', message => retries.push(message)).catch((error:unknown) => error);
+    expect(outcome).toBe(abort);
+    expect(attempts).toBe(1);
+    expect(retries).toEqual([]);
+  });
+
+  it('retryIdempotent still retries ordinary failures and then succeeds', async() => {
+    let attempts = 0;
+    const result = await retryIdempotent(async() => {
+      attempts++;
+      if (attempts < 3) throw new Error('transient');
+      return 'ok';
+    }, [0, 0, 0], 'container start');
+    expect(result).toBe('ok');
+    expect(attempts).toBe(3);
+  });
+});

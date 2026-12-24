@@ -289,10 +289,10 @@ describe('WakeAdmission requested wake safety', () => {
     await Promise.all(freshStarts);
   });
 
-  // Story: Jonathon can mix human and automatic starts during wake without exceeding the shared burst budget, while human work goes first
-  // Asked: 2026-12-22 · Source: wake-safeguards ACCEPTANCE.md W1 (brief frozen 8:41 PM)
-  // Catches: human starts bypassing the 2-per-10-second budget or remaining behind automatic backlog
-  it('prioritizes human starts but charges them to the shared wake budget', async() => {
+  // Story: A chat Jonathon starts is never held by the wake rate window, while background starts stay paced 2 per 10 seconds
+  // Asked: 2026-12-23 · Source: wake-safeguards REVISION-2-no-failing-guardrail.md R1 (reverses 2026-12-22 W1 "humans count toward the budget")
+  // Catches: a human start waiting behind or being counted in the automatic wake budget, or automatic starts losing their pacing
+  it('starts human work immediately without charging the automatic wake budget, and still paces automatic work', async() => {
     const { admission, time } = harness();
     admission.onSuspend();
     const order:string[] = [];
@@ -301,16 +301,16 @@ describe('WakeAdmission requested wake safety', () => {
       admission.admitStart({ kind: 'model-cli', priority: 'human' }, async() => { order.push('human-1') }),
       admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-2') }),
       admission.admitStart({ kind: 'model-cli', priority: 'human' }, async() => { order.push('human-2') }),
+      admission.admitStart({ kind: 'container' }, async() => { order.push('automatic-3') }),
     ];
     admission.onResume();
     await settle();
 
-    expect(order).toEqual(['human-1', 'human-2']);
-    expect(admission.status()).toMatchObject({ waitingFor: 'wake-rate', automaticStartsInWindow: 2, queuedLaunches: 2 });
-    await time.advance(9_999);
-    expect(order).toEqual(['human-1', 'human-2']);
-    await time.advance(1);
+    expect(order.slice(0, 2)).toEqual(['human-1', 'human-2']);
     expect(order).toEqual(['human-1', 'human-2', 'automatic-1', 'automatic-2']);
+    expect(admission.status()).toMatchObject({ waitingFor: 'wake-rate', automaticStartsInWindow: 2, queuedLaunches: 1 });
+    await time.advance(10_000);
+    expect(order).toEqual(['human-1', 'human-2', 'automatic-1', 'automatic-2', 'automatic-3']);
     await Promise.all(requests);
   });
 
@@ -373,43 +373,35 @@ describe('WakeAdmission requested wake safety', () => {
     ]);
   });
 
-  // Story: A human-priority start jumping the queue must not clear the notice for automatic work still held by low memory
-  // Asked: 2026-12-23 · Source: Coding Manager A4 direction for PR #4440
-  // Catches: queue-head changes emitting a false clear for an automatic start that remains memory-blocked
-  it('keeps the automatic wait active when a human start jumps the memory-held queue', async() => {
+  // Story: A chat Jonathon starts is never held by low VM memory, and a background start held by low memory keeps waiting without a false clear
+  // Asked: 2026-12-23 · Source: wake-safeguards REVISION-2-no-failing-guardrail.md R1/R3
+  // Catches: a human start waiting on the memory hold, or its start clearing the notice of a background start still held
+  it('starts a human request at once while an automatic start stays held by low memory', async() => {
     const { admission } = memoryHarness(async() => ({
       status: 'available', availableBytes: 100 * 1024 * 1024, ageMs: 0,
     }));
     const automaticNotices:Array<[boolean, string | undefined]> = [];
-    const automatic = admission.admitStart({
+    let automaticStarted = false;
+    void admission.admitStart({
       kind: 'container',
       onMemoryWait: (waiting, reason) => automaticNotices.push([waiting, reason]),
-    }, async() => undefined);
-    const automaticRejected = automatic.catch(error => error);
+    }, async() => { automaticStarted = true }).catch(() => undefined);
     await settle();
     expect(automaticNotices).toEqual([[true, 'memory_low']]);
 
-    const humanController = new AbortController();
     const humanNotices:Array<[boolean, string | undefined]> = [];
-    const human = admission.admitStart({
-      kind: 'model-cli', priority: 'human', signal: humanController.signal,
+    let humanStarted = false;
+    await admission.admitStart({
+      kind: 'model-cli', priority: 'human',
       onMemoryWait: (waiting, reason) => humanNotices.push([waiting, reason]),
-    }, async() => undefined);
-    const humanRejected = human.catch(error => error);
-    await settle();
+    }, async() => { humanStarted = true });
 
-    expect(humanNotices).toEqual([[true, 'memory_low']]);
-    expect(automaticNotices).toEqual([[true, 'memory_low']]);
-
-    humanController.abort();
-    expect(await humanRejected).toMatchObject({ name: 'AbortError' });
-    expect(humanNotices).toEqual([[true, 'memory_low'], [false, undefined]]);
+    expect(humanStarted).toBe(true);
+    expect(humanNotices).toEqual([]);
+    expect(automaticStarted).toBe(false);
     expect(automaticNotices).toEqual([[true, 'memory_low']]);
     expect(admission.status()).toMatchObject({ waitingFor: 'memory', queuedLaunches: 1 });
-
     admission.dispose();
-    expect(await automaticRejected).toMatchObject({ name: 'AbortError' });
-    expect(automaticNotices).toEqual([[true, 'memory_low'], [false, undefined]]);
   });
 
   // Story: Jonathon's starts wait until VM memory is readable and warn once after ten seconds with the probe error
