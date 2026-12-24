@@ -177,6 +177,25 @@ describe('AgentContainerEventStream liveness', () => {
     expect(again.listener).not.toHaveBeenCalled();
   });
 
+  // Story: B1 — launching a retained (already running) container does not needlessly restart a healthy event stream
+  // Asked: 2026-12-23 · Source: remove-the-band-aids brief B1 + Opus r4 should-fix (manager direction 2026-12-24)
+  // Catches: a reused container (Docker sends no start) on a stream that already delivered lines being treated as hung, so every reuse restarts docker events
+  it('does not restart a stream for a reused container once the connection has delivered lines', async() => {
+    const { source, state, stream, gone } = setup(running('a', 'b'));
+    gone('a');
+    await flush();
+    source.last.onLine(event('start', 'x')); // the connection delivers a line
+    gone('c', false); // a later subscribe consumes the "alive since last subscribe" evidence
+    await flush();
+    const listener = vi.fn<(detail: AgentContainerGoneDetail) => void>();
+    stream.subscribe('b', listener, { reused: true }); // no start event for a reused container
+    await flush();
+    expect(source.opened).toHaveLength(1);
+    expect(source.opened[0].stopped).toBe(false);
+    expect(state.list).toHaveBeenCalledTimes(1);
+    expect(listener).not.toHaveBeenCalled();
+  });
+
   // Story: B1 — a dead container is noticed even when the event stream has silently hung
   // Asked: 2026-12-23 · Source: remove-the-band-aids brief B1 + Opus r3 S-C (manager direction 2026-12-24)
   // Catches: a hung `docker events` stream never restarted, so a container that died in the silence is never aborted
@@ -221,6 +240,29 @@ describe('AgentContainerEventStream liveness', () => {
     release();
     await flush();
     expect(listener).not.toHaveBeenCalled();
+  });
+
+  // Story: B1 — a dropped confirm about an earlier container never aborts a later container of the same name
+  // Asked: 2026-12-23 · Source: remove-the-band-aids brief B1 + Opus r3 S-D (manager direction 2026-12-24)
+  // Catches: a stale confirm (dropped by wake()) landing after a NEW subscription for the same name and notifying it
+  it('does not notify a later subscription of the same name when a dropped confirm answers late', async() => {
+    const { source, state, stream, gone } = setup(running('a'));
+    const first = gone('a');
+    await flush();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve });
+    state.inspect.mockImplementation(async() => { await gate; return { State: { Running: false, Status: 'exited', ExitCode: 1 } } });
+    source.last.onLine(event('die', 'a'));
+    await flush();
+    stream.wake('system resume');
+    await flush();
+    first.unsubscribe();
+    const second = gone('a'); // the replacement container, same name
+    await flush();
+    release();
+    await flush();
+    expect(first.listener).not.toHaveBeenCalled();
+    expect(second.listener).not.toHaveBeenCalled();
   });
 
   it('stops its one process when the last subscriber leaves', async() => {

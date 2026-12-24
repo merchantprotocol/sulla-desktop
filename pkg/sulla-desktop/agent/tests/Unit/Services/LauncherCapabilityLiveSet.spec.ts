@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@pkg/agent/database/RedisClient', () => ({ redisClient: { set: async() => {}, del: async() => {}, scan: async() => ['0', []], onReady: () => () => {} } }));
 
+import { issueCapabilityToken, verifyCapabilityToken } from '@pkg/runtime/capabilityToken';
 import { LauncherCapabilityLiveSet } from '../../../services/LauncherCapabilityLiveSet';
 
 function fixture() {
@@ -38,15 +39,21 @@ describe('LauncherCapabilityLiveSet', () => {
     expect(keys.has(key('life-1'))).toBe(false);
   });
 
-  it('stays live for a retained container until every run releases its hold', async() => {
+  // Story: A retained container's new run stays live when the previous run's lifecycle closes late
+  // Asked: 2026-12-24 · Source: remove-the-band-aids brief B4 + Opus r4 should-fix (manager direction 2026-12-24)
+  // Catches: an older run releasing its hold after a newer run opened, withdrawing the newer run's liveness (Redis key deleted, tools refused)
+  it('leaves the newer run live when the older run releases late', async() => {
     const { set, keys } = fixture();
-    const a = set.open('life-1', 'run-1');
-    const b = set.open('life-1', 'run-1');
-    await a.release();
-    expect(set.isLive('life-1', 'run-1')).toBe(true);
-    await b.release();
-    expect(set.isLive('life-1', 'run-1')).toBe(false);
-    expect(keys.size).toBe(0);
+    const older = set.open('life-1', 'run-1');
+    await older.published;
+    const newer = set.open('life-1', 'run-2');
+    await newer.published;
+    await older.release();
+    expect(set.isLive('life-1', 'run-2')).toBe(true);
+    expect(keys.get(key('life-1'))).toBe('run-2');
+    await newer.release();
+    expect(set.isLive('life-1', 'run-2')).toBe(false);
+    expect(keys.has(key('life-1'))).toBe(false);
   });
 
   it('rebuilds the Redis mirror on ready: drops stale keys from a crashed Desktop, restores live ones', async() => {
@@ -89,5 +96,24 @@ describe('LauncherCapabilityLiveSet', () => {
     await expect(hold.published).rejects.toThrow(/could not be published/);
     await expect(set.open('life-2', 'run-1').published).rejects.toThrow(/could not be published/);
     expect(keys.size).toBe(0);
+  });
+
+  // Story: A token signed for an earlier run of a retained container is refused once a new run opens, even though the jti is still live
+  // Asked: 2026-12-24 · Source: remove-the-band-aids brief B4 + Opus r3 S-A (manager direction 2026-12-24)
+  // Catches: the verifier checking only "jti is live" and ignoring lifecycle_run, so a stale run's token revives
+  it('refuses a token signed for an earlier run after a new run of the same jti opens', async() => {
+    const { set } = fixture();
+    const signingKey = Buffer.alloc(32, 7);
+    const tokenFor = (run: string) => issueCapabilityToken({
+      sub: 'user', scopes: ['files/*'], lifecycle: 'agent-container', lifecycle_run: run, jti: 'life-1',
+      expiresInSeconds: 3_600, lifetimeCapSeconds: 3_600,
+    } as never, signingKey);
+    const first = set.open('life-1', 'run-1');
+    await first.published;
+    await expect(verifyCapabilityToken(tokenFor('run-1'), signingKey, { lifecycles: set })).resolves.toMatchObject({ jti: 'life-1' });
+    const second = set.open('life-1', 'run-2');
+    await second.published;
+    await expect(verifyCapabilityToken(tokenFor('run-1'), signingKey, { lifecycles: set })).rejects.toMatchObject({ code: 'revoked' });
+    await expect(verifyCapabilityToken(tokenFor('run-2'), signingKey, { lifecycles: set })).resolves.toMatchObject({ jti: 'life-1' });
   });
 });
