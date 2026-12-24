@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentContainerOwnershipError } from '../../../services/AgentContainerOwnership';
 import {
@@ -24,6 +24,9 @@ import { deriveCapabilitySigningKey, verifyCapabilityToken } from '@pkg/runtime/
 import type { BaseThreadState } from '../../../nodes/Graph';
 
 const SECRET_ENV_HELPER = fileURLToPath(new URL('../../../../../../services/sulla-agent/secret-env.sh', import.meta.url));
+
+vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
+vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {}, del: async() => {}, onReady: () => () => {} } }));
 
 function makeState(threadId: string, turn: number): BaseThreadState {
   return {

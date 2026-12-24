@@ -684,7 +684,7 @@ describe('Clerk guarded egress', () => {
     } });
     try {
       const lease = leases.issue(session.id);
-      const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name });
+      const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name, lifecycles: { isLive: async() => true } });
       await expect(http.execute({ ...claims, request_id: 'forwarded-request' }, 'clerk', 'get_user', { user_id: 'user_a' },
         { deadlineMs: 10_000, clerkToolSession: session.id })).resolves.toMatchObject({ success: true,
         result: { success: true, result: 'fixture result' } });
@@ -768,7 +768,7 @@ describe('Clerk guarded egress', () => {
       return fetchedReply(res, result);
     } });
     const call = async(lease: string, session?: string) => {
-      const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name });
+      const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name, lifecycles: { isLive: async() => true } });
       return http.execute({ ...claims, request_id: 'fixture-request' }, 'clerk', 'get_user', { user_id: 'user_a' },
         { deadlineMs: 10_000, clerkToolSession: session });
     };
@@ -820,7 +820,7 @@ describe('Clerk guarded egress', () => {
     const generation = async(id?: string) => {
       const result = read(id);
       expect(result.status).toBe(0);
-      return (await verifyCapabilityToken(result.stdout, key)).tool_session_generation;
+      return (await verifyCapabilityToken(result.stdout, key, { lifecycles: { isLive: async() => true } })).tool_session_generation;
     };
     try {
       writeFileSync(join(dir, 'SULLA_TOOL_SESSION'), 'launcher');
@@ -838,7 +838,7 @@ describe('Clerk guarded egress', () => {
         const out = spawnSync('sh', ['-ec', cmd, 'fixture', helper, dir], { encoding: 'utf8', env: { PATH: '/bin:/usr/bin' } });
         if (out.status !== 0) return { stdout: '', stderr: 'nested lease unavailable', exitCode: 1 };
         const [id, lease] = out.stdout.split('\n');
-        const signed = await verifyCapabilityToken(lease, key);
+        const signed = await verifyCapabilityToken(lease, key, { lifecycles: { isLive: async() => true } });
         const live = host.peekToolSession(id);
         const matched = live?.state === state && live.executionContext?.jti === signed.tool_session_generation;
         return { stdout: matched ? 'paired' : 'unpaired', stderr: '', exitCode: matched ? 0 : 1 };

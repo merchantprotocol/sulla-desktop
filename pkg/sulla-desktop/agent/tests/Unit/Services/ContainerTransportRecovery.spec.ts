@@ -131,7 +131,7 @@ describe('session registration authority', () => {
         expect(session.transportVersion).toBe('2');
         expect(session.clerk).toBe('ordinary');
         const signed = issuer.issue(launcher.id);
-        const verify = (token: string) => verifyCapabilityToken(token, key, { category: 'clerk', tool: name });
+        const verify = (token: string) => verifyCapabilityToken(token, key, { category: 'clerk', tool: name, lifecycles: { isLive: async() => true } });
         const claims = await verify(signed);
         expect(claims.tool_session_generation).toBe(session.executionContext!.jti);
         const forwarded = async(token: string) => policy.bindForwarded(worker(), name, launcher.id,
@@ -277,7 +277,7 @@ describe('session registration authority', () => {
       const signal = new AbortController().signal;
       const direct = await resolver.resolve({ headers: { authorization: child.header } }, 'clerk_get_user', signal);
       expect(direct.execution).toMatchObject({ agent_id: binding.agentId, pod_id: binding.podId, job_id: binding.jobId });
-      const forwarded = { ...await verifyCapabilityToken(issuer.issue(child.id), key, { category: 'clerk', tool: 'clerk_get_user' }), request_id: 'fixture' };
+      const forwarded = { ...await verifyCapabilityToken(issuer.issue(child.id), key, { category: 'clerk', tool: 'clerk_get_user', lifecycles: { isLive: async() => true } }), request_id: 'fixture' };
       await expect(resolver.bindForwarded(worker(), 'clerk_get_user', child.id, forwarded, signal)).resolves.toBe(state);
       // Keep the authority tied to a live Desktop registration, even when graph labels still match.
       unregister();
