@@ -20,6 +20,8 @@ vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), i
 vi.mock('@pkg/agent/database/PostgresClient', () => {
   const run = async(text: string, params: any[] = []) => { const r = await f.db.query(text, params); return { rows: r.rows, rowCount: r.affectedRows ?? null } };
   return { postgresClient: {
+    isConnected: () => true,
+    onAvailable: () => () => undefined,
     detached: async(work: () => Promise<unknown>) => work(),
     withStatementTimeout: async(_timeoutMs: number, work: () => Promise<unknown>) => work(),
     query:    async(text: string, params?: any[]) => (await run(text, params)).rows,
@@ -90,6 +92,7 @@ import { withWorkerBindingWrite } from '@pkg/agent/languagemodels/workerBindingA
 import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
 import { workerModelRouting } from '@pkg/agent/services/WorkerModelRouting';
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
+import { UseCaseContentRequest } from '../../Support/UseCaseContentRequest';
 
 const SCHEMA = `
   CREATE TABLE use_case_files_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), initial_export_completed_at TIMESTAMPTZ, last_scan_at TIMESTAMPTZ, last_error TEXT);
@@ -117,7 +120,7 @@ const SCHEMA = `
     soul_content TEXT NOT NULL DEFAULT '', allowed_tools TEXT[] NOT NULL DEFAULT '{}', skill_refs TEXT[] NOT NULL DEFAULT '{}', routine_refs TEXT[] NOT NULL DEFAULT '{}',
     model_priority JSONB NOT NULL DEFAULT '[]'::jsonb, version TEXT, status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','production','archive')),
     enabled BOOLEAN NOT NULL DEFAULT TRUE, config JSONB NOT NULL DEFAULT '{}'::jsonb, prompt_content TEXT NOT NULL DEFAULT '', goals_content TEXT NOT NULL DEFAULT '',
-    prompt_files JSONB NOT NULL DEFAULT '{}'::jsonb, provider TEXT, model TEXT, model_slot TEXT, model_choice JSONB, agent_awareness BOOLEAN NOT NULL DEFAULT TRUE,
+    prompt_files JSONB NOT NULL DEFAULT '{}'::jsonb, provider TEXT, model TEXT, model_slot TEXT, model_choice JSONB, agent_awareness BOOLEAN NOT NULL DEFAULT TRUE, run_location TEXT NOT NULL DEFAULT 'container',
     source_kind TEXT NOT NULL DEFAULT 'local' CHECK (source_kind IN ('local','filesystem-import','marketplace')), user_edited BOOLEAN NOT NULL DEFAULT FALSE,
     when_to_call TEXT NOT NULL DEFAULT '', when_not_to_call TEXT NOT NULL DEFAULT '', send TEXT NOT NULL DEFAULT '', returns TEXT NOT NULL DEFAULT '',
     cost_tier TEXT CHECK (cost_tier IS NULL OR cost_tier IN ('low','medium','high')), can_call TEXT[] NOT NULL DEFAULT '{}', front_door BOOLEAN,
@@ -142,7 +145,7 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
   if (endpoint.startsWith('/v1/files?')) return Response.json([{ id: FILE, path: ROOT_PATH, published_version_id: version }]);
   if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: [] });
   if (endpoint === `/v1/files/${ FILE }`) return Response.json({ id: FILE, path: ROOT_PATH, published_version_id: version });
-  if (endpoint.startsWith(`/v1/files/${ FILE }/preview`)) return new Response(MANIFEST, { status: 200 });
+  if (UseCaseContentRequest.parse(endpoint)?.fileId === FILE) return new Response(MANIFEST, { status: 200 });
   if (endpoint === '/v1/local/system-areas/audit') { audits.push(String(init.body ?? '')); return Response.json({ ok: true }) }
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
 }
@@ -185,6 +188,15 @@ async function seedLegacyMarker(mapping = legacyMarker()) {
 }
 async function insertRacer() {
   await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind,user_edited) VALUES ('agent-racer','${ SLUG }','Racer','production',TRUE,'grok-4.5','marketplace',TRUE)`);
+}
+/**
+ * A definition already committed from this root file at `versionId`, holding exactly what that publication
+ * projects. Since #4499 an unedited linked row whose content differs from its publication is re-projected on
+ * scan, so a bare provenance-only row would not model a committed definition.
+ */
+async function insertCommittedDefinition(versionId: string) {
+  await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,system_prompt,prompt_content,provider,model_slot,use_case_file_id,use_case_version_id)
+    VALUES ($1,$2,'QA chat Grok','production',TRUE,'local','Answer MENU_AGENT_OK.','Answer MENU_AGENT_OK.','grok','primary',$3,$4)`, [AGENT_ID, SLUG, FILE, versionId]);
 }
 async function seedLegacyMarkerWithCompetingDefinition() {
   const marker = await seedLegacyMarker();
@@ -265,8 +277,7 @@ describe('pending registration recovery across an app restart', () => {
   // risk: data-integrity
   it('settles a legacy marker for an already-committed definition without touching the row or mapping', async() => {
     const marked = await seedLegacyMarker();
-    await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,use_case_file_id,use_case_version_id)
-      VALUES ($1,$2,'QA chat Grok','production',TRUE,'local',$3,$4)`, [AGENT_ID, SLUG, FILE, V1]);
+    await insertCommittedDefinition(V1);
     expect(await binding()).toEqual(marked);
     // The owner then disables the agent.
     await f.db.query(`UPDATE agent_definitions SET enabled=FALSE,status='draft' WHERE slug=$1`, [SLUG]);
@@ -354,7 +365,7 @@ describe('pending registration recovery across an app restart', () => {
     it('keeps the marker and the mapping, and fails visibly, when the registered definition has different provenance', async() => {
       // The definition with the same id is already registered at V2; the leftover mapping is marked for V1.
       publishV2();
-      await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,use_case_file_id,use_case_version_id) VALUES ($1,$2,'QA chat Grok','production',TRUE,'local',$3,$4)`, [AGENT_ID, SLUG, FILE, V2]);
+      await insertCommittedDefinition(V2);
       const v1Mapping = { editToken: 'v1-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], pendingPublication: { fileId: FILE, versionId: V1 } };
       await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, v1Mapping as any));
       const row = await agent();
@@ -422,12 +433,20 @@ describe('pending registration recovery across an app restart', () => {
       await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
     });
 
-    it('still reuses an unmarked owner-saved mapping for the same agent', async() => {
+    // Since #4573 a newly approved publication owns the agent's model: it replaces an earlier unmarked
+    // mapping (compare-and-set over the observed entry) instead of keeping it.
+    it('is not blocked by an unmarked owner-saved mapping, which the new publication replaces', async() => {
       const owner = { editToken: 'owner-token', agentId: AGENT_ID, revision: 3, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.5' }] };
       await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, owner as any));
-      await restart().scan();
+      await expectSuccessfulScanWithAuditContext();
       expect(await agent()).toMatchObject({ id: AGENT_ID, use_case_version_id: V1 });
-      expect(await binding()).toEqual(owner);
+      const published = await binding();
+      expect(published).toMatchObject({
+        agentId: AGENT_ID, revision: owner.revision + 1, connections: owner.connections,
+        candidates: [{ provider: 'grok', model: 'grok-4.7' }], filePublication: { fileId: FILE, versionId: V1 },
+      });
+      expect(published.editToken).not.toBe(owner.editToken);
+      expect(published).not.toHaveProperty('pendingPublication');
     });
   });
 
