@@ -33,6 +33,17 @@ describe('Clearing the stale heartbeat model pin', () => {
     expect(await run(routing({ ...pin, ...marker }))).toEqual([]);
   });
 
+  // Story: A heartbeat pin Jonathon chose himself in AI Models is never cleared by the upgrade.
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md A8c, live acceptance round 3 (#4580)
+  // Catches: the migration deleting an owner's own un-published pin because it only looks "un-owned".
+  it.each([
+    ['edited (revision 2) gemini pin', { revision: 2 }],
+    ['revision 1 claude-opus pin', { candidates: [{ model: 'claude-opus-5-5', provider: 'claude-code' }] }],
+    ['revision 1 pin with two candidates', { candidates: [{ model: 'gemini-4-neon', provider: 'antigravity' }, { model: 'claude-opus-5-5', provider: 'claude-code' }] }],
+  ])('keeps an un-owned %s', async(_name, override) => {
+    expect(await run(routing({ ...pin, ...override }))).toEqual([]);
+  });
+
   // Story: Upgrading never fails or invents data when there is nothing to clear.
   // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md A8c, live acceptance round 3 (#4579)
   // Catches: a crash on a fresh install, on unreadable stored routing, or on routing without a heartbeat binding.
