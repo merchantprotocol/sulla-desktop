@@ -17,6 +17,13 @@ export interface PromptSnapshotLookupKey {
 
 interface CliPromptSnapshot { payload: Record<string, unknown> }
 
+interface CliPromptReference {
+  inner: Record<string, unknown>;
+  snapshotId?: string;
+  fieldRefs: Record<string, string>;
+  stdinForm?: 'same-as-prompt' | 'claude-stream-json';
+}
+
 /**
  * Restores the original `cli_event.event` prompt shape from the transcript
  * writer's `promptRef` plus its earlier `prompt_snapshot` record. Resolution
@@ -31,8 +38,11 @@ export class PromptSnapshotReferenceResolver {
     for (const row of rows) {
       const reference = this.reference(row.event);
       if (!reference) continue;
-      const key = this.key(row.threadId, reference.snapshotId);
-      if (!snapshots.has(key)) missing.set(key, { threadId: row.threadId, snapshotId: reference.snapshotId });
+      const snapshotIds = reference.snapshotId ? [reference.snapshotId] : Object.values(reference.fieldRefs);
+      for (const snapshotId of snapshotIds) {
+        const key = this.key(row.threadId, snapshotId);
+        if (!snapshots.has(key)) missing.set(key, { threadId: row.threadId, snapshotId });
+      }
     }
     return [...missing.values()];
   }
@@ -46,18 +56,50 @@ export class PromptSnapshotReferenceResolver {
     return rows.map((row) => {
       const reference = this.reference(row.event);
       if (!reference) return row;
-      const snapshot = snapshots.get(this.key(row.threadId, reference.snapshotId));
-      if (!snapshot) return row;
-
       const event = this.record(row.event)!;
       const withoutReference = { ...event };
       delete withoutReference.promptRef;
       delete withoutReference.promptBase;
+      delete withoutReference.promptFieldRefs;
+      delete withoutReference.stdinForm;
+      delete withoutReference.promptUnavailable;
+      delete withoutReference.promptUnavailableFields;
+
+      const resolvedInner = { ...reference.inner };
+      const missingFields: string[] = [];
+      if (reference.snapshotId) {
+        const snapshot = snapshots.get(this.key(row.threadId, reference.snapshotId));
+        if (snapshot) Object.assign(resolvedInner, snapshot.payload);
+        else missingFields.push('snapshot');
+      }
+      for (const [field, snapshotId] of Object.entries(reference.fieldRefs)) {
+        const snapshot = snapshots.get(this.key(row.threadId, snapshotId));
+        if (!snapshot || !Object.prototype.hasOwnProperty.call(snapshot.payload, field)) {
+          missingFields.push(field);
+          continue;
+        }
+        resolvedInner[field] = snapshot.payload[field];
+      }
+
+      if (reference.stdinForm) {
+        if (typeof resolvedInner.prompt !== 'string') {
+          missingFields.push('stdin');
+        } else if (reference.stdinForm === 'same-as-prompt') {
+          resolvedInner.stdin = resolvedInner.prompt;
+        } else {
+          resolvedInner.stdin = `${ JSON.stringify({ type: 'user', message: { role: 'user', content: resolvedInner.prompt } }) }\n`;
+        }
+      }
+
       return {
         ...row,
         event: {
           ...withoutReference,
-          event: { ...reference.inner, ...snapshot.payload },
+          event: resolvedInner,
+          ...(missingFields.length > 0 ? {
+            promptUnavailable: 'snapshot_missing',
+            promptUnavailableFields: [...new Set(missingFields)],
+          } : {}),
         },
       } as T;
     });
@@ -76,11 +118,28 @@ export class PromptSnapshotReferenceResolver {
     return snapshots;
   }
 
-  private reference(eventValue: unknown): { snapshotId: string; inner: Record<string, unknown> } | null {
+  private reference(eventValue: unknown): CliPromptReference | null {
     const event = this.record(eventValue);
-    if (!event || event.type !== 'cli_event' || typeof event.promptRef !== 'string') return null;
+    if (!event || event.type !== 'cli_event') return null;
     const inner = this.record(event.event);
-    return inner?.type === 'prompt' ? { snapshotId: event.promptRef, inner } : null;
+    if (inner?.type !== 'prompt') return null;
+
+    const fieldRefsValue = this.record(event.promptFieldRefs);
+    const fieldRefs: Record<string, string> = {};
+    for (const [field, snapshotId] of Object.entries(fieldRefsValue ?? {})) {
+      if (typeof snapshotId === 'string') fieldRefs[field] = snapshotId;
+    }
+    const stdinForm = event.stdinForm === 'same-as-prompt' || event.stdinForm === 'claude-stream-json'
+      ? event.stdinForm
+      : undefined;
+    const hasFieldRefs = Object.keys(fieldRefs).length > 0;
+    if ((hasFieldRefs || stdinForm) && typeof event.promptRef === 'string' && !fieldRefs.prompt) fieldRefs.prompt = event.promptRef;
+    if (hasFieldRefs || stdinForm) {
+      return { inner, fieldRefs, stdinForm };
+    }
+    return typeof event.promptRef === 'string'
+      ? { inner, snapshotId: event.promptRef, fieldRefs: {} }
+      : null;
   }
 
   private record(value: unknown): Record<string, unknown> | null {

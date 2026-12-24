@@ -124,7 +124,10 @@ export class AgentTranscriptQueryRepository {
     if (!threadId) return [];
     await this.flushBeforeRead(threadId);
     const params: unknown[] = [threadId];
-    const filters = ['thread_id = $1'];
+    const filters = [
+      'thread_id = $1',
+      "NOT (event_type = 'prompt_snapshot' AND raw_event->>'snapshotSource' = 'cli_event_prompt')",
+    ];
     if (options.eventTypes?.length) {
       params.push([...options.eventTypes]);
       filters.push(`event_type = ANY($${ params.length }::text[])`);
@@ -302,19 +305,47 @@ export class AgentTranscriptQueryRepository {
     if (options.threadId) await this.flushBeforeRead(options.threadId);
     else await this.flushAllBeforeRead();
     const params: unknown[] = [`%${ this.escapeLike(keyword) }%`];
-    const filters = ['raw_event::text ILIKE $1'];
+    const filters = [
+      `(
+        m.raw_event::text ILIKE $1
+        OR (
+          m.event_type = 'cli_event'
+          AND EXISTS (
+            SELECT 1
+            FROM agent_transcript_messages prompt_snapshot
+            WHERE prompt_snapshot.thread_id = m.thread_id
+              AND prompt_snapshot.event_type = 'prompt_snapshot'
+              AND prompt_snapshot.raw_event->>'snapshotSource' = 'cli_event_prompt'
+              AND (
+                prompt_snapshot.raw_event->>'snapshotId' = m.raw_event->>'promptRef'
+                OR prompt_snapshot.raw_event->>'snapshotId' IN (
+                  SELECT field_ref.snapshot_id
+                  FROM jsonb_each_text(
+                    CASE WHEN jsonb_typeof(m.raw_event->'promptFieldRefs') = 'object'
+                      THEN m.raw_event->'promptFieldRefs'
+                      ELSE '{}'::jsonb
+                    END
+                  ) AS field_ref(field_name, snapshot_id)
+                )
+              )
+              AND prompt_snapshot.raw_event::text ILIKE $1
+          )
+        )
+      )`,
+      "NOT (m.event_type = 'prompt_snapshot' AND m.raw_event->>'snapshotSource' = 'cli_event_prompt')",
+    ];
     if (options.threadId) {
       params.push(options.threadId);
-      filters.push(`thread_id = $${ params.length }`);
+      filters.push(`m.thread_id = $${ params.length }`);
     }
     if (options.sinceMs !== undefined && Number.isFinite(options.sinceMs)) {
       params.push(new Date(options.sinceMs).toISOString());
-      filters.push(`COALESCE(event_at, ingested_at) >= $${ params.length }::timestamptz`);
+      filters.push(`COALESCE(m.event_at, m.ingested_at) >= $${ params.length }::timestamptz`);
     }
     params.push(this.rowCap(options.limit));
     const rows = await this.read<TranscriptRow>(`
       SELECT ${ EVENT_COLUMNS }
-      FROM agent_transcript_messages
+      FROM agent_transcript_messages m
       WHERE ${ filters.join(' AND ') }
       ORDER BY ${ ORDER_KEY } DESC, id DESC
       LIMIT $${ params.length }
@@ -459,19 +490,20 @@ export class AgentTranscriptQueryRepository {
   private async events(rows: readonly TranscriptRow[]): Promise<AgentTranscriptEvent[]> {
     const events = rows.map(row => this.toEvent(row));
     const references = this.promptSnapshots.missingSnapshots(events);
-    if (references.length === 0) return events;
-
-    const threadIds = [...new Set(references.map(reference => reference.threadId))];
-    const snapshotIds = [...new Set(references.map(reference => reference.snapshotId))];
-    const snapshots = await this.read<{ thread_id: string; raw_event: unknown }>(`
-      SELECT thread_id, raw_event
-      FROM agent_transcript_messages
-      WHERE event_type = 'prompt_snapshot'
-        AND raw_event->>'snapshotSource' = 'cli_event_prompt'
-        AND thread_id = ANY($1::text[])
-        AND raw_event->>'snapshotId' = ANY($2::text[])
-    `, [threadIds, snapshotIds]);
-    const snapshotRows: PromptReferenceRow[] = snapshots.map(snapshot => ({ threadId: snapshot.thread_id, event: snapshot.raw_event }));
+    let snapshotRows: PromptReferenceRow[] = [];
+    if (references.length > 0) {
+      const threadIds = [...new Set(references.map(reference => reference.threadId))];
+      const snapshotIds = [...new Set(references.map(reference => reference.snapshotId))];
+      const snapshots = await this.read<{ thread_id: string; raw_event: unknown }>(`
+        SELECT thread_id, raw_event
+        FROM agent_transcript_messages
+        WHERE event_type = 'prompt_snapshot'
+          AND raw_event->>'snapshotSource' = 'cli_event_prompt'
+          AND thread_id = ANY($1::text[])
+          AND raw_event->>'snapshotId' = ANY($2::text[])
+      `, [threadIds, snapshotIds]);
+      snapshotRows = snapshots.map(snapshot => ({ threadId: snapshot.thread_id, event: snapshot.raw_event }));
+    }
     return this.promptSnapshots.resolve(events, snapshotRows);
   }
 }

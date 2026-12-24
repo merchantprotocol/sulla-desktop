@@ -59,9 +59,12 @@ export class TranscriptReadService {
     const afterId = this.parseAfterId(input.afterId);
     const limit = this.parseLimit(input.limit);
     const fetchLimit = limit === Number.MAX_SAFE_INTEGER ? limit : limit + 1;
-    const records = threadId
+    const scannedRecords = threadId
       ? await this.repository.readByThreadId(threadId, afterId, fetchLimit)
       : await this.repository.readByJobTask(jobId!, this.parseTaskIndex(input.taskIndex), afterId, fetchLimit);
+    // The SQL repository excludes these before LIMIT. Keep the service boundary
+    // defensive for alternate repository implementations and test doubles.
+    const records = scannedRecords.filter(record => !this.isInternalCliPromptSnapshot(record.raw_event));
     const hasMore = records.length > limit;
     const visibleRecords = records.slice(0, limit);
     const promptRows = visibleRecords.map(record => ({ threadId: record.thread_id, event: record.raw_event }));
@@ -107,6 +110,12 @@ export class TranscriptReadService {
     const limit = Number(value);
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('limit must be a positive safe integer.');
     return limit;
+  }
+
+  private isInternalCliPromptSnapshot(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const event = value as Record<string, unknown>;
+    return event.type === 'prompt_snapshot' && event.snapshotSource === 'cli_event_prompt';
   }
 
   private toRow(record: TranscriptReadRecord): TranscriptReadRow {

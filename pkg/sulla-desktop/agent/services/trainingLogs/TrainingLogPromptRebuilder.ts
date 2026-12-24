@@ -222,16 +222,30 @@ class TrainingLogCliPromptReplay {
       ? event.event as Record<string, unknown>
       : null;
     if (event.type !== 'cli_event' || inner?.type !== 'prompt') return null;
-    if (typeof event.promptRef !== 'string') return event;
+    const snapshotIds = this.snapshotIds(event);
+    if (snapshotIds.length === 0 && event.stdinForm !== 'same-as-prompt' && event.stdinForm !== 'claude-stream-json') return event;
 
-    const snapshot = this.snapshots.get(event.promptRef);
-    if (!snapshot) return event;
+    const snapshots = snapshotIds
+      .map(snapshotId => this.snapshots.get(snapshotId))
+      .filter((snapshot): snapshot is Record<string, unknown> => snapshot !== undefined)
+      .map(snapshot => ({ threadId: '', event: snapshot }));
     const [resolved] = this.resolver.resolve(
       [{ threadId: '', event }],
-      [{ threadId: '', event: snapshot }],
+      snapshots,
     );
     return resolved?.event && typeof resolved.event === 'object' && !Array.isArray(resolved.event)
       ? resolved.event as Record<string, unknown>
       : null;
+  }
+
+  private snapshotIds(event: Record<string, unknown>): string[] {
+    const ids = new Set<string>();
+    if (typeof event.promptRef === 'string') ids.add(event.promptRef);
+    if (event.promptFieldRefs && typeof event.promptFieldRefs === 'object' && !Array.isArray(event.promptFieldRefs)) {
+      for (const value of Object.values(event.promptFieldRefs as Record<string, unknown>)) {
+        if (typeof value === 'string') ids.add(value);
+      }
+    }
+    return [...ids];
   }
 }

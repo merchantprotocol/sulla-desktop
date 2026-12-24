@@ -48,6 +48,7 @@ export class TranscriptReadRepository implements TranscriptReadRepositoryPort {
              agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at::text AS ingested_at
       FROM agent_transcript_messages
       WHERE thread_id = $1 AND id > $2::bigint
+        AND NOT (event_type = 'prompt_snapshot' AND raw_event->>'snapshotSource' = 'cli_event_prompt')
       ORDER BY id ASC
       LIMIT $3::bigint
     `, [threadId, afterId, limit]);
@@ -60,6 +61,7 @@ export class TranscriptReadRepository implements TranscriptReadRepositoryPort {
              agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at::text AS ingested_at
       FROM agent_transcript_messages
       WHERE job_id = $1 AND task_index = $2 AND id > $3::bigint
+        AND NOT (event_type = 'prompt_snapshot' AND raw_event->>'snapshotSource' = 'cli_event_prompt')
       ORDER BY id ASC
       LIMIT $4::bigint
     `, [jobId, taskIndex, afterId, limit]);
