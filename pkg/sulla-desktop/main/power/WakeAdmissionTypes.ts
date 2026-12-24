@@ -11,6 +11,14 @@ export interface WakeAdmissionTimers {
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
 }
 
+/**
+ * Background pacing knobs for the one drainer. By default background starts drain on
+ * memory alone: the next queued start is admitted whenever the drainer's one memory
+ * reading shows headroom above vmMemoryFloorBytes. Concurrency and rate limits are off
+ * by default and nothing caps the total number of running agents. Each pacing limit
+ * (maxPhysicalLaunches, maxAutomaticContainerStartsPerWindow, automaticContainerWindowMs,
+ * startupProtectionMs, wakeProtectionMs) is disabled by 0 or Infinity.
+ */
 export interface WakeAdmissionConfiguration {
   maxPhysicalLaunches?: number;
   maxAutomaticContainerStartsPerWindow?: number;
@@ -44,6 +52,12 @@ export interface WakeAdmissionRequest {
   kind: WakeAdmissionLaunchKind;
   priority?: WakeAdmissionPriority;
   signal?: AbortSignal;
+  /**
+   * Job or thread identity. An automatic start whose key is already queued joins that
+   * entry instead of adding a second one; each joined caller still runs its own start
+   * inside the entry's one slot.
+   */
+  key?: string;
   onMemoryWait?: (waiting: boolean, reason?: WakeAdmissionMemoryWaitReason) => void;
 }
 
@@ -70,28 +84,16 @@ export interface WakeAdmissionStatus extends WakeAdmissionReadiness {
   };
 }
 
-/** @internal Queued callback owns one slot from invocation through settlement. */
-export interface WakeAdmissionQueuedLaunch {
-  sequence: number;
-  kind: WakeAdmissionLaunchKind;
-  priority: WakeAdmissionPriority;
-  signal: AbortSignal;
-  onMemoryWait?: (waiting: boolean, reason?: WakeAdmissionMemoryWaitReason) => void;
-  memoryWaitNotified: boolean;
-  memoryWaitReason?: WakeAdmissionMemoryWaitReason;
-  abortListener?: () => void;
-  start(signal: AbortSignal): unknown;
-  resolve(value: unknown): void;
-  reject(error: unknown): void;
-  state: 'queued' | 'starting' | 'complete' | 'cancelled';
-  slotHeld: boolean;
-  holdTimer?: ReturnType<typeof setTimeout>;
-}
-
-/** @internal Immutable defaults keep startup and wake throttling conservative. */
+/**
+ * @internal Immutable drainer defaults. Memory headroom is the only default gate:
+ * concurrency and rate limits are off (Infinity) so the queue never becomes a fleet cap.
+ * The protection windows only defer maintenance and scope an opt-in rate window.
+ */
 export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
-  maxPhysicalLaunches: 3,
-  maxAutomaticContainerStarts: 2,
+  /** Concurrent physical starts; Infinity (default) or 0 = unlimited. */
+  maxPhysicalLaunches: Number.POSITIVE_INFINITY,
+  /** Background starts per rolling automaticContainerWindowMs; Infinity (default) or 0 = no rate window. */
+  maxAutomaticContainerStarts: Number.POSITIVE_INFINITY,
   automaticContainerWindowMs: 10_000,
   vmMemoryFloorBytes: 500 * 1024 * 1024,
   memoryProbeTimeoutMs: 3_000,
