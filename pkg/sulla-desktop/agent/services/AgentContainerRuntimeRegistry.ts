@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
 import type { ContainerSessionLeases } from './ContainerSessionLeases';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
@@ -49,6 +50,13 @@ export interface AgentContainerRuntimeBinding {
   origin?: 'desktop' | 'inventory';
   /** Set only for ordinary chat containers launched by Desktop. */
   desktopChat?: true;
+  /**
+   * Shared-workspace sessions only. `podId` is then a virtual per-session id
+   * (`sulla-wss-<jobId>-<taskIndex>`), unique per agent, so registration,
+   * leases and tool sessions stay one per agent; commands run in
+   * `exec.container` at `exec.workdir` with `exec.env`.
+   */
+  exec?: AgentContainerExecTarget;
 }
 export interface AgentContainerRuntimeSupervisor {
   liveBindings(): Promise<AgentContainerRuntimeBinding[]>;

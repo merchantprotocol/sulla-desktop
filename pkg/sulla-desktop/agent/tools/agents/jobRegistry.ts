@@ -115,12 +115,16 @@ export interface AgentJobTask extends ResultTracking {
   runLocation?: 'vm' | 'container';
   /** Per-launch "Run sandboxed" override; undefined defers to the agent definition. */
   sandboxed?: boolean;
-  /** Per-launch shared-workspace repo (canonical owner/name); the launcher ignores it until shared workspaces ship. */
+  /** Per-launch shared-workspace repo (canonical owner/name). */
   workspaceRepo?: string;
   /** Per-launch requested branch in workspaceRepo. Distinct from `branch`, the branch observed for workspacePath. */
   workspaceBranch?: string;
   /** Per-launch workspace need override (spawn_agent `workspace`): code or none. */
   workspaceNeed?: import('../../services/workspaces/WorkspaceNeedPolicy').WorkspaceNeed;
+  /** The first launch's workspace decision; every later launch of this task reuses it (TaskWorkspacePin). */
+  workspaceDecision?: import('../../services/workspaces/WorkspaceNeedPolicy').WorkspaceNeedDecision;
+  /** The mode the first lifecycle actually ran in; resumes are pinned to it (AgentContainerLifecycleRun.pinnedWorkspaceMode). */
+  workspaceMode?: import('../../services/workspaces/TaskWorkspacePin').PinnedWorkspaceMode;
   workspacePath?: string;
   /** Git branch observed for workspacePath when the task was launched. */
   branch?: string;

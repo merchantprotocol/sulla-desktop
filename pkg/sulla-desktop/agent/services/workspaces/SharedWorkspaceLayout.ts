@@ -5,6 +5,7 @@
 
 import crypto from 'node:crypto';
 
+import { AgentRuntimeWorkloads } from '../AgentRuntimeWorkloads';
 import { GUEST_RUNTIME_ROOT } from '../GuestRuntimeTransport';
 
 /** Guest root for shared workspaces. Per-agent sandboxes use `${GUEST_RUNTIME_ROOT}/agents`. */
@@ -13,8 +14,11 @@ export const SHARED_WORKSPACES_ROOT = `${ GUEST_RUNTIME_ROOT }/shared-workspaces
 export const SHARED_PACKAGE_STORE_VOLUME = 'sulla-shared-pkg-store-v1';
 export const SHARED_PACKAGE_STORE_MOUNT = '/opt/sulla/pkg-store';
 export const SHARED_WORKSPACE_MODE_LABEL_VALUE = 'shared-v1';
-/** Never `agent`: the per-agent pruners and reconcilers select `com.sulla.workload=agent`. */
-export const SHARED_WORKSPACE_WORKLOAD = 'shared-workspace';
+/**
+ * Never `agent`: the per-agent pruners and reconcilers select `com.sulla.workload=agent`.
+ * One source of truth with the watchers and counters (AgentRuntimeWorkloads).
+ */
+export const SHARED_WORKSPACE_WORKLOAD = AgentRuntimeWorkloads.SHARED_WORKSPACE;
 /** Never `sulla-agent-`: every per-agent cleanup path matches that prefix. */
 export const SHARED_WORKSPACE_CONTAINER_PREFIX = 'sulla-ws-';
 
