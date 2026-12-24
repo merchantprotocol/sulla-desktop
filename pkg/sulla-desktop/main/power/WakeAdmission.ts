@@ -4,6 +4,7 @@
 
 import {
   WAKE_ADMISSION_DEFAULTS,
+  WakeAdmissionCancelledError,
   type WakeAdmissionClock,
   type WakeAdmissionConfiguration,
   type WakeAdmissionLogger,
@@ -43,6 +44,8 @@ export class WakeAdmission {
   private readonly wakeStarts: number[] = [];
   private readonly activeItems = new Set<WakeAdmissionQueuedLaunch>();
   private activeLaunches = 0;
+  /** Human starts run outside the gate; tracked only so maintenance waits for them. */
+  private humanLaunchesInFlight = 0;
   private pumpRunning = false;
   private pumpRequested = false;
   private disposed = false;
@@ -55,6 +58,7 @@ export class WakeAdmission {
   private unreadableSinceMs: number | undefined;
   private unreadableFailures = 0;
   private unreadableWarningLogged = false;
+  private unreadableAdmitLogged = false;
   private memoryRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private wakeWindowTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -84,14 +88,21 @@ export class WakeAdmission {
   /**
    * Queue one physical start. Safe to call from anywhere, including a previously
    * admitted child's close/exit/data handler or a promise chain from it.
+   *
+   * A human start is never gated: it starts at once and uses no rate, slot or
+   * memory budget. An automatic start may wait, but it only ever rejects with
+   * WakeAdmissionCancelledError when it is truly cancelled (its signal aborted or
+   * the app shut down) — the gate itself never fails a start.
    */
   admitStart<T>(request: WakeAdmissionRequest, start: WakeAdmissionStartCallback<T>): Promise<T> {
-    if (this.disposed) return Promise.reject(this.abortError());
-    if (request.signal?.aborted) return Promise.reject(this.abortError());
     if (request.kind !== 'container' && request.kind !== 'model-cli') return Promise.reject(new TypeError('Unsupported launch kind.'));
 
     const priority = request.priority ?? 'automatic';
     if (priority !== 'automatic' && priority !== 'human') return Promise.reject(new TypeError('Unsupported launch priority.'));
+
+    if (this.disposed) return Promise.reject(this.cancelled(request.kind, priority, 'shutdown', 'admit-after-dispose'));
+    if (request.signal?.aborted) return Promise.reject(this.cancelled(request.kind, priority, 'aborted', 'signal-aborted-before-admit', request.signal.reason));
+    if (priority === 'human') return this.startHuman(request, start);
 
     return new Promise<T>((resolve, reject) => {
       const now = this.readClock();
@@ -113,12 +124,23 @@ export class WakeAdmission {
         request.signal.addEventListener('abort', item.abortListener, { once: true });
       }
       this.queue.push(item);
-      this.queue.sort((left, right) => Number(right.priority === 'human') - Number(left.priority === 'human') || left.sequence - right.sequence);
       this.syncMemoryWaitHead(this.queue[0] ?? null);
       if (now < this.protectionUntilMs) this.protectedThroughSequence = item.sequence;
       if (item.signal.aborted) this.cancelQueued(item);
       this.requestPump();
     });
+  }
+
+  /** Human starts bypass the queue, power hold, rate window, slots and memory probe. */
+  private async startHuman<T>(request: WakeAdmissionRequest, start: WakeAdmissionStartCallback<T>): Promise<T> {
+    this.humanLaunchesInFlight += 1;
+    try {
+      return await start(request.signal ?? new AbortController().signal);
+    } finally {
+      this.humanLaunchesInFlight -= 1;
+      // Maintenance may have deferred on this launch; let queued work re-check.
+      this.requestPump();
+    }
   }
 
   readiness(): WakeAdmissionReadiness {
@@ -151,7 +173,7 @@ export class WakeAdmission {
     if (this.powerState !== 'awake') reasons.push('power');
     if (now < this.protectionUntilMs) reasons.push('wake-protection');
     if (this.queue.length > 0) reasons.push('backlog');
-    if (this.activeLaunches > 0) reasons.push('launch-active');
+    if (this.activeLaunches > 0 || this.humanLaunchesInFlight > 0) reasons.push('launch-active');
     if (this.memoryWaitHead !== null && this.queue[0] === this.memoryWaitHead) reasons.push('memory');
     return { defer: reasons.length > 0, reasons };
   }
@@ -200,10 +222,13 @@ export class WakeAdmission {
     if (this.powerState === 'awake') this.requestPump();
   }
 
-  /** Reject queued requests and release all admission timers during app shutdown. */
+  /** Cancel queued requests and release all admission timers during app shutdown. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.queue.length > 0) {
+      this.logger.warn('Wake admission cancelled queued starts at shutdown.', { queuedLaunches: this.queue.length });
+    }
     this.clearWakeWindowTimer();
     this.clearMemoryRetryTimer();
     this.memoryProbeController?.abort();
@@ -214,7 +239,7 @@ export class WakeAdmission {
       item.state = 'cancelled';
       this.detachAbortListener(item);
       this.clearMemoryWait(item);
-      item.reject(this.abortError());
+      item.reject(new WakeAdmissionCancelledError('shutdown'));
     }
     this.syncMemoryWaitHead(null);
     for (const item of this.activeItems) {
@@ -333,6 +358,11 @@ export class WakeAdmission {
       this.unreadableFailures = consecutiveFailures;
       const unavailableDurationMs = Math.max(0, now - firstUnavailableAtMs);
       this.warnForUnavailableMemory(result.reason, unavailableDurationMs, consecutiveFailures);
+      // A probe that keeps failing is not evidence of low memory; never hold a start on it forever.
+      if (unavailableDurationMs >= WAKE_ADMISSION_DEFAULTS.memoryUnreadableAdmitAfterMs) {
+        admitted = true;
+        this.logUnreadableAdmit(result.reason, unavailableDurationMs, consecutiveFailures);
+      }
     }
 
     if (!admitted) {
@@ -449,7 +479,7 @@ export class WakeAdmission {
     this.detachAbortListener(item);
     this.clearMemoryWait(item);
     this.syncMemoryWaitHead(this.queue[0] ?? null);
-    item.reject(this.abortError());
+    item.reject(this.cancelled(item.kind, item.priority, 'aborted', 'signal-aborted-while-queued', item.signal.reason));
     if (this.queue.length === 0) this.clearWakeWindowTimer();
     this.requestPump();
   }
@@ -516,6 +546,18 @@ export class WakeAdmission {
     this.unreadableSinceMs = undefined;
     this.unreadableFailures = 0;
     this.unreadableWarningLogged = false;
+    this.unreadableAdmitLogged = false;
+  }
+
+  private logUnreadableAdmit(reason: string, durationMs: number, consecutiveFailures: number): void {
+    if (this.unreadableAdmitLogged) return;
+    this.unreadableAdmitLogged = true;
+    this.logger.warn('Wake admission is admitting starts because VM memory stayed unreadable.', {
+      reason,
+      unavailableDurationMs: durationMs,
+      consecutiveFailures,
+      admitAfterMs: WAKE_ADMISSION_DEFAULTS.memoryUnreadableAdmitAfterMs,
+    });
   }
 
   private warnForUnavailableMemory(reason: string, durationMs: number, consecutiveFailures: number): void {
@@ -584,9 +626,34 @@ export class WakeAdmission {
     return value;
   }
 
-  private abortError(): Error {
-    const error = new Error('Wake-admission request was cancelled.');
-    error.name = 'AbortError';
-    return error;
+  /** Builds the neutral cancellation and names its cause in the log so an incident is traceable. */
+  private cancelled(
+    kind: WakeAdmissionRequest['kind'],
+    priority: string,
+    cancelReason: 'aborted' | 'shutdown',
+    where: string,
+    signalReason?: unknown,
+  ): WakeAdmissionCancelledError {
+    this.logger.warn('Wake admission start cancelled.', {
+      kind,
+      priority,
+      cancelReason,
+      where,
+      signalReason: this.describeReason(signalReason),
+      powerState: this.powerState,
+      activeLaunches: this.activeLaunches,
+      queuedLaunches: this.queue.length,
+    });
+    return new WakeAdmissionCancelledError(cancelReason, signalReason);
+  }
+
+  private describeReason(reason: unknown): string | undefined {
+    if (reason === undefined) return undefined;
+    if (reason instanceof Error) return `${ reason.name }: ${ reason.message }`;
+    try {
+      return typeof reason === 'string' ? reason : JSON.stringify(reason);
+    } catch {
+      return String(reason);
+    }
   }
 }
