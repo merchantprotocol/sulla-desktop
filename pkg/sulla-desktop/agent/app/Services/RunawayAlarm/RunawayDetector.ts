@@ -26,6 +26,7 @@ export class RunawayDetector {
         if (this.count(row.emptyTurns) <= perAgent) continue;
         candidates.push({
           rule: 'agent_empty_turns', agentKey: this.agentKey(row), agentId: row.agentId ?? null, jobId: row.jobId ?? null,
+          taskIndex: this.taskIndex(row.taskIndex),
           threadId: row.threadId ?? null, dominantWakeReason: row.dominantWakeReason ?? null,
           turns: this.count(row.turns), emptyTurns: this.count(row.emptyTurns), threshold: perAgent,
           windowStart, windowEnd, topAgents: [],
@@ -35,7 +36,7 @@ export class RunawayDetector {
     const fleetLimit = thresholds.values.fleetTurnsPerHour;
     if (thresholds.fleetActive && fleetLimit !== null && this.count(fleetTurns) > fleetLimit) {
       candidates.push({
-        rule: 'fleet_turns', agentKey: RunawayDetector.FLEET_KEY, agentId: null, jobId: null, threadId: null,
+        rule: 'fleet_turns', agentKey: RunawayDetector.FLEET_KEY, agentId: null, jobId: null, taskIndex: null, threadId: null,
         dominantWakeReason: this.fleetWakeReason(counts), turns: this.count(fleetTurns),
         emptyTurns: counts.reduce((sum, row) => sum + this.count(row.emptyTurns), 0), threshold: fleetLimit,
         windowStart, windowEnd, topAgents: this.topAgents(counts),
@@ -45,8 +46,10 @@ export class RunawayDetector {
   }
 
   /** Stable identity of the agent a row belongs to: its job task, else its chat thread, else its agent id. */
-  agentKey(row: Pick<RunawayAgentWindowCounts, 'agentId' | 'jobId' | 'threadId'>): string {
-    if (row.jobId) return `job:${ row.jobId }:${ row.threadId ?? '-' }`;
+  agentKey(row: Pick<RunawayAgentWindowCounts, 'agentId' | 'jobId' | 'threadId' | 'taskIndex'>): string {
+    const taskIndex = this.taskIndex(row.taskIndex);
+    if (row.jobId && taskIndex !== null) return `job:${ row.jobId }#${ taskIndex }`;
+    if (row.jobId) return `job:${ row.jobId }:${ row.agentId ?? '-' }`;
     if (row.threadId) return `thread:${ row.threadId }`;
     return `agent:${ row.agentId ?? 'unknown' }`;
   }
@@ -73,6 +76,10 @@ export class RunawayDetector {
     let best: string | null = null; let bestTurns = -1;
     for (const [reason, turns] of byReason) if (turns > bestTurns) { best = reason; bestTurns = turns }
     return best;
+  }
+
+  private taskIndex(value: unknown): number | null {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
   }
 
   private count(value: unknown): number {

@@ -13,6 +13,8 @@ export type RunawayStopOutcome = 'stopped' | 'already-finished' | 'not-found' | 
 export interface RunawayAgentWindowCounts {
   agentId:            string | null;
   jobId:              string | null;
+  /** The job task, when the turn source groups delegated work per task (preferred); absent = grouped per job. */
+  taskIndex?:         number | null;
   threadId:           string | null;
   turns:              number;
   emptyTurns:         number;
@@ -42,6 +44,7 @@ export interface RunawayCandidate {
   agentKey:           string;
   agentId:            string | null;
   jobId:              string | null;
+  taskIndex:          number | null;
   threadId:           string | null;
   dominantWakeReason: string | null;
   turns:              number;
@@ -85,7 +88,6 @@ export interface NewRunawayIncident extends RunawayCandidate {
   id:             string;
   tokensLastHour: number;
   agentLabel:     string | null;
-  taskIndex:      number | null;
 }
 
 /** A dry-run replay hit: the incident that would have fired, and when. */

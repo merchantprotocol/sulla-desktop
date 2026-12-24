@@ -51,7 +51,7 @@ export class RunawayAlarmServiceProvider {
     this.incidents = new AlarmIncidentRepository(connection);
     const cards = new RunawayAlarmCardSender(new LazyDecisionCards(), new DefaultSullaChatCardTarget(), new PendingDecisionRepository(postgresClient), presenter);
     this.alarm = new RunawayAlarmService(
-      new TurnInsightsRepository(connection),
+      new TurnInsightsRepository(postgresClient),
       new ProviderUsageRecordRepository(connection),
       this.incidents,
       SullaSettingsModel,

@@ -100,7 +100,9 @@ export class RunawayAlarmService {
     if (to.getTime() <= from.getTime()) throw new Error('replay needs "to" after "from".');
     if (to.getTime() - from.getTime() > RunawayAlarmService.REPLAY_MAX_SPAN_MS) throw new Error('replay covers at most 8 days at a time.');
     const step = Math.max(1, Math.min(60, Math.floor(options.stepMinutes ?? RunawayAlarmService.DEFAULT_STEP_MINUTES)));
-    const thresholds = options.thresholds ?? await this.thresholds();
+    // A replay answers "what would fire with these limits", so the on/off toggle doesn't silence it.
+    const base = options.thresholds ?? await this.thresholds();
+    const thresholds = new RunawayAlarmThresholds({ ...base.values, enabled: true });
     const lastOver = new Map<string, Date>();
     const fired: RunawayReplayIncident[] = [];
     let windows = 0;
@@ -150,13 +152,13 @@ export class RunawayAlarmService {
       await this.incidents.touch(latest.id, candidate.windowEnd, candidate.turns, candidate.emptyTurns);
       return undefined;
     }
-    const located = candidate.jobId ? await this.locate(candidate.jobId, candidate.threadId) : undefined;
+    const located = candidate.jobId ? await this.locate(candidate.jobId, candidate.taskIndex, candidate.threadId, candidate.agentId) : undefined;
+    const resolved = { ...candidate, taskIndex: located?.taskIndex ?? candidate.taskIndex, threadId: candidate.threadId ?? located?.threadId ?? null };
     const incident: NewRunawayIncident = {
-      ...candidate,
+      ...resolved,
       id:             this.detector.incidentKey(candidate.rule, candidate.agentKey, candidate.windowEnd),
-      tokensLastHour: await this.tokensFor(candidate),
+      tokensLastHour: await this.tokensFor(resolved),
       agentLabel:     located?.label ?? candidate.agentId,
-      taskIndex:      located?.taskIndex ?? null,
     };
     if (!await this.incidents.insert(incident)) return undefined;
     const stored = await this.incidents.find(incident.id);
@@ -170,7 +172,7 @@ export class RunawayAlarmService {
     try {
       if (incident.rule === 'agent_empty_turns' && incident.jobId) {
         const job = await this.jobs.job(incident.jobId);
-        const taskIndex = incident.taskIndex ?? (job ? this.taskIndexOf(job, incident.threadId) : null);
+        const taskIndex = incident.taskIndex ?? (job ? this.taskIndexOf(job, null, incident.threadId, incident.agentId) : null);
         if (!job || taskIndex === null) {
           outcome = 'not-found';
         } else {
@@ -202,28 +204,40 @@ export class RunawayAlarmService {
     }
   }
 
-  private async locate(jobId: string, threadId: string | null): Promise<{ taskIndex: number | null; label: string | null } | undefined> {
+  private async locate(jobId: string, taskIndex: number | null, threadId: string | null, agentId: string | null): Promise<{ taskIndex: number | null; label: string | null; threadId: string | null } | undefined> {
     try {
       const job = await this.jobs.job(jobId);
       if (!job) return undefined;
-      const taskIndex = this.taskIndexOf(job, threadId);
-      const task = taskIndex === null ? undefined : job.tasks[taskIndex];
-      return { taskIndex, label: task?.label || task?.agentId || null };
+      const index = this.taskIndexOf(job, taskIndex, threadId, agentId);
+      const task = index === null ? undefined : job.tasks[index];
+      return { taskIndex: index, label: task?.label || task?.agentId || null, threadId: task?.threadId ?? null };
     } catch (error) {
       this.logger.warn(`[RunawayAlarm] Could not read job ${ jobId }.`, error);
       return undefined;
     }
   }
 
-  private taskIndexOf(job: RunawayJobView, threadId: string | null): number | null {
-    const index = threadId ? job.tasks.findIndex(task => task.threadId === threadId) : -1;
-    if (index >= 0) return index;
-    return job.tasks.length === 1 ? 0 : null;
+  /**
+   * The one task to stop: the reported task index, else the task on the reported thread, else the only task
+   * of this agent in the job. Ambiguous (several sibling tasks of the same agent, no task/thread) -> null:
+   * nothing is stopped and the card asks the human, so a sibling is never stopped by mistake.
+   */
+  private taskIndexOf(job: RunawayJobView, taskIndex: number | null, threadId: string | null, agentId: string | null): number | null {
+    if (taskIndex !== null) return job.tasks[taskIndex] ? taskIndex : null;
+    if (threadId) {
+      const index = job.tasks.findIndex(task => task.threadId === threadId);
+      return index >= 0 ? index : null;
+    }
+    const matches = job.tasks.map((task, index) => ({ task, index })).filter(({ task }) => !agentId || task.agentId === agentId);
+    return matches.length === 1 ? matches[0].index : null;
   }
 
   /** Ledger rows may lack a thread id; a job match with no conflicting thread counts as the same agent. */
   private sameAgent(row: { agentId: string | null; jobId: string | null; threadId: string | null }, candidate: RunawayCandidate): boolean {
-    if (candidate.jobId) return row.jobId === candidate.jobId && (!row.threadId || !candidate.threadId || row.threadId === candidate.threadId);
+    if (candidate.jobId) {
+      return row.jobId === candidate.jobId && (!row.threadId || !candidate.threadId || row.threadId === candidate.threadId) &&
+        (!row.agentId || !candidate.agentId || row.agentId === candidate.agentId);
+    }
     if (candidate.threadId) return !row.jobId && row.threadId === candidate.threadId;
     return !row.jobId && !row.threadId && row.agentId === candidate.agentId;
   }
