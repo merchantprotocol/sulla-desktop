@@ -325,6 +325,9 @@ async function settle():Promise<void> {
 function admission() {
   const time = new ManualTime();
   const gate = new WakeAdmission({
+    maxPhysicalLaunches: 3,
+    maxAutomaticContainerStartsPerWindow: 2,
+    automaticContainerWindowMs: 10_000,
     startupProtectionMs: 60_000,
     wakeProtectionMs: 60_000,
   }, { now: () => time.now }, time.timers);

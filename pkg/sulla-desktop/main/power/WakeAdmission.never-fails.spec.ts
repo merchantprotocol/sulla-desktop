@@ -317,3 +317,25 @@ describe('queued automatic starts are driven by events, not per-agent polling', 
     expect(order).toEqual(Array.from({ length: 25 }, (_, index) => index));
   });
 });
+
+// Story: The wake queue must not cap the fleet; with default config and memory headroom every queued background start admits
+// Asked: 2026-12-23 8:41 PM · Source: orchestrator scope update from Jonathon (no fixed concurrency, no rate window by default)
+// Catches: a default slot cap (old 3) or rate window (old 2 per 10s) holding background starts back
+describe('default config does not cap the fleet', () => {
+  it('50 queued background starts all admit at once on memory headroom, no slot cap or rate window', async() => {
+    const time = new ManualTime();
+    const admission = new WakeAdmission({}, { now: () => time.now }, time.timers, { warn: () => undefined },
+      { read: async() => HEALTHY });
+    await time.advance(120_000);
+    const started:number[] = [];
+    const releases:Array<() => void> = [];
+    for (let index = 0; index < 50; index++) {
+      void admission.admitStart({ kind: 'container' }, () => {
+        started.push(index);
+        return new Promise<void>(resolve => releases.push(resolve));
+      });
+    }
+    await settle();
+    expect(started).toHaveLength(50);
+  });
+});
