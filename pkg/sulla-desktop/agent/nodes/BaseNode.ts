@@ -51,7 +51,7 @@ import { workerModelRouting } from '../services/WorkerModelRouting';
 import { toolRegistry } from '../tools/registry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
-import { markSteerDelivered, pendingSteers } from '../utils/steerChannel';
+import { markSteerDelivered, markSteersInPrompt, pendingSteers } from '../utils/steerChannel';
 import { OverheardTurnPolicy } from '../utils/OverheardTurnPolicy';
 import { a2aMarkersToText, isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { resolveSullaProjectsDir, resolveSullaSkillsDir, resolveSullaAgentsDir, resolveSullaCodebaseDir, resolveSullaHomeDir, resolveMemorySeedDir } from '../utils/sullaPaths';
@@ -2482,6 +2482,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       TurnHopTiming.mark(state, 'steerHandling.start');
       const promptSteers = pendingSteers(state).filter(steer =>
         !DeferredStallInput.read(steer) && promptMeta.has(steer.metadata));
+      // The live CLI listener must not take these again: they are already in this prompt.
+      markSteersInPrompt(promptSteers, state);
       TurnHopTiming.mark(state, 'steerHandling.end');
       // No whole-reply timeout: agent turns (CLI tool loops) legitimately stream
       // for many minutes. Stalls are handled by the provider's own idle/abort logic.

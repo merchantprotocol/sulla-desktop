@@ -56,6 +56,7 @@ import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPrevent
 import { inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
 import { loadThreadState, saveThreadState } from '../nodes/ThreadStateStore';
 import { awaitSteerAcknowledgements, injectSteer, markSteerDelivered, steerText, takePendingSteers } from '../utils/steerChannel';
+import { DeliveredSteerLedger } from '../utils/DeliveredSteerLedger';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { cleanVoiceTurnId } from '../utils/voiceTurn';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
@@ -1231,6 +1232,8 @@ export class BackendGraphWebSocketService {
     const graph = GraphRegistry.get(threadId);
     const state = graph?.state as AgentGraphState | undefined;
     if (!state || (!this.hasParentInputRun(channelId, threadId, state) && !allowHeldTurn)) return false;
+    // One input, one delivery: already-delivered or already-queued input is not injected again.
+    if (DeliveredSteerLedger.alreadyDeliveredOrQueued(state as any, kind, metadata, inputIds)) return true;
     const ids = [...new Set(inputIds.filter(Boolean))];
     const existing = ids.filter(id => this.hasParentInput(state, kind, id));
     const newIds = ids.filter(id => !existing.includes(id));
@@ -4752,6 +4755,8 @@ export class BackendGraphWebSocketService {
           // would otherwise sit unread in an idle thread. Run it as a new turn.
           // Skipped when the run was stopped by the user — stop means stop.
           let leftovers = !loopGuardRejected && !parkedForQuotaWait && state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
+          // Never re-dispatch input an earlier prompt already delivered.
+          if (state) leftovers = DeliveredSteerLedger.freshLeftovers(state as any, leftovers).fresh;
           let completions = !loopGuardRejected && !parkedForQuotaWait && !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
           ({ leftovers, completions } = await this.filterConsumedFollowUpInputs(leftovers, completions));
           if (leftovers.length || completions.length) {

@@ -31,6 +31,13 @@ interface InFlightDelivery {
  */
 export class AgentWakeScheduler {
   static readonly RETRY_DELAY_MS = 30_000;
+  /**
+   * Deferred deliveries (the thread was busy) retried per wait before the
+   * scheduler stops re-arming it. The wait is then left scheduled and due, so
+   * the next scheduler start (app resume/restart) or a new park claims it;
+   * it is never re-fired forever. Linear backoff: ~18 minutes in total.
+   */
+  static readonly MAX_DEFERRED_ATTEMPTS = 8;
   static readonly SKEW_CUSHION_MS = WakeClockSkewPolicy.DEFAULT_SKEW_CUSHION_MS;
   private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
@@ -129,6 +136,9 @@ export class AgentWakeScheduler {
     this.earlyClaimAttempts.delete(key);
     this.clearTimer(key);
     this.failedAttempts.delete(key);
+    for (const attemptKey of [...this.failedAttempts.keys()]) {
+      if (attemptKey.startsWith(`${ key }:`)) this.failedAttempts.delete(attemptKey);
+    }
   }
 
   private taskKey(jobId: string, taskIndex: number): string {
@@ -273,6 +283,8 @@ export class AgentWakeScheduler {
     } catch (error) {
       console.warn(`[AgentWakeScheduler] Wake for ${ key } threw; releasing it for retry:`, error);
     }
+    // Attempts are counted per wait, so a new wait for the task starts fresh.
+    const attemptKey = claimed.waitId ? `${ key }:${ claimed.waitId }` : key;
     if (delivered) {
       const completed = claimed.claimedUntil
         ? await this.waits.completeClaim(jobId, taskIndex, claimed.claimedUntil, claimed.waitId)
@@ -280,20 +292,28 @@ export class AgentWakeScheduler {
       if (completed) {
         this.clearClaimLeaseIfOwned(jobId, taskIndex, claimed.claimedUntil);
         this.failedAttempts.delete(key);
+        this.failedAttempts.delete(attemptKey);
       }
       return true;
     }
     // A claimed wake that was not delivered must go back on the schedule;
     // keeping it claimed strands the parked task with nothing left to wake it.
-    const attempts = (this.failedAttempts.get(key) ?? 0) + 1;
-    const retryDelayMs = AgentWakeScheduler.RETRY_DELAY_MS * attempts;
+    const attempts = (this.failedAttempts.get(attemptKey) ?? 0) + 1;
+    const exhausted = attempts >= AgentWakeScheduler.MAX_DEFERRED_ATTEMPTS;
+    // Exhausted: release it due now (claimable) but do not re-arm a timer.
+    const retryDelayMs = exhausted ? 0 : AgentWakeScheduler.RETRY_DELAY_MS * attempts;
     const retryAt = new Date(this.now() + retryDelayMs);
     const released = claimed.claimedUntil
       ? await this.waits.release(jobId, taskIndex, retryAt, claimed.claimedUntil, claimed.waitId, retryDelayMs)
       : null;
     if (released) {
-      this.failedAttempts.set(key, attempts);
       this.clearClaimLeaseIfOwned(jobId, taskIndex, claimed.claimedUntil);
+      if (exhausted) {
+        this.failedAttempts.delete(attemptKey);
+        console.warn(`[AgentWakeScheduler] Wake for ${ key } deferred ${ attempts } times; leaving wait ${ claimed.waitId ?? '' } scheduled for the next resume instead of retrying.`);
+        return true;
+      }
+      this.failedAttempts.set(attemptKey, attempts);
       if (!signal.aborted && this.deliveryGenerations.get(key) === generation) this.schedule(released);
     }
     return true;
