@@ -23,11 +23,14 @@ import {
 } from './HeartbeatRunLease';
 import { HeartbeatThreadIdentity, type HeartbeatWakeRequester } from './HeartbeatThreadIdentity';
 import { HeartbeatWakeCoalescer, type HeartbeatWakeBatch } from './HeartbeatWakeCoalescer';
-import { formatCompletionBatch, heartbeatCompletionInbox, type HeartbeatCompletionEntry } from './AgentCompletionInbox';
+import { formatCompletionBatch, heartbeatCompletionInbox, type HeartbeatInboxEntry } from './AgentCompletionInbox';
+import { HeartbeatInboxPromptSection } from './HeartbeatInboxPromptSection';
 
 import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
 
 const HEARTBEAT_CHANNEL = HeartbeatThreadIdentity.CHANNEL_ID;
+/** Delay before re-waking for inbox entries a failed/aborted cycle left pending; avoids a hot retry loop. */
+export const HEARTBEAT_INBOX_RETRY_DELAY_MS = 60_000;
 
 // ── Event History Types ──
 
@@ -110,6 +113,8 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     private readonly paceStateStore: HeartbeatPaceStateStore = new HeartbeatPaceStateStore(),
     private readonly quotaPacer: HeartbeatQuotaPacer = new HeartbeatQuotaPacer(),
     private readonly runLease: HeartbeatRunLease = HeartbeatRunLease.withRedis(redisClient),
+    private readonly inbox: Pick<typeof heartbeatCompletionInbox, 'peekBatch' | 'ack'> = heartbeatCompletionInbox,
+    private readonly inboxPrompt: HeartbeatInboxPromptSection = new HeartbeatInboxPromptSection(formatCompletionBatch),
   ) {
     this.dockerEnv = dockerEnv;
   }
@@ -122,6 +127,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
   private leaseLost = false;
   /** Bumped per claimed run; a hung run detached by the max-duration cap sees a stale value and stops touching shared state. */
   private runGeneration = 0;
+  private inboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   // ── Circular event history buffer ──
   private eventBuffer: (HeartbeatEvent | null)[] = new Array(MAX_EVENT_HISTORY).fill(null);
@@ -578,7 +584,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     const paceAudit = this.paceAuditFields(paceAtStart);
     let runState: { metadata?: Record<string, any> } | null = null;
     let actualProviderId: string | null = null;
-    let completionEntries: HeartbeatCompletionEntry[] = [];
+    let inboxEntries: HeartbeatInboxEntry[] = [];
     this.executionStartedMs = triggerStart;
     this.recordEvent('heartbeat_triggered', `Heartbeat execution started: ${ reason }`);
     await this.recordRunAudit({
@@ -625,12 +631,13 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         throw new Error('Heartbeat run lease was lost before cycle start.');
       }
       const cycleWork = this.mergeLeaseWork(handoffWork, pendingWork);
-      completionEntries = await heartbeatCompletionInbox.peekBatch(Number.POSITIVE_INFINITY);
-      const completionText = completionEntries.length ? formatCompletionBatch(completionEntries) : '';
+      // Child completions and heartbeat-channel messages share one peek/ack
+      // boundary: nothing leaves the durable inbox until the graph run succeeds.
+      inboxEntries = await this.inbox.peekBatch(Number.POSITIVE_INFINITY);
       const fullPrompt = [
         basePrompt,
         cycleWork.count ? `Coalesced wake requests (${ cycleWork.count }): ${ cycleWork.reasons.join(', ') || 'multiple wake signals'}.` : '',
-        completionText ? `Child-agent completion inbox:\n${ completionText }` : '',
+        this.inboxPrompt.render(inboxEntries),
       ].filter(Boolean).join('\n\n');
 
       // Reset for fresh run
@@ -669,8 +676,9 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       }
 
       await graph.execute(state, 'input_handler');
-      await this.acknowledgeHeartbeatCompletions(completionEntries);
-      completionEntries = [];
+      if (signal.aborted) throw new Error('Heartbeat cycle was aborted during graph execution.');
+      await this.acknowledgeHeartbeatInbox(inboxEntries);
+      inboxEntries = [];
       actualProviderId = this.actualProviderId(state);
       this.consecutiveFailures = 0;
       const durationMs = Date.now() - triggerStart;
@@ -741,9 +749,9 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         await this.escalateIfFailuresPersist(msg);
       }
     } finally {
-      if (completionEntries.length) {
-        this.recordEvent('heartbeat_error', `Heartbeat cycle ended without consuming ${ completionEntries.length } queued child completion(s); they remain in the durable inbox.`);
-        this.requestWake('unacknowledged child completion');
+      if (inboxEntries.length) {
+        this.recordEvent('heartbeat_error', `Heartbeat cycle ended without consuming ${ inboxEntries.length } queued inbox entr${ inboxEntries.length === 1 ? 'y' : 'ies' }; they remain in the durable inbox.`);
+        this.scheduleInboxRetryWake('unacknowledged heartbeat inbox');
       }
       stopCaffeinate('heartbeat');
       this.recordEvent('sleep_prevention_stopped', 'caffeinate released after heartbeat execution');
@@ -774,15 +782,25 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     };
   }
 
-  private async acknowledgeHeartbeatCompletions(entries: HeartbeatCompletionEntry[]): Promise<void> {
+  private async acknowledgeHeartbeatInbox(entries: HeartbeatInboxEntry[]): Promise<void> {
     if (!entries.length) return;
     try {
-      await heartbeatCompletionInbox.ack(entries.map(entry => entry.id));
+      await this.inbox.ack(entries.map(entry => entry.id));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.recordEvent('heartbeat_error', `Could not acknowledge consumed child completion batch: ${ message }`);
-      this.requestWake('child completion acknowledgement retry');
+      this.recordEvent('heartbeat_error', `Could not acknowledge consumed heartbeat inbox batch: ${ message }`);
+      this.scheduleInboxRetryWake('heartbeat inbox acknowledgement retry');
     }
+  }
+
+  /** One pending delayed re-wake at a time; entries stay durable until a later cycle acks them. */
+  private scheduleInboxRetryWake(reason: string): void {
+    if (this.inboxRetryTimer) return;
+    this.inboxRetryTimer = setTimeout(() => {
+      this.inboxRetryTimer = null;
+      this.requestWake(reason);
+    }, HEARTBEAT_INBOX_RETRY_DELAY_MS);
+    (this.inboxRetryTimer as any).unref?.();
   }
 
   private buildProjectsAudit(state: { metadata?: Record<string, any> }): HeartbeatProjectsAudit | null {
@@ -1089,6 +1107,10 @@ Take on at most ${ delegationLimit } parallel delegations this wake; stop after 
     if (this.alignTimerId) {
       clearTimeout(this.alignTimerId);
       this.alignTimerId = null;
+    }
+    if (this.inboxRetryTimer) {
+      clearTimeout(this.inboxRetryTimer);
+      this.inboxRetryTimer = null;
     }
     if (this.schedulerId) {
       clearInterval(this.schedulerId);
