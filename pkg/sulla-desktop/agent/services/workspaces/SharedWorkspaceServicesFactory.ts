@@ -6,20 +6,33 @@
 import { GitMirrorCache } from '../gitCache/GitMirrorCache';
 
 import { BranchTestRunner } from './BranchTestRunner';
-import { ConservativeJobLiveness } from './ConservativeJobLiveness';
+import { EnsuredAgentImageProvider, LauncherAgentImageEnsure } from './EnsuredAgentImageProvider';
 import { GuestRuntimeWorkspaceCommands } from './GuestRuntimeWorkspaceCommands';
-import { PresentAgentImageProvider } from './PresentAgentImageProvider';
+import { JobRegistryLiveness, type LivenessJobLookup } from './JobRegistryLiveness';
 import { SharedWorkspaceServices } from './SharedWorkspaceServices';
+import { SharedWorkspaceSessionSweeper, type SharedWorkspaceSessionSweep } from './SharedWorkspaceSessionSweeper';
+import type { SharedWorkspaceLayout } from './SharedWorkspaceLayout';
 import type { AgentImageProvider, JobLivenessProbe, WorkspaceMirrorSource } from './SharedWorkspaceTypes';
 
 export interface SharedWorkspaceServicesFactoryInputs {
-  /** Default: the agent image already in the guest (see PresentAgentImageProvider's S2 TODO). */
+  /**
+   * Default: EnsuredAgentImageProvider over the launcher's
+   * `ensureAgentImageForWorkspace` (S2-c export). Until that export exists,
+   * or while the ensured image lacks `com.sulla.agent.shared-workspace=1`,
+   * creating a workspace container throws SharedWorkspaceImageUnsupportedError.
+   */
   image?:      AgentImageProvider;
-  /** Default: every job is alive (see ConservativeJobLiveness's S2 TODO). */
+  /** Default: JobRegistryLiveness over the agent job registry. */
   liveness?:   JobLivenessProbe;
   /** Default: the app's token-free VM git mirror (GitMirrorCache). */
   mirror?:     WorkspaceMirrorSource;
   instanceId?: string;
+  /** Launcher wiring (S2-c): SharedWorkspaceContainerSpec args. Default none. */
+  extraCreateArgs?: (layout: SharedWorkspaceLayout) => Promise<string[]>;
+  /** Launcher wiring (S2-c): service network + workspace Files actor. Default none. */
+  afterStart?: (layout: SharedWorkspaceLayout) => Promise<void>;
+  /** Default: SharedWorkspaceSessionSweeper over the liveness probe; `null` turns sweeping off. */
+  sessionSweeper?: SharedWorkspaceSessionSweep | null;
 }
 
 /**
@@ -31,10 +44,11 @@ export interface SharedWorkspaceServicesFactoryInputs {
  *
  * Wired the way scripts/shared-workspace-acceptance/WorkspaceHarnessServices
  * builds it, with production adapters: the `sulla-runtime exec` guest
- * channel (guest commands and identity), GitMirrorCache, the present agent
- * image and a conservative liveness probe.
+ * channel (guest commands and identity), GitMirrorCache, the launcher-ensured
+ * agent image (EnsuredAgentImageProvider), job-registry liveness
+ * (JobRegistryLiveness) and the dead-session sweeper.
  *
- * TODO(shared-workspaces S2, launcher wiring): when the launcher builds its
+ * TODO(shared-workspaces S2-c, launcher wiring): when the launcher builds its
  * SharedWorkspaceServices, pass that same instance in here (or move this
  * factory into the launcher's service provider) so tools and launches share
  * one reset gate; until then only the workspace tools use it.
@@ -55,16 +69,28 @@ export class SharedWorkspaceServicesFactory {
   private build(): { services: SharedWorkspaceServices; testRunner: BranchTestRunner } {
     if (this.built) return this.built;
     const guest = new GuestRuntimeWorkspaceCommands();
+    const liveness = this.inputs.liveness ?? new JobRegistryLiveness(this.jobLookup());
+    const launcherImage = new LauncherAgentImageEnsure();
     const services = new SharedWorkspaceServices({
-      image:      this.inputs.image ?? new PresentAgentImageProvider(guest),
-      liveness:   this.inputs.liveness ?? new ConservativeJobLiveness(),
-      instanceId: this.inputs.instanceId ?? `desktop-${ process.pid }`,
-      mirror:     this.inputs.mirror ?? new GitMirrorCache(),
+      image:           this.inputs.image ?? new EnsuredAgentImageProvider(() => launcherImage.ensure(), guest),
+      liveness,
+      instanceId:      this.inputs.instanceId ?? `desktop-${ process.pid }`,
+      mirror:          this.inputs.mirror ?? new GitMirrorCache(),
       guest,
-      identity:   guest,
+      identity:        guest,
+      extraCreateArgs: this.inputs.extraCreateArgs,
+      afterStart:      this.inputs.afterStart,
+      sessionSweeper:  this.inputs.sessionSweeper === null
+        ? undefined
+        : this.inputs.sessionSweeper ?? new SharedWorkspaceSessionSweeper({ guest, liveness }),
     });
     this.built = { services, testRunner: new BranchTestRunner({ registry: services.registry, worktrees: services.worktrees, store: services.store }) };
     return this.built;
+  }
+
+  /** Loaded lazily: the job registry pulls in the agent job service, which must not load with this module. */
+  private jobLookup(): LivenessJobLookup {
+    return jobId => import('../../tools/agents/jobRegistry').then(registry => registry.getJob(jobId));
   }
 }
 
