@@ -6,6 +6,7 @@
 import * as crypto from 'crypto';
 import { getWebSocketClientService } from '../services/WebSocketClientService';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
+import { PeerReplyResolver } from '../services/PeerReplyResolver';
 
 import type { Extractor, StreamContext } from './Extractor';
 import type { NormalizedResponse } from '../languagemodels/BaseLanguageModel';
@@ -230,7 +231,7 @@ export class ChannelTagExtractor implements Extractor {
   private streamFilter: ChannelTagStreamFilter;
   private dispatchedBodies = new Map<string, string>();
 
-  constructor() {
+  constructor(private readonly peerReplies = new PeerReplyResolver()) {
     this.streamFilter = new ChannelTagStreamFilter((target, attrs, body, ctx) => this.extractBlock(target, attrs, body, ctx));
   }
 
@@ -292,12 +293,15 @@ export class ChannelTagExtractor implements Extractor {
         ? String(metadata.parentConversationId || '')
         : '';
       const replyThreadId: string = parentThreadId || replyToThread;
+      // The receive side owns hop counting; the sender only names the peer
+      // message it is answering so the exchange can be followed.
+      const inReplyTo = this.peerReplies.inReplyTo((ctx.state as any)?.messages);
       const ws = getWebSocketClientService();
-      Promise.resolve(ws.send(targetChannel, { type: 'agent_inbox_message', data: { receiverChannel: targetChannel, targetThreadId: !targetId && parentThreadId ? parentThreadId : undefined, envelope: { from: senderId, kind: 'peer', body, senderChannel, senderThreadId: fromThreadId || undefined, senderJobId: senderJobId || undefined, senderLabel, targetId, replyToThreadId: !targetId && replyThreadId ? replyThreadId : undefined, ids: { messageId, threadId: fromThreadId || undefined, jobId: senderJobId || undefined } } } }))
+      Promise.resolve(ws.send(targetChannel, { type: 'agent_inbox_message', data: { receiverChannel: targetChannel, targetThreadId: !targetId && parentThreadId ? parentThreadId : undefined, envelope: { from: senderId, kind: 'peer', body, senderChannel, senderThreadId: fromThreadId || undefined, senderJobId: senderJobId || undefined, senderLabel, targetId, replyToThreadId: !targetId && replyThreadId ? replyThreadId : undefined, ids: { messageId, threadId: fromThreadId || undefined, jobId: senderJobId || undefined, ...(inReplyTo ? { peerExchange: { inReplyTo } } : {}) } } } }))
         .then(delivered => { if (delivered === false) console.warn(`[ChannelTagExtractor] message ${ messageId } to "${ targetChannel }" was not accepted by the message bus`); })
         .catch(err => console.warn(`[ChannelTagExtractor] message ${ messageId } to "${ targetChannel }" failed to send:`, err));
       const action = /\b(?:interrupt|wake)\b/i.test(attrs) ? 'inbox (legacy modifier ignored)' : 'inbox';
-      console.log(`[ChannelTagExtractor] routed → channel="${ targetChannel }" from="${ senderChannel }" action=${ action } fromThread=${ fromThreadId.slice(-8) } replyThread=${ replyThreadId.slice(-8) } chars=${ body.length }`);
+      console.log(`[ChannelTagExtractor] routed → channel="${ targetChannel }" from="${ senderChannel }" action=${ action } fromThread=${ fromThreadId.slice(-8) } replyThread=${ replyThreadId.slice(-8) } inReplyTo=${ inReplyTo ? inReplyTo.slice(-8) : '-' } chars=${ body.length }`);
     } catch (err) { console.warn('[ChannelTagExtractor] dispatch failed:', err); }
   }
 }

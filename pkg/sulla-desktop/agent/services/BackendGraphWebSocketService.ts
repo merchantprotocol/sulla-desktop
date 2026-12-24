@@ -66,7 +66,8 @@ import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingMode
 import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxEntryDeliveryOutcome, type AgentInboxRepository, type AgentInboxTarget, type AgentInboxWakeContext, type RemoteA2aStopEnvelope } from './AgentInbox';
 import type { A2aInboundEnvelope, AgentDmScope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
-import { AmbiguousAgentInboxTargetError, NoAgentInboxTargetError, DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
+import { DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
+import { PeerInboxMessageHandler } from './PeerInboxMessageHandler';
 import { DesktopPostgresConnection } from '../app/Database/DesktopPostgresConnection';
 import { postgresClient } from '../database/PostgresClient';
 
@@ -3323,6 +3324,18 @@ export class BackendGraphWebSocketService {
     } catch { /* Stop must not wait on or fail because of diagnostics. */ }
   }
 
+  private peerInboxHandler?: PeerInboxMessageHandler;
+
+  /** Lazy so bare test instances (Object.create) still get one; owns peer hop counting. */
+  private get peerInboxMessages(): PeerInboxMessageHandler {
+    return this.peerInboxHandler ??= new PeerInboxMessageHandler({
+      inbox: () => this.agentInbox,
+      resolver: () => this.inboxReceiverResolver,
+      emit: (channel, type, data) => this.emitMessage(channel, type, data),
+      receiptStatus: receipt => mapInboxReceiptToA2aStatus(receipt),
+    });
+  }
+
   private async handleChannelMessage(
     channelId: string,
     _triggerType: 'sulla-desktop' | 'heartbeat',
@@ -3372,72 +3385,7 @@ export class BackendGraphWebSocketService {
     }
 
     if (msg.type === 'agent_inbox_message') {
-      const data = typeof msg.data === 'string' ? {} : (msg.data as any);
-      const envelope = data?.envelope;
-      if (!envelope?.ids?.messageId || !envelope?.body || envelope?.kind !== 'peer') return;
-      let target: AgentInboxTarget;
-      try {
-        target = await this.inboxReceiverResolver.resolve(channelId, envelope.targetId, envelope.replyToThreadId ?? data?.targetThreadId);
-      } catch (error) {
-        if (error instanceof AmbiguousAgentInboxTargetError || error instanceof NoAgentInboxTargetError) {
-          const senderChannel = String(envelope.senderChannel || '');
-          const senderThreadId = String(envelope.senderThreadId || '');
-          if (senderChannel && senderThreadId) {
-            this.emitMessage(senderChannel, 'subconscious_message', {
-              content: `a2a delivery ${ envelope.ids.messageId } failed`, role: 'assistant', kind: 'a2a_delivery_status', thread_id: senderThreadId,
-              a2aDeliveryStatus: { messageId: envelope.ids.messageId, status: 'failed', reason: error.message },
-            });
-            await this.agentInbox.receive({
-              envelope: { from: channelId, kind: 'blocker', body: `Peer message was not delivered: ${error.message} Re-address the message using <channel:${channelId}#threadId-or-jobId>... if needed.`, senderChannel: channelId, ids: { messageId: nextMessageId() } },
-              target: { channel: senderChannel, threadId: senderThreadId, agentId: senderChannel },
-            });
-          } else console.warn('[BackendGraphWS] peer routing error could not wake sender: sender thread/channel missing', { senderChannel, senderThreadId });
-          return;
-        }
-        throw error;
-      }
-      let receipt: Awaited<ReturnType<AgentInbox['receive']>> | AgentInboxDeliveryReceipt;
-      try {
-        receipt = await this.agentInbox.receive({ envelope, target });
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        const senderChannel = String(envelope.senderChannel || '');
-        const senderThreadId = String(envelope.senderThreadId || '');
-        if (senderChannel && senderThreadId) {
-          this.emitMessage(senderChannel, 'subconscious_message', {
-            content: `a2a delivery ${envelope.ids.messageId} failed`, role: 'assistant', kind: 'a2a_delivery_status', thread_id: senderThreadId,
-            a2aDeliveryStatus: { messageId: envelope.ids.messageId, status: 'failed', reason },
-          });
-          await this.agentInbox.receive({
-            envelope: { from: channelId, kind: 'blocker', body: `Peer message was not delivered: ${reason} Re-address the message using <channel:${channelId}#threadId-or-jobId>... if needed.`, senderChannel: channelId, ids: { messageId: nextMessageId() } },
-            target: { channel: senderChannel, threadId: senderThreadId, agentId: senderChannel },
-          });
-        }
-        return;
-      }
-      this.emitMessage(channelId, 'subconscious_message', {
-        content: envelope.body, role: 'assistant', kind: 'channel_message',
-        // The sender's structured blocker/contract intent is authoritative.
-        agentReporting: envelope.kind === 'blocker' || envelope.kind === 'contract' ? 'brief' : undefined,
-        thread_id: target.threadId,
-        senderId: envelope.from,
-        senderChannel: envelope.senderChannel,
-        senderLabel: envelope.senderLabel,
-        senderJobId: envelope.senderJobId,
-        fromThreadId: envelope.senderThreadId,
-        targetId: envelope.targetId,
-      });
-      if (envelope.senderChannel && envelope.senderThreadId) {
-        const delivery = mapInboxReceiptToA2aStatus(receipt);
-        this.emitMessage(envelope.senderChannel, 'subconscious_message', {
-          content: `a2a delivery ${ envelope.ids.messageId } ${ delivery.status }${ delivery.reason ? ` (${delivery.reason})` : '' }`, role: 'assistant', kind: 'a2a_delivery_status', thread_id: envelope.senderThreadId,
-          a2aDeliveryStatus: { messageId: envelope.ids.messageId, ...delivery },
-        });
-        if (delivery.status === 'failed') await this.agentInbox.receive({
-          envelope: { from: channelId, kind: 'blocker', body: `Peer message was not delivered: ${delivery.reason || 'delivery failed'}. Re-address the message using <channel:${channelId}#threadId-or-jobId>... if needed.`, senderChannel: channelId, ids: { messageId: nextMessageId() } },
-          target: { channel: envelope.senderChannel, threadId: envelope.senderThreadId, agentId: envelope.senderChannel },
-        });
-      }
+      await this.peerInboxMessages.handle(channelId, typeof msg.data === 'string' ? {} : msg.data);
       return;
     }
 
