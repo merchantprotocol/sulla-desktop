@@ -60,7 +60,7 @@ describe('AgentContainerEventStream liveness', () => {
   it('watches 20 idle agents with one process and no inspects, and reports a dead one without waiting on a timer', async() => {
     const names = Array.from({ length: 20 }, (_, i) => `agent-${ i }`);
     const { source, state, stream, gone } = setup(running(...names));
-    const subs = names.map(gone);
+    const subs = names.map(n => gone(n));
     await flush();
     expect(source.opened).toHaveLength(1);
     expect(state.inspect).not.toHaveBeenCalled();
