@@ -82,7 +82,7 @@ describe('Container per-session CLI lease lifecycle', () => {
     leases = new ContainerSessionLeases(binding, host, ['meta/*', 'memory/*'], 'lifecycle-1', key, 15 * 60_000, {
       replace: async(name, value) => { writeFileSync(join(dir, name), value, { mode: 0o600 }) },
       remove:  async(name) => { rmSync(join(dir, name), { force: true }) },
-    });
+    }, '2', Infinity, 'fixture-run');
     unregister = agentContainerRuntimeRegistry.register(binding, leases);
     const launcher = host.registerSession(makeState('thread-1', 0), 30 * 60_000, binding);
     writeFileSync(join(dir, 'SULLA_TOOL_SESSION'), launcher.id, { mode: 0o600 });
@@ -111,7 +111,7 @@ describe('Container per-session CLI lease lifecycle', () => {
 
     const shellTurn1 = runSecretEnv(dir, turn1.session.id);
     expect(shellTurn1.ok).toBe(true);
-    const claims1 = await verifyCapabilityToken(shellTurn1.token, key, { category: 'memory', tool: 'recall_conversations' });
+    const claims1 = await verifyCapabilityToken(shellTurn1.token, key, { category: 'memory', tool: 'recall_conversations', lifecycles: { isLive: async() => true } });
     expect(claims1.tool_session_generation).toBe(host.peekToolSession(turn1.session.id)?.executionContext?.jti);
     expect(host.getToolSessionState(turn1.session.id)).toBe(state1);
 
@@ -127,7 +127,7 @@ describe('Container per-session CLI lease lifecycle', () => {
 
     const shellTurn2 = runSecretEnv(dir, turn2.session.id);
     expect(shellTurn2.ok).toBe(true);
-    const claims2 = await verifyCapabilityToken(shellTurn2.token, key, { category: 'memory', tool: 'recall_conversations' });
+    const claims2 = await verifyCapabilityToken(shellTurn2.token, key, { category: 'memory', tool: 'recall_conversations', lifecycles: { isLive: async() => true } });
     expect(claims2.tool_session_generation).toBe(host.peekToolSession(turn2.session.id)?.executionContext?.jti);
     expect(claims2.tool_session_generation).not.toBe(claims1.tool_session_generation);
 

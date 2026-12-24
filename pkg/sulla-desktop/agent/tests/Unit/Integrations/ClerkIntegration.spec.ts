@@ -784,6 +784,7 @@ describe('Clerk guarded egress', () => {
       const legacy = issueCapabilityToken({ sub: binding.subject, scopes: [name] }, key);
       await expect(call(legacy, a.id)).resolves.toMatchObject(forbidden);
       host.rebindSession(a.id, state, 120_000, binding);
+      await leases.prepare(a.id);
       await expect(call(first, a.id)).resolves.toMatchObject(forbidden);
       expect(f.requests).toHaveLength(0);
       expect(f.send).not.toHaveBeenCalled();
@@ -854,10 +855,12 @@ describe('Clerk guarded egress', () => {
 
       host.rebindSession('nested', state, 120_000, binding);
       host.rebindSession('launcher', state, 120_000, binding);
+      await leases.prepare('nested');
       expect(await generation('nested')).toBe(host.peekToolSession('nested')!.executionContext!.jti);
       expect(await generation('provider')).toBe(provider);
       host.revokeSession('nested');
       host.rebindSession('launcher', state, 120_000, binding);
+      await leases.retire('nested');
       expect(read('nested').status).not.toBe(0);
       await leases.close();
       expect(host.peekToolSession('provider')).toBeNull();
