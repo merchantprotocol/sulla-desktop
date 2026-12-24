@@ -20,7 +20,7 @@ async function harness() {
   });
   const requestWake = vi.fn((reason: string) => { order.push(`wake:${ reason }`); });
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
-  service.heartbeatThreadIdentity = new HeartbeatThreadIdentity();
+  service.heartbeatThreadIdentityInstance = new HeartbeatThreadIdentity();
   service.heartbeatWakeRequester = { requestWake };
   service.startGraph = vi.fn(() => { throw new Error('a Heartbeat message must not start its own graph'); });
   return { service, stored, order, requestWake, BackendGraphWebSocketService };

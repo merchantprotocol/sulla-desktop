@@ -85,7 +85,7 @@ async function createServiceFixture() {
   const service: InstanceType<typeof backend.BackendGraphWebSocketService> = Object.assign(
     Object.create(backend.BackendGraphWebSocketService.prototype), {
       recoveryAbort:                new AbortController(),
-      heartbeatThreadIdentity:      new HeartbeatThreadIdentity(),
+      heartbeatThreadIdentityInstance: new HeartbeatThreadIdentity(),
       activeAborts:                 new Map(),
       orchestratorMessageFormatter: new AgentOrchestratorMessageFormatter(),
       readinessWaits:               new Map(),
