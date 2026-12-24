@@ -54,7 +54,7 @@ describe('Heartbeat A4 live-acceptance regressions', () => {
   it('keeps a real agent pin and a direct model pick', async() => {
     const pin = { mode: 'pin' as const, provider: 'fixture-a', model: 'owned' };
     const picked = { mode: 'pin' as const, provider: 'fixture-b', model: 'picked' };
-    const resolveWorkerRoute = vi.fn(async() => { throw new WorkerModelBindingPendingPublication('pending') });
+    const resolveWorkerRoute = vi.fn(async() => { throw new WorkerModelBindingPendingPublication() });
     const subject = resolver({ configs: { heartbeat: config(pin) } });
     expect((await subject.resolve('heartbeat', { kind: 'agent', agentId: 'heartbeat' })).modelChoice).toEqual(pin);
 
