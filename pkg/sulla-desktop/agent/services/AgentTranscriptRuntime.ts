@@ -106,7 +106,7 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       flushAll: () => writer?.flushAllForRead() ?? Promise.resolve(true),
     };
     const turnFacts = new AgentTurnFactsRepository();
-    const repository = new AgentTranscriptRepository(postgresClient, readBarrier, turnFacts);
+    const repository = new AgentTranscriptRepository(postgresClient, readBarrier, undefined, turnFacts);
     this.turnFactsBackfill = new AgentTurnFactsBackfillService(postgresClient, turnFacts, logger, clock);
     const storagePolicy = AgentTranscriptStoragePolicy.fromEnvironment();
     const diskSpaceGuard = new AgentTranscriptDiskSpaceGuard(new PostgresVolumeFreeSpaceProbe(), storagePolicy, logger, clock);
@@ -170,13 +170,17 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       () => undefined,
       error => this.logger.warn(`[AgentTranscriptRuntime] Could not record the legacy import cutover (${ this.errorName(error) })`),
     );
+    // Retention also runs as soon as Postgres is reachable, not a full interval later:
+    // its first step creates the partitions ahead that every transcript insert needs.
     this.removeAvailabilityListener = this.availability.onAvailable(() => {
       this.importLegacyOnce();
       this.backfillTurnFactsOnce();
+      void this.runRetentionSweep();
     });
     if (!this.retentionTimer) {
       this.retentionTimer = setInterval(() => { void this.runRetentionSweep() }, this.retentionIntervalMs);
       this.retentionTimer.unref?.();
+      void this.runRetentionSweep();
     }
   }
 

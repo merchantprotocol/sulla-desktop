@@ -245,7 +245,7 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, title TEXT, status TEXT DEFAULT 'active',
       message_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now(), last_active_at TIMESTAMPTZ DEFAULT now(),
       pinned BOOLEAN DEFAULT FALSE, hidden BOOLEAN NOT NULL DEFAULT FALSE, source TEXT, last_message_preview TEXT,
-      channel_id TEXT, agent_id TEXT, log_file TEXT, summary TEXT, last_summary TEXT, deleted_at TIMESTAMPTZ, thread_state JSONB
+      channel_id TEXT, agent_id TEXT, log_file TEXT, summary TEXT, last_summary TEXT, deleted_at TIMESTAMPTZ, thread_state JSONB, tags TEXT[] NOT NULL DEFAULT '{}'
     );
     CREATE TABLE conversation_messages (
       id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation_history(id) ON DELETE CASCADE,

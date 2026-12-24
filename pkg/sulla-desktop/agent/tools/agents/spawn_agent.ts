@@ -32,6 +32,7 @@ import {
   updateJobTask,
 } from './jobRegistry';
 import { agentJobLifecycle } from '../../services/AgentJobLifecycleService';
+import { AgentJobTaskStatusPolicy } from '../../services/AgentJobTaskStatusPolicy';
 import { agentWaitProvider } from '../../services/AgentWaitServices';
 import { AgentWaitRequest } from '../../services/AgentWaitRequest';
 import { QuotaWaitParkingPolicy } from '../../services/QuotaWaitParkingPolicy';
@@ -83,6 +84,11 @@ import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTermi
 import { ContainerWorkspaceSeedRequest } from '../../services/ContainerWorkspaceSeedRequest';
 import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
+import { LaunchWorkspaceDecider } from '../../services/workspaces/LaunchWorkspaceDecider';
+import { LegacyTaskWorkspaceMode } from '../../services/workspaces/LegacyTaskWorkspaceMode';
+import { SharedWorkspaceHolderEvidence } from '../../services/workspaces/SharedWorkspaceHolderEvidence';
+import { TaskWorkspacePin, type PinnedWorkspaceMode } from '../../services/workspaces/TaskWorkspacePin';
+import { WorkspacePromptNote } from '../../services/workspaces/WorkspacePromptNote';
 import { WorkspaceDetachPolicy } from '../../services/workspaces/WorkspaceDetachPolicy';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
@@ -115,21 +121,6 @@ const CONTRACT_REMINDER = '[Return contract reminder]\nYou ended your turn witho
   'If you cannot finish, return what you have and say why.';
 
 type DelegatedWorkflowStep = import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
-
-/**
- * Container lifecycle options plus the task's raw per-launch workspace
- * overrides: "Run sandboxed", repo, branch and workspace need. Declared here
- * because AgentContainerLauncher.ts owns the base type and is not edited by
- * this change. The launcher ignores these fields today, so every launch stays
- * per-agent; the shared-workspace launcher feeds them to WorkspaceNeedPolicy
- * (sandboxedOverride, repo, branch, workspaceOverride).
- */
-type WorkspaceLaunchOverrides = AgentContainerLifecycleRun & {
-  sandboxed?: boolean;
-  repo?:      string;
-  branch?:    string;
-  workspace?: WorkspaceNeed;
-};
 
 interface SpawnTask {
   inputProducerId?: string;
@@ -194,7 +185,10 @@ export function taskGraphAgentChannel(task: Pick<SpawnTask, 'agentId' | 'agentNa
   return taskAgentSelector(task as SpawnTask) || (typeof task.model === 'string' && task.model.trim() ? 'sulla-desktop' : parentChannel);
 }
 
-type ParentTaskLookup = (threadId: string) => Promise<{ job: { parentThreadId?: string }; taskIndex: number } | undefined>;
+type ParentTaskLookup = (threadId: string) => Promise<{
+  job: { parentThreadId?: string; parentJobDetached?: boolean; status?: string; tasks?: Array<{ status?: string }> };
+  taskIndex: number;
+} | undefined>;
 
 /** Carries browser identity through delegated state, resolving legacy parents through the saved job lineage. */
 export class SpawnAgentBrowserIdentity {
@@ -219,7 +213,13 @@ export class SpawnAgentBrowserIdentity {
     while (cursor && !visited.has(cursor)) {
       visited.add(cursor);
       const parentTask = await findTask(cursor);
+      const ownerTask = parentTask?.job.tasks?.[parentTask.taskIndex];
+      if (parentTask && ownerTask?.status && parentTask.job.status &&
+        new AgentJobTaskStatusPolicy().isCompletedDelegatedOwner(parentTask.job.status, ownerTask.status)) {
+        return cursor;
+      }
       const parentThread = this.firstText(parentTask?.job.parentThreadId);
+      if (parentTask?.job.parentJobDetached && parentThread) return parentThread;
       if (!parentThread || visited.has(parentThread)) {
         // Legacy worker metadata can still carry its direct manager thread even
         // after the durable job row was pruned. Prefer it only when the first
@@ -249,6 +249,8 @@ interface TabPlan {
 // requested "tab" that can't open is downgraded by TabVisibilityResolver, and
 // the downgrade is recorded on the response and the task, never silent.
 export class SpawnAgentWorker extends BaseTool {
+  /** The prompt note of a per-agent container run; a shared run replaces it with its worktree note. */
+  static readonly CONTAINER_WORKSPACE_NOTE = WorkspacePromptNote.CONTAINER;
   private static readonly HEARTBEAT_SINGLETON_REJECTION = 'Heartbeat is a singleton; message it with <channel:heartbeat> instead of spawning it.';
   private readonly workerRoutes = new WeakMap<SpawnTask, WorkerModelRoute>();
   private readonly modelDecisions = new WeakMap<SpawnTask, ModelDecision>();
@@ -279,6 +281,10 @@ export class SpawnAgentWorker extends BaseTool {
     terminalErrors = new AgentJobTerminalErrorFormatter(),
     private readonly workspaceSeedRequest = new ContainerWorkspaceSeedRequest(currentAgentContainerRuntime),
     private readonly workspaceLaunchFieldsValidator = new WorkspaceLaunchFieldsValidator(),
+    private readonly workspacePin = new TaskWorkspacePin(new LaunchWorkspaceDecider(agentDefinitionService), { update: (jobId, taskIndex, patch) => updateJobTask(jobId, taskIndex, patch) }),
+    private readonly workspaceNote = new WorkspacePromptNote(),
+    private readonly legacyWorkspaceMode = new LegacyTaskWorkspaceMode(),
+    private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence(),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
@@ -286,7 +292,7 @@ export class SpawnAgentWorker extends BaseTool {
     this.terminalErrors = terminalErrors;
   }
 
-  /** Validated repo/branch/workspace for the job record; the launcher ignores them until shared workspaces ship. */
+  /** Validated repo/branch/workspace for the job record; launches and dormant wakes decide the workspace from them. */
   private jobTaskWorkspaceFields(task: SpawnTask): Pick<AgentJobTask, 'workspaceRepo' | 'workspaceBranch' | 'workspaceNeed'> {
     const fields = this.workspaceLaunchFields.get(task);
     return {
@@ -465,6 +471,9 @@ export class SpawnAgentWorker extends BaseTool {
         const task = tasks[i];
         if (task.implementationSource !== undefined && (!workflowScope?.lead || task.workflowStep !== 'acceptance')) {
           throw new Error('Use implementationSource on a Product Owner acceptance handoff.');
+        }
+        if (task.workflowStep !== undefined && !workflowScope) {
+          throw new Error(`Cannot route workflowStep "${ task.workflowStep }" without an active Product Owner workflow scope.`);
         }
         const settings = workflowScope
           ? await workflow!.productOwnerDelegation(workflowScope, taskAgentSelector(task), task.workflowStep, task.followUpOf, task.implementationSource)
@@ -1080,15 +1089,36 @@ export class SpawnAgentWorker extends BaseTool {
           if (!activityJobId) throw new Error('Container agents require a durable job identity');
           const promptMessage = subState.messages[subState.messages.length - 1];
           if (typeof promptMessage?.content === 'string') {
-            promptMessage.content += '\n\n[Container workspace] Agent-local file, shell, and Git work runs in this container. Save important work to Sulla Files or a pushed GitHub branch; local workspace and provider homes may be removed with the container.';
+            promptMessage.content += `\n\n${ SpawnAgentWorker.CONTAINER_WORKSPACE_NOTE }`;
           }
           const { createAgentContainerLifecycle } = await import('../../services/AgentContainerLauncher');
           const { delegatedThreadPersistenceKey } = await import('../../services/DelegatedContainerKey');
+          // Decided once per TASK, from the job record (not the rebuilt SpawnTask: its `branch` is the
+          // observed workspacePath branch), and stored on it: a park/wake, a dormant or tab wake and a
+          // restart recovery all keep the same workspace, branch and mode (TaskWorkspacePin).
+          const workspaceTarget = { jobId: activityJobId, taskIndex: index };
+          const workspaceDecision = await this.workspacePin.decision(workspaceTarget, input.task, {
+            kind:        'delegated',
+            agentSlug:   selector,
+            sandboxed:   input.task.sandboxed ?? task.sandboxed,
+            repo:        input.task.workspaceRepo,
+            branch:      input.task.workspaceBranch,
+            workspace:   input.task.workspaceNeed,
+            runLocation: subState.metadata.agent?.runLocation,
+          });
+          // Set from the stored first-lifecycle mode (restart recovery) or after this run's first lifecycle.
+          // input.task is the record before this run marked it running: an unpinned task whose record
+          // already shows lifecycle history stays sandboxed (LegacyTaskWorkspaceMode.hasHistory), unless
+          // its own session still holds its shared writer lease (only its `shared` pin write failed).
+          let storedWorkspaceMode: PinnedWorkspaceMode | undefined = this.workspacePin.pinned(input.task);
+          const sharedLeaseHeld = !storedWorkspaceMode && this.legacyWorkspaceMode.hasHistory({ task: input.task })
+            && await this.sharedHolderEvidence.holdsLease(workspaceDecision, workspaceTarget);
+          let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined = this.legacyWorkspaceMode.resolve(storedWorkspaceMode, { task: input.task, sharedLeaseHeld });
           let lifecycleCreated = false;
-          const createLifecycle = () => {
+          const createLifecycle = async() => {
             const recoverExistingWorkspace = lifecycleCreated;
             lifecycleCreated = true;
-            const lifecycleRun: WorkspaceLaunchOverrides = {
+            const lifecycleRun: AgentContainerLifecycleRun = {
               kind: 'delegated',
               jobId: activityJobId!,
               taskIndex: index,
@@ -1108,14 +1138,14 @@ export class SpawnAgentWorker extends BaseTool {
               // on resume is a stray duplicate, evicted rather than fatal.
               evictDuplicateOnResume: recoverExistingWorkspace,
               persistenceKey: delegatedThreadPersistenceKey(threadId),
-              ...(task.sandboxed !== undefined ? { sandboxed: task.sandboxed } : {}),
-              // The job record, not the rebuilt SpawnTask: its `branch` is the
-              // observed workspacePath branch, not the requested launch branch.
-              ...(input.task.workspaceRepo !== undefined ? { repo: input.task.workspaceRepo } : {}),
-              ...(input.task.workspaceBranch !== undefined ? { branch: input.task.workspaceBranch } : {}),
-              ...(input.task.workspaceNeed !== undefined ? { workspace: input.task.workspaceNeed } : {}),
+              workspace: workspaceDecision,
+              ...(pinnedWorkspaceMode ? { pinnedWorkspaceMode } : {}),
             };
-            return createAgentContainerLifecycle(lifecycleRun);
+            const lifecycle = await createAgentContainerLifecycle(lifecycleRun);
+            pinnedWorkspaceMode = storedWorkspaceMode = await this.workspacePin.pin(workspaceTarget, { workspaceMode: storedWorkspaceMode }, lifecycle.workspaceMode);
+            // The worktree is only known after attach: the note states this lifecycle's actual workspace.
+            if (typeof promptMessage?.content === 'string') promptMessage.content = this.workspaceNote.apply(promptMessage.content, lifecycle);
+            return lifecycle;
           };
           containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
         }
@@ -1470,9 +1500,11 @@ export class SpawnAgentWorker extends BaseTool {
           // Draining (app quit) or an interrupted run is recovered on the next
           // start: close with a reason the shared-workspace detach policy keeps.
           const runtimeDraining = agentExecutionReadiness.draining || subStateRef?.metadata?.runtimeInterrupted === true;
+          // Only a shared session uses the draining reason: for a per-agent container it would
+          // classify as a shutdown and skip the before-stop hook, which today's path runs.
           const cleanupReason = taskResult?.status === 'completed'
             ? 'delegated-job-completed'
-            : runtimeDraining ? WorkspaceDetachPolicy.RUNTIME_DRAINING : 'delegated-job-finished';
+            : runtimeDraining && containerLifecycle?.workspaceMode === 'shared' ? WorkspaceDetachPolicy.RUNTIME_DRAINING : 'delegated-job-finished';
           const cleanupReceipt = await containerLifecycle?.close(cleanupReason);
           if (taskResult && cleanupReceipt) {
             taskResult.cleanupReceipt = cleanupReceipt;

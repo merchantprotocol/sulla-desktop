@@ -116,6 +116,7 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
 
 import { RETIRED_CODING_MANAGER_SLUGS } from '@pkg/agent/builtinAgents/index';
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
+import { UseCaseContentRequest } from '../../Support/UseCaseContentRequest';
 
 const SCHEMA = `
   CREATE TABLE use_case_files_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), initial_export_completed_at TIMESTAMPTZ, last_scan_at TIMESTAMPTZ, last_error TEXT);
@@ -129,7 +130,7 @@ const SCHEMA = `
     soul_content TEXT NOT NULL DEFAULT '', allowed_tools TEXT[] NOT NULL DEFAULT '{}', skill_refs TEXT[] NOT NULL DEFAULT '{}', routine_refs TEXT[] NOT NULL DEFAULT '{}',
     model_priority JSONB NOT NULL DEFAULT '[]'::jsonb, version TEXT, status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','production','archive')),
     enabled BOOLEAN NOT NULL DEFAULT TRUE, config JSONB NOT NULL DEFAULT '{}'::jsonb, prompt_content TEXT NOT NULL DEFAULT '', goals_content TEXT NOT NULL DEFAULT '',
-    prompt_files JSONB NOT NULL DEFAULT '{}'::jsonb, provider TEXT, model TEXT, model_slot TEXT, model_choice JSONB, agent_awareness BOOLEAN NOT NULL DEFAULT TRUE,
+    prompt_files JSONB NOT NULL DEFAULT '{}'::jsonb, provider TEXT, model TEXT, model_slot TEXT, model_choice JSONB, agent_awareness BOOLEAN NOT NULL DEFAULT TRUE, run_location TEXT NOT NULL DEFAULT 'container',
     source_kind TEXT NOT NULL DEFAULT 'local' CHECK (source_kind IN ('local','filesystem-import','marketplace')), user_edited BOOLEAN NOT NULL DEFAULT FALSE,
     when_to_call TEXT NOT NULL DEFAULT '', when_not_to_call TEXT NOT NULL DEFAULT '', send TEXT NOT NULL DEFAULT '', returns TEXT NOT NULL DEFAULT '',
     cost_tier TEXT CHECK (cost_tier IS NULL OR cost_tier IN ('low','medium','high')), can_call TEXT[] NOT NULL DEFAULT '{}', front_door BOOLEAN,
@@ -253,8 +254,8 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
     file.published_version_id = versionId;
     return Response.json({ ok: true });
   }
-  const preview = /^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/.exec(endpoint);
-  if (preview) return new Response(contents.get(`${ decodeURIComponent(preview[1]) }:${ decodeURIComponent(preview[2]) }`) ?? '', { status: 200 });
+  const preview = UseCaseContentRequest.parse(endpoint);
+  if (preview) return new Response(contents.get(`${ preview.fileId }:${ preview.versionId }`) ?? '', { status: 200 });
   if (endpoint === '/v1/local/system-areas/audit') return Response.json({ ok: true });
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
 }
@@ -622,8 +623,10 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     publish(FILE, ROOT_PATH, V1, manifest(SLUG));
     const service = new SullaUseCaseFiles(files);
     await service.scan();
-    // The owner disables the agent, clears its model mapping and edits its settings.
-    await f.db.query(`UPDATE agent_definitions SET enabled=FALSE,status='draft',model=NULL,config='{"owner":"edit"}' WHERE slug=$1`, [SLUG]);
+    // The owner disables the agent, clears its model mapping and edits its settings. A Studio settings
+    // edit of a linked Files agent marks it user_edited (AgentDefinitionService fromEditor), which is what
+    // keeps a rescan from re-projecting the published content over it (#4499).
+    await f.db.query(`UPDATE agent_definitions SET enabled=FALSE,status='draft',model=NULL,config='{"owner":"edit"}',user_edited=TRUE WHERE slug=$1`, [SLUG]);
     f.owned.delete(SLUG);
     const edited = await agent();
 
@@ -682,7 +685,8 @@ describe('Use Cases scan while the one-time migration is pending', () => {
       await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind) VALUES ('agent-racer','${ SLUG }','Racer','draft',FALSE,'grok-4.5','local')`);
     };
     const racer = { id: 'agent-racer', slug: SLUG, enabled: false, status: 'draft', model: 'grok-4.5' };
-    await expect(service.scan()).rejects.toThrow('activation will retry');
+    // A row that changed mid-activation is a logged skip, not a scan failure (#4499); it must stay untouched.
+    await expect(service.scan()).resolves.toBeUndefined();
     expect(await agent()).toMatchObject({ ...racer, use_case_file_id: null });
     expect(f.removed).toEqual([]);
     expect(f.owned.has(SLUG)).toBe(false);
@@ -702,7 +706,7 @@ describe('Use Cases scan while the one-time migration is pending', () => {
       f.beforeTransaction = undefined;
       await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind) VALUES ($1,'${ SLUG }','Owner edited','draft',FALSE,NULL,'local')`, [id]);
     };
-    await expect(new SullaUseCaseFiles(files).scan()).rejects.toThrow('activation will retry');
+    await expect(new SullaUseCaseFiles(files).scan()).resolves.toBeUndefined();
     expect(await agent()).toMatchObject({ id, enabled: false, status: 'draft', system_prompt: '', use_case_file_id: null });
   });
 

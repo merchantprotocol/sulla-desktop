@@ -95,7 +95,7 @@ class MemoryInbox implements AgentInboxRepository {
     return true;
   }
   async claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim> { return { owner, target, entries: [] } }
-  async renew(): Promise<void> {}
+  async releaseAllClaims(): Promise<void> {}
   async acknowledge(): Promise<void> {}
   async acknowledgeIds(): Promise<void> {}
   async release(): Promise<void> {}
@@ -118,7 +118,7 @@ function build() {
   const inbox = new MemoryInbox();
   const backend = Object.create(BackendGraphWebSocketService.prototype) as any;
   backend.wsService = { send: () => undefined };
-  backend.agentInbox = new AgentInbox(inbox, { isRunning: () => false, wake: async() => 'accepted' }, new ReceiverRunGuard(), 8, 30_000, { schedule: () => undefined });
+  backend.agentInbox = new AgentInbox(inbox, { isRunning: () => false, wake: async() => 'accepted' }, new ReceiverRunGuard(), 8, { schedule: () => undefined });
   const inboundSink = { receiveRemoteA2a: (envelope: any) => backend.receiveRemoteA2a(envelope) };
   const cursors = new ConversationAgentDmCursorRepository(settings);
   const threads = new ConversationServerA2aThreadLedgerRepository(settings, (() => { let n = 0; return () => `local-thread-${ ++n }` })());

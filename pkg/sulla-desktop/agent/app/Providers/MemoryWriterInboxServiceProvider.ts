@@ -23,6 +23,7 @@ import {
   DomainPromptRegistry,
 } from '../../memory/writers/DomainPromptRegistry';
 import { DomainWriterMaterialFormatter } from '../../memory/writers/DomainWriterMaterialFormatter';
+import { DomainWriterRunPacer } from '../../memory/writers/DomainWriterRunPacer';
 import { DomainWriterSession } from '../../memory/writers/DomainWriterSession';
 import { DomainMemoryWriteLedger } from '../../memory/writers/DomainMemoryWriteLedger';
 import {
@@ -181,10 +182,15 @@ export class MemoryWriterInboxServiceProvider {
     const toolSource = new DefinitionDomainToolSource(definitionConfig);
     const material = new DomainWriterMaterialRepository(postgresClient);
     const bookmarks = new MultiDomainObservationBookmarkRepository(postgresClient);
+    const pacer = new DomainWriterRunPacer({
+      now:    this.now,
+      timers: this.timers,
+    });
     const graph = new GraphRegistryDomainWriterRunner({
       runtimePolicy:    this.runtimePolicy(),
       containerManager: this.containerManager(),
       timers:           this.timers,
+      pacer,
     });
     const usage = new ThreadTokenUsageProbe();
     const sessions = new ProviderSessionStoreDropper({ logger });
@@ -204,7 +210,7 @@ export class MemoryWriterInboxServiceProvider {
         graph,
         formatter,
         this.timers,
-        {},
+        { backoffJitterRatio: 0.25 },
         logger,
         this.now,
         gate,

@@ -9,8 +9,6 @@ import { ConsumedInputRegistry } from '../../services/ConsumedInputRegistry';
 import { InputAcknowledgementDiagnostics } from '../../services/InputAcknowledgementDiagnostics';
 import { PostgresConsumedInputStore } from './PostgresConsumedInputStore';
 
-const LEASE_SECONDS = 120;
-
 export class PostgresAgentInboxRepository implements AgentInboxRepository {
   readonly consumedInputRegistry: ConsumedInputRegistry;
   constructor(
@@ -35,26 +33,26 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
       SELECT message_id FROM agent_inbox_messages WHERE receiver_channel=$1 AND delivered_at IS NULL
         AND ($2::text IS NULL OR receiver_thread_id=$2 OR receiver_thread_id IS NULL)
         AND (kind <> 'human' OR (receiver_thread_id IS NOT NULL AND receiver_thread_id=$2::text))
-        AND (lease_expires_at IS NULL OR lease_expires_at<now())
-        AND (cardinality($5::text[]) = 0 OR NOT (message_id = ANY($5::text[])))
-        AND (NOT $6::boolean OR ids->>'parentLifecycleNotice' = 'true')
-        AND (cardinality($7::text[]) = 0 OR NOT (kind = ANY($7::text[])))
+        AND lease_owner IS NULL
+        AND (cardinality($4::text[]) = 0 OR NOT (message_id = ANY($4::text[])))
+        AND (NOT $5::boolean OR ids->>'parentLifecycleNotice' = 'true')
+        AND (cardinality($6::text[]) = 0 OR NOT (kind = ANY($6::text[])))
         AND (kind='human') = (SELECT (first.kind='human') FROM agent_inbox_messages first
           WHERE first.receiver_channel=$1 AND first.delivered_at IS NULL
             AND ($2::text IS NULL OR first.receiver_thread_id=$2 OR first.receiver_thread_id IS NULL)
             AND (first.kind<>'human' OR (first.receiver_thread_id IS NOT NULL AND first.receiver_thread_id=$2::text))
-            AND (first.lease_expires_at IS NULL OR first.lease_expires_at<now())
-            AND (cardinality($5::text[]) = 0 OR NOT (first.message_id = ANY($5::text[])))
-            AND (NOT $6::boolean OR first.ids->>'parentLifecycleNotice' = 'true')
-            AND (cardinality($7::text[]) = 0 OR NOT (first.kind = ANY($7::text[])))
+            AND first.lease_owner IS NULL
+            AND (cardinality($4::text[]) = 0 OR NOT (first.message_id = ANY($4::text[])))
+            AND (NOT $5::boolean OR first.ids->>'parentLifecycleNotice' = 'true')
+            AND (cardinality($6::text[]) = 0 OR NOT (first.kind = ANY($6::text[])))
           ORDER BY CASE WHEN first.kind='org' THEN first.host_seq END NULLS LAST,first.created_at,first.message_id LIMIT 1)
         ORDER BY CASE WHEN kind='org' THEN host_seq END NULLS LAST,created_at,message_id FOR UPDATE SKIP LOCKED),
       updated AS (
-        UPDATE agent_inbox_messages inbox SET lease_owner=$3,lease_expires_at=now()+($4*interval '1 second')
+        UPDATE agent_inbox_messages inbox SET lease_owner=$3,lease_expires_at=NULL
         FROM candidates WHERE inbox.message_id=candidates.message_id RETURNING inbox.*
       )
       SELECT * FROM updated ORDER BY CASE WHEN kind='org' THEN host_seq END NULLS LAST,created_at,message_id`,
-    [target.channel, target.threadId ?? null, owner, LEASE_SECONDS, excludeMessageIds as unknown as string, lifecycleOnly, excludeKinds as unknown as string]);
+    [target.channel, target.threadId ?? null, owner, excludeMessageIds as unknown as string, lifecycleOnly, excludeKinds as unknown as string]);
     return { owner, target, entries: rows.map(row => this.map(row, target)) };
   }
   async hasPending(target: AgentInboxTarget, options?: AgentInboxClaimOptions): Promise<boolean> {
@@ -65,7 +63,7 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
       WHERE receiver_channel=$1 AND delivered_at IS NULL
         AND ($2::text IS NULL OR receiver_thread_id=$2 OR receiver_thread_id IS NULL)
         AND (kind <> 'human' OR (receiver_thread_id IS NOT NULL AND receiver_thread_id=$2::text))
-        AND (lease_expires_at IS NULL OR lease_expires_at<now())
+        AND lease_owner IS NULL
         AND (cardinality($3::text[]) = 0 OR NOT (message_id = ANY($3::text[])))
         AND (NOT $4::boolean OR ids->>'parentLifecycleNotice' = 'true')
         AND (cardinality($5::text[]) = 0 OR NOT (kind = ANY($5::text[])))
@@ -73,7 +71,7 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
     [target.channel, target.threadId ?? null, excludeMessageIds as unknown as string, lifecycleOnly, excludeKinds as unknown as string]);
     return rows.length > 0;
   }
-  /** Non-claiming snapshot for Heartbeat's leased owner; include rows held by a short-lived flush lease. */
+  /** Non-claiming snapshot for Heartbeat's leased owner; include rows held by an in-progress flush claim. */
   async peekPending(target: AgentInboxTarget, limit: number): Promise<AgentInboxEntry[]> {
     const rows = await this.connection.select<any>(`SELECT * FROM agent_inbox_messages
       WHERE receiver_channel=$1 AND delivered_at IS NULL
@@ -96,10 +94,10 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
     await this.consumedInputRegistry.persistConsumed(messageIds);
     // A running graph may consume an inbox steer while its original flush is
     // still releasing a lease. Ack only the exact input IDs, independent of
-    // that lease, so the consumed message cannot be replayed after the turn.
+    // that claim, so the consumed message cannot be replayed after the turn.
     // IDs are globally stable and this path runs only after provider consumption.
     // Matching only those IDs makes the ack durable even if a concurrent retarget
-    // or lease renewal raced the original receiver metadata.
+    // raced the original receiver metadata.
     void target;
     const rows = await this.connection.select<{ message_id: string }>(`UPDATE agent_inbox_messages SET delivered_at=now(),lease_owner=NULL,lease_expires_at=NULL
       WHERE message_id=ANY($1::text[]) AND delivered_at IS NULL RETURNING message_id`, [messageIds as unknown as string]);
@@ -131,23 +129,24 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
       if (!rows?.length) throw new Error('Could not retarget a claimed remote A2A inbox entry');
     }
   }
-  async renew(claim: AgentInboxClaim): Promise<void> {
-    await this.connection.run(`UPDATE agent_inbox_messages SET lease_expires_at=now()+($3*interval '1 second')
-      WHERE message_id=ANY($1::text[]) AND lease_owner=$2 AND delivered_at IS NULL`, [claim.entries.map(e => e.envelope.ids.messageId) as unknown as string, claim.owner, LEASE_SECONDS]);
-  }
   async release(claim: AgentInboxClaim): Promise<void> {
     await this.connection.run(`UPDATE agent_inbox_messages SET lease_owner=NULL,lease_expires_at=NULL
       WHERE message_id=ANY($1::text[]) AND lease_owner=$2 AND delivered_at IS NULL`, [claim.entries.map(e => e.envelope.ids.messageId) as unknown as string, claim.owner]);
   }
+  /** Startup recovery for the single Desktop consumer: one query frees every claim a previous process left behind. */
+  async releaseAllClaims(): Promise<void> {
+    await this.connection.run(`UPDATE agent_inbox_messages SET lease_owner=NULL,lease_expires_at=NULL
+      WHERE delivered_at IS NULL AND (lease_owner IS NOT NULL OR lease_expires_at IS NOT NULL)`, []);
+  }
   async pendingTargets(): Promise<AgentInboxTarget[]> {
     const rows = await this.connection.select<any>(`SELECT DISTINCT receiver_channel,receiver_thread_id,receiver_agent_id FROM agent_inbox_messages
-      WHERE delivered_at IS NULL AND (lease_expires_at IS NULL OR lease_expires_at<now())`);
+      WHERE delivered_at IS NULL AND lease_owner IS NULL`);
     return rows.map(row => ({ channel: row.receiver_channel, threadId: row.receiver_thread_id ?? undefined, agentId: row.receiver_agent_id ?? undefined }));
   }
   async pendingLifecycleTargets(): Promise<AgentInboxTarget[]> {
     const rows = await this.connection.select<any>(`SELECT DISTINCT receiver_channel,receiver_thread_id,receiver_agent_id FROM agent_inbox_messages
       WHERE delivered_at IS NULL AND ids->>'parentLifecycleNotice'='true'
-        AND (lease_expires_at IS NULL OR lease_expires_at<now())`);
+        AND lease_owner IS NULL`);
     return rows.map(row => ({ channel: row.receiver_channel, threadId: row.receiver_thread_id ?? undefined, agentId: row.receiver_agent_id ?? undefined }));
   }
   private map(row: any, fallback: AgentInboxTarget): AgentInboxEntry {
