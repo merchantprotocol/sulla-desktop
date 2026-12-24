@@ -75,7 +75,8 @@ export class ContainerSessionLeases {
         ctx.task_index !== b.taskIndex || ctx.thread_id !== b.threadId || ctx.device_id !== b.deviceId) {
       throw new Error('No live tool session for this container lease');
     }
-    // Liveness is enforced online by lifecycle; exp is only the defence-in-depth bound.
+    // exp is lifecycle-length, not a real bound. The real bound is liveness: verifiers accept
+    // the token only while its jti and lifecycle_run are the live run (LauncherCapabilityLiveSet).
     const lifetimeSeconds = Math.ceil(this.ttlMs / 1000);
     const exp = Math.min(this.ceiling, now + lifetimeSeconds);
     if (exp <= now) throw new Error('Container tool session expired');
