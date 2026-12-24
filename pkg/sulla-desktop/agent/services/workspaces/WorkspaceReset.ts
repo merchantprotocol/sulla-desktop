@@ -58,7 +58,9 @@ export interface WorkspaceResetDependencies {
  *
  * Attached agents are tolerated: the gate is a reader/writer gate, so the
  * reset first stops new ensures/attaches/installs and then waits for the
- * running ones to finish; the container removal and wipe run under the
+ * running ones to finish. Already-attached sessions are then frozen
+ * (SIGSTOP, under ensure.lock + git.lock) so the rescue snapshot taken next
+ * is final; the container removal and wipe run under the
  * repo's ensure.lock and git.lock (against other Sulla processes). Leases are
  * kept, and worktree paths are derived from the branch, so a live agent
  * finds its branch at the same path afterwards. Every branch on origin comes
@@ -91,7 +93,13 @@ export class WorkspaceReset {
       let branches: { path: string; branch: string }[] = [];
       const rescued: RescuedBranch[] = [];
       let preservedRoot: string | undefined;
+      let frozen = false;
       try {
+        // Freeze first, rescue second: attached sessions keep running inside
+        // the container, so anything they commit or edit after a snapshot
+        // would be lost by the wipe. Once frozen, the snapshot is final.
+        await this.freezeSessions(layout);
+        frozen = true;
         branches = await this.deps.worktrees.listWorktrees(workspace);
         for (const entry of branches) {
           const state = await this.deps.worktrees.localState(workspace, entry.branch, entry.path);
@@ -104,7 +112,15 @@ export class WorkspaceReset {
         branches = (await this.deps.leases.list(layout)).map(lease => ({ branch: lease.branch, path: layout.worktreePath(lease.branch) }));
       }
 
-      if (!preservedRoot) await this.removeAndWipe(layout);
+      if (!preservedRoot) {
+        try {
+          await this.removeAndWipe(layout);
+        } catch (error) {
+          // The container may still be there: let its sessions run again.
+          if (frozen) await this.thawSessions(layout);
+          throw error;
+        }
+      }
       this.deps.registry.invalidate(layout.repo);
       const rebuilt = await this.deps.registry.ensureDuringReset(layout.repo);
 
@@ -208,6 +224,37 @@ export class WorkspaceReset {
         unpushedCommits: Number(match[2]), dirty: false, condition: 'inspected' as const,
         bundlePath, restored: false,
       }];
+    });
+  }
+
+  /**
+   * Stops (SIGSTOP) every process in the workspace container except its init
+   * (pid 1), so attached sessions cannot commit, edit or stash between the
+   * rescue snapshot and the wipe. Runs as container root under ensure.lock +
+   * git.lock, so no other Sulla process is mid-create, mid-clone or mid
+   * worktree add when the sessions freeze. Rescue scripts started afterwards
+   * are new processes and run normally; the frozen ones die with the
+   * container in `removeAndWipe`. Throws when the container is not running,
+   * which sends the reset down the move-aside path.
+   */
+  private async freezeSessions(layout: SharedWorkspaceLayout): Promise<void> {
+    await this.signalSessions(layout, 'sulla-ws-reset-freeze', 'STOP');
+  }
+
+  /** Best effort: resumes frozen sessions when the wipe failed and the container may still be serving. */
+  private async thawSessions(layout: SharedWorkspaceLayout): Promise<void> {
+    await this.signalSessions(layout, 'sulla-ws-reset-thaw', 'CONT').catch(() => undefined);
+  }
+
+  private async signalSessions(layout: SharedWorkspaceLayout, label: string, signal: 'STOP' | 'CONT'): Promise<void> {
+    await this.deps.shell.guestScript(label, [
+      'set -eu',
+      // `kill -<sig> -1` signals every process but pid 1 and the shell itself.
+      // A container with no other process makes kill fail; a missing container still fails docker exec.
+      'docker exec --user 0:0 "$1" sh -c \'kill -"$1" -1 2>/dev/null || true\' sulla-ws-signal "$2"',
+    ].join('\n'), [layout.containerName, signal], {
+      timeoutMs: 60_000 + this.lockWaitSeconds * 1000,
+      lock:      this.resetLocks(layout),
     });
   }
 

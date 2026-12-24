@@ -423,7 +423,13 @@ running ones to drain.
   uses). If it is unavailable (not pulled/built yet, or no
   `com.sulla.agent.shared-workspace=1` label), the reset throws
   `WorkspaceResetImageUnavailableError`, the gate reopens, and nothing is
-  rescued, moved, removed or wiped: the old container keeps serving. Every worktree's branch is recorded; local-only work (worktrees
+  rescued, moved, removed or wiped: the old container keeps serving. Next,
+  under `ensure.lock` and `git.lock`, every process in the workspace
+  container except pid 1 is frozen (`kill -STOP -1` as container root), so
+  attached sessions cannot commit or edit between the rescue snapshot and
+  the wipe; the snapshot is taken only after the freeze (a container that is
+  not running sends the reset down the move-aside path), and if the wipe
+  itself fails the sessions are resumed (`kill -CONT -1`). Every worktree's branch is recorded; local-only work (worktrees
   unpushed, dirty or not inspectable) is saved to
   `.sulla/rescue/<timestamp>/` (a `git bundle` of unpushed commits, a binary
   patch of uncommitted changes, a tarball of untracked files), and every
@@ -464,6 +470,11 @@ running ones to drain.
   gate.
 - `runShared` (test/run commands) does not hold a gate token, so a long
   test run cannot block a reset; it fails when the container goes.
+- The reset freeze stops processes already in the container. A new
+  `docker exec` started between the freeze and the wipe (another Sulla
+  process, or `runShared`) is not frozen; the in-process gate blocks new
+  ensures/attaches, so only such out-of-gate commands can still write in that
+  short window.
 - The workspace image must provide `flock` (util-linux) and `timeout`
   (coreutils or busybox); `node:22-bookworm-slim` does.
 - The worktree lockfile check hashes root lockfiles only (`package.json`,
