@@ -1690,6 +1690,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     try {
       // Primary attempt
       state.metadata.hadToolCalls = false;
+      // Per-turn: provider-managed (Claude Code / Codex CLI) tool starts, read by NoToolTurnGuard.
+      (state.metadata as any).providerToolCallsThisTurn = false;
       state.metadata.hadUserMessages = false;
 
       // Configure the ChatController mode based on request metadata.
@@ -2440,6 +2442,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
     const onToolEvent = (event: { toolUseId: string; toolName: string; input?: unknown; result?: unknown; error?: string; resultChars: number; isError?: boolean }): void => {
       providerToolStarted = true;
+      (state.metadata as any).providerToolCallsThisTurn = true;
       closeSegmentForToolWork();
       toolActivity.finished(event.toolUseId);
       new TurnOutputCounter(state.metadata as any).record();
@@ -2447,6 +2450,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
     const onToolStarted = (event?: { toolUseId: string; toolName: string; input?: unknown }): void => {
       providerToolStarted = true;
+      (state.metadata as any).providerToolCallsThisTurn = true;
       closeSegmentForToolWork();
       const safeToolName = SafeToolLabel.forNamedTool(event?.toolName);
       toolActivity.started(event?.toolUseId, safeToolName);

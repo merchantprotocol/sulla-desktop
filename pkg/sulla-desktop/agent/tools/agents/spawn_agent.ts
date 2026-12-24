@@ -44,6 +44,8 @@ import { isPendingSteer, markSteerDelivered, pendingSteers } from '../../utils/s
 import { ManagerCompletionInboxReturn } from '../../services/ManagerCompletionInboxReturn';
 import { ResumeLaunchRecovery } from '../../services/ResumeLaunchRecovery';
 import { StalledWorkBlockerReporter } from '../../services/StalledWorkBlockerReporter';
+import { NoProgressParkDeadline } from '../../services/NoProgressParkDeadline';
+import { NoProgressParkNotifier } from '../../services/NoProgressParkNotifier';
 import { RunnerTaskSettlement } from '../../services/RunnerTaskSettlement';
 import { threadSlug } from './threadSlug';
 import { DEFAULT_AGENT_RUN_LOCATION } from '../../database/models/AgentDefinitionModel';
@@ -252,6 +254,11 @@ export class SpawnAgentWorker extends BaseTool {
     this.workspaceInspector = workspaceInspector;
     this.lastStateSnapshot = lastStateSnapshot;
     this.terminalErrors = terminalErrors;
+  }
+
+  /** A wake wait that also ends when a no_progress_park safety deadline passes. */
+  private withDeadline(stop: AbortSignal | undefined, deadline: AbortSignal): AbortSignal {
+    return stop ? AbortSignal.any([stop, deadline]) : deadline;
   }
 
   private async operationalSnapshot(workspacePath: string | undefined, state: unknown, containerWorkspace = false): Promise<{
@@ -1052,14 +1059,17 @@ export class SpawnAgentWorker extends BaseTool {
         const ownInboxChannel = String(subState.metadata.wsChannel || agentConfigChannel);
         const pendingInput = new DelegatedPendingInputProbe(subState, { port: { hasQueued: hasQueuedAgentCompletions }, channel: ownInboxChannel, threadId });
         const hasUnreadInput = () => pendingInput.hasUnreadInput();
+        const stalledWorkBlockers = new StalledWorkBlockerReporter();
         // "[SILENT]"-only turns: one reminder, then a timer-less park until a
-        // genuinely new event. Counters are durable on the task record.
+        // genuinely new event. Counters are durable on the task record. The
+        // park alerts the manager once and settles blocked after 45 min.
         const silentTurns = new DelegatedSilentTurnTracker(subState, {
           getTask:            async() => activityJobId ? (await getJob(activityJobId))?.tasks[index] : undefined,
           updateTask:         async(patch) => { if (activityJobId) await updateJobTask(activityJobId, index, patch) },
           parkTask:           async() => { if (activityJobId) await agentJobLifecycle.endWakeTurn(activityJobId, index) },
-          parkAndWaitForWake: stillActionable => agentJobLifecycle.parkAndWaitForWake(threadId, async() => { await containerLifecycle?.park() }, combined?.signal ?? taskAbortSignal, stillActionable),
-          waitForWake:        stillActionable => agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal, stillActionable),
+          parkAndWaitForWake: (stillActionable, deadline) => agentJobLifecycle.parkAndWaitForWake(threadId, async() => { await containerLifecycle?.park() }, this.withDeadline(combined?.signal ?? taskAbortSignal, deadline), stillActionable),
+          waitForWake:        (stillActionable, deadline) => agentJobLifecycle.waitForWake(threadId, this.withDeadline(combined?.signal ?? taskAbortSignal, deadline), stillActionable),
+          target:             () => activityJobId ? { jobId: activityJobId, taskIndex: index, threadId } : undefined,
           aborted:            () => Boolean((combined?.signal ?? taskAbortSignal)?.aborted),
           returned:           async() => Boolean(await returnedTask()),
           unreadInputs:       () => [...pendingSteers(subState), ...DeferredStallInput.actionableMessages(subState)],
@@ -1068,11 +1078,10 @@ export class SpawnAgentWorker extends BaseTool {
             for (const message of messages) if (isPendingSteer(message)) markSteerDelivered(message);
             DeferredStallInput.settledInputs(subState, messages);
           },
-        });
+        }, undefined, undefined, new NoProgressParkNotifier(stalledWorkBlockers, NoProgressParkDeadline.DEFAULT_MS / 60_000, Date.now, message => Logging.background.warn(message)));
         const ownInbox = new ManagerCompletionInboxReturn(
           { take: takeAgentCompletions, requeueQuietly: requeueAgentCompletionQuietly },
           ownInboxChannel, threadId);
-        const stalledWorkBlockers = new StalledWorkBlockerReporter();
         const resumeRecovery = new ResumeLaunchRecovery({
           park:        (jobId, taskIndex, request) => agentWaitProvider.parking.park(jobId, taskIndex, request),
           pendingWait: (jobId, taskIndex) => agentWaitProvider.repository.pending(jobId, taskIndex),
@@ -1132,6 +1141,7 @@ export class SpawnAgentWorker extends BaseTool {
         // Durable on the task record: a restart or dormant wake never re-arms them.
         let { reminderSent, autoParkCount } = await silentTurns.counters();
         const settlementPolicy = new DelegatedTurnSettlementPolicy();
+        let noProgressTimeoutSummary: string | undefined;
         while (activityJobId && taskAbortSignal?.aborted !== true) {
           const openChildren = await agentJobLifecycle.openChildren(threadId);
           const pendingWait = await agentWaitProvider.repository.pending(activityJobId, index);
@@ -1230,11 +1240,17 @@ export class SpawnAgentWorker extends BaseTool {
             // A wake that only re-offers consumed input is retired without a
             // model call; only a genuinely new event runs the next turn.
             subState.metadata.delegatedRunActive = false;
-            await silentTurns.parkUntilFreshInput();
+            const parkOutcome = await silentTurns.parkUntilFreshInput();
             if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
             if (taskAbortSignal?.aborted) break;
             returned = await returnedTask();
             if (returned) continue;
+            if (parkOutcome === 'timed_out') {
+              // Safety net: nothing new for 45 min. Settle blocked (no model
+              // call) so the manager always receives a result.
+              noProgressTimeoutSummary = silentTurns.timeoutSummary();
+              break;
+            }
             await agentJobLifecycle.resume(activityJobId, index);
             if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) { returned = await returnedTask(); break; }
             beginRunnerTurn();
@@ -1278,6 +1294,8 @@ export class SpawnAgentWorker extends BaseTool {
           taskResult = stoppedResult;
         } else if (returned) {
           taskResult = returnedJobResult(returned, label, threadId);
+        } else if (noProgressTimeoutSummary) {
+          taskResult = { label, status: 'blocked', output: noProgressTimeoutSummary, threadId, contract: contract.name };
         } else {
           // Canonical blocked-branch + output-fallback chain for spawned jobs.
           const { status, text } = extractAgentTurnOutcome(finalState, task.prompt);

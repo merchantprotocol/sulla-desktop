@@ -169,6 +169,8 @@ export interface AgentJobTask extends ResultTracking {
   silentTurnCount?: number;
   /** Stable input ids a no_progress_park already consumed; a wake carrying only these is ignored. */
   consumedInputIds?: string[];
+  /** Set once a no_progress_park raised its one manager blocker; cleared when fresh input resumes the task. */
+  noProgressBlockerPostedAt?: number;
   wakeAt?: number;
   /** Monotonic execution generation; legacy tasks are generation 1. */
   generation?: number;

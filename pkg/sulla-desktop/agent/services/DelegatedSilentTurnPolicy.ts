@@ -15,6 +15,10 @@ export interface SilentTurnTaskFields {
   silentTurnCount?:  number;
   consumedInputIds?: string[];
   returnedAt?:       number;
+  /** Set once a no_progress_park alerted the manager; cleared by fresh input or resume. */
+  noProgressBlockerPostedAt?: number;
+  /** Optional worker thread id, used to address the park blocker. */
+  threadId?:         string;
 }
 
 /** Fields this policy writes back onto the task record. */
@@ -25,6 +29,7 @@ export interface SilentTurnTaskPatch {
   silentTurnCount?:  number;
   consumedInputIds?: string[];
   wakeAt?:           number;
+  noProgressBlockerPostedAt?: number;
 }
 
 export interface DelegatedSettlementCounters {
@@ -64,11 +69,16 @@ export class DelegatedSilentTurnPolicy {
     return { silentTurnCount: this.counters(task).silentTurnCount + 1 };
   }
 
-  /** Patch after a tool call or genuinely new input; undefined when nothing is armed. */
-  resetPatch(task: SilentTurnTaskFields | undefined): DelegatedSettlementCounters | undefined {
+  /**
+   * Patch after a tool call or genuinely new input; undefined when nothing is
+   * armed. It also clears the park's blocker marker so a later park of the
+   * same task alerts its manager again.
+   */
+  resetPatch(task: SilentTurnTaskFields | undefined): (DelegatedSettlementCounters & { noProgressBlockerPostedAt?: undefined }) | undefined {
     const current = this.counters(task);
-    if (!current.reminderSent && current.autoParkCount === 0 && current.silentTurnCount === 0) return undefined;
-    return { reminderSent: false, autoParkCount: 0, silentTurnCount: 0 };
+    const blockerPosted = typeof task?.noProgressBlockerPostedAt === 'number';
+    if (!current.reminderSent && current.autoParkCount === 0 && current.silentTurnCount === 0 && !blockerPosted) return undefined;
+    return { reminderSent: false, autoParkCount: 0, silentTurnCount: 0, ...(blockerPosted ? { noProgressBlockerPostedAt: undefined } : {}) };
   }
 
   /** Patch that parks a task with no timer, remembering the input it already consumed. */
