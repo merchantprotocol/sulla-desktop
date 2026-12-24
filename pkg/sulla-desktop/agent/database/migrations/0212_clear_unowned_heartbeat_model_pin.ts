@@ -11,9 +11,9 @@ import type { PoolClient } from 'pg';
  * still ran that model. A same-version startup skips reconcile, so the stale
  * mapping would survive until someone re-published.
  *
- * Only an un-owned binding is removed: one with neither `filePublication` (a
- * published config that really declares a pin) nor `pendingPublication` (a
- * package mapping still settling). Every other agent's binding, the row's
+ * Only that exact leftover is removed: an un-owned binding (no `filePublication`,
+ * no `pendingPublication`) at revision 1 whose only candidate is
+ * antigravity/gemini-4-neon. A pin the owner chose in AI Models is kept. Every other agent's binding, the row's
  * `cast` and its compact JSON format are left exactly as stored. Without the
  * binding the Heartbeat routes by its agent definition's model choice.
  * SullaSettingsModel's legacy cache cleanup evicts `modelRouting` from Redis
@@ -22,6 +22,8 @@ import type { PoolClient } from 'pg';
 export class ClearUnownedHeartbeatModelPinMigration {
   static readonly PROPERTY = 'modelRouting';
   static readonly WORKER_SLUG = 'heartbeat';
+  static readonly STALE_PROVIDER = 'antigravity';
+  static readonly STALE_MODEL = 'gemini-4-neon';
 
   static async up(client: Pick<PoolClient, 'query'>): Promise<void> {
     const self = ClearUnownedHeartbeatModelPinMigration;
@@ -50,10 +52,23 @@ export class ClearUnownedHeartbeatModelPinMigration {
     return JSON.stringify(routing);
   }
 
+  /**
+   * Only the exact leftover of config v1.0.1 qualifies: an un-owned, never-edited (revision 1)
+   * binding whose only candidate is the retired gemini-4-neon pin. A pin the owner set in
+   * AI Models also carries no publication marker, so anything else is the owner's choice and stays.
+   */
   private static isUnowned(binding: unknown): boolean {
     if (!binding || typeof binding !== 'object') return false;
-    const { filePublication, pendingPublication } = binding as Record<string, unknown>;
-    return filePublication == null && pendingPublication == null;
+    const { filePublication, pendingPublication, revision, candidates } = binding as Record<string, unknown>;
+    if (filePublication != null || pendingPublication != null || revision !== 1) return false;
+    return Array.isArray(candidates) && candidates.length === 1 && this.isStalePin(candidates[0]);
+  }
+
+  private static isStalePin(candidate: unknown): boolean {
+    if (typeof candidate === 'string') return candidate === `${ this.STALE_PROVIDER }/${ this.STALE_MODEL }`;
+    if (!candidate || typeof candidate !== 'object') return false;
+    const { provider, providerId, model, modelId } = candidate as Record<string, unknown>;
+    return (provider ?? providerId) === this.STALE_PROVIDER && (model ?? modelId) === this.STALE_MODEL;
   }
 
   private static parseObject(value: string | null): Record<string, any> | null {
