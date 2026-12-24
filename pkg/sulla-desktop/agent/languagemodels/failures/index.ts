@@ -97,9 +97,10 @@ export class UsageLimitReached extends QuotaExceeded {
   private static describe(providerId: string, notIncluded: boolean, resetsInSeconds?: number): string {
     const label = providerLabel(providerId);
     const claude = label === 'Claude';
+    const antigravity = label === 'Google Antigravity';
     // These codes come from OpenAI's ChatGPT-plan backend, so an unnamed provider here is Codex.
-    const name = claude ? 'Claude' : 'Codex';
-    const account = claude ? 'the connected Claude account' : 'the connected ChatGPT account';
+    const name = claude ? 'Claude' : antigravity ? label : 'Codex';
+    const account = claude ? 'the connected Claude account' : antigravity ? 'the connected Google account' : 'the connected ChatGPT account';
     if (notIncluded) return `${ name } isn't included in ${ account }'s plan. Upgrade the plan or connect another account.`;
     return resetsInSeconds !== undefined
       ? `${ name } usage limit reached on ${ account }; resets in ${ ProviderWaitFormatter.format(resetsInSeconds) }.`
@@ -288,6 +289,7 @@ function providerLabel(providerId: string): string {
   const normalized = providerId.trim().toLowerCase();
   if (normalized.includes('claude') || normalized === 'anthropic') return 'Claude';
   if (normalized.includes('codex') || normalized === 'openai' || normalized === 'chatgpt') return normalized.includes('codex') ? 'Codex' : 'OpenAI';
+  if (normalized === 'antigravity') return 'Google Antigravity';
   if (normalized === 'vault') return 'Your secure account';
   return providerId.trim() || 'The selected provider';
 }

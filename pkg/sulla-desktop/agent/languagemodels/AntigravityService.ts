@@ -14,7 +14,9 @@ import {
 } from './antigravityCliConfig';
 import { antigravityConversationKey } from './antigravityProfile';
 import { antigravityToolProtocol } from './antigravityToolProtocol';
+import { UsageLimitReached } from './failures';
 import { InfrastructureFailure } from './providerRecovery';
+import { AntigravityQuotaBanner } from './quota/AntigravityQuotaBanner';
 import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
 import { agentContainerOwnerStamp } from '../services/AgentContainerOwnership';
 import { agentContainerRuntimeRegistry } from '../services/AgentContainerRuntimeRegistry';
@@ -139,6 +141,15 @@ export class AntigravityService extends CliAgentService {
           : messages;
         return super.chatStream(effectiveMessages, callbacks, { ...options, conversationId });
       });
+      const banner = AntigravityQuotaBanner.match(result?.content);
+      if (banner) {
+        // agy reports a spent plan as a normal reply; turn it into the typed quota
+        // failure so the gate records the reset and the agent parks until then.
+        const failure = new UsageLimitReached('antigravity', false, banner.resetsInSeconds !== undefined ? { retryAfterSeconds: banner.resetsInSeconds } : undefined);
+        const decision = this.quotaGate.recordFailure('antigravity', quota.accountKey, failure);
+        if (decision.blocked) throw this.quotaGate.refusal(decision, undefined, quota.accountKey);
+        throw failure;
+      }
       this.quotaGate.recordSuccess('antigravity', quota.accountKey);
       return result;
     } catch (error) {

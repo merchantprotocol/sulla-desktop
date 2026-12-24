@@ -10,6 +10,7 @@ import { PassThrough } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AntigravityService } from '../../../languagemodels/AntigravityService';
+import { QuotaExceeded } from '../../../languagemodels/failures';
 import { withProviderExecutionTransport, type ProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { agentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
 import { injectSteer, isPendingSteer } from '../../../utils/steerChannel';
@@ -202,6 +203,19 @@ describe('Antigravity CLI turns', () => {
 
     expect(second?.content).toBe('Still here');
     expect(mocks.spawn.mock.calls[1][1][4]).toContain("'--conversation' 'agy-session'");
+  });
+
+  // risk: agy reports a spent plan as a successful reply, so delegated workers settled `completed` and were relaunched into the same quota.
+  it('turns the agy quota banner into a typed quota failure instead of a completed reply', async() => {
+    const banner = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 16h11m51s.';
+    queueProcess([
+      { event: 'init', conversation_id: 'agy-quota' },
+      { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: banner } },
+      { event: 'result', result: { status: 'SUCCESS', conversation_id: 'agy-quota', response: banner } },
+    ]);
+
+    await expect(desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'Do the work' }], {}, { state })))
+      .rejects.toBeInstanceOf(QuotaExceeded);
   });
 
   it('keeps the complete latest request when opening a provider session on a large restored chat', async() => {
