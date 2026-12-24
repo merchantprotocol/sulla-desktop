@@ -48,7 +48,7 @@ describe('two agents acknowledging each other', () => {
     // Agent A opens; each woken receiver answers the message that woke it (what its real reply carries).
     let next: { id: string; from: string; to: string; inReplyTo?: string } | null = { id: 'm1', from: 'agent-a', to: 'agent-b' };
     for (let guard = 0; next && guard < 30; guard++) {
-      const sent: typeof next = next;
+      const sent = next as { id: string; from: string; to: string; inReplyTo?: string };
       next = null;
       const before = woken.length;
       await handler.handle(sent.to, peerData(sent.id, sent.from, sent.to, sent.inReplyTo));
