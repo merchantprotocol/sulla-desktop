@@ -5,7 +5,9 @@
 import type { PoolClient } from 'pg';
 
 import { postgresClient, type PostgresClient } from '../PostgresClient';
+import { AgentTranscriptPartitionRepository } from './AgentTranscriptPartitionRepository';
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
+import { AgentTurnFactsRepository } from './AgentTurnFactsRepository';
 
 export interface AgentTranscriptCursor {
   thread_id: string;
@@ -167,8 +169,59 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
   constructor(
     private readonly database: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient,
     private readonly readBarrier: AgentTranscriptRepositoryReadBarrier | null = null,
+    private readonly partitionProvisioner: Pick<AgentTranscriptPartitionRepository, 'ensureCoveringPartition'> = new AgentTranscriptPartitionRepository(),
+    private readonly turnFacts: AgentTurnFactsRepository | null = new AgentTurnFactsRepository(),
   ) {
     this.heartbeatLineage = new HeartbeatLineage(database);
+  }
+
+  /**
+   * Runs a write transaction; when its insert finds no partition for the row
+   * (23514: retention could not create partitions ahead and there is no
+   * DEFAULT partition), creates the partition covering the database's now()
+   * on a separate short session and runs the whole transaction once more.
+   * The first attempt rolled back completely, so the retry is exactly-once.
+   */
+  private async writeTransaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+    try {
+      return await this.database.transaction(work);
+    } catch (error) {
+      if (!this.isMissingPartition(error)) throw error;
+      await this.partitionProvisioner.ensureCoveringPartition();
+      return this.database.transaction(work);
+    }
+  }
+
+  private isMissingPartition(error: unknown): boolean {
+    const failure = error as { code?: string; message?: string } | null;
+    return failure?.code === '23514' && typeof failure.message === 'string' && failure.message.includes('no partition of relation');
+  }
+
+  /**
+   * Stores the wake reason and empty flag of every turn these rows finish, in
+   * the same transaction (savepoint-guarded: a failure never drops transcript rows).
+   */
+  private async recordTurnFacts(
+    client: PoolClient,
+    messages: AgentTranscriptMessageInput[],
+    rows: Array<{ id: string }>,
+  ): Promise<void> {
+    if (!this.turnFacts || rows.length === 0 || !this.turnFacts.hasTerminalCandidate(messages)) return;
+    await this.turnFacts.recordInTransaction(client, rows.map(row => row.id), (error) => {
+      console.warn(`[AgentTranscriptRepository] Turn facts not recorded for this batch (${ error instanceof Error ? error.name : 'UnknownError' }); the backfill can fill them later`);
+    });
+  }
+
+  private async linkTurnFactsJob(client: PoolClient, threadId: string, jobTask: AgentTranscriptJobTask): Promise<void> {
+    if (!this.turnFacts) return;
+    await client.query('SAVEPOINT agent_turn_facts_link');
+    try {
+      await this.turnFacts.linkJobTask(client, threadId, jobTask);
+      await client.query('RELEASE SAVEPOINT agent_turn_facts_link');
+    } catch {
+      await client.query('ROLLBACK TO SAVEPOINT agent_turn_facts_link');
+      await client.query('RELEASE SAVEPOINT agent_turn_facts_link');
+    }
   }
 
   private async lockTranscriptWriter(client: PoolClient): Promise<void> {
@@ -272,7 +325,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     const lineageTags = input.messages.some(message => message.tags === undefined)
       ? await this.heartbeatLineage.tagsForThread(input.threadId)
       : [];
-    return this.database.transaction(async(client: PoolClient) => {
+    return this.writeTransaction(async(client: PoolClient) => {
       await this.lockTranscriptWriter(client);
       let inserted = 0;
       let insertedBytes = 0;
@@ -282,8 +335,10 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           SET job_id = $2, task_index = $3, agent_id = COALESCE(agent_id, $4)
           WHERE thread_id = $1 AND job_id IS NULL
         `, [input.threadId, input.jobTask.job_id, input.jobTask.task_index, input.jobTask.agent_id]);
+        await this.linkTurnFactsJob(client, input.threadId, input.jobTask);
       }
       const rows = await this.insertMessages(client, input.messages, lineageTags);
+      await this.recordTurnFacts(client, input.messages, rows);
       inserted = rows.length;
       insertedBytes = rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
 
@@ -319,7 +374,8 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
 
   /**
    * Saves direct-writer rows in one transaction, in order. Idempotent: a row
-   * whose (thread_id, line_sha256) is already stored is skipped, so replaying
+   * whose (thread_id, line_sha256) is already stored (checked under a
+   * per-thread lock) is skipped, so replaying
    * a spool that was partly saved inserts only what is missing. The cursor row
    * is used only as per-thread wallet state here; a legacy import cursor on
    * the same thread keeps its file position.
@@ -328,7 +384,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     const lineageTags = input.messages.some(message => message.tags === undefined)
       ? await this.heartbeatLineage.tagsForThread(input.threadId)
       : [];
-    return this.database.transaction(async(client: PoolClient) => {
+    return this.writeTransaction(async(client: PoolClient) => {
       await this.lockTranscriptWriter(client);
       let inserted = 0;
       let insertedBytes = 0;
@@ -338,8 +394,10 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           SET job_id = $2, task_index = $3, agent_id = COALESCE(agent_id, $4)
           WHERE thread_id = $1 AND job_id IS NULL
         `, [input.threadId, input.linkJobTask.job_id, input.linkJobTask.task_index, input.linkJobTask.agent_id]);
+        await this.linkTurnFactsJob(client, input.threadId, input.linkJobTask);
       }
       const rows = await this.insertMessages(client, input.messages, lineageTags);
+      await this.recordTurnFacts(client, input.messages, rows);
       inserted = rows.length;
       insertedBytes = rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       if (input.walletCallIds.length > 0 || input.skippedWallet > 0) {
@@ -370,6 +428,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
 
   private async insertMessages(client: PoolClient, messages: AgentTranscriptMessageInput[], lineageTags: string[]): Promise<Array<{ id: string; storage_bytes: string }>> {
     if (messages.length === 0) return [];
+    await this.lockThreadsForDedupe(client, messages);
     const insertedRows: Array<{ id: string; storage_bytes: string }> = [];
     for (let start = 0; start < messages.length; start += AgentTranscriptRepository.maxRowsPerInsert) {
       insertedRows.push(...await this.insertMessageChunk(
@@ -379,6 +438,19 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
       ));
     }
     return insertedRows;
+  }
+
+  /**
+   * The partitioned table (0211) cannot hold a global UNIQUE (thread_id,
+   * line_sha256), so an insert dedupes with NOT EXISTS. Serializing writers of
+   * the same thread (sorted, transaction-scoped) makes that check race-free;
+   * different threads never wait on each other.
+   */
+  private async lockThreadsForDedupe(client: PoolClient, messages: AgentTranscriptMessageInput[]): Promise<void> {
+    const threadIds = [...new Set(messages.map(message => message.thread_id))].sort();
+    for (const threadId of threadIds) {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('agent_transcript_messages.thread:' || $1, 0))`, [threadId]);
+    }
   }
 
   private async insertMessageChunk(client: PoolClient, messages: AgentTranscriptMessageInput[], lineageTags: string[]): Promise<Array<{ id: string; storage_bytes: string }>> {
@@ -431,9 +503,17 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           + COALESCE(pg_column_size(line_sha256),0)
           + 2048
         )
-      FROM input
+      FROM (
+        -- First copy of each line in this chunk that is not stored yet.
+        SELECT DISTINCT ON (input.thread_id, input.line_sha256) input.*
+        FROM input
+        WHERE NOT EXISTS (
+          SELECT 1 FROM agent_transcript_messages AS existing
+          WHERE existing.thread_id = input.thread_id AND existing.line_sha256 = input.line_sha256
+        )
+        ORDER BY input.thread_id, input.line_sha256, input.ordinality
+      ) AS fresh
       ORDER BY ordinality
-      ON CONFLICT (thread_id, line_sha256) DO NOTHING
       RETURNING id, storage_bytes::text AS storage_bytes
     `, [JSON.stringify(input)]);
     return rows.rows;
@@ -459,7 +539,7 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
         live_bytes: string; table_bytes: string; row_count: string;
       }>(`
         SELECT state.live_bytes::text AS live_bytes,
-               pg_total_relation_size('agent_transcript_messages')::text AS table_bytes,
+               (SELECT COALESCE(sum(pg_total_relation_size(tree.relid)), 0) FROM pg_partition_tree('agent_transcript_messages') AS tree)::text AS table_bytes,
                state.live_rows::text AS row_count
         FROM agent_transcript_storage_state state
         WHERE state.singleton_id = 1

@@ -28,7 +28,7 @@ import {
   type AgentContainerResourceLimits,
 } from './AgentContainerWorkspacePolicy';
 import { AgentContainerAlreadyRunningError, AgentContainerNameGenerator, AgentContainerWorkspaceRecovery, type RetainedAgentContainer } from './AgentContainerWorkspaceRecovery';
-import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
+import { probeAgentMcpHost, retryIdempotent, StartCancellationPolicy, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
 import { currentAgentContainerRuntime, registerAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
 import { assertWorkspacePath, CONTAINER_PROVIDER_FILES_PATH, ContainerProviderFileTransport } from './ContainerProviderFileTransport';
 import { buildContainerProviderKillScript } from './containerProviderKill';
@@ -1470,6 +1470,8 @@ export async function createAgentContainerLifecycle(
     guestExec: dependencies.preparation?.guestExec ?? guestExec,
   };
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
+  // A cancelled start (Stop, superseded run, shutdown) ends the run quietly; it is never retried or shown as an error.
+  const startCancellation = new StartCancellationPolicy();
   const startAdmission = dependencies.startAdmission ?? new AgentContainerStartAdmission(getWakeAdmission(), new MemoryAdmissionNoticePublisher());
   await startAdmission.waitUntilAwake(launchSignal, { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
@@ -1906,7 +1908,7 @@ export async function createAgentContainerLifecycle(
         signal: launchSignal,
         containerId: retainedContainer ? retainedContainer.id : containerId!,
       });
-    }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
+    }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`), launchSignal));
     const startAndValidateWorker = async() => {
       await startWorker();
       workspacePolicy.assertContainerMounts(await runtime.inspect(containerId!), { profile });
@@ -1944,8 +1946,9 @@ export async function createAgentContainerLifecycle(
       `${ mcpUrl.origin }${ mcpUrl.pathname.replace(/\/mcp$/, '/healthz') }`,
     ]).then(() => undefined);
     await phase('mcpProbe', () => probeAgentMcpHost(
-      probeMcp, () => preparation.ensureHostRelay(image), undefined, message => log.warn(`[AgentContainer] ${ message }`),
+      probeMcp, () => preparation.ensureHostRelay(image), undefined, message => log.warn(`[AgentContainer] ${ message }`), launchSignal,
     )).catch(error => {
+      if (startCancellation.isCancellation(error, launchSignal)) throw startCancellation.cancellationError(error);
       throw new Error(`Container cannot reach the graph MCP host ${ mcpUrl.hostname }: ${ (error as Error).message }`);
     });
     log.info(`[AgentContainer] ${ containerName } can reach graph MCP host`);
@@ -2174,12 +2177,25 @@ export async function createAgentContainerLifecycle(
       bridge.value.revoke();
       await bridge.value.close().catch(() => {});
     }
+    const cancelled = startCancellation.isCancellation(error, launchSignal);
+    if (cancelled) {
+      log.warn(`[AgentContainer] ${ containerName } start cancelled: ${ (error as Error)?.message ?? String(error) }`);
+    }
     const receipt = await (closePromise ?? recordWorkspaceGitState().then(async gitState => withGitState(
       await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
         name: containerName, reason: 'lifecycle-startup-failed', caller: 'createAgentContainerLifecycle.catch',
       }, { ephemeral: isSubconsciousWriter }), gitState))).catch(cleanupError => {
+      // A cleanup failure must not turn a cancellation into an error bubble.
+      if (cancelled) {
+        log.warn(`[AgentContainer] ${ containerName } cleanup after cancelled start failed: ${ (cleanupError as Error)?.message ?? String(cleanupError) }`);
+        throw startCancellation.cancellationError(error);
+      }
       throw new AggregateError([error, cleanupError], 'Agent container startup and cleanup both failed');
     });
+    if (cancelled) {
+      if (receipt.recoveryWorkspacePath) log.warn(`[AgentContainer] Guest recovery workspace retained at ${ receipt.recoveryWorkspacePath }.`);
+      throw startCancellation.cancellationError(error);
+    }
     if (receipt.recoveryWorkspacePath && error instanceof Error) {
       error.message += ` Guest recovery workspace retained at ${ receipt.recoveryWorkspacePath }.`;
     }

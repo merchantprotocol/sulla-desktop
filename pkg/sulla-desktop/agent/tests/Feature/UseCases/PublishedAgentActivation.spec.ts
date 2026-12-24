@@ -34,7 +34,6 @@ dbDescribe('published agent activation on real Postgres', () => {
   let rows: { id: string; path: string; published_version_id: string }[] = [];
   let contents = new Map<string, string>();
   let bundledIds = new Map<string, { id: string; versionId: string }>();
-  let refuseConflictAudit = false;
   let audits: Array<{ action: string; fileId: string; versionId: string; details: { message: string } }>;
   let currentVersion: string | undefined;
   let modelRouter: typeof import('../../../languagemodels/modelRouter').modelRouter;
@@ -78,7 +77,6 @@ dbDescribe('published agent activation on real Postgres', () => {
     }
     if (endpoint === '/v1/local/system-areas/audit') {
       const entry = JSON.parse(String(init?.body));
-      if (refuseConflictAudit && entry.action === 'use-case-model-conflict') return new Response(null, { status: 503 });
       audits.push(entry);
       return Response.json({ ok: true });
     }
@@ -143,7 +141,7 @@ dbDescribe('published agent activation on real Postgres', () => {
     await database.dispose();
   });
 
-  beforeEach(() => { rows = []; contents = new Map(); bundledIds = new Map(); audits = []; currentVersion = undefined; refuseConflictAudit = false; accounts.codex = 'approved-codex' });
+  beforeEach(() => { rows = []; contents = new Map(); bundledIds = new Map(); audits = []; currentVersion = undefined; accounts.codex = 'approved-codex' });
 
   it('rolls back a failed first registration, then activates with the routed id and keeps it on later versions', async() => {
     publish(fileId, slug, v1, manifest(slug, 'grok-4.7', 'Review the approved pull request head.'));
@@ -202,7 +200,7 @@ dbDescribe('published agent activation on real Postgres', () => {
     expect(await readBinding(removedSlug)).toMatchObject({ agentId: first!.id, filePublication: { versionId: v1 } });
   });
 
-  it('preserves a manual tier edit and then an explicit return to inheritance on later approved versions', async() => {
+  it('a newly approved version replaces a manual tier edit and an explicit return to inheritance', async() => {
     const name = `owner-${ run }`;
     const ownFile = randomUUID();
     const tierText = (candidate: typeof grok) => `apiVersion: sulla/v3
@@ -226,27 +224,17 @@ spec:
       editToken: 'owner-edit', candidates: [codex], connections: { codex: 'approved-codex' },
     }));
     publish(ownFile, name, v2, tierText(fallback));
-    refuseConflictAudit = true;
-    await expect(service.scan()).rejects.toThrow('activation will retry');
-    expect(await agent(name)).toMatchObject({ id: agentId, use_case_version_id: v1 });
-    expect(await readBinding(name)).toMatchObject({ candidates: [codex], revision: 2 });
-    expect(audits.some(entry => entry.action === 'use-case-model-conflict')).toBe(false);
-    refuseConflictAudit = false;
-    audits = [];
     await service.scan();
     expect(await agent(name)).toMatchObject({ id: agentId, use_case_version_id: v2 });
-    expect(await readBinding(name)).toMatchObject({ candidates: [codex], revision: 2, filePublication: { versionId: v1, revision: 1 } });
-    expect(audits).toHaveLength(1);
-    expect(audits[0]).toMatchObject({ fileId: ownFile, versionId: v2, details: { message: expect.stringContaining('owner') } });
-    await new SullaUseCaseFiles(files).scan();
-    expect(audits).toHaveLength(1);
-    await withWorkerBindingWrite(() => modelRouter.replaceWorkerBinding(name, agentId, { token: 'owner-edit', revision: 2 }, null, 'inherit-edit'));
+    expect(await readBinding(name)).toMatchObject({ candidates: [fallback], filePublication: { versionId: v2 } });
+    expect(audits.some(entry => entry.action === 'use-case-model-conflict')).toBe(false);
+    const published = (await readBinding(name))!;
+    await withWorkerBindingWrite(() => modelRouter.replaceWorkerBinding(name, agentId, { token: published.editToken!, revision: published.revision }, null, 'inherit-edit'));
     const v3 = randomUUID();
     publish(ownFile, name, v3, tierText(grok));
     await service.scan();
-    expect((await databaseRouting()).workerInheritance[name]).toEqual({ agentId, revision: 3, editToken: 'inherit-edit' });
-    expect(await readBinding(name)).toBeUndefined();
-    expect(audits[1]).toMatchObject({ fileId: ownFile, versionId: v3, details: { message: expect.stringContaining('shared model routing') } });
+    expect((await databaseRouting()).workerInheritance?.[name]).toBeUndefined();
+    expect(await readBinding(name)).toMatchObject({ candidates: [grok], filePublication: { versionId: v3 } });
     await expect(withWorkerBindingWrite(() => modelRouter.replaceWorkerBinding(name, agentId, { token: '', revision: 0 }, {
       editToken: 'stale-tab', candidates: [grok], connections: { grok: 'oauth' },
     }))).rejects.toThrow('changed elsewhere');

@@ -10,6 +10,7 @@ import { type A2aInboundEnvelope, type RemoteA2aSkipNotice, type RemoteA2aStopMe
 import { ConsumedInputRegistry } from './ConsumedInputRegistry';
 import { InputAcknowledgementRetrier } from './InputAcknowledgementRetrier';
 import { PendingInboxClaimReleases } from './PendingInboxClaimReleases';
+import type { PeerExchangeMetadata } from './PeerExchangeTracker';
 
 export type AgentMessageKind = 'human' | 'decision' | 'parent' | 'child' | 'peer' | 'contract' | 'blocker' | 'org';
 export type AgentInboxDeliveryReceipt = 'accepted' | 'deferred' | 'failed';
@@ -49,10 +50,22 @@ export interface AgentMessageEnvelope {
     remoteA2aStop?: RemoteA2aStopNoticeMetadata;
     remoteA2aSkip?: RemoteA2aSkipNotice;
     parentLifecycleNotice?: boolean;
+    /** Peer exchange hop metadata; `contextOnly` rows never wake their receiver on their own. */
+    peerExchange?: Partial<PeerExchangeMetadata>;
+    /** On a "Peer message was not delivered" notice: the original peer message id. */
+    undeliveredPeerMessageId?: string;
+    /** Stored for the receiver to read on its next real wake; never starts a turn by itself. */
+    readOnlyContext?: boolean;
   };
 }
 export interface AgentInboxTarget { channel: string; threadId?: string; agentId?: string; jobId?: string; label?: string }
-export interface AgentInboxEntry { envelope: AgentMessageEnvelope; target: AgentInboxTarget; queuedAtMs?: number }
+export interface AgentInboxEntry {
+  envelope: AgentMessageEnvelope;
+  target: AgentInboxTarget;
+  queuedAtMs?: number;
+  /** In-memory only: read-only context rows folded into this entry's rendered wake. */
+  readOnlyContext?: AgentInboxEntry[];
+}
 export interface AgentInboxClaim { owner: string; target: AgentInboxTarget; entries: AgentInboxEntry[] }
 export interface AgentInboxClaimOptions {
   /** Message IDs already deferred in this flush/wake pass so claim skips past them. */
@@ -136,8 +149,13 @@ class AgentInboxClaimSession {
     return {
       owner: this.owner,
       target: this.target,
-      entries: [...this.remainingById.values()],
+      entries: AgentInboxClaimSession.withFoldedContext([...this.remainingById.values()]),
     };
+  }
+
+  /** Live entries plus the read-only context rows folded into them; both share one claim outcome. */
+  static withFoldedContext(entries: readonly AgentInboxEntry[]): AgentInboxEntry[] {
+    return entries.flatMap(entry => [entry, ...(entry.readOnlyContext ?? [])]);
   }
 
   get deliveredCount(): number { return this.acceptedCount; }
@@ -156,7 +174,7 @@ class AgentInboxClaimSession {
       const acknowledged = await this.acknowledgeEntries({
         owner: this.owner,
         target: this.target,
-        entries: [claimedEntry],
+        entries: AgentInboxClaimSession.withFoldedContext([claimedEntry]),
       });
       if (outcome === 'accepted') this.acceptedCount++;
       if (!acknowledged) {
@@ -183,7 +201,7 @@ class AgentInboxClaimSession {
     const acknowledged = await this.acknowledgeEntries({
       owner: this.owner,
       target: this.target,
-      entries: unsettled,
+      entries: AgentInboxClaimSession.withFoldedContext(unsettled),
     });
     this.acceptedCount += unsettled.length;
     if (!acknowledged) this.ackFailure = true;
@@ -254,6 +272,9 @@ export class AgentInbox {
     if (!entries.length) return 'delivered';
     entries = await this.acknowledgeObsoleteDirectEntries(target, entries);
     if (!entries.length) return 'delivered';
+    // Read-only peer context stays unread and rides along with the next real wake.
+    entries = entries.filter(entry => !this.isReadOnlyContext(entry));
+    if (!entries.length) return 'queued';
     const hasParentLifecycleNotice = entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
     if (!await this.canWake(target, entries)) return 'queued';
     if (this.delivery.isRunning(target)) {
@@ -312,7 +333,7 @@ export class AgentInbox {
           return 0;
         }
 
-        const wakeEntries: AgentInboxEntry[] = [];
+        let wakeEntries: AgentInboxEntry[] = [];
         const deferredEntries: AgentInboxEntry[] = [];
         const obsoleteResult = await this.acknowledgeObsoleteEntries(claim, deferredMessageIds);
         if (!obsoleteResult.liveEntries.length) {
@@ -332,9 +353,15 @@ export class AgentInbox {
           learnedNewDeferral = this.recordDeferredEntries(deferredMessageIds, deferredEntries) || learnedNewDeferral;
           claim = { ...claim, entries: wakeEntries };
         }
+        if (wakeEntries.length) {
+          const folded = await this.foldReadOnlyContext({ ...claim, entries: wakeEntries }, deferredMessageIds);
+          learnedNewDeferral = folded.learnedNewDeferral || learnedNewDeferral;
+          claim = folded.claim;
+          wakeEntries = folded.claim.entries;
+        }
         if (!wakeEntries.length || !await this.canWake(target, wakeEntries)) {
           if (wakeEntries.length) {
-            await this.claimReleases.release({ ...claim, entries: wakeEntries });
+            await this.claimReleases.release({ ...claim, entries: AgentInboxClaimSession.withFoldedContext(wakeEntries) });
             if (this.recordBoundaryDeferral(deferredMessageIds, wakeEntries, learnedNewDeferral)) continue;
             return 0;
           }
@@ -464,6 +491,12 @@ export class AgentInbox {
             if (this.recordDeferredIds(deferredMessageIds, postCanWakeConsumed.consumedIds)) continue;
             break;
           }
+          const folded = await this.foldReadOnlyContext(claim, deferredMessageIds);
+          claim = folded.claim;
+          if (!claim.entries.length) {
+            if (folded.learnedNewDeferral) continue;
+            break;
+          }
           const preparedEntries = claim.entries.map(entry => {
             const normalizedTarget = this.legacyRemoteA2aTargetNormalizer.normalize(entry.target, entry);
             return normalizedTarget === entry.target ? entry : { ...entry, target: normalizedTarget };
@@ -537,6 +570,40 @@ export class AgentInbox {
         }
       }
     }
+  }
+
+  private isReadOnlyContext(entry: AgentInboxEntry): boolean {
+    const ids = entry.envelope.ids;
+    return ids.readOnlyContext === true || (entry.envelope.kind === 'peer' && ids.peerExchange?.contextOnly === true);
+  }
+
+  /**
+   * Hop-limited peer rows never start a turn. When the claim holds only such
+   * rows they are released unread (and skipped for the rest of this pass);
+   * otherwise they are folded into the first real entry and rendered as
+   * read-only context ahead of it. They are acknowledged together with that
+   * entry after a successful delivery and released with it otherwise, so a
+   * deferred or failed wake never loses them.
+   */
+  private async foldReadOnlyContext(
+    claim: AgentInboxClaim,
+    deferredMessageIds: Set<string>,
+  ): Promise<{ claim: AgentInboxClaim; learnedNewDeferral: boolean }> {
+    const context = claim.entries.filter(entry => this.isReadOnlyContext(entry));
+    if (!context.length) return { claim, learnedNewDeferral: false };
+    const live = claim.entries.filter(entry => !this.isReadOnlyContext(entry));
+    if (!live.length) {
+      await this.claimReleases.release({ ...claim, entries: context });
+      return { claim: { ...claim, entries: [] }, learnedNewDeferral: this.recordDeferredEntries(deferredMessageIds, context) };
+    }
+    // The context rows stay claimed alongside the live entry they ride with:
+    // the claim session acknowledges them only when that entry is delivered,
+    // and releases them unread with it when delivery defers or fails.
+    const [first, ...rest] = live;
+    return {
+      claim: { ...claim, entries: [{ ...first, readOnlyContext: [...(first.readOnlyContext ?? []), ...context] }, ...rest] },
+      learnedNewDeferral: false,
+    };
   }
 
   private async excludeConsumedEntries(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<AgentInboxEntry[]> {

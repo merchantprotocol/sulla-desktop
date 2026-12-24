@@ -17,7 +17,7 @@ async function harness() {
   vi.spyOn(agentCompletionProvider.heartbeatInbox, 'enqueueChannelMessage').mockImplementation(async entry => { stored.push(entry); return true; });
   const requestWake = vi.fn();
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
-  service.heartbeatThreadIdentity = new HeartbeatThreadIdentity();
+  service.heartbeatThreadIdentityInstance = new HeartbeatThreadIdentity();
   service.heartbeatWakeRequester = { requestWake };
   service.emitMessage = vi.fn();
   return { service, stored, requestWake };
@@ -56,7 +56,7 @@ describe('heartbeat intercept sites leave child threads alone', () => {
     service.agentInbox = { receive: vi.fn(async () => 'queued') };
     service.inboxReceiverResolver = { resolve: vi.fn(async () => ({ channel: 'heartbeat', threadId: 'child-1', agentId: 'heartbeat' })) };
     await settle(service.handleChannelMessage('heartbeat', 'heartbeat', { type: 'agent_inbox_message', data: { envelope } }));
-    expect(service.agentInbox.receive).toHaveBeenCalledWith({ envelope, target: expect.objectContaining({ threadId: 'child-1' }) });
+    expect(service.agentInbox.receive).toHaveBeenCalledWith({ envelope: expect.objectContaining({ body: 'status?', ids: expect.objectContaining({ messageId: 'm2' }) }), target: expect.objectContaining({ threadId: 'child-1' }) });
     expect(stored).toHaveLength(0);
     expect(requestWake).not.toHaveBeenCalled();
 

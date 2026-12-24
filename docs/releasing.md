@@ -78,7 +78,28 @@ replacing a newer one. Until the final publish job succeeds, nothing users see
 changes. Installed apps pick the new version up
 on their next check (every 6 hours, or **Check for updates**).
 
-## Daily nightly: stage, verify, promote
+## Automatic nightly
+
+Package runs on a schedule (`17 10 * * *` UTC) from the tip of `main`. It
+stages a signed build as `<next patch>-nightly.<YYYYMMDD>.<run number>` (for
+example `1.8.3-nightly.20261224.812`) and leaves a `nightly-promotion`
+artifact. When that run succeeds, Update feed starts on its own
+(`workflow_run`), checks the artifact's commit matches the run, refuses an older
+version, and promotes the build to `channels/nightly/`.
+
+Update feed is the only writer to `channels/nightly/`; Package no longer has a
+direct `nightly` publish option. Before writing, it snapshots the live
+`latest.json`, `latest-mac.yml` and `nightly-mac.yml`. If any write or the
+final hash verification fails (or the job is cancelled), it restores every
+snapshot file, retrying each, and byte-compares the live copies. To drill the
+rollback, dispatch Update feed with `fail_after_first_write=true`; the run
+fails on purpose after the first write and the channel must end up unchanged.
+
+Manual nightlies below still work, but auto nightlies use the run number, so a
+same-day manual build needs a higher last number or the next day's date to
+pass the version check.
+
+## Manual nightly: stage, verify, promote
 
 Nightlies can be uploaded to their immutable version folder without moving the
 public nightly channel. A pinned test Mac then checks and installs that exact
@@ -106,13 +127,13 @@ test Mac has relaunched successfully.
 
 2. **Pin the test Mac to the staged version.** Quit Sulla Desktop first. On
    macOS, the state file is
-   `~/Library/Application Support/Sulla Desktop/update-channel.json`. Preserve
+   `~/Library/Application Support/sulla-desktop/electron/update-channel.json`. Preserve
    its other fields and set `channel` to `nightly` plus `pinnedVersion` to the
    exact version (without the leading `v`). For example:
 
    ```bash
    VERSION=1.8.3-nightly.20261222.1
-   STATE="$HOME/Library/Application Support/Sulla Desktop/update-channel.json"
+   STATE="$HOME/Library/Application Support/sulla-desktop/electron/update-channel.json"
    python3 - "$STATE" "$VERSION" <<'PY'
    import json, os, sys
    from datetime import datetime, timezone
@@ -194,7 +215,7 @@ test Mac has relaunched successfully.
    nightly feed:
 
    ```bash
-   STATE="$HOME/Library/Application Support/Sulla Desktop/update-channel.json"
+   STATE="$HOME/Library/Application Support/sulla-desktop/electron/update-channel.json"
    python3 - "$STATE" <<'PY'
    import json, sys
    from datetime import datetime, timezone

@@ -11,15 +11,15 @@ describe('agent container workspace policy', () => {
   it('ensures the shared Git-cache directory before either launcher creates a worker', async() => {
     // risk: docker create fails on a fresh VM because the read-only bind source does not exist yet
     const events: string[] = [];
-    const ensureDirectory = vi.fn(async(parent: string, name: string) => {
+    const ensureDirectory = vi.fn((parent: string, name: string) => {
       events.push('ensure:' + parent + '/' + name);
-      return parent + '/' + name;
+      return Promise.resolve(parent + '/' + name);
     });
     const policy = new AgentContainerWorkspacePolicy(ensureDirectory as any);
 
-    await policy.createAfterGitCacheReady(async() => {
+    await policy.createAfterGitCacheReady(() => {
       events.push('docker-create');
-      return 'container-id';
+      return Promise.resolve('container-id');
     });
 
     expect(ensureDirectory).toHaveBeenCalledExactlyOnceWith('/mnt/data/sulla/runtime', 'git-cache');
@@ -29,7 +29,7 @@ describe('agent container workspace policy', () => {
   const seedDigest = 'a'.repeat(64);
   const providerHomes = {
     '/home/sulla/.claude': 'rw,uid=1000,gid=1000,mode=0700',
-    '/home/sulla/.codex': 'rw,uid=1000,gid=1000,mode=0700',
+    '/home/sulla/.codex':  'rw,uid=1000,gid=1000,mode=0700',
     '/home/sulla/.gemini': 'rw,uid=1000,gid=1000,mode=0700',
   };
   const launcherBinds = (name: string) => [
@@ -44,8 +44,11 @@ describe('agent container workspace policy', () => {
     const policy = new AgentContainerWorkspacePolicy();
     const name = kind === 'chat-lifecycle' ? 'sulla-agent-chat-1-a1b2c3d4' : 'sulla-agent-job-1-a1b2c3d4';
     const base = {
-      name, image: 'agent-image', workingDir: kind === 'chat-lifecycle' ? '/workspace/sulla-agents/abc' : '/workspace',
-      binds: launcherBinds(name), tmpfs: providerHomes,
+      name,
+      image:      'agent-image',
+      workingDir: kind === 'chat-lifecycle' ? '/workspace/sulla-agents/abc' : '/workspace',
+      binds:      launcherBinds(name),
+      tmpfs:      providerHomes,
     };
 
     const spec = policy.apply(base as any);
@@ -100,7 +103,8 @@ describe('agent container workspace policy', () => {
   it('refuses duplicate explicit mount targets', () => {
     const policy = new AgentContainerWorkspacePolicy();
     const base = {
-      name: 'sulla-agent-job-1-a1b2c3d4', image: 'agent-image',
+      name:  'sulla-agent-job-1-a1b2c3d4',
+      image: 'agent-image',
       binds: [...launcherBinds('sulla-agent-job-1-a1b2c3d4'), '/run/secrets/sulla-agent:/run/secrets/sulla-agent:ro'],
       tmpfs: providerHomes,
     };
@@ -117,18 +121,27 @@ describe('agent container workspace policy', () => {
       .toThrow(/\/home\/sulla\/\.codex/);
   });
 
-  it('keeps provider session homes while routing temp and package caches into the writable layer', () => {
-    // risk: caches fill persistent conversation homes and survive container pruning
+  it('keeps provider homes isolated and routes Yarn to the container-local cache wrapper', () => {
+    // risk: shared writable Yarn cache poisoning and cache growth in persistent provider homes
     const env = new AgentContainerWorkspacePolicy().runtimeEnvironment();
     expect(env).toMatchObject({
-      HOME: '/home/sulla', TMPDIR: '/tmp', TMP: '/tmp', TEMP: '/tmp', XDG_CACHE_HOME: '/tmp/.cache',
-      npm_config_cache: '/tmp/.npm', PIP_CACHE_DIR: '/tmp/.cache/pip', YARN_CACHE_FOLDER: '/tmp/.cache/yarn',
-      CODEX_HOME: '/home/sulla/.codex', CLAUDE_CONFIG_DIR: '/home/sulla/.claude', CLAUDE_CODE_TMPDIR: '/tmp',
+      HOME:               '/home/sulla',
+      TMPDIR:             '/tmp',
+      TMP:                '/tmp',
+      TEMP:               '/tmp',
+      XDG_CACHE_HOME:     '/tmp/.cache',
+      npm_config_cache:   '/tmp/.npm',
+      PIP_CACHE_DIR:      '/tmp/.cache/pip',
+      YARN_CACHE_FOLDER:  '/tmp/.cache/yarn',
+      CODEX_HOME:         '/home/sulla/.codex',
+      CLAUDE_CONFIG_DIR:  '/home/sulla/.claude',
+      CLAUDE_CODE_TMPDIR: '/tmp',
     });
     for (const value of Object.values(env)) {
       if (value.startsWith('/tmp')) expect(value).not.toContain('/home/sulla/.claude');
       if (value.startsWith('/tmp')) expect(value).not.toContain('/home/sulla/.codex');
     }
+    expect(env.YARN_CACHE_FOLDER).toBe('/tmp/.cache/yarn');
   });
 });
 
@@ -145,24 +158,33 @@ describe('agent container generation and recovery', () => {
   });
 
   const retainedLabels = {
-    'com.sulla.workload': 'agent', 'com.sulla.launch-kind': 'delegated', 'com.sulla.workspace-mode': 'container-local-v1',
-    'com.sulla.job-id': 'job', 'com.sulla.task-index': '0', 'com.sulla.thread-id': 'thread',
-    'com.sulla.subject': 'subject', 'com.sulla.device-id': 'device', 'com.sulla.agent-id': 'agent',
-    'com.sulla.org-id': '', 'com.sulla.capability-jti': 'lease-id',
+    'com.sulla.workload':       'agent',
+    'com.sulla.launch-kind':    'delegated',
+    'com.sulla.workspace-mode': 'container-local-v1',
+    'com.sulla.job-id':         'job',
+    'com.sulla.task-index':     '0',
+    'com.sulla.thread-id':      'thread',
+    'com.sulla.subject':        'subject',
+    'com.sulla.device-id':      'device',
+    'com.sulla.agent-id':       'agent',
+    'com.sulla.org-id':         '',
+    'com.sulla.capability-jti': 'lease-id',
   };
   const retainedIdentity = { jobId: 'job', taskIndex: 0, threadId: 'thread', subject: 'subject', deviceId: 'device', launchKind: 'delegated' as const, agentId: 'agent' };
   const tmpfs = {
     '/home/sulla/.claude': 'rw,uid=1000,gid=1000,mode=0700',
-    '/home/sulla/.codex': 'rw,uid=1000,gid=1000,mode=0700',
+    '/home/sulla/.codex':  'rw,uid=1000,gid=1000,mode=0700',
     '/home/sulla/.gemini': 'rw,uid=1000,gid=1000,mode=0700',
   };
   /** Docker inspect shape for a container the current launcher created (explicit binds mirrored in Mounts). */
   const inspected = (id: string, name: string, binds: string[]) => ({
-    Id: id, Name: `/${ name }`, Created: '2026-12-10T00:00:00Z',
-    State: { Running: false, Status: 'exited', Restarting: false },
-    Config: { Labels: retainedLabels, WorkingDir: '/workspace' },
+    Id:         id,
+    Name:       `/${ name }`,
+    Created:    '2026-12-10T00:00:00Z',
+    State:      { Running: false, Status: 'exited', Restarting: false },
+    Config:     { Labels: retainedLabels, WorkingDir: '/workspace' },
     HostConfig: { Binds: binds, Tmpfs: tmpfs },
-    Mounts: binds.map(bind => {
+    Mounts:     binds.map(bind => {
       const [source, destination, mode] = bind.split(':');
       return mode === 'rslave'
         ? { Type: 'bind', Source: source, Destination: destination, Mode: 'rslave', RW: true, Propagation: 'rslave' }
@@ -181,9 +203,9 @@ describe('agent container generation and recovery', () => {
     const id = 'c'.repeat(64);
     const name = 'sulla-agent-job-0-generation';
     const runtime = {
-      list: async() => [{ ID: id }],
-      inspect: async() => inspected(id, name, currentBinds(name)),
-      start: vi.fn(async() => {}),
+      list:    () => Promise.resolve([{ ID: id }]),
+      inspect: () => Promise.resolve(inspected(id, name, currentBinds(name))),
+      start:   vi.fn(() => Promise.resolve()),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime);
     const retained = await recovery.find(retainedIdentity);
@@ -201,11 +223,11 @@ describe('agent container generation and recovery', () => {
     const name = 'sulla-agent-job-0-legacy';
     const legacy = inspected(id, name, [...currentBinds(name), '/mnt/data/sulla/conversations/key/home/claude:/home/sulla/.claude:rw']);
     const runtime = {
-      list: async() => [{ ID: id }],
-      inspect: async() => legacy,
-      start: vi.fn(async() => {}),
-      remove: vi.fn(async() => {}),
-      stop: vi.fn(async() => {}),
+      list:    () => Promise.resolve([{ ID: id }]),
+      inspect: () => Promise.resolve(legacy),
+      start:   vi.fn(async() => {}),
+      remove:  vi.fn(async() => {}),
+      stop:    vi.fn(async() => {}),
     } as any;
     const log = { warn: vi.fn() };
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, log);
@@ -229,9 +251,9 @@ describe('agent container generation and recovery', () => {
     const details = inspected(id, name, currentBinds(name));
     const { 'com.sulla.workspace-mode': _mode, ...oldLabels } = retainedLabels;
     const runtime = {
-      list: async() => [{ ID: id }],
-      inspect: async() => ({ ...details, Config: { ...details.Config, Labels: oldLabels } }),
-      start: vi.fn(async() => {}),
+      list:    () => Promise.resolve([{ ID: id }]),
+      inspect: () => Promise.resolve({ ...details, Config: { ...details.Config, Labels: oldLabels } }),
+      start:   vi.fn(async() => {}),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
 
@@ -246,8 +268,8 @@ describe('agent container generation and recovery', () => {
     const legacy = { ...inspected(legacyId, 'sulla-agent-job-0-old', [...currentBinds('old'), '/mnt/worktrees:/mnt/worktrees:rw']), Created: '2026-12-09T00:00:00Z' };
     const current = { ...inspected(currentId, 'sulla-agent-job-0-new', currentBinds('sulla-agent-job-0-new')), Created: '2026-12-11T00:00:00Z' };
     const runtime = {
-      list: async() => [{ ID: legacyId }, { ID: currentId }],
-      inspect: async(listed: string) => (listed === legacyId ? legacy : current),
+      list:    () => Promise.resolve([{ ID: legacyId }, { ID: currentId }]),
+      inspect: (listed: string) => Promise.resolve(listed === legacyId ? legacy : current),
     } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: vi.fn() });
 
@@ -256,13 +278,18 @@ describe('agent container generation and recovery', () => {
 
   it('starts fresh after pruning and tells the resumed task to use its GitHub branch', async() => {
     // risk: a resumed task silently assumes a pruned writable layer still exists
-    const runtime = { list: vi.fn(async() => []), start: vi.fn(async() => {}) } as any;
+    const runtime = { list: vi.fn(() => Promise.resolve([])), start: vi.fn(async() => {}) } as any;
     const recovery = new AgentContainerWorkspaceRecovery(runtime);
     const messages = [{ role: 'user', content: 'Continue the task.' }];
     const notice = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
     const identity = {
-      jobId: 'job', taskIndex: 0, threadId: 'thread', subject: 'subject', deviceId: 'device',
-      launchKind: 'delegated' as const, agentId: 'agent',
+      jobId:      'job',
+      taskIndex:  0,
+      threadId:   'thread',
+      subject:    'subject',
+      deviceId:   'device',
+      launchKind: 'delegated' as const,
+      agentId:    'agent',
     };
 
     await expect(recovery.findForResume(identity, messages, notice)).resolves.toBeUndefined();

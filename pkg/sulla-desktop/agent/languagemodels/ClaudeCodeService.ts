@@ -54,6 +54,7 @@ import type { ProviderCliBridgeLease } from '../../vault-broker';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { normalizeClaudeLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
+import type { UsageAttribution } from '../app/Services/ProviderUsage/ProviderUsageTypes';
 import { buildEditPatch, buildWritePatch, type FilePatchInfo } from '../util/linePatch';
 import { RecallDedupe } from '../utils/recallDedupe';
 import { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } from '../utils/steerChannel';
@@ -1982,7 +1983,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 try { callbacks.onToken?.(parsed.result) } catch { /* ignore */ }
               }
               // Usage capture is best-effort — never block on failure.
-              recordUsage(parsed, resolvedModel).catch(() => { /* ignore */ });
+              recordUsage(parsed, resolvedModel, {
+                thread_id:      options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId,
+                cli_session_id: capturedSessionId ?? existingSession ?? null,
+                job_id:         task?.jobId ?? null,
+                task_index:     task?.taskIndex ?? null,
+                agent_id:       resolveAgentIdentity(options.state?.metadata ?? {} as any) || null,
+              }).catch(() => { /* ignore */ });
             }
             assistantMessages.finish();
             // A steer written after Claude's last tool boundary hasn't been
@@ -2407,7 +2414,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
  * Append a single usage sample from Claude Code's result event to
  * the shared provider usage registry.
  */
-async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
+async function recordUsage(result: any, resolvedModel?: string, attribution: UsageAttribution = {}): Promise<void> {
   const u = result?.usage;
   if (!u) return;
   const fallbackModel = typeof result.model === 'string' && result.model.trim() && !result.model.trim().startsWith('<')
@@ -2423,6 +2430,9 @@ async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
     cache_read_input_tokens:     typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : undefined,
     cost_usd:                    typeof result.total_cost_usd === 'number' ? result.total_cost_usd : undefined,
     model:                       resolvedModel ?? fallbackModel,
+    ...attribution,
+    cli_session_id:              (typeof result.session_id === 'string' && result.session_id) || attribution.cli_session_id || null,
+    result_uuid:                 typeof result.uuid === 'string' ? result.uuid : null,
   });
 }
 

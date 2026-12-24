@@ -4,6 +4,7 @@
 
 import { DesktopPostgresConnection } from '../Database/DesktopPostgresConnection';
 import { ProviderUsageRepository } from '../Repositories/ProviderUsageRepository';
+import { ProviderUsageRecordRepository } from '../Repositories/ProviderUsageRecordRepository';
 import {
   ProviderLimitNormalizerRegistry,
   ClaudeLimitNormalizer,
@@ -12,13 +13,14 @@ import {
 import { ProviderUsageService } from '../Services/ProviderUsage/ProviderUsageService';
 import type { UsageProviderDefinition } from '../Services/ProviderUsage/ProviderUsageTypes';
 import { LazyCodexRateLimitProbe } from '../Services/ProviderUsage/LazyCodexRateLimitProbe';
+import { BridgeQuotaRecorder } from '../Services/ProviderUsage/BridgeQuotaRecorder';
+import { providerBridgeActivity } from '../../../vault-broker/ProviderBridgeActivity';
 import { PricingCatalog } from '../Services/ProviderUsage/PricingCatalog';
 import { UsageRecordCodec } from '../Services/ProviderUsage/UsageRecordCodec';
-import {
-  MeterableUsageNormalizer,
-  SettingsUsageNormalizer,
-  UsageSourceNormalizerRegistry,
-} from '../Services/ProviderUsage/UsageSourceStrategies';
+import { MeterableUsageNormalizer, UsageSourceNormalizerRegistry } from '../Services/ProviderUsage/UsageSourceStrategies';
+import { ProviderUsageRowFactory } from '../Services/ProviderUsage/ProviderUsageRowFactory';
+import { UsageTokenSplit } from '../Services/ProviderUsage/UsageTokenSplit';
+import { UsageTurnKey } from '../Services/ProviderUsage/UsageTurnKey';
 import { UsageWriteQueue } from '../Services/ProviderUsage/UsageWriteQueue';
 import { UsageAggregator } from '../Services/ProviderUsage/UsageAggregator';
 import { UsageSummaryBuilder } from '../Services/ProviderUsage/UsageSummaryBuilder';
@@ -27,6 +29,18 @@ import {
   SettingsAgentThreadTokenUsageRepository,
 } from '../Services/ProviderUsage/AgentThreadTokenUsageService';
 import { postgresClient } from '../../database/PostgresClient';
+import { AgentJobRepository } from '../Repositories/AgentJobRepository';
+import { ConversationTitleRepository } from '../Repositories/ConversationTitleRepository';
+import { TokenInsightsRepository } from '../Repositories/TokenInsightsRepository';
+import { TurnInsightsRepository } from '../Repositories/TurnInsightsRepository';
+import { AgentJobLabelSource } from '../Services/ProviderUsage/AgentJobLabelSource';
+import { LazyRunawayIncidents } from '../Services/ProviderUsage/LazyRunawayIncidents';
+import { QuotaInsightProjector } from '../Services/ProviderUsage/QuotaInsightProjector';
+import { RunawayIncidentMapper } from '../Services/ProviderUsage/RunawayIncidentMapper';
+import { TokenInsightsNarrator } from '../Services/ProviderUsage/TokenInsightsNarrator';
+import { TokenInsightsService } from '../Services/ProviderUsage/TokenInsightsService';
+import type { RunawayIncidentSource } from '../Services/ProviderUsage/TokenInsightsTypes';
+import { ZonedDayWindows } from '../Services/ProviderUsage/ZonedDayWindows';
 
 export const USAGE_PROVIDER_REGISTRY: Readonly<Record<string, UsageProviderDefinition>> = {
   'claude-code': {
@@ -59,18 +73,32 @@ export const USAGE_PROVIDER_REGISTRY: Readonly<Record<string, UsageProviderDefin
 export class ProviderUsageServiceProvider {
   readonly queue = new UsageWriteQueue();
   readonly usage: ProviderUsageService;
+  /** Per-thread display totals for the worker chart only; fleet/agent numbers come from the ledger. */
   readonly agentThreadUsage: AgentThreadTokenUsageService;
+  /** The provider usage ledger (`provider_usage_records`) for consumers outside the summary. */
+  readonly ledger: ProviderUsageRecordRepository;
   readonly limits: ProviderLimitNormalizerRegistry;
-  constructor() {
+  readonly bridgeQuota: BridgeQuotaRecorder;
+  readonly insights: TokenInsightsService;
+  constructor(incidents: RunawayIncidentSource = new LazyRunawayIncidents(ProviderUsageServiceProvider.loadRunawayAlarms)) {
     const now = () => new Date();
     const codec = new UsageRecordCodec(now);
-    const repository = new ProviderUsageRepository(new DesktopPostgresConnection(postgresClient));
+    const connection = new DesktopPostgresConnection(postgresClient);
+    const repository = new ProviderUsageRepository(connection);
+    const ledger = new ProviderUsageRecordRepository(connection);
+    this.ledger = ledger;
     const meterable = new MeterableUsageNormalizer(codec);
     const pricing = new PricingCatalog(codec);
-    const aggregator = new UsageAggregator(pricing, codec, now);
-    const sources = new UsageSourceNormalizerRegistry([new SettingsUsageNormalizer(repository, codec), meterable]);
+    const split = new UsageTokenSplit(codec);
+    const turnKeys = new UsageTurnKey();
+    const rows = new ProviderUsageRowFactory(split, pricing, codec, turnKeys, now);
+    const aggregator = new UsageAggregator(pricing, codec, now, split);
+    // The settings-blob usage keys are retired (imported once by ProviderUsageLedgerBackfillService);
+    // only meterable API rows are still normalized from their own table.
+    const sources = new UsageSourceNormalizerRegistry([meterable]);
     const summaryBuilder = new UsageSummaryBuilder(
       repository,
+      ledger,
       sources,
       meterable,
       aggregator,
@@ -85,6 +113,9 @@ export class ProviderUsageServiceProvider {
     const codexProbe = new LazyCodexRateLimitProbe(codexLimits, now);
     this.usage = new ProviderUsageService(
       repository,
+      ledger,
+      rows,
+      turnKeys,
       this.queue,
       summaryBuilder,
       codec,
@@ -92,14 +123,38 @@ export class ProviderUsageServiceProvider {
       now,
       { codex: codexProbe },
     );
+    this.bridgeQuota = new BridgeQuotaRecorder(providerBridgeActivity, this.limits, this.usage, now);
+    this.bridgeQuota.start();
     this.agentThreadUsage = new AgentThreadTokenUsageService(
       new SettingsAgentThreadTokenUsageRepository(repository),
       this.queue,
       pricing,
     );
+    this.insights = new TokenInsightsService({
+      ledger,
+      turns: new TurnInsightsRepository(postgresClient),
+      turnTokens: new TokenInsightsRepository(connection),
+      incidents,
+      threadTitles: new ConversationTitleRepository(connection),
+      jobLabels: new AgentJobLabelSource(new AgentJobRepository(connection)),
+      limits: this.usage,
+      providers: USAGE_PROVIDER_REGISTRY,
+      days: new ZonedDayWindows('America/Los_Angeles'),
+      quotas: new QuotaInsightProjector(),
+      incidentMapper: new RunawayIncidentMapper(),
+      narrator: new TokenInsightsNarrator(),
+      now,
+    });
+  }
+
+  /** Story D's alarm service (`runawayAlarmProvider.alarm`), resolved on first use. */
+  private static async loadRunawayAlarms(): Promise<RunawayIncidentSource> {
+    const { runawayAlarmProvider } = await import('./RunawayAlarmServiceProvider');
+    return runawayAlarmProvider.alarm;
   }
 
   dispose(): Promise<void> {
+    this.bridgeQuota.stop();
     return this.queue.dispose();
   }
 }

@@ -51,7 +51,7 @@ import { workerModelRouting } from '../services/WorkerModelRouting';
 import { toolRegistry } from '../tools/registry';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
-import { markSteerDelivered, pendingSteers } from '../utils/steerChannel';
+import { markSteerDelivered, markSteersInPrompt, pendingSteers } from '../utils/steerChannel';
 import { OverheardTurnPolicy } from '../utils/OverheardTurnPolicy';
 import { a2aMarkersToText, isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { resolveSullaProjectsDir, resolveSullaSkillsDir, resolveSullaAgentsDir, resolveSullaCodebaseDir, resolveSullaHomeDir, resolveMemorySeedDir } from '../utils/sullaPaths';
@@ -1690,6 +1690,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     try {
       // Primary attempt
       state.metadata.hadToolCalls = false;
+      // Per-turn: provider-managed (Claude Code / Codex CLI) tool starts, read by NoToolTurnGuard.
+      (state.metadata as any).providerToolCallsThisTurn = false;
       state.metadata.hadUserMessages = false;
 
       // Configure the ChatController mode based on request metadata.
@@ -1804,6 +1806,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       firstRunTrace('chat', 'provider call failed', { provider: failedFirst.provider, model: failedFirst.model, recoveryKind: lastRecovery.kind, error: redactLLMFailureMessage(err) });
       if (!recoveryPolicy.canAdvance(lastRecovery) && !lastRecovery.retryPrimary) throw err;
 
+      const turnMeta = state.metadata as Record<string, unknown> | undefined;
+      const isBackgroundTurn = turnMeta?.modelSlot === 'subconscious';
       for (let index = 0; index < candidates.length; index++) {
         const candidate = candidates[index];
         const gateBlocked = blockedProviders.has(candidate.provider.toLowerCase());
@@ -1821,8 +1825,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         }
         // The primary's initial call happened above. Every fallback candidate starts fresh;
         // its own error (never the preceding provider's) decides whether it gets two retries.
+        // Background subconscious turns skip same-provider retries on rate_limit
+        // so they advance straight to fallback instead of amplifying an RPM storm.
         let recovery = index === 0 ? lastRecovery : undefined;
-        const attempts = gateBlocked ? 0 : index === 0 ? recoveryPolicy.additionalAttempts(recovery!) : 3;
+        const skipBackgroundRateRetry = isBackgroundTurn && recovery?.kind === 'rate_limit';
+        const attempts = gateBlocked
+          ? 0
+          : index === 0
+            ? (skipBackgroundRateRetry ? 0 : recoveryPolicy.additionalAttempts(recovery!))
+            : 3;
 
         for (let attempt = 0; attempt < attempts; attempt++) {
           try {
@@ -1892,7 +1903,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
             lastErr = candidateError;
             lastRecovery = recovery;
             firstRunTrace('chat', 'provider candidate failed', { provider: candidate.provider, model: candidate.model, attempt: attempt + 1, recoveryKind: recovery.kind, error: redactLLMFailureMessage(candidateError) });
-            if (!recovery.retryPrimary) break;
+            if (!recovery.retryPrimary || (isBackgroundTurn && recovery.kind === 'rate_limit')) break;
           }
         }
 
@@ -2440,6 +2451,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
     const onToolEvent = (event: { toolUseId: string; toolName: string; input?: unknown; result?: unknown; error?: string; resultChars: number; isError?: boolean }): void => {
       providerToolStarted = true;
+      (state.metadata as any).providerToolCallsThisTurn = true;
       closeSegmentForToolWork();
       toolActivity.finished(event.toolUseId);
       new TurnOutputCounter(state.metadata as any).record();
@@ -2447,6 +2459,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
     const onToolStarted = (event?: { toolUseId: string; toolName: string; input?: unknown }): void => {
       providerToolStarted = true;
+      (state.metadata as any).providerToolCallsThisTurn = true;
       closeSegmentForToolWork();
       const safeToolName = SafeToolLabel.forNamedTool(event?.toolName);
       toolActivity.started(event?.toolUseId, safeToolName);
@@ -2482,6 +2495,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       TurnHopTiming.mark(state, 'steerHandling.start');
       const promptSteers = pendingSteers(state).filter(steer =>
         !DeferredStallInput.read(steer) && promptMeta.has(steer.metadata));
+      // The live CLI listener must not take these again: they are already in this prompt.
+      markSteersInPrompt(promptSteers, state);
       TurnHopTiming.mark(state, 'steerHandling.end');
       // No whole-reply timeout: agent turns (CLI tool loops) legitimately stream
       // for many minutes. Stalls are handled by the provider's own idle/abort logic.
