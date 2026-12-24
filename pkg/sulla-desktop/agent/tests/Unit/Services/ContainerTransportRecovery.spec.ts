@@ -63,7 +63,7 @@ vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<ob
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
   getGuestRuntimeIdentity: edges.getGuestRuntimeIdentity, createGuestRuntimeDirectory: edges.createGuestRuntimeDirectory,
   seedContentAddressedDirectoryIntoGuest: edges.seedContentAddressedDirectoryIntoGuest, seedDirectoryIntoGuest: edges.seedDirectoryIntoGuest,
-  chownGuestPaths: edges.chownGuestPaths, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
+  chownGuestPaths: edges.chownGuestPaths, removeGuestPathAtomic: async() => {}, runGuest: async() => '', inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
 vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
 vi.mock('../../../services/ContainerProviderFileTransport', async original => ({ ...await original<object>(),
