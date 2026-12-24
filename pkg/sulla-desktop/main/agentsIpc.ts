@@ -409,7 +409,7 @@ export function initAgentsIpc(): void {
       ...patch,
       ...(patch.prompt !== undefined ? { systemPrompt: patch.prompt, promptContent: patch.prompt } : {}),
     };
-    return agentDefinitionService.update(id, definitionPatch, expectedUpdatedAt);
+    return agentDefinitionService.update(id, definitionPatch, expectedUpdatedAt, { fromEditor: true });
   });
 
   ipcMain.handle('agent-definitions:delete', async(_event, rawId: string) => {
