@@ -45,21 +45,41 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
   setClock(clock: () => number): void { this.telemetryClock = clock; }
   /** Every check-in/message write goes through this repository; each one invalidates the telemetry cache. */
   private telemetryChanged(): void { this.telemetryVersion++; this.telemetryReads.clear(); }
-  private rowToTarget(row: any): AgentJobTaskTarget { return { jobId: row.job_id, taskIndex: Number(row.task_index), jobStatus: row.job_status, taskStatus: row.task_status, threadId: row.thread_id || undefined, parentChannel: row.parent_channel || undefined, parentThreadId: row.parent_thread_id || undefined, label: row.label || undefined, agentId: row.agent_id || undefined, spawnMode: row.spawn_mode === 'sync' ? 'sync' : row.spawn_mode === 'async' ? 'async' : undefined, parentJobId: row.parent_job_id ?? null }; }
+  private rowToTarget(row: any): AgentJobTaskTarget {
+    return {
+      jobId: row.job_id,
+      taskIndex: Number(row.task_index),
+      jobStatus: row.job_status,
+      taskStatus: row.task_status,
+      threadId: row.thread_id || undefined,
+      parentChannel: row.parent_channel || undefined,
+      parentThreadId: row.parent_thread_id || undefined,
+      label: row.label || undefined,
+      agentId: row.agent_id || undefined,
+      spawnMode: row.spawn_mode === 'sync' ? 'sync' : row.spawn_mode === 'async' ? 'async' : undefined,
+      parentJobId: row.parent_job_id ?? null,
+      ...(row.visibility != null ? { visibility: row.visibility } : {}),
+      ...(row.promoted_to_tab !== undefined ? { promotedToTab: Boolean(row.promoted_to_tab) } : {}),
+      ...(row.visible !== undefined ? { visible: Boolean(row.visible) } : {}),
+    };
+  }
   private rowToMessage(row: any): AgentJobMessage { return { id: row.id, jobId: row.job_id, taskIndex: Number(row.task_index), message: row.message, messageKind: row.message_kind ?? 'orchestrator', createdAt: new Date(row.created_at).getTime(), deliveredAt: row.delivered_at ? new Date(row.delivered_at).getTime() : undefined }; }
   private rowToCheckin(row: any): AgentJobCheckin { return { step: row.step, summary: row.summary, filesTouched: Array.isArray(row.files_touched) ? row.files_touched : [], blockers: Array.isArray(row.blockers) ? row.blockers : [], percent: row.percent == null ? undefined : Number(row.percent), createdAt: new Date(row.created_at).getTime() }; }
 
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
     const rows = await this.connection.select<any>(
       `WITH candidate_tasks AS MATERIALIZED (
-         SELECT job_id, task_index, thread_id, label, agent_id
+         SELECT job_id, task_index, thread_id, label, agent_id, visibility
            FROM agent_job_tasks
           WHERE thread_id = $1 AND thread_id IS NOT NULL
        )
        SELECT j.job_id, j.status AS job_status, j.parent_channel, j.parent_thread_id, j.parent_job_id,
               candidate.task_index AS task_index, (j.tasks -> candidate.task_index)->>'status' AS task_status,
               candidate.thread_id AS thread_id, candidate.label AS label, candidate.agent_id AS agent_id,
-              (j.tasks -> candidate.task_index)->>'spawnMode' AS spawn_mode
+              (j.tasks -> candidate.task_index)->>'spawnMode' AS spawn_mode,
+              COALESCE(candidate.visibility, j.visibility) AS visibility,
+              COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE) AS promoted_to_tab,
+              (j.visibility = 'tab' OR candidate.visibility = 'tab' OR COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE)) AS visible
          FROM candidate_tasks candidate
          JOIN agent_jobs j ON j.job_id = candidate.job_id
         ORDER BY j.created_at DESC, candidate.task_index ASC

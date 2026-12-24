@@ -50,7 +50,9 @@ import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
 import { WindowOverlayLayers } from './WindowOverlayLayers';
+
 import Logging from '@pkg/utils/logging';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 const ownerWindow = (id: number) => {
   const children: unknown[] = [];
@@ -1213,5 +1215,93 @@ describe('vault popup stays above the page view', () => {
     expect(contentView.children).not.toContain(vaultView);
     expect(contentView.top()).toBe(page.view);
     vault.destroy();
+  });
+});
+
+describe('reclaimChromeFocus for InternalTabView senders', () => {
+  const makeFocusManager = () => {
+    const manager = Object.create(BrowserTabViewManager.prototype);
+    manager.lastPageUserInputAt = 0;
+    return manager as BrowserTabViewManager & { lastPageUserInputAt: number };
+  };
+
+  it('resolves the owner window via InternalTabViewManager, focuses the chat tab webContents, and returns true', () => {
+    // risk: focus-stealing recovery — isolated chat tabs run inside InternalTabView where BrowserWindow.fromWebContents returns null.
+    const manager = makeFocusManager();
+    const shellWebContents = { isFocused: vi.fn(() => false), isDestroyed: () => false };
+    const owner = { ...ownerWindow(301), isFocused: vi.fn(() => true), webContents: shellWebContents };
+    const chatTabWebContents = { isDestroyed: vi.fn(() => false), isFocused: vi.fn(() => false), focus: vi.fn() } as unknown as Electron.WebContents;
+    const resolveOwner = vi.spyOn(InternalTabViewManager.getInstance(), 'resolveOwner').mockImplementation(s => s === chatTabWebContents ? owner as any : null);
+    const isHiddenHost = vi.spyOn(InternalTabViewManager.getInstance(), 'isHiddenHost').mockReturnValue(false);
+    const hasOtherFocusedVisibleHost = vi.spyOn(InternalTabViewManager.getInstance(), 'hasOtherFocusedVisibleHost').mockReturnValue(false);
+    try {
+      expect(manager.reclaimChromeFocus(chatTabWebContents)).toBe(true);
+      expect(chatTabWebContents.focus).toHaveBeenCalledOnce();
+    } finally {
+      resolveOwner.mockRestore();
+      isHiddenHost.mockRestore();
+      hasOtherFocusedVisibleHost.mockRestore();
+    }
+  });
+
+  it('refuses reclaim when the owner window is unfocused, page input was recent, the host is hidden, outer shell is focused, another visible tab host is focused, or sender is destroyed', () => {
+    // risk: focus hijacking — reclaim must never override legitimate OS window switches, browser clicks, tab switches, peer tab focus, or outer shell chrome focus.
+    const manager = makeFocusManager();
+    let ownerFocused = true;
+    let shellFocused = false;
+    let hiddenHost = false;
+    let otherFocusedVisibleHost = false;
+    let senderDestroyed = false;
+    const shellWebContents = { isFocused: vi.fn(() => shellFocused), isDestroyed: () => false };
+    const owner = { ...ownerWindow(302), isFocused: vi.fn(() => ownerFocused), webContents: shellWebContents };
+    const chatTabWebContents = {
+      isDestroyed: vi.fn(() => senderDestroyed),
+      isFocused:   vi.fn(() => false),
+      focus:       vi.fn(),
+    } as unknown as Electron.WebContents;
+    const resolveOwner = vi.spyOn(InternalTabViewManager.getInstance(), 'resolveOwner').mockImplementation(s => s === chatTabWebContents ? owner as any : null);
+    const isHiddenHost = vi.spyOn(InternalTabViewManager.getInstance(), 'isHiddenHost').mockImplementation(() => hiddenHost);
+    const hasOtherFocusedVisibleHost = vi.spyOn(InternalTabViewManager.getInstance(), 'hasOtherFocusedVisibleHost').mockImplementation(() => otherFocusedVisibleHost);
+    try {
+      // Unfocused owner window (user switched OS app/window)
+      ownerFocused = false;
+      expect(manager.reclaimChromeFocus(chatTabWebContents)).toBe(false);
+      expect(chatTabWebContents.focus).not.toHaveBeenCalled();
+      ownerFocused = true;
+
+      // Recent human input in a browser page
+      manager.lastPageUserInputAt = Date.now();
+      expect(manager.reclaimChromeFocus(chatTabWebContents, 1_500)).toBe(false);
+      expect(chatTabWebContents.focus).not.toHaveBeenCalled();
+      manager.lastPageUserInputAt = 0;
+
+      // Hidden / crashed / releasing / transferring InternalTabView host
+      hiddenHost = true;
+      expect(manager.reclaimChromeFocus(chatTabWebContents)).toBe(false);
+      expect(chatTabWebContents.focus).not.toHaveBeenCalled();
+      hiddenHost = false;
+
+      // Outer shell chrome (sidebar, tab strip, address bar) is focused
+      shellFocused = true;
+      expect(manager.reclaimChromeFocus(chatTabWebContents)).toBe(false);
+      expect(chatTabWebContents.focus).not.toHaveBeenCalled();
+      shellFocused = false;
+
+      // Another visible InternalTabView in the same owner window is focused
+      otherFocusedVisibleHost = true;
+      expect(manager.reclaimChromeFocus(chatTabWebContents)).toBe(false);
+      expect(chatTabWebContents.focus).not.toHaveBeenCalled();
+      expect(hasOtherFocusedVisibleHost).toHaveBeenCalledWith(chatTabWebContents, owner);
+      otherFocusedVisibleHost = false;
+
+      // Destroyed sender
+      senderDestroyed = true;
+      expect(manager.reclaimChromeFocus(chatTabWebContents)).toBe(false);
+      expect(chatTabWebContents.focus).not.toHaveBeenCalled();
+    } finally {
+      resolveOwner.mockRestore();
+      isHiddenHost.mockRestore();
+      hasOtherFocusedVisibleHost.mockRestore();
+    }
   });
 });
