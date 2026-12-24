@@ -103,7 +103,7 @@ describe('agent container workspace policy', () => {
   it('refuses duplicate explicit mount targets', () => {
     const policy = new AgentContainerWorkspacePolicy();
     const base = {
-      name: 'sulla-agent-job-1-a1b2c3d4',
+      name:  'sulla-agent-job-1-a1b2c3d4',
       image: 'agent-image',
       binds: [...launcherBinds('sulla-agent-job-1-a1b2c3d4'), '/run/secrets/sulla-agent:/run/secrets/sulla-agent:ro'],
       tmpfs: providerHomes,
@@ -125,16 +125,16 @@ describe('agent container workspace policy', () => {
     // risk: shared writable Yarn cache poisoning and cache growth in persistent provider homes
     const env = new AgentContainerWorkspacePolicy().runtimeEnvironment();
     expect(env).toMatchObject({
-      HOME: '/home/sulla',
-      TMPDIR: '/tmp',
-      TMP: '/tmp',
-      TEMP: '/tmp',
-      XDG_CACHE_HOME: '/tmp/.cache',
-      npm_config_cache: '/tmp/.npm',
-      PIP_CACHE_DIR: '/tmp/.cache/pip',
-      YARN_CACHE_FOLDER: '/tmp/.cache/yarn',
-      CODEX_HOME: '/home/sulla/.codex',
-      CLAUDE_CONFIG_DIR: '/home/sulla/.claude',
+      HOME:               '/home/sulla',
+      TMPDIR:             '/tmp',
+      TMP:                '/tmp',
+      TEMP:               '/tmp',
+      XDG_CACHE_HOME:     '/tmp/.cache',
+      npm_config_cache:   '/tmp/.npm',
+      PIP_CACHE_DIR:      '/tmp/.cache/pip',
+      YARN_CACHE_FOLDER:  '/tmp/.cache/yarn',
+      CODEX_HOME:         '/home/sulla/.codex',
+      CLAUDE_CONFIG_DIR:  '/home/sulla/.claude',
       CLAUDE_CODE_TMPDIR: '/tmp',
     });
     for (const value of Object.values(env)) {
