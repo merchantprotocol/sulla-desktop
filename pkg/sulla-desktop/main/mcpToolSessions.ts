@@ -43,6 +43,11 @@ export interface ToolSession {
   expiresAt:         number;
   /** Idle lifetime: every use slides `expiresAt` to `now + ttlMs`. Infinity = lifecycle-bound, ends only on revoke. */
   ttlMs:             number;
+  /**
+   * True for an agent-container lifecycle session (unbounded TTL). Its `expiresAt` is
+   * Infinity by design; finite-expiry guards must accept it. It still ends on revoke/close.
+   */
+  lifecycleBound?:   boolean;
   /** Verified container identity projected into in-process tool dispatch. */
   executionContext?: ToolExecutionContext;
 }
@@ -130,7 +135,7 @@ export class ToolSessionRegistry {
 
   /** A session registered with an unbounded TTL ends only when revoked (agent-container lifecycle). */
   isLifecycleBound(id: string): boolean {
-    return this.sessions.get(id)?.ttlMs === Number.POSITIVE_INFINITY;
+    return this.sessions.get(id)?.lifecycleBound === true;
   }
 
   /** Maintenance lookup must not keep an idle provider session alive. */
@@ -208,6 +213,7 @@ export class ToolSessionRegistry {
       lastUsedAt:      now,
       expiresAt:       now + ttlMs,
       ttlMs,
+      lifecycleBound:  ttlMs === Number.POSITIVE_INFINITY,
       executionContext,
     });
   }

@@ -149,6 +149,14 @@ export class AgentContainerEventStream {
   private shutDown = false;
   /** Bumped per connection so a late reconcile or end from an old process is ignored. */
   private generation = 0;
+  /**
+   * Evidence the open stream is alive since the previous subscribe: a fresh
+   * connection or a delivered line. A healthy stream always delivers the new
+   * container's own `start` event before its lifecycle subscribes, so a
+   * subscribe that finds it false treats the silent stream as possibly hung and
+   * restarts it (no timer: the subscription is the event).
+   */
+  private aliveSinceSubscribe = false;
 
   constructor(
     private readonly source: AgentContainerEventSource,
@@ -183,11 +191,16 @@ export class AgentContainerEventStream {
     if (!this.process) {
       // A new lifecycle is itself an event: connect (or reconnect after a failed episode) now.
       this.connect();
+    } else if (!this.aliveSinceSubscribe) {
+      // Connected but silent since the last subscribe: it may be hung. Restart; the reconcile decides this name too.
+      this.recentDeaths.delete(name);
+      this.wake('new subscription on a stream silent since the previous one');
     } else if (this.recentDeaths.has(name)) {
       // It died (or a previous run of the same name stopped) before this subscription.
       this.recentDeaths.delete(name);
       void this.confirm(name, { source: 'start-race' });
     }
+    this.aliveSinceSubscribe = false;
     return () => this.unsubscribe(subscription);
   }
 
@@ -232,10 +245,12 @@ export class AgentContainerEventStream {
   private connect(): void {
     if (this.shutDown || this.subscriptions.size === 0) return;
     const generation = ++this.generation;
+    this.aliveSinceSubscribe = true;
     this.process = this.source.open(
       line => {
         if (generation !== this.generation) return;
         this.immediateReconnectAvailable = true;
+        this.aliveSinceSubscribe = true;
         this.handleLine(line);
       },
       reason => { if (generation === this.generation) this.handleEnd(reason) },
@@ -334,6 +349,8 @@ export class AgentContainerEventStream {
       try {
         details = await this.state.inspect(name);
       } catch (error) {
+        // wake() dropped this confirm while it was in flight; it must not notify a later subscription of the same name.
+        if (this.confirming.get(name) !== token) return;
         const message = (error as Error)?.message ?? String(error);
         if (/no such (container|object)/i.test(message)) {
           this.notify(name, { ...event, missing: true });
@@ -343,6 +360,8 @@ export class AgentContainerEventStream {
         }
         return;
       }
+      // Dropped by wake() while inspecting: its answer may describe an earlier container of this name.
+      if (this.confirming.get(name) !== token) return;
       const status = details?.State;
       if (status?.Running === true) return;
       this.notify(name, {

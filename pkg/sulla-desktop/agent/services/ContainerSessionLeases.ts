@@ -16,11 +16,14 @@ export interface SessionLeaseFiles {
 /**
  * One issuer per container lifecycle. Only the session registry supplies the issuance generation.
  *
- * Every token it signs carries `lifecycle: 'agent-container'` and the lifecycle
- * id as `jti`, so verifiers accept it only while that lifecycle is live (see
+ * Every token it signs carries `lifecycle: 'agent-container'`, the lifecycle
+ * id as `jti` and the run nonce as `lifecycle_run`, so verifiers accept it only
+ * while that run of the lifecycle is live (see
  * LauncherCapabilityLiveSet); closing the lifecycle is what ends the token.
- * `ttlMs` is only a defence-in-depth bound on `exp`, never the thing that ends a
- * live agent: the launcher token is re-signed on the use path (each process
+ * `ttlMs` only sets `exp` and is lifecycle-length (AgentContainerLauncher
+ * LAUNCHER_CAPABILITY_LIFETIME_MS), so it never ends a live agent, including a
+ * v1 launcher token that is never re-signed or a turn spanning the signing
+ * time. The launcher token is still re-signed on the use path (each process
  * lease prepared for a provider turn) once half of that bound has passed.
  */
 export class ContainerSessionLeases {
@@ -41,6 +44,8 @@ export class ContainerSessionLeases {
     private readonly files: SessionLeaseFiles,
     private readonly version: '1' | '2' = '2',
     private readonly ceiling = Infinity,
+    /** Nonce of this lifecycle run (LauncherCapabilityLiveSet); absent = tokens never verify. */
+    private readonly lifecycleRun?: string,
   ) {}
 
   get transportVersion(): '1' | '2' { return this.version }
@@ -80,6 +85,7 @@ export class ContainerSessionLeases {
       sub: b.subject, org_id: b.orgId, agent_id: b.agentId, pod_id: b.podId, thread_id: b.threadId,
       job_id: b.jobId, task_index: b.taskIndex, device_id: b.deviceId, scopes: this.scopes, lifecycle: 'agent-container',
       ...(this.version === '2' ? { tool_session_generation: ctx.jti } : {}), jti: this.lifecycleId,
+      ...(this.lifecycleRun ? { lifecycle_run: this.lifecycleRun } : {}),
       expiresInSeconds: exp - now, lifetimeCapSeconds: lifetimeSeconds,
     }, this.signingKey);
   }
