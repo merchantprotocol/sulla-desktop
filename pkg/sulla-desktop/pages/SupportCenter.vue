@@ -11,7 +11,7 @@ import SupportTestimonialPanel from '@pkg/components/support/SupportTestimonialP
 import { SupportIpcErrorParser } from '@pkg/components/support/supportIpcError';
 
 type Attachment = { name: string; path: string; size: number };
-type UpdateState = { phase: string; currentVersion: string; availableVersion?: string; channel: 'lts' | 'nightly'; pinnedVersion?: string; lastUpdateResult?: { previousVersion: string; newVersion: string; channel: 'lts' | 'nightly'; completedAt: string } };
+type UpdateState = { phase: string; currentVersion: string; availableVersion?: string; channel: 'lts' | 'nightly'; pinnedVersion?: string; lastUpdateResult?: { previousVersion: string; newVersion: string; channel: 'lts' | 'nightly'; completedAt: string; status?: 'completed' | 'failed'; error?: string; rolledBack?: boolean } };
 type Message = { id: string; createdAt: string; body: string; sender?: 'user' | 'support'; attachments: Attachment[] };
 type Ticket = Message & { subject: string; status?: string; replies: Message[] };
 type Activity = { id: string; tool: string; summary: string; inputSummary: Record<string, unknown>; status: string; startedAt: string; completedAt?: string; durationMs?: number };
@@ -237,6 +237,9 @@ onBeforeUnmount(() => { clearInterval(timer); window.removeEventListener('hashch
         </div>
         <div v-else-if="updateState && !updateNoticeDismissed && updateState.lastUpdateResult?.newVersion === updateState.currentVersion && updateState.channel === 'nightly' && updateState.lastUpdateResult?.channel === 'nightly'" class="update-toast success-toast">
           <span class="update-icon">✓</span><div><h2>Updated to the fix build</h2><p>You're on <b>Nightly {{ updateState.currentVersion }}</b>. Support reconnected and is checking that everything works.</p></div><div class="toast-actions"><button @click="updateNoticeDismissed = true">Dismiss</button></div>
+        </div>
+        <div v-else-if="updateState && !updateNoticeDismissed && updateState.lastUpdateResult?.status === 'failed' && updateState.lastUpdateResult?.rolledBack" class="update-toast warning-toast">
+          <span class="update-icon">!</span><div><h2>Update to {{ updateState.lastUpdateResult.newVersion }} failed and was rolled back</h2><p>You're back on <b>{{ updateState.currentVersion }}</b>. {{ updateState.lastUpdateResult.error || 'The new version did not become ready.' }} Read <code>~/Library/Logs/sulla-desktop/update-install.log</code> for the installer timeline.</p></div><div class="toast-actions"><button @click="updateNoticeDismissed = true">Dismiss</button></div>
         </div>
         <div v-else-if="updateState && !updateNoticeDismissed && updateState.channel === 'lts' && updateState.channel === 'nightly' && updateState.lastUpdateResult?.channel === 'nightly'" class="update-toast success-toast">
           <span class="update-icon">✓</span><div><h2>You're back on LTS</h2><p>The fix stays installed. You'll receive regular LTS updates automatically.</p></div><div class="toast-actions"><button class="primary" @click="updateNoticeDismissed = true">Done</button></div>

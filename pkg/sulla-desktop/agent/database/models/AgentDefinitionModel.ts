@@ -9,6 +9,7 @@ import { DomainWriterIdentity, type SubconsciousIdentityCandidate } from '../../
 import { randomUUID } from 'node:crypto';
 
 import { AgentModelCategoryPolicy } from '../../languagemodels/AgentModelCategoryPolicy';
+import { HeartbeatModelOwnershipPolicy } from '../../languagemodels/HeartbeatModelOwnershipPolicy';
 import type { AgentModelChoice } from '../../languagemodels/modelRoutingTypes';
 import { postgresClient } from '../PostgresClient';
 import { JsonObjectParser } from './JsonObjectParser';
@@ -57,11 +58,15 @@ export interface AgentDefinition {
   model:                   string | null;
   model_slot:              AgentModelSlot | null;
   model_choice:            import('../../languagemodels/modelRoutingTypes').AgentModelChoice | null;
+  /** True when the stored row explicitly chose a non-default model choice before class normalization. */
+  model_choice_explicit?:  boolean;
   source_kind:             AgentSourceKind;
   marketplace_template_id: string | null;
   marketplace_slug:        string | null;
   marketplace_version:     string | null;
   marketplace_author:      string | null;
+  /** True once the owner edited a marketplace or Use Case linked row; protects it from package overwrites. */
+  user_edited?:            boolean;
   /** Directory card: situations where this agent is the right call. */
   when_to_call:            string;
   /** Directory card: situations where another agent fits better. */
@@ -197,6 +202,11 @@ export interface SubconsciousSlotResolution {
   config:        Record<string, unknown>;
 }
 
+export interface AgentDefinitionUpdateOptions {
+  /** Mark a linked Files projection as owner-edited only for an actual editor content change. */
+  markLinkedOwnerEdited?: boolean;
+}
+
 /**
  * Resolves model slot and choice normalization for agent definitions.
  *
@@ -274,6 +284,7 @@ export class SubconsciousDefinitionSlotPolicy {
 
 export function rowToDefinition(row: any): AgentDefinition {
   const parsedConfig = JsonObjectParser.parse(row.config);
+  const modelOwnership = new HeartbeatModelOwnershipPolicy();
   const resolved = new SubconsciousDefinitionSlotPolicy().resolve({
     candidate: {
       slug:       row.slug == null ? null : String(row.slug),
@@ -310,6 +321,7 @@ export function rowToDefinition(row: any): AgentDefinition {
     model:                   resolved.model,
     model_slot:              resolved.modelSlot,
     model_choice:            resolved.modelChoice,
+    model_choice_explicit:   modelOwnership.isExplicitNonDefaultChoice(row.model_choice),
     source_kind:             (row.source_kind ?? 'local') as AgentSourceKind,
     marketplace_template_id: row.marketplace_template_id == null ? null : String(row.marketplace_template_id),
     marketplace_slug:        row.marketplace_slug == null ? null : String(row.marketplace_slug),
@@ -470,7 +482,13 @@ export class AgentDefinitionModel {
    * row has not changed since it was read (compare-and-set on updated_at);
    * otherwise null is returned and nothing is written.
    */
-  static async update(id: string, patch: AgentDefinitionPatch, expectedUpdatedAt?: string, useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create()): Promise<AgentDefinition | null> {
+  static async update(
+    id: string,
+    patch: AgentDefinitionPatch,
+    expectedUpdatedAt?: string,
+    useCaseChanges: UseCaseChangePublisher = new RedisUseCaseChangePublisherFactory().create(),
+    options: AgentDefinitionUpdateOptions = {},
+  ): Promise<AgentDefinition | null> {
     if (patch.modelChoice !== undefined || patch.provider !== undefined || patch.model !== undefined || patch.modelSlot !== undefined || patch.modelPriority !== undefined || patch.config !== undefined || patch.isBuiltin !== undefined) {
       const current = await this.get(id);
       if (!current) return null;
@@ -554,7 +572,9 @@ export class AgentDefinitionModel {
     if (patch.builtinHash !== undefined) add('builtin_hash', patch.builtinHash);
     if (patch.runLocation !== undefined) add('run_location', patch.runLocation === 'container' ? 'container' : 'vm');
     if (sets.length === 0) return AgentDefinitionModel.get(id);
-    sets.push("user_edited = CASE WHEN source_kind = 'marketplace' THEN true ELSE user_edited END");
+    sets.push(options.markLinkedOwnerEdited
+      ? "user_edited = CASE WHEN source_kind = 'marketplace' OR use_case_file_id IS NOT NULL THEN true ELSE user_edited END"
+      : "user_edited = CASE WHEN source_kind = 'marketplace' THEN true ELSE user_edited END");
     sets.push('updated_at = now()');
     params.push(id);
     let where = `id = $${ params.length }`;

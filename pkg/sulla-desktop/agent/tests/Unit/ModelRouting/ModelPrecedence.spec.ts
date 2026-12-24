@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 
-const f = vi.hoisted(() => ({ resolve: vi.fn(async() => ({
-  candidates: [{ provider: 'claude-code', model: 'claude-opus-5-5' }],
-  service: { getModel: () => 'claude-opus-5-5' },
-})) }));
+const f = vi.hoisted(() => ({
+  antigravityAvailable: true,
+  resolve: vi.fn(async(_target: string, choice: any) => {
+    if (choice.provider === 'antigravity' && !f.antigravityAvailable) {
+      throw new Error('Provider antigravity is not connected for the selected account');
+    }
+    return {
+      candidates: [{ provider: choice.provider ?? 'claude-code', model: choice.model ?? 'claude-opus-5-5' }],
+      service: { getModel: () => choice.model ?? 'claude-opus-5-5', getProviderName: () => choice.provider ?? 'claude-code' },
+    };
+  }),
+}));
 
 vi.mock('../../../languagemodels', () => ({
   modelRouteService: { resolve: f.resolve },
@@ -12,12 +20,15 @@ vi.mock('../../../languagemodels', () => ({
   getSubconsciousService: vi.fn(),
 }));
 vi.mock('../../../services/AgentDefinitionService', () => ({
-  agentDefinitionService: { findBySlug: async() => ({ model_choice: { mode: 'pin', provider: 'codex', model: 'gpt-6.2-sol' } }) },
+  agentDefinitionService: { findBySlug: async(slug: string) => ({ model_choice: slug === 'jonathon-heartbeat'
+    ? { mode: 'pin', provider: 'antigravity', model: 'gemini-4-neon' }
+    : { mode: 'pin', provider: 'codex', model: 'gpt-6.2-sol' } }) },
 }));
 
 import { resolveLaunchModelPrecedence } from '../../../languagemodels/modelPrecedence';
 import { TurnProviderResolver } from '../../../nodes/TurnProviderResolver';
 import { ThreadModelOverridePolicy } from '../../../services/ThreadModelOverridePolicy';
+import { antigravityToolProtocol } from '../../../languagemodels/antigravityToolProtocol';
 
 const mapping = {
   version: 1 as const, slug: 'worker', agentId: 'worker-id', revision: 1, selected: 0,
@@ -75,6 +86,11 @@ describe('launch model precedence', () => {
 
     await new TurnProviderResolver().resolve(state);
 
-    expect(f.resolve).toHaveBeenCalledWith('agents', { mode: 'pin', provider: 'claude-code', model: 'claude-opus-5-5' });
+    expect(f.resolve).toHaveBeenCalledWith(
+      'agents',
+      { mode: 'pin', provider: 'claude-code', model: 'claude-opus-5-5' },
+      expect.objectContaining({ depth: expect.any(Number), timer: expect.anything() }),
+    );
   });
+
 });

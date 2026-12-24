@@ -136,6 +136,12 @@ class ChangedFileSelector {
 
 export class PerPrTestRunner {
   static budgetMs = 90_000;
+  static heartbeatReplySpecs = [
+    'pkg/sulla-desktop/pages/chat/services/PersonaAdapter.spec.ts',
+    'pkg/sulla-desktop/pages/chat/components/transcript/TranscriptReporting.spec.ts',
+    'pkg/sulla-desktop/agent/database/models/ConversationThreadStore.spec.ts',
+    'pkg/sulla-desktop/agent/tests/Unit/Renderer/ChatInterfaceHeartbeatRemount.spec.ts',
+  ];
   static smokeSpecs = [
     'pkg/sulla-desktop/agent/tests/Characterization/ModelRouting/modelRouting.spec.ts',
     'pkg/sulla-desktop/agent/tests/Characterization/Workflows/ExtensionHooks.spec.ts',
@@ -164,9 +170,15 @@ export class PerPrTestRunner {
       // Every changed spec remains in the merge-gating PR lane. The fixed
       // smoke specs are unrelated extras, so add them only when this diff has
       // no changed test file to exercise the shared test infrastructure.
-      const testFiles = changedSpecs.length > 0
+      let testFiles = changedSpecs.length > 0
         ? [...new Set(changedSpecs)]
         : PerPrTestRunner.smokeSpecs;
+      // This allowlist is itself the gate that made the heartbeat regressions
+      // runnable. Exercise every protected story whenever it changes so
+      // passWithNoTests cannot turn another allowlist edit into a false green.
+      if (files.includes('vitest.agent.config.mts')) {
+        testFiles = [...new Set([...testFiles, ...PerPrTestRunner.heartbeatReplySpecs])];
+      }
       return {
         mode: 'smoke',
         source: changedSpecs.length > 0 ? 'changed-specs' : 'fixed-smoke',

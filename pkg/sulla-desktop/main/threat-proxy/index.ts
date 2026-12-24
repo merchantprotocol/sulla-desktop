@@ -472,7 +472,7 @@ async function checkProxyHealthNow(): Promise<void> {
   try {
     const settings = await readSettings();
     if (!settings.enabled) { healthyProbes = failedProbes = 0; transition('off', 'disabled'); await applyWatcherPolicy(executor, 'off'); return; }
-    const data = await executor.execCommand({ root: true, capture: true }, 'sh', '-c', WATCHER_PROBE_SCRIPT, 'threat-proxy-watch', THREAT_PROXY_CONTAINER);
+    const data = await executor.execCommand({ root: true, capture: true, quiet: true }, 'sh', '-c', WATCHER_PROBE_SCRIPT, 'threat-proxy-watch', THREAT_PROXY_CONTAINER);
     const decision = decideEgress(parseWatcherProbe(data), { healthyTicks: healthyProbes, failedProbes });
     healthyProbes = decision.next.healthyTicks;
     failedProbes = decision.next.failedProbes;

@@ -3,22 +3,28 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { VaultItemPlaintext } from '@sulla/vault-crypto';
+import type { AgentPolicy, VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import type { BrokerIntegrationMetadataResponse } from '../contracts.js';
+import type { BrokerIntegrationMetadataResponse, BrokerIntegrationPresenceResponse } from '../contracts.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
+import { BROKER_IDENTIFIER_PATTERN, CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
+import { AgentPolicyGate } from './AgentPolicyGate.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { HumanWebsiteLoginAccountProjector } from './HumanWebsiteLoginAccountProjector.js';
 import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
+import { SealedIntegrationPolicy } from './SealedIntegrationPolicy.js';
 import { TwilioAccountMetadata } from './TwilioAccountMetadata.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /** Reads and projects integration metadata after the account service has authenticated the caller. */
 export class IntegrationAccountMetadataReader {
+  private static readonly FORBIDDEN_PROPERTY_NAMES: ReadonlySet<string> = new Set([
+    '__proto__', 'constructor', 'prototype',
+  ]);
+
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
@@ -26,6 +32,8 @@ export class IntegrationAccountMetadataReader {
     private readonly humanWebsiteLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
     private readonly itemAccessLevel: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
     private readonly twilioMetadata: TwilioAccountMetadata = new TwilioAccountMetadata(),
+    private readonly agentPolicyGate: AgentPolicyGate = AgentPolicyGate.shared(),
+    private readonly sealedPolicy: SealedIntegrationPolicy = new SealedIntegrationPolicy(),
   ) {}
 
   async read(
@@ -152,6 +160,108 @@ export class IntegrationAccountMetadataReader {
       ? activeAccountId
       : undefined;
     return { integrationId, activeAccountId: visibleActive, accounts: visibleActive ? accounts : accounts.map(account => ({ ...account, active: false })) };
+  }
+
+  /**
+   * Uncached exact-account presence read. Enforces pre-decrypt sealed/row guards, AEAD-authenticated
+   * `plaintext.agentPolicy` (plus strictest-wins with `item.agent_policy`), uniform anti-oracle
+   * empty responses, and strictly boolean prototype-safe property projection.
+   */
+  async readPresence(
+    integrationId: string,
+    accountId: string,
+    agentId: string,
+    excludedPropertyNames: readonly string[] = [],
+    onServer = false,
+  ): Promise<BrokerIntegrationPresenceResponse> {
+    const canonicalIntegrationId = this.sealedPolicy.canonicalizeIntegrationId(integrationId);
+    const validatedAccountId = this.sealedPolicy.validateAccountId(accountId);
+    if (typeof agentId !== 'string' || !BROKER_IDENTIFIER_PATTERN.test(agentId) ||
+        !Array.isArray(excludedPropertyNames) || excludedPropertyNames.length > 512 ||
+        excludedPropertyNames.some(name => typeof name !== 'string' || !SealedIntegrationPolicy.IDENTIFIER_PATTERN.test(name))) {
+      throw new LocalVaultError('invalid_operation', 400, 'Integration presence reference is invalid.');
+    }
+    this.sealedPolicy.assertIntegrationAllowedForPresence(canonicalIntegrationId);
+
+    const keys = this.host.requireKeys();
+    const generation = this.host.generation;
+    const integrationRef = `${ canonicalIntegrationId }/${ validatedAccountId }`;
+    // Uncached exact-account lookup: intentionally bypasses CredentialReadCache (#3878).
+    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string | null }>([
+      keys.userId, canonicalIntegrationId, validatedAccountId,
+    ]);
+    this.host.requireGeneration(generation);
+
+    const excluded = new Set(excludedPropertyNames);
+    const properties: Record<string, boolean> = Object.create(null) as Record<string, boolean>;
+    let authorized = false;
+
+    for (const item of result.rows) {
+      if (!this.sealedPolicy.isRowAllowedPreDecrypt(item, integrationRef)) continue;
+      const plaintext = JSON.parse(await this.host.openItemText(
+        { version: 1, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key },
+        keys.userKey,
+        { itemId: item.id, ownerId: keys.userId },
+      )) as VaultItemPlaintext;
+      this.host.requireGeneration(generation);
+      if (!this.sealedPolicy.isDecryptedItemAllowed(plaintext, canonicalIntegrationId, validatedAccountId)) continue;
+
+      // Require AEAD-authenticated plaintext.agentPolicy to be present and allow 'metadata'.
+      // Never allow unencrypted DB column item.agent_policy alone to authorize presence.
+      const authenticatedPolicy = plaintext.agentPolicy;
+      if (!authenticatedPolicy || typeof authenticatedPolicy !== 'object' ||
+          !this.allowsPresencePolicy(canonicalIntegrationId, authenticatedPolicy, agentId, onServer === true)) {
+        continue;
+      }
+      // When DB column item.agent_policy is also present, require BOTH to allow (strictest wins).
+      if (item.agent_policy !== undefined && item.agent_policy !== null &&
+          !this.allowsPresencePolicy(canonicalIntegrationId, item.agent_policy, agentId, onServer === true)) {
+        continue;
+      }
+
+      authorized = true;
+      const source = plaintext.integration?.properties;
+      if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
+      for (const [name, value] of Object.entries(source)) {
+        if (IntegrationAccountMetadataReader.FORBIDDEN_PROPERTY_NAMES.has(name) ||
+            !SealedIntegrationPolicy.IDENTIFIER_PATTERN.test(name) ||
+            excluded.has(name)) {
+          continue;
+        }
+        const present = typeof value === 'string' && value.length > 0;
+        properties[name] = properties[name] === true || present;
+      }
+    }
+
+    this.host.requireGeneration(generation);
+    return {
+      integrationId: canonicalIntegrationId,
+      accounts: authorized
+        ? [{ accountId: validatedAccountId, properties: Object.fromEntries(Object.entries(properties)) }]
+        : [],
+    };
+  }
+
+  private allowsPresencePolicy(
+    integrationId: string,
+    policy: AgentPolicy,
+    agentId: string,
+    onServer: boolean,
+  ): boolean {
+    if (integrationId === 'twilio') {
+      return this.twilioMetadata.canAgentReadMetadata(policy, agentId, onServer);
+    }
+    if (policy.sites !== undefined && !Array.isArray(policy.sites)) {
+      return false;
+    }
+    // AgentPolicyGate.wellFormed requires Array.isArray(policy.sites), and sites: [] means unrestricted.
+    // Evaluate on a non-mutating shallow clone so stored/cached policy objects are never mutated in place.
+    const clonedPolicy: AgentPolicy = { ...policy, sites: [] };
+    return this.agentPolicyGate.allows(clonedPolicy, {
+      agentId,
+      level: 'metadata',
+      onServer,
+    }).allowed;
   }
 
   private projectHumanLogin(item: ItemRow, plaintext: VaultItemPlaintext, agentId: string, activeAccountId?: string, accountIdOverride?: string) {

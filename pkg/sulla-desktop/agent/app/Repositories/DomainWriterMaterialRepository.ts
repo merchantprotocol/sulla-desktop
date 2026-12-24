@@ -53,7 +53,9 @@ export class DomainWriterMaterialRepository {
    *
    * The transcript is read only for a job thread: one with no tab header
    * (no header at all, as for spawn-agent-* or container thread ids, or only
-   * thread-placeholder headers holding no conversation_messages). A tab
+   * thread-placeholder or graph run headers holding no conversation_messages).
+   * Every agent run gets a graph run header from SullaLogger, so treating it as
+   * a tab would leave every job thread unread and postponed forever. A tab
    * thread is always read from its headers, even before its messages are
    * persisted (it then has no material yet and is postponed), so it is never
    * reviewed under two bookmark keys.
@@ -62,9 +64,11 @@ export class DomainWriterMaterialRepository {
     const rows = await this.database.query<{ id: string; agent_id: string | null; has_messages: boolean; is_tab: boolean }>(`
       SELECT h.id, NULLIF(BTRIM(h.thread_state->'thread'->>'agentId'), '') AS agent_id,
              EXISTS (SELECT 1 FROM conversation_messages cm WHERE cm.conversation_id = h.id AND cm.deleted_at IS NULL) AS has_messages,
-             -- A placeholder is what a job thread gets (resolveOrCreateHeader); any other live header is a tab.
-             -- Read through to_jsonb so a schema without the source column reads as a tab.
-             (to_jsonb(h)->>'source') IS DISTINCT FROM 'thread-placeholder' AS is_tab
+             -- A job thread gets a placeholder (resolveOrCreateHeader) or a graph run header (SullaLogger.logGraphStarted:
+             -- type 'graph', no source, never any conversation_messages). Any other live header is a tab.
+             -- Read through to_jsonb so a schema without the source or type column reads as a tab.
+             ((to_jsonb(h)->>'source') IS DISTINCT FROM 'thread-placeholder'
+               AND (to_jsonb(h)->>'type') IS DISTINCT FROM 'graph') AS is_tab
         FROM conversation_history h
        WHERE h.deleted_at IS NULL
          AND (h.id = $1 OR h.thread_id = $1 OR h.thread_state->'thread'->>'backendThreadId' = $1)

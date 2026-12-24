@@ -142,6 +142,20 @@ class SullaStorageArea implements StorageArea {
 export class ChromeApiService implements ChromeApi {
   private static instance: ChromeApiService | undefined;
 
+  static formatUrlForLog(url: string, maxLen = 200): string {
+    if (/^data:/i.test(url)) {
+      const comma = url.indexOf(',');
+      if (comma >= 0) {
+        const header = url.slice(0, comma + 1);
+        const payloadLen = url.length - comma - 1;
+        const safeHeader = header.length > maxLen ? `${ header.slice(0, maxLen) }...` : header;
+        return `${ safeHeader }<${ payloadLen } chars>`;
+      }
+    }
+    if (url.length <= maxLen) return url;
+    return `${ url.slice(0, maxLen) }... (${ url.length } chars)`;
+  }
+
   private tabViewManager: BrowserTabViewManager;
 
   // Hidden views are not registry tabs and can never be selected in the tab strip.
@@ -339,6 +353,12 @@ export class ChromeApiService implements ChromeApi {
     return ChromeApiService.instance;
   }
 
+  /** Exact lookup for service-owned hidden tabs; callers must already know the tab id. */
+  getHiddenTabWebContents(tabId: string): Electron.WebContents | null {
+    const webContents = this.hiddenViews.get(tabId)?.webContents;
+    return webContents && !webContents.isDestroyed() ? webContents : null;
+  }
+
   /**
    * Run one lifecycle-sensitive operation per hidden tab at a time. Keeping the
    * queue entry until the newest waiter finishes prevents an earlier capture
@@ -462,7 +482,7 @@ export class ChromeApiService implements ChromeApi {
           console.error(`[ChromeApi] Hidden tab load failed tabId=${ tabId }:`, err);
         });
 
-        console.log(`[ChromeApi] Created hidden tab tabId=${ tabId } url=${ props.url }`);
+        console.log(`[ChromeApi] Created hidden tab tabId=${ tabId } url=${ ChromeApiService.formatUrlForLog(props.url) }`);
       } else {
         // Go through the registry (not the view manager directly) so the tab
         // shows up in the tab strip, can be closed from the UI, and is
@@ -1579,7 +1599,7 @@ export class ChromeApiService implements ChromeApi {
       // (isLoading) or may not have started navigation yet (URL is about:blank).
       const currentUrl = wc.getURL();
 
-      console.log(`[ChromeApi] sidePanel.sendPrompt: url=${ currentUrl }, isLoading=${ wc.isLoading() }`);
+      console.log(`[ChromeApi] sidePanel.sendPrompt: url=${ ChromeApiService.formatUrlForLog(currentUrl) }, isLoading=${ wc.isLoading() }`);
 
       if (wc.isLoading() || !currentUrl || currentUrl === 'about:blank' || currentUrl === '') {
         console.log('[ChromeApi] sidePanel.sendPrompt: waiting for did-finish-load...');

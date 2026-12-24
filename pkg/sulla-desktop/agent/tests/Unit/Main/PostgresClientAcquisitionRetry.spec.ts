@@ -228,6 +228,27 @@ describe('PostgresClient safe acquisition retry', () => {
     await client.end();
   });
 
+  // Story: Cancelling a checkout race releases a late client exactly once
+  // Asked: 2026-12-23 · Source: PR #4433 regression scenario 4
+  // Catches: the resolved-client abort path releasing once before throw and again from the catch cleanup
+  it('releases exactly once when pool checkout resolves in the same turn as abort', async() => {
+    process.env.SULLA_DATABASE_URL = 'postgres://sulla:unused@127.0.0.1:30116/sulla';
+    let resolveConnect!: (client: any) => void;
+    const release = vi.fn();
+    const connect = vi.fn(() => new Promise<any>(resolve => { resolveConnect = resolve }));
+    const client = installPool(new PostgresClient(), connect, 10_000);
+    const controller = new AbortController();
+    const aborted = new Error('resolver cancelled');
+    const operation = client.withStatementTimeout(1_000, () => client.getClient(), controller.signal);
+
+    resolveConnect({ query: vi.fn(), release });
+    controller.abort(aborted);
+    await expect(operation).rejects.toBe(aborted);
+    await Promise.resolve();
+    expect(release).toHaveBeenCalledTimes(1);
+    await client.end();
+  });
+
   it('stops the acquisition backoff when shutdown starts', async() => {
     vi.useFakeTimers();
     process.env.SULLA_DATABASE_URL = 'postgres://sulla:unused@127.0.0.1:30116/sulla';

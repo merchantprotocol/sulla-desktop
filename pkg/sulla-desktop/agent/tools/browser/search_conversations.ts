@@ -67,7 +67,8 @@ function buildTranscript(messages: Array<{ role?: string; content?: any }>): str
  * Search Conversations Tool — search past chat conversations, browser visits,
  * and workflow executions stored in the conversation history database. The
  * "search" action also searches message text and every agent's tool calls
- * (including worker jobs) through the shared ToolCallSearchService.
+ * (including worker jobs) through the shared ToolCallSearchService. Its
+ * optional tag filter returns only matching tagged rows and supports an empty query.
  */
 export class SearchConversationsWorker extends BaseTool {
   name = '';

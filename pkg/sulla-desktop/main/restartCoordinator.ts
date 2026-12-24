@@ -54,6 +54,10 @@ export function restartKind(): RestartKind | undefined {
   return state.kind;
 }
 
+export function shouldHoldQuitForFirstRun(holdQuitForFirstRun: () => boolean): boolean {
+  return state.shouldHoldForFirstRun(holdQuitForFirstRun);
+}
+
 /**
  * Finish a coordinated restart. This is deliberately idempotent because both
  * the graceful path and its hard deadline can reach it.

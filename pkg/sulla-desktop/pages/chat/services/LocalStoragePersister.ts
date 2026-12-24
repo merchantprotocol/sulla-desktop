@@ -13,6 +13,7 @@
     chat:tab:<tabId>        → ThreadId (last active thread per tab)
 */
 
+import { MemoryWaitNoticeStatus } from '@pkg/shared/agentReadinessStatus';
 import { ChatPaneReferenceHydrator } from '@pkg/shared/chatPaneReference';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import type { ThreadHistoryPage, ThreadPersister, ThreadSaveDelta } from '../controller/ChatController';
@@ -178,6 +179,8 @@ export class LocalStoragePersister implements ThreadPersister {
 
   saveDelta(delta: ThreadSaveDelta, acknowledge: () => void): void {
     const threadId = delta.state.thread.id;
+    const cacheState = this.boundCacheState(delta.cacheState);
+    const messages = MemoryWaitNoticeStatus.filterTransient(delta.messages);
     const pending = this.pendingSaves.get(threadId) ?? {
       state: null,
       messages: new Map<string, Message>(),
@@ -194,7 +197,7 @@ export class LocalStoragePersister implements ThreadPersister {
     const messageVersions = { ...outbox.messageVersions };
     const removalVersions = { ...outbox.removalVersions };
     const outboxMessages = { ...outbox.messages };
-    for (const message of delta.messages) {
+    for (const message of messages) {
       const id = String(message.id);
       const version = this.nextOutboxVersion();
       pending.messages.set(id, message);
@@ -224,16 +227,16 @@ export class LocalStoragePersister implements ThreadPersister {
 
     // Settings placeholders are not a restorable cache entry.
     let writtenTail: Message[] | null = null;
-    if (!delta.cacheState.settingsPatch) {
+    if (!cacheState.settingsPatch) {
       try {
-        writtenTail = this.writeCappedCache(delta.cacheState);
+        writtenTail = this.writeCappedCache(cacheState);
         this.touchIndex(threadId);
       } catch {
         // The durable delta must still be sent if the browser cache is unavailable.
         console.warn(`[LocalStoragePersister] cache write failed for threadId=${ threadId }; relying on DB`);
       }
     }
-    if (!delta.cacheState.settingsPatch) {
+    if (!cacheState.settingsPatch) {
       const cachedMessages = writtenTail
         ? new Map(writtenTail.map(message => [String(message.id), message]))
         : this.readCachedMessages(threadId);
@@ -331,7 +334,7 @@ export class LocalStoragePersister implements ThreadPersister {
     if (outbox.messageIds.length > 0 || outbox.removedMessageIds.length > 0) return;
     if (this.pendingSaves.has(threadId)) return;
     try {
-      this.writeCappedCache(state);
+      this.writeCappedCache(this.boundCacheState(state));
       this.touchIndex(threadId);
     } catch {
       console.warn(`[LocalStoragePersister] cache refresh failed for threadId=${ threadId }`);
@@ -417,7 +420,14 @@ export class LocalStoragePersister implements ThreadPersister {
       const result = await ipcRenderer.invoke('chat-messages:load', id);
       if (!result?.success) throw new Error(result?.error || 'chat-messages:load failed');
       if (result.data) {
-        const loaded = this.chips.threadState(result.data as ThreadState);
+        const hydrated = this.chips.threadState(result.data as ThreadState);
+        const loaded = {
+          ...hydrated,
+          thread: {
+            ...hydrated.thread,
+            messages: MemoryWaitNoticeStatus.filterTransient(hydrated.thread.messages),
+          },
+        };
         const page: ThreadHistoryPage = {
           hasMore: result.page?.hasMore === true,
           cursor: typeof result.page?.cursor === 'string' ? result.page.cursor : null,
@@ -526,7 +536,8 @@ export class LocalStoragePersister implements ThreadPersister {
   }
 
   private boundCacheState(state: ThreadState): ThreadState {
-    const messages = Array.isArray(state.thread?.messages) ? state.thread.messages : [];
+    const sourceMessages = Array.isArray(state.thread?.messages) ? state.thread.messages : [];
+    const messages = MemoryWaitNoticeStatus.filterTransient(sourceMessages);
     // Keep the full 60-row persistence tail. MessageWindow's renderer window
     // is intentionally 50 turns, but applying it here silently dropped ten
     // cache rows before the next transcript ever rendered.
@@ -552,7 +563,8 @@ export class LocalStoragePersister implements ThreadPersister {
 
   /** Cap the in-memory tail before the only complete cache serialization. */
   private writeCappedCache(input: ThreadState): Message[] | null {
-    const allMessages = Array.isArray(input.thread?.messages) ? input.thread.messages : [];
+    const sourceMessages = Array.isArray(input.thread?.messages) ? input.thread.messages : [];
+    const allMessages = MemoryWaitNoticeStatus.filterTransient(sourceMessages);
     const windowed = allMessages.slice(-CACHE_TAIL_MESSAGES);
     const baseMetadata = { ...input, thread: { ...input.thread, messages: [] } };
     const metadataUnits = JSON.stringify({
@@ -753,12 +765,29 @@ export class LocalStoragePersister implements ThreadPersister {
       const raw = localStorage.getItem(OUTBOX_KEY(id));
       if (!raw) return empty;
       const parsed = JSON.parse(raw) as Partial<DurableThreadOutbox>;
-      const messageIds = Array.isArray(parsed.messageIds) ? parsed.messageIds.filter((value): value is string => typeof value === 'string') : [];
-      const removedMessageIds = Array.isArray(parsed.removedMessageIds) ? parsed.removedMessageIds.filter((value): value is string => typeof value === 'string') : [];
+      const rawMessageIds = Array.isArray(parsed.messageIds) ? parsed.messageIds.filter((value): value is string => typeof value === 'string') : [];
+      const rawRemovedMessageIds = Array.isArray(parsed.removedMessageIds) ? parsed.removedMessageIds.filter((value): value is string => typeof value === 'string') : [];
       const messageVersions = this.validVersions(parsed.messageVersions);
       const removalVersions = this.validVersions(parsed.removalVersions);
-      const messages = parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {};
-      return { messageIds, removedMessageIds, messageVersions, removalVersions, messages: messages as Record<string, Message> };
+      const rawMessages = parsed.messages && typeof parsed.messages === 'object' ? parsed.messages as Record<string, Message> : {};
+      const allIds = new Set([
+        ...rawMessageIds,
+        ...rawRemovedMessageIds,
+        ...Object.keys(messageVersions),
+        ...Object.keys(removalVersions),
+        ...Object.keys(rawMessages),
+      ]);
+      const transientIds = new Set([...allIds].filter(id =>
+        MemoryWaitNoticeStatus.isTransientMessage({ id }) || MemoryWaitNoticeStatus.isTransientMessage(rawMessages[id])));
+      const messages = Object.fromEntries(Object.entries(rawMessages).filter(([id, message]) =>
+        !transientIds.has(id) && !MemoryWaitNoticeStatus.isTransientMessage(message))) as Record<string, Message>;
+      return {
+        messageIds: rawMessageIds.filter(id => !transientIds.has(id)),
+        removedMessageIds: rawRemovedMessageIds.filter(id => !transientIds.has(id)),
+        messageVersions: Object.fromEntries(Object.entries(messageVersions).filter(([id]) => !transientIds.has(id))),
+        removalVersions: Object.fromEntries(Object.entries(removalVersions).filter(([id]) => !transientIds.has(id))),
+        messages,
+      };
     } catch { return empty; }
   }
 
@@ -767,7 +796,7 @@ export class LocalStoragePersister implements ThreadPersister {
       const raw = localStorage.getItem(KEY(id));
       if (!raw) return new Map();
       const cached = JSON.parse(raw) as ThreadState;
-      return new Map((cached.thread?.messages ?? []).map(message => [String(message.id), message]));
+      return new Map(MemoryWaitNoticeStatus.filterTransient(cached.thread?.messages ?? []).map(message => [String(message.id), message]));
     } catch { return new Map(); }
   }
 

@@ -37,6 +37,14 @@ test('shared test infrastructure without changed specs retains the fixed smoke c
   assert.deepEqual(selection.testFiles, PerPrTestRunner.smokeSpecs);
 });
 
+test('the heartbeat allowlist change executes every protected regression spec', () => { // risk: a green PR selecting zero heartbeat regressions
+  const runner = new PerPrTestRunner({ processRunner: {}, selector: {}, clock: { now: () => 0 }, output: {}, vitestArgs: [] });
+  const selection = runner.createSelection(['vitest.agent.config.mts']);
+
+  assert.equal(selection.mode, 'smoke');
+  assert.deepEqual(selection.testFiles, [...PerPrTestRunner.smokeSpecs, ...PerPrTestRunner.heartbeatReplySpecs]);
+});
+
 test('ordinary spec changes continue through Vitest related-file selection', () => { // risk: changed-file test coverage
   const runner = new PerPrTestRunner({ processRunner: {}, selector: {}, clock: { now: () => 0 }, output: {}, vitestArgs: [] });
   const files = ['pkg/sulla-desktop/agent/services/Example.ts', 'pkg/sulla-desktop/agent/tests/Unit/Example.spec.ts'];

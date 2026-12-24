@@ -61,6 +61,7 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
 } }));
 
 import { up as renameBuiltins } from '@pkg/agent/database/migrations/0174_builtin_agent_identities';
+import { UseCaseFilesMigrationRepository } from '@pkg/agent/database/repositories/UseCaseFilesMigrationRepository';
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
 
 const OWNER = 'owner-principal';
@@ -353,6 +354,29 @@ describe('publication ownership after the identity migration', () => {
     expect((await f.app.query('SELECT initial_export_completed_at,last_error FROM use_case_files_state')).rows[0]).toEqual({
       initial_export_completed_at: null,
       last_error: expect.stringContaining('workflows/legacy-export-failure: legacy export must not run'),
+    });
+  });
+
+  // risk: data-integrity — pg parses TIMESTAMPTZ into JS Date (ms precision), truncating microseconds and making exact updated_at=$4 fail forever.
+  it('links an exported version across JS Date millisecond truncation while still rejecting a 1ms change', async() => {
+    await f.app.query(`INSERT INTO agent_definitions(id,slug,name,system_prompt,status,enabled,updated_at,use_case_file_id,use_case_version_id)
+      VALUES ('micro-ts','micro-agent','Micro Agent','prompt','production',TRUE,'2026-12-09T16:25:33.190745Z',NULL,NULL)`);
+    const repo = new UseCaseFilesMigrationRepository({
+      query:    async(sql: string, params?: unknown[]) => (await f.app.query(sql, params)).rows as any,
+      queryOne: async(sql: string, params?: unknown[]) => ((await f.app.query(sql, params)).rows[0] ?? null) as any,
+    });
+    const candidate = (await repo.listExportCandidates()).find(row => row.slug === 'micro-agent')!;
+    expect(candidate.updated_at).toBeInstanceOf(Date);
+
+    // Real 1ms drift must still fail closed.
+    await expect(repo.linkExportedVersion('agent', 'micro-agent', new Date((candidate.updated_at as Date).getTime() + 1), FILE, V1))
+      .rejects.toThrow('the database row changed while its Files version was being exported');
+
+    // Truncated JS Date matching the same millisecond links cleanly.
+    await expect(repo.linkExportedVersion('agent', 'micro-agent', candidate.updated_at, FILE, V1)).resolves.toBeUndefined();
+    expect((await f.app.query(`SELECT use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug='micro-agent'`)).rows[0]).toEqual({
+      use_case_file_id:    FILE,
+      use_case_version_id: V1,
     });
   });
 });

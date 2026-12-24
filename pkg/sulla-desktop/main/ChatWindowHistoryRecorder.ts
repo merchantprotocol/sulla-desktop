@@ -8,6 +8,7 @@ import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegis
 import type { WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
 import type { ChatHeartbeatBeat } from '@pkg/shared/chatHeartbeat';
 import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
+import { MemoryWaitNoticeStatus } from '@pkg/shared/agentReadinessStatus';
 import type { Message } from '@pkg/pages/chat/models/Message';
 import { MessageWindow } from '@pkg/pages/chat/messages/MessageWindow';
 import { A2aCardMarkup } from '@pkg/pages/chat/messages/a2aCardMarkup';
@@ -67,6 +68,11 @@ export class ChatWindowHistoryRecorder {
       this.applyPendingA2aStatuses(runtime);
       let terminalUpdate = false;
       for (const backendMessage of runtime.context.messages) {
+        if (MemoryWaitNoticeStatus.isTransientMessage(backendMessage)) {
+          runtime.pendingPayloads.delete(backendMessage.id);
+          runtime.pendingMessages.delete(backendMessage.id);
+          continue;
+        }
         const projected = runtime.projector.project(backendMessage as ChatMessage, {
           graphRunning: runtime.context.graphRunning.value,
         });

@@ -511,7 +511,7 @@ describe('Epic F Story 7 — TwilioVoiceTokenRedactor', () => {
 
     const infoSpy = vi.fn();
     const wrapped = redactor.wrapLogger({ info: infoSpy });
-    wrapped.info(`Webhook ${ outbound }`, meta);
+    wrapped.info!(`Webhook ${ outbound }`, meta);
 
     expect(infoSpy).toHaveBeenCalledTimes(1);
     const [loggedMsg, loggedMeta] = infoSpy.mock.calls[0] as [string, Record<string, unknown>];

@@ -35,7 +35,21 @@ async updateJobTask(jobId: string, index: number, patch: Partial<AgentJobTask>):
     // Runner bookkeeping precedes recordTaskCompletion; don't expose a terminal rollup before its diagnostics exist.
     const { status: pendingStatus, ...nonStatusPatch } = protectedPatch;
     const nextPatch = pendingStatus === 'completed' || pendingStatus === 'error' ? nonStatusPatch : protectedPatch;
-    return { ...job, tasks: job.tasks.map((task, taskIndex) => taskIndex === index ? { ...task, ...nextPatch } : task) };
+    const resumingParked = job.tasks[index].status === 'parked' && pendingStatus === 'running';
+    const tasks = job.tasks.map((task, taskIndex) => {
+      if (taskIndex !== index) return task;
+      const updated: AgentJobTask = { ...task, ...nextPatch };
+      if (resumingParked) {
+        this.clearNoProgressPark(task, updated);
+        if (!('wakeAt' in nextPatch)) delete updated.wakeAt;
+        if (!('waitReason' in nextPatch)) delete updated.waitReason;
+        if (!('waitingOnChildren' in nextPatch)) delete updated.waitingOnChildren;
+      }
+      return updated;
+    });
+    return resumingParked
+      ? { ...job, waitingOnChildren: this.rollupWaitingOnChildren(tasks), tasks }
+      : { ...job, tasks };
   }, undefined, false);
 }
 /** Visible this.runtime.jobs for one graph thread. Hot cache wins over persisted rows. */
@@ -108,14 +122,44 @@ async runningWorkerCount(): Promise<number> { return this.repository.countRunnin
  * job-level status).
  */
 async parkJobTask(jobId: string, taskIndex: number, waitingOnChildren: number): Promise<boolean> {
-  return Boolean(await this.states.mutateJob(jobId, current => current.tasks[taskIndex]?.status === 'running'
-    ? { ...current, waitingOnChildren, tasks: current.tasks.map((task, index) => index === taskIndex ? { ...task, status: 'parked' } : task) }
-    : undefined));
+  const normalizedWaiting = Number.isFinite(waitingOnChildren) ? Math.max(0, Math.floor(waitingOnChildren)) : 0;
+  return Boolean(await this.states.mutateJob(jobId, current => {
+    if (current.tasks[taskIndex]?.status !== 'running') return undefined;
+    const tasks = current.tasks.map((task, index) => index === taskIndex
+      ? { ...task, status: 'parked' as const, waitingOnChildren: normalizedWaiting }
+      : task);
+    return { ...current, waitingOnChildren: this.rollupWaitingOnChildren(tasks), tasks };
+  }));
 }
 
 async resumeParkedJob(jobId: string, taskIndex: number): Promise<void> {
-  const job = await this.states.jobForWrite(jobId); if (!job || job.tasks[taskIndex]?.status !== 'parked') return;
-  await this.states.transition(jobId, taskIndex, { status: 'running' }, { waitingOnChildren: 0, finishedAt: null });
+  await this.states.mutateJob(jobId, current => {
+    const task = current.tasks[taskIndex];
+    if (!task || task.status !== 'parked') return undefined;
+    const resumed: AgentJobTask = { ...task, status: 'running' };
+    this.clearNoProgressPark(task, resumed);
+    delete resumed.wakeAt;
+    delete resumed.waitReason;
+    delete resumed.waitingOnChildren;
+    const tasks = current.tasks.map((item, index) => index === taskIndex ? resumed : item);
+    return { ...current, waitingOnChildren: this.rollupWaitingOnChildren(tasks), finishedAt: null, tasks };
+  });
+}
+
+/**
+ * A no_progress_park ends only on a genuinely new event, so resuming one
+ * clears its blocker marker: a later park alerts the manager again.
+ * waitReason itself is removed by the callers.
+ */
+private clearNoProgressPark(parked: AgentJobTask, resumed: AgentJobTask): void {
+  // Literal of DelegatedSilentTurnPolicy.WAIT_REASON; not imported to keep this service free of agent-runtime deps.
+  if (parked.waitReason === 'no_progress_park') delete resumed.noProgressBlockerPostedAt;
+}
+
+private rollupWaitingOnChildren(tasks: AgentJobTask[]): number {
+  return tasks.reduce((total, task) => total + (task.status === 'parked' && typeof task.waitingOnChildren === 'number' && Number.isFinite(task.waitingOnChildren)
+    ? Math.max(0, Math.floor(task.waitingOnChildren))
+    : 0), 0);
 }
 
 async completeJob(jobId: string, results: AgentJobResult[]): Promise<void> {

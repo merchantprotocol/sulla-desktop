@@ -26,7 +26,7 @@ import {
   type AgentContainerResourceLimits,
 } from './AgentContainerWorkspacePolicy';
 import { AgentContainerAlreadyRunningError, AgentContainerNameGenerator, AgentContainerWorkspaceRecovery, type RetainedAgentContainer } from './AgentContainerWorkspaceRecovery';
-import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
+import { probeAgentMcpHost, retryIdempotent, StartCancellationPolicy, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
 import { currentAgentContainerRuntime, registerAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
 import { assertWorkspacePath, CONTAINER_PROVIDER_FILES_PATH, ContainerProviderFileTransport } from './ContainerProviderFileTransport';
 import { buildContainerProviderKillScript } from './containerProviderKill';
@@ -99,6 +99,8 @@ import paths from '@pkg/utils/paths';
 import type { BaseThreadState } from '../nodes/Graph';
 import type { ContainerReplyTextRouter } from './ContainerReplyStream';
 import { AgentContainerStartAdmission, type AgentContainerLaunchKind } from './AgentContainerStartAdmission';
+import { AgentContainerPhysicalStart } from './AgentContainerPhysicalStart';
+import { MemoryAdmissionNoticePublisher } from './MemoryAdmissionNoticePublisher';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 
 const log = Logging.background;
@@ -343,6 +345,20 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
    */
   evictDuplicateOnResume?: boolean;
 };
+
+/** Optional start-path collaborators; omitted values keep the production defaults. */
+export interface AgentContainerLifecycleDependencies {
+  startAdmission?: AgentContainerStartAdmission;
+  runtimeDriver?: ContainerRuntimeDriver;
+  preparation?: Partial<AgentContainerLifecyclePreparation>;
+}
+
+/** Outer lifecycle I/O used to prepare guest-side launch dependencies. */
+export interface AgentContainerLifecyclePreparation {
+  ensureAgentImage: typeof ensureAgentImage;
+  ensureHostRelay: typeof ensureHostRelay;
+  guestExec: typeof guestExec;
+}
 
 /**
  * The Files guest mount binds, only when the backend confirmed the shared
@@ -1443,16 +1459,26 @@ class LaunchWakeFlowFactory {
   }
 }
 
-export async function createAgentContainerLifecycle(run: AgentContainerLifecycleRun): Promise<AgentContainerLifecycle> {
+export async function createAgentContainerLifecycle(
+  run: AgentContainerLifecycleRun,
+  dependencies: AgentContainerLifecycleDependencies = {},
+): Promise<AgentContainerLifecycle> {
+  const preparation: AgentContainerLifecyclePreparation = {
+    ensureAgentImage: dependencies.preparation?.ensureAgentImage ?? ensureAgentImage,
+    ensureHostRelay: dependencies.preparation?.ensureHostRelay ?? ensureHostRelay,
+    guestExec: dependencies.preparation?.guestExec ?? guestExec,
+  };
   const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
-  const startAdmission = new AgentContainerStartAdmission(getWakeAdmission());
+  // A cancelled start (Stop, superseded run, shutdown) ends the run quietly; it is never retried or shown as an error.
+  const startCancellation = new StartCancellationPolicy();
+  const startAdmission = dependencies.startAdmission ?? new AgentContainerStartAdmission(getWakeAdmission(), new MemoryAdmissionNoticePublisher());
   await startAdmission.waitUntilAwake(launchSignal, { kind: run.kind, state: run.state });
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
-  const { image, version } = await ensureAgentImage().catch((error) => {
+  const { image, version } = await preparation.ensureAgentImage().catch((error) => {
     throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
   });
   log.info('[AgentContainer] Image ready');
-  await ensureHostRelay(image).catch((error) => {
+  await preparation.ensureHostRelay(image).catch((error) => {
     throw new AgentLaunchError('Sulla is still starting its tools', true, (error as Error)?.message ?? String(error));
   });
   log.info('[AgentContainer] Host relay ready');
@@ -1462,7 +1488,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     error.name = 'AbortError';
     throw error;
   }
-  const runtime = new GuestDockerRuntimeDriver();
+  const runtime = dependencies.runtimeDriver ?? new GuestDockerRuntimeDriver();
+  // Keep the admission and runtime start adapters co-located for the W3 start-path audit.
+  const physicalStart = new AgentContainerPhysicalStart({ startAdmission: { admit: (kind, state, signal, start) => startAdmission.admit(kind, state, signal, start) }, runtimeDriverFor: containerId => ({ start: startSignal => runtime.start(containerId, startSignal) }) });
   const workspacePolicy = new AgentContainerWorkspacePolicy();
   const workspaceRecovery = new AgentContainerWorkspaceRecovery(runtime, undefined, undefined, { warn: message => log.warn(message) });
   const workspaceSeeder = new ContainerWorkspaceSeeder();
@@ -1705,7 +1733,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           log.warn(`[AgentContainer] Antigravity guest CLI check failed: ${ (error as Error)?.message ?? error }`);
         });
       }
-      const rawResolved = await guestExec(['sh', '-c', 'd="$HOME/.local/share/sulla/antigravity/bin"; [ -x "$d/agy" ] && printf "%s" "$d" || true']).catch(() => '');
+      const rawResolved = await preparation.guestExec(['sh', '-c', 'd="$HOME/.local/share/sulla/antigravity/bin"; [ -x "$d/agy" ] && printf "%s" "$d" || true']).catch(() => '');
       const resolved = (typeof rawResolved === 'string' ? rawResolved : rawResolved.stdout).trim();
       return /^\/[a-zA-Z0-9._/@+-]+$/.test(resolved) ? resolved : '';
     });
@@ -1762,7 +1790,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     cliAdmission = cliCache ? await cliCache.fence.admit(cliSettings.pinned.length, launchSignal) : undefined;
     for (const pin of cliSettings.pinned) {
       const executable = pin.provider === 'claude-code' ? 'claude' : 'codex';
-      await guestExec(['sh', '-c', [
+      await preparation.guestExec(['sh', '-c', [
         'set -eu',
         'root=$(readlink -f "$1")',
         '[ "$root" = "$1" ]',
@@ -1868,10 +1896,13 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     ]);
     const startWorker = () => phase('start', () => retryIdempotent(async() => {
       // Retained workspaces restart by id through the same gated start (#3854).
-      await startAdmission.admit(run.kind, run.state, launchSignal, startSignal => runtime.start(
-        retainedContainer ? retainedContainer.id : containerId!, startSignal,
-      ));
-    }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
+      await physicalStart.start({
+        kind: run.kind,
+        state: run.state,
+        signal: launchSignal,
+        containerId: retainedContainer ? retainedContainer.id : containerId!,
+      });
+    }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`), launchSignal));
     const startAndValidateWorker = async() => {
       await startWorker();
       workspacePolicy.assertContainerMounts(await runtime.inspect(containerId!), { profile });
@@ -1904,13 +1935,14 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     }
     log.info(`[AgentContainer] ${ containerName } started on network ${ AGENT_NETWORK }`);
     const mcpUrl = new URL(agentContainerRelayUrl(getMCPServerHost().getVmReachableUrl()));
-    const probeMcp = () => guestExec([
+    const probeMcp = () => preparation.guestExec([
       'docker', 'exec', containerName, 'curl', '--fail', '--silent', '--show-error', '--max-time', '2',
       `${ mcpUrl.origin }${ mcpUrl.pathname.replace(/\/mcp$/, '/healthz') }`,
     ]).then(() => undefined);
     await phase('mcpProbe', () => probeAgentMcpHost(
-      probeMcp, () => ensureHostRelay(image), undefined, message => log.warn(`[AgentContainer] ${ message }`),
+      probeMcp, () => preparation.ensureHostRelay(image), undefined, message => log.warn(`[AgentContainer] ${ message }`), launchSignal,
     )).catch(error => {
+      if (startCancellation.isCancellation(error, launchSignal)) throw startCancellation.cancellationError(error);
       throw new Error(`Container cannot reach the graph MCP host ${ mcpUrl.hostname }: ${ (error as Error).message }`);
     });
     log.info(`[AgentContainer] ${ containerName } can reach graph MCP host`);
@@ -2159,12 +2191,25 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       bridge.value.revoke();
       await bridge.value.close().catch(() => {});
     }
+    const cancelled = startCancellation.isCancellation(error, launchSignal);
+    if (cancelled) {
+      log.warn(`[AgentContainer] ${ containerName } start cancelled: ${ (error as Error)?.message ?? String(error) }`);
+    }
     const receipt = await (closePromise ?? recordWorkspaceGitState().then(async gitState => withGitState(
       await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
         name: containerName, reason: 'lifecycle-startup-failed', caller: 'createAgentContainerLifecycle.catch',
       }, { ephemeral: isSubconsciousWriter }), gitState))).catch(cleanupError => {
+      // A cleanup failure must not turn a cancellation into an error bubble.
+      if (cancelled) {
+        log.warn(`[AgentContainer] ${ containerName } cleanup after cancelled start failed: ${ (cleanupError as Error)?.message ?? String(cleanupError) }`);
+        throw startCancellation.cancellationError(error);
+      }
       throw new AggregateError([error, cleanupError], 'Agent container startup and cleanup both failed');
     });
+    if (cancelled) {
+      if (receipt.recoveryWorkspacePath) log.warn(`[AgentContainer] Guest recovery workspace retained at ${ receipt.recoveryWorkspacePath }.`);
+      throw startCancellation.cancellationError(error);
+    }
     if (receipt.recoveryWorkspacePath && error instanceof Error) {
       error.message += ` Guest recovery workspace retained at ${ receipt.recoveryWorkspacePath }.`;
     }

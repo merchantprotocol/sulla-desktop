@@ -221,7 +221,9 @@ class SqlParamList {
  * unfiltered `cli_event` scans, no whole `raw_event` projections in list
  * queries, no `OR` + `ORDER BY` on `agent_transcript_messages`, 25-thread
  * batching, `withStatementTimeout(5000)`) and MF-3 (SQL crypto-wallet seals
- * without ever referencing nonexistent `agent_job_tasks.error`).
+ * without ever referencing nonexistent `agent_job_tasks.error`). Transcript
+ * reads are normally consistent within the 250 ms batch window (longer during
+ * outages or spool replay).
  */
 export class SessionTelemetryRepository {
   private static readonly DEFAULT_STATEMENT_TIMEOUT_MS = 5_000;
