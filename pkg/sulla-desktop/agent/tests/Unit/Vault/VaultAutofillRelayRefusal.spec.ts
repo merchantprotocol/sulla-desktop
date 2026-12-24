@@ -7,6 +7,19 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// The default tab resolver reaches Electron-backed registries. These unit specs
+// supply their own synthetic tab boundary, so keep those outside dependencies inert.
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  inlineBrowserSessionService: {
+    listForAgents: vi.fn(async () => []),
+    getWebContents: vi.fn(() => null),
+    waitForAgent: vi.fn(async () => false),
+  },
+}));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({
+  getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: vi.fn(() => null) })),
+}));
+
 import type { RelayToolResult } from '@pkg/runtime/relayProtocol';
 
 const fixture = vi.hoisted(() => ({
@@ -63,11 +76,22 @@ class ClosedWebsiteLoginService {
   }
 }
 
+const relayWebContents = {
+  id: 92,
+  getURL: () => 'https://login.example.test/',
+  mainFrame: { origin: 'https://login.example.test' },
+};
+const relayTabs = {
+  getWebContents: () => relayWebContents,
+  executeJavaScript: vi.fn(),
+  wakeView: vi.fn(),
+};
+
 class RelayedVaultAutofillWorker extends VaultAutofillWorker {
   constructor(service: ClosedWebsiteLoginService) {
     super(() => service as any, (websiteService, access) => new WebsiteLoginAutofillHandler(
-      () => websiteService, { getWebContents: () => null, executeJavaScript: vi.fn() } as any, () => true, access, () => ({}) as any,
-    ), new AgentCredentialAccess());
+      () => websiteService, relayTabs as any, () => true, access, () => ({}) as any,
+    ), new AgentCredentialAccess(), undefined, undefined, relayTabs as any);
     this.name = autofillManifest.name;
     this.schemaDef = autofillManifest.schemaDef ?? {};
     this.metadata = { category: 'vault', operationTypes: autofillManifest.operationTypes };

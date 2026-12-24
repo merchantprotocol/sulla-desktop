@@ -65,6 +65,8 @@ export interface AgentDefinition {
   marketplace_slug:        string | null;
   marketplace_version:     string | null;
   marketplace_author:      string | null;
+  /** True once the owner edited a marketplace or Use Case linked row; protects it from package overwrites. */
+  user_edited?:            boolean;
   /** Directory card: situations where this agent is the right call. */
   when_to_call:            string;
   /** Directory card: situations where another agent fits better. */
