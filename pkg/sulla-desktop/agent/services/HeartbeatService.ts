@@ -161,6 +161,11 @@ export class HeartbeatService implements HeartbeatWakeRequester {
 
   private executionStartedMs = 0;
   private suspendStartedMs = 0;
+  private auditRunSequence = 0;
+  private busySkipCount = 0;
+  private busySkipExecutionStartedMs = 0;
+  private busySkipFirstAtMs = 0;
+  private busySkipLastCompletedAtMs = 0;
 
   // ── Standing sleep-prevention (continuous, not per-cycle) ──
   // The per-execution caffeinate (startCaffeinate('heartbeat') in
@@ -358,6 +363,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         if (wake) {
           await this.deferLocalWakes(`quota ${ decision.mode }: ${ decision.reason }`);
           this.recordEvent('heartbeat_skipped', `Wake deferred by quota ${ decision.mode }: ${ decision.reason } (queued ${ wakeBatch.count }; ${ wakeBatch.reasons.join(', ') })`);
+          await this.recordSkippedWakeAudit(Date.now(), `Wake deferred by quota ${ decision.mode }: ${ decision.reason }`);
         }
         this.schedulePacedWake(decision);
         return;
@@ -473,11 +479,16 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     }
   }
 
-  private async triggerHeartbeat(reason: string, initialWork: HeartbeatWakeBatch): Promise<void> {
+  private async triggerHeartbeat(
+    reason = 'scheduled interval check',
+    initialWork: HeartbeatWakeBatch = { count: 0, reasons: [], workflowRecoveries: [] },
+  ): Promise<void> {
     if (this.isExecuting) {
       if (initialWork.count || initialWork.workflowRecoveries.length) this.wakeCoalescer.restore(initialWork);
       else this.wakeCoalescer.request(reason);
+      this.totalSkips++;
       this.recordEvent('heartbeat_already_running', `Heartbeat wake coalesced while local run is active: ${ reason }`);
+      await this.recordBusySkipAudit(`Heartbeat wake coalesced while local run is active: ${ reason }`);
       return;
     }
 
@@ -654,12 +665,6 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     let inboxEntries: HeartbeatInboxEntry[] = [];
     this.executionStartedMs = triggerStart;
     this.recordEvent('heartbeat_triggered', `Heartbeat execution started: ${ reason }`);
-    await this.recordRunAudit({
-      runId,
-      startedAt,
-      eventType: 'started',
-      ...paceAudit,
-    });
 
     // Create abort controller for this execution
     const abort = new AbortController();
@@ -667,11 +672,18 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     if (this.leaseLost) abort.abort();
     const { signal } = abort;
 
-    // Prevent Mac from sleeping while the heartbeat agent works
-    startCaffeinate('heartbeat');
-    this.recordEvent('sleep_prevention_started', 'caffeinate acquired for heartbeat execution');
-
     try {
+      await this.recordRunAudit({
+        runId,
+        startedAt,
+        eventType: 'started',
+        ...paceAudit,
+      });
+
+      // Prevent Mac from sleeping while the heartbeat agent works
+      startCaffeinate('heartbeat');
+      this.recordEvent('sleep_prevention_started', 'caffeinate acquired for heartbeat execution');
+
       // System prompt is now built by SystemPromptBuilder in HeartbeatNode.
       // The user message is just a timestamp trigger for the heartbeat cycle.
       const instructions = await SullaSettingsModel.get('heartbeatMobileInstructions', '');
@@ -699,6 +711,20 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       }
       const cycleWork = pendingWork;
       cycle.work = cycleWork;
+      // Route skip/deferral (A3 picker provenance) is decided after BEGIN so
+      // the drained wake does not bounce back as an immediate follow-up. The
+      // inbox stays durable (not peeked) and workflow recoveries are re-queued
+      // by the failed-cycle path; a bounded retry wake picks the inbox up.
+      const heartbeatRun = (state.metadata as any).heartbeatRun as HeartbeatRunProvenance | undefined;
+      const skipReason = heartbeatRun?.skipReason
+        ?? (heartbeatRun?.deferred ? (heartbeatRun.fallbackReason ?? 'heartbeat_route_temporarily_unavailable') : null);
+      if (skipReason) {
+        this.totalSkips++;
+        await this.recordSkippedWakeAudit(triggerStart, skipReason, runId, heartbeatRun);
+        if ((await this.inbox.peekBatch(1)).length) this.scheduleInboxRetryWake('heartbeat route skipped with queued inbox');
+        return;
+      }
+
       // Child completions and heartbeat-channel messages share one peek/ack
       // boundary: nothing leaves the durable inbox until the graph run succeeds.
       inboxEntries = await this.inbox.peekBatch(Number.POSITIVE_INFINITY);
@@ -740,6 +766,17 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       // Check abort before executing
       if (signal.aborted) {
         cycle.aborted = true;
+        const durationMs = Date.now() - triggerStart;
+        await this.recordRunAudit({
+          runId,
+          startedAt,
+          completedAt: new Date(),
+          durationMs,
+          eventType: 'aborted',
+          status: 'aborted',
+          actualProvider: actualProviderId,
+          ...paceAudit,
+        });
         this.recordEvent('heartbeat_aborted', 'Heartbeat aborted before graph execution');
         return;
       }
@@ -896,7 +933,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     startedAt: Date;
     completedAt?: Date | null;
     durationMs?: number | null;
-    eventType: 'started' | 'completed' | 'error' | 'aborted';
+    eventType: 'started' | 'completed' | 'skipped' | 'error' | 'aborted';
     status?: string | null;
     statusNote?: string | null;
     blockerReason?: string | null;
@@ -916,6 +953,51 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     heartbeatRun?: HeartbeatRunProvenance | null;
   } & HeartbeatProjectsAudit): Promise<void> {
     await HeartbeatRunAuditModel.record(input);
+  }
+
+  private createSkippedRunId(startedAtMs: number): string {
+    this.auditRunSequence += 1;
+    return `heartbeat_skip_${ startedAtMs }_${ this.auditRunSequence }`;
+  }
+
+  /**
+   * Busy skips during one in-flight run share a single audit row (upserted by
+   * run_id) carrying the skip count, so a long run leaves one "skipped" row
+   * instead of one per scheduler tick.
+   */
+  private async recordBusySkipAudit(reason: string): Promise<void> {
+    if (this.busySkipExecutionStartedMs !== this.executionStartedMs) {
+      this.busySkipExecutionStartedMs = this.executionStartedMs;
+      this.busySkipCount = 0;
+      this.busySkipFirstAtMs = Date.now();
+    }
+    this.busySkipCount += 1;
+    this.busySkipLastCompletedAtMs = Math.max(Date.now(), this.busySkipLastCompletedAtMs + 1);
+    await this.recordRunAudit({
+      runId:       `heartbeat_skip_busy_${ this.executionStartedMs }`,
+      startedAt:   new Date(this.busySkipFirstAtMs),
+      completedAt: new Date(this.busySkipLastCompletedAtMs),
+      durationMs:  0,
+      eventType:   'skipped',
+      status:      'skipped',
+      statusNote:  `${ reason } (${ this.busySkipCount }x during run started ${ new Date(this.executionStartedMs).toISOString() })`,
+      ...this.paceAuditFields(this.paceDecision),
+    });
+  }
+
+  private async recordSkippedWakeAudit(startedAtMs: number, reason: string, runId?: string, heartbeatRun?: HeartbeatRunProvenance): Promise<void> {
+    const startedAt = new Date(startedAtMs);
+    await this.recordRunAudit({
+      runId: runId ?? this.createSkippedRunId(startedAtMs),
+      startedAt,
+      completedAt: new Date(),
+      durationMs: 0,
+      eventType: 'skipped',
+      status: 'skipped',
+      statusNote: reason,
+      ...(heartbeatRun ? { heartbeatRun } : {}),
+      ...this.paceAuditFields(this.paceDecision),
+    });
   }
 
   private async refreshPaceDecision(): Promise<HeartbeatQuotaPaceDecision> {
