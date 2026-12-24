@@ -29,7 +29,7 @@ describe('agent container workspace policy', () => {
   const seedDigest = 'a'.repeat(64);
   const providerHomes = {
     '/home/sulla/.claude': 'rw,uid=1000,gid=1000,mode=0700',
-    '/home/sulla/.codex': 'rw,uid=1000,gid=1000,mode=0700',
+    '/home/sulla/.codex':  'rw,uid=1000,gid=1000,mode=0700',
     '/home/sulla/.gemini': 'rw,uid=1000,gid=1000,mode=0700',
   };
   const launcherBinds = (name: string) => [
@@ -45,10 +45,10 @@ describe('agent container workspace policy', () => {
     const name = kind === 'chat-lifecycle' ? 'sulla-agent-chat-1-a1b2c3d4' : 'sulla-agent-job-1-a1b2c3d4';
     const base = {
       name,
-      image: 'agent-image',
+      image:      'agent-image',
       workingDir: kind === 'chat-lifecycle' ? '/workspace/sulla-agents/abc' : '/workspace',
-      binds: launcherBinds(name),
-      tmpfs: providerHomes,
+      binds:      launcherBinds(name),
+      tmpfs:      providerHomes,
     };
 
     const spec = policy.apply(base as any);

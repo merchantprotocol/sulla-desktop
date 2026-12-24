@@ -29,9 +29,9 @@ export interface AgentContainerWorkspacePolicyOptions {
 export interface AgentContainerMountDescriptor {
   sourceClass: 'files-anchor' | 'agent-secret' | 'provider-input' | 'memory-seed' | 'git-cache' |
     'threat-proxy-ca' | 'provider-cli' | 'antigravity-cli' | 'custom-bind' | 'docker-runtime-metadata' | 'container-tmpfs';
-  target: string;
-  mode: string;
-  access: 'read-only' | 'read-write' | 'container-local';
+  target:    string;
+  mode:      string;
+  access:    'read-only' | 'read-write' | 'container-local';
   lifecycle: string;
 }
 
@@ -191,7 +191,7 @@ export class AgentContainerWorkspacePolicy {
         if (!tmpfsTargets.has(target)) {
           tmpfsTargets.add(target);
           effective.push({
-            source: 'tmpfs',
+            source:     'tmpfs',
             target,
             descriptor: {
               sourceClass: 'container-tmpfs', target, mode: mount.Mode || 'rw', access: 'container-local', lifecycle: 'container lifetime only',
@@ -214,8 +214,8 @@ export class AgentContainerWorkspacePolicy {
             sourceClass: 'docker-runtime-metadata',
             target,
             mode,
-            access: mount.RW === true ? 'read-write' : 'read-only',
-            lifecycle: 'Docker-generated per-container metadata',
+            access:      mount.RW === true ? 'read-write' : 'read-only',
+            lifecycle:   'Docker-generated per-container metadata',
           },
         });
         continue;
@@ -270,7 +270,7 @@ export class AgentContainerWorkspacePolicy {
       ...spec,
       autoRemove: false,
       workingDir: spec.workingDir ?? AgentContainerWorkspacePolicy.WORKSPACE_ROOT,
-      env: { ...spec.env, ...this.runtimeEnvironment() },
+      env:        { ...spec.env, ...this.runtimeEnvironment() },
       binds,
     };
   }
