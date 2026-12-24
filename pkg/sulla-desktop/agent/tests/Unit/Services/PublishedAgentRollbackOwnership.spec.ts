@@ -60,6 +60,7 @@ import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel'
 import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
 import { assertWorkerBindingsUnchanged, withWorkerBindingWrite } from '../../../languagemodels/workerBindingAuthority';
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
+import { UseCaseContentRequest } from '../../Support/UseCaseContentRequest';
 
 const SLUG = 'grok-pr-reviewer';
 const rows = [{ id: '11111111-1111-4111-8111-111111111111', path: `Use Cases/agents/${ SLUG }/agent.yaml`, published_version_id: '22222222-2222-4222-8222-222222222222' }];
@@ -68,13 +69,7 @@ function files(endpoint: string): Promise<Response> {
   if (endpoint === '/v1/local/system-areas') return Promise.resolve(Response.json([{ id: 'home', systemArea: 'sulla' }]));
   if (endpoint.startsWith('/v1/files?')) return Promise.resolve(Response.json(rows));
   if (endpoint === `/v1/files/${ rows[0].id }`) return Promise.resolve(Response.json(rows[0]));
-  // Published package bytes are read by exact file + version through the system-area content route.
-  if (endpoint.startsWith('/v1/local/system-areas/use-case-content?')) {
-    const query = new URLSearchParams(endpoint.slice(endpoint.indexOf('?') + 1));
-    if (query.get('fileId') === rows[0].id && query.get('versionId') === rows[0].published_version_id) {
-      return Promise.resolve(new Response(packageText, { status: 200 }));
-    }
-  }
+  if (UseCaseContentRequest.parse(endpoint)?.fileId === rows[0].id) return Promise.resolve(new Response(packageText, { status: 200 }));
   if (endpoint === '/v1/local/system-areas/audit') return Promise.resolve(Response.json({ ok: true }));
   throw new Error(`Unexpected Files request ${ endpoint }`);
 }
