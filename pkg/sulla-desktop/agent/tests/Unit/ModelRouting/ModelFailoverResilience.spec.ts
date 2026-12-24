@@ -79,6 +79,8 @@ class FailoverProbeNode extends AgentNode {
     private readonly candidates: ModelCandidate[],
   ) {
     super();
+    (this as any).persistModelDecision = async () => {};
+    (this as any).recordModelStatus = () => {};
   }
 
   protected async resolveLoopProvider(): Promise<any> {
@@ -92,8 +94,6 @@ class FailoverProbeNode extends AgentNode {
   protected connectWebSocket(): boolean { return true; }
   protected async dispatchToWebSocket(): Promise<boolean> { return true; }
   protected async logConversationMessage(): Promise<void> {}
-  protected async persistModelDecision(): Promise<void> {}
-  protected recordModelStatus(): void {}
 
   async invokeTurn(metadataOverrides: Record<string, unknown> = {}) {
     const state: any = {
