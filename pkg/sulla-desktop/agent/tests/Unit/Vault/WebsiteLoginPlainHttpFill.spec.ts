@@ -281,7 +281,7 @@ function setup(savedUrl: string, targetUrl: string, options: { deadlineMs?: numb
   const resolvedWebContents = Object.assign(page.webContents(), { id: 731 });
   const tabResolver = {
     resolve: vi.fn(async(tabId: string) => ['tab-one', ...(options.tabAliases ?? [])].includes(tabId)
-      ? { webContents: resolvedWebContents, wake: vi.fn() }
+      ? { webContents: resolvedWebContents, wake: () => tabs.wakeView(tabId) }
       : null),
   };
   const handlerFactory = (websiteService: any, access: AgentCredentialAccess) => new WebsiteLoginAutofillHandler(
