@@ -65,7 +65,7 @@ vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await
   chownGuestPaths: edges.chownGuestPaths, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
 vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
-vi.mock('../../../services/ContainerProviderFileTransport', () => ({
+vi.mock('../../../services/ContainerProviderFileTransport', async original => ({ ...await original<object>(),
   ContainerProviderFileTransport: { create: edges.createProviderFiles },
 }));
 vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => false }));
