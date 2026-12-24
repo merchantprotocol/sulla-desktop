@@ -51,6 +51,8 @@ import { completionInboxStore, enqueueAgentCompletion, formatCompletionBatch, re
 import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService';
 import { agentCompletionProvider } from '../app/Providers/AgentCompletionServiceProvider';
 import { agentDefinitionService } from './AgentDefinitionService';
+import { LaunchWorkspaceDecider } from './workspaces/LaunchWorkspaceDecider';
+import type { WorkspaceNeedDecision } from './workspaces/WorkspaceNeedPolicy';
 import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
 import type { ChatHeartbeatDeliveryOptions } from './ChatHeartbeatScheduler';
 import { agentExecutionReadiness, executionAbort, waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
@@ -377,6 +379,8 @@ export class BackendGraphWebSocketService {
     idleTimer:         ReturnType<typeof setTimeout>;
   }>();
   private conversationContainerStarts = new Map<string, Promise<import('./AgentContainerLauncher').AgentContainerLifecycle>>();
+  /** Delegated wakes (dormant/tab) decide their workspace from the job task record, like spawn_agent. */
+  private readonly workspaceDecider = new LaunchWorkspaceDecider(agentDefinitionService);
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
@@ -2433,6 +2437,8 @@ export class BackendGraphWebSocketService {
     let workspacePath: string | undefined;
     let recoverExistingWorkspace = false;
     let evictDuplicateOnResume = false;
+    // Ordinary chats pass none: today's own container. Delegated wakes skip spawn_agent, so decide here.
+    let workspace: WorkspaceNeedDecision | undefined;
     let persistenceKey = conversationPersistenceKey(channelId, threadId, state);
     if (delegatedJobId) {
       const { getJob } = await import('../tools/agents/jobRegistry');
@@ -2461,6 +2467,15 @@ export class BackendGraphWebSocketService {
         && !agentJobLifecycle.isRunnerOwned(threadId);
       recoverExistingWorkspace = Boolean((workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey)) || dormantOwner);
       evictDuplicateOnResume = dormantOwner;
+      workspace = await this.workspaceDecider.decide({
+        kind:        'delegated',
+        agentSlug:   String(metadata.agentId ?? state.metadata.wsChannel ?? '') || null,
+        sandboxed:   task.sandboxed,
+        repo:        task.workspaceRepo,
+        branch:      task.workspaceBranch,
+        workspace:   task.workspaceNeed,
+        runLocation: state.metadata.agent?.runLocation,
+      });
     } else {
       // Ordinary conversation containers always have a stable persistence key.
       // Recreated chats should inventory their retained container so idle close
@@ -2525,6 +2540,7 @@ export class BackendGraphWebSocketService {
       evictDuplicateOnResume,
       legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
       persistenceKey,
+      ...(workspace ? { workspace } : {}),
     });
     const idleTimer = this.armConversationIdle(key, lifecycle);
     this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });

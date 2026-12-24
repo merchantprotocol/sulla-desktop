@@ -2,8 +2,8 @@
 
 A workspace belongs to a **repo**, not an agent: one long-lived container per
 repo, one main checkout, one install, and one git worktree per branch an
-agent works on. This folder holds the core classes only; the launcher,
-`spawn_agent` and the agent-definition schema wire them in later stories.
+agent works on. This folder holds the core classes; the launcher,
+`spawn_agent` and the dormant-wake path wire them in (see Launcher wiring).
 
 | Class | Job |
 |---|---|
@@ -18,7 +18,9 @@ agent works on. This folder holds the core classes only; the launcher,
 | `WorkspaceNeedPolicy` | Per launch: does this agent need a code workspace at all? → `none`, `shared(repo, branch?)` or `sandboxed`, plus the deciding `rule` and a `reason`. Composes `WorkspaceIsolationPolicy`. |
 | `CodeAgentCatalog` | The one fallback list of code-agent slugs, used only when a definition gives no signal. |
 | `GuestRuntimeWorkspaceCommands` | Adapter over the existing `runGuest` (`sulla-runtime exec --`) helper. |
-| `SharedWorkspaceServicesFactory` | Builds the app's one `SharedWorkspaceServices` (and `BranchTestRunner`) lazily with production adapters; the `workspaces/*` tools share it. |
+| `SharedWorkspaceServicesFactory` | Builds the app's one `SharedWorkspaceServices` (and `BranchTestRunner`, `SharedWorkspaceLaunch`) lazily with production adapters; the `workspaces/*` tools and the launcher share it. |
+| `SharedWorkspaceLaunch` (+ `SharedWorkspaceLaunchEligibility`, `SharedWorkspaceContainerCompatibility`) | The launcher's join/leave: eligibility → labelled image → ensure → container check (image label + session parent binds) → writer attach → session dirs, or a `sandboxed` fallback reason. Only `BranchWriterBusyError` fails a launch. |
+| `LauncherWorkspaceContainerHooks` | The factory's default `extraCreateArgs`/`afterStart`: a lazy import of the launcher's `sharedWorkspaceContainerHooks`, so a workspace container gets the session parent binds whether a launch or a tool creates it. |
 | `FallbackAgentImageProvider`, `PresentAgentImageProvider` | The tools' default image: the labelled, launcher-ensured image first, else the agent image already in the guest with no label requirement (tools never host a session CLI). |
 | `BranchTestCommandPolicy` | Refuses run_branch_tests commands that write: installs (`npm`/`yarn`/`pnpm`/`bun` install/add/…, bare `yarn`/`pnpm`, `corepack`, `pip install`) and snapshot updates (`-u`, `--update`, `--updateSnapshot`). |
 | `BranchTestRunner` | W5: `run({repo, branch, command})` refuses writing commands, holds a reset-gate read token for the whole run, attaches read-only, runs under `runShared`, returns exit code + bounded output tail, detaches. |
@@ -75,10 +77,9 @@ agent works on. This folder holds the core classes only; the launcher,
 
 ## Launcher wiring (S2)
 
-S2-a (this folder) adds the session plumbing; nothing on a launch path calls
-it yet, so every launch is unchanged (W8). S2-b teaches container-keyed
-consumers about workspace containers; S2-c wires the launcher, spawn_agent
-and the dormant-wake path. Plan: `Memory/sulla/shared-workspaces/S2-PLAN.md`.
+S2-a (this folder) adds the session plumbing. S2-b teaches container-keyed
+consumers about workspace containers. S2-c wires the launcher, spawn_agent
+and the dormant-wake path (below). Plan: `Memory/sulla/shared-workspaces/S2-PLAN.md`.
 
 **Decision.** `LaunchWorkspaceDecider.decide({ kind, agentSlug, sandboxed,
 repo, branch, workspace, runLocation })` → `WorkspaceNeedDecision`. A launch
@@ -130,22 +131,47 @@ closes with `runtime-shutdown-draining` (`WorkspaceDetachPolicy.RUNTIME_DRAINING
 when the runtime drains or the run was interrupted. The workspace container is
 never stopped or removed by an agent close.
 
-**For S2-c (launcher wiring).**
-- Pass `runtimeDraining` (`agentExecutionReadiness.draining ||
-  metadata.runtimeInterrupted`) into `SharedWorkspaceSessionRelease.release`.
-  The launcher's close-reason type lives in AgentContainerLauncher.ts (not
-  edited here); `runtime-shutdown-draining` is a plain string, classified as
-  `shutdown` by `ContainerStopReasonPolicy` (no before-stop hook).
-- Share ONE `SharedWorkspaceServices` instance between the launcher and the
-  tools: `sharedWorkspaceServicesFactory` is still a module-level singleton
-  (review finding 8, left for S2-c). Pass the launcher's instance into the
-  factory, or move the factory into the launcher's service provider, so
-  launches and tools share one reset gate, ensure single-flight and fetch TTL.
-- Session launches must require the shared-workspace label
-  (`EnsuredAgentImageProvider`) before attaching. The tools' default provider
-  falls back to an unlabelled image, so a workspace container created by a
-  tool may run an image whose CLI cannot host sessions: check the container's
-  image label before joining it, and fall back to sandboxed if it lacks it.
+**How a launch gets here (S2-c).**
+- Callers decide: spawn_agent (once per task run, from the job record) and
+  BackendGraphWebSocketService's delegated wake (dormant/tab: the same job
+  task fields) call `LaunchWorkspaceDecider.decide` with the effective run
+  location and pass it as `AgentContainerLifecycleRun.workspace`. Ordinary
+  chats and memory writers pass none.
+- `createAgentContainerLifecycle` has one branch point right after the image
+  and host relay are ready: `SharedWorkspaceLaunch.join` (from
+  `sharedWorkspaceServicesFactory.launch()`, so launches and tools share one
+  reset gate, ensure single-flight and fetch TTL). Fallbacks to today's path
+  are logged as `[WorkspaceDecision] fallback=sandboxed …`: subconscious
+  writer or standalone launch, antigravity, pinned CLIs, a `workspacePath`
+  seed, a reset in progress, an image without the label, a workspace
+  container without the label or the session parent binds, an ensure or
+  attach failure. A live writer on the branch fails the launch
+  (non-retryable `AgentLaunchError`).
+- A joined run skips the per-agent removal gate, retained-container
+  recovery, persistence dirs, memory seed, `docker create`/start, mount
+  check, Files actor and network join (all once per workspace). It keeps
+  the leases, MCP session, egress env, bridges and MCP probe. The probe runs
+  with `--workdir <worktree>` and is the session's first exec.
+- Runtime binding: `podId` = session id, `workspacePath` = worktree,
+  `exec = { container, workdir, env }`. `CommandRunner` (agent-local tools)
+  and provider spawns use `docker exec --workdir <worktree> --env …`; the MCP
+  tool config goes to the session secret dir; Codex config/cleanup execs get
+  the session `HOME`/`CODEX_HOME`.
+- Liveness subscribes to the physical container: a workspace death aborts
+  every session in it, each closing with `container-disappeared` (keep).
+- Close: session secret dir and provider files always go, then
+  `SharedWorkspaceSessionRelease.release(session, reason, {
+  recoverExistingWorkspace, runtimeDraining })` with `runtimeDraining =
+  agentExecutionReadiness.draining || metadata.runtimeInterrupted`.
+  spawn_agent uses `runtime-shutdown-draining` only for shared sessions; a
+  per-agent container still closes with `delegated-job-finished` (its
+  before-stop hook runs as before).
+- perf.log: `[WorkspaceJoin] mode=… rule=… reason=… job=… task=…` for every
+  decided launch; shared joins add `repo= branch= session= imageMs= ensureMs=
+  checkMs= attachMs= dirsMs= firstExecMs= totalMs=` (W2).
+- Launcher sweeps: the startup secret sweep never touches `ws-*`; the
+  orphan reaper lists `workload=agent` only; the threat proxy's demand counts
+  both workloads (`AgentRuntimeWorkloads`).
 
 **Limits.** `SULLA_WORKSPACE_MEMORY` (default `12g`), `SULLA_WORKSPACE_CPUS`
 (default unset = all VM CPUs), `SULLA_WORKSPACE_PIDS` (default `8192`),
