@@ -6,7 +6,7 @@
 import type { WorkspaceGuestCommands } from '../../pkg/sulla-desktop/agent/services/workspaces/SharedWorkspaceTypes';
 
 const JOB_ID = /agent-job-\d+-\d+/;
-const TERMINAL = new Set(['completed', 'failed', 'stopped', 'cancelled', 'canceled', 'error', 'aborted']);
+const TERMINAL_STATUSES: readonly string[] = Object.freeze(['completed', 'failed', 'stopped', 'cancelled', 'canceled', 'error', 'aborted']);
 
 export interface JobTaskState { taskIndex: number; lifecycleStatus: string; status: string }
 export interface JobState { jobId: string; status: string; terminal: boolean; tasks: JobTaskState[] }
@@ -54,7 +54,7 @@ export class SullaCliClient {
     return {
       jobId,
       status,
-      terminal: TERMINAL.has(status),
+      terminal: TERMINAL_STATUSES.includes(status),
       tasks:    (result?.tasks ?? []).map((task, index) => ({
         taskIndex:       task.taskIndex ?? index,
         lifecycleStatus: String(task.lifecycleStatus ?? task.status ?? 'unknown'),
@@ -71,10 +71,10 @@ export class SullaCliClient {
 /** True for a task that is running a turn right now (parked/queued/finished tasks are not load). */
 export class ActiveTaskPolicy {
   isActive(task: JobTaskState): boolean {
-    return task.lifecycleStatus === 'running' && !TERMINAL.has(task.status);
+    return task.lifecycleStatus === 'running' && !TERMINAL_STATUSES.includes(task.status);
   }
 
   isTerminal(job: JobState): boolean {
-    return job.terminal || (job.tasks.length > 0 && job.tasks.every(task => TERMINAL.has(task.lifecycleStatus) || TERMINAL.has(task.status)));
+    return job.terminal || (job.tasks.length > 0 && job.tasks.every(task => TERMINAL_STATUSES.includes(task.lifecycleStatus) || TERMINAL_STATUSES.includes(task.status)));
   }
 }
