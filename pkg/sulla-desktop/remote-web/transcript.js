@@ -14,7 +14,7 @@ export class TranscriptFormatter {
     this.minFontSize = 11;
     this.maxFontSize = 23;
     this.fontStep = 2;
-    this.standardKinds = new Set(['user', 'sulla', 'streaming', 'html', 'proactive', 'assistant', 'error', 'notice']);
+    this.standardKinds = new Set(['user', 'sulla', 'streaming', 'html', 'proactive', 'assistant', 'error', 'notice', 'tool_question', 'tool_approval']);
     this.traceKinds = new Set(['tool', 'thinking', 'heartbeat', 'memory', 'channel', 'patch', 'citation', 'subagent', 'subagent_exchange']);
     this.traceLabels = {
       tool:              'Tool',
@@ -98,21 +98,20 @@ export class TranscriptFormatter {
 
   messagesFingerprint(messages, running, streaming) {
     const list = messages || [];
-    const tail = list.slice(-6).map(m => `${ m?.id || '' }:${ String(m?.content || '').length }`).join(',');
+    const tail = list.slice(-6).map(m => `${ m?.id || '' }:${ m?.status || '' }:${ String(m?.content || '').length }`).join(',');
     return `${ list.length }|${ list[0]?.id || '' }|${ tail }|${ running ? 1 : 0 }|${ String(streaming || '').length }`;
   }
 
   filterMessages(messages, detailLevel) {
     const nonEmpty = (messages || [])
       .map(m => (m ? { ...m, content: this.cleanContent(m.content) } : null))
-      .filter(m => m && m.content.length > 0);
+      .filter(m => m && (m.content.length > 0 || m.kind === 'tool_question' || m.kind === 'tool_approval'));
     if (detailLevel === 'detailed') {
       return nonEmpty.filter(m => this.standardKinds.has(m.kind) || this.traceKinds.has(m.kind) || m.role === 'user' || m.role === 'assistant');
     }
 
     const standard = nonEmpty.filter((m) => {
       if (this.traceKinds.has(m.kind) || m.role === 'tool') return false;
-      if (m.kind === 'tool_approval' || m.kind === 'tool_question') return false;
       return this.standardKinds.has(m.kind) || m.role === 'user' || m.role === 'assistant';
     });
 
@@ -130,7 +129,7 @@ export class TranscriptFormatter {
     };
 
     for (const msg of messages) {
-      if (msg.kind === 'user' || msg.role === 'user' || msg.kind === 'error') {
+      if (msg.kind === 'user' || msg.role === 'user' || msg.kind === 'error' || msg.kind === 'tool_question' || msg.kind === 'tool_approval') {
         flushTurn();
         out.push(msg);
       } else if (msg.kind === 'proactive') {

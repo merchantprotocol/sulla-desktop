@@ -127,6 +127,20 @@ export interface RemoteChatMessage {
   status?:           string;
   agentReporting?:   'brief' | 'standard';
   replyDisposition?: 'interim' | 'final';
+  questionId?:       string;
+  approvalId?:       string;
+  title?:            string;
+  reason?:           string;
+  command?:          string;
+  expiresAt?:        number;
+  questions?:        Array<{
+    header?:      string;
+    question:     string;
+    options:      Array<string | { label: string; description?: string }>;
+    multiSelect?: boolean;
+    task?:        boolean;
+  }>;
+  answers?:          Array<{ question: string; selected: string[] }>;
   card?:             Record<string, unknown>;
 }
 

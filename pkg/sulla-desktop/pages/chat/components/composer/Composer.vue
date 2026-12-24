@@ -86,6 +86,7 @@
           />
         </div>
       </div>
+      <OpenDecisionBanner />
       <div class="composer-card">
         <div class="composer-top">
           <div v-if="remoteChat.bound.value" class="remote-chat-status" role="status">
@@ -242,6 +243,7 @@ import { ComposerGlow }    from './ComposerGlow';
 import EnvironmentPicker from './EnvironmentPicker.vue';
 import FilesAttachMenu, { type FilesReference } from './FilesAttachMenu.vue';
 import HeartbeatControl   from './HeartbeatControl.vue';
+import OpenDecisionBanner from './OpenDecisionBanner.vue';
 import QueueStrip         from './QueueStrip.vue';
 import ShelfPanel         from './ShelfPanel.vue';
 import StatusRollup       from './StatusRollup.vue';
