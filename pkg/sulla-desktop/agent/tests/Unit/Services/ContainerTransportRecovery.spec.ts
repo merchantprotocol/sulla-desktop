@@ -26,6 +26,7 @@ import * as runner from '../../../tools/util/CommandRunner';
 import { ClerkToolSessionResolver } from '@pkg/main/ClerkToolSessionResolver';
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { deriveCapabilitySigningKey, verifyCapabilityToken, issueCapabilityToken } from '@pkg/runtime/capabilityToken';
+import Logging from '@pkg/utils/logging';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
@@ -339,6 +340,9 @@ function guestLauncher(version: '1' | '2') {
   return { files, attached, detach: () => detach?.(), created: () => created };
 }
 
+// Liveness is one app-wide Docker events stream now; these specs are about transport and renewal, so it stays idle.
+const idleContainerEvents = { subscribe: () => () => {} };
+
 describe('launcher compatibility', () => {
   it('creates a persistent container on a v1-only image that can call Clerk', async() => {
     const { files, detach, created } = guestLauncher('1');
@@ -346,7 +350,7 @@ describe('launcher compatibility', () => {
     let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
     try {
       const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
-      lifecycle = await createAgentContainerLifecycle(run);
+      lifecycle = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
       expect(created()).toBe(true);
       const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
       expect(proof.tool_session_generation).toBeUndefined();
@@ -372,7 +376,7 @@ describe('launcher default transport ownership', () => {
     const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
     let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
     try {
-      lifecycle = await createAgentContainerLifecycle(run);
+      lifecycle = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
       const id = guest.files.get('SULLA_TOOL_SESSION')!;
       const verified = () => verifyCapabilityToken(guest.files.get('SULLA_API_TOKEN'), key, { category: 'clerk', tool: 'clerk_get_user' });
       const first = await verified();
@@ -489,5 +493,59 @@ describe('cold container inventory', () => {
       expect(registry.probe(binding.jobId, binding.threadId, 'desktop')).toBe(false);
       expect(guest).not.toHaveBeenCalled();
     } finally { guest.mockRestore(); }
+  });
+});
+
+// Story: The human sees no new error text when an agent's container dies or its capability can no longer be renewed.
+// Asked: 2026-12-23 · Source: Remove-the-band-aids brief, B4 (Memory/sulla/remove-bandaids/BRIEF.md)
+// Catches: the abort reasons changing, or a dead container / failed renewal no longer ending the agent's run
+describe('launcher abort reasons', () => {
+  async function launch() {
+    const guest = guestLauncher('2');
+    const port = host['port']; host['port'] = 1;
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const warn = vi.spyOn(Logging.background, 'warn').mockImplementation(() => {});
+    const graphAbort = vi.fn();
+    let onGone: ((detail: { source: string; missing: boolean }) => void) | undefined;
+    const containerEvents = { subscribe: (_name: string, listener: typeof onGone) => { onGone = listener; return () => {} } };
+    const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state: { ...state, metadata: { ...state.metadata, options: { abort: { abort: graphAbort } } } },
+      provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
+    const lifecycle = await createAgentContainerLifecycle(run, { containerEvents });
+    const logged = () => warn.mock.calls.map(call => String(call[0])).join('\n');
+    const cleanup = async() => {
+      guest.detach();
+      try { await lifecycle.close() } finally {
+        warn.mockRestore(); host['port'] = port; vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      }
+    };
+    return { guest, lifecycle, graphAbort, gone: (detail: { source: string; missing: boolean }) => onGone!(detail), logged, cleanup };
+  }
+
+  it('ends the run with "persistent runtime exited" when the container stops', async() => {
+    const t = await launch();
+    try {
+      t.gone({ source: 'die', missing: false });
+      expect(t.graphAbort).toHaveBeenCalledOnce();
+      expect(t.logged()).toContain('failed: persistent runtime exited');
+    } finally { await t.cleanup() }
+  });
+
+  it('ends the run with "persistent runtime disappeared" when the container is gone', async() => {
+    const t = await launch();
+    try {
+      t.gone({ source: 'reconcile', missing: true });
+      expect(t.graphAbort).toHaveBeenCalledOnce();
+      expect(t.logged()).toContain('failed: persistent runtime disappeared');
+    } finally { await t.cleanup() }
+  });
+
+  it('ends the run with "capability renewal failed" when the tool session is no longer live', async() => {
+    const t = await launch();
+    try {
+      host.revokeSession(t.guest.files.get('SULLA_TOOL_SESSION')!);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(t.graphAbort).toHaveBeenCalledOnce();
+      expect(t.logged()).toContain('failed: capability renewal failed');
+    } finally { await t.cleanup() }
   });
 });
