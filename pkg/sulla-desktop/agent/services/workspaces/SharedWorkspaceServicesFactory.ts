@@ -93,7 +93,7 @@ export class SharedWorkspaceServicesFactory {
         ? undefined
         : this.inputs.sessionSweeper ?? new SharedWorkspaceSessionSweeper({ guest, liveness }),
     });
-    this.built = { services, testRunner: new BranchTestRunner({ registry: services.registry, worktrees: services.worktrees, store: services.store }) };
+    this.built = { services, testRunner: new BranchTestRunner({ registry: services.registry, worktrees: services.worktrees, store: services.store, gate: services.gate }) };
     return this.built;
   }
 

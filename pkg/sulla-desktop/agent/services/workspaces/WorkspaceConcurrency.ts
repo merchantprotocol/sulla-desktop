@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 /**
  * Collapses concurrent calls for one key into one in-flight promise. 150
  * agents asking for the same repo within 10 s cause exactly one guest ensure;
@@ -53,11 +55,19 @@ export type WorkspaceGateRelease = () => void;
  *
  * Code the reset itself calls (ensureDuringReset, restore) must not enter the
  * gate: it would wait for the reset it is part of.
+ *
+ * Reentrant for readers: code running inside `withReader` for a repo (a
+ * branch test run holding a token for its whole run) that enters again for
+ * the same repo (its ensure, attach, detach) takes another token without
+ * waiting. Waiting there would deadlock: a reset that closed in between
+ * waits for the outer token, and the inner enter waits for the reset.
  */
 export class WorkspaceResetGate {
   private readonly closed = new Map<string, { done: Promise<void>; open: () => void }>();
   private readonly readers = new Map<string, number>();
   private readonly drained = new Map<string, () => void>();
+  /** The repos the current async context already holds a read token for. */
+  private readonly held = new AsyncLocalStorage<ReadonlySet<string>>();
 
   isResetting(repo: string): boolean {
     return this.closed.has(repo);
@@ -69,7 +79,7 @@ export class WorkspaceResetGate {
 
   /** Waits while a reset runs, then holds a read token until the returned release is called. */
   async enter(repo: string): Promise<WorkspaceGateRelease> {
-    await this.whenOpen(repo);
+    if (!this.held.getStore()?.has(repo)) await this.whenOpen(repo);
     this.readers.set(repo, (this.readers.get(repo) ?? 0) + 1);
     let released = false;
     return () => {
@@ -85,11 +95,13 @@ export class WorkspaceResetGate {
     };
   }
 
-  /** Runs `action` holding a read token. */
+  /** Runs `action` holding a read token; nested enters for `repo` inside it do not wait. */
   async withReader<T>(repo: string, action: () => Promise<T>): Promise<T> {
     const release = await this.enter(repo);
     try {
-      return await action();
+      const held = new Set(this.held.getStore() ?? []);
+      held.add(repo);
+      return await this.held.run(held, action);
     } finally {
       release();
     }
