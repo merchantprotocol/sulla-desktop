@@ -98,7 +98,7 @@ suite('PostgresAgentInboxRepository',()=>{
 
     const rows=await database.query(`SELECT message_id,lease_owner,delivered_at FROM agent_inbox_messages WHERE message_id=ANY($1::text[])`,[[stuckId,doneId]]);
     expect(rows.find((r:any)=>r.message_id===stuckId)).toMatchObject({lease_owner:null,delivered_at:null});
-    expect(rows.find((r:any)=>r.message_id===doneId)?.delivered_at).not.toBeNull();
+    expect(rows.find((r:any)=>r.message_id===doneId)!.delivered_at).not.toBeNull();
     expect((await repository.claim(target,'new-process')).entries.map(e=>e.envelope.ids.messageId)).toEqual([stuckId]);
   });
   it('acknowledges only the exact provider-consumed IDs even while their original lease is held',async()=>{ // risk: duplicate peer delivery after an active-run steer
