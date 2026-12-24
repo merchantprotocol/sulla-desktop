@@ -9,6 +9,7 @@ on:
       - 'pkg/sulla-desktop/agent/services/HeartbeatRunLease.ts'
       - 'pkg/sulla-desktop/agent/services/HeartbeatWakeCoalescer.ts'
       - 'pkg/sulla-desktop/agent/tests/Redis/**'
+      - 'pkg/sulla-desktop/agent/app/Repositories/HeartbeatRunLeaseRepository.ts'
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,4 +38,4 @@ jobs:
       - name: Run lease specs against real Redis
         env:
           REDIS_URL: redis://127.0.0.1:6379
-        run: node --experimental-transform-types --test pkg/sulla-desktop/agent/tests/Redis/HeartbeatRunLease.redis-test.mts
+        run: node --experimental-transform-types --import ./pkg/sulla-desktop/agent/tests/Redis/support/ts-resolve-register.mjs --test pkg/sulla-desktop/agent/tests/Redis/HeartbeatRunLease.redis-test.mts
