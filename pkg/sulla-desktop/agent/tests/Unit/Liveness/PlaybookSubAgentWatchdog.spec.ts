@@ -48,7 +48,7 @@ describe('PlaybookController sub-agent watchdog liveness floor', () => {
   });
 
   it('C6: does not fail a sub-agent inside one 90-minute tool call', async() => {
-    // risk: orchestration liveness — a silent build failed the sub-agent at ~14 min (bumps) and the 30-min cap killed it
+    // risk: orchestration liveness — a silent build failed the sub-agent at ~14 min (bumps)
     vi.useFakeTimers();
     vi.setSystemTime(0);
     let build!: TurnToolActivity;
@@ -58,6 +58,27 @@ describe('PlaybookController sub-agent watchdog liveness floor', () => {
     });
     await vi.advanceTimersByTimeAsync(90 * MINUTE);
     build.finished('build-1');
+    agent.finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await agent.outcome).toEqual({ value: 'done' });
+  });
+
+  // Story: A sub-agent that keeps making progress is never killed by a wall-clock cap; only silence ends it.
+  // Asked: 2026-12-23 · Source: Remove-the-band-aids brief, Phase 3 (Memory/sulla/remove-bandaids/BRIEF.md)
+  // Catches: an absolute max-runtime cap returning, which would kill a long, still-active sub-agent mid-task
+  it('does not kill a sub-agent that keeps making activity past 30 minutes, and still finishes it normally', async() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const agent = new ScriptedSubAgent(new PlaybookController({} as any), 'long worker', self => {
+      setInterval(() => { self.state.metadata.lastActivityMs = Date.now() }, MINUTE);
+    });
+    let settled = false;
+    void agent.outcome.then(() => { settled = true });
+    await vi.advanceTimersByTimeAsync(31 * MINUTE);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(3 * 60 * MINUTE);
+    expect(settled).toBe(false);
+    expect(agent.state.messages).toEqual([]);
     agent.finish();
     await vi.advanceTimersByTimeAsync(0);
     expect(await agent.outcome).toEqual({ value: 'done' });

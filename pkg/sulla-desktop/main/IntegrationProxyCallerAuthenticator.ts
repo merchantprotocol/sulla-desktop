@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 
 import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
+import { launcherCapabilityLiveSet } from '@pkg/agent/services/LauncherCapabilityLiveSet';
 import { scopeToolExecutionContextToAccount } from '@pkg/agent/tools/credentialScope';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import {
@@ -13,6 +14,7 @@ import {
   deriveCapabilitySigningKey,
   scopeAllows,
   verifyCapabilityToken,
+  type CapabilityLifecycleLiveness,
   type CapabilityTokenClaims,
 } from '@pkg/runtime/capabilityToken';
 
@@ -63,6 +65,8 @@ export interface IntegrationProxyCallerAuthenticatorPorts {
   readonly scopeToAccount?:   (ctx: ToolExecutionContext, integrationId: string, accountId: string) => Promise<ToolExecutionContext>;
   readonly resolveGraphChannel?: (threadId: string) => string | undefined;
   readonly now?:              () => number;
+  /** Agent-container lifecycle liveness for the default verifier (Desktop's in-process set). */
+  readonly lifecycles?:       CapabilityLifecycleLiveness;
   readonly verifyCapability?: (
     token: string | undefined,
     signingKey: string | Buffer,
@@ -118,7 +122,8 @@ export class IntegrationProxyCallerAuthenticator {
         : undefined;
     });
     this.now = ports.now ?? Date.now;
-    this.verifyCapability = ports.verifyCapability ?? ((token, key, options) => verifyCapabilityToken(token, key, options));
+    const lifecycles = ports.lifecycles ?? launcherCapabilityLiveSet;
+    this.verifyCapability = ports.verifyCapability ?? ((token, key, options) => verifyCapabilityToken(token, key, { ...options, lifecycles }));
     this.loopbackAddresses = new Set(IntegrationProxyCallerAuthenticator.STRICT_LOOPBACK_ADDRESSES);
   }
 
