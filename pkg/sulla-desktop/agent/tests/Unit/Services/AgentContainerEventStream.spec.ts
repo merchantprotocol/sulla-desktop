@@ -223,6 +223,29 @@ describe('AgentContainerEventStream liveness', () => {
     expect(listener).not.toHaveBeenCalled();
   });
 
+  // Story: B1 — a dropped confirm about an earlier container never aborts a later container of the same name
+  // Asked: 2026-12-23 · Source: remove-the-band-aids brief B1 + Opus r3 S-D (manager direction 2026-12-24)
+  // Catches: a stale confirm (dropped by wake()) landing after a NEW subscription for the same name and notifying it
+  it('does not notify a later subscription of the same name when a dropped confirm answers late', async() => {
+    const { source, state, stream, gone } = setup(running('a'));
+    const first = gone('a');
+    await flush();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve });
+    state.inspect.mockImplementation(async() => { await gate; return { State: { Running: false, Status: 'exited', ExitCode: 1 } } });
+    source.last.onLine(event('die', 'a'));
+    await flush();
+    stream.wake('system resume');
+    await flush();
+    first.unsubscribe();
+    const second = gone('a'); // the replacement container, same name
+    await flush();
+    release();
+    await flush();
+    expect(first.listener).not.toHaveBeenCalled();
+    expect(second.listener).not.toHaveBeenCalled();
+  });
+
   it('stops its one process when the last subscriber leaves', async() => {
     const { source, stream, gone } = setup(running('a', 'b'));
     const a = gone('a'); const b = gone('b');

@@ -40,7 +40,10 @@ describe('sulla-tools lifecycle liveness (Redis allowlist)', () => {
 
   it('fails closed when Redis errors', async() => {
     const lifecycles = liveness({ [liveKey('life-1')]: 'run-2' }, new Error('redis unavailable'));
-    await expect(verifyCapabilityToken(token('run-2'), signingKey, { lifecycles })).rejects.toThrow();
+    // Never a success, and never the 'scope' code (the only one the HTTP layer answers other than 401).
+    const failure = await verifyCapabilityToken(token('run-2'), signingKey, { lifecycles }).then(() => null, (e: unknown) => e);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as { code?: string }).code).not.toBe('scope');
   });
 
   it('never treats an empty run as live', async() => {
