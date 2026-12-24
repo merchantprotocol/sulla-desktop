@@ -186,6 +186,16 @@ it.each([
   expect(mocks.hset).toHaveBeenCalledWith('sulla_settings', 'b', CachedSettingRecord.encode('x', undefined));
 });
 
+// Story: After the heartbeat setting migrations, no process keeps serving the retired prompt or the stale heartbeat model pin from Redis
+// Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md A8c/A3, live acceptance round 3 (migrations 0211/0212)
+// Catches: Redis still answering with the old modelRouting heartbeat pin or idea-lab prompt after the database was cleaned
+it('evicts the retired heartbeat prompt and the model routing from Redis on boot', async() => {
+  mocks.hget.mockResolvedValue('loaded');
+  await SullaSettingsModel.initialize();
+  expect(mocks.hdel).toHaveBeenCalledWith('sulla_settings', 'heartbeatPrompt', 'heartbeatMobileInstructions');
+  expect(mocks.hdel).toHaveBeenCalledWith('sulla_settings', 'modelRouting');
+});
+
 // Story: The internal marker never shows up as a user setting
 // Asked: 2026-12-23 · Source: A14 acceptance line, PR #4537
 // Catches: getByPattern('*') returning the marker field (or its envelope-less value) to callers

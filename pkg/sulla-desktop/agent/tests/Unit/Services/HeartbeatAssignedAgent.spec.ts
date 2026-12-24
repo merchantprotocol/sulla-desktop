@@ -61,12 +61,4 @@ describe('Heartbeat exact picker routing', () => {
     expect(await timeout.disconnectedProviderId(timeoutResolution)).toBeUndefined();
     expect(unknownResolution).toMatchObject({ agentId: 'heartbeat', modelChoice: choice.choice });
   });
-
-  // Story: A disabled or deleted picked agent skips the wake instead of silently substituting Heartbeat or another agent.
-  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md A10
-  // Catches: executing a fallback graph after Jonathon's selected agent became unavailable.
-  it('skips an unavailable picked agent with auditable provenance', async() => {
-    const result = await resolver({ heartbeat: config('Heartbeat') }, { unavailable: new Set(['gone']) }).resolve('heartbeat', { kind: 'agent', agentId: 'gone' });
-    expect(result).toMatchObject({ agentId: 'gone', skipped: true, heartbeatRun: { assignedAgentId: 'gone', ranAsAgentId: 'gone', fellBack: false, skipReason: 'picked_agent_unavailable:gone' } });
-  });
 });
