@@ -307,6 +307,11 @@ export class BackendGraphWebSocketService {
   private suspendedRuns = new Set<string>();
   private readonly pendingSleepResumes = new Map<string, object>();
   private readonly relayRuns = new Map<string, { id: string; controller: AbortController }>();
+  /** Turns claimed by dispatchToAgent, including the readiness-admission window before activeAborts exists. */
+  private admittedTurnsMap?: Map<string, number>;
+  private get admittedTurns(): Map<string, number> {
+    return (this.admittedTurnsMap ??= new Map());
+  }
   private readonly readinessWaits = new Map<string, Set<AbortController>>();
   private heartbeatTurnGates?: Map<string, ChatHeartbeatTurnGate>;
   private readonly dispatchedRuns = new Set<Promise<unknown>>();
@@ -1294,6 +1299,18 @@ export class BackendGraphWebSocketService {
   /** True while a turn is in flight for this thread (an idle chat is not running). */
   hasActiveRun(channelId: string, threadId: string): boolean {
     return this.activeAborts.has(this.abortKey(channelId, threadId));
+  }
+
+  /** True while a thread has a run owner or a dispatch admitted but not yet represented in activeAborts. */
+  hasActiveOrPendingRun(channelId: string, threadId: string): boolean {
+    const suffix = `|${ threadId }`;
+    const admitted = [...this.admittedTurns].some(([key, count]) => count > 0 && key.endsWith(suffix));
+    const waitingForReadiness = [...this.readinessWaits].some(([key, waiters]) => key.endsWith(suffix) && waiters.size > 0);
+    return this.hasActiveRun(channelId, threadId)
+      || this.hasActiveRunOnAnotherChannel(channelId, threadId)
+      || admitted
+      || waitingForReadiness
+      || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
   }
 
   /** Resolves whether this turn runs in the VM or a container. */
@@ -3893,6 +3910,7 @@ export class BackendGraphWebSocketService {
     }
     const threadId = threadIdFromMsg || nextThreadId();
     const key = this.abortKey(channelId, threadId);
+    this.admittedTurns.set(key, (this.admittedTurns.get(key) ?? 0) + 1);
     const controller = relayController ?? new AbortController();
     const waiters = this.readinessWaits.get(key) ?? new Set<AbortController>();
     waiters.add(controller);
@@ -3969,6 +3987,9 @@ export class BackendGraphWebSocketService {
         if (gate?.idle) this.heartbeatTurnGates?.delete(threadId);
         waiters.delete(controller);
         if (!waiters.size) this.readinessWaits.delete(key);
+        const admittedCount = this.admittedTurns.get(key) ?? 0;
+        if (admittedCount <= 1) this.admittedTurns.delete(key);
+        else this.admittedTurns.set(key, admittedCount - 1);
         const pendingQuotaWait = (GraphRegistry.get(threadId)?.state.metadata as any)?.quotaWait as { providerId?: unknown; accountRef?: unknown } | undefined;
         if (!heartbeat && typeof pendingQuotaWait?.providerId === 'string') {
           void this.quotaWaitResume?.resumeIfClear(
