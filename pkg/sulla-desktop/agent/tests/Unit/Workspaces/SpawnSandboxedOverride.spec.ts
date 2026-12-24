@@ -49,14 +49,14 @@ describe('spawn_agent "sandboxed" override', () => {
     const { worker, launch } = harness();
     const result: any = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'luna', sandboxed }] });
     expect(result.success, JSON.stringify(result)).toBe(true);
-    expect(launch.mock.calls[0][0][0].sandboxed).toBe(sandboxed);
+    expect((launch.mock.calls[0][0] as any[])[0].sandboxed).toBe(sandboxed);
   });
 
   it('leaves the override unset when the spawn does not give one', async() => {
     const { worker, launch } = harness();
     const result: any = await worker.call({ tasks: [{ prompt: 'synthetic work', agentId: 'luna' }] });
     expect(result.success, JSON.stringify(result)).toBe(true);
-    expect(launch.mock.calls[0][0][0].sandboxed).toBeUndefined();
+    expect((launch.mock.calls[0][0] as any[])[0].sandboxed).toBeUndefined();
   });
 
   it('refuses a non-boolean value and launches nothing', async() => {

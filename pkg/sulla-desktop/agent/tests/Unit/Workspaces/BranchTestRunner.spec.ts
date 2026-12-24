@@ -28,7 +28,7 @@ describe('BranchTestRunner (agents run a worker branch\'s tests without pushing)
   // Asked: 2026-12-23 · Source: Jonathon, shared-workspaces BRIEF.md
   // Catches: a test run reporting the wrong exit code/pass state, or flagging tree changes wrongly
   it('reports pass/fail from the command exit code and the output tail', async() => {
-    const { runner } = harness(async() => header(1, 5) + 'boom\n');
+    const { runner } = harness(async() => header(1, 5, 0) + 'boom\n');
     const report = await runner.run({ repo: 'acme/widgets', branch: 'feat/x', command: 'yarn test' });
     expect(report).toMatchObject({ exitCode: 1, passed: false, timedOut: false, outputTail: 'boom\n', outputTruncated: false, worktreeChanged: false, source: 'pushed-branch', detached: true });
   });

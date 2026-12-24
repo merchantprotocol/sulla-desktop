@@ -28,7 +28,7 @@ describe('one writer per branch', () => {
   it('lets a new job take over a dead holder\'s lease, and clears its stale git lock', async() => {
     h.alive.add('job-a');
     const first = await h.worktrees.attach(h.workspace, 'feat/x', 'job-a');
-    const gitDir = await h.git(h.p(first.path), 'rev-parse', '--absolute-git-dir');
+    const gitDir = h.p(await h.git(h.p(first.path), 'rev-parse', '--absolute-git-dir'));
     const stale = `${ gitDir }/index.lock`;
     fs.writeFileSync(stale, '');
     const old = new Date(Date.now() - 10 * 60_000);
@@ -46,7 +46,7 @@ describe('one writer per branch', () => {
   it('keeps its own live git locks when the same job re-attaches', async() => {
     h.alive.add('job-a');
     const first = await h.worktrees.attach(h.workspace, 'feat/x', 'job-a');
-    const gitDir = await h.git(h.p(first.path), 'rev-parse', '--absolute-git-dir');
+    const gitDir = h.p(await h.git(h.p(first.path), 'rev-parse', '--absolute-git-dir'));
     const old = new Date(Date.now() - 10 * 60_000);
     for (const name of ['index.lock', 'HEAD.lock']) {
       fs.writeFileSync(`${ gitDir }/${ name }`, '');
