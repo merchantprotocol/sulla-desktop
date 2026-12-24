@@ -17,6 +17,8 @@ type ProviderLimitProbe = { capture(): Promise<UsageLimitSnapshot | null> };
 type LimitRefreshState = { lastAttemptAt: number; inFlight?: Promise<void> };
 
 export class ProviderUsageService extends Service {
+  /** A rolled window stays visible (as stale) this long after its reset, then is dropped. */
+  private static readonly ROLLED_LIMIT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
   private readonly limitRefreshes = new Map<string, LimitRefreshState>();
 
   constructor(
@@ -54,7 +56,11 @@ export class ProviderUsageService extends Service {
       for (const window of incoming.windows) {
         merged.set(window.id, window);
       }
-      const windows = [...merged.values()];
+      const rolledCutoff = this.now().getTime() - ProviderUsageService.ROLLED_LIMIT_RETENTION_MS;
+      const windows = [...merged.values()].filter((window) => {
+        const resetAt = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
+        return !Number.isFinite(resetAt) || resetAt >= rolledCutoff;
+      });
       const value = {
         providerId,
         // Retain rolled windows so QuotaFreshness can label them stale instead of

@@ -8,10 +8,11 @@ import type {
   MeterableUsageRow,
   NormalizedUsageRecord,
   ProviderUsageSummary,
-  UsageLimitSnapshot,
+  UsageLimitReport,
   UsageProviderDefinition,
   UsageSummary,
 } from './ProviderUsageTypes';
+import { QuotaFreshness } from './QuotaFreshness';
 import { UsageAggregator } from './UsageAggregator';
 import { UsageRecordCodec } from './UsageRecordCodec';
 import { MeterableUsageNormalizer, UsageSourceNormalizerRegistry } from './UsageSourceStrategies';
@@ -25,6 +26,7 @@ export class UsageSummaryBuilder extends Service {
     private readonly codec: UsageRecordCodec,
     private readonly providers: Readonly<Record<string, UsageProviderDefinition>>,
     private readonly now: () => Date,
+    private readonly freshness: QuotaFreshness = new QuotaFreshness(now),
   ) {
     super();
   }
@@ -128,11 +130,16 @@ export class UsageSummaryBuilder extends Service {
     return summaries;
   }
 
-  private async limits(definitions: UsageProviderDefinition[]): Promise<Record<string, UsageLimitSnapshot | null>> {
-    const limits: Record<string, UsageLimitSnapshot | null> = {};
+  private async limits(definitions: UsageProviderDefinition[]): Promise<Record<string, UsageLimitReport | null>> {
+    const limits: Record<string, UsageLimitReport | null> = {};
     for (const provider of definitions) {
+      // A provider with a limit source always reports: live, stale (with a reason) or
+      // not_reported. Null is reserved for providers that have no quota concept.
       limits[provider.id] = provider.limitSource
-        ? this.codec.snapshot(await this.repository.setting(provider.limitSource.key, null))
+        ? this.freshness.report(
+          provider.id,
+          this.codec.snapshot(await this.repository.setting(provider.limitSource.key, null)),
+        )
         : null;
     }
     return limits;

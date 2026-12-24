@@ -28,6 +28,26 @@ export interface UsageLimitSnapshot {
   capturedAt: string;
   windows: UsageLimitWindow[];
 }
+/** Why a recorded limit window is not shown as live. */
+export type UsageLimitStaleReason =
+  | 'reset_passed'
+  | 'captured_over_1h'
+  | 'captured_before_window'
+  | 'captured_in_future'
+  | 'capture_time_unknown';
+export type UsageLimitState = 'live' | 'stale' | 'not_reported';
+export interface UsageLimitWindowReport extends UsageLimitWindow {
+  state: 'live' | 'stale';
+  staleReason: UsageLimitStaleReason | null;
+}
+/** A provider's limit windows as shown: live, stale (with reason), or not reported by the provider. */
+export interface UsageLimitReport {
+  providerId: string;
+  state: UsageLimitState;
+  staleReason: UsageLimitStaleReason | null;
+  capturedAt: string | null;
+  windows: UsageLimitWindowReport[];
+}
 export type UsageSource = { kind: 'settings'; key: string } | { kind: 'meterable'; providerId: string };
 export interface UsageProviderDefinition {
   id: string;
@@ -86,7 +106,8 @@ export interface UsageSummary {
   providers: ProviderUsageSummary[];
   models: ModelUsageSummary[];
   daily: DailyUsageSummary[];
-  limits: Record<string, UsageLimitSnapshot | null>;
+  /** Providers with a limit source always report; others have no quota concept and stay null. */
+  limits: Record<string, UsageLimitReport | null>;
   pricing: UsagePricingCoverage;
 }
 export interface NormalizedUsageRecord extends CliUsageRecord {
