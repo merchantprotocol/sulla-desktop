@@ -107,7 +107,7 @@ const resolver = new ClerkToolSessionResolver(host, { issueLocalBrokerContext: l
 
 function liveLauncher() {
   const issuer = new ContainerSessionLeases(binding, host, ['clerk_get_user'], 'fixture', key, 60_000,
-    { replace: () => Promise.resolve(), remove: () => Promise.resolve() });
+    { replace: () => Promise.resolve(), remove: () => Promise.resolve() }, '2', Infinity, 'fixture-run');
   const unregister = agentContainerRuntimeRegistry.register(binding, issuer);
   const launcher = host.registerSession(state, 60_000, binding);
   return { issuer, unregister, launcher };
@@ -231,7 +231,7 @@ describe('session registration authority', () => {
     const policy = new ClerkToolSessionResolver(host, local, () => null, new AgentAwarenessPolicy());
     const resolve = () => policy.resolveSession(root.id, 'clerk_get_user', new AbortController().signal);
     const issuer = new ContainerSessionLeases(binding, host, ['clerk_get_user'], 'fixture', key, 60_000,
-      { replace: () => Promise.resolve(), remove: () => Promise.resolve() });
+      { replace: () => Promise.resolve(), remove: () => Promise.resolve() }, '2', Infinity, 'fixture-run');
     const unregister = agentContainerRuntimeRegistry.register(binding, issuer);
     try {
       const caller = await resolve();
@@ -392,7 +392,7 @@ describe('launcher default transport ownership', () => {
       const original = agentContainerRuntimeRegistry.require({ ...fresh, request_id: 'fixture' });
       const other = { ...binding }; // Replacement at the same pod, including identical identity labels.
       const issuer = new ContainerSessionLeases(other, host, ['meta/ping'], 'other', key, 60_000,
-        { replace: () => Promise.resolve(), remove: () => Promise.resolve() });
+        { replace: () => Promise.resolve(), remove: () => Promise.resolve() }, '2', Infinity, 'fixture-run');
       const unregister = agentContainerRuntimeRegistry.register(other, issuer);
       const otherDefault = host.registerSession(state, 60_000, other);
       try {

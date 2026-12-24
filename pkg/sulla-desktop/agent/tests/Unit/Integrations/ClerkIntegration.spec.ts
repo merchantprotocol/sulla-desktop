@@ -639,7 +639,7 @@ describe('Clerk guarded egress', () => {
     const leases = new ContainerSessionLeases(binding, host, [name], 'forwarded-lifecycle', key, 60_000, {
       replace: async() => {},
       remove:  async() => {},
-    });
+    }, '2', Infinity, 'fixture-run');
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
     const graphLookup = vi.spyOn(GraphRegistry, 'get').mockImplementation((requestedThreadId) => requestedThreadId === threadId
       ? { graph: {} as any, state: cachedGraphState }
@@ -741,7 +741,7 @@ describe('Clerk guarded egress', () => {
     const leases = new ContainerSessionLeases(binding, host, [name], 'lifecycle', key, 60_000, {
       replace: async(key, value) => { written.set(key, value); },
       remove: async key => { written.delete(key); },
-    });
+    }, '2', Infinity, 'fixture-run');
     const a = host.registerSession(state, 120_000, binding);
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
     const b = agentContainerRuntimeRegistry.withRuntime(binding, () => host.registerSession(state, 120_000));
@@ -810,7 +810,7 @@ describe('Clerk guarded egress', () => {
     const leases = new ContainerSessionLeases(binding, host, ['clerk/*'], 'lifecycle', key, 60_000, {
       replace: async(name, value) => { writeFileSync(join(dir, name), value, { mode: 0o600 }); },
       remove: async name => { rmSync(join(dir, name), { force: true }); },
-    });
+    }, '2', Infinity, 'fixture-run');
     const state = { metadata: { threadId: 'nested-thread' } } as BaseThreadState;
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
     for (const id of ['launcher', 'provider', 'nested']) host.rebindSession(id, state, 120_000, binding);
@@ -884,7 +884,7 @@ describe('Clerk guarded egress', () => {
     const { id } = host.registerSession(state, 60_000, binding);
     const leaseKey = deriveCapabilitySigningKey('fixture');
     const issuer = binding ? new ContainerSessionLeases(binding, host, [name], 'fixture', leaseKey, 60_000,
-      { replace: async() => {}, remove: async() => {} }) : undefined;
+      { replace: async() => {}, remove: async() => {} }, '2', Infinity, 'fixture-run') : undefined;
     const unregister = binding && issuer ? agentContainerRuntimeRegistry.register(binding, issuer) : undefined;
     if (issuer) issuer.issue(id);
     const session = host.getToolSession(id)!;
