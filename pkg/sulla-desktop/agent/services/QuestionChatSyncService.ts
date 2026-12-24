@@ -18,6 +18,11 @@ export interface ResolveQuestionInChatInput {
   answers?:       { question: string; selected: string[] }[];
 }
 
+export interface DismissOutdatedQuestionInput {
+  decisionId: string;
+  reason?:    string;
+}
+
 export interface ResolveQuestionInChatResult {
   settled: boolean;
   reason?: string;
@@ -124,6 +129,59 @@ export class QuestionChatSyncService {
       settledAt,
       payloadPatch:      { answeredInChat: true },
       routeHistoryEntry: this.routeHistoryEntry(record, settledAt),
+    });
+    if (!updated) {
+      return { settled: false, reason: 'Question is already closed or ineligible.' };
+    }
+
+    this.callbacks.changed(updated);
+    return { settled: true, record: updated };
+  }
+
+  /**
+   * Marks an open inbox question or task card as expired (`obsolete_in_chat`)
+   * once the human replied after it and the agent determines it is outdated,
+   * superseded, or no longer needed. Never applies to approvals, publish
+   * requests, or delegated agent questions.
+   */
+  async dismissOutdatedInChat(verifiedThreadId: string, input: DismissOutdatedQuestionInput): Promise<ResolveQuestionInChatResult> {
+    const threadId = typeof verifiedThreadId === 'string' ? verifiedThreadId.trim() : '';
+    if (!threadId) return { settled: false, reason: 'A verified tool session is required.' };
+    const decisionId = typeof input?.decisionId === 'string' ? input.decisionId.trim() : '';
+    if (!decisionId || decisionId.length > 300) return { settled: false, reason: 'A valid decisionId is required.' };
+
+    const record = await this.pendingDecisions.findById(decisionId);
+    if (!record) return { settled: false, reason: 'Question not found.' };
+    if (record.conversationId !== threadId) {
+      return { settled: false, reason: 'Question does not belong to this conversation.' };
+    }
+    if (record.kind !== 'question') {
+      return { settled: false, reason: 'Only question cards can be dismissed as outdated; approvals require explicit user action.' };
+    }
+    if (record.payload?.filesPublishRequestId || record.payload?.publishBatch) {
+      return { settled: false, reason: 'Publish approvals require explicit user action.' };
+    }
+    if (record.payload?.answerRoute !== 'inbox') {
+      return { settled: false, reason: 'Only persistent inbox question cards can be dismissed as outdated.' };
+    }
+    if (this.isDelegatedOrRoutedQuestion(record)) {
+      return { settled: false, reason: 'Delegated agent questions routed through an agent hierarchy cannot be dismissed from chat.' };
+    }
+    if (this.isClosedForChatSync(record) || record.expiredReason) {
+      return { settled: false, reason: 'Question is already closed.' };
+    }
+
+    const hasHumanReply = await this.store.hasHumanReplyAfter(threadId, record.createdAt);
+    if (!hasHumanReply) {
+      return { settled: false, reason: 'No human chat reply was found in this conversation after this question card was created.' };
+    }
+
+    const cleanReason = this.cleanSummary(input.reason);
+    const updated = await this.store.dismissOutdatedInChat?.({
+      id:             record.id,
+      conversationId: threadId,
+      settledAt:      this.clock.now(),
+      ...(cleanReason ? { reason: cleanReason } : {}),
     });
     if (!updated) {
       return { settled: false, reason: 'Question is already closed or ineligible.' };

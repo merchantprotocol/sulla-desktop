@@ -533,12 +533,19 @@ export async function runSubconsciousMiddleware(
     awaitedTasks.push(timed('subagent-directory', 'Checking subagents', runSubagentDirectory(recallState)));
   }
 
+  // Open question cards — single table read so the agent can spot answered or
+  // outdated cards on the current turn with zero extra LLM calls.
+  if (typeof meta.threadId === 'string' && meta.threadId) {
+    launched.push('open-questions');
+    awaitedTasks.push(timed('open-questions', 'Checking open questions', runOpenQuestions(recallState)));
+  }
+
   console.log(`[SubconsciousMiddleware] Launched (pre-turn recalls): ${ launched.join(', ') } | messages: ${ state.messages.length }`);
 
   // Recall is intentionally unbounded per Jonathon's standing rule. Wait for
   // every requested recall to finish; independent tasks still run in parallel.
   const settledResults = await Promise.allSettled(awaitedTasks);
-  const contextKeys = ['brainMemoryContext', 'brainMemoryStats', 'multiDomainMemoryStats', 'teamDirectoryContext', 'skillRecallContext', 'subagentDirectoryContext', 'fileMemoryIndexContext'];
+  const contextKeys = ['brainMemoryContext', 'brainMemoryStats', 'multiDomainMemoryStats', 'teamDirectoryContext', 'skillRecallContext', 'subagentDirectoryContext', 'openQuestionsContext', 'fileMemoryIndexContext'];
   for (const key of contextKeys) meta[key] = recallMeta[key];
   const failures = settledResults.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
   const elapsed = Date.now() - startTime;
@@ -813,5 +820,15 @@ async function runSubagentDirectory(state: BaseThreadState): Promise<void> {
     (state.metadata as any).subagentDirectoryContext = await buildSubagentDirectoryContext((state.metadata as any).threadId);
   } catch (err) {
     console.warn('[SubconsciousMiddleware] subagent directory failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+/** Best effort: a decision read failure just means no open-questions block this turn. */
+async function runOpenQuestions(state: BaseThreadState): Promise<void> {
+  try {
+    const { buildOpenQuestionsContext } = await import('../services/OpenQuestionsContextBuilder');
+    (state.metadata as any).openQuestionsContext = await buildOpenQuestionsContext((state.metadata as any).threadId);
+  } catch (err) {
+    console.warn('[SubconsciousMiddleware] open questions check failed:', err instanceof Error ? err.message : err);
   }
 }

@@ -1286,8 +1286,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    * Also drops first-turn synthetic carrier messages once emptied.
    */
   protected stripInjectedContextBlocks(state: BaseThreadState): void {
-    const BLOCK_RE = /\n*<(installed_skills|support_context|team_directory|subagent_directory|routine_digest|lane_health)>[\s\S]*?<\/\1>/g;
-    const MARKER_RE = /<(?:installed_skills|support_context|team_directory|subagent_directory|routine_digest|lane_health)>/;
+    const BLOCK_RE = /\n*<(installed_skills|support_context|team_directory|subagent_directory|open_questions|routine_digest|lane_health)>[\s\S]*?<\/\1>/g;
+    const MARKER_RE = /<(?:installed_skills|support_context|team_directory|subagent_directory|open_questions|routine_digest|lane_health)>/;
 
     for (const msg of state.messages) {
       if (msg.role !== 'assistant') continue;
@@ -1374,6 +1374,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       ['support_context', 'supportContext'],
       ['team_directory', 'teamDirectoryContext'],
       ['subagent_directory', 'subagentDirectoryContext'],
+      ['open_questions', 'openQuestionsContext'],
       ['brain_memory', 'brainMemoryContext'],
     ];
     if (!isWorkflowTurn) {

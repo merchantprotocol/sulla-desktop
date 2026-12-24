@@ -21,7 +21,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { BaseTool, type InputSchemaDef, type ToolResponse } from '../base';
 
 import { decisionService } from '@pkg/agent/services/DecisionService';
-import type { ResolveQuestionInChatInput } from '@pkg/agent/services/QuestionChatSyncService';
+import type { DismissOutdatedQuestionInput, ResolveQuestionInChatInput } from '@pkg/agent/services/QuestionChatSyncService';
 import type { QuestionChatResolvePort } from '../toolDecisionPort';
 import {
   formatQuestionReceipt,
@@ -37,7 +37,7 @@ export class AskUserQuestionWorker extends BaseTool {
   }
 
   name = 'ask_user_question';
-  description = 'Save a persistent question card in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. The tool returns immediately without parking the asker; continue independent work or end the turn naturally, and do decision-dependent work only after the answer arrives as ordinary later input. Replies identify who answered. When the human answers an open plain question in chat instead of clicking the card, call ask_user_question with resolveAnsweredInChat ({ decisionId, answerSummary }) to keep the inline card and Decide in sync (never for approvals or task: true cards).';
+  description = 'Save a persistent question card in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. The tool returns immediately without parking the asker; continue independent work or end the turn naturally, and do decision-dependent work only after the answer arrives as ordinary later input. Replies identify who answered. When the human answers an open plain question in chat instead of clicking the card, call ask_user_question with resolveAnsweredInChat ({ decisionId, answerSummary }) to keep the inline card and Decide in sync (never for approvals or task: true cards). When an open question or task card shown in <open_questions> is outdated, superseded, or no longer needed after the human replied, call ask_user_question with dismissOutdatedInChat ({ decisionId, reason }).';
 
   schemaDef: InputSchemaDef = {
     questions: {
@@ -70,7 +70,7 @@ export class AskUserQuestionWorker extends BaseTool {
     resolveAnsweredInChat: {
       type:        'object',
       optional:    true,
-      description: 'Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Mutually exclusive with questions. Never applies to approvals, publish requests, or task: true cards.',
+      description: 'Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Mutually exclusive with questions and dismissOutdatedInChat. Never applies to approvals, publish requests, or task: true cards.',
       properties:  {
         decisionId:    { type: 'string', description: 'The decision id of the open plain question card that the human already answered in chat.' },
         answerSummary: { type: 'string', optional: true, description: 'Short plain-text summary of what the human answered in chat (capped at 1000 characters).' },
@@ -86,6 +86,15 @@ export class AskUserQuestionWorker extends BaseTool {
             },
           },
         },
+      },
+    },
+    dismissOutdatedInChat: {
+      type:        'object',
+      optional:    true,
+      description: 'Expire an open question or task card shown in <open_questions> as outdated, superseded, or no longer needed after the human replied. Mutually exclusive with questions and resolveAnsweredInChat. Never applies to approvals, publish requests, or delegated agent questions.',
+      properties:  {
+        decisionId: { type: 'string', description: 'The decision id of the open question or task card that is no longer relevant.' },
+        reason:     { type: 'string', optional: true, description: 'Short plain-text reason why the card is outdated or superseded (capped at 1000 characters).' },
       },
     },
     timeoutMs: {
@@ -114,12 +123,13 @@ export class AskUserQuestionWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const hasResolve = input?.resolveAnsweredInChat !== undefined;
+    const hasDismiss = input?.dismissOutdatedInChat !== undefined;
     const hasQuestions = input?.questions !== undefined;
 
-    if (hasResolve && hasQuestions) {
+    if ([hasResolve, hasDismiss, hasQuestions].filter(Boolean).length > 1) {
       return {
         successBoolean: false,
-        responseString: 'ask_user_question: pass either `questions` or `resolveAnsweredInChat`, not both.',
+        responseString: 'ask_user_question: pass only one of `questions`, `resolveAnsweredInChat`, or `dismissOutdatedInChat`.',
       };
     }
 
@@ -145,10 +155,40 @@ export class AskUserQuestionWorker extends BaseTool {
       };
     }
 
+    if (hasDismiss) {
+      const verifiedThreadId = this.invocationThread.getStore();
+      if (!verifiedThreadId || (this.executionContext?.thread_id && this.executionContext.thread_id !== verifiedThreadId)) {
+        return {
+          successBoolean: false,
+          responseString: 'ask_user_question dismissOutdatedInChat requires a verified tool session.',
+        };
+      }
+      const raw = input.dismissOutdatedInChat as DismissOutdatedQuestionInput;
+      const dismiss = this.resolvePort
+        ? this.resolvePort.dismissOutdatedQuestionInChat?.bind(this.resolvePort)
+        : decisionService.dismissOutdatedQuestionInChat.bind(decisionService);
+      if (!dismiss) {
+        return {
+          successBoolean: false,
+          responseString: 'Dismissing outdated question cards is unavailable in this runtime.',
+        };
+      }
+      const outcome = await dismiss(verifiedThreadId, {
+        decisionId: raw.decisionId,
+        ...(raw.reason !== undefined ? { reason: raw.reason } : {}),
+      });
+      return {
+        successBoolean: outcome.settled,
+        responseString: outcome.settled
+          ? 'Outdated question card expired.'
+          : outcome.reason ?? 'Question card could not be dismissed.',
+      };
+    }
+
     if (!hasQuestions) {
       return {
         successBoolean: false,
-        responseString: 'ask_user_question: pass either `questions` or `resolveAnsweredInChat`.',
+        responseString: 'ask_user_question: pass one of `questions`, `resolveAnsweredInChat`, or `dismissOutdatedInChat`.',
       };
     }
 

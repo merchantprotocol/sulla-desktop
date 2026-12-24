@@ -22,6 +22,10 @@ export interface QuestionChatResolvePort {
     threadId: string,
     input: { decisionId: string; answerSummary?: string; answers?: DecisionResponse['answers'] },
   ): Promise<{ settled: boolean; reason?: string }>;
+  dismissOutdatedQuestionInChat?(
+    threadId: string,
+    input: { decisionId: string; reason?: string },
+  ): Promise<{ settled: boolean; reason?: string }>;
 }
 
 export interface ToolDecisionPort {
@@ -29,6 +33,7 @@ export interface ToolDecisionPort {
   request(input: ToolDecisionRequest, timeoutMs?: number, signal?: AbortSignal): Promise<ToolDecisionHandle>;
   answerAsAgent?: AgentDecisionAnswerPort['answerAsAgent'];
   resolveQuestionInChat?: QuestionChatResolvePort['resolveQuestionInChat'];
+  dismissOutdatedQuestionInChat?: QuestionChatResolvePort['dismissOutdatedQuestionInChat'];
   /** Look up a scoped existing decision by opaque local payload; never used to dispatch on its own. */
   findApprovalForPayload?(key: string, value: string): Promise<DecisionRecord | undefined>;
 }
@@ -51,6 +56,10 @@ export class UnavailableToolDecisionPort implements ToolDecisionPort {
   }
 
   async resolveQuestionInChat(): Promise<{ settled: boolean; reason: string }> {
+    return { settled: false, reason: 'Question chat sync is unavailable in this runtime.' };
+  }
+
+  async dismissOutdatedQuestionInChat(): Promise<{ settled: boolean; reason: string }> {
     return { settled: false, reason: 'Question chat sync is unavailable in this runtime.' };
   }
 

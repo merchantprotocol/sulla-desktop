@@ -11,13 +11,15 @@ vi.mock('electron', () => {
 });
 
 const f = vi.hoisted(() => ({
-  requestQuestion:       vi.fn(),
-  resolveQuestionInChat: vi.fn(),
+  requestQuestion:               vi.fn(),
+  resolveQuestionInChat:         vi.fn(),
+  dismissOutdatedQuestionInChat: vi.fn(),
 }));
 vi.mock('@pkg/agent/services/DecisionService', () => ({
   decisionService: {
-    requestQuestion:       f.requestQuestion,
-    resolveQuestionInChat: f.resolveQuestionInChat,
+    requestQuestion:               f.requestQuestion,
+    resolveQuestionInChat:         f.resolveQuestionInChat,
+    dismissOutdatedQuestionInChat: f.dismissOutdatedQuestionInChat,
   },
 }));
 
@@ -48,6 +50,7 @@ describe('ask_user_question resolveAnsweredInChat (in-process, CLI, and native M
     toolDecisionPort.register(new UnavailableToolDecisionPort());
     f.requestQuestion.mockResolvedValue({ record: { id: 'q-created' }, reused: false });
     f.resolveQuestionInChat.mockResolvedValue({ settled: true });
+    f.dismissOutdatedQuestionInChat.mockResolvedValue({ settled: true });
   });
 
   it('folds chat-sync into meta/ask_user_question without adding a new manifest tool name', () => {
@@ -201,5 +204,36 @@ describe('ask_user_question resolveAnsweredInChat (in-process, CLI, and native M
     );
     expect(refused.isError).toBe(true);
     expect(refused.content[0].text).toContain('Human-action task cards');
+  });
+
+  it('routes dismissOutdatedInChat strictly through verified session thread and enforces mutual exclusion', async() => {
+    const manifest = metaToolManifests.find(item => item.name === 'ask_user_question');
+    expect(manifest?.schemaDef.dismissOutdatedInChat).toBeDefined();
+
+    const worker = new AskUserQuestionWorker();
+    const state = { metadata: { threadId: 'verified-dismiss', wsChannel: 'sulla-desktop' } };
+    await expect(worker.invoke({
+      resolveAnsweredInChat: { decisionId: 'q-1' },
+      dismissOutdatedInChat: { decisionId: 'q-2' },
+    }, state)).resolves.toMatchObject({ success: false });
+
+    const workerRes = await worker.invoke({
+      dismissOutdatedInChat: { decisionId: 'q-old', reason: 'Superseded by newer turn' },
+    }, state);
+    expect(workerRes).toMatchObject({ success: true });
+    expect(f.dismissOutdatedQuestionInChat).toHaveBeenCalledWith('verified-dismiss', {
+      decisionId: 'q-old',
+      reason:     'Superseded by newer turn',
+    });
+
+    const mcpRes = await mcpAskTool({ threadId: 'mcp-dismiss' }).handler(
+      { dismissOutdatedInChat: { decisionId: 'q-mcp-old', reason: 'No longer needed' } },
+      {},
+    );
+    expect(mcpRes.isError).not.toBe(true);
+    expect(f.dismissOutdatedQuestionInChat).toHaveBeenCalledWith('mcp-dismiss', {
+      decisionId: 'q-mcp-old',
+      reason:     'No longer needed',
+    });
   });
 });

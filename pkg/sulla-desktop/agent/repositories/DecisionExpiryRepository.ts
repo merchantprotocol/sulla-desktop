@@ -15,6 +15,10 @@ export class DecisionExpiryRepository {
   static readonly ALIVE_TASK_STATUSES = ['queued', 'running', 'parked'] as const;
   /** Marker saved on rows this sweep expired because their asking task ended. */
   static readonly ASKER_ENDED = 'asker_ended';
+  /** Marker saved on inbox questions expired by the idle/age safety-net TTL. */
+  static readonly STALE_TTL = 'stale_ttl';
+  /** Age cutoff (7 days) after which an unanswered inbox question expires automatically. */
+  static readonly INBOX_STALE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
   constructor(private readonly client: ExpiryQueryClient) {}
 
@@ -64,15 +68,26 @@ export class DecisionExpiryRepository {
             WHERE task.thread_id = asker.conversation_id AND task.thread_id IS NOT NULL
             ORDER BY job.created_at DESC, task.task_index ASC LIMIT 1), FALSE)
         END
+      ), stale_inbox AS MATERIALIZED (
+        SELECT id FROM human_decisions
+        WHERE status IN ('pending', 'deferred') ${ scoped }
+          AND record->>'kind' = 'question'
+          AND COALESCE(record#>>'{payload,answerRoute}', '') = 'inbox'
+          AND (record->>'createdAt') ~ '^[0-9]{1,18}$'
+          AND ($2::bigint - (record->>'createdAt')::bigint) >= ${ DecisionExpiryRepository.INBOX_STALE_TTL_MS }
       )
       UPDATE human_decisions SET status = 'expired',
-      -- An asker that ended leaves nothing to answer: drop attention so Decide lists and card delivery treat the row as history.
+      -- An asker that ended, an aged-out inbox question, or an expired approval leaves nothing to answer: drop attention so lists treat it as history.
       record = jsonb_set(CASE WHEN id IN (SELECT id FROM asker_ended)
           THEN (record - 'attention') || jsonb_build_object('expiredReason', '${ DecisionExpiryRepository.ASKER_ENDED }'::text)
+          WHEN id IN (SELECT id FROM stale_inbox)
+          THEN (record - 'attention') || jsonb_build_object('expiredReason', '${ DecisionExpiryRepository.STALE_TTL }'::text)
+          WHEN record->>'kind'='approval' THEN record - 'attention'
           WHEN record->>'kind'='question' AND NOT record ? 'attention' THEN record || '{"attention":"active"}'::jsonb
           ELSE record END, '{status}', '"expired"'), updated_at = NOW()
       WHERE status IN ('pending', 'deferred') ${ scoped }
         AND (id IN (SELECT id FROM asker_ended)
+          OR id IN (SELECT id FROM stale_inbox)
           OR (NOT (record->>'kind'='question' AND COALESCE(record#>>'{payload,answerRoute}','')='inbox')
             AND ((${ publishApproval } AND (record->>'expiresAt')::bigint <= $2)
               OR (NOT ${ publishApproval } AND (session_id <> $1 OR (record->>'expiresAt')::bigint <= $2)))))
