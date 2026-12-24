@@ -64,7 +64,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name: 'vault_create_password',
-    description: 'Create a password item in the human Passwords/Vault UI. This is ingress-only: the password is encrypted by Vault, never echoed in the result, logs, or tool card. For a website login, pass an http/https sign-in url and username. The returned item ID is also that login\'s account_id: vault/list shows it and vault/autofill accepts it as account_id. Its agent allow-list is optional: when unset or null, any agent may use the item; when set, only listed agents may use it. Use vault/generate_password instead when the agent must not see the password.',
+    description: 'Create a password item in the human Passwords/Vault UI. This is ingress-only: the password is encrypted by Vault, never echoed in the result, logs, or tool card. For a website login, pass an http/https sign-in url and username. The returned item ID is also that login\'s account_id: vault/list shows it and vault/autofill accepts it as account_id. Its agent allow-list is optional: when unset or empty, any agent may use the item; when set, only listed agents may use it. Use vault/generate_password instead when the agent must not see the password.',
     category: 'vault', schemaDef: {
       title: { type: 'string', description: 'Name shown in the Passwords UI' },
       username: { type: 'string', optional: true, description: 'Optional login username' },
@@ -77,7 +77,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name: 'vault_generate_password',
-    description: 'Generate a strong password inside Vault and store it in the human Passwords UI without exposing it to the agent. Returns only the vault item id/reference. With an http/https url (and username), that returned ID is also the website login account_id shown by vault/list and accepted by vault/autofill. Its agent allow-list is optional: when unset or null, any agent may use the item; when set, only listed agents may use it.',
+    description: 'Generate a strong password inside Vault and store it in the human Passwords UI without exposing it to the agent. Returns only the vault item id/reference. With an http/https url (and username), that returned ID is also the website login account_id shown by vault/list and accepted by vault/autofill. Its agent allow-list is optional: when unset or empty, any agent may use the item; when set, only listed agents may use it.',
     category: 'vault', schemaDef: {
       title: { type: 'string', description: 'Name shown in the Passwords UI' },
       username: { type: 'string', optional: true, description: 'Optional login username' },
@@ -104,7 +104,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:           'vault_list',
-    description:    'List the saved website logins this agent may autofill: safe name and site origin (never usernames or passwords). An item\'s agent allow-list is optional: when unset or null, any agent may use it; when set, only listed agents may use it. Linked human logins omit their account ID; use the site origin with vault/autofill. Pass an account_id where shown to select a login. Includes website logins this agent saved with vault/create_password or vault/generate_password and a url. For API key items, use vault/list_api_keys and vault/request.',
+    description:    'List the saved website logins this agent may autofill: safe name and site origin (never usernames or passwords). An item\'s agent allow-list is optional: when unset or empty, any agent may use it; when set, only listed agents may use it. Linked human logins omit their account ID; use the site origin with vault/autofill. Pass an account_id where shown to select a login. Includes website logins this agent saved with vault/create_password or vault/generate_password and a url. For API key items, use vault/list_api_keys and vault/request.',
     category:       'vault',
     schemaDef:      {},
     operationTypes: ['read'],
