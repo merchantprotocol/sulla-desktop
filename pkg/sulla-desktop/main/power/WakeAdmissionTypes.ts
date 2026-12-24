@@ -98,4 +98,21 @@ export const WAKE_ADMISSION_DEFAULTS = Object.freeze({
   startupProtectionMs: 60_000,
   wakeProtectionMs: 60_000,
   maxLaunchHoldMs: 90_000,
+  /** Continuously unreadable VM memory stops holding background starts after this long. */
+  memoryUnreadableAdmitAfterMs: 30_000,
 });
+
+/**
+ * A start that was cancelled (Stop, a superseding run, or app shutdown) before or
+ * while it waited for admission. Cancellation is not a failure: callers end the run
+ * as cancelled and never show this to a person. The message is deliberately neutral
+ * so no gate wording can reach a chat even if a caller prints it.
+ */
+export class WakeAdmissionCancelledError extends Error {
+  static readonly MESSAGE = 'Start was cancelled.';
+
+  constructor(readonly cancelReason: 'aborted' | 'shutdown', readonly signalReason?: unknown) {
+    super(WakeAdmissionCancelledError.MESSAGE);
+    this.name = 'AbortError';
+  }
+}

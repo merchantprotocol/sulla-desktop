@@ -112,6 +112,7 @@ import type { ModelCandidate } from '../languagemodels/modelRouter';
 
 import type { CalendarEventData } from './CalendarClient';
 import type { AgentGraphState } from '../nodes/Graph';
+import { StartCancellationPolicy } from './AgentContainerStartupRetry';
 
 const HEARTBEAT_CHANNEL_ID = 'heartbeat';
 const RESUME_CONTINUE_DELAY_MS = 1_000;
@@ -3308,7 +3309,7 @@ export class BackendGraphWebSocketService {
     try {
       await this.handleChannelMessage(channelId, triggerType, msg);
     } catch (err: any) {
-      if (err?.name === 'AbortError' || agentExecutionReadiness.draining) return;
+      if (new StartCancellationPolicy().isCancellation(err) || agentExecutionReadiness.draining) return;
       console.error(`[BackendGraphWS] ${ msg.type } on ${ channelId } failed before the agent started:`, err);
       if (msg.type !== 'user_message' && msg.type !== 'inject_message') return;
       const data = typeof msg.data === 'string' ? {} : (msg.data as any);
@@ -4732,7 +4733,9 @@ export class BackendGraphWebSocketService {
       turnConsumedInput = true;
       completionConsumption.confirmSeen();
     } catch (err: any) {
-      const quotaPolicy = state && !runAbort?.signal.aborted && err?.name !== 'AbortError'
+      // A cancelled run (Stop, superseded, shutdown) ends quietly: AbortError by name, in the cause chain, or an aborted run signal.
+      const runCancelled = new StartCancellationPolicy().isCancellation(err, runAbort?.signal);
+      const quotaPolicy = state && !runCancelled
         ? this.ensureQuotaWaitPolicy()
         : undefined;
       const quotaWait = quotaPolicy?.hasActiveWaitRefusal(err)
@@ -4752,7 +4755,7 @@ export class BackendGraphWebSocketService {
         }
         parkedForQuotaWait = true;
         turnConsumedInput = true;
-      } else if (err?.name === 'AbortError') {
+      } else if (runCancelled) {
         turnOutcome = 'aborted';
         turnTimingLifecycle?.setOutcome(turnOutcome);
         if (isCurrentRun()) {
@@ -4786,12 +4789,15 @@ export class BackendGraphWebSocketService {
             channelId, threadId, agentId, state, wakeTurnJobId: wakeTurnToRepark?.jobId, wakeTurnTaskIdx: wakeTurnToRepark?.taskIndex,
           }),
         });
-        this.emitMessage(channelId, 'assistant_message', {
-          content,
-          role:      'assistant',
-          thread_id: threadId,
-          runEnded:  true,
-        });
+        // A run that is no longer current was replaced; its failure is logged, never posted.
+        if (isCurrentRun()) {
+          this.emitMessage(channelId, 'assistant_message', {
+            content,
+            role:      'assistant',
+            thread_id: threadId,
+            runEnded:  true,
+          });
+        }
       }
     } finally {
       try { turnTimingLifecycle?.finish() } catch { /* perf logging must not change turn settlement */ }

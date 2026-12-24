@@ -6,7 +6,7 @@
 import type * as childProcess from 'node:child_process';
 
 import { getWakeAdmission } from '@pkg/main/power/WakeAdmissionRuntime';
-import type { WakeAdmissionPriority, WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
+import { WakeAdmissionCancelledError, type WakeAdmissionPriority, type WakeAdmissionRequest } from '@pkg/main/power/WakeAdmissionTypes';
 import type { MemoryWaitReason } from '@pkg/shared/agentReadinessStatus';
 import type { BaseThreadState } from '../nodes/Graph';
 import { MemoryAdmissionNoticePublisher } from '../services/MemoryAdmissionNoticePublisher';
@@ -41,7 +41,7 @@ export class ModelCliStartAdmission {
     };
     return this.getAdmission().admitStart(request, admissionSignal => new Promise<T>((resolve, reject) => {
       if (admissionSignal.aborted) {
-        reject(ModelCliStartAdmission.abortError());
+        reject(this.abortError(priority, 'aborted-before-spawn', admissionSignal.reason));
         return;
       }
 
@@ -77,7 +77,7 @@ export class ModelCliStartAdmission {
         resolve(process);
       };
       const handleError = (error: Error) => settleError(error);
-      const handleAbort = () => settleError(ModelCliStartAdmission.abortError(), true);
+      const handleAbort = () => settleError(this.abortError(priority, 'aborted-during-spawn', admissionSignal.reason), true);
 
       try {
         process = spawn();
@@ -91,9 +91,13 @@ export class ModelCliStartAdmission {
     })).finally(() => memoryWaitSession.clear());
   }
 
-  private static abortError(): Error {
-    const error = new Error('Model CLI start aborted');
-    error.name = 'AbortError';
-    return error;
+  /** Neutral cancellation (never gate wording in a chat), with its cause named in the log. */
+  private abortError(priority: WakeAdmissionPriority, where: string, signalReason?: unknown): WakeAdmissionCancelledError {
+    console.warn('[ModelCliStartAdmission] Model CLI start cancelled.', {
+      priority,
+      where,
+      signalReason: signalReason instanceof Error ? `${ signalReason.name }: ${ signalReason.message }` : signalReason === undefined ? undefined : String(signalReason),
+    });
+    return new WakeAdmissionCancelledError('aborted', signalReason);
   }
 }
