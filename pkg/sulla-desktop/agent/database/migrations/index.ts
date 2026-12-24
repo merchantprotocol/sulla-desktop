@@ -200,6 +200,7 @@ import { up as up_0208, down as down_0208 } from './0208_heartbeat_history_tags'
 import { AgentTranscriptStorageDeltasMigration } from './0208_agent_transcript_storage_deltas';
 import { HeartbeatQuotaPacingMigration } from './0210_heartbeat_quota_pacing';
 import { ProviderUsageRecordsMigration } from './0211_provider_usage_records';
+import { CreateAgentTurnFactsMigration } from './0212_create_agent_turn_facts';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -395,4 +396,5 @@ export const migrationsRegistry = [
   { name: '0208_agent_transcript_storage_deltas', up: AgentTranscriptStorageDeltasMigration.up, down: AgentTranscriptStorageDeltasMigration.down },
   { name: '0210_heartbeat_quota_pacing', up: HeartbeatQuotaPacingMigration.up, down: HeartbeatQuotaPacingMigration.down },
   { name: '0211_provider_usage_records', up: ProviderUsageRecordsMigration.up, down: ProviderUsageRecordsMigration.down, transactional: false },
+  { name: '0212_create_agent_turn_facts', up: CreateAgentTurnFactsMigration.up, down: CreateAgentTurnFactsMigration.down },
 ] as const;
