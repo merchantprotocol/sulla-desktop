@@ -4,6 +4,7 @@
 
 import { DesktopPostgresConnection } from '../Database/DesktopPostgresConnection';
 import { ProviderUsageRepository } from '../Repositories/ProviderUsageRepository';
+import { ProviderUsageRecordRepository } from '../Repositories/ProviderUsageRecordRepository';
 import {
   ProviderLimitNormalizerRegistry,
   ClaudeLimitNormalizer,
@@ -14,11 +15,10 @@ import type { UsageProviderDefinition } from '../Services/ProviderUsage/Provider
 import { LazyCodexRateLimitProbe } from '../Services/ProviderUsage/LazyCodexRateLimitProbe';
 import { PricingCatalog } from '../Services/ProviderUsage/PricingCatalog';
 import { UsageRecordCodec } from '../Services/ProviderUsage/UsageRecordCodec';
-import {
-  MeterableUsageNormalizer,
-  SettingsUsageNormalizer,
-  UsageSourceNormalizerRegistry,
-} from '../Services/ProviderUsage/UsageSourceStrategies';
+import { MeterableUsageNormalizer, UsageSourceNormalizerRegistry } from '../Services/ProviderUsage/UsageSourceStrategies';
+import { ProviderUsageRowFactory } from '../Services/ProviderUsage/ProviderUsageRowFactory';
+import { UsageTokenSplit } from '../Services/ProviderUsage/UsageTokenSplit';
+import { UsageTurnKey } from '../Services/ProviderUsage/UsageTurnKey';
 import { UsageWriteQueue } from '../Services/ProviderUsage/UsageWriteQueue';
 import { UsageAggregator } from '../Services/ProviderUsage/UsageAggregator';
 import { UsageSummaryBuilder } from '../Services/ProviderUsage/UsageSummaryBuilder';
@@ -59,18 +59,30 @@ export const USAGE_PROVIDER_REGISTRY: Readonly<Record<string, UsageProviderDefin
 export class ProviderUsageServiceProvider {
   readonly queue = new UsageWriteQueue();
   readonly usage: ProviderUsageService;
+  /** Per-thread display totals for the worker chart only; fleet/agent numbers come from the ledger. */
   readonly agentThreadUsage: AgentThreadTokenUsageService;
+  /** The provider usage ledger (`provider_usage_records`) for consumers outside the summary. */
+  readonly ledger: ProviderUsageRecordRepository;
   readonly limits: ProviderLimitNormalizerRegistry;
   constructor() {
     const now = () => new Date();
     const codec = new UsageRecordCodec(now);
-    const repository = new ProviderUsageRepository(new DesktopPostgresConnection(postgresClient));
+    const connection = new DesktopPostgresConnection(postgresClient);
+    const repository = new ProviderUsageRepository(connection);
+    const ledger = new ProviderUsageRecordRepository(connection);
+    this.ledger = ledger;
     const meterable = new MeterableUsageNormalizer(codec);
     const pricing = new PricingCatalog(codec);
-    const aggregator = new UsageAggregator(pricing, codec, now);
-    const sources = new UsageSourceNormalizerRegistry([new SettingsUsageNormalizer(repository, codec), meterable]);
+    const split = new UsageTokenSplit(codec);
+    const turnKeys = new UsageTurnKey();
+    const rows = new ProviderUsageRowFactory(split, pricing, codec, turnKeys, now);
+    const aggregator = new UsageAggregator(pricing, codec, now, split);
+    // The settings-blob usage keys are retired (imported once by migration 0211);
+    // only meterable API rows are still normalized from their own table.
+    const sources = new UsageSourceNormalizerRegistry([meterable]);
     const summaryBuilder = new UsageSummaryBuilder(
       repository,
+      ledger,
       sources,
       meterable,
       aggregator,
@@ -85,6 +97,9 @@ export class ProviderUsageServiceProvider {
     const codexProbe = new LazyCodexRateLimitProbe(codexLimits, now);
     this.usage = new ProviderUsageService(
       repository,
+      ledger,
+      rows,
+      turnKeys,
       this.queue,
       summaryBuilder,
       codec,

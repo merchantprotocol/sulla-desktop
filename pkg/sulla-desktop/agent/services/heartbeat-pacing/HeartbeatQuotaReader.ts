@@ -121,13 +121,22 @@ export class HeartbeatQuotaReader {
   private weeklyWindow(snapshot: UsageLimitSnapshot): UsageLimitWindow | null {
     return snapshot.windows
       .filter(window => /week|seven.?day|secondary/i.test(window.id) || (window.windowMinutes ?? 0) >= 24 * 60)
-      .sort((left, right) => right.usedPercent - left.usedPercent)[0] ?? null;
+      .sort((left, right) => this.trustOrder(left, right))[0] ?? null;
   }
 
   private fiveHourWindow(snapshot: UsageLimitSnapshot): UsageLimitWindow | null {
     return snapshot.windows
       .filter(window => /five.?hour|5.?hour|primary/i.test(window.id) || ((window.windowMinutes ?? 0) >= 240 && (window.windowMinutes ?? 0) <= 360))
-      .sort((left, right) => right.usedPercent - left.usedPercent)[0] ?? null;
+      .sort((left, right) => this.trustOrder(left, right))[0] ?? null;
+  }
+
+  /**
+   * A fresh window always outranks a stale one, so a rolled or old sample can
+   * never stand in for a live reading; among equals the most-used window wins.
+   */
+  private trustOrder(left: UsageLimitWindow, right: UsageLimitWindow): number {
+    const fresh = (window: UsageLimitWindow) => (this.freshness.classify(window) === 'fresh' ? 1 : 0);
+    return fresh(right) - fresh(left) || right.usedPercent - left.usedPercent;
   }
 
   private limitSnapshotKey(providerId: string): string | null {
