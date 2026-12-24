@@ -467,6 +467,9 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
     const pipeline = redisClient.pipeline();
     // Drop the short-lived second hash an earlier build of this epic wrote; settings now live only in `sulla_settings`.
     pipeline.del('sulla_settings_records');
+    // Migration 0211 deletes heartbeatPrompt and may merge a customized value into
+    // heartbeatMobileInstructions; evict both so the next read comes from PostgreSQL.
+    pipeline.hdel(this.cacheHash, 'heartbeatPrompt', 'heartbeatMobileInstructions');
     return pipeline;
   }
 
