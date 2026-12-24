@@ -58,6 +58,8 @@ function harness(read?:(signal?:AbortSignal) => Promise<WakeAdmissionMemoryReadR
 
 const LOW:WakeAdmissionMemoryReadResult = { status: 'available', availableBytes: 50 * 1024 * 1024, ageMs: 0 };
 const HEALTHY:WakeAdmissionMemoryReadResult = { status: 'available', availableBytes: 19 * 1024 ** 3, ageMs: 0 };
+const FRESH_1GB:WakeAdmissionMemoryReadResult = { status: 'available', availableBytes: 1024 ** 3, ageMs: 0 };
+const HUGE:WakeAdmissionMemoryReadResult = { status: 'available', availableBytes: 256 * 1024 ** 3, ageMs: 0 };
 
 // Story: A chat Jonathon starts is never queued behind the wake gate and never fails because of it
 // Asked: 2026-12-23 · Source: wake-safeguards REVISION-2-no-failing-guardrail.md R1
@@ -325,7 +327,7 @@ describe('default config does not cap the fleet', () => {
   it('50 queued background starts all admit at once on memory headroom, no slot cap or rate window', async() => {
     const time = new ManualTime();
     const admission = new WakeAdmission({}, { now: () => time.now }, time.timers, { warn: () => undefined },
-      { read: async() => HEALTHY });
+      { read: async() => HUGE });
     await time.advance(120_000);
     const started:number[] = [];
     const releases:Array<() => void> = [];
@@ -373,5 +375,85 @@ describe('keyed join and memory backoff', () => {
     await time.advance(10_000);
     await request;
     expect(started).toBe(true);
+  });
+});
+
+function memoryOnly(read:() => Promise<WakeAdmissionMemoryReadResult>, extra:Record<string, number> = {}) {
+  const time = new ManualTime();
+  const admission = new WakeAdmission(extra, { now: () => time.now }, time.timers, { warn: () => undefined }, { read });
+  return { admission, time };
+}
+
+// Story: A burst of background starts right after wake cannot all launch on one cached memory reading
+// Asked: 2026-12-23 · Source: orchestrator review-fix brief (Opus review: in-flight reservation, memory-only gate)
+// Catches: every queued start admitted on a single fresh 1 GB reading, starving the VM
+describe('in-flight start reservation', () => {
+  it('admits only the reservation-allowed count on a constant fresh 1 GB reading, then the next on settle with no timer', async() => {
+    const { admission, time } = memoryOnly(async() => FRESH_1GB);
+    await time.advance(120_000);
+    const started:number[] = [];
+    const releases:Array<() => void> = [];
+    for (let index = 0; index < 5; index++) {
+      void admission.admitStart({ kind: 'container' }, () => {
+        started.push(index);
+        return new Promise<void>(resolve => releases.push(resolve));
+      });
+    }
+    await settle();
+    // 1 GB - 0 and 1 GB - 400 MB clear the 500 MB floor; 1 GB - 800 MB does not.
+    expect(started).toEqual([0, 1]);
+
+    releases[0]();
+    await settle(); // no time passes: the settle itself must wake the queue
+    expect(started).toEqual([0, 1, 2]);
+
+    releases[1]();
+    await settle();
+    expect(started).toEqual([0, 1, 2, 3]);
+  });
+
+  it('inFlightStartReservationBytes: 0 disables the reservation', async() => {
+    const { admission, time } = memoryOnly(async() => FRESH_1GB, { inFlightStartReservationBytes: 0 });
+    await time.advance(120_000);
+    const started:number[] = [];
+    for (let index = 0; index < 5; index++) {
+      void admission.admitStart({ kind: 'container' }, () => { started.push(index); return new Promise<void>(() => undefined) });
+    }
+    await settle();
+    expect(started).toEqual([0, 1, 2, 3, 4]);
+  });
+});
+
+// Story: A start cancelled behind another joined start is rejected at once, and a stuck start never strands the others
+// Asked: 2026-12-23 · Source: orchestrator review-fix brief (keyed join, cancel while an earlier waiter runs, reclaimed slot)
+// Catches: a cancelled joined waiter hanging until the earlier start finishes; waiters lost when a slot is reclaimed
+describe('joined waiters', () => {
+  it('a joined waiter aborted while an earlier joined waiter is starting is rejected at once with AbortError', async() => {
+    const { admission, time } = memoryOnly(async() => HUGE);
+    await time.advance(120_000);
+    const firstSignal = new AbortController();
+    const secondSignal = new AbortController();
+    let secondStarted = false;
+    void admission.admitStart({ kind: 'container', key: 'job-9', signal: firstSignal.signal }, () => new Promise<void>(() => undefined)).catch(() => undefined);
+    const second = admission.admitStart({ kind: 'container', key: 'job-9', signal: secondSignal.signal }, async() => { secondStarted = true });
+    const outcome = second.then(() => 'resolved', (error:Error) => error.name);
+    await settle();
+    secondSignal.abort();
+    await settle();
+    expect(await Promise.race([outcome, Promise.resolve('still-pending')])).toBe('AbortError');
+    expect(secondStarted).toBe(false);
+  });
+
+  it('a reclaimed slot requeues its never-started joined waiters, which then start', async() => {
+    const { admission, time } = memoryOnly(async() => HUGE, { maxLaunchHoldMs: 5_000 });
+    await time.advance(120_000);
+    let secondStarted = false;
+    void admission.admitStart({ kind: 'container', key: 'job-7' }, () => new Promise<void>(() => undefined)).catch(() => undefined);
+    const second = admission.admitStart({ kind: 'container', key: 'job-7' }, async() => { secondStarted = true });
+    await settle();
+    expect(secondStarted).toBe(false);
+    await time.advance(6_000);
+    await second;
+    expect(secondStarted).toBe(true);
   });
 });
