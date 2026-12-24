@@ -176,16 +176,15 @@ export class AgentTranscriptRetentionRun {
     if (ceiling === 0) return startBytes;
     const jobIds = await this.session.listLiveJobIds();
     let partitionedBytes = startBytes;
-    let afterId: string | null = null;
     while (jobIds.length > 0) {
       if (this.outOfTime()) return null;
       if (ceiling !== null && partitionedBytes >= ceiling) break;
       const batch = await this.session.copyLegacyLiveJobBatch({
-        jobIds, afterId, limit: AgentTranscriptRetentionRun.LEGACY_BATCH_ROWS, minRetentionAt,
+        jobIds, limit: AgentTranscriptRetentionRun.LEGACY_BATCH_ROWS, minRetentionAt,
       });
       this.outcome.legacyRowsCopied += batch.copiedRows;
       partitionedBytes += batch.copiedBytes;
-      afterId = batch.lastId;
+      // Selected rows are copied or were stored meanwhile by a writer; either way the next select skips them.
       if (batch.scannedRows === 0) break;
       await this.input.yieldBetween();
     }

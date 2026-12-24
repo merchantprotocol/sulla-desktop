@@ -33,11 +33,6 @@ export interface TranscriptLegacyCopyBatch {
   copiedBytes:  number;
 }
 
-export interface TranscriptLegacyLiveCopyBatch extends TranscriptLegacyCopyBatch {
-  /** Highest legacy id scanned; pass back as afterId for the next batch. */
-  lastId: string | null;
-}
-
 export interface TranscriptStorageUsageRow {
   totalBytes:        number;
   rowCount:          number;
@@ -58,7 +53,7 @@ export interface AgentTranscriptStorageSessionPort {
   readLegacyDrain(): Promise<TranscriptLegacyDrainState>;
   copyLegacyBatch(input: { horizonDays: number; limit: number; minRetentionAt: Date }): Promise<TranscriptLegacyCopyBatch>;
   listLiveJobIds(): Promise<string[]>;
-  copyLegacyLiveJobBatch(input: { jobIds: readonly string[]; afterId: string | null; limit: number; minRetentionAt: Date }): Promise<TranscriptLegacyLiveCopyBatch>;
+  copyLegacyLiveJobBatch(input: { jobIds: readonly string[]; limit: number; minRetentionAt: Date }): Promise<TranscriptLegacyCopyBatch>;
   dropLegacy(): Promise<number>;
   recordPruneOutcome(rule: string, returnedBytes: number): Promise<void>;
 }
@@ -327,12 +322,15 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
   }
 
   /**
-   * Copies legacy rows of the given live jobs, by id, through
-   * idx_agent_transcript_job_task_id_legacy (job_id, task_index, id). Rows already
-   * copied are skipped by the same per-thread dedupe the writers use.
+   * Copies the next legacy rows of the given live jobs that are not stored in
+   * the partitioned table yet. `job_id = ANY(...)` is the only selective
+   * predicate, so it reads through idx_agent_transcript_job_task_id_legacy
+   * (job_id, task_index, id); there is deliberately no ORDER BY id, which
+   * could tempt the planner into a primary-key walk of the whole legacy table.
+   * Rows already copied fail the NOT EXISTS, so the loop ends when none remain.
    */
-  async copyLegacyLiveJobBatch(input: { jobIds: readonly string[]; afterId: string | null; limit: number; minRetentionAt: Date }): Promise<TranscriptLegacyLiveCopyBatch> {
-    if (input.jobIds.length === 0) return { scannedRows: 0, copiedRows: 0, copiedBytes: 0, lastId: input.afterId };
+  async copyLegacyLiveJobBatch(input: { jobIds: readonly string[]; limit: number; minRetentionAt: Date }): Promise<TranscriptLegacyCopyBatch> {
+    if (input.jobIds.length === 0) return { scannedRows: 0, copiedRows: 0, copiedBytes: 0 };
     try {
       await this.client.query('BEGIN');
       await this.lockShared();
@@ -340,10 +338,12 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
         SELECT legacy.id::text AS id, legacy.thread_id
         FROM ${ AgentTranscriptStorageSession.LEGACY_TABLE } AS legacy
         WHERE legacy.job_id = ANY($1::text[])
-          AND legacy.id > $2::bigint
-        ORDER BY legacy.id
-        LIMIT $3
-      `, [input.jobIds, input.afterId ?? '0', input.limit]);
+          AND NOT EXISTS (
+            SELECT 1 FROM ${ AgentTranscriptStorageSession.TABLE } AS existing
+            WHERE existing.thread_id = legacy.thread_id AND existing.line_sha256 = legacy.line_sha256
+          )
+        LIMIT $2
+      `, [input.jobIds, input.limit]);
       const copied = selected.length > 0 ? await this.copyLegacyIds(selected, input.minRetentionAt) : { rows: 0, bytes: 0 };
       await this.client.query(`
         UPDATE agent_transcript_legacy_drain
@@ -352,12 +352,7 @@ export class AgentTranscriptStorageSession implements AgentTranscriptStorageSess
       `, [copied.rows, copied.bytes]);
       await this.recordDelta(copied.bytes, copied.rows);
       await this.client.query('COMMIT');
-      return {
-        scannedRows: selected.length,
-        copiedRows:  copied.rows,
-        copiedBytes: copied.bytes,
-        lastId:      selected[selected.length - 1]?.id ?? input.afterId,
-      };
+      return { scannedRows: selected.length, copiedRows: copied.rows, copiedBytes: copied.bytes };
     } catch (error) {
       await this.client.query('ROLLBACK');
       throw error;
