@@ -48,3 +48,30 @@ describe('WorkspaceNeedPolicy.decide', () => {
     expect(policy.decide({ slug: 'account-manager' }, launch).mode).toBe('none');
   });
 });
+
+describe('WorkspaceNeedPolicy rule order', () => {
+  const launch = { kind: 'delegated' as const, repo: 'acme/widgets' };
+
+  // Story: sandboxing stays: precedence is fixed so an explicit choice is never overridden by a guess
+  // Asked: 2026-12-23 · Source: Jonathon, shared-workspaces BRIEF.md
+  it('memory-writer beats sandboxed, sandboxed beats vm location, vm beats workspace override', () => {
+    expect(policy.decide({ ...code, run_sandboxed: true }, { kind: 'memory-writer', repo: 'acme/widgets' }).rule).toBe('memory-writer');
+    expect(policy.decide({ ...code, run_sandboxed: true, run_location: 'vm' }, launch).rule).toBe('sandboxed');
+    expect(policy.decide(code, { ...launch, workspaceOverride: 'code' }).mode).toBe('shared');
+    expect(policy.decide({ ...code, run_location: 'vm' }, { ...launch, workspaceOverride: 'code' }).rule).toBe('vm-run-location');
+  });
+
+  // Story: sandboxing stays: need sources are consulted override > config > subconscious > excluded > tools > catalog
+  // Asked: 2026-12-23 · Source: Jonathon, shared-workspaces BRIEF.md
+  it('need sources win in order', () => {
+    const base = { slug: 'sonnet-worker', allowed_tools: ['git_commit'] };
+    expect(policy.decide({ ...base, config: { workspace: 'none' } }, { ...launch, workspaceOverride: 'code' }).rule).toBe('launch-override');
+    expect(policy.decide({ ...base, config: { workspace: 'none', type: 'subconscious' } }, launch).rule).toBe('definition-config');
+    expect(policy.decide({ ...base, config: { type: 'subconscious' } }, launch).rule).toBe('subconscious');
+    expect(policy.decide({ ...base, config: { exclude_sections: ['workspace'] } }, launch).rule).toBe('workspace-section-excluded');
+    expect(policy.decide({ ...base }, launch).rule).toBe('tool-list');
+    expect(policy.decide({ slug: 'sonnet-worker', allowed_tools: ['git_status'] }, launch).mode).toBe('none');
+    expect(policy.decide({ slug: 'sonnet-worker' }, launch).rule).toBe('code-agent-catalog');
+    expect(policy.decide({ slug: 'account-manager' }, launch).rule).toBe('default-none');
+  });
+});
