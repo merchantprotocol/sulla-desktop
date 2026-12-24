@@ -151,12 +151,19 @@ export class AgentContainerEventStream {
   private generation = 0;
   /**
    * Evidence the open stream is alive since the previous subscribe: a fresh
-   * connection or a delivered line. A healthy stream always delivers the new
-   * container's own `start` event before its lifecycle subscribes, so a
-   * subscribe that finds it false treats the silent stream as possibly hung and
-   * restarts it (no timer: the subscription is the event).
+   * connection or a delivered line. A subscribe that finds no evidence at all
+   * treats the silent stream as possibly hung and restarts it (no timer: the
+   * subscription is the event). See subscribe() for the full rule.
    */
   private aliveSinceSubscribe = false;
+  /** True once the current connection has delivered any line. */
+  private deliveredSinceConnect = false;
+  /**
+   * Names whose `start` arrived on the current connection and that no
+   * lifecycle has subscribed to yet. Consumed by subscribe, dropped on a death
+   * event and cleared on every connect, so it only holds containers starting now.
+   */
+  private readonly startedUnsubscribed = new Set<string>();
 
   constructor(
     private readonly source: AgentContainerEventSource,
@@ -179,8 +186,17 @@ export class AgentContainerEventStream {
   /**
    * Watch one container by name. The listener fires at most once, when the
    * container is confirmed gone. Returns the unsubscribe function.
+   *
+   * A connected stream counts as alive for this subscribe when any of these hold:
+   * - this name's own `start` arrived on this connection (a fresh container;
+   *   parallel launches each carry their own start, so one consuming the
+   *   shared flag never makes the next look silent);
+   * - any line arrived since the previous subscribe;
+   * - `reused` (a retained container already running, so Docker sends no
+   *   start) and the connection has delivered any line since it opened.
+   * Only a stream with none of that evidence is restarted.
    */
-  subscribe(name: string, listener: AgentContainerGoneListener): () => void {
+  subscribe(name: string, listener: AgentContainerGoneListener, options: { reused?: boolean } = {}): () => void {
     const subscription: Subscription = { name, listener };
     let set = this.subscriptions.get(name);
     if (!set) {
@@ -188,10 +204,12 @@ export class AgentContainerEventStream {
       this.subscriptions.set(name, set);
     }
     set.add(subscription);
+    const startSeen = this.startedUnsubscribed.delete(name);
+    const alive = startSeen || this.aliveSinceSubscribe || (!!options.reused && this.deliveredSinceConnect);
     if (!this.process) {
       // A new lifecycle is itself an event: connect (or reconnect after a failed episode) now.
       this.connect();
-    } else if (!this.aliveSinceSubscribe) {
+    } else if (!alive) {
       // Connected but silent since the last subscribe: it may be hung. Restart; the reconcile decides this name too.
       this.recentDeaths.delete(name);
       this.wake('new subscription on a stream silent since the previous one');
@@ -246,11 +264,14 @@ export class AgentContainerEventStream {
     if (this.shutDown || this.subscriptions.size === 0) return;
     const generation = ++this.generation;
     this.aliveSinceSubscribe = true;
+    this.deliveredSinceConnect = false;
+    this.startedUnsubscribed.clear();
     this.process = this.source.open(
       line => {
         if (generation !== this.generation) return;
         this.immediateReconnectAvailable = true;
         this.aliveSinceSubscribe = true;
+        this.deliveredSinceConnect = true;
         this.handleLine(line);
       },
       reason => { if (generation === this.generation) this.handleEnd(reason) },
@@ -313,9 +334,11 @@ export class AgentContainerEventStream {
     if (!name) return;
     if (action === 'start') {
       this.recentDeaths.delete(name);
+      if (!this.subscriptions.has(name)) this.startedUnsubscribed.add(name);
       return;
     }
     if (!DEATH_ACTIONS.includes(action)) return;
+    this.startedUnsubscribed.delete(name);
     const attributes = event?.Actor?.Attributes ?? {};
     if (!this.subscriptions.has(name)) {
       this.rememberDeath(name);

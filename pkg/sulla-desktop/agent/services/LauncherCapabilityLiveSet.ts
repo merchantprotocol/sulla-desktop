@@ -39,12 +39,14 @@ export interface RedisReadySource {
  * A retained container keeps its jti from one run to the next, so liveness is
  * bound to the run as well: each lifecycle run opens with a fresh nonce that
  * its tokens carry as `lifecycle_run`, and only the most recently opened run
- * of a jti verifies. Tokens signed by an earlier run stay dead. Holds are
- * refcounted per jti so an older run releasing late never withdraws a newer one.
+ * of a jti verifies. Tokens signed by an earlier run stay dead. A hold is
+ * released with its own run, so an older run releasing late never withdraws a
+ * newer one: its tokens already stopped verifying when the newer run opened.
  */
 export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
   static readonly KEY_PREFIX = 'sulla:capability:live:';
-  private readonly live = new Map<string, { run: string; holds: number }>();
+  /** Current run nonce per live jti. */
+  private readonly live = new Map<string, string>();
   private mirror: Promise<void> = Promise.resolve();
 
   constructor(
@@ -56,8 +58,7 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
   }
 
   isLive(jti: string, run: string): boolean {
-    const entry = this.live.get(jti);
-    return !!entry && entry.holds > 0 && !!run && entry.run === run;
+    return !!run && this.live.get(jti) === run;
   }
 
   /**
@@ -68,26 +69,19 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
    */
   open(jti: string, run: string): LiveCapabilityHold {
     if (!run) throw new Error('A lifecycle run nonce is required');
-    const entry = this.live.get(jti);
-    const changed = entry?.run !== run;
-    if (entry) {
-      entry.holds += 1;
-      entry.run = run;
-    } else {
-      this.live.set(jti, { run, holds: 1 });
-    }
+    const changed = this.live.get(jti) !== run;
+    this.live.set(jti, run);
     const published = changed ? this.publish(jti, run) : this.mirror;
-    return new LiveCapabilityHold(jti, published, this);
+    return new LiveCapabilityHold(jti, run, published, this);
   }
 
-  /** Called once per hold: the lifecycle ended, so its tokens stop verifying everywhere. */
-  withdraw(jti: string): Promise<void> {
-    const entry = this.live.get(jti);
-    if (!entry) return this.mirror;
-    if (entry.holds > 1) {
-      entry.holds -= 1;
-      return this.mirror;
-    }
+  /**
+   * Called once per hold: that run ended, so its tokens stop verifying
+   * everywhere. A run that is no longer the jti's current run was already
+   * dead when the newer run opened, so it must not withdraw the newer one.
+   */
+  withdraw(jti: string, run: string): Promise<void> {
+    if (this.live.get(jti) !== run) return this.mirror;
     this.live.delete(jti);
     return this.enqueue(`withdraw ${ jti }`, () => this.store.del([this.key(jti)]));
   }
@@ -103,7 +97,7 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
         cursor = next;
       } while (cursor !== '0');
       if (stale.length) await this.store.del(stale);
-      for (const [jti, entry] of this.live) await this.store.set(this.key(jti), entry.run);
+      for (const [jti, run] of this.live) await this.store.set(this.key(jti), run);
     });
   }
 
@@ -141,6 +135,7 @@ export class LiveCapabilityHold {
 
   constructor(
     readonly jti: string,
+    readonly run: string,
     readonly published: Promise<void>,
     private readonly owner: LauncherCapabilityLiveSet,
   ) {}
@@ -148,7 +143,7 @@ export class LiveCapabilityHold {
   release(): Promise<void> {
     if (this.released) return Promise.resolve();
     this.released = true;
-    return this.owner.withdraw(this.jti);
+    return this.owner.withdraw(this.jti, this.run);
   }
 }
 
