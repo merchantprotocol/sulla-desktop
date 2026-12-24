@@ -250,19 +250,20 @@ export class ActiveAgentsRegistry {
       const { GraphRegistry } = await import('./GraphRegistry');
       for (const agent of agents.filter(a => a.type !== 'human')) {
         for (const instance of GraphRegistry.findThreadsByChannel(agent.channel)) {
-          if (!seenThreads.has(instance.threadId)) {
-            seenThreads.add(instance.threadId);
+          const threadId = this.heartbeatThreadIdentity.canonicalizeChannelThreadId(instance.channel, instance.threadId);
+          if (!seenThreads.has(threadId)) {
+            seenThreads.add(threadId);
             // Graph metadata can be stale or describe a child's parent link. Only the
             // task row whose threadId matches this instance may supply its job label.
-            const owner = taskByThread.get(instance.threadId);
-            agentParts.push(`${instance.label}@${instance.channel}#${instance.threadId}${owner ? ` (job ${owner.job.jobId})` : ''}`);
+            const owner = taskByThread.get(threadId);
+            agentParts.push(this.rosterThreadEntry(instance.label, instance.channel, threadId, owner ? `job ${owner.job.jobId}` : ''));
           }
         }
       }
     } catch { /* live graph instances unavailable */ }
     for (const [threadId, item] of taskByThread) if (!seenThreads.has(threadId)) {
       seenThreads.add(threadId);
-      agentParts.push(`${item.task.label}@${item.task.agentId}#${threadId} (job ${item.job.jobId}, ${item.task.status})`);
+      agentParts.push(this.rosterThreadEntry(item.task.label, item.task.agentId, threadId, `job ${item.job.jobId}, ${item.task.status}`));
     }
     for (const [threadId, manager] of managerByThread) if (!seenThreads.has(threadId)) {
       // ParentThreadId is a manager relationship, not ownership of this job.
@@ -273,6 +274,20 @@ export class ActiveAgentsRegistry {
     }
 
     return lines.join('\n');
+  }
+
+  /**
+   * One roster entry for a live thread. Heartbeat is a singleton: only its stable
+   * thread is listed as an instance of the heartbeat channel. Heartbeat's default
+   * workers inherit channel 'heartbeat', so they are listed under their own label
+   * with the thread id only (still addressable as <channel:heartbeat#threadId>).
+   */
+  private rosterThreadEntry(label: string, channel: string, threadId: string, detail: string): string {
+    const suffix = detail ? ` (${detail})` : '';
+    if (this.heartbeatThreadIdentity.isHeartbeatChannel(channel) && !this.heartbeatThreadIdentity.targetsSingleton(channel, threadId)) {
+      return `${label} · heartbeat worker #${threadId}${suffix}`;
+    }
+    return `${label}@${channel}#${threadId}${suffix}`;
   }
 
   /** Human presence remains useful to every agent, even when the roster is hidden. */

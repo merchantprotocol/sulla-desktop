@@ -16,6 +16,7 @@ import { HeartbeatPaceStateStore } from './heartbeat-pacing/HeartbeatPaceStateSt
 import {
   HeartbeatRunLease,
   type HeartbeatLeaseClaim,
+  type HeartbeatLeaseCompletion,
   type HeartbeatRunLeaseOwner,
   type HeartbeatLeaseWork,
   type HeartbeatLeaseRenewal,
@@ -78,6 +79,14 @@ interface HeartbeatProjectsAudit {
   selectedTaskLastMovedAt?: string;
 }
 
+/** Per-cycle record shared between a leased run and its max-run cap handler. */
+interface HeartbeatCycleContext {
+  /** Durable work drained at BEGIN; re-queued if the cycle does not finish it. */
+  work: HeartbeatLeaseWork;
+  succeeded: boolean;
+  aborted?: boolean;
+}
+
 const MAX_EVENT_HISTORY = 200;
 
 // A container that's still inside Docker's health start_period (or has no
@@ -125,6 +134,9 @@ export class HeartbeatService implements HeartbeatWakeRequester {
   private isExecuting = false;
   private lastTriggerMs = 0; // simple in-memory last-run tracker
   private leaseLost = false;
+  /** Lease owner of the cycle this process is running, released token-fenced on destroy(). */
+  private activeOwner: HeartbeatRunLeaseOwner | null = null;
+  private activeCycle: HeartbeatCycleContext | null = null;
   /** Bumped per claimed run; a hung run detached by the max-duration cap sees a stale value and stops touching shared state. */
   private runGeneration = 0;
   private inboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -256,21 +268,23 @@ export class HeartbeatService implements HeartbeatWakeRequester {
     console.log('[HeartbeatService] Scheduler running — checks every minute on the minute');
   }
 
+  /**
+   * The single run gate. Every cycle — scheduled, woken, or a coalesced
+   * follow-up after a run — enters here, so heartbeatEnabled, heartbeatWindow
+   * and quota pause/hold apply uniformly. Gated wakes are moved to the durable
+   * pending record and run on the next allowed cycle.
+   */
   private async checkAndMaybeTrigger(): Promise<void> {
     try {
       // Run independently of the heartbeat enable/window settings. A disabled
       // autonomous operator must not make a crashing service invisible.
       await this.checkContainerHealth();
-      const pendingWork = this.wakeCoalescer.peek();
-      if (!this.isExecuting && pendingWork.workflowRecoveries.length) {
-        const batch = this.wakeCoalescer.take();
-        await this.triggerHeartbeat('workflow recovery queued', batch);
-        return;
-      }
+
       const enabled = await SullaSettingsModel.get('heartbeatEnabled', false);
       if (!enabled) {
         this.totalSkips++;
         this.recordEvent('heartbeat_skipped', 'Heartbeat disabled in settings');
+        await this.deferLocalWakes('heartbeat disabled');
 
         // Let the Mac sleep again once the operator is off-shift.
         this.releaseStandingCaffeine();
@@ -302,26 +316,33 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         if (!inside) {
           this.totalSkips++;
           this.recordEvent('heartbeat_skipped', 'Outside configured time-window');
+          await this.deferLocalWakes('outside time-window');
           return;
         }
       }
 
-      if (this.isExecuting) {
-        // A scheduler tick is a wake too. Queue it at the lease store rather
-        // than competing with the active graph or silently dropping it.
-        if (!this.wakeCoalescer.hasPending()) await this.queueWakeWhileActive('scheduled interval check');
-        return;
-      }
+      // A scheduler tick (or any check) during an active local run is a no-op:
+      // explicit wakes are queued durably by enqueueWake and drive at most one
+      // gated follow-up after the run completes.
+      if (this.isExecuting) return;
 
-      const wakeBatch = this.wakeCoalescer.peek();
-      const wake = wakeBatch.count ? wakeBatch.reasons.join(', ') || 'queued wake' : null;
+      const localBatch = this.wakeCoalescer.peek();
+      const durableBatch = await this.readDurablePendingWork();
+      const wakeBatch = this.mergeLeaseWork(localBatch, durableBatch);
+      const hasLocalWake = localBatch.count > 0 || localBatch.workflowRecoveries.length > 0;
+      const hasWake = wakeBatch.count > 0 || wakeBatch.workflowRecoveries.length > 0;
+      const wake = hasWake
+        ? wakeBatch.reasons.join(', ') || (wakeBatch.workflowRecoveries.length ? 'workflow recovery queued' : 'queued wake')
+        : null;
       let decision = this.paceDecision ?? await this.paceStateStore.readDecision();
       const savedDueAt = decision ? Date.parse(decision.nextDueAt) : Number.NaN;
       const decisionAt = decision ? Date.parse(decision.decidedAt) : Number.NaN;
       const isBlocked = decision?.mode === 'pause' || decision?.mode === 'hold';
       const dueBySavedDecision = Number.isFinite(savedDueAt) && savedDueAt <= Date.now();
       const staleDecisionAtDue = dueBySavedDecision && Number.isFinite(decisionAt) && Date.now() - decisionAt > 30 * 60_000;
-      const needsDecision = !!wake || this.refreshPaceOnNextCheck || !decision || !Number.isFinite(savedDueAt) ||
+      // A fresh local wake re-reads quota; durable work already deferred by a
+      // block waits for the saved decision instead of re-reading every minute.
+      const needsDecision = hasLocalWake || (hasWake && !isBlocked) || this.refreshPaceOnNextCheck || !decision || !Number.isFinite(savedDueAt) ||
         !Number.isFinite(decisionAt) || !this.lastTriggerMs || (!!isBlocked && dueBySavedDecision) || staleDecisionAtDue;
       if (needsDecision) {
         this.refreshPaceOnNextCheck = false;
@@ -332,11 +353,11 @@ export class HeartbeatService implements HeartbeatWakeRequester {
 
       const due = !!wake || !this.lastTriggerMs || Date.parse(decision.nextDueAt) <= Date.now();
       if (decision.mode === 'pause' || decision.mode === 'hold') {
-        // A manual/container wake cannot bypass a quota hold. Drop it; the
-        // stored nextDueAt owns the next attempt after the block expires.
+        // A wake cannot bypass a quota hold. Keep it durable; the stored
+        // nextDueAt owns the next attempt after the block expires.
         if (wake) {
-          const deferred = this.wakeCoalescer.take();
-          this.recordEvent('heartbeat_skipped', `Wake deferred by quota ${ decision.mode }: ${ decision.reason } (coalesced ${ deferred.count }; ${ deferred.reasons.join(', ') })`);
+          await this.deferLocalWakes(`quota ${ decision.mode }: ${ decision.reason }`);
+          this.recordEvent('heartbeat_skipped', `Wake deferred by quota ${ decision.mode }: ${ decision.reason } (queued ${ wakeBatch.count }; ${ wakeBatch.reasons.join(', ') })`);
         }
         this.schedulePacedWake(decision);
         return;
@@ -345,7 +366,8 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       if (due) {
         console.log(`[HeartbeatService] ⏰ Heartbeat ${ wake ? `woken (${ wake })` : `due (${ decision.intervalMinutes } min)` } — triggering`);
         this.recordEvent('scheduler_check', wake ? `Heartbeat woken early: ${ wake } — triggering` : `Heartbeat due (${ decision.intervalMinutes }min paced interval) — triggering`);
-        const batch = wake ? this.wakeCoalescer.take() : { count: 0, reasons: [], workflowRecoveries: [] };
+        // Durable work is drained by the cycle's BEGIN; only local wakes ride the claim.
+        const batch = this.wakeCoalescer.take();
         await this.triggerHeartbeat(wake ?? `scheduled due (${ decision.intervalMinutes } min)`, batch);
       } else {
         this.schedulePacedWake(decision);
@@ -357,6 +379,33 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       const msg = err instanceof Error ? err.message : String(err);
       this.recordEvent('heartbeat_error', `Scheduler check failed: ${ msg }`, { error: msg });
       console.error('[HeartbeatService] Scheduler check failed:', err);
+    }
+  }
+
+  /** Durable pending work left by a gated wake, an expired lease, or another process. */
+  private async readDurablePendingWork(): Promise<HeartbeatLeaseWork> {
+    try {
+      return await this.runLease.pending();
+    } catch (error) {
+      this.recordEvent('heartbeat_error', `Could not read durable Heartbeat wakes: ${ error instanceof Error ? error.message : String(error) }`);
+      return { count: 0, reasons: [], workflowRecoveries: [] };
+    }
+  }
+
+  /** Moves gated local wakes into the durable pending record; keeps them local if Redis is down. */
+  private async deferLocalWakes(gate: string): Promise<void> {
+    if (!this.wakeCoalescer.hasPending()) return;
+    const batch = this.wakeCoalescer.take();
+    await this.deferWork(batch, gate);
+  }
+
+  private async deferWork(work: HeartbeatLeaseWork, context: string): Promise<void> {
+    if (!work.count && !work.workflowRecoveries.length) return;
+    try {
+      await this.runLease.defer(work);
+    } catch (error) {
+      this.wakeCoalescer.restore(work);
+      this.recordEvent('heartbeat_error', `Could not persist Heartbeat wakes (${ context }); kept them in memory: ${ error instanceof Error ? error.message : String(error) }`);
     }
   }
 
@@ -450,129 +499,142 @@ export class HeartbeatService implements HeartbeatWakeRequester {
 
     this.isExecuting = true;
     const generation = ++this.runGeneration;
-    let owner: HeartbeatRunLeaseOwner | null = claim.owner;
-    let cycleReason = reason;
-    let carriedWork: HeartbeatLeaseWork = { count: 0, reasons: [], workflowRecoveries: [] };
+    const owner: HeartbeatRunLeaseOwner = claim.owner;
+    const cycle: HeartbeatCycleContext = { work: { count: 0, reasons: [], workflowRecoveries: [] }, succeeded: false };
+    this.activeOwner = owner;
+    this.activeCycle = cycle;
+    let cycleSettled: Promise<unknown> = Promise.resolve();
+    let followUp = false;
     try {
-      while (owner) {
-        this.leaseLost = false;
-        const cycleOwner: HeartbeatRunLeaseOwner = owner;
-        const renewal: HeartbeatLeaseRenewal = this.runLease.renewPeriodically(cycleOwner, {
-          onLeaseLost: (error) => {
-            if (generation !== this.runGeneration) return;
-            this.leaseLost = true;
-            this.activeAbort?.abort();
-            const message = error instanceof Error ? error.message : String(error ?? 'lease ownership was lost');
-            this.recordEvent('heartbeat_error', `Heartbeat run lease lost; aborting active cycle: ${ message }`, { error: message });
-          },
-          onRunDurationExceeded: (elapsedMs) => {
-            void this.releaseHungRun(cycleOwner, generation, elapsedMs);
-          },
-        });
-        try {
-          await this.executeHeartbeatCycle(cycleOwner, cycleReason, carriedWork);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          this.totalErrors++;
-          this.consecutiveFailures++;
-          this.recordEvent('heartbeat_error', `Heartbeat cycle setup failed: ${ message }`, { error: message });
-        } finally {
-          renewal.stop();
-        }
-
-        // The max-duration cap already released this owner's lease and handed
-        // the service to the next ping; a late-returning hung cycle stops here.
-        if (generation !== this.runGeneration) return;
-
-        let handoff;
-        try {
-          handoff = await this.runLease.complete(owner);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          this.recordEvent('heartbeat_error', `Could not release Heartbeat run lease: ${ message }`, { error: message });
-          break;
-        }
-        if (!handoff) {
-          this.recordEvent('heartbeat_error', 'Heartbeat run lease ownership changed before cycle release');
-          break;
-        }
-
-        owner = handoff.owner;
-        carriedWork = handoff.work;
-        if (owner) {
-          this.recordEvent('heartbeat_already_running', `Coalesced ${ carriedWork.count } wake(s) during the run; starting one follow-up cycle (${ carriedWork.reasons.join(', ') || 'queued work' })`);
-          cycleReason = `coalesced follow-up: ${ carriedWork.reasons.join(', ') || 'queued wake' }`;
-          continue;
-        }
-
-        // A wake can race the final Redis delete. Keep local requests made in
-        // that tiny gap from being stranded after this owner's release.
-        if (!this.wakeCoalescer.hasPending()) break;
-        const localWork = this.wakeCoalescer.take();
-        try {
-          const nextClaim = await this.runLease.claim('coalesced local wake', localWork);
-          if (!nextClaim.acquired) {
-            this.recordEvent('heartbeat_already_running', `Coalesced ${ localWork.count } local wake(s) into the current lease owner`);
-            break;
-          }
-          owner = nextClaim.owner;
-          carriedWork = { count: 0, reasons: [], workflowRecoveries: [] };
-          cycleReason = `coalesced follow-up: ${ localWork.reasons.join(', ') || 'queued wake' }`;
-        } catch (error) {
-          this.wakeCoalescer.restore(localWork);
-          const message = error instanceof Error ? error.message : String(error);
-          this.recordEvent('heartbeat_error', `Could not claim follow-up Heartbeat lease: ${ message }`, { error: message });
-          break;
-        }
+      this.leaseLost = false;
+      const renewal: HeartbeatLeaseRenewal = this.runLease.renewPeriodically(owner, {
+        onLeaseLost: (error) => {
+          if (generation !== this.runGeneration) return;
+          this.leaseLost = true;
+          this.activeAbort?.abort();
+          const message = error instanceof Error ? error.message : String(error ?? 'lease ownership was lost');
+          this.recordEvent('heartbeat_error', `Heartbeat run lease lost; aborting active cycle: ${ message }`, { error: message });
+        },
+        onRunDurationExceeded: (elapsedMs) => {
+          void this.releaseHungRun(owner, generation, elapsedMs, cycleSettled, cycle);
+        },
+      });
+      try {
+        const execution = this.executeHeartbeatCycle(owner, reason, cycle);
+        cycleSettled = execution.catch(() => undefined);
+        await execution;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.totalErrors++;
+        this.consecutiveFailures++;
+        this.recordEvent('heartbeat_error', `Heartbeat cycle setup failed: ${ message }`, { error: message });
+      } finally {
+        renewal.stop();
       }
+
+      // The max-duration cap already released this owner's lease and handed
+      // the service to the next ping; a late-returning hung cycle stops here.
+      if (generation !== this.runGeneration) return;
+
+      let completion: HeartbeatLeaseCompletion | null = null;
+      try {
+        completion = await this.runLease.complete(owner);
+        if (!completion) this.recordEvent('heartbeat_error', 'Heartbeat run lease ownership changed before cycle release');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.recordEvent('heartbeat_error', `Could not release Heartbeat run lease (Redis TTL will expire it): ${ message }`, { error: message });
+      }
+      if (!completion) this.leaseLost = true;
+      // A cycle that drained work but did not finish it (aborted or lost its
+      // lease) puts that work back durably so it runs on the next allowed cycle.
+      const requeued = !cycle.succeeded && (this.leaseLost || cycle.aborted === true)
+        && (cycle.work.count > 0 || cycle.work.workflowRecoveries.length > 0);
+      if (requeued) await this.deferWork(cycle.work, 'unfinished cycle');
+      const pending = completion?.pending;
+      const pendingQueued = !!pending && (pending.count > 0 || pending.workflowRecoveries.length > 0);
+      if (pendingQueued) {
+        this.recordEvent('heartbeat_already_running', `Coalesced ${ pending.count } wake(s) during the run; re-checking the run gate for one follow-up cycle (${ pending.reasons.join(', ') || 'queued work' })`);
+      }
+      followUp = pendingQueued || requeued;
     } finally {
       if (generation === this.runGeneration) {
         this.isExecuting = false;
         this.executionStartedMs = 0;
-        if (this.wakeCoalescer.hasPending() && this.initialized) setImmediate(() => { void this.checkAndMaybeTrigger(); });
+        this.clearActiveLease(owner);
+        // Follow-ups never loop straight into another cycle: they re-enter the
+        // gate (enabled, window, quota pace) and claim a fresh lease.
+        if ((followUp || this.wakeCoalescer.hasPending()) && this.initialized) setImmediate(() => { void this.checkAndMaybeTrigger(); });
       }
     }
   }
 
   /**
-   * Max-run cap (HEARTBEAT_MAX_RUN_DURATION_MS): renewal has stopped. Detach the
-   * hung cycle, abort it, release the lease by token, and leave the service
-   * idle so the next ping claims a fresh run instead of waiting on the hang.
+   * Max-run cap (HEARTBEAT_MAX_RUN_DURATION_MS): renewal has stopped. Abort the
+   * hung cycle and give the cooperative abort a bounded grace period to settle
+   * before releasing the lease, so a new cycle cannot overlap the old one.
    */
-  private async releaseHungRun(owner: HeartbeatRunLeaseOwner, generation: number, elapsedMs: number): Promise<void> {
+  private async releaseHungRun(
+    owner: HeartbeatRunLeaseOwner,
+    generation: number,
+    elapsedMs: number,
+    cycleSettled: Promise<unknown>,
+    cycle: HeartbeatCycleContext,
+  ): Promise<void> {
     if (generation !== this.runGeneration) return;
-    this.runGeneration++;
-    this.leaseLost = true;
-    this.activeAbort?.abort();
-    this.activeAbort = null;
-    this.isExecuting = false;
-    this.executionStartedMs = 0;
     this.totalErrors++;
     this.consecutiveFailures++;
     const minutes = Math.round(elapsedMs / 60_000);
     const capMinutes = Math.round(this.runLease.maxRunMs / 60_000);
-    this.recordEvent('heartbeat_error', `Heartbeat run exceeded the ${ capMinutes } min cap after ${ minutes } min; aborted the cycle and released the run lease.`, {
+    this.recordEvent('heartbeat_error', `Heartbeat run exceeded the ${ capMinutes } min cap after ${ minutes } min; aborting the cycle.`, {
       error: 'max run duration exceeded',
       durationMs: elapsedMs,
     });
+    this.leaseLost = true;
+    this.activeAbort?.abort();
+
+    const graceMs = this.runLease.hungRunAbortGraceMs;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    const settled = await Promise.race([
+      cycleSettled.then(() => true),
+      new Promise<boolean>(resolve => {
+        graceTimer = setTimeout(() => resolve(false), graceMs);
+        (graceTimer as any).unref?.();
+      }),
+    ]);
+    if (graceTimer) clearTimeout(graceTimer);
+    // Settled in time: the normal triggerHeartbeat path completes the lease.
+    if (settled || generation !== this.runGeneration) return;
+
+    // Still running after the grace period: detach it so the singleton is not
+    // held for the life of the process. The late finally sees a stale
+    // generation / activeAbort and leaves the next cycle's state alone.
+    this.runGeneration++;
+    this.activeAbort = null;
+    this.clearActiveLease(owner);
+    this.isExecuting = false;
+    this.executionStartedMs = 0;
+    stopCaffeinate('heartbeat');
+    this.recordEvent('heartbeat_error', `Hung Heartbeat cycle did not settle within ${ Math.round(graceMs / 1000) }s of abort; releasing the run lease while it may still be running.`, {
+      error: 'hung cycle did not settle after abort',
+      durationMs: elapsedMs + graceMs,
+    });
+    await this.deferWork(cycle.work, 'hung cycle');
     try {
-      const queued = await this.runLease.release(owner);
-      if (!queued) {
+      const pending = await this.runLease.release(owner);
+      if (!pending) {
         this.recordEvent('heartbeat_error', 'Hung Heartbeat run lease was already held by another owner at release; left it untouched.');
-      } else if (queued.count || queued.workflowRecoveries.length) {
-        this.wakeCoalescer.restore(queued);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.recordEvent('heartbeat_error', `Could not release hung Heartbeat run lease (Redis TTL will expire it): ${ message }`, { error: message });
     }
-    if (this.wakeCoalescer.hasPending() && this.initialized) void this.checkAndMaybeTrigger();
+    if (this.initialized) void this.checkAndMaybeTrigger();
   }
 
   private async executeHeartbeatCycle(
     owner: HeartbeatRunLeaseOwner,
     reason: string,
-    handoffWork: HeartbeatLeaseWork,
+    cycle: HeartbeatCycleContext,
   ): Promise<void> {
     this.totalTriggers++;
     const triggerStart = Date.now();
@@ -630,7 +692,8 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         this.activeAbort?.abort();
         throw new Error('Heartbeat run lease was lost before cycle start.');
       }
-      const cycleWork = this.mergeLeaseWork(handoffWork, pendingWork);
+      const cycleWork = pendingWork;
+      cycle.work = cycleWork;
       // Child completions and heartbeat-channel messages share one peek/ack
       // boundary: nothing leaves the durable inbox until the graph run succeeds.
       inboxEntries = await this.inbox.peekBatch(Number.POSITIVE_INFINITY);
@@ -671,12 +734,14 @@ export class HeartbeatService implements HeartbeatWakeRequester {
 
       // Check abort before executing
       if (signal.aborted) {
+        cycle.aborted = true;
         this.recordEvent('heartbeat_aborted', 'Heartbeat aborted before graph execution');
         return;
       }
 
       await graph.execute(state, 'input_handler');
       if (signal.aborted) throw new Error('Heartbeat cycle was aborted during graph execution.');
+      cycle.succeeded = true;
       await this.acknowledgeHeartbeatInbox(inboxEntries);
       inboxEntries = [];
       actualProviderId = this.actualProviderId(state);
@@ -713,6 +778,7 @@ export class HeartbeatService implements HeartbeatWakeRequester {
       console.log('[HeartbeatService] Heartbeat graph execution completed');
     } catch (err) {
       if (signal.aborted) {
+        cycle.aborted = true;
         const durationMs = Date.now() - triggerStart;
         actualProviderId = runState ? this.actualProviderId(runState) : actualProviderId;
         await this.recordRunAudit({
@@ -753,10 +819,11 @@ export class HeartbeatService implements HeartbeatWakeRequester {
         this.recordEvent('heartbeat_error', `Heartbeat cycle ended without consuming ${ inboxEntries.length } queued inbox entr${ inboxEntries.length === 1 ? 'y' : 'ies' }; they remain in the durable inbox.`);
         this.scheduleInboxRetryWake('unacknowledged heartbeat inbox');
       }
-      stopCaffeinate('heartbeat');
-      this.recordEvent('sleep_prevention_stopped', 'caffeinate released after heartbeat execution');
-      // A cycle detached by the max-run cap must not clear a newer cycle's state.
+      // A cycle detached by the max-run cap must not clear a newer cycle's
+      // state, including that cycle's caffeinate holder (released at detach).
       if (this.activeAbort === abort) {
+        stopCaffeinate('heartbeat');
+        this.recordEvent('sleep_prevention_stopped', 'caffeinate released after heartbeat execution');
         this.activeAbort = null;
         this.executionStartedMs = 0;
       }
@@ -1018,28 +1085,6 @@ Take on at most ${ delegationLimit } parallel delegations this wake; stop after 
     if (this.initialized) void this.checkAndMaybeTrigger();
   }
 
-  private async queueWakeWhileActive(reason: string): Promise<void> {
-    try {
-      if (await this.runLease.queueWake(reason)) {
-        this.totalSkips++;
-        this.recordEvent('heartbeat_already_running', `Wake coalesced into active Heartbeat run: ${ reason }`);
-        return;
-      }
-    } catch (error) {
-      this.recordEvent('heartbeat_error', `Could not publish active-run wake: ${ error instanceof Error ? error.message : String(error) }`);
-    }
-    this.wakeCoalescer.request(reason);
-    // The active owner may have deleted its lease while queueWake was in
-    // flight. If its finally block already checked the local coalescer, make
-    // one deferred check after the execution flag settles; otherwise that
-    // wake would wait for the next minute tick.
-    if (this.initialized) {
-      setImmediate(() => {
-        if (!this.isExecuting) void this.checkAndMaybeTrigger();
-      });
-    }
-  }
-
   /** Call from UI after settings change to force immediate check */
   async forceCheck(): Promise<void> {
     if (!this.initialized) return;
@@ -1094,6 +1139,36 @@ Take on at most ${ delegationLimit } parallel delegations this wake; stop after 
     await this.checkAndMaybeTrigger();
   }
 
+  private clearActiveLease(owner: HeartbeatRunLeaseOwner): void {
+    if (this.activeOwner !== owner) return;
+    this.activeOwner = null;
+    this.activeCycle = null;
+  }
+
+  /**
+   * Shutdown: put the running cycle's unfinished work back durably and release
+   * its lease by token, so the next process does not wait out the TTL.
+   */
+  private releaseLeaseOnShutdown(): void {
+    const owner = this.activeOwner;
+    const cycle = this.activeCycle;
+    if (!owner) return;
+    // Detach the run so its late completion does not touch state or the lease.
+    this.runGeneration++;
+    this.activeOwner = null;
+    this.activeCycle = null;
+    this.isExecuting = false;
+    this.executionStartedMs = 0;
+    void (async () => {
+      if (cycle && !cycle.succeeded) await this.deferWork(cycle.work, 'shutdown');
+      try {
+        await this.runLease.release(owner);
+      } catch (error) {
+        console.warn('[HeartbeatService] Could not release Heartbeat run lease on shutdown (Redis TTL will expire it):', error);
+      }
+    })();
+  }
+
   destroy(): void {
     this.initialized = false;
     // Drop the standing sleep-prevention hold so we don't leak a caffeinate
@@ -1103,7 +1178,10 @@ Take on at most ${ delegationLimit } parallel delegations this wake; stop after 
     if (this.activeAbort) {
       this.activeAbort.abort();
       this.activeAbort = null;
+      // The aborted cycle's finally no longer owns activeAbort, so release its holder here.
+      stopCaffeinate('heartbeat');
     }
+    this.releaseLeaseOnShutdown();
     if (this.alignTimerId) {
       clearTimeout(this.alignTimerId);
       this.alignTimerId = null;

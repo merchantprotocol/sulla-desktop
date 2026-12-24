@@ -1702,7 +1702,7 @@ export class BackendGraphWebSocketService {
   }
 
   private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry, runGuardReserved: boolean): Promise<AgentInboxEntryDeliveryOutcome> {
-    if (target.channel === HEARTBEAT_CHANNEL_ID) {
+    if (this.heartbeatThreadIdentity.targetsSingleton(target.channel, target.threadId)) {
       this.requestHeartbeatWake('channel-message');
       return 'deferred';
     }
@@ -1801,7 +1801,7 @@ export class BackendGraphWebSocketService {
     entry: AgentInboxEntry,
     context?: AgentInboxWakeContext,
   ): Promise<AgentInboxEntryDeliveryOutcome> {
-    if (target.channel === HEARTBEAT_CHANNEL_ID) {
+    if (this.heartbeatThreadIdentity.targetsSingleton(target.channel, target.threadId)) {
       this.requestHeartbeatWake('channel-message');
       return 'deferred';
     }
@@ -3429,7 +3429,7 @@ export class BackendGraphWebSocketService {
       }
       let receipt: Awaited<ReturnType<AgentInbox['receive']>> | AgentInboxDeliveryReceipt;
       try {
-        if (target.channel === HEARTBEAT_CHANNEL_ID) {
+        if (this.heartbeatThreadIdentity.targetsSingleton(target.channel, target.threadId)) {
           const inserted = await agentCompletionProvider.heartbeatInbox.enqueueChannelMessage({
             envelope,
             target: { ...target, channel: HEARTBEAT_CHANNEL_ID, threadId: HeartbeatThreadIdentity.THREAD_ID, agentId: HeartbeatThreadIdentity.AGENT_ID },
@@ -3581,7 +3581,10 @@ export class BackendGraphWebSocketService {
 
     // Heartbeat-channel messages belong to the leased singleton cycle, never a
     // direct graph dispatch or a steer into a stable `heartbeat` graph state.
-    if (channelId === HEARTBEAT_CHANNEL_ID && (msg.type === 'user_message' || msg.type === 'inject_message')) {
+    // Only the singleton thread (or a bare/legacy heartbeat address) is intercepted;
+    // a Heartbeat child task thread on this channel takes the normal path below.
+    if (this.heartbeatThreadIdentity.targetsSingleton(channelId, humanThreadId)
+        && (msg.type === 'user_message' || msg.type === 'inject_message')) {
       const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
       const content = (data?.content ?? '').trim();
       const metadata = data?.metadata as Record<string, unknown> | undefined;
@@ -3905,7 +3908,7 @@ export class BackendGraphWebSocketService {
   }
 
   private dispatchToAgentInScope(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void): Promise<AgentInboxDeliveryReceipt> {
-    if (channelId === HEARTBEAT_CHANNEL_ID) {
+    if (this.heartbeatThreadIdentity.targetsSingleton(channelId, threadIdFromMsg)) {
       return this.enqueueHeartbeatChannelMessage(message, {
         from: typeof metadata?.source === 'string' ? metadata.source : 'heartbeat-channel',
         kind: 'peer',
