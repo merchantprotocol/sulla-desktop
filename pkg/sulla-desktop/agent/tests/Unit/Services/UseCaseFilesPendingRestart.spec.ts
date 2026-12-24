@@ -90,6 +90,7 @@ import { withWorkerBindingWrite } from '@pkg/agent/languagemodels/workerBindingA
 import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
 import { workerModelRouting } from '@pkg/agent/services/WorkerModelRouting';
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
+import { UseCaseContentRequest } from '../../Support/UseCaseContentRequest';
 
 const SCHEMA = `
   CREATE TABLE use_case_files_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), initial_export_completed_at TIMESTAMPTZ, last_scan_at TIMESTAMPTZ, last_error TEXT);
@@ -142,7 +143,7 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
   if (endpoint.startsWith('/v1/files?')) return Response.json([{ id: FILE, path: ROOT_PATH, published_version_id: version }]);
   if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: [] });
   if (endpoint === `/v1/files/${ FILE }`) return Response.json({ id: FILE, path: ROOT_PATH, published_version_id: version });
-  if (endpoint.startsWith(`/v1/files/${ FILE }/preview`)) return new Response(MANIFEST, { status: 200 });
+  if (UseCaseContentRequest.parse(endpoint)?.fileId === FILE) return new Response(MANIFEST, { status: 200 });
   if (endpoint === '/v1/local/system-areas/audit') { audits.push(String(init.body ?? '')); return Response.json({ ok: true }) }
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
 }

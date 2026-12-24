@@ -116,6 +116,7 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
 
 import { RETIRED_CODING_MANAGER_SLUGS } from '@pkg/agent/builtinAgents/index';
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
+import { UseCaseContentRequest } from '../../Support/UseCaseContentRequest';
 
 const SCHEMA = `
   CREATE TABLE use_case_files_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), initial_export_completed_at TIMESTAMPTZ, last_scan_at TIMESTAMPTZ, last_error TEXT);
@@ -253,8 +254,8 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
     file.published_version_id = versionId;
     return Response.json({ ok: true });
   }
-  const preview = /^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/.exec(endpoint);
-  if (preview) return new Response(contents.get(`${ decodeURIComponent(preview[1]) }:${ decodeURIComponent(preview[2]) }`) ?? '', { status: 200 });
+  const preview = UseCaseContentRequest.parse(endpoint);
+  if (preview) return new Response(contents.get(`${ preview.fileId }:${ preview.versionId }`) ?? '', { status: 200 });
   if (endpoint === '/v1/local/system-areas/audit') return Response.json({ ok: true });
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
 }

@@ -63,6 +63,7 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
 import { up as renameBuiltins } from '@pkg/agent/database/migrations/0174_builtin_agent_identities';
 import { UseCaseFilesMigrationRepository } from '@pkg/agent/database/repositories/UseCaseFilesMigrationRepository';
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
+import { UseCaseContentRequest } from '../../Support/UseCaseContentRequest';
 
 const OWNER = 'owner-principal';
 const HOME = '11111111-1111-4111-8111-111111111111';
@@ -123,7 +124,7 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
     return Response.json(query.get('collectionId') === HOME ? [{ id: FILE, path: ROOT_PATH, published_version_id: V1 }] : []);
   }
   if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: [] });
-  if (endpoint.startsWith(`/v1/files/${ FILE }/preview`)) return new Response(`slug: ${ SLUG }\nname: QA chat Grok\nprovider: grok\nmodel: grok-4.7\nsystemPrompt: Answer MENU_AGENT_OK.\n`);
+  if (UseCaseContentRequest.parse(endpoint)?.fileId === FILE) return new Response(`slug: ${ SLUG }\nname: QA chat Grok\nprovider: grok\nmodel: grok-4.7\nsystemPrompt: Answer MENU_AGENT_OK.\n`);
   if (endpoint === '/v1/local/system-areas/audit') return Response.json({ ok: true });
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
 }
@@ -178,9 +179,10 @@ function publication(rows: Root[] = [yamlRoot, jsonRoot], content = winner) {
     if (endpoint.startsWith('/v1/files?')) return Response.json(rows);
     if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: [] });
     if (endpoint === '/v1/local/system-areas/audit') { audits.push(JSON.parse(String(init?.body))); return Response.json({ ok: true }) }
+    const preview = UseCaseContentRequest.parse(endpoint);
+    if (preview && rows.some(r => r.id === preview.fileId)) return new Response(preview.fileId === JSON_FILE ? content : 'slug: opus-worker\nname: Opus Worker\nsystemPrompt: YAML prompt');
     const row = rows.find(r => endpoint.startsWith('/v1/files/' + r.id));
     if (!row) throw new Error(endpoint);
-    if (endpoint.includes('/preview?')) return new Response(row.id === JSON_FILE ? content : 'slug: opus-worker\nname: Opus Worker\nsystemPrompt: YAML prompt');
     return Response.json(row);
   };
   const scanner = () => new SullaUseCaseFiles((endpoint, init) => Promise.resolve(response(endpoint, init)), { announce });
@@ -401,7 +403,7 @@ describe('Use Cases home collection from the Files system-areas producer', () =>
       const row = { id:FILE, path:'Use Cases/agents/opus-worker/agent.yaml', published_version_id:version };
       if (endpoint === '/v1/local/system-areas') return Response.json([{ id:HOME, systemArea:'sulla' }]);
       if (endpoint.startsWith('/v1/files?')) return Response.json([row]);
-      if (endpoint.startsWith(`/v1/files/${ FILE }/preview`)) return new Response(`slug: opus-worker\nname: Opus Worker\nsystemPrompt: ${ version }\n`);
+      if (UseCaseContentRequest.parse(endpoint)?.fileId === FILE) return new Response(`slug: opus-worker\nname: Opus Worker\nsystemPrompt: ${ version }\n`);
       if (endpoint === `/v1/files/${ FILE }`) return Response.json(row);
       throw new Error(endpoint);
     });
