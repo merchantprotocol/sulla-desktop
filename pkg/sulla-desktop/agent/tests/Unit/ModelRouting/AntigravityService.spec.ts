@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
@@ -14,7 +14,7 @@ import { withProviderExecutionTransport, type ProviderExecutionTransport } from 
 import { agentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
 import { injectSteer, isPendingSteer } from '../../../utils/steerChannel';
 
-import { ensureGuestCli } from '@pkg/backend/guestClis';
+import { buildAntigravityGuestInstallScript, ensureGuestCli } from '@pkg/backend/guestClis';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
@@ -170,9 +170,31 @@ describe('Antigravity CLI turns', () => {
     const args = mocks.spawn.mock.calls[0][1];
     expect(args.slice(0, 4)).toEqual(['exec', '--', 'sh', '-lc']);
     expect(args[4]).toContain('$HOME/.local/share/sulla/antigravity/bin/agy');
-    expect(args[4]).toContain('https://antigravity.google/cli/install.sh');
+    expect(args[4]).toContain('https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests');
+    expect(args[4]).toContain('sha512sum');
     child.emit('close', 0);
     await expect(first).resolves.toBeUndefined();
+  });
+
+  it('builds a syntactically valid manifest-verified Antigravity guest script with Alpine/musl self-dispatching wrapper', () => {
+    const script = buildAntigravityGuestInstallScript('ghcr.io/merchantprotocol/sulla-agent:test');
+    const outerSyntax = spawnSync('sh', ['-n', '-c', script], { encoding: 'utf8' });
+    expect(outerSyntax.status, outerSyntax.stderr).toBe(0);
+    expect(script).toContain('https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests');
+    expect(script).toContain('https://storage\\\\.googleapis\\\\.com/antigravity-public/antigravity-cli/');
+    expect(script).toContain('sha512sum "$payload"');
+    expect(script).toContain('if "$stage/agy" --version >/dev/null 2>&1; then');
+    expect(script).toContain('exec "$DIR/agy.real" "$@"');
+    expect(script).toContain('--label com.sulla.workload=antigravity-vm-helper');
+    expect(script).toContain('"$tmp_target" --version >/dev/null 2>&1');
+    expect(script.indexOf('mv -f "$tmp_target" "$target"')).toBeGreaterThan(script.indexOf('sha512sum "$payload"'));
+    // Extract and syntax-check the emitted self-dispatching wrapper script itself.
+    const start = script.indexOf("cat <<'SULLA_AGY_WRAPPER'");
+    const end = script.indexOf('\nSULLA_AGY_WRAPPER');
+    const wrapperBody = script.slice(script.indexOf('\n', start) + 1, end);
+    const wrapperScript = `#!/bin/sh\nset -eu\nIMAGE='ghcr.io/merchantprotocol/sulla-agent:test'\n${ wrapperBody }\n`;
+    const wrapperSyntax = spawnSync('sh', ['-n'], { input: wrapperScript, encoding: 'utf8' });
+    expect(wrapperSyntax.status, wrapperSyntax.stderr).toBe(0);
   });
 
   it('streams the official CLI response and saves the session for the next turn', async() => {
