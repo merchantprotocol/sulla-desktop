@@ -6,9 +6,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-// @ts-expect-error ESM plain-JS module served by remote-web
 import { TranscriptFormatter } from '../../../../remote-web/transcript.js';
-// @ts-expect-error ESM plain-JS module served by remote-web
 import { RemoteViewsRenderer } from '../../../../remote-web/views.js';
 
 describe('Mobile PWA inline question and approval cards', () => {

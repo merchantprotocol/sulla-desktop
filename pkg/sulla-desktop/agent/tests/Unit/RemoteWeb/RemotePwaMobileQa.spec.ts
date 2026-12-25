@@ -497,7 +497,7 @@ describe.skipIf(!HAS_CHROME)('Mobile PWA Real-Browser UX QA (iPhone & Narrow Vie
     await page.locator('form[data-form="pair"] button[type="submit"]').click();
 
     await page.locator('[data-action="refresh-pwa"]').waitFor({ state: 'visible' });
-    expect(await page.locator('[data-action="refresh-pwa"]').textContent()).toContain('v37');
+    expect(await page.locator('[data-action="refresh-pwa"]').textContent()).toContain('v38');
     await capture(page, '01-settings.png');
 
     await page.locator('[data-action="close-settings"]').click();
