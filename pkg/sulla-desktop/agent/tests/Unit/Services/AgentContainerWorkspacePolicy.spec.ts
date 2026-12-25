@@ -62,6 +62,8 @@ describe('agent container workspace policy', () => {
 
   it.each([
     ['an Antigravity CLI mount under /root', '/root/.local/share/sulla/antigravity/bin:/opt/sulla-provider-clis/antigravity:ro', 'antigravity-cli', 'read-only'],
+    ['a pinned versioned Antigravity CLI mount', '/mnt/data/sulla/provider-clis/antigravity/1.6.2:/opt/sulla-provider-clis/antigravity:ro', 'provider-cli', 'read-only'],
+    ['an invalid versioned Antigravity CLI mount', '/mnt/data/sulla/provider-clis/antigravity/latest:/opt/sulla-provider-clis/antigravity:ro', 'custom-bind', 'read-only'],
     ['a shared VM worktree root', '/mnt/worktrees:/mnt/worktrees:rw', 'custom-bind', 'read-write'],
     ['a custom read-only tool mount', '/opt/custom/tool:/opt/custom/tool:ro', 'custom-bind', 'read-only'],
     ['a two-part bind without explicit mode', '/opt/custom/data:/data', 'custom-bind', 'read-write'],
@@ -98,6 +100,19 @@ describe('agent container workspace policy', () => {
     };
 
     expect(() => policy.assertContainerMounts(details)).not.toThrow();
+  });
+
+  it('allows a pinned versioned Antigravity CLI mount on the subconscious-writer profile', () => {
+    const policy = new AgentContainerWorkspacePolicy();
+    const binds = [
+      '/dev/shm/sulla-agent-secrets/abc:/run/secrets/sulla-agent:ro',
+      '/mnt/data/sulla/provider-clis/antigravity/1.6.2:/opt/sulla-provider-clis/antigravity:ro',
+    ];
+    const spec = policy.apply({ name: 'sulla-agent-domain-memory-writer-0', image: 'agent-image', binds, tmpfs: providerHomes } as any, { profile: 'subconscious-writer' });
+    expect(policy.describeEffectiveBinds(spec.binds!).find(mount => mount.target === '/opt/sulla-provider-clis/antigravity')).toMatchObject({
+      sourceClass: 'provider-cli',
+      access:      'read-only',
+    });
   });
 
   it('refuses duplicate explicit mount targets', () => {

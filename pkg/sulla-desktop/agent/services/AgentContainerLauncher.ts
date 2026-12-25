@@ -83,7 +83,7 @@ import { AgentLaunchDiskPressureNotice } from './AgentLaunchDiskPressureNotice';
 import { claudeCredentialResolver } from '../languagemodels/credentials/ClaudeCredentialResolver';
 import { vaultBrokerFailure } from '../languagemodels/failures';
 import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGuard';
-import { providerCliContainerSettings, type ProviderCliSnapshot } from '@pkg/shared/providerCliSelection';
+import { providerCliContainerSettings, providerCliExecutableRelativePath, type ProviderCliSnapshot } from '@pkg/shared/providerCliSelection';
 import { stripProtocolTagsStreaming } from '../utils/stripProtocolTags';
 import { ChannelTagExtractor } from '../controllers/ChannelTagExtractor';
 import type { StreamContext } from '../controllers/Extractor';
@@ -2020,15 +2020,17 @@ export async function createAgentContainerLifecycle(
         ? Promise.resolve({ binds: [], env: {}, caPresent: retainedContainer.details.Config?.Labels?.['sulla.threat-proxy.ca'] === 'present' })
         : prepareAgentEgress());
     const requestedBinaries = run.requiredBinaries ? new Set(run.requiredBinaries) : undefined;
-    const needsAntigravityGuestCli = run.provider === 'antigravity'
-      || Boolean(requestedBinaries?.has(ANTIGRAVITY_CONTAINER_BIN) || requestedBinaries?.has(ANTIGRAVITY_CONTAINER_BIN_DIR));
+    const hasPinnedAntigravityCli = cliSettings.pinned.some(pin => pin.provider === 'antigravity');
+    const needsAntigravityGuestCli = !hasPinnedAntigravityCli && (run.provider === 'antigravity'
+      || Boolean(requestedBinaries?.has(ANTIGRAVITY_CONTAINER_BIN) || requestedBinaries?.has(ANTIGRAVITY_CONTAINER_BIN_DIR)));
     const antigravityCliTask = phase('antigravityCli', async() => {
+      if (hasPinnedAntigravityCli) return '';
       if (needsAntigravityGuestCli) {
         await ensureGuestCli('antigravity').catch(error => {
           log.warn(`[AgentContainer] Antigravity guest CLI check failed: ${ (error as Error)?.message ?? error }`);
         });
       }
-      const rawResolved = await preparation.guestExec(['sh', '-c', 'd="$HOME/.local/share/sulla/antigravity/bin"; [ -x "$d/agy" ] && printf "%s" "$d" || true']).catch(() => '');
+      const rawResolved = await preparation.guestExec(['sh', '-c', 'd="$HOME/.local/share/sulla/antigravity/bin"; [ -x "$d/agy" ] && [ "$(/bin/busybox head -c 2 "$d/agy" 2>/dev/null)" != "#!" ] && printf "%s" "$d" || true']).catch(() => '');
       const resolved = (typeof rawResolved === 'string' ? rawResolved : rawResolved.stdout).trim();
       return /^\/[a-zA-Z0-9._/@+-]+$/.test(resolved) ? resolved : '';
     });
@@ -2100,15 +2102,15 @@ export async function createAgentContainerLifecycle(
     // container exists; its mounts then protect the versions it uses.
     cliAdmission = cliCache ? await cliCache.fence.admit(cliSettings.pinned.length, launchSignal) : undefined;
     for (const pin of cliSettings.pinned) {
-      const executable = pin.provider === 'claude-code' ? 'claude' : 'codex';
+      const relativeBinary = providerCliExecutableRelativePath(pin.provider);
       await preparation.guestExec(['sh', '-c', [
         'set -eu',
         'root=$(readlink -f "$1")',
         '[ "$root" = "$1" ]',
-        'binary=$(readlink -f "$1/node_modules/.bin/$2")',
+        'binary=$(readlink -f "$1/$2")',
         'case "$binary" in "$root"/*) ;; *) exit 73;; esac',
         '[ -x "$binary" ]',
-      ].join('; '), 'sulla-cli-selection-check', pin.prefix, executable]);
+      ].join('; '), 'sulla-cli-selection-check', pin.prefix, relativeBinary]);
     }
     const binds = isSubconsciousWriter
       ? [
@@ -2129,7 +2131,8 @@ export async function createAgentContainerLifecycle(
       ];
     const mountedContainerBinaries = new Set<string>();
     const hasAntigravityMount = Boolean(
-      antigravityBinDir
+      hasPinnedAntigravityCli
+      || antigravityBinDir
       || retainedContainer?.details?.Mounts?.some((mount: any) => mount?.Destination === ANTIGRAVITY_CONTAINER_BIN_DIR),
     );
     if (hasAntigravityMount) {
@@ -2137,6 +2140,11 @@ export async function createAgentContainerLifecycle(
       mountedContainerBinaries.add(ANTIGRAVITY_CONTAINER_BIN_DIR);
     }
     for (const pin of cliSettings.pinned) {
+      if (pin.provider === 'antigravity') {
+        mountedContainerBinaries.add(ANTIGRAVITY_CONTAINER_BIN);
+        mountedContainerBinaries.add(ANTIGRAVITY_CONTAINER_BIN_DIR);
+        continue;
+      }
       const executable = pin.provider === 'claude-code' ? 'claude' : 'codex';
       mountedContainerBinaries.add(`/opt/sulla-provider-clis/${ pin.provider }/${ pin.version }/node_modules/.bin/${ executable }`);
     }
