@@ -2030,7 +2030,7 @@ export async function createAgentContainerLifecycle(
           log.warn(`[AgentContainer] Antigravity guest CLI check failed: ${ (error as Error)?.message ?? error }`);
         });
       }
-      const rawResolved = await preparation.guestExec(['sh', '-c', 'd="$HOME/.local/share/sulla/antigravity/bin"; [ -x "$d/agy" ] && printf "%s" "$d" || true']).catch(() => '');
+      const rawResolved = await preparation.guestExec(['sh', '-c', 'd="$HOME/.local/share/sulla/antigravity/bin"; [ -x "$d/agy" ] && [ "$(/bin/busybox head -c 2 "$d/agy" 2>/dev/null)" != "#!" ] && printf "%s" "$d" || true']).catch(() => '');
       const resolved = (typeof rawResolved === 'string' ? rawResolved : rawResolved.stdout).trim();
       return /^\/[a-zA-Z0-9._/@+-]+$/.test(resolved) ? resolved : '';
     });

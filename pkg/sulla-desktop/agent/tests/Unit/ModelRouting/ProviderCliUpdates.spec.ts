@@ -221,7 +221,7 @@ describe('antigravity manifest-backed versioned CLI updates', () => {
     );
   });
 
-  it('builds a syntactically valid SHA-512 verified install command with glibc check, smoke check, and atomic VM sync', () => {
+  it('builds a syntactically valid SHA-512 verified install command with glibc check, smoke check, and safe atomic VM sync', () => {
     const script = buildAntigravityCliInstallCommand(
       { version: '1.6.2', url: manifestUrl, sha512: validSha512, cpu: 'arm64' },
       '/mnt/data/sulla/provider-clis/antigravity/1.6.2',
@@ -243,8 +243,21 @@ describe('antigravity manifest-backed versioned CLI updates', () => {
     expect(script).toContain('--login');
     expect(script.indexOf('mv "$stage" "$prefix"')).toBeGreaterThan(script.indexOf('phase=worker-smoke'));
     expect(script).toContain('vm_dir="$HOME/.local/share/sulla/antigravity/bin"');
-    expect(script).toContain('mv -f "$vm_tmp" "$vm_dir/agy"');
+    expect(script).toContain('if "$prefix/agy" --version >/dev/null 2>&1; then');
+    expect(script).toContain('--label com.sulla.workload=antigravity-vm-helper');
+    expect(script).toContain('--volume "$HOME/.gemini:/root/.gemini"');
+    expect(script).toContain('--volume "$HOME/.config:/root/.config"');
+    expect(script).toContain('--volume "$HOME/.cache:/root/.cache"');
+    expect(script).toContain('"$vm_tmp" --version >/dev/null 2>&1 && /bin/busybox mv -f "$vm_tmp" "$vm_dir/agy"');
+    expect(script).toContain('/bin/busybox rm -f "$vm_tmp"');
     expect(script.indexOf('mv -f "$vm_tmp" "$vm_dir/agy"')).toBeGreaterThan(script.indexOf('mv "$stage" "$prefix"'));
+    // Extract and syntax-check the emitted container wrapper block itself.
+    const wrapperHeader = spawnSync('sh', ['-c', `printf '#!/bin/sh\\nset -eu\\n'; printf 'PREFIX=%s\\nIMAGE=%s\\n' ''\"'\"'/mnt/data/sulla/provider-clis/antigravity/1.6.2'\"'\"'' ''\"'\"'owned-fixture'\"'\"''`], { encoding: 'utf8' });
+    const wrapperStart = script.indexOf("cat <<'SULLA_AGY_WRAPPER'");
+    const wrapperEnd = script.indexOf('\nSULLA_AGY_WRAPPER');
+    const wrapperBody = script.slice(script.indexOf('\n', wrapperStart) + 1, wrapperEnd);
+    const wrapperSyntax = spawnSync('sh', ['-n'], { input: `${ wrapperHeader.stdout }${ wrapperBody }\n`, encoding: 'utf8' });
+    expect(wrapperSyntax.status).toBe(0);
   });
 
   it('installs confirmed antigravity release inside the cache lease, clears status cache, and validates manifest fields', async() => {
