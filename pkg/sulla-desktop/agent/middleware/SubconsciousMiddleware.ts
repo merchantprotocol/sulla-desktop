@@ -535,7 +535,8 @@ export async function runSubconsciousMiddleware(
 
   // Open question cards — single table read so the agent can spot answered or
   // outdated cards on the current turn with zero extra LLM calls.
-  if (typeof meta.threadId === 'string' && meta.threadId) {
+  if (typeof meta.threadId === 'string' && meta.threadId && conversationalistVoice) skipped.push('open-questions');
+  if (typeof meta.threadId === 'string' && meta.threadId && !conversationalistVoice) {
     launched.push('open-questions');
     awaitedTasks.push(timed('open-questions', 'Checking open questions', runOpenQuestions(recallState)));
   }
