@@ -605,6 +605,7 @@ export class MCPServerHost {
           'Returns a saved-question receipt immediately without parking the asker or holding this tool call open. The answer arrives later as ordinary chat input. Do not infer a choice or repeat the question.',
           'Use this whenever the next step requires the user to choose. Continue independent work or end the turn naturally; do decision-dependent work only after the saved answer arrives as ordinary later user input.',
           'When the human answers an open plain question card in plain chat instead of clicking the card, call ask_user_question with resolveAnsweredInChat ({ decisionId, answerSummary }) to keep the inline card and Decide in sync (never for approvals or task: true cards).',
+          'When an open question or task card shown in <open_questions> is outdated, superseded, or no longer needed after the human replied, call ask_user_question with dismissOutdatedInChat ({ decisionId, reason }).',
         ].join(' '),
         inputSchema: {
           questions: z.array(z.object({
@@ -626,12 +627,16 @@ export class MCPServerHost {
               question: z.string(),
               selected: z.array(z.string()),
             })).optional().describe('Structured per-question answers for multi-question cards.'),
-          }).optional().describe('Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Mutually exclusive with questions. Never applies to approvals, publish requests, or task: true cards.'),
+          }).optional().describe('Mark an open plain question card in this conversation as answered in chat after the human replied directly in chat instead of clicking the card. Mutually exclusive with questions and dismissOutdatedInChat. Never applies to approvals, publish requests, or task: true cards.'),
+          dismissOutdatedInChat: z.object({
+            decisionId: z.string().describe('The decision id of the open question or task card that is no longer relevant.'),
+            reason:     z.string().optional().describe('Short plain-text reason why the card is outdated or superseded (capped at 1000 characters).'),
+          }).optional().describe('Expire an open question or task card shown in <open_questions> as outdated, superseded, or no longer needed after the human replied. Mutually exclusive with questions and resolveAnsweredInChat. Never applies to approvals, publish requests, or delegated agent questions.'),
           timeoutMs: z.number().optional().describe('Legacy compatibility field. Questions no longer expire while waiting for the user.'),
         },
       },
       async (
-        { questions, resolveAnsweredInChat }: {
+        { questions, resolveAnsweredInChat, dismissOutdatedInChat }: {
           questions?: Array<{
             question:     string;
             header?:      string;
@@ -645,6 +650,10 @@ export class MCPServerHost {
             decisionId:    string;
             answerSummary?: string;
             answers?:       Array<{ question: string; selected: string[] }>;
+          };
+          dismissOutdatedInChat?: {
+            decisionId: string;
+            reason?:    string;
           };
         },
         extra: { signal?: AbortSignal },
@@ -665,9 +674,9 @@ export class MCPServerHost {
           };
         }
 
-        if (resolveAnsweredInChat !== undefined && questions !== undefined) {
+        if ([resolveAnsweredInChat !== undefined, dismissOutdatedInChat !== undefined, questions !== undefined].filter(Boolean).length > 1) {
           return {
-            content: [{ type: 'text' as const, text: 'ask_user_question: pass either `questions` or `resolveAnsweredInChat`, not both.' }],
+            content: [{ type: 'text' as const, text: 'ask_user_question: pass only one of `questions`, `resolveAnsweredInChat`, or `dismissOutdatedInChat`.' }],
             isError: true,
           };
         }
@@ -692,9 +701,28 @@ export class MCPServerHost {
           };
         }
 
+        if (dismissOutdatedInChat !== undefined) {
+          const threadId = typeof session.state.metadata?.threadId === 'string' ? session.state.metadata.threadId.trim() : '';
+          if (!threadId || (session.executionContext?.thread_id && session.executionContext.thread_id !== threadId)) {
+            return {
+              content: [{ type: 'text' as const, text: 'ask_user_question dismissOutdatedInChat requires a verified tool session.' }],
+              isError: true,
+            };
+          }
+          const { decisionService } = await import('@pkg/agent/services/DecisionService');
+          const outcome = await decisionService.dismissOutdatedQuestionInChat(threadId, {
+            decisionId: dismissOutdatedInChat.decisionId,
+            ...(dismissOutdatedInChat.reason !== undefined ? { reason: dismissOutdatedInChat.reason } : {}),
+          });
+          return {
+            content: [{ type: 'text' as const, text: outcome.settled ? 'Outdated question card expired.' : (outcome.reason ?? 'Question card could not be dismissed.') }],
+            ...(outcome.settled ? {} : { isError: true }),
+          };
+        }
+
         if (questions === undefined) {
           return {
-            content: [{ type: 'text' as const, text: 'ask_user_question: pass either `questions` or `resolveAnsweredInChat`.' }],
+            content: [{ type: 'text' as const, text: 'ask_user_question: pass one of `questions`, `resolveAnsweredInChat`, or `dismissOutdatedInChat`.' }],
             isError: true,
           };
         }

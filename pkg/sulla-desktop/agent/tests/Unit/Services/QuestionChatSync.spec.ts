@@ -32,6 +32,7 @@ class QuestionChatSyncFixture {
         hidden BOOLEAN DEFAULT FALSE,
         source TEXT,
         deleted_at TIMESTAMPTZ,
+        thread_state JSONB,
         last_active_at TIMESTAMPTZ DEFAULT now(),
         message_count INTEGER DEFAULT 0,
         last_message_preview TEXT
@@ -131,10 +132,13 @@ class QuestionChatSyncFixture {
     );
   }
 
-  async addConversation(id: string, threadId: string, opts: { deleted?: boolean } = {}): Promise<void> {
+  async addConversation(id: string, threadId: string, opts: { deleted?: boolean; backendThreadId?: string } = {}): Promise<void> {
+    const threadState = opts.backendThreadId
+      ? JSON.stringify({ thread: { id: threadId, backendThreadId: opts.backendThreadId } })
+      : null;
     await this.database!.query(
-      'INSERT INTO conversation_history (id, thread_id, deleted_at) VALUES ($1, $2, $3)',
-      [id, threadId, opts.deleted ? new Date() : null],
+      'INSERT INTO conversation_history (id, thread_id, deleted_at, thread_state) VALUES ($1, $2, $3, $4::jsonb)',
+      [id, threadId, opts.deleted ? new Date() : null, threadState],
     );
   }
 
@@ -714,5 +718,59 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
     expect((await fx.readDecision(delegatedCard.id))?.answeredBy).toBeUndefined();
     expect((await fx.readDecision(bareInDelegatedThread.id))?.status).toBe('pending');
     expect((await fx.readDecision(bareInDelegatedThread.id))?.answeredBy).toBeUndefined();
+  });
+
+  it('finds human replies via backendThreadId and dismisses outdated plain and task cards as obsolete_in_chat', async() => {
+    // risk: stale For You pileup — AI awareness must be able to expire outdated plain and task cards after a real reply (including tab_* rows), while refusing un-replied, approval, publish, and delegated cards.
+    const backendThreadId = 'thread_backend_outdated';
+    await fx.addConversation(backendThreadId, backendThreadId);
+    await fx.addConversation('tab_ui_outdated', 't_ui_outdated', { backendThreadId });
+    const t0 = Date.now() - 30_000;
+
+    await fx.insertDecision(makeQuestion({ id: 'q-plain-outdated', conversationId: backendThreadId, createdAt: t0 }));
+    await fx.insertDecision(makeQuestion({
+      id:             'q-task-outdated',
+      conversationId: backendThreadId,
+      createdAt:      t0,
+      questions:      [{ question: 'Reload extension', task: true, options: [{ label: 'Done' }] }],
+    }));
+    await fx.insertDecision(makeQuestion({ id: 'q-no-reply-yet', conversationId: backendThreadId, createdAt: t0 + 20_000 }));
+    await fx.insertDecision(makeQuestion({ id: 'a-approval', kind: 'approval', conversationId: backendThreadId, createdAt: t0, questions: undefined }));
+    await fx.insertDecision(makeQuestion({
+      id:             'q-delegated',
+      conversationId: backendThreadId,
+      createdAt:      t0,
+      payload:        { answerRoute: 'inbox', askedVia: 'ask_user_question', askerJobId: 'job-9' },
+    }));
+    await fx.addHumanReply('tab_ui_outdated', 'moved-on', 'Actually skip that and ship Track B', t0 + 5_000);
+
+    // Refuses before human reply.
+    expect((await fx.service.dismissOutdatedQuestionInChat(backendThreadId, {
+      decisionId: 'q-no-reply-yet',
+      reason:     'Too early',
+    })).settled).toBe(false);
+
+    // Refuses approvals and delegated questions.
+    expect((await fx.service.dismissOutdatedQuestionInChat(backendThreadId, { decisionId: 'a-approval' })).settled).toBe(false);
+    expect((await fx.service.dismissOutdatedQuestionInChat(backendThreadId, { decisionId: 'q-delegated' })).settled).toBe(false);
+
+    // Dismisses both plain and task cards after human reply on linked tab_* row.
+    const plainRes = await fx.service.dismissOutdatedQuestionInChat(backendThreadId, {
+      decisionId: 'q-plain-outdated',
+      reason:     'User moved on to Track B',
+    });
+    const taskRes = await fx.service.dismissOutdatedQuestionInChat(backendThreadId, {
+      decisionId: 'q-task-outdated',
+      reason:     'Superseded by newer build',
+    });
+
+    expect(plainRes.settled).toBe(true);
+    expect(taskRes.settled).toBe(true);
+    const savedPlain = await fx.readDecision('q-plain-outdated');
+    const savedTask = await fx.readDecision('q-task-outdated');
+    expect(savedPlain).toMatchObject({ status: 'expired', expiredReason: 'obsolete_in_chat', note: 'User moved on to Track B' });
+    expect(savedPlain?.attention).toBeUndefined();
+    expect(savedTask).toMatchObject({ status: 'expired', expiredReason: 'obsolete_in_chat', note: 'Superseded by newer build' });
+    expect(savedTask?.attention).toBeUndefined();
   });
 });

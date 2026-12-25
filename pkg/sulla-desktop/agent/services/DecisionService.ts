@@ -26,7 +26,7 @@ import { DecisionCardBackfill, type DecisionCardBackfillStore } from './Decision
 import { DecisionChatCardOutboxRepository } from '../repositories/DecisionChatCardOutboxRepository';
 import { PublishApprovalSettlement, type PublishApprovalSupersededBy, type PublishOutcomeReport } from './PublishApprovalSettlement';
 import { type QuestionChatSyncStore } from '../repositories/QuestionChatSyncRepository';
-import { QuestionChatSyncService, type ResolveQuestionInChatInput, type ResolveQuestionInChatResult } from './QuestionChatSyncService';
+import { QuestionChatSyncService, type DismissOutdatedQuestionInput, type ResolveQuestionInChatInput, type ResolveQuestionInChatResult } from './QuestionChatSyncService';
 import type { PublishBatch, PublishBatchResult } from '@pkg/shared/publishBatch';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
@@ -112,6 +112,8 @@ export class DecisionService {
         this.pendingDecisions.hasHumanReplyAfter?.(threadId, afterMs) ?? Promise.resolve(false),
       settleQuestionInChat: params =>
         this.pendingDecisions.settleQuestionInChat?.(params) ?? Promise.resolve(undefined),
+      dismissOutdatedInChat: params =>
+        this.pendingDecisions.dismissOutdatedInChat?.(params) ?? Promise.resolve(undefined),
       findOpenPlainQuestionsBefore: (conversationId, beforeCreatedAt, excludeId) =>
         this.pendingDecisions.findOpenPlainQuestionsBefore?.(conversationId, beforeCreatedAt, excludeId) ?? Promise.resolve([]),
     };
@@ -491,6 +493,10 @@ export class DecisionService {
 
   async resolveQuestionInChat(threadId: string, input: ResolveQuestionInChatInput): Promise<ResolveQuestionInChatResult> {
     return this.questionChatSync.resolveInChat(threadId, input);
+  }
+
+  async dismissOutdatedQuestionInChat(threadId: string, input: DismissOutdatedQuestionInput): Promise<ResolveQuestionInChatResult> {
+    return this.questionChatSync.dismissOutdatedInChat(threadId, input);
   }
 
   /** Persist every question answer before changing the card or completing a live waiter. */

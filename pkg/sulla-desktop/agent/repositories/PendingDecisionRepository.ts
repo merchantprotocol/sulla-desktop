@@ -6,7 +6,7 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 import { DecisionAnswerRepository, type DecisionQueryClient } from './DecisionAnswerRepository';
 import { DecisionExpiryRepository, type DecisionExpiryScope } from './DecisionExpiryRepository';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
-import { QuestionChatSyncRepository, type SettleQuestionInChatParams } from './QuestionChatSyncRepository';
+import { QuestionChatSyncRepository, type DismissOutdatedQuestionParams, type SettleQuestionInChatParams } from './QuestionChatSyncRepository';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
 
@@ -325,6 +325,10 @@ export class PendingDecisionRepository {
 
   async settleQuestionInChat(params: SettleQuestionInChatParams): Promise<DecisionRecord | undefined> {
     return this.chatSync.settleQuestionInChat(params);
+  }
+
+  async dismissOutdatedInChat(params: DismissOutdatedQuestionParams): Promise<DecisionRecord | undefined> {
+    return this.chatSync.dismissOutdatedInChat(params);
   }
 
   async findOpenPlainQuestionsBefore(conversationId: string, beforeCreatedAt: number, excludeId: string): Promise<DecisionRecord[]> {

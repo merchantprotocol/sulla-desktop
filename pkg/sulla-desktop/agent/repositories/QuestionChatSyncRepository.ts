@@ -16,10 +16,26 @@ export interface SettleQuestionInChatParams {
   routeHistoryEntry?: DecisionRouteHistoryEntry;
 }
 
+export interface DismissOutdatedQuestionParams {
+  id:             string;
+  conversationId: string;
+  settledAt:      number;
+  reason?:        string;
+}
+
+export interface OpenInboxQuestionSummary {
+  id:        string;
+  title:     string;
+  createdAt: number;
+  isTask:    boolean;
+}
+
 export interface QuestionChatSyncStore {
   hasHumanReplyAfter(threadId: string, afterMs: number): Promise<boolean>;
   settleQuestionInChat(params: SettleQuestionInChatParams): Promise<DecisionRecord | undefined>;
+  dismissOutdatedInChat?(params: DismissOutdatedQuestionParams): Promise<DecisionRecord | undefined>;
   findOpenPlainQuestionsBefore(conversationId: string, beforeCreatedAt: number, excludeId: string): Promise<DecisionRecord[]>;
+  listOpenInboxQuestions?(conversationId: string, limit?: number): Promise<OpenInboxQuestionSummary[]>;
 }
 
 /**
@@ -61,6 +77,30 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
     )
   `;
 
+  private static readonly ELIGIBLE_OUTDATED_QUESTION_PREDICATES = `
+    record->>'kind' = 'question'
+    AND record#>>'{payload,answerRoute}' = 'inbox'
+    AND status IN ('pending', 'deferred')
+    AND COALESCE(record->>'attention', 'active') NOT IN ('answered', 'dismissed')
+    AND COALESCE(record->>'expiredReason', '') = ''
+    AND NOT (record ? 'supersededBy')
+    AND COALESCE(record#>>'{payload,lateAnswerDelivered}', 'false') <> 'true'
+    AND NULLIF(COALESCE(record#>>'{payload,filesPublishRequestId}', ''), '') IS NULL
+    AND NOT (COALESCE(record->'payload', '{}'::jsonb) ? 'publishBatch')
+    AND NULLIF(COALESCE(record#>>'{payload,askerJobId}', ''), '') IS NULL
+    AND NULLIF(COALESCE(record#>>'{requestedBy,jobId}', ''), '') IS NULL
+    AND NOT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(COALESCE(record#>'{route,chain}', '[]'::jsonb)) entry
+      WHERE entry->>'kind' = 'agent'
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM agent_job_tasks t
+      WHERE t.thread_id = record->>'conversationId'
+    )
+  `;
+
   constructor(private readonly client: DecisionQueryClient) {}
 
   async hasHumanReplyAfter(threadId: string, afterMs: number): Promise<boolean> {
@@ -77,7 +117,11 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
       SELECT 1 AS matched
       FROM conversation_messages m
       JOIN conversation_history ch ON ch.id = m.conversation_id
-      WHERE (ch.id = $1 OR ch.thread_id = $1)
+      WHERE (
+        ch.id = $1
+        OR ch.thread_id = $1
+        OR ch.thread_state->'thread'->>'backendThreadId' = $1
+      )
         AND ch.deleted_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM agent_job_tasks t WHERE t.thread_id = $1)
         AND m.role = 'user'
@@ -149,6 +193,76 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
       historyJson,
     ]);
     return rows[0]?.record;
+  }
+
+  async dismissOutdatedInChat(params: DismissOutdatedQuestionParams): Promise<DecisionRecord | undefined> {
+    const rows = await this.client.query<{ record: DecisionRecord }>(`
+      UPDATE human_decisions
+      SET status = 'expired',
+          record = (
+            (record - 'attention')
+            || jsonb_build_object(
+                 'status', 'expired',
+                 'expiredReason', 'obsolete_in_chat',
+                 'settledAt', $3::bigint,
+                 'payload', COALESCE(record->'payload', '{}'::jsonb) || '{"dismissedOutdatedInChat":true}'::jsonb
+               )
+            || CASE WHEN $4::text IS NOT NULL THEN jsonb_build_object('note', $4::text) ELSE '{}'::jsonb END
+          ),
+          updated_at = NOW()
+      WHERE id = $1
+        AND record->>'conversationId' = $2
+        AND ${ QuestionChatSyncRepository.ELIGIBLE_OUTDATED_QUESTION_PREDICATES }
+      RETURNING record
+    `, [
+      params.id,
+      params.conversationId,
+      Math.trunc(params.settledAt),
+      params.reason ?? null,
+    ]);
+    return rows[0]?.record;
+  }
+
+  async listOpenInboxQuestions(conversationId: string, limit = 10): Promise<OpenInboxQuestionSummary[]> {
+    const trimmed = typeof conversationId === 'string' ? conversationId.trim() : '';
+    if (!trimmed) return [];
+    const rows = await this.client.query<{
+      id:         string;
+      title:      string | null;
+      created_at: string | number | null;
+      is_task:    boolean | null;
+    }>(`
+      SELECT
+        id,
+        record->>'title' AS title,
+        record->>'createdAt' AS created_at,
+        (
+          COALESCE(record#>>'{payload,task}', 'false') = 'true'
+          OR EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(COALESCE(record->'questions', '[]'::jsonb)) q
+            WHERE COALESCE(q->>'task', 'false') = 'true'
+          )
+        ) AS is_task
+      FROM human_decisions
+      WHERE record->>'conversationId' = $1
+        AND record->>'kind' = 'question'
+        AND record#>>'{payload,answerRoute}' = 'inbox'
+        AND status IN ('pending', 'deferred')
+        AND COALESCE(record->>'attention', 'active') NOT IN ('answered', 'dismissed')
+        AND COALESCE(record->>'expiredReason', '') = ''
+        AND NOT (record ? 'supersededBy')
+        AND NULLIF(COALESCE(record#>>'{payload,filesPublishRequestId}', ''), '') IS NULL
+        AND NOT (COALESCE(record->'payload', '{}'::jsonb) ? 'publishBatch')
+      ORDER BY (record->>'createdAt')::bigint DESC, id DESC
+      LIMIT $2
+    `, [trimmed, Math.max(1, Math.min(limit, 25))]);
+    return rows.map(row => ({
+      id:        row.id,
+      title:     String(row.title ?? ''),
+      createdAt: Number(row.created_at ?? 0),
+      isTask:    row.is_task === true,
+    }));
   }
 
   async findOpenPlainQuestionsBefore(
