@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { ThreadStateIcons } from './stateIcons.js?v=37';
-import { TranscriptFormatter } from './transcript.js?v=37';
+import { ThreadStateIcons } from './stateIcons.js?v=38';
+import { TranscriptFormatter } from './transcript.js?v=38';
 
 export class RemoteViewsRenderer {
   constructor(transcript = new TranscriptFormatter(), heartbeat = null) {
@@ -112,7 +112,7 @@ export class RemoteViewsRenderer {
           <button class="btn primary" data-action="run-diagnostics" ${ state.busy ? 'disabled' : '' }>
             ${ state.busy ? 'Checking…' : 'Confirm Tailscale & Sulla' }
           </button>
-          <button class="btn" data-action="refresh-pwa">↻ Refresh App (v37)</button>
+          <button class="btn" data-action="refresh-pwa">↻ Refresh App (v38)</button>
         </div>
 
         ${ state.error ? `<div class="error-banner">${ this.escapeHtml(state.error) }</div>` : '' }
@@ -243,9 +243,10 @@ export class RemoteViewsRenderer {
       : '';
 
     const expandedId = state.expandedMessageId || null;
+    const decisionsById = new Map(decisions.map(d => [d.id, d]));
     const transcriptHtml = visibleMessages.length || showStream
       ? [
-        ...visibleMessages.map(m => this.transcript.renderMessage(m, detailLevel, expandedId)),
+        ...visibleMessages.map(m => this.renderTranscriptEntry(m, detailLevel, expandedId, decisionsById, state)),
         `<div id="transcript-streaming" class="msg assistant md streaming" ${ showStream ? '' : 'style="display:none;"' }>${ showStream ? this.transcript.renderMarkdown(streaming) : '' }</div>`,
       ].join('')
       : `<div class="empty-state">${ threadId ? 'Send a message to start or continue this chat thread. Everything stays synced with Sulla Desktop.' : 'Select an open chat tab above or tap + New.' }</div><div id="transcript-streaming" class="msg assistant md streaming" style="display:none;"></div>`;
@@ -314,6 +315,55 @@ export class RemoteViewsRenderer {
         <span id="composer-actions-slot" class="composer-actions">${ p.composerActionsHtml }</span>
       </form>
       <div id="hb-sheet-slot">${ p.sheetHtml }</div>
+    `;
+  }
+
+  renderTranscriptEntry(msg, detailLevel, expandedId, decisionsById, state) {
+    if (msg.kind === 'tool_question' || msg.kind === 'tool_approval') {
+      const decisionId = msg.kind === 'tool_question' ? msg.questionId : msg.approvalId;
+      const live = decisionId ? decisionsById.get(decisionId) : null;
+      const anchorAttr = decisionId ? ` data-decision-anchor="${ this.escapeHtml(decisionId) }"` : '';
+      if (live) {
+        return `<div class="inline-decision-wrap"${ anchorAttr }>${ this.renderDecisionCard(live, state) }</div>`;
+      }
+      return `<div class="inline-decision-wrap settled"${ anchorAttr }>${ this.renderSettledDecisionCard(msg) }</div>`;
+    }
+    return this.transcript.renderMessage(msg, detailLevel, expandedId);
+  }
+
+  renderSettledDecisionCard(msg) {
+    const isQuestion = msg.kind === 'tool_question';
+    const rawStatus = String(msg.status || '').toLowerCase();
+    const statusLabel = rawStatus === 'answered'
+      ? 'Answered'
+      : rawStatus === 'approved'
+        ? 'Approved'
+        : rawStatus === 'denied'
+          ? 'Denied'
+          : rawStatus === 'timed_out' || rawStatus === 'expired'
+            ? 'Expired'
+            : rawStatus === 'dismissed'
+              ? 'Dismissed'
+              : (isQuestion ? 'Question' : 'Approval');
+    const title = isQuestion
+      ? (Array.isArray(msg.questions) && msg.questions[0]?.question ? msg.questions[0].question : (msg.content || 'Question from Sulla'))
+      : (msg.title || msg.content || 'Approval required');
+    const answersHtml = isQuestion && Array.isArray(msg.answers) && msg.answers.length
+      ? `<div class="decision-settled-answers">${ msg.answers.map(a => {
+        const picked = Array.isArray(a?.selected) ? a.selected.join(', ') : '';
+        return `<div class="decision-settled-answer"><strong>${ this.escapeHtml(a?.question || 'Answer') }</strong><span>${ this.escapeHtml(picked || 'No selection') }</span></div>`;
+      }).join('') }</div>`
+      : '';
+    return `
+      <div class="decision-card settled${ isQuestion ? ' question' : '' }">
+        <div class="decision-settled-head">
+          <span class="decision-kind">${ this.escapeHtml(isQuestion ? 'Question from Sulla' : 'Approval Request') }</span>
+          <span class="decision-status-pill ${ this.escapeHtml(rawStatus || 'closed') }">${ this.escapeHtml(statusLabel) }</span>
+        </div>
+        <div class="q-prompt">${ this.escapeHtml(title) }</div>
+        ${ !isQuestion && msg.reason ? `<p>${ this.escapeHtml(msg.reason) }</p>` : '' }
+        ${ answersHtml }
+      </div>
     `;
   }
 

@@ -77,7 +77,11 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
       SELECT 1 AS matched
       FROM conversation_messages m
       JOIN conversation_history ch ON ch.id = m.conversation_id
-      WHERE (ch.id = $1 OR ch.thread_id = $1)
+      WHERE (
+        ch.id = $1
+        OR ch.thread_id = $1
+        OR ch.thread_state->'thread'->>'backendThreadId' = $1
+      )
         AND ch.deleted_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM agent_job_tasks t WHERE t.thread_id = $1)
         AND m.role = 'user'

@@ -920,6 +920,59 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   font-size: 16px;
 }
 .decision-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.inline-decision-wrap {
+  width: 100%;
+  max-width: 100%;
+  margin: 4px 0;
+}
+.inline-decision-wrap .decision-card {
+  width: 100%;
+}
+.decision-card.settled {
+  opacity: 0.84;
+  background: var(--surface);
+  border-color: var(--border);
+}
+.decision-settled-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.decision-status-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.decision-status-pill.answered,
+.decision-status-pill.approved {
+  background: rgba(52, 211, 153, 0.14);
+  color: #6ee7b7;
+}
+.decision-status-pill.denied,
+.decision-status-pill.timed_out,
+.decision-status-pill.expired {
+  background: rgba(248, 113, 113, 0.14);
+  color: var(--danger);
+}
+.decision-settled-answers {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.decision-settled-answer {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  color: var(--muted);
+}
+.decision-settled-answer strong { color: var(--text); font-weight: 600; }
 
 .reply-chip {
   display: flex;

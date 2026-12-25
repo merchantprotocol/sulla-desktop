@@ -32,6 +32,7 @@ class QuestionChatSyncFixture {
         hidden BOOLEAN DEFAULT FALSE,
         source TEXT,
         deleted_at TIMESTAMPTZ,
+        thread_state JSONB,
         last_active_at TIMESTAMPTZ DEFAULT now(),
         message_count INTEGER DEFAULT 0,
         last_message_preview TEXT
@@ -131,10 +132,13 @@ class QuestionChatSyncFixture {
     );
   }
 
-  async addConversation(id: string, threadId: string, opts: { deleted?: boolean } = {}): Promise<void> {
+  async addConversation(id: string, threadId: string, opts: { deleted?: boolean; backendThreadId?: string } = {}): Promise<void> {
+    const threadState = opts.backendThreadId
+      ? JSON.stringify({ thread: { id: threadId, backendThreadId: opts.backendThreadId } })
+      : null;
     await this.database!.query(
-      'INSERT INTO conversation_history (id, thread_id, deleted_at) VALUES ($1, $2, $3)',
-      [id, threadId, opts.deleted ? new Date() : null],
+      'INSERT INTO conversation_history (id, thread_id, deleted_at, thread_state) VALUES ($1, $2, $3, $4::jsonb)',
+      [id, threadId, opts.deleted ? new Date() : null, threadState],
     );
   }
 
@@ -714,5 +718,33 @@ describe('QuestionChatSync (PGlite repository + DecisionService)', () => {
     expect((await fx.readDecision(delegatedCard.id))?.answeredBy).toBeUndefined();
     expect((await fx.readDecision(bareInDelegatedThread.id))?.status).toBe('pending');
     expect((await fx.readDecision(bareInDelegatedThread.id))?.answeredBy).toBeUndefined();
+  });
+
+  it('finds human replies stored on a chat tab row linked via thread_state.thread.backendThreadId', async() => {
+    // risk: stale For You cards — renamed/migrated tabs keep human messages under tab_* while decisions record backendThreadId.
+    const backendThreadId = 'thread_backend_123';
+    await fx.addConversation(backendThreadId, backendThreadId);
+    await fx.addConversation('tab_ui_456', 't_ui_456', { backendThreadId });
+    const t0 = Date.now() - 20_000;
+
+    await fx.insertDecision(makeQuestion({ id: 'old-tab-question', conversationId: backendThreadId, createdAt: t0 }));
+    await fx.addHumanReply('tab_ui_456', 'reply-on-tab', 'Go with Option B', t0 + 5_000);
+
+    expect(await fx.chatSyncRepo.hasHumanReplyAfter(backendThreadId, t0)).toBe(true);
+
+    const { record: nextCard } = await fx.service.requestQuestion({
+      conversationId: backendThreadId,
+      channel:        'sulla-desktop',
+      title:          'Follow-up?',
+      questions:      [{ question: 'Follow-up?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      payload:        { askedVia: 'ask_user_question' },
+    });
+
+    const retired = await fx.readDecision('old-tab-question');
+    expect(retired).toMatchObject({
+      status:    'answered',
+      attention: 'answered',
+      payload:   { answeredInChat: true, autoRetiredByQuestionId: nextCard.id },
+    });
   });
 });

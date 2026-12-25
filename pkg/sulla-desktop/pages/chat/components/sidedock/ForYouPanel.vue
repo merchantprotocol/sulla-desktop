@@ -6,7 +6,21 @@
 -->
 <template>
   <section ref="root" class="fy" aria-label="For You">
-    <header class="fy-head"><h2>For You</h2><button type="button" :disabled="store.loading.value" @click="store.refresh">Refresh</button></header>
+    <header class="fy-head">
+      <h2>For You</h2>
+      <div class="fy-head-actions">
+        <button
+          v-if="staleDismissible.length"
+          type="button"
+          class="fy-clear-stale"
+          :disabled="clearingStale || store.loading.value"
+          @click="dismissStale"
+        >
+          {{ clearingStale ? 'Clearing…' : `Dismiss stale (${staleDismissible.length})` }}
+        </button>
+        <button type="button" :disabled="store.loading.value" @click="store.refresh">Refresh</button>
+      </div>
+    </header>
     <WaitingOnYou v-if="waitingItems.length" :items="waitingItems" :now="store.now.value" />
     <p v-if="store.error.value" role="alert">{{ store.error.value }} <button type="button" @click="store.refresh">Retry</button></p>
     <p v-if="store.loading.value && !store.decisions.value.length" role="status">Loading your requests…</p>
@@ -14,7 +28,7 @@
     <template v-for="group in requestGroups" :key="group.key">
     <p v-if="group.records.length" class="fy-muted" :data-group="group.key">{{ group.label }} · {{ group.records.length }}</p>
     <article v-for="record in group.records" :key="record.id" :data-decision-id="record.id" class="fy-request">
-      <div class="fy-meta"><span>{{ record.conversationId === owner ? 'Sulla' : 'Linked agent' }} · {{ LineTimes.shortTime(record.createdAt) }}</span><button v-if="messageFor(record) || record.conversationId !== owner" type="button" @click="jump(record)">View in chat</button></div>
+      <div class="fy-meta"><span>{{ record.conversationId === owner ? 'Sulla' : 'Linked agent' }} · {{ LineTimes.shortTime(record.createdAt) }}<template v-if="repliesAfter(record) > 0"> · Earlier turn ({{ repliesAfter(record) }} {{ repliesAfter(record) === 1 ? 'reply' : 'replies' }} since)</template></span><button v-if="messageFor(record) || record.conversationId !== owner" type="button" @click="jump(record)">View in chat</button></div>
       <p v-if="record.title !== record.questions?.[0]?.question">{{ record.title }}</p>
       <p v-if="record.answerDelivery === 'interrupted'" role="status">Your answer is saved, but Sulla could not confirm it finished handling it. Check the original chat before submitting the saved answer again.</p>
       <p v-else-if="record.kind === 'question' && record.status === 'expired'" class="fy-muted">Sulla stopped waiting. Your answer will be queued in the original chat without interrupting running work.</p>
@@ -64,6 +78,7 @@ import WaitingOnYou from './WaitingOnYou.vue';
 import { AgentResultActions } from '../../composables/useAgentResultActions';
 import { ChatDecisions } from '../../composables/useChatDecisions';
 import { useChatController } from '../../controller/useChatController';
+import { ChatDecisionStaleness } from '../../decisions/ChatDecisionStaleness';
 import { LineTimes } from '../../messages/lineTime';
 import type { ToolApprovalMessage, ToolQuestionAnswerItem, ToolQuestionMessage } from '../../models/Message';
 import { DecisionActionability } from '@pkg/shared/DecisionActionability';
@@ -73,6 +88,8 @@ import { INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineB
 import { InlineBrowserNeedsYouInbox } from '../../services/InlineBrowserNeedsYouInbox';
 const store = ChatDecisions.useChatDecisions();
 const actionability = new DecisionActionability({ now: () => store.now.value });
+const staleness = new ChatDecisionStaleness();
+const clearingStale = ref(false);
 const root = ref<HTMLElement>();
 const actions = AgentResultActions.useAgentResultActions();
 const controller = useChatController();
@@ -106,6 +123,11 @@ const requestGroups = computed(() => [
   { key: 'active', label: 'Active', records: active.value },
   { key: 'late', label: 'Late answer accepted', records: late.value },
 ]);
+const staleDismissible = computed(() =>
+  [...active.value, ...late.value].filter(record =>
+    staleness.isStale(record, controller.messages.value) || record.status === 'expired',
+  ),
+);
 const past = computed(() => store.decisions.value.filter(record => !actionability.canDismiss(record, store.now.value)));
 const pastOpen = ref(false);
 // If a request closes between render and click, its refusal travels with it to Past.
@@ -129,8 +151,20 @@ function questionMessage(record: DecisionRecord): ToolQuestionMessage { return {
 function answer(record: DecisionRecord, answers: ToolQuestionAnswerItem[]) { return store.resolve(record, 'answered', answers.map(answer => ({ question: answer.question, selected: [...answer.selected] }))); }
 function taskAnswer(record: DecisionRecord, value: string) { return answer(record, [{ question: record.questions![0].question, selected: [value] }]); }
 function decide(record: DecisionRecord, action: 'approved' | 'denied') { return store.resolve(record, action).catch(() => { /* The shared store displays the error. */ }); }
+function repliesAfter(record: DecisionRecord): number { return staleness.countHumanRepliesAfter(record, controller.messages.value); }
+async function dismissStale(): Promise<void> {
+  if (clearingStale.value || !staleDismissible.value.length) return;
+  clearingStale.value = true;
+  try {
+    for (const record of [...staleDismissible.value]) {
+      await store.dismiss(record).catch(() => { /* Keep the shared store error on the failing card. */ });
+    }
+  } finally {
+    clearingStale.value = false;
+  }
+}
 function dismiss(record: DecisionRecord) { return store.dismiss(record).catch(() => { /* The shared store displays the error. */ }); }
 </script>
 <style scoped>
-.fy{--fy-muted:color-mix(in srgb,var(--text-primary) 72%,var(--bg-surface));padding:20px;color:var(--text-primary);font-family:var(--font-body)}.fy-head,.fy-meta,.fy-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.fy-head h2{font-size:21px;margin:0}.fy h3{font-size:15px;margin:12px 0 8px;overflow-wrap:anywhere}.fy p{line-height:1.6;overflow-wrap:anywhere}.fy-muted,.fy-meta{color:var(--fy-muted);font-size:12px}.fy-empty{padding:24px 0 36px}.fy-empty h3{font-size:18px;font-weight:550}.fy-request{border-top:1px solid var(--border-default);padding:18px 0}.fy-command{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:var(--bg-page);padding:12px;border-radius:6px}.fy button{font:inherit;font-size:12px;cursor:pointer;border:1px solid var(--border-strong);border-radius:7px;padding:7px 10px;background:transparent;color:inherit}.fy button:focus-visible,.fy summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.fy button:disabled{opacity:.5;cursor:default}.fy button:hover{border-color:var(--accent)}.fy-primary{background:var(--accent)!important;color:var(--text-on-accent)!important}.fy-dismiss{margin-top:12px}.fy-hint{font-size:11px;color:var(--fy-muted)}.fy-past{border-top:1px solid var(--border-default);margin-top:24px;padding-top:18px}.fy summary{cursor:pointer}.fy-past-item{padding:16px 0;border-bottom:1px solid var(--border-default)}.fy-answer{font-size:13px;padding-left:10px;border-left:2px solid var(--border-strong)}.fy-original{font-size:12px;margin-top:12px}.fy-original li p{margin-top:4px;color:var(--fy-muted)}.fy-actions{justify-content:flex-start}
+.fy{--fy-muted:color-mix(in srgb,var(--text-primary) 72%,var(--bg-surface));padding:20px;color:var(--text-primary);font-family:var(--font-body)}.fy-head,.fy-head-actions,.fy-meta,.fy-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.fy-head h2{font-size:21px;margin:0}.fy-head-actions{justify-content:flex-end;gap:8px}.fy h3{font-size:15px;margin:12px 0 8px;overflow-wrap:anywhere}.fy p{line-height:1.6;overflow-wrap:anywhere}.fy-muted,.fy-meta{color:var(--fy-muted);font-size:12px}.fy-empty{padding:24px 0 36px}.fy-empty h3{font-size:18px;font-weight:550}.fy-request{border-top:1px solid var(--border-default);padding:18px 0}.fy-command{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:var(--bg-page);padding:12px;border-radius:6px}.fy button{font:inherit;font-size:12px;cursor:pointer;border:1px solid var(--border-strong);border-radius:7px;padding:7px 10px;background:transparent;color:inherit}.fy button:focus-visible,.fy summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.fy button:disabled{opacity:.5;cursor:default}.fy button:hover{border-color:var(--accent)}.fy-primary{background:var(--accent)!important;color:var(--text-on-accent)!important}.fy-dismiss{margin-top:12px}.fy-hint{font-size:11px;color:var(--fy-muted)}.fy-past{border-top:1px solid var(--border-default);margin-top:24px;padding-top:18px}.fy summary{cursor:pointer}.fy-past-item{padding:16px 0;border-bottom:1px solid var(--border-default)}.fy-answer{font-size:13px;padding-left:10px;border-left:2px solid var(--border-strong)}.fy-original{font-size:12px;margin-top:12px}.fy-original li p{margin-top:4px;color:var(--fy-muted)}.fy-actions{justify-content:flex-start}
 </style>

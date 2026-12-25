@@ -98,6 +98,10 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'shared/BackendMessageProjector.ts', scope: 'BackendMessageProjector.project', signal: 'card:tool_question', why: 'Shared projector transports an existing question card by id; never creates one.' },
   { file: 'shared/BackendMessageProjector.ts', scope: 'BackendMessageProjector.project', signal: 'card:tool_approval', why: 'Shared projector transports an existing approval card by id; never creates one.' },
   { file: 'pages/chat/components/sidedock/ForYouPanel.vue', scope: 'questionMessage', signal: 'card:tool_question', why: 'For You renders an existing decision by its id; answers settle once through ChatDecisions -> DecisionService (duplicate refused).' },
+  { file: 'pages/chat/components/composer/OpenDecisionBanner.vue', scope: 'questionMessage', signal: 'card:tool_question', why: 'Main-chat banner renders an existing decision by its id; answers settle once through ChatDecisions -> DecisionService (duplicate refused).' },
+  { file: 'pages/chat/components/composer/OpenDecisionBanner.vue', scope: 'approvalMessage', signal: 'card:tool_approval', why: 'Main-chat banner renders an existing decision by its id; decisions settle once through ChatDecisions -> DecisionService (duplicate refused).' },
+  { file: 'main/remoteWeb/RemoteAccessRuntimeAdapters.ts', scope: 'PostgresRemoteHistoryStore.loadThreadMessages', signal: 'card:tool_question', why: 'Mobile PWA history reader projects an existing delivered question card by id; never creates one.' },
+  { file: 'main/remoteWeb/RemoteAccessRuntimeAdapters.ts', scope: 'PostgresRemoteHistoryStore.loadThreadMessages', signal: 'card:tool_approval', why: 'Mobile PWA history reader projects an existing delivered approval card by id; never creates one.' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_question', why: 'Mobile/cloud relay transports the same card id; never creates one.' },
   { file: 'main/cloud/relay/DesktopRelayAgentBridge.ts', scope: '<module>', signal: 'card:tool_approval', why: 'Mobile/cloud relay transports the same card id; never creates one.' },
 ];

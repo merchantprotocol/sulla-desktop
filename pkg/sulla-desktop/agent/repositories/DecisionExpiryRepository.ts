@@ -66,9 +66,11 @@ export class DecisionExpiryRepository {
         END
       )
       UPDATE human_decisions SET status = 'expired',
-      -- An asker that ended leaves nothing to answer: drop attention so Decide lists and card delivery treat the row as history.
+      -- An asker that ended leaves nothing to answer, and expired approvals never accept a late answer:
+      -- drop attention so Decide lists and card delivery treat those rows as history.
       record = jsonb_set(CASE WHEN id IN (SELECT id FROM asker_ended)
           THEN (record - 'attention') || jsonb_build_object('expiredReason', '${ DecisionExpiryRepository.ASKER_ENDED }'::text)
+          WHEN record->>'kind'='approval' THEN record - 'attention'
           WHEN record->>'kind'='question' AND NOT record ? 'attention' THEN record || '{"attention":"active"}'::jsonb
           ELSE record END, '{status}', '"expired"'), updated_at = NOW()
       WHERE status IN ('pending', 'deferred') ${ scoped }

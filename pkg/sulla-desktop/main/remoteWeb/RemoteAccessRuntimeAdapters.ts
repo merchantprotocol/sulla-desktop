@@ -95,7 +95,7 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
   }
 
   async loadThreadMessages(ids: string[], limit: number): Promise<RemoteChatMessage[]> {
-    const conversationKinds = new Set(['user', 'sulla', 'streaming', 'html', 'proactive', 'assistant', 'error', 'notice']);
+    const conversationKinds = new Set(['user', 'sulla', 'streaming', 'html', 'proactive', 'assistant', 'error', 'notice', 'tool_question', 'tool_approval']);
     const maxConv = Math.max(250, Math.min(limit, 400));
     const maxTrace = 150;
     const loadRecent = (ConversationThreadStore as unknown as {
@@ -116,7 +116,7 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
         const active = rawMessages
           .filter((m: any) => m && !m.superseded)
           .map((m: any, idx: number) => this.normalizeMessage(m, idx))
-          .filter(m => m.content.trim().length > 0);
+          .filter(m => m.content.trim().length > 0 || m.kind === 'tool_question' || m.kind === 'tool_approval');
         // Preserve full conversation history even on long tool-heavy threads:
         // keep up to 250 conversation turns plus up to 150 recent trace rows in order.
         let convSeen = 0;
@@ -208,10 +208,19 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
     } else if (kind === 'thinking') {
       if (Array.isArray(m?.thoughts)) content = m.thoughts.filter((t: unknown) => typeof t === 'string').join('\n');
       else if (typeof m?.text === 'string') content = m.text;
+    } else if (kind === 'tool_question') {
+      const firstQuestion = Array.isArray(m?.questions) && m.questions[0]?.question ? String(m.questions[0].question) : '';
+      content = stripProtocolTags(String(m?.title || firstQuestion || m?.text || m?.content || 'Question from Sulla'));
+    } else if (kind === 'tool_approval') {
+      content = stripProtocolTags(String(m?.title || m?.reason || m?.command || m?.text || m?.content || 'Approval required'));
     } else if (typeof m?.text === 'string') content = stripProtocolTags(m.text);
     else if (typeof m?.content === 'string') content = stripProtocolTags(m.content);
     else if (typeof m?.message === 'string') content = stripProtocolTags(m.message);
     else if (typeof m?.desc === 'string') content = stripProtocolTags(m.desc);
+
+    const status = kind === 'tool_approval'
+      ? (typeof m?.decision === 'string' ? m.decision : (typeof m?.status === 'string' ? m.status : undefined))
+      : (typeof m?.status === 'string' ? m.status : undefined);
 
     return {
       id:        String(m?.id ?? `msg_${ idx }`),
@@ -222,9 +231,17 @@ export class PostgresRemoteHistoryStore implements RemoteHistoryStore {
       ...(typeof m?.recordedToolName === 'string'
         ? { toolName: m.recordedToolName }
         : (typeof m?.tool === 'string' ? { toolName: m.tool } : {})),
-      ...(typeof m?.status === 'string' ? { status: m.status } : {}),
+      ...(status ? { status } : {}),
       ...(m?.agentReporting === 'brief' || m?.agentReporting === 'standard' ? { agentReporting: m.agentReporting } : {}),
       ...(m?.replyDisposition === 'interim' || m?.replyDisposition === 'final' ? { replyDisposition: m.replyDisposition } : {}),
+      ...(kind === 'tool_question' && typeof m?.questionId === 'string' ? { questionId: m.questionId } : {}),
+      ...(kind === 'tool_question' && Array.isArray(m?.questions) ? { questions: m.questions } : {}),
+      ...(kind === 'tool_question' && Array.isArray(m?.answers) ? { answers: m.answers } : {}),
+      ...(kind === 'tool_approval' && typeof m?.approvalId === 'string' ? { approvalId: m.approvalId } : {}),
+      ...(kind === 'tool_approval' && typeof m?.title === 'string' ? { title: m.title } : {}),
+      ...(kind === 'tool_approval' && typeof m?.reason === 'string' ? { reason: m.reason } : {}),
+      ...(kind === 'tool_approval' && typeof m?.command === 'string' ? { command: m.command } : {}),
+      ...((kind === 'tool_question' || kind === 'tool_approval') && typeof m?.expiresAt === 'number' ? { expiresAt: m.expiresAt } : {}),
     };
   }
 }
