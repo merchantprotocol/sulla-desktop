@@ -5,8 +5,8 @@
 // C2'/C4'/C8: only terminal agent jobs/tasks become container-removal candidates
 // after their grace period, with Git proof or a verified recovery backup. Under
 // low disk the grace shortens to one hour and rebuildable deps are reclaimed
-// first; running agents and chats are never removed. Every removal uses the
-// single gated AgentContainerRemover.
+// first; running agents are never removed, and chats only once their thread is
+// provably idle. Every removal uses the single gated AgentContainerRemover.
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -237,7 +237,7 @@ describe("C2' terminal removal after six hours, no save step", () => {
 
     expect(rig.world.removed).toEqual([]);
     expect(result.skippedCounts['container-running']).toBe(1);
-    expect(result.skippedCounts['task-not-terminal']).toBe(1);
+    expect(result.skippedCounts['job-not-terminal']).toBe(1);
   });
 
   // risk: data loss — unknown job state is never treated as removable.
@@ -358,9 +358,9 @@ describe('Containers without a persistence hash are kept', () => {
   });
 });
 
-describe('C8 top-level chats are never removed', () => {
-  // risk: data loss — a chat waiting on the human for days keeps its container on every path.
-  it('never removes a chat container, even 30 days idle and on low disk', async() => {
+describe('C8 top-level chats are kept while their thread state cannot be read', () => {
+  // risk: data loss — with no durable thread-activity reader wired, a chat container is kept on every path, even 30 days idle on low disk.
+  it('keeps a chat container 30 days idle on low disk when thread activity is unreadable', async() => {
     rig.world.add(chat('c1', 30 * 24 * HOUR));
     rig.world.freeBytes = 2 * GB;
 
@@ -368,17 +368,17 @@ describe('C8 top-level chats are never removed', () => {
 
     expect(rig.world.containers.has('c1')).toBe(true);
     expect(rig.world.removed).toEqual([]);
-    expect(result.skippedCounts['chat-never-removed']).toBe(1);
+    expect(result.skippedCounts['chat-thread-state-unknown']).toBe(1);
   });
 
-  // risk: data loss — a chat is kept on the timer path too.
-  it('never removes a chat container on the timer path', async() => {
+  // risk: data loss — the same fail-closed rule on the timer path.
+  it('keeps a chat container on the timer path when thread activity is unreadable', async() => {
     rig.world.add(chat('c2', 30 * 24 * HOUR));
 
     const result = await rig.pruner().runScheduledPass();
 
     expect(rig.world.containers.has('c2')).toBe(true);
-    expect(result.skippedCounts['chat-never-removed']).toBe(1);
+    expect(result.skippedCounts['chat-thread-state-unknown']).toBe(1);
   });
 });
 
@@ -386,7 +386,8 @@ describe('Legacy timer/pressure path uses the same gated remover', () => {
   // risk: double ownership — with the lifecycle timers off, the pressure path still respects a launch holding the gate.
   it('pressure path removes without a save step but skips a container whose gate a launch holds', async() => {
     rig.world.freeBytes = 3 * GB; // ~95% used
-    rig.world.add(agent('lg', 10 * MIN), FINISHED).add(agent('held', 20 * MIN), FINISHED);
+    // Pressure shortens the terminal grace to 1 h; it never removes a just-finished container.
+    rig.world.add(agent('lg', 2 * HOUR), FINISHED).add(agent('held', 3 * HOUR), FINISHED);
     let releaseLaunch!: () => void;
     const launch = rig.gate.runExclusive(hashOf('held'), () => new Promise<void>(resolve => { releaseLaunch = resolve }), 'launch');
 

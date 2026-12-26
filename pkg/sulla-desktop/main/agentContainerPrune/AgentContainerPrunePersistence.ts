@@ -6,6 +6,7 @@ import { open, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/
 import path from 'node:path';
 
 import type { AgentContainerJobState } from './AgentContainerPruneTypes';
+import type { AgentChatThreadActivityPort } from './repositories/AgentChatThreadActivityRepository';
 import type { AgentJobRepository } from '@pkg/agent/app/Repositories/AgentJobRepository';
 import type { AgentContainerPruneLastResult } from './AgentContainerPruneTypes';
 
@@ -16,11 +17,25 @@ export interface AgentContainerJobRegistryPort {
    * `spawn-agent-*` thread). Absent = such containers stay job-state-unknown.
    */
   getTaskStateByThread?(threadId: string): Promise<AgentContainerJobState>;
+  /**
+   * Whether a top-level chat thread still owns a nonterminal delegated job. Throws when unknown.
+   * Absent = chat containers stay state-unknown and are only removed once superseded.
+   */
+  hasActiveChildJob?(threadId: string): Promise<boolean>;
 }
 
 /** Reads durable Postgres state; confirmed missing job rows stay distinct from lookup failures. */
 export class DurableAgentContainerJobRegistry implements AgentContainerJobRegistryPort {
-  constructor(private readonly jobs: Pick<AgentJobRepository, 'job'> & Partial<Pick<AgentJobRepository, 'findByTaskThread'>>) {}
+  constructor(
+    private readonly jobs: Pick<AgentJobRepository, 'job'> & Partial<Pick<AgentJobRepository, 'findByTaskThread'>>,
+    private readonly chatThreads?: AgentChatThreadActivityPort,
+  ) {}
+
+  async hasActiveChildJob(threadId: string): Promise<boolean> {
+    if (!this.chatThreads || !threadId) throw new Error('chat thread activity is not readable');
+
+    return this.chatThreads.hasActiveChildJob(threadId);
+  }
 
   async getTaskStateByThread(threadId: string): Promise<AgentContainerJobState> {
     if (!this.jobs.findByTaskThread || !threadId) return { status: 'unknown' };

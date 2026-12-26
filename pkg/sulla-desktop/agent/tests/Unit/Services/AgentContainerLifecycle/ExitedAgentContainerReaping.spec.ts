@@ -84,6 +84,16 @@ function generation(id: string, jobId: string, idleMs: number, overrides: Partia
   };
 }
 
+/** One generation of a top-level chat container: job `chat-<thread>`, launch kind chat, thread label = thread id. */
+function chatGeneration(id: string, threadId: string, idleMs: number, overrides: Partial<AgentContainerInventoryItem> = {}): AgentContainerInventoryItem {
+  const base = generation(id, `chat-${ threadId }`, idleMs);
+  return {
+    ...base,
+    labels: { ...base.labels, 'com.sulla.thread-id': threadId, 'com.sulla.launch-kind': 'chat', 'com.sulla.persistence-kind': 'conversation' },
+    ...overrides,
+  };
+}
+
 function live(id: string, jobId: string, createdAgoMs: number): AgentContainerInventoryItem {
   return generation(id, jobId, 0, { running: true, status: 'running', finishedAtMs: null, finishedAt: null, createdAtMs: NOW - createdAgoMs });
 }
@@ -97,6 +107,10 @@ class FakeDocker implements AgentContainerInventoryPort {
   readonly containers = new Map<string, AgentContainerInventoryItem>();
   readonly jobs = new Map<string, AgentContainerJobState>();
   readonly threads = new Map<string, AgentContainerJobState>();
+  /** Chat threads that still own a nonterminal delegated job. */
+  readonly activeChatThreads = new Set<string>();
+  /** Chat threads whose activity lookup throws (Postgres unavailable). */
+  readonly failingChatThreads = new Set<string>();
   readonly receipts = new Map<string, AgentWorkspaceGitStateReading>();
   readonly removed: string[] = [];
   readonly reclaimed: string[] = [];
@@ -201,6 +215,10 @@ function pruner(
     jobs:      {
       getTaskState:         async jobId => docker.jobs.get(jobId) ?? { status: 'unknown' },
       getTaskStateByThread: async threadId => docker.threads.get(threadId) ?? { status: 'unknown' },
+      hasActiveChildJob:    async threadId => {
+        if (docker.failingChatThreads.has(threadId)) throw new Error('postgres unavailable');
+        return docker.activeChatThreads.has(threadId);
+      },
     },
     policy:    new AgentContainerPruneEligibilityPolicy(settings.idleRetentionMs),
     usage:     { read: async() => docker.snapshot() },
@@ -234,16 +252,17 @@ describe('superseded generations are removed only with their own clean receipt',
     expect(result.skippedCounts['git-state-unknown']).toBe(1);
   });
 
-  // risk: data loss — chat generations share one hash; the older one's receipt is the newer one's, so its git state is unknown and it stays.
-  it('keeps a replaced chat generation whose receipt was overwritten, and the newest chat container', async() => {
-    const c2 = generation('c2', 'chat-thread_1', 30 * MIN);
-    docker.add(generation('c1', 'chat-thread_1', 5 * HOUR)).addClean(c2);
+  // risk: data loss — chat generations share one hash; the older one's receipt is the newer one's, so its git state is
+  // unknown and, with no recovery backup wired, it stays; the newest chat container is still inside its grace.
+  it('keeps a replaced chat generation whose receipt was overwritten, and the young newest chat container', async() => {
+    const c2 = chatGeneration('c2', 'thread_1', 30 * MIN);
+    docker.add(chatGeneration('c1', 'thread_1', 7 * HOUR)).addClean(c2);
 
     const result = await pruner(docker).runScheduledPass();
 
     expect(docker.removed).toEqual([]);
     expect(result.skippedCounts['git-state-unknown']).toBe(1);
-    expect(result.skippedCounts['chat-never-removed']).toBe(1);
+    expect(result.skippedCounts['idle-chat-grace-not-met']).toBe(1);
   });
 
   // risk: data loss — a replacement that never started (created) or a generation still in its grace does not unseat the resumable one.
@@ -279,9 +298,12 @@ describe('superseded generations are removed only with their own clean receipt',
     expect(result.skippedCounts['job-parked']).toBe(1);
   });
 
-  // risk: data loss — the index is built at pass start; if the replacement is gone by removal time, the older one is no longer superseded.
-  it('re-checks under the gate that the replacing generation still exists', async() => {
-    docker.addClean(generation('old', 'agent-job-5', 2 * HOUR)).add(live('new', 'agent-job-5', HOUR), RUNNING);
+  // risk: data loss — the index is built at pass start; if the replacement is gone by removal time, the older chat
+  // generation is the resumable one again and its thread is busy, so it is kept.
+  it('re-checks under the gate that the replacing chat generation still exists', async() => {
+    docker.addClean(chatGeneration('old', 'thread_5', 7 * HOUR)).add(live('new', 'chat-thread_5', HOUR));
+    docker.containers.set('new', { ...docker.containers.get('new')!, labels: { ...chatGeneration('new', 'thread_5', 0).labels } });
+    docker.activeChatThreads.add('thread_5');
     docker.onInspect = id => { if (id === 'old') docker.containers.delete('new') };
 
     const result = await pruner(docker).runScheduledPass();
@@ -289,6 +311,112 @@ describe('superseded generations are removed only with their own clean receipt',
     expect(docker.removed).toEqual([]);
     expect(docker.containers.has('old')).toBe(true);
     expect(result.skippedCounts['recheck-not-removable']).toBe(1);
+  });
+});
+
+describe('top-level chat containers are removed once idle or superseded, with the same Git safety', () => {
+  const backups = (log: string[], fail = false): AgentContainerRecoveryBackupPort => ({
+    create: async container => {
+      log.push(`backup:${ container.id }`);
+      if (fail) throw new Error('disk full while writing the bundle');
+      return { path: `/mnt/data/sulla-agent-recovery-backups/${ container.id }`, repositories: 1 };
+    },
+  });
+
+  // risk: disk full — an exited chat container whose thread owns no live work is removed after the 6 h grace; data loss — not before.
+  it('removes an idle chat container exited 7 h and keeps one exited 5 h', async() => {
+    docker.addClean(chatGeneration('old', 'thread_old', 7 * HOUR)).addClean(chatGeneration('young', 'thread_young', 5 * HOUR));
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual(['old']);
+    expect(result.removed).toEqual([expect.objectContaining({ id: 'old', jobId: 'chat-thread_old', reason: 'idle-chat' })]);
+    expect(result.skippedCounts['idle-chat-grace-not-met']).toBe(1);
+  });
+
+  // risk: data loss — a chat whose delegated job is still running will be woken by its result; its container stays however old.
+  it('keeps the exited container of a chat that still owns a nonterminal delegated job', async() => {
+    docker.addClean(chatGeneration('busy', 'thread_busy', 30 * HOUR));
+    docker.activeChatThreads.add('thread_busy');
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['chat-thread-active']).toBe(1);
+  });
+
+  // risk: data loss — when the thread's activity cannot be read (Postgres down) or its labels disagree, nothing is removed.
+  it('keeps chat containers whose thread state is unreadable or mislabelled', async() => {
+    docker.addClean(chatGeneration('unread', 'thread_unread', 30 * HOUR));
+    const mislabelled = chatGeneration('mis', 'thread_mis', 30 * HOUR);
+    docker.addClean({ ...mislabelled, labels: { ...mislabelled.labels, 'com.sulla.thread-id': 'another-thread' } });
+    docker.failingChatThreads.add('thread_unread');
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['chat-thread-state-unknown']).toBe(2);
+  });
+
+  // risk: disk full — older generations of one thread are never resumed again, so they go after the grace even while
+  // the thread is busy in its newest container; data loss — their unproven Git work is backed up first.
+  it('removes older duplicate generations of a busy thread after a verified backup and keeps the running one', async() => {
+    const log: string[] = [];
+    docker.onRemove = id => { log.push(`rm:${ id }`) };
+    docker.add(chatGeneration('g1', 'thread_dup', 9 * HOUR)).add(chatGeneration('g2', 'thread_dup', 8 * HOUR));
+    docker.add({ ...chatGeneration('g3', 'thread_dup', 0), running: true, status: 'running', finishedAtMs: null, finishedAt: null, createdAtMs: NOW - HOUR });
+    docker.activeChatThreads.add('thread_dup');
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, backups(log)).runScheduledPass();
+
+    expect([...docker.removed].sort()).toEqual(['g1', 'g2']);
+    expect(docker.containers.has('g3')).toBe(true);
+    expect(result.removed.map(item => item.reason)).toEqual(['superseded', 'superseded']);
+    expect(result.removed.every(item => item.backupPath?.startsWith('/mnt/data/sulla-agent-recovery-backups/'))).toBe(true);
+    for (const id of ['g1', 'g2']) expect(log.indexOf(`backup:${ id }`)).toBeLessThan(log.indexOf(`rm:${ id }`));
+    expect(result.skippedCounts['container-running']).toBe(1);
+  });
+
+  // risk: data loss — an idle chat with unpushed commits is backed up (and verified) before docker rm -v.
+  it('backs up an idle chat container with unpushed work before removing it', async() => {
+    const log: string[] = [];
+    docker.onRemove = id => { log.push(`rm:${ id }`) };
+    const container = chatGeneration('dirty', 'thread_dirty', 7 * HOUR);
+    docker.add(container).receipt(container, {
+      repos: [{ path: '/workspace/repo', branch: 'feature', head: 'b', dirtyFiles: 0, unpushedCommits: 2, upstream: 'origin/feature' }],
+    });
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, backups(log)).runScheduledPass();
+
+    expect(log).toEqual(['backup:dirty', 'rm:dirty']);
+    expect(result.removed).toEqual([expect.objectContaining({ id: 'dirty', backupPath: '/mnt/data/sulla-agent-recovery-backups/dirty' })]);
+  });
+
+  // risk: data loss — a failed backup never authorises removal of unpushed chat work.
+  it('keeps an idle chat container with unpushed work when the backup fails', async() => {
+    const log: string[] = [];
+    const container = chatGeneration('dirty', 'thread_dirty', 7 * HOUR);
+    docker.add(container).receipt(container, {
+      repos: [{ path: '/workspace/repo', branch: 'feature', head: 'b', dirtyFiles: 3, unpushedCommits: 0, upstream: 'origin/feature' }],
+    });
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, backups(log, true)).runScheduledPass();
+
+    expect(log).toEqual(['backup:dirty']);
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('dirty')).toBe(true);
+    expect(result.skippedCounts['recovery-backup-failed']).toBe(1);
+  });
+
+  // risk: data loss — a running chat container is never removed, idle thread or not.
+  it('never removes a running chat container', async() => {
+    docker.freeBytes = 3 * GB;
+    docker.add({ ...chatGeneration('live', 'thread_live', 0), running: true, status: 'running', finishedAtMs: null, finishedAt: null });
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['container-running']).toBe(1);
   });
 });
 
@@ -313,6 +441,18 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
       expect(docker.removed).toEqual(['old']);
       expect(docker.containers.has('young')).toBe(true);
     });
+
+  // risk: disk full — a job row deleted by retention (only ever terminal, settled jobs) would otherwise pin its container forever;
+  // data loss — it is trusted only after the full 24 h idle retention.
+  it('removes a clean container whose job row is gone after 24 h idle and keeps one idle 10 h', async() => {
+    const missing: AgentContainerJobState = { status: 'missing-job' };
+    docker.addClean(generation('gone', 'agent-job-gone', 30 * HOUR), missing).addClean(generation('recent', 'agent-job-recent', 10 * HOUR), missing);
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual(['gone']);
+    expect(result.skippedCounts['job-record-missing-too-young']).toBe(1);
+  });
 
   // risk: data loss — blocked/lost records can still be resumed or acted on and are not terminal states.
   it.each([['blocked', BLOCKED, 'task-not-terminal'], ['lost', LOST, 'job-not-terminal']] as const)('keeps a %s task even after 30 h', async(_label, state, reason) => {
@@ -392,7 +532,7 @@ describe('git safety gate keeps any container whose work is not proven pushed', 
     ['unpushed commits', { unpushedCommits: 2, dirtyFiles: 0 }],
     ['dirty files', { unpushedCommits: 0, dirtyFiles: 3 }],
   ])('keeps a completed job container with %s', async(_label, counts) => {
-    const container = generation('w', 'agent-job-w', 2 * HOUR);
+    const container = generation('w', 'agent-job-w', 7 * HOUR);
     docker.add(container, COMPLETED).receipt(container, {
       repos: [
         { path: '/workspace/clean', branch: 'main', head: 'a', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/main' },
@@ -414,7 +554,7 @@ describe('git safety gate keeps any container whose work is not proven pushed', 
     ['a receipt from before this run started', (d: FakeDocker, c: AgentContainerInventoryItem) => { d.receipt(c, { checkedAt: Date.parse(c.startedAt!) - MIN }) }],
     ['a receipt written by another container', (d: FakeDocker, c: AgentContainerInventoryItem) => { d.receipt(c, { containerName: 'sulla-agent-agent-job-w-0-other' }) }],
   ])('keeps a completed job container with %s', async(_label, arrange) => {
-    const container = generation('w', 'agent-job-w', 2 * HOUR);
+    const container = generation('w', 'agent-job-w', 7 * HOUR);
     docker.add(container, COMPLETED);
     arrange(docker, container);
 
@@ -426,7 +566,7 @@ describe('git safety gate keeps any container whose work is not proven pushed', 
 
   // risk: data loss — a receipt read that throws (guest unreachable) must not be read as clean.
   it('keeps the container when the receipt read fails', async() => {
-    docker.addClean(generation('w', 'agent-job-w', 2 * HOUR), COMPLETED);
+    docker.addClean(generation('w', 'agent-job-w', 7 * HOUR), COMPLETED);
     docker.readGitStates = async() => { throw new Error('guest unreachable') };
 
     const result = await pruner(docker).runScheduledPass();
@@ -437,7 +577,7 @@ describe('git safety gate keeps any container whose work is not proven pushed', 
 
   // risk: data loss — a remover wired without a git-safety check (any legacy caller) keeps everything instead of deleting blind.
   it('keeps every container when the remover has no git-safety check', async() => {
-    docker.addClean(generation('w', 'agent-job-w', 2 * HOUR), COMPLETED);
+    docker.addClean(generation('w', 'agent-job-w', 7 * HOUR), COMPLETED);
     const remover = new AgentContainerRemover({ inventory: docker, gate: new AgentWorkspaceRemovalGate(), logger: silent });
 
     const outcome = await remover.remove({ container: docker.containers.get('w')!, reason: 'finished', stillRemovable: async() => true });
@@ -703,17 +843,18 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
     expect(result.skippedCounts['job-parked']).toBe(1);
   });
 
-  // Story: Plain chat containers are never removed, even long idle on a full disk
-  // Asked: 2026-12-15 · Source: wake-never-bursts C8 agent-container rule, restated in epic brief (#4047) S5
-  // Catches: a chat's container being deleted by the idle or low-disk path
-  it('keeps a plain chat container idle 30 h at 97% used', async() => {
+  // Story: An idle chat's exited container is removed after the pressure grace; a busy chat's is kept
+  // Asked: 2026-12-26 · Source: PR #4513 brief (57 stale sulla-agent-chat-* containers filled /mnt/data)
+  // Catches: chat containers kept forever on a full disk, or removed while their thread still owns live work
+  it('at 97% used removes an idle chat container idle 30 h and keeps a busy one', async() => {
     docker.freeBytes = 3 * GB;
-    docker.addClean(generation('ch', 'chat-thread_9', 30 * HOUR));
+    docker.addClean(chatGeneration('ch', 'thread_9', 30 * HOUR)).addClean(chatGeneration('busy', 'thread_busy', 30 * HOUR));
+    docker.activeChatThreads.add('thread_busy');
 
     const result = await pruner(docker).runScheduledPass();
 
-    expect(docker.removed).toEqual([]);
-    expect(result.skippedCounts['chat-never-removed']).toBe(1);
+    expect(docker.removed).toEqual(['ch']);
+    expect(result.skippedCounts['chat-thread-active']).toBe(1);
   });
 
   // Story: Running containers are never removed

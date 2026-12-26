@@ -47,9 +47,13 @@ export type AgentContainerJobState =
   | { status: 'missing-job' }
   | { status: 'unknown' };
 
-/** Docker-only evidence for chat containers, which have no durable delegated-job row. */
+/**
+ * Evidence for a top-level chat container (no delegated-job row of its own): whether its thread
+ * still owns a nonterminal delegated job. A failed lookup is `{ status: 'unknown' }`, never this.
+ */
 export interface AgentContainerChatLifecycleEvidence {
   status: 'chat-lifecycle';
+  threadActive: boolean;
 }
 
 export type AgentContainerPruneEvidence = AgentContainerJobState | AgentContainerChatLifecycleEvidence;

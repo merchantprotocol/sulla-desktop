@@ -48,9 +48,10 @@ export type AgentContainerLifecycleMode = 'timer' | 'low-disk';
 
 /**
  * Why a container is idle. `superseded` means a newer generation of the same
- * job/thread exists, so this one can never be resumed again.
+ * job/thread exists, so this one can never be resumed again. `idle-chat` is the
+ * exited current generation of a top-level chat whose thread owns no live job.
  */
-export type AgentContainerLifecycleState = 'parked' | 'finished' | 'stopped' | 'failed' | 'superseded';
+export type AgentContainerLifecycleState = 'parked' | 'finished' | 'stopped' | 'failed' | 'superseded' | 'idle-chat';
 
 /** Pass-level facts about a container that need the whole inventory to decide. */
 export interface AgentContainerLifecycleContext {

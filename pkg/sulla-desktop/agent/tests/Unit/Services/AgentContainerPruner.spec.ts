@@ -311,7 +311,7 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
   // risk: data loss — C8: a top-level chat container is never removed, on the timer or under disk pressure.
   it('C8 never makes an exited top-level chat container eligible, on either path', () => {
     for (const path of ['timer', 'pressure'] as const) {
-      expect(policy.assess(chatContainer({ finishedAtMs: NOW - 30 * RETENTION }), { status: 'chat-lifecycle' }, NOW, path))
+      expect(policy.assess(chatContainer({ finishedAtMs: NOW - 30 * RETENTION }), { status: 'chat-lifecycle', threadActive: false }, NOW, path))
         .toMatchObject({ eligible: false, reason: 'chat-never-removed', jobId: 'chat-thread-1' });
     }
   });

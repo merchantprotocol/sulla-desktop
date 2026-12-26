@@ -537,7 +537,7 @@ export class AgentContainerPruner {
     // A spawned tab lead (`chat-spawn-agent-*`) is a delegated task: it follows its job's state.
     const spawnedThread = new AgentContainerJobIdentity(jobId).spawnedTabThreadId();
     if (spawnedThread) return this.readSpawnedTabEvidence(jobId!, spawnedThread);
-    if (jobId?.startsWith('chat-')) return { status: 'chat-lifecycle' };
+    if (jobId?.startsWith('chat-')) return this.readChatEvidence(container, jobId);
 
     const taskText = container.labels['com.sulla.task-index'];
     if (!jobId || taskText === undefined || !/^\d+$/.test(taskText)) return { status: 'unknown' };
@@ -545,6 +545,23 @@ export class AgentContainerPruner {
       return await this.dependencies.jobs.getTaskState(jobId, Number(taskText));
     } catch (error) {
       this.dependencies.logger.warn(`Could not read durable state for agent job ${ jobId }; keeping its container: ${ String(error) }`);
+      return { status: 'unknown' };
+    }
+  }
+
+  /**
+   * A top-level chat has no job row; its thread is active while it owns a nonterminal delegated job
+   * (that job's result wakes it). The thread id label must agree with the job id, or state is unknown.
+   */
+  private async readChatEvidence(container: AgentContainerInventoryItem, jobId: string): Promise<AgentContainerPruneEvidence> {
+    const threadId = jobId.slice('chat-'.length);
+    const labelled = container.labels['com.sulla.thread-id'];
+    const lookup = this.dependencies.jobs.hasActiveChildJob;
+    if (!threadId || (labelled !== undefined && labelled !== threadId) || !lookup) return { status: 'unknown' };
+    try {
+      return { status: 'chat-lifecycle', threadActive: await lookup.call(this.dependencies.jobs, threadId) };
+    } catch (error) {
+      this.dependencies.logger.warn(`Could not read thread activity for chat ${ jobId }; keeping its container: ${ String(error) }`);
       return { status: 'unknown' };
     }
   }
@@ -562,7 +579,8 @@ export class AgentContainerPruner {
 
   private isActive(container: AgentContainerInventoryItem, evidence?: AgentContainerPruneEvidence): boolean {
     if (container.running || !evidence || evidence.status === 'unknown') return true;
-    if (evidence.status === 'chat-lifecycle' || evidence.status === 'missing-job') return false;
+    if (evidence.status === 'chat-lifecycle') return container.running || evidence.threadActive;
+    if (evidence.status === 'missing-job') return false;
     const terminalJob = ['completed', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.jobStatus);
     const terminalTask = ['completed', 'failed', 'error', 'stopped', 'cancelled', 'canceled'].includes(evidence.taskStatus);
 

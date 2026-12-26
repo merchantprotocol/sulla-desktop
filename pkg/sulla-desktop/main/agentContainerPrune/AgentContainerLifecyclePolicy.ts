@@ -28,10 +28,10 @@ const PROTECTED_CONTAINER_NAMES = [
  * Pure C2'/C4'/C8 timing policy. It only decides WHEN a stopped delegated
  * container may be removed: only when the durable job AND task are terminal,
  * after their configured grace (6 h normally, 1 h under disk pressure). A
- * missing job row is not proof of termination. Parked, waiting, running,
+ * confirmed missing job row counts only after the idle retention. Parked, waiting, running,
  * queued, blocked, lost, unknown and restart-resumable jobs are always kept.
  * Unsafe Git work is backed up by the remover before deletion.
- * Running containers, the current generation of a top-level chat, unknown
+ * Top-level chat containers follow assessChat. Running containers, unknown
  * state and containers with no persistence hash (not wake-serialisable) are
  * always kept; the remover re-checks all of this under the per-hash gate.
  */
@@ -55,9 +55,6 @@ export class AgentContainerLifecyclePolicy {
     if (!container.name.startsWith('sulla-agent-')) return this.keep('name-prefix-mismatch');
     if (container.running) return this.keep('container-running');
     const jobId = container.labels['com.sulla.job-id'];
-    // Spawned tab leads (chat-spawn-*) are delegated tasks and follow their job's state like any job.
-    const isChat = new AgentContainerJobIdentity(jobId).isPlainChat();
-    if (isChat && !context.supersededBy) return this.keep('chat-never-removed', jobId);
     if (!['exited', 'dead'].includes(container.status)) return this.keep('container-state-not-prunable');
     const idleSinceMs = container.finishedAtMs;
     if (idleSinceMs === null || !Number.isFinite(idleSinceMs) || idleSinceMs <= 0 || idleSinceMs > now) return this.keep('invalid-finished-at');
@@ -69,8 +66,13 @@ export class AgentContainerLifecyclePolicy {
     if (!container.persistenceHash) return this.keep('persistence-hash-missing', jobId, taskIndex);
 
     const ageMs = now - idleSinceMs;
+    // Spawned tab leads (chat-spawn-*) are delegated tasks and follow their job's state like any job.
+    if (new AgentContainerJobIdentity(jobId).isPlainChat()) return this.assessChat(evidence, ageMs, idleSinceMs, mode, context, jobId, taskIndex);
     // A parked or waiting job will wake again: its containers are never removed, in any mode.
     if (this.parkedRule.isParked(evidence)) return this.keep('job-parked', jobId, taskIndex);
+    // Job rows are only deleted once terminal and settled (AgentJobRetentionRepository), so a confirmed
+    // missing row is trusted as finished after the full idle retention; Git safety still applies.
+    if (evidence?.status === 'missing-job' && ageMs < this.settings.idleRetentionMs) return this.keep('job-record-missing-too-young', jobId, taskIndex);
     const state = this.stateOf(evidence);
     if (typeof state === 'object') return this.keep(state.keep, jobId, taskIndex);
     const requiredAgeMs = this.timerRetentionMs(state, evidence, mode);
@@ -84,6 +86,36 @@ export class AgentContainerLifecyclePolicy {
       jobId,
       taskIndex,
     };
+  }
+
+  /**
+   * A top-level chat container exits when its thread goes idle; the next turn restarts the newest
+   * exited generation, or creates a fresh one when none is left (the chat's provider session and
+   * history live outside the container; only the container-local checkout is in the layer, which
+   * the remover proves pushed or backs up first). So an exited chat container is removable after
+   * the terminal grace (shorter under disk pressure) when its thread owns no nonterminal delegated
+   * job, and an older generation a newer one superseded is removable after the same grace whatever
+   * the thread is doing, because recovery never resumes it again. Unknown thread state keeps it.
+   */
+  private assessChat(
+    evidence: AgentContainerPruneEvidence | undefined,
+    ageMs: number,
+    idleSinceMs: number,
+    mode: AgentContainerLifecycleMode,
+    context: AgentContainerLifecycleContext,
+    jobId: string,
+    taskIndex: number,
+  ): AgentContainerLifecycleDecision {
+    if (!context.supersededBy) {
+      if (evidence?.status !== 'chat-lifecycle') return this.keep('chat-thread-state-unknown', jobId, taskIndex);
+      if (evidence.threadActive) return this.keep('chat-thread-active', jobId, taskIndex);
+    }
+    const regular = this.settings.terminalGraceMs ?? DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS;
+    const requiredAgeMs = mode === 'low-disk' ? Math.min(regular, this.settings.lowDiskGraceMs ?? DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS) : regular;
+    if (ageMs < requiredAgeMs) return this.keep(`${ mode === 'low-disk' ? 'low-disk' : 'idle-chat' }-grace-not-met`, jobId, taskIndex);
+    const state: AgentContainerLifecycleState = context.supersededBy ? 'superseded' : 'idle-chat';
+
+    return { action: 'remove', state, reason: mode === 'low-disk' ? 'low-disk' : state, idleSinceMs, jobId, taskIndex };
   }
 
   /**
@@ -106,7 +138,7 @@ export class AgentContainerLifecyclePolicy {
 
   private stateOf(evidence: AgentContainerPruneEvidence | undefined): AgentContainerLifecycleState | { keep: string } {
     if (!evidence || evidence.status === 'unknown' || evidence.status === 'chat-lifecycle') return { keep: 'job-state-unknown' };
-    if (evidence.status === 'missing-job') return { keep: 'job-state-unknown' };
+    if (evidence.status === 'missing-job') return 'finished';
     if (this.parkedRule.isParked(evidence)) return { keep: 'job-parked' };
     const { jobStatus, taskStatus } = evidence;
     if (!['completed', 'stopped', 'failed', 'cancelled', 'canceled'].includes(jobStatus)) return { keep: 'job-not-terminal' };

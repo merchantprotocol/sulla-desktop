@@ -9,7 +9,7 @@ export const AGENT_CONTAINER_PRUNE_STARTUP_DELAY_MS = 5_000;
 /** Poll the existing VM data-disk probe for threshold crossings without running a healthy-disk prune. */
 export const AGENT_CONTAINER_PRUNE_LOW_DISK_POLL_MS = 60 * 1_000;
 /** Default low-disk trigger/target (storage.lowDisk.*) when the user's settings can't be read. */
-export const DEFAULT_AGENT_CONTAINER_LOW_DISK_TRIGGER_FREE_BYTES = 8 * 1024 ** 3;
+export const DEFAULT_AGENT_CONTAINER_LOW_DISK_TRIGGER_FREE_BYTES = 10 * 1024 ** 3;
 export const DEFAULT_AGENT_CONTAINER_LOW_DISK_TARGET_FREE_BYTES = 15 * 1024 ** 3;
 /** Under low disk, a wake-protection deferral retries after this delay instead of a full interval. */
 export const AGENT_CONTAINER_PRUNE_LOW_DISK_CATCH_UP_MS = 60 * 1_000;
