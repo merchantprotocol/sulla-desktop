@@ -171,6 +171,7 @@ export const AGENT_WORKSPACE_GIT_STATE_WRAPPER = 's=$1; c=$2; shift 2; if comman
 export interface AgentWorkspaceGitStateScan {
   repos:         AgentWorkspaceGitRepoState[];
   unknownCounts: string[];
+  missingHeads:  string[];
   scanErrors:    string[];
   /** The script's final `D` line was seen: the scan ran to the end and was not cut off. */
   completed:     boolean;
@@ -181,6 +182,7 @@ export class AgentWorkspaceGitStateParser {
   parse(stdout: string): AgentWorkspaceGitStateScan {
     const repos: AgentWorkspaceGitRepoState[] = [];
     const unknownCounts: string[] = [];
+    const missingHeads: string[] = [];
     const scanErrors: string[] = [];
     let completed = false;
     for (const line of stdout.split('\n')) {
@@ -198,6 +200,7 @@ export class AgentWorkspaceGitStateParser {
       const dirtyFiles = this.count(dirty);
       const unpushedCommits = this.count(unpushed);
       if (dirtyFiles < 0 || unpushedCommits < 0) unknownCounts.push(repoPath);
+      if (!head) missingHeads.push(repoPath);
       repos.push({
         path:     repoPath,
         branch:   branch || null,
@@ -207,7 +210,7 @@ export class AgentWorkspaceGitStateParser {
         upstream: upstream || null,
       });
     }
-    return { repos, unknownCounts, scanErrors, completed };
+    return { repos, unknownCounts, missingHeads, scanErrors, completed };
   }
 
   private count(value: string): number {
@@ -294,6 +297,7 @@ export class AgentWorkspaceGitStateRecorder {
    */
   private scanError(scan: AgentWorkspaceGitStateScan): string | null {
     if (scan.unknownCounts.length) return `git counts unavailable for: ${ scan.unknownCounts.join(', ') }`;
+    if (scan.missingHeads.length) return `git HEAD unavailable for: ${ scan.missingHeads.join(', ') }`;
     if (scan.scanErrors.length) return `git repository scan failed under: ${ scan.scanErrors.join(', ') }`;
     if (!scan.completed) return 'git repository scan did not finish';
 

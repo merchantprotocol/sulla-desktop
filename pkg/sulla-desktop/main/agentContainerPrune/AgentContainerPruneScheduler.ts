@@ -6,6 +6,7 @@ import {
   AGENT_CONTAINER_PRUNE_INTERVAL_MS,
   AGENT_CONTAINER_PRUNE_LOW_DISK_CATCH_UP_MS,
   AGENT_CONTAINER_PRUNE_LOW_DISK_MAX_CONSECUTIVE_DEFERRALS,
+  AGENT_CONTAINER_PRUNE_LOW_DISK_POLL_MS,
   AGENT_CONTAINER_PRUNE_STARTUP_DELAY_MS,
 } from './AgentContainerPruneConfig';
 import type { PruneLowDiskCheckPort, PruneLowDiskReading } from './AgentContainerPruneLowDiskCheck';
@@ -44,10 +45,12 @@ export interface PruneLowDiskOverride {
 export class AgentContainerPruneScheduler {
   private startupTimer?: ReturnType<typeof setTimeout>;
   private intervalTimer?: ReturnType<typeof setInterval>;
+  private lowDiskPollTimer?: ReturnType<typeof setInterval>;
   private catchUpTimer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<void>;
   private started = false;
   private lowDiskDeferrals = 0;
+  private pressureTriggered = false;
 
   constructor(
     private readonly pruner: ScheduledAgentContainerPruner,
@@ -67,21 +70,28 @@ export class AgentContainerPruneScheduler {
   start(): void {
     if (this.startupTimer || this.intervalTimer) return;
     this.started = true;
+    this.pressureTriggered = false;
     this.logger.info(`Agent-container pruner scheduled: first pass in ${ this.startupDelayMs }ms, then every ${ this.intervalMs }ms.`);
     this.startupTimer = this.timers.setTimeout(() => {
       this.startupTimer = undefined;
       void this.runNow();
     }, this.startupDelayMs);
     this.intervalTimer = this.timers.setInterval(() => { void this.runNow() }, this.intervalMs);
+    if (this.lowDisk) {
+      this.lowDiskPollTimer = this.timers.setInterval(() => { void this.checkForLowDisk() }, AGENT_CONTAINER_PRUNE_LOW_DISK_POLL_MS);
+    }
   }
 
   async stop(): Promise<void> {
     this.started = false;
     if (this.startupTimer) this.timers.clearTimeout(this.startupTimer);
     if (this.intervalTimer) this.timers.clearInterval(this.intervalTimer);
+    if (this.lowDiskPollTimer) this.timers.clearInterval(this.lowDiskPollTimer);
     this.clearCatchUp();
     this.startupTimer = undefined;
     this.intervalTimer = undefined;
+    this.lowDiskPollTimer = undefined;
+    this.pressureTriggered = false;
     await this.inFlight;
   }
 
@@ -104,6 +114,31 @@ export class AgentContainerPruneScheduler {
     } finally {
       if (this.inFlight === current) this.inFlight = undefined;
     }
+  }
+
+  /** Poll the configured VM threshold and immediately schedule one pressure pass per low-space episode. */
+  async checkForLowDisk(): Promise<void> {
+    if (!this.started) return;
+    const disk = await this.readLowDisk();
+    if (!this.started) return;
+    if (!disk) return;
+    if (!disk.low) {
+      this.pressureTriggered = false;
+      return;
+    }
+    if (this.pressureTriggered) return;
+    this.pressureTriggered = true;
+    const diskState = this.describeLowDisk(disk);
+    this.logger.warn(`Low VM data-disk space detected (${ diskState }); triggering agent-container cleanup immediately.`);
+    if (this.startupTimer) {
+      this.timers.clearTimeout(this.startupTimer);
+      this.startupTimer = undefined;
+    }
+    // If a healthy-disk pass started just before the threshold crossing, wait for it and
+    // then run again so the pressure-specific one-hour grace is actually applied.
+    const active = this.inFlight;
+    if (active) await active;
+    await this.runNow();
   }
 
   private async deferForMaintenanceIfNeeded(): Promise<boolean> {

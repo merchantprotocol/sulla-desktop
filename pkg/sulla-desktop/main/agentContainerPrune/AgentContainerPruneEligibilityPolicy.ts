@@ -4,7 +4,12 @@
 
 import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
 import { AgentContainerParkedJobRule } from './AgentContainerParkedJobRule';
-import { DEFAULT_AGENT_CONTAINER_RETENTION_MS } from './AgentContainerPruneConfig';
+import {
+  DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS,
+  DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS,
+  DEFAULT_AGENT_CONTAINER_RETENTION_MS,
+  DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS,
+} from './AgentContainerPruneConfig';
 
 import type {
   AgentContainerInventoryItem,
@@ -27,13 +32,16 @@ const PROTECTED_CONTAINER_NAMES = [
   'sulla-host-relay',
 ] as const;
 
-/** Pure safety policy. Unknown identity or job state is always a skip. */
+/** Pure safety policy for legacy/disabled-lifecycle passes; it never permits nonterminal or unknown jobs. */
 export class AgentContainerPruneEligibilityPolicy {
   private readonly protectedNames = new Set<string>(PROTECTED_CONTAINER_NAMES);
 
   constructor(
-    private readonly retentionMs = DEFAULT_AGENT_CONTAINER_RETENTION_MS,
+    retentionMs = DEFAULT_AGENT_CONTAINER_RETENTION_MS,
     private readonly parkedRule = new AgentContainerParkedJobRule(),
+    private readonly terminalGraceMs = Math.min(DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS, retentionMs),
+    private readonly recoveryGraceMs = Math.min(DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS, retentionMs),
+    private readonly lowDiskGraceMs = DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS,
   ) {}
 
   assess(
@@ -47,9 +55,8 @@ export class AgentContainerPruneEligibilityPolicy {
       return this.skip('protected-container');
     }
     if (!container.name.startsWith('sulla-agent-')) return this.skip('name-prefix-mismatch');
-    if (container.running) return this.skip('container-running');
-    if (container.finishedAtMs === null || !Number.isFinite(container.finishedAtMs) || container.finishedAtMs <= 0 || container.finishedAtMs > now) {
-      return this.skip('invalid-finished-at');
+    if (container.running ? container.status !== 'running' : !['exited', 'dead'].includes(container.status)) {
+      return this.skip('container-state-not-prunable');
     }
 
     const jobId = container.labels['com.sulla.job-id'];
@@ -57,36 +64,44 @@ export class AgentContainerPruneEligibilityPolicy {
     // Spawned tab leads (chat-spawn-*) are delegated tasks and follow their job's state below.
     if (new AgentContainerJobIdentity(jobId).isPlainChat()) return this.skip('chat-never-removed', jobId);
 
-    if (!['exited', 'dead', 'created'].includes(container.status)) return this.skip('container-state-not-prunable');
     const taskText = container.labels['com.sulla.task-index'];
     const taskIndex = taskText !== undefined && /^\d+$/.test(taskText) ? Number(taskText) : Number.NaN;
     if (!container.id || !jobId || !Number.isSafeInteger(taskIndex) || taskIndex < 0) return this.skip('job-identity-missing');
-    const ageMs = now - container.finishedAtMs;
-    if (!evidence || (evidence.status !== 'found' && evidence.status !== 'missing-job')) {
+    if (!container.persistenceHash) return this.skip('persistence-hash-missing', jobId, taskIndex);
+    if (!evidence || evidence.status !== 'found') {
       return this.skip('job-state-unknown', jobId, taskIndex);
-    }
-    // Terminal job rows expire; a confirmed missing row cannot authorize pruning until the same retention age.
-    if (evidence.status === 'missing-job' && ageMs <= this.retentionMs) {
-      return this.skip('job-record-missing-too-young', jobId, taskIndex);
     }
     if (this.parkedRule.isParked(evidence)) {
       return this.skip('job-parked', jobId, taskIndex);
     }
-    if (evidence.status === 'found' && !['completed', 'failed', 'stopped'].includes(evidence.jobStatus)) {
+    if (!['completed', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.jobStatus)) {
       return this.skip('job-not-terminal', jobId, taskIndex);
     }
-    if (evidence.status === 'found' && !['completed', 'blocked', 'error', 'stopped', 'lost'].includes(evidence.taskStatus)) {
+    if (!['completed', 'error', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.taskStatus)) {
       return this.skip('task-not-terminal', jobId, taskIndex);
     }
-
-    // A never-started container is an orphan from create/start, not a completed worker.
-    // Retain it for the same minimum age on both paths to avoid racing startup.
-    if (container.status === 'created' && ageMs < this.retentionMs) {
-      return this.skip('created-container-too-young', jobId, taskIndex);
+    const eligibleSinceMs = container.running ? evidence.finishedAtMs : container.finishedAtMs;
+    if (eligibleSinceMs === null || eligibleSinceMs === undefined || !Number.isFinite(eligibleSinceMs) || eligibleSinceMs <= 0 || eligibleSinceMs > now) {
+      return this.skip('invalid-finished-at', jobId, taskIndex);
     }
-    if (path === 'timer' && ageMs < this.retentionMs) return this.skip('retention-not-met', jobId, taskIndex);
+    const completed = evidence.jobStatus === 'completed' && evidence.taskStatus === 'completed';
+    const regularGrace = completed ? this.terminalGraceMs : this.recoveryGraceMs;
+    const requiredAge = path === 'pressure' ? Math.min(regularGrace, this.lowDiskGraceMs) : regularGrace;
+    if (now - eligibleSinceMs < requiredAge) {
+      const failed = ['failed', 'error', 'cancelled', 'canceled'].includes(evidence.jobStatus) || ['failed', 'error', 'cancelled', 'canceled'].includes(evidence.taskStatus);
+      const stopped = evidence.jobStatus === 'stopped' || evidence.taskStatus === 'stopped';
+      const state = failed ? 'failed' : stopped ? 'stopped' : 'finished';
+      return this.skip(`${ path === 'pressure' ? 'low-disk' : state }-grace-not-met`, jobId, taskIndex);
+    }
 
-    return { eligible: true, reason: 'eligible', finishedAtMs: container.finishedAtMs, jobId, taskIndex };
+    return { eligible: true, reason: 'eligible', finishedAtMs: eligibleSinceMs, jobId, taskIndex };
+  }
+
+  /** Rechecks terminal DB evidence after stopping an already-eligible running container. */
+  isTerminalEvidence(evidence: AgentContainerPruneEvidence | undefined): boolean {
+    return evidence?.status === 'found' && !this.parkedRule.isParked(evidence) &&
+      ['completed', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.jobStatus) &&
+      ['completed', 'error', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.taskStatus);
   }
 
   private skip(reason: string, jobId?: string, taskIndex?: number): AgentContainerPruneDecision {

@@ -25,7 +25,7 @@ interface AgentContainerPruneSettingsView {
  * settings can't be read, the last successfully read settings are reused; with
  * none read yet the pass is a dry run (deletion fails closed).
  * When pruning is turned off, the pass runs as a dry run so nothing is removed.
- * The C7 lifecycle settings (one 24 h idle retention, low disk) ride on
+ * The C7 lifecycle settings (terminal-only 6 h grace, 1 h under low disk) ride on
  * the same read; storage.agentLifecycle.enabled=false keeps the legacy timer.
  */
 export class SettingsDrivenAgentContainerPruner implements ScheduledAgentContainerPruner {

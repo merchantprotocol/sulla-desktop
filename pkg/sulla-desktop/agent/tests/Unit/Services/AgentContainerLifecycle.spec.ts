@@ -2,10 +2,10 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// C2'/C4'/C8: any non-running agent container idle for the one retention
-// (24 h by default) is removed with no save step; under low disk non-running
-// containers go oldest-idle first until free space is back over the target;
-// running agents and chats are never removed. Every removal goes through the
+// C2'/C4'/C8: only terminal agent jobs/tasks become container-removal candidates
+// after their grace period, with Git proof or a verified recovery backup. Under
+// low disk the grace shortens to one hour and rebuildable deps are reclaimed
+// first; running agents and chats are never removed. Every removal uses the
 // single gated AgentContainerRemover.
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -34,6 +34,7 @@ const MIN = 60_000;
 const GB = 1024 ** 3;
 const TOTAL = 63 * GB;
 const FINISHED: AgentContainerJobState = { status: 'found', jobStatus: 'completed', taskStatus: 'completed' };
+const FINISHED_OLD: AgentContainerJobState = { ...FINISHED, finishedAtMs: NOW - 7 * 60 * MIN };
 const STOPPED: AgentContainerJobState = { status: 'found', jobStatus: 'stopped', taskStatus: 'stopped' };
 const FAILED: AgentContainerJobState = { status: 'found', jobStatus: 'failed', taskStatus: 'error' };
 const RUNNING: AgentContainerJobState = { status: 'found', jobStatus: 'running', taskStatus: 'running' };
@@ -41,8 +42,11 @@ const HOUR = 60 * MIN;
 const SETTINGS: AgentContainerLifecycleSettings = {
   enabled: true,
   idleRetentionMs: 24 * HOUR,
-  lowDiskTriggerFreeBytes: 10 * GB,
+  lowDiskTriggerFreeBytes: 8 * GB,
   lowDiskTargetFreeBytes: 15 * GB,
+  terminalGraceMs: 6 * HOUR,
+  recoveryGraceMs: 6 * HOUR,
+  lowDiskGraceMs: HOUR,
 };
 
 function hashOf(id: string): string {
@@ -78,6 +82,7 @@ class World implements AgentContainerInventoryPort, AgentWorkspaceContainerRefer
   readonly containers = new Map<string, AgentContainerInventoryItem>();
   readonly jobs = new Map<string, AgentContainerJobState>();
   readonly removed: string[] = [];
+  readonly stopped: string[] = [];
   readonly events: string[] = [];
   freeBytes = 40 * GB;
   failRemoveOnce = new Set<string>();
@@ -128,6 +133,14 @@ class World implements AgentContainerInventoryPort, AgentWorkspaceContainerRefer
     this.freeBytes += found.sizeRwBytes ?? 0;
   }
 
+  async stopRunning(id: string): Promise<void> {
+    const found = this.containers.get(id);
+    if (!found?.running) throw new Error(`not running: ${ id }`);
+    this.containers.set(id, { ...found, running: false, status: 'exited', finishedAtMs: NOW, finishedAt: new Date(NOW).toISOString() });
+    this.stopped.push(id);
+    this.events.push(`stop:${ id }`);
+  }
+
   snapshot(): DiskUsageSnapshot {
     const reading = { ok: true as const, reading: { usedPercent: 100 * (1 - this.freeBytes / TOTAL), totalBytes: TOTAL, freeBytes: this.freeBytes } };
     return { vmData: reading, dockerRoot: reading, macData: { ok: true, reading: { usedPercent: 40, totalBytes: TOTAL, freeBytes: Math.floor(TOTAL * 0.6) } } };
@@ -154,7 +167,10 @@ class Rig {
   readonly gate = new AgentWorkspaceRemovalGate();
   readonly lock = new Lock();
   readonly reclaimed: string[] = [];
+  readonly yarnReclaimed: string[] = [];
+  readonly yarnBusy = new Set<string>();
   reclaimBytes = 0;
+  yarnBytes = 0;
 
   readonly reclaimer: AgentContainerDependencyReclaimerPort = {
     reclaim: async target => {
@@ -162,6 +178,13 @@ class Rig {
       this.world.events.push(`deps:${ target.containerId }`);
       this.world.freeBytes += this.reclaimBytes;
       return { bytesFreed: this.reclaimBytes, removedPaths: ['/workspace/app/node_modules'] };
+    },
+    reclaimYarnCache: async target => {
+      this.yarnReclaimed.push(target.containerId);
+      this.world.events.push(`yarn:${ target.containerId }`);
+      if (this.yarnBusy.has(target.containerId)) return { bytesFreed: 0, removedPaths: [], skippedReason: 'busy' };
+      this.world.freeBytes += this.yarnBytes;
+      return { bytesFreed: this.yarnBytes, removedPaths: this.yarnBytes ? ['/tmp/.cache/yarn'] : [] };
     },
   };
 
@@ -196,14 +219,14 @@ class Rig {
 let rig: Rig;
 beforeEach(() => { rig = new Rig() });
 
-describe("C2' idle removal after 24 h, no save step", () => {
-  // risk: premature removal / disk bloat — the single 24 h retention applies to every non-running state.
+describe("C2' terminal removal after six hours, no save step", () => {
+  // risk: data loss — terminal containers retain a full six-hour window before safe removal.
   it.each([
     ['finished', FINISHED],
     ['stopped', STOPPED],
     ['failed', FAILED],
-  ] as const)('removes a %s container idle 24 h with docker rm only, and keeps one idle 23 h', async(state, job) => {
-    rig.world.add(agent('old', 24 * HOUR + MIN), job).add(agent('young', 23 * HOUR), job);
+  ] as const)('removes a %s container idle 7 h with docker rm only, and keeps one idle 5 h', async(state, job) => {
+    rig.world.add(agent('old', 7 * HOUR), job).add(agent('young', 5 * HOUR), job);
 
     const result = await rig.pruner().runScheduledPass();
 
@@ -211,8 +234,20 @@ describe("C2' idle removal after 24 h, no save step", () => {
     expect(rig.world.events).toEqual(['rm:old']);
     expect(rig.world.containers.has('young')).toBe(true);
     expect(result.removed).toEqual([expect.objectContaining({ id: 'old', jobId: 'old', taskIndex: 0, reason: state })]);
-    expect(result.skippedCounts[`${ state }-timer-not-met`]).toBe(1);
-    expect(rig.logs.matching(/Removed agent container sulla-agent-old-0-gen .*no save step/)).toHaveLength(1);
+    expect(result.skippedCounts[`${ state }-grace-not-met`]).toBe(1);
+    expect(rig.logs.matching(/Removed agent container name=sulla-agent-old-0-gen job=old reason=/)).toHaveLength(1);
+  });
+
+  // risk: data loss — a terminal DB row with a live worker is stopped only after the durable finish-time grace, then safely removed.
+  it('stops a terminal running container after its six-hour finish grace, then removes it', async() => {
+    const terminalRunner = agent('terminal-runner', 0, { running: true, status: 'running', finishedAtMs: null, finishedAt: null });
+    rig.world.add(terminalRunner, FINISHED_OLD);
+
+    const result = await rig.pruner().runScheduledPass();
+
+    expect(rig.world.events).toEqual(['stop:terminal-runner', 'rm:terminal-runner']);
+    expect(rig.world.removed).toEqual(['terminal-runner']);
+    expect(result.removed).toMatchObject([{ jobId: 'terminal-runner', finishedAt: new Date(NOW - 7 * 60 * MIN).toISOString() }]);
   });
 
   // risk: data accuracy — a user-chosen retention (6 h) replaces the 24 h default for every state.
@@ -233,8 +268,7 @@ describe("C2' idle removal after 24 h, no save step", () => {
     const result = await rig.pruner().runScheduledPass();
 
     expect(rig.world.removed).toEqual([]);
-    expect(result.skippedCounts['container-running']).toBe(1);
-    expect(result.skippedCounts['task-not-terminal']).toBe(1);
+    expect(result.skippedCounts['job-not-terminal']).toBe(2);
   });
 
   // risk: data loss — unknown job state is never treated as removable.
@@ -260,15 +294,15 @@ describe("C2' idle removal after 24 h, no save step", () => {
 });
 
 describe("C4' low disk removes oldest idle first", () => {
-  // risk: disk full — deps first, then oldest idle first whatever the state, until free > 15 GB; running and chats untouched; bytes logged.
+  // risk: disk full — deps first, then terminal containers at least 1 h old, until free > 15 GB; running and chats untouched.
   it('reclaims deps, then removes non-running containers oldest first until free > 15 GB', async() => {
-    rig.world.freeBytes = 8 * GB;
-    rig.reclaimBytes = GB / 2;
+    rig.world.freeBytes = 7.5 * GB;
+    rig.reclaimBytes = 600 * 1024 ** 2;
     rig.world
-      .add(agent('pa', 10 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
-      .add(agent('pb', 30 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
-      .add(agent('fc', 5 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
-      .add(agent('ff', 60 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
+      .add(agent('pa', 70 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
+      .add(agent('pb', 90 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
+      .add(agent('fc', 65 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
+      .add(agent('ff', 120 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
       .add(agent('rd', 0, { running: true, status: 'running', finishedAtMs: null }), RUNNING)
       .add(chat('ce', 3 * 24 * HOUR));
 
@@ -278,21 +312,21 @@ describe("C4' low disk removes oldest idle first", () => {
     const firstRemoval = rig.world.events.findIndex(event => event.startsWith('rm:'));
     expect(firstRemoval).toBeGreaterThan(0);
     expect(rig.world.events.slice(firstRemoval).some(event => event.startsWith('deps:'))).toBe(false);
-    // 8 + 2.5 (deps) = 10.5 -> ff (60 min idle) 13.5 -> pb (30 min) 15.5 > 15: stop before pa and fc.
+    // 7.5 + 5 × 600 MiB (deps) = 10.43 -> ff (2 h idle) 13.43 -> pb (90 min) 15.43 > 15: stop before pa and fc.
     expect(rig.world.removed).toEqual(['ff', 'pb']);
     expect(rig.world.containers.has('pa')).toBe(true);
     expect(rig.world.containers.has('fc')).toBe(true);
     expect(rig.world.containers.has('rd')).toBe(true);
     expect(rig.world.containers.has('ce')).toBe(true);
     expect(result.removed.map(item => item.reason)).toEqual(['low-disk', 'low-disk']);
-    expect(rig.logs.matching(/Low disk: removed sulla-agent-ff-0-gen \(finished\) freed 3221225472 bytes/)).toHaveLength(1);
-    expect(rig.logs.matching(/Low disk: removed sulla-agent-pb-0-gen \(failed\) freed 2147483648 bytes/)).toHaveLength(1);
-    expect(rig.logs.matching(/Low disk: reclaimed dependencies from sulla-agent-pa-0-gen: freed 536870912 bytes/)).toHaveLength(1);
+    expect(rig.logs.matching(/Low disk: removed sulla-agent-ff-0-gen job=ff \(finished\) freedBytes=3221225472/)).toHaveLength(1);
+    expect(rig.logs.matching(/Low disk: removed sulla-agent-pb-0-gen job=pb \(failed\) freedBytes=2147483648/)).toHaveLength(1);
+    expect(rig.logs.matching(/Low disk: reclaimed dependencies from sulla-agent-pa-0-gen: freed 629145600 bytes/)).toHaveLength(1);
   });
 
   // risk: over-deletion — when the deps step alone reaches the target, no container is removed.
   it('stops after the deps step when that alone frees enough', async() => {
-    rig.world.freeBytes = 9 * GB;
+    rig.world.freeBytes = 7.5 * GB;
     rig.reclaimBytes = 4 * GB;
     rig.world.add(agent('pa', 10 * MIN), FAILED).add(agent('pb', 20 * MIN), FAILED);
 
@@ -306,14 +340,33 @@ describe("C4' low disk removes oldest idle first", () => {
     rig.world.freeBytes = 2 * GB;
     rig.world
       .add(agent('rd', 0, { running: true, status: 'running', finishedAtMs: null }), RUNNING)
-      .add(agent('st', 5 * MIN, { sizeRwBytes: GB }), STOPPED);
+      .add(agent('st', 2 * HOUR, { sizeRwBytes: GB }), STOPPED);
 
     const result = await rig.pruner().runScheduledPass();
 
     expect(rig.world.removed).toEqual(['st']);
     expect(rig.world.containers.has('rd')).toBe(true);
-    expect(result.skippedCounts['container-running']).toBe(1);
+    expect(result.skippedCounts['job-not-terminal']).toBe(1);
     expect(rig.logs.matching(/still under the target after removing 1 containers/)).toHaveLength(1);
+  });
+
+  // risk: corrupting an install — pressure clears only parked/terminal Yarn caches with no install process, before any container is removed.
+  it('reclaims safe parked and terminal Yarn caches before a terminal running container is stopped', async() => {
+    rig.world.freeBytes = 6 * GB;
+    rig.yarnBytes = 512 * 1024 ** 2;
+    rig.yarnBusy.add('parked');
+    rig.world
+      .add(agent('parked', 0, { running: true, status: 'running', finishedAtMs: null }), { status: 'found', jobStatus: 'running', taskStatus: 'parked' })
+      .add(agent('terminal', 0, { running: true, status: 'running', finishedAtMs: null, finishedAt: null }), FINISHED_OLD)
+      .add(agent('active', 0, { running: true, status: 'running', finishedAtMs: null }), RUNNING);
+
+    const result = await rig.pruner().runScheduledPass();
+
+    expect(rig.yarnReclaimed).toEqual(['parked', 'terminal']);
+    expect(rig.world.events).toEqual(['yarn:parked', 'yarn:terminal', 'stop:terminal', 'rm:terminal']);
+    expect(result.removed.map(item => item.id)).toEqual(['terminal']);
+    expect(rig.logs.matching(/YARN download cache in sulla-agent-parked-0-gen job=parked freed 0\.0 MB; skipped: busy/)).toHaveLength(1);
+    expect(rig.logs.matching(/YARN download cache in sulla-agent-terminal-0-gen job=terminal freed 512\.0 MB/)).toHaveLength(1);
   });
 
   // risk: VM overload — 20 idle agents on low disk: one removal at a time, one pass at a time, oldest first.

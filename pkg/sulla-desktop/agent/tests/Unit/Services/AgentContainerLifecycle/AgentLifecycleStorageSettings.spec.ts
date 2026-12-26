@@ -2,11 +2,11 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// C7: the container idle retention and low-disk thresholds are user settings
+// C7: the terminal container grace periods and low-disk thresholds are user settings
 // with the approved defaults, and the getters hand the pruner/reclaimer real
 // milliseconds and bytes. A unit slip here (hours read as ms, GiB as GB)
 // would remove containers far too early or never reclaim on low disk. There is
-// one idle retention (24 h by default) and no save step, so the old
+// parked/nonterminal jobs are never removed by elapsed-time rules, so the old
 // parked-save / stopped-remove timers must be gone.
 
 import { describe, expect, it, vi } from 'vitest';
@@ -50,13 +50,15 @@ describe('C7 agent lifecycle storage settings', () => {
     expect(Object.values(VM_STORAGE_MAINTENANCE_SETTING_KEYS)).not.toContain('storage.agentLifecycle.stoppedRemoveMinutes');
   });
 
-  // risk: business rule — approved defaults (deps 15 min, idle retention 24 h, low disk 10 GB -> 15 GB).
-  it('defaults to deps 15 min, idle retention 24 h, low disk 10 GB -> 15 GB', () => {
+  // risk: business rule — safe terminal cleanup defaults to 6 h, pressure to 1 h, and disk trigger to 8 GB.
+  it('defaults to deps 15 min, 6 h terminal grace, 1 h low-disk grace, and 8 GB -> 15 GB', () => {
     expect(VM_STORAGE_MAINTENANCE_DEFAULTS).toMatchObject({
       agentLifecycleEnabled:        true,
       depsIdleMinutes:              15,
       agentContainerRetentionHours: 24,
-      lowDiskTriggerFreeGb:         10,
+      agentContainerTerminalGraceHours: 6,
+      agentContainerLowDiskGraceHours: 1,
+      lowDiskTriggerFreeGb:         8,
       lowDiskTargetFreeGb:          15,
     });
   });
@@ -68,7 +70,7 @@ describe('C7 agent lifecycle storage settings', () => {
     expect(settings.agentLifecycleEnabled).toBe(true);
     expect(settings.depsIdleMs).toBe(15 * MINUTE_MS);
     expect(settings.agentContainerRetentionMs).toBe(24 * HOUR_MS);
-    expect(settings.lowDiskTriggerFreeBytes).toBe(10 * GIB);
+    expect(settings.lowDiskTriggerFreeBytes).toBe(8 * GIB);
     expect(settings.lowDiskTargetFreeBytes).toBe(15 * GIB);
   });
 
@@ -246,12 +248,12 @@ describe('C7 agent lifecycle storage settings', () => {
     expect(view.lifecycle).toEqual({
       enabled:                 true,
       idleRetentionMs:         3 * HOUR_MS,
-      lowDiskTriggerFreeBytes: 10 * GIB,
+      lowDiskTriggerFreeBytes: 8 * GIB,
       lowDiskTargetFreeBytes:  15 * GIB,
-      terminalGraceMs:           15 * 60 * 1_000,
-      // 6 h recovery grace, capped by the 3 h idle retention.
-      recoveryGraceMs:           3 * HOUR_MS,
-      supersededGraceMs:         10 * 60 * 1_000,
+      terminalGraceMs:         6 * HOUR_MS,
+      recoveryGraceMs:         6 * HOUR_MS,
+      lowDiskGraceMs:           HOUR_MS,
+      supersededGraceMs:        6 * HOUR_MS,
       lowDiskTriggerUsedPercent: 85,
     });
   });

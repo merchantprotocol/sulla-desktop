@@ -5,7 +5,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { AgentContainerInventory, type AgentContainerInventoryPort } from '@pkg/main/agentContainerPrune/AgentContainerInventory';
-import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
+import { AgentContainerPruneConfig, DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
 import { AgentContainerDiskUsageProbe } from '@pkg/main/agentContainerPrune/AgentContainerPruneDiskUsageProbe';
 import { DurableAgentContainerJobRegistry } from '@pkg/main/agentContainerPrune/AgentContainerPrunePersistence';
@@ -30,13 +30,14 @@ function container(overrides: Partial<AgentContainerInventoryItem> = {}): AgentC
   return {
     id: '0123456789abcdef',
     name: 'sulla-agent-job-1-0',
-    labels: { 'com.sulla.workload': 'agent', 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0' },
+    labels: { 'com.sulla.workload': 'agent', 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0', 'com.sulla.persistence-hash': 'a'.repeat(32) },
     running: false,
     status: 'exited',
     finishedAtMs: NOW - RETENTION,
     createdAtMs: NOW - RETENTION,
     startedAt: '2026-12-09T00:00:00.000Z',
     sizeRwBytes: 12_000,
+    persistenceHash: 'a'.repeat(32),
     ...overrides,
   };
 }
@@ -156,11 +157,13 @@ function makePruner(input: {
 describe('AgentContainerPruneEligibilityPolicy', () => {
   const policy = new AgentContainerPruneEligibilityPolicy();
 
-  // risk: data loss — a live worker may be pushing or committing even when disk pressure is high.
-  it('never prunes a running container', () => {
-    const decision = policy.assess(container({ running: true, status: 'running' }), TERMINAL, NOW, 'pressure');
+  // risk: data loss — live containers require durable terminal state and the durable finish timestamp, not Docker liveness alone.
+  it('permits a running container only after its durable terminal finish grace', () => {
+    const running = container({ running: true, status: 'running', finishedAtMs: null });
+    const oldTerminal = { ...TERMINAL, finishedAtMs: NOW - 7 * HOUR };
 
-    expect(decision).toMatchObject({ eligible: false, reason: 'container-running' });
+    expect(policy.assess(running, oldTerminal, NOW, 'timer')).toMatchObject({ eligible: true, reason: 'eligible' });
+    expect(policy.assess(running, TERMINAL, NOW, 'timer')).toMatchObject({ eligible: false, reason: 'invalid-finished-at' });
   });
 
   // risk: restart recovery — queued, running, parked, or resuming durable work must retain its workspace.
@@ -184,14 +187,14 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
     }
   });
 
-  // risk: data loss — only the three terminal job rollups may authorize delegated-container cleanup.
-  it.each(['completed', 'failed', 'stopped'])('accepts terminal job rollup %s with a terminal task', jobStatus => {
+  // risk: data loss — only explicitly terminal job states may authorize delegated-container cleanup.
+  it.each(['completed', 'failed', 'stopped', 'cancelled', 'canceled'])('accepts terminal job rollup %s with a terminal task', jobStatus => {
     expect(policy.assess(container(), { status: 'found', jobStatus, taskStatus: 'completed' }, NOW, 'pressure'))
       .toMatchObject({ eligible: true, reason: 'eligible' });
   });
 
-  // risk: orphaned workspace cleanup — blocked and other explicit terminal task states must not leak containers.
-  it.each(['completed', 'blocked', 'error', 'stopped', 'lost'])('accepts terminal task state %s with a completed job', taskStatus => {
+  // risk: data loss — blocked and lost tasks may still be resumed, so only terminal task states authorize cleanup.
+  it.each(['completed', 'error', 'failed', 'stopped', 'cancelled', 'canceled'])('accepts terminal task state %s with a completed job', taskStatus => {
     expect(policy.assess(container(), { status: 'found', jobStatus: 'completed', taskStatus }, NOW, 'pressure'))
       .toMatchObject({ eligible: true, reason: 'eligible' });
   });
@@ -216,11 +219,21 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
     expect(decision).toMatchObject({ eligible: false, reason: 'protected-container' });
   });
 
-  // risk: data loss — the default 24 h timer must include the exact boundary and must not prune one millisecond early.
-  it('uses an inclusive 24 h default timer boundary', () => {
-    expect(policy.assess(container({ finishedAtMs: NOW - RETENTION }), TERMINAL, NOW, 'timer').eligible).toBe(true);
-    expect(policy.assess(container({ finishedAtMs: NOW - RETENTION + 1 }), TERMINAL, NOW, 'timer'))
-      .toMatchObject({ eligible: false, reason: 'retention-not-met' });
+  // risk: data loss — the default six-hour terminal grace includes its exact boundary and never prunes early.
+  it('uses an inclusive six-hour terminal boundary', () => {
+    expect(policy.assess(container({ finishedAtMs: NOW - DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS }), TERMINAL, NOW, 'timer').eligible).toBe(true);
+    expect(policy.assess(container({ finishedAtMs: NOW - DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS + 1 }), TERMINAL, NOW, 'timer'))
+      .toMatchObject({ eligible: false, reason: 'finished-grace-not-met' });
+  });
+
+  // risk: data loss — disk pressure shortens the grace to one hour, never to zero.
+  it('uses a one-hour pressure grace while preserving six hours on the timer path', () => {
+    const twoHoursAgo = container({ finishedAtMs: NOW - 2 * HOUR });
+    const justUnderOneHour = container({ finishedAtMs: NOW - HOUR + 1 });
+
+    expect(policy.assess(twoHoursAgo, TERMINAL, NOW, 'timer')).toMatchObject({ eligible: false, reason: 'finished-grace-not-met' });
+    expect(policy.assess(twoHoursAgo, TERMINAL, NOW, 'pressure')).toMatchObject({ eligible: true });
+    expect(policy.assess(justUnderOneHour, TERMINAL, NOW, 'pressure')).toMatchObject({ eligible: false, reason: 'low-disk-grace-not-met' });
   });
 
   // risk: data loss — missing or unrecognized durable state cannot authorize a container deletion.
@@ -235,21 +248,17 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
       .toMatchObject({ eligible: false, reason: 'task-not-terminal' });
   });
 
-  // risk: data loss — missing registry rows are safe only after the workspace's configured retention age.
-  it('prunes a confirmed missing job record only after retention age', () => {
+  // risk: data loss — a missing registry row does not prove termination at any age or pressure.
+  it('never prunes a container with a missing job record', () => {
     const missingJob: AgentContainerJobState = { status: 'missing-job' };
     const old = container({ finishedAtMs: NOW - RETENTION - 1 });
     const boundary = container({ finishedAtMs: NOW - RETENTION });
     const young = container({ finishedAtMs: NOW - 60 * 60 * 1_000 });
 
-    expect(policy.assess(old, missingJob, NOW, 'timer')).toMatchObject({ eligible: true, reason: 'eligible' });
-    expect(policy.assess(old, missingJob, NOW, 'pressure')).toMatchObject({ eligible: true, reason: 'eligible' });
-    expect(policy.assess(boundary, missingJob, NOW, 'timer'))
-      .toMatchObject({ eligible: false, reason: 'job-record-missing-too-young' });
-    expect(policy.assess(young, missingJob, NOW, 'timer'))
-      .toMatchObject({ eligible: false, reason: 'job-record-missing-too-young' });
-    expect(policy.assess(young, missingJob, NOW, 'pressure'))
-      .toMatchObject({ eligible: false, reason: 'job-record-missing-too-young' });
+    for (const item of [old, boundary, young]) {
+      expect(policy.assess(item, missingJob, NOW, 'timer')).toMatchObject({ eligible: false, reason: 'job-state-unknown' });
+      expect(policy.assess(item, missingJob, NOW, 'pressure')).toMatchObject({ eligible: false, reason: 'job-state-unknown' });
+    }
   });
 
   // risk: retention correctness — a missing Postgres row is different from a failed/unknown state lookup.
@@ -265,16 +274,34 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
     await expect(registry.getTaskState('present-job', 0)).resolves.toEqual({ status: 'unknown' });
   });
 
-  // risk: orphaned workspace retention — a durably lost worker is terminal and must not leak its stopped container forever.
-  it('recognizes a durable lost job/task as terminal', () => {
+  // risk: data loss — lost is not in the terminal-state contract and can still be resumed.
+  it('keeps a durable lost task', () => {
     expect(policy.assess(container(), { status: 'found', jobStatus: 'completed', taskStatus: 'lost' }, NOW, 'pressure'))
-      .toMatchObject({ eligible: true, reason: 'eligible' });
+      .toMatchObject({ eligible: false, reason: 'task-not-terminal' });
   });
 
-  // risk: data loss — only terminal task states may authorize deletion; a task marked failed is not in the terminal contract.
-  it('does not treat an unlisted task state as terminal', () => {
-    expect(policy.assess(container(), { status: 'found', jobStatus: 'completed', taskStatus: 'failed' }, NOW, 'pressure'))
+  // risk: data loss — a stopped container without a persistence hash cannot share the relaunch gate.
+  it('keeps a container whose persistence hash is missing', () => {
+    expect(policy.assess(container({ persistenceHash: undefined }), TERMINAL, NOW, 'pressure'))
+      .toMatchObject({ eligible: false, reason: 'persistence-hash-missing' });
+  });
+
+  // risk: startup race — a never-started Docker container has not completed a task and cannot be reaped.
+  it('keeps an old never-started container', () => {
+    expect(policy.assess(container({ status: 'created' }), TERMINAL, NOW, 'pressure'))
+      .toMatchObject({ eligible: false, reason: 'container-state-not-prunable' });
+  });
+
+  // risk: data loss — blocked tasks are nonterminal and can still be acted on or resumed.
+  it('keeps a blocked task regardless of age or disk pressure', () => {
+    expect(policy.assess(container(), { status: 'found', jobStatus: 'completed', taskStatus: 'blocked' }, NOW, 'pressure'))
       .toMatchObject({ eligible: false, reason: 'task-not-terminal' });
+  });
+
+  // risk: data loss — failed is an explicitly terminal task state and may be cleaned after its grace.
+  it('accepts a failed task as terminal', () => {
+    expect(policy.assess(container(), { status: 'found', jobStatus: 'completed', taskStatus: 'failed' }, NOW, 'pressure'))
+      .toMatchObject({ eligible: true, reason: 'eligible' });
   });
 
   // risk: data loss — a lost job rollup alone is not one of the terminal job states.
@@ -409,7 +436,7 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     ['failed probe', unavailableSnapshot()],
     ['nonsense probe', nonsenseSnapshot()],
   ])('fails closed on a %s and runs only the timer path', async(_label, initial) => {
-    const young = container({ finishedAtMs: NOW - RETENTION + 1 });
+    const young = container({ finishedAtMs: NOW - DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS + 1 });
     const { pruner, inventory } = makePruner({ containers: [young], readings: [initial, initial] });
 
     const result = await pruner.runScheduledPass();
@@ -417,11 +444,11 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     expect(result.path).toBe('timer');
     expect(result.removed).toHaveLength(0);
     expect(inventory.removed).toHaveLength(0);
-    expect(result.skippedCounts['retention-not-met']).toBe(1);
+    expect(result.skippedCounts['finished-grace-not-met']).toBe(1);
   });
 
-  // risk: orphaned workspace retention — records expire, so an old stopped container with no row must still be reclaimed.
-  it('prunes a stopped container on the timer path after its terminal job row expired', async() => {
+  // risk: data loss — an expired/missing row is not proof that a task cannot restart.
+  it('keeps a stopped container after its terminal job row expired', async() => {
     const expired = container({ id: 'expired-row', finishedAtMs: NOW - RETENTION - 1 });
     const inventory = new InventoryHarness([expired]);
     const { pruner } = makePruner({
@@ -433,7 +460,8 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     const result = await pruner.runScheduledPass();
 
     expect(result.path).toBe('timer');
-    expect(inventory.removed).toEqual([expired.id]);
+    expect(inventory.removed).toEqual([]);
+    expect(result.skippedCounts['job-state-unknown']).toBe(1);
   });
 
   // risk: disk exhaustion — pressure removes oldest eligible containers first, remeasures after each, then stops below threshold.
@@ -479,12 +507,12 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     const result = await pruner.runScheduledPass();
 
     expect(inventory.removed).toHaveLength(0);
-    expect(result.skippedCounts['recheck-container-running']).toBe(1);
+    expect(result.skippedCounts['recheck-job-not-terminal']).toBe(1);
   });
 
   // risk: accidental deletion — manual dry runs list exact eligible containers but never call Docker rm.
   it('reports a simulated pressure plan without removing anything in dry-run mode', async() => {
-    const item = container({ id: 'planned', finishedAtMs: NOW - 60_000 });
+    const item = container({ id: 'planned', finishedAtMs: NOW - 2 * HOUR });
     const inventory = new InventoryHarness([item]);
     const { pruner } = makePruner({ inventory, usageRead: async(simulation) => simulation === undefined ? snapshot(40) : snapshot(simulation) });
 
@@ -497,7 +525,7 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
 
   // risk: accidental deletion — every simulated-usage pass must force dry-run and never reach Docker rm.
   it('never removes a container for a simulated-pressure pass even when dryRun is false', async() => {
-    const item = container({ id: 'simulated-pressure', finishedAtMs: NOW - 60_000 });
+    const item = container({ id: 'simulated-pressure', finishedAtMs: NOW - 2 * HOUR });
     const inventory = new InventoryHarness([item]);
     const removeStopped = vi.spyOn(inventory, 'removeStopped');
     const usageReads: number[] = [];
@@ -623,7 +651,7 @@ describe('AgentContainerPruner chat-lifecycle containers', () => {
     const result = await pruner.runScheduledPass();
 
     expect(inventory.removed).toHaveLength(0);
-    expect(result.skippedCounts['container-running']).toBe(1);
+    expect(result.skippedCounts['chat-never-removed']).toBe(1);
   });
 
   // risk: service data loss — compose-owned containers remain protected even when carrying a chat job-id.

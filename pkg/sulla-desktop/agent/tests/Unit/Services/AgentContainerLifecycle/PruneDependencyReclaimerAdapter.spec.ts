@@ -32,16 +32,23 @@ class FakeLocator implements PruneReclaimWorkspaceLocator {
 
   targetFor(info: AgentContainerWorkspaceInfo): DependencyReclaimTarget | undefined {
     if (!info.upperDir) return undefined;
+    if (info.running) return { kind: 'container', containerName: info.name, workspaceRoot: info.workingDir ?? '/workspace' };
     return { kind: 'directory', directory: `${ info.upperDir }/workspace`, label: info.name };
   }
 }
 
 class RecordingReclaimer implements DependencyReclaimer {
   readonly calls: { target: DependencyReclaimTarget; options?: DependencyReclaimOptions; gateHeld: boolean }[] = [];
+  readonly yarnCalls: { target: DependencyReclaimTarget; gateHeld: boolean }[] = [];
   constructor(private readonly gate: AgentWorkspaceRemovalGate, private readonly result: DependencyReclaimResult) {}
 
   async reclaim(target: DependencyReclaimTarget, options?: DependencyReclaimOptions): Promise<DependencyReclaimResult> {
     this.calls.push({ target, options, gateHeld: this.gate.holder(HASH) === 'removal' });
+    return this.result;
+  }
+
+  async reclaimYarnCache(target: DependencyReclaimTarget): Promise<DependencyReclaimResult> {
+    this.yarnCalls.push({ target, gateHeld: this.gate.holder(HASH) === 'removal' });
     return this.result;
   }
 }
@@ -95,6 +102,29 @@ describe('PruneDependencyReclaimerAdapter (C6 low-disk deps)', () => {
     expect(reclaimer.calls[0].gateHeld).toBe(true);
     // The gate is released afterwards so a later wake can take it.
     expect(gate.isHeld(HASH)).toBe(false);
+  });
+
+  // risk: corrupting an install — the exact Yarn cache cleanup is gated and only targets a freshly inspected running container.
+  it('reclaims Yarn cache inside a still-running container under the shared gate', async() => {
+    const { adapter, reclaimer, locator, gate } = build(container({ running: true }));
+
+    const result = await adapter.reclaimYarnCache(target);
+
+    expect(result).toEqual({ bytesFreed: freed.bytesFreed, removedPaths: freed.removedPaths });
+    expect(locator.inspected).toEqual(['c0ffee']);
+    expect(reclaimer.yarnCalls).toEqual([{
+      target: { kind: 'container', containerName: 'sulla-agent-job-1-0', workspaceRoot: '/workspace' },
+      gateHeld: true,
+    }]);
+    expect(gate.isHeld(HASH)).toBe(false);
+  });
+
+  // risk: wake race — a container that stopped after inventory is not passed to docker exec.
+  it('skips Yarn cache reclaim when a container is no longer running', async() => {
+    const { adapter, reclaimer } = build(container());
+
+    expect(await adapter.reclaimYarnCache(target)).toEqual({ bytesFreed: 0, removedPaths: [], skippedReason: 'not-running' });
+    expect(reclaimer.yarnCalls).toHaveLength(0);
   });
 
   // risk: race — a wake/launch holding the hash means the deps step must not touch the workspace.

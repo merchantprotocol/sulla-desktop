@@ -12,6 +12,7 @@ export interface AgentContainerDockerCommandPort {
 export interface AgentContainerInventoryPort {
   listAgentContainers(): Promise<AgentContainerInventoryItem[]>;
   inspect(id: string): Promise<AgentContainerInventoryItem>;
+  stopRunning?(id: string): Promise<void>;
   removeStopped(id: string): Promise<void>;
 }
 
@@ -79,6 +80,11 @@ export class AgentContainerInventory implements AgentContainerInventoryPort, Age
     await this.docker.run(['rm', '-v', id]);
   }
 
+  async stopRunning(id: string): Promise<void> {
+    // A short graceful stop; callers re-inspect and still require the same container run.
+    await this.docker.run(['stop', '--time', '5', id]);
+  }
+
   private parseInspectOutput(output: string): AgentContainerInventoryItem[] {
     let inspected: unknown;
     try {
@@ -121,6 +127,7 @@ export class AgentContainerInventory implements AgentContainerInventoryPort, Age
         finishedAt,
         sizeRwBytes: Number.isSafeInteger(item.SizeRw) && item.SizeRw >= 0 ? item.SizeRw : null,
         mountSources,
+        workingDir: typeof item.Config?.WorkingDir === 'string' ? item.Config.WorkingDir : null,
         persistenceHash: this.persistenceHashOf(labels, mountSources),
       };
     });

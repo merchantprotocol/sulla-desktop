@@ -5,7 +5,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { DATA_DISK_MOUNT_PATH, DATA_DISK_WARNING_THRESHOLD_PERCENT, DataDiskHealthParser, DataDiskHealthService } from './DataDiskHealthService';
+import { DATA_DISK_MOUNT_PATH, DATA_DISK_WARNING_THRESHOLD_FREE_BYTES, DATA_DISK_WARNING_THRESHOLD_PERCENT, DataDiskHealthParser, DataDiskHealthService } from './DataDiskHealthService';
 
 describe('DataDiskHealthParser', () => {
   const parser = new DataDiskHealthParser();
@@ -116,6 +116,18 @@ describe('DataDiskHealthService', () => {
 
     expect(execCommand).toHaveBeenCalledWith({ capture: true, expectFailure: true }, 'df', '-P', '-k', DATA_DISK_MOUNT_PATH);
     expect(status).toMatchObject({ state: 'warning', percentFree: 9.5 });
+  });
+
+  // risk: platform outage — a large disk can be below 10% used-free warning while already under the 8 GiB recovery threshold.
+  it('warns when absolute free space falls below the reaper threshold even above 10% free', () => {
+    const status = new DataDiskHealthParser().parseDfOutput(
+      'Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/vda 66000000 58300000 7700000 89% /mnt/data',
+    );
+
+    expect(DATA_DISK_WARNING_THRESHOLD_FREE_BYTES).toBe(8 * 1024 ** 3);
+    expect(status).toMatchObject({ state: 'warning' });
+    expect(status.percentFree).toBeGreaterThan(DATA_DISK_WARNING_THRESHOLD_PERCENT);
+    expect(status.freeBytes).toBeLessThan(DATA_DISK_WARNING_THRESHOLD_FREE_BYTES);
   });
 
   // risk: false OK — a guest command failure must never turn into a healthy status or crash the tray panel.

@@ -295,7 +295,7 @@ const HOST_RELAY_VERSION_LABEL = 'com.sulla.host-relay.version';
 // The Mac's loopback as seen from containers on the Sulla runtime.
 const SULLA_RUNTIME_HOST_GATEWAY = '192.168.5.2';
 const cleanupOwner = new AgentContainerCleanupOwner(message => log.error(`[AgentContainer] ${ message }`));
-// Low disk never holds a launch: warn once per launch and nudge the existing retention pass.
+// Low disk nudges existing retention; fresh container creation is held below the 3 GiB admission floor.
 const launchDiskPressureNotice = new AgentLaunchDiskPressureNotice({
   execGuest:   (args, signal) => guestExec(args, undefined, signal).then(result => result.stdout),
   warn:        message => log.warn(`[AgentContainer] ${ message }`),
@@ -2193,9 +2193,13 @@ export async function createAgentContainerLifecycle(
         cpuLimit,
         oomScoreAdj: AGENT_OOM_SCORE_ADJ,
       }, { profile });
+      const createContainer = async() => {
+        await launchDiskPressureNotice.assertNewContainerAllowed();
+        return phase('create', () => createAgentContainer(runtime, createSpec));
+      };
       containerId = isSubconsciousWriter
-        ? await phase('create', () => createAgentContainer(runtime, createSpec))
-        : await workspacePolicy.createAfterGitCacheReady(() => phase('create', () => createAgentContainer(runtime, createSpec)));
+        ? await createContainer()
+        : await workspacePolicy.createAfterGitCacheReady(createContainer);
     }
     // Released in the background; a slow database never delays the launch.
     cliAdmission?.release();

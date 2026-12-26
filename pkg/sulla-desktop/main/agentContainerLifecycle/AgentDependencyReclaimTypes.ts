@@ -60,6 +60,8 @@ export interface DependencyReclaimOptions {
 /** The low-disk (C6) prune step calls reclaim through this interface. */
 export interface DependencyReclaimer {
   reclaim(target: DependencyReclaimTarget, options?: DependencyReclaimOptions): Promise<DependencyReclaimResult>;
+  /** Pressure-only, in-container removal of Yarn's disposable tarball download cache. */
+  reclaimYarnCache?(target: DependencyReclaimTarget): Promise<DependencyReclaimResult>;
 }
 
 /** Runs one command inside a running agent container and returns stdout. */
