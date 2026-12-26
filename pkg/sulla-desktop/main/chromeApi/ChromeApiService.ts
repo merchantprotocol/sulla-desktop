@@ -353,6 +353,12 @@ export class ChromeApiService implements ChromeApi {
     return ChromeApiService.instance;
   }
 
+  /** Exact lookup for service-owned hidden tabs; callers must already know the tab id. */
+  getHiddenTabWebContents(tabId: string): Electron.WebContents | null {
+    const webContents = this.hiddenViews.get(tabId)?.webContents;
+    return webContents && !webContents.isDestroyed() ? webContents : null;
+  }
+
   /**
    * Run one lifecycle-sensitive operation per hidden tab at a time. Keeping the
    * queue entry until the newest waiter finishes prevents an earlier capture

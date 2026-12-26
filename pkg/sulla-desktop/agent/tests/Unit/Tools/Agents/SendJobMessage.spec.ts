@@ -14,7 +14,7 @@ const runtime = vi.hoisted(() => ({
   steerBusyMessage: vi.fn((): { disposition: 'woken_now' | 'running_next_step'; reason?: string } | undefined => undefined),
   cancel: vi.fn(async() => undefined),
   graph: { state: { messages: [], metadata: {} } },
-  job: { visibility: 'hidden', parentChannel: 'sulla-desktop', tasks: [{ agentId: 'manager' }] },
+  job: {} as any,
 }));
 
 vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagingModel: {
@@ -33,13 +33,12 @@ vi.mock('../../../../services/BackendGraphWebSocketService', () => ({ getBackend
 }) }));
 vi.mock('../../../../utils/steerChannel', () => ({ injectSteer: vi.fn() }));
 vi.mock('../../../../tools/base', () => ({ BaseTool: class {} }));
-vi.mock('../../../../app/Services/PendingReturnedTaskMessage', () => ({ PendingReturnedTaskMessage: class {} }));
-
 import { sendJobMessage } from '../../../../tools/agents/send_job_message';
 import { injectSteer } from '../../../../utils/steerChannel';
 
 describe('sendJobMessage', () => {
   beforeEach(() => {
+    runtime.job = { jobId: 'parent-job', status: 'running', visibility: 'hidden', parentChannel: 'sulla-desktop', tasks: [{ agentId: 'manager', status: 'parked' }] };
     runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'parent-thread' }]);
     runtime.queueMessage.mockClear();
     runtime.messagesForTask.mockReset().mockResolvedValue([]);
@@ -134,5 +133,36 @@ describe('sendJobMessage', () => {
     expect(response.successBoolean).toBe(true);
     expect(response.result).toMatchObject({ outcomes: [{ taskIndex: 0, disposition: 'could_not_wake', queued: true }] });
     expect(response.responseString).toBe('Task 0: Could not be woken: The job is completed now and cannot be woken; the message remains queued. The message was durably queued.');
+  });
+
+  it('refuses to wake a returned task after its contract was delivered', async() => {
+    // risk: lifecycle — a stale manager follow-up wakes a completed worker and leaves it parked again forever.
+    runtime.job = {
+      jobId: 'parent-job', status: 'parked', visibility: 'hidden', parentChannel: 'sulla-desktop', completionDeliveredAt: 500,
+      tasks: [{ agentId: 'manager', status: 'parked', returnedAt: 400, completionDeliveredAt: 500 }],
+    };
+
+    const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'one more thing' });
+
+    expect(response.successBoolean).toBe(false);
+    expect(response.responseString).toContain('task already returned; launch a follow-up with followUpOf');
+    expect(runtime.queueMessage).not.toHaveBeenCalled();
+    expect(runtime.cancel).not.toHaveBeenCalled();
+    expect(runtime.wakeParkedAgentForMessage).not.toHaveBeenCalled();
+  });
+
+  it('still routes messages to a task after the explicit reopen path creates a fresh generation', async() => {
+    // risk: recovery — the returned-task guard accidentally blocks an authorized task reopen.
+    runtime.job = {
+      jobId: 'parent-job', status: 'running', visibility: 'hidden', parentChannel: 'sulla-desktop',
+      tasks: [{ agentId: 'manager', status: 'running', generation: 2, reopenCount: 1 }],
+    };
+    runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
+
+    const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'continue reopened task' });
+
+    expect(response.successBoolean).toBe(true);
+    expect(runtime.queueMessage).toHaveBeenCalledOnce();
+    expect(injectSteer).toHaveBeenCalled();
   });
 });

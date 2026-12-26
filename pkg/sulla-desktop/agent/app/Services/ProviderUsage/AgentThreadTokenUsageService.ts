@@ -61,7 +61,11 @@ export class SettingsAgentThreadTokenUsageRepository implements AgentThreadToken
   }
 }
 
-/** Records provider counts without retaining content and reads exactly one thread key. */
+/**
+ * Records provider counts without retaining content and reads exactly one thread key.
+ * Per-thread DISPLAY totals only (the worker chart). It is not a ledger: fleet, agent
+ * and provider numbers come from `provider_usage_records`; don't build on this.
+ */
 export class AgentThreadTokenUsageService {
   private static readonly threadIdPattern = /^[A-Za-z0-9_.:-]{1,160}$/;
   private static readonly modelPattern = /^[A-Za-z0-9._/-]{1,120}$/;

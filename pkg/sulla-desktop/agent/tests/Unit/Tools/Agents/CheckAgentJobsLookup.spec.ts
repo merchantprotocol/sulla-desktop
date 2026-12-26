@@ -18,7 +18,8 @@ class CheckAgentJobsHarness extends CheckAgentJobsWorker {
 class FakeFleet {
   constructor(private readonly jobs: Record<string, Record<string, unknown>>) {}
   async job(jobId: string) { return this.jobs[jobId]; }
-  async list() { return []; }
+  listRequests: Array<Record<string, unknown>> = [];
+  async list(request: Record<string, unknown>) { this.listRequests.push(request); return []; }
 }
 
 const view = (jobId: string, status: string, results: Array<{ status: string }>) => ({
@@ -60,5 +61,20 @@ describe('check_agent_jobs by-id lookup', () => {
     const response = await harness().runValidated({ jobId: 'agent-job-missing' });
     expect(response.successBoolean).toBe(false);
     expect(response.responseString).toContain('agent-job-missing');
+  });
+});
+
+// Story: check_agent_jobs listings stay fast (bounded-stale), while asking for one job by id returns fresh data
+// Asked: 2026-12-23 · Source: A14c job-status directory cache, slow-backend follow-ups epic, PR #4543
+// Catches: the list losing the presentation flag (slow lineage read each call) or a by-id lookup being served from the stale list path
+describe('check_agent_jobs staleness', () => {
+  it('marks the list read as presentation and never routes a by-id lookup through the list', async() => {
+    const fleet = new FakeFleet({ done: view('done', 'completed', [{ status: 'completed' }]) });
+    const tool = new CheckAgentJobsHarness(fleet as unknown as AgentFleetProjectionService);
+    await tool.runValidated({});
+    expect(fleet.listRequests).toHaveLength(1);
+    expect(fleet.listRequests[0]).toMatchObject({ presentation: true });
+    await tool.runValidated({ jobId: 'done' });
+    expect(fleet.listRequests).toHaveLength(1);
   });
 });

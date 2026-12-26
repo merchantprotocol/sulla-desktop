@@ -8,16 +8,28 @@ import type { AgentInboxEntry, RemoteA2aStopNoticeMetadata } from './AgentInbox'
 /** Renders durable inbox entries and keeps remote content safely quoted. */
 export class AgentInboxRenderer {
   render(entries: AgentInboxEntry[]): string {
-    return entries.map(({ envelope }) => {
-      if (envelope.ids.remoteA2a) return this.renderRemoteA2a(envelope.ids.remoteA2a);
-      if (envelope.ids.remoteA2aStop) return this.renderRemoteA2aStop(envelope.ids.remoteA2aStop);
-      if (envelope.ids.remoteA2aSkip) return this.renderRemoteA2aSkip(envelope.ids.remoteA2aSkip);
-      const provenance = [envelope.senderChannel, envelope.senderThreadId, envelope.senderJobId].filter(Boolean).join(' · ');
-      const label = envelope.kind === 'peer'
-        ? `Peer message from ${ envelope.senderLabel || envelope.from }${ provenance ? ` (${ provenance })` : '' }`
-        : `${ envelope.kind } message from ${ envelope.from }`;
-      return `[${ label }]\n${ envelope.body }`;
-    }).join('\n\n==========\n\n');
+    return entries.flatMap(entry => [
+      ...(entry.readOnlyContext ?? []).map(context => this.renderEntry(context)),
+      this.renderEntry(entry),
+    ]).join('\n\n==========\n\n');
+  }
+
+  private renderEntry({ envelope }: AgentInboxEntry): string {
+    if (envelope.ids.remoteA2a) return this.renderRemoteA2a(envelope.ids.remoteA2a);
+    if (envelope.ids.remoteA2aStop) return this.renderRemoteA2aStop(envelope.ids.remoteA2aStop);
+    if (envelope.ids.remoteA2aSkip) return this.renderRemoteA2aSkip(envelope.ids.remoteA2aSkip);
+    const provenance = [envelope.senderChannel, envelope.senderThreadId, envelope.senderJobId].filter(Boolean).join(' · ');
+    if (envelope.kind !== 'peer') {
+      const readOnly = envelope.ids.readOnlyContext === true ? ' · read-only context; this did not wake you' : '';
+      return `[${ envelope.kind } message from ${ envelope.from }${ readOnly }]\n${ envelope.body }`;
+    }
+    const exchange = envelope.ids.peerExchange;
+    const sender = `${ envelope.senderLabel || envelope.from }${ provenance ? ` (${ provenance })` : '' }`;
+    if (exchange?.contextOnly) {
+      return `[Read-only peer context from ${ sender } · exchange hop ${ exchange.hop ?? '?' } reached the limit; this did not wake you and needs no reply]\n${ envelope.body }`;
+    }
+    const hop = typeof exchange?.hop === 'number' && exchange.hop > 1 ? ` · exchange hop ${ exchange.hop }` : '';
+    return `[Peer message from ${ sender }${ hop }]\n${ envelope.body }`;
   }
 
   private renderRemoteA2a(envelope: A2aInboundEnvelope): string {

@@ -11,6 +11,7 @@ import type {
 } from '../../database/models/SessionCostRepository';
 import { SessionCostProviderNormalizer } from './SessionCostProviderNormalizer';
 import { TelemetryWalletGuard } from './TelemetryWalletGuard';
+import { CodexCumulativeDelta, type CodexCumulativeCounters } from '../../app/Services/ProviderUsage/CodexCumulativeDelta';
 
 /** Origin of a normalized billable usage event before pricing. */
 export type CostUsageEventSource = 'cli_claude' | 'cli_codex' | 'llm_call' | 'settings_fallback';
@@ -50,13 +51,6 @@ export interface SettingsFallbackExtractionResult {
   readonly fallbackCanonicalThreadIds: readonly string[];
 }
 
-interface CodexCumulativeCounters {
-  readonly input: number;
-  readonly cached: number;
-  readonly cacheWrite: number;
-  readonly output: number;
-}
-
 interface ParsedSettingsUsageCandidate {
   readonly threadId: string;
   readonly canonicalThreadId: string;
@@ -82,6 +76,7 @@ export class SessionCostUsageExtractor {
   constructor(
     private readonly normalizer: SessionCostProviderNormalizer = new SessionCostProviderNormalizer(),
     private readonly walletGuard: TelemetryWalletGuard = new TelemetryWalletGuard(),
+    private readonly codexDeltas: CodexCumulativeDelta = new CodexCumulativeDelta(),
   ) {}
 
   /** Extracts Claude (`result`) and Codex (`turn.completed`) billable events from `cli_event` rows. */
@@ -182,35 +177,19 @@ export class SessionCostUsageExtractor {
         const sessionKey = this.sessionKey(canonicalThreadId, row.cliSessionId ?? '');
         const prev = codexPrevBySession.get(sessionKey);
 
-        let deltaInput: number;
-        let deltaCached: number;
-        let deltaCacheWrite: number;
-        let deltaOutput: number;
-
-        if (!prev || rawInput < prev.input || rawOutput < prev.output) {
-          deltaInput = rawInput;
-          deltaCached = rawCached;
-          deltaCacheWrite = rawCacheWrite;
-          deltaOutput = rawOutput;
-        } else {
-          deltaInput = rawInput - prev.input;
-          deltaCached = rawCached >= prev.cached ? rawCached - prev.cached : rawCached;
-          deltaCacheWrite = rawCacheWrite >= prev.cacheWrite ? rawCacheWrite - prev.cacheWrite : rawCacheWrite;
-          deltaOutput = rawOutput - prev.output;
-        }
-
-        codexPrevBySession.set(sessionKey, {
+        const current: CodexCumulativeCounters = {
           input:      rawInput,
           cached:     rawCached,
           cacheWrite: rawCacheWrite,
           output:     rawOutput,
-        });
+        };
+        const step = this.codexDeltas.delta(prev, current);
+        codexPrevBySession.set(sessionKey, current);
 
-        const clampedCacheRead = Math.min(deltaInput, deltaCached);
-        const freshInputTokens = Math.max(0, deltaInput - clampedCacheRead);
-        const cacheReadTokens = clampedCacheRead;
-        const cacheWriteTokens = deltaCacheWrite;
-        const outputTokens = deltaOutput;
+        const cacheReadTokens = step.cached;
+        const freshInputTokens = Math.max(0, step.input - cacheReadTokens);
+        const cacheWriteTokens = step.cacheWrite;
+        const outputTokens = step.output;
 
         if (freshInputTokens + cacheReadTokens + cacheWriteTokens + outputTokens <= 0) {
           continue;

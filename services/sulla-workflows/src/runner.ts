@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   completeSubAgent,
+  failWorkflow,
   processNextStep,
   resolveDecision,
   type PlaybookStepResult,
@@ -21,12 +22,12 @@ import { WorkflowAdmissionNotifier } from './WorkflowAdmissionNotifier.js';
 import { closeDb, pool } from './db.js';
 import { closeEvents, emitEvent } from './events.js';
 import { OnDemandRuntimeLauncher } from './runtime.js';
-import { DesktopAgentLauncher, WorkflowToolClient } from './toolClient.js';
+import { DesktopAgentLauncher, WorkflowToolCallFailure, WorkflowToolClient } from './toolClient.js';
 
 const executionId = process.env.SULLA_EXECUTION_ID ?? '';
 const runToken = process.env.SULLA_RUN_TOKEN ?? '';
 const ownerId = `runner-${ process.pid }-${ crypto.randomBytes(4).toString('hex') }`;
-const tools = new WorkflowToolClient(runToken);
+const tools = new WorkflowToolClient(runToken, config.managerUrl);
 const agents = new DesktopAgentLauncher(tools);
 const runtimes = new OnDemandRuntimeLauncher();
 const childRunWaiter = new ChildRunWaiter(fetch, config.managerUrl, runToken, delay);
@@ -138,8 +139,15 @@ async function executeStep(playbook: WorkflowPlaybookState, step: PlaybookStepRe
   }
   case 'execute_tool_call': {
     await emitEvent(executionId, playbook.workflowId, 'node_started', { toolName: step.toolName }, step.nodeId);
-    const result = await tools.call(step.toolName, step.params);
-    return { playbook: await completeNode(playbook, step.nodeId, result) };
+    try {
+      const result = await tools.call(step.toolName, step.params);
+      return { playbook: await completeNode(playbook, step.nodeId, result) };
+    } catch (error) {
+      if (error instanceof WorkflowToolCallFailure) {
+        await emitEvent(executionId, playbook.workflowId, 'node_failed', { error: error.message }, step.nodeId);
+      }
+      throw error;
+    }
   }
   case 'execute_function': {
     await emitEvent(executionId, playbook.workflowId, 'node_started', { functionRef: step.functionRef }, step.nodeId);
@@ -240,8 +248,8 @@ async function main(): Promise<void> {
     throw new Error('Workflow exceeded 10,000 runner steps');
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    playbook = { ...playbook, status: 'failed', error: message };
-    await settle(playbook, 'failed', admissionNotifier, message);
+    const failure = failWorkflow(playbook, message);
+    await executeStep(playbook, failure, admissionNotifier);
     throw error;
   } finally {
     clearInterval(heartbeat);

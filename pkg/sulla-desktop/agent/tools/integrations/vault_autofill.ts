@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
+import { AgentTabWebContentsResolver } from '@pkg/main/browserTabs/AgentTabWebContentsResolver';
 import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc';
 import type { WebsiteLoginAutofillResult } from '@pkg/main/startup/VaultTransferIpc';
 
@@ -18,7 +19,7 @@ import { VaultAutofillRefusalText } from './VaultAutofillRefusalText';
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getAccounts' | 'getIntegrationValue'>;
 type AutofillHandlerFactory = (service: WebsiteLoginService, access: AgentCredentialAccess) => WebsiteLoginAutofillHandler;
-type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents'>;
+type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents'> & Partial<Pick<BrowserTabViewManager, 'wakeView'>>;
 
 interface WebsiteLoginTarget {
   accountId: string;
@@ -52,6 +53,7 @@ export class VaultAutofillWorker extends BaseTool {
   private readonly handlerFactory: AutofillHandlerFactory;
   private readonly websiteLoginMetadata: WebsiteLoginMetadata;
   private readonly tabViewManager: AutofillTabViewManager;
+  private readonly tabResolver: AgentTabWebContentsResolver;
 
   constructor(
     serviceProvider: () => WebsiteLoginService = getIntegrationService,
@@ -61,17 +63,33 @@ export class VaultAutofillWorker extends BaseTool {
     private readonly refusalText: VaultAutofillRefusalText = new VaultAutofillRefusalText(),
     tabViewManager: AutofillTabViewManager = BrowserTabViewManager.getInstance(),
     private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
+    tabResolver: AgentTabWebContentsResolver = new AgentTabWebContentsResolver(tabViewManager),
   ) {
     super();
     this.serviceProvider = serviceProvider;
     this.websiteLoginMetadata = websiteLoginMetadata;
     this.tabViewManager = tabViewManager;
-    this.handlerFactory = handlerFactory ?? ((service, access) => new WebsiteLoginAutofillHandler(
+    this.tabResolver = tabResolver;
+    this.handlerFactory = handlerFactory ?? ((service, access) => this.createHandler(service, access));
+  }
+
+  private createHandler(service: WebsiteLoginService, access: AgentCredentialAccess): WebsiteLoginAutofillHandler {
+    return new WebsiteLoginAutofillHandler(
       () => service,
-      BrowserTabViewManager.getInstance(),
+      this.tabViewManager,
       () => getVaultKeyService().isUnlocked(),
       access,
-    ));
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      this.tabResolver,
+    );
   }
 
   protected parseInput(raw: unknown): Record<string, unknown> {
@@ -104,13 +122,17 @@ export class VaultAutofillWorker extends BaseTool {
       await service.initialize();
 
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      let { target, reason } = await this.findTarget(service, input, agentId, assetId);
+      const resolvedTab = await this.tabResolver.resolve(assetId);
+      if (!resolvedTab) {
+        return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'tab_unavailable');
+      }
+      let { target, reason } = await this.findTarget(service, input, agentId, resolvedTab.webContents.getURL());
       const explicitAccountId = typeof input?.account_id === 'string'
         ? input.account_id.trim()
         : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
       if (!target && explicitAccountId && reason !== 'origin_mismatch' && reason !== 'incomplete') {
         const humanItem = this.websiteLoginMetadata.isHumanItemAccountId(explicitAccountId);
-        const tabUrl = this.tabViewManager.getWebContents(assetId)?.getURL();
+        const tabUrl = resolvedTab.webContents.getURL();
         const suppliedSite = typeof input?.origin === 'string' && input.origin.trim() ? input.origin.trim() : undefined;
         const origin = this.websiteLoginMetadata.originFrom(suppliedSite ?? tabUrl);
         if (origin) {
@@ -135,7 +157,7 @@ export class VaultAutofillWorker extends BaseTool {
         executionContext: this.executionContext,
         origin:               target.origin,
         displayNameCandidate: target.displayNameCandidate,
-      });
+      }, resolvedTab.webContents);
 
       const accountName = target.humanItem
         ? target.accountName
@@ -147,7 +169,7 @@ export class VaultAutofillWorker extends BaseTool {
     }
   }
 
-  private async findTarget(service: WebsiteLoginService, input: any, agentId: string, tabId: string): Promise<WebsiteLoginTargetLookup> {
+  private async findTarget(service: WebsiteLoginService, input: any, agentId: string, tabUrl: string): Promise<WebsiteLoginTargetLookup> {
     const requestedAccountId = typeof input?.account_id === 'string'
       ? input.account_id.trim()
       : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
@@ -155,7 +177,6 @@ export class VaultAutofillWorker extends BaseTool {
     const suppliedSite = hasSuppliedOrigin
       ? typeof input.origin === 'string' ? input.origin.trim() : ''
       : undefined;
-    const tabUrl = this.tabViewManager.getWebContents(tabId)?.getURL();
     const tabOrigin = this.websiteLoginMetadata.originFrom(tabUrl);
     const suppliedOrigin = suppliedSite === undefined ? null : this.websiteLoginMetadata.originFrom(suppliedSite);
     if (suppliedSite !== undefined && (!suppliedOrigin || (tabOrigin && suppliedOrigin !== tabOrigin))) {

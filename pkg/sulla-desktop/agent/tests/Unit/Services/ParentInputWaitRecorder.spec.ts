@@ -8,7 +8,7 @@ vi.mock('../../../../utils/logging', () => ({ default: { perf: { log: () => unde
 import { CompletionConsumptionRecorder } from '../../../services/CompletionConsumptionRecorder';
 import { ParentInputWaitRecorder } from '../../../services/ParentInputWaitRecorder';
 import type { PendingCompletion } from '../../../services/AgentCompletionInbox';
-import { injectSteer, markSteerDelivered, markSteerPending } from '../../../utils/steerChannel';
+import { awaitSteerAcknowledgements, injectSteer, markSteerDelivered, markSteerPending } from '../../../utils/steerChannel';
 
 const completion: PendingCompletion = {
   jobId: 'helper-job-1', taskIndex: 0,
@@ -31,7 +31,7 @@ describe('parent input wait delivery', () => {
     expect(lines.some(line => line.includes('event=deferred'))).toBe(true);
     expect(lines.some(line => line.includes('event=injected'))).toBe(true);
     expect(lines.some(line => line.includes('event=delivered') && line.includes('boundary=api_prompt'))).toBe(true);
-    expect(lines.some(line => line.includes('event=fallback-delivered') && line.includes('boundary=followup'))).toBe(true);
+    expect(lines.some(line => line.includes('event=delivered') && line.includes('boundary=followup'))).toBe(true);
     expect(lines.join('\n')).not.toContain('private payload');
   });
 
@@ -41,19 +41,20 @@ describe('parent input wait delivery', () => {
     const consumption = new CompletionConsumptionRecorder();
     consumption.recordInjected([completion]);
     const recorder = new ParentInputWaitRecorder({ log: () => undefined }, () => 300);
+    vi.spyOn(recorder, 'acknowledgeConsumed').mockImplementation(async(_inputIds, acknowledge) => { await acknowledge(); return true; });
     const parentInputWait = [recorder.deferred({ kind: 'completion', threadId: 'parent-thread', inputId: 'completion:helper-job-1:0', queuedAtMs: 100, deferredAtMs: 200 })];
     let acknowledgements = 0;
     const steer = { role: 'user', content: 'private payload must not enter perf logs', metadata: { source: 'sub_agent_completion', parentInputWaitBoundary: 'followup', completionEntries: [completion], parentInputWait } } as any;
     const boundaries: string[] = [];
 
-    injectSteer(state as any, steer, { onConsumed: (_message, boundary) => { acknowledgements += 1; boundaries.push(boundary); consumption.confirmConsumed([completion]); } });
+    injectSteer(state as any, steer, { recorder, onConsumed: (_message, boundary) => { acknowledgements += 1; boundaries.push(boundary); consumption.confirmConsumed([completion]); } });
     expect(state.messages).toHaveLength(1);
     expect(steer.metadata.steerPending).toBe(true);
     expect(acknowledgements).toBe(0);
 
     markSteerDelivered(steer, 'api_prompt');
     markSteerDelivered(steer, 'api_prompt');
-    await Promise.resolve();
+    await awaitSteerAcknowledgements(state);
     expect(acknowledgements).toBe(1);
     expect(boundaries).toEqual(['followup']);
     const released: PendingCompletion[] = [];

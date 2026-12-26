@@ -24,8 +24,9 @@ class VaultDatabase {
     const url = process.env.SULLA_TEST_DATABASE_URL;
     if (url) { this.schema = `vault_repo_${randomUUID().replaceAll('-','')}`; this.pool = new Pool({ connectionString: url, options: `-csearch_path=${this.schema},public` }); await this.pool.query(`CREATE SCHEMA "${this.schema}"`); this.database = this.pool; }
     else { this.pglite = new PGlite(); const client = new EmbeddedClient(this.pglite); this.database = Object.assign(client, { connect: async() => client }) as unknown as Database; }
+    // Migrations target the vault's public schema (e.g. 022 indexes public.audit_log); this spec isolates each run in its own schema.
     const dir = resolve(process.cwd(), 'services/sulla-vault/migrations');
-    for (const file of (await readdir(dir)).filter(f => /^\d{3}_.+\.sql$/.test(f)).sort()) { let sql = await readFile(resolve(dir,file),'utf8'); if (this.pglite) { sql = sql.replace('CREATE EXTENSION IF NOT EXISTS pgcrypto;', ''); await this.pglite.exec(sql); } else await this.db.query(sql); }
+    for (const file of (await readdir(dir)).filter(f => /^\d{3}_.+\.sql$/.test(f)).sort()) { let sql = await readFile(resolve(dir,file),'utf8'); if (this.pglite) { sql = sql.replace('CREATE EXTENSION IF NOT EXISTS pgcrypto;', ''); await this.pglite.exec(sql); } else await this.db.query(sql.replaceAll(' public.', ` "${this.schema}".`)); }
     if (this.pglite) await this.pglite.exec(SYNC_SCHEMA_SQL);
     else await this.db.query(SYNC_SCHEMA_SQL);
   }

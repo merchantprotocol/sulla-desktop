@@ -17,6 +17,8 @@ import type { LocalManagerGate } from '../Http/LocalManagerGate.js';
 import type { LocalFilesManager } from '../localManager.js';
 import type { HomeSystemFileRepository } from '../Repositories/HomeSystemFileRepository.js';
 import type { VersionWriter } from '../Services/VersionWriter.js';
+import { sendFileStream, streamFileContent } from '../fileStream.js';
+import type { Store } from '../store.js';
 import { assertStoredFilePath, ensureStoredFileParents, lockStoredNamespace } from '../storedNamespace.js';
 import { isSystemArea, mirrorSystemAreaFile, shouldSkipSearchIndex, SKIP_SEARCH_INDEX_HEADER } from '../systemAreaIngest.js';
 
@@ -31,6 +33,7 @@ export class LocalSourceRoutes {
   constructor(
     private readonly db:pg.Pool,
     private readonly config:Config,
+    private readonly store:Store,
     private readonly access:FilesAccessGate,
     private readonly managers:LocalManagerGate,
     private readonly versions:VersionWriter,
@@ -45,6 +48,20 @@ export class LocalSourceRoutes {
       // The 'sulla' system area writes owned content such as published Use Cases into the owner's home collection.
       response.json(await this.homeFiles.systemAreas(this.config.userId));
     } catch(error) {next(error)} });
+    app.get('/v1/local/system-areas/use-case-content', async(request, response, next) => { try {
+      const fileId = String(request.query.fileId ?? ''); const versionId = String(request.query.versionId ?? '');
+      if (!UUID.test(fileId) || !UUID.test(versionId)) throw new HttpError(400, 'valid Use Cases file and published version IDs are required');
+      if (!await this.homeFiles.publishedUseCaseFile(this.config.userId, fileId, versionId)) throw new HttpError(404, 'published Use Cases file version not found');
+      const controller = new AbortController(); const abort = () => controller.abort();
+      request.once('aborted', abort); response.once('close', abort);
+      try {
+        const content = await streamFileContent(this.db, this.config, this.store, fileId, versionId, request.header('range'), controller.signal);
+        if (!content || !content.path.startsWith('Use Cases/') || !await this.homeFiles.publishedUseCaseFile(this.config.userId, fileId, versionId)) {
+          throw new HttpError(404, 'published Use Cases file version not found');
+        }
+        await sendFileStream(request, response, content);
+      } finally { request.off('aborted', abort); response.off('close', abort) }
+    } catch (error) { next(error) } });
     app.get('/v1/local/status', (_request, response) => response.json(this.manager ? this.manager.status() : { state: 'error', pendingFiles: 0, lastError: 'watched folder disabled', serverConfigured: false }));
     app.get('/v1/local/native-sources/collection', async(_request, response, next) => { try {
       response.json({ collectionId: await this.managers.nativeSources().nativeCollectionId() });

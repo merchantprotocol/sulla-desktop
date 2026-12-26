@@ -81,11 +81,16 @@ export async function sendJobMessage(input: {
     return reply.unavailable(jobId, taskIndex, 'taskIndex must be a finite non-negative integer');
   }
 
-  const targets = await AgentJobMessagingModel.targetsForJob(jobId, taskIndex);
+  const returnedJob = await agentJobProvider.jobs.job(jobId);
+  if (!returnedJob) return reply.unavailable(jobId, taskIndex, 'the job was not found');
+  const pendingTaskMessage = new PendingReturnedTaskMessage();
+  let targets = await AgentJobMessagingModel.targetsForJob(jobId, taskIndex);
+  const deliveredReturns = targets.filter(target => pendingTaskMessage.alreadyDelivered(returnedJob.tasks[target.taskIndex], returnedJob));
+  if (taskIndex !== undefined && deliveredReturns.length) {
+    return reply.unavailable(jobId, taskIndex, pendingTaskMessage.alreadyDelivered(returnedJob.tasks[taskIndex], returnedJob)!);
+  }
+  targets = targets.filter(target => !pendingTaskMessage.alreadyDelivered(returnedJob.tasks[target.taskIndex], returnedJob));
   if (targets.length === 0) {
-    const returnedJob = await agentJobProvider.jobs.job(jobId);
-    if (!returnedJob) return reply.unavailable(jobId, taskIndex, 'the job was not found');
-    const pendingTaskMessage = new PendingReturnedTaskMessage();
     const pendingReturnedTask = returnedJob?.tasks.find((task, index) =>
       (taskIndex === undefined || taskIndex === index) && pendingTaskMessage.forTask(task));
     const pendingMessage = pendingReturnedTask && pendingTaskMessage.forTask(pendingReturnedTask);
@@ -97,12 +102,18 @@ export async function sendJobMessage(input: {
       const task = returnedJob.tasks[taskIndex];
       if (!task) return reply.unavailable(jobId, taskIndex, `no task exists at index ${ taskIndex }`);
       const status = String(task.status ?? 'unknown');
+      const deliveredReturn = pendingTaskMessage.alreadyDelivered(task, returnedJob);
       const reason = status === 'stopped' || returnedJob.status === 'stopped'
         ? 'the task or job was stopped'
+        : deliveredReturn
+          ? deliveredReturn
         : task.returnedAt || task.finishedAt || ['completed', 'done', 'failed'].includes(status)
           ? 'the task has already finished'
           : `the task is ${ status } and is not open for messages`;
       return reply.unavailable(jobId, taskIndex, reason);
+    }
+    if (returnedJob.tasks.some(task => pendingTaskMessage.alreadyDelivered(task, returnedJob))) {
+      return reply.unavailable(jobId, undefined, 'all targeted tasks already returned; launch a follow-up with followUpOf');
     }
     const jobStatus = String(returnedJob.status ?? 'unknown');
     const reason = jobStatus === 'stopped'
@@ -154,7 +165,9 @@ export async function sendJobMessage(input: {
     catch (error) { console.warn(`[send_job_message] queued-message observer failed for ${ jobId }:`, (error as Error).message) }
   }
   const outcomes: MessageWakeOutcome[] = [];
-  const routingNotes: string[] = [];
+  const routingNotes: string[] = deliveredReturns.length
+    ? [`Skipped task${ deliveredReturns.length === 1 ? '' : 's' } ${ deliveredReturns.map(target => target.taskIndex).join(', ') }: already returned; launch a follow-up with followUpOf.`]
+    : [];
   const nonblocking = input.waitForWake === false;
 
   for (const { target, record } of queued) {
@@ -262,7 +275,7 @@ export async function sendJobMessage(input: {
     result,
     responseString: nonblocking
       ? reply.nonblocking(jobId, result.targetedTasks, routingNotes)
-      : reply.render(outcomes),
+      : [reply.render(outcomes), ...routingNotes].filter(Boolean).join('\n'),
   };
 }
 

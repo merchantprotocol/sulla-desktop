@@ -95,6 +95,8 @@ class TransactionalPool {
 /** The host capabilities every service under test shares, wired to one vault pool and the real runner. */
 class FakeHost {
   generation = 1;
+  // Services key their in-memory state by profile (VaultEnrollmentService's expiry timers).
+  readonly profileContext = { profileId: 'e10-local-profile' };
   migrationState = 'migration_required';
   readonly localStore: PostgresLocalAuthorityRepository;
   readonly db: Database;

@@ -29,7 +29,7 @@ export class AbortService {
   /** A matched user Stop, not a provider, shutdown or supersession abort. */
   stop(): void {
     this.stopRequested = true;
-    this.abort();
+    this.abort('stop');
   }
 
   /**
@@ -47,17 +47,19 @@ export class AbortService {
   }
 
   /**
-   * Abort the run and fan-out to all registered callbacks.
+   * Abort the run and fan-out to all registered callbacks. A reason (for example
+   * 'stop', 'dispose' or 'superseded-by:<source>') rides on the signal as an
+   * AbortError DOMException, so cancellation logs can name what cancelled a run.
    */
-  abort(): void {
+  abort(reason?: string): void {
     if (this.controller.signal.aborted) {
       console.log('[AbortService] Abort already called, ignoring');
       return;
     }
 
-    console.log('[AbortService] Abort called - stopping execution');
+    console.log(`[AbortService] Abort called - stopping execution${ reason ? ` (${ reason })` : '' }`);
     try {
-      this.controller.abort();
+      this.controller.abort(reason === undefined ? undefined : new DOMException(reason, 'AbortError'));
     } catch {
       // ignore
     }

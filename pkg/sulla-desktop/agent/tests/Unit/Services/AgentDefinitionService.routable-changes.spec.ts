@@ -31,3 +31,29 @@ describe('AgentDefinitionService routable-agent change notifications', () => {
     expect(changed).toHaveBeenCalledTimes(6);
   });
 });
+
+// Story: Jonathon's Files agents become owner-edited only for substantive editor changes, not selector-only or system writes.
+// Asked: 2026-12-23 · Source: A3 coding-manager scope add after PR #4514
+// Catches: a front-door preference or background projection freezing published content, or a real editor edit being overwritten.
+it('marks only substantive from-editor changes as owner edits', async() => {
+  const current = {
+    id: 'agent-id', slug: 'worker', name: 'Worker', enabled: true, status: 'production',
+    prompt_content: 'Published prompt.', prompt_files: { 'prompt.md': 'Published prompt.' },
+    config: { role: 'worker' }, use_case_file_id: 'fixture-file', user_edited: false,
+  } as any;
+  vi.spyOn(AgentDefinitionModel, 'get').mockResolvedValue(current);
+  const update = vi.spyOn(AgentDefinitionModel, 'update').mockImplementation(async(_id, patch, _stamp, _publisher, options) => ({
+    ...current, ...patch, user_edited: options?.markLinkedOwnerEdited === true,
+  }) as any);
+  const service = new AgentDefinitionService();
+
+  const selectorOnly = await service.update('agent-id', { config: { role: 'worker', frontDoorChosen: 'tab' } } as any, undefined, { fromEditor: true });
+  expect(selectorOnly?.user_edited).toBe(false);
+
+  const systemWrite = await service.update('agent-id', { promptContent: 'Projected prompt.' } as any);
+  expect(systemWrite?.user_edited).toBe(false);
+
+  const ownerEdit = await service.update('agent-id', { config: { role: 'reviewer' } } as any, undefined, { fromEditor: true });
+  expect(ownerEdit?.user_edited).toBe(true);
+  expect(update).toHaveBeenCalledTimes(3);
+});

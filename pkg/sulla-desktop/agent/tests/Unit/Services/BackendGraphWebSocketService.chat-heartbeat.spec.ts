@@ -28,6 +28,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const { AgentOrchestratorMessageFormatter } = await import('../../../services/AgentOrchestratorMessageFormatter');
   const { ChatHeartbeatServiceProvider } = await import('../../../app/Providers/ChatHeartbeatServiceProvider');
   const { Graph } = await import('../../../nodes/Graph');
+  const { HeartbeatThreadIdentity } = await import('../../../services/HeartbeatThreadIdentity');
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
   const { ChatRunLoopGuard } = await import('../../../services/ChatRunLoopGuard');
   const { ConsumedInputRegistry } = await import('../../../services/ConsumedInputRegistry');
@@ -39,6 +40,9 @@ async function fixture(saved: BaseThreadState | null = null) {
   const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
   // This fixture models a non-delegated saved thread; restoration must see no task without opening a real Postgres query.
   const findByTaskThread = vi.spyOn(agentJobProvider.jobs, 'findByTaskThread').mockResolvedValue(undefined);
+  // The dormant silent-turn settler reads and updates the job row; keep both off real Postgres.
+  vi.spyOn(agentJobProvider.service, 'getJob').mockResolvedValue(undefined as any);
+  vi.spyOn(agentJobProvider.service, 'updateJobTask').mockResolvedValue(undefined as any);
   const durable = await import('../../../nodes/ThreadStateStore');
   vi.spyOn(durable, 'loadThreadState').mockResolvedValue(saved);
   const save = vi.spyOn(durable, 'saveThreadState').mockResolvedValue(undefined);
@@ -74,11 +78,14 @@ async function fixture(saved: BaseThreadState | null = null) {
   const service: InstanceType<typeof backend.BackendGraphWebSocketService> = Object.assign(
     Object.create(backend.BackendGraphWebSocketService.prototype), {
       recoveryAbort: new AbortController(),
+      heartbeatThreadIdentityInstance: new HeartbeatThreadIdentity(),
       activeAborts,
       orchestratorMessageFormatter: new AgentOrchestratorMessageFormatter(),
       readinessWaits: new Map(),
       dispatchedRuns: new Set(),
       activeCompletionConsumptions: new Map(),
+      completionWakeFlights: new Map(),
+      completionWakeSettlements: new Set(),
       chatRunLoopGuard: new ChatRunLoopGuard(),
       consumedInputRegistry,
       parentInputWaitRecorder: waitRecorder,
@@ -470,6 +477,64 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(f.delivered).toHaveBeenCalledExactlyOnceWith('child', 0);
     expect(takeAgentCompletions(channel, threadId)).toEqual([]);
     expect(enqueueAgentCompletionQuietly(channel, threadId, completion)).toBe(false);
+  });
+
+  it('wakes a completed delegated chat for detached child completions while still blocking non-detached orphans and stopped tabs', async() => {
+    // risk: handleCompletionWake drops detached child results on a reused completed tab, or accidentally resurrects a stopped tab.
+    const f = await fixture();
+    const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
+    vi.spyOn(agentJobProvider.jobs, 'job').mockResolvedValue(undefined);
+    const { enqueueAgentCompletion, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
+    const reusedThread = threadId;
+    f.terminal.mockResolvedValue(true);
+    f.findByTaskThread.mockResolvedValue({
+      jobId: 'completed-owner', status: 'completed', createdAt: 1, finishedAt: 10, taskCount: 1, results: [],
+      parentChannel: 'sulla-desktop', parentThreadId: 'old-root',
+      tasks: [{ agentId: 'account-manager', label: 'done', prompt: 'done', status: 'completed', threadId: reusedThread }],
+    } as any);
+
+    const detachedEntry = {
+      jobId: 'detached-child', taskIndex: 0, detachedFromParentJob: true,
+      results: [{ label: 'worker', status: 'completed' as const, output: 'ready for reused chat', threadId: 'child-1' }],
+    };
+    const orphanEntry = {
+      jobId: 'late-orphan', taskIndex: 0,
+      results: [{ label: 'old-worker', status: 'completed' as const, output: 'late', threadId: 'child-2' }],
+    };
+    expect(enqueueAgentCompletion(channel, reusedThread, detachedEntry as any)).toBe(true);
+    expect(enqueueAgentCompletion(channel, reusedThread, orphanEntry)).toBe(true);
+
+    const consumed: unknown[] = [];
+    let wokenAgentId: unknown;
+    f.execute.mockImplementationOnce(async state => {
+      consumed.push(state.messages.at(-1)?.metadata?.completionEntries);
+      wokenAgentId = (state.metadata as any)?.agentId;
+      return state;
+    });
+    await (f.service as any).handleCompletionWake(channel, reusedThread);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(f.execute).toHaveBeenCalledTimes(1);
+    expect(wokenAgentId).toBe('account-manager');
+    expect(consumed).toEqual([[expect.objectContaining({ jobId: 'detached-child', taskIndex: 0 })]]);
+    expect(f.delivered).toHaveBeenCalledExactlyOnceWith('detached-child', 0);
+    // Non-detached orphan claim was released (not dispatched), so a recovery replay can still inspect it if needed.
+    expect(takeAgentCompletions(channel, reusedThread)).toEqual([]);
+
+    // A stopped delegated job must NEVER wake, even for an entry marked detached.
+    f.execute.mockClear();
+    f.findByTaskThread.mockResolvedValue({
+      jobId: 'stopped-owner', status: 'stopped', createdAt: 1, finishedAt: 10, taskCount: 1, results: [],
+      tasks: [{ agentId: 'account-manager', label: 'stopped', prompt: 'stop', status: 'stopped', threadId: reusedThread }],
+    } as any);
+    expect(enqueueAgentCompletion(channel, reusedThread, {
+      jobId: 'after-stop', taskIndex: 0, detachedFromParentJob: true,
+      results: [{ label: 'worker', status: 'completed' as const, output: 'must not wake', threadId: 'child-3' }],
+    } as any)).toBe(true);
+
+    await (f.service as any).handleCompletionWake(channel, reusedThread);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.execute).not.toHaveBeenCalled();
   });
 });
 

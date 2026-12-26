@@ -228,6 +228,8 @@ interface TranscriptScanOptions {
  * (exact, or as the `-<id>` suffix of a scoped provider id) is excluded inside
  * the search statement itself, and chat rows (no write-time seal) are dropped
  * when their call, result or arguments name the wallet origin.
+ * Reads are normally eventually consistent within the 250 ms batch window
+ * (longer while Postgres is unavailable or a spool is replaying).
  */
 export class ToolCallSearchRepository {
   /** Most Claude calls paired with their results in one statement. */

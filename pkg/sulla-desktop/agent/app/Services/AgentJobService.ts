@@ -21,7 +21,7 @@ export interface AgentJobFailureOutcome { recorded: boolean; jobTerminal: boolea
 
 export class AgentJobService extends Service {
 
-  constructor(private readonly repository: AgentJobRepository, private readonly runtime: JobRuntimeRegistry, private readonly recovery: JobRecoveryService, private readonly clock: Clock, private readonly idGenerator: JobIdGenerator, private readonly taskLocator: JobTaskLocator, private readonly states: AgentStateService, private readonly stops: JobStopService, private readonly wrapUp: JobWrapUpService, spawnDedupe = new SpawnDedupeGuard(clock)) { super(); this.runtime.start(); this.jobCreator = new SpawnJobCreator(repository, runtime, recovery, clock, idGenerator, spawnDedupe, states); }
+  constructor(private readonly repository: AgentJobRepository, private readonly runtime: JobRuntimeRegistry, private readonly recovery: JobRecoveryService, private readonly clock: Clock, private readonly idGenerator: JobIdGenerator, private readonly taskLocator: JobTaskLocator, private readonly states: AgentStateService, private readonly stops: JobStopService, private readonly wrapUp: JobWrapUpService, spawnDedupe = new SpawnDedupeGuard(clock)) { super(); this.runtime.start(); this.jobCreator = new SpawnJobCreator(repository, runtime, recovery, clock, idGenerator, spawnDedupe, states, taskLocator); }
   private readonly jobCreator: SpawnJobCreator;
   async createJob(taskInput: number | AgentJobTask[], parentChannel?: string, parentThreadId?: string, options: CreateJobOptions = {}): Promise<AgentJob> {
     return this.jobCreator.create(taskInput, parentChannel, parentThreadId, options);
@@ -40,6 +40,7 @@ async updateJobTask(jobId: string, index: number, patch: Partial<AgentJobTask>):
       if (taskIndex !== index) return task;
       const updated: AgentJobTask = { ...task, ...nextPatch };
       if (resumingParked) {
+        this.clearNoProgressPark(task, updated);
         if (!('wakeAt' in nextPatch)) delete updated.wakeAt;
         if (!('waitReason' in nextPatch)) delete updated.waitReason;
         if (!('waitingOnChildren' in nextPatch)) delete updated.waitingOnChildren;
@@ -136,12 +137,23 @@ async resumeParkedJob(jobId: string, taskIndex: number): Promise<void> {
     const task = current.tasks[taskIndex];
     if (!task || task.status !== 'parked') return undefined;
     const resumed: AgentJobTask = { ...task, status: 'running' };
+    this.clearNoProgressPark(task, resumed);
     delete resumed.wakeAt;
     delete resumed.waitReason;
     delete resumed.waitingOnChildren;
     const tasks = current.tasks.map((item, index) => index === taskIndex ? resumed : item);
     return { ...current, waitingOnChildren: this.rollupWaitingOnChildren(tasks), finishedAt: null, tasks };
   });
+}
+
+/**
+ * A no_progress_park ends only on a genuinely new event, so resuming one
+ * clears its blocker marker: a later park alerts the manager again.
+ * waitReason itself is removed by the callers.
+ */
+private clearNoProgressPark(parked: AgentJobTask, resumed: AgentJobTask): void {
+  // Literal of DelegatedSilentTurnPolicy.WAIT_REASON; not imported to keep this service free of agent-runtime deps.
+  if (parked.waitReason === 'no_progress_park') delete resumed.noProgressBlockerPostedAt;
 }
 
 private rollupWaitingOnChildren(tasks: AgentJobTask[]): number {

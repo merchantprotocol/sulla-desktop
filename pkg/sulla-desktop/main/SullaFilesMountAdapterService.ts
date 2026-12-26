@@ -34,7 +34,7 @@ export class SullaFilesMountAdapterService {
   async reattachStaleAgentMounts(executor:VMExecutor):Promise<void> {
     const names = (await executor.execCommand(
       { root: true, capture: true, expectFailure: true }, 'docker', 'ps', '--format', '{{.Names}}',
-    )).split('\n').map(name => name.trim()).filter(name => /^sulla-agent-/.test(name));
+    )).split('\n').map(name => name.trim()).filter(name => /^sulla-(agent|ws)-/.test(name));
     const python = 'import ctypes,os,sys; libc=ctypes.CDLL(None,use_errno=True); pid=int(sys.argv[1]); path=sys.argv[2].encode(); fd=libc.syscall(428,-100,ctypes.c_char_p(path),0x80000|0x8000|1); assert fd>=0,os.strerror(ctypes.get_errno()); ns=os.open("/proc/%d/ns/mnt"%pid,os.O_RDONLY); assert libc.setns(ns,0x00020000)==0,os.strerror(ctypes.get_errno()); [libc.umount2(ctypes.c_char_p(path),2) for _ in range(5)]; assert libc.syscall(429,fd,b"", -100,ctypes.c_char_p(path),0x00000004)==0,os.strerror(ctypes.get_errno())';
     for (const name of names) {
       const pid = (await executor.execCommand(

@@ -9,6 +9,7 @@ import { modelDiscoveryService } from '../../languagemodels/ModelDiscoveryServic
 import { SingleFlightTtlCache } from '../../languagemodels/SingleFlightTtlCache';
 import { antigravityGuestCommand } from '../../languagemodels/antigravityCliConfig';
 import { getIntegrationService } from '../../services/IntegrationService';
+import { ProviderStatusMemory } from '../../services/ProviderStatusMemory';
 import { runCommand } from '../util/CommandRunner';
 
 const EXCLUDED_PROVIDER_IDS = new Set(['activepieces', 'composio', 'mcp', 'enterprise-gateway']);
@@ -118,15 +119,6 @@ class AntigravityStatusCache {
 
 const antigravityStatusCache = new AntigravityStatusCache();
 
-export function clearAntigravityStatus(): void {
-  antigravityStatusCache.clear();
-  antigravityModelCatalog.clear();
-}
-
-async function getAntigravityStatus(): Promise<ProviderRuntimeStatus['commandLine']> {
-  return antigravityStatusCache.get();
-}
-
 export function getAiProviderIntegrations() {
   return Object.values(integrations)
     .filter(integration => integration.category === 'AI Infrastructure')
@@ -139,7 +131,7 @@ export function isSullaCompatibleProvider(providerId: string): boolean {
     EXTRA_SUPPORTED_PROVIDER_IDS.has(providerId);
 }
 
-export async function getCliStatus(providerId: string): Promise<ProviderRuntimeStatus['commandLine']> {
+async function loadCliStatus(providerId: string): Promise<ProviderRuntimeStatus['commandLine']> {
   if (providerId === 'antigravity') return getAntigravityStatus();
   const cli = CLI_PROVIDERS[providerId];
   if (!cli) return { required: false, installed: true };
@@ -166,6 +158,43 @@ export async function getCliStatus(providerId: string): Promise<ProviderRuntimeS
     ...(isTransientCliProbeFailure(res) ? { unavailable: true } : {}),
     error:     (res.stderr || res.stdout || `exit ${ res.exitCode }`).trim(),
   };
+}
+
+const providerStatusMemory = new ProviderStatusMemory<ProviderRuntimeStatus['commandLine']>(
+  loadCliStatus,
+  status => status.unavailable !== true,
+  (_providerId, _error) => ({ required: true, installed: false, unavailable: true, error: 'Provider CLI status check failed transiently.' }),
+);
+
+export function getCliStatus(providerId: string): Promise<ProviderRuntimeStatus['commandLine']> {
+  return providerStatusMemory.get(providerId);
+}
+
+/** Drop one provider's cached and remembered CLI state after its credentials change. */
+export function clearProviderCliStatus(providerId: string): void {
+  providerStatusMemory.clear(providerId);
+}
+
+/** Re-probe one provider's CLI on the next read while keeping its last definite status. */
+export function refreshProviderCliStatus(providerId: string): void {
+  providerStatusMemory.expire(providerId);
+}
+
+/** Refresh Antigravity's status and models without discarding its last definite status. */
+export function refreshAntigravityStatus(): void {
+  antigravityStatusCache.clear();
+  refreshProviderCliStatus('antigravity');
+  antigravityModelCatalog.clear();
+}
+
+export function clearAntigravityStatus(): void {
+  antigravityStatusCache.clear();
+  clearProviderCliStatus('antigravity');
+  antigravityModelCatalog.clear();
+}
+
+async function getAntigravityStatus(): Promise<ProviderRuntimeStatus['commandLine']> {
+  return antigravityStatusCache.get();
 }
 
 export async function getProviderRuntimeStatus(providerId: string): Promise<ProviderRuntimeStatus | null> {

@@ -15,6 +15,24 @@ import { TestDatabase } from '../Support/TestDatabase';
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
+// Adds the parent (partitioned) index name for every child partition index found in a plan.
+async function addParentIndexNames(client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<{ parent: string }> }> }, names: Set<string>): Promise<void> {
+  if (names.size === 0) {
+    return;
+  }
+  const res = await client.query(
+    `SELECT p.relname AS parent
+       FROM pg_inherits i
+       JOIN pg_class c ON c.oid = i.inhrelid
+       JOIN pg_class p ON p.oid = i.inhparent
+      WHERE c.relname = ANY($1::text[])`,
+    [[...names]],
+  );
+  for (const row of res.rows) {
+    names.add(row.parent);
+  }
+}
+
 function collectPlanIndexNames(node: unknown, out: Set<string>): void {
   if (!node || typeof node !== 'object') return;
   const rec = node as Record<string, unknown>;
@@ -179,6 +197,8 @@ dbDescribe('Session telemetry real-Postgres migration 0203 EXPLAIN & repositorie
         const usagePlan = usageExplain.rows[0]?.['QUERY PLAN']?.[0];
         const usageIndexes = new Set<string>();
         collectPlanIndexNames(usagePlan, usageIndexes);
+        // Migration 0211 partitions agent_transcript_messages: plans show child partition index names.
+        await addParentIndexNames(client, usageIndexes);
         expect(
           usageIndexes.has('idx_agent_transcript_cli_usage'),
           `Expected idx_agent_transcript_cli_usage in EXPLAIN plan (got [${ [...usageIndexes].join(', ') }]): ${ JSON.stringify(usagePlan) }`,
@@ -199,6 +219,7 @@ dbDescribe('Session telemetry real-Postgres migration 0203 EXPLAIN & repositorie
         const toolsPlan = toolsExplain.rows[0]?.['QUERY PLAN']?.[0];
         const toolsIndexes = new Set<string>();
         collectPlanIndexNames(toolsPlan, toolsIndexes);
+        await addParentIndexNames(client, toolsIndexes);
         expect(
           toolsIndexes.has('idx_agent_transcript_cli_tools'),
           `Expected idx_agent_transcript_cli_tools in EXPLAIN plan (got [${ [...toolsIndexes].join(', ') }]): ${ JSON.stringify(toolsPlan) }`,

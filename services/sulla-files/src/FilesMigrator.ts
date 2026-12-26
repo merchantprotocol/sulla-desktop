@@ -7,6 +7,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { ConcurrentMigrationScript } from './ConcurrentMigrationScript.js';
 import { SchemaMigrationRepository } from './Repositories/SchemaMigrationRepository.js';
 import { TransactionControlRepository } from './Repositories/TransactionControlRepository.js';
 
@@ -14,7 +15,10 @@ import type pg from 'pg';
 
 /**
  * Applies services/sulla-files/migrations/*.sql in name order, each in its own transaction,
- * on one connection that holds a cross-process advisory lock. Lock contention and
+ * on one connection that holds a cross-process advisory lock. A migration marked
+ * `-- sulla-files:concurrent` (see ConcurrentMigrationScript) instead runs its
+ * CREATE INDEX CONCURRENTLY statements one by one outside a transaction, still under that
+ * lock, and is recorded only after every index is built and valid. Lock contention and
  * deadlocks retry up to 3 times; anything else fails startup.
  */
 export class FilesMigrator {
@@ -43,7 +47,9 @@ export class FilesMigrator {
       await this.schema.ensureLedger(c);
       for (const file of files) {
         if (await this.schema.isApplied(c, file)) continue;
-        await this.apply(c, file, await readFile(resolve(dir, file), 'utf8'));
+        const sql = await readFile(resolve(dir, file), 'utf8');
+        if (ConcurrentMigrationScript.isConcurrent(sql)) await this.applyConcurrently(c, ConcurrentMigrationScript.parse(file, sql));
+        else await this.apply(c, file, sql);
       }
       // A database first started on the stock image records the optional migration without pgvector.
       // Retry it after an image upgrade; it is idempotent and returns immediately once the table exists.
@@ -55,15 +61,43 @@ export class FilesMigrator {
   }
 
   private async apply(c:pg.PoolClient, file:string, sql:string):Promise<void> {
+    await this.withRetries(file, async() => {
+      try {
+        await this.control.begin(c); await this.schema.runScript(c, sql);
+        await this.schema.recordApplied(c, file); await this.control.commit(c);
+      } catch (error) {
+        await this.control.rollback(c).catch(() => undefined);
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * No transaction to roll back: a build interrupted by a crash, deadlock or cancel leaves an
+   * INVALID index, which the next attempt (or next start) drops and rebuilds. A valid index
+   * already present is kept by IF NOT EXISTS, so re-running after a crash before the ledger
+   * insert is a no-op.
+   */
+  private async applyConcurrently(c:pg.PoolClient, script:ConcurrentMigrationScript):Promise<void> {
+    await this.withRetries(script.file, async() => {
+      await this.schema.withoutStatementTimeout(c, async() => {
+        for (const statement of script.statements) {
+          if (await this.schema.dropInvalidIndex(c, statement.index)) console.warn(`[SullaFiles] migration ${ script.file } dropped INVALID index ${ statement.index } from an interrupted build`);
+          await this.schema.runScript(c, statement.sql);
+        }
+      });
+      await this.schema.recordApplied(c, script.file);
+    });
+  }
+
+  private async withRetries(file:string, run:() => Promise<void>):Promise<void> {
     for (let attempt = 1; ; attempt++) {
       const started = Date.now();
       console.log(`[SullaFiles] migration ${ file } starting (attempt ${ attempt }/${ FilesMigrator.RETRIES })`);
       try {
-        await this.control.begin(c); await this.schema.runScript(c, sql);
-        await this.schema.recordApplied(c, file); await this.control.commit(c);
+        await run();
         console.log(`[SullaFiles] migration ${ file } completed in ${ Date.now() - started }ms`); return;
       } catch (error) {
-        await this.control.rollback(c).catch(() => undefined);
         if (!this.retryable(error) || attempt >= FilesMigrator.RETRIES) throw error;
         const delay = attempt * 1_000;
         console.warn(`[SullaFiles] migration ${ file } lock contention after ${ Date.now() - started }ms; retrying in ${ delay }ms`);

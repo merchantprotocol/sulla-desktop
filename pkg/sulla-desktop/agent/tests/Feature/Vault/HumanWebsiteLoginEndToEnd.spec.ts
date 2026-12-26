@@ -22,6 +22,16 @@ vi.mock('electron', () => {
   return { default: { app, safeStorage, session }, app, safeStorage, session };
 });
 vi.mock('@pkg/agent/database/models/IntegrationValueModel', () => ({ IntegrationValueModel: {} }));
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  inlineBrowserSessionService: {
+    listForAgents: vi.fn(async() => []),
+    getWebContents: vi.fn(() => null),
+    waitForAgent: vi.fn(async() => false),
+  },
+}));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({
+  getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: vi.fn(() => null) })),
+}));
 vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => viewManager } }));
@@ -487,7 +497,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
       () => fixture.authority.status().unlocked,
       credentialAccess,
       () => fillBroker,
-    ), access);
+    ), access, undefined, undefined, tabs as any);
   }
 
   fill(agentId: string, accountId: string | undefined, tabUrl: string, context = agentContext(agentId)) {

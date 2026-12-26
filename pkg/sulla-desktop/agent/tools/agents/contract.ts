@@ -235,6 +235,6 @@ export function contractFooter(opts: {
     ? 'This is a live chat tab: ending a turn does not finish the job. Only return_result closes it. Call `agents/report_progress` at milestones.'
     : contract.schema
       ? 'Ending your turn without returning gets one reminder, then the task fails as no_contract.'
-      : 'If you end without returning, your final message is returned as the summary.');
+      : 'If you end without returning, your final message is returned as the summary. A final message of only "[SILENT]" is not a result: it gets one reminder, then the task parks until a new event arrives.');
   return lines.join('\n');
 }

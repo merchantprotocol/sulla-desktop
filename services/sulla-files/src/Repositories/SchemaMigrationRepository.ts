@@ -42,6 +42,24 @@ export class SchemaMigrationRepository {
 
   async runScript(client:Queryable, sql:string):Promise<void> { await client.query(sql) }
 
+  /**
+   * Drops `index` only when an interrupted CREATE INDEX CONCURRENTLY left it INVALID, so the
+   * following IF NOT EXISTS build recreates it instead of silently keeping an unusable index.
+   * `index` is a validated lowercase identifier. Must run outside a transaction.
+   */
+  async dropInvalidIndex(client:Queryable, index:string):Promise<boolean> {
+    const invalid = await client.query('SELECT 1 FROM pg_index WHERE indexrelid=to_regclass($1) AND NOT indisvalid', [index]);
+    if (!invalid.rowCount) return false;
+    await client.query(`DROP INDEX CONCURRENTLY IF EXISTS "${ index }"`);
+    return true;
+  }
+
+  /** Runs `work` with no statement timeout on this session (concurrent index builds outlast the pool default), then restores it. */
+  async withoutStatementTimeout<T>(client:Queryable, work:() => Promise<T>):Promise<T> {
+    await client.query('SET statement_timeout = 0');
+    try { return await work() } finally { await client.query('RESET statement_timeout') }
+  }
+
   /** Whether the optional pgvector table exists, and whether the extension could be installed. */
   async vectorReadiness(client:Queryable):Promise<{ ready:boolean; available:boolean }> {
     return (await client.query("SELECT to_regclass('file_search_vectors') IS NOT NULL ready, EXISTS(SELECT 1 FROM pg_available_extensions WHERE name='vector') available")).rows[0];

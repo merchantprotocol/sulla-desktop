@@ -8,6 +8,19 @@ import { TextDecoder } from 'node:util';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// The default tab resolver reaches Electron-backed registries. These unit specs
+// supply their own synthetic tab boundary, so keep those outside dependencies inert.
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  inlineBrowserSessionService: {
+    listForAgents: vi.fn(async () => []),
+    getWebContents: vi.fn(() => null),
+    waitForAgent: vi.fn(async () => false),
+  },
+}));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({
+  getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: vi.fn(() => null) })),
+}));
+
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 
 vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
@@ -90,6 +103,7 @@ class FakeLoginPage {
   isolatedCrypto: unknown;
   private url: URL;
   private readonly isolatedWorlds = new Map<number, Context>();
+  private readonly stableWebContents: Record<string, any>;
 
   constructor(targetUrl: string, readonly tabId = 'tab-one') {
     this.url = new URL(targetUrl);
@@ -112,24 +126,9 @@ class FakeLoginPage {
         },
       },
     };
-  }
-
-  navigate(next: string): void {
-    this.url = new URL(next);
-    this.isolatedWorlds.clear();
-  }
-
-  observeEvent(event: unknown, target: FakeInput): void {
-    // What a page listener can read from the event object itself (not target.value).
-    const own: Record<string, unknown> = {};
-    for (const key of Object.getOwnPropertyNames(event)) own[key] = (event as any)[key];
-    this.pageObservedEvents.push({ type: String((event as any).type), payload: JSON.stringify(own) + target.name });
-  }
-
-  webContents() {
-    const page = this;
-    return {
-      getURL: () => page.url.href,
+    this.stableWebContents = {
+      id: 731,
+      getURL: () => this.url.href,
       get mainFrame() { return { origin: page.url.origin }; },
       executeJavaScriptInIsolatedWorld: async(worldId: number, scripts: Array<{ code: string }>) => {
         page.isolatedRuns.push({ worldId, code: scripts.map(script => script.code).join('\n') });
@@ -151,6 +150,22 @@ class FakeLoginPage {
         return runInContext(scripts[0].code, context);
       },
     };
+  }
+
+  navigate(next: string): void {
+    this.url = new URL(next);
+    this.isolatedWorlds.clear();
+  }
+
+  observeEvent(event: unknown, target: FakeInput): void {
+    // What a page listener can read from the event object itself (not target.value).
+    const own: Record<string, unknown> = {};
+    for (const key of Object.getOwnPropertyNames(event)) own[key] = (event as any)[key];
+    this.pageObservedEvents.push({ type: String((event as any).type), payload: JSON.stringify(own) + target.name });
+  }
+
+  webContents() {
+    return this.stableWebContents;
   }
 
   /** BrowserTabViewManager.executeJavaScript: always the page's main world. */
@@ -249,7 +264,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
   }
 }
 
-function setup(savedUrl: string, targetUrl: string, options: { deadlineMs?: number; humanItem?: boolean } = {}) {
+function setup(savedUrl: string, targetUrl: string, options: { deadlineMs?: number; humanItem?: boolean; tabAliases?: string[] } = {}) {
   const page = new FakeLoginPage(targetUrl);
   const tabs = new FakeTabs(page);
   const service = new InMemoryWebsiteLoginService(savedUrl, options.humanItem);
@@ -263,8 +278,15 @@ function setup(savedUrl: string, targetUrl: string, options: { deadlineMs?: numb
     key.open = (action) => { envelopeOpens.push(page.webContents().getURL()); return open(action); };
     return key;
   };
+  const resolvedWebContents = Object.assign(page.webContents(), { id: 731 });
+  const tabResolver = {
+    resolve: vi.fn(async(tabId: string) => ['tab-one', ...(options.tabAliases ?? [])].includes(tabId)
+      ? { webContents: resolvedWebContents, wake: () => tabs.wakeView(tabId) }
+      : null),
+  };
   const handlerFactory = (websiteService: any, access: AgentCredentialAccess) => new WebsiteLoginAutofillHandler(
     () => websiteService, tabs as any, () => true, access, () => broker as any, new WebsiteLoginMetadata(), singleFlight, undefined, fillKeyFactory,
+    undefined, undefined, undefined, undefined, tabResolver as any,
   );
   const worker = new TestVaultAutofillWorker(() => service as any, handlerFactory, new AgentCredentialAccess(), tabs);
   return { page, tabs, broker, service, worker, envelopeOpens, handler: handlerFactory(service, new AgentCredentialAccess()) };
@@ -502,6 +524,28 @@ describe('Website login fill on plain-http pages (A8)', () => {
 
     expect(second).toMatchObject({ allowed: true, filled: false, accountNameSafe: false, reason: 'fill_in_progress' });
     expect((await first).filled).toBe(true);
+    expect(broker.requests).toHaveLength(1);
+  });
+
+  // Story: Jonathon's assetId and sessionId for one inline tab share a single fill lock so credentials cannot interleave.
+  // Asked: 2026-12-23 · Source: issue #4519 independent review follow-up
+  // Catches: aliases for one webContents bypassing the tab single-flight guard.
+  it('returns fill_in_progress for concurrent assetId and sessionId fills on the same inline tab', async() => {
+    const { broker, handler } = setup('https://app.example.test/login', 'http://app.example.test/sign-in', {
+      tabAliases: ['inline-asset', 'inline-session'],
+    });
+    let release!: () => void;
+    broker.gate = new Promise(resolve => { release = resolve; });
+
+    const first = handler.handle({ accountId: 'account-17', tabId: 'inline-asset', agentId: 'qa-agent' });
+    await Promise.resolve();
+    const second = handler.handle({ accountId: 'account-99', tabId: 'inline-session', agentId: 'qa-agent' });
+    await Promise.resolve();
+    release();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    expect(firstResult.filled).toBe(true);
+    expect(secondResult).toMatchObject({ allowed: true, filled: false, accountNameSafe: false, reason: 'fill_in_progress' });
     expect(broker.requests).toHaveLength(1);
   });
 

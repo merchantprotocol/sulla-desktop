@@ -487,6 +487,12 @@ export class IntegrationService {
     if (integration?.category === 'AI Infrastructure') {
       try {
         const { getModelProviderService } = await import('./ModelProviderService');
+        await getModelProviderService().notifyProviderConnectionChanged(integrationId);
+      } catch (err) {
+        console.warn('[IntegrationService] Could not clear provider status memory:', err);
+      }
+      try {
+        const { getModelProviderService } = await import('./ModelProviderService');
         await getModelProviderService().reconcilePrimaryProvider(false, connected ? integrationId : '');
       } catch (err) {
         console.warn('[IntegrationService] Could not reconcile model provider:', err);

@@ -53,7 +53,7 @@ import { chatHeartbeatProvider } from '@pkg/agent/app/Providers/ChatHeartbeatSer
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import { IpcMessageBus } from '@pkg/agent/services/IpcMessageBus';
 import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
-import { getAgentThreadTokenUsageSummary, getUsageSummary } from '@pkg/agent/usage/providerUsage';
+import { getAgentThreadTokenUsageSummary, getTokenInsights, getUsageSummary } from '@pkg/agent/usage/providerUsage';
 import { getArtifactBookmarkSync } from '@pkg/main/bookmarks/artifactBookmarkSync';
 import { bookmarkService } from '@pkg/main/bookmarks/bookmarkService';
 import { getChatArtifactFilesRegistration } from '@pkg/main/chatArtifactFilesRegistration';
@@ -203,6 +203,7 @@ export class MainIpcControllersProvider {
       async(threadId, channel) => ({ ...await chatHeartbeatProvider.route(threadId, channel), minimumMinutes: 0.1 }));
     this.usage = new UsageIpcController(proxy, {
       summary:            (hours, profileId) => getUsageSummary(hours, profileId),
+      insights:           (hours, profileId) => getTokenInsights({ windowHours: hours, profileId }),
       agentThreadSummary: threadId => getAgentThreadTokenUsageSummary(threadId),
       activeContractorId: async() => (await import('../sullaCloudAuth')).getActiveContractorId(),
     });

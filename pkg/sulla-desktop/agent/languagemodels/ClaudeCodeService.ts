@@ -54,6 +54,7 @@ import type { ProviderCliBridgeLease } from '../../vault-broker';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { normalizeClaudeLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
+import type { UsageAttribution } from '../app/Services/ProviderUsage/ProviderUsageTypes';
 import { buildEditPatch, buildWritePatch, type FilePatchInfo } from '../util/linePatch';
 import { RecallDedupe } from '../utils/recallDedupe';
 import { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } from '../utils/steerChannel';
@@ -1263,33 +1264,14 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           transcriptRecorder.recordPrompt(stdinPayload, prompt, systemPromptContents);
         } catch { /* stdin already closed */ }
 
-        // Heartbeat ticker — keeps the renderer (and routine canvas) informed
-        // during the 60–120s cold-start gap between spawn and the first
-        // Anthropic token. Without this the UI looks dead. Cleared on first
-        // real stream event (token, tool_use, thinking) or close/error/abort.
-        let heartbeatTimer: NodeJS.Timeout | null = null;
-        const heartbeatStart = Date.now();
         const directActivity = (msg: string) => {
           if (!msg) return;
           try { callbacks.onActivity?.(msg, 'status') } catch { /* ignore */ }
-        };
-        const stopHeartbeat = () => {
-          if (heartbeatTimer) {
-            clearInterval(heartbeatTimer);
-            heartbeatTimer = null;
-          }
         };
 
         const onSpawned = () => {
           options.diagnosticRun?.processStarted();
           directActivity('Booting isolated environment…');
-          let tick = 0;
-          heartbeatTimer = setInterval(() => {
-            tick += 1;
-            const elapsed = Math.round((Date.now() - heartbeatStart) / 1000);
-          // Don't emit transient status messages as separate thinking bubbles
-          // Tool activities and model thinking will provide feedback
-          }, 3000);
 
           liveness.start();
           stallEvidence.event('spawn');
@@ -1357,7 +1339,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           barrier.then(async() => {
             if (settled) return;
             settled = true;
-            stopHeartbeat();
             stopStallWatchdog();
             closeSteering();
             options.signal?.removeEventListener('abort', onAbort);
@@ -1372,7 +1353,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }, async(error) => {
             if (settled) return;
             settled = true;
-            stopHeartbeat();
             stopStallWatchdog();
             closeSteering();
             options.signal?.removeEventListener('abort', onAbort);
@@ -1545,7 +1525,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         };
 
         const onAbort = () => {
-          stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
           cleanupMcp(true);
@@ -1807,8 +1786,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }
 
           // System init — claude has booted, auth done, MCP tools loaded.
-          // Update the heartbeat phase but keep ticking because the model
-          // call itself can still add 20–60s.
+          // The model call itself can still add 20–60s after this.
           if (parsed.type === 'system' && parsed.subtype === 'init') {
             if (!initAt) initAt = Date.now();
             const initCandidate = this.nonSyntheticModel(parsed.model);
@@ -1841,7 +1819,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // Text chunks → stream to caller as content
             if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && typeof ev.delta.text === 'string') {
               if (!promptConsumed) return;   // a CLI-initiated turn's text, not ours
-              stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
               if (!firstTokenAt) { firstTokenAt = Date.now(); logRunPhase() }
               textDeltaCount++;
@@ -1853,7 +1830,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
             // Thinking deltas → live reasoning trace (lossless chunked stream).
             if (ev.type === 'content_block_delta' && ev.delta?.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
-              stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
               thinkingStream.append(ev.delta.thinking);
               return;
@@ -1874,7 +1850,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // starts generic and content_block_stop below refines it.
             if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
               toolSinceText = true;
-              stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
               const name = ev.content_block.name ?? 'tool';
               noteIfNativeAsk(name);
@@ -1885,7 +1860,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // Tool use complete — input is fully populated now, emit the
             // refined "Running Bash: ls" style message.
             if (ev.type === 'content_block_stop' && ev.content_block?.type === 'tool_use') {
-              stopHeartbeat();
               const name = ev.content_block.name ?? 'tool';
               // Input is fully streamed → the CLI is about to RUN the tool. Start
               // the clock here so input-generation time isn't counted as tool time.
@@ -1895,9 +1869,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               return;
             }
 
-            // Thinking block starting → stop the heartbeat
+            // Thinking block starting
             if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
-              stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
               const spanId = String(ev.index ?? 'claude-thinking');
               try { (callbacks.onLiveness as (event?: { type: string; spanId: string }) => void)?.({ type: 'reasoning_start', spanId }) } catch { /* timing observer */ }
@@ -2010,7 +1983,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 try { callbacks.onToken?.(parsed.result) } catch { /* ignore */ }
               }
               // Usage capture is best-effort — never block on failure.
-              recordUsage(parsed, resolvedModel).catch(() => { /* ignore */ });
+              recordUsage(parsed, resolvedModel, {
+                thread_id:      options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId,
+                cli_session_id: capturedSessionId ?? existingSession ?? null,
+                job_id:         task?.jobId ?? null,
+                task_index:     task?.taskIndex ?? null,
+                agent_id:       resolveAgentIdentity(options.state?.metadata ?? {} as any) || null,
+              }).catch(() => { /* ignore */ });
             }
             assistantMessages.finish();
             // A steer written after Claude's last tool boundary hasn't been
@@ -2081,7 +2060,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
         const onProcError = (err: Error) => {
           transcriptRecorder.recordExit({ error: err.message });
-          stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
           options.signal?.removeEventListener('abort', onAbort);
@@ -2187,7 +2165,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           if (settled) return;
           settled = true;
           holding = true;
-          stopHeartbeat();
           stopStallWatchdog();
           options.signal?.removeEventListener('abort', onAbort);
           if (capturedSessionId) this.setSession(convId, capturedSessionId).catch(() => {});
@@ -2210,7 +2187,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed', CliExitEvidence.from(code, signal, stderrBuffer));
           logRunPhase();
           const awaitingForcedSettlement = !!terminationPromise && (options.signal?.aborted || stalled);
-          stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
           options.signal?.removeEventListener('abort', onAbort); if (stalled && !terminationPromise) return;
@@ -2438,7 +2414,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
  * Append a single usage sample from Claude Code's result event to
  * the shared provider usage registry.
  */
-async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
+async function recordUsage(result: any, resolvedModel?: string, attribution: UsageAttribution = {}): Promise<void> {
   const u = result?.usage;
   if (!u) return;
   const fallbackModel = typeof result.model === 'string' && result.model.trim() && !result.model.trim().startsWith('<')
@@ -2454,6 +2430,9 @@ async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
     cache_read_input_tokens:     typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : undefined,
     cost_usd:                    typeof result.total_cost_usd === 'number' ? result.total_cost_usd : undefined,
     model:                       resolvedModel ?? fallbackModel,
+    ...attribution,
+    cli_session_id:              (typeof result.session_id === 'string' && result.session_id) || attribution.cli_session_id || null,
+    result_uuid:                 typeof result.uuid === 'string' ? result.uuid : null,
   });
 }
 

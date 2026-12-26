@@ -8,7 +8,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@pkg/utils/logging', () => ({ default: { sulla: { log: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } } }));
+vi.mock('@pkg/utils/logging', () => ({ default: { sulla: { log: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } } }));
 
 import { VaultStateCoordinator, type VaultStateDependencies } from '../../../../main/startup/VaultStateCoordinator';
 

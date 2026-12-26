@@ -7,6 +7,19 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+// The default tab resolver reaches Electron-backed registries. These unit specs
+// supply their own synthetic tab boundary, so keep those outside dependencies inert.
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  inlineBrowserSessionService: {
+    listForAgents: vi.fn(async () => []),
+    getWebContents: vi.fn(() => null),
+    waitForAgent: vi.fn(async () => false),
+  },
+}));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({
+  getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: vi.fn(() => null) })),
+}));
+
 import type { RelayToolResult } from '@pkg/runtime/relayProtocol';
 
 const fixture = vi.hoisted(() => ({
@@ -29,7 +42,7 @@ vi.mock('@pkg/utils/logging', () => ({ default: { background: console, sulla: { 
 vi.mock('@pkg/vault-broker', () => ({ usesContainerVaultAuthority: () => false, configuredVaultBrokerProvider: {} }));
 vi.mock('@pkg/utils/instance', () => ({ loopbackOrigin: () => 'http://localhost' }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
-vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
+vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn(() => ({ getWebContents: () => null })) } }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
 vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
 
@@ -44,10 +57,10 @@ const USERNAME = 'synthetic-relay-user';
 const PASSWORD = 'synthetic-relay-password';
 const autofillManifest = integrationsToolManifests.find(manifest => manifest.name === 'vault_autofill')!;
 
-/** One synthetic website login closed to every agent except "allowed-agent". */
+/** One synthetic website login whose AI access level forbids autofill. */
 class ClosedWebsiteLoginService {
   private readonly values: Record<string, string> = {
-    website_url: 'https://login.example.test/', llm_access: 'autofill', agents: JSON.stringify(['allowed-agent']),
+    website_url: 'https://login.example.test/', llm_access: 'none', agents: JSON.stringify(['allowed-agent']),
     username: USERNAME, password: PASSWORD,
   };
 
@@ -63,11 +76,22 @@ class ClosedWebsiteLoginService {
   }
 }
 
+const relayWebContents = {
+  id: 92,
+  getURL: () => 'https://login.example.test/',
+  mainFrame: { origin: 'https://login.example.test' },
+};
+const relayTabs = {
+  getWebContents: () => relayWebContents,
+  executeJavaScript: vi.fn(),
+  wakeView: vi.fn(),
+};
+
 class RelayedVaultAutofillWorker extends VaultAutofillWorker {
   constructor(service: ClosedWebsiteLoginService) {
     super(() => service as any, (websiteService, access) => new WebsiteLoginAutofillHandler(
-      () => websiteService, { getWebContents: () => null, executeJavaScript: vi.fn() } as any, () => true, access, () => ({}) as any,
-    ), new AgentCredentialAccess());
+      () => websiteService, relayTabs as any, () => true, access, () => ({}) as any,
+    ), new AgentCredentialAccess(), undefined, undefined, relayTabs as any);
     this.name = autofillManifest.name;
     this.schemaDef = autofillManifest.schemaDef ?? {};
     this.metadata = { category: 'vault', operationTypes: autofillManifest.operationTypes };
@@ -103,7 +127,7 @@ describe('vault/autofill refusals over the relay tunnel', () => {
 
     expect(result.success).toBe(false);
     const message = (result as any).error.message as string;
-    expect(message).toMatch(/^Not allowed: this agent may not autofill the saved login for https:\/\/login\.example\.test/);
+    expect(message).toMatch(/^Not allowed: this login's AI access level does not permit autofill for https:\/\/login\.example\.test/);
     expect(message).not.toContain(USERNAME);
     expect(message).not.toContain(PASSWORD);
     expect(message).not.toContain('synthetic-account');

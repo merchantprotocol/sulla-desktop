@@ -9,27 +9,37 @@ import type { AgentThreadTokenUsageSummary } from '@pkg/shared/agentThreadTokenU
 
 export interface UsageEventsDependencies {
   summary(hours: number | undefined, profileId: string): Promise<unknown>;
+  /** Optional: when bound, also serves usage:insights. */
+  insights?(hours: number | undefined, profileId: string): Promise<unknown>;
   agentThreadSummary(threadId: string): Promise<AgentThreadTokenUsageSummary>;
   /** The signed-in contractor id; throws on local/offline installs. */
   activeContractorId(): Promise<string>;
 }
 
-/** usage:summary — provider usage for the active (or given) profile. */
+/** usage:summary — provider usage; usage:insights — "Where tokens went" for the active (or given) profile. */
 export class UsageIpcController implements IpcController {
   constructor(private readonly ipc: IpcRegistrar, private readonly deps: UsageEventsDependencies) {}
 
   register(): void {
-    this.ipc.handle('usage:summary', async(_event: unknown, options?: { hours?: number; profileId?: string }) => {
-      let profileId = options?.profileId?.trim();
-      if (!profileId) {
-        try {
-          profileId = (await this.deps.activeContractorId()).trim();
-        } catch { /* local/offline installs use the default profile */ }
-      }
-
-      return this.deps.summary(options?.hours, profileId || 'default');
-    });
+    this.ipc.handle('usage:summary', async(_event: unknown, options?: { hours?: number; profileId?: string }) =>
+      this.deps.summary(options?.hours, await this.profileId(options?.profileId)));
+    const insights = this.deps.insights?.bind(this.deps);
+    if (insights) {
+      this.ipc.handle('usage:insights', async(_event: unknown, options?: { hours?: number; profileId?: string }) =>
+        insights(options?.hours, await this.profileId(options?.profileId)));
+    }
     this.ipc.handle(AGENT_THREAD_TOKEN_USAGE_CHANNEL, async(_event: unknown, threadId: string) =>
       this.deps.agentThreadSummary(threadId));
+  }
+
+  private async profileId(requested?: string): Promise<string> {
+    let profileId = requested?.trim();
+    if (!profileId) {
+      try {
+        profileId = (await this.deps.activeContractorId()).trim();
+      } catch { /* local/offline installs use the default profile */ }
+    }
+
+    return profileId || 'default';
   }
 }

@@ -8,6 +8,7 @@
 
 import { AgentNode } from './AgentNode';
 import { AgentGraphRouter } from './AgentGraphRouter';
+import { NoToolTurnGuard } from '../services/NoToolTurnGuard';
 import { HeartbeatNode } from './HeartbeatNode';
 import { InputHandlerNode } from './InputHandlerNode';
 import { SubconsciousAgentNode } from './SubconsciousAgentNode';
@@ -271,6 +272,17 @@ export type OverlordThreadState = AgentGraphState;
 // ============================================================================
 
 /**
+ * Watches one graph.execute run from start to finish. `endRun` is awaited
+ * before execute returns on the normal path; `abandonRun` closes the run on
+ * an error or abort without settling anything.
+ */
+export interface GraphRunGuard {
+  beginRun(metadata: any): void;
+  endRun(state: { metadata: any; messages?: any[] }): Promise<void>;
+  abandonRun(metadata: any): void;
+}
+
+/**
  * Generic Graph engine for hierarchical agent execution.
  *
  * Supports any state shape via generics (TState).
@@ -293,6 +305,7 @@ export class Graph<TState = BaseThreadState> {
   private entryPoint: string | null = null;
   private endPoints = new Set<string>();
   private initialized = false;
+  private readonly runGuards: GraphRunGuard[] = [];
 
   // ── Playbook orchestration (delegated to PlaybookController) ──
   private playbookController = new PlaybookController<TState>(this);
@@ -318,6 +331,12 @@ export class Graph<TState = BaseThreadState> {
    */
   addNode(node: GraphNode<TState>): this {
     this.nodes.set(node.id, node);
+    return this;
+  }
+
+  /** Attach a guard that observes every execute() run of this graph. */
+  addRunGuard(guard: GraphRunGuard): this {
+    this.runGuards.push(guard);
     return this;
   }
 
@@ -479,6 +498,8 @@ export class Graph<TState = BaseThreadState> {
 
     const maxIterations = options?.maxIterations ?? 1000000;
 
+    for (const guard of this.runGuards) guard.beginRun((state as any).metadata);
+
     try {
       while ((state as any).metadata.iterations < maxIterations) {
         (state as any).metadata.iterations++;
@@ -525,6 +546,7 @@ export class Graph<TState = BaseThreadState> {
         (state as any).metadata.currentNodeId = nextId;
       }
     } catch (error: any) {
+      for (const guard of this.runGuards) guard.abandonRun((state as any).metadata);
       // Restore reentry flag on error path
       (state as any).metadata._isPlaybookReentry = prevReentryFlag;
 
@@ -550,6 +572,10 @@ export class Graph<TState = BaseThreadState> {
       (state as any).metadata.stopReason = 'max_loops';
       (state as any).metadata.waitingForUser = false;
     }
+
+    // Run guards settle before execute returns: the delegated runner reads
+    // the task row (e.g. a no-tool-turn park) right after this call.
+    for (const guard of this.runGuards) await guard.endRun(state as any);
 
     // ── Workflow Playbook Integration ──
     // After the agent's normal cycle completes, check if there's an active
@@ -915,8 +941,14 @@ export function createAgentGraph(): Graph<AgentGraphState> {
   // Input → Agent
   graph.addEdge('input_handler', 'agent');
 
-  // Agent routing: done/blocked → end, otherwise continue looping.
-  const router = new AgentGraphRouter();
+  // Agent routing: done/blocked → end, otherwise continue looping. The
+  // no-tool-turn guard ends a DELEGATED run (metadata.delegatedJobId) that
+  // loops 20 model turns in 10 minutes without a Sulla or provider-managed
+  // tool call, then parks the task with one blocker. Interactive chats are
+  // never ended by it.
+  const noToolTurns = new NoToolTurnGuard();
+  const router = new AgentGraphRouter(noToolTurns);
+  graph.addRunGuard(noToolTurns);
   graph.addConditionalEdge('agent', state => router.route(state));
 
   graph.setEntryPoint('input_handler');

@@ -10,7 +10,7 @@ import { getModelDefaults, resolveDefaultChoice } from '../../languagemodels/mod
 import { MeterableUsageNormalizer } from '../../app/Services/ProviderUsage/UsageSourceStrategies';
 import { QuotaFreshness } from '../../app/Services/ProviderUsage/QuotaFreshness';
 import { UsageRecordCodec } from '../../app/Services/ProviderUsage/UsageRecordCodec';
-import type { UsageLimitSnapshot, UsageLimitWindow } from '../../app/Services/ProviderUsage/ProviderUsageTypes';
+import type { UsageLimitWindow } from '../../app/Services/ProviderUsage/ProviderUsageTypes';
 
 export interface HeartbeatQuotaReadout {
   providerId: string | null;
@@ -75,14 +75,8 @@ export class HeartbeatQuotaReader {
       return { providerId, weeklyWindow: null, fiveHourWindow: null, dataState: 'missing', budgetPace: await this.budgetPace(providerId) };
     }
 
-    const weeklyWindow = this.weeklyWindow(snapshot);
-    const fiveHourWindow = this.fiveHourWindow(snapshot);
-    const weeklyState = weeklyWindow ? this.freshness.classify(weeklyWindow) : 'missing';
-    const fiveHourState = fiveHourWindow ? this.freshness.classify(fiveHourWindow) : 'missing';
-    const dataState = weeklyState === 'missing' || fiveHourState === 'missing'
-      ? 'missing'
-      : weeklyState === 'stale' || fiveHourState === 'stale' ? 'stale' : 'fresh';
-
+    // Same rule budget/status reports, so both always agree on a reading's state.
+    const { state: dataState, weeklyWindow, fiveHourWindow } = this.freshness.assess(snapshot.windows);
     return { providerId, weeklyWindow, fiveHourWindow, dataState, budgetPace: await this.budgetPace(providerId) };
   }
 
@@ -94,9 +88,11 @@ export class HeartbeatQuotaReader {
     try {
       const defaults = await this.getModelDefaults(true);
       const choice = defaults.heartbeat;
+      if (choice.kind === 'model' && choice.choice.mode === 'pin') return this.canonical(choice.choice.provider);
+      if (choice.kind === 'model') return this.canonical(await this.lastActualProvider().catch(() => null));
 
-      // Agent's own model wins; otherwise the Heartbeat default model applies (Jonathon, 2026-12-23 5:51 AM).
-      const resolved = await this.resolveDefaultChoice({ kind: 'agent', agentId: choice.agentId });
+      // Only agent mode consults the agent definition; its own model wins over any saved fallback.
+      const resolved = await this.resolveDefaultChoice(choice);
       const definition = await this.findAgentBySlug(resolved.agent.agentId).catch(() => null);
       if (definition?.model_choice?.mode === 'pin') return this.canonical(definition.model_choice.provider);
       if (typeof definition?.provider === 'string' && definition.provider.trim()) return this.canonical(definition.provider);
@@ -114,18 +110,6 @@ export class HeartbeatQuotaReader {
       if (this.canonical(rawProviderId) === providerId && provider.pace) return provider.pace;
     }
     return null;
-  }
-
-  private weeklyWindow(snapshot: UsageLimitSnapshot): UsageLimitWindow | null {
-    return snapshot.windows
-      .filter(window => /week|seven.?day|secondary/i.test(window.id) || (window.windowMinutes ?? 0) >= 24 * 60)
-      .sort((left, right) => right.usedPercent - left.usedPercent)[0] ?? null;
-  }
-
-  private fiveHourWindow(snapshot: UsageLimitSnapshot): UsageLimitWindow | null {
-    return snapshot.windows
-      .filter(window => /five.?hour|5.?hour|primary/i.test(window.id) || ((window.windowMinutes ?? 0) >= 240 && (window.windowMinutes ?? 0) <= 360))
-      .sort((left, right) => right.usedPercent - left.usedPercent)[0] ?? null;
   }
 
   private limitSnapshotKey(providerId: string): string | null {

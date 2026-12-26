@@ -8,6 +8,19 @@ import { TextDecoder } from 'node:util';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+// The default tab resolver reaches Electron-backed registries. These unit specs
+// supply their own synthetic tab boundary, so keep those outside dependencies inert.
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  inlineBrowserSessionService: {
+    listForAgents: vi.fn(async () => []),
+    getWebContents: vi.fn(() => null),
+    waitForAgent: vi.fn(async () => false),
+  },
+}));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({
+  getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: vi.fn(() => null) })),
+}));
+
 import { SyntheticLoginFillWorld } from '../../Support/Vault/SyntheticLoginFillWorld';
 
 const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn(), createItem: vi.fn(), issueLocalBrokerContext: vi.fn() }));
@@ -284,6 +297,7 @@ class SyntheticTabViewManager {
   readonly filledFields = { username: '', password: '' };
   private readonly isolatedForm: SyntheticLoginFillWorld;
   private readonly pageWindow: Record<string, any>;
+  private readonly stableWebContents: Record<string, any>;
 
   get submissionCount(): number { return this.isolatedForm.submissionCount; }
 
@@ -317,6 +331,15 @@ class SyntheticTabViewManager {
         },
       },
     };
+    this.stableWebContents = {
+      id: 741,
+      getURL: () => this.url,
+      mainFrame: { origin: new URL(this.url).origin },
+      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
+        this.isolatedScripts.push(scripts[0].code);
+        return this.isolatedForm.run(scripts[0].code);
+      },
+    };
   }
 
   currentUrl(): string { return this.url; }
@@ -325,14 +348,7 @@ class SyntheticTabViewManager {
   wakeView(_tabId: string): void {}
 
   getWebContents(_tabId: string) {
-    return {
-      getURL: () => this.url,
-      mainFrame: { origin: new URL(this.url).origin },
-      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
-        this.isolatedScripts.push(scripts[0].code);
-        return this.isolatedForm.run(scripts[0].code);
-      },
-    };
+    return this.stableWebContents;
   }
 
   async executeJavaScript(_tabId: string, script: string): Promise<unknown> {

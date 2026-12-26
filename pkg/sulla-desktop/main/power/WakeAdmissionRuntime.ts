@@ -75,6 +75,11 @@ export class WakeAdmissionRuntime {
     return this.admission;
   }
 
+  /** The gate without attaching power hooks; used only before Electron is ready. */
+  peekAdmission(): WakeAdmission {
+    return this.admission;
+  }
+
   private start(): void {
     if (this.started) return;
     this.dependencies.powerMonitor.on('suspend', this.onSuspend);
@@ -135,22 +140,35 @@ export class WakeAdmissionRuntime {
   }
 }
 
+/**
+ * Builds the one gate on first use, even before Electron is ready, so a start that races
+ * app startup waits in the gate instead of failing a chat. Power hooks need a ready app,
+ * so they attach on app.whenReady(); until then the gate is awake (the app just started)
+ * and the memory probe reports backend_not_started.
+ */
 class ElectronMainWakeAdmissionProvider {
   private runtime: WakeAdmissionRuntime | null = null;
+  private powerHooksPending = false;
 
   getAdmission(): WakeAdmission {
-    if (!Electron.app.isReady()) {
-      throw new Error('Wake admission is unavailable before Electron app readiness.');
-    }
     if (!this.runtime) {
       this.runtime = new WakeAdmissionRuntime({
-        powerMonitor: Electron.powerMonitor,
+        // Lazy: Electron.powerMonitor is only touched once hooks attach after app ready.
+        powerMonitor: { on: (event: any, listener: any) => Electron.powerMonitor.on(event, listener) },
         guestMemoryReaderHolder: resourceRecorderHolder,
         now: () => Date.now(),
       });
     }
+    const runtime = this.runtime;
+    if (Electron.app.isReady()) return runtime.getAdmission();
+    if (!this.powerHooksPending) {
+      this.powerHooksPending = true;
+      void Electron.app.whenReady().then(() => runtime.getAdmission()).catch((error: unknown) => {
+        console.warn('[WakeAdmission] Could not attach power hooks after app ready.', error);
+      });
+    }
 
-    return this.runtime.getAdmission();
+    return runtime.peekAdmission();
   }
 }
 

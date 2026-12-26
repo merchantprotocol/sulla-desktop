@@ -6,9 +6,13 @@ import type { AgentTaskWait, AgentTaskWaitRepository } from '../app/Repositories
 import type { AgentWaitRequest } from './AgentWaitRequest';
 import type { AgentWakeScheduler } from './AgentWakeScheduler';
 
-export interface ParkableJob { waitingOnChildren?: number; tasks: Array<{ status: string; waitReason?: string; wakeAt?: number }> }
+export interface ParkableJob {
+  waitingOnChildren?: number;
+  tasks: Array<{ status: string; returnedAt?: number; completion?: unknown; waitReason?: string; wakeAt?: number }>;
+}
 export interface ParkedTaskWait { jobId: string; taskIndex: number; reason: string; wakeAt: Date }
 export type ParkTaskHandler = (wait: ParkedTaskWait) => Promise<boolean>;
+export type ReturnedTaskSettleHandler = (jobId: string, taskIndex: number) => Promise<boolean>;
 
 export class AgentTaskParkingService {
   /**
@@ -23,15 +27,21 @@ export class AgentTaskParkingService {
     wait: { taskIndex: number; reason: string; wakeAt: Date },
     waitingOnChildren = 0,
   ): J | undefined {
-    const status = current.tasks[wait.taskIndex]?.status;
-    if (status !== 'running' && status !== 'parked') return undefined;
+    const task = current.tasks[wait.taskIndex];
+    const status = task?.status;
+    if (task?.returnedAt || task?.completion || (status !== 'running' && status !== 'parked')) return undefined;
     const normalizedWaiting = Number.isFinite(waitingOnChildren) ? Math.max(0, Math.floor(waitingOnChildren)) : 0;
     return { ...current, waitingOnChildren: normalizedWaiting,
       tasks: current.tasks.map((task, index) => index === wait.taskIndex
         ? { ...task, status: 'parked', waitReason: wait.reason, wakeAt: wait.wakeAt.getTime() } : task) };
   }
 
-  constructor(private readonly waits: AgentTaskWaitRepository, private readonly parkTask: ParkTaskHandler, private readonly scheduler: AgentWakeScheduler) {}
+  constructor(
+    private readonly waits: AgentTaskWaitRepository,
+    private readonly parkTask: ParkTaskHandler,
+    private readonly scheduler: AgentWakeScheduler,
+    private readonly settleReturnedTask: ReturnedTaskSettleHandler = async() => false,
+  ) {}
 
   async park(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<AgentTaskWait> {
     const wait = { jobId, taskIndex, wakeAt: request.wakeAt, reason: request.reason, state: 'scheduled' as const };
@@ -46,7 +56,11 @@ export class AgentTaskParkingService {
       throw error;
     }
     if (!parked) {
-      await this.waits.cancel(jobId, taskIndex, scheduledWait.waitId);
+      try { await this.waits.cancel(jobId, taskIndex, scheduledWait.waitId) }
+      finally {
+        try { await this.settleReturnedTask(jobId, taskIndex) }
+        catch (error) { console.warn(`[AgentTaskParkingService] could not settle returned task ${ jobId }#${ taskIndex }:`, error) }
+      }
       throw new Error('The delegated task is no longer running and cannot be parked.');
     }
     this.scheduler.schedule(scheduledWait);

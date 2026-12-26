@@ -25,6 +25,7 @@ services:
       SULLA_TOOL_API_URL: http://host.docker.internal:3000
       SULLA_API_TOKEN: ${SULLA_API_TOKEN}
       SULLA_WORKFLOW_IMAGE: sulla-workflows:local
+      SULLA_WORKFLOW_RUNNER_HANDSHAKE_TIMEOUT_MS: ${SULLA_WORKFLOW_RUNNER_HANDSHAKE_TIMEOUT_MS:-45000}
       SULLA_DOCKER_NETWORK: ${SULLA_DOCKER_NETWORK:-sulla_default}
     extra_hosts:
       - "host.docker.internal:host-gateway"

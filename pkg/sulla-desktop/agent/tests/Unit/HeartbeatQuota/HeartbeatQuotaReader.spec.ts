@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
+import { QuotaFreshness } from '../../../app/Services/ProviderUsage/QuotaFreshness';
 import { HeartbeatQuotaReader } from '../../../services/heartbeat-pacing/HeartbeatQuotaReader';
 
 describe('Heartbeat quota reader', () => {
@@ -19,7 +20,7 @@ describe('Heartbeat quota reader', () => {
         { id: 'primary_window', usedPercent: 12, resetsAt: '2026-12-23T16:00:00.000Z', windowMinutes: 300, capturedAt, source: 'live' },
         { id: 'secondary', usedPercent: 44, resetsAt: '2026-12-27T12:00:00.000Z', windowMinutes: 10_080, capturedAt, source: 'live' },
       ] } : null) },
-      freshness: { classify: vi.fn(() => 'fresh') } as any,
+      freshness: new QuotaFreshness(() => new Date(capturedAt)),
       budget: { read: vi.fn(async() => ({ providers: { codex: { pace: 'conserve' } } } as any)) },
       refreshLimits,
     });

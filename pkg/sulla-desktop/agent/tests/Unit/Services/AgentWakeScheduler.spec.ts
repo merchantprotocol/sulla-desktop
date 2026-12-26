@@ -229,6 +229,48 @@ describe('AgentWakeScheduler', () => {
     vi.useRealTimers();
   });
 
+  // Story: A parked manager's wake is never abandoned: a wake deferred for 30+ minutes still completes, exactly once
+  // Asked: 2026-12-23 · Source: silent-wake-loop epic review fix R2 (supersedes the earlier "stop after 8 deferrals" idea)
+  // Catches: a retry cap that leaves a due wait without a timer, stranding the parked task until restart; or retries slower than 5 min / delivery twice
+  it('keeps retrying a deferred wake every 5 minutes at most and delivers it exactly once when the thread frees up', async() => {
+    vi.useFakeTimers();
+    let now = 2;
+    const clock = () => now;
+    const repository = new MemoryWaitRepository(wait('job-1'), clock);
+    let busy = true;
+    const callTimes: number[] = [];
+    const wake = vi.fn(async() => { callTimes.push(now); return !busy });
+    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const thirtyFiveMinutes = 35 * 60_000;
+    const step = 1_000;
+    for (let elapsed = 0; elapsed < thirtyFiveMinutes; elapsed += step) {
+      now += step;
+      await vi.advanceTimersByTimeAsync(step);
+    }
+    expect(repository.row('job-1', 0)?.state).toBe('scheduled'); // still due, still armed
+    const gaps = callTimes.slice(1).map((time, index) => time - callTimes[index]);
+    expect(gaps.length).toBeGreaterThan(8);
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(AgentWakeScheduler.MAX_RETRY_DELAY_MS + step);
+    const callsWhileBusy = wake.mock.calls.length;
+
+    busy = false; // the thread is free: the next retry delivers
+    for (let elapsed = 0; elapsed < AgentWakeScheduler.MAX_RETRY_DELAY_MS + step; elapsed += step) {
+      now += step;
+      await vi.advanceTimersByTimeAsync(step);
+    }
+    expect(wake).toHaveBeenCalledTimes(callsWhileBusy + 1);
+    expect(repository.row('job-1', 0)?.state).not.toBe('scheduled');
+    for (let elapsed = 0; elapsed < 15 * 60_000; elapsed += 5_000) {
+      now += 5_000;
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    expect(wake).toHaveBeenCalledTimes(callsWhileBusy + 1); // delivered exactly once
+    scheduler.stop();
+    vi.useRealTimers();
+  });
+
   it('retries cleanly when claim() throws a transient error before taking ownership', async() => {
     // risk: a transient DB error inside claim() drops the wake timer and strands the parked wait
     vi.useFakeTimers();

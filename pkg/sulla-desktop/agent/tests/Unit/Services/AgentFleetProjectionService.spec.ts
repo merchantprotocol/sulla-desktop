@@ -75,6 +75,25 @@ describe('AgentFleetProjectionService', () => {
     expect(stateReader.listReads).toEqual([[25, true, true]]);
   });
 
+  // Story: The per-turn sub-agent directory and the check_agent_jobs list stay fast, while looking up one job by id is always fresh
+  // Asked: 2026-12-23 · Source: A14c job-status directory cache, slow-backend follow-ups epic, PR #4543
+  // Catches: presentation list reads losing the 5 s stale bound (a lineage query every turn), or by-id reads becoming stale
+  it('lets presentation lists reuse a 5 s lineage snapshot but keeps plain lists and by-id reads strict', async() => {
+    const running = job('stale-job', 'stale-root', [task('stale-thread')], 1_000);
+    const stateReader = new FleetStateReader([running]);
+    const fleet = new AgentFleetProjectionService(stateReader as any, new FleetTelemetryReader(), new FleetTitleReader() as any, () => 3_000);
+
+    await fleet.list({ scope: 'mine', callerThreadId: 'stale-root', presentation: true });
+    expect(stateReader.lineageReadOptions.at(-1)?.maxStaleMs).toBe(5_000);
+
+    await fleet.list({ scope: 'mine', callerThreadId: 'stale-root' });
+    expect(stateReader.lineageReadOptions.at(-1)?.maxStaleMs).toBeUndefined();
+
+    stateReader.lineageReadOptions.length = 0;
+    await fleet.job('stale-job');
+    expect(stateReader.lineageReadOptions.every(options => options?.maxStaleMs === undefined)).toBe(true);
+  });
+
   it('isolates recursive descendants by calling thread and enriches every job and task from one bulk title read', async() => {
     // risk: policy / cross-chat data exposure
     const values = [
@@ -204,5 +223,18 @@ describe('check_agent_jobs stall evidence', () => {
     const checked = await new CheckAgentJobsHarness(fleet).callValidated({ jobId: 'stalled-job' });
 
     expect(JSON.parse(checked.responseString).tasks[0].cliStallEvidence).toEqual(evidence);
+  });
+
+  it('isolates detached children of a reused completed delegated chat from the old root lineage', () => {
+    // risk: a reused completed delegated chat leaks new children into the historical root or inherits the finished parent job.
+    const oldOwner: AgentJob = { ...job('old-owner', 'old-root', [{ ...task('reused-tab'), status: 'completed' }], 100), status: 'completed', finishedAt: 200 };
+    const detachedChild: AgentJob = { ...job('detached-child', 'reused-tab', [task('child-tab')], 300), parentJobDetached: true };
+    const grandchild: AgentJob = job('detached-grandchild', 'child-tab', [task('grandchild-tab')], 400);
+    const index = new AgentLineageIndex([oldOwner, detachedChild, grandchild]);
+
+    expect(index.lineage(detachedChild)).toEqual({ parentJobId: null, parentTaskIndex: null, rootThreadId: 'reused-tab' });
+    expect(index.lineage(grandchild)).toEqual({ parentJobId: 'detached-child', parentTaskIndex: 0, rootThreadId: 'reused-tab' });
+    expect(index.descendants('reused-tab').map(item => item.jobId)).toEqual(['detached-child', 'detached-grandchild']);
+    expect(index.descendants('old-root').map(item => item.jobId)).toEqual(['old-owner']);
   });
 });

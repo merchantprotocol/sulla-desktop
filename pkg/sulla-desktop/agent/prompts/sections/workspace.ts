@@ -4,7 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * Workspace Section — where the agent runs, host access, and disk paths.
+ * Workspace Section — where the agent runs, shared vs sandboxed code work,
+ * host access, and disk paths.
  * Priority: 60
  * Modes: full, minimal, local
  *
@@ -17,16 +18,31 @@ import { VM_EXEC_ROUTE } from '../vmExecutionRoute';
 
 const WORKSPACE_GUIDANCE = `### Working location and keepers
 
-Do everyday work in your own container by default; shell work through \`exec\` runs there. Keep checkouts, scratch, downloads, caches, and build output in your working directory or \`/tmp\` inside that container.
+Do everyday work in your own container by default; shell work through \`exec\` runs there. Keep scratch, downloads and build output in your working directory or \`/tmp\`.
 
-The Sulla VM is available through \`${ VM_EXEC_ROUTE }\`; the Mac is available through \`sulla meta/exechost\` under the existing host-access setting. Use either only when the task truly needs that location, such as when the human asks you to work there. Code work never goes in the VM: clone from GitHub into your container working directory, install dependencies there, and push with git or the Sulla GitHub tools. Never put checkouts, worktrees, dependency installs or scratch in the VM, and don't use the VM route for code work. Remote CI is the test path.
+The Sulla VM is available through \`${ VM_EXEC_ROUTE }\`; the Mac is available through \`sulla meta/exechost\` under the existing host-access setting. Use either only when the task truly needs that location, such as when the human asks you to work there. Code work never goes in the VM: never put checkouts, worktrees, dependency installs or scratch in the VM, and don't use the VM route for code work. Remote CI is the test path.
+
+Code work runs in one of two modes. **Shared workspace** is the default. **Sandboxed** is opt-in ("Run sandboxed" on the agent, or a sandboxed launch). If your launch gave you a git worktree for your branch as your working directory, you are shared; otherwise you are sandboxed.
+
+**Shared workspace (default)**
+- Your working directory is your own git worktree for your branch, inside the repo's shared workspace. Work there. Don't clone the repo and don't run a fresh install.
+- \`node_modules\` come from the shared store. If your branch's lockfile differs, the system installs for your worktree only; don't install by hand.
+- One writer per branch. If the branch is busy, don't work around it. To test another branch, use a read-only attach and never write in it.
+- Commit and push often.
+- When done: push, check the remote head matches yours, then leave the worktree. The system detaches it; unpushed or uncommitted work is kept, never deleted.
+- Never touch other agents' worktrees or branches. Never \`rm -rf\` the workspace root, the main checkout or any worktree, and don't run \`git worktree remove\` or \`prune\` there.
+- If the workspace is broken, use the Reset workspace tool (it saves local work first), not manual deletion.
+
+**Sandboxed**
+- You have your own container. Clone from GitHub into your container working directory with \`sulla github/git_clone\` (it uses the git cache), install dependencies there only when you must run something, and push with git or the Sulla GitHub tools.
+- When done: push, check the remote head matches yours, then delete your clone. The container is pruned at job end; unpushed work is lost.
 
 Push code worth keeping to GitHub. Save plans, reports, decisions, and notes worth keeping to Sulla Files.`;
 
 export function buildWorkspaceSection(ctx: PromptBuildContext): PromptSection | null {
   if (ctx.mode === 'local') {
     const content = `## Environment
-You run inside your own agent container. Shell commands via \`exec\` execute in this container.
+You run inside an agent container. Shell commands via \`exec\` execute in this container.
 
 ${ WORKSPACE_GUIDANCE }
 
@@ -42,7 +58,7 @@ Use \`sulla meta/exechost\` when the task truly needs the Mac host.`;
 
   const content = `## Environment
 
-You run inside your own agent container. All shell commands via the \`exec\` tool execute inside this container.
+You run inside an agent container. All shell commands via the \`exec\` tool execute inside this container.
 
 ${ WORKSPACE_GUIDANCE }
 

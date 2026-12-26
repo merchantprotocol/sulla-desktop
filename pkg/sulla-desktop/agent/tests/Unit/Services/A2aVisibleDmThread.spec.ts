@@ -52,7 +52,7 @@ class MemoryInboxRepository implements AgentInboxRepository {
     return true;
   }
   async claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim> { return { owner, target, entries: [] } }
-  async renew(): Promise<void> {}
+  async releaseAllClaims(): Promise<void> {}
   async acknowledge(): Promise<void> {}
   async acknowledgeIds(): Promise<void> {}
   async retargetClaimEntries(): Promise<void> {}
@@ -96,7 +96,7 @@ function receivingService() {
   const sent: Array<{ channel: string; message: any }> = [];
   service.inboxRunGuard = guard;
   service.wsService = { send: (channel: string, message: unknown) => sent.push({ channel, message }) };
-  service.agentInbox = new AgentInbox(new MemoryInboxRepository(), { isRunning: () => true, wake: async() => 'deferred' }, guard, 8, 30_000, { schedule: () => undefined });
+  service.agentInbox = new AgentInbox(new MemoryInboxRepository(), { isRunning: () => true, wake: async() => 'deferred' }, guard, 8, { schedule: () => undefined });
   return { service, sent };
 }
 

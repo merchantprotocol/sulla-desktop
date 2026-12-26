@@ -23,7 +23,7 @@ vi.mock('../../../languagemodels/credentials/ClaudeCredentialResolver', () => ({
 vi.mock('../../../languagemodels/guestClaudeBridge', () => ({ releaseLease: vi.fn() }));
 
 import { withAgentContainerRuntime } from '../../../services/AgentContainerRuntimeRegistry';
-import { getCliStatus, clearAntigravityStatus } from '../../../tools/models/shared';
+import { getCliStatus, clearAntigravityStatus, clearProviderCliStatus } from '../../../tools/models/shared';
 import { AntigravityModelCatalog } from '../../../languagemodels/AntigravityModelCatalog';
 import { fetchClaudeCliModels } from '../../../languagemodels/claudeCliModelDiscovery';
 import { clearCursorModelCatalogCache, listCursorModels } from '../../../languagemodels/cursorModelCatalog';
@@ -38,6 +38,7 @@ describe('desktop-owned CLI status and model catalogs', () => {
   beforeEach(() => {
     f.run.mockClear(); f.resolve.mockClear();
     clearAntigravityStatus(); clearOpenCodeModelCatalogCache(); clearCursorModelCatalogCache();
+    clearProviderCliStatus('codex');
   });
 
   it('executes provider status and catalog probes in the VM while a worker container is active', async() => {
