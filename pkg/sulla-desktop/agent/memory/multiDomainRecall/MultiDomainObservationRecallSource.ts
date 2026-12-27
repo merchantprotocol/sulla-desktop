@@ -370,7 +370,8 @@ export class MultiDomainObservationRecallSource implements AuthorizedMemorySourc
   }
 
   private sourceFor(record: MultiDomainObservationRecord): AuthorizedMemoryRecord['source'] {
-    const conversationId = record.provenance?.sourceConversationId;
+    if (!record.provenance) return { kind: 'manual', id: record.observationId };
+    const conversationId = record.provenance.sourceConversationId;
     if (this.isIdentifier(conversationId)) return { kind: 'conversation', id: conversationId };
     return { kind: 'multi-domain-observation', id: record.observationId };
   }
