@@ -12,13 +12,17 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { createAgentContainerLifecycle, launched } = vi.hoisted(() => {
+const { createAgentContainerLifecycle, launched, bootTracker } = vi.hoisted(() => {
   const launched: any[] = [];
+  const bootTracker: { registry?: { isRecovering(threadId?: string): boolean } } = {};
   return {
     launched,
+    bootTracker,
     createAgentContainerLifecycle: vi.fn(async(run: any) => {
       const seq = launched.length + 1;
       const lifecycle: any = {
+        // Whether the stranded-job sweep was held off for this thread while the container booted.
+        bootHeld:      bootTracker.registry?.isRecovering(run.state?.metadata?.threadId),
         containerName: `sulla-agent-chat-${ seq }`,
         capabilityJti: `fixture-jti-${ seq }-6f0c2d`,
         capabilityRun: `fixture-run-${ seq }-9a41be`,
@@ -47,7 +51,10 @@ vi.mock('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime', () => ({
 }));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
+import { ActiveContainerRecoveryRegistry } from '../../../app/Services/ActiveContainerRecoveryRegistry';
 import { ContainerLifecycleLostError } from '../../../languagemodels/cliFaultRecovery';
+
+bootTracker.registry = ActiveContainerRecoveryRegistry.shared;
 import { LifecycleReconnectLogger } from '../../../services/AgentLifecycleLivenessVerifier';
 import { CapabilityRevocationDetector } from '../../../services/CapabilityRevocationDetector';
 
@@ -268,5 +275,23 @@ describe('chats keep their Sulla tools after a reset', () => {
     expect(fresh.find(lifecycle => lifecycle.threadId === 'chat-b').containerName).toBe(ranIn.b);
     expect(reconnectLines(info)).toHaveLength(2);
     expect(service.emitMessage).not.toHaveBeenCalled();
+  });
+
+  // Story: A chat or worker that is booting or rebuilding its container is never flagged stranded in that window
+  // Asked: 2026-12-26 · Source: ACCEPTANCE R3 (manager direction 2026-12-26, Fix B round 2: boot hold during first launch and rebuild)
+  // Catches: the liveness sweep failing a task as "lost" while its new container is still starting
+  it('R3: holds the stranded sweep off for the thread during first launch and mid-turn rebuild, then releases it', async() => {
+    const service = await chatService();
+    const state = chatState('chat-boot');
+    let attempts = 0;
+    await service.turn(state, () => {
+      attempts++;
+      expect(ActiveContainerRecoveryRegistry.shared.isRecovering('chat-boot')).toBe(false); // the graph runs unheld
+      if (attempts === 1) throw new ContainerLifecycleLostError(new Error('container-gone'));
+      return 'ok';
+    });
+
+    expect(launched.map(lifecycle => lifecycle.bootHeld)).toEqual([true, true]);
+    expect(ActiveContainerRecoveryRegistry.shared.isRecovering('chat-boot')).toBe(false);
   });
 });
