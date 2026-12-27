@@ -51,6 +51,16 @@ export class AgentTaskActivityProjector {
     };
   }
 
+  /**
+   * Process-local RunActivity only (model/tool actions, or now while a tool is
+   * still running), without the durable start/check-in timestamps that
+   * `project()` folds in. `undefined` when this process saw no activity.
+   */
+  runActivityAt(jobId: string, taskIndex: number): number | undefined {
+    if (this.isBusy(this.toolInFlight(jobId, taskIndex))) return this.now();
+    return this.activity.lastActivityAt(`${ jobId }#${ taskIndex }`);
+  }
+
   /** The oldest command this task is still running, if any. */
   toolInFlight(jobId: string, taskIndex: number): { name: string; startedAt: number } | undefined {
     return this.activity.toolInFlight?.(`${ jobId }#${ taskIndex }`);
