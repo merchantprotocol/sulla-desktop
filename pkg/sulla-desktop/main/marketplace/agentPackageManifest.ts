@@ -41,6 +41,7 @@ export function readAgentPackage(files: Record<string, string>, slug: string): {
         ...(typeof value.enabled === 'boolean' ? { enabled: value.enabled } : {}),
         ...(typeof value.agentAwareness === 'boolean' ? { agentAwareness: value.agentAwareness } : {}),
         ...(value.runLocation === undefined ? {} : { runLocation: value.runLocation }),
+        ...(typeof value.runSandboxed === 'boolean' ? { runSandboxed: value.runSandboxed } : {}),
         config: value,
         promptFiles,
         directory,
@@ -65,6 +66,8 @@ export function readAgentPackage(files: Record<string, string>, slug: string): {
 /** Runtime-only row values that the sulla/v3 export manifest does not carry. */
 export interface ConfigYamlRuntimeFields {
   runLocation?: 'vm' | 'container';
+  /** The row's "Run sandboxed" choice; written only when true or when the package already states it. */
+  runSandboxed?: boolean;
   modelSlot?: string | null;
   /** The row's live prompt; overrides spec.prompt when prompt_content is empty but system_prompt is not. */
   prompt?: string;
@@ -108,6 +111,9 @@ export function configYamlAgentPackage(manifest: Record<string, any>, runtime: C
       modelChoice:   spec.modelChoice,
       models:        spec.models,
       runLocation:   runtime.runLocation ?? spec.runLocation,
+      runSandboxed:  runtime.runSandboxed === undefined
+        ? spec.runSandboxed
+        : runtime.runSandboxed || typeof spec.runSandboxed === 'boolean' ? runtime.runSandboxed : undefined,
       tools:         spec.tools ?? [],
       skills:        spec.skills ?? [],
       routines:      spec.routines ?? [],

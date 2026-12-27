@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { AgentTaskActivityProjector } from '@pkg/agent/app/Services/AgentTaskActivityProjector';
+import { LONG_TOOL_CEILING_MS } from '@pkg/agent/services/RunLivenessClock';
 import { RunToolTracker } from '@pkg/agent/services/RunToolTracker';
 
 const MIN = 60_000;
@@ -33,7 +34,8 @@ describe('an agent busy in one long command', () => {
     const tools = new RunToolTracker(() => 1 * MIN);
     tools.started({ activityKeys: ['seed#0'] }, 'call-1', 'Bash');
 
-    expect(projectorAt(32 * MIN, tools, 1 * MIN).project(job, task, 0, null).state).toBe('quiet');
+    // Started at 1 min; one minute past the shared long-tool ceiling.
+    expect(projectorAt(1 * MIN + LONG_TOOL_CEILING_MS + MIN, tools, 1 * MIN).project(job, task, 0, null).state).toBe('quiet');
   });
 
   it('goes quiet again once the command has finished and nothing else happens', () => {

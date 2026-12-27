@@ -102,12 +102,15 @@ describe('telemetry polling load', () => {
 
   it('re-reads after a message delivery write and after the TTL', async() => {
     const { repository, select, advance } = messagingHarness();
+    // The delivery write itself is a select (UPDATE ... RETURNING); count only telemetry reads.
+    const telemetryReads = () => select.mock.calls.filter(([sql]) => sql.includes('agent_job_checkins')).length;
     await repository.latestTelemetryForJobs(['j']);
+    expect(telemetryReads()).toBe(1);
     await repository.markMessagesDelivered(['m'], 't');
     await repository.latestTelemetryForJobs(['j']);
-    expect(select).toHaveBeenCalledTimes(4);
+    expect(telemetryReads()).toBe(2);
     advance(5_001);
     await repository.latestTelemetryForJobs(['j']);
-    expect(select).toHaveBeenCalledTimes(6);
+    expect(telemetryReads()).toBe(3);
   });
 });

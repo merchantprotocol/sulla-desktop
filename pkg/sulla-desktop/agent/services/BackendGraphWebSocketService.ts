@@ -52,6 +52,11 @@ import { completionInboxStore, enqueueAgentCompletion, formatCompletionBatch, re
 import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService';
 import { agentCompletionProvider } from '../app/Providers/AgentCompletionServiceProvider';
 import { agentDefinitionService } from './AgentDefinitionService';
+import { LaunchWorkspaceDecider } from './workspaces/LaunchWorkspaceDecider';
+import { LegacyTaskWorkspaceMode } from './workspaces/LegacyTaskWorkspaceMode';
+import { SharedWorkspaceHolderEvidence } from './workspaces/SharedWorkspaceHolderEvidence';
+import { TaskWorkspacePin, type PinnedWorkspaceMode } from './workspaces/TaskWorkspacePin';
+import type { WorkspaceNeedDecision } from './workspaces/WorkspaceNeedPolicy';
 import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
 import type { ChatHeartbeatDeliveryOptions } from './ChatHeartbeatScheduler';
 import { agentExecutionReadiness, executionAbort, waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
@@ -388,6 +393,16 @@ export class BackendGraphWebSocketService {
     idleTimer:         ReturnType<typeof setTimeout>;
   }>();
   private conversationContainerStarts = new Map<string, Promise<import('./AgentContainerLauncher').AgentContainerLifecycle>>();
+  /** Delegated wakes (dormant/tab) reuse the task's stored workspace decision and mode, like spawn_agent. */
+  private readonly workspacePin = new TaskWorkspacePin(new LaunchWorkspaceDecider(agentDefinitionService), {
+    update: (jobId, taskIndex, patch) => import('../tools/agents/jobRegistry').then(registry => registry.updateJobTask(jobId, taskIndex, patch)),
+  });
+
+  /** An unpinned delegated task with lifecycle history wakes sandboxed (the upgrade rule). */
+  private readonly legacyWorkspaceMode = new LegacyTaskWorkspaceMode();
+
+  /** An unpinned task whose own session still holds its shared writer lease wakes shared (its pin write failed). */
+  private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence();
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
@@ -2060,29 +2075,38 @@ export class BackendGraphWebSocketService {
     if (await this.delegatedCompletionHandoff.deliver(channelId, threadId, delegated?.state as any)) return;
     let entries = takeAgentCompletions(channelId, threadId);
     if (!entries.length) return;
+    let wakeEntries = entries;
     try {
       const terminal = await parkedAgentRehydrator.isTerminalDelegatedThread(threadId);
       // A human stop is final. Child results remain readable and durably
       // undelivered, but must never resurrect the stopped parent thread.
-      // Drop the in-memory claim so a later recovery enqueue is not discarded as a duplicate.
-      if (terminal) {
-        for (const entry of entries) releaseAgentCompletionClaim(entry);
-        return;
-      }
-      const parked = await parkedAgentRehydrator.resolve(threadId);
+      // Only children explicitly detached onto a reused completed chat may wake it;
+      // drop the in-memory claim for blocked entries so a later recovery enqueue is not discarded.
+      let reusedCompletedOwnerAgentId = '';
       // Include arrivals that landed during async routing checks in this same
       // parent turn. Later arrivals set the flight's pending bit and drain next.
+      const parked = await parkedAgentRehydrator.resolve(threadId);
       entries = this.mergeCompletionWakeEntries(entries, takeAgentCompletions(channelId, threadId));
+      if (terminal) {
+        const resolved = await this.detachedCompletionEntries(threadId, entries);
+        wakeEntries = resolved.entries;
+        reusedCompletedOwnerAgentId = resolved.ownerAgentId;
+        const wakeSet = new Set(wakeEntries);
+        for (const entry of entries) if (!wakeSet.has(entry)) releaseAgentCompletionClaim(entry);
+        if (!wakeEntries.length) return;
+      } else {
+        wakeEntries = entries;
+      }
       // Same trigger mapping as handleChannelMessage: only heartbeat has its own
       // trigger; mobile-relay and custom agent channels dispatch as sulla-desktop.
       const triggerType = channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop';
       // Wake the agent that owns the thread. The trigger default is the typed
       // sulla-desktop agent, so a voice thread's worker results came back from
       // the heavy agent instead of as a short spoken reply.
-      const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
-      const batchKeys = new Set(entries.map(CompletionKey.of));
+      const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || reusedCompletedOwnerAgentId || '').trim() || undefined;
+      const batchKeys = new Set(wakeEntries.map(CompletionKey.of));
       const receipt = await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
-        source: 'sub_agent_completion', completionEntries: entries, renderCompletionEntries: true,
+        source: 'sub_agent_completion', completionEntries: wakeEntries, renderCompletionEntries: true,
       }, undefined, undefined, undefined,
       () => this.releaseCompletionWakeFlightAtGraphStart(channelId, threadId, flight),
       handedOff => handedOff.forEach(entry => {
@@ -2093,9 +2117,9 @@ export class BackendGraphWebSocketService {
         const key = CompletionKey.of(entry);
         if (batchKeys.has(key)) flight.acknowledgedKeys.add(key);
       }));
-      if (receipt !== 'accepted') await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
+      if (receipt !== 'accepted') await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, wakeEntries, flight);
     } catch (error) {
-      await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
+      await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, wakeEntries, flight);
       console.error('[BackendGraphWS] Failed to dispatch completion batch:', error);
     }
   }
@@ -2119,6 +2143,28 @@ export class BackendGraphWebSocketService {
     void this.handleCompletionWake(channelId, threadId).catch(error => {
       console.error('[BackendGraphWS] Failed to drain startup completion arrivals:', error);
     });
+  }
+
+  private async detachedCompletionEntries(
+    threadId: string,
+    entries: PendingCompletion[],
+  ): Promise<{ entries: PendingCompletion[]; ownerAgentId: string }> {
+    const owner = await agentJobProvider.jobs.findByTaskThread(threadId);
+    if (owner && (owner.status === 'stopped' || owner.status === 'failed')) return { entries: [], ownerAgentId: '' };
+    const ownerTask = owner?.tasks.find(candidate => candidate.threadId === threadId);
+    if (ownerTask && (ownerTask.status === 'stopped' || ownerTask.status === 'error' || ownerTask.status === 'lost')) {
+      return { entries: [], ownerAgentId: '' };
+    }
+    const eligible: PendingCompletion[] = [];
+    for (const entry of entries) {
+      if (entry.detachedFromParentJob) {
+        eligible.push(entry);
+        continue;
+      }
+      const child = await agentJobProvider.jobs.job(entry.jobId).catch(() => undefined);
+      if (child?.parentJobDetached) eligible.push(entry);
+    }
+    return { entries: eligible, ownerAgentId: String(ownerTask?.agentId || '').trim() };
   }
 
   /** Stable identity/order when arrivals race the async routing check. */
@@ -2458,6 +2504,10 @@ export class BackendGraphWebSocketService {
     let workspacePath: string | undefined;
     let recoverExistingWorkspace = false;
     let evictDuplicateOnResume = false;
+    // Ordinary chats pass none: today's own container. Delegated wakes skip spawn_agent, so decide here.
+    let workspace: WorkspaceNeedDecision | undefined;
+    let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined;
+    let storedWorkspaceMode: PinnedWorkspaceMode | undefined;
     let persistenceKey = conversationPersistenceKey(channelId, threadId, state);
     if (delegatedJobId) {
       const { getJob } = await import('../tools/agents/jobRegistry');
@@ -2486,6 +2536,31 @@ export class BackendGraphWebSocketService {
         && !agentJobLifecycle.isRunnerOwned(threadId);
       recoverExistingWorkspace = Boolean((workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey)) || dormantOwner);
       evictDuplicateOnResume = dormantOwner;
+      storedWorkspaceMode = this.workspacePin.pinned(task);
+      const workspaceTarget = { jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! };
+      workspace = await this.workspacePin.decision(workspaceTarget, task, {
+        kind:        'delegated',
+        agentSlug:   String(metadata.agentId ?? state.metadata.wsChannel ?? '') || null,
+        sandboxed:   task.sandboxed,
+        repo:        task.workspaceRepo,
+        branch:      task.workspaceBranch,
+        workspace:   task.workspaceNeed,
+        runLocation: state.metadata.agent?.runLocation,
+      });
+      // An unpinned task with history (it ran before shared workspaces shipped) stays sandboxed;
+      // tab tasks are created running with startedAt, so only real lifecycle evidence counts for them.
+      const legacyEvidence = {
+        task,
+        recoverExistingWorkspace,
+        containerPersistenceKey: Boolean(metadata.containerPersistenceKey),
+        priorAssistantTurn:      (state.messages ?? []).some((message: any) => message?.role === 'assistant'),
+        createdRunning:          !hiddenTask,
+        jobRestartResumeCount:   job.restartResumeCount,
+      };
+      // Unless its own session still holds its shared writer lease: only the `shared` pin write failed.
+      const sharedLeaseHeld = !storedWorkspaceMode && this.legacyWorkspaceMode.hasHistory(legacyEvidence)
+        && await this.sharedHolderEvidence.holdsLease(workspace, workspaceTarget);
+      pinnedWorkspaceMode = this.legacyWorkspaceMode.resolve(storedWorkspaceMode, { ...legacyEvidence, sharedLeaseHeld });
     } else {
       // Ordinary conversation containers always have a stable persistence key.
       // Recreated chats should inventory their retained container so idle close
@@ -2550,7 +2625,13 @@ export class BackendGraphWebSocketService {
       evictDuplicateOnResume,
       legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
       persistenceKey,
+      ...(workspace ? { workspace } : {}),
+      ...(pinnedWorkspaceMode ? { pinnedWorkspaceMode } : {}),
     });
+    // The task's first lifecycle (or a legacy task's first wake, sandboxed) pins its mode for every later wake.
+    if (delegatedJobId && workspace) {
+      await this.workspacePin.pin({ jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! }, { workspaceMode: storedWorkspaceMode }, lifecycle.workspaceMode);
+    }
     const idleTimer = this.armConversationIdle(key, lifecycle);
     this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });
     return lifecycle;
@@ -3039,7 +3120,8 @@ export class BackendGraphWebSocketService {
       .catch(error => console.warn('[BackendGraphWS] Memory writers failed to start:', error));
     await recoverPendingAgentCompletions();
     await this.parentLifecycleNotices.recover();
-    await this.agentInbox.replayPending();
+    // A failed release/replay must not skip decision retries and job restarts; the next claim releases stale claims again.
+    await Promise.resolve().then(() => this.agentInbox.replayPending()).catch(error => console.warn('[BackendGraphWS] Inbox replay failed:', error));
     await this.retryDecisionAnswers();
     type Job = import('../tools/agents/jobRegistry').AgentJob;
     const keyOf = (task: Job['tasks'][number], index: number) => JSON.stringify([index, task.threadId, task.generation ?? 1]);

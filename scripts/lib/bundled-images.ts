@@ -230,8 +230,26 @@ export class Registry {
     return { body, digest, mediaType: response.headers.get('content-type')?.split(';')[0] ?? JSON.parse(body.toString()).mediaType };
   }
 
-  /** Stream a blob to `dest`, verifying its digest and size. */
+  /**
+   * Stream a blob to `dest`, verifying its digest and size. A connection that
+   * drops mid-body (undici reports "terminated") or a truncated body is
+   * retried from the start, up to three attempts.
+   */
   async blob(registry: string, repository: string, digest: string, size: number, dest: string): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.#blobOnce(registry, repository, digest, size, dest);
+
+        return;
+      } catch (error) {
+        if (attempt >= 3) throw error;
+        console.warn(`${ repository }@${ digest }: download attempt ${ attempt } failed (${ (error as Error).message }); retrying`);
+        await new Promise(resolve => setTimeout(resolve, 5_000 * attempt));
+      }
+    }
+  }
+
+  async #blobOnce(registry: string, repository: string, digest: string, size: number, dest: string): Promise<void> {
     const response = await this.request(registry, repository, `blobs/${ digest }`);
 
     if (!response.ok || !response.body) throw new Error(`${ registry }/${ repository }@${ digest }: HTTP ${ response.status }`);

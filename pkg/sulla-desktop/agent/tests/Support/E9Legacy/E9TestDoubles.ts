@@ -7,6 +7,7 @@
 // factories import it while those modules are being mocked.
 
 import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
 
 type RealRandomBytes = (size: number, callback?: (error: Error | null, buffer: Buffer) => void) => Buffer | void;
 
@@ -110,6 +111,30 @@ export class E9Clock {
   advance(ms: number): void { this.now += ms }
 }
 
+/**
+ * Makes `new Date()` read an E9Clock as well as `Date.now()`. Code that reads time through a Clock
+ * object (e.g. @sulla/foundation SystemClock in the Sulla Cloud refresh schedule) calls `new Date()`,
+ * which a `Date.now` spy does not reach, so a token minted at E9Clock.START looked expired once the
+ * real date passed START + its lifetime.
+ */
+export class E9DateClock {
+  private readonly realDate = globalThis.Date;
+
+  install(clock: E9Clock): () => void {
+    const RealDate = this.realDate;
+    class ClockDate extends RealDate {
+      constructor(...args: unknown[]) {
+        if (args.length === 0) super(clock.now);
+        else super(...(args as [string | number | Date]));
+      }
+
+      static override now(): number { return clock.now }
+    }
+    globalThis.Date = ClockDate as DateConstructor;
+    return () => { globalThis.Date = RealDate };
+  }
+}
+
 export interface E9UpstreamRecord {
   method:   string;
   hostname: string;
@@ -129,16 +154,16 @@ export interface E9UpstreamReply {
   onDestroyed?: (error?: Error) => void;
 }
 
-class E9FakeIncomingMessage extends EventEmitter {
-  destroyed = false;
-
+/**
+ * A real Readable, so code that pipes the upstream response (stream/promises pipeline in the current
+ * BrokerResponseStreamRelay) and code that listens for data/end events both work on it.
+ */
+class E9FakeIncomingMessage extends Readable {
   constructor(readonly statusCode: number, readonly headers: Record<string, string>) {
     super();
   }
 
-  resume(): this { return this }
-  pause(): this { return this }
-  destroy(): this { this.destroyed = true; return this }
+  override _read(): void {}
 }
 
 class E9FakeClientRequest extends EventEmitter {
@@ -193,17 +218,16 @@ class E9FakeClientRequest extends EventEmitter {
       if (response.destroyed || this.destroyed) return;
       for (const fragment of reply.fragments ?? [body]) {
         if (response.destroyed || this.destroyed) return;
-        if (fragment.length) response.emit('data', fragment);
+        if (fragment.length) response.push(fragment);
       }
       reply.onPartial?.();
       if (reply.termination === 'hold') return;
       if (reply.termination === 'abort') {
-        response.emit('error', new Error('Synthetic upstream connection aborted'));
-        response.emit('close');
+        response.destroy(new Error('Synthetic upstream connection aborted'));
         return;
       }
       setImmediate(() => {
-        if (!response.destroyed && !this.destroyed) response.emit('end');
+        if (!response.destroyed && !this.destroyed) response.push(null);
       });
     });
   }

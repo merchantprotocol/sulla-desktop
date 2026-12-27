@@ -127,13 +127,13 @@ test Mac has relaunched successfully.
 
 2. **Pin the test Mac to the staged version.** Quit Sulla Desktop first. On
    macOS, the state file is
-   `~/Library/Application Support/Sulla Desktop/update-channel.json`. Preserve
+   `~/Library/Application Support/sulla-desktop/electron/update-channel.json`. Preserve
    its other fields and set `channel` to `nightly` plus `pinnedVersion` to the
    exact version (without the leading `v`). For example:
 
    ```bash
    VERSION=1.8.3-nightly.20261222.1
-   STATE="$HOME/Library/Application Support/Sulla Desktop/update-channel.json"
+   STATE="$HOME/Library/Application Support/sulla-desktop/electron/update-channel.json"
    python3 - "$STATE" "$VERSION" <<'PY'
    import json, os, sys
    from datetime import datetime, timezone
@@ -215,7 +215,7 @@ test Mac has relaunched successfully.
    nightly feed:
 
    ```bash
-   STATE="$HOME/Library/Application Support/Sulla Desktop/update-channel.json"
+   STATE="$HOME/Library/Application Support/sulla-desktop/electron/update-channel.json"
    python3 - "$STATE" <<'PY'
    import json, sys
    from datetime import datetime, timezone

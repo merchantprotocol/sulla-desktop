@@ -51,8 +51,9 @@ describe('ProviderLimitNormalizerRegistry', () => {
       secondary: { used_percent: 7 },
     } });
     expect(result?.windows.map(window => ({ id: window.id, windowMinutes: window.windowMinutes, usedPercent: window.usedPercent }))).toEqual([
-      { id: 'primary', windowMinutes: 10_080, usedPercent: 31 },
-      { id: 'secondary', windowMinutes: 300, usedPercent: 7 },
+      // Duration, not payload position, owns the id: the weekly window is the stable 'secondary' slot.
+      { id: 'secondary', windowMinutes: 10_080, usedPercent: 31 },
+      { id: 'primary', windowMinutes: 300, usedPercent: 7 },
     ]);
   });
 

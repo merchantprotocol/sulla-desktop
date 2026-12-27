@@ -16,9 +16,10 @@ describe('Heartbeat default migration', () => {
     };
     const migration = new ModelDefaultsHeartbeatMigration(settings, async() => true);
     const pin = { mode: 'pin' as const, provider: 'fixture-b', model: 'fixture-b-pro' };
-    expect(migration.normalize({ agentId: 'heartbeat', modelChoice: { mode: 'list' } }, false)).toEqual({ kind: 'agent', agentId: 'heartbeat' });
+    // The two-step picker (#4499) keeps the agent's model step alongside the agent.
+    expect(migration.normalize({ agentId: 'heartbeat', modelChoice: { mode: 'list' } }, false)).toEqual({ kind: 'agent', agentId: 'heartbeat', modelChoice: { mode: 'list' } });
     expect(migration.normalize({ agentId: 'heartbeat', modelChoice: pin }, false)).toEqual({ kind: 'model', choice: pin });
-    expect(migration.normalize({ agentId: 'worker-x', modelChoice: pin }, false)).toEqual({ kind: 'agent', agentId: 'worker-x' });
+    expect(migration.normalize({ agentId: 'worker-x', modelChoice: pin }, false)).toEqual({ kind: 'agent', agentId: 'worker-x', modelChoice: pin });
     const old = { chat: { kind: 'agent' as const, agentId: 'sulla' }, heartbeat: { kind: 'agent' as const, agentId: 'sulla' } };
     expect(await migration.migrate(old)).toMatchObject({ heartbeat: { kind: 'model', choice: { mode: 'list' } } });
     expect(writes).toHaveLength(2);

@@ -63,7 +63,8 @@ const scanner = new CallSiteScanner(mainRoot, [
  * CloudAccountTransport that SignOutService could be handed.
  */
 const logoutScanner = new CallSiteScanner(mainRoot, ['cloud/account/ElectronCloudAccountTransport.ts'], [
-  /[`'"](?:\$\{[^}]*\}|[\w:./-])*\/auth\/logout/,
+  // Remote Access serves its own /api/remote/v1/auth/logout route; that is this app's endpoint, not a Cloud call.
+  /[`'"](?!\/api\/remote\/)(?:\$\{[^}]*\}|[\w:./-])*\/auth\/logout/,
   /\bnew\s+FetchCloud(?:Logout|Refresh)Http\s*\(/,
   /\b(?:logoutHttp|refreshHttp)\s*:/,
   /\bimplements\b[^{]*\bCloudAccountTransport\b/,

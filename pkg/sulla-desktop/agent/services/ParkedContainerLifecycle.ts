@@ -18,6 +18,11 @@ export class ParkedContainerLifecycle {
     this.current = initial;
   }
 
+  /** The live lifecycle's mode; `undefined` while parked (close is then a no-op). */
+  get workspaceMode(): AgentContainerLifecycle['workspaceMode'] {
+    return this.current?.workspaceMode;
+  }
+
   execute<T>(action: () => T): T {
     if (!this.current) throw new Error('Cannot execute a parked container lifecycle before resume.');
     return this.current.execute(action);

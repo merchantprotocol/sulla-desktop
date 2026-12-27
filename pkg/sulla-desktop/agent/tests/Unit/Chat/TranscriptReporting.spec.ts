@@ -258,6 +258,8 @@ it('ignores an old page if the active thread changes while loading', async() => 
   });
   onTestFinished(() => { vi.mocked(ipcRenderer.invoke).mockReset(); });
   live.chat.appendMessage({ id: asMessageId('original'), kind: 'user', createdAt: 1, text: 'Original chat' });
+  // Older pages are now controller-owned keyset paging (#3666): the controller must know more history exists.
+  live.chat.setHistoryPage({ hasMore: true, cursor: null });
   const wrapper = live.mount('debug');
   await flushPromises();
   await wrapper.get('.scroller').trigger('scroll');

@@ -76,7 +76,7 @@ export class ToolRegistry {
   /** Native tool definitions that bypass convertToolToLLM (e.g. Anthropic computer use). */
   private nativeToolDefs = new Map<string, Record<string, any>>();
   private categoriesList = [
-    'agents', 'applescript', 'birch', 'desktop', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'workspace', 'workflow',
+    'agents', 'applescript', 'birch', 'desktop', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'workspace', 'workspaces', 'workflow',
     // Integration catalog categories (AP backed)
     'communication', 'developer_tools', 'productivity', 'project_management', 'crm_sales', 'marketing', 'customer_support', 'social_media', 'finance', 'file_storage', 'ecommerce', 'analytics', 'automation', 'database', 'design', 'hr_recruiting', 'ai_ml',
   ];
@@ -104,6 +104,7 @@ export class ToolRegistry {
     github:             'GitHub repository management tools.',
     slack:              'Slack messaging and reaction tools.',
     workspace:          'Tools for managing workspace folders in the Sulla Desktop data directory.',
+    workspaces:         'Shared per-repo code workspaces: reset (dump and rebuild) a workspace, and run a worker\'s branch tests in place without a push.',
     redis:              'Redis key/value store operations.',
     pg:                 'PostgreSQL database queries and transactions.',
     agents:             'Sub-agent spawning and job management — run parallel background agents and check their results.',

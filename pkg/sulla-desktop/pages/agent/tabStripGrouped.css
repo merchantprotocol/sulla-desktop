@@ -388,7 +388,7 @@ html.tab-pointer-dragging .app-titlebar .tab-anim-leave-active {
 .app-titlebar .tab-item:hover .tab-close,
 .app-titlebar .tab-active .tab-close,
 .app-titlebar .tab-active-native .tab-close {
-  visibility: visible;
+  visibility: inherit;
   transition-delay: 0s;
 }
 .app-titlebar .tab-pinned-boundary { margin-left: 12px; }

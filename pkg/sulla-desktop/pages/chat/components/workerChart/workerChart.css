@@ -213,7 +213,7 @@
   visibility: hidden;
   transition: opacity 120ms var(--mk-exit), transform 120ms var(--mk-exit);
 }
-.worker-chart__popover--ready { opacity: 1; transform: none; transition: opacity 160ms var(--mk-enter), transform 160ms var(--mk-enter); visibility: visible; }
+.worker-chart__popover--ready { opacity: 1; transform: none; transition: opacity 160ms var(--mk-enter), transform 160ms var(--mk-enter); visibility: inherit; }
 .worker-chart__popover--lite { width: auto; max-width: min(236px, calc(100vw - 16px)); padding: 8px 10px; }
 .worker-chart__popover--lite .worker-chart__popover-head { margin: 0; }
 .worker-chart__popover--lite .worker-chart__details { display: none; }

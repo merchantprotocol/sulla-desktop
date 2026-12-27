@@ -49,6 +49,8 @@ export class HiddenAgentRunInterrupter {
 export class HiddenAgentWakeRecovery {
   private suspendedTasks?: Promise<InterruptedHiddenTask[]>;
   private readonly resumesByThread = new Map<string, { jobId: string; taskIndex: number; generation: number; promise: Promise<void> }>();
+  /** Suspend round at which each task identity last got an accepted replacement run; older captures are already served. */
+  private readonly acceptedAtRound = new Map<string, number>();
   private readonly awakeWaiters = new Set<() => void>();
   private awake = true;
   private suspendRound = 0;
@@ -176,8 +178,15 @@ export class HiddenAgentWakeRecovery {
   private async resumeUntilSettled(task: InterruptedHiddenTask): Promise<void> {
     await this.waitUntilAwake();
     await this.resumeBarrier;
+    const identity = `${ task.job.jobId }#${ task.taskIndex }#${ task.generation }#${ task.threadId }`;
+    // Two wakes can capture the same interrupted run; once one replacement is accepted, a retry
+    // queued by the other must not start a second graph on the same durable thread.
+    if ((this.acceptedAtRound.get(identity) ?? 0) >= task.recoveryRound) return;
     if (!await this.isCurrentOwner(task)) return;
-    if (await this.resumeTask(task.job, task.taskIndex, task.generation, task.threadId) !== 'deferred') return;
+    const startedRound = this.suspendRound;
+    const result = await this.resumeTask(task.job, task.taskIndex, task.generation, task.threadId);
+    if (result === undefined || result === 'accepted') this.acceptedAtRound.set(identity, Math.max(startedRound, this.acceptedAtRound.get(identity) ?? 0));
+    if (result !== 'deferred') return;
     // A pending decision has its own durable delivery path; retrying here would compete with it.
     if (await this.decisions.hasPendingDecision(task.threadId).catch(() => false)) return;
     throw new Error('Hidden worker recovery dispatch deferred');

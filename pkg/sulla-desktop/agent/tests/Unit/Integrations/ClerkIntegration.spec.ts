@@ -639,7 +639,7 @@ describe('Clerk guarded egress', () => {
     const leases = new ContainerSessionLeases(binding, host, [name], 'forwarded-lifecycle', key, 60_000, {
       replace: async() => {},
       remove:  async() => {},
-    });
+    }, '2', Infinity, 'fixture-run');
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
     const graphLookup = vi.spyOn(GraphRegistry, 'get').mockImplementation((requestedThreadId) => requestedThreadId === threadId
       ? { graph: {} as any, state: cachedGraphState }
@@ -684,7 +684,7 @@ describe('Clerk guarded egress', () => {
     } });
     try {
       const lease = leases.issue(session.id);
-      const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name });
+      const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name, lifecycles: { isLive: async() => true } });
       await expect(http.execute({ ...claims, request_id: 'forwarded-request' }, 'clerk', 'get_user', { user_id: 'user_a' },
         { deadlineMs: 10_000, clerkToolSession: session.id })).resolves.toMatchObject({ success: true,
         result: { success: true, result: 'fixture result' } });
@@ -741,7 +741,7 @@ describe('Clerk guarded egress', () => {
     const leases = new ContainerSessionLeases(binding, host, [name], 'lifecycle', key, 60_000, {
       replace: async(key, value) => { written.set(key, value); },
       remove: async key => { written.delete(key); },
-    });
+    }, '2', Infinity, 'fixture-run');
     const a = host.registerSession(state, 120_000, binding);
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
     const b = agentContainerRuntimeRegistry.withRuntime(binding, () => host.registerSession(state, 120_000));
@@ -768,7 +768,7 @@ describe('Clerk guarded egress', () => {
       return fetchedReply(res, result);
     } });
     const call = async(lease: string, session?: string) => {
-      const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name });
+      const claims = await verifyCapabilityToken(lease, key, { category: 'clerk', tool: name, lifecycles: { isLive: async() => true } });
       return http.execute({ ...claims, request_id: 'fixture-request' }, 'clerk', 'get_user', { user_id: 'user_a' },
         { deadlineMs: 10_000, clerkToolSession: session });
     };
@@ -783,7 +783,8 @@ describe('Clerk guarded egress', () => {
       await expect(call(first, serviceBearer)).resolves.toMatchObject(forbidden);
       const legacy = issueCapabilityToken({ sub: binding.subject, scopes: [name] }, key);
       await expect(call(legacy, a.id)).resolves.toMatchObject(forbidden);
-      await leases.renew(a.id, () => host.rebindSession(a.id, state, 120_000, binding));
+      host.rebindSession(a.id, state, 120_000, binding);
+      await leases.prepare(a.id);
       await expect(call(first, a.id)).resolves.toMatchObject(forbidden);
       expect(f.requests).toHaveLength(0);
       expect(f.send).not.toHaveBeenCalled();
@@ -810,7 +811,7 @@ describe('Clerk guarded egress', () => {
     const leases = new ContainerSessionLeases(binding, host, ['clerk/*'], 'lifecycle', key, 60_000, {
       replace: async(name, value) => { writeFileSync(join(dir, name), value, { mode: 0o600 }); },
       remove: async name => { rmSync(join(dir, name), { force: true }); },
-    });
+    }, '2', Infinity, 'fixture-run');
     const state = { metadata: { threadId: 'nested-thread' } } as BaseThreadState;
     const unregister = agentContainerRuntimeRegistry.register(binding, leases);
     for (const id of ['launcher', 'provider', 'nested']) host.rebindSession(id, state, 120_000, binding);
@@ -820,7 +821,7 @@ describe('Clerk guarded egress', () => {
     const generation = async(id?: string) => {
       const result = read(id);
       expect(result.status).toBe(0);
-      return (await verifyCapabilityToken(result.stdout, key)).tool_session_generation;
+      return (await verifyCapabilityToken(result.stdout, key, { lifecycles: { isLive: async() => true } })).tool_session_generation;
     };
     try {
       writeFileSync(join(dir, 'SULLA_TOOL_SESSION'), 'launcher');
@@ -838,7 +839,7 @@ describe('Clerk guarded egress', () => {
         const out = spawnSync('sh', ['-ec', cmd, 'fixture', helper, dir], { encoding: 'utf8', env: { PATH: '/bin:/usr/bin' } });
         if (out.status !== 0) return { stdout: '', stderr: 'nested lease unavailable', exitCode: 1 };
         const [id, lease] = out.stdout.split('\n');
-        const signed = await verifyCapabilityToken(lease, key);
+        const signed = await verifyCapabilityToken(lease, key, { lifecycles: { isLive: async() => true } });
         const live = host.peekToolSession(id);
         const matched = live?.state === state && live.executionContext?.jti === signed.tool_session_generation;
         return { stdout: matched ? 'paired' : 'unpaired', stderr: '', exitCode: matched ? 0 : 1 };
@@ -853,11 +854,13 @@ describe('Clerk guarded egress', () => {
       } finally { guest.mockRestore(); }
 
       host.rebindSession('nested', state, 120_000, binding);
-      await leases.renew('launcher', () => host.rebindSession('launcher', state, 120_000, binding));
+      host.rebindSession('launcher', state, 120_000, binding);
+      await leases.prepare('nested');
       expect(await generation('nested')).toBe(host.peekToolSession('nested')!.executionContext!.jti);
       expect(await generation('provider')).toBe(provider);
       host.revokeSession('nested');
-      await leases.renew('launcher', () => host.rebindSession('launcher', state, 120_000, binding));
+      host.rebindSession('launcher', state, 120_000, binding);
+      await leases.retire('nested');
       expect(read('nested').status).not.toBe(0);
       await leases.close();
       expect(host.peekToolSession('provider')).toBeNull();
@@ -884,7 +887,7 @@ describe('Clerk guarded egress', () => {
     const { id } = host.registerSession(state, 60_000, binding);
     const leaseKey = deriveCapabilitySigningKey('fixture');
     const issuer = binding ? new ContainerSessionLeases(binding, host, [name], 'fixture', leaseKey, 60_000,
-      { replace: async() => {}, remove: async() => {} }) : undefined;
+      { replace: async() => {}, remove: async() => {} }, '2', Infinity, 'fixture-run') : undefined;
     const unregister = binding && issuer ? agentContainerRuntimeRegistry.register(binding, issuer) : undefined;
     if (issuer) issuer.issue(id);
     const session = host.getToolSession(id)!;

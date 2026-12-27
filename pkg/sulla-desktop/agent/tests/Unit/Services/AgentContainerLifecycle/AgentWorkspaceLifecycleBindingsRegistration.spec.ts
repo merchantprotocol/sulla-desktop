@@ -22,7 +22,7 @@ vi.mock('@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory'
 vi.mock('@pkg/utils/logging', () => ({ default: { sulla: { log: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } } }));
 vi.mock('@pkg/agent/services/BackendGraphWebSocketService', () => ({ getBackendGraphWebSocketService: vi.fn() }));
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { waitForReady: vi.fn(), end: vi.fn() } }));
-vi.mock('@pkg/agent/database/RedisClient', () => ({ redisClient: { waitForReady: vi.fn(), close: vi.fn() } }));
+vi.mock('@pkg/agent/database/RedisClient', () => ({ redisClient: { waitForReady: vi.fn(), close: vi.fn(), onReady: vi.fn(() => () => {}) } }));
 vi.mock('@pkg/agent/database/DatabaseManager', () => ({ getDatabaseManager: vi.fn() }));
 vi.mock('@pkg/agent/services/SchedulerService', () => ({ getSchedulerService: vi.fn() }));
 vi.mock('@pkg/agent/services/HeartbeatService', () => ({ getHeartbeatService: vi.fn() }));
@@ -36,6 +36,8 @@ vi.mock('@pkg/main/sullaFilesWatcher', () => ({
 }));
 vi.mock('@pkg/agent/integrations', () => ({ SullaIntegrations: vi.fn() }));
 
+import { redisClient } from '@pkg/agent/database/RedisClient';
+import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { AgentContainerWakeBindings, agentContainerWakeBindings } from '@pkg/agent/services/AgentContainerWakeBindings';
 import { AgentDependencyReclaimRegistry } from '@pkg/main/agentContainerLifecycle/AgentDependencyReclaimRuntimeFactory';
 import { AgentWorkspaceRemovalGate, AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
@@ -101,5 +103,20 @@ describe('agent-workspace-lifecycle-bindings registration', () => {
     expect(service.deps).toEqual(['database-manager']);
     expect(lifecycle.services.get('agent-container-pruner')?.deps).toContain('agent-workspace-lifecycle-bindings');
     expect(lifecycle.services.get('agent-dependency-reclaim')?.deps).toContain('agent-workspace-lifecycle-bindings');
+  });
+});
+
+// Story: The main process keeps every running chat's tools authorized, and nothing does so just by being imported
+// Asked: 2026-12-26 · Source: Jonathon, "sulla desktop chats dont have access to their tools"
+// Catches: the live-capability mirror being claimed at import time (every renderer wipes it) or never claimed at startup
+describe('live capability mirror ownership', () => {
+  it('is claimed when the main process starts its tool host, not when the module loads', async() => {
+    vi.mocked(getMCPServerHost).mockReturnValue({ start: vi.fn(async() => {}), stop: vi.fn(async() => {}) } as any);
+    const { lifecycle } = bindingsService();
+    expect(redisClient.onReady).not.toHaveBeenCalled();
+
+    await lifecycle.services.get('mcp-server-host')!.start();
+
+    expect(redisClient.onReady).toHaveBeenCalledTimes(1);
   });
 });

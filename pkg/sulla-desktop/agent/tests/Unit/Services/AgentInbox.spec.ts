@@ -2,18 +2,17 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { A2aInboundEnvelope } from '../../../../shared/conversationServerA2a';
 import { AgentInbox, type AgentInboxClaim, type AgentInboxClaimOptions, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxScheduler, type AgentInboxTarget } from '../../../services/AgentInbox';
 import { ConsumedInputRegistry } from '../../../services/ConsumedInputRegistry';
 
 class MemoryInboxRepository implements AgentInboxRepository {
-  readonly rows = new Map<string, { entry: AgentInboxEntry; delivered: boolean; owner?: string; leaseExpiresAt?: number }>();
-  renewals=0;
-  constructor(private readonly leaseMs=120_000){}
+  readonly rows = new Map<string, { entry: AgentInboxEntry; delivered: boolean; owner?: string }>();
+  releaseAllCalls=0; failNextRelease=false;
   async enqueue(entry: AgentInboxEntry): Promise<boolean> { const id=entry.envelope.ids.messageId; if(this.rows.has(id)) return false; this.rows.set(id,{entry,delivered:false}); return true; }
-  async claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim> { const now=Date.now();const entries=[...this.rows.values()].filter(row => !row.delivered && (!row.owner||(row.leaseExpiresAt??0)<now) && row.entry.target.channel===target.channel && (!target.threadId || !row.entry.target.threadId || row.entry.target.threadId===target.threadId)).map(row => { row.owner=owner;row.leaseExpiresAt=now+this.leaseMs;return row.entry; }); return {owner,target,entries}; }
-  async renew(claim: AgentInboxClaim): Promise<void> { this.renewals++;for(const entry of claim.entries){const row=this.rows.get(entry.envelope.ids.messageId);if(row?.owner===claim.owner)row.leaseExpiresAt=Date.now()+this.leaseMs;} }
+  async claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim> { const entries=[...this.rows.values()].filter(row => !row.delivered && !row.owner && row.entry.target.channel===target.channel && (!target.threadId || !row.entry.target.threadId || row.entry.target.threadId===target.threadId)).map(row => { row.owner=owner;return row.entry; }); return {owner,target,entries}; }
+  async releaseAllClaims(): Promise<void> { this.releaseAllCalls++; if(this.failNextRelease){this.failNextRelease=false;throw new Error('release query failed');} for(const row of this.rows.values()) if(!row.delivered) delete row.owner; }
   async acknowledge(claim: AgentInboxClaim): Promise<void> { for(const entry of claim.entries){ const row=this.rows.get(entry.envelope.ids.messageId); if(row?.owner===claim.owner) row.delivered=true; } }
   async acknowledgeIds(target: AgentInboxTarget, messageIds: string[]): Promise<void> { for(const id of messageIds){const row=this.rows.get(id);if(row?.entry.target.channel===target.channel&&row.entry.target.threadId===target.threadId) {row.delivered=true;delete row.owner;}} }
   async release(claim: AgentInboxClaim): Promise<void> { for(const entry of claim.entries){ const row=this.rows.get(entry.envelope.ids.messageId); if(row?.owner===claim.owner) delete row.owner; } }
@@ -54,7 +53,7 @@ describe('AgentInbox',()=>{
   });
   it('does not schedule a cap handoff for a deferred wake',async()=>{ // risk: retry storm
     const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();delivery.receipt='deferred';const scheduler=new ManualScheduler();await repository.enqueue(entry('deferred'));
-    const inbox=new AgentInbox(repository,delivery,undefined,1,30_000,scheduler);expect(await inbox.flush(entry('deferred').target)).toBe(0);expect(scheduler.callbacks).toHaveLength(0);
+    const inbox=new AgentInbox(repository,delivery,undefined,1,scheduler);expect(await inbox.flush(entry('deferred').target)).toBe(0);expect(scheduler.callbacks).toHaveLength(0);
   });
   it('atomically assigns a message to only one concurrent consumer',async()=>{ // risk: duplicate turns
     const repository=new MemoryInboxRepository();await repository.enqueue(entry('once'));const a=await repository.claim(entry('once').target,'a');const b=await repository.claim(entry('once').target,'b');
@@ -79,10 +78,50 @@ describe('AgentInbox',()=>{
     const repository=new MemoryInboxRepository();await repository.enqueue(entry('first'));const delivery=new RecordingDelivery();delivery.onWake=()=>{delivery.onWake=undefined;void repository.enqueue(entry('late'));};
     const inbox=new AgentInbox(repository,delivery);expect(await inbox.flush(entry('first').target)).toBe(2);expect(delivery.batches).toHaveLength(2);
   });
-  it('renews a claim throughout a turn so an expired original lease cannot be reclaimed',async()=>{ // risk: duplicate agent turns
-    const repository=new MemoryInboxRepository(25);const delivery=new RecordingDelivery();let finish!:()=>void;const gate=new Promise<void>(resolve=>{finish=resolve;});delivery.onWake=()=>gate;
-    const inbox=new AgentInbox(repository,delivery,undefined,8,5);const receiving=inbox.receive(entry('long-turn'));await new Promise(resolve=>setTimeout(resolve,45));
-    expect((await repository.claim(entry('long-turn').target,'competing-consumer')).entries).toHaveLength(0);expect(repository.renewals).toBeGreaterThan(0);finish();expect(await receiving).toBe('delivered');
+  // Story: A claimed inbox message is never delivered twice, however long the agent's turn runs.
+  // Asked: 2026-12-23 · Source: Remove-the-band-aids brief, Phase 3 (Memory/sulla/remove-bandaids/BRIEF.md)
+  // Catches: a claim being released or expiring mid-turn so a second consumer re-delivers the same message
+  it('keeps a claim held for the whole turn, however long, so no one else can take the message',async()=>{
+    vi.useFakeTimers();
+    try {
+      const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();let finish!:()=>void;const gate=new Promise<void>(resolve=>{finish=resolve;});delivery.onWake=()=>gate;
+      const inbox=new AgentInbox(repository,delivery);const receiving=inbox.receive(entry('long-turn'));await vi.advanceTimersByTimeAsync(2*60*60_000);
+      expect((await repository.claim(entry('long-turn').target,'competing-consumer')).entries).toHaveLength(0);
+      finish();expect(await receiving).toBe('delivered');expect(delivery.delivered).toEqual(['long-turn']);
+      expect(await inbox.flush(entry('long-turn').target)).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+  // Story: A claim left behind by a crashed process is released on next start and the message is delivered.
+  // Asked: 2026-12-23 · Source: Remove-the-band-aids brief, Phase 3 (Memory/sulla/remove-bandaids/BRIEF.md)
+  // Catches: a crash while a message is claimed stranding it forever now that claims never expire
+  it('releases a claim left by a crashed process on startup and delivers the message once',async()=>{
+    const repository=new MemoryInboxRepository();await repository.enqueue(entry('stuck'));
+    expect((await repository.claim(entry('stuck').target,'crashed-process')).entries).toHaveLength(1);
+    expect((await repository.claim(entry('stuck').target,'other')).entries).toHaveLength(0);
+    const delivery=new RecordingDelivery();
+    const restarted=new AgentInbox(repository,delivery);
+    expect(await restarted.replayPending()).toBe(1);
+    expect(delivery.delivered).toEqual(['stuck']);expect(repository.rows.get('stuck')?.delivered).toBe(true);
+  });
+  it('frees stale claims exactly once, before the first claim, and shares one in-flight query',async()=>{
+    const repository=new MemoryInboxRepository();await repository.enqueue(entry('a'));repository.rows.get('a')!.owner='crashed-process';
+    const order:string[]=[];const claim=repository.claim.bind(repository);const release=repository.releaseAllClaims.bind(repository);
+    repository.claim=async(...args)=>{order.push('claim');return claim(...args);};repository.releaseAllClaims=async()=>{order.push('release');return release();};
+    const delivery=new RecordingDelivery();const inbox=new AgentInbox(repository,delivery);
+    await Promise.all([inbox.flush(entry('a').target),inbox.flush(entry('a').target)]);await inbox.flush(entry('a').target);
+    expect(order.filter(step=>step==='release')).toHaveLength(1);expect(order[0]).toBe('release');expect(delivery.delivered).toEqual(['a']);
+  });
+  // Story: A failed stale-claim release query is retried on the next claim instead of being remembered as done.
+  // Asked: 2026-12-23 · Source: Remove-the-band-aids brief, Phase 3 (Memory/sulla/remove-bandaids/BRIEF.md)
+  // Catches: one transient DB error at startup leaving crashed-process claims stuck for the rest of the session
+  it('retries the stale-claim release on the next claim after the query fails',async()=>{
+    const repository=new MemoryInboxRepository();await repository.enqueue(entry('stuck'));repository.rows.get('stuck')!.owner='crashed-process';
+    const delivery=new RecordingDelivery();const inbox=new AgentInbox(repository,delivery);
+    repository.failNextRelease=true;
+    await expect(inbox.replayPending()).rejects.toThrow('release query failed');
+    expect(delivery.delivered).toEqual([]);
+    expect(await inbox.replayPending()).toBe(1);
+    expect(repository.releaseAllCalls).toBe(2);expect(delivery.delivered).toEqual(['stuck']);
   });
   it('reserves before awaiting registration and drains a late arrival without concurrent turns',async()=>{ // risk: duplicate and out-of-order agent turns
     const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();let finishFirst!:()=>void;const firstGate=new Promise<void>(resolve=>{finishFirst=resolve;});let active=0;let maxActive=0;
@@ -94,7 +133,7 @@ describe('AgentInbox',()=>{
   it('hands off after the drain cap so repeated late arrivals are all delivered in order',async()=>{ // risk: late-message loss
     const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();const scheduler=new ManualScheduler();let active=0;let maxActive=0;let nextLate=0;
     delivery.onWake=async()=>{active++;maxActive=Math.max(maxActive,active);if(nextLate<10)await repository.enqueue(entry(`late-${++nextLate}`));active--;};
-    await repository.enqueue(entry('first'));const inbox=new AgentInbox(repository,delivery,undefined,8,30_000,scheduler);
+    await repository.enqueue(entry('first'));const inbox=new AgentInbox(repository,delivery,undefined,8,scheduler);
     await inbox.flush(entry('first').target);
     while(scheduler.callbacks.length){scheduler.callbacks.shift()!();await new Promise(resolve=>setImmediate(resolve));}
     expect(delivery.delivered).toEqual(['first',...Array.from({length:10},(_,index)=>`late-${index+1}`)]);expect(maxActive).toBe(1);expect(scheduler.callbacks).toHaveLength(0);
@@ -141,7 +180,7 @@ describe('AgentInbox',()=>{
     expect(frame).not.toContain('\u2029');
   });
   it('returns only after the remote message is persisted, then schedules delivery separately',async()=>{ // risk: cursor advances only after a durable enqueue, not after a slow agent turn
-    const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();const scheduler=new ManualScheduler();const inbox=new AgentInbox(repository,delivery,undefined,8,30_000,scheduler);
+    const repository=new MemoryInboxRepository();const delivery=new RecordingDelivery();const scheduler=new ManualScheduler();const inbox=new AgentInbox(repository,delivery,undefined,8,scheduler);
     const remoteEntry:AgentInboxEntry={target:{channel:'local-agent',threadId:'local-thread-1',agentId:'local-agent'},envelope:{from:'remote',kind:'peer',body:'untrusted',ids:{messageId:'cloud-durable'}}};
 
     expect(await inbox.receive(remoteEntry,{returnAfterDurableEnqueue:true})).toBe('queued');
@@ -159,10 +198,10 @@ describe('AgentInbox',()=>{
     const legacyRepo:AgentInboxRepository={
       enqueue:e=>base.enqueue(e),
       claim:(target,owner)=>{ claimCalls++; return base.claim(target,owner); },
-      renew:c=>base.renew(c),
       acknowledge:c=>base.acknowledge(c),
       acknowledgeIds:(t,ids)=>base.acknowledgeIds(t,ids),
       release:c=>base.release(c),
+      releaseAllClaims:()=>base.releaseAllClaims(),
       pendingTargets:()=>base.pendingTargets(),
     };
     const delivery={
@@ -193,9 +232,8 @@ describe('AgentInbox',()=>{
       override async claim(target:AgentInboxTarget,owner:string,options?:AgentInboxClaimOptions):Promise<AgentInboxClaim>{
         const excludedIds=new Set(options?.excludeMessageIds??[]);
         const excludedKinds=new Set(options?.excludeKinds??[]);
-        const now=Date.now();
         const eligible=[...this.rows.values()].filter(row=>!row.delivered
-          && (!row.owner || (row.leaseExpiresAt??0)<now)
+          && !row.owner
           && row.entry.target.channel===target.channel
           && (!target.threadId || !row.entry.target.threadId || row.entry.target.threadId===target.threadId)
           && !excludedIds.has(row.entry.envelope.ids.messageId)
@@ -203,7 +241,7 @@ describe('AgentInbox',()=>{
           && !excludedKinds.has(row.entry.envelope.kind));
         if(!eligible.length) return {owner,target,entries:[]};
         const firstIsHuman=eligible[0].entry.envelope.kind==='human';
-        const batch=eligible.filter(row=>(row.entry.envelope.kind==='human')===firstIsHuman).map(row=>{row.owner=owner;row.leaseExpiresAt=now+120_000;return row.entry;});
+        const batch=eligible.filter(row=>(row.entry.envelope.kind==='human')===firstIsHuman).map(row=>{row.owner=owner;return row.entry;});
         return {owner,target,entries:batch};
       }
       async hasPending(target:AgentInboxTarget,options?:AgentInboxClaimOptions):Promise<boolean>{
@@ -227,7 +265,7 @@ describe('AgentInbox',()=>{
       isRunning:()=>false,
       canWake:(_t,entries)=>!entries.some(e=>e.envelope.ids.parentLifecycleNotice===true),
       wake:async(_t,_b,entries)=>{delivered.push(entries.map(e=>e.envelope.ids.messageId));return 'accepted';},
-    },undefined,1,30_000,scheduler);
+    },undefined,1,scheduler);
 
     expect(await inbox.flush(target)).toBe(1);
     expect(delivered).toEqual([['decision-answer:1']]);
@@ -257,15 +295,15 @@ describe('AgentInbox',()=>{
         const entries=eligible.filter(row=>(row.entry.envelope.kind==='human')===firstIsHuman).map(row=>{row.owner=owner;return row.entry;});
         return {owner,target:t,entries};
       },
-      renew:c=>repository.renew(c),
       acknowledge:c=>repository.acknowledge(c),
       acknowledgeIds:(t,ids)=>repository.acknowledgeIds(t,ids),
       release:c=>repository.release(c),
+      releaseAllClaims:()=>repository.releaseAllClaims(),
       pendingTargets:()=>repository.pendingTargets(),
     },{
       isRunning:()=>false,
       wake:async(_t,_b,entries)=>{delivered.push(entries.map(e=>e.envelope.ids.messageId));return 'accepted';},
-    },undefined,8,30_000,undefined,undefined,consumed);
+    },undefined,8,undefined,undefined,consumed);
 
     expect(await inbox.flush(target)).toBe(1);
     expect(delivered).toEqual([['human-after-consumed']]);
@@ -291,10 +329,10 @@ describe('AgentInbox',()=>{
         const entries=eligible.filter(row=>(row.entry.envelope.kind==='human')===firstIsHuman).map(row=>{row.owner=owner;return row.entry;});
         return {owner,target:t,entries};
       },
-      renew:c=>repository.renew(c),
       acknowledge:c=>repository.acknowledge(c),
       acknowledgeIds:(t,ids)=>repository.acknowledgeIds(t,ids),
       release:c=>repository.release(c),
+      releaseAllClaims:()=>repository.releaseAllClaims(),
       pendingTargets:()=>repository.pendingTargets(),
     },{
       isRunning:()=>true,
@@ -332,10 +370,10 @@ describe('AgentInbox',()=>{
         const entries=eligible.filter(row=>(row.entry.envelope.kind==='human')===firstIsHuman).map(row=>{row.owner=owner;return row.entry;});
         return {owner,target:t,entries};
       },
-      renew:c=>base.renew(c),
       acknowledge:c=>base.acknowledge(c),
       acknowledgeIds:(t,ids)=>base.acknowledgeIds(t,ids),
       release:c=>base.release(c),
+      releaseAllClaims:()=>base.releaseAllClaims(),
       pendingTargets:()=>base.pendingTargets(),
     };
     const orgEntry=(id:string,hostSeq:number):AgentInboxEntry=>({

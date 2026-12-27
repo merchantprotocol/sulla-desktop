@@ -519,16 +519,123 @@ class E9Scripts {
   }
 }
 
+type E9StepEntry = { step: string; ok: boolean; value?: unknown; error?: unknown };
+
+/**
+ * Local-authority behaviour changed on purpose after the E9 freeze, one rule per commit. Each rule
+ * checks the legacy answer it replaces, so a legacy change still fails the comparison.
+ */
+class IntendedScenarioDrift {
+  /** 30acc6ef (#3520): the broker returns upstream responses as they are (no JSON-only, redirect or compression refusals, no response redaction). */
+  private static readonly passThrough: Record<string, { legacy: Record<string, unknown>; current: unknown }> = {
+    'item.http approved': { legacy: { code: 'invalid_upstream_response', message: 'Expected a JSON response' }, current: { status: 201, headers: { 'content-type': 'text/plain' }, body: 'Bearer ask-secret accepted' } },
+    'github api redirect denied': { legacy: { code: 'redirect_denied' }, current: { status: 302, headers: { location: 'https://evil.example.test/' }, body: '' } },
+    'github api compressed': { legacy: { code: 'invalid_upstream_response', message: 'Compressed broker responses are not accepted' }, current: { status: 200, headers: { 'content-encoding': 'gzip' }, body: 'zz' } },
+    'github api bad json': { legacy: { code: 'invalid_upstream_response', message: 'Expected a JSON response' }, current: { status: 200, headers: { 'content-type': 'application/json' }, body: 'not json' } },
+    // 86e1ebc4 (#2972): api.github.com is already pinned to its validated public address in the
+    // resolver cache, so a later private DNS answer is never used; the call reaches that public pin.
+    // Fresh private answers are still refused (ValidatedUpstreamResolver, LocalAuthorityUpstreamClientComposition.spec).
+    'github api private address': { legacy: { code: 'destination_denied' }, current: { status: 404, headers: { 'content-type': 'application/json' }, body: { error: 'not_found' } } },
+  };
+
+  /**
+   * Upstream requests: 30acc6ef (#3520) stopped forcing `accept-encoding: identity` (compressed responses
+   * pass through), and the cached-pin GitHub call above now reaches api.github.com/private.
+   */
+  static upstream(legacyRequests: unknown[]): unknown[] {
+    type UpstreamRecord = { method: string; hostname: string; path: string; headers: Record<string, string>; body: string; port: number };
+    const records = (legacyRequests as UpstreamRecord[]).map(record => {
+      const { 'accept-encoding': encoding, ...headers } = record.headers;
+      if (encoding !== undefined) expect(encoding, `${ record.method } ${ record.path } legacy accept-encoding`).toBe('identity');
+      return { ...record, headers };
+    });
+    const githubUser = records.find(record => record.hostname === 'api.github.com' && record.method === 'GET' && record.path === '/user');
+    const before = records.findIndex(record => record.hostname === 'api.github.com' && record.path === '/user/repos');
+    expect(githubUser, 'legacy GitHub /user request').toBeDefined();
+    expect(before, 'legacy GitHub /user/repos request').toBeGreaterThanOrEqual(0);
+    records.splice(before + 1, 0, { ...githubUser!, path: '/private', body: '' });
+    return records;
+  }
+
+  /**
+   * Tables: the agent-saved login row carries the b4001170 (#3467) website policy and integration ref.
+   * Its ciphertext seals that different plaintext, so the sealed columns of that one row are compared
+   * through the decrypted item in the step transcript instead; every other row and column must match.
+   */
+  static tables(legacyTables: Record<string, string[]>, currentTables: Record<string, string[]>): [Record<string, string[]>, Record<string, string[]>] {
+    const sealed = ['ciphertext', 'encrypted_item_key'];
+    const agentLogin = (row: Record<string, unknown>) => row.item_type === 'login' && row.integration_ref === `website/${ row.id }`;
+    const unsealed = (rows: string[], drift: boolean) => rows.map(text => {
+      const row = JSON.parse(text) as Record<string, unknown>;
+      const legacyLogin = drift && row.item_type === 'login' && (row.agent_policy as { sites?: string[] } | null)?.sites?.includes('site.example.test');
+      if (legacyLogin) {
+        expect(row.integration_ref).toBeNull();
+        Object.assign(row, {
+          agent_policy: { ...(row.agent_policy as Record<string, unknown>), level: 'autofill', agents: [], sites: [] },
+          integration_ref: `website/${ row.id }`,
+        });
+      }
+      if (legacyLogin || agentLogin(row)) for (const column of sealed) row[column] = '<sealed>';
+      return JSON.stringify(row);
+    });
+    const legacyItems = unsealed(legacyTables.items ?? [], true);
+    const currentItems = unsealed(currentTables.items ?? [], false);
+    expect(currentItems.filter(text => text.includes('"<sealed>"')), 'one agent-saved website login').toHaveLength(1);
+    return [{ ...currentTables, items: currentItems }, { ...legacyTables, items: legacyItems }];
+  }
+
+  static steps(legacySteps: unknown[]): unknown[] {
+    return (legacySteps as E9StepEntry[]).map(entry => IntendedScenarioDrift.step(entry));
+  }
+
+  private static step(entry: E9StepEntry): E9StepEntry {
+    const passThrough = IntendedScenarioDrift.passThrough[entry.step];
+    if (passThrough) {
+      expect(entry.ok, `${ entry.step } was refused by legacy`).toBe(false);
+      expect(entry.error, `${ entry.step } legacy refusal`).toMatchObject(passThrough.legacy);
+      return { step: entry.step, ok: true, value: passThrough.current };
+    }
+    if (entry.step === 'github api upstream error text') {
+      const value = entry.value as { body: string };
+      expect(value.body).toBe('boom [REDACTED]');
+      return { ...entry, value: { ...value, body: 'boom ghp_personal_secret' } };
+    }
+    if (entry.step === 'desktop cloud request absolute url') {
+      // 7b967365 (#3622): the origin check stays, the strict path allowlist is gone.
+      expect(entry.error).toMatchObject({ code: 'destination_denied', message: 'Sulla Cloud request must use an allowlisted relative path' });
+      return { ...entry, error: { ...(entry.error as Record<string, unknown>), message: 'Sulla Cloud request must target the configured Sulla Cloud origin' } };
+    }
+    return { ...entry, value: IntendedScenarioDrift.walk(entry.value) };
+  }
+
+  private static walk(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(item => IntendedScenarioDrift.walk(item));
+    if (!value || typeof value !== 'object') return value;
+    const record = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, IntendedScenarioDrift.walk(item)])) as Record<string, unknown>;
+    if (typeof record.accountId === 'string' && 'connected' in record && record.properties && typeof record.properties === 'object') {
+      // b4001170 (#3467): integration metadata reports each account's effective agent access level. An
+      // account the agent created itself keeps AgentItemWriter's metadata policy; the rest are autofill.
+      return { ...record, properties: { ...(record.properties as Record<string, unknown>), llm_access: record.accountId === 'agent' ? 'metadata' : 'autofill' } };
+    }
+    if (record.type === 'login' && record.name === 'Agent Login' && typeof record.id === 'string') {
+      // b4001170 (#3467): an agent-saved login with a web URL is a website login: autofill for any agent, bound to its own site.
+      return { ...record, agentPolicy: { ...(record.agentPolicy as Record<string, unknown>), level: 'autofill', agents: [], sites: [] }, integration: { accountId: record.id, integrationId: 'website' } };
+    }
+    return record;
+  }
+}
+
 /** Runs a scenario on both implementations and asserts the transcripts are identical. */
 class E9Equivalence {
-  static async assertSame(steps: E9Step[]): Promise<E9Transcript> {
+  static async assertSame(steps: E9Step[], drift?: typeof IntendedScenarioDrift): Promise<E9Transcript> {
     const runner = new E9ScenarioRunner();
     const before = await runner.run(LegacyLocalVaultAuthority as unknown as E9AuthorityConstructor, steps);
     const after = await runner.run(LocalVaultAuthority as unknown as E9AuthorityConstructor, steps);
-    expect(after.steps).toEqual(before.steps);
-    expect(after.upstream).toEqual(before.upstream);
+    expect(after.steps).toEqual(drift ? drift.steps(before.steps) : before.steps);
+    expect(after.upstream).toEqual(drift ? drift.upstream(before.upstream) : before.upstream);
     expect(after.relays).toEqual(before.relays);
-    expect(after.tables).toEqual(before.tables);
+    const [currentTables, expectedTables] = drift ? drift.tables(before.tables, after.tables) : [after.tables, before.tables];
+    expect(currentTables).toEqual(expectedTables);
     return before;
   }
 }
@@ -538,7 +645,7 @@ afterEach(() => { vi.restoreAllMocks() });
 describe.sequential('E9 LocalVaultAuthority scenarios (legacy == current)', () => {
   it('unlock, human items, agent writes, integrations, broker HTTP, streams, relays, OAuth, Sulla Cloud and lock behave identically', async() => {
     // risk: secret disclosure / permissions / data accuracy — the whole local authority surface must not drift.
-    const transcript = await E9Equivalence.assertSame(E9Scripts.core());
+    const transcript = await E9Equivalence.assertSame(E9Scripts.core(), IntendedScenarioDrift);
     // The scenario must really exercise the upstream and relay paths, not fail early everywhere.
     expect(transcript.upstream.length).toBeGreaterThan(5);
     expect(transcript.relays.length).toBeGreaterThan(0);

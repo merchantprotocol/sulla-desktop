@@ -88,8 +88,8 @@ class MemoryAgentInboxRepository implements AgentInboxRepository {
     }
     return { owner, target, entries };
   }
-  async renew(claim: AgentInboxClaim): Promise<void> {
-    for (const entry of claim.entries) if (this.rows.get(entry.envelope.ids.messageId)?.owner !== claim.owner) throw new Error('lost inbox claim');
+  async releaseAllClaims(): Promise<void> {
+    for (const row of this.rows.values()) if (!row.delivered) delete row.owner;
   }
   async acknowledge(claim: AgentInboxClaim): Promise<void> {
     for (const entry of claim.entries) {
@@ -179,7 +179,7 @@ function makeInbox(repository: MemoryAgentInboxRepository, delivery: RecordingDe
     wake: (target, batch, entries) => delivery.wake(target, batch, entries),
     canWake: (target, entries) => delivery.canWake(target, entries),
     isObsolete: delivery.isObsolete ? (target, entry) => delivery.isObsolete!(target, entry) : undefined,
-  }, undefined, 8, 30_000);
+  }, undefined, 8);
 }
 
 describe('direct-parent lifecycle notices', () => {

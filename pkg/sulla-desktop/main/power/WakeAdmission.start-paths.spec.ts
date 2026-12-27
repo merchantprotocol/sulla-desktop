@@ -263,7 +263,7 @@ const WAKE_PRODUCERS:WakeProducer[] = [
     producer: 'delegated spawn_agent task start',
     boundary: 'AgentContainerStartAdmission (container) + ModelCliStartAdmission (CLI)',
     hops: [
-      { file: 'agent/tools/agents/spawn_agent.ts', reaches: /createAgentContainerLifecycle\(\{/, note: 'delegated worker -> createAgentContainerLifecycle' },
+      { file: 'agent/tools/agents/spawn_agent.ts', reaches: /createAgentContainerLifecycle\(/, note: 'delegated worker -> createAgentContainerLifecycle' },
       ...SHARED_TURN_PATH.slice(-2),
     ],
   },

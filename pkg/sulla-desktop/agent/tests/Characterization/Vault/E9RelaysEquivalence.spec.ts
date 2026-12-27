@@ -394,7 +394,60 @@ async function runBoth(scenario: (mod: RelayModule) => Promise<unknown[]>): Prom
   return [results[0], results[1]];
 }
 
-describe('E9 relays: legacy vs current behave identically', () => {
+/**
+ * Named drift #3494 (Product Owner approved 2026-12-08; issue #4643): the relays now pass upstream
+ * frames and caller commands through verbatim, where the frozen legacy copy redacted credential-shaped
+ * values and dropped secret/cookie keys. services/sulla-vault/test/sullaCloudRelaySession.spec.ts pins the
+ * verbatim behaviour. Each drift starts from the legacy transcript and rewrites only the named entries, so
+ * every other handle, error, event and socket frame must still match the legacy relays exactly.
+ */
+class Issue3494VerbatimDrift {
+  private constructor(private readonly transcript: unknown[]) {}
+
+  static from(legacy: unknown[]): Issue3494VerbatimDrift {
+    return new Issue3494VerbatimDrift(structuredClone(legacy));
+  }
+
+  /** Replace the payload of the relayed event with this sequence number. */
+  event(sequence: number, payload: unknown): this {
+    const event = Issue3494VerbatimDrift.events(this.transcript).find(entry => (entry as any)?.sequence === sequence) as any;
+    if (!event) throw new Error(`named drift: no relayed event with sequence ${ sequence }`);
+    event.payload = payload;
+    return this;
+  }
+
+  /** Replace one frame written to an upstream socket. */
+  socketSend(redacted: string, verbatim: string): this {
+    let replaced = 0;
+    const visit = (value: unknown): void => {
+      if (!Array.isArray(value)) return;
+      if (value.length === 2 && value[0] === 'send' && value[1] === redacted) {
+        value[1] = verbatim;
+        replaced++;
+        return;
+      }
+      value.forEach(visit);
+    };
+    this.transcript.forEach(visit);
+    if (replaced !== 1) throw new Error(`named drift: expected one socket frame ${ redacted }, found ${ replaced }`);
+    return this;
+  }
+
+  value(): unknown[] {
+    return this.transcript;
+  }
+
+  static events(transcript: unknown[]): unknown[] {
+    return ((transcript as any[]).find(entry => entry[0] === 'events')?.[1] ?? []) as unknown[];
+  }
+
+  /** The relayed events minus the ones that echo an upstream frame which itself carried the value. */
+  static eventsExcept(transcript: unknown[], sequences: number[]): string {
+    return JSON.stringify(Issue3494VerbatimDrift.events(transcript).filter(entry => !sequences.includes((entry as any)?.sequence)));
+  }
+}
+
+describe('E9 relays: legacy vs current behave identically (named drift #3494)', () => {
   beforeEach(() => {
     vi.useFakeTimers({ now: T0, toFake: ['Date'] });
     vi.stubGlobal('WebSocket', FakeBrowserSocket);
@@ -419,10 +472,12 @@ describe('E9 relays: legacy vs current behave identically', () => {
   });
 
   it('Sulla Cloud relay: open, frames, send allow-list, upstream close', async() => {
-    // risk: credential leak — the Bearer token must be redacted out of relayed frames.
+    // risk: credential leak — the relay never adds the Bearer token to relayed frames.
     const [old, next] = await runBoth(sullaCloudLifecycle);
-    expect(next).toEqual(old);
-    expect(JSON.stringify((next as any[]).find(entry => entry[0] === 'events'))).not.toContain('cloud-secret-token');
+    // Named drift #3494 / #4643: the upstream hello frame is relayed verbatim (legacy redacted its auth field).
+    expect(next).toEqual(Issue3494VerbatimDrift.from(old).event(1, { data: '{"t":"hello","auth":"cloud-secret-token"}' }).value());
+    // The token only reaches events inside the upstream frame that itself carried it.
+    expect(Issue3494VerbatimDrift.eventsExcept(next, [1])).not.toContain('cloud-secret-token');
     expect(next[1]).toEqual(['open', { ok: { relayId: 'relay-cloud', expiresAt: T0 + 30 * 60_000 } }]);
   });
 
@@ -439,10 +494,20 @@ describe('E9 relays: legacy vs current behave identically', () => {
   });
 
   it('Discord gateway relay: identify, heartbeat, resume and command allow-list', async() => {
-    // risk: credential leak — the bot token and session id never reach relay events.
+    // risk: credential leak — the relay never adds the bot token to relay events.
     const [old, next] = await runBoth(discordLifecycle);
-    expect(next).toEqual(old);
-    expect(JSON.stringify((next as any[]).find(entry => entry[0] === 'events'))).not.toContain('bot-token-xyz');
+    // Named drift #3494 / #4643: READY, MESSAGE_CREATE and the caller's presence command pass verbatim
+    // (legacy dropped session_id/resume_gateway_url/cookie and redacted the session id and bot token).
+    const drift = Issue3494VerbatimDrift.from(old)
+      .event(1, { session_id: 'sess-abcdef', resume_gateway_url: 'wss://us-east1.discord.gg', user: { id: '1' } })
+      .event(2, { content: 'leak sess-abcdef and bot-token-xyz', nested: { cookie: 'c', ok: true } })
+      .socketSend(
+        '{"op":3,"d":{"since":5,"activities":[{"name":"[redacted]"}],"status":"dnd","afk":true}}',
+        '{"op":3,"d":{"since":5,"activities":[{"name":"sess-abcdef"}],"status":"dnd","afk":true}}',
+      );
+    expect(next).toEqual(drift.value());
+    // The bot token only reaches events inside the upstream MESSAGE_CREATE that itself carried it.
+    expect(Issue3494VerbatimDrift.eventsExcept(next, [2])).not.toContain('bot-token-xyz');
   });
 
   it('Discord gateway relay: bootstrap failures and resume URL checks', async() => {
@@ -452,10 +517,15 @@ describe('E9 relays: legacy vs current behave identically', () => {
   });
 
   it('Enterprise gateway relay: lobby, session, audio and ack routing', async() => {
-    // risk: credential leak + audio integrity — api key redacted, chunks validated byte-exactly.
+    // risk: credential leak + audio integrity — the relay never adds the api key to events; chunks validated byte-exactly.
     const [old, next] = await runBoth(enterpriseLifecycle);
-    expect(next).toEqual(old);
-    expect(JSON.stringify((next as any[]).find(entry => entry[0] === 'events'))).not.toContain('ent-api-key-123');
+    // Named drift #3494 / #4643: lobby and session frames pass verbatim (legacy redacted the key and dropped `secret`).
+    const drift = Issue3494VerbatimDrift.from(old)
+      .event(1, { event_type: 'call', _msg_id: 'm1', note: 'ent-api-key-123', secret: 's' })
+      .event(3, { event_type: 'transcript', _msg_id: 'm2', url: 'wss://gateway.example.test:8443/ws/listener/sess_1?apiKey=ent-api-key-123' });
+    expect(next).toEqual(drift.value());
+    // The api key only reaches events inside the upstream frames that themselves carried it.
+    expect(Issue3494VerbatimDrift.eventsExcept(next, [1, 3])).not.toContain('ent-api-key-123');
   });
 
   it('Enterprise gateway relay: destination checks and lobby connect failure', async() => {

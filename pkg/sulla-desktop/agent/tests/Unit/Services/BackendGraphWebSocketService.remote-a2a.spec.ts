@@ -28,7 +28,7 @@ class MemoryInboxRepository implements AgentInboxRepository {
     }
     return { owner, target, entries };
   }
-  async renew(): Promise<void> {}
+  async releaseAllClaims(): Promise<void> {}
   async acknowledge(claim: AgentInboxClaim): Promise<void> {
     for (const entry of claim.entries) {
       const row = this.rows.get(entry.envelope.ids.messageId);
@@ -95,7 +95,7 @@ function createService(repository = new MemoryInboxRepository()) {
   const guard = new ReceiverRunGuard();
   service.inboxRunGuard = guard;
   service.wsService = { send: vi.fn() };
-  service.agentInbox = new AgentInbox(repository, delivery, guard, 8, 30_000, scheduler);
+  service.agentInbox = new AgentInbox(repository, delivery, guard, 8, scheduler);
   service.inboxReceiverResolver = {
     resolve: async(channel: string) => ({ channel, agentId: channel }),
   };
@@ -118,7 +118,7 @@ function createIdleDispatchService(repository = new MemoryInboxRepository()) {
   service.agentInbox = new AgentInbox(repository, {
     isRunning: target => guard.isActive(target) || service.inboxThread(target) !== undefined,
     wake: async(target, batch, entries, context) => service.wakeInbox(target, batch, entries, context),
-  }, guard, 8, 30_000, scheduler);
+  }, guard, 8, scheduler);
   service.inboxReceiverResolver = { resolve: vi.fn(async() => { throw new Error('A2A must not resolve a bare agent name'); }) };
   return { service, repository, scheduler, guard, dispatchToAgent };
 }
