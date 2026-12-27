@@ -59,6 +59,17 @@ export class DelegatedContainerLifecycleSession {
     this.logger = dependencies.logger ?? Logging.background;
   }
 
+  /** Launch the initial container lifecycle under the recovery tracker and construct a session. */
+  static async start(
+    factory: () => Promise<AgentContainerLifecycle>,
+    context: DelegatedContainerSessionContext,
+    dependencies: DelegatedContainerSessionDependencies = {},
+  ): Promise<DelegatedContainerLifecycleSession> {
+    const tracker = dependencies.recoveryTracker ?? ActiveContainerRecoveryRegistry.shared;
+    const initial = await tracker.track(context.threadId, () => factory());
+    return new DelegatedContainerLifecycleSession(initial, factory, context, dependencies);
+  }
+
   /** The live lifecycle's mode; `undefined` while parked (close is then a no-op). */
   get workspaceMode(): AgentContainerLifecycle['workspaceMode'] {
     return this.current?.workspaceMode;
@@ -79,15 +90,19 @@ export class DelegatedContainerLifecycleSession {
     this.current = undefined;
   }
 
-  async resume(): Promise<void> {
+  async resume(signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
     if (this.current && !this.current.closed) return;
-    const stale = this.current;
-    this.current = undefined;
-    if (stale) {
-      await stale.close('container-disappeared', 'DelegatedContainerLifecycleSession.resume')
-        .catch(() => undefined);
-    }
-    this.current = await this.factory();
+    await this.recoveryTracker.track(this.context.threadId, async() => {
+      const stale = this.current;
+      this.current = undefined;
+      if (stale) {
+        await stale.close('container-disappeared', 'DelegatedContainerLifecycleSession.resume')
+          .catch(() => undefined);
+      }
+      throwIfAborted(signal);
+      this.current = await this.acquireReady(() => this.factory(), () => {}, signal);
+    });
   }
 
   /** Parks (stops) the container when this settlement parks the task; other settlements keep it. */
@@ -96,8 +111,8 @@ export class DelegatedContainerLifecycleSession {
   }
 
   /** Recreates the container after a wake from a settlement that released it. */
-  async resumeFor(settlement: string): Promise<void> {
-    if (ParkedContainerLifecycle.releasesContainer(settlement)) await this.resume();
+  async resumeFor(settlement: string, signal?: AbortSignal): Promise<void> {
+    if (ParkedContainerLifecycle.releasesContainer(settlement)) await this.resume(signal);
   }
 
   async close(reason: string): Promise<AgentContainerCleanupReceipt | undefined> {

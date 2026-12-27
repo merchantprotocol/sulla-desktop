@@ -4,7 +4,7 @@
 
 import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 
-export type StrandedVerdictKind = 'container-gone' | 'lifecycle-not-live';
+export type StrandedVerdictKind = 'container-gone' | 'lifecycle-not-live' | 'tab-runtime-gone';
 
 export interface StrandedVerdict {
   kind: StrandedVerdictKind;
@@ -14,10 +14,15 @@ export interface StrandedVerdict {
 export interface ContainerStrandedInput {
   taskKey: string;
   task: AgentJobTask;
+  isTab?: boolean;
   startedAt: number;
   now: number;
   containerLive: boolean | undefined;
   lifecycleLive: boolean | undefined;
+  /** Tri-state runtime ownership for tab tasks (`false` = confirmed dead runtime). */
+  tabRuntimeLive?: boolean | undefined;
+  /** True when the task has an open pending decision card or is waiting for human input. */
+  waitingOnDecision?: boolean;
   recovering: boolean;
   startupGraceMs: number;
 }
@@ -62,14 +67,62 @@ export class StrandedTaskPolicy {
 
   /**
    * Decides whether a live task is stranded because its container or lifecycle is no longer live.
-   * Parked tasks (including agents/wait with a future wakeAt), queued tasks, tasks actively
-   * rebuilding their container, and tasks with a live container are never flagged.
+   * Parked tasks (including agents/wait with a future wakeAt), queued tasks, blocked tasks,
+   * tasks waiting on a pending decision, tasks actively booting/rebuilding their container,
+   * and tasks with a live container are never flagged.
+   *
+   * Tab tasks (`isTab: true`) are never flagged solely because an idle container was reaped
+   * (`CONVERSATION_CONTAINER_IDLE_MS`); they are flagged only when `tabRuntimeLive === false`
+   * confirms no live runtime owns the thread anymore.
    */
   assessContainerLiveness(input: ContainerStrandedInput): StrandedVerdict | null {
-    const { taskKey, task, startedAt, now, containerLive, lifecycleLive, recovering, startupGraceMs } = input;
+    const {
+      taskKey,
+      task,
+      isTab = false,
+      startedAt,
+      now,
+      containerLive,
+      lifecycleLive,
+      tabRuntimeLive,
+      waitingOnDecision = false,
+      recovering,
+      startupGraceMs,
+    } = input;
     if (task.status === 'parked' || (task.wakeAt !== undefined && task.wakeAt > now)) return null;
-    if (task.status === 'queued') return null;
+    if (task.status === 'queued' || task.status === 'blocked') return null;
+    if (waitingOnDecision) return null;
     if (recovering) return null;
+
+    if (containerLive === true) {
+      this.recordLive(taskKey, now);
+    }
+
+    if (isTab) {
+      if (containerLive === true || containerLive === undefined) return null;
+      if (tabRuntimeLive !== false) return null;
+
+      const pastGrace = this.wasObservedLive(taskKey)
+        || task.workspaceMode !== undefined
+        || now - startedAt >= startupGraceMs;
+      if (!pastGrace) return null;
+
+      if (lifecycleLive === false) {
+        return {
+          kind: 'lifecycle-not-live',
+          reason: 'lost: tab runtime and workspace container lifecycle are no longer live',
+        };
+      }
+
+      if (task.runLocation === 'container') {
+        return {
+          kind: 'tab-runtime-gone',
+          reason: 'lost: tab runtime is no longer live and workspace container is gone',
+        };
+      }
+
+      return null;
+    }
 
     if (lifecycleLive === false) {
       return {
@@ -79,11 +132,7 @@ export class StrandedTaskPolicy {
     }
 
     if (task.runLocation !== 'container') return null;
-    if (containerLive === undefined) return null;
-    if (containerLive === true) {
-      this.recordLive(taskKey, now);
-      return null;
-    }
+    if (containerLive === undefined || containerLive === true) return null;
 
     const containerStarted = this.wasObservedLive(taskKey)
       || task.workspaceMode !== undefined

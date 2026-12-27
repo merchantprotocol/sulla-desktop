@@ -63,6 +63,7 @@ import { saveThreadState } from '../../nodes/ThreadStateStore';
 import { combineAborts } from '../../services/AbortService';
 import { hasQueuedAgentCompletions, notifyAgentCompletionsReady, requeueAgentCompletionQuietly, takeAgentCompletions } from '../../services/AgentCompletionInbox';
 import { agentDefinitionService } from '../../services/AgentDefinitionService';
+import { ActiveContainerRecoveryRegistry } from '../../app/Services/ActiveContainerRecoveryRegistry';
 import { DelegatedContainerLifecycleSession } from './DelegatedContainerLifecycleSession';
 import { agentExecutionReadiness, executionAbort } from '../../services/AgentExecutionReadiness';
 import { DelegatedTurnPreparer } from '../../services/DelegatedTurnPreparer';
@@ -922,23 +923,38 @@ export class SpawnAgentWorker extends BaseTool {
       const delegationId = await safeStartDelegation(this.delegationFor(task, { childThreadId: threadId, refId: activityJobId ?? null }));
       delegationIds[index] = delegationId;
 
+      let releaseContainerBoot: (() => void) | undefined;
+      const beginContainerBoot = () => {
+        releaseContainerBoot ??= ActiveContainerRecoveryRegistry.shared.begin(threadId);
+      };
+      const endContainerBoot = () => {
+        releaseContainerBoot?.();
+        releaseContainerBoot = undefined;
+      };
+
       if (activityJobId) {
         const generation = input.generation ?? 1;
         task.inputProducerId = input.task.inputProducerId && (input.task.generation ?? 1) === generation
           ? input.task.inputProducerId
           : `agent-task:${ activityJobId }:${ index }:${ generation }`;
-        await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now(), inputProducerId: task.inputProducerId });
-        await emitSubAgentExchange(parentChannel, parentThreadId, {
-          direction: 'to_agent',
-          agentId: selector || parentChannel,
-          label,
-          summary: `Started ${ label }`,
-          detail: task.prompt,
-          status: 'running',
-          jobId: activityJobId,
-          taskIndex: index,
-          conversationId: threadId,
-        });
+        beginContainerBoot();
+        try {
+          await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now(), inputProducerId: task.inputProducerId });
+          await emitSubAgentExchange(parentChannel, parentThreadId, {
+            direction: 'to_agent',
+            agentId: selector || parentChannel,
+            label,
+            summary: `Started ${ label }`,
+            detail: task.prompt,
+            status: 'running',
+            jobId: activityJobId,
+            taskIndex: index,
+            conversationId: threadId,
+          });
+        } catch (err) {
+          endContainerBoot();
+          throw err;
+        }
       }
 
       let subStateRef: any;
@@ -1169,8 +1185,7 @@ export class SpawnAgentWorker extends BaseTool {
             if (typeof promptMessage?.content === 'string') promptMessage.content = this.workspaceNote.apply(promptMessage.content, lifecycle);
             return lifecycle;
           };
-          containerLifecycle = new DelegatedContainerLifecycleSession(
-            await createLifecycle(),
+          containerLifecycle = await DelegatedContainerLifecycleSession.start(
             createLifecycle,
             {
               jobId: activityJobId!,
@@ -1180,6 +1195,8 @@ export class SpawnAgentWorker extends BaseTool {
             },
           );
         }
+        // Container (if any) is now live and registered; release the first-launch boot hold.
+        endContainerBoot();
 
         const quotaWaitPolicy = new QuotaWaitParkingPolicy();
         // Execute and settle every delegated turn through one policy loop.
@@ -1271,7 +1288,12 @@ export class SpawnAgentWorker extends BaseTool {
           updateJobTask,
           endWakeTurn:            (jobId, taskIndex) => agentJobLifecycle.endWakeTurn(jobId, taskIndex),
           waitForWake:            (wakeThreadId, signal) => agentJobLifecycle.waitForWake(wakeThreadId, signal, hasUnreadInput),
-          resume:                 (jobId, taskIndex) => agentJobLifecycle.resume(jobId, taskIndex),
+          resume:                 async(jobId, taskIndex) => {
+            await ActiveContainerRecoveryRegistry.shared.track(threadId, async() => {
+              await agentJobLifecycle.resume(jobId, taskIndex);
+              await containerLifecycle?.resume(combined?.signal ?? taskAbortSignal);
+            });
+          },
           rerouteCompletions:     (manager, taskIndex, reason, entries) => failedManagerCompletionRerouter.route(manager, taskIndex, reason, entries),
           // Durable delivery mark AND the inbox claim ack (acknowledgedKeys), so a
           // consumed result is never replayed to this manager.
@@ -1324,6 +1346,7 @@ export class SpawnAgentWorker extends BaseTool {
 
           if (settlement === 'quota_park' && quotaWait) {
             await agentWaitProvider.parking.park(activityJobId, index, quotaWaitPolicy.waitRequest(quotaWait));
+            endContainerBoot();
             subState.metadata.delegatedRunActive = false;
             // Waiter first, then stop the container: a wake during the stop is
             // latched/released here instead of starting a second copy.
@@ -1332,17 +1355,21 @@ export class SpawnAgentWorker extends BaseTool {
             if (taskAbortSignal?.aborted) break;
             returned = await returnedTask();
             if (returned) continue;
+            beginContainerBoot();
             await agentJobLifecycle.resume(activityJobId, index);
             await agentWaitProvider.cancel(activityJobId, index);
             const stillBlocked = await quotaWaitPolicy.checkRecordedWait(subState);
             if (stillBlocked) {
               // This wake may carry a message for the parked task. Persist the
               // explanation now because the next loop iteration re-parks
-              // directly and never calls executeGraph.
+              // directly and never calls executeGraph. Keep the boot hold until
+              // the next iteration's park() flips status back to 'parked'.
               await this.appendQuotaWaitNotice(subState, quotaWaitPolicy, stillBlocked, true);
               continue;
             }
-            if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) { returned = await returnedTask(); break; }
+            const resumedQuota = await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume(combined?.signal ?? taskAbortSignal) });
+            endContainerBoot();
+            if (!resumedQuota) { returned = await returnedTask(); break; }
             beginRunnerTurn();
             const turn = await runFreshTurn(finalState);
             finalState = turn.finalState;
@@ -1371,13 +1398,17 @@ export class SpawnAgentWorker extends BaseTool {
             await agentJobLifecycle.parkAndWaitForWake(threadId, async() => { await containerLifecycle?.park() }, combined?.signal ?? taskAbortSignal, hasUnreadInput);
             if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
             if (taskAbortSignal?.aborted) break;
+            beginContainerBoot();
             await agentJobLifecycle.resume(activityJobId, index);
             await agentWaitProvider.cancel(activityJobId, index);
             if (settlementPolicy.decide({ returned: false, openChildren: 0, pendingWait: false, reminderSent: true, autoParkCount, finalText: turnOutcome.text, schemaContract: Boolean(contract.schema) }) === 'fail') {
+              endContainerBoot();
               finalState = { ...finalState, messages: [...(finalState.messages ?? []), { role: 'assistant', content: 'ended turn 3 times without returning' }] };
               break;
             }
-            if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) { returned = await returnedTask(); break; }
+            const resumedAuto = await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume(combined?.signal ?? taskAbortSignal) });
+            endContainerBoot();
+            if (!resumedAuto) { returned = await returnedTask(); break; }
             beginRunnerTurn();
             DeferredStallInput.appendActionable(subState, { role: 'user', content: 'You ended your turn without return_result. Continue your task; call return_result when done or agents/wait to wait.', metadata: { source: 'auto_park_resume' } });
             const turn = await runFreshTurn(finalState);
@@ -1402,8 +1433,11 @@ export class SpawnAgentWorker extends BaseTool {
               noProgressTimeoutSummary = silentTurns.timeoutSummary();
               break;
             }
+            beginContainerBoot();
             await agentJobLifecycle.resume(activityJobId, index);
-            if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume() })) { returned = await returnedTask(); break; }
+            const resumedSilent = await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resume(combined?.signal ?? taskAbortSignal) });
+            endContainerBoot();
+            if (!resumedSilent) { returned = await returnedTask(); break; }
             beginRunnerTurn();
             const turn = await runFreshTurn(finalState);
             finalState = turn.finalState;
@@ -1422,11 +1456,14 @@ export class SpawnAgentWorker extends BaseTool {
           if (taskAbortSignal?.aborted) break;
           returned = await returnedTask();
           if (returned) continue;
+          beginContainerBoot();
           await agentJobLifecycle.resume(activityJobId, index);
           // A retryable launch refusal (duplicate still stopping, vault locked,
           // tools starting) re-parks and retries; it never fails a manager
           // that still has live children (G1).
-          if (!await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resumeFor(settlement) })) { returned = await returnedTask(); break; }
+          const resumedParked = await resumeRecovery.run(resumeTarget, async() => { await containerLifecycle?.resumeFor(settlement, combined?.signal ?? taskAbortSignal) });
+          endContainerBoot();
+          if (!resumedParked) { returned = await returnedTask(); break; }
           beginRunnerTurn();
           const turn = await runFreshTurn(finalState);
           finalState = turn.finalState;
@@ -1548,6 +1585,7 @@ export class SpawnAgentWorker extends BaseTool {
             }
           }
         } finally {
+          endContainerBoot();
           // First, so nothing below can skip it: the loop has ended and the
           // container is closed, so later input (including the completions
           // re-notified below) must take the ordinary dormant-wake path.

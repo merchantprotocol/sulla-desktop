@@ -14,6 +14,7 @@ import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { CompletionKey } from '../app/Services/CompletionKey';
 import { InputProducerId } from '../types/InputProducerId';
 import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
+import { ActiveContainerRecoveryRegistry } from '../app/Services/ActiveContainerRecoveryRegistry';
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { AmbientAgentScope } from './AmbientAgentScope';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
@@ -1327,12 +1328,13 @@ export class BackendGraphWebSocketService {
     assertOwner();
     const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
     return executeWithContainerLifecycleRecovery(
-      () => acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal),
-      lost => {
+      () => ActiveContainerRecoveryRegistry.shared.track(threadId, () =>
+        acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal)),
+      lost => ActiveContainerRecoveryRegistry.shared.track(threadId, () => {
         assertOwner();
         throwIfAborted(signal);
         return this.recoverConversationContainer(channelId, threadId, provider, state, lost);
-      },
+      }),
       action,
     );
   }
@@ -3290,6 +3292,7 @@ export class BackendGraphWebSocketService {
       accepted = true;
       resolveAccepted(result);
     };
+    const releaseInterruptedBoot = ActiveContainerRecoveryRegistry.shared.begin(expected.threadId);
     const dispatcher = new RecoveredAgentTaskDispatcher(agentJobProvider.service, async(current, index, controller) => {
       const task = current.tasks[index], channel = current.parentChannel || 'sulla-desktop';
       if (task.threadId !== expected.threadId || (task.generation ?? 1) !== expected.generation || task.returnedAt || controller.signal.aborted || this.recoveryAbort.signal.aborted) {
@@ -3310,7 +3313,7 @@ export class BackendGraphWebSocketService {
         task.threadId, undefined, task.agentId, 'system', {
           source: 'runtime_restart_recovery', inputProducerId, delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
           ...(wakeClaim ? { runtimeWakeRecovery: wakeClaim } : {}),
-        }, undefined, controller);
+        }, () => releaseInterruptedBoot(), controller);
       void this.awaitRecoveryDispatchAcceptance(this.abortKey(channel, expected.threadId), () => dispatchPromise)
         .then(dispatchReceipt => {
           if (dispatchReceipt === 'accepted') markAccepted('accepted');
@@ -3335,7 +3338,10 @@ export class BackendGraphWebSocketService {
       if (error?.name === 'AbortError' || this.recoveryAbort.signal.aborted) { markAccepted('stale'); return }
       console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
       markAccepted('deferred');
-    }).finally(() => this.dispatchedRuns.delete(run));
+    }).finally(() => {
+      releaseInterruptedBoot();
+      this.dispatchedRuns.delete(run);
+    });
     return acceptedPromise;
   }
 
@@ -4224,6 +4230,11 @@ export class BackendGraphWebSocketService {
     // job completing, so job/task status stays truthful for the turn's whole
     // duration rather than lying 'parked' while it is actually executing.
     let wakeTurnToRepark: { jobId: string; taskIndex: number } | undefined;
+    let releaseContainerBoot: (() => void) | undefined;
+    const finishContainerBoot = () => {
+      releaseContainerBoot?.();
+      releaseContainerBoot = undefined;
+    };
 
     const isCurrentRun = () => (!(decisionTurn || restartTurn || heartbeat) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
     const assertDecisionOwner = () => {
@@ -4447,9 +4458,14 @@ export class BackendGraphWebSocketService {
       // on the task, not the job's rollup status: a sibling task can keep
       // the job itself 'running' while this one task is individually parked.
       if (parkedIdentity && parkedIdentity.task.status === 'parked') {
+        // Hold the recovery tracker across the dormant wake transition (status 'running' ->
+        // container boot) so AgentLivenessReconciler never flags the waking task lost.
+        releaseContainerBoot ??= ActiveContainerRecoveryRegistry.shared.begin(threadId);
         await agentJobLifecycle.beginWakeTurn(parkedIdentity.job.jobId, parkedIdentity.taskIndex);
         wakeTurnToRepark = { jobId: parkedIdentity.job.jobId, taskIndex: parkedIdentity.taskIndex };
         assertDecisionOwner();
+      } else if (restartTurn) {
+        releaseContainerBoot ??= ActiveContainerRecoveryRegistry.shared.begin(threadId);
       }
 
       if (heartbeat && !heartbeat.canDispatch?.()) {
@@ -4754,13 +4770,14 @@ export class BackendGraphWebSocketService {
         state.metadata.reportingDecisionFollowUp = { id: answerInputs[0].id, threadId };
       }
       if (runLocation === 'container') {
-        await turnTimingLifecycle.executeGraph(() => this.runInConversationContainer(state!, channelId, threadId, () => { assertDecisionOwner(); onGraphStart?.(); return graph.execute(state, startNode) }, message => this.emitMessage(channelId, 'assistant_message', {
+        await turnTimingLifecycle.executeGraph(() => this.runInConversationContainer(state!, channelId, threadId, () => { assertDecisionOwner(); finishContainerBoot(); onGraphStart?.(); return graph.execute(state, startNode) }, message => this.emitMessage(channelId, 'assistant_message', {
           content: message, role: 'assistant', kind: 'progress', thread_id: threadId,
         }), runAbort?.signal, assertDecisionOwner), runAbort?.signal);
       } else {
         assertDecisionOwner();
         await turnTimingLifecycle.executeGraph(() => {
           assertDecisionOwner();
+          finishContainerBoot();
           onGraphStart?.();
           return graph.execute(state, startNode);
         }, runAbort?.signal);
@@ -4890,8 +4907,9 @@ export class BackendGraphWebSocketService {
       if (decisionTurn && !turnConsumedInput) {
         try { const { decisionService } = await import('./DecisionService'); await decisionService.finishAnswers(answerInputs, threadId, false) } catch { /* Lease recovery restores the saved answer without replaying it. */ }
       }
-      await (async() => {
-        if (isCurrentRun()) {
+      try {
+        await (async() => {
+          if (isCurrentRun()) {
           let released = false;
           try {
             if (state && !loopGuardRejected) await awaitSteerAcknowledgements(state as any);
@@ -4923,6 +4941,7 @@ export class BackendGraphWebSocketService {
             // instead: no spawn_agent runner is left to hand it to the parent.
             if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
           } finally {
+            finishContainerBoot();
             // Settlement can fail, and ordinary turns can be superseded
             // during its awaits. Only release this turn's own bookkeeping.
             if (isCurrentRun()) {
@@ -5053,7 +5072,10 @@ export class BackendGraphWebSocketService {
             }
           }
         }
-      })();
+        })();
+      } finally {
+        finishContainerBoot();
+      }
     }
     return turnConsumedInput ? 'accepted' : 'failed';
   }

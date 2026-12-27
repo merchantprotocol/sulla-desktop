@@ -19,6 +19,14 @@ export interface AgentLivenessProbe {
   lastCheckin(jobId: string, taskIndex: number): Promise<number | null>;
   /** Optional lifecycle/capability liveness check (false = lifecycle/capability is no longer live). */
   lifecycle?(task: AgentJobTask): Promise<boolean | undefined> | boolean | undefined;
+  /**
+   * Optional tri-state runtime ownership check for tab tasks:
+   * true = live tab/graph/runner/children still own the thread, false = confirmed dead runtime,
+   * undefined = cannot be proven yet (fail closed).
+   */
+  tabRuntime?(task: AgentJobTask): Promise<boolean | undefined> | boolean | undefined;
+  /** Optional pending-decision check (true = task is legitimately waiting on a decision card/human). */
+  waitingForDecision?(task: AgentJobTask): Promise<boolean> | boolean;
 }
 export interface AgentLivenessConfig {
   quietAfterMs: number;
@@ -92,14 +100,20 @@ export class AgentLivenessReconciler {
 
       const containerLive = await this.probe.container(task);
       const lifecycleLive = this.probe.lifecycle ? await this.probe.lifecycle(task) : undefined;
+      const needsStrandedContext = containerLive === false || lifecycleLive === false || task.runLocation !== 'container';
+      const tabRuntimeLive = isTab && needsStrandedContext && this.probe.tabRuntime ? await this.probe.tabRuntime(task) : undefined;
+      const waitingOnDecision = needsStrandedContext && this.probe.waitingForDecision ? await this.probe.waitingForDecision(task) : false;
       const startedAt = task.startedAt ?? job.createdAt;
       const containerVerdict = this.strandedPolicy.assessContainerLiveness({
         taskKey,
         task,
+        isTab,
         startedAt,
         now: this.clock(),
         containerLive,
         lifecycleLive,
+        tabRuntimeLive,
+        waitingOnDecision,
         recovering: this.activeRecoveries.isRecovering(task.threadId),
         startupGraceMs: this.containerStartupGraceMs,
       });
@@ -115,18 +129,24 @@ export class AgentLivenessReconciler {
           { error: containerVerdict.reason, waitingOnChildren: 0 },
           async(current, candidate) => {
             const currentTask = current.tasks[taskIndex];
-            if (!currentTask || !['running', 'blocked'].includes(currentTask.status) || !this.liveTasks.isLive(currentTask)) return false;
+            if (!currentTask || currentTask.status !== 'running' || !this.liveTasks.isLive(currentTask)) return false;
             if (currentTask.wakeAt !== undefined && currentTask.wakeAt > this.clock()) return false;
             if (this.activeRecoveries.isRecovering(currentTask.threadId)) return false;
+            const currentIsTab = current.visibility === 'tab' || currentTask.visibility === 'tab' || currentTask.promotedToTab === true;
             const currentContainer = await this.probe.container(currentTask);
             const currentLifecycle = this.probe.lifecycle ? await this.probe.lifecycle(currentTask) : undefined;
+            const currentTabRuntime = currentIsTab && this.probe.tabRuntime ? await this.probe.tabRuntime(currentTask) : undefined;
+            const currentWaitingOnDecision = this.probe.waitingForDecision ? await this.probe.waitingForDecision(currentTask) : false;
             const stillStranded = this.strandedPolicy.assessContainerLiveness({
               taskKey,
               task: currentTask,
+              isTab: currentIsTab,
               startedAt: currentTask.startedAt ?? current.createdAt,
               now: this.clock(),
               containerLive: currentContainer,
               lifecycleLive: currentLifecycle,
+              tabRuntimeLive: currentTabRuntime,
+              waitingOnDecision: currentWaitingOnDecision,
               recovering: this.activeRecoveries.isRecovering(currentTask.threadId),
               startupGraceMs: this.containerStartupGraceMs,
             });
@@ -140,10 +160,11 @@ export class AgentLivenessReconciler {
         continue;
       }
 
-      // Unknown means the runtime supervisor is still rebuilding bindings after
-      // restart. A live container or an actively-booting/recovering container task
-      // also protects the task from the silence-based lost sweep.
-      if (this.probe.graph(task) || containerLive !== false || task.runLocation === 'container') continue;
+      // Tabs stay exempt from the silence sweep unless the dead-runtime signal holds
+      // (tabRuntimeLive === false). Pending decisions, unknown container state, or a
+      // live/booting container also protect the task from the silence-based lost sweep.
+      const exemptAsTab = isTab && tabRuntimeLive !== false;
+      if (exemptAsTab || waitingOnDecision || this.probe.graph(task) || containerLive !== false || task.runLocation === 'container') continue;
       const checkinAt = await this.probe.lastCheckin(job.jobId, taskIndex);
       const checkin: AgentTaskActivityCheckin | null = checkinAt === null ? null : { createdAt: checkinAt };
       // The shared projector includes task-scoped RunActivity (jobId#taskIndex),
@@ -151,7 +172,7 @@ export class AgentLivenessReconciler {
       const lastActivityAt = this.activity.project(job, task, taskIndex, checkin).lastActivityAt;
       if (!this.policy.isLost({ createdAt: job.createdAt, startedAt,
         lastActivityAt, hasCheckin: checkinAt !== null, now: this.clock(), hasLiveGraph: false,
-        isTab: false, isParked: (task.status as string) === 'parked' || (task.wakeAt !== undefined && task.wakeAt > this.clock()),
+        isTab: exemptAsTab, isParked: (task.status as string) === 'parked' || (task.wakeAt !== undefined && task.wakeAt > this.clock()),
         lostAfterMs: this.config.lostAfterMs })) continue;
       // RunActivity is process-local and intentionally absent from the repository CAS.
       // Re-read it at transition eligibility, then give Postgres only the durable
@@ -159,9 +180,11 @@ export class AgentLivenessReconciler {
       const latestCheckinAt = await this.probe.lastCheckin(job.jobId, taskIndex);
       const latestCheckin: AgentTaskActivityCheckin | null = latestCheckinAt === null ? null : { createdAt: latestCheckinAt };
       const latestActivityAt = this.activity.project(job, task, taskIndex, latestCheckin).lastActivityAt;
+      const latestTabRuntime = isTab && this.probe.tabRuntime ? await this.probe.tabRuntime(task) : undefined;
+      const latestExemptAsTab = isTab && latestTabRuntime !== false;
       if (!this.policy.isLost({ createdAt: job.createdAt, startedAt,
         lastActivityAt: latestActivityAt, hasCheckin: latestCheckinAt !== null, now: this.clock(),
-        hasLiveGraph: this.probe.graph(task), isTab: false, isParked: (task.status as string) === 'parked'
+        hasLiveGraph: this.probe.graph(task), isTab: latestExemptAsTab, isParked: (task.status as string) === 'parked'
           || (task.wakeAt !== undefined && task.wakeAt > this.clock()), lostAfterMs: this.config.lostAfterMs })) continue;
       // The repository CAS compares the latest durable check-in, then the
       // task start, then the job creation time. Keep this exact nullish
@@ -174,10 +197,16 @@ export class AgentLivenessReconciler {
       if (await this.states.transitionIfActivityUnchanged(job.jobId, taskIndex, durableActivityAt,
         this.strandedResults.buildPatch(job, task, taskIndex, reason, finishedAt),
         { error: reason, waitingOnChildren: 0 },
-        (current, candidate) => {
+        async(current, candidate) => {
           const currentTask = current.tasks[taskIndex];
           if (!currentTask || !['queued', 'running', 'blocked'].includes(currentTask.status) || !this.liveTasks.isLive(currentTask)) return false;
           if (currentTask.wakeAt !== undefined && currentTask.wakeAt > this.clock()) return false;
+          const currentIsTab = current.visibility === 'tab' || currentTask.visibility === 'tab' || currentTask.promotedToTab === true;
+          if (currentIsTab) {
+            const currentTabRuntime = this.probe.tabRuntime ? await this.probe.tabRuntime(currentTask) : undefined;
+            if (currentTabRuntime !== false) return false;
+          }
+          if (this.probe.waitingForDecision && await this.probe.waitingForDecision(currentTask)) return false;
           const currentActivity = this.activity.project(current, currentTask, taskIndex, latestCheckin).lastActivityAt;
           return this.clock() - currentActivity >= this.config.lostAfterMs && candidate.tasks[taskIndex]?.status === 'error';
         })) {
