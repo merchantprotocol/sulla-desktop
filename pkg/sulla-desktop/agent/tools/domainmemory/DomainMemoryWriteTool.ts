@@ -5,7 +5,10 @@
 
 import { DomainWriterIdentity } from '../../../shared/DomainWriterIdentity';
 import { MultiDomainMemoryService } from '../../memory/MultiDomainMemoryService';
-import type { MultiDomainObservationWriteResult } from '../../memory/MultiDomainObservationContracts';
+import type {
+  MultiDomainObservationWriteOptions,
+  MultiDomainObservationWriteResult,
+} from '../../memory/MultiDomainObservationContracts';
 import type { MultiDomainObservationRawInput } from '../../memory/MultiDomainObservationValidator';
 import { agentContainerOwnerStamp } from '../../services/AgentContainerOwnership';
 import { BaseTool, ToolResponse } from '../base';
@@ -60,9 +63,11 @@ export abstract class DomainMemoryWriteTool extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const raw: MultiDomainObservationRawInput = input ?? {};
+    const threadId = this.executionThreadId();
+    const options: MultiDomainObservationWriteOptions = { executionThreadId: threadId };
 
     return this.responder.runWrite(this.writeAction, raw, id => this.memory.domainOf(id),
-      () => this.write(raw, this.writerLabel()), this.executionThreadId());
+      () => this.write(raw, this.writerLabel(), options), threadId);
   }
 
   /**
@@ -100,5 +105,9 @@ export abstract class DomainMemoryWriteTool extends BaseTool {
     return this.responder.writer(context, threadId);
   }
 
-  protected abstract write(raw: MultiDomainObservationRawInput, writtenBy: string): Promise<MultiDomainObservationWriteResult>;
+  protected abstract write(
+    raw: MultiDomainObservationRawInput,
+    writtenBy: string,
+    options?: MultiDomainObservationWriteOptions,
+  ): Promise<MultiDomainObservationWriteResult>;
 }
