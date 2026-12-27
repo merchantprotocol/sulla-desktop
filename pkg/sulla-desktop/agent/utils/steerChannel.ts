@@ -19,6 +19,12 @@
  *
  * Anything still pending when a turn finishes was never seen, so AgentNode
  * loops the graph once more instead of ending the run on top of it.
+ *
+ * A steer that is already part of the prompt being sent is never offered to
+ * that turn's live listener (it would be taken a second time), and once a
+ * prompt boundary delivered it (`steerPromptIncludedAt`) it can never be
+ * handed back as pending. Only steers that arrived mid-turn and were never
+ * consumed go back to the graph.
  */
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { CompletionKey } from '../app/Services/CompletionKey';
@@ -34,6 +40,7 @@ const STEER_CONSUMED_CALLBACK = Symbol('steer-consumed-callback');
 const STEER_DELIVERED_CALLBACK = Symbol('steer-delivered-callback');
 const PARENT_INPUT_WAIT_RECORDER = Symbol('parent-input-wait-recorder');
 const STEER_CONSUMED_PROMISE = Symbol('steer-consumed-promise');
+const STEER_IN_PROMPT = Symbol('steer-in-prompt');
 
 export interface SteerInjectionOptions {
   /** Runtime-only callback; it is deliberately non-enumerable and never persisted with thread state. */
@@ -60,11 +67,33 @@ export function pendingSteers(state: { messages?: ChatMessage[] }): ChatMessage[
   return Array.isArray(state?.messages) ? state.messages.filter(isPendingSteer) : [];
 }
 
-export function markSteerDelivered(message: ChatMessage, boundary: ParentInputWaitBoundary = 'api_prompt'): void {
+export interface SteerDeliveryOptions {
+  /**
+   * False when a live listener merely took the steer (e.g. wrote it to stdin)
+   * and may still hand it back unconsumed. Every other delivery is a real
+   * prompt boundary: the steer was in front of the model and is final.
+   * Defaults to true except for the 'steer_listener' boundary.
+   */
+  promptIncluded?: boolean;
+}
+
+export function markSteerDelivered(message: ChatMessage, boundary: ParentInputWaitBoundary = 'api_prompt', options: SteerDeliveryOptions = {}): void {
   const meta = (message as any).metadata;
+  // 'steer_listener' is a live-listener handoff (antigravity), not a prompt boundary.
+  const promptIncluded = options.promptIncluded ?? boundary !== 'steer_listener';
+  if (meta && !meta.steerPending && promptIncluded && typeof meta.steerDeliveredAt === 'number'
+      && typeof meta.steerPromptIncludedAt !== 'number') {
+    // A listener took it earlier (Claude stdin write); this boundary confirms the model consumed it.
+    meta.steerPromptIncludedAt = Date.now();
+    delete (message as any)[STEER_IN_PROMPT];
+  }
   if (meta && meta.steerPending) {
     meta.steerPending = false;
     meta.steerDeliveredAt = Date.now();
+    if (promptIncluded) {
+      meta.steerPromptIncludedAt = meta.steerDeliveredAt;
+      delete (message as any)[STEER_IN_PROMPT];
+    }
     const deliveredBoundary = meta.parentInputWaitBoundary === 'followup' ? 'followup' : boundary;
     const onDelivered = (message as any)[STEER_DELIVERED_CALLBACK] as SteerInjectionOptions['onDelivered'] | undefined;
     if (onDelivered) {
@@ -113,10 +142,37 @@ export async function awaitSteerAcknowledgements(state: { messages?: ChatMessage
   for (const message of messages) delete (message as any)[STEER_CONSUMED_PROMISE];
 }
 
-/** Hand a steer back to the graph — the live turn took it but never used it. */
-export function markSteerPending(message: ChatMessage): void {
+/**
+ * Hand a steer back to the graph — the live turn took it but never used it.
+ * Refused (returns false) for a steer a prompt boundary already delivered:
+ * handing that back would replay it into the next prompt.
+ */
+export function markSteerPending(message: ChatMessage): boolean {
   const meta = (message as any).metadata;
-  if (meta) meta.steerPending = true;
+  if (!meta) return false;
+  if (typeof meta.steerPromptIncludedAt === 'number') return false;
+  meta.steerPending = true;
+  return true;
+}
+
+/**
+ * Flag steers that are part of the prompt about to be sent. The live
+ * listener of that turn must not take them again (they are already in the
+ * prompt); they stay pending until the provider confirms the model request
+ * started, then markSteerDelivered makes them final. Runtime-only flag.
+ */
+export function markSteersInPrompt(messages: readonly ChatMessage[], state?: { messages?: ChatMessage[] }): void {
+  // A flag left by an earlier prompt that never reached the model is stale:
+  // only this prompt's steers are excluded from the live listener.
+  if (state) for (const pending of pendingSteers(state)) delete (pending as any)[STEER_IN_PROMPT];
+  for (const message of messages) {
+    if (isPendingSteer(message)) Object.defineProperty(message, STEER_IN_PROMPT, { value: true, configurable: true });
+  }
+}
+
+/** True when the steer is already in the prompt of the turn now running. */
+export function isSteerInPrompt(message: ChatMessage): boolean {
+  return (message as any)?.[STEER_IN_PROMPT] === true;
 }
 
 /**
@@ -142,6 +198,8 @@ export function injectSteer(state: {
 function offerSteer(state: object, message: ChatMessage): boolean {
   // A synchronous CLI steer cannot validate a process-local stall episode.
   if (DeferredStallInput.read(message)) return false;
+  // Already in this turn's prompt: taking it again would deliver it twice.
+  if (isSteerInPrompt(message)) return false;
   for (const listener of listeners.get(state) ?? []) {
     let taken = false;
     try { taken = listener(message) } catch { /* a broken listener must not drop the steer */ }
@@ -149,7 +207,9 @@ function offerSteer(state: object, message: ChatMessage): boolean {
       // Parent-input waits stay pending until the provider confirms the actual
       // snapshot/replay/resume boundary, not merely a successful stdin write.
       const metadata = (message as any).metadata ?? {};
-      if (!Array.isArray(metadata.parentInputWait) && typeof metadata.jobMessageId !== 'string') markSteerDelivered(message);
+      if (!Array.isArray(metadata.parentInputWait) && typeof metadata.jobMessageId !== 'string') {
+        markSteerDelivered(message, 'api_prompt', { promptIncluded: false });
+      }
       DeferredStallInput.settledInputs(state as { messages: ChatMessage[] }, [message]);
       return true;
     }
@@ -160,7 +220,8 @@ function offerSteer(state: object, message: ChatMessage): boolean {
 /**
  * Subscribe a live turn to steers for this state. Steers already pending (sent
  * after the prompt was built but before the CLI was listening) are offered
- * immediately. Returns the unsubscribe function.
+ * immediately; steers already in this turn's prompt are not. Returns the
+ * unsubscribe function.
  */
 export function onSteer(state: object | undefined | null, listener: SteerListener): () => void {
   if (!state) return () => {};

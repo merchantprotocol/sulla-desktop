@@ -15,6 +15,9 @@ import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController'
 import { LegacyAgentNotices } from '@pkg/pages/chat/messages/legacyAgentNotice';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 
+// The suite installs without the Electron binary; the renderer IPC bridge is an external edge here.
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(() => Promise.resolve()), on: vi.fn(), once: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
+
 vi.mock('@pkg/composables/useDecisions', () => ({ useDecisions: () => ({ records: ref([]), error: ref('') }) }));
 
 const job = 'agent-job-1794718661746-9';

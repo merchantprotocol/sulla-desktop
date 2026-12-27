@@ -102,6 +102,15 @@ async function openEditor() {
 }
 function button(wrapper: any, text: string) { return wrapper.findAll('button').find((b: any) => b.text() === text)! }
 function updates() { return f.invoke.mock.calls.filter(call => call[0] === 'agent-definitions:update') }
+// Since #2784 a new pin or fallback starts empty (no silent substitution), so tests choose both provider and model.
+async function choosePinnedModel(wrapper: any, provider: string, model: string) {
+  await wrapper.find('[aria-label="Pinned provider"]').setValue(provider);
+  await wrapper.find('[aria-label="Pinned model"]').setValue(model);
+}
+async function chooseFallbackModel(wrapper: any, position: number, provider: string, model: string) {
+  await wrapper.find(`[aria-label="Fallback provider ${ position }"]`).setValue(provider);
+  await wrapper.find(`[aria-label="Fallback model ${ position }"]`).setValue(model);
+}
 
 describe('Try opens a chat on the saved agent slug', () => {
   it('uses the created agent slug even when the post-save readback fails', async() => {
@@ -214,6 +223,7 @@ describe('disabled agent model settings', () => {
     f.routing.workers = []; // the runnable workers list excludes disabled definitions
     const wrapper = await openEditor();
     await wrapper.find('[role="switch"][aria-label="Pin a specific model"]').trigger('click');
+    await choosePinnedModel(wrapper, 'codex', 'gpt-6-luna');
     await wrapper.find('[aria-label="Reasoning effort"]').setValue('high');
     await wrapper.find('input[type="checkbox"]').setValue(true);
     await button(wrapper, 'Save').trigger('click'); await flushPromises();
@@ -321,6 +331,7 @@ describe('unpinning clears hidden fallbacks', () => {
     const fields = wrapper.findAll('.frow input');
     await fields[0].setValue('Unpinned'); await fields[1].setValue('unpinned');
     await wrapper.find('[role="switch"][aria-label="Pin a specific model"]').trigger('click');
+    await choosePinnedModel(wrapper, 'codex', 'gpt-6-luna');
     await button(wrapper, 'Add fallback').trigger('click');
     await wrapper.find('[aria-label="Fallback provider 1"]').setValue('claude-code');
     await wrapper.find('[role="switch"][aria-label="Pin a specific model"]').trigger('click');
@@ -449,7 +460,7 @@ describe('owner binding recovery after a create whose list readback failed', () 
     await wrapper.find('[aria-label="Pinned model"]').setValue('gpt-6-luna');
     await wrapper.find('[aria-label="Reasoning effort"]').setValue('max');
     await button(wrapper, 'Add fallback').trigger('click');
-    await wrapper.find('[aria-label="Fallback provider 1"]').setValue('grok');
+    await chooseFallbackModel(wrapper, 1, 'grok', 'grok-4.7');
     f.listDown = true;
     await button(wrapper, 'Save').trigger('click'); await flushPromises();
     expect(calls('agent-definitions:create')).toHaveLength(1);
@@ -465,6 +476,7 @@ describe('owner binding recovery after a create whose list readback failed', () 
     const wrapper = await createPinnedWhileListFails();
     await editToSol(wrapper);
     await button(wrapper, 'Add fallback').trigger('click');
+    await chooseFallbackModel(wrapper, 2, 'codex', 'gpt-6-luna');
     await button(wrapper, 'Save').trigger('click'); await flushPromises();
     expect(calls('model-routing:worker-set')).toHaveLength(1);
     expect(calls('model-routing:worker-set')[0][1]).toMatchObject({ slug: 'qa-created', agentId: 'qa-created-id', expectedRevision: 1, expectedToken: 'created-token' });
@@ -544,7 +556,7 @@ describe('owner binding recovery after a create whose list readback failed', () 
     f.routing.providers.push({ id: 'claude-code', name: 'Claude Code', connected: true, models: [{ id: 'sonnet', label: 'Sonnet', efforts: [{ id: 'high' }] }] });
     const wrapper = await createPinnedWhileListFails();
     await editToSol(wrapper);
-    await wrapper.find('[aria-label="Fallback provider 1"]').setValue('claude-code');
+    await chooseFallbackModel(wrapper, 1, 'claude-code', 'sonnet');
     let release: () => void = () => {};
     const gate = new Promise<void>(resolve => { release = resolve; });
     let held = false;

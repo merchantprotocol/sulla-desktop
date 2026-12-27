@@ -12,6 +12,7 @@ import PrefCard from '../PrefCard.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
 import PromptEditorCard from '../PromptEditorCard.vue';
+import RunawayAlarmCard from './RunawayAlarmCard.vue';
 
 import { usePromptSections } from '@pkg/composables/preferences/usePromptSections';
 import { useSullaSetting } from '@pkg/composables/preferences/useSullaSetting';
@@ -92,6 +93,8 @@ async function saveDelay(event: Event) {
         {{ enabled.error.value || delay.error.value || prompts.error.value }}
       </p>
     </PrefCard>
+
+    <RunawayAlarmCard />
 
     <PrefCard title="Heartbeat safety base">
       <p class="note">

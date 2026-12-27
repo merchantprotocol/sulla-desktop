@@ -14,6 +14,8 @@ import PrefMore from '../PrefMore.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
 
+import AgentTranscriptStorageCard from './AgentTranscriptStorageCard.vue';
+
 import type {
   StorageCleanupInventory,
   StorageCleanupPlan,
@@ -797,6 +799,8 @@ onBeforeUnmount(() => {
         </ul>
       </div>
     </PrefCard>
+
+    <AgentTranscriptStorageCard />
 
     <PrefCard
       title="Backups"

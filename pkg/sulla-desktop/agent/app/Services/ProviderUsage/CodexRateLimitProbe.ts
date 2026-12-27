@@ -94,6 +94,7 @@ class CodexAppServerStdioSession {
 export class CodexRateLimitProbe {
   private bridgeSkipLogged = false;
   private authRequiredLogged = false;
+  private readonly loggedFailures = new Set<string>();
 
   constructor(
     private readonly normalizer: CodexLimitNormalizer,
@@ -140,9 +141,18 @@ export class CodexRateLimitProbe {
       ]);
       return this.normalizer.normalize(response);
     } catch (error) {
-      if (error instanceof CodexAppServerAuthRequiredError && !this.authRequiredLogged) {
-        this.authRequiredLogged = true;
-        Logging.background.warn('[CodexRateLimitProbe] App-server rate-limit read requires Codex account authentication; no snapshot was captured.');
+      if (error instanceof CodexAppServerAuthRequiredError) {
+        if (!this.authRequiredLogged) {
+          this.authRequiredLogged = true;
+          Logging.background.warn('[CodexRateLimitProbe] App-server rate-limit read requires Codex account authentication; no snapshot was captured.');
+        }
+      } else {
+        // Never fail silently: name each distinct failure once so a missing reading is explainable.
+        const reason = error instanceof Error ? `${ error.name }: ${ error.message }`.slice(0, 200) : 'unknown error';
+        if (!this.loggedFailures.has(reason) && this.loggedFailures.size < 20) {
+          this.loggedFailures.add(reason);
+          Logging.background.warn(`[CodexRateLimitProbe] App-server rate-limit probe failed; no snapshot was captured (${ reason }).`);
+        }
       }
       return null;
     } finally {

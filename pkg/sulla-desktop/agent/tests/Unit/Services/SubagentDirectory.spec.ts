@@ -14,8 +14,9 @@ const child: FleetJobView = { jobId: 'child', status: 'running', createdAt: new 
 
 class FleetReader {
   calls = 0;
+  requests: Array<Record<string, unknown>> = [];
   constructor(private readonly jobs: FleetJobView[]) {}
-  async list() { this.calls++; return this.jobs; }
+  async list(request?: Record<string, unknown>) { this.calls++; if (request) this.requests.push(request); return this.jobs; }
 }
 
 describe('SubagentDirectoryBuilder', () => {
@@ -28,6 +29,15 @@ describe('SubagentDirectoryBuilder', () => {
     expect(output).toContain('team workers working=1');
     expect(output).not.toContain('- worker ·');
     expect(output.length).toBeLessThanOrEqual(SUBAGENT_DIRECTORY_MAX_CHARS);
+  });
+
+  // Story: The per-turn sub-agent directory stays cheap by reading the bounded-stale (5 s) lineage snapshot
+  // Asked: 2026-12-23 · Source: A14c job-status directory cache, slow-backend follow-ups epic, PR #4543
+  // Catches: the directory dropping the presentation flag and running a fresh lineage query on every agent turn
+  it('asks the fleet for a presentation (bounded-stale) read', async() => {
+    const fleet = new FleetReader([direct]);
+    await new SubagentDirectoryBuilder(fleet as any, new AgentTeamRollupProjector(() => now), () => now).build('root');
+    expect(fleet.requests[0]).toMatchObject({ scope: 'mine', callerThreadId: 'root', presentation: true });
   });
 
   it('renders completion output text and preserves promotion and parked-child markers', async() => {

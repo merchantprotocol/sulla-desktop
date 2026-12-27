@@ -10,6 +10,7 @@
 // Any agent can read this registry to know who's running where.
 
 import { redisClient } from '../database/RedisClient';
+import { HeartbeatThreadIdentity } from './HeartbeatThreadIdentity';
 
 // ============================================================================
 // TYPES
@@ -48,6 +49,8 @@ export function getActiveAgentsRegistry(): ActiveAgentsRegistry {
 }
 
 export class ActiveAgentsRegistry {
+  constructor(private readonly heartbeatThreadIdentity = new HeartbeatThreadIdentity()) {}
+
   private normalizeStatusNote(note: string): string {
     return String(note || '')
       .replace(/\s+/g, ' ')
@@ -223,7 +226,7 @@ export class ActiveAgentsRegistry {
       });
     const seenThreads = new Set<string>();
     const taskByThread = new Map<string, { task: any; job: any }>();
-    const managerByThread = new Map<string, string>();
+    const managerByThread = new Map<string, { agentId: string; channel: string }>();
     try {
       // Turn-context is rebuilt for every agent turn. Keep dismissed live work
       // visible without hydrating terminal history or result JSON.
@@ -233,9 +236,13 @@ export class ActiveAgentsRegistry {
           const previous = taskByThread.get(task.threadId);
           if (!previous || Number(job.createdAt) > Number(previous.job.createdAt)) taskByThread.set(task.threadId, { task, job });
         }
-        if (job.parentAgentId && job.parentThreadId && ['running', 'parked'].includes(job.status)
-            && !managerByThread.has(job.parentThreadId)) {
-          managerByThread.set(job.parentThreadId, job.parentAgentId);
+        const parentThreadId = this.heartbeatThreadIdentity.canonicalizeParentThreadId(job.parentAgentId, job.parentChannel, job.parentThreadId);
+        if (job.parentAgentId && parentThreadId && ['running', 'parked'].includes(job.status)
+            && !managerByThread.has(parentThreadId)) {
+          const channel = this.heartbeatThreadIdentity.isHeartbeatParent(job.parentAgentId, job.parentChannel, job.parentThreadId)
+            ? HeartbeatThreadIdentity.CHANNEL_ID
+            : job.parentAgentId;
+          managerByThread.set(parentThreadId, { agentId: job.parentAgentId, channel });
         }
       }
     } catch { /* delegated-job ownership unavailable */ }
@@ -243,29 +250,44 @@ export class ActiveAgentsRegistry {
       const { GraphRegistry } = await import('./GraphRegistry');
       for (const agent of agents.filter(a => a.type !== 'human')) {
         for (const instance of GraphRegistry.findThreadsByChannel(agent.channel)) {
-          if (!seenThreads.has(instance.threadId)) {
-            seenThreads.add(instance.threadId);
+          const threadId = this.heartbeatThreadIdentity.canonicalizeChannelThreadId(instance.channel, instance.threadId);
+          if (!seenThreads.has(threadId)) {
+            seenThreads.add(threadId);
             // Graph metadata can be stale or describe a child's parent link. Only the
             // task row whose threadId matches this instance may supply its job label.
-            const owner = taskByThread.get(instance.threadId);
-            agentParts.push(`${instance.label}@${instance.channel}#${instance.threadId}${owner ? ` (job ${owner.job.jobId})` : ''}`);
+            const owner = taskByThread.get(threadId);
+            agentParts.push(this.rosterThreadEntry(instance.label, instance.channel, threadId, owner ? `job ${owner.job.jobId}` : ''));
           }
         }
       }
     } catch { /* live graph instances unavailable */ }
     for (const [threadId, item] of taskByThread) if (!seenThreads.has(threadId)) {
       seenThreads.add(threadId);
-      agentParts.push(`${item.task.label}@${item.task.agentId}#${threadId} (job ${item.job.jobId}, ${item.task.status})`);
+      agentParts.push(this.rosterThreadEntry(item.task.label, item.task.agentId, threadId, `job ${item.job.jobId}, ${item.task.status}`));
     }
-    for (const [threadId, managerAgentId] of managerByThread) if (!seenThreads.has(threadId)) {
+    for (const [threadId, manager] of managerByThread) if (!seenThreads.has(threadId)) {
       // ParentThreadId is a manager relationship, not ownership of this job.
-      agentParts.push(`Manager ${managerAgentId}@${managerAgentId}#${threadId}`);
+      agentParts.push(`Manager ${manager.agentId}@${manager.channel}#${threadId}`);
     }
     if (agentParts.length > 0) {
       lines.push(`agents: ${ agentParts.join(' | ') }`);
     }
 
     return lines.join('\n');
+  }
+
+  /**
+   * One roster entry for a live thread. Heartbeat is a singleton: only its stable
+   * thread is listed as an instance of the heartbeat channel. Heartbeat's default
+   * workers inherit channel 'heartbeat', so they are listed under their own label
+   * with the thread id only (still addressable as <channel:heartbeat#threadId>).
+   */
+  private rosterThreadEntry(label: string, channel: string, threadId: string, detail: string): string {
+    const suffix = detail ? ` (${detail})` : '';
+    if (this.heartbeatThreadIdentity.isHeartbeatChannel(channel) && !this.heartbeatThreadIdentity.targetsSingleton(channel, threadId)) {
+      return `${label} · heartbeat worker #${threadId}${suffix}`;
+    }
+    return `${label}@${channel}#${threadId}${suffix}`;
   }
 
   /** Human presence remains useful to every agent, even when the roster is hidden. */

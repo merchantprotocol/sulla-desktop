@@ -2,7 +2,9 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-export type DelegatedTurnSettlement = 'terminal' | 'child_park' | 'wait_park' | 'quota_park' | 'remind' | 'auto_park' | 'fail';
+import { SilentReplyClassifier } from './SilentReplyClassifier';
+
+export type DelegatedTurnSettlement = 'terminal' | 'child_park' | 'wait_park' | 'quota_park' | 'remind' | 'auto_park' | 'silent_park' | 'fail';
 export type TurnEndClassification = 'completed' | 'not_done' | 'blocked';
 /** Classifies only worker-authored final text; tool execution is settled before this is called. */
 export class TurnEndClassifier {
@@ -14,13 +16,28 @@ export class TurnEndClassifier {
   }
 }
 export class DelegatedTurnSettlementPolicy {
-  constructor(private readonly classifier = new TurnEndClassifier()) {}
-  decide(input: { returned: boolean; openChildren: number; pendingWait: boolean; reminderSent: boolean; quotaWait?: boolean; autoParkCount?: number; finalText?: string; schemaContract?: boolean }): DelegatedTurnSettlement {
+  constructor(
+    private readonly classifier = new TurnEndClassifier(),
+    private readonly silentReplies = new SilentReplyClassifier(),
+  ) {}
+
+  /**
+   * `silentOnly` is the progress probe's verdict (reply is only "[SILENT]" and
+   * no tool ran); without it the final text alone decides. `silentTurnCount`
+   * counts consecutive silent-only turns including this one.
+   */
+  decide(input: { returned: boolean; openChildren: number; pendingWait: boolean; reminderSent: boolean; quotaWait?: boolean; autoParkCount?: number; finalText?: string; schemaContract?: boolean; silentOnly?: boolean; silentTurnCount?: number }): DelegatedTurnSettlement {
     if (input.returned) return 'terminal';
     // A quota wait is a durable external dependency, not missing contract or an empty turn.
     if (input.quotaWait) return 'quota_park';
     if (input.openChildren > 0) return 'child_park';
     if (input.pendingWait) return 'wait_park';
+    // "[SILENT]" is neither progress nor a result for any contract: one
+    // reminder, then park with no timer until a genuinely new event. Never a
+    // hard failure (guidance over hard blocks).
+    if (input.silentOnly ?? this.silentReplies.isSilentOnly(input.finalText)) {
+      return input.reminderSent || (input.silentTurnCount ?? 1) >= 2 ? 'silent_park' : 'remind';
+    }
     const classification = this.classifier.classify(input.finalText ?? '');
     if (classification === 'completed' || classification === 'blocked') return 'terminal';
     const hasNotDoneMarker = /<AGENT_CONTINUE>|\bPARKED\b/.test(input.finalText ?? '');

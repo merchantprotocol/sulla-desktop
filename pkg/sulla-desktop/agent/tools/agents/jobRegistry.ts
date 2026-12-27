@@ -113,6 +113,18 @@ export interface AgentJobTask extends ResultTracking {
   /** Route-independent exact override marker, including Grok's approved subscription identity. */
   modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
   runLocation?: 'vm' | 'container';
+  /** Per-launch "Run sandboxed" override; undefined defers to the agent definition. */
+  sandboxed?: boolean;
+  /** Per-launch shared-workspace repo (canonical owner/name). */
+  workspaceRepo?: string;
+  /** Per-launch requested branch in workspaceRepo. Distinct from `branch`, the branch observed for workspacePath. */
+  workspaceBranch?: string;
+  /** Per-launch workspace need override (spawn_agent `workspace`): code or none. */
+  workspaceNeed?: import('../../services/workspaces/WorkspaceNeedPolicy').WorkspaceNeed;
+  /** The first launch's workspace decision; every later launch of this task reuses it (TaskWorkspacePin). */
+  workspaceDecision?: import('../../services/workspaces/WorkspaceNeedPolicy').WorkspaceNeedDecision;
+  /** The mode the first lifecycle actually ran in; resumes are pinned to it (AgentContainerLifecycleRun.pinnedWorkspaceMode). */
+  workspaceMode?: import('../../services/workspaces/TaskWorkspacePin').PinnedWorkspaceMode;
   workspacePath?: string;
   /** Git branch observed for workspacePath when the task was launched. */
   branch?: string;
@@ -161,6 +173,16 @@ export interface AgentJobTask extends ResultTracking {
   parentLifecycleWakeOwner?: 'lifecycle';
   /** Consecutive delegated wake turns that produced no assistant output. */
   emptyWakeCount?: number;
+  /** Durable settlement state: the one contract reminder was sent (survives restarts and dormant wakes). */
+  reminderSent?: boolean;
+  /** Durable settlement state: auto-parks taken for turns that ended without returning. */
+  autoParkCount?: number;
+  /** Consecutive turns that ended with only "[SILENT]" and no tool call. */
+  silentTurnCount?: number;
+  /** Stable input ids a no_progress_park already consumed; a wake carrying only these is ignored. */
+  consumedInputIds?: string[];
+  /** Set once a no_progress_park raised its one manager blocker; cleared when fresh input resumes the task. */
+  noProgressBlockerPostedAt?: number;
   wakeAt?: number;
   /** Monotonic execution generation; legacy tasks are generation 1. */
   generation?: number;
@@ -196,6 +218,8 @@ export interface AgentJob {
   /** Normalized relational parent task identity populated by persistence. */
   parentJobId?: string | null;
   parentTaskIndex?: number | null;
+  /** True when spawned from a reused completed delegated chat; detached from the finished job's lineage. */
+  parentJobDetached?: boolean;
   visibility?: AgentJobVisibility;
   projectTaskIds?: string[];
   completionDeliveredAt?: number | null;

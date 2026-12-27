@@ -51,6 +51,7 @@ vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPromp
 vi.mock('../../../utils/steerChannel', () => ({
   markSteerDelivered: (message: any, boundary?: string) => { steerHarness.delivered.push({ message, boundary }) },
   markSteerPending: vi.fn(),
+  markSteersInPrompt: vi.fn(),
   onSteer: vi.fn((_state: unknown, listener: (message: any) => boolean) => { steerHarness.listeners.push(listener); return () => {} }),
 }));
 // CLI start admission (#3854) is covered by WakeAdmission specs; these turns run on an awake host.
@@ -150,7 +151,9 @@ it('records no snapshot and one quiet info line when the rollout helper reports 
 
   const capture = service.captureRolloutLimitSnapshot(transport, { runtime: 'container' }, '/fixture/runtime', 'thread-fixture');
   await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledOnce());
+  proc.emit('spawn'); // start admission waits for the child's spawn event
   proc.stdout.write('__SULLA_CODEX_ROLLOUT_NOT_FOUND__\n');
+  await new Promise<void>(resolve => setImmediate(resolve)); // let the data event land before close
   proc.exitCode = 0;
   proc.emit('close', 0, null);
   await capture;
@@ -457,11 +460,20 @@ describe('Codex usage and transcript reseeding', () => {
     });
     const first = makeProcess();
     const resumed = makeProcess();
+    const runProcesses = [first, resumed];
     const transport = {
       runtime: 'container',
       context: vi.fn(() => Promise.resolve({ runtime: 'container' })),
       files: { write: vi.fn(() => Promise.resolve({ path: '/tmp/test-instructions.md', dispose: vi.fn() })) },
-      spawn: vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(resumed),
+      // The rollout-limit reader spawns through the same transport; route it away from the two run processes.
+      spawn: vi.fn((launch: any) => {
+        if (launch?.providerCommand?.args?.some?.((arg: string) => String(arg).includes('rollout'))) {
+          const reader = makeProcess();
+          setImmediate(() => { reader.emit('spawn'); reader.exitCode = 0; reader.emit('close', 0, null) });
+          return reader;
+        }
+        return runProcesses.shift();
+      }),
       terminate: vi.fn(() => Promise.resolve()),
     };
     vi.mocked(getProviderExecutionTransport).mockReturnValue(transport as any);
@@ -473,7 +485,7 @@ describe('Codex usage and transcript reseeding', () => {
       { role: 'system', content: 'Synthetic run instructions.' },
       { role: 'user', content: 'Start working.' },
     ], {}, { conversationId: 'conv-steer-usage', state });
-    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(runProcesses).toHaveLength(1));
     first.emit('spawn');
     await vi.waitFor(() => expect(steerHarness.listeners).toHaveLength(1));
     first.stderr.write('SULLA_CODEX_PID=201\n');
@@ -498,7 +510,7 @@ describe('Codex usage and transcript reseeding', () => {
     expect(steerHarness.listeners.at(-1)?.(steer)).toBe(true);
     first.emit('exit', 130, 'SIGINT');
     first.emit('close', 130, 'SIGINT');
-    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(runProcesses).toHaveLength(0));
 
     resumed.emit('spawn');
     resumed.stderr.write('SULLA_CODEX_PID=202\n');
@@ -580,25 +592,24 @@ describe('CodexUsageAccounting invariants', () => {
     }
   });
 
-  it('never rolls back checkpoints on regressed or duplicate snapshots', async() => {
-    // risk: out-of-order replay — lower totals must neither emit negative usage nor move the watermark backwards.
+  it('treats a regressed snapshot as a counter reset and never replays a duplicate', async() => {
+    // risk: out-of-order replay — the shared Codex delta rule (token insights #4591) counts a counter that went
+    // backwards as a resumed session's fresh total, never a negative delta; an exact duplicate counts nothing.
     const key = 'codex_usage_checkpoint:conv-regress/sess-regress';
-    const { accounting, store, writes } = createAccounting();
+    const { accounting, store } = createAccounting();
 
     expect(await accounting.consume('conv-regress', 'sess-regress', false, { input_tokens: 1_000, output_tokens: 200 }))
       .toEqual({ input_tokens: 1_000, output_tokens: 200 });
-    expect(writes).toHaveLength(1);
-
-    // Input regressed, output regressed, and exact duplicate must all be no-ops.
-    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 900, output_tokens: 250 })).toBeUndefined();
-    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_100, output_tokens: 150 })).toBeUndefined();
     expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_000, output_tokens: 200 })).toBeUndefined();
-    expect(writes).toHaveLength(1);
     expect(JSON.parse(store.get(key)!)).toEqual({ input_tokens: 1_000, output_tokens: 200 });
 
-    // Next monotonic snapshot computes delta from the preserved high-water mark.
-    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_250, output_tokens: 240 }))
-      .toEqual({ input_tokens: 250, output_tokens: 40 });
+    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 900, output_tokens: 250 }))
+      .toMatchObject({ input_tokens: 900, output_tokens: 250 });
+    expect(JSON.parse(store.get(key)!)).toEqual({ input_tokens: 900, output_tokens: 250 });
+
+    // The next monotonic snapshot is a delta from the reset baseline.
+    expect(await accounting.consume('conv-regress', 'sess-regress', true, { input_tokens: 1_150, output_tokens: 300 }))
+      .toMatchObject({ input_tokens: 250, output_tokens: 50 });
   });
 
   it('omits impossible or incomplete subset counters in snapshots and deltas', async() => {
@@ -631,11 +642,12 @@ describe('CodexUsageAccounting invariants', () => {
       input_tokens: 50, output_tokens: 20, cached_input_tokens: undefined, reasoning_output_tokens: undefined,
     });
 
-    // Oversized subset deltas (cachedDelta=80 > inputDelta=50, reasoningDelta=30 > outputDelta=20) are omitted.
+    // Oversized subset deltas: cached is clamped into the input delta by the shared rule (#4591);
+    // reasoningDelta=30 > outputDelta=20 is still omitted.
     expect(await accounting.consume('conv-sub', 'sess-sub', true, {
       input_tokens: 200, cached_input_tokens: 110, output_tokens: 80, reasoning_output_tokens: 35,
     })).toEqual({
-      input_tokens: 50, output_tokens: 20, cached_input_tokens: undefined, reasoning_output_tokens: undefined,
+      input_tokens: 50, output_tokens: 20, cached_input_tokens: 50, reasoning_output_tokens: undefined,
     });
   });
 

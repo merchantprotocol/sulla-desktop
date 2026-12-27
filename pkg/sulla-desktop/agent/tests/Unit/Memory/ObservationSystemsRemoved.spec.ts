@@ -41,6 +41,9 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({
     queryOne: (sql: string) => f.db.queryOne(sql),
     queryAll: (sql: string) => f.db.queryAll(sql),
     queryWithResult: (sql: string) => f.db.queryWithResult(sql),
+    // The transcript runtime started by the logger reads Postgres availability.
+    isConnected: () => false,
+    onAvailable: () => () => {},
   },
 }));
 

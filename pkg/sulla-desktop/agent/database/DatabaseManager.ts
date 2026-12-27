@@ -8,6 +8,7 @@
 // Tracks execution in postgres tables
 
 import { migrationsRegistry } from './migrations';
+import { MigrationDeferred } from './migrations/MigrationDeferred';
 import { SullaSettingsModel } from './models/SullaSettingsModel';
 import { serviceSecretProvider } from '../app/Providers/ServiceSecretServiceProvider';
 import { skillsRegistry } from './registry/SkillsRegistry';
@@ -17,6 +18,10 @@ import { postgresClient } from '@pkg/agent/database/PostgresClient';
 
 const MIGRATIONS_TABLE = 'sulla_migrations';
 const SEEDERS_TABLE = 'sulla_seeders';
+
+type MigrationEntry = typeof migrationsRegistry[number];
+/** Registry entries that opt out of the wrapping transaction (`transactional: false`). */
+type NonTransactionalMigration = Extract<MigrationEntry, { transactional: false }>;
 
 interface TrackedItem {
   id:          number;
@@ -63,6 +68,15 @@ export class DatabaseManager {
     console.log('[DB] Connection healthy');
 
     await this.runMigrations();
+
+    // One-time usage ledger history import (moved out of migration 0220). Runs in the
+    // background, resumes from its saved cursor, and never blocks or fails startup.
+    try {
+      const { providerUsageBackfillProvider } = await import('@pkg/agent/app/Providers/ProviderUsageBackfillServiceProvider');
+      providerUsageBackfillProvider.backfill.start();
+    } catch (error) {
+      console.warn('[DB] Provider usage ledger backfill could not start:', error);
+    }
 
     try {
       const { refreshIntegrationCatalog } = await import('@pkg/agent/integrations/catalog');
@@ -195,18 +209,24 @@ export class DatabaseManager {
 
       try {
         console.log(`[DB] Running migration: ${ mig.name }`);
-        if ('transactional' in mig && mig.transactional === false) {
+        if (DatabaseManager.runsOutsideTransaction(mig)) {
           // Another starter may have read the same stale ledger. The opt-in
           // migration must serialize its own work and recognize completed DDL;
           // the ledger INSERT below is independently idempotent.
           const client = await postgresClient.getClient();
           let completed = false;
+          let outcome: unknown;
           try {
-            await mig.up(client);
+            outcome = await mig.up(client);
             completed = true;
           } finally {
             // A failed migration might not have released its session advisory lock.
             client.release(!completed);
+          }
+          if (outcome instanceof MigrationDeferred) {
+            // No ledger row: it runs again on the next start.
+            console.warn(`[DB] Migration deferred to the next start: ${ mig.name } (${ outcome.reason })`);
+            continue;
           }
         } else if (typeof mig.up === 'function') {
           await postgresClient.transaction(mig.up);
@@ -226,6 +246,16 @@ export class DatabaseManager {
     }
 
     console.log('[DB] Migrations complete');
+  }
+
+  /**
+   * Type guard, so the transactional branch is narrowed to migrations whose
+   * `up` takes a PoolClient and returns nothing (an inline `&&` check does not
+   * narrow the else branch, which let a non-transactional `up` that can return
+   * MigrationDeferred leak into postgresClient.transaction()).
+   */
+  private static runsOutsideTransaction(mig: MigrationEntry): mig is NonTransactionalMigration {
+    return 'transactional' in mig && mig.transactional === false;
   }
 
   private async runSeeders(): Promise<void> {

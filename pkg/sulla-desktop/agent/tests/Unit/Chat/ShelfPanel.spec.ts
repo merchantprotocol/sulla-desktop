@@ -30,7 +30,8 @@ function mountPanel(request: any, opts: { running?: boolean; rows?: any[]; heart
   const controller = {
     isRunning:    computed(() => !!opts.running),
     messages:     computed(() => []),
-    heartbeat:    ref({ intervalMinutes: opts.heartbeat ?? null }),
+    // One heartbeat per chat (#3285): it only counts when it is enabled on this tab's thread.
+    heartbeat:    ref({ intervalMinutes: opts.heartbeat ?? null, threadId: 'thread-1', enabled: opts.heartbeat != null }),
     thread:       ref({ id: 't_now', title: 'main thread', agentId: null }),
     send:         vi.fn(),
     setHeartbeat: vi.fn(),

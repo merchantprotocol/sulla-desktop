@@ -16,6 +16,7 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({
     queryOne: async () => null,
     queryAll: async () => [],
     queryWithResult: async () => ({ rows: [], rowCount: 0 }),
+    isConnected: () => true,
     onAvailable: () => () => undefined,
   },
 }));

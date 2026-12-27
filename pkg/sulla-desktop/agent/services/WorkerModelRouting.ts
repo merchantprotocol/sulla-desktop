@@ -45,7 +45,6 @@ const STALE_PUBLICATION_MAPPING = 'An unsettled package model mapping from anoth
 
 export type PublishedBindingOutcome =
   | { outcome: 'unchanged' }
-  | { outcome: 'conflict'; message: string }
   | { outcome: 'written'; written: { editToken: string; revision: number } | null };
 
 /** The exact stored representation a file wrote: flat legacy list vs tiers, and every policy. */
@@ -255,9 +254,12 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
 
   /**
    * Reconcile an exact agent's mapping with one approved file publication (`declared` undefined: the
-   * file uses shared routing). An unedited file-owned mapping follows the file; an owner edit,
-   * including an explicit return to shared routing, wins and is reported as a conflict. The same
-   * publication, or a file that matches, is a no-op. Writes compare-and-set the observed entry.
+   * file uses shared routing). The agent's published definition is the single source of its model:
+   * a newly approved version is the newest owner decision, so it replaces whatever mapping was stored
+   * before it (file-owned or an earlier unpublished edit) and removes a mapping the file no longer
+   * declares. An owner edit made after this publication still wins, because it is newer and is exported
+   * to Files as a draft for the next publication. The same publication is a no-op. Writes compare-and-set
+   * the observed entry, so an edit racing this write is preserved and the publication is checked again.
    */
   async reconcilePublishedPackageBinding(
     slug: string,
@@ -280,20 +282,10 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
       if (!declared) return { outcome: 'unchanged' };
       throw new InfrastructureFailure('A different agent already owns this worker mapping; it was preserved.');
     }
-    if (declared && existing && !reusableForPublication(existing, options.pending || settlingPending ? publication : undefined)) throw new InfrastructureFailure(STALE_PUBLICATION_MAPPING);
+    if (existing && !reusableForPublication(existing, options.pending || settlingPending ? publication : undefined)) throw new InfrastructureFailure(STALE_PUBLICATION_MAPPING);
     if (!existing && !declared) return { outcome: 'unchanged' };
     const sameVersion = existing?.filePublication?.fileId === publication.fileId && existing.filePublication.versionId === publication.versionId;
-    if (existing && declared && !settlingPending && (fileOwned ? sameVersion && sameStoredModels(existing, declared) : sameEffectiveModels(existing, declared))) return { outcome: 'unchanged' };
-    if (!fileOwned) {
-      if (existing && !declared && !existing.filePublication && !settlingPending) return { outcome: 'unchanged' };
-      const owner = existing
-        ? `the owner's model mapping (${ existing.candidates.map(formatModelCandidate).join(', ') }) was kept`
-        : state.workerInheritance?.[slug]?.agentId === agentId ? 'the owner chose shared model routing, which was kept' : undefined;
-      if (owner) {
-        const file = declared ? declared.candidates.map(formatModelCandidate).join(', ') : 'shared model routing';
-        return { outcome: 'conflict', message: `This file version declares ${ file }, but ${ owner }. Update the agent’s Model settings or the file to reconcile them.` };
-      }
-    }
+    if (existing && declared && !settlingPending && fileOwned && sameVersion && sameStoredModels(existing, declared)) return { outcome: 'unchanged' };
     let next: Parameters<typeof modelRouter.writeFilePublishedBinding>[3] = null;
     if (declared) {
       // A revision that keeps the same representation only updates provenance; reuse its account approvals.

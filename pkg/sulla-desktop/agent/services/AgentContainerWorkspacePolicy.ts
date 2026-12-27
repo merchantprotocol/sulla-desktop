@@ -5,15 +5,15 @@
 
 import * as path from 'node:path';
 
-import type { ContainerSpec } from '@pkg/runtime/containerRuntime';
-import { AGENT_CA_MOUNT, THREAT_PROXY_PUBLIC_DIR } from '@pkg/backend/threatProxyEgress';
-import { SULLA_FILES_GUEST_CONTAINER_BIND, SULLA_FILES_GUEST_PARENT_PATH } from '@pkg/backend/guestMountInfo';
-import { providerCliPrefix } from '@pkg/shared/providerCliSelection';
-
-import { ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from '../languagemodels/antigravityCliConfig';
-import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from './gitCache/GitCachePaths';
 import { CONTAINER_PROVIDER_FILES_PATH } from './ContainerProviderFileTransport';
 import { ensureGuestRuntimeDirectory, GUEST_PROVIDER_FILES_ROOT, GUEST_RUNTIME_ROOT } from './GuestRuntimeTransport';
+import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from './gitCache/GitCachePaths';
+import { ANTIGRAVITY_CONTAINER_BIN_DIR, ANTIGRAVITY_CONTAINER_GEMINI_DIR } from '../languagemodels/antigravityCliConfig';
+
+import { SULLA_FILES_GUEST_CONTAINER_BIND, SULLA_FILES_GUEST_PARENT_PATH } from '@pkg/backend/guestMountInfo';
+import { AGENT_CA_MOUNT, THREAT_PROXY_PUBLIC_DIR } from '@pkg/backend/threatProxyEgress';
+import type { ContainerSpec } from '@pkg/runtime/containerRuntime';
+import { providerCliPrefix } from '@pkg/shared/providerCliSelection';
 
 export type AgentContainerProfile = 'standard' | 'subconscious-writer';
 
@@ -29,9 +29,9 @@ export interface AgentContainerWorkspacePolicyOptions {
 export interface AgentContainerMountDescriptor {
   sourceClass: 'files-anchor' | 'agent-secret' | 'provider-input' | 'memory-seed' | 'git-cache' |
     'threat-proxy-ca' | 'provider-cli' | 'antigravity-cli' | 'custom-bind' | 'docker-runtime-metadata' | 'container-tmpfs';
-  target: string;
-  mode: string;
-  access: 'read-only' | 'read-write' | 'container-local';
+  target:    string;
+  mode:      string;
+  access:    'read-only' | 'read-write' | 'container-local';
   lifecycle: string;
 }
 
@@ -46,15 +46,15 @@ export class AgentContainerMountCompatibilityError extends Error {
 interface ParsedBind {
   source: string;
   target: string;
-  mode: string;
+  mode:   string;
 }
 
 interface InspectedMount {
-  Type?: string;
-  Source?: string;
+  Type?:        string;
+  Source?:      string;
   Destination?: string;
-  Mode?: string;
-  RW?: boolean;
+  Mode?:        string;
+  RW?:          boolean;
   Propagation?: string;
 }
 
@@ -66,6 +66,7 @@ export class AgentContainerWorkspacePolicy {
   private static readonly PROVIDER_HOME_TMPFS_TARGETS = [
     '/home/sulla/.claude', '/home/sulla/.codex', ANTIGRAVITY_CONTAINER_GEMINI_DIR,
   ] as const;
+
   private static readonly SUBCONSCIOUS_WRITER_ALLOWED_BIND_CLASSES: ReadonlySet<AgentContainerMountDescriptor['sourceClass']> = new Set([
     'agent-secret',
     'provider-input',
@@ -78,33 +79,35 @@ export class AgentContainerWorkspacePolicy {
 
   runtimeEnvironment(): Record<string, string> {
     return {
-      HOME:                '/home/sulla',
-      TMPDIR:              '/tmp',
-      TMP:                 '/tmp',
-      TEMP:                '/tmp',
-      XDG_CACHE_HOME:      '/tmp/.cache',
-      XDG_CONFIG_HOME:     '/tmp/.config',
-      npm_config_cache:    '/tmp/.npm',
-      NPM_CONFIG_CACHE:    '/tmp/.npm',
-      PIP_CACHE_DIR:       '/tmp/.cache/pip',
-      UV_CACHE_DIR:        '/tmp/.cache/uv',
-      POETRY_CACHE_DIR:    '/tmp/.cache/pypoetry',
-      YARN_CACHE_FOLDER:   '/tmp/.cache/yarn',
-      COREPACK_HOME:       '/tmp/.cache/corepack',
-      PNPM_HOME:           '/tmp/.local/share/pnpm',
-      npm_config_store_dir: '/tmp/.cache/pnpm/store',
+      HOME:                  '/home/sulla',
+      TMPDIR:                '/tmp',
+      TMP:                   '/tmp',
+      TEMP:                  '/tmp',
+      XDG_CACHE_HOME:        '/tmp/.cache',
+      XDG_CONFIG_HOME:       '/tmp/.config',
+      npm_config_cache:      '/tmp/.npm',
+      NPM_CONFIG_CACHE:      '/tmp/.npm',
+      PIP_CACHE_DIR:         '/tmp/.cache/pip',
+      UV_CACHE_DIR:          '/tmp/.cache/uv',
+      POETRY_CACHE_DIR:      '/tmp/.cache/pypoetry',
+      // The worker-image wrapper clears this private Yarn Classic cache after
+      // each command. Do not point untrusted workers at a shared writable cache.
+      YARN_CACHE_FOLDER:     '/tmp/.cache/yarn',
+      COREPACK_HOME:         '/tmp/.cache/corepack',
+      PNPM_HOME:             '/tmp/.local/share/pnpm',
+      npm_config_store_dir:  '/tmp/.cache/pnpm/store',
       pnpm_config_store_dir: '/tmp/.cache/pnpm/store',
-      CARGO_HOME:          '/tmp/.cargo',
-      GOCACHE:             '/tmp/.cache/go-build',
-      GOMODCACHE:          '/tmp/.cache/go-mod',
-      DENO_DIR:            '/tmp/.cache/deno',
-      GRADLE_USER_HOME:    '/tmp/.gradle',
-      GEM_HOME:            '/tmp/.gem',
-      BUNDLE_PATH:         '/tmp/.bundle',
-      COMPOSER_CACHE_DIR:  '/tmp/.cache/composer',
-      CLAUDE_CONFIG_DIR:   '/home/sulla/.claude',
-      CLAUDE_CODE_TMPDIR:  '/tmp',
-      CODEX_HOME:          '/home/sulla/.codex',
+      CARGO_HOME:            '/tmp/.cargo',
+      GOCACHE:               '/tmp/.cache/go-build',
+      GOMODCACHE:            '/tmp/.cache/go-mod',
+      DENO_DIR:              '/tmp/.cache/deno',
+      GRADLE_USER_HOME:      '/tmp/.gradle',
+      GEM_HOME:              '/tmp/.gem',
+      BUNDLE_PATH:           '/tmp/.bundle',
+      COMPOSER_CACHE_DIR:    '/tmp/.cache/composer',
+      CLAUDE_CONFIG_DIR:     '/home/sulla/.claude',
+      CLAUDE_CODE_TMPDIR:    '/tmp',
+      CODEX_HOME:            '/home/sulla/.codex',
     };
   }
 
@@ -137,12 +140,12 @@ export class AgentContainerWorkspacePolicy {
   assertContainerMounts(details: unknown, options?: AgentContainerWorkspacePolicyOptions): void {
     const profile: AgentContainerProfile = options?.profile ?? 'standard';
     const inventory = details as {
-      Id?: unknown;
-      HostsPath?: unknown;
-      HostnamePath?: unknown;
+      Id?:             unknown;
+      HostsPath?:      unknown;
+      HostnamePath?:   unknown;
       ResolvConfPath?: unknown;
-      HostConfig?: { Binds?: unknown; Tmpfs?: unknown };
-      Mounts?: unknown;
+      HostConfig?:     { Binds?: unknown; Tmpfs?: unknown };
+      Mounts?:         unknown;
     } | null;
     if (!Array.isArray(inventory?.HostConfig?.Binds) || !inventory.HostConfig.Tmpfs ||
       typeof inventory.HostConfig.Tmpfs !== 'object' || Array.isArray(inventory.HostConfig.Tmpfs) || !Array.isArray(inventory.Mounts)) {
@@ -159,16 +162,20 @@ export class AgentContainerWorkspacePolicy {
     const effectiveTargets = new Set<string>();
     const configuredTmpfs = inventory.HostConfig.Tmpfs as Record<string, unknown>;
     const tmpfsTargets = new Set<string>();
-    const effective: Array<{ source: string; target: string; descriptor: AgentContainerMountDescriptor }> = [];
+    const effective: { source: string; target: string; descriptor: AgentContainerMountDescriptor }[] = [];
 
     for (const [target, options] of Object.entries(configuredTmpfs)) {
       if (!this.isContainerLocalTmpfsTarget(target) || typeof options !== 'string' || !options.split(',').includes('rw')) {
         throw new AgentContainerMountCompatibilityError(target, 'unapproved configured tmpfs target or mode');
       }
       tmpfsTargets.add(target);
-      effective.push({ source: 'tmpfs', target, descriptor: {
-        sourceClass: 'container-tmpfs', target, mode: options, access: 'container-local', lifecycle: 'container lifetime only',
-      } });
+      effective.push({
+        source:     'tmpfs',
+        target,
+        descriptor: {
+          sourceClass: 'container-tmpfs', target, mode: options, access: 'container-local', lifecycle: 'container lifetime only',
+        },
+      });
     }
 
     for (const mount of inventory.Mounts as InspectedMount[]) {
@@ -183,9 +190,13 @@ export class AgentContainerWorkspacePolicy {
         }
         if (!tmpfsTargets.has(target)) {
           tmpfsTargets.add(target);
-          effective.push({ source: 'tmpfs', target, descriptor: {
-            sourceClass: 'container-tmpfs', target, mode: mount.Mode || 'rw', access: 'container-local', lifecycle: 'container lifetime only',
-          } });
+          effective.push({
+            source:     'tmpfs',
+            target,
+            descriptor: {
+              sourceClass: 'container-tmpfs', target, mode: mount.Mode || 'rw', access: 'container-local', lifecycle: 'container lifetime only',
+            },
+          });
         }
         continue;
       }
@@ -196,10 +207,17 @@ export class AgentContainerWorkspacePolicy {
       if (this.isDockerRuntimeMetadataTarget(target)) {
         const source = this.dockerRuntimeMetadataSource(inventory, target, containerId);
         const mode = this.dockerRuntimeMetadataMode(mount, target, source);
-        effective.push({ source, target, descriptor: {
-          sourceClass: 'docker-runtime-metadata', target, mode,
-          access: mount.RW === true ? 'read-write' : 'read-only', lifecycle: 'Docker-generated per-container metadata',
-        } });
+        effective.push({
+          source,
+          target,
+          descriptor: {
+            sourceClass: 'docker-runtime-metadata',
+            target,
+            mode,
+            access:      mount.RW === true ? 'read-write' : 'read-only',
+            lifecycle:   'Docker-generated per-container metadata',
+          },
+        });
         continue;
       }
 
@@ -252,7 +270,7 @@ export class AgentContainerWorkspacePolicy {
       ...spec,
       autoRemove: false,
       workingDir: spec.workingDir ?? AgentContainerWorkspacePolicy.WORKSPACE_ROOT,
-      env: { ...spec.env, ...this.runtimeEnvironment() },
+      env:        { ...spec.env, ...this.runtimeEnvironment() },
       binds,
     };
   }
@@ -316,7 +334,7 @@ export class AgentContainerWorkspacePolicy {
       if (target === ANTIGRAVITY_CONTAINER_BIN_DIR && /^(?:\/root|\/home\/[A-Za-z0-9_.-]+)\/\.local\/share\/sulla\/antigravity\/bin$/.test(source)) {
         return descriptor('antigravity-cli', 'read-only', 'app-managed provider CLI binary');
       }
-      const provider = target.match(/^\/opt\/sulla-provider-clis\/(claude-code|codex)\/([^/]+)$/);
+      const provider = /^\/opt\/sulla-provider-clis\/(claude-code|codex)\/([^/]+)$/.exec(target);
       if (provider) {
         try {
           if (providerCliPrefix(provider[1], provider[2]) === source) {

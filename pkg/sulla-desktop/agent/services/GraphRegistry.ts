@@ -27,6 +27,7 @@ import { agentDefinitionService } from './AgentDefinitionService';
 import { HeartbeatAgentResolver } from './HeartbeatAgentResolver';
 import { HeartbeatToolResolver } from './HeartbeatToolResolver';
 import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
+import { HeartbeatThreadIdentity } from './HeartbeatThreadIdentity';
 import { BuiltinAgentHasher } from '../builtinAgents';
 import { turnProviderResolver } from '../nodes/TurnProviderResolver';
 import { modelRouter } from '../languagemodels/modelRouter';
@@ -571,7 +572,7 @@ export const GraphRegistry = {
       const metadata = state.metadata as any;
       if (metadata?.runtimeRunnerActive || metadata?.delegatedRunActive || !metadata?.cycleComplete) {
         metadata.runtimeInterrupted = true;
-        metadata.options?.abort?.abort();
+        metadata.options?.abort?.abort('runtime-shutdown');
       }
     }
   },
@@ -592,10 +593,16 @@ export const GraphRegistry = {
   },
 
   findThreadsByChannel(channel: string): Array<{ channel: string; threadId: string; label: string; jobId?: string }> {
+    const heartbeatIdentity = new HeartbeatThreadIdentity();
     return [...registry.entries()].flatMap(([key, record]) => {
       const metadata = record.state?.metadata as any;
-      if (String(metadata?.agentId || metadata?.wsChannel || '').trim() !== channel) return [];
-      const threadId = String(metadata?.threadId || key || '').trim();
+      const isHeartbeatGraph = heartbeatIdentity.isHeartbeatGraphOnChannel(channel, metadata);
+      const belongsToHeartbeatChannel = metadata?.wsChannel === HeartbeatThreadIdentity.CHANNEL_ID && metadata?.isSubAgent !== true;
+      if (belongsToHeartbeatChannel ? !isHeartbeatGraph : String(metadata?.agentId || metadata?.wsChannel || '').trim() !== channel) return [];
+      const storedThreadId = String(metadata?.threadId || key || '').trim();
+      const threadId = isHeartbeatGraph
+        ? heartbeatIdentity.canonicalizeChannelThreadId(channel, storedThreadId)
+        : storedThreadId;
       if (!threadId) return [];
       // Only the task identity stamped on this exact thread can label it with a job.
       // delegatedJobId/jobId alone can be stale or describe a child launched by a parent.
@@ -727,7 +734,7 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
 
   // Informational only: BaseNode resolves the real model through the model router.
   let llmModel = '';
-  if (!heartbeatResolution.deferred && !heartbeatResolution.skipped) {
+  if (!heartbeatResolution.deferred && !heartbeatResolution.skipped && !heartbeatResolution.failed) {
     try {
       llmModel = await getCurrentModel();
     } catch {
@@ -737,10 +744,9 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   }
   const llmLocal = false;
 
-  const now = Date.now();
-  const threadId = `heartbeat_${ now }`;
+  const threadId = HeartbeatThreadIdentity.THREAD_ID;
 
-  const heartbeatTools = heartbeatResolution.deferred || heartbeatResolution.skipped
+  const heartbeatTools = heartbeatResolution.deferred || heartbeatResolution.skipped || heartbeatResolution.failed
     ? { allowedToolNames: [], llmTools: [] }
     : await heartbeatToolResolver.resolve(heartbeatResolution.agentConfig);
 
@@ -802,9 +808,9 @@ async function buildHeartbeatState(wsChannel: string, prompt: string): Promise<A
   (state as any).llmTools = heartbeatTools.llmTools;
   (state.metadata as any).allowedToolNames = heartbeatTools.allowedToolNames;
 
-  // A pending publication is explicitly non-routable. Preserve the audit
-  // metadata and let HeartbeatNode end through the graph's normal completion path.
-  if (heartbeatResolution.deferred || heartbeatResolution.skipped) return state;
+  // A pending publication, a skipped pick or an unavailable Heartbeat agent is non-routable.
+  // Preserve the audit metadata; HeartbeatService records the skip or failure.
+  if (heartbeatResolution.deferred || heartbeatResolution.skipped || heartbeatResolution.failed) return state;
 
   // Preflight the exact routing path the wake will execute: its installed AI
   // Team route, or the same TurnProviderResolver used by chat. Explicit picks

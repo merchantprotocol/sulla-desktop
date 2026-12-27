@@ -47,7 +47,7 @@ import { resolveCodexExecutionAuth, type CodexExecutionAuth } from './codexExecu
 import { graphBrowserControllerContext } from '../utils/graphBrowserController';
 import { RecallDedupe } from '../utils/recallDedupe';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
-import { markSteerDelivered, markSteerPending, onSteer } from '../utils/steerChannel';
+import { markSteerDelivered, markSteerPending, markSteersInPrompt, onSteer } from '../utils/steerChannel';
 import { UsageRecorder } from './UsageRecorder';
 import { CodexUsageAccounting, type CodexUsage } from './CodexUsageAccounting';
 import { CliTranscriptRecorder, type CliTranscriptLogger } from './CliTranscriptRecorder';
@@ -1163,8 +1163,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         if (existingSession) {
           for (let index = messages.length - 1; index >= 0 && messages[index].role === 'user'; index--) {
             const message = messages[index] as any;
-            if (message.metadata?.steerPending === true
-                && (Array.isArray(message.metadata.parentInputWait) || typeof message.metadata.jobMessageId === 'string')) {
+            const takenByListener = message.metadata?.steerPending !== true && typeof message.metadata?.steerDeliveredAt === 'number'
+              && typeof message.metadata?.steerPromptIncludedAt !== 'number';
+            if ((message.metadata?.steerPending === true
+                && (Array.isArray(message.metadata.parentInputWait) || typeof message.metadata.jobMessageId === 'string'))
+                || takenByListener) {
               resumeSteerMessages.push(message);
             }
           }
@@ -1207,7 +1210,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           effort:     this.getEffort(),
           sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
         });
-        recordCliUsage('codex', { ...usage, model: this.launchModel() || this.getModel() }).catch(() => { /* ignore */ });
+        recordCliUsage('codex', {
+          ...usage,
+          model:                    this.launchModel() || this.getModel(),
+          // Ledger attribution + per-turn identity (cumulative snapshot) only; no session logic.
+          thread_id:                options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId,
+          cli_session_id:           capturedSessionId ?? null,
+          job_id:                   task?.jobId ?? null,
+          task_index:               task?.taskIndex ?? null,
+          agent_id:                 resolveAgentIdentity(options.state?.metadata ?? {} as any) || null,
+          cumulative_input_tokens:  usageSnapshot?.input_tokens,
+          cumulative_output_tokens: usageSnapshot?.output_tokens,
+        }).catch(() => { /* ignore */ });
         return usage;
       };
       let sawTerminalResult = false;
@@ -1494,9 +1508,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // A Codex resume prompt can contain a steer that arrived after the
             // graph's original snapshot. Do not acknowledge it merely because
             // stdin accepted bytes; wait until the resumed model call starts.
-            for (const message of resumeSteerMessages) {
-              if (message.metadata?.steerPending === true) markSteerDelivered(message, 'codex_resume');
-            }
+            // markSteerDelivered also finalizes a steer a listener took earlier, so
+            // it can no longer be handed back as pending and replayed.
+            for (const message of resumeSteerMessages) markSteerDelivered(message, 'codex_resume');
           }
           if (parsed.type === 'item.started' || parsed.type === 'item.completed') {
             const item = parsed.item ?? {};
@@ -1716,14 +1730,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // steer is delivered (which killed steered sub-agents).
           const systemMessages = messages.filter(m => m.role === 'system');
           const steerTurn: ChatMessage[] = [...systemMessages, { role: 'user', content: STEER_RESUME_NOTE } as ChatMessage, ...steered];
+          // These steers are this resume's prompt: its listener must not take them again.
+          markSteersInPrompt(steered);
           this.runCodex(steerTurn, callbacks, options).then(
             r => resolve({ text: `${ lead }${ r.text }`, usage: this.usageAccounting.combine(leadUsage, r.usage) }),
             reject,
           );
           return;
         }
-        // Steers taken but never delivered (the run ended first) go back to
-        // the graph, which runs another turn for them.
+        // Steers taken mid-turn but never delivered (the run ended first) go
+        // back to the graph, which runs another turn for them. A steer that was
+        // already in this turn's prompt is refused by markSteerPending: handing
+        // it back is what replayed delivered messages into every later prompt.
         for (const m of steered) markSteerPending(m);
 
         // Aborted by the caller (Stop, or a new/steering message superseding

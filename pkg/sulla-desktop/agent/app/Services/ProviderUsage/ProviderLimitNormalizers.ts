@@ -84,8 +84,11 @@ export class ClaudeLimitNormalizer extends BaseLimitNormalizer {
     const windows = unified ? this.collect(unified, windowKeys, capturedAt) : [];
     if (!windows.length) windows.push(...this.collect(source, windowKeys, capturedAt));
     if (!windows.length) {
-      const rawId = source.rateLimitType ?? source.rate_limit_type ?? source.window ?? source.id ?? 'current';
-      const id = this.stableId(String(rawId));
+      const rawId = source.rateLimitType ?? source.rate_limit_type ?? source.window ?? source.id;
+      // An event that does not name its window cannot be attributed to one: storing it
+      // under a made-up id leaves an orphan no later reading ever replaces.
+      if (typeof rawId !== 'string' || !rawId.trim()) return null;
+      const id = this.stableId(rawId);
       const normalized = { ...source };
       const hasUsage = ['usedPercent', 'used_percentage', 'used_percent', 'percent_used', 'utilization', 'used']
         .some((key) => normalized[key] !== undefined && normalized[key] !== null && normalized[key] !== '');
@@ -95,6 +98,14 @@ export class ClaudeLimitNormalizer extends BaseLimitNormalizer {
       if (single) windows.push(single);
     }
     return this.result(windows);
+  }
+
+  /** Claude names one window several ways across CLI versions; persist each under one id. */
+  protected override stableId(value: string): string {
+    const id = super.stableId(value);
+    if (id === 'primary') return 'five_hour';
+    if (id === 'weekly' || id === 'secondary') return 'seven_day';
+    return id;
   }
 }
 
@@ -107,6 +118,8 @@ export class CodexLimitNormalizer extends BaseLimitNormalizer {
     const response = this.codec.object(event.result) ? event.result : event;
     const appServer = this.appServerWindows(response, capturedAt);
     if (appServer) return appServer;
+    const headers = this.headerWindows(event, capturedAt);
+    if (headers) return headers;
 
     const msg = this.codec.object(event.msg) ? event.msg : undefined;
     const info = this.codec.object(msg?.info) ? msg.info : undefined;
@@ -152,6 +165,33 @@ export class CodexLimitNormalizer extends BaseLimitNormalizer {
       if (windows.length) return this.result(windows);
     }
     return null;
+  }
+
+  /**
+   * Codex's backend reports quota on every response as `x-codex-<primary|secondary>-*`
+   * headers; the provider bridge forwards them as `{ headers }`. A usage-limit 429
+   * carries the same headers, so an exhausted account is still a live reading.
+   */
+  private headerWindows(event: Record<string, unknown>, capturedAt: string): UsageLimitSnapshot | null {
+    const headers = event.headers;
+    if (!this.codec.object(headers)) return null;
+    const buckets: Record<string, Record<string, unknown>> = {};
+    for (const key of ['primary', 'secondary']) {
+      const prefix = `x-codex-${ key }-`;
+      const used = headers[`${ prefix }used-percent`];
+      if (used === undefined) continue;
+      buckets[key] = {
+        used_percent: used,
+        window_minutes: headers[`${ prefix }window-minutes`],
+        resets_at: headers[`${ prefix }reset-at`] !== undefined ? Number(headers[`${ prefix }reset-at`]) : undefined,
+        resets_in_seconds: headers[`${ prefix }reset-after-seconds`],
+      };
+    }
+    const windows = this.collectCodexWindows(buckets, [
+      ['primary', '5-hour'],
+      ['secondary', 'Weekly'],
+    ], capturedAt);
+    return this.result(windows);
   }
 
   private collectCodexWindows(

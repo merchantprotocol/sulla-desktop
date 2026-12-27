@@ -16,7 +16,12 @@ vi.mock('@pkg/agent/database/models/ConversationHistoryModel', () => ({
   },
 }));
 
-import { AgentTranscriptDirectWriter, type TranscriptDatabaseAvailability } from '@pkg/agent/services/AgentTranscriptDirectWriter';
+import {
+  AgentTranscriptDirectWriter,
+  type TranscriptDatabaseAvailability,
+  type TranscriptIngestGate,
+  type TranscriptRowStore,
+} from '@pkg/agent/services/AgentTranscriptDirectWriter';
 import { AgentTranscriptRecordEncoder } from '@pkg/agent/services/AgentTranscriptRecordEncoder';
 import type { AgentTranscriptRuntimePort } from '@pkg/agent/services/AgentTranscriptRuntime';
 import { AgentTranscriptSpool } from '@pkg/agent/services/AgentTranscriptSpool';
@@ -80,6 +85,7 @@ class TranscriptProcess implements AgentTranscriptRuntimePort {
     readonly availability: FakeAvailability,
     readonly walletCallIds: WalletCallIdRegistry = new WalletCallIdRegistry(),
     trainingLogs: TrainingLogExportWriter | null = null,
+    options: { store?: TranscriptRowStore; ingestGate?: TranscriptIngestGate } = {},
   ) {
     this.walletSeal = new AgentTranscriptWalletSeal(new WalletProvenanceFilter(walletCallIds));
     const repository = database.repository();
@@ -87,10 +93,10 @@ class TranscriptProcess implements AgentTranscriptRuntimePort {
     this.writer = new AgentTranscriptDirectWriter(
       new AgentTranscriptRecordEncoder(this.walletSeal, new PromptSnapshotDeduplicator()),
       this.spool,
-      repository,
+      options.store ?? repository,
       { findByThreadId: async() => null },
       availability,
-      { canIngest: async() => true },
+      options.ingestGate ?? { canIngest: async() => true },
       quiet,
     );
     this.logger = new SullaLogger(this, trainingLogs);
@@ -108,7 +114,10 @@ class TranscriptProcess implements AgentTranscriptRuntimePort {
 
   // AgentTranscriptRuntimePort
   accept = (threadId: string, sealed: Parameters<AgentTranscriptRuntimePort['accept']>[1]) => this.writer.accept(threadId, sealed);
-  flushThread = (threadId: string, timeoutMs?: number) => this.writer.flushThread(threadId, timeoutMs);
+  flushThread = (threadId: string, timeoutMs?: number) => this.writer.flushThreadDurably(threadId, timeoutMs);
+  flushAll = (timeoutMs?: number) => this.writer.flushAllDurably(timeoutMs);
+  flushThreadForRead = (threadId: string) => this.writer.flushThreadForRead(threadId);
+  flushAllForRead = () => this.writer.flushAllForRead();
   forgetPromptState = (threadId: string) => this.writer.forgetPromptState(threadId);
   backfill = async() => ({}) as never;
 }
@@ -140,8 +149,9 @@ function launch(
   availability: FakeAvailability,
   walletCallIds?: WalletCallIdRegistry,
   trainingLogs: TrainingLogExportWriter | null = null,
+  options: { store?: TranscriptRowStore; ingestGate?: TranscriptIngestGate } = {},
 ): TranscriptProcess {
-  const app = new TranscriptProcess(logsDir, database, availability, walletCallIds, trainingLogs);
+  const app = new TranscriptProcess(logsDir, database, availability, walletCallIds, trainingLogs, options);
   processes.push(app);
   return app.start();
 }
@@ -282,6 +292,7 @@ describe('Agent transcript goes straight to Postgres', () => {
   // Human story: Postgres restarts in the middle of a run; events logged before, during and after the outage are all saved once, in order.
   // Requested: 2026-12-15 17:32 PT
   // Source: ACCEPTANCE-training-logs.md L4 · TRAINING-LOGS-BRIEF.md break-it charter ("restarting mid-run")
+  // Also protects: Jonathon, 2026-12-23 · slow-backend follow-ups epic / PR #4492 (persist failure replays exactly once from spool)
   // Regression caught: events logged during the outage dropped, duplicated or saved after later ones.
   it('saves events across a Postgres restart mid-run without loss, duplicates or reordering', async() => {
     const { logsDir, database } = await setup();
@@ -305,6 +316,100 @@ describe('Agent transcript goes straight to Postgres', () => {
 
     expect((await database.rawEvents(thread)).map(event => event.content)).toEqual(sent.map(event => event.content));
     expect(spoolFiles(logsDir)).toEqual([]);
+  });
+
+  // Story: Interactive transcript reads stay bounded when slow-backend ingestion is paused
+  // Asked: 2026-12-23 · Source: slow-backend follow-ups epic, PR #4492 round-2 review
+  // Catches: a read barrier waiting for durable replay or throwing while the ingest gate is paused
+  it('returns from the read barrier within its bound while ingest is paused', async() => {
+    const { logsDir, database } = await setup();
+    const app = launch(logsDir, database, new FakeAvailability(true), undefined, null, {
+      ingestGate: { canIngest: async() => false },
+    });
+    const thread = 'thread-read-barrier-paused';
+    app.logger.log(thread, numbered(1)[0]);
+    await waitFor(() => spoolFiles(logsDir).length === 1);
+
+    const startedAt = Date.now();
+    await expect(app.writer.flushThreadForRead(thread, 50)).resolves.toBe(false);
+    expect(Date.now() - startedAt).toBeLessThan(500);
+    expect(await database.rowCount(thread)).toBe(0);
+  });
+
+  // Story: Rows arriving during a slow insert are still saved exactly once after that insert drains
+  // Asked: 2026-12-23 · Source: slow-backend follow-ups epic, PR #4492 round-2 review (S1)
+  // Catches: insertRequested being cleared when the accumulator drains, stranding the later row in the spool
+  it('honors an insert request made while the buffered batch is draining', async() => {
+    const { logsDir, database } = await setup();
+    const repository = database.repository();
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve });
+    let calls = 0;
+    const store: TranscriptRowStore = {
+      getWalletCallIds: threadId => repository.getWalletCallIds(threadId),
+      insertDirectBatch: async input => {
+        calls += 1;
+        if (calls === 1) await blocked;
+        return repository.insertDirectBatch(input);
+      },
+    };
+    const app = launch(logsDir, database, new FakeAvailability(true), undefined, null, { store });
+    const thread = 'thread-insert-requested';
+    app.logger.log(thread, numbered(1)[0]);
+    await waitFor(() => calls === 1);
+    app.logger.log(thread, numbered(1, 1)[0]);
+    const durable = app.writer.flushThreadDurably(thread, 10_000);
+    release();
+
+    await expect(durable).resolves.toBe(true);
+    expect((await database.rawEvents(thread)).map(event => event.content)).toEqual(['step 0', 'step 1']);
+    expect(spoolFiles(logsDir)).toEqual([]);
+  });
+
+  // Story: A disconnected database is probed again so a deferred buffered row is not stranded
+  // Asked: 2026-12-23 · Source: slow-backend follow-ups epic, PR #4492 round-2 review (S2)
+  // Catches: the accumulator's deferred callback failing to enlist the lane in database probing
+  it('re-attempts a deferred buffered row when the database becomes reachable without a signal', async() => {
+    const { logsDir, database } = await setup();
+    const availability = new FakeAvailability(false);
+    const app = launch(logsDir, database, availability);
+    const thread = 'thread-deferred-probe';
+    app.logger.log(thread, numbered(1)[0]);
+    await waitFor(() => spoolFiles(logsDir).length === 1);
+    // Exercise the callback at the writer boundary; the observable contract is
+    // that its probe eventually saves the already-buffered row without onAvailable.
+    (app.writer as unknown as { onBufferedBatchDeferred(id: string): void }).onBufferedBatchDeferred(thread);
+    availability.connected = true;
+
+    await waitFor(async() => await database.rowCount(thread) === 1, 5_000);
+    expect((await database.rawEvents(thread)).map(event => event.content)).toEqual(['step 0']);
+  });
+
+  // Story: Repeated bounded durable flushes cannot accumulate unbounded lane waiters while the DB is slow
+  // Asked: 2026-12-23 · Source: slow-backend follow-ups epic, PR #4492 round-2 review (S3)
+  // Catches: each timed-out caller starting another flush operation instead of sharing the in-flight one
+  it('coalesces repeated timed-out durable flushes and later completes the same rows once', async() => {
+    const { logsDir, database } = await setup();
+    const repository = database.repository();
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve });
+    const insertDirectBatch = vi.fn(async(input: Parameters<TranscriptRowStore['insertDirectBatch']>[0]) => {
+      await blocked;
+      return repository.insertDirectBatch(input);
+    });
+    const app = launch(logsDir, database, new FakeAvailability(true), undefined, null, {
+      store: { getWalletCallIds: threadId => repository.getWalletCallIds(threadId), insertDirectBatch },
+    });
+    const thread = 'thread-coalesced-flush';
+    app.logger.log(thread, numbered(1)[0]);
+    await waitFor(() => insertDirectBatch.mock.calls.length === 1);
+
+    const timedOut = await Promise.all(Array.from({ length: 20 }, () => app.writer.flushThreadDurably(thread, 1)));
+    expect(timedOut).toEqual(Array(20).fill(false));
+    expect(insertDirectBatch).toHaveBeenCalledTimes(1);
+    release();
+    await expect(app.writer.flushThreadDurably(thread, 10_000)).resolves.toBe(true);
+    expect(await database.rowCount(thread)).toBe(1);
   });
 
   // Human story: crypto-wallet data never reaches Postgres or the spool, even while Postgres is down.

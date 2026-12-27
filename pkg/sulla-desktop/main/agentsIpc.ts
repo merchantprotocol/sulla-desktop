@@ -36,6 +36,7 @@ import { AgentShutdownController } from '@pkg/agent/services/AgentShutdownContro
 import { GuestAgentContainerRuntimeSupervisor } from '@pkg/agent/services/AgentContainerLauncher';
 import { AgentStatePublisher } from './AgentStatePublisher';
 import { StrandedManagerLifecycle } from '@pkg/agent/app/Services/StrandedManagerLifecycle';
+import { runawayAlarmProvider } from '@pkg/agent/app/Providers/RunawayAlarmServiceProvider';
 
 import { AgentConversationLogReader, type AgentConversationEntry } from './agentConversationLog';
 import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
@@ -142,6 +143,8 @@ export interface AgentDefinitionResponse {
   status:             string;
   enabled:            boolean;
   runLocation:        'vm' | 'container';
+  /** Opt-in "Run sandboxed" mode; omitted means false (shared workspace). */
+  runSandboxed?:      boolean;
   /** Directory card fields (migration 0110_add_agent_directory_fields). */
   whenToCall:         string;
   whenNotToCall:      string;
@@ -288,6 +291,7 @@ export async function listAgentDefinitions(options: AgentDefinitionsListOptions 
     status:             a.status,
     enabled:            a.enabled,
     runLocation:        a.run_location,
+    runSandboxed:       a.run_sandboxed === true,
     whenToCall:         a.when_to_call,
     whenNotToCall:      a.when_not_to_call,
     send:               a.send,
@@ -317,6 +321,8 @@ export function initAgentsIpc(): void {
   runtimeRehydration.start();
   agentLivenessReconciler.start();
   strandedManagerLifecycle.start();
+  // Runaway alarm (token insights T5/T6): every 5 min, stops runaway job tasks once and raises one human-only card. Never wakes agents.
+  runawayAlarmProvider.scheduler.start(app);
   completionInboxStore.registerStallValidator((channel, threadId, entry) => parentStallNotices.canDeliver(channel, threadId, entry));
   parentStallNotices.start();
   app.once('before-quit', () => parentStallNotices.stop());
@@ -364,6 +370,7 @@ export function initAgentsIpc(): void {
       status:        'production' as const,
       sourceKind:    'local' as const,
       runLocation:   input.runLocation ?? DEFAULT_AGENT_RUN_LOCATION,
+      runSandboxed:  input.runSandboxed === true,
     };
     if (candidates.length) {
       const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
