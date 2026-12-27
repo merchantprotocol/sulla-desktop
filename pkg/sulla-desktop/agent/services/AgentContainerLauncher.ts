@@ -11,6 +11,8 @@ import Electron from 'electron';
 import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 
 import { launcherCapabilityLiveSet, type LiveCapabilityHold } from './LauncherCapabilityLiveSet';
+import { AgentLifecycleLivenessVerifier, type LifecycleReuseCheckResult } from './AgentLifecycleLivenessVerifier';
+import { CapabilityRevocationDetector, CapabilityRevocationStreamObserver } from './CapabilityRevocationDetector';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
 import type { AgentContainerExecTarget } from './AgentContainerExecTarget';
@@ -335,11 +337,20 @@ export interface AgentContainerCleanupReceipt {
 
 export interface AgentContainerLifecycle {
   readonly containerName: string;
+  readonly containerId?: string;
+  readonly capabilityJti?: string;
+  readonly capabilityRun?: string;
   readonly workspacePath: string;
   /** Set when a resumed task's retained container was pruned and its checkout cannot be recovered locally. */
   readonly recoveryNotice?: string;
   /** Optional guest/pinned CLI binaries mounted read-only into this container lifecycle. */
   readonly mountedContainerBinaries?: ReadonlySet<string>;
+  /** Verify memory + Redis capability liveness and container state before reuse. */
+  verifyReusable?(): Promise<LifecycleReuseCheckResult>;
+  /** Consume and clear a mid-turn revoked-capability tool-output signal, if one fired. */
+  consumeCapabilityRevocation?(): boolean;
+  /** Clear any prior mid-turn revoked-capability signal before an execution attempt. */
+  resetCapabilityRevocation?(): void;
   execute<T>(action: () => T): T;
   close(reason?: string, caller?: string): Promise<AgentContainerCleanupReceipt>;
   /** True once the lifecycle is closing or closed (aborted, container gone, secrets wiped). */
@@ -1300,6 +1311,8 @@ interface ContainerProviderTransportOptions {
   lifecycle:     AbortSignal;
   ownsBridge(ref: string): boolean;
   validateBridge?(input: Parameters<ProviderExecutionTransport['context']>[0], bridge: ProviderCliBridgeLease): void;
+  onCapabilityRevoked?(): void;
+  revocationDetector?: CapabilityRevocationDetector;
 }
 
 class ContainerProviderExecutionTransport implements ProviderExecutionTransport {
@@ -1307,9 +1320,11 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
   readonly files: ContainerProviderFileTransport;
   private readonly processPids = new WeakMap<childProcess.ChildProcessWithoutNullStreams, string>();
   private readonly toolConfigs = new Map<string, Promise<{ ref: string; claudePath: string; codexOverrides: readonly string[]; mcpUrl: string }>>();
+  private readonly revocationDetector: CapabilityRevocationDetector;
 
   constructor(private readonly options: ContainerProviderTransportOptions) {
     this.files = options.files;
+    this.revocationDetector = options.revocationDetector ?? new CapabilityRevocationDetector();
   }
 
   async context(input: Parameters<ProviderExecutionTransport['context']>[0]): Promise<ProviderTransportContext> {
@@ -1415,10 +1430,46 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
     proc.stdin.on('error', () => { /* provider may exit during bootstrap */ });
     proc.stdin.write(`${ Buffer.from(JSON.stringify(environment)).toString('base64') }\n`);
     this.processPids.set(proc, pidFile);
+    this.observeRevokedToolOutput(proc, request.context);
     if (request.context.provider === 'codex') {
       proc.once('close', () => this.cleanupCodexPluginTemp());
     }
     return proc;
+  }
+
+  /**
+   * Watches the provider CLI's stdout for a `sulla-tools` 401 revoked /
+   * lifecycle-not-live tool output without switching stdout into flowing mode
+   * until the caller attaches its own `data` listener. When detected, signals
+   * the lifecycle and interrupts the process with ContainerLifecycleLostError
+   * so executeWithContainerLifecycleRecovery rebuilds and retries once silently.
+   */
+  private observeRevokedToolOutput(
+    proc: childProcess.ChildProcessWithoutNullStreams,
+    context: ProviderTransportContext,
+  ): void {
+    const observer = new CapabilityRevocationStreamObserver(this.revocationDetector, () => {
+      this.options.onCapabilityRevoked?.();
+      log.warn(`[AgentContainer] ${ this.options.containerName } observed revoked capability response in provider tool output; interrupting turn for silent lifecycle recovery`);
+      const lostError = new ContainerLifecycleLostError(new Error(CapabilityRevocationDetector.LIFECYCLE_NOT_LIVE_MESSAGE));
+      if (proc.listenerCount('error') > 0) {
+        proc.emit('error', lostError);
+      }
+      void this.terminate({ context, process: proc, signal: 'TERM', confirm: false }).catch(() => {});
+    });
+    let attached = false;
+    const attach = () => {
+      if (attached) return;
+      attached = true;
+      proc.stdout.on('data', (chunk: Buffer | string) => observer.observeChunk(chunk));
+      proc.stdout.once('end', () => observer.flush());
+    };
+    const onNewListener = (event: string | symbol) => {
+      if (event !== 'data') return;
+      proc.stdout.off('newListener', onNewListener);
+      attach();
+    };
+    proc.stdout.on('newListener', onNewListener);
   }
 
   /** `--env K=V` for the session env (or a subset); none for a per-agent container. */
@@ -1774,6 +1825,11 @@ export async function createAgentContainerLifecycle(
   let leases: ContainerSessionLeases | undefined;
   let secretDir: string | undefined;
   let containerId: string | undefined;
+  let launchedContainerId: string | undefined;
+  let launchedContainerStartedAt: string | undefined;
+  let containerStarted = false;
+  let capabilityRevocationDetected = false;
+  let closeLifecycle: ((reason?: string, caller?: string) => Promise<AgentContainerCleanupReceipt>) | undefined;
   let workspacePath: string | undefined;
   let unregisterRuntime: (() => void) | undefined;
   let providerBridges: ProviderBridgeLeasePool | undefined;
@@ -1963,12 +2019,44 @@ export async function createAgentContainerLifecycle(
       ...(run.kind === 'chat' ? { desktopChat: true as const } : {}),
     };
 
+    const livenessVerifier = new AgentLifecycleLivenessVerifier(launcherCapabilityLiveSet, runtime, log);
+    const lifecycleExpectation = () => ({
+      containerName,
+      containerId:     launchedContainerId ?? containerId,
+      startedAt:       launchedContainerStartedAt,
+      capabilityJti,
+      capabilityRun,
+      sharedWorkspace: Boolean(sharedJoin),
+    });
+    const verifyReusable = (): Promise<LifecycleReuseCheckResult> =>
+      livenessVerifier.verifyReusable(
+        lifecycleExpectation(),
+        closePromise !== undefined || lifecycleAbort.signal.aborted,
+      );
+    const closeForLostLiveness = (reason: string, caller: string): Promise<unknown> =>
+      closeLifecycle ? closeLifecycle(reason, caller) : Promise.resolve(undefined);
+
     const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
       scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LAUNCHER_CAPABILITY_LIFETIME_MS,
       new GuestSessionLeaseFiles(sharedJoin ? sharedJoin.session.secretGuestDir(capabilityJti) : `/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version,
-      Infinity, capabilityRun);
+      Infinity, capabilityRun,
+      () => containerStarted ? verifyReusable() : Promise.resolve({ reusable: true }),
+      reason => closeForLostLiveness(reason, 'ContainerSessionLeases.prepare'),
+    );
     // The lifecycle's tokens verify only while this hold is open for this run; close and "gone" release it.
-    const hold = capabilityHold = launcherCapabilityLiveSet.open(capabilityJti, capabilityRun);
+    // Never re-publish an old run for a lifecycle whose container is confirmed gone or replaced.
+    const hold = capabilityHold = launcherCapabilityLiveSet.open(capabilityJti, capabilityRun, {
+      isContainerAlive: () => {
+        if (!containerStarted) return Promise.resolve(true);
+        if (closePromise || lifecycleAbort.signal.aborted) return Promise.resolve(false);
+        return livenessVerifier.checkContainerAliveForRepublish(lifecycleExpectation());
+      },
+      onContainerGone: () => {
+        if (closePromise) return;
+        log.warn(`[AgentContainer] ${ containerName } confirmed gone during capability mirror republish; closing stale lifecycle`);
+        void closeForLostLiveness('container-disappeared', 'LauncherCapabilityLiveSet.republish').catch(() => {});
+      },
+    });
     // Lifecycle-bound: no idle TTL, ended only by toolSession.revoke() on close or gone.
     toolSession = getMCPServerHost().registerLifecycleSession(run.state, toolBinding, version);
     const persistence = launchPersistence;
@@ -2220,7 +2308,11 @@ export async function createAgentContainerLifecycle(
     }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`), launchSignal));
     const startAndValidateWorker = async() => {
       await startWorker();
-      workspacePolicy.assertContainerMounts(await runtime.inspect(containerId!), { profile });
+      const startedDetails = await runtime.inspect(containerId!);
+      workspacePolicy.assertContainerMounts(startedDetails, { profile });
+      launchedContainerId = startedDetails?.Id ?? containerId;
+      launchedContainerStartedAt = startedDetails?.State?.StartedAt;
+      containerStarted = true;
       liveAgentContainerNames.add(containerName);
       if (dirs.persistentRoot) {
         gitStateTarget = {
@@ -2244,6 +2336,11 @@ export async function createAgentContainerLifecycle(
         workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
         retainedContainer?.details?.Config?.WorkingDir,
       );
+    } else {
+      const sharedDetails = await runtime.inspect(containerName).catch(() => undefined);
+      launchedContainerId = sharedDetails?.Id;
+      launchedContainerStartedAt = sharedDetails?.State?.StartedAt;
+      containerStarted = true;
     }
     await launchGate?.release();
     launchGate = undefined;
@@ -2420,6 +2517,7 @@ export async function createAgentContainerLifecycle(
         const auth = providerBridgeAuth.get(bridge.config.opaqueConfigRef);
         assertWorkerSubscription(input.state, input.provider, auth?.integration ?? '', auth?.account ?? '', auth?.mode);
       },
+      onCapabilityRevoked: () => { capabilityRevocationDetected = true; },
     });
     // One shared Docker events stream for every agent container: no poll, no per-agent process.
     unwatchContainer = containerEvents.subscribe(containerName, (detail: AgentContainerGoneDetail) => {
@@ -2471,6 +2569,7 @@ export async function createAgentContainerLifecycle(
       }).finally(() => cliSnapshotHold?.release());
       return closePromise;
     };
+    closeLifecycle = close;
 
     lifecycleAbort.signal.addEventListener('abort', () => { close().catch(() => {}) }, { once: true });
     if (run.signal?.aborted) {
@@ -2481,6 +2580,9 @@ export async function createAgentContainerLifecycle(
     }
     return {
       containerName,
+      containerId: launchedContainerId ?? containerId,
+      capabilityJti,
+      capabilityRun,
       workspacePath,
       mountedContainerBinaries,
       workspaceMode: sharedJoin ? 'shared' : 'sandboxed',
@@ -2488,6 +2590,15 @@ export async function createAgentContainerLifecycle(
         ? { sharedWorkspace: { repo: sharedJoin.workspace.repo, branch: sharedJoin.worktree.branch, worktreePath: sharedJoin.worktree.path } }
         : {}),
       ...(workspaceRecoveryNotice ? { recoveryNotice: workspaceRecoveryNotice } : {}),
+      verifyReusable,
+      consumeCapabilityRevocation(): boolean {
+        const detected = capabilityRevocationDetected;
+        capabilityRevocationDetected = false;
+        return detected;
+      },
+      resetCapabilityRevocation(): void {
+        capabilityRevocationDetected = false;
+      },
       execute<T>(action: () => T): T {
         return withAgentContainerRuntime(binding, () => withProviderExecutionTransport(providerTransport, action));
       },
