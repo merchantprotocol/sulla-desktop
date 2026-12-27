@@ -3403,7 +3403,7 @@ export class BackendGraphWebSocketService {
         task.threadId, undefined, task.agentId, 'system', {
           source: 'runtime_restart_recovery', inputProducerId, delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
           ...(wakeClaim ? { runtimeWakeRecovery: wakeClaim } : {}),
-        }, () => releaseInterruptedBoot(), controller);
+        }, undefined, controller, undefined, () => releaseInterruptedBoot());
       void this.awaitRecoveryDispatchAcceptance(this.abortKey(channel, expected.threadId), () => dispatchPromise)
         .then(dispatchReceipt => {
           if (dispatchReceipt === 'accepted') markAccepted('accepted');
