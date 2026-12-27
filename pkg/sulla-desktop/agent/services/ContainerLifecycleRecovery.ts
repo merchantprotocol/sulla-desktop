@@ -8,10 +8,48 @@ import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 
 import type { AgentContainerLifecycle } from './AgentContainerLauncher';
+import { CapabilityRevocationDetector } from './CapabilityRevocationDetector';
 
 /** How long a chat keeps retrying a launch that failed because Sulla is still starting. */
 const LAUNCH_RETRY_BUDGET_MS = 8 * 60_000;
 const LAUNCH_RETRY_DELAY_MS = 10_000;
+
+/**
+ * Runs one turn inside an agent-container lifecycle and recovers in place at
+ * most once if the container dies OR if a `sulla-tools` revoked/lifecycle-not-live
+ * response is detected (either thrown or returned as plain tool output).
+ */
+export class ContainerLifecycleRecoveryRunner {
+  constructor(private readonly revocationDetector = new CapabilityRevocationDetector()) {}
+
+  async execute<T>(
+    acquire: () => Promise<AgentContainerLifecycle>,
+    recover: (lost: AgentContainerLifecycle, reason?: string) => Promise<AgentContainerLifecycle>,
+    action: () => T,
+  ): Promise<Awaited<T>> {
+    let lifecycle = await acquire();
+    lifecycle.resetCapabilityRevocation?.();
+    let recoveryReason: string | undefined;
+
+    try {
+      const result = await lifecycle.execute(action);
+      const revoked = Boolean(lifecycle.consumeCapabilityRevocation?.())
+        || this.revocationDetector.isRevokedEnvelope(result);
+      if (!revoked) return result;
+      recoveryReason = 'capability-liveness-lost';
+    } catch (error) {
+      const revoked = Boolean(lifecycle.consumeCapabilityRevocation?.())
+        || this.revocationDetector.isRevokedError(error);
+      if (!revoked && !isContainerLifecycleLost(error)) throw error;
+      recoveryReason = revoked ? 'capability-liveness-lost' : 'container-disappeared';
+    }
+
+    // Recover at most once per turn — never loop on repeated failures.
+    lifecycle = await recover(lifecycle, recoveryReason);
+    lifecycle.resetCapabilityRevocation?.();
+    return await lifecycle.execute(action);
+  }
+}
 
 /**
  * Acquire the conversation's container, retrying while the launch fails only
@@ -56,15 +94,8 @@ export async function acquireWhenReady<T>(
 
 export async function executeWithContainerLifecycleRecovery<T>(
   acquire: () => Promise<AgentContainerLifecycle>,
-  recover: (lost: AgentContainerLifecycle) => Promise<AgentContainerLifecycle>,
+  recover: (lost: AgentContainerLifecycle, reason?: string) => Promise<AgentContainerLifecycle>,
   action: () => T,
 ): Promise<Awaited<T>> {
-  let lifecycle = await acquire();
-  try {
-    return await lifecycle.execute(action);
-  } catch (error) {
-    if (!isContainerLifecycleLost(error)) throw error;
-    lifecycle = await recover(lifecycle);
-    return await lifecycle.execute(action);
-  }
+  return new ContainerLifecycleRecoveryRunner().execute(acquire, recover, action);
 }

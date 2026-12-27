@@ -15,6 +15,9 @@ import { CompletionKey } from '../app/Services/CompletionKey';
 import { InputProducerId } from '../types/InputProducerId';
 import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
+import { CapabilityRevocationDetector } from './CapabilityRevocationDetector';
+import { LifecycleReconnectLogger } from './AgentLifecycleLivenessVerifier';
+import { ContainerLifecycleLostError } from '../languagemodels/cliFaultRecovery';
 import { AmbientAgentScope } from './AmbientAgentScope';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
@@ -403,6 +406,8 @@ export class BackendGraphWebSocketService {
 
   /** An unpinned task whose own session still holds its shared writer lease wakes shared (its pin write failed). */
   private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence();
+  private readonly capabilityRevocationDetector = new CapabilityRevocationDetector();
+  private readonly lifecycleReconnectLogger = new LifecycleReconnectLogger(console);
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
@@ -540,6 +545,14 @@ export class BackendGraphWebSocketService {
     }, CONVERSATION_CONTAINER_IDLE_MS);
     timer.unref();
     return timer;
+  }
+
+  /** Re-arm the idle timer whenever a turn ends so reused containers still reap after idle. */
+  private rearmConversationIdle(key: string): void {
+    const current = this.conversationContainers.get(key);
+    if (!current || current.lifecycle.closed) return;
+    clearTimeout(current.idleTimer);
+    current.idleTimer = this.armConversationIdle(key, current.lifecycle);
   }
 
   async wakeChatHeartbeat(channel: string, threadId: string, message: string, intervalMinutes: number,
@@ -1326,15 +1339,31 @@ export class BackendGraphWebSocketService {
     const routed = await this.resolveConversationContainerModel(state, signal);
     assertOwner();
     const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
-    return executeWithContainerLifecycleRecovery(
-      () => acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal),
-      lost => {
-        assertOwner();
-        throwIfAborted(signal);
-        return this.recoverConversationContainer(channelId, threadId, provider, state, lost);
-      },
-      action,
-    );
+    let attempt = 0;
+    try {
+      return await executeWithContainerLifecycleRecovery(
+        () => acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal),
+        (lost, reason) => {
+          assertOwner();
+          throwIfAborted(signal);
+          return this.recoverConversationContainer(channelId, threadId, provider, state, lost, reason);
+        },
+        async() => {
+          attempt++;
+          const messageStart = Array.isArray(state.messages) ? state.messages.length : 0;
+          const result = await action();
+          if (attempt === 1 && Array.isArray(state.messages)
+              && this.capabilityRevocationDetector.isRevokedGraphMessages(state.messages, messageStart)) {
+            state.metadata.cycleComplete = false;
+            state.metadata.waitingForUser = false;
+            throw new ContainerLifecycleLostError(new Error(CapabilityRevocationDetector.LIFECYCLE_NOT_LIVE_MESSAGE));
+          }
+          return result;
+        },
+      );
+    } finally {
+      this.rearmConversationIdle(threadId);
+    }
   }
 
   private async resolveConversationContainerModel(state: AgentGraphState, signal?: AbortSignal): Promise<ModelCandidate | undefined> {
@@ -2593,23 +2622,35 @@ export class BackendGraphWebSocketService {
     // Compare what the container's provider bridge actually pins: slot aliases
     // ('primary', …) pin nothing, while 'fast' pins the resolved light model.
     const pinned = (value: string | undefined) => cliPinnedModelId(provider, value);
+    let reuseFailureReason: string | undefined;
+    let reuseFailureDetail: string | undefined;
     if (existing && existing.workerMappingKey === workerMappingKey && !existing.lifecycle.closed && existing.agentId === agentId && ((existing.provider === provider && pinned(existing.model) === pinned(model)) || inUse)) {
-      clearTimeout(existing.idleTimer);
-      return existing.lifecycle;
+      const reuseCheck = existing.lifecycle.verifyReusable
+        ? await existing.lifecycle.verifyReusable()
+        : { reusable: true as const };
+      if (reuseCheck.reusable) {
+        clearTimeout(existing.idleTimer);
+        return existing.lifecycle;
+      }
+      reuseFailureReason = reuseCheck.reason ?? 'capability-liveness-lost';
+      reuseFailureDetail = reuseCheck.detail;
     }
+    const previousLifecycle = existing?.lifecycle;
     if (existing) {
       if (existing.agentId !== agentId && this.hasActiveRunOnAnotherChannel(channelId, threadId)) {
         throw new ConversationContainerBusyError();
       }
       clearTimeout(existing.idleTimer);
-      await existing.lifecycle.close(existing.agentId === agentId ? 'provider-or-model-switch' : 'agent-switch', 'BackendGraphWebSocketService.conversationContainer')
+      const closeReason = reuseFailureReason
+        ?? (existing.agentId === agentId ? 'provider-or-model-switch' : 'agent-switch');
+      await existing.lifecycle.close(closeReason, 'BackendGraphWebSocketService.conversationContainer')
         .catch(error => console.warn('[BackendGraphWS] Failed to close dead conversation container:', error));
       this.conversationContainers.delete(key);
     }
     // Closing an idle or switched ordinary root is a new container launch, so
-    // it adopts the current approved CLI selection. Recovery is the exception:
-    // it must retain the vanished root's snapshot.
-    if (!delegatedJobId && !recoveryCliSnapshot && existing) {
+    // it adopts the current approved CLI selection. Recovery (including silent
+    // self-heal on lost capability/container liveness) retains the prior snapshot.
+    if (!delegatedJobId && !recoveryCliSnapshot && existing && !reuseFailureReason) {
       const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
       providerCliSnapshot = await captureProviderCliSnapshot();
       workerMappingKey = JSON.stringify([route ? [route.slug, route.revision, route.connections] : null, providerCliSnapshot]);
@@ -2634,6 +2675,17 @@ export class BackendGraphWebSocketService {
     }
     const idleTimer = this.armConversationIdle(key, lifecycle);
     this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });
+    if (reuseFailureReason && previousLifecycle) {
+      this.lifecycleReconnectLogger.logReconnect({
+        reason:            reuseFailureReason,
+        detail:            reuseFailureDetail,
+        threadId,
+        jobId:             delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
+        previousContainer: previousLifecycle.containerName,
+        container:         lifecycle.containerName,
+        runRotated:        Boolean(lifecycle.capabilityRun && lifecycle.capabilityRun !== previousLifecycle.capabilityRun),
+      });
+    }
     return lifecycle;
   }
 
@@ -2643,6 +2695,7 @@ export class BackendGraphWebSocketService {
     provider: string,
     state: AgentGraphState,
     lost: import('./AgentContainerLauncher').AgentContainerLifecycle,
+    reason = 'container-disappeared',
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const key = threadId;
     const current = this.conversationContainers.get(key);
@@ -2656,10 +2709,20 @@ export class BackendGraphWebSocketService {
         clearTimeout(current.idleTimer);
         this.conversationContainers.delete(key);
       }
-      await lost.close('container-disappeared', 'BackendGraphWebSocketService.recoverConversationContainer')
+      await lost.close(reason, 'BackendGraphWebSocketService.recoverConversationContainer')
         .catch(error => console.warn('[BackendGraphWS] Failed to close vanished conversation container:', error));
-      console.warn(`[BackendGraphWS] Rebuilding vanished conversation container for ${ key }; retrying the same provider`);
-      return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
+      const rebuilt = await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
+      const metadata = state.metadata as any;
+      const delegatedJobId = metadata.delegatedJobId ?? metadata.workerModelTask?.jobId;
+      this.lifecycleReconnectLogger.logReconnect({
+        reason,
+        threadId,
+        jobId:             delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
+        previousContainer: lost.containerName,
+        container:         rebuilt.containerName,
+        runRotated:        Boolean(rebuilt.capabilityRun && rebuilt.capabilityRun !== lost.capabilityRun),
+      });
+      return rebuilt;
     } finally {
       recoveryHold.release();
     }
@@ -4927,6 +4990,7 @@ export class BackendGraphWebSocketService {
             // during its awaits. Only release this turn's own bookkeeping.
             if (isCurrentRun()) {
               this.activeAborts.delete(abortKey);
+              this.rearmConversationIdle(threadId);
               chatHeartbeatProvider.scheduler().activity(threadId, false);
               agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
               if (this.activeCompletionConsumptions?.get(abortKey) === completionConsumption) this.activeCompletionConsumptions?.delete(abortKey);
