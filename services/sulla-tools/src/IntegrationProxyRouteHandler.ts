@@ -7,6 +7,7 @@ import type express from 'express';
 
 import {
   CapabilityTokenError,
+  type CapabilityLifecycleLiveness,
   type CapabilityRevocationStore,
   type CapabilityTokenClaims,
 } from '../../../packages/runtime-protocol/src/capabilityToken.js';
@@ -47,11 +48,13 @@ export interface IntegrationProxyRouteHandlerPorts {
   readonly requestTimeoutMs:   () => number;
   readonly allowRemoteIssuers: () => boolean;
   readonly revocations:        CapabilityRevocationStore;
+  /** Agent-container lifecycle allowlist; without it lifecycle-bound tokens are rejected. */
+  readonly lifecycles?:        CapabilityLifecycleLiveness;
   readonly desktop:            DesktopExecutor;
   readonly verifyToken: (
     token: string | undefined,
     signingKey: string | Buffer,
-    options: { category?: string; tool?: string; revocations?: CapabilityRevocationStore },
+    options: { category?: string; tool?: string; revocations?: CapabilityRevocationStore; lifecycles?: CapabilityLifecycleLiveness },
   ) => Promise<CapabilityTokenClaims>;
   readonly assertContainerCaller: (request: express.Request, ctx: ToolExecutionContext) => Promise<void>;
   readonly persistAudit:          (row: ToolsProxyAuditRow) => Promise<void>;
@@ -195,6 +198,7 @@ export class IntegrationProxyRouteHandler {
         category:    'integration_proxy',
         tool:        'request',
         revocations: this.ports.revocations,
+        lifecycles:  this.ports.lifecycles,
       });
       const issuerAllowed =
         claims.iss === 'sulla-desktop'

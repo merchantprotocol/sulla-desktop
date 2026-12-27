@@ -511,6 +511,7 @@ export interface IpcMainInvokeEvents {
   'sulla-runtime:start-failure': () => { reason: string; message: string } | undefined;
   'storage-retention:get-status': () => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionStatusView;
   'storage-retention:update-policy': (input: import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateInput) => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateResult;
+  'storage-retention:get-agent-transcript-storage-usage': () => import('@pkg/shared/storageRetentionSettingsContract').AgentTranscriptStorageUsage;
   'app-quit':               () => void;
 
   // Accounts owner sessions and authorization URLs remain main-only. These

@@ -137,7 +137,12 @@ export class ClerkToolSessionResolver {
         throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
       }
       const expiresAt = session.expiresAt;
-      if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
+      if (!(session.lifecycleBound || Number.isFinite(expiresAt)) || expiresAt <= this.now()) throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
+      // Authority stays tied to a live container registration: a container-minted session
+      // that lost its binding (e.g. a host-side rebind after unregister) is not a host-local caller.
+      if (session.containerBound && !session.executionContext) {
+        throw new ClerkError(403, `${ CLERK_CONTAINER_DENIAL }: the Clerk session is not bound to a live container.`);
+      }
       let runtime: AgentContainerRuntimeBinding | undefined;
       if (session.executionContext) {
         try { runtime = this.runtimeRegistry.require(session.executionContext); } catch {
@@ -227,7 +232,7 @@ export class ClerkToolSessionResolver {
     if (session?.id !== sessionId) this.denyForwarded();
     const sessionContext = session.executionContext;
     if (session.clerk !== 'ordinary' || !sessionContext ||
-        !Number.isFinite(session.expiresAt) || session.expiresAt <= now ||
+        !(session.lifecycleBound || Number.isFinite(session.expiresAt)) || session.expiresAt <= now ||
         !Number.isFinite(sessionContext.exp) || sessionContext.exp * 1_000 <= now ||
         (forwarded.tool_session_generation !== undefined && sessionContext.jti !== forwarded.tool_session_generation) ||
         sessionContext.sub !== forwarded.sub || sessionContext.org_id !== forwarded.org_id ||

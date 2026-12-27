@@ -28,6 +28,8 @@ describe('delegated send persistence', () => {
     const controller = new ChatController({ persister, sendHandler: vi.fn() });
     controller.stageAttachment(attachment);
     controller.send('Return the harmless menu QA token. Then stop.', [attachment]);
+    // Saves are debounced; flush as pagehide/beforeunload would.
+    controller.flushPersistence();
 
     const stored = saved.get(controller.thread.value.id);
     expect(stored?.thread.title).toBe('Return the harmless menu QA token');
@@ -42,6 +44,7 @@ describe('delegated send persistence', () => {
     const controller = new ChatController({ persister, sendHandler: vi.fn() });
     controller.renameThread('My named chat');
     controller.send('Something else entirely');
+    controller.flushPersistence();
     expect(saved.get(controller.thread.value.id)?.thread.title).toBe('My named chat');
     controller.dispose();
   });
@@ -51,7 +54,8 @@ describe('delegated send persistence', () => {
     const controller = new ChatController({ sendHandler });
     controller.stageAttachment(attachment);
     controller.send('hello', [attachment]);
-    expect(sendHandler).toHaveBeenCalledWith('hello', [attachment], {});
+    // The send carries its queue/delivery identity to the backend.
+    expect(sendHandler).toHaveBeenCalledWith('hello', [attachment], expect.objectContaining({ route: 'idle', path: 'sent_fresh', sendId: expect.any(String) }));
     expect(controller.staged.value).toEqual([]);
     controller.dispose();
   });
@@ -60,6 +64,7 @@ describe('delegated send persistence', () => {
     const { persister, saved } = recordingPersister();
     const controller = new ChatController({ persister });
     controller.send('Plain local send');
+    controller.flushPersistence();
     const stored = saved.get(controller.thread.value.id);
     expect(stored?.thread.title).toBe('Plain local send');
     expect(stored?.thread.messages.map(message => message.kind)).toEqual(['user']);

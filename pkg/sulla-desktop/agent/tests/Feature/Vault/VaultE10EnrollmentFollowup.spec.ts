@@ -115,8 +115,9 @@ class AdoptFixture {
       filesServiceId: 'files', filesServiceToken: TOKENS.files,
     };
     const noVaultYet = { query: async() => ({ rows: [], rowCount: 0 }), connect: async() => { throw new Error('no database') } } as unknown as Database;
+    // (db, config, relayManager, repositories, keyEnvelopeReaderProvider, ...): defaults everywhere except the stored-key reader.
     const positional: unknown[] = [noVaultYet, config];
-    positional[12] = { get: () => this.reader.get() };
+    positional[4] = { get: () => this.reader.get() };
     this.authority = new (LocalVaultAuthority as unknown as new (...args: unknown[]) => LocalVaultAuthority)(...positional);
     this.state = this.authority as unknown as AuthorityState;
     this.state.codecProvider = { get: async() => ({ verifyBundle: () => undefined }) };

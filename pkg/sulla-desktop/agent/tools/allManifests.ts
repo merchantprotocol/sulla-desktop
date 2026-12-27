@@ -49,6 +49,7 @@ import { slackToolManifests } from './slack/manifests';
 import { uiToolManifests } from './ui/manifests';
 import { supportToolManifests } from './support/manifests';
 import { workflowToolManifests } from './workflow/manifests';
+import { workspacesToolManifests } from './workspaces/manifests';
 
 import type { ToolManifest } from './registry';
 
@@ -96,4 +97,5 @@ export const allToolManifests: ToolManifest[] = [
   ...uiToolManifests,
   ...supportToolManifests,
   ...workflowToolManifests,
+  ...workspacesToolManifests,
 ];

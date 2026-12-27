@@ -22,7 +22,7 @@ export class OrphanedChildResultService {
   constructor(private readonly jobs: OrphanedChildJobStore) {}
 
   async capture(child: AgentJob, results: AgentJobResult[], taskIndex: number): Promise<OrphanedChildCapture | null> {
-    if (!child.parentThreadId) return null;
+    if (!child.parentThreadId || child.parentJobDetached) return null;
     const ownership = await this.jobs.findTaskByThread(child.parentThreadId);
     const owner = ownership?.job;
     if (!owner || (owner.status !== 'completed' && owner.status !== 'failed' && owner.status !== 'stopped')) return null;

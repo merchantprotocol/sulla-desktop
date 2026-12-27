@@ -83,6 +83,8 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'agent/workflow/WorkflowHumanInputRequester.ts', scope: 'WorkflowHumanInputRequester.ask', signal: 'create:requestQuestion', why: 'Workflow user-input node, needs-user-input hand-back, blocked workflow sub-agent (open text).' },
   { file: 'agent/workflow/WorkflowHumanInputRequester.ts', scope: 'RuntimeWorkflowHumanInputDecisions.requestQuestion', signal: 'create:requestQuestion', why: 'Lazy DecisionService access for workflows.' },
   { file: 'agent/services/QuotaWaitNotifier.ts', scope: 'QuotaWaitNotifier.notify', signal: 'create:requestQuestion', why: 'One Decide card per provider quota episode (wait/switch/try now).' },
+  { file: 'agent/app/Services/RunawayAlarm/RunawayAlarmCardSender.ts', scope: 'RunawayAlarmCardSender.send', signal: 'create:requestQuestion', why: 'One Decide card per runaway-token alarm (stop/keep going).' },
+  { file: 'agent/app/Providers/RunawayAlarmServiceProvider.ts', scope: 'LazyDecisionCards.requestQuestion', signal: 'create:requestQuestion', why: 'Lazy DecisionService access for the runaway alarm card.' },
   { file: 'agent/services/VaultAskFirstApprovalBridge.ts', scope: 'VaultAskFirstApprovalBridge.handleApprovalRequired', signal: 'create:request', why: 'Vault askFirst HTTP 428 approval -> single Decide card in chat and Decide page.' },
   // Presentation/transport of an existing decision by id; never a creator.
   { file: 'agent/database/models/MessageDispatcher.ts', scope: 'handleChatMessage', signal: 'card:tool_question', why: 'Decodes a delivered card into the transcript (deduplicated by id).' },

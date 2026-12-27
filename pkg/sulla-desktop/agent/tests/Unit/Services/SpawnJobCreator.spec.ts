@@ -139,4 +139,55 @@ describe('SpawnJobCreator idempotency', () => {
     harness.runtime.reset();
     expect((await harness.create('target')).jobId).not.toBe(single.jobId); // risk: stopped-job resurrection
   });
+
+  it('detaches a new child job only when its parent thread belongs to a completed delegated task', async() => {
+    // risk: sub-agents launched from a reused completed delegated chat inherit the dead job lineage and get orphaned.
+    const owners = new Map<string, { job: AgentJob; taskIndex: number }>([
+      ['reused-completed-tab', {
+        taskIndex: 0,
+        job: {
+          jobId: 'old-completed', status: 'completed', createdAt: 10_000, finishedAt: 20_000, taskCount: 1,
+          results: [], parentChannel: 'sulla-desktop', parentThreadId: 'old-root',
+          tasks: [{ agentId: 'account-manager', label: 'old', prompt: 'done', status: 'completed', threadId: 'reused-completed-tab' }],
+        },
+      }],
+      ['live-manager-tab', {
+        taskIndex: 0,
+        job: {
+          jobId: 'live-manager', status: 'running', createdAt: 10_000, finishedAt: null, taskCount: 1,
+          results: [], parentChannel: 'sulla-desktop', parentThreadId: 'live-root',
+          tasks: [{ agentId: 'coding-manager', label: 'live', prompt: 'work', status: 'running', threadId: 'live-manager-tab' }],
+        },
+      }],
+      ['stopped-manager-tab', {
+        taskIndex: 0,
+        job: {
+          jobId: 'stopped-manager', status: 'stopped', createdAt: 10_000, finishedAt: 20_000, taskCount: 1,
+          results: [], parentChannel: 'sulla-desktop', parentThreadId: 'stopped-root',
+          tasks: [{ agentId: 'coding-manager', label: 'stopped', prompt: 'stop', status: 'stopped', threadId: 'stopped-manager-tab' }],
+        },
+      }],
+    ]);
+    const clock = new TestClock(100_000);
+    const repository = new InMemorySpawnJobRepository();
+    const runtime = new JobRuntimeRegistry();
+    const creator = new SpawnJobCreator(
+      repository, runtime, { ensureHydrated: async() => {} } as any,
+      clock as any, new JobIdGenerator(clock as any), new SpawnDedupeGuard(clock as any),
+      { create: async(job) => { await repository.insertJob(job); runtime.jobs.set(job.jobId, job); } },
+      { findTaskByThread: async(threadId: string) => owners.get(threadId) } as any,
+    );
+
+    const fromCompleted = await creator.create([task('reused-child')], 'account-manager', 'reused-completed-tab', { parentAgentId: 'account-manager' });
+    const fromLive = await creator.create([task('live-child')], 'coding-manager', 'live-manager-tab', { parentAgentId: 'coding-manager' });
+    const fromStopped = await creator.create([task('stopped-child')], 'coding-manager', 'stopped-manager-tab', { parentAgentId: 'coding-manager' });
+    const fromTopLevel = await creator.create([task('top-child')], 'sulla-desktop', 'top-level-chat', { parentAgentId: 'sulla-desktop' });
+
+    expect((fromCompleted as any).parentJobDetached).toBe(true);
+    expect(fromCompleted.parentJobId).toBeNull();
+    expect(fromCompleted.parentTaskIndex).toBeNull();
+    expect((fromLive as any).parentJobDetached).toBeUndefined();
+    expect((fromStopped as any).parentJobDetached).toBeUndefined();
+    expect((fromTopLevel as any).parentJobDetached).toBeUndefined();
+  });
 });

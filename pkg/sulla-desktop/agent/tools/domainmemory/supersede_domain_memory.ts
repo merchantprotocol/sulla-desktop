@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { MultiDomainObservationWriteResult } from '../../memory/MultiDomainObservationContracts';
+import type {
+  MultiDomainObservationWriteOptions,
+  MultiDomainObservationWriteResult,
+} from '../../memory/MultiDomainObservationContracts';
 import type { MultiDomainObservationRawInput } from '../../memory/MultiDomainObservationValidator';
 import { DomainMemoryWriteTool } from './DomainMemoryWriteTool';
 
@@ -13,7 +16,11 @@ export class DomainMemorySupersedeWorker extends DomainMemoryWriteTool {
   description = '';
   protected readonly writeAction = 'supersede domain memory';
 
-  protected write(raw: MultiDomainObservationRawInput, writtenBy: string): Promise<MultiDomainObservationWriteResult> {
-    return this.memory.supersede(raw, writtenBy);
+  protected write(
+    raw: MultiDomainObservationRawInput,
+    writtenBy: string,
+    options?: MultiDomainObservationWriteOptions,
+  ): Promise<MultiDomainObservationWriteResult> {
+    return this.memory.supersede(raw, writtenBy, options);
   }
 }

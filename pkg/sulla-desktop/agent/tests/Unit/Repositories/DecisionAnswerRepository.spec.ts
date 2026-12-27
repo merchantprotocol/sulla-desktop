@@ -23,7 +23,7 @@ class DecisionAnswerDatabase {
         id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, title TEXT, status TEXT DEFAULT 'active',
         agent_id TEXT, pinned BOOLEAN DEFAULT FALSE, hidden BOOLEAN DEFAULT FALSE,
         source TEXT, deleted_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now(), last_active_at TIMESTAMPTZ DEFAULT now(),
-        message_count INTEGER DEFAULT 0, last_message_preview TEXT, thread_state JSONB
+        message_count INTEGER DEFAULT 0, last_message_preview TEXT, thread_state JSONB, tags TEXT[] NOT NULL DEFAULT '{}'
       );
       CREATE TABLE human_decisions (id TEXT PRIMARY KEY, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT now());
       CREATE TABLE agent_inbox_messages (
@@ -36,7 +36,7 @@ class DecisionAnswerDatabase {
         producer_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL, tool_calls JSONB, tool_call_id TEXT,
         tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, meta JSONB,
         kind TEXT NOT NULL, turn_id TEXT, position INTEGER NOT NULL, payload JSONB,
-        created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, deleted_at TIMESTAMPTZ
+        created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, deleted_at TIMESTAMPTZ, tags TEXT[] NOT NULL DEFAULT '{}'
       );
     `);
     this.repository = new DecisionAnswerRepository({

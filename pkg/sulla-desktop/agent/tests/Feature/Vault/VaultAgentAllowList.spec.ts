@@ -14,6 +14,7 @@ import { DEFAULT_AGENT_POLICY, encryptItem, type AgentPolicy, type VaultItemPlai
 import { describe, expect, it } from 'vitest';
 
 import { LocalVaultAuthority } from '../../../../../../services/sulla-vault/src/localAuthority';
+import { VaultRepositoriesWithOverrides } from '../../Support/Vault/VaultRepositoriesWithOverrides';
 
 interface StoredItem { id:string; owner_user_id:string; collection_id:null; item_type:string; ciphertext:unknown; encrypted_item_key:unknown; agent_policy:unknown }
 
@@ -38,7 +39,7 @@ class AgentAllowListFixture {
       mode:'desktop', brokerServiceId:'broker', brokerServiceToken:this.brokerToken, bootstrapServiceToken:token(),
       controlServiceToken:token(), approvalServiceToken:token(), filesServiceToken:token(),
     };
-    this.authority = new LocalVaultAuthority({} as never, config as never, undefined, undefined, this.items as never);
+    this.authority = new LocalVaultAuthority({} as never, config as never, undefined, VaultRepositoriesWithOverrides.build({} as never, { items: this.items }));
     // Unlocked state: the broker only lists items for the unlocked principal.
     Object.assign(this.authority as object, { keys:{ userId:this.userId, publicKey:'pk', userKey:this.userKey, privateKey:new Uint8Array(32) } });
   }

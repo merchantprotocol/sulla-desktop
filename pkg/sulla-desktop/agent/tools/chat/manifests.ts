@@ -100,6 +100,22 @@ export const chatToolManifests: ToolManifest[] = [
     loader:         () => import('./show_in_pane'),
   },
   {
+    name:        'publish_playbook',
+    description: 'Render, sanitizer-verify, save, and show an Arc-style Playbook HTML document in one call with no external scripts or installs. Pass name (starting with "Playbook", e.g. "Playbook · Goal title"), project (Sulla Files project slug), and exactly one of spec (inline Playbook JSON object matching playbook-example.json) or specFile (Sulla Files path to a spec JSON). Renders in the live app theme, verifies against the chat DOMPurify policy, guards against overwriting human edits unless acknowledgeHumanEdits:true, enforces the ~120 KB limit, writes Projects/<project>/Playbook · <title>.html in place, and shows it in the chat pane (falling back to a sidebar HTML artifact when the project folder is missing or pane placement is unsupported).',
+    category:    'chat',
+    schemaDef:   {
+      name:                  { type: 'string', description: 'Playbook name starting with "Playbook" (e.g. "Playbook · Goal title"). Must not contain /, \\, NUL, CR, or LF.' },
+      project:               { type: 'string', description: 'Sulla Files project slug (letters, numbers, hyphens, underscores). Writes Projects/<project>/Playbook · <title>.html.' },
+      spec:                  { type: 'object', optional: true, description: 'Inline Playbook JSON spec object (same format as playbook-example.json). Supply either spec or specFile, not both.' },
+      specFile:              { type: 'string', optional: true, description: 'Sulla Files-relative or /mnt/sulla-files path to a Playbook JSON spec file, used instead of spec.' },
+      status:                { type: 'enum', enum: ['working', 'done', 'error'], optional: true, default: 'working', description: 'Playbook status; defaults to working.' },
+      focus:                 { type: 'boolean', optional: true, default: false, description: 'When falling back to a sidebar artifact, also show/focus it in the pane. Defaults to false.' },
+      acknowledgeHumanEdits: { type: 'boolean', optional: true, default: false, description: 'Set to true only after carrying the human\'s edits into the spec to authorize replacing a human-edited Playbook.' },
+    },
+    operationTypes: ['create', 'update'],
+    loader:         () => import('./publish_playbook'),
+  },
+  {
     name:        'artifact_list',
     description: 'List artifacts for this chat. Plans and working docs should live in ONE named artifact that you keep updating in place.',
     category:    'chat',

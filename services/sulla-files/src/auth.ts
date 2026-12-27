@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 
 
-export interface CapabilityClaims { sub: string; org_id?: string; group_ids?: string[]; agent_id?: string; job_id?: string; thread_id?: string; device_id?: string; collection_id?: string; scopes: string[]; exp: number; iat?: number; aud: string; v: number }
+export interface CapabilityClaims { sub: string; org_id?: string; group_ids?: string[]; agent_id?: string; job_id?: string; thread_id?: string; device_id?: string; collection_id?: string; scopes: string[]; exp: number; iat?: number; aud: string; v: number; lifecycle?: string }
 export interface FilesIdentity { userId: string; deviceId: string; kind: 'capability'; scopes?:string[]; orgId?: string; groupIds?: string[]; agentId?: string; jobId?: string; threadId?: string; collectionId?: string }
 const encode = (value:Buffer | string) => Buffer.from(value).toString('base64url');
 export function deriveCapabilitySigningKey(secret:string | Buffer):Buffer { return crypto.createHmac('sha256', secret).update('sulla-tools-capability-v1').digest() }
@@ -42,6 +42,9 @@ export function verifyCapabilityToken(token:string | undefined, key:string | Buf
     console.warn(`[auth] Files capability rejected: ${reason}`);
     throw new Error(reason);
   }
+  // Agent-container lifecycle tokens are only for sulla-tools, which checks their
+  // liveness online. Containers never call Files with them; refuse them outright.
+  if (claims.lifecycle !== undefined) throw new Error('Agent container lifecycle capabilities are not accepted by Files');
   if (!claims.scopes?.some(scope => scope === '*' || scope === 'files/*' || scope === 'files/fuse')) throw new Error('Capability does not allow files');
   return claims;
 }

@@ -5,11 +5,11 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
-  <article class="file-card" @click="navigate('detail')">
-    <button class="file-card-open" type="button" :aria-label="`Open ${reference.name} in File Manager`" @click.stop="navigate('detail')"
-      @keydown.enter.prevent="!$event.repeat && navigate('detail')"
+  <article class="file-card" @click="openPrimary">
+    <button class="file-card-open" type="button" :aria-label="opensInViewer ? `Open ${reference.name}` : `Open ${reference.name} in File Manager`" @click.stop="openPrimary"
+      @keydown.enter.prevent="!$event.repeat && openPrimary()"
       @keydown.space.prevent
-      @keyup.space.prevent="navigate('detail')"
+      @keyup.space.prevent="openPrimary()"
     >
       <FileGlyph :name="reference.name" :mime="reference.mime" />
       <span class="meta"><b :title="reference.name">{{ reference.name }}</b><small :title="provenance">{{ provenance }}</small></span>
@@ -17,13 +17,13 @@
     </button>
     <div class="actions">
       <ChatFileDownload :file-id="reference.fileId" :name="reference.name" :version-id="reference.versionId" />
-      <button type="button" @click.stop="navigate('detail')">
+      <button type="button" @click.stop="openPrimary">
         <svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5" /></svg><span>Open</span>
       </button><button
-        v-if="supportsDocumentEditor(reference.path)"
+        v-if="opensInViewer"
         type="button"
-        @click.stop="openEditor"
-      ><svg viewBox="0 0 24 24"><path d="M4 20h4l11-11-4-4L4 16v4z" /></svg><span>Open editor</span>
+        @click.stop="navigate('detail')"
+      ><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 10v6M12 7h.01" /></svg><span>Details</span>
       </button><button
         v-if="editable"
         type="button"
@@ -89,22 +89,35 @@ async function save() {
   finally { saving.value = false; }
 }
 const provenance = computed(() => props.reference.createdByType === 'agent-run' ? `Made by ${ props.reference.createdById || 'Sulla' } · persistent Files version` : 'From Sulla Files · persistent version');
-async function openEditor() {
+const opensInViewer = computed(() => supportsDocumentEditor(props.reference.path || props.reference.name));
+
+function hasValidReference(): boolean {
+  const { fileId, versionId } = props.reference;
+  if (!DURABLE_FILE_ID_PATTERN.test(fileId) || (versionId && !DURABLE_FILE_ID_PATTERN.test(versionId))) {
+    navigationError.value = 'This Files reference is invalid. Ask for a fresh reference.';
+    return false;
+  }
+  return true;
+}
+
+async function openPrimary() {
+  if (!opensInViewer.value) {
+    await navigate('detail');
+    return;
+  }
   navigationError.value = '';
+  if (!hasValidReference()) return;
   try {
-    await openWorkspaceTab({ mode: 'paper', documentFile: { fileId: props.reference.fileId, path: props.reference.path } });
+    await openWorkspaceTab({ mode: 'paper', documentFile: { fileId: props.reference.fileId, path: props.reference.path || props.reference.fileId } });
   } catch {
-    navigationError.value = 'Couldn’t open the editor. Try opening the file in Files instead.';
+    navigationError.value = 'Couldn’t open the file. Try opening Details in File Manager instead.';
   }
 }
 
 async function navigate(section: WorkspaceFilesSection) {
   navigationError.value = '';
+  if (!hasValidReference()) return;
   const { fileId, versionId, path } = props.reference;
-  if (!DURABLE_FILE_ID_PATTERN.test(fileId) || (versionId && !DURABLE_FILE_ID_PATTERN.test(versionId))) {
-    navigationError.value = 'This Files reference is invalid. Ask for a fresh reference.';
-    return;
-  }
   try {
     await openWorkspaceTab({
       mode: 'files', title: 'File Manager',

@@ -145,7 +145,8 @@ describe('FilesBrowserController', () => {
     const opened = await browser.navigation.navigateTo({ fileId: file.id, path: file.path });
 
     expect(opened).toBe(true);
-    expect(emit).toHaveBeenCalledWith('open-editor', expect.objectContaining({ id: file.id, path: file.path }), undefined);
+    // The editor opens inside the collection the browser is showing.
+    expect(emit).toHaveBeenCalledWith('open-editor', expect.objectContaining({ id: file.id, path: file.path }), 'synthetic-collection');
     expect(browser.state.selected.value).toBeNull();
     expect(browser.state.currentPath.value).toBe('');
   });

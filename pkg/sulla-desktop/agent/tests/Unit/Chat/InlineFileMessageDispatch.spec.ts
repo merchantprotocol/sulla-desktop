@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
 
 import { createMessageDispatcher } from '@pkg/agent/database/models/MessageDispatcher';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
 import { InlineFileReferenceMessageFactory } from '@pkg/agent/tools/files/InlineFileReferenceMessage';
+
+// The suite installs without the Electron binary; the renderer IPC bridge is an external edge here.
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(() => Promise.resolve()), on: vi.fn(), once: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
 
 const threadId = 'thread-inline-file';
 const canonical = new InlineFileReferenceMessageFactory().create({ threadId, toolCallId: 'call-1', fileId: 'file-1', collectionId: 'collection-1' });

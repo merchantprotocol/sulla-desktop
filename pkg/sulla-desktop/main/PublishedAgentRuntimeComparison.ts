@@ -12,13 +12,13 @@ import { configYamlMarkdownFiles } from '@pkg/main/marketplace/agentPackageManif
  */
 const FIRST_CLASS_CONFIG_KEYS = [
   'name', 'description', 'version', 'enabled', 'agentAwareness', 'provider', 'model', 'modelSlot', 'modelChoice',
-  'model_choice', 'modelPriority', 'models', 'runLocation', 'tools', 'skills', 'routines',
+  'model_choice', 'modelPriority', 'models', 'runLocation', 'runSandboxed', 'tools', 'skills', 'routines',
   'whenToCall', 'whenNotToCall', 'send', 'returns', 'costTier', 'canCall', 'frontDoor', 'directory',
 ] as const;
 
 /**
  * What a published agent package would write into agent_definitions. A null directory field or
- * undefined runLocation/agentAwareness means the manifest omitted it, so the projection keeps the row value.
+ * undefined runLocation/runSandboxed/agentAwareness means the manifest omitted it, so the projection keeps the row value.
  */
 export interface ProjectedAgentContent {
   name: string;
@@ -39,6 +39,7 @@ export interface ProjectedAgentContent {
   canCall: string[] | null;
   agentAwareness?: boolean;
   runLocation?: 'vm' | 'container';
+  runSandboxed?: boolean;
 }
 
 /** Decides whether projecting a Files package would change an agent's runtime content. */
@@ -67,6 +68,7 @@ export class PublishedAgentRuntimeComparison {
     if (projected.canCall !== null) checks.push(['can_call', row.can_call ?? [], projected.canCall]);
     if (typeof projected.agentAwareness === 'boolean') checks.push(['agent_awareness', row.agent_awareness !== false, projected.agentAwareness]);
     if (projected.runLocation) checks.push(['run_location', row.run_location === 'vm' ? 'vm' : 'container', projected.runLocation]);
+    if (typeof projected.runSandboxed === 'boolean') checks.push(['run_sandboxed', row.run_sandboxed === true, projected.runSandboxed]);
     return checks.filter(([, current, next]) => this.canonical(current) !== this.canonical(next)).map(([field]) => field);
   }
 
