@@ -260,7 +260,7 @@ describe('LauncherCapabilityLiveSet', () => {
   // Story: The reuse check can tell a wiped Redis from a Redis that is briefly unreachable
   // Asked: 2026-12-26 · Source: Feature Brief Fix plan A; manager review ask (d)
   // Catches: a missing or stale key reported as live (chat stays revoked), or a read error reported as dead (reconnect storm)
-  it('reports missing and stale Redis keys as not live, and a Redis read error as unknown', async() => {
+  it('reports a stale key as not live, a wiped key as healed, and a Redis read error as unknown', async() => {
     const keys = new Map<string, string>();
     let failGet = false;
     const store = {
@@ -275,8 +275,114 @@ describe('LauncherCapabilityLiveSet', () => {
     keys.set(key('life-1'), 'run-0');
     expect(await set.verifyLiveInMirror('life-1', 'run-1')).toMatchObject({ live: false, reason: 'run-mismatch' });
     keys.clear();
-    expect(await set.verifyLiveInMirror('life-1', 'run-1')).toMatchObject({ live: false, reason: 'missing-in-redis' });
+    // A wiped key for a run that is still current is healed, not reported lost (see the healMissingKey cases below).
+    expect(await set.verifyLiveInMirror('life-1', 'run-1')).toEqual({ live: true });
     failGet = true;
     expect(await set.verifyLiveInMirror('life-1', 'run-1')).toMatchObject({ live: 'unknown' });
+  });
+});
+
+/** Redis with a readable store, so verifyLiveInMirror can see what sulla-tools would see. */
+function readableFixture(containerAlive?: () => Promise<boolean | 'unknown'>) {
+  const keys = new Map<string, string>();
+  const store = {
+    set:  async(k: string, v: string) => { keys.set(k, v) },
+    del:  async(ks: string[]) => { ks.forEach(k => keys.delete(k)) },
+    scan: async() => ['0', [...keys.keys()]] as [string, string[]],
+    get:  async(k: string) => keys.get(k) ?? null,
+  };
+  const set = new LauncherCapabilityLiveSet(store, { onReady: () => () => {} }, { warn: vi.fn() });
+  const hold = set.open('chat-a', 'run-a', containerAlive ? { isContainerAlive: containerAlive } : undefined);
+  return { set, keys, hold };
+}
+
+// Story: Redis restarting empty under a healthy chat never makes the chat report its own tools as lost; it quietly gets its key back
+// Asked: 2026-12-26 · Source: PR #4670 (healMissingKey: missing key for a current run whose container is not confirmed gone is re-written); break-it "restart sulla_redis alone"
+// Catches: a wiped Redis key being read as "pass lost", rebuilding or failing every open chat; or a closed/old run being revived by the heal
+describe('healing a wiped capability key', () => {
+  it.each([
+    ['container alive', async() => true as const],
+    ['container probe unknown', async() => 'unknown' as const],
+    ['no probe', undefined],
+  ])('re-writes the key and reports live (%s)', async(_name, alive) => {
+    const { set, keys, hold } = readableFixture(alive);
+    await hold.published;
+    keys.clear();
+
+    expect(await set.verifyLiveInMirror('chat-a', 'run-a')).toEqual({ live: true });
+    expect(keys.get(key('chat-a'))).toBe('run-a');
+    expect(await sullaTools(keys).isLive('chat-a', 'run-a')).toBe(true);
+  });
+
+  it('reports missing-in-redis only when the container is confirmed gone, and does not write the key', async() => {
+    const { set, keys, hold } = readableFixture(async() => false);
+    await hold.published;
+    keys.clear();
+
+    expect(await set.verifyLiveInMirror('chat-a', 'run-a')).toMatchObject({ live: false, reason: 'missing-in-redis' });
+    expect(keys.size).toBe(0);
+  });
+
+  it('never revives a closed run or an older run of the same lifecycle', async() => {
+    const { set, keys, hold } = readableFixture(async() => true);
+    await hold.published;
+    const newer = set.open('chat-a', 'run-b');
+    await newer.published;
+    keys.clear();
+    expect(await set.verifyLiveInMirror('chat-a', 'run-a')).toMatchObject({ live: false, reason: 'not-in-memory' });
+    expect(keys.size).toBe(0);
+
+    await newer.release();
+    expect(await set.verifyLiveInMirror('chat-a', 'run-b')).toMatchObject({ live: false, reason: 'not-in-memory' });
+    expect(keys.size).toBe(0);
+  });
+
+  it('waits for the Redis rebuild already queued instead of racing it', async() => {
+    const keys = new Map<string, string>();
+    let writes = 0;
+    let ready: () => void = () => {};
+    const store = {
+      set:  async(k: string, v: string) => { writes++; keys.set(k, v) },
+      del:  async(ks: string[]) => { ks.forEach(k => keys.delete(k)) },
+      scan: async() => ['0', [...keys.keys()]] as [string, string[]],
+      get:  async(k: string) => keys.get(k) ?? null,
+    };
+    const set = new LauncherCapabilityLiveSet(store, { onReady: (l) => { ready = l; return () => {} } }, { warn: vi.fn() });
+    set.ownMirror();
+    await set.open('chat-a', 'run-a', { isContainerAlive: async() => true }).published;
+    keys.clear();
+    writes = 0;
+
+    ready(); // Redis restarted: the rebuild is queued, nothing written yet
+    expect(await set.verifyLiveInMirror('chat-a', 'run-a')).toEqual({ live: true });
+    expect(writes).toBe(1); // the rebuild restored the key; the check found it instead of writing a second copy
+    expect(keys.get(key('chat-a'))).toBe('run-a');
+  });
+
+  // Story: After Redis comes back, a lifecycle whose container probe stalls still gets its key written, and is retried
+  // Asked: 2026-12-26 · Source: PR #4670 (republish with an 'unknown' probe still writes the key); ACCEPTANCE R5
+  // Catches: a Docker stall during the rebuild leaving the chat with no key (every tool call refused) until the next ready event
+  it('republish writes the key of a lifecycle whose container probe is unknown, and keeps retrying it', async() => {
+    const timers = fakeScheduler();
+    const { set, keys, ready } = (() => {
+      const k = new Map<string, string>();
+      let r: () => void = () => {};
+      const store = {
+        set:  async(key: string, v: string) => { k.set(key, v) },
+        del:  async(ks: string[]) => { ks.forEach(x => k.delete(x)) },
+        scan: async() => ['0', [...k.keys()]] as [string, string[]],
+      };
+      const s = new LauncherCapabilityLiveSet(store, { onReady: (l) => { r = l; return () => {} } }, { warn: vi.fn() }, { scheduler: timers });
+      s.ownMirror();
+      return { set: s, keys: k, ready: () => r() };
+    })();
+    await set.open('chat-a', 'run-a', { isContainerAlive: async() => 'unknown' }).published;
+    keys.clear();
+
+    ready();
+    await drain(set);
+
+    expect(keys.get(key('chat-a'))).toBe('run-a');
+    expect(timers.pending()).toBe(1); // re-probed on the retry
   });
 });

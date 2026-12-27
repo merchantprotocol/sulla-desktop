@@ -143,40 +143,72 @@ describe('chats keep their Sulla tools after a reset', () => {
     }
   });
 
-  // Story: A chat whose container is replaced mid-turn (or whose Redis restarts mid-turn) recovers in that turn without the human doing anything
-  // Asked: 2026-12-26 · Source: Feature Brief ACCEPTANCE R2 + break-it "Redis restart mid-turn"
-  // Catches: a revoked CLI result returned as plain tool output being treated as success, leaving the turn stuck on "revoked"
-  it('R2: a revoked tool result mid-turn rebuilds the lifecycle and finishes the same turn on the new pass', async() => {
+  // Story: A chat whose Redis restarts or whose pass is wiped mid-turn gets a fresh pass in that turn, without the turn being replayed
+  // Asked: 2026-12-26 · Source: Feature Brief ACCEPTANCE R2 + break-it "Redis restart mid-turn"; PR #4670 review (no graph re-run: a replay would repeat the turn's side effects)
+  // Catches: a revoked CLI result left unhandled (next call still refused), or the finished turn being run a second time
+  it('R2: a revoked tool result on a confirmed-lost pass rotates to a fresh pass once and does not replay the turn', async() => {
     const service = await chatService();
     const state = chatState('chat-mid-turn');
     let attempts = 0;
     const result = await service.turn(state, () => {
       attempts++;
       const current = launched.at(-1);
-      state.messages.push({ role: 'tool', content: attempts === 1 ? REVOKED_BODY : OK_BODY });
+      current.reusable = { reusable: false, reason: 'capability-liveness-lost', detail: 'missing-in-redis' }; // Redis restarted under the turn
+      state.messages.push({ role: 'tool', content: REVOKED_BODY });
       return { attempts, ranIn: current.containerName };
     });
 
-    expect(attempts).toBe(2);
+    expect(attempts).toBe(1);
+    expect(result).toEqual({ attempts: 1, ranIn: launched[0].containerName });
     expect(launched).toHaveLength(2);
-    expect(result).toEqual({ attempts: 2, ranIn: launched[1].containerName });
     expect(launched[0].closed).toBe(true);
+    expect(launched[0].closeReasons).toEqual(['capability-liveness-lost']);
     expect(launched[1].capabilityRun).not.toBe(launched[0].capabilityRun);
+    expect(service.conversationContainers.get('chat-mid-turn').lifecycle).toBe(launched[1]);
     expect(service.emitMessage).not.toHaveBeenCalled();
     expect(reconnectLines(info)).toHaveLength(1);
   });
 
-  // Story: Mid-turn recovery is bounded so a chat never spins rebuilding containers forever
-  // Asked: 2026-12-26 · Source: Feature Brief ACCEPTANCE R2 (manager direction: at most one recovery retry per turn)
-  // Catches: a recovery loop that rebuilds a container on every revoked result in the same turn
-  it('R2: retries at most once per turn even when the new pass is refused too', async() => {
+  // Story: An agent that replays an old token from inside a healthy chat container gets the refusal as output, and its own container and turn are left alone
+  // Asked: 2026-12-26 · Source: Feature Brief ACCEPTANCE R4 (break-it "replay old token after rebuild"); PR #4670 review (a revoked envelope is only a hint)
+  // Catches: a refused foreign/old token tearing down the chat's healthy container and replaying the turn's side effects
+  it('R4: a revoked result from a replayed old token leaves the healthy container running and the turn unreplayed', async() => {
     const service = await chatService();
-    const state = chatState('chat-still-revoked');
+    const state = chatState('chat-replay');
     let attempts = 0;
-    await service.turn(state, () => { attempts++; state.messages.push({ role: 'tool', content: REVOKED_BODY }); return 'done' });
+    const result = await service.turn(state, () => {
+      attempts++;
+      state.messages.push({ role: 'tool', content: REVOKED_BODY }); // sulla-tools refused the old token
+      return 'agent explained the refusal';
+    });
 
-    expect(attempts).toBe(2);
-    expect(launched).toHaveLength(2);
+    expect(result).toBe('agent explained the refusal');
+    expect(attempts).toBe(1);
+    expect(launched).toHaveLength(1);
+    expect(launched[0].closed).toBe(false);
+    expect(launched[0].closeReasons).toEqual([]);
+    expect(state.messages.at(-1)).toEqual({ role: 'tool', content: REVOKED_BODY }); // the refusal stays visible as output
+    expect(service.emitMessage).not.toHaveBeenCalled();
+    expect(reconnectLines(info)).toHaveLength(0);
+  });
+
+  // Story: A graph-message fallback that cannot verify the pass (Redis briefly unreachable) never tears down the chat's container
+  // Asked: 2026-12-26 · Source: PR #4670 review (live or unknown -> pass through, no teardown); ACCEPTANCE R5 reconnect-storm guard
+  // Catches: a failing verification being read as proof of loss, rebuilding every chat during a Redis blip
+  it('R2: a revoked result with a failing liveness check passes through without teardown', async() => {
+    const service = await chatService();
+    const state = chatState('chat-unknown');
+    let attempts = 0;
+    await service.turn(state, () => {
+      attempts++;
+      launched.at(-1).verifyReusable.mockRejectedValueOnce(new Error('redis unreachable'));
+      state.messages.push({ role: 'tool', content: REVOKED_BODY });
+      return 'done';
+    });
+
+    expect(attempts).toBe(1);
+    expect(launched).toHaveLength(1);
+    expect(launched[0].closed).toBe(false);
   });
 
   // Story: A chat whose container vanishes mid-turn (thrown "lifecycle lost", e.g. the lease check found no live key) recovers in the same turn

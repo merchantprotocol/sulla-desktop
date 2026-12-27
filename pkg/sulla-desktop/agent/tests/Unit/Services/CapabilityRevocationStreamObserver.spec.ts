@@ -59,3 +59,22 @@ describe('revoked sulla CLI output in a provider stream', () => {
     expect(detected).not.toHaveBeenCalled();
   });
 });
+
+// Story: A revoked-looking tool result that turns out not to be this chat's own loss does not blind the watcher for the rest of the turn
+// Asked: 2026-12-26 · Source: PR #4670 review (observer re-arms after a detection that was only a hint); ACCEPTANCE R2
+// Catches: a replayed old token using up the one detection, so a real mid-turn pass loss later in the same turn goes unnoticed
+describe('re-arming the observer', () => {
+  it('stays quiet after a detection until re-armed, then detects the next revoked result', () => {
+    const detected = vi.fn();
+    const observer = new CapabilityRevocationStreamObserver(new CapabilityRevocationDetector(), detected);
+    const line = `${ claudeToolResult(REVOKED) }\n`;
+
+    observer.observeChunk(line);
+    observer.observeChunk(line);
+    expect(detected).toHaveBeenCalledTimes(1);
+
+    observer.rearm();
+    observer.observeChunk(line);
+    expect(detected).toHaveBeenCalledTimes(2);
+  });
+});

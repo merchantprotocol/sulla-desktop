@@ -21,6 +21,8 @@ function launcher(tracker: ActiveContainerRecoveryRegistry, threadId: string) {
       bootHeld:       tracker.isRecovering(threadId),
       closed:         false,
       revokedSignal:  false,
+      reusable:       { reusable: true } as { reusable: boolean; reason?: string },
+      verifyReusable: vi.fn(async() => lifecycle.reusable),
       close:          vi.fn(async() => { lifecycle.closed = true; return {} }),
       execute:        (action: () => unknown) => action(),
       consumeCapabilityRevocation: () => { const fired = lifecycle.revokedSignal; lifecycle.revokedSignal = false; return fired },
@@ -83,5 +85,46 @@ describe('spawned worker container recovery', () => {
 
     expect(await session.execute(() => 'next turn')).toBe('next turn');
     expect(launched).toHaveLength(2);
+  });
+});
+
+// Story: A spawned worker whose container was replaced is closed release-only, and a worker replaying an old token keeps its healthy container
+// Asked: 2026-12-26 · Source: PR #4670 (recovery reason passed to close(); revoked envelope is only a hint); ACCEPTANCE R0/R2/R4
+// Catches: the lost lifecycle always closed as 'container-disappeared' (stopping the replacement), or a refused old token tearing down a live worker
+describe('spawned worker recovery reasons', () => {
+  const REVOKED_BODY = JSON.stringify({
+    success: false,
+    error:   { code: 'revoked', message: 'Capability token belongs to an agent container lifecycle that is no longer live' },
+  });
+
+  it('closes the lost lifecycle with the reason its own liveness check gave', async() => {
+    const tracker = new ActiveContainerRecoveryRegistry();
+    const { launched, factory } = launcher(tracker, context.threadId);
+    const session = await DelegatedContainerLifecycleSession.start(factory, context, deps(tracker));
+    let attempts = 0;
+    await session.execute(() => {
+      attempts++;
+      if (attempts === 1) {
+        launched[0].reusable = { reusable: false, reason: 'container-replaced' };
+        return { stdout: REVOKED_BODY };
+      }
+      return 'done';
+    });
+
+    expect(launched).toHaveLength(2);
+    expect(launched[0].close).toHaveBeenCalledWith('container-replaced', expect.any(String));
+  });
+
+  it('keeps a live worker container and returns the refusal as output when an old token is replayed', async() => {
+    const tracker = new ActiveContainerRecoveryRegistry();
+    const { launched, factory } = launcher(tracker, context.threadId);
+    const session = await DelegatedContainerLifecycleSession.start(factory, context, deps(tracker));
+    let attempts = 0;
+    const result = await session.execute(() => { attempts++; return { stdout: REVOKED_BODY } });
+
+    expect(result).toEqual({ stdout: REVOKED_BODY });
+    expect(attempts).toBe(1);
+    expect(launched).toHaveLength(1);
+    expect(launched[0].closed).toBe(false);
   });
 });
