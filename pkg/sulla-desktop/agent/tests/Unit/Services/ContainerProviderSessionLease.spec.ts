@@ -195,14 +195,14 @@ describe('CLI lease liveness check before a turn', () => {
   const runtimeFor = (details: () => any) => ({ inspect: async() => details() });
   const running = { Id: 'c'.repeat(64), State: { Running: true, StartedAt: '2026-12-26T22:19:55Z' }, Config: { Labels: { 'com.sulla.capability-jti': 'lifecycle-1' } } };
 
-  function rig(options: { redis?: () => Promise<string | null>; container?: () => any }) {
+  function rig(options: { redis?: () => Promise<string | null>; container?: () => any; containerAlive?: () => Promise<boolean | 'unknown'> }) {
     const written: string[] = [];
     const store = {
       set:  async() => {}, del: async() => {}, scan: async() => ['0', []] as [string, string[]],
       get:  options.redis ?? (async() => 'run-1'),
     };
     const liveSet = new LauncherCapabilityLiveSet(store, { onReady: () => () => {} }, { warn: vi.fn() });
-    liveSet.open('lifecycle-1', 'run-1');
+    liveSet.open('lifecycle-1', 'run-1', options.containerAlive ? { isContainerAlive: options.containerAlive } : undefined);
     const verifier = new AgentLifecycleLivenessVerifier(liveSet, runtimeFor(options.container ?? (() => running)), { warn: vi.fn() });
     const lost = vi.fn(async() => undefined);
     const sessions = {
@@ -233,9 +233,16 @@ describe('CLI lease liveness check before a turn', () => {
     expect(lost).not.toHaveBeenCalled();
   });
 
+  it('(d) heals a wiped Redis key for a live run and proceeds without teardown', async() => {
+    const { leases, written, lost } = rig({ redis: async(): Promise<string | null> => null, containerAlive: async() => true });
+    await leases.prepare('session-1');
+    expect(written).toHaveLength(1);
+    expect(lost).not.toHaveBeenCalled();
+  });
+
   it.each([
-    ['Redis lost the key (restart)', { redis: async() => null }, 'capability-liveness-lost'],
-    ['Redis holds another run', { redis: async() => 'run-0' }, 'capability-liveness-lost'],
+    ['Redis lost the key and the container is confirmed gone', { redis: async(): Promise<string | null> => null, containerAlive: async() => false as const }, 'capability-liveness-lost'],
+    ['Redis holds another run', { redis: async(): Promise<string | null> => 'run-0' }, 'capability-liveness-lost'],
     ['the container is gone (VM reboot)', { container: () => { throw new Error('Error: No such container: pod-liveness-1') } }, 'container-gone'],
     ['the container was replaced', { container: () => ({ ...running, Id: 'd'.repeat(64) }) }, 'container-replaced'],
   ] as const)('(d) closes the lifecycle and signals lifecycle-lost when %s', async(_case, options, reason) => {
