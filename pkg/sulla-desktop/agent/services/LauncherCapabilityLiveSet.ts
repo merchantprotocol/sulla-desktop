@@ -42,19 +42,36 @@ export interface RedisReadySource {
  * of a jti verifies. Tokens signed by an earlier run stay dead. A hold is
  * released with its own run, so an older run releasing late never withdraws a
  * newer one: its tokens already stopped verifying when the newer run opened.
+ *
+ * Only the main process starts container lifecycles, so only it may rebuild the
+ * mirror, and it claims that with `ownMirror()` at startup. Renderers bundle
+ * this module too, each with its own Redis connection and an always-empty set:
+ * a rebuild there would delete the key of every running agent, and sulla-tools
+ * would refuse all of their tool calls. Importing or constructing this class
+ * must therefore never touch Redis.
  */
 export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
   static readonly KEY_PREFIX = 'sulla:capability:live:';
   /** Current run nonce per live jti. */
   private readonly live = new Map<string, string>();
   private mirror: Promise<void> = Promise.resolve();
+  private ownsMirror = false;
 
   constructor(
     private readonly store: LiveCapabilityKeyStore,
-    ready: RedisReadySource,
+    private readonly ready: RedisReadySource,
     private readonly log: { warn(message: string): void } = console,
-  ) {
-    ready.onReady(() => { void this.republish() });
+  ) {}
+
+  /**
+   * Claim the Redis mirror for this process: rebuild it on every Redis ready
+   * event from now on (and once now if Redis is already ready). Main process
+   * only, once at startup; repeat calls are no-ops.
+   */
+  ownMirror(): void {
+    if (this.ownsMirror) return;
+    this.ownsMirror = true;
+    this.ready.onReady(() => { void this.republish() });
   }
 
   isLive(jti: string, run: string): boolean {

@@ -18,7 +18,8 @@ function fixture() {
     scan: async() => ['0', [...keys.keys()]] as [string, string[]],
   };
   const set = new LauncherCapabilityLiveSet(store, { onReady: (l) => { ready = l; return () => {} } }, { warn: vi.fn() });
-  return { set, keys, ready: () => ready(), failWrites: () => { failSet = true } };
+  set.ownMirror();
+  return { set, keys, store, ready: () => ready(), failWrites: () => { failSet = true } };
 }
 
 const key = (jti: string) => LauncherCapabilityLiveSet.KEY_PREFIX + jti;
@@ -63,6 +64,19 @@ describe('LauncherCapabilityLiveSet', () => {
     keys.set(key('crashed-old'), 'run-x');
     ready();
     await set.republish();
+    expect([...keys]).toEqual([[key('live'), 'run-1']]);
+  });
+
+  // Story: Opening a chat tab never takes tools away from the chats already running
+  // Asked: 2026-12-26 · Source: Jonathon, "sulla desktop chats dont have access to their tools"
+  // Catches: a renderer that merely loads this module wiping every live key from Redis when its own connection becomes ready
+  it('leaves the main process keys alone when another process loads the module and its Redis becomes ready', async() => {
+    const { set, keys, store } = fixture();
+    await set.open('live', 'run-1').published;
+    const listeners: (() => void)[] = [];
+    const renderer = new LauncherCapabilityLiveSet(store, { onReady: (l) => { listeners.push(l); return () => {} } }, { warn: vi.fn() });
+    listeners.forEach(l => l());
+    await renderer.withdraw('unknown', 'run-x');
     expect([...keys]).toEqual([[key('live'), 'run-1']]);
   });
 
