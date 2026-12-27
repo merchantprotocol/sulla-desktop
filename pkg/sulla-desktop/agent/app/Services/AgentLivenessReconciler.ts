@@ -116,6 +116,9 @@ export class AgentLivenessReconciler {
         waitingOnDecision,
         recovering: this.activeRecoveries.isRecovering(task.threadId),
         startupGraceMs: this.containerStartupGraceMs,
+        hasLiveGraph: this.probe.graph(task),
+        lastRunActivityAt: this.activity.runActivityAt(job.jobId, taskIndex),
+        recentActivityMs: this.config.quietAfterMs,
       });
       if (containerVerdict) {
         const latestCheckinAt = await this.probe.lastCheckin(job.jobId, taskIndex);
@@ -149,6 +152,9 @@ export class AgentLivenessReconciler {
               waitingOnDecision: currentWaitingOnDecision,
               recovering: this.activeRecoveries.isRecovering(currentTask.threadId),
               startupGraceMs: this.containerStartupGraceMs,
+              hasLiveGraph: this.probe.graph(currentTask),
+              lastRunActivityAt: this.activity.runActivityAt(current.jobId, taskIndex),
+              recentActivityMs: this.config.quietAfterMs,
             });
             return stillStranded !== null && candidate.tasks[taskIndex]?.status === 'error';
           },

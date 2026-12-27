@@ -11,7 +11,7 @@ import Electron from 'electron';
 import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 
 import { launcherCapabilityLiveSet, type LiveCapabilityHold } from './LauncherCapabilityLiveSet';
-import { AgentLifecycleLivenessVerifier, type LifecycleReuseCheckResult } from './AgentLifecycleLivenessVerifier';
+import { AgentLifecycleLivenessVerifier, ContainerOwnershipReleasePolicy, type LifecycleReuseCheckResult } from './AgentLifecycleLivenessVerifier';
 import { CapabilityRevocationDetector, CapabilityRevocationStreamObserver } from './CapabilityRevocationDetector';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { AgentContainerEventStream, GuestDockerEventSource, type AgentContainerGoneDetail } from './AgentContainerEventStream';
@@ -1214,9 +1214,12 @@ async function cleanupContainerResources(
   removal: { name: string; reason: string; caller: string } = {
     name: containerId ?? 'unknown', reason: 'resource-cleanup', caller: 'cleanupContainerResources',
   },
-  options: { ephemeral?: boolean } = {},
+  options: { ephemeral?: boolean; releaseOwnershipOnly?: boolean } = {},
 ): Promise<AgentContainerCleanupReceipt> {
   const ephemeral = Boolean(options.ephemeral);
+  // The container now belongs to someone else (replaced or restarted under this
+  // name): release only this lifecycle's own resources, never stop/remove it (R0).
+  const releaseOwnershipOnly = Boolean(options.releaseOwnershipOnly);
   const failures: unknown[] = [];
   const receipt: AgentContainerCleanupReceipt = {
     removedGuestPaths:       [],
@@ -1225,8 +1228,11 @@ async function cleanupContainerResources(
       ? 'ephemeral subconscious-writer container removed'
       : 'worker workspace is held in the retained container writable layer',
   };
-  let containerInactive = !containerId;
-  if (containerId) {
+  let containerInactive = !containerId || releaseOwnershipOnly;
+  if (releaseOwnershipOnly && containerId) {
+    log.warn(`[AgentContainer] release-only close name=${ safeName(removal.name) } reason=${ safeName(removal.reason) }; container left running for its current owner`);
+  }
+  if (containerId && !releaseOwnershipOnly) {
     await cleanupOwner.run(`container:${ containerId }`, async() => {
       await stopAgentContainer(runtime, containerId, removal.name, removal.reason, removal.caller);
       if (ephemeral) {
@@ -1312,6 +1318,12 @@ interface ContainerProviderTransportOptions {
   ownsBridge(ref: string): boolean;
   validateBridge?(input: Parameters<ProviderExecutionTransport['context']>[0], bridge: ProviderCliBridgeLease): void;
   onCapabilityRevoked?(): void;
+  /**
+   * Re-checks THIS lifecycle's own (jti, run) and container. A revoked envelope in
+   * tool output only proves some token was refused (an old or foreign token, or a
+   * log line), so the turn is interrupted only when this resolves `true`.
+   */
+  confirmCapabilityLost?(): Promise<boolean>;
   revocationDetector?: CapabilityRevocationDetector;
 }
 
@@ -1440,22 +1452,31 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
   /**
    * Watches the provider CLI's stdout for a `sulla-tools` 401 revoked /
    * lifecycle-not-live tool output without switching stdout into flowing mode
-   * until the caller attaches its own `data` listener. When detected, signals
-   * the lifecycle and interrupts the process with ContainerLifecycleLostError
-   * so executeWithContainerLifecycleRecovery rebuilds and retries once silently.
+   * until the caller attaches its own `data` listener. When detected, it first
+   * re-verifies this lifecycle's own liveness: only a confirmed loss signals the
+   * lifecycle and interrupts the process with ContainerLifecycleLostError so
+   * executeWithContainerLifecycleRecovery rebuilds and retries once silently.
+   * Live or unknown leaves the output as an ordinary tool result and re-arms.
    */
   private observeRevokedToolOutput(
     proc: childProcess.ChildProcessWithoutNullStreams,
     context: ProviderTransportContext,
   ): void {
-    const observer = new CapabilityRevocationStreamObserver(this.revocationDetector, () => {
-      this.options.onCapabilityRevoked?.();
-      log.warn(`[AgentContainer] ${ this.options.containerName } observed revoked capability response in provider tool output; interrupting turn for silent lifecycle recovery`);
-      const lostError = new ContainerLifecycleLostError(new Error(CapabilityRevocationDetector.LIFECYCLE_NOT_LIVE_MESSAGE));
-      if (proc.listenerCount('error') > 0) {
-        proc.emit('error', lostError);
-      }
-      void this.terminate({ context, process: proc, signal: 'TERM', confirm: false }).catch(() => {});
+    const observer: CapabilityRevocationStreamObserver = new CapabilityRevocationStreamObserver(this.revocationDetector, () => {
+      void this.confirmCapabilityLost().then(lost => {
+        if (!lost) {
+          observer.rearm();
+          return;
+        }
+        if (proc.exitCode !== null || proc.signalCode !== null) return;
+        this.options.onCapabilityRevoked?.();
+        log.warn(`[AgentContainer] ${ this.options.containerName } confirmed its own capability lifecycle is no longer live; interrupting turn for silent lifecycle recovery`);
+        const lostError = new ContainerLifecycleLostError(new Error(CapabilityRevocationDetector.LIFECYCLE_NOT_LIVE_MESSAGE));
+        if (proc.listenerCount('error') > 0) {
+          proc.emit('error', lostError);
+        }
+        void this.terminate({ context, process: proc, signal: 'TERM', confirm: false }).catch(() => {});
+      });
     });
     let attached = false;
     const attach = () => {
@@ -1470,6 +1491,12 @@ class ContainerProviderExecutionTransport implements ProviderExecutionTransport 
       attach();
     };
     proc.stdout.on('newListener', onNewListener);
+  }
+
+  /** No verifier, or a failing one, never counts as proof of loss. */
+  private async confirmCapabilityLost(): Promise<boolean> {
+    if (!this.options.confirmCapabilityLost) return false;
+    return this.options.confirmCapabilityLost().catch(() => false);
   }
 
   /** `--env K=V` for the session env (or a subset); none for a per-agent container. */
@@ -2045,16 +2072,22 @@ export async function createAgentContainerLifecycle(
     );
     // The lifecycle's tokens verify only while this hold is open for this run; close and "gone" release it.
     // Never re-publish an old run for a lifecycle whose container is confirmed gone or replaced.
+    // Why the last republish probe found the container unusable, so a replaced or
+    // restarted container closes release-only and is never stopped under its new owner.
+    let republishGoneReason: string = 'container-disappeared';
     const hold = capabilityHold = launcherCapabilityLiveSet.open(capabilityJti, capabilityRun, {
-      isContainerAlive: () => {
-        if (!containerStarted) return Promise.resolve(true);
-        if (closePromise || lifecycleAbort.signal.aborted) return Promise.resolve(false);
-        return livenessVerifier.checkContainerAliveForRepublish(lifecycleExpectation());
+      isContainerAlive: async() => {
+        if (!containerStarted) return true;
+        if (closePromise || lifecycleAbort.signal.aborted) return false;
+        const check = await livenessVerifier.verifyContainerState(lifecycleExpectation());
+        if (check.reusable === 'unknown') return 'unknown';
+        if (!check.reusable) republishGoneReason = check.reason === 'container-replaced' ? 'container-replaced' : 'container-disappeared';
+        return check.reusable;
       },
       onContainerGone: () => {
         if (closePromise) return;
-        log.warn(`[AgentContainer] ${ containerName } confirmed gone during capability mirror republish; closing stale lifecycle`);
-        void closeForLostLiveness('container-disappeared', 'LauncherCapabilityLiveSet.republish').catch(() => {});
+        log.warn(`[AgentContainer] ${ containerName } confirmed gone during capability mirror republish (${ republishGoneReason }); closing stale lifecycle`);
+        void closeForLostLiveness(republishGoneReason, 'LauncherCapabilityLiveSet.republish').catch(() => {});
       },
     });
     // Lifecycle-bound: no idle TTL, ended only by toolSession.revoke() on close or gone.
@@ -2518,6 +2551,7 @@ export async function createAgentContainerLifecycle(
         assertWorkerSubscription(input.state, input.provider, auth?.integration ?? '', auth?.account ?? '', auth?.mode);
       },
       onCapabilityRevoked: () => { capabilityRevocationDetected = true; },
+      confirmCapabilityLost: async() => !(await verifyReusable()).reusable,
     });
     // One shared Docker events stream for every agent container: no poll, no per-agent process.
     unwatchContainer = containerEvents.subscribe(containerName, (detail: AgentContainerGoneDetail) => {
@@ -2558,14 +2592,19 @@ export async function createAgentContainerLifecycle(
             context: { recoverExistingWorkspace: sharedWorkspaceSessions.resuming(run), runtimeDraining: runtimeDraining() },
           });
         }
-        // While the container still runs: never blocks or fails close.
-        await wakeFlow.beforeStop(agentContainerWakeBindings.beforeStopHook, containerId ? {
-          containerName, persistenceHash: persistence?.hash ?? '', reason: new ContainerStopReasonPolicy().classify(closeRemoval.reason),
-        } : undefined);
-        const gitState = await recordWorkspaceGitState();
-        return withGitState(await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
+        const releaseOwnershipOnly = new ContainerOwnershipReleasePolicy().releasesOwnershipOnly(closeRemoval.reason);
+        // While the container still runs: never blocks or fails close. A container this
+        // lifecycle no longer owns is not being stopped, so its before-stop hook never runs.
+        if (!releaseOwnershipOnly) {
+          await wakeFlow.beforeStop(agentContainerWakeBindings.beforeStopHook, containerId ? {
+            containerName, persistenceHash: persistence?.hash ?? '', reason: new ContainerStopReasonPolicy().classify(closeRemoval.reason),
+          } : undefined);
+        }
+        const gitState = releaseOwnershipOnly ? undefined : await recordWorkspaceGitState();
+        const receipt = await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
           name: containerName, reason: closeRemoval.reason, caller: closeRemoval.caller,
-        }, { ephemeral: isSubconsciousWriter }), gitState);
+        }, { ephemeral: isSubconsciousWriter && !releaseOwnershipOnly, releaseOwnershipOnly });
+        return withGitState(receipt, gitState);
       }).finally(() => cliSnapshotHold?.release());
       return closePromise;
     };

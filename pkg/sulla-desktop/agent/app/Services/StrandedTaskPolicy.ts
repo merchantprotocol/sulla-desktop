@@ -25,6 +25,12 @@ export interface ContainerStrandedInput {
   waitingOnDecision?: boolean;
   recovering: boolean;
   startupGraceMs: number;
+  /** True while a graph for this task is live in this process (a turn may be recovering in place). */
+  hasLiveGraph?: boolean;
+  /** Latest process-local RunActivity for this task (model/tool action), if any. */
+  lastRunActivityAt?: number;
+  /** RunActivity newer than this protects the task: its runner is still alive. */
+  recentActivityMs?: number;
 }
 
 /**
@@ -69,7 +75,7 @@ export class StrandedTaskPolicy {
    * Decides whether a live task is stranded because its container or lifecycle is no longer live.
    * Parked tasks (including agents/wait with a future wakeAt), queued tasks, blocked tasks,
    * tasks waiting on a pending decision, tasks actively booting/rebuilding their container,
-   * and tasks with a live container are never flagged.
+   * tasks with a live graph or recent RunActivity, and tasks with a live container are never flagged.
    *
    * Tab tasks (`isTab: true`) are never flagged solely because an idle container was reaped
    * (`CONVERSATION_CONTAINER_IDLE_MS`); they are flagged only when `tabRuntimeLive === false`
@@ -93,6 +99,12 @@ export class StrandedTaskPolicy {
     if (task.status === 'queued' || task.status === 'blocked') return null;
     if (waitingOnDecision) return null;
     if (recovering) return null;
+    // A live graph or recent RunActivity means a runner still owns the task: a container
+    // that died mid-turn is being recovered in place, possibly before recover() has taken
+    // its registry hold. Flagging it now would race that recovery.
+    if (input.hasLiveGraph) return null;
+    if (input.lastRunActivityAt !== undefined && input.recentActivityMs !== undefined
+        && now - input.lastRunActivityAt < input.recentActivityMs) return null;
 
     if (containerLive === true) {
       this.recordLive(taskKey, now);

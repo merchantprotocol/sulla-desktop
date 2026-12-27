@@ -7,6 +7,8 @@ import { redisClient } from '@pkg/agent/database/RedisClient';
 
 import type { CapabilityLifecycleLiveness } from '@pkg/runtime/capabilityToken';
 
+import { LivenessProbeTimeout } from './LivenessProbeTimeout';
+
 /** The few Redis commands the allowlist mirror needs. */
 export interface LiveCapabilityKeyStore {
   set(key: string, value: string): Promise<unknown>;
@@ -49,6 +51,8 @@ export interface LauncherCapabilityLiveSetOptions {
   readonly republishMaxDelayMs?:  number;
   readonly republishMaxAttempts?: number;
   readonly scheduler?:            RepublishTimerScheduler;
+  /** Bounds each container probe so a Docker stall never blocks the mirror chain. */
+  readonly probeTimeout?:         LivenessProbeTimeout;
 }
 
 class DefaultRepublishTimerScheduler implements RepublishTimerScheduler {
@@ -114,6 +118,7 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
   private readonly republishMaxDelayMs: number;
   private readonly republishMaxAttempts: number;
   private readonly scheduler: RepublishTimerScheduler;
+  private readonly probeTimeout: LivenessProbeTimeout;
 
   constructor(
     private readonly store: LiveCapabilityKeyStore,
@@ -125,6 +130,7 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
     this.republishMaxDelayMs = Math.max(this.republishBaseDelayMs, options.republishMaxDelayMs ?? LauncherCapabilityLiveSet.DEFAULT_REPUBLISH_MAX_DELAY_MS);
     this.republishMaxAttempts = Math.max(1, Math.floor(options.republishMaxAttempts ?? LauncherCapabilityLiveSet.DEFAULT_REPUBLISH_MAX_ATTEMPTS));
     this.scheduler = options.scheduler ?? new DefaultRepublishTimerScheduler();
+    this.probeTimeout = options.probeTimeout ?? new LivenessProbeTimeout();
   }
 
   /**
@@ -156,6 +162,14 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
    * Redis mirror with the exact same run nonce. Returns `{ live: 'unknown' }`
    * when Redis itself errors on read so callers can avoid triggering a
    * reconnect storm during a transient Redis outage.
+   *
+   * The read waits for every queued or in-flight mirror write first (open,
+   * withdraw, Redis-ready rebuild), so a healthy run is never reported lost
+   * just because the rebuild after a Redis restart has not reached it yet.
+   * If the key is still missing while this run is current in memory and its
+   * container is not confirmed gone, the key is written again for this same
+   * run (healing a wiped mirror, never reviving an older run) and the run is
+   * reported live. Only a confirmed-gone container reports `missing-in-redis`.
    */
   async verifyLiveInMirror(jti: string, run: string): Promise<MirrorLivenessCheck> {
     if (!this.isLive(jti, run)) {
@@ -164,17 +178,42 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
     if (typeof this.store.get !== 'function') {
       return { live: true };
     }
+    await this.mirror;
+    if (!this.isLive(jti, run)) {
+      return { live: false, reason: 'not-in-memory' };
+    }
+    let stored: string | null | undefined;
     try {
-      const stored = await this.store.get(this.key(jti));
-      if (stored === run) return { live: true };
-      if (stored === null || stored === undefined) {
-        return { live: false, reason: 'missing-in-redis' };
-      }
-      return { live: false, reason: 'run-mismatch' };
+      stored = await this.store.get(this.key(jti));
     } catch (error: unknown) {
       const detail = error instanceof Error ? error.message : String(error);
       return { live: 'unknown', error: detail };
     }
+    if (stored === run) return { live: true };
+    if (stored !== null && stored !== undefined) {
+      return { live: false, reason: 'run-mismatch' };
+    }
+    return this.healMissingKey(jti, run);
+  }
+
+  /** The key of a run that is current in memory went missing from Redis (wiped mirror). */
+  private async healMissingKey(jti: string, run: string): Promise<MirrorLivenessCheck> {
+    const entry = this.live.get(jti);
+    if (!entry || entry.run !== run) return { live: false, reason: 'not-in-memory' };
+    const alive = entry.isContainerAlive
+      ? await this.probeTimeout.run(() => entry.isContainerAlive!(), 'unknown' as const)
+      : 'unknown' as const;
+    if (this.live.get(jti)?.run !== run) return { live: false, reason: 'not-in-memory' };
+    if (alive === false) return { live: false, reason: 'missing-in-redis' };
+    try {
+      await this.publish(jti, run);
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return { live: 'unknown', error: detail };
+    }
+    if (!this.isLive(jti, run)) return { live: false, reason: 'not-in-memory' };
+    this.log.warn('[LauncherCapabilityLiveSet] re-wrote a missing live key for a current lifecycle run (mirror was wiped)');
+    return { live: true };
   }
 
   /**
@@ -218,8 +257,10 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
    * Ordering & safety:
    * - Runs on the single `mirror` promise chain so concurrent `open()` /
    *   `withdraw()` operations stay strictly ordered.
-   * - Verifies optional container-liveness probes first and never re-publishes
-   *   an old run whose container is confirmed gone/replaced.
+   * - Verifies optional container-liveness probes first (each bounded by a
+   *   short timeout) and never re-publishes an old run whose container is
+   *   confirmed gone/replaced. An unknown probe still writes the current
+   *   run's key and schedules a retry that re-probes it.
    * - Writes live keys BEFORE deleting stale keys, and filters scanned keys
    *   against the current `this.live` map right before `del()`, so a live key
    *   is never transiently wiped and a racing `open()` is never deleted.
@@ -259,17 +300,17 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
     for (const [jti, entry] of snapshot) {
       if (this.live.get(jti)?.run !== entry.run) continue;
       if (entry.isContainerAlive) {
-        const alive = await entry.isContainerAlive().catch(() => 'unknown' as const);
+        // Bounded: a stalled Docker probe must never hold the single mirror chain.
+        const alive = await this.probeTimeout.run(() => entry.isContainerAlive!(), 'unknown' as const);
         if (this.live.get(jti)?.run !== entry.run) continue;
         if (alive === false) {
           this.live.delete(jti);
           try { entry.onContainerGone?.() } catch { /* best-effort lifecycle close */ }
           continue;
         }
-        if (alive === 'unknown') {
-          hasUnknownContainer = true;
-          continue;
-        }
+        // Unknown is not "gone": this run is still the current one in memory, so
+        // writing its key is not a revival. Re-probe on the retry; drop only on confirmed gone.
+        if (alive === 'unknown') hasUnknownContainer = true;
       }
       if (this.live.get(jti)?.run !== entry.run) continue;
       await this.store.set(this.key(jti), entry.run);
