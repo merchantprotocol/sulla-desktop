@@ -63,7 +63,7 @@ import { saveThreadState } from '../../nodes/ThreadStateStore';
 import { combineAborts } from '../../services/AbortService';
 import { hasQueuedAgentCompletions, notifyAgentCompletionsReady, requeueAgentCompletionQuietly, takeAgentCompletions } from '../../services/AgentCompletionInbox';
 import { agentDefinitionService } from '../../services/AgentDefinitionService';
-import { ParkedContainerLifecycle } from '../../services/ParkedContainerLifecycle';
+import { DelegatedContainerLifecycleSession } from './DelegatedContainerLifecycleSession';
 import { agentExecutionReadiness, executionAbort } from '../../services/AgentExecutionReadiness';
 import { DelegatedTurnPreparer } from '../../services/DelegatedTurnPreparer';
 import { DelegatedWakeSettlementPolicy } from '../../services/DelegatedWakeSettlementPolicy';
@@ -738,13 +738,18 @@ export class SpawnAgentWorker extends BaseTool {
     const depth = parentDepth + 1;
     const title = task.label?.trim() || childAgent.name;
 
-    const [{ nextThreadId }, { resolveRoutableAgent }, { openAgentTab }] = await Promise.all([
+    const [{ nextThreadId }, { resolveRoutableAgent }, { openAgentTab }, tabDefinition] = await Promise.all([
       import('../../services/GraphRegistry'),
       import('../../services/ChatAgentRouting'),
       import('../../services/AgentTabOpener'),
+      agentDefinitionService.findBySlug(childAgent.graphAgentId),
     ]);
     const proposedChildThreadId = nextThreadId();
     const parentName = (await resolveRoutableAgent(parentAgentId))?.name ?? parentAgentId;
+    const tabRunLocation = effectiveAgentRunLocation(String(task.runLocation ?? tabDefinition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION)) === 'vm'
+      ? 'vm' as const
+      : 'container' as const;
+    const tabWorkspaceFields = this.jobTaskWorkspaceFields(task);
 
     const job = await createJob([{
       agentId:    childAgent.graphAgentId,
@@ -758,6 +763,11 @@ export class SpawnAgentWorker extends BaseTool {
       modelOverride,
       workflowStep:     task.workflowStep,
       providerCliSnapshot,
+      runLocation:      tabRunLocation,
+      ...(task.sandboxed !== undefined ? { sandboxed: task.sandboxed } : {}),
+      ...tabWorkspaceFields,
+      ...(task.workspacePath ? { workspacePath: task.workspacePath } : {}),
+      ...(tabWorkspaceFields.workspaceBranch ? { branch: tabWorkspaceFields.workspaceBranch } : {}),
       prompt:     task.prompt,
       taskId:     task.projectTaskId?.trim(),
       status:     'running',
@@ -842,14 +852,19 @@ export class SpawnAgentWorker extends BaseTool {
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
     const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
-    const workspaceBranches = await Promise.all(tasks.map(async task => {
+    const taskWorkspaceInfo = await Promise.all(tasks.map(async task => {
       const selector = taskAgentSelector(task);
       const definition = selector ? await agentDefinitionService.findBySlug(selector) : null;
-      const location = effectiveAgentRunLocation(String(task.runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION));
-      return location === 'container' ? undefined : this.workspaceInspector.branch(task.workspacePath);
+      const location = effectiveAgentRunLocation(String(task.runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION)) === 'vm'
+        ? 'vm' as const
+        : 'container' as const;
+      const observedBranch = location === 'container' ? undefined : await this.workspaceInspector.branch(task.workspacePath);
+      return { location, observedBranch };
     }));
     const jobTasks: AgentJobTask[] = tasks.map((task, index) => {
       const agentId = taskAgentSelector(task) || parentChannel;
+      const workspaceFields = this.jobTaskWorkspaceFields(task);
+      const branch = taskWorkspaceInfo[index].observedBranch ?? workspaceFields.workspaceBranch;
       return {
         agentId,
         label:      task.label || agentId || `task-${ index }`,
@@ -862,11 +877,11 @@ export class SpawnAgentWorker extends BaseTool {
         provider:         task.provider?.trim() || undefined,
         model:      task.model?.trim() || undefined,
         ...(task.effort !== undefined ? { effort: task.effort } : {}),
-        runLocation: task.runLocation,
+        runLocation: taskWorkspaceInfo[index].location,
         ...(task.sandboxed !== undefined ? { sandboxed: task.sandboxed } : {}),
-        ...this.jobTaskWorkspaceFields(task),
+        ...workspaceFields,
         workspacePath: task.workspacePath,
-        ...(workspaceBranches[index] ? { branch: workspaceBranches[index] } : {}),
+        ...(branch ? { branch } : {}),
         taskId:           task.projectTaskId?.trim(),
         followUpOf:       task.followUpOf,
         inlineReviewDigest: this.inlineReviewDigests.get(task),
@@ -927,7 +942,7 @@ export class SpawnAgentWorker extends BaseTool {
       }
 
       let subStateRef: any;
-      let containerLifecycle: ParkedContainerLifecycle | undefined;
+      let containerLifecycle: DelegatedContainerLifecycleSession | undefined;
       let runLocation: 'vm' | 'container' = 'container';
       let taskResult: AgentJobResult | undefined;
       const returnedTask = async() => {
@@ -1143,11 +1158,27 @@ export class SpawnAgentWorker extends BaseTool {
             };
             const lifecycle = await createAgentContainerLifecycle(lifecycleRun);
             pinnedWorkspaceMode = storedWorkspaceMode = await this.workspacePin.pin(workspaceTarget, { workspaceMode: storedWorkspaceMode }, lifecycle.workspaceMode);
+            const attachedBranch = lifecycle.sharedWorkspace?.branch ?? input.task.branch ?? input.task.workspaceBranch;
+            await updateJobTask(activityJobId!, index, {
+              runLocation: 'container',
+              ...(attachedBranch ? { branch: attachedBranch } : {}),
+              ...(lifecycle.sharedWorkspace?.repo ? { workspaceRepo: lifecycle.sharedWorkspace.repo } : {}),
+              ...(lifecycle.sharedWorkspace?.branch ? { workspaceBranch: lifecycle.sharedWorkspace.branch } : {}),
+            });
             // The worktree is only known after attach: the note states this lifecycle's actual workspace.
             if (typeof promptMessage?.content === 'string') promptMessage.content = this.workspaceNote.apply(promptMessage.content, lifecycle);
             return lifecycle;
           };
-          containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
+          containerLifecycle = new DelegatedContainerLifecycleSession(
+            await createLifecycle(),
+            createLifecycle,
+            {
+              jobId: activityJobId!,
+              taskIndex: index,
+              threadId,
+              providerCliSnapshot: input.task.providerCliSnapshot,
+            },
+          );
         }
 
         const quotaWaitPolicy = new QuotaWaitParkingPolicy();
@@ -1155,7 +1186,8 @@ export class SpawnAgentWorker extends BaseTool {
         // The loop is intentionally re-entered after every wake/reminder so a
         // worker can schedule any number of waits on the same thread.
         const executeGraph = async() => {
-          if (agentExecutionReadiness.active) await agentExecutionReadiness.wait(combined?.signal ?? taskAbortSignal);
+          const runSignal = combined?.signal ?? taskAbortSignal;
+          if (agentExecutionReadiness.active) await agentExecutionReadiness.wait(runSignal);
           const quotaWait = (subState.metadata as any).quotaWait
             ? await quotaWaitPolicy.checkRecordedWait(subState)
             : undefined;
@@ -1164,8 +1196,11 @@ export class SpawnAgentWorker extends BaseTool {
             return subState;
           }
           silentTurns.beginTurn();
-          // VM jobs must not inherit the spawner's container scope; container jobs enter their own.
-          const result = await new DelegatedTurnScope(containerLifecycle).run(() => graph.execute(subState));
+          // VM jobs must not inherit the spawner's container scope; container jobs enter their own
+          // wrapped in container lifecycle recovery so a lost container/lifecycle mints a fresh run.
+          const result = containerLifecycle
+            ? await containerLifecycle.execute(() => graph.execute(subState), runSignal)
+            : await new DelegatedTurnScope().run(() => graph.execute(subState));
           if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result, runLocation === 'container'));
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           return result;
