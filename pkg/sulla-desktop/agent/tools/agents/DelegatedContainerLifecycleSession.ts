@@ -79,7 +79,7 @@ export class DelegatedContainerLifecycleSession {
   execute<T>(action: () => T, signal?: AbortSignal): Promise<Awaited<T>> {
     return this.executeWithRecovery(
       () => this.acquire(signal),
-      lost => this.recover(lost, signal),
+      (lost, reason) => this.recover(lost, signal, reason),
       action,
     );
   }
@@ -130,17 +130,22 @@ export class DelegatedContainerLifecycleSession {
     });
   }
 
-  private async recover(lost: AgentContainerLifecycle, signal?: AbortSignal): Promise<AgentContainerLifecycle> {
+  private async recover(
+    lost: AgentContainerLifecycle,
+    signal?: AbortSignal,
+    reason = 'container-disappeared',
+  ): Promise<AgentContainerLifecycle> {
     throwIfAborted(signal);
     return this.recoveryTracker.track(this.context.threadId, async() => {
       const recoveryHold = await this.holdCliSnapshot(this.context.providerCliSnapshot);
       try {
         if (this.current === lost) this.current = undefined;
-        await lost.close('container-disappeared', 'DelegatedContainerLifecycleSession.recover')
+        // The real reason matters: 'container-replaced' closes release-only and never stops the container.
+        await lost.close(reason, 'DelegatedContainerLifecycleSession.recover')
           .catch(() => {
             this.logger.warn(`[spawn_agent] Failed to close lost container lifecycle for job ${ this.context.jobId }#${ this.context.taskIndex }`);
           });
-        this.logger.warn(`[spawn_agent] Rebuilding lost container lifecycle for job ${ this.context.jobId }#${ this.context.taskIndex }; starting fresh lifecycle run`);
+        this.logger.warn(`[spawn_agent] Rebuilding lost container lifecycle for job ${ this.context.jobId }#${ this.context.taskIndex }; starting fresh lifecycle run (reason=${ reason })`);
         throwIfAborted(signal);
         const fresh = await this.acquireReady(() => this.factory(), () => {}, signal);
         this.current = fresh;

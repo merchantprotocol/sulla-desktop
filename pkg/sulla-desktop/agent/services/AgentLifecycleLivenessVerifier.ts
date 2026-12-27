@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { LauncherCapabilityLiveSet } from './LauncherCapabilityLiveSet';
+import { LivenessProbeTimeout } from './LivenessProbeTimeout';
 
 export type LifecycleUnusableReason =
   | 'lifecycle-closed'
@@ -41,6 +42,26 @@ export interface LifecycleReconnectLogEntry {
   readonly runRotated:        boolean;
 }
 
+/** Sentinel for a container inspect that did not settle in time. */
+class LifecycleProbeTimedOut {
+  static readonly INSTANCE = new LifecycleProbeTimedOut();
+  private constructor() {}
+}
+
+/**
+ * Close reasons whose container may now belong to someone else: the name
+ * resolves to a different container, or the same container was restarted by
+ * another owner. Closing such a lifecycle releases its own capability hold,
+ * session, leases and secrets, but must never stop or remove the container (R0).
+ */
+export class ContainerOwnershipReleasePolicy {
+  static readonly RELEASE_ONLY_REASONS: ReadonlySet<string> = new Set(['container-replaced']);
+
+  releasesOwnershipOnly(reason: string | undefined): boolean {
+    return !!reason && ContainerOwnershipReleasePolicy.RELEASE_ONLY_REASONS.has(reason);
+  }
+}
+
 /**
  * Verifies that an existing agent-container lifecycle is still genuinely live
  * before reuse: its `(jti, run)` must be live in memory AND present with the
@@ -57,6 +78,7 @@ export class AgentLifecycleLivenessVerifier {
     private readonly liveSet: Pick<LauncherCapabilityLiveSet, 'verifyLiveInMirror'>,
     private readonly runtime: LifecycleContainerInspectPort,
     private readonly log: { warn(message: string): void } = console,
+    private readonly probeTimeout: LivenessProbeTimeout = new LivenessProbeTimeout(),
   ) {}
 
   async verifyContainerState(
@@ -64,7 +86,21 @@ export class AgentLifecycleLivenessVerifier {
   ): Promise<LifecycleReuseCheckResult | { readonly reusable: 'unknown'; readonly error: string }> {
     let details: any;
     try {
-      details = await this.runtime.inspect(expectation.containerName);
+      // Bounded: a Docker stall reads as unknown instead of blocking every launch and turn.
+      const inspected = await this.probeTimeout.run(
+        // Settle errors as values: the timeout's fallback is for a stall only, so a
+        // real "no such container" still reaches the catch below.
+        () => this.runtime.inspect(expectation.containerName).then(
+          value => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+        LifecycleProbeTimedOut.INSTANCE,
+      );
+      if (inspected instanceof LifecycleProbeTimedOut) {
+        return { reusable: 'unknown', error: 'container inspect timed out' };
+      }
+      if (!inspected.ok) throw inspected.error;
+      details = inspected.value;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (/no such (container|object)/i.test(message)) {

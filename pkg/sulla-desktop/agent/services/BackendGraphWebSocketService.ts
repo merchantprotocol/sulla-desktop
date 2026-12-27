@@ -18,7 +18,6 @@ import { ActiveContainerRecoveryRegistry } from '../app/Services/ActiveContainer
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { CapabilityRevocationDetector } from './CapabilityRevocationDetector';
 import { LifecycleReconnectLogger } from './AgentLifecycleLivenessVerifier';
-import { ContainerLifecycleLostError } from '../languagemodels/cliFaultRecovery';
 import { AmbientAgentScope } from './AmbientAgentScope';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
@@ -550,7 +549,7 @@ export class BackendGraphWebSocketService {
 
   /** Re-arm the idle timer whenever a turn ends so reused containers still reap after idle. */
   private rearmConversationIdle(key: string): void {
-    const current = this.conversationContainers.get(key);
+    const current = this.conversationContainers?.get(key);
     if (!current || current.lifecycle.closed) return;
     clearTimeout(current.idleTimer);
     current.idleTimer = this.armConversationIdle(key, current.lifecycle);
@@ -1340,32 +1339,60 @@ export class BackendGraphWebSocketService {
     const routed = await this.resolveConversationContainerModel(state, signal);
     assertOwner();
     const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
-    let attempt = 0;
+    let active: import('./AgentContainerLauncher').AgentContainerLifecycle | undefined;
+    let messageStart = 0;
     try {
-      return await executeWithContainerLifecycleRecovery(
-        () => ActiveContainerRecoveryRegistry.shared.track(threadId, () =>
-          acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal)),
-        (lost, reason) => ActiveContainerRecoveryRegistry.shared.track(threadId, () => {
+      const result = await executeWithContainerLifecycleRecovery(
+        () => ActiveContainerRecoveryRegistry.shared.track(threadId, async() => {
+          active = await acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal);
+          return active;
+        }),
+        (lost, reason) => ActiveContainerRecoveryRegistry.shared.track(threadId, async() => {
           assertOwner();
           throwIfAborted(signal);
-          return this.recoverConversationContainer(channelId, threadId, provider, state, lost, reason);
+          active = await this.recoverConversationContainer(channelId, threadId, provider, state, lost, reason);
+          return active;
         }),
-        async() => {
-          attempt++;
-          const messageStart = Array.isArray(state.messages) ? state.messages.length : 0;
-          const result = await action();
-          if (attempt === 1 && Array.isArray(state.messages)
-              && this.capabilityRevocationDetector.isRevokedGraphMessages(state.messages, messageStart)) {
-            state.metadata.cycleComplete = false;
-            state.metadata.waitingForUser = false;
-            throw new ContainerLifecycleLostError(new Error(CapabilityRevocationDetector.LIFECYCLE_NOT_LIVE_MESSAGE));
-          }
-          return result;
+        () => {
+          messageStart = Array.isArray(state.messages) ? state.messages.length : 0;
+          return action();
         },
       );
+      await this.rotateAfterRevokedGraphMessages(state, channelId, threadId, provider, active, messageStart);
+      return result;
     } finally {
       this.rearmConversationIdle(threadId);
     }
+  }
+
+  /**
+   * Fallback for providers whose tool results land in `state.messages` rather
+   * than a provider stdout stream. A revoked envelope there is only a hint (an
+   * old/foreign token or a quoted log returns the same text), so nothing happens
+   * unless this lifecycle's own liveness is confirmed lost.
+   *
+   * On a confirmed loss the lifecycle is rotated in place (old run closed, a fresh
+   * one minted) but the graph is NOT re-run: the attempt already completed and its
+   * assistant/tool messages were streamed and are in state. Re-running would
+   * either duplicate them (continuing on the same state) or replay the user turn
+   * and repeat its side effects (truncating to the pre-attempt index). The next
+   * `sulla` call (this turn's follow-up or the next turn) gets the fresh pass.
+   */
+  private async rotateAfterRevokedGraphMessages(
+    state: AgentGraphState,
+    channelId: string,
+    threadId: string,
+    provider: string,
+    lifecycle: import('./AgentContainerLauncher').AgentContainerLifecycle | undefined,
+    messageStart: number,
+  ): Promise<void> {
+    if (!lifecycle?.verifyReusable || !Array.isArray(state.messages)) return;
+    if (!this.capabilityRevocationDetector.isRevokedGraphMessages(state.messages, messageStart)) return;
+    const check = await lifecycle.verifyReusable().catch(() => undefined);
+    if (!check || check.reusable) return;
+    await ActiveContainerRecoveryRegistry.shared.track(threadId, () =>
+      this.recoverConversationContainer(channelId, threadId, provider, state, lifecycle, check.reason ?? 'capability-liveness-lost'))
+      .catch(error => console.warn('[BackendGraphWS] Silent lifecycle rotation after revoked tool output failed; next turn self-heals:', error instanceof Error ? error.message : String(error)));
   }
 
   private async resolveConversationContainerModel(state: AgentGraphState, signal?: AbortSignal): Promise<ModelCandidate | undefined> {

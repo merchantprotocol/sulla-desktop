@@ -179,8 +179,8 @@ export class CapabilityRevocationDetector {
 
 /**
  * Line-buffered observer over a container provider CLI's stdout stream. Fires
- * `onDetected` at most once per process when a tool result contains the
- * `sulla-tools` revoked/lifecycle-not-live response.
+ * `onDetected` once when a tool result contains the `sulla-tools`
+ * revoked/lifecycle-not-live response, then stays quiet until `rearm()`.
  */
 export class CapabilityRevocationStreamObserver {
   private static readonly MAX_BUFFERED_LINE_CHARS = 512 * 1024;
@@ -206,6 +206,14 @@ export class CapabilityRevocationStreamObserver {
       // Keep the tail in case a JSON object spans a huge line, without unbounded growth.
       this.buffer = this.buffer.slice(-CapabilityRevocationStreamObserver.MAX_BUFFERED_LINE_CHARS);
     }
+  }
+
+  /**
+   * Watch again after a detection that turned out not to be this lifecycle's
+   * own loss (an old/foreign token replayed, or a log that quotes the envelope).
+   */
+  rearm(): void {
+    this.triggered = false;
   }
 
   flush(): void {
