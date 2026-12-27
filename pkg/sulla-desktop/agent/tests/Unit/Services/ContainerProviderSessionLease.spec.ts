@@ -234,8 +234,8 @@ describe('CLI lease liveness check before a turn', () => {
   });
 
   it.each([
-    ['Redis lost the key (restart)', { redis: async() => null }, 'capability-liveness-lost'],
-    ['Redis holds another run', { redis: async() => 'run-0' }, 'capability-liveness-lost'],
+    ['Redis lost the key (restart)', { redis: async(): Promise<string | null> => null }, 'capability-liveness-lost'],
+    ['Redis holds another run', { redis: async(): Promise<string | null> => 'run-0' }, 'capability-liveness-lost'],
     ['the container is gone (VM reboot)', { container: () => { throw new Error('Error: No such container: pod-liveness-1') } }, 'container-gone'],
     ['the container was replaced', { container: () => ({ ...running, Id: 'd'.repeat(64) }) }, 'container-replaced'],
   ] as const)('(d) closes the lifecycle and signals lifecycle-lost when %s', async(_case, options, reason) => {
