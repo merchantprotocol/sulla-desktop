@@ -540,3 +540,37 @@ describe('launcher abort reasons', () => {
     } finally { await t.cleanup() }
   });
 });
+
+// Story: Reconnecting a chat after its pass was lost always mints a brand-new pass; the old one never comes back
+// Asked: 2026-12-26 · Source: Feature Brief "Chats keep their Sulla tools after a reset", ACCEPTANCE R4 + break-it "replay old token after rebuild"
+// Catches: a rebuilt lifecycle reusing the lost run nonce, or the lost lifecycle's token still verifying after the rebuild
+describe('lifecycle reconnect mints a new run', () => {
+  it('gives the rebuilt lifecycle a new run and keeps the lost lifecycle\'s token refused', async() => {
+    const port = host['port']; host['port'] = 1;
+    const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
+    const verify = (token: string | undefined) => verifyCapabilityToken(token, key, { category: 'meta', tool: 'ping', lifecycles: launcherCapabilityLiveSet });
+    let first: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
+    let second: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
+    const guests: ReturnType<typeof guestLauncher>[] = [];
+    try {
+      guests.push(guestLauncher('2'));
+      first = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
+      const oldToken = guests[0].files.get('SULLA_API_TOKEN');
+      await expect(verify(oldToken)).resolves.toBeDefined();
+      await first.close('capability-liveness-lost', 'spec');
+
+      guests.push(guestLauncher('2'));
+      second = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
+
+      expect(second.capabilityRun).toBeTruthy();
+      expect(second.capabilityRun).not.toBe(first.capabilityRun);
+      await expect(verify(guests[1].files.get('SULLA_API_TOKEN'))).resolves.toBeDefined();
+      await expect(verify(oldToken)).rejects.toMatchObject({ code: 'revoked' });
+    } finally {
+      for (const guest of guests) guest.detach();
+      try { await second?.close() } finally {
+        host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      }
+    }
+  });
+});

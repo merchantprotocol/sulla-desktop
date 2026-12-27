@@ -23,6 +23,9 @@ import {
   type AgentContainerRuntimeBinding,
 } from '../../../services/AgentContainerRuntimeRegistry';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
+import { AgentLifecycleLivenessVerifier } from '../../../services/AgentLifecycleLivenessVerifier';
+import { LauncherCapabilityLiveSet } from '../../../services/LauncherCapabilityLiveSet';
+import { ContainerLifecycleLostError } from '../../../languagemodels/cliFaultRecovery';
 import { MCPServerHost } from '@pkg/main/MCPServerHost';
 import { deriveCapabilitySigningKey, verifyCapabilityToken } from '@pkg/runtime/capabilityToken';
 
@@ -177,5 +180,75 @@ describe('Container per-session CLI lease lifecycle', () => {
     // Closing the container lifecycle revokes the active persistent session.
     await leases.close();
     expect(host.peekToolSession(turn2.session.id)).toBeNull();
+  });
+});
+
+// Story: A chat's turn checks its pass is still live before writing the CLI lease, so a wiped Redis or a replaced container is caught and rebuilt silently
+// Asked: 2026-12-26 · Source: Feature Brief "Chats keep their Sulla tools after a reset", Fix plan A; manager review ask (d)
+// Catches: a lease written for a dead pass (CLI says "revoked"), or a Redis blip tearing down a healthy chat container
+describe('CLI lease liveness check before a turn', () => {
+  const key = deriveCapabilitySigningKey('container-provider-session-lease-liveness');
+  const leaseBinding: AgentContainerRuntimeBinding = {
+    podId: 'pod-liveness-1', subject: 'desktop-user', jobId: 'chat-thread-1', taskIndex: 0, threadId: 'thread-1',
+    deviceId: 'device-1', workspacePath: '/workspace', desktopChat: true,
+  };
+  const runtimeFor = (details: () => any) => ({ inspect: async() => details() });
+  const running = { Id: 'c'.repeat(64), State: { Running: true, StartedAt: '2026-12-26T22:19:55Z' }, Config: { Labels: { 'com.sulla.capability-jti': 'lifecycle-1' } } };
+
+  function rig(options: { redis?: () => Promise<string | null>; container?: () => any }) {
+    const written: string[] = [];
+    const store = {
+      set:  async() => {}, del: async() => {}, scan: async() => ['0', []] as [string, string[]],
+      get:  options.redis ?? (async() => 'run-1'),
+    };
+    const liveSet = new LauncherCapabilityLiveSet(store, { onReady: () => () => {} }, { warn: vi.fn() });
+    liveSet.open('lifecycle-1', 'run-1');
+    const verifier = new AgentLifecycleLivenessVerifier(liveSet, runtimeFor(options.container ?? (() => running)), { warn: vi.fn() });
+    const lost = vi.fn(async() => undefined);
+    const sessions = {
+      peekToolSession: () => ({ executionContext: { jti: 'gen-1', pod_id: leaseBinding.podId, sub: leaseBinding.subject, org_id: undefined,
+        agent_id: undefined, job_id: leaseBinding.jobId, task_index: leaseBinding.taskIndex, thread_id: leaseBinding.threadId, device_id: leaseBinding.deviceId } }) as any,
+      revokeSession: vi.fn(),
+      ownLauncherSession: () => () => true,
+    };
+    const leases = new ContainerSessionLeases(leaseBinding, sessions, ['meta/*'], 'lifecycle-1', key, 15 * 60_000,
+      { replace: async(name) => { written.push(name) }, remove: async() => {} }, '2', Infinity, 'run-1',
+      () => verifier.verifyReusable({ containerName: leaseBinding.podId, containerId: running.Id, startedAt: running.State.StartedAt,
+        capabilityJti: 'lifecycle-1', capabilityRun: 'run-1' }, false),
+      lost);
+    return { leases, written, lost };
+  }
+
+  it('writes the lease when the pass is live', async() => {
+    const { leases, written, lost } = rig({});
+    await leases.prepare('session-1');
+    expect(written).toHaveLength(1);
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it('(d) proceeds without teardown when Redis cannot be read', async() => {
+    const { leases, written, lost } = rig({ redis: async() => { throw new Error('LOADING Redis is loading the dataset in memory') } });
+    await leases.prepare('session-1');
+    expect(written).toHaveLength(1);
+    expect(lost).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Redis lost the key (restart)', { redis: async() => null }, 'capability-liveness-lost'],
+    ['Redis holds another run', { redis: async() => 'run-0' }, 'capability-liveness-lost'],
+    ['the container is gone (VM reboot)', { container: () => { throw new Error('Error: No such container: pod-liveness-1') } }, 'container-gone'],
+    ['the container was replaced', { container: () => ({ ...running, Id: 'd'.repeat(64) }) }, 'container-replaced'],
+  ] as const)('(d) closes the lifecycle and signals lifecycle-lost when %s', async(_case, options, reason) => {
+    const { leases, written, lost } = rig(options as any);
+    await expect(leases.prepare('session-1')).rejects.toBeInstanceOf(ContainerLifecycleLostError);
+    expect(lost).toHaveBeenCalledWith(reason);
+    expect(written).toHaveLength(0);
+  });
+
+  it('(d) proceeds when Docker itself cannot be reached', async() => {
+    const { leases, written, lost } = rig({ container: () => { throw new Error('Cannot connect to the Docker daemon') } });
+    await leases.prepare('session-1');
+    expect(written).toHaveLength(1);
+    expect(lost).not.toHaveBeenCalled();
   });
 });

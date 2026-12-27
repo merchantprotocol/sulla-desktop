@@ -24,6 +24,30 @@ function fixture() {
 
 const key = (jti: string) => LauncherCapabilityLiveSet.KEY_PREFIX + jti;
 
+/** What sulla-tools does (services/sulla-tools RedisLifecycleLiveness): live only if Redis holds exactly this run. */
+const sullaTools = (keys: Map<string, string>) => ({ isLive: async(jti: string, run: string) => !!run && keys.get(key(jti)) === run });
+
+/** Waits for queued mirror work: withdraw() of an unknown jti returns the mirror chain. */
+const drain = (set: LauncherCapabilityLiveSet) => set.withdraw('__drain__', '__drain__');
+
+/** Manual timer for republish backoff, so retries run without real waiting. */
+function fakeScheduler() {
+  const queue: (() => void)[] = [];
+  const delays: number[] = [];
+  return {
+    delays,
+    pending: () => queue.length,
+    schedule(delayMs: number, callback: () => void) {
+      delays.push(delayMs);
+      queue.push(callback);
+      return { cancel: () => { const at = queue.indexOf(callback); if (at >= 0) queue.splice(at, 1) } };
+    },
+    async runAll(set: LauncherCapabilityLiveSet) {
+      for (let guard = 0; queue.length && guard < 20; guard++) { queue.shift()!(); await drain(set) }
+    },
+  };
+}
+
 // Story: A killed agent container's capability stops verifying in Desktop and sulla-tools, with no renewal timer
 // Asked: 2026-12-24 · Source: remove-the-band-aids brief B4 + Opus must-fix M2 (manager direction)
 // Catches: a closed lifecycle still live in memory or Redis; a retained container losing liveness when one run ends
@@ -129,5 +153,130 @@ describe('LauncherCapabilityLiveSet', () => {
     await second.published;
     await expect(verifyCapabilityToken(tokenFor('run-1'), signingKey, { lifecycles: set })).rejects.toMatchObject({ code: 'revoked' });
     await expect(verifyCapabilityToken(tokenFor('run-2'), signingKey, { lifecycles: set })).resolves.toMatchObject({ jti: 'life-1' });
+  });
+  // Story: Every open chat keeps working tools after sulla_redis restarts alone (its store comes back empty)
+  // Asked: 2026-12-26 · Source: Feature Brief "Chats keep their Sulla tools after a reset", ACCEPTANCE R5 + break-it "restart sulla_redis alone"
+  // Catches: the ready-event rebuild not restoring every live lifecycle's key, so sulla-tools refuses the chats' passes
+  it('restores every live lifecycle to an emptied Redis on the next ready event', async() => {
+    const { set, keys, ready } = fixture();
+    await set.open('chat-a', 'run-a').published;
+    await set.open('chat-b', 'run-b').published;
+    keys.clear(); // sulla_redis restarted with no persistence
+    expect(await sullaTools(keys).isLive('chat-a', 'run-a')).toBe(false);
+
+    ready();
+    await drain(set);
+
+    expect(await sullaTools(keys).isLive('chat-a', 'run-a')).toBe(true);
+    expect(await sullaTools(keys).isLive('chat-b', 'run-b')).toBe(true);
+  });
+
+  // Story: Chats get their tools back even when Redis is still loading when it first reports ready
+  // Asked: 2026-12-26 · Source: Feature Brief Fix plan A ("retry republish with backoff after a Redis restart") + break-it "restart sulla_redis alone"
+  // Catches: a failed rebuild being swallowed with no retry (the original 2026-12-26 outage), or a retry loop that never stops
+  it('retries a failed rebuild with backoff until Redis accepts writes, and stops after the attempt cap', async() => {
+    const timers = fakeScheduler();
+    const keys = new Map<string, string>();
+    let loading = 2;
+    const store = {
+      set:  async(k: string, v: string) => { if (loading > 0) { loading--; throw new Error('LOADING Redis is loading the dataset in memory') } keys.set(k, v) },
+      del:  async(ks: string[]) => { ks.forEach(k => keys.delete(k)) },
+      scan: async() => ['0', [...keys.keys()]] as [string, string[]],
+    };
+    let ready: () => void = () => {};
+    const set = new LauncherCapabilityLiveSet(store, { onReady: (l) => { ready = l; return () => {} } }, { warn: vi.fn() },
+      { scheduler: timers, republishMaxAttempts: 4 });
+    set.ownMirror();
+    loading = 0;
+    await set.open('chat-a', 'run-a').published;
+    keys.clear();
+    loading = 2;
+
+    ready();
+    await drain(set);
+    expect(keys.size).toBe(0);
+    await timers.runAll(set);
+
+    expect(keys.get(key('chat-a'))).toBe('run-a');
+    expect(timers.delays).toHaveLength(2);
+    expect(timers.delays[1]).toBeGreaterThan(timers.delays[0]);
+
+    // Redis that never recovers: bounded attempts, then it waits for the next ready event.
+    keys.clear();
+    loading = Number.POSITIVE_INFINITY;
+    timers.delays.length = 0;
+    ready();
+    await drain(set);
+    await timers.runAll(set);
+    expect(timers.delays).toHaveLength(3); // attempts 2..4 scheduled, none after the cap
+    expect(timers.pending()).toBe(0);
+  });
+
+  // Story: A pass from a container that died while Desktop stayed up (VM reboot) is never revived by the Redis rebuild
+  // Asked: 2026-12-26 · Source: Feature Brief ACCEPTANCE R4 + break-it "VM reboot with Desktop up"
+  // Catches: republish() re-writing an old run whose container is confirmed gone, reviving its token in sulla-tools
+  it('does not re-publish a lifecycle whose container is confirmed gone, and lets it close', async() => {
+    const { set, keys, ready } = fixture();
+    const gone = vi.fn();
+    await set.open('chat-dead', 'run-dead', { isContainerAlive: async() => false, onContainerGone: gone }).published;
+    await set.open('chat-live', 'run-live', { isContainerAlive: async() => true }).published;
+    keys.clear();
+
+    ready();
+    await drain(set);
+
+    expect(gone).toHaveBeenCalledOnce();
+    expect(set.isLive('chat-dead', 'run-dead')).toBe(false);
+    expect(await sullaTools(keys).isLive('chat-dead', 'run-dead')).toBe(false);
+    expect(await sullaTools(keys).isLive('chat-live', 'run-live')).toBe(true);
+  });
+
+  // Story: An old pass replayed after its container was rebuilt stays refused; only the new container's pass works
+  // Asked: 2026-12-26 · Source: Feature Brief ACCEPTANCE R4 + break-it "replay old token after rebuild"
+  // Catches: the rebuild path or a later Redis rebuild re-accepting the replaced lifecycle's (jti, run)
+  it('refuses the replaced lifecycle\'s token after a rebuild and a later Redis restart', async() => {
+    const { set, keys, ready } = fixture();
+    const signingKey = Buffer.alloc(32, 7);
+    const tokenFor = (jti: string, run: string) => issueCapabilityToken({
+      sub: 'user', scopes: ['files/*'], lifecycle: 'agent-container', lifecycle_run: run, jti,
+      expiresInSeconds: 3_600, lifetimeCapSeconds: 3_600,
+    } as never, signingKey);
+    const old = set.open('life-old', 'run-old');
+    await old.published;
+    const oldToken = tokenFor('life-old', 'run-old');
+    // Reconnect: the dead lifecycle is closed and a fresh one opens with a new jti and run.
+    await old.release();
+    await set.open('life-new', 'run-new').published;
+    keys.clear();
+    ready();
+    await drain(set);
+
+    for (const lifecycles of [set, sullaTools(keys)]) {
+      await expect(verifyCapabilityToken(oldToken, signingKey, { lifecycles })).rejects.toMatchObject({ code: 'revoked' });
+      await expect(verifyCapabilityToken(tokenFor('life-new', 'run-new'), signingKey, { lifecycles })).resolves.toMatchObject({ jti: 'life-new' });
+    }
+  });
+
+  // Story: The reuse check can tell a wiped Redis from a Redis that is briefly unreachable
+  // Asked: 2026-12-26 · Source: Feature Brief Fix plan A; manager review ask (d)
+  // Catches: a missing or stale key reported as live (chat stays revoked), or a read error reported as dead (reconnect storm)
+  it('reports missing and stale Redis keys as not live, and a Redis read error as unknown', async() => {
+    const keys = new Map<string, string>();
+    let failGet = false;
+    const store = {
+      set:  async(k: string, v: string) => { keys.set(k, v) },
+      del:  async(ks: string[]) => { ks.forEach(k => keys.delete(k)) },
+      scan: async() => ['0', [...keys.keys()]] as [string, string[]],
+      get:  async(k: string) => { if (failGet) throw new Error('connect ECONNREFUSED'); return keys.get(k) ?? null },
+    };
+    const set = new LauncherCapabilityLiveSet(store, { onReady: () => () => {} }, { warn: vi.fn() });
+    await set.open('life-1', 'run-1').published;
+    expect(await set.verifyLiveInMirror('life-1', 'run-1')).toEqual({ live: true });
+    keys.set(key('life-1'), 'run-0');
+    expect(await set.verifyLiveInMirror('life-1', 'run-1')).toMatchObject({ live: false, reason: 'run-mismatch' });
+    keys.clear();
+    expect(await set.verifyLiveInMirror('life-1', 'run-1')).toMatchObject({ live: false, reason: 'missing-in-redis' });
+    failGet = true;
+    expect(await set.verifyLiveInMirror('life-1', 'run-1')).toMatchObject({ live: 'unknown' });
   });
 });
