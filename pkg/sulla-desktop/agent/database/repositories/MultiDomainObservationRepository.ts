@@ -10,6 +10,7 @@ import type {
   MultiDomainObservationAddInput,
   MultiDomainObservationArchiveInput,
   MultiDomainObservationMergeEvidenceInput,
+  MultiDomainObservationProvenance,
   MultiDomainObservationSupersedeInput,
   MultiDomainObservationWriteResult,
 } from '../../memory/MultiDomainObservationContracts';
@@ -43,9 +44,24 @@ export class MultiDomainObservationRepository {
     private readonly mapper = new MultiDomainObservationRecordMapper(),
   ) {}
 
-  /** Creates an observation with revision 1, or returns the existing revision for the same source range and content. */
+  /**
+   * Creates an observation with revision 1, or returns the existing revision on duplicate.
+   *
+   * - With provenance: deduplicates on (domain, scope, source_conversation_id, from_seq, to_seq, content_hash).
+   * - Without provenance (manual): first returns 'duplicate' if any current active revision in the same
+   *   domain+scope already holds the same content_hash (under any provenance, preventing double recall),
+   *   then inserts guarded by the partial unique index (domain, scope, content_hash) WHERE
+   *   source_conversation_id IS NULL AND is_current. If the matching current manual observation is archived,
+   *   returns outcome 'archived_duplicate'.
+   */
   add(input: MultiDomainObservationAddInput, contentHash: string): Promise<MultiDomainObservationWriteResult> {
     return this.database.transaction(async(client) => {
+      if (!input.provenance) {
+        const activeDuplicate = await this.findActiveCurrentByContentHash(client, input.domain, contentHash);
+        if (activeDuplicate) {
+          return { outcome: 'duplicate', record: this.mapper.toRecord(activeDuplicate) };
+        }
+      }
       const observationId = this.createId();
       const revisionId = this.createId();
       await client.query('SAVEPOINT multi_domain_observation_add');
@@ -57,7 +73,9 @@ export class MultiDomainObservationRepository {
       });
       if (!inserted) {
         await client.query('ROLLBACK TO SAVEPOINT multi_domain_observation_add');
-        return { outcome: 'duplicate', record: await this.recordByKey(client, input.domain, input, contentHash) };
+        const existing = await this.recordByKey(client, input.domain, input.provenance, contentHash);
+        const outcome = !input.provenance && existing.status === 'archived' ? 'archived_duplicate' : 'duplicate';
+        return { outcome, record: existing };
       }
       await client.query('RELEASE SAVEPOINT multi_domain_observation_add');
       return { outcome: 'created', record: await this.recordByRevision(client, revisionId) };
@@ -99,18 +117,31 @@ export class MultiDomainObservationRepository {
 
   /**
    * Replaces the current sentence with a new revision and keeps the old one as history.
-   * Compare-and-set on the current revision id; a retry of an already-applied supersede returns 'duplicate'.
+   * Compare-and-set on the current revision id; a retry of an already-applied supersede returns 'duplicate'
+   * (or 'archived_duplicate' if a matching current provenance-less observation is archived).
    */
   supersede(input: MultiDomainObservationSupersedeInput, contentHash: string): Promise<MultiDomainObservationWriteResult> {
     return this.database.transaction(async(client) => {
       const observation = await this.lockObservation(client, input.observationId);
-      const existing = await this.findByKey(client, observation.domain, input, contentHash);
+      const existing = await this.findByKey(client, observation.domain, input.provenance, contentHash);
       if (existing) {
         if (existing.observation_id !== input.observationId) {
-          throw new MultiDomainObservationRepositoryError('duplicate_elsewhere',
-            `The same sentence from this source range already exists as observation ${ existing.observation_id }`, false);
+          const message = input.provenance
+            ? `The same sentence from this source range already exists as observation ${ existing.observation_id }`
+            : `The same sentence already exists in domain ${ observation.domain } as observation ${ existing.observation_id }`;
+          throw new MultiDomainObservationRepositoryError('duplicate_elsewhere', message, false);
         }
-        return { outcome: 'duplicate', record: this.mapper.toRecord(existing) };
+        if (input.provenance) {
+          return { outcome: 'duplicate', record: this.mapper.toRecord(existing) };
+        }
+        const isRetryOfThisRevision = existing.supersedes_revision_id === input.expectedRevisionId
+          || existing.revision_id === input.expectedRevisionId;
+        if (isRetryOfThisRevision) {
+          return {
+            outcome: existing.status === 'archived' ? 'archived_duplicate' : 'duplicate',
+            record:  this.mapper.toRecord(existing),
+          };
+        }
       }
       if (observation.status !== 'active') {
         throw new MultiDomainObservationRepositoryError('observation_archived', 'Cannot supersede an archived observation', false);
@@ -136,10 +167,12 @@ export class MultiDomainObservationRepository {
         reason:               input.reason,
       });
       if (!inserted) {
-        // A concurrent writer committed the same sentence for this range elsewhere between our check and insert.
+        // A concurrent writer committed the same sentence for this key elsewhere between our check and insert.
         await client.query('ROLLBACK TO SAVEPOINT multi_domain_observation_supersede');
-        throw new MultiDomainObservationRepositoryError('duplicate_elsewhere',
-          'The same sentence from this source range was written concurrently; search again', true);
+        const message = input.provenance
+          ? 'The same sentence from this source range was written concurrently; search again'
+          : 'The same sentence was written concurrently in this domain; search again';
+        throw new MultiDomainObservationRepositoryError('duplicate_elsewhere', message, true);
       }
       await client.query('RELEASE SAVEPOINT multi_domain_observation_supersede');
       await client.query(`
@@ -179,6 +212,10 @@ export class MultiDomainObservationRepository {
     reason: string | null;
   }): Promise<boolean> {
     const { input } = row;
+    const provenance = input.provenance;
+    const conflictClause = provenance
+      ? 'ON CONFLICT (domain, scope, source_conversation_id, from_seq, to_seq, content_hash) DO NOTHING'
+      : 'ON CONFLICT (domain, scope, content_hash) WHERE source_conversation_id IS NULL AND is_current DO NOTHING';
     const result = await client.query(`
       INSERT INTO multi_domain_observation_revisions
         (revision_id, observation_id, domain, scope, revision_number, content, content_hash, level, basis,
@@ -186,12 +223,28 @@ export class MultiDomainObservationRepository {
          is_current, supersedes_revision_id, supersede_reason, written_by)
       VALUES ($1::uuid, $2::uuid, $3, 'global', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::bigint, $14::bigint, $15,
               TRUE, $16::uuid, $17, $18)
-      ON CONFLICT (domain, scope, source_conversation_id, from_seq, to_seq, content_hash) DO NOTHING
+      ${ conflictClause }
       RETURNING revision_id`,
-    [row.revisionId, row.observationId, row.domain, row.revisionNumber, input.content, row.contentHash, input.level,
-      input.basis ?? null, input.sourceThreadId, input.sourceConversationId, input.sourceAgentId ?? null,
-      input.sourceChannelId ?? null, input.fromSeq, input.toSeq, input.evidence, row.supersedesRevisionId, row.reason,
-      input.writtenBy]);
+    [
+      row.revisionId,
+      row.observationId,
+      row.domain,
+      row.revisionNumber,
+      input.content,
+      row.contentHash,
+      input.level,
+      input.basis ?? null,
+      provenance?.sourceThreadId ?? null,
+      provenance?.sourceConversationId ?? null,
+      provenance?.sourceAgentId ?? null,
+      provenance?.sourceChannelId ?? null,
+      provenance?.fromSeq ?? null,
+      provenance?.toSeq ?? null,
+      provenance?.evidence ?? null,
+      row.supersedesRevisionId,
+      row.reason,
+      input.writtenBy,
+    ]);
     return result.rows.length > 0;
   }
 
@@ -216,26 +269,48 @@ export class MultiDomainObservationRepository {
     return observation.current_revision_id;
   }
 
-  private async findByKey(
+  private async findActiveCurrentByContentHash(
     client: PoolClient,
     domain: string,
-    input: { sourceConversationId: string; fromSeq: string; toSeq: string },
     contentHash: string,
   ): Promise<MultiDomainObservationRecordRow | null> {
     const result = await client.query<MultiDomainObservationRecordRow>(`${ this.mapper.select }
+      WHERE r.domain = $1 AND r.scope = 'global' AND r.is_current
+        AND o.status = 'active' AND r.content_hash = $2
+      ORDER BY (r.source_conversation_id IS NULL) DESC, o.updated_at DESC
+      LIMIT 1`,
+    [domain, contentHash]);
+    return result.rows[0] ?? null;
+  }
+
+  private async findByKey(
+    client: PoolClient,
+    domain: string,
+    provenance: Pick<MultiDomainObservationProvenance, 'sourceConversationId' | 'fromSeq' | 'toSeq'> | null,
+    contentHash: string,
+  ): Promise<MultiDomainObservationRecordRow | null> {
+    if (!provenance) {
+      const result = await client.query<MultiDomainObservationRecordRow>(`${ this.mapper.select }
+        WHERE r.domain = $1 AND r.scope = 'global'
+          AND r.source_conversation_id IS NULL AND r.is_current
+          AND r.content_hash = $2`,
+      [domain, contentHash]);
+      return result.rows[0] ?? null;
+    }
+    const result = await client.query<MultiDomainObservationRecordRow>(`${ this.mapper.select }
       WHERE r.domain = $1 AND r.scope = 'global' AND r.source_conversation_id = $2
         AND r.from_seq = $3::bigint AND r.to_seq = $4::bigint AND r.content_hash = $5`,
-    [domain, input.sourceConversationId, input.fromSeq, input.toSeq, contentHash]);
+    [domain, provenance.sourceConversationId, provenance.fromSeq, provenance.toSeq, contentHash]);
     return result.rows[0] ?? null;
   }
 
   private async recordByKey(
     client: PoolClient,
     domain: string,
-    input: { sourceConversationId: string; fromSeq: string; toSeq: string },
+    provenance: Pick<MultiDomainObservationProvenance, 'sourceConversationId' | 'fromSeq' | 'toSeq'> | null,
     contentHash: string,
   ) {
-    const row = await this.findByKey(client, domain, input, contentHash);
+    const row = await this.findByKey(client, domain, provenance, contentHash);
     if (!row) throw new MultiDomainObservationRepositoryError('duplicate_not_visible', 'Duplicate write detected but the existing row is not visible yet', true);
     return this.mapper.toRecord(row);
   }
