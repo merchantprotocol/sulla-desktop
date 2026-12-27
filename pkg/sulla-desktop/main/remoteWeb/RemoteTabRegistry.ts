@@ -81,6 +81,11 @@ export class RemoteTabRegistry {
     this.emitter.emit('change', this.listTabs());
   }
 
+  /** True once at least one Desktop window has reported its open chat tabs. */
+  hasSnapshots(): boolean {
+    return this.snapshotsByWindow.size > 0;
+  }
+
   updateTabActivity(tabId: string, running: boolean, activity?: unknown): void {
     if (!tabId) return;
     const raw = (activity && typeof activity === 'object') ? (activity as { state?: unknown; detail?: unknown }) : null;

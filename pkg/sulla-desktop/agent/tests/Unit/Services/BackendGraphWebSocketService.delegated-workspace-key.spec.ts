@@ -234,6 +234,9 @@ describe('conversation container persistence key after a parked delegated wake',
     service.conversationContainers = new Map();
     service.activeAborts = new Map();
     service.conversationContainerStarts = new Map();
+    // Object.create skips field initializers; recovery logs one diagnostic line through this logger (epic B Fix A).
+    const { LifecycleReconnectLogger } = await import('../../../services/AgentLifecycleLivenessVerifier');
+    service.lifecycleReconnectLogger = new LifecycleReconnectLogger({ info: () => {} });
     const state = chatState('recover-chat');
     const first = await service.conversationContainer('sulla-desktop', 'recover-chat', 'codex', state);
     const recovery = await service.recoverConversationContainer('sulla-desktop', 'recover-chat', 'codex', state, first);

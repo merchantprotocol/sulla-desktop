@@ -7,6 +7,7 @@ import { emitSubAgentExchange } from './jobExchange';
 import { BaseTool, ToolResponse } from '../base';
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 import { authorizeJobStop, getJob, stopJobCascade, stopJobTask } from './jobRegistry';
+import { StrandedTaskPolicy } from '../../app/Services/StrandedTaskPolicy';
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 import { safeFinishDelegationByRef } from '../../database/models/AgentDelegationModel';
 import { StopPrincipal, type StopPrincipalValue } from '../../app/ValueObjects/StopPrincipal';
@@ -80,11 +81,26 @@ export async function stopAgentJob(jobId: string, principal: StopPrincipalValue 
     };
   case 'forbidden':
     return { successBoolean: false, responseString: `Cannot stop job "${ jobId }": it is owned by ${ job?.parentAgentId ?? job?.parentChannel ?? 'another agent' }. Only its owner, an ancestor, or the human can stop it.` };
-  case 'already-finished':
+  case 'already-finished': {
+    const targetedTask = taskIndex !== undefined ? job?.tasks[taskIndex] : undefined;
+    const targetedStranded = Boolean(job && (taskIndex === undefined
+      ? StrandedTaskPolicy.isStrandedJob(job)
+      : targetedTask && (StrandedTaskPolicy.isStrandedTask(job, targetedTask) || StrandedTaskPolicy.isStoppedStrandedTask(job, targetedTask))));
+    if (job && targetedStranded) {
+      const authorization = await authorizeJobStop(jobId, principal);
+      if (authorization === 'forbidden') {
+        return { successBoolean: false, responseString: `Cannot stop job "${ jobId }": it is owned by ${ job.parentAgentId ?? job.parentChannel ?? 'another agent' }. Only its owner, an ancestor, or the human can stop it.` };
+      }
+      return {
+        successBoolean: true,
+        responseString: `Stranded job "${ jobId }"${ taskIndex === undefined ? '' : ` task ${ taskIndex }` } is already stopped.`,
+      };
+    }
     return {
       successBoolean: false,
       responseString: `Job "${ jobId }" is not running (already completed, failed, or stopped). Nothing to cancel.`,
     };
+  }
   case 'not-found':
   default:
     return {
