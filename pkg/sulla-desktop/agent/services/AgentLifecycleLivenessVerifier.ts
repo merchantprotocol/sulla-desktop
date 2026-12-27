@@ -149,6 +149,12 @@ export class AgentLifecycleLivenessVerifier {
 
     const mirrorCheck = await this.liveSet.verifyLiveInMirror(expectation.capabilityJti, expectation.capabilityRun);
     if (mirrorCheck.live === false) {
+      // Prefer a container-replaced verdict so a container now owned by someone
+      // else is released, never stopped (R0).
+      const replacedCheck = await this.verifyContainerState(expectation);
+      if (replacedCheck.reusable === false && replacedCheck.reason === 'container-replaced') {
+        return replacedCheck;
+      }
       return {
         reusable: false,
         reason:   'capability-liveness-lost',
