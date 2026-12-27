@@ -7,11 +7,12 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AntigravityQuotaNotice, AntigravityService } from '../../../languagemodels/AntigravityService';
 import { QuotaExceeded } from '../../../languagemodels/failures';
 import { withProviderExecutionTransport, type ProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
+import { ProviderQuotaGateHolder } from '../../../languagemodels/quota';
 import { agentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
 import { injectSteer, isPendingSteer } from '../../../utils/steerChannel';
 
@@ -96,6 +97,8 @@ describe('Antigravity CLI turns', () => {
     mocks.deleteSession.mockResolvedValue(undefined);
     mocks.acknowledge.mockResolvedValue(undefined);
   });
+  // The quota-notice turn records a real Antigravity wait on the shared gate; drop it so later turns are not refused.
+  afterEach(() => ProviderQuotaGateHolder.reset());
 
   it('binds a fresh Sulla tool lease on resume and ignores historical tool updates', async() => {
     mocks.mcpRunning = true;
