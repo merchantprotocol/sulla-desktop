@@ -29,7 +29,10 @@ import { completionInboxStore } from '@pkg/agent/services/AgentCompletionInbox';
 import { PendingDecisionRepository } from '@pkg/agent/repositories/PendingDecisionRepository';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { AgentLivenessReconciler } from '@pkg/agent/app/Services/AgentLivenessReconciler';
+import { TabRuntimeOwnershipProbe } from '@pkg/agent/app/Services/TabRuntimeOwnershipProbe';
 import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
+import { remoteAccessProvider } from './remoteWeb/RemoteAccessServiceProvider';
 import { configureAgentContainerRuntimeSupervisor, probeAgentContainerRuntime, rehydrateAgentContainerRuntimes } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { RuntimeRehydrationCoordinator } from '@pkg/agent/services/RuntimeRehydrationCoordinator';
 import { AgentShutdownController } from '@pkg/agent/services/AgentShutdownController';
@@ -241,6 +244,23 @@ const parentStallNotices = new ParentStallNoticeService({
   waitingForDecision: async threadId => await stallDecisions.hasPendingForConversation(threadId)
     || GraphRegistry.get(threadId)?.state.metadata.waitingForUser === true,
 }, agentStateProjector, completionInboxStore);
+const tabRuntimeOwnershipProbe = new TabRuntimeOwnershipProbe({
+  hasLiveGraph: threadId => Boolean(GraphRegistry.get(threadId)),
+  isExecutionOwned: async threadId => (await import('@pkg/agent/services/BackendGraphWebSocketService')).BackendGraphWebSocketService.isThreadExecutionOwned(threadId),
+  hasOpenTabView: (threadId) => {
+    try {
+      return InternalTabViewManager.getInstance().chatTabHosts().some((host) => {
+        const agentChat = (host.descriptor as { agentChat?: { threadId?: unknown } } | undefined)?.agentChat;
+        return typeof agentChat?.threadId === 'string' && agentChat.threadId.trim() === threadId;
+      });
+    } catch {
+      return false;
+    }
+  },
+  hasTabSnapshots: () => remoteAccessProvider.getTabRegistry().hasSnapshots(),
+  hasOpenTabSnapshot: threadId => remoteAccessProvider.getTabRegistry().findByThreadId(threadId) !== null,
+  openChildren: threadId => agentJobProvider.jobs.openChildrenForThread(threadId),
+});
 const agentLivenessReconciler = new AgentLivenessReconciler(agentJobProvider.states, {
   graph: task => Boolean(task.threadId && GraphRegistry.get(task.threadId)),
   container: (task) => {
@@ -250,6 +270,16 @@ const agentLivenessReconciler = new AgentLivenessReconciler(agentJobProvider.sta
     return Promise.resolve(alive);
   },
   lastCheckin: (jobId, taskIndex) => agentJobProvider.messaging.latestCheckinAt(jobId, taskIndex),
+  tabRuntime: task => tabRuntimeOwnershipProbe.hasLiveRuntime(task),
+  waitingForDecision: async(task) => {
+    if (!task.threadId) return false;
+    if (GraphRegistry.get(task.threadId)?.state.metadata.waitingForUser === true) return true;
+    try {
+      return await stallDecisions.hasPendingForConversation(task.threadId);
+    } catch {
+      return true;
+    }
+  },
 }, agentJobProvider.activity, Date.now, {}, undefined, undefined, {
   // Loaded on first use so the lifecycle singletons stay out of this module's load order.
   settle: async(jobId, taskIndex) => (await import('@pkg/agent/services/AgentJobLifecycleService')).returnedTaskSettlement.settle(jobId, taskIndex),

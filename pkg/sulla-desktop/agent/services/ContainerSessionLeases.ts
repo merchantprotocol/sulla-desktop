@@ -6,7 +6,9 @@
 import { createHash } from 'node:crypto';
 import { issueCapabilityToken } from '@pkg/runtime/capabilityToken';
 import type { ToolSession } from '@pkg/main/mcpToolSessions';
+import { ContainerLifecycleLostError } from '../languagemodels/cliFaultRecovery';
 import type { AgentContainerRuntimeBinding } from './AgentContainerRuntimeRegistry';
+import type { LifecycleReuseCheckResult } from './AgentLifecycleLivenessVerifier';
 
 export interface SessionLeaseFiles {
   replace(name: string, value: string): Promise<void>;
@@ -46,6 +48,10 @@ export class ContainerSessionLeases {
     private readonly ceiling = Infinity,
     /** Nonce of this lifecycle run (LauncherCapabilityLiveSet); absent = tokens never verify. */
     private readonly lifecycleRun?: string,
+    /** Optional reuse liveness check (memory + Redis mirror + container state). */
+    private readonly verifyLiveness?: () => Promise<LifecycleReuseCheckResult>,
+    /** Optional lifecycle close hook invoked before throwing ContainerLifecycleLostError. */
+    private readonly onLifecycleLost?: (reason: string) => Promise<unknown>,
   ) {}
 
   get transportVersion(): '1' | '2' { return this.version }
@@ -101,8 +107,27 @@ export class ContainerSessionLeases {
     return result;
   }
 
-  prepare(id: string): Promise<void> {
+  async prepare(id: string): Promise<void> {
+    if (this.closed) {
+      throw new ContainerLifecycleLostError(new Error('Container session leases are closed'));
+    }
+    // Verify before entering the serialized queue so onLifecycleLost -> close() -> leases.close()
+    // cannot deadlock awaiting `this.pending`.
+    if (this.verifyLiveness) {
+      const check = await this.verifyLiveness();
+      if (!check.reusable) {
+        const reason = check.reason ?? 'capability-liveness-lost';
+        const detail = check.detail ? ` (${ check.detail })` : '';
+        await this.onLifecycleLost?.(reason).catch(() => undefined);
+        throw new ContainerLifecycleLostError(
+          new Error(`Agent container capability liveness lost: ${ reason }${ detail }`),
+        );
+      }
+    }
     return this.enqueue(async() => {
+      if (this.closed) {
+        throw new ContainerLifecycleLostError(new Error('Container session leases are closed'));
+      }
       const lease = this.sign(id);
       this.processes.add(id);
       await this.files.replace(this.file(id), lease);
