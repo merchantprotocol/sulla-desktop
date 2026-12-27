@@ -184,6 +184,7 @@
       "chat/artifact_update",
       "chat/launch_agent_tab",
       "chat/message_tab",
+      "chat/publish_playbook",
       "chat/return_contract",
       "chat/set_heartbeat",
       "desktop/act",
