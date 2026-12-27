@@ -13,9 +13,6 @@ on:
   # succeeds, update-feed.yaml promotes it to channels/nightly/ on its own.
   schedule:
   - cron: '17 10 * * *'
-  # One-time first run so the nightly path is proven the day it lands.
-  # Remove after 2026-12-24 (it would otherwise fire again next Dec 24).
-  - cron: '0 16 24 12 *'
   # Manual dispatch can build artifacts only or stage a signed nightly. The
   # public nightly channel is written only by update-feed.yaml.
   workflow_dispatch:
@@ -248,6 +245,16 @@ jobs:
       matrix: ${{ fromJson(needs.ref-guard.outputs.matrix) }}
     runs-on: ${{ matrix.runs-on }}
     steps:
+    # A mac leg can't package without its runtime bundle. Stop at once when
+    # the runtime build failed or was never picked up by a runner, instead of
+    # spending ~10 minutes of a scarce macOS runner before the download fails.
+    - name: Require the Sulla runtime build
+      if: ${{ matrix.platform == 'mac' && needs.runtime.result != 'success' }}
+      env:
+        RUNTIME_RESULT: ${{ needs.runtime.result }}
+      run: |
+        echo "::error::Sulla runtime build result is '${RUNTIME_RESULT}'; the mac package needs its runtime bundle. Re-run the workflow."
+        exit 1
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         persist-credentials: false

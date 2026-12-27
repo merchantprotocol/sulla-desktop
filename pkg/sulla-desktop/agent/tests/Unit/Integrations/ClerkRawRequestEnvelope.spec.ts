@@ -13,7 +13,8 @@ describe('ClerkRawRequestEnvelope', () => {
   it('accepts only flat raw fields before defaults are applied', () => {
     expect(envelope.accepts({ path: '/users', method: 'GET' }, 'tool')).toBe(true);
     expect(envelope.accepts({ path: '/users', accountId: 'default' }, 'tool')).toBe(true);
-    expect(envelope.accepts({ path: '/users', operationId: 'opaque-id' }, 'proxy')).toBe(true);
+    // #3511 removed the operation-approval id from the envelope; it is now an unexpected field.
+    expect(envelope.accepts({ path: '/users', operationId: 'opaque-id' }, 'proxy')).toBe(false);
     expect(envelope.accepts({ path: '/users', accountId: 'default' }, 'proxy')).toBe(false);
     expect(envelope.accepts({ params: { path: '/users' } }, 'tool')).toBe(false);
     expect(envelope.accepts({ input: { path: '/users' } }, 'tool')).toBe(false);
@@ -22,7 +23,7 @@ describe('ClerkRawRequestEnvelope', () => {
   });
 
   it('names the unexpected top-level field instead of describing wrappers', () => {
-    expect(envelope.refusal({ path: '/users', limit: 5 }, 'tool')).toMatch(/^Clerk raw_request does not accept the field "limit"\. Allowed top-level fields: method, path, query, body, confirm, environment, headers, operationId, accountId\./);
+    expect(envelope.refusal({ path: '/users', limit: 5 }, 'tool')).toMatch(/^Clerk raw_request does not accept the field "limit"\. Allowed top-level fields: method, path, query, body, confirm, environment, headers, accountId\./);
     expect(envelope.refusal({ path: '/users', accountId: 'default' }, 'proxy')).toContain('the field "accountId"');
     expect(envelope.refusal({ a: 1, b: 2, c: 3, d: 4 }, 'tool')).toContain('the fields "a", "b", "c" and 1 more');
     expect(envelope.refusal({ path: '/users' }, 'tool')).toBeUndefined();

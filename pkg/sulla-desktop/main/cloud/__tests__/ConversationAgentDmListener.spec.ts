@@ -87,7 +87,7 @@ class MemoryInbox implements AgentInboxRepository {
     return true;
   }
   async claim(target: AgentInboxTarget, owner: string): Promise<AgentInboxClaim> { return { owner, target, entries: [] } }
-  async renew(): Promise<void> {}
+  async releaseAllClaims(): Promise<void> {}
   async acknowledge(): Promise<void> {}
   async acknowledgeIds(): Promise<void> {}
   async release(): Promise<void> {}
@@ -117,7 +117,7 @@ function build(cloud = new FakeDmCloud(), settings = new MemorySettings(), optio
   const backend = Object.create(BackendGraphWebSocketService.prototype) as any;
   const sent: Array<{ channel: string; message: any }> = [];
   backend.wsService = { send: (channel: string, message: unknown) => sent.push({ channel, message }) };
-  backend.agentInbox = new AgentInbox(inbox, { isRunning: () => false, wake: async() => 'accepted' }, new ReceiverRunGuard(), 8, 30_000, { schedule: () => undefined });
+  backend.agentInbox = new AgentInbox(inbox, { isRunning: () => false, wake: async() => 'accepted' }, new ReceiverRunGuard(), 8, { schedule: () => undefined });
   const cursors = new ConversationAgentDmCursorRepository(settings);
   const threads = new ConversationServerA2aThreadLedgerRepository(settings, (() => { let n = 0; return () => `local-thread-${ ++n }` })());
   const scheduler = new ManualScheduler();

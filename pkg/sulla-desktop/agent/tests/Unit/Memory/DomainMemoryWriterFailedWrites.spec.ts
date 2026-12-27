@@ -190,7 +190,8 @@ describe('DomainMemoryWriter with refused domain writes', () => {
     expect(writer.stats().parked).toBe(1);
     expect(bookmarks.value).toBe('0'); // parked, never marked as reviewed
     expect(bookmarks.advances).toBe(0);
-    expect(warnings.some(line => line.includes('keeps failing; parking it unreviewed'))).toBe(true);
+    // #4105 logs structured writer events; parking is the thread_parked event.
+    expect(warnings.some(line => line.includes('thread_parked') && line.includes('thread-1'))).toBe(true);
   });
 
   // Story: the writer waits before retrying a failed batch (backoff), not hammering the model

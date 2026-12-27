@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { launcherCapabilityLiveSet } from '@pkg/agent/services/LauncherCapabilityLiveSet';
 import type { ServiceLifecycleManager } from '@pkg/agent/services/ServiceLifecycleManager';
 import { getSchedulerService } from '@pkg/agent/services/SchedulerService';
 import { getHeartbeatService } from '@pkg/agent/services/HeartbeatService';
@@ -223,6 +224,9 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
     // means before the chat server accepts requests.
     lifecycle.registerOnce('mcp-server-host', [],
       async() => {
+        // This process runs the agent containers, so it alone keeps the Redis
+        // mirror of live capabilities that sulla-tools checks on every call.
+        launcherCapabilityLiveSet.ownMirror();
         await getMCPServerHost().start();
         console.log('[Background] MCP server host started');
       },

@@ -27,7 +27,6 @@ import * as crypto from 'crypto';
 import { usesContainerVaultAuthority } from '../../vault-broker';
 
 const DEFAULT_TTL_MS = 60_000;
-const SWEEP_INTERVAL_MS = 30_000;
 const TOKEN_BYTES = 32;
 
 export interface SecretRef {
@@ -74,11 +73,6 @@ export function getSecretsCapabilityService(): SecretsCapabilityService {
 
 export class SecretsCapabilityService {
   private capabilities = new Map<string, Capability>();
-  private sweepTimer: NodeJS.Timeout | null = null;
-
-  constructor() {
-    this.startSweepTimer();
-  }
 
   /**
    * Mint a new capability token bound to a set of envVar→SecretRef mappings.
@@ -93,6 +87,7 @@ export class SecretsCapabilityService {
     if (usesContainerVaultAuthority()) {
       throw new SecretsResolveError('unsupported_secret_egress');
     }
+    this.dropExpired();
     const token = crypto.randomBytes(TOKEN_BYTES).toString('base64url');
     const ttl = params.ttlMs ?? DEFAULT_TTL_MS;
 
@@ -187,27 +182,15 @@ export class SecretsCapabilityService {
     this.capabilities.delete(token);
   }
 
-  /** Stop the periodic expiry sweep (used in tests / on shutdown). */
+  /** Drop every capability (used in tests / on shutdown). */
   stop(): void {
-    if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
-    }
     this.capabilities.clear();
   }
 
   // ─── Internals ─────────────────────────────────────────────────────
 
-  private startSweepTimer(): void {
-    if (this.sweepTimer) return;
-    this.sweepTimer = setInterval(() => this.sweepExpired(), SWEEP_INTERVAL_MS);
-    // Do not keep the Node event loop alive just for sweeping.
-    if (typeof this.sweepTimer.unref === 'function') {
-      this.sweepTimer.unref();
-    }
-  }
-
-  private sweepExpired(): void {
+  /** Drop expired capabilities. Runs on mint, so the map never outgrows live invocations. */
+  private dropExpired(): void {
     const now = Date.now();
     for (const [token, cap] of this.capabilities) {
       if (now >= cap.expiresAt) {

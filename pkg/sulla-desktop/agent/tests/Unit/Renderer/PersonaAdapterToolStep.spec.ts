@@ -15,7 +15,8 @@ vi.mock('electron', () => {
 vi.mock('@pkg/utils/logging', () => ({
   default: new Proxy({}, { get: () => ({ log: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(), stream: { write: vi.fn() } }) }),
 }));
-vi.mock('@pkg/agent/services/SullaLogger', () => ({ SullaLogger: { topic: () => logger } }));
+// ThreadStateStore builds a ConversationHistoryReader at import, which asks for the shared logger.
+vi.mock('@pkg/agent/services/SullaLogger', () => ({ SullaLogger: { topic: () => logger }, getSullaLogger: () => ({ topic: () => logger }) }));
 
 describe('PersonaAdapter tool-step mapping', () => {
   it('persists the backend step contract on the transcript tool row', () => {

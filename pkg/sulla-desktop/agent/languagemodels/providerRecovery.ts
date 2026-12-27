@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import {
-  AuthExpired, AuthRevoked, CliExhausted, EmptyResponse, Interrupted, ModelUnavailable, ProviderFailure, QuotaExceeded, RateLimited,
+  AuthExpired, AuthRevoked, CandidateIncompatible, CliExhausted, EmptyResponse, Interrupted, ModelUnavailable, ProviderFailure, QuotaExceeded, RateLimited,
   RoutingUnavailable, TimedOut, Transient, Unknown, legacyProviderFailure, findVaultFailure,
 } from './failures';
 
@@ -13,6 +13,7 @@ export type LLMFailureKind =
   | 'quota'
   | 'rate_limit'
   | 'model_unavailable'
+  | 'candidate_incompatible'
   | 'timeout'
   | 'unavailable'
   | 'empty'
@@ -112,6 +113,12 @@ export function classifyLLMFailure(error: unknown): LLMFailureRecovery {
   const modelUnavailable = ModelUnavailable.from(typeof (error as any)?.providerId === 'string' ? (error as any).providerId : 'codex', error);
   if (modelUnavailable) {
     return { kind: 'model_unavailable', retryPrimary: false, fallbackAllowed: false, userMessage: modelUnavailable.userMessage };
+  }
+  // A candidate-specific refusal (for example prompt size limit or container
+  // requirement thrown before spawning) is side-effect safe to advance past
+  // without marking the provider unhealthy.
+  if (error instanceof CandidateIncompatible && !(error as any)?.unsafeToFallback) {
+    return { kind: 'candidate_incompatible', retryPrimary: false, fallbackAllowed: true, userMessage: error.userMessage };
   }
   // Failures in Sulla's runtime/container plumbing are not provider failures and must never affect routing health.
   const infrastructure = error instanceof InfrastructureFailure || (error as any)?.code === 'SULLA_INFRA' ||

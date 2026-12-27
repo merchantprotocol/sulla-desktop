@@ -18,6 +18,18 @@ export interface CapabilityTokenClaims {
   job_id?:                string;
   tool_session_generation?: string;
   task_index?:            number;
+  /**
+   * Set only on agent-container launcher and process-lease tokens. Such a token
+   * is valid only while its container lifecycle (`jti`) is live, so every
+   * verifier must supply a `lifecycles` liveness check or it rejects the token.
+   */
+  lifecycle?:             'agent-container';
+  /**
+   * Per-run nonce of a lifecycle-bound token. A retained container keeps its
+   * `jti` across runs; this claim binds the token to the run that signed it,
+   * so a token from an earlier run stays dead when the container is reused.
+   */
+  lifecycle_run?:         string;
   workflow_execution_id?: string;
   device_id?:             string;
   credential_scope?:      {
@@ -33,8 +45,18 @@ export interface CapabilityTokenClaims {
 }
 
 export interface CapabilityTokenInput extends Omit<CapabilityTokenClaims, 'v' | 'iss' | 'aud' | 'iat' | 'exp' | 'jti'> {
-  expiresInSeconds?: number;
-  jti?:              string;
+  expiresInSeconds?:   number;
+  /**
+   * Opt-in upper bound for `expiresInSeconds` (default 3600). Only
+   * lifecycle-bound tokens, whose liveness is checked online, raise it.
+   */
+  lifetimeCapSeconds?: number;
+  jti?:                string;
+}
+
+/** Online liveness of container lifecycles; answers for the token's `jti` and the run (`lifecycle_run`) that signed it. */
+export interface CapabilityLifecycleLiveness {
+  isLive(jti: string, run: string): Promise<boolean> | boolean;
 }
 
 export interface CapabilityRevocationStore {
@@ -67,11 +89,12 @@ export function issueCapabilityToken(input: CapabilityTokenInput, signingKey: st
     // Desktop and the isolated runtime can briefly disagree while the runtime
     // clock is being stepped back into sync. Expiry remains anchored to now.
     iat:    now - 300,
-    exp:    now + Math.max(1, Math.min(input.expiresInSeconds ?? 900, 3600)),
+    exp:    now + Math.max(1, Math.min(input.expiresInSeconds ?? 900, input.lifetimeCapSeconds ?? 3600)),
     jti:    input.jti ?? crypto.randomUUID(),
     scopes: [...new Set(input.scopes)],
   };
   delete (claims as any).expiresInSeconds;
+  delete (claims as any).lifetimeCapSeconds;
   const header = encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const payload = encode(JSON.stringify(claims));
   const signature = crypto.createHmac('sha256', signingKey).update(`${ header }.${ payload }`).digest('base64url');
@@ -89,7 +112,12 @@ export function scopeAllows(scopes: string[], category: string, tool: string): b
 export async function verifyCapabilityToken(
   token: string | undefined,
   signingKey: string | Buffer,
-  options: { category?: string; tool?: string; revocations?: CapabilityRevocationStore; now?: number; clockToleranceSeconds?: number } = {},
+  options: {
+    category?: string; tool?: string; revocations?: CapabilityRevocationStore;
+    /** Required to accept a lifecycle-bound token; without it such a token is rejected. */
+    lifecycles?: CapabilityLifecycleLiveness;
+    now?: number; clockToleranceSeconds?: number;
+  } = {},
 ): Promise<CapabilityTokenClaims> {
   if (!token) throw new CapabilityTokenError('missing', 'Missing capability token');
   const parts = token.split('.');
@@ -130,6 +158,12 @@ export async function verifyCapabilityToken(
     throw new CapabilityTokenError('malformed', 'Capability token is missing required claims');
   }
   if (options.revocations && await options.revocations.isRevoked(claims.jti)) throw new CapabilityTokenError('revoked', 'Capability token has been revoked');
+  // A container-lifecycle token dies with its container: no liveness source, or not live, is a rejection.
+  // The token must also name the current run of that lifecycle; a token signed by an earlier run is refused.
+  if (claims.lifecycle !== undefined && (claims.lifecycle !== 'agent-container' || !options.lifecycles ||
+      typeof claims.lifecycle_run !== 'string' || !claims.lifecycle_run || !await options.lifecycles.isLive(claims.jti, claims.lifecycle_run))) {
+    throw new CapabilityTokenError('revoked', 'Capability token belongs to an agent container lifecycle that is no longer live');
+  }
   if (options.category && options.tool && !scopeAllows(claims.scopes, options.category, options.tool)) {
     throw new CapabilityTokenError('scope', `Capability does not allow ${ options.category }/${ options.tool }`);
   }

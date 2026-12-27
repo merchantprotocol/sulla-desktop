@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunLivenessClock } from '../../../services/RunLivenessClock';
 import { SuspendAwareClock, SuspendAwareClockFactory } from '../../../services/SuspendAwareClock';
 import { AbortService } from '../../../services/AbortService';
@@ -20,6 +20,9 @@ const trackedRecovery = (...args: ConstructorParameters<typeof HiddenAgentWakeRe
   recoveries.push(instance);
   return instance;
 };
+
+// RecoveryScheduler spreads retries by ±20% jitter (#3666); pin it to zero so retry timings here are exact.
+beforeEach(() => { vi.spyOn(Math, 'random').mockReturnValue(0.5) });
 
 afterEach(() => {
   for (const recovery of recoveries) recovery.dispose();

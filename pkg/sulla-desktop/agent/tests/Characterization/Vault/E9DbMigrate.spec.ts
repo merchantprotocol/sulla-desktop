@@ -21,10 +21,13 @@ class RecordingPgliteClient {
   readonly statements: string[] = [];
   released = 0;
 
-  constructor(private readonly pglite: PGlite) {}
+  constructor(private readonly pglite: PGlite, private readonly buildConcurrentIndexesInTransaction = false) {}
 
   async query(sql: string, values?: unknown[]) {
     this.statements.push(values ? `${ sql } -- ${ JSON.stringify(values) }` : sql);
+    // The legacy migrator runs every script inside its transaction, where PostgreSQL refuses
+    // CREATE INDEX CONCURRENTLY; build the same index non-concurrently so it can finish.
+    if (this.buildConcurrentIndexesInTransaction) sql = sql.replace(/CREATE INDEX CONCURRENTLY/g, 'CREATE INDEX');
     if (values) {
       const result = await this.pglite.query(sql, values) as { rows: unknown[]; affectedRows?: number };
       return { rows: result.rows, rowCount: result.rows.length > 0 ? result.rows.length : result.affectedRows ?? 0 };
@@ -67,15 +70,55 @@ class MigrationRun {
     if (left.rows[0].n !== 0) throw new Error('MigrationRun.reset left tables behind');
   }
 
-  async twice(migrate: Migrate) {
+  async twice(migrate: Migrate, buildConcurrentIndexesInTransaction = false) {
     await this.reset();
-    const first = new RecordingPgliteClient(this.pglite);
+    const first = new RecordingPgliteClient(this.pglite, buildConcurrentIndexesInTransaction);
     await migrate(first.asDatabase());
     const afterFirst = await SchemaSnapshot.of(this.pglite);
-    const second = new RecordingPgliteClient(this.pglite);
+    const second = new RecordingPgliteClient(this.pglite, buildConcurrentIndexesInTransaction);
     await migrate(second.asDatabase());
     const afterSecond = await SchemaSnapshot.of(this.pglite);
     return { first: first.statements, firstReleased: first.released, second: second.statements, secondReleased: second.released, afterFirst, afterSecond };
+  }
+}
+
+/**
+ * acf85326 (#4407): a migration marked `-- SULLA-NON-TRANSACTIONAL-INDEX: <name>` builds its index
+ * CONCURRENTLY outside the migration transaction. The migrator holds a session lock, commits, drops
+ * an invalid leftover index, runs the script without the marker, records the version in its own
+ * transaction, then reopens the locked transaction for the remaining migrations. Every other
+ * statement must match the legacy migrator exactly.
+ */
+class IntendedMigrationDrift {
+  private static readonly marker = /^-- SULLA-NON-TRANSACTIONAL-INDEX: ([a-z][a-z0-9_]*)\r?$/im;
+  private static readonly xactLock = "SELECT pg_advisory_xact_lock(hashtext('sulla-vault-migrations'))";
+
+  static firstRun(legacy: string[]): string[] {
+    const result: string[] = [];
+    let concurrent = 0;
+    for (let index = 0; index < legacy.length; index++) {
+      const statement = legacy[index];
+      const indexName = statement.match(IntendedMigrationDrift.marker)?.[1];
+      if (!indexName) { result.push(statement); continue; }
+      const record = legacy[index + 1];
+      expect(record, 'legacy ledger insert after the concurrent-index migration').toMatch(/^INSERT INTO vault_schema_migrations/);
+      result.push(
+        "SELECT pg_advisory_lock(hashtext('sulla-vault-migrations'))",
+        'COMMIT',
+        `SELECT 1 FROM pg_index WHERE indexrelid = to_regclass($1) AND (NOT indisvalid OR NOT indisready) -- ${ JSON.stringify([`public.${ indexName }`]) }`,
+        statement.replace(IntendedMigrationDrift.marker, '').trim(),
+        'BEGIN',
+        record,
+        'COMMIT',
+        'BEGIN',
+        IntendedMigrationDrift.xactLock,
+        "SELECT pg_advisory_unlock(hashtext('sulla-vault-migrations'))",
+      );
+      index++;
+      concurrent++;
+    }
+    expect(concurrent, 'migrations marked for a concurrent index build').toBeGreaterThan(0);
+    return result;
   }
 }
 
@@ -110,9 +153,9 @@ describe('E9 db.ts migrate matches the pre-refactor implementation', () => {
 
   it('applies every migration once, in order, in one locked transaction, and is idempotent', async() => { // risk: schema drift / double-applied migrations
     const run = new MigrationRun(pglite as PGlite);
-    const expected = await run.twice(legacy.migrate);
+    const expected = await run.twice(legacy.migrate, true);
     const actual = await run.twice(current.migrate);
-    expect(actual).toEqual(expected);
+    expect(actual).toEqual({ ...expected, first: IntendedMigrationDrift.firstRun(expected.first) });
 
     expect(actual.first[0]).toBe('BEGIN');
     expect(actual.first[1]).toBe("SELECT pg_advisory_xact_lock(hashtext('sulla-vault-migrations'))");
@@ -152,14 +195,16 @@ describe('E9 db.ts migrate matches the pre-refactor implementation', () => {
     expect(currentClient.statements.filter((sql) => sql.startsWith('INSERT INTO vault_schema_migrations'))).toHaveLength(1);
   });
 
-  it('a failing BEGIN still issues ROLLBACK and releases, same as legacy', async() => { // risk: leaked pooled client
+  it('a failing BEGIN releases the client and rethrows, without a ROLLBACK for a transaction that never opened', async() => { // risk: leaked pooled client
     const begin = new Error('Connection terminated unexpectedly');
     const legacyClient = new FailingClient((sql) => (sql === 'BEGIN' ? begin : undefined));
     const currentClient = new FailingClient((sql) => (sql === 'BEGIN' ? begin : undefined));
     await expect(legacy.migrate(legacyClient.asDatabase())).rejects.toBe(begin);
     await expect(current.migrate(currentClient.asDatabase())).rejects.toBe(begin);
-    expect(currentClient.statements).toEqual(legacyClient.statements);
-    expect(currentClient.statements).toEqual(['BEGIN', 'ROLLBACK']);
+    expect(legacyClient.statements).toEqual(['BEGIN', 'ROLLBACK']);
+    // acf85326 (#4407): the migrator tracks whether a transaction is open and only rolls back an open one.
+    expect(currentClient.statements).toEqual(['BEGIN']);
+    expect(currentClient.released).toBe(1);
     expect(currentClient.released).toBe(legacyClient.released);
   });
 });

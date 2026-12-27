@@ -10,6 +10,7 @@ import {
 } from '../../tools/domainmemory/DomainMemoryToolCatalog';
 import type { BaseThreadState, Graph } from '../../nodes/Graph';
 import type { DomainMemoryWriterDefinitionConfigPort } from './DomainMemoryWriterDefinitionConfig';
+import type { DomainWriterRunPacer } from './DomainWriterRunPacer';
 import type {
   DomainWriterGraphRunner,
   DomainWriterRunRequest,
@@ -51,6 +52,8 @@ export interface GraphRegistryDomainWriterRunnerOptions {
   readonly containerManager?: WriterContainerTurnRunner;
   readonly createWriter?:     DomainWriterGraphCreator;
   readonly exitAmbientScope?: <T>(action: () => T) => T;
+  /** Optional shared concurrency + start-spacing pacer across the eight singleton writers. */
+  readonly pacer?:            DomainWriterRunPacer;
 }
 
 /**
@@ -81,6 +84,7 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
   private containerManager?: WriterContainerTurnRunner;
   private readonly createWriter?: DomainWriterGraphCreator;
   private readonly exitAmbientScope?: <T>(action: () => T) => T;
+  private readonly pacer?: DomainWriterRunPacer;
 
   constructor(
     optionsOrMaxIterations: GraphRegistryDomainWriterRunnerOptions | number = {},
@@ -99,6 +103,7 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
       this.containerManager = optionsOrMaxIterations.containerManager;
       this.createWriter = optionsOrMaxIterations.createWriter;
       this.exitAmbientScope = optionsOrMaxIterations.exitAmbientScope;
+      this.pacer = optionsOrMaxIterations.pacer;
     }
   }
 
@@ -128,58 +133,66 @@ export class GraphRegistryDomainWriterRunner implements DomainWriterGraphRunner 
     }, this.runTimeoutMs);
 
     try {
-      const allowedTools = DomainMemoryToolCatalog.intersectAllowed(request.tools);
-      const { graph, state } = await Promise.race([
-        this.createWriterGraph({
-          domain:       request.domain,
-          threadId:     request.threadId,
-          systemPrompt: request.systemPrompt,
-          userMessage:  request.userMessage,
-          allowedTools,
-          abort,
-        }),
-        aborted,
-      ]);
-
-      // Resolve Subconscious candidates against `state` so TurnProviderResolver
-      // memoizes the exact candidate resolution reused by graph.execute().
-      const policy = await this.resolveRuntimePolicy();
-      const decision = await Promise.race([policy.decide(state), aborted]);
-      if (abort.signal.aborted) throw new Error(reason);
-
-      let finished: BaseThreadState | undefined;
-      if (decision.mode === 'unsupported-cli') {
-        throw new InfrastructureFailure(decision.reason);
-      } else if (decision.mode === 'api') {
-        finished = await Promise.race([
-          graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
+      const execute = async(): Promise<DomainWriterRunResult> => {
+        const allowedTools = DomainMemoryToolCatalog.intersectAllowed(request.tools);
+        const { graph, state } = await Promise.race([
+          this.createWriterGraph({
+            domain:       request.domain,
+            threadId:     request.threadId,
+            systemPrompt: request.systemPrompt,
+            userMessage:  request.userMessage,
+            allowedTools,
+            abort,
+          }),
           aborted,
         ]);
-      } else {
-        const containerManager = await this.resolveContainerManager();
-        finished = await Promise.race([
-          containerManager.runInContainer(
-            {
-              threadId:         request.threadId,
-              provider:         decision.triggeringProvider,
-              requiredBinaries: decision.requiredBinaries,
-              signal:           abort.signal,
-            },
-            () => graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
-          ),
-          aborted,
-        ]);
-      }
 
-      // A run that resolved after its abort is not trusted as reviewed.
-      if (abort.signal.aborted) throw new Error(reason);
-      const metadata = (finished?.metadata ?? state.metadata) as Record<string, unknown>;
-      const messages = (finished?.messages ?? state.messages) as Array<{ role?: string; content?: unknown }>;
+        // Resolve Subconscious candidates against `state` so TurnProviderResolver
+        // memoizes the exact candidate resolution reused by graph.execute().
+        const policy = await this.resolveRuntimePolicy();
+        const decision = await Promise.race([policy.decide(state), aborted]);
+        if (abort.signal.aborted) throw new Error(reason);
 
-      return {
-        completed:         messages.some(message => message?.role === 'assistant' && typeof message.content === 'string' && message.content.trim() !== ''),
-        providerCompacted: typeof metadata.cliCompactedAt === 'number',
+        let finished: BaseThreadState | undefined;
+        if (decision.mode === 'unsupported-cli') {
+          throw new InfrastructureFailure(decision.reason);
+        } else if (decision.mode === 'api') {
+          finished = await Promise.race([
+            graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
+            aborted,
+          ]);
+        } else {
+          const containerManager = await this.resolveContainerManager();
+          finished = await Promise.race([
+            containerManager.runInContainer(
+              {
+                threadId:         request.threadId,
+                provider:         decision.triggeringProvider,
+                requiredBinaries: decision.requiredBinaries,
+                signal:           abort.signal,
+              },
+              () => graph.execute(state, 'subconscious', { maxIterations: this.maxIterations }),
+            ),
+            aborted,
+          ]);
+        }
+
+        // A run that resolved after its abort is not trusted as reviewed.
+        if (abort.signal.aborted) throw new Error(reason);
+        const metadata = (finished?.metadata ?? state.metadata) as Record<string, unknown>;
+        const messages = (finished?.messages ?? state.messages) as Array<{ role?: string; content?: unknown }>;
+
+        return {
+          completed:         messages.some(message => message?.role === 'assistant' && typeof message.content === 'string' && message.content.trim() !== ''),
+          providerCompacted: typeof metadata.cliCompactedAt === 'number',
+        };
       };
+
+      // Bound any pacer queue wait inside the same runTimeoutMs deadline so
+      // queued domains can never hold an inbox batch lease past its timeout.
+      return this.pacer
+        ? await this.pacer.run(abort.signal, execute, () => reason)
+        : await execute();
     } finally {
       this.timers.clear(timer);
       request.signal?.removeEventListener('abort', onStop);

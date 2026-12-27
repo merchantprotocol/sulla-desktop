@@ -35,17 +35,14 @@ import { randomUUID } from 'node:crypto';
 // lastActivityMs`, bumped on every LLM token, tool call, and thinking
 // event). If the agent goes silent for `INACTIVITY_MS`, don't kill it —
 // inject a "[bump]" user message to nudge it forward and reset the
-// clock. If it ignores bumps `MAX_BUMPS` times, THEN fail. The absolute
-// `MAX_MS` cap is the final belt-and-suspenders safety so a runaway
-// agent can't burn compute forever.
+// clock. If it ignores bumps `MAX_BUMPS` times, THEN fail. There is no
+// absolute runtime cap: a sub-agent that keeps making progress runs as
+// long as its task needs.
 const SUB_AGENT_INACTIVITY_MS = parseInt(
   process.env.SULLA_SUB_AGENT_INACTIVITY_MS || '120000', 10, // 2 min silence → bump
 );
 const SUB_AGENT_MAX_BUMPS = parseInt(
   process.env.SULLA_SUB_AGENT_MAX_BUMPS || '3', 10, // 3 unanswered bumps → fail
-);
-const SUB_AGENT_MAX_MS = parseInt(
-  process.env.SULLA_SUB_AGENT_MAX_MS || process.env.SULLA_SUB_AGENT_TIMEOUT_MS || '1800000', 10, // 30 min hard cap
 );
 const SUB_AGENT_WATCHDOG_INTERVAL_MS = 5000;
 
@@ -2661,8 +2658,7 @@ export class PlaybookController<TState = any> {
   ): Promise<T> {
     const startedAt = Date.now();
     subState.metadata.lastActivityMs = startedAt;
-    // A tool the sub-agent is still running is activity, and its time (below the
-    // shared tool ceiling) does not count toward the absolute cap.
+    // A tool the sub-agent is still running (below the shared tool ceiling) is activity.
     const toolHold = new SubAgentToolHold(subState.metadata, startedAt);
     let unansweredBumps = 0;
     let watchdogId: NodeJS.Timeout | null = null;
@@ -2676,18 +2672,7 @@ export class PlaybookController<TState = any> {
           if (toolHolds) subState.metadata.lastActivityMs = now;
           const lastActivity = subState.metadata.lastActivityMs ?? startedAt;
           const sinceActivity = now - lastActivity;
-          const elapsed = now - startedAt - toolHold.heldMs;
           const hung = toolHold.hungDescription(now);
-
-          // Absolute cap — a runaway agent can't burn forever. Never while one
-          // of its tools is still running below the tool ceiling.
-          if (!toolHolds && elapsed >= SUB_AGENT_MAX_MS) {
-            reject(new Error(hung
-              ? `"${ label }" ${ hung }, with no other activity`
-              : `"${ label }" hit absolute max runtime of ${ Math.round(SUB_AGENT_MAX_MS / 1000) }s`,
-            ));
-            return;
-          }
 
           if (sinceActivity < SUB_AGENT_INACTIVITY_MS) return;
 
@@ -2716,7 +2701,8 @@ export class PlaybookController<TState = any> {
           // (or if the graph is between cycles) the next turn picks up
           // the bump as the latest user turn and the agent can continue
           // where it left off. If the agent is hung on a provider that
-          // never returns, the bump sits unread until MAX_MS fires.
+          // never returns, the bump sits unread and the bump budget above
+          // fails the sub once it is exhausted.
           unansweredBumps++;
           subState.metadata.lastActivityMs = now;
           const nudge = unansweredBumps === 1

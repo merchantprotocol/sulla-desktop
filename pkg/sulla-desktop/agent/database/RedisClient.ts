@@ -24,6 +24,7 @@ export class RedisClient {
   private gaveUpAt = 0;
   private cooldownMs = 30_000; // retry after 30s cooldown if we gave up
   private shuttingDown = false;
+  private readonly readyListeners = new Set<() => void>();
 
   constructor() {
     this.client = this.createClient();
@@ -68,6 +69,7 @@ export class RedisClient {
     client.on('ready', () => {
       this.connected = true;
       console.log('[RedisClient] Ready');
+      this.notifyReady();
     });
 
     client.on('error', (err: any) => {
@@ -99,6 +101,25 @@ export class RedisClient {
     });
 
     return client;
+  }
+
+  /**
+   * Call `listener` every time a connection becomes ready (first connect and
+   * every reconnect, including after Redis itself restarted and lost its data),
+   * and once now when the connection is already ready. Returns the unsubscribe.
+   */
+  onReady(listener: () => void): () => void {
+    this.readyListeners.add(listener);
+    if (this.client.status === 'ready') this.invokeReady(listener);
+    return () => { this.readyListeners.delete(listener) };
+  }
+
+  private notifyReady(): void {
+    for (const listener of [...this.readyListeners]) this.invokeReady(listener);
+  }
+
+  private invokeReady(listener: () => void): void {
+    try { listener() } catch (error) { console.warn('[RedisClient] ready listener failed:', error) }
   }
 
   /**

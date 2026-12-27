@@ -48,7 +48,9 @@ dbDescribe('AgentJobMessagingRepository', () => {
     expect(queued.messageKind).toBe('decision');
     capturedQueries.length = 0;
     expect(await messages.pendingMessagesForThread('message-thread')).toMatchObject([{ message: 'continue', messageKind: 'decision' }]);
-    const lookupSql = capturedQueries.at(-1)!;
+    // The message lookup is followed by a consumed-input check; assert on the lookup itself.
+    const lookupSql = capturedQueries.find(sql => sql.includes('JOIN agent_job_messages'))!;
+    expect(lookupSql).toBeDefined();
     expect(lookupSql).toContain('WITH candidate_tasks AS MATERIALIZED');
     expect(lookupSql).toContain('FROM agent_job_tasks');
     expect(lookupSql).toContain('WHERE thread_id = $1 AND thread_id IS NOT NULL');

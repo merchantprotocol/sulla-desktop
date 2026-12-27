@@ -143,6 +143,8 @@ export interface AgentDefinitionResponse {
   status:             string;
   enabled:            boolean;
   runLocation:        'vm' | 'container';
+  /** Opt-in "Run sandboxed" mode; omitted means false (shared workspace). */
+  runSandboxed?:      boolean;
   /** Directory card fields (migration 0110_add_agent_directory_fields). */
   whenToCall:         string;
   whenNotToCall:      string;
@@ -289,6 +291,7 @@ export async function listAgentDefinitions(options: AgentDefinitionsListOptions 
     status:             a.status,
     enabled:            a.enabled,
     runLocation:        a.run_location,
+    runSandboxed:       a.run_sandboxed === true,
     whenToCall:         a.when_to_call,
     whenNotToCall:      a.when_not_to_call,
     send:               a.send,
@@ -367,6 +370,7 @@ export function initAgentsIpc(): void {
       status:        'production' as const,
       sourceKind:    'local' as const,
       runLocation:   input.runLocation ?? DEFAULT_AGENT_RUN_LOCATION,
+      runSandboxed:  input.runSandboxed === true,
     };
     if (candidates.length) {
       const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');

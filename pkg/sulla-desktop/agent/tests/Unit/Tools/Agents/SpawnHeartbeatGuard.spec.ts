@@ -6,7 +6,10 @@ import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
 import { SpawnAgentWorker } from '@pkg/agent/tools/agents/spawn_agent';
 
-const f = vi.hoisted(() => ({ create: vi.fn(async(tasks: any[]) => ({ jobId: 'job', tasks })) }));
+const f = vi.hoisted(() => ({
+  create: vi.fn(async(tasks: any[]) => ({ jobId: 'job', tasks })),
+  reject: vi.fn(async(_delegation: unknown, _reason: string) => undefined),
+}));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/agent/services/AgentDefinitionService', () => ({ agentDefinitionService: {
   findBySlug: async(slug: string) => ['heartbeat', 'luna'].includes(slug) ? { id: `${ slug }-id`, slug } : null,
@@ -24,6 +27,8 @@ vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({ modelRouter: {
 } }));
 vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => ({ getActiveAccountId: async() => 'approved' }) }));
 vi.mock('@pkg/backend/providerCliUpdates', () => ({ captureProviderCliSnapshot: async() => undefined }));
+// The refusal is recorded in the delegation log; keep that write off the database in this unit spec.
+vi.mock('@pkg/agent/database/models/AgentDelegationModel', async(importOriginal) => ({ ...await importOriginal<object>(), safeRejectDelegation: f.reject }));
 vi.mock('@pkg/agent/tools/agents/jobRegistry', async(importOriginal) => ({ ...await importOriginal<object>(), createJob: f.create }));
 vi.mock('@pkg/agent/services/WorkerModelRouting', async(importOriginal) => {
   const { workerModelRouting } = await importOriginal<typeof import('@pkg/agent/services/WorkerModelRouting')>();
@@ -41,7 +46,7 @@ function harness(wsChannel = 'coding-manager') {
   const launch = vi.spyOn(worker as any, 'launchHidden').mockResolvedValue({ successBoolean: true, responseString: 'accepted', result: {} });
   return { worker, launch };
 }
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { vi.restoreAllMocks(); f.reject.mockClear() });
 
 // Story: No agent can spawn a second Heartbeat; Heartbeat stays a singleton reached only via <channel:heartbeat>
 // Asked: 2026-12-23 · Source: Jonathon via PO brief (Heartbeat is a singleton)
@@ -54,6 +59,7 @@ describe('spawn_agent refuses to spawn Heartbeat', () => {
       expect(result.success).toBe(false);
       expect(JSON.stringify(result)).toContain('channel:heartbeat');
       expect(launch).not.toHaveBeenCalled();
+      expect(f.reject).toHaveBeenCalledWith(expect.objectContaining({ childAgentId: 'heartbeat' }), expect.stringContaining('channel:heartbeat'));
     });
   }
 

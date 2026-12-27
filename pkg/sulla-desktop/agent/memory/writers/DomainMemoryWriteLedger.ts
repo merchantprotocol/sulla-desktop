@@ -101,6 +101,11 @@ export class DomainMemoryWriteLedger implements DomainMemoryWriteOutcomeSink, Do
   private belongsToRun(entry: DomainMemoryWriteOutcome, domain: string, conversationId: string): boolean {
     if (entry.writerDomain !== null) return entry.writerDomain === domain;
 
-    return entry.domain === domain && (entry.conversationId === null || entry.conversationId === conversationId);
+    const archiveWithoutConversation = entry.conversationId === null && this.isArchiveAction(entry.action);
+    return entry.domain === domain && (entry.conversationId === conversationId || archiveWithoutConversation);
+  }
+
+  private isArchiveAction(action: string): boolean {
+    return action === 'archive domain memory' || action === 'archive_domain_memory';
   }
 }

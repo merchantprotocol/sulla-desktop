@@ -27,10 +27,11 @@ class E9DualRun {
   /** The fixed clock of the run in progress (steps may advance it). */
   static clock = new E9Clock();
 
-  static async same<T>(run: (module: Module) => T | Promise<T>): Promise<unknown> {
+  /** `drift` turns the legacy outcome into the current one for changes made on purpose after the freeze. */
+  static async same<T>(run: (module: Module) => T | Promise<T>, drift?: (legacyOutcome: unknown) => unknown): Promise<unknown> {
     const before = await E9DualRun.outcome(legacy as unknown as Module, run);
     const after = await E9DualRun.outcome(current, run);
-    expect(after).toEqual(before);
+    expect(after).toEqual(drift ? drift(before) : before);
     return before;
   }
 
@@ -76,6 +77,45 @@ class E9DualRun {
 
   static jwt(payload: Record<string, unknown>): string {
     return [Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url'), Buffer.from(JSON.stringify(payload)).toString('base64url'), 'sig'].join('.');
+  }
+}
+
+/**
+ * 30acc6ef (#3520, approved by the Product Owner): the broker no longer refuses caller-supplied claims or
+ * scopes. It replaces the claims with the unlocked Vault principal, so with the Vault locked these
+ * requests now stop at the same locked-Vault gate as a valid request. The shape check that replaced the
+ * credential-reference validation answers "Broker request is invalid" for a missing ref or injections.
+ */
+class IntendedBrokerGateDrift {
+  private static readonly reachLockedGate = [
+    'execute bad operation', 'execute bad sub', 'execute bad agent', 'execute bad org', 'execute bad thread',
+    'execute item ref outside item.http', 'execute scope with item id', 'execute bad repository scope', 'execute stream on execute',
+  ];
+
+  static apply(legacyOutcome: unknown): unknown {
+    const outcome = legacyOutcome as { ok: boolean; value: Array<{ name: string; ok: boolean; error?: unknown }> };
+    const byName = new Map(outcome.value.map(entry => [entry.name, entry]));
+    const locked = byName.get('execute locked vault');
+    expect(locked?.error, 'legacy locked-vault answer').toMatchObject({ code: 'vault_locked', status: 423 });
+    return {
+      ...outcome,
+      value: outcome.value.map(entry => {
+        if (IntendedBrokerGateDrift.reachLockedGate.includes(entry.name)) {
+          expect(entry.ok, `${ entry.name } was refused by legacy`).toBe(false);
+          return { ...entry, error: locked?.error };
+        }
+        if (entry.name === 'execute missing ref' || entry.name === 'execute missing injections') {
+          expect(entry.error, `${ entry.name } legacy answer`).toMatchObject({ code: 'invalid_operation', message: 'Broker credential reference is invalid' });
+          return { ...entry, error: { ...(entry.error as Record<string, unknown>), message: 'Broker request is invalid' } };
+        }
+        if (entry.name === 'execute null input') {
+          // No claims to refuse any more; the request shape check answers first.
+          expect(entry.error, 'execute null input legacy answer').toMatchObject({ code: 'invalid_caller_identity', status: 400 });
+          return { ...entry, error: { ...(entry.error as Record<string, unknown>), code: 'invalid_operation', message: 'Broker request is invalid' } };
+        }
+        return entry;
+      }),
+    };
   }
 }
 
@@ -275,7 +315,7 @@ describe('E9 localAuthority gates that need no database (legacy == current)', ()
       ['device approval locked', authority => authority.wrapUserKeyForApprovedDevice('approval', E9_TOKENS.approval, { approved: true } as never)],
       ['rotate recovery locked', authority => authority.rotateAccountRecoveryKey('approval', E9_TOKENS.approval)],
       ['files audit emit', authority => authority.emitFilesAudit({ subjectKind: 'vault-secret', subjectId: 'x', action: 'a', actor: 'u', result: 'allowed' } as never)],
-    ]));
+    ]), IntendedBrokerGateDrift.apply);
   });
 });
 

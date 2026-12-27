@@ -52,6 +52,10 @@ class SyntheticClerkVaultHost {
   readonly audit: Array<{ actor: string; itemId: string }> = [];
   readonly item: ItemRow;
   readonly parts: LocalAuthorityHost['parts'];
+  // ClerkAuthority reads the item through the host's own repository, not through parts.
+  readonly itemRepository = {
+    findOwnedIntegrationAccount: async() => ({ rows: [this.item] }),
+  } as unknown as LocalAuthorityHost['itemRepository'];
 
   constructor(private readonly accessLevel: 'full' | 'metadata' = 'full') {
     const policy = {
@@ -116,9 +120,9 @@ class SyntheticClerkVaultHost {
         accountId: 'default',
         properties: {
           connection_status: 'connected',
-          staging_instance_id: 'insSyntheticStaging',
+          staging_instance_id: 'ins_SyntheticStaging',
           staging_secret_key: SYNTHETIC_TEST_KEY,
-          production_instance_id: 'insSyntheticProduction',
+          production_instance_id: 'ins_SyntheticProduction',
           production_secret_key: SYNTHETIC_LIVE_KEY,
         },
       },

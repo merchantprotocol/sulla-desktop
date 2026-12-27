@@ -198,13 +198,17 @@ import { AddMarketplaceFilesSupportMigration } from './0206_add_marketplace_file
 import { AgentTaskAgentThreadSearchIndex } from './0207_agent_task_agent_thread_search_index';
 import { up as up_0208, down as down_0208 } from './0208_heartbeat_history_tags';
 import { AgentTranscriptStorageDeltasMigration } from './0208_agent_transcript_storage_deltas';
+import { PartitionAgentTranscriptMessagesMigration } from './0211_partition_agent_transcript_messages';
 import { HeartbeatQuotaPacingMigration } from './0210_heartbeat_quota_pacing';
 import { RetireHeartbeatPromptSettingMigration } from './0211_retire_heartbeat_prompt_setting';
 import { ClearUnownedHeartbeatModelPinMigration } from './0212_clear_unowned_heartbeat_model_pin';
+import { up as up_0213, down as down_0213 } from './0213_add_agent_run_sandboxed';
 import { ProviderUsageRecordsMigration } from './0220_provider_usage_records';
 import { CreateAgentTurnFactsMigration } from './0221_create_agent_turn_facts';
 import { CreateRunawayAlarmIncidentsMigration } from './0222_create_runaway_alarm_incidents';
 import { ProviderUsageBackfillStateMigration } from './0223_provider_usage_backfill_state';
+import { up as up_0224, down as down_0224 } from './0224_agent_job_detached_parent';
+import { up as up_0225, down as down_0225 } from './0225_optional_domain_memory_provenance';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -401,8 +405,12 @@ export const migrationsRegistry = [
   { name: '0210_heartbeat_quota_pacing', up: HeartbeatQuotaPacingMigration.up, down: HeartbeatQuotaPacingMigration.down },
   { name: '0211_retire_heartbeat_prompt_setting', up: RetireHeartbeatPromptSettingMigration.up, down: RetireHeartbeatPromptSettingMigration.down },
   { name: '0212_clear_unowned_heartbeat_model_pin', up: ClearUnownedHeartbeatModelPinMigration.up, down: ClearUnownedHeartbeatModelPinMigration.down },
+  { name: '0213_add_agent_run_sandboxed', up: up_0213, down: down_0213 },
   { name: '0220_provider_usage_records', up: ProviderUsageRecordsMigration.up, down: ProviderUsageRecordsMigration.down },
   { name: '0221_create_agent_turn_facts', up: CreateAgentTurnFactsMigration.up, down: CreateAgentTurnFactsMigration.down },
   { name: '0222_create_runaway_alarm_incidents', up: CreateRunawayAlarmIncidentsMigration.up, down: CreateRunawayAlarmIncidentsMigration.down },
   { name: '0223_provider_usage_backfill_state', up: ProviderUsageBackfillStateMigration.up, down: ProviderUsageBackfillStateMigration.down },
+  { name: '0211_partition_agent_transcript_messages', up: PartitionAgentTranscriptMessagesMigration.up, down: PartitionAgentTranscriptMessagesMigration.down, transactional: false },
+  { name: '0224_agent_job_detached_parent', up: up_0224, down: down_0224 },
+  { name: '0225_optional_domain_memory_provenance', up: up_0225, down: down_0225 },
 ] as const;

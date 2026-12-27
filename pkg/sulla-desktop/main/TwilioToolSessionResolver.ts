@@ -202,7 +202,7 @@ export class TwilioToolSessionResolver {
         throw new TwilioError(403, 'The Twilio tool session is invalid or expired.');
       }
       const expiresAt = session.expiresAt;
-      if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) {
+      if (!(session.lifecycleBound || Number.isFinite(expiresAt)) || expiresAt <= this.now()) {
         throw new TwilioError(403, 'The Twilio tool session is invalid or expired.');
       }
       let runtime: AgentContainerRuntimeBinding | undefined;
@@ -329,7 +329,7 @@ export class TwilioToolSessionResolver {
     if (session?.id !== sessionId) this.denyForwarded();
     const sessionContext = session.executionContext;
     if (session.clerk !== 'ordinary' || !sessionContext ||
-        !Number.isFinite(session.expiresAt) || session.expiresAt <= now ||
+        !(session.lifecycleBound || Number.isFinite(session.expiresAt)) || session.expiresAt <= now ||
         !Number.isFinite(sessionContext.exp) || sessionContext.exp * 1_000 <= now ||
         (forwarded.tool_session_generation !== undefined && sessionContext.jti !== forwarded.tool_session_generation) ||
         sessionContext.sub !== forwarded.sub || sessionContext.org_id !== forwarded.org_id ||
