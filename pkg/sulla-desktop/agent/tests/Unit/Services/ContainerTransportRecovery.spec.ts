@@ -574,3 +574,41 @@ describe('lifecycle reconnect mints a new run', () => {
     }
   });
 });
+
+// Story: Rebuilding a chat whose container name now belongs to a replacement never stops or removes that replacement
+// Asked: 2026-12-26 · Source: Feature Brief ACCEPTANCE R0 (never harm a container another owner started); PR #4670 (close reason 'container-replaced' is release-only)
+// Catches: closing the stale lifecycle running docker stop/rm against the new owner's container, killing a healthy chat
+describe('closing a lifecycle whose container was replaced', () => {
+  const dockerVerbs = () => edges.spawn.mock.calls.map(call => (call[1] as string[]).slice(2)).filter(args => args[0] === 'docker').map(args => args[1]);
+
+  async function launchAndClose(reason: string) {
+    const port = host['port']; host['port'] = 1;
+    const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
+    const guest = guestLauncher('2');
+    try {
+      const lifecycle = await createAgentContainerLifecycle(run, { containerEvents: idleContainerEvents });
+      const token = guest.files.get('SULLA_API_TOKEN');
+      const before = dockerVerbs().length;
+      await lifecycle.close(reason, 'spec');
+      const closing = dockerVerbs().slice(before);
+      const verify = verifyCapabilityToken(token, key, { category: 'meta', tool: 'ping', lifecycles: launcherCapabilityLiveSet });
+      return { closing, verify };
+    } finally {
+      guest.detach();
+      host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+    }
+  }
+
+  it('releases the old pass but leaves the replacement container running', async() => {
+    const { closing, verify } = await launchAndClose('container-replaced');
+    expect(closing).not.toContain('stop');
+    expect(closing).not.toContain('rm');
+    await expect(verify).rejects.toMatchObject({ code: 'revoked' });
+  });
+
+  it('still stops the container for a lost pass it owns (control)', async() => {
+    const { closing, verify } = await launchAndClose('capability-liveness-lost');
+    expect(closing).toContain('stop');
+    await expect(verify).rejects.toMatchObject({ code: 'revoked' });
+  });
+});

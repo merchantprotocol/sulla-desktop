@@ -49,22 +49,25 @@ interface World {
   openTabs?: Set<string>;
   /** Threads waiting on an open decision card or the human. */
   decisions: Set<string>;
+  /** Threads with a graph live in this process (a turn recovering its container in place). */
+  graphs: Set<string>;
 }
 
 class Fleet {
   now = 0;
-  readonly world: World = { container: {}, lifecycle: {}, decisions: new Set() };
+  readonly world: World = { container: {}, lifecycle: {}, decisions: new Set(), graphs: new Set() };
   readonly store: InMemoryJobStore;
   readonly states: AgentStateService;
   readonly recoveries = new ActiveContainerRecoveryRegistry();
   readonly log = { warn: vi.fn() };
+  readonly activity: RunActivityTracker;
   private readonly reconciler: AgentLivenessReconciler;
 
   constructor(jobs: AgentJob[]) {
     this.store = new InMemoryJobStore(jobs);
     this.states = new AgentStateService(this.store, { jobs: new Map() }, () => this.now);
     const tools = new RunToolTracker(() => this.now);
-    const activity = new RunActivityTracker({ acquire: () => {}, release: () => {} }, tools, () => this.now);
+    const activity = this.activity = new RunActivityTracker({ acquire: () => {}, release: () => {} }, tools, () => this.now);
     // The real tab-ownership rules, fed by the renderer's open-tab report; no graph, runner or child owns any thread here.
     const tabs = new TabRuntimeOwnershipProbe({
       hasLiveGraph:       () => false,
@@ -75,7 +78,7 @@ class Fleet {
       openChildren:       async() => 0,
     });
     const probe: AgentLivenessProbe = {
-      graph:              () => false,
+      graph:              task => this.world.graphs.has(task.threadId!),
       container:          async task => this.world.container[task.threadId!],
       lastCheckin:        async() => null,
       lifecycle:          task => this.world.lifecycle[task.threadId!],
@@ -217,6 +220,26 @@ describe('R3 stranded spawned jobs', () => {
   // Story: The parent can stop a stranded job and it ends as stopped
   // Asked: 2026-12-26 · Source: ACCEPTANCE R3 + break-it "parent stops a stranded job"
   // Catches: stop refusing a stranded job as "already finished", leaving it stuck in an error state
+  // Story: A chat or worker whose container died mid-turn and is being recovered in place is never failed as "lost" by the sweep
+  // Asked: 2026-12-26 · Source: Opus review of PR #4669 (manager brief 2026-12-26: StrandedTaskPolicy never flags hasLiveGraph or recent RunActivity)
+  // Catches: the sweep racing an in-place recovery and marking a working task stranded before the recovery takes its hold
+  it('does not flag a task with a live graph or recent run activity, and flags it once both are gone', async() => {
+    const fleet = new Fleet([job('job-recovering', [task('worker-r')])]);
+    fleet.world.container['worker-r'] = false;
+
+    fleet.world.graphs.add('worker-r');
+    expect(await fleet.at(3 * MINUTE).sweep()).toBe(0);
+    expect(fleet.task('job-recovering').status).toBe('running');
+
+    fleet.world.graphs.delete('worker-r');
+    fleet.at(3 * MINUTE).activity.recordAction('job-recovering#0', 'request_start'); // the runner just made a model call
+    expect(await fleet.at(4 * MINUTE).sweep()).toBe(0);
+    expect(fleet.task('job-recovering').status).toBe('running');
+
+    expect(await fleet.at(10 * MINUTE).sweep()).toBe(1); // activity is older than the quiet window now
+    expect(isStranded(fleet.task('job-recovering'))).toBe(true);
+  });
+
   it('stops a stranded job', async() => {
     const fleet = new Fleet([job('job-stop', [task('worker-stop')])]);
     fleet.world.container['worker-stop'] = true;
