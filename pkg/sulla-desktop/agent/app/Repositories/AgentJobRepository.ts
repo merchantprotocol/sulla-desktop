@@ -168,7 +168,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
       FROM agent_jobs
       WHERE (($1::text IS NOT NULL AND parent_thread_id = $1) OR ($1::text IS NULL AND parent_thread_id IS NULL AND parent_agent_id = $2))
         AND created_at >= to_timestamp($3 / 1000.0)
-        AND status <> 'stopped'
+        AND status IN ('running', 'parked', 'completed')
         AND jsonb_array_length(tasks) = 1
         AND tasks -> 0 ->> 'label' = $4
       ORDER BY created_at DESC LIMIT 1`, [parentThreadId ?? null, parentAgentId ?? null, since, label]);
