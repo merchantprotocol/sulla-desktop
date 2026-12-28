@@ -19,7 +19,7 @@ scope: [tool-browser, tool-vault, sulla-agents]
 7. Test success, validation failure, keyboard use, back/retry, loading, empty and error states that the story requires. Use `sulla browser/press_key '{"key":"Tab","assetId":"<asset-id>"}'` for a basic keyboard pass.
 8. Reproduce every issue once from a known start state. Report: title, severity, environment, precondition, numbered steps, expected, actual, network evidence, screenshot path, and whether it reproduces.
 9. Fix code through `sulla-ship-a-code-change`, deploy the fix to the same test environment, then rerun the exact failed journey plus a nearby regression journey.
-10. Close tabs you opened with `sulla browser/tab '{"action":"remove","assetId":"<asset-id>"}'`. Remove only synthetic records created by this test through the environment's documented cleanup path; preserve pre-existing and user data.
+10. Close tabs you opened with `sulla browser/tab '{"action":"remove","assetId":"<asset-id>"}'`. When the surface is Sulla Desktop's own UI, read it with `sulla desktop/read_tab` instead of driving the human's screen, and if you called `desktop/focus_tab`, call `sulla desktop/restore_active_tab` before you finish. Remove only synthetic records created by this test through the environment's documented cleanup path; preserve pre-existing and user data.
 
 **Check:** Every requested story has a pass, fail or blocked result; visual claims have screenshots; request failures have network evidence; and fixed issues were retested in the deployed environment.
 
