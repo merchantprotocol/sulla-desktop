@@ -3932,6 +3932,16 @@ class JournalTimezoneSeeder {
     return this._isPlainObject(settings) && typeof settings.timezone === 'string' && Boolean(settings.timezone.trim());
   }
 
+  /**
+   * The pages and the collector fall back to the legacy top-level journal.timezone when
+   * settings.timezone is empty, so a valid legacy zone already decides the effective zone and
+   * seeding the browser's zone over it would silently flip it.
+   */
+  _hasLegacyTimezone(parsed) {
+    const legacy = parsed.timezone;
+    return typeof legacy === 'string' && Boolean(legacy.trim()) && this._zoneProvider.isValidZone(legacy.trim());
+  }
+
   _isConflict(err) {
     const code = err && typeof err.code === 'string' ? err.code : '';
     return code === 'VERSION_CONFLICT' || String((err && err.message) || err || '').indexOf('VERSION_CONFLICT') !== -1;
@@ -3988,6 +3998,7 @@ class JournalTimezoneSeeder {
         return { seeded: false, reason: 'UNEXPECTED_SETTINGS' };
       }
       if (this._hasTimezone(parsed.settings)) return { seeded: false, reason: 'ALREADY_SET' };
+      if (this._hasLegacyTimezone(parsed)) return { seeded: false, reason: 'ALREADY_SET' };
 
       if (!parsed.settings) parsed.settings = {};
       parsed.settings.timezone = zone;

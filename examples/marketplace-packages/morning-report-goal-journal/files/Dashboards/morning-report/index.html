@@ -4424,6 +4424,16 @@
       return this._isPlainObject(settings) && typeof settings.timezone === 'string' && Boolean(settings.timezone.trim());
     }
 
+    /**
+     * The pages and the collector fall back to the legacy top-level journal.timezone when
+     * settings.timezone is empty, so a valid legacy zone already decides the effective zone and
+     * seeding the browser's zone over it would silently flip it.
+     */
+    _hasLegacyTimezone(parsed) {
+      const legacy = parsed.timezone;
+      return typeof legacy === 'string' && Boolean(legacy.trim()) && this._zoneProvider.isValidZone(legacy.trim());
+    }
+
     _isConflict(err) {
       const code = err && typeof err.code === 'string' ? err.code : '';
       return code === 'VERSION_CONFLICT' || String((err && err.message) || err || '').indexOf('VERSION_CONFLICT') !== -1;
@@ -4480,6 +4490,7 @@
           return { seeded: false, reason: 'UNEXPECTED_SETTINGS' };
         }
         if (this._hasTimezone(parsed.settings)) return { seeded: false, reason: 'ALREADY_SET' };
+        if (this._hasLegacyTimezone(parsed)) return { seeded: false, reason: 'ALREADY_SET' };
 
         if (!parsed.settings) parsed.settings = {};
         parsed.settings.timezone = zone;
@@ -4638,20 +4649,44 @@
   }
 
   /**
-   * FreshnessEvaluator — evaluates live data.json freshness (>24h stale), schedule, Decide, projects, and routines.
-   */
-  /**
    * LocalDayEventFilter — keeps only calendar events that touch the viewer's local day.
    * The collector fetches a padded window (its zone may be UTC), so the page narrows it.
-   * All-day events carry a date, not an instant: their date is read at UTC midday so a
-   * midnight stored in any offset (UTC or the user's zone) lands on the intended date.
+   * All-day events carry a date, not an instant. A midnight in the viewer's zone reads as that
+   * zone's date (covers offsets east of UTC+12, e.g. Pacific/Auckland +13, Kiribati +14); a UTC
+   * midnight reads as the UTC date; anything else falls back to the UTC date at +12h.
    */
   class LocalDayEventFilter {
     constructor(clock) {
       this.clock = clock;
     }
 
-    allDayDateKey(ms) {
+    isMidnightIn(ms, timeZone) {
+      if (ms % 1000 !== 0) return false;
+      try {
+        const parts = new Intl.DateTimeFormat('en-US', {
+          timeZone,
+          hourCycle: 'h23',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        }).formatToParts(new Date(ms));
+        const part = (type) => {
+          const found = parts.find(p => p.type === type);
+          return found ? found.value : '';
+        };
+        const hour = part('hour');
+        return (hour === '00' || hour === '24') && part('minute') === '00' && part('second') === '00';
+      } catch (_) {
+        return false;
+      }
+    }
+
+    allDayDateKey(ms, timeZone) {
+      if (typeof timeZone === 'string' && timeZone.trim() && this.isMidnightIn(ms, timeZone.trim())) {
+        const zoneKey = this.clock.dayKey(ms, timeZone.trim());
+        if (zoneKey) return zoneKey;
+      }
+      if (this.isMidnightIn(ms, 'UTC')) return this.clock.dayKey(ms, 'UTC');
       return this.clock.dayKey(ms + 12 * 60 * 60 * 1000, 'UTC');
     }
 
@@ -4660,8 +4695,8 @@
       const endMs = typeof item.endAt === 'string' ? Date.parse(item.endAt) : NaN;
       if (!Number.isFinite(startMs)) return true;
       if (item.allDay) {
-        const startKey = this.allDayDateKey(startMs);
-        const endKey = Number.isFinite(endMs) ? this.allDayDateKey(endMs) : '';
+        const startKey = this.allDayDateKey(startMs, timeZone);
+        const endKey = Number.isFinite(endMs) ? this.allDayDateKey(endMs, timeZone) : '';
         if (!endKey || endKey <= startKey) return startKey === todayKey;
         return startKey <= todayKey && todayKey < endKey;
       }
@@ -4680,6 +4715,9 @@
     }
   }
 
+  /**
+   * FreshnessEvaluator — evaluates live data.json freshness (>24h stale), schedule, Decide, projects, and routines.
+   */
   class FreshnessEvaluator {
     constructor(dom, clock, dayFilter) {
       this.dom = dom;
