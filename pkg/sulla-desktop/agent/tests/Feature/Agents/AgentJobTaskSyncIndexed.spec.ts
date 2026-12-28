@@ -199,7 +199,13 @@ dbDescribe('agent_jobs task-sync trigger 0226 on real Postgres (A14 S2)', () => 
     // risk: A14 slow-query regression — park/resume/check-in writes resend identical tasks every few seconds
     await fixture.insertJob('busy', 100, [{ status: 'running', threadId: 't-1' }, { status: 'queued', threadId: 't-2' }]);
     const before = await fixture.taskRowVersions('busy');
-    await database.query(`UPDATE agent_jobs SET status = 'parked', tasks = tasks::text::jsonb WHERE job_id = 'busy'`);
+    const taskTableReads = await fixture.inTransaction(async(client) => {
+      await client.query(`UPDATE agent_jobs SET status = 'parked', tasks = tasks::text::jsonb WHERE job_id = 'busy'`);
+      const { rows: [row] } = await client.query(`SELECT (COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0))::int AS n FROM pg_stat_xact_user_tables WHERE relid = 'agent_job_tasks'::regclass`);
+      return row.n as number;
+    });
+    // The WHEN guard means the sync function never ran: agent_job_tasks was not even read.
+    expect(taskTableReads).toBe(0);
     expect(await fixture.taskRowVersions('busy')).toEqual(before);
 
     // A real change still resyncs, and only rewrites the row that changed.
