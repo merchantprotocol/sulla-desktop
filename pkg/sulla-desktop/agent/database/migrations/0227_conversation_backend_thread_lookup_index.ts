@@ -2,12 +2,9 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
+import { MigrationDeferred } from './MigrationDeferred';
 
-// A second starter waits for the first to finish building; CONCURRENTLY on a large table can take minutes.
-const LOCK_WAIT_MS = 15 * 60_000;
-const LOCK_POLL_MS = 250;
 const INDEX_NAME = 'idx_conv_history_backend_thread_any';
 
 type Direction = 'up' | 'down';
@@ -24,31 +21,34 @@ type Direction = 'up' | 'down';
  * expression statistics only for non-partial indexes, and without them the
  * planner misestimates the match count and still seq-scans the outer join.
  * Built CONCURRENTLY so conversation_history writes are never blocked.
+ *
+ * The index only speeds lookups up, so a start that finds another starter
+ * holding the build lock defers (MigrationDeferred, no ledger row; see 0211)
+ * instead of waiting minutes for that build to finish, and retries next start.
  */
 export class ConversationBackendThreadLookupIndex {
-  static up(client: Pick<PoolClient, 'query'>): Promise<void> {
+  static up(client: Pick<PoolClient, 'query'>): Promise<MigrationDeferred | undefined> {
     return new ConversationBackendThreadLookupIndex(client).run('up');
   }
 
-  static down(client: Pick<PoolClient, 'query'>): Promise<void> {
-    return new ConversationBackendThreadLookupIndex(client).run('down');
+  static async down(client: Pick<PoolClient, 'query'>): Promise<void> {
+    const deferred = await new ConversationBackendThreadLookupIndex(client).run('down');
+    if (deferred) throw new Error(`Could not drop the conversation_history backend-thread lookup index: ${ deferred.reason }`);
   }
 
   private constructor(private readonly client: Pick<PoolClient, 'query'>) {}
 
-  private async run(direction: Direction): Promise<void> {
+  private async run(direction: Direction): Promise<MigrationDeferred | undefined> {
     // Relation-scoped session lock so concurrent app starters cannot race to
     // build or drop the same index. This migration runs outside a transaction.
     const lock = "hashtext('conversation_backend_thread_lookup_index:' || 'conversation_history'::regclass::oid::text)";
-    const deadline = performance.now() + LOCK_WAIT_MS;
-    for (;;) {
-      const { rows: [result] } = await this.client.query<{ locked: boolean }>(
-        `SELECT pg_catalog.pg_try_advisory_lock(${ lock }::bigint) AS locked`,
-      );
-      if (result.locked) break;
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new Error('Timed out waiting for the conversation_history backend-thread lookup index migration lock');
-      await delay(Math.min(LOCK_POLL_MS, remaining));
+    const { rows: [result] } = await this.client.query<{ locked: boolean }>(
+      `SELECT pg_catalog.pg_try_advisory_lock(${ lock }::bigint) AS locked`,
+    );
+    if (!result.locked) {
+      const reason = 'another start holds the backend-thread lookup index lock (it is building or dropping the index)';
+      console.warn(`[Migration 0227] conversation_history backend-thread lookup index deferred to the next start: ${ reason }. Lookups keep working without it.`);
+      return new MigrationDeferred(reason);
     }
 
     try {
@@ -73,11 +73,19 @@ export class ConversationBackendThreadLookupIndex {
           ON conversation_history ((thread_state->'thread'->>'backendThreadId'))
         `);
         // Collect the new expression statistics now instead of waiting for autovacuum.
+        // Table-wide on purpose: ANALYZE with a column list skips index expression
+        // columns (analyze.c only examines them when no column list is given), so
+        // `ANALYZE conversation_history (thread_state)` would not gather the stats
+        // this index exists for. ANALYZE samples a bounded number of rows, so its
+        // cost does not grow with the table, and it runs only on the start that
+        // built the index.
         await this.client.query('ANALYZE conversation_history');
       }
     } finally {
       await this.client.query(`SELECT pg_catalog.pg_advisory_unlock(${ lock }::bigint)`);
     }
+
+    return undefined;
   }
 }
 
