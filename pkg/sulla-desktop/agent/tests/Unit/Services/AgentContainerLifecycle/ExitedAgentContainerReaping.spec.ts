@@ -21,6 +21,7 @@ import { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycle/Age
 import { AgentContainerGitSafetyGate } from '@pkg/main/agentContainerPrune/AgentContainerGitSafetyGate';
 import type { AgentContainerInventoryPort } from '@pkg/main/agentContainerPrune/AgentContainerInventory';
 import { AgentContainerLifecyclePolicy } from '@pkg/main/agentContainerPrune/AgentContainerLifecyclePolicy';
+import { AgentContainerOwnerLivenessGuard, type AgentContainerOwnerLivenessSources } from '@pkg/main/agentContainerPrune/AgentContainerOwnerLivenessGuard';
 import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
 import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
@@ -103,8 +104,16 @@ function live(id: string, jobId: string, createdAgoMs: number): AgentContainerIn
  * `<conversations>/<hash>/.workspace-git-state.json` holds one receipt per persistence hash (the
  * last generation of that hash to stop wrote it).
  */
-class FakeDocker implements AgentContainerInventoryPort {
+class FakeDocker implements AgentContainerInventoryPort, AgentContainerOwnerLivenessSources {
   readonly containers = new Map<string, AgentContainerInventoryItem>();
+  /** Epic B live-runtime signals the R0 guard reads (empty = nothing live in memory). */
+  readonly liveJtis = new Set<string>();
+  readonly boundThreads = new Set<string>();
+  readonly recoveringThreads = new Set<string>();
+  readonly executingThreads = new Set<string>();
+  /** The runtime registry is still rehydrating after an app start. */
+  rehydrating = false;
+  livenessFails = false;
   readonly jobs = new Map<string, AgentContainerJobState>();
   readonly threads = new Map<string, AgentContainerJobState>();
   /** Chat threads that still own a nonterminal delegated job. */
@@ -117,6 +126,23 @@ class FakeDocker implements AgentContainerInventoryPort {
   freeBytes = 60 * GB;
   onInspect?: (id: string) => void;
   onRemove?: (id: string) => void;
+
+  hasLiveLifecycle(jti: string): boolean {
+    if (this.livenessFails) throw new Error('liveness source unavailable');
+    return this.liveJtis.has(jti);
+  }
+
+  runtimeBound(threadId: string): boolean | undefined {
+    return this.rehydrating ? undefined : this.boundThreads.has(threadId);
+  }
+
+  isRecovering(threadId: string): boolean {
+    return this.recoveringThreads.has(threadId);
+  }
+
+  async isExecutionOwned(threadId: string): Promise<boolean> {
+    return this.executingThreads.has(threadId);
+  }
 
   /** The receipt `container` writes when it stops, with every repo clean unless overridden. */
   receipt(container: AgentContainerInventoryItem, overrides: Partial<AgentWorkspaceGitState> = {}): this {
@@ -228,6 +254,7 @@ function pruner(
     config:    new AgentContainerPruneConfig(settings.idleRetentionMs, 90),
     now:       () => NOW,
     lifecycle: { settings, policy: new AgentContainerLifecyclePolicy(settings), remover, reclaimer: reclaim, concurrency: 2 },
+    liveness:  new AgentContainerOwnerLivenessGuard(docker),
   });
 }
 
@@ -597,7 +624,7 @@ describe('never removed', () => {
 
     expect(docker.removed).toEqual([]);
     expect(result.skippedCounts['container-running']).toBe(1);
-    expect(result.skippedCounts['task-not-terminal']).toBe(1);
+    expect(result.skippedCounts['job-not-terminal']).toBe(1);
   });
 
   // risk: deleting someone else's container — no agent label or no sulla-agent- name is never touched, even superseded-looking.
@@ -676,7 +703,7 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
     ['unpushed work', async() => ({ state: 'unpushed-work' as const, detail: '/workspace/sulla-agents/h/repo 3 unpushed' }), [], 'unpushed-work'],
     ['unknown', async() => ({ state: 'unknown' as const, detail: 'diff unavailable' }), [], 'git-state-unknown'],
   ])('a v2 receipt with repos=[] and error=null plus an offline probe saying %s', async(_label, probe, removed, skipReason) => {
-    const container = generation('zr', 'agent-job-zr', 16 * MIN);
+    const container = generation('zr', 'agent-job-zr', 7 * HOUR);
     docker.add(container, COMPLETED).receipt(container, { repos: [], error: null });
 
     const result = await pruner(docker, SETTINGS, undefined, { probe }).runScheduledPass();
@@ -689,7 +716,7 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
   // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
   // Catches: a zero-repo receipt or an old-schema receipt being trusted without the offline probe
   it('keeps a container whose zero-repo receipt has no probe to confirm it', async() => {
-    const container = generation('zn', 'agent-job-zn', 16 * MIN);
+    const container = generation('zn', 'agent-job-zn', 7 * HOUR);
     docker.add(container, COMPLETED).receipt(container, { repos: [] });
 
     const result = await pruner(docker).runScheduledPass();
@@ -702,7 +729,7 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
   // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
   // Catches: a receipt from the old recorder (schema v1) being trusted as clean proof
   it('sends a clean-looking v1 receipt to the offline probe and keeps the container when it finds unpushed work', async() => {
-    const container = generation('v1', 'agent-job-v1', 16 * MIN);
+    const container = generation('v1', 'agent-job-v1', 7 * HOUR);
     docker.add(container, COMPLETED).receipt(container, { version: 1 as never });
     const probe = vi.fn(async() => ({ state: 'unpushed-work' as const, detail: 'repo 1 unpushed' }));
 
@@ -721,7 +748,7 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
     ['old schema (v1)', { version: 1 as never }],
     ['errored and old schema', { error: 'scan failed', version: 1 as never }],
   ])('keeps a container whose %s receipt still shows unpushed commits, even if the probe says clean', async(_label, extra) => {
-    const container = generation('ue', 'agent-job-ue', 2 * HOUR);
+    const container = generation('ue', 'agent-job-ue', 7 * HOUR);
     docker.add(container, COMPLETED).receipt(container, {
       ...extra,
       repos: [{ path: '/workspace/repo', branch: 'wip', head: 'a', dirtyFiles: 0, unpushedCommits: 1, upstream: null }],
@@ -739,7 +766,7 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
   // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F2)
   // Catches: a clean receipt for one repo hiding a second repo (deeper than the scan depth or under /var/tmp) that docker diff shows
   it('keeps a container whose v2 receipt lists one clean repo when the offline cross-check finds another repo with unpushed commits', async() => {
-    const container = generation('m2', 'agent-job-m2', 2 * HOUR);
+    const container = generation('m2', 'agent-job-m2', 7 * HOUR);
     docker.add(container, COMPLETED).receipt(container, {
       repos: [{ path: '/workspace/repo', branch: 'main', head: 'a', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/main' }],
     });
@@ -758,8 +785,8 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
   // Catches: a clean receipt being trusted when docker diff lists a repo the receipt never scanned
   it('keeps a container whose clean v2 receipt does not cover a repo the offline listing found, and removes it when every listed repo is covered', async() => {
     const clean = { branch: 'main', head: 'a', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/main' };
-    const uncovered = generation('uc', 'agent-job-uc', 2 * HOUR);
-    const covered = generation('cv', 'agent-job-cv', 2 * HOUR);
+    const uncovered = generation('uc', 'agent-job-uc', 7 * HOUR);
+    const covered = generation('cv', 'agent-job-cv', 7 * HOUR);
     docker.add(uncovered, COMPLETED).receipt(uncovered, { repos: [{ path: '/workspace/repo', ...clean }] });
     docker.add(covered, COMPLETED).receipt(covered, { repos: [{ path: '/workspace/repo', ...clean }] });
     const listGitRoots = vi.fn(async (c: AgentContainerInventoryItem) => ({
@@ -780,7 +807,7 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
   // Asked: 2026-12-16 · Source: epic review message from orchestrator (#4047 F1)
   // Catches: docker rm -v on a container that woke up during the minutes-long offline probe
   it('skips removal as recheck-not-removable when the container restarts during the git check', async() => {
-    const container = generation('rs', 'agent-job-rs', 2 * HOUR);
+    const container = generation('rs', 'agent-job-rs', 7 * HOUR);
     docker.add(container, COMPLETED);
     const probe = {
       probe: async() => {
@@ -805,7 +832,7 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
     ['unknown', async() => ({ state: 'unknown', detail: 'diff unavailable' }), [], 'git-state-unknown'],
     ['a failure', async() => { throw new Error('guest unreachable') }, [], 'git-state-unknown'],
   ] as const)('with no receipt, an offline probe saying %s', async(_label, probe, removed, skipReason) => {
-    docker.add(generation('pr', 'agent-job-pr', 2 * HOUR), COMPLETED);
+    docker.add(generation('pr', 'agent-job-pr', 7 * HOUR), COMPLETED);
 
     const result = await pruner(docker, SETTINGS, undefined, { probe: probe as never }).runScheduledPass();
 
@@ -817,7 +844,7 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
   // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
   // Catches: the probe overriding a receipt that proves unpushed work
   it('never asks the offline probe to overrule a receipt that proves unpushed work', async() => {
-    const container = generation('up', 'agent-job-up', 2 * HOUR);
+    const container = generation('up', 'agent-job-up', 7 * HOUR);
     docker.add(container, COMPLETED).receipt(container, { repos: [{ path: '/workspace/repo', branch: 'wip', head: 'a', dirtyFiles: 0, unpushedCommits: 2, upstream: null }] });
     const probe = { probe: async() => ({ state: 'clean' as const, detail: 'clean' }) };
 
@@ -831,7 +858,7 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
   // Asked: 2026-12-16 · Source: VM disk cleanup epic brief (#4047), S5
   // Catches: spawned leads treated as plain chats (never removed), or removed while their job is parked or unreadable
   it('removes the container of a finished spawned lead, keeps parked and unreadable ones', async() => {
-    const done = generation('sd', `${ spawnedJob }-done`, 16 * MIN);
+    const done = generation('sd', `${ spawnedJob }-done`, 7 * HOUR);
     const parked = generation('sp', `${ spawnedJob }-parked`, 30 * HOUR);
     const unknown = generation('su', `${ spawnedJob }-unknown`, 30 * HOUR);
     docker.addClean(done).addClean(parked).addClean(unknown);
@@ -867,5 +894,128 @@ describe('S5 · dead containers of finished jobs are removed; parked, chat and u
     await pruner(docker).runScheduledPass();
 
     expect(docker.removed).toEqual([]);
+  });
+});
+
+// Story: A live chat's or job's container is never removed by any cleanup (low disk, timer, startup)
+// Asked: 2026-12-27 · Source: Feature Brief "Chats keep Sulla tools after reset" ACCEPTANCE R0; PR #4513 hold until the
+// reaper reads epic B's liveness (LauncherCapabilityLiveSet, AgentContainerRuntimeRegistry, ActiveContainerRecoveryRegistry,
+// BackendGraphWebSocketService execution ownership) through one guard
+// Catches: the reaper removing an exited container whose chat or job is still live in memory because durable state,
+// age or supersession alone said it was removable — the 2026-12-26 revoked-chat incident at 91% disk
+describe('R0 · a live chat or job keeps its exited container on every cleanup path', () => {
+  type Mode = 'timer' | 'low-disk';
+  const modes: Mode[] = ['timer', 'low-disk'];
+  const run = (mode: Mode) => {
+    if (mode === 'low-disk') docker.freeBytes = 3 * GB;
+    return pruner(docker).runScheduledPass();
+  };
+
+  // risk: irreversible side effect — a job whose lifecycle hold is still open (row already says completed) loses its container
+  it.each(modes)('%s: keeps a finished-looking job container whose capability lifecycle is still open', async(mode) => {
+    const container = generation('jl', 'agent-job-jl', 30 * HOUR);
+    docker.addClean(container, COMPLETED);
+    docker.liveJtis.add('jti-jl');
+
+    const result = await run(mode);
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['owner-live']).toBe(1);
+  });
+
+  // risk: irreversible side effect — the container exited during a restart while its job's thread is still running a turn
+  it.each(modes)('%s: keeps a job container that just exited while its thread still owns a running turn', async(mode) => {
+    docker.addClean(generation('jr', 'agent-job-jr', 30 * HOUR), STOPPED);
+    docker.executingThreads.add('thread-agent-job-jr');
+
+    const result = await run(mode);
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['owner-live']).toBe(1);
+  });
+
+  // risk: irreversible side effect — a job mid-rebuild (ActiveContainerRecoveryRegistry hold) loses the container it resumes from
+  it.each(modes)('%s: keeps a terminal-looking job container while its thread is rebuilding its lifecycle', async(mode) => {
+    docker.addClean(generation('jb', 'agent-job-jb', 30 * HOUR), FAILED);
+    docker.recoveringThreads.add('thread-agent-job-jb');
+
+    await run(mode);
+
+    expect(docker.removed).toEqual([]);
+  });
+
+  // risk: irreversible side effect — supersession and low disk bypass the chat's thread check; a live chat is still kept
+  it.each(modes)('%s: keeps a superseded chat generation that just exited while its thread is still active', async(mode) => {
+    const older = chatGeneration('co', 'thread_live', 30 * HOUR);
+    docker.addClean(older).add(chatGeneration('cn', 'thread_live', 29 * HOUR));
+    docker.executingThreads.add('thread_live');
+
+    const result = await run(mode);
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['owner-live']).toBe(2);
+  });
+
+  // risk: irreversible side effect — a chat whose runtime is still bound (a turn on a replacement generation) is kept
+  it.each(modes)('%s: keeps an idle-looking chat container whose thread still has a bound runtime', async(mode) => {
+    docker.addClean(chatGeneration('cb', 'thread_bound', 30 * HOUR));
+    docker.boundThreads.add('thread_bound');
+
+    await run(mode);
+
+    expect(docker.removed).toEqual([]);
+  });
+
+  // risk: irreversible side effect — the startup sweep runs before the runtime registry has rebound live containers
+  it('startup: keeps every container while the runtime registry is still rehydrating, even at 97% used', async() => {
+    docker.freeBytes = 3 * GB;
+    docker.addClean(generation('s1', 'agent-job-s1', 30 * HOUR), COMPLETED).addClean(chatGeneration('s2', 'thread_s2', 30 * HOUR));
+    docker.rehydrating = true;
+
+    const result = await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['owner-live']).toBe(2);
+  });
+
+  // risk: disk full — once rehydrated with nothing live, the same idle containers go (control: the guard is not a blanket keep)
+  it('startup: removes the same idle containers once the registry has rehydrated and nothing is live', async() => {
+    docker.addClean(generation('s1', 'agent-job-s1', 30 * HOUR), COMPLETED).addClean(chatGeneration('s2', 'thread_s2', 30 * HOUR));
+
+    await pruner(docker).runScheduledPass();
+
+    expect([...docker.removed].sort()).toEqual(['s1', 's2']);
+  });
+
+  // risk: irreversible side effect — a durably running job is kept at startup when memory holds nothing yet
+  it.each(modes)('%s: keeps the exited container of a durably running or parked job when memory has nothing live', async(mode) => {
+    docker.addClean(generation('dr', 'agent-job-dr', 30 * HOUR), RUNNING).addClean(generation('dp', 'agent-job-dp', 30 * HOUR), PARKED);
+
+    await run(mode);
+
+    expect(docker.removed).toEqual([]);
+  });
+
+  // risk: irreversible side effect — an unreadable liveness source fails closed
+  it.each(modes)('%s: keeps every container when a liveness source throws', async(mode) => {
+    docker.addClean(generation('lf', 'agent-job-lf', 30 * HOUR), COMPLETED);
+    docker.livenessFails = true;
+
+    const result = await run(mode);
+
+    expect(docker.removed).toEqual([]);
+    expect(result.skippedCounts['owner-live']).toBe(1);
+  });
+
+  // risk: irreversible side effect — a turn that starts between planning and removal is seen by the under-gate recheck
+  it('keeps a planned container when its thread starts a turn before the gated removal', async() => {
+    const container = chatGeneration('cr', 'thread_wakes', 30 * HOUR);
+    docker.addClean(container);
+    docker.onInspect = () => { docker.executingThreads.add('thread_wakes') };
+
+    await pruner(docker).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('cr')).toBe(true);
   });
 });
