@@ -63,6 +63,7 @@ import {
 import { getIntegrationService } from './IntegrationService';
 import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
 import { GuestAtomicFileWriter, GuestDockerContainerExec, GuestWorkspaceLaunchLease } from './AgentWorkspaceGitStateGuestPorts';
+import { AgentWorkspaceSettledCheckoutSweeper } from './AgentWorkspaceSettledCheckoutSweeper';
 import { GuestCommandRunner } from './GuestCommandRunner';
 import { agentContainerWakeBindings, type WorkspaceRemovalGateHold } from './AgentContainerWakeBindings';
 import { AgentContainerWakeFlow, ContainerStopReasonPolicy } from './AgentContainerWakeFlow';
@@ -1877,6 +1878,16 @@ export async function createAgentContainerLifecycle(
     { now: () => Date.now() },
     { info: message => log.info(message), warn: message => log.warn(message) },
   );
+  const settledCheckoutSweeper = new AgentWorkspaceSettledCheckoutSweeper(
+    new GuestDockerContainerExec((args, input, timeoutMs) => runGuest(args, input, timeoutMs)),
+    { info: message => log.info(message), warn: message => log.warn(message) },
+  );
+  /** Completed sandboxed task only: delete its fully pushed checkouts before the git state is recorded. */
+  const sweepSettledCheckouts = async(reason: string): Promise<string[]> => {
+    const target = gitStateTarget;
+    if (!target || !workspacePath || !settledCheckoutSweeper.appliesTo(reason)) return [];
+    return (await settledCheckoutSweeper.sweep({ containerName: target.containerName, workspaceRoot: workspacePath })).removed;
+  };
   const recordWorkspaceGitState = async(): Promise<AgentWorkspaceGitStateSummary | undefined> => {
     const target = gitStateTarget;
     gitStateTarget = undefined;
@@ -2600,11 +2611,16 @@ export async function createAgentContainerLifecycle(
             containerName, persistenceHash: persistence?.hash ?? '', reason: new ContainerStopReasonPolicy().classify(closeRemoval.reason),
           } : undefined);
         }
+        // Before the git state: the receipt (and the 24 h prune) then sees only what is still local.
+        const sweptCheckouts = releaseOwnershipOnly ? [] : await sweepSettledCheckouts(closeRemoval.reason);
         const gitState = releaseOwnershipOnly ? undefined : await recordWorkspaceGitState();
         const receipt = await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
           name: containerName, reason: closeRemoval.reason, caller: closeRemoval.caller,
         }, { ephemeral: isSubconsciousWriter && !releaseOwnershipOnly, releaseOwnershipOnly });
-        return withGitState(receipt, gitState);
+        const sweptReceipt = sweptCheckouts.length
+          ? { ...receipt, removedGuestPaths: [...receipt.removedGuestPaths, ...sweptCheckouts] }
+          : receipt;
+        return withGitState(sweptReceipt, gitState);
       }).finally(() => cliSnapshotHold?.release());
       return closePromise;
     };

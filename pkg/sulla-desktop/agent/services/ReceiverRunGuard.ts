@@ -20,6 +20,16 @@ export class ReceiverRunGuard {
     return this.active.has(this.key(target));
   }
 
+  /** True while any channel has an active inbox flush reservation for this thread. */
+  hasActiveThread(threadId: string): boolean {
+    if (!threadId) return false;
+    const suffix = `|${ threadId }`;
+    for (const key of this.active) {
+      if (key.endsWith(suffix)) return true;
+    }
+    return false;
+  }
+
   tryReserve(target: AgentInboxTarget): ReceiverRunReservation | undefined {
     const key = this.key(target);
     if (this.active.has(key)) return undefined;

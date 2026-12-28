@@ -286,6 +286,19 @@ export class AgentCompletionInboxService extends Service {
     return (this.inboxes.get(this.keyFor(channel, threadId))?.entries.length ?? 0) > 0;
   }
 
+  /** True while any completion for this thread is queued (on a non-stopped inbox) or currently claimed on any channel. */
+  hasPendingForThread(threadId: string): boolean {
+    if (!threadId) return false;
+    const suffix = `|${ threadId }`;
+    for (const [inboxKey, inbox] of this.inboxes) {
+      if (!inbox.stopped && inbox.entries.length > 0 && inboxKey.endsWith(suffix)) return true;
+    }
+    for (const claim of this.claimedKeys.values()) {
+      if (claim.threadId === threadId) return true;
+    }
+    return false;
+  }
+
   /** Read a stable snapshot without claiming or removing queued entries. */
   peek(channel: string, threadId: string, limit: number): PendingCompletion[] {
     const entries = this.inboxes.get(this.keyFor(channel, threadId))?.entries ?? [];

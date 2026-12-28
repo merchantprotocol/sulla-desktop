@@ -8,6 +8,7 @@ import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 import type { AgentFleetProjectionService } from '../../app/Services/AgentFleetProjectionService';
 import { AgentFleetTreeFormatter } from '../../app/Formatters/AgentFleetTreeFormatter';
 import { PullRequestReferenceExtractor } from '../../app/Formatters/PullRequestReferenceExtractor';
+import { BoundedAgentJobsPresenter } from '../../app/Services/BoundedAgentJobsPresenter';
 
 export class CheckAgentJobsWorker extends BaseTool {
   name = '';
@@ -16,6 +17,7 @@ export class CheckAgentJobsWorker extends BaseTool {
   constructor(
     private readonly fleet: AgentFleetProjectionService = agentJobProvider.fleet,
     private readonly tree = new AgentFleetTreeFormatter(new PullRequestReferenceExtractor()),
+    private readonly bounded = new BoundedAgentJobsPresenter(),
   ) { super(); }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
@@ -38,7 +40,8 @@ export class CheckAgentJobsWorker extends BaseTool {
         };
       }
       // The read succeeded: a failed/stopped job status is data in the payload, not a tool failure.
-      return { successBoolean: true, responseString: JSON.stringify(job, null, 2) };
+      // Bounded under the relay's per-result cap; oversized fields name the fieldPath to read them in full.
+      return { successBoolean: true, responseString: this.bounded.serialize(this.bounded.detail(job, input)) };
     }
 
     const scope = input.scope === 'all' ? 'all' : 'mine';
@@ -51,7 +54,7 @@ export class CheckAgentJobsWorker extends BaseTool {
       presentation: true,
     });
     if (jobs.length === 0) return { successBoolean: true, responseString: 'No active or recent async agent jobs.' };
-    if (input.view === 'tree') return { successBoolean: true, responseString: JSON.stringify(this.tree.format(jobs), null, 2) };
-    return { successBoolean: true, responseString: JSON.stringify({ count: jobs.length, jobs }, null, 2) };
+    if (input.view === 'tree') return { successBoolean: true, responseString: this.bounded.serialize(this.bounded.tree(this.tree.format(jobs), input)) };
+    return { successBoolean: true, responseString: this.bounded.serialize(this.bounded.list(jobs, input)) };
   }
 }
