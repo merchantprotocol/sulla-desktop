@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Source manifest for the "Morning Report & Goal Journal" Marketplace package.
 # Mirrors the input `sulla marketplace/publish` accepts for `kind: package`
 # (see agent/tools/marketplace/publish.ts in the Sulla app). Nothing here is

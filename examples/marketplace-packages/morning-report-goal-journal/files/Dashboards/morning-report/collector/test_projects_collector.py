@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Fixture test for ProjectsCollector (Memory index source + Projects fallback). Run: python3 -I -B test_projects_collector.py"""
 import importlib.util, sys, tempfile, unittest
 from pathlib import Path
