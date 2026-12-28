@@ -1,0 +1,90 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { describe, expect, it } from 'vitest';
+import type { AgentJob } from '../../../tools/agents/jobRegistry';
+import { DelegatedSilentTurnPolicy } from '../../../services/DelegatedSilentTurnPolicy';
+import { NoProgressParkDeadline } from '../../../services/NoProgressParkDeadline';
+import { ParkedTaskWakeAudit, type ParkedTaskWakeAuditPorts } from '../../../services/ParkedTaskWakeAudit';
+
+const NOW = 1_800_000_000_000;
+
+const job = (jobId: string, tasks: Array<Record<string, unknown>>) => ({ jobId, tasks } as unknown as AgentJob);
+const parked = (extra: Record<string, unknown> = {}) => ({ status: 'parked', threadId: 'thread-a', ...extra });
+
+function harness(jobs: AgentJob[], overrides: Partial<ParkedTaskWakeAuditPorts> = {}) {
+  const parks: Array<{ jobId: string; taskIndex: number; seconds: number; reason: string }> = [];
+  const mirrors: Array<{ jobId: string; wakeAt: number; reason: string }> = [];
+  const warnings: string[] = [];
+  const ports: ParkedTaskWakeAuditPorts = {
+    liveJobs: async() => jobs,
+    pendingWait: async() => null,
+    openDescendants: async() => 0,
+    waitingForDecision: async() => false,
+    park: async(jobId, taskIndex, request: any) => { parks.push({ jobId, taskIndex, seconds: request.seconds ?? request.durationSeconds ?? request.waitSeconds, reason: request.reason }) },
+    restoreMirror: async(jobId, _i, wakeAt, reason) => { mirrors.push({ jobId, wakeAt, reason }) },
+    warn: message => { warnings.push(message) },
+    ...overrides,
+  };
+  return { audit: new ParkedTaskWakeAudit(ports, () => NOW), parks, mirrors, warnings };
+}
+
+describe('after a restart, a parked manager always has a way to wake', () => {
+  // Story: A manager parked across an app restart is woken instead of sitting idle forever
+  // Asked: 2026-12-28 · Source: PO chat "platform bugs I hit repeatedly" (bug 1, PR #4707)
+  // Catches: a parked task with no timer, no live children and no pending decision never being scheduled to wake
+  it('schedules a 60 s recovery wake when nothing will wake the task', async() => {
+    const h = harness([job('j1', [parked()])]);
+    const verdicts = await h.audit.run();
+    expect(verdicts.get('j1#0')).toBe('woken');
+    expect(h.parks).toHaveLength(1);
+    expect(h.parks[0].seconds).toBe(60);
+  });
+
+  // Catches: the audit double-scheduling or waking a task that still has a real wake source
+  it('leaves a task alone when its wait timer, running children or a decision will wake it', async() => {
+    const wakeAt = NOW + 600_000;
+    const timer = harness([job('t', [parked({ wakeAt })])], { pendingWait: async() => ({ wakeAt: new Date(wakeAt), reason: 'wait' }) });
+    const kids = harness([job('c', [parked()])], { openDescendants: async() => 2 });
+    const decision = harness([job('d', [parked()])], { waitingForDecision: async() => true });
+    expect((await timer.audit.run()).get('t#0')).toBe('timer');
+    expect((await kids.audit.run()).get('c#0')).toBe('children');
+    expect((await decision.audit.run()).get('d#0')).toBe('decision');
+    for (const h of [timer, kids, decision]) { expect(h.parks).toEqual([]); expect(h.mirrors).toEqual([]) }
+  });
+
+  // Catches: a dropped wakeAt mirror (stall policy then sees no timer and raises a false stall)
+  it('restores the wakeAt mirror when the wait row is still scheduled but the task lost its timer', async() => {
+    const wakeAt = NOW + 300_000;
+    const h = harness([job('m', [parked()])], { pendingWait: async() => ({ wakeAt: new Date(wakeAt), reason: 'poll PR' }) });
+    expect((await h.audit.run()).get('m#0')).toBe('timer_mirror_restored');
+    expect(h.mirrors).toEqual([{ jobId: 'm', wakeAt, reason: 'poll PR' }]);
+  });
+
+  // Catches: a no_progress park getting a fresh 45 minutes (or less than the 60 s floor) after a restart
+  it('gives a no_progress park the rest of its 45 minutes, never less than 60 s', async() => {
+    const fresh = harness([job('np', [parked({ waitReason: DelegatedSilentTurnPolicy.WAIT_REASON, noProgressBlockerPostedAt: NOW - 10 * 60_000 })])]);
+    await fresh.audit.run();
+    expect(fresh.parks[0].seconds).toBeCloseTo((NoProgressParkDeadline.DEFAULT_MS - 10 * 60_000) / 1000, 0);
+
+    const overdue = harness([job('np2', [parked({ waitReason: DelegatedSilentTurnPolicy.WAIT_REASON, noProgressBlockerPostedAt: NOW - 3 * 60 * 60_000 })])]);
+    await overdue.audit.run();
+    expect(overdue.parks[0].seconds).toBe(60);
+  });
+
+  // Catches: finished work being re-woken, or one bad task aborting the audit for every other manager
+  it('ignores terminal and returned tasks, and one task failing does not stop the rest', async() => {
+    const jobs = [
+      job('done', [{ status: 'completed', threadId: 'x' }, parked({ returnedAt: NOW - 1 }), parked({ completion: { status: 'completed' } })]),
+      job('bad', [parked({ threadId: 'boom' })]),
+      job('good', [parked()]),
+    ];
+    const h = harness(jobs, { openDescendants: async(threadId: string) => { if (threadId === 'boom') throw new Error('db down'); return 0 } });
+    const verdicts = await h.audit.run();
+    expect([...verdicts.keys()].sort()).toEqual(['bad#0', 'good#0']);
+    expect(verdicts.get('bad#0')).toBe('skipped');
+    expect(verdicts.get('good#0')).toBe('woken');
+    expect(h.warnings.some(message => message.includes('bad#0'))).toBe(true);
+  });
+});

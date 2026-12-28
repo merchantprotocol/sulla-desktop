@@ -34,7 +34,8 @@ class QuestionChatSyncFixture {
         deleted_at TIMESTAMPTZ,
         last_active_at TIMESTAMPTZ DEFAULT now(),
         message_count INTEGER DEFAULT 0,
-        last_message_preview TEXT
+        last_message_preview TEXT,
+        thread_state JSONB
       );
       CREATE TABLE conversation_messages (
         id TEXT PRIMARY KEY,
@@ -77,6 +78,18 @@ class QuestionChatSyncFixture {
         visibility TEXT,
         task_status TEXT,
         PRIMARY KEY (job_id, task_index)
+      );
+      CREATE TABLE claude_messages (
+        id TEXT PRIMARY KEY,
+        contractor_id TEXT NOT NULL DEFAULT 'c1',
+        conversation_id TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        content TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'sent',
+        routed_to TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        deleted_at TIMESTAMPTZ
       );
       CREATE TABLE agent_inbox_messages (
         message_id TEXT PRIMARY KEY,
