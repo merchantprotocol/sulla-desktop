@@ -198,7 +198,7 @@ export class DesktopAgentLauncher {
 
     const deadline = this.now() + this.timeoutMs;
     while (true) {
-      const outcome = await this.poll(jobId);
+      const outcome = await this.poll(jobId, deadline);
       switch (outcome.state) {
       case 'succeeded':
         return { output: outcome.output, ...(outcome.threadId ? { threadId: outcome.threadId } : {}) };
@@ -213,7 +213,8 @@ export class DesktopAgentLauncher {
           outcome.status,
         );
       case 'parked':
-        // A parked job would otherwise sit on Desktop until its far wake time.
+        // Quota parks fail fast; any other park reaches here only when it wakes after this step's
+        // deadline. Either way the job would otherwise sit on Desktop until its wake time.
         await this.stopQuietly(jobId);
         throw outcome.quota
           ? new AgentStepQuotaExhausted(
@@ -224,7 +225,7 @@ export class DesktopAgentLauncher {
             outcome.providerId,
           )
           : new AgentStepFailed(
-            `Agent ${ label } is parked until a distant wake time, resumes ${ this.outcomes.describeWake(outcome.wakeAt) }: ${ outcome.reason }. Failing the step instead of waiting.`,
+            `Agent ${ label } is parked until after the step deadline (${ Math.round(this.timeoutMs / 60_000) } minutes), resumes ${ this.outcomes.describeWake(outcome.wakeAt) }: ${ outcome.reason }. Failing the step instead of waiting.`,
             'parked',
             label,
             jobId,
@@ -248,8 +249,8 @@ export class DesktopAgentLauncher {
   }
 
   /**
-   * Best-effort stop of a Desktop job the step is abandoning (quota park, far
-   * park, timeout). Never throws: the step's own failure is what matters.
+   * Best-effort stop of a Desktop job the step is abandoning (quota park, park
+   * past the deadline, timeout). Never throws: the step's own failure is what matters.
    */
   private async stopQuietly(jobId: string): Promise<void> {
     try {
@@ -259,7 +260,7 @@ export class DesktopAgentLauncher {
     }
   }
 
-  private async poll(jobId: string): Promise<AgentJobOutcome> {
+  private async poll(jobId: string, deadline: number): Promise<AgentJobOutcome> {
     let snapshot: unknown;
     try {
       snapshot = await this.tools.call('agents/check_agent_jobs', { jobId });
@@ -268,6 +269,6 @@ export class DesktopAgentLauncher {
       if (missing) return missing;
       throw error;
     }
-    return this.outcomes.inspect(snapshot, jobId);
+    return this.outcomes.inspect(snapshot, jobId, 0, deadline);
   }
 }

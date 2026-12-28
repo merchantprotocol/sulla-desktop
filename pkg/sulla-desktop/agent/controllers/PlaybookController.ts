@@ -73,12 +73,14 @@ import {
   resolveDecision,
   completeSubAgent,
   createPlaybookState,
+  failWorkflow,
   type PlaybookStepResult,
 } from '../workflow/WorkflowPlaybook';
 import { detectAgentNodeError } from '../workflow/agentNodeError';
 import { CanonicalToolTargetResolver } from '../../../../packages/runtime-protocol/src/CanonicalToolTargetResolver.js';
 import { ToolCallFailureClassifier } from '../../../../packages/workflow-engine/src/ToolCallFailureClassifier.js';
 import { WorkflowNodeFailureHandler } from '../../../../packages/workflow-engine/src/WorkflowNodeFailureHandler.js';
+import { WorkflowQuotaError, WorkflowQuotaErrorDetector } from '../../../../packages/workflow-engine/src/WorkflowQuotaErrorDetector.js';
 import { WorkflowHumanInputRequester, type WorkflowHumanInputReason } from '../workflow/WorkflowHumanInputRequester';
 import {
   inheritSubAgentToolPolicy,
@@ -263,7 +265,8 @@ export class PlaybookController<TState = any> {
     private readonly humanInput = new WorkflowHumanInputRequester(),
     private readonly toolTargets = new CanonicalToolTargetResolver(),
     private readonly toolFailures = new ToolCallFailureClassifier(),
-    private readonly nodeFailures = new WorkflowNodeFailureHandler(toolFailures)) {
+    private readonly nodeFailures = new WorkflowNodeFailureHandler(toolFailures),
+    private readonly quotaErrors = new WorkflowQuotaErrorDetector()) {
     this.graph = graph;
   }
 
@@ -299,23 +302,39 @@ export class PlaybookController<TState = any> {
    */
   private async failActiveWorkflow(state: TState, failedPlaybook: WorkflowPlaybookState, error: string): Promise<TState> {
     const meta = (state as any).metadata;
-    if (meta.workflowStack?.length > 0) {
+    let failed: WorkflowPlaybookState = { ...failedPlaybook, status: 'failed', error };
+    meta.activeWorkflow = failed;
+    if (!(meta.workflowStack?.length > 0)) console.error(`[PlaybookController] Workflow failed: ${ error }`);
+    this.emitPlaybookEvent(state, 'workflow_failed', { error });
+
+    // Unwind every nested level (as the walker-crash handler does): settle each
+    // sub-workflow failed with the same error, fail the parent node that ran it,
+    // then release the root. Popping one level would strand a grandparent.
+    while (meta.workflowStack?.length > 0) {
       const parent = meta.workflowStack.pop()!;
       console.error(`[PlaybookController] Sub-workflow failed: ${ error }, propagating to parent node "${ parent.nodeId }"`);
-      this.emitPlaybookEvent(state, 'workflow_failed', { error });
-      await this.settlePlaybookExecution(failedPlaybook, 'failed', error);
+      await this.settlePlaybookExecution(failed, 'failed', error);
       this.emitPlaybookEvent(state, 'node_failed', { nodeId: parent.nodeId, error });
 
-      const failedParent = { ...parent.playbook, status: 'failed' as const, error };
-      meta.activeWorkflow = failedParent;
+      failed = { ...parent.playbook, status: 'failed', error };
+      meta.activeWorkflow = failed;
       this.emitPlaybookEvent(state, 'workflow_failed', { error });
-      return await this.releaseWorkflow(state, failedParent, 'failed', error);
     }
 
-    console.error(`[PlaybookController] Workflow failed: ${ error }`);
-    meta.activeWorkflow = failedPlaybook;
-    this.emitPlaybookEvent(state, 'workflow_failed', { error });
-    return await this.releaseWorkflow(state, failedPlaybook, 'failed', error);
+    return await this.releaseWorkflow(state, failed, 'failed', error);
+  }
+
+  /**
+   * Quota/error-banner screen of an agent's raw answer, run before anything
+   * (e.g. an orchestrator evaluation) is appended that would hide the banner
+   * from the detector's size/shape limits. Returns the engine's failure step,
+   * or undefined when the answer is not a banner.
+   */
+  private screenRawAgentOutput(playbook: WorkflowPlaybookState, nodeId: string, nodeLabel: string, output: unknown): PlaybookStepResult | undefined {
+    const quota = this.quotaErrors.detect(output);
+    if (!quota) return undefined;
+
+    return failWorkflow({ ...playbook, pendingDecision: undefined }, new WorkflowQuotaError(nodeLabel, quota, nodeId).message);
   }
 
   /**
@@ -802,6 +821,12 @@ export class PlaybookController<TState = any> {
       const contractContent = contractMatch ? contractMatch[1].trim() : null;
 
       if (pendingSuccessCriteria.trim()) {
+        // Screen the raw agent answer now: once the evaluation is appended the
+        // combined text exceeds the banner detector's limits (silent green).
+        const rawScreen = this.screenRawAgentOutput(meta.activeWorkflow, completion.nodeId, completionLabel, completion.output);
+        const rawFailed = rawScreen && await this.failIfStepFailed(state, rawScreen, completion.nodeId, completionLabel);
+        if (rawFailed) return rawFailed;
+
         const evalMsg = `[Sub-agent Complete: ${ completionLabel }]\n\n` +
           (contractContent
             ? `Completion contract response:\n${ contractContent }\n\nFull output:\n${ resultText }\n\n`
