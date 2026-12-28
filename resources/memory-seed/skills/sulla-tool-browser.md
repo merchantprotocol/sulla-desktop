@@ -20,7 +20,7 @@ For a repeatable QA pass, use `sulla-test-a-web-app`. For post-deploy checks and
    - `displayDpr` is the display scale; `devicePixelRatio` is the requested output scale (1 or 2). The returned `width` and `height` are decoded image pixels. Check `capped` on full-page captures. If `viewportSettled:false`, the page did not confirm its viewport in time: the image is a single target-sized clip without overlays, not a full-page capture. `observedViewport` is the last size reported (null if none); don’t rely on element coordinates from that image.
 5. Work privately with `sulla browser/background_browse '{"action":"open","url":"https://example.com"}'`, then read/screenshot and close using its returned `tabId`: `sulla browser/background_browse '{"action":"close","tabId":"<tab-id>"}'`.
 6. Agent-opened browser tabs open in the background and never take the human's active tab; an unused background tab closes after 30 minutes. Ask for a foreground tab only when the human must see it now, with an explicit reason; only one agent foreground tab can exist fleet-wide, and a refused request still opens in the background.
-7. To read a Sulla Desktop tab (chat, Files, Preferences) without driving the human's screen, use `sulla desktop/list_tabs` and `sulla desktop/read_tab`. If you call `desktop/focus_tab`, call `sulla desktop/restore_active_tab` before you finish.
+7. To read a Sulla Desktop tab (chat, Files, Preferences) without driving the human's screen, use `sulla desktop_tabs/list_tabs` and `sulla desktop_tabs/read_tab`. If you call `desktop_tabs/focus_tab`, call `sulla desktop_tabs/restore_active_tab` before you finish.
 
 **Tools:**
 <!-- tools:generated:start -->
