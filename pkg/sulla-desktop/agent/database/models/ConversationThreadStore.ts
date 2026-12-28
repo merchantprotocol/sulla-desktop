@@ -23,6 +23,8 @@ import { MemoryWaitNoticeStatus } from '../../../shared/agentReadinessStatus';
 import { postgresClient } from '../PostgresClient';
 import { ConversationMessageTimestampGuard } from './ConversationMessageTimestampGuard';
 import { StoredThreadSettings } from './StoredThreadSettings';
+import { ConversationThreadWriteQueue } from './ConversationThreadWriteQueue';
+import { ConversationThreadSnapshotCoalescer } from './ConversationThreadSnapshotCoalescer';
 import type { ProducerIdentity } from '../../types/ProducerIdentity';
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
 
@@ -318,8 +320,6 @@ const RESOLVE_SQL = `
   LIMIT 1
 `;
 
-const threadStateSaveTails = new Map<string, Promise<string>>();
-
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
   if (Array.isArray(value)) return `[${ value.map(canonicalJson).join(',') }]`;
@@ -565,6 +565,17 @@ class ConversationMessageProducerReconciler {
     }
   }
 
+  /** True when some row has no stored position yet, so the transcript tail position is needed. */
+  placesNewRows(rows: readonly ConversationMessageRow[]): boolean {
+    return rows.some((row) => {
+      if (row.payload?.superseded === true) return false;
+      const existing = row.producer_id
+        ? this.byProducerId.get(row.producer_id) ?? this.byId.get(row.id)
+        : this.byId.get(row.id);
+      return !existing || ConversationMessagePageCursor.normalizePosition(existing.position) === null;
+    });
+  }
+
   reconcile(rows: ConversationMessageRow[], firstNewPosition: number): ConversationMessageRow[] {
     const idRows: ConversationMessageRow[] = [];
     const producerRows = new Map<string, ConversationMessageRow>();
@@ -644,22 +655,29 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
     WHERE conversation_id = $1 AND payload IS NOT NULL
       AND (id = ANY($2::text[]) OR producer_id = ANY($3::text[]))
   `, [headerId, inputIds, producerIds]) as { rows: StoredProducerMessage[] } : { rows: [] as StoredProducerMessage[] };
-  const tail = inputRows.length > 0 ? await db.query(`
+  const producerReconciler = new ConversationMessageProducerReconciler(storedRows.rows);
+  // The tail scan covers every payload row of the transcript; skip it when
+  // every row in this save already has a stored position (the common re-save).
+  const tail = producerReconciler.placesNewRows(inputRows) ? await db.query(`
     SELECT COALESCE(MAX(position), -1)::int AS position FROM conversation_messages
     WHERE conversation_id = $1 AND payload IS NOT NULL
   `, [headerId]) : { rows: [] as Array<{ position: number }> };
   const nextPosition = Number(tail.rows[0]?.position ?? -1) + 1;
-  const producerReconciler = new ConversationMessageProducerReconciler(storedRows.rows);
   const rows = producerReconciler.reconcile(inputRows, nextPosition);
+  // Message count / preview only move when a row is written; unknown counts are treated as changes.
+  let messagesChanged = headerId !== threadId;
+  const noteWrite = (result: { rowCount?: number | null } | undefined) => {
+    messagesChanged ||= (result?.rowCount ?? 1) > 0;
+  };
   if (remote && Array.isArray(remote.removedFromCache)) {
     const removals = (remote.removedFromCache as unknown[]).flatMap(id =>
       typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(id) ? [`${threadId}:${id}`] : []);
     const retained = new Set(producerReconciler.retainedIds(rows));
     const ids = removals.filter(id => !retained.has(id));
-    if (ids.length) await db.query(
+    if (ids.length) noteWrite(await db.query(
       'UPDATE conversation_messages SET deleted_at = now(), updated_at = now() WHERE conversation_id = $1 AND payload IS NOT NULL AND id = ANY($2::text[])',
       [headerId, ids],
-    );
+    ));
   }
   // The renderer intentionally saves only a bounded window. Preserve the
   // durable transcript: existing rows keep their sequence position and new
@@ -701,7 +719,7 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
 
     // The partial unique index is the database arbiter; the advisory lock and
     // read above preserve first-seen ordering and collapse same-snapshot retries.
-    await db.query(`
+    noteWrite(await db.query(`
       INSERT INTO conversation_messages (
         id, conversation_id, producer_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
         model, status, kind, turn_id, position, meta, tags, payload, created_at, updated_at
@@ -751,7 +769,7 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
           OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
           OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
           OR conversation_messages.deleted_at IS NOT NULL)
-    `, [JSON.stringify(producerRows), headerId, Boolean(remote), tags]);
+    `, [JSON.stringify(producerRows), headerId, Boolean(remote), tags]));
   }
 
   if (isPartialSnapshot(state)) {
@@ -766,7 +784,7 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
           WHERE conversation_id = $1 AND id = ANY($3::text[]) AND NOT (tags @> $2::text[])
         `, [headerId, tags, idRows.map(row => row.id)]);
       }
-      await db.query(`
+      noteWrite(await db.query(`
         INSERT INTO conversation_messages (
           id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
           model, status, kind, turn_id, position, meta, tags, payload, created_at, updated_at
@@ -785,10 +803,10 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         )
         WHERE NOT EXISTS (SELECT 1 FROM conversation_messages m WHERE m.id = r.id)
         ON CONFLICT (id) DO NOTHING
-      `, [JSON.stringify(idRows), headerId, tags]);
+      `, [JSON.stringify(idRows), headerId, tags]));
     }
   } else if (idRows.length > 0) {
-    await db.query(`
+    noteWrite(await db.query(`
       INSERT INTO conversation_messages (
         id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
         model, status, kind, turn_id, position, meta, tags, payload, created_at, updated_at
@@ -829,7 +847,7 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
          OR ($3 AND conversation_messages.created_at IS DISTINCT FROM EXCLUDED.created_at)
          OR (NOT $3 AND ${ clampCreatedAtEarlierSql })
          OR conversation_messages.deleted_at IS NOT NULL
-    `, [JSON.stringify(idRows), headerId, Boolean(remote), tags]);
+    `, [JSON.stringify(idRows), headerId, Boolean(remote), tags]));
   }
 
   for (const [producerId, attempts] of producerReconciler.supersededAttempts) {
@@ -862,13 +880,17 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   }
 
   // Title only fills a placeholder header; a real tab row's title/status/pinned/hidden are never touched.
+  // An unchanged snapshot skips the row rewrite (no new TOASTed jsonb tuple or WAL while the thread lock is held).
   await db.query(`
     UPDATE conversation_history
     SET thread_state = $2::jsonb,
         title = CASE WHEN source = 'thread-placeholder' THEN COALESCE($3, title) ELSE title END
     WHERE id = $1
+      AND (thread_state IS DISTINCT FROM $2::jsonb
+        OR (source = 'thread-placeholder' AND title IS DISTINCT FROM COALESCE($3, title)))
   `, [headerId, JSON.stringify(stored), typeof stored.thread.title === 'string' ? stored.thread.title : null]);
-  await refreshHeader(db, headerId);
+  // The recount scans the whole transcript; nothing to recount when no message row was written.
+  if (messagesChanged) await refreshHeader(db, headerId);
   return headerId;
 }
 
@@ -918,12 +940,13 @@ export class ConversationThreadDeltaWriter {
       WHERE conversation_id = $1 AND payload IS NOT NULL
         AND (id = ANY($2::text[]) OR producer_id = ANY($3::text[]))
     `, [headerId, lookupIds, producerIds]) as { rows: StoredProducerMessage[] } : { rows: [] as StoredProducerMessage[] };
-    const tail = inputRows.length > 0 ? await db.query(`
+    const producerReconciler = new ConversationMessageProducerReconciler(storedRows.rows);
+    // Updates of already-placed rows don't need the transcript tail position.
+    const tail = producerReconciler.placesNewRows(inputRows) ? await db.query(`
       SELECT COALESCE(MAX(position), -1)::int AS position FROM conversation_messages
       WHERE conversation_id = $1 AND payload IS NOT NULL AND deleted_at IS NULL
     `, [headerId]) : { rows: [] as any[] };
     const nextPosition = tail.rows[0] ? Number(tail.rows[0].position) + 1 : 0;
-    const producerReconciler = new ConversationMessageProducerReconciler(storedRows.rows);
     const rows = producerReconciler.reconcile(inputRows, nextPosition);
 
     const retained = new Set(producerReconciler.retainedIds(rows));
@@ -1756,16 +1779,25 @@ export async function adoptThreadMessagesWith(db: Queryable, tabId: string, thre
 }
 
 export class ConversationThreadStore {
+  /**
+   * Same-process writers of one thread (snapshot, delta, append, adopt) queue
+   * here under the same keys they pass to the conv-thread advisory lock, so
+   * they wait in Node rather than on a pooled connection blocked in Postgres.
+   */
+  private static readonly writes = new ConversationThreadWriteQueue();
+  private static readonly snapshots = new ConversationThreadSnapshotCoalescer(
+    ConversationThreadStore.writes,
+    (threadId, state) => threadStateToRows(threadId, state).map(row => ({
+      id: row.id,
+      meta: row.meta,
+      superseded: row.payload?.superseded === true,
+    })),
+  );
+
   /** Save only explicit renderer deltas; omitted messages are never interpreted as deletions. */
   static saveThreadDelta(threadId: string, delta: ChatThreadDelta): Promise<string> {
-    const previous = threadStateSaveTails.get(threadId) ?? Promise.resolve('');
-    const next = previous.catch(() => '').then(() =>
-      postgresClient.transaction(client => saveThreadDeltaWith(client, threadId, delta)),
-    );
-    threadStateSaveTails.set(threadId, next);
-    return next.finally(() => {
-      if (threadStateSaveTails.get(threadId) === next) threadStateSaveTails.delete(threadId);
-    });
+    return this.writes.run([threadId], () =>
+      postgresClient.transaction(client => saveThreadDeltaWith(client, threadId, delta)));
   }
 
   static saveThreadState(threadId: string, state: ChatThreadState): Promise<string> {
@@ -1774,13 +1806,10 @@ export class ConversationThreadStore {
     // Capture an immutable copy before waiting behind another save. Per-thread
     // FIFO ordering prevents a slow older acquisition/reply from replacing a
     // newer transcript snapshot in this Desktop process.
+    // A burst of snapshots queued behind another write collapses into the newest
+    // one when that one alone stores the same result (see ConversationThreadSnapshotCoalescer).
     const snapshot = JSON.parse(serialized) as ChatThreadState;
-    const previous = threadStateSaveTails.get(threadId) ?? Promise.resolve('');
-    const next = previous.catch(() => '').then(() => saveSnapshotWithReceipt(threadId, snapshot));
-    threadStateSaveTails.set(threadId, next);
-    return next.finally(() => {
-      if (threadStateSaveTails.get(threadId) === next) threadStateSaveTails.delete(threadId);
-    });
+    return this.snapshots.save(threadId, snapshot, latest => saveSnapshotWithReceipt(threadId, latest));
   }
 
   static loadThreadState(idOrThreadId: string): Promise<ChatThreadState | null> {
@@ -1795,8 +1824,18 @@ export class ConversationThreadStore {
     return postgresClient.transaction(client => loadThreadStatePageWith(client, idOrThreadId, limit));
   }
 
-  static appendMessages(threadId: string, messages: readonly any[]): Promise<string | null> {
-    return postgresClient.transaction(client => appendThreadMessagesWith(client, threadId, messages));
+  static async appendMessages(threadId: string, messages: readonly any[]): Promise<string | null> {
+    if (!threadId || messages.length === 0) return null;
+    // Learn the lock keys with a short unlocked read, then queue behind this
+    // process's other writers of those threads. The transaction re-resolves and
+    // takes the advisory locks itself, so a link changed in between stays safe.
+    const lockKeys = await postgresClient.transaction(async(client) => {
+      const headers = await resolveLinkedHeaderIds(client, threadId);
+      return headers.flatMap(header => [header.localThreadId, header.id]);
+    });
+    if (!lockKeys.length) return null;
+    return this.writes.run(lockKeys, () =>
+      postgresClient.transaction(client => appendThreadMessagesWith(client, threadId, messages)));
   }
 
   static loadReportMessagesForThread(threadId: string, conversationId: string): Promise<SavedOutcomeReport[]> {
@@ -1837,13 +1876,14 @@ export class ConversationThreadStore {
   }
 
   static adoptThreadMessages(tabId: string, threadId: string): Promise<boolean> {
-    return postgresClient.transaction(client => adoptThreadMessagesWith(client, tabId, threadId));
+    return this.writes.run([threadId], () =>
+      postgresClient.transaction(client => adoptThreadMessagesWith(client, tabId, threadId)));
   }
 
   static async findSelectedAgent(backendThreadId: string, afterPendingChatSave?: string): Promise<string | null> {
     // The picker saves the renderer chat first. If that snapshot is still in flight, wait for
     // its receipt, then verify the selected persona against the exact backend thread as usual.
-    if (afterPendingChatSave) await threadStateSaveTails.get(afterPendingChatSave);
+    if (afterPendingChatSave) await this.writes.pending(afterPendingChatSave);
     return postgresClient.transaction(client => findSelectedAgentWith(client, backendThreadId));
   }
 }
