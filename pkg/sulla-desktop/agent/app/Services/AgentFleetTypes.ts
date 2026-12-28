@@ -38,6 +38,8 @@ export interface FleetTaskView {
   lastActivityAt: string;
   threadId: string | null;
   branch?: string | null;
+  /** Durable wait reason, only while parked (e.g. `Waiting for Claude quota reset at 3:00 PM [quota-wait provider=claude]`); account refs removed. */
+  waitReason?: string;
   lastState?: AgentTaskLastState | null;
   parentJobId: string | null;
   parentTaskIndex: number | null;

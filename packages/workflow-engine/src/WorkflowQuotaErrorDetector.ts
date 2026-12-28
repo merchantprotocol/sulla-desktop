@@ -71,9 +71,15 @@ interface BannerRule {
  *   of the message (after an optional warning symbol) and only for short
  *   messages, so a report that quotes a banner mid-text stays green.
  * - Generic phrases (rate limit / too many requests / usage limit / limit
- *   reached / quota exceeded) trigger only when the WHOLE message is one
- *   paragraph of at most 300 characters AND it carries a provider cue
+ *   reached / quota exceeded) trigger only when the phrase OPENS the message
+ *   (after warning symbols, an optional HTTP 429 and an optional known
+ *   provider name such as `Claude is` / `OpenAI API`), the WHOLE message is
+ *   one paragraph of at most 300 characters, the phrase is not negated
+ *   (`not`, `no`, `isn't`, `under`, `never` just before it, or `not` /
+ *   `never` / `isn't` right after it), AND it carries a provider cue
  *   (upgrade, try again in, resets, retry-after, or a provider name).
+ * - A message opening with `Agent error:` is a terminal run error (mirrors
+ *   Desktop's isTerminalRunError prefix rule).
  * - Structured job/launcher metadata is checked by `detectEnvelope`, which
  *   callers apply only to job metadata, never to a contract output payload.
  *
@@ -84,6 +90,8 @@ interface BannerRule {
 export class WorkflowQuotaErrorDetector {
   /** Copied from pkg/sulla-desktop/agent/workflow/agentNodeError.ts (AGENT_ERROR_MESSAGE_PREFIX). */
   static readonly AGENT_ERROR_MESSAGE_PREFIX = '⚠️ I encountered an error and couldn\'t complete the request';
+  /** Mirrors pkg/sulla-desktop/agent/workflow/agentNodeError.ts isTerminalRunError (case-sensitive prefix). */
+  static readonly TERMINAL_RUN_ERROR_PREFIX = 'Agent error:';
 
   private static readonly LEADING_SYMBOLS = /^(?:[\s>*_`]|⚠️?|❌|❗|🚨|🛑|error:|warning:)+/iu;
   private static readonly PROVIDER_BANNER_MAX_CHARS = 600;
@@ -102,6 +110,29 @@ export class WorkflowQuotaErrorDetector {
       rule: 'claude_limit_resets', provider: 'Claude', kind: 'quota',
       pattern: /^(?:you(?:'|’)?ve|you\s+have)\s+reached\s+your\s+(?:[\w-]+\s+)?limit\b[\s\S]{0,240}?\bresets?\b/i,
     },
+    {
+      // Claude Code: `You've hit your limit · resets 3pm (America/Los_Angeles)`.
+      rule: 'claude_hit_limit', provider: 'Claude', kind: 'quota',
+      pattern: /^(?:you(?:'|’)?ve|you\s+have)\s+hit\s+your\s+(?:[\w-]+\s+)?limit\b/i,
+    },
+    {
+      // Desktop UsageLimitReached (languagemodels/failures/index.ts) — plan does not include the model.
+      rule: 'codex_not_included', provider: 'Codex', kind: 'quota',
+      pattern: /^codex\s+(?:isn(?:'|’)?t|is\s+not)\s+included\s+in\s+the\s+connected\s+chatgpt\s+account(?:'|’)s\s+plan\b/i,
+    },
+    {
+      rule: 'claude_not_included', provider: 'Claude', kind: 'quota',
+      pattern: /^claude\s+(?:isn(?:'|’)?t|is\s+not)\s+included\s+in\s+the\s+connected\s+claude\s+account(?:'|’)s\s+plan\b/i,
+    },
+    {
+      // Desktop UsageLimitReached: `Codex usage limit reached on the connected ChatGPT account; resets in 2h.`
+      rule: 'codex_usage_limit_reached', provider: 'Codex', kind: 'quota',
+      pattern: /^codex\s+usage\s+limit\s+reached\s+on\s+the\s+connected\s+chatgpt\s+account\b/i,
+    },
+    {
+      rule: 'claude_usage_limit_reached', provider: 'Claude', kind: 'quota',
+      pattern: /^claude\s+usage\s+limit\s+reached\s+on\s+the\s+connected\s+claude\s+account\b/i,
+    },
   ];
 
   private static readonly GENERIC_BANNERS: readonly BannerRule[] = [
@@ -111,6 +142,19 @@ export class WorkflowQuotaErrorDetector {
     { rule: 'generic_limit_reached', provider: 'unknown', kind: 'quota', pattern: /\blimit\s+(?:reached|exceeded)\b/i },
     { rule: 'generic_quota', provider: 'unknown', kind: 'quota', pattern: /\bquota\s+(?:reached|exceeded|exhausted)\b/i },
   ];
+
+  /**
+   * What may precede a generic phrase at the start of the message: an HTTP
+   * 429 and/or a known provider name (`Claude is rate limited`, `OpenAI API
+   * rate limit reached`). Anything else (e.g. `GitHub API rate limit: …`)
+   * means the phrase is not the opening of a banner.
+   */
+  private static readonly GENERIC_PREFIX =
+    /^(?:429\s*[:\-–—]?\s*)?(?:(?:google\s+)?(?:antigravity|codex|openai|chatgpt|claude|anthropic|gemini|opencode|grok|xai|mistral|openrouter)(?:\s+api)?(?:\s+(?:is|has|was))?\s*[:\-–—]?\s+)?/i;
+
+  private static readonly NEGATION_BEFORE = /\b(?:not|no|isn(?:'|’)?t|under|never)\b/i;
+  private static readonly NEGATION_AFTER = /^\s*(?:not|never|isn(?:'|’)?t|is\s+not|wasn(?:'|’)?t|was\s+not)\b/i;
+  private static readonly NEGATION_WINDOW_TOKENS = 3;
 
   private static readonly PROVIDER_CUE = /\bupgrade\b|\btry\s+again\s+(?:in|after|later)\b|\bresets?\b|\bretry[\s-]after\b/i;
 
@@ -207,6 +251,10 @@ export class WorkflowQuotaErrorDetector {
       return this.match({ rule: 'agent_error_prefix', provider: 'unknown', kind: 'agent_error', pattern: /^/ }, trimmed);
     }
 
+    if (trimmed.startsWith(WorkflowQuotaErrorDetector.TERMINAL_RUN_ERROR_PREFIX)) {
+      return this.match({ rule: 'agent_terminal_run_error', provider: 'unknown', kind: 'agent_error', pattern: /^/ }, trimmed);
+    }
+
     const body = trimmed.replace(WorkflowQuotaErrorDetector.LEADING_SYMBOLS, '').trim();
 
     if (body.length <= WorkflowQuotaErrorDetector.PROVIDER_BANNER_MAX_CHARS) {
@@ -214,15 +262,40 @@ export class WorkflowQuotaErrorDetector {
       if (specific) return this.match(specific, trimmed);
     }
 
+    return this.detectGeneric(body, trimmed);
+  }
+
+  /**
+   * Generic phrases are only a banner when they open a short, single-paragraph
+   * message, are not negated, and carry a provider cue or provider name.
+   */
+  private detectGeneric(body: string, trimmed: string): WorkflowQuotaErrorMatch | undefined {
     if (trimmed.length > WorkflowQuotaErrorDetector.GENERIC_MAX_CHARS || /\n\s*\n/.test(trimmed)) return undefined;
 
-    const generic = WorkflowQuotaErrorDetector.GENERIC_BANNERS.find(rule => rule.pattern.test(trimmed));
+    const prefix = WorkflowQuotaErrorDetector.GENERIC_PREFIX.exec(body)?.[0] ?? '';
+    const rest = body.slice(prefix.length);
+    if (this.negatedBefore(prefix)) return undefined;
+
+    const generic = WorkflowQuotaErrorDetector.GENERIC_BANNERS.find((rule) => {
+      const found = rule.pattern.exec(rest);
+
+      return found !== null && found.index === 0 &&
+        !WorkflowQuotaErrorDetector.NEGATION_AFTER.test(rest.slice(found[0].length));
+    });
     if (!generic) return undefined;
 
     const named = WorkflowQuotaErrorDetector.PROVIDER_NAMES.find(entry => entry.pattern.test(trimmed));
     if (!named && !WorkflowQuotaErrorDetector.PROVIDER_CUE.test(trimmed)) return undefined;
 
     return this.match({ ...generic, provider: named?.provider ?? generic.provider }, trimmed);
+  }
+
+  /** True when one of the last few tokens before the phrase is a negation. */
+  private negatedBefore(before: string): boolean {
+    const tokens = before.trim().split(/\s+/).filter(Boolean);
+    const window = tokens.slice(-WorkflowQuotaErrorDetector.NEGATION_WINDOW_TOKENS).join(' ');
+
+    return window !== '' && WorkflowQuotaErrorDetector.NEGATION_BEFORE.test(window);
   }
 
   private detectEnvelopeRecord(record: Record<string, unknown>): WorkflowQuotaErrorMatch | undefined {
