@@ -28,6 +28,8 @@ export const completionInboxStore = {
     agentCompletionProvider.inbox.registerStallValidator(...args),
   currentEntries: (...args: Parameters<AgentCompletionInboxService['currentEntries']>) =>
     agentCompletionProvider.inbox.currentEntries(...args),
+  hasPendingForThread: (...args: Parameters<AgentCompletionInboxService['hasPendingForThread']>) =>
+    agentCompletionProvider.inbox.hasPendingForThread(...args),
   acknowledge: (...args: Parameters<AgentCompletionInboxService['acknowledge']>) => agentCompletionProvider.inbox.acknowledge(...args),
 };
 

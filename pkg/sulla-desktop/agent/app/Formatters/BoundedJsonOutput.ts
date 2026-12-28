@@ -86,8 +86,8 @@ export class BoundedJsonOutput {
       const shortened = this.shortenStrings(value, '', fieldBytes, hint, truncated) as T;
       if (this.bytes(shortened) <= budget) return { value: shortened, truncated, fieldBytes };
       if (fieldBytes <= BoundedJsonOutput.MIN_FIELD_BYTES) {
-        const collapsed = this.collapseContainers(shortened, '', Math.max(BoundedJsonOutput.MIN_FIELD_BYTES, Math.floor(budget / 8)), hint, truncated);
-        return { value: this.boundRoot(collapsed, budget, hint, truncated) as T, truncated, fieldBytes };
+        const collapsed = this.collapseContainers(shortened, value, '', Math.max(BoundedJsonOutput.MIN_FIELD_BYTES, Math.floor(budget / 8)), hint, truncated);
+        return { value: this.boundRoot(collapsed, value, budget, hint, truncated) as T, truncated, fieldBytes };
       }
       fieldBytes = Math.max(BoundedJsonOutput.MIN_FIELD_BYTES, Math.floor(fieldBytes / 2));
     }
@@ -175,13 +175,49 @@ export class BoundedJsonOutput {
     return current;
   }
 
-  /** Bounded list of truncations for a response, so the list itself cannot blow the budget. */
-  summarize(truncated: TruncatedField[], limit = 50): { truncatedFields?: TruncatedField[]; truncatedFieldCount?: number } {
+  /** Bounded list of truncations for a response, optionally capped to fit `maxBytes` on the wire. */
+  summarize(truncated: TruncatedField[], limit = 50, maxBytes?: number): { truncatedFields?: TruncatedField[]; truncatedFieldCount?: number } {
     if (truncated.length === 0) return {};
+    if (maxBytes !== undefined) return this.fitSummary({}, truncated, maxBytes, limit);
+    const maxItems = Math.min(truncated.length, Math.max(0, Math.floor(limit)));
     return {
-      truncatedFields: truncated.slice(0, limit),
-      ...(truncated.length > limit ? { truncatedFieldCount: truncated.length } : {}),
+      ...(maxItems > 0 ? { truncatedFields: truncated.slice(0, maxItems) } : {}),
+      ...(truncated.length > maxItems ? { truncatedFieldCount: truncated.length } : {}),
     };
+  }
+
+  /**
+   * Appends truncation summary metadata onto `envelope` while guaranteeing the complete
+   * wire-serialized response stays within `maxBytes`. Trims `truncatedFields` first and
+   * preserves `truncatedFieldCount` whenever room allows.
+   */
+  attachSummary<T extends object>(
+    envelope: T,
+    truncated: TruncatedField[],
+    maxBytes: number,
+    limit = 50,
+  ): T & { truncatedFields?: TruncatedField[]; truncatedFieldCount?: number } {
+    return this.fitSummary(envelope, truncated, maxBytes, limit);
+  }
+
+  private fitSummary<T extends object>(
+    envelope: T,
+    truncated: TruncatedField[],
+    maxBytes: number,
+    limit: number,
+  ): T & { truncatedFields?: TruncatedField[]; truncatedFieldCount?: number } {
+    if (truncated.length === 0) return envelope;
+    const maxItems = Math.min(truncated.length, Math.max(0, Math.floor(limit)));
+    const build = (count: number): T & { truncatedFields?: TruncatedField[]; truncatedFieldCount?: number } => ({
+      ...envelope,
+      ...(count > 0 ? { truncatedFields: truncated.slice(0, count) } : {}),
+      ...(count < truncated.length ? { truncatedFieldCount: truncated.length } : {}),
+    });
+    const full = build(maxItems);
+    if (this.bytes(full) <= maxBytes) return full;
+    if (maxItems === 0) return envelope;
+    const count = this.largestFitting(maxItems - 1, candidate => build(candidate), maxBytes);
+    return count === null ? envelope : build(count);
   }
 
   private shortenStrings(value: unknown, path: string, fieldBytes: number, hint: TruncationHint, truncated: TruncatedField[]): unknown {
@@ -201,15 +237,37 @@ export class BoundedJsonOutput {
     return value;
   }
 
-  private collapseContainers(value: unknown, path: string, containerBytes: number, hint: TruncationHint, truncated: TruncatedField[]): unknown {
+  private collapseContainers(
+    value: unknown,
+    original: unknown,
+    path: string,
+    containerBytes: number,
+    hint: TruncationHint,
+    truncated: TruncatedField[],
+  ): unknown {
     if (!value || typeof value !== 'object') return value;
+    const originalArray = Array.isArray(original) ? original : undefined;
+    const originalRecord = original && typeof original === 'object' && !Array.isArray(original)
+      ? original as Record<string, unknown>
+      : undefined;
     const children = Array.isArray(value)
-      ? value.map((item, index) => this.collapseContainers(item, `${ path }/${ index }`, containerBytes, hint, truncated))
-      : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, this.collapseContainers(item, `${ path }/${ this.escape(key) }`, containerBytes, hint, truncated)]));
+      ? value.map((item, index) => this.collapseContainers(item, originalArray ? originalArray[index] : item, `${ path }/${ index }`, containerBytes, hint, truncated))
+      : Object.fromEntries(Object.entries(value).map(([key, item]) => [
+        key,
+        this.collapseContainers(
+          item,
+          originalRecord && Object.prototype.hasOwnProperty.call(originalRecord, key) ? originalRecord[key] : item,
+          `${ path }/${ this.escape(key) }`,
+          containerBytes,
+          hint,
+          truncated,
+        ),
+      ]));
     if (path === '') return children;
     const size = Buffer.byteLength(this.serialize(children), 'utf8');
     if (size <= containerBytes) return children;
-    truncated.push({ path, bytes: Buffer.byteLength(this.serialize(value), 'utf8') });
+    this.pruneTruncatedSubtree(truncated, path);
+    truncated.push({ path, bytes: Buffer.byteLength(this.serialize(original), 'utf8') });
     return `[omitted ${ Array.isArray(value) ? `array of ${ value.length } items` : 'object' }; ${ hint(path) }]`;
   }
 
@@ -220,20 +278,26 @@ export class BoundedJsonOutput {
    * by markers, then compact markers, then dropped. Falls back to an empty container, so the result
    * always fits.
    */
-  private boundRoot(value: unknown, budget: number, hint: TruncationHint, truncated: TruncatedField[]): unknown {
+  private boundRoot(value: unknown, original: unknown, budget: number, hint: TruncationHint, truncated: TruncatedField[]): unknown {
     if (this.bytes(value) <= budget) return value;
-    if (Array.isArray(value)) return this.boundRootArray(value, budget, hint, truncated);
-    if (value && typeof value === 'object') return this.boundRootObject(value as Record<string, unknown>, budget, hint, truncated);
-    const size = Buffer.byteLength(this.serialize(value), 'utf8');
+    if (Array.isArray(value)) return this.boundRootArray(value, Array.isArray(original) ? original : value, budget, hint, truncated);
+    if (value && typeof value === 'object') {
+      const originalRecord = original && typeof original === 'object' && !Array.isArray(original)
+        ? original as Record<string, unknown>
+        : value as Record<string, unknown>;
+      return this.boundRootObject(value as Record<string, unknown>, originalRecord, budget, hint, truncated);
+    }
+    const size = Buffer.byteLength(this.serialize(original), 'utf8');
     for (const marker of [`[omitted ${ typeof value } of ${ size } bytes; ${ hint('') }]`, '[omitted]']) {
       if (this.bytes(marker) > budget) continue;
+      this.pruneTruncatedSubtree(truncated, '');
       truncated.push({ path: '', bytes: size });
       return marker;
     }
     return null;
   }
 
-  private boundRootArray(items: unknown[], budget: number, hint: TruncationHint, truncated: TruncatedField[]): unknown[] {
+  private boundRootArray(items: unknown[], originalItems: unknown[], budget: number, hint: TruncationHint, truncated: TruncatedField[]): unknown[] {
     const build = (kept: number, withHint: boolean): unknown[] => {
       const omitted = items.length - kept;
       if (omitted === 0) return items.slice();
@@ -243,14 +307,24 @@ export class BoundedJsonOutput {
     for (const withHint of [true, false]) {
       const kept = this.largestFitting(items.length, count => build(count, withHint), budget);
       if (kept === null) continue;
-      if (kept < items.length) truncated.push({ path: `/${ kept }`, bytes: Buffer.byteLength(this.serialize(items.slice(kept)), 'utf8') });
+      if (kept < items.length) {
+        this.pruneTruncatedArrayTail(truncated, kept);
+        truncated.push({ path: `/${ kept }`, bytes: Buffer.byteLength(this.serialize(originalItems.slice(kept)), 'utf8') });
+      }
       return build(kept, withHint);
     }
-    truncated.push({ path: '', bytes: Buffer.byteLength(this.serialize(items), 'utf8') });
+    this.pruneTruncatedSubtree(truncated, '');
+    truncated.push({ path: '', bytes: Buffer.byteLength(this.serialize(originalItems), 'utf8') });
     return [];
   }
 
-  private boundRootObject(record: Record<string, unknown>, budget: number, hint: TruncationHint, truncated: TruncatedField[]): Record<string, unknown> {
+  private boundRootObject(
+    record: Record<string, unknown>,
+    originalRecord: Record<string, unknown>,
+    budget: number,
+    hint: TruncationHint,
+    truncated: TruncatedField[],
+  ): Record<string, unknown> {
     const sizes = new Map(Object.keys(record).map(key => [key, Buffer.byteLength(this.serialize(record[key]), 'utf8')]));
     const keysBySize = (keys: string[]) => keys.sort((left, right) => (sizes.get(right) ?? 0) - (sizes.get(left) ?? 0));
     const payloadKeys = keysBySize(Object.keys(record).filter(key => !BoundedJsonOutput.CONTROL_KEYS.has(key)));
@@ -278,7 +352,11 @@ export class BoundedJsonOutput {
       const result = build(bounded, mode);
       for (const key of bounded) {
         const path = `/${ this.escape(key) }`;
-        if (result[key] !== record[key] && !truncated.some(entry => entry.path === path)) truncated.push({ path, bytes: sizes.get(key) ?? 0 });
+        if (!(key in result) || result[key] !== record[key]) {
+          this.pruneTruncatedSubtree(truncated, path);
+          const originalValue = Object.prototype.hasOwnProperty.call(originalRecord, key) ? originalRecord[key] : record[key];
+          truncated.push({ path, bytes: Buffer.byteLength(this.serialize(originalValue), 'utf8') });
+        }
       }
       return result;
     };
@@ -287,7 +365,38 @@ export class BoundedJsonOutput {
       if (result) return result;
     }
     // Control keys alone exceed the budget: drop the largest of those too.
-    return attempt(keysBySize(Object.keys(record)), 'drop') ?? {};
+    const dropped = attempt(keysBySize(Object.keys(record)), 'drop');
+    if (dropped) return dropped;
+    this.pruneTruncatedSubtree(truncated, '');
+    truncated.push({ path: '', bytes: Buffer.byteLength(this.serialize(originalRecord), 'utf8') });
+    return {};
+  }
+
+  /** Removes existing truncation entries at `path` or beneath `path/` when an ancestor container is collapsed or omitted. */
+  private pruneTruncatedSubtree(truncated: TruncatedField[], path: string): void {
+    const prefix = path === '' ? '/' : `${ path }/`;
+    let write = 0;
+    for (let read = 0; read < truncated.length; read++) {
+      const entryPath = truncated[read].path;
+      if (entryPath === path || entryPath.startsWith(prefix)) continue;
+      truncated[write++] = truncated[read];
+    }
+    truncated.length = write;
+  }
+
+  /** Removes truncation entries for root-array indices `>= kept` when the array tail is omitted. */
+  private pruneTruncatedArrayTail(truncated: TruncatedField[], kept: number): void {
+    let write = 0;
+    for (let read = 0; read < truncated.length; read++) {
+      const entryPath = truncated[read].path;
+      if (entryPath.startsWith('/')) {
+        const slash = entryPath.indexOf('/', 1);
+        const segment = slash === -1 ? entryPath.slice(1) : entryPath.slice(1, slash);
+        if (/^\d+$/.test(segment) && Number(segment) >= kept) continue;
+      }
+      truncated[write++] = truncated[read];
+    }
+    truncated.length = write;
   }
 
   /** Largest count in [0, total] whose build fits `budget` (build size grows with count); null when even 0 does not fit. */

@@ -2897,11 +2897,23 @@ export class BackendGraphWebSocketService {
       openDescendants:    threadId => new DelegatedDescendantCounter(() => agentJobProvider.states.refreshLive()).openDescendantsForThread(threadId),
       waitingForDecision: async threadId => GraphRegistry.get(threadId)?.state.metadata.waitingForUser === true
         || await this.hasPendingDecision(threadId).catch(() => true),
+      hasPendingWake:     task => this.hasPendingWakeForParkedTask(task),
       // Compare-and-set on the latest task state: a task resumed since the snapshot is never re-parked or re-mirrored.
       park:               async(jobId, taskIndex, request) => Boolean(await agentWaitProvider.parking.parkIfStillParked(jobId, taskIndex, request)),
       restoreMirror:      (jobId, taskIndex, wakeAt, waitReason) => agentWaitProvider.parking.restoreMirrorIfStillParked(jobId, taskIndex, wakeAt, waitReason),
       warn:               message => console.warn(message),
     });
+  }
+
+  private hasPendingWakeForParkedTask(task: { threadId: string; channelId?: string }): boolean {
+    const { threadId, channelId } = task;
+    if (!threadId) return false;
+    return this.ownsThreadForCleanup(threadId)
+      || (Boolean(channelId) && this.hasParentInputRun(channelId!, threadId))
+      || completionInboxStore.hasPendingForThread(threadId)
+      || this.inboxRunGuard.hasActiveThread(threadId)
+      || this.deliveringDecisionThreads.has(threadId)
+      || this.messageWakeAttempts.has(threadId);
   }
 
   private startQuotaWaitHandling(): Promise<void> {
@@ -4599,7 +4611,14 @@ export class BackendGraphWebSocketService {
         // Hold the recovery tracker across the dormant wake transition (status 'running' ->
         // container boot) so AgentLivenessReconciler never flags the waking task lost.
         releaseContainerBoot ??= ActiveContainerRecoveryRegistry.shared.begin(threadId);
-        await agentJobLifecycle.beginWakeTurn(parkedIdentity.job.jobId, parkedIdentity.taskIndex);
+        const wakeWaitId = metadata?.source === 'agent_wait_timer' && typeof metadata.waitId === 'string'
+          ? metadata.waitId
+          : undefined;
+        if (wakeWaitId) {
+          await agentJobLifecycle.beginWakeTurn(parkedIdentity.job.jobId, parkedIdentity.taskIndex, { excludeWaitId: wakeWaitId });
+        } else {
+          await agentJobLifecycle.beginWakeTurn(parkedIdentity.job.jobId, parkedIdentity.taskIndex);
+        }
         wakeTurnToRepark = { jobId: parkedIdentity.job.jobId, taskIndex: parkedIdentity.taskIndex };
         assertDecisionOwner();
       } else if (restartTurn) {
