@@ -4,13 +4,13 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * Registered category for bare tool names that workflows call without a `category/` prefix.
- * Mirrors the Desktop tool manifests (pkg/sulla-desktop/agent/tools/<category>/manifests.ts)
- * without importing their loaders. The category must match the registered one: the workflow
- * gateway mints the tool capability for `<category>/<tool>` from this URL, and Desktop verifies
- * it against the tool's registered category, so a wrong category fails with HTTP 403.
+ * @deprecated Compatibility shim only. Workflow tool targets are resolved by
+ * WorkflowToolTargetResolver (CanonicalToolTargetResolver + the generated
+ * catalog index), which covers every registered tool instead of this short
+ * hand-kept list. Nothing in sulla-workflows reads this map any more; it stays
+ * exported so existing importers keep compiling. Do not add entries.
  */
-export const META_TOOL_CATEGORIES: Readonly<Record<string, string>> = {
+export const META_TOOL_CATEGORIES: Readonly<Record<string, string>> = Object.freeze({
   upsert_conversation_keywords: 'observation',
   search_conversation_keywords: 'observation',
   search_conversation_logs: 'observation',
@@ -25,4 +25,4 @@ export const META_TOOL_CATEGORIES: Readonly<Record<string, string>> = {
   recall_conversations: 'memory',
   browse_tools: 'meta',
   notify_user: 'notify',
-};
+});

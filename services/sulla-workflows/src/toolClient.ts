@@ -7,40 +7,41 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { fetch as undiciFetch } from 'undici';
 
+import { FailureMessageSanitizer } from '../../../packages/workflow-engine/src/FailureMessageSanitizer.js';
+import { ToolCallFailureClassifier } from '../../../packages/workflow-engine/src/ToolCallFailureClassifier.js';
+
 import { AgentJobOutcomeExtractor, AgentStepFailed, AgentStepQuotaExhausted, type AgentJobOutcome } from './AgentJobOutcomeExtractor.js';
-import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
+import { WorkflowToolTargetResolver, type WorkflowToolTarget } from './WorkflowToolTargetResolver.js';
 import { WorkflowVmExecTransport } from './WorkflowVmExecTransport.js';
 
+/**
+ * A workflow tool call that failed: HTTP non-2xx, a non-JSON body, or a result
+ * the ToolCallFailureClassifier flags (success/ok false, non-zero exit code,
+ * bare error payload, `Command failed with exit code N` text). The message
+ * carries the tool's own failure text (stderr, exit code), sanitized.
+ */
 export class WorkflowToolCallFailure extends Error {
-  constructor(toolName: string, failureText: string) {
-    super(`${ toolName } failed: ${ WorkflowToolCallFailure.safeFailureText(failureText) }`);
+  private static readonly sanitizer = new FailureMessageSanitizer(500);
+  private static readonly classifier = new ToolCallFailureClassifier();
+
+  constructor(toolName: string, failureText: string, readonly exitCode?: number, readonly httpStatus?: number) {
+    super(`${ toolName } failed: ${ WorkflowToolCallFailure.sanitizer.sanitize(failureText) || 'Tool reported failure without details.' }`);
     this.name = 'WorkflowToolCallFailure';
   }
 
-  static fromResult(toolName: string, result: unknown): WorkflowToolCallFailure | undefined {
-    if (!result || typeof result !== 'object' || Array.isArray(result)) return undefined;
-    const value = result as Record<string, unknown>;
-    if (value.success !== false && value.successBoolean !== false) return undefined;
+  /** The failure in `result`, or undefined when the classifier says the result is a success. */
+  static fromResult(toolName: string, result: unknown, classifier: ToolCallFailureClassifier = WorkflowToolCallFailure.classifier): WorkflowToolCallFailure | undefined {
+    const failure = classifier.classify(result);
 
-    const error = value.error;
-    const failureText = [
-      value.responseString,
-      typeof error === 'string' ? error : error && typeof error === 'object' ? (error as Record<string, unknown>).message : undefined,
-      value.message,
-    ].find((candidate): candidate is string => typeof candidate === 'string' && candidate.trim().length > 0)
-      ?? 'Tool reported failure without details.';
-
-    return new WorkflowToolCallFailure(toolName, failureText);
+    return failure ? new WorkflowToolCallFailure(toolName, failure.message, failure.exitCode) : undefined;
   }
+}
 
-  private static safeFailureText(value: string): string {
-    return value
-      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1[REDACTED]@')
-      .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
-      .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[abprse]-[A-Za-z0-9-]{8,})/g, '[REDACTED]')
-      .replace(/(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|credential|authorization)["']?\s*[:=]\s*["']?)[^"'\s,;}\]]+/gi, '$1[REDACTED]')
-      .slice(0, 500);
-  }
+/** Parsed body of one manager tool response. */
+interface ToolHttpBody {
+  readonly json?: unknown;
+  readonly text:  string;
+  readonly isJson: boolean;
 }
 
 export class WorkflowToolClient {
@@ -48,14 +49,18 @@ export class WorkflowToolClient {
   private readonly managerUrl: string;
   private readonly request: typeof fetch;
   private readonly vmExecTransport: WorkflowVmExecTransport;
+  private readonly targets: WorkflowToolTargetResolver;
+  private readonly classifier: ToolCallFailureClassifier;
 
-  constructor(token: string, request?: typeof fetch, vmExecTransport?: WorkflowVmExecTransport);
-  constructor(token: string, managerUrl: string, request?: typeof fetch, vmExecTransport?: WorkflowVmExecTransport);
+  constructor(token: string, request?: typeof fetch, vmExecTransport?: WorkflowVmExecTransport, targets?: WorkflowToolTargetResolver, classifier?: ToolCallFailureClassifier);
+  constructor(token: string, managerUrl: string, request?: typeof fetch, vmExecTransport?: WorkflowVmExecTransport, targets?: WorkflowToolTargetResolver, classifier?: ToolCallFailureClassifier);
   constructor(
     token: string,
     managerUrlOrRequest: string | typeof fetch = process.env.SULLA_MANAGER_URL ?? 'http://sulla_workflow_manager:8788',
     requestOrTransport?: typeof fetch | WorkflowVmExecTransport,
-    vmExecTransport = new WorkflowVmExecTransport(),
+    transportOrTargets?: WorkflowVmExecTransport | WorkflowToolTargetResolver,
+    targetsOrClassifier?: WorkflowToolTargetResolver | ToolCallFailureClassifier,
+    classifier?: ToolCallFailureClassifier,
   ) {
     this.token = token;
     this.managerUrl = typeof managerUrlOrRequest === 'string' ? managerUrlOrRequest : (process.env.SULLA_MANAGER_URL ?? 'http://sulla_workflow_manager:8788');
@@ -64,35 +69,69 @@ export class WorkflowToolClient {
       : typeof requestOrTransport === 'function'
         ? requestOrTransport
         : undiciFetch as unknown as typeof fetch;
-    this.vmExecTransport = requestOrTransport instanceof WorkflowVmExecTransport ? requestOrTransport : vmExecTransport;
+    const optional = [requestOrTransport, transportOrTargets, targetsOrClassifier, classifier];
+    this.vmExecTransport = optional.find((value): value is WorkflowVmExecTransport => value instanceof WorkflowVmExecTransport) ?? new WorkflowVmExecTransport();
+    this.targets = optional.find((value): value is WorkflowToolTargetResolver => value instanceof WorkflowToolTargetResolver) ?? new WorkflowToolTargetResolver();
+    this.classifier = optional.find((value): value is ToolCallFailureClassifier => value instanceof ToolCallFailureClassifier) ?? new ToolCallFailureClassifier();
   }
 
+  /**
+   * Call a tool by bare or qualified name. Throws WorkflowToolTargetError for
+   * an unresolvable name and WorkflowToolCallFailure for any failed call.
+   */
   async call(tool: string, input: Record<string, unknown>, category?: string): Promise<any> {
-    const slash = tool.indexOf('/');
-    const resolvedCategory = slash > 0 ? tool.slice(0, slash) : category ?? META_TOOL_CATEGORIES[tool] ?? 'meta';
-    const resolvedTool = slash > 0 ? tool.slice(slash + 1) : tool;
-    const requestPolicy = this.vmExecTransport.requestPolicy(resolvedCategory, resolvedTool, input, 'runner');
-    const response = await this.request(`${ this.managerUrl }/internal/tools/${ encodeURIComponent(resolvedCategory) }/${ encodeURIComponent(resolvedTool) }`, {
+    const target = this.targets.resolve(tool, category);
+    const requestPolicy = this.vmExecTransport.requestPolicy(target.category, target.tool, input, 'runner');
+    const response = await this.request(`${ this.managerUrl }/internal/tools/${ encodeURIComponent(target.category) }/${ encodeURIComponent(target.tool) }`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${ this.token }`,
       },
       body: JSON.stringify(requestPolicy.forwardedInput),
-      // The signal remains active through response.json(), covering both headers and body.
+      // The signal remains active through the body read, covering both headers and body.
       ...(requestPolicy.fetchOptions ?? {}),
     });
-    const json = await response.json().catch(() => response.ok ? { error: `non-JSON response (${ response.status })` } : null);
-    if (!response.ok) {
-      const error = json?.error;
-      if (typeof error === 'string') throw new Error(error);
-      if (typeof error?.message === 'string') throw new Error(error.message);
-      throw new Error(`Tool ${ tool } failed with HTTP ${ response.status }`);
+    const body = await this.readBody(response);
+    if (!response.ok) throw this.httpFailure(target, response.status, body);
+    if (!body.isJson) {
+      // The tool API always answers JSON; plain text is an upstream fallback page or raw
+      // command output. Keep its real text (e.g. `Command failed with exit code 2: …`).
+      const classified = this.classifier.classify(body.text);
+      throw new WorkflowToolCallFailure(
+        target.scope,
+        classified?.message ?? `non-JSON response (HTTP ${ response.status }): ${ body.text || '(empty body)' }`,
+        classified?.exitCode,
+        response.status,
+      );
     }
-    const result = this.unwrap(json);
-    const failure = WorkflowToolCallFailure.fromResult(tool, result);
+
+    const failure = WorkflowToolCallFailure.fromResult(target.scope, body.json, this.classifier);
     if (failure) throw failure;
-    return result;
+
+    return this.unwrap(body.json);
+  }
+
+  private async readBody(response: Response): Promise<ToolHttpBody> {
+    const text = await response.text().catch(() => '');
+    const trimmed = text.trim();
+    if (!trimmed) return { text: '', isJson: false };
+    try {
+      return { json: JSON.parse(trimmed), text, isJson: true };
+    } catch {
+      return { text, isJson: false };
+    }
+  }
+
+  private httpFailure(target: WorkflowToolTarget, status: number, body: ToolHttpBody): WorkflowToolCallFailure {
+    const classified = body.isJson ? this.classifier.classify(body.json) : this.classifier.classify(body.text);
+    const json = body.json as Record<string, any> | undefined;
+    const error = json && typeof json === 'object' ? json.error : undefined;
+    const detail = classified?.message
+      ?? (typeof error === 'string' ? error : typeof error?.message === 'string' ? error.message : undefined)
+      ?? (body.text.trim() || 'no response body');
+
+    return new WorkflowToolCallFailure(target.scope, `HTTP ${ status }: ${ detail }`, classified?.exitCode, status);
   }
 
   private unwrap(value: unknown): unknown {
@@ -153,7 +192,7 @@ export class DesktopAgentLauncher {
     // `sulla-desktop` is the default Desktop persona, not an agent-definition
     // slug. Treat it exactly like an omitted selector.
     const task = agentId && agentId !== 'sulla-desktop' ? { prompt, agentId, label } : { prompt, label };
-    const launched = await this.tools.call('spawn_agent', { tasks: [task] });
+    const launched = await this.tools.call('meta/spawn_agent', { tasks: [task] });
     const jobId = launched?.jobId ?? launched?.id;
     if (!jobId) throw new Error(`meta/spawn_agent did not return a job id: ${ JSON.stringify(launched) }`);
 
@@ -174,6 +213,8 @@ export class DesktopAgentLauncher {
           outcome.status,
         );
       case 'parked':
+        // A parked job would otherwise sit on Desktop until its far wake time.
+        await this.stopQuietly(jobId);
         throw outcome.quota
           ? new AgentStepQuotaExhausted(
             `Agent ${ label } is parked: provider quota exhausted${ outcome.providerId ? ` (${ outcome.providerId })` : '' }, resets ${ this.outcomes.describeWake(outcome.wakeAt) }. Failing the step instead of waiting.`,
@@ -193,6 +234,7 @@ export class DesktopAgentLauncher {
         break;
       }
       if (this.now() + this.pollIntervalMs > deadline) {
+        await this.stopQuietly(jobId);
         throw new AgentStepFailed(
           `Agent ${ label } job ${ jobId } did not settle within ${ Math.round(this.timeoutMs / 60_000) } minutes`,
           'timeout',
@@ -205,10 +247,22 @@ export class DesktopAgentLauncher {
     }
   }
 
+  /**
+   * Best-effort stop of a Desktop job the step is abandoning (quota park, far
+   * park, timeout). Never throws: the step's own failure is what matters.
+   */
+  private async stopQuietly(jobId: string): Promise<void> {
+    try {
+      await this.tools.call('agents/stop_agent_job', { jobId });
+    } catch (error) {
+      console.warn(`[workflow-runner] could not stop abandoned agent job ${ jobId }:`, error instanceof Error ? error.message : String(error));
+    }
+  }
+
   private async poll(jobId: string): Promise<AgentJobOutcome> {
     let snapshot: unknown;
     try {
-      snapshot = await this.tools.call('check_agent_jobs', { jobId }, 'agents');
+      snapshot = await this.tools.call('agents/check_agent_jobs', { jobId });
     } catch (error) {
       const missing = this.outcomes.fromLookupError(error, jobId);
       if (missing) return missing;
