@@ -139,7 +139,7 @@
     },
     "pkg/sulla-desktop/agent/database/models/ConversationThreadStore.ts": {
       "rules": {
-        "mutable-state": 2
+        "mutable-state": 1
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
