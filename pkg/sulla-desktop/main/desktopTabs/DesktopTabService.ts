@@ -43,6 +43,9 @@ export type DesktopTabOutcome<T = Record<string, unknown>> =
  * decides what an agent may do and asks the renderer to do it.
  */
 export class DesktopTabService {
+  /** Matches AgentForegroundTabLease's minimum reason length. */
+  private static readonly MIN_FOCUS_REASON_LENGTH = 8;
+
   constructor(
     private readonly strip: DesktopTabStripPort,
     private readonly lease: Pick<AgentForegroundTabLease, 'request' | 'release' | 'releaseHolder' | 'active'>,
@@ -71,21 +74,39 @@ export class DesktopTabService {
     const tab = tabs.find(candidate => candidate.id === tabId);
     if (!tab) return this.refuse('focus', callerId, tabId, reason, 'not_found', `Tab ${ tabId } is not open. Call list_tabs for current ids.`);
 
+    // Validate before touching any state: a bad reason must never cost the caller its current slot.
+    if (String(reason ?? '').trim().length < DesktopTabService.MIN_FOCUS_REASON_LENGTH) {
+      return this.refuse('focus', callerId, tabId, reason, 'reason_required', `Focusing a tab needs an explicit reason (at least ${ DesktopTabService.MIN_FOCUS_REASON_LENGTH } characters). The tab was not focused.`);
+    }
+
     // A holder moving the front to another of its tabs gives up its previous slot first.
     const held = this.lease.active();
-    if (held && held.holderId === callerId && held.tabId !== tabId) this.lease.release(held.tabId);
+    const switched = held && held.holderId === callerId && held.tabId !== tabId ? held : null;
+    if (switched) this.lease.release(switched.tabId);
     const decision = this.lease.request({ holderId: callerId, tabId, reason });
-    if (!decision.granted) return this.refuse('focus', callerId, tabId, reason, decision.refusal, decision.message.replace('The tab opens in the background instead.', 'The tab was not focused.'));
+    if (!decision.granted) {
+      this.restoreSwitchedLease(switched);
+      return this.refuse('focus', callerId, tabId, reason, decision.refusal, decision.message.replace('The tab opens in the background instead.', 'The tab was not focused.'));
+    }
 
+    let reply: DesktopTabActionReply;
+    try {
+      reply = await this.strip.focus(tabId);
+    } catch (error) {
+      reply = { ok: false, error: `Sulla Desktop could not focus the tab: ${ error instanceof Error ? error.message : String(error) }` };
+    }
+    if (!reply.ok) {
+      // Roll back: free the new slot, give back the old one, and leave focus memory untouched.
+      this.lease.release(tabId);
+      this.restoreSwitchedLease(switched);
+      return this.refuse('focus', callerId, tabId, reason, 'renderer', reply.error || 'Sulla Desktop could not focus the tab.');
+    }
+
+    // Only a focus that really happened is remembered.
     // The human switched tabs since the last agent focus: their new tab is the one to restore.
     const prior = this.memory.current();
     if (prior && activeTabId !== prior.agentTabId) this.memory.clear();
     const record = this.memory.noteAgentFocus(activeTabId, callerId, tabId, this.clock.now());
-    const reply = await this.strip.focus(tabId);
-    if (!reply.ok) {
-      this.lease.release(tabId);
-      return this.refuse('focus', callerId, tabId, reason, 'renderer', reply.error || 'Sulla Desktop could not focus the tab.');
-    }
     this.audit.record({ action: 'focus', callerId, tabId, reason, outcome: 'focused', detail: { previousActiveTabId: record.humanTabId } });
     return {
       ok:                  true,
@@ -121,10 +142,9 @@ export class DesktopTabService {
     if (!closed) return this.refuse('close', callerId, tabId, undefined, 'renderer', `"${ tab.title || tab.id }" stayed open.`);
     this.lease.release(tabId);
     // S1 chat-tab foreground leases are keyed by contractId (jobId or jobId#taskIndex), not renderer tabId.
-    const held = this.lease.active();
-    if (tab.agentJobId && held && (held.tabId === tab.agentJobId || held.tabId.startsWith(`${ tab.agentJobId }#`))) {
-      this.lease.release(held.tabId);
-    }
+    // Exact match only: closing job-1#0 must never free sibling task job-1#1's slot.
+    const leaseKey = tab.agentContractId || tab.agentJobId;
+    if (leaseKey) this.lease.release(leaseKey);
     this.memory.forgetTab(tabId);
     this.audit.record({ action: 'close', callerId, tabId, outcome: 'closed', detail: { kind: tab.kind, agentJobId: tab.agentJobId } });
     return { ok: true, message: `Closed "${ tab.title || tab.id }".` };
@@ -159,6 +179,11 @@ export class DesktopTabService {
     this.audit.record({ action: 'restore', callerId, tabId: humanTab.id, outcome: reply.ok ? 'restored' : 'failed' });
     if (!reply.ok) return { ok: false, refusal: 'renderer', message: reply.error || 'Sulla Desktop could not switch back to the human\'s tab.' };
     return { ok: true, restoredTabId: humanTab.id, message: `Restored the human's tab "${ humanTab.title || humanTab.id }". The foreground lease is released.` };
+  }
+
+  /** Give a switching holder back the slot it released when the switch failed. */
+  private restoreSwitchedLease(switched: { holderId: string; tabId: string; reason: string } | null): void {
+    if (switched) this.lease.request({ holderId: switched.holderId, tabId: switched.tabId, reason: switched.reason });
   }
 
   private refuse(action: 'focus' | 'restore' | 'close' | 'read', callerId: string, tabId: string | undefined, reason: string | undefined, refusal: string, message: string): { ok: false; refusal: string; message: string } {

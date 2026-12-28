@@ -29,12 +29,13 @@ export const chatToolManifests: ToolManifest[] = [
       },
       projectTaskId: { type: 'string', optional: true, description: 'Projects task the child works; its job owns the task until it returns.' },
       foreground: {
-        type:        'object',
+        // 'any' so foreground:true or a bare reason string reach AgentTabForegroundPolicy (refused/handled, background) instead of failing input validation.
+        type:        'any',
         optional:    true,
-        description: 'Ask to bring the tab to the front. Requires reason (logged); capped at one agent foreground tab fleet-wide.',
-        properties:  { reason: { type: 'string', optional: true, description: 'Why this tab must be in the foreground.' } },
+        description: 'Ask to bring the tab to the front: {"reason": "<why the human must see it now>"}. Requires reason (logged); capped at one agent foreground tab fleet-wide. Refused requests open in the background and the response says why.',
       },
       foregroundReason: { type: 'string', optional: true, description: 'Shorthand for foreground: {reason}. Same lease and cap.' },
+      focus:     { type: 'boolean', optional: true, description: 'Deprecated: tabs open in the background by default; use foreground with a reason instead. focus:true without a reason is refused and the tab opens in the background.' },
     },
     operationTypes: ['create', 'execute'],
     loader:         () => import('./launch_agent_tab'),

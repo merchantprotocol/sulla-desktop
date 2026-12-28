@@ -56,7 +56,8 @@ export const browserToolManifests: ToolManifest[] = [
       reason:    { type: 'string', optional: true, description: 'Required for action=needs_human. Explain why human control is needed, e.g. sign-in, 2FA, or captcha.' },
       content:   { type: 'string', optional: true, description: 'Document HTML/markdown content (for assetType=document).' },
       active:    { type: 'boolean', optional: true, default: false, description: 'Do not use. active=true without foreground.reason is a foreground request with no reason: refused, and the tab opens in the background.' },
-      foreground: { type: 'object', optional: true, properties: { reason: { type: 'string', description: 'Why this tab must be the human\'s active Desktop tab (logged). Required, at least 8 characters.' } }, description: 'Opt-in foreground for action=upsert: opens the session as the active Desktop tab if the fleet-wide single foreground slot is free. Otherwise the tab opens in the background and the response explains the refusal.' },
+      // 'any' so foreground:true or a bare reason string reach BrowserTabForegroundPolicy (refused/handled, background) instead of failing input validation.
+      foreground: { type: 'any', optional: true, description: 'Opt-in foreground for action=upsert: {"reason": "<why this tab must be the human\'s active Desktop tab>"} (logged; required, at least 8 characters). Opens the session as the active Desktop tab if the fleet-wide single foreground slot is free. Otherwise the tab opens in the background and the response explains the refusal.' },
       foregroundReason: { type: 'string', optional: true, description: 'Shorthand for foreground.reason.' },
       collapsed: { type: 'boolean', optional: true, default: true },
       refKey:    { type: 'string', optional: true },

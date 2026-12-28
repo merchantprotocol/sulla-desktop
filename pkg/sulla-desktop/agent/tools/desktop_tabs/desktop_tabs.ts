@@ -22,11 +22,15 @@ export class DesktopTabsWorker extends BaseTool {
     return DesktopTabServiceRegistry.get();
   }
 
-  /** Stable caller id used as the foreground lease holder and in the audit log. */
+  /**
+   * Stable caller id used as the foreground lease holder and in the audit log.
+   * Must match spawn_agent, AgentTabPromoter, AgentChatTabCloser and
+   * BrowserTabForegroundPolicy (holderId = jobId), so a job's return/stop frees
+   * a slot it took through focus_tab and one job's leases interoperate.
+   */
   protected callerId(): string {
     const caller = TabCaller.fromToolState(this.state);
-    if (caller.jobId) return caller.taskIndex !== undefined ? `${ caller.jobId }#${ caller.taskIndex }` : caller.jobId;
-    return caller.threadId;
+    return caller.jobId || caller.executionThreadId || caller.threadId;
   }
 
   protected async _validatedCall(input: Record<string, unknown>): Promise<ToolResponse> {

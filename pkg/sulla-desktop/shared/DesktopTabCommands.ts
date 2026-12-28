@@ -32,6 +32,8 @@ export interface DesktopTabSnapshot {
   openedByAgent: boolean;
   /** Job (contract) that opened an agent chat tab. */
   agentJobId?:   string;
+  /** Exact contract id of an agent chat tab (jobId, or jobId#taskIndex for a promoted task). */
+  agentContractId?: string;
   /** Agent running in an agent chat tab. Agent browser tabs don't record their opener. */
   agentId?:      string;
   /** ms since epoch; null when the renderer never recorded a use. */
@@ -85,7 +87,7 @@ export class DesktopTabDescriptorClassifier {
       ...(kind === 'browser' && tab.url ? { url: tab.url } : {}),
       active:        tab.id === activeTabId,
       openedByAgent: agentBrowser || agentChat,
-      ...(agentChat ? { agentJobId: contractId.split('#')[0], agentId: tab.agentChat?.agentId || undefined } : {}),
+      ...(agentChat ? { agentJobId: contractId.split('#')[0], agentContractId: contractId, agentId: tab.agentChat?.agentId || undefined } : {}),
       lastUsedAt:    typeof tab.lastAccessedAt === 'number' ? tab.lastAccessedAt : null,
     };
   }

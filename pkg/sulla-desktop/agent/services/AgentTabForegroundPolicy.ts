@@ -54,7 +54,8 @@ export class AgentTabForegroundPolicy {
   static fromToolInput(input: { foreground?: unknown; foregroundReason?: unknown; focus?: unknown } | undefined): unknown {
     if (!input) return undefined;
     if (AgentTabForegroundPolicy.requested(input.foreground)) return input.foreground;
-    if (typeof input.foregroundReason === 'string' && input.foregroundReason.trim()) return { reason: input.foregroundReason };
+    // An explicit shorthand, even blank, is a foreground request (refused as reason_required), matching BrowserTabForegroundPolicy.
+    if (typeof input.foregroundReason === 'string') return { reason: input.foregroundReason };
     if (input.focus === true) return { reason: '' };
     return undefined;
   }
