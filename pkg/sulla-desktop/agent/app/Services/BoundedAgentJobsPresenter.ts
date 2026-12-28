@@ -53,7 +53,7 @@ export class BoundedAgentJobsPresenter {
       BoundedAgentJobsPresenter.DETAIL_FIELD_BYTES,
     );
     if (fitted.truncated.length === 0) return fitted.value;
-    return { ...fitted.value, maxBytes, ...this.output.summarize(fitted.truncated) };
+    return this.output.attachSummary({ ...fitted.value, maxBytes }, fitted.truncated, maxBytes);
   }
 
   /** One page of the job list, every string field capped at LIST_FIELD_BYTES. */
@@ -68,12 +68,11 @@ export class BoundedAgentJobsPresenter {
       index => `/jobs/${ index }`,
       BoundedAgentJobsPresenter.LIST_FIELD_BYTES,
     );
-    return {
+    return this.output.attachSummary({
       count: packed.count,
       jobs: packed.items,
       ...this.paging(offset, packed.count, jobs.length, maxBytes),
-      ...this.output.summarize(packed.truncated),
-    };
+    }, packed.truncated, maxBytes);
   }
 
   /** One page of tree lines (each line is already bounded by the tree formatter). */

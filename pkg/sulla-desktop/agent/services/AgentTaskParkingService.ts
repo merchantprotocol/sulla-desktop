@@ -55,13 +55,18 @@ export class AgentTaskParkingService {
     return task?.status === 'parked' && task.returnedAt === undefined && !task.completion;
   }
 
-  /** Like parkedJob, but refuses anything that is not still parked and open (compare-and-set for restart recovery). */
+  /** True only for a parked, open task with no wakeAt timer mirror set. */
+  static isStillParkedWithoutWake(task: ParkableJob['tasks'][number] | undefined): boolean {
+    return AgentTaskParkingService.isStillParked(task) && task?.wakeAt == null;
+  }
+
+  /** Like parkedJob, but refuses anything that is not still parked, open, and unscheduled (compare-and-set for restart recovery). */
   static stillParkedJob<J extends ParkableJob>(
     current: J,
     wait: { taskIndex: number; reason: string; wakeAt: Date },
     waitingOnChildren = 0,
   ): J | undefined {
-    if (!AgentTaskParkingService.isStillParked(current.tasks[wait.taskIndex])) return undefined;
+    if (!AgentTaskParkingService.isStillParkedWithoutWake(current.tasks[wait.taskIndex])) return undefined;
     return AgentTaskParkingService.parkedJob(current, wait, waitingOnChildren);
   }
 
@@ -101,14 +106,16 @@ export class AgentTaskParkingService {
   }
 
   /**
-   * Schedules a durable wait only for a task that is still parked and open on
-   * its latest state; null when it already resumed or settled. The wait row is
-   * rolled back when the compare-and-set park is refused, and the wake timer is
-   * armed only after the park succeeded, so a refused park leaves nothing behind.
+   * Schedules a durable wait only for a task that is still parked, open, and
+   * has no active wait row or wakeAt mirror; null when it already resumed,
+   * settled, or acquired a real wait timer. Uses scheduleIfAbsent so a
+   * concurrent real agents/wait row is never overwritten or cancelled, and the
+   * wake timer is armed only after the compare-and-set park succeeded.
    */
   async parkIfStillParked(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<AgentTaskWait | null> {
     if (!this.stillParked || !await this.stillParked.isStillParked(jobId, taskIndex)) return null;
-    const scheduledWait = await this.scheduleWait(jobId, taskIndex, request);
+    const scheduledWait = await this.scheduleWaitIfAbsent(jobId, taskIndex, request);
+    if (!scheduledWait) return null;
     let parked = false;
     try {
       parked = await this.stillParked.parkIfStillParked(scheduledWait);
@@ -142,5 +149,14 @@ export class AgentTaskParkingService {
     return Number.isFinite(request.seconds) && request.seconds > 0
       ? this.waits.schedule(wait, { delayMs: request.seconds * 1_000 })
       : this.waits.schedule(wait);
+  }
+
+  private async scheduleWaitIfAbsent(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<AgentTaskWait | null> {
+    const wait = { jobId, taskIndex, wakeAt: request.wakeAt, reason: request.reason, state: 'scheduled' as const };
+    const options = Number.isFinite(request.seconds) && request.seconds > 0 ? { delayMs: request.seconds * 1_000 } : undefined;
+    if (typeof this.waits.scheduleIfAbsent === 'function') {
+      return options ? this.waits.scheduleIfAbsent(wait, options) : this.waits.scheduleIfAbsent(wait);
+    }
+    return options ? this.waits.schedule(wait, options) : this.waits.schedule(wait);
   }
 }

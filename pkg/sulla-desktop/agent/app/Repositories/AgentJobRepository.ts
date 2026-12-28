@@ -170,6 +170,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
         AND created_at >= to_timestamp($3 / 1000.0)
         AND status IN ('running', 'parked', 'completed')
         AND jsonb_array_length(tasks) = 1
+        AND tasks -> 0 ->> 'status' IN ('queued', 'running', 'parked', 'completed')
         AND tasks -> 0 ->> 'label' = $4
       ORDER BY created_at DESC LIMIT 1`, [parentThreadId ?? null, parentAgentId ?? null, since, label]);
     return rows[0] ? this.map(rows[0]) : undefined;

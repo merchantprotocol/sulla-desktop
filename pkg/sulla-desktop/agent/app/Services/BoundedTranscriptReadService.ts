@@ -57,16 +57,15 @@ export class BoundedTranscriptReadService {
       index => `/rows/${ index }`,
     );
     const done = page.done && packed.count === page.rows.length;
-    const nextAfterId = packed.items.at(-1)?.id ?? page.nextAfterId;
-    return {
+    const nextAfterId = packed.count > 0 ? page.rows[packed.count - 1].id : page.nextAfterId;
+    return this.output.attachSummary({
       rows: packed.items,
       nextAfterId,
       done,
       hasMore: !done,
       nextCursor: done ? null : nextAfterId,
       maxBytes,
-      ...this.output.summarize(packed.truncated),
-    };
+    }, packed.truncated, maxBytes);
   }
 
   private async readField(input: BoundedTranscriptReadInput, maxBytes: number): Promise<BoundedTranscriptFieldRead> {

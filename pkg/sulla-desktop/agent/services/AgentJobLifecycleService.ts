@@ -45,6 +45,7 @@ export class AgentJobLifecycleService {
     private readonly settleReturn: (jobId: string, taskIndex: number) => Promise<boolean> = () => Promise.resolve(false),
     private readonly settleDelay: SettleRetryDelay = new TimerSettleRetryDelay(),
     private readonly resolveWaitingChildren: (jobId: string, taskIndex: number) => Promise<number> = () => Promise.resolve(0),
+    private readonly cancelRecoveryWait: (jobId: string, taskIndex: number, excludeWaitId?: string) => Promise<unknown> = () => Promise.resolve(false),
   ) {}
 
   openChildren(threadId: string): Promise<number> {
@@ -175,6 +176,8 @@ export class AgentJobLifecycleService {
 
   async resume(jobId: string, taskIndex: number): Promise<void> {
     await this.resumeTask(jobId, taskIndex);
+    await this.cancelRecoveryWait(jobId, taskIndex).catch(error =>
+      console.warn(`[AgentJobLifecycle] Failed to cancel restart-recovery wait for ${ jobId }#${ taskIndex }:`, error));
   }
 
   /**
@@ -182,10 +185,14 @@ export class AgentJobLifecycleService {
    * restart) is truthfully 'running' for the duration of the dispatched
    * turn that wakes it. parkTask/resumeTask already guard on the job's
    * current status, so this is safe to call even if another path raced it.
+   * Any stale restart-recovery wait row is cancelled so re-parking after this
+   * turn cannot resurrect a spurious recovery timer.
    */
-  async beginWakeTurn(jobId: string, taskIndex: number): Promise<void> {
+  async beginWakeTurn(jobId: string, taskIndex: number, options?: { excludeWaitId?: string }): Promise<void> {
     await this.resumeTask(jobId, taskIndex);
     this.dormantWakeTurns.add(`${ jobId }#${ taskIndex }`);
+    await this.cancelRecoveryWait(jobId, taskIndex, options?.excludeWaitId).catch(error =>
+      console.warn(`[AgentJobLifecycle] Failed to cancel restart-recovery wait for ${ jobId }#${ taskIndex }:`, error));
   }
 
   /** Re-park only if the woken turn ended without completing the job (still 'running'). */
@@ -269,4 +276,8 @@ export const agentJobLifecycle: AgentJobLifecycleService = new AgentJobLifecycle
   (jobId: string, taskIndex: number): Promise<boolean> => returnedTaskSettlement.settle(jobId, taskIndex),
   undefined,
   (jobId: string, taskIndex: number): Promise<number> => waitingChildrenResolver.countForTask(jobId, taskIndex),
+  async(jobId: string, taskIndex: number, excludeWaitId?: string): Promise<boolean> => {
+    const { agentWaitProvider } = await import('./AgentWaitServices');
+    return agentWaitProvider.cancelRestartRecoveryWait(jobId, taskIndex, excludeWaitId);
+  },
 );
