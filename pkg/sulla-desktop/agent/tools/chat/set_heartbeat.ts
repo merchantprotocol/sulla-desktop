@@ -30,6 +30,16 @@ export class SetChatHeartbeatWorker extends ChatHeartbeatTool {
     return super.call(validation.input);
   }
 
+  /**
+   * call() already ran the strict validator and handed over its normalized output
+   * (contract, stopReason, stopNote). Re-parsing through the public schemaDef would
+   * strip the internal stopReason/stopNote keys, so contractMet would record
+   * turned_off instead of contract_met. Pass the validated object through untouched.
+   */
+  protected parseInput(raw: unknown): Record<string, unknown> {
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {};
+  }
+
   protected async _validatedCall(input: ValidatedChatHeartbeatInput): Promise<ToolResponse> {
     try {
       const { threadId, channel } = this.resolveCaller();

@@ -105,8 +105,8 @@ export class ChatHeartbeatContractPolicy {
    * Human-set heartbeats never ask the human for a contract. A renewal that still fits inside
    * the 24 h lifetime keeps its start; otherwise the human's click opens a fresh window.
    */
-  humanWindow(previous: ChatHeartbeatPreviousWindow | undefined, now: number, contract?: ChatHeartbeatContract | null): ChatHeartbeatContractWindow {
-    const chosen = contract ?? (previous?.enabled && previous.contract ? previous.contract : null)
+  humanWindow(previous: ChatHeartbeatPreviousWindow | undefined, now: number): ChatHeartbeatContractWindow {
+    const chosen = (previous?.enabled && previous.contract ? previous.contract : null)
       ?? { done: ChatHeartbeatContractPolicy.HUMAN_DONE, maxMinutes: this.defaultMaxMinutes };
     const maxMinutes = Math.min(Math.max(chosen.maxMinutes, 1), this.ceilingMinutes);
     const expiresAt = now + maxMinutes * ChatHeartbeatContractPolicy.MINUTE_MS;

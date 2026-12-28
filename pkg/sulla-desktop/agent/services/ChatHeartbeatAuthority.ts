@@ -212,7 +212,7 @@ export class ChatHeartbeatAuthority {
       if (state?.enabled && state.expiresAt !== null && state.expiresAt <= this.ports.now()) {
         // Project deadline state without writing or touching the timer. Expiry
         // owns the system tombstone; its forthcoming revision is not invented.
-        return { ...this.status(state), enabled: false, intervalMinutes: null, nextAt: null, paused: false };
+        return { ...this.status(state), enabled: false, intervalMinutes: null, nextAt: null, paused: false, stopReason: 'expired' };
       }
       return state ? this.status(state) : this.emptyStatus(threadId);
     });
@@ -268,7 +268,8 @@ export class ChatHeartbeatAuthority {
         enabled: previous.enabled, startedAt: previous.startedAt, contract: previous.contract ?? null,
       } : undefined;
       const window = actor === 'human'
-        ? this.policy.humanWindow(previousWindow, now, normalizeChatHeartbeatConfig({ contract: config.contract as any }).contract)
+        // A human never supplies a contract: a renewal keeps the running one, otherwise "Set by you in this chat".
+        ? this.policy.humanWindow(previousWindow, now)
         : this.policy.agentWindow(this.policy.contractFrom(config.contract as ChatHeartbeatContractDraft | null | undefined), previousWindow, now);
       if (window.contract.watchJobId) await this.assertWatchable(window.contract.watchJobId);
 
