@@ -157,6 +157,11 @@ export class LauncherCapabilityLiveSet implements CapabilityLifecycleLiveness {
     return !!run && this.live.get(jti)?.run === run;
   }
 
+  /** True while any run of `jti` holds its lifecycle open (cleanup must keep that container, R0). */
+  hasLiveRun(jti: string): boolean {
+    return !!jti && this.live.has(jti);
+  }
+
   /**
    * Verify that `(jti, run)` is live both in the in-process set AND in the
    * Redis mirror with the exact same run nonce. Returns `{ live: 'unknown' }`

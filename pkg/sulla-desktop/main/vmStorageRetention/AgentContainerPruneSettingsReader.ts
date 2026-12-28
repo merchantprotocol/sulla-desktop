@@ -4,6 +4,7 @@
 
 import type { AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
 import {
+  DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS,
   DEFAULT_AGENT_CONTAINER_LOW_DISK_USED_PERCENT,
   DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS,
   DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS,
@@ -53,6 +54,8 @@ export class AgentContainerPruneSettingsReader {
         terminalGraceMs:           Math.min(DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS, settings.agentContainerRetentionMs),
         // Blocked/failed/lost/stopped tasks are recovery sources: hours, not minutes.
         recoveryGraceMs:           Math.min(DEFAULT_AGENT_CONTAINER_RECOVERY_GRACE_MS, settings.agentContainerRetentionMs),
+        // Under disk pressure a terminal container must still have been stopped this long.
+        lowDiskGraceMs:            Math.min(DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS, settings.agentContainerRetentionMs),
         supersededGraceMs:         DEFAULT_AGENT_CONTAINER_SUPERSEDED_GRACE_MS,
         lowDiskTriggerUsedPercent: DEFAULT_AGENT_CONTAINER_LOW_DISK_USED_PERCENT,
         ...(this.isPressureLowDisk() ? { pressureLowDisk: true } : {}),

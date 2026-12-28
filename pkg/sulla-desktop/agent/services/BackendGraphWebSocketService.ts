@@ -1022,6 +1022,30 @@ export class BackendGraphWebSocketService {
       || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
   }
 
+  /**
+   * Container cleanup (R0): the thread owns its container while a turn runs, while a dispatched turn
+   * waits for readiness/admission, while a completion wake is in flight or a completion handoff is
+   * pending (the moment a chat's last child job finishes), and while a runner owns it. Before this
+   * service exists nothing can be proven idle, so the answer is owned (cleanup keeps the container).
+   */
+  static isThreadOwnedForCleanup(threadId: string): boolean {
+    const service = backendGraphWebSocketServiceInstance;
+    if (!service) return true;
+    try {
+      return service.ownsThreadForCleanup(threadId);
+    } catch {
+      return true;
+    }
+  }
+
+  ownsThreadForCleanup(threadId: string): boolean {
+    return this.hasActiveRunForThread(threadId)
+      || this.hasReadinessWaitForThread(threadId)
+      || this.hasCompletionWakeFlightForThread(threadId)
+      || BackendGraphWebSocketService.hasPendingCompletionHandoff(threadId)
+      || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
+  }
+
   /** Completion recovery must preserve the live turn, its handoffs, and queued admission. */
   static isCompletionRecoveryOwned(channelId: string, threadId: string): boolean {
     const service = backendGraphWebSocketServiceInstance;

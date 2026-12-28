@@ -50,6 +50,8 @@ import { PersistenceKeyHasher } from './AgentWorkspacePersistenceKeyHasher';
 import { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
 import { AgentWorkspaceSweeper } from './AgentWorkspaceSweeper';
 import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './repositories/AgentWorkspaceTaskThreadRepository';
+import { AgentContainerOwnerLivenessGuard, type AgentContainerOwnerLivenessSources } from './AgentContainerOwnerLivenessGuard';
+import { DesktopAgentOwnerLivenessSources } from './DesktopAgentOwnerLivenessSources';
 import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import { SettingsDrivenAgentContainerPruner, type AgentContainerPruneSettingsPort } from './SettingsDrivenAgentContainerPruner';
 import { StoppedAgentContainerGitStateProbe } from './StoppedAgentContainerGitStateProbe';
@@ -58,6 +60,7 @@ import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifec
 import { AgentContainerLifecyclePolicy } from './AgentContainerLifecyclePolicy';
 import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from './AgentContainerLifecycleTypes';
 import { AgentContainerRemover } from './AgentContainerRemover';
+import { AgentContainerRecoveryBackup } from './AgentContainerRecoveryBackup';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
@@ -68,7 +71,7 @@ export class AgentContainerPruneRuntimeFactory {
     private readonly userDataPath: string = Electron.app.getPath('userData'),
     private readonly environment: NodeJS.ProcessEnv = process.env,
     private readonly guestCommand: (args: string[]) => Promise<string> = args => runGuest(args),
-    private readonly jobsRepository: Pick<typeof agentJobProvider.jobs, 'job'> & Partial<Pick<typeof agentJobProvider.jobs, 'findByTaskThread'>> = agentJobProvider.jobs,
+    private readonly jobsRepository: Pick<typeof agentJobProvider.jobs, 'job'> & Partial<Pick<typeof agentJobProvider.jobs, 'findByTaskThread' | 'openChildrenForThread'>> = agentJobProvider.jobs,
     private readonly readStatfs: StatfsReader = pathValue => statfsSync(pathValue),
     private readonly logger: AgentContainerPruneLogger = Logging['agent-prune'],
     private readonly guestScript: GuestScriptRunnerPort = { run: (args, input, timeoutMs) => runGuest(args, input, timeoutMs) },
@@ -82,6 +85,8 @@ export class AgentContainerPruneRuntimeFactory {
     /** The AgentDependencyReclaimer for the C6 deps step, under the shared removal gate. */
     private readonly dependencyReclaimer: () => AgentContainerDependencyReclaimerPort | undefined =
       () => new AgentDependencyReclaimRuntimeFactory().createPruneReclaimer(AgentWorkspaceRemovalGateRegistry.shared()),
+    /** Epic B's live-runtime signals; a container whose chat or job is live is never removed (R0). */
+    private readonly ownerLiveness: () => AgentContainerOwnerLivenessSources = () => new DesktopAgentOwnerLivenessSources(),
   ) {}
 
   createPruner(retentionMs?: number, lifecycle?: AgentContainerLifecycleSettings): AgentContainerPruner {
@@ -107,12 +112,25 @@ export class AgentContainerPruneRuntimeFactory {
       directories:  new GuestConversationWorkspaceRemover(this.guestScript, this.conversationsRoot),
       stoppedProbe: this.stoppedContainerGitProbe(),
     });
-    const remover = new AgentContainerRemover({ inventory, gate: AgentWorkspaceRemovalGateRegistry.shared(), logger: this.logger, gitSafety });
+    const stoppedProbe = this.stoppedContainerGitProbe();
+    const remover = new AgentContainerRemover({
+      inventory,
+      gate: AgentWorkspaceRemovalGateRegistry.shared(),
+      logger: this.logger,
+      gitSafety,
+      recoveryBackup: new AgentContainerRecoveryBackup(this.guestScript, stoppedProbe),
+    });
 
     return new AgentContainerPruner({
       inventory,
       jobs,
-      policy: new AgentContainerPruneEligibilityPolicy(config.retentionMs),
+      policy: new AgentContainerPruneEligibilityPolicy(
+        config.retentionMs,
+        undefined,
+        lifecycle?.terminalGraceMs,
+        lifecycle?.recoveryGraceMs,
+        lifecycle?.lowDiskGraceMs,
+      ),
       usage: diskUsage,
       results,
       lock,
@@ -120,6 +138,7 @@ export class AgentContainerPruneRuntimeFactory {
       config,
       workspaces: this.createWorkspaceSweeper(config, inventory, hasher, remover),
       lifecycle: this.createLifecycle(config, remover, lifecycle),
+      liveness: new AgentContainerOwnerLivenessGuard(this.ownerLiveness()),
     });
   }
 
