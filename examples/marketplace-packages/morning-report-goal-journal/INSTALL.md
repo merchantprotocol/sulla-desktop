@@ -28,7 +28,8 @@ schedule, Decide items, projects and routines. That's expected.
 ## 3. First collector run
 
 The workflow runs daily at 6:30 AM local time. To fill the dashboard now, click
-**Refresh now** on the dashboard (it asks Sulla to run the `morning-report` workflow), or run
+**Refresh now** on the dashboard (it sends Sulla a chat prompt asking it to run the
+`morning-report` workflow), or run
 the workflow from the Workflows/Routines screen. When it finishes, `data.json` appears next
 to `index.html` and the dashboard updates by itself.
 
@@ -42,7 +43,10 @@ sections, and the dashboard lists the reason under collector notices.
 - **Schedule timezone:** the schedule's `timezone: ""` means "this computer's local time".
   Set an IANA name (for example `"America/Chicago"` or `"Europe/Berlin"`) to pin it.
 - **Journal timezone** (day rollover in both pages, "today" in the collector): set
-  `settings.timezone` in `Dashboards/morning-report/journal.json`. Empty = local.
+  `settings.timezone` in `Dashboards/morning-report/journal.json`. When it's empty, the first
+  page you open (dashboard or check-ins) saves your browser's timezone there, so the collector
+  uses your zone from its next run on. Change it any time; a non-empty value is never overwritten.
+  Both pages always show times in this zone (or your browser's zone), never the collector's.
 - **Display name** (the "Morning, Alex." greeting): set `settings.displayName` in
   `journal.json`. Empty = "Morning." / "Evening.".
 

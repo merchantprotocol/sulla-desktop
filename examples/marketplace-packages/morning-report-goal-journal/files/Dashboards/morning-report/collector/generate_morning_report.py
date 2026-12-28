@@ -45,6 +45,7 @@ class TimezoneNameValidator:
 
     def __init__(self) -> None:
         self._name_re = re.compile(r"^[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)*$")
+        self._tzdata_present: bool | None = None
 
     def is_valid(self, candidate: Any) -> bool:
         if not isinstance(candidate, str):
@@ -54,13 +55,27 @@ class TimezoneNameValidator:
             return False
         try:
             import zoneinfo
-
-            zoneinfo.ZoneInfo(name)
-            return True
         except ImportError:
             return True
+        try:
+            zoneinfo.ZoneInfo(name)
+            return True
+        except zoneinfo.ZoneInfoNotFoundError:
+            # Without any tzdata on this host Python can't check names at all; like a
+            # missing zoneinfo module, keep the well-shaped name (Postgres has its own
+            # tz database) instead of silently dropping the user's zone to UTC. With
+            # tzdata present, an unknown name really is invalid.
+            return not self._has_tzdata(zoneinfo)
         except Exception:
             return False
+
+    def _has_tzdata(self, zoneinfo_module: Any) -> bool:
+        if self._tzdata_present is None:
+            try:
+                self._tzdata_present = bool(zoneinfo_module.available_timezones())
+            except Exception:
+                self._tzdata_present = False
+        return self._tzdata_present
 
 
 class SystemTimezoneDetector:
@@ -417,7 +432,15 @@ class MarkdownStripper:
 
 
 class CalendarCollector:
-    """Collects today's non-cancelled calendar events in the configured timezone."""
+    """Collects non-cancelled calendar events around today in the configured timezone.
+
+    The fetched window is widened by WINDOW_PAD_HOURS on both sides of the
+    configured zone's day (14h covers every UTC offset), so a run that resolved a different zone than the
+    viewer (e.g. UTC in the VM) still includes the viewer's whole local day.
+    The dashboard filters the events down to its own local day.
+    """
+
+    WINDOW_PAD_HOURS = 14
 
     def __init__(
         self,
@@ -433,12 +456,16 @@ class CalendarCollector:
 
     def collect(self) -> list[dict[str, Any]]:
         tz_sql = self._tz_name.replace("'", "''")
+        pad = int(self.WINDOW_PAD_HOURS)
+        day_start = f"(date_trunc('day', now() AT TIME ZONE '{tz_sql}') AT TIME ZONE '{tz_sql}')"
+        window_start = f"({day_start} - interval '{pad} hours')"
+        window_end = f"({day_start} + interval '1 day' + interval '{pad} hours')"
         sql = (
             "SELECT id, title, start_time, end_time, all_day, location, people, description "
             "FROM calendar_events "
-            f"WHERE start_time < ((date_trunc('day', now() AT TIME ZONE '{tz_sql}') + interval '1 day') AT TIME ZONE '{tz_sql}') "
-            f"  AND (end_time > (date_trunc('day', now() AT TIME ZONE '{tz_sql}') AT TIME ZONE '{tz_sql}') "
-            f"       OR start_time >= (date_trunc('day', now() AT TIME ZONE '{tz_sql}') AT TIME ZONE '{tz_sql}')) "
+            f"WHERE start_time < {window_end} "
+            f"  AND (end_time > {window_start} "
+            f"       OR start_time >= {window_start}) "
             "  AND COALESCE(status, 'confirmed') != 'cancelled' "
             "ORDER BY COALESCE(all_day, false) DESC, start_time ASC, id ASC"
         )
@@ -1442,8 +1469,10 @@ class RoutinesCollector:
         freq = str(config.get("frequency") or "").strip().lower()
         desc = str(config.get("triggerDescription") or "").strip()
         label = str(schedule_trigger.get("label") or "").strip()
-        tz_name = str(config.get("timezone") or "").strip() or self._default_timezone
-        tz_abbr = self._tz_abbreviations.get(tz_name, tz_name.split("/")[-1])
+        # An empty schedule timezone fires in the host's local zone (the scheduler's
+        # default), which is not necessarily the zone this collector resolved.
+        tz_name = str(config.get("timezone") or "").strip()
+        tz_abbr = self._tz_abbreviations.get(tz_name, tz_name.split("/")[-1]) if tz_name else "local time"
 
         if freq == "every-minutes":
             raw_interval = (
@@ -1553,6 +1582,8 @@ class MorningReportSchemaValidator:
         self._require_iso(payload.get("generatedAt"), "generatedAt")
         self._require_non_empty_str(payload.get("timezone"), "timezone")
         self._require_non_empty_str(payload.get("source"), "source")
+        if "timezoneSource" in payload:
+            self._require_non_empty_str(payload.get("timezoneSource"), "timezoneSource")
 
         self._validate_schedule(payload.get("schedule"))
         self._validate_decisions(payload.get("decisions"))
@@ -1710,6 +1741,7 @@ class MorningReportGenerator:
         output_path: Path = Path(MorningReportConfigResolver.DEFAULT_FILES_ROOT) / "Dashboards" / "morning-report" / "data.json",
         timezone_name: str = "UTC",
         source_name: str = "morning-report-workflow",
+        timezone_source: str = "default",
     ) -> None:
         self._calendar = calendar_collector
         self._decisions = decisions_collector
@@ -1721,6 +1753,7 @@ class MorningReportGenerator:
         self._output_path = output_path
         self._timezone_name = timezone_name
         self._source_name = source_name
+        self._timezone_source = timezone_source
 
     def generate(self) -> dict[str, Any]:
         warnings: list[str] = []
@@ -1757,6 +1790,7 @@ class MorningReportGenerator:
             "schemaVersion": 1,
             "generatedAt": self._ts.now_utc_iso(),
             "timezone": self._timezone_name,
+            "timezoneSource": self._timezone_source,
             "source": self._source_name,
             "schedule": schedule,
             "decisions": decisions,
@@ -1902,6 +1936,7 @@ class MorningReportApplication:
             timestamp_formatter=ts,
             output_path=self._output_path,
             timezone_name=self._timezone_name,
+            timezone_source=self._settings.timezone_source,
         )
 
         payload = generator.generate()
