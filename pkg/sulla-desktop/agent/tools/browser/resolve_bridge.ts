@@ -6,6 +6,7 @@
 // resolve_bridge.ts — Resolve an inline browser session for agent browser tools.
 
 import { inlineBrowserSessionService, type InlineBrowserSessionServicePort } from '@pkg/main/browserTabs/InlineBrowserSessionService';
+import { BrowserTabIdleReaperRegistry, type BrowserTabIdleReaper } from '@pkg/agent/services/BrowserTabIdleReaper';
 
 import type { GuestBridge } from '@pkg/main/browserTabs/GuestBridge';
 import type { TabCaller } from '@pkg/main/browserTabs/TabCaller';
@@ -68,13 +69,18 @@ class InlineBrowserBridgeInstrumenter {
 
 /** Resolves an agent-accessible bridge and instruments its activity/status updates. */
 export class InlineBrowserBridgeResolver {
-  constructor(private readonly sessions: Pick<InlineBrowserSessionServicePort, 'bridgeForAgent' | 'runAction'>) {}
+  constructor(
+    private readonly sessions: Pick<InlineBrowserSessionServicePort, 'bridgeForAgent' | 'runAction'>,
+    private readonly idleReaper: () => BrowserTabIdleReaper = () => BrowserTabIdleReaperRegistry.get(),
+  ) {}
 
   async resolveBridge(assetId: string | undefined, _caller: TabCaller, activity?: string): Promise<BridgeResolution | ToolResponse> {
     const resolved = await this.sessions.bridgeForAgent(assetId);
     if ('error' in resolved) {
       return { successBoolean: false, responseString: resolved.error };
     }
+    // Every browser tool call against a session counts as use for the idle reaper.
+    this.idleReaper().touch(resolved.sessionId);
     return {
       bridge: new InlineBrowserBridgeInstrumenter(this.sessions).instrument(resolved.bridge, resolved.sessionId, activity),
       assetId: resolved.assetId,
