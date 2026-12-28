@@ -107,6 +107,13 @@ if (agentTestConfig.test) {
   agentTestConfig.test.include = [
     ...(agentTestConfig.test.include ?? []),
     'services/sulla-workflows/src/toolClient.spec.ts',
+    // Workflow engine stability (epic #4677): engine core, canonical tool targets, agent-step outcomes
+    'packages/workflow-engine/src/*.spec.ts',
+    'packages/runtime-protocol/src/*.spec.ts',
+    'services/sulla-workflows/src/DesktopAgentLauncher.spec.ts',
+    'services/sulla-workflows/src/WorkflowToolGateway.spec.ts',
+    'services/sulla-workflows/src/StandaloneResponsePolicy.spec.ts',
+    'services/sulla-workflows/src/runner.spec.ts',
     'pkg/sulla-desktop/components/studio/teams/TeamsListEditor.spec.ts',
     // Chat tabs never go black (epic #3974)
     'pkg/sulla-desktop/window/ChatViewOnScreenProbe.spec.ts',
