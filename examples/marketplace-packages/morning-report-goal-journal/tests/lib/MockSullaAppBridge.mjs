@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export class MockSullaAppBridge {
-  constructor({ appDir, manifest, coach = null, page = 'index.html' }) {
+  constructor({ appDir, manifest, coach = null, page = 'index.html', readOnly = false }) {
     this.appDir = appDir;
+    this.readOnly = readOnly;
     this.manifest = manifest;
     this.coach = coach;
     this.page = page;
@@ -57,7 +58,7 @@ export class MockSullaAppBridge {
     const later = value => new win.Promise(resolve => win.setTimeout(() => resolve(value), 0));
     const fail = (code, msg, extra) => new win.Promise((_, reject) => win.setTimeout(() => reject(bridge.makeError(win, code, msg, extra)), 0));
 
-    const files = Object.freeze({
+    const filesApi = {
       read(p) {
         const r = bridge.resolve(p, 'read');
 
@@ -101,7 +102,11 @@ export class MockSullaAppBridge {
 
         return () => bridge.watchListeners.delete(listener);
       },
-    });
+    };
+
+    // Read-only bridge (pre-grant preview): no write function, like a page without the files grant.
+    if (bridge.readOnly) delete filesApi.write;
+    const files = Object.freeze(filesApi);
 
     const chat = Object.freeze({
       send(threadKey, text, context) {

@@ -7,8 +7,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, before, after, describe, it } from 'node:test';
 
+import { BrowserTimezone } from './lib/BrowserTimezone.mjs';
 import { CollectorRunner } from './lib/CollectorRunner.mjs';
 import { FreshInstallFixture } from './lib/FreshInstallFixture.mjs';
+import { JournalTimezoneSeedAudit } from './lib/JournalTimezoneSeedAudit.mjs';
 import { MockSullaAppBridge } from './lib/MockSullaAppBridge.mjs';
 import { PackageLayout } from './lib/PackageLayout.mjs';
 import { PageHarness } from './lib/PageHarness.mjs';
@@ -16,25 +18,33 @@ import { PackagePaths } from './lib/PackagePaths.mjs';
 
 const layout = new PackageLayout();
 const TARGET = PackagePaths.APP_TARGET;
+const BROWSER_ZONE = 'America/New_York';
 
 describe('S3 index.html on a fresh install', () => {
   let fx;
   let appDir;
   let manifest;
   let harness;
+  let starterJournal;
+  const zone = new BrowserTimezone(BROWSER_ZONE);
 
   before(async () => {
     const { FilesAppManifestParser } = await import('@pkg/main/filesApp/FilesAppManifestParser');
 
     fx = await FreshInstallFixture.create({ layout });
     appDir = fx.installApp().appDir;
+    starterJournal = fs.readFileSync(path.join(appDir, 'journal.json'), 'utf8');
     manifest = new FilesAppManifestParser().parse(fs.readFileSync(path.join(appDir, '_sulla-app.yaml')), TARGET).manifest;
   });
-  afterEach(() => harness?.close());
+  afterEach(() => {
+    harness?.close();
+    zone.restore();
+  });
   after(() => fx.dispose());
 
-  const open = async () => {
-    const bridge = new MockSullaAppBridge({ appDir, manifest, page: 'index.html' });
+  const open = async (bridgeOptions = {}) => {
+    zone.apply();
+    const bridge = new MockSullaAppBridge({ appDir, manifest, page: 'index.html', ...bridgeOptions });
 
     harness = await new PageHarness({ appDir, page: 'index.html', bridge }).open();
     await harness.settle(600);
@@ -57,18 +67,42 @@ describe('S3 index.html on a fresh install', () => {
     assert.match(h.text('#mr-banner-title'), /no report yet/i);
     assert.doesNotMatch(h.text('#mr-banner'), /invalid|malformed|could not parse/i);
     assert.ok(!shown(h, 'mr-bridge-banner'), 'granted bridge still shows the read-only preview banner');
-    // Opening may only adopt the browser timezone into an empty journal settings.timezone (S7); nothing else.
-    const starter = JSON.parse(fs.readFileSync(path.join(layout.appDir(), 'journal.json'), 'utf8'));
+    // The timezone seeder may write journal.json once (settings.timezone := browser zone), nothing else.
+    const problems = new JournalTimezoneSeedAudit({ before: starterJournal }).check(bridge.writes, BROWSER_ZONE, { expectSeed: true });
 
-    for (const w of bridge.writes) {
-      assert.equal(w.path, 'journal.json', `opening the dashboard wrote ${ w.path }`);
-      const j = JSON.parse(w.content);
-
-      assert.ok(typeof j.settings?.timezone === 'string' && j.settings.timezone.length > 0, 'opening wrote journal.json without adopting a timezone');
-      assert.deepEqual(j.goals, starter.goals, 'opening the dashboard changed goals');
-      assert.equal(j.settings.displayName, starter.settings.displayName, 'opening the dashboard changed displayName');
-    }
+    assert.deepEqual(problems, []);
     assert.deepEqual(bridge.protocolErrors, []);
+  });
+
+  // risk: data accuracy — a zone the user already chose must never be rewritten on open
+  it('opening writes nothing when settings.timezone is already set', async () => {
+    const journalFile = path.join(appDir, 'journal.json');
+    const journal = JSON.parse(starterJournal);
+
+    journal.settings.timezone = 'Asia/Tokyo';
+    const seeded = JSON.stringify(journal, null, 2);
+
+    fs.writeFileSync(journalFile, seeded);
+    try {
+      const { h, bridge } = await open();
+
+      await h.settle(800);
+      assert.deepEqual(h.errors, []);
+      assert.deepEqual(new JournalTimezoneSeedAudit({ before: journal }).check(bridge.writes, BROWSER_ZONE, { expectSeed: false }), []);
+      assert.equal(fs.readFileSync(journalFile, 'utf8'), seeded, 'journal.json changed on disk');
+    } finally {
+      fs.writeFileSync(journalFile, starterJournal);
+    }
+  });
+
+  // risk: permissions — a read-only (pre-grant) bridge must never be written through
+  it('opening writes nothing when the bridge is read-only', async () => {
+    const { h, bridge } = await open({ readOnly: true });
+
+    await h.settle(800);
+    assert.equal(typeof h.window.sullaApp.files.write, 'undefined', 'harness read-only bridge still exposes write');
+    assert.deepEqual(bridge.writes, []);
+    assert.equal(fs.readFileSync(path.join(appDir, 'journal.json'), 'utf8'), starterJournal, 'journal.json changed on disk');
   });
 
   it('Goal Progress renders from the starter journal (empty goals, zero streak, add CTA)', async () => {

@@ -11,6 +11,7 @@ import { after, afterEach, before, describe, it } from 'node:test';
 import { BrowserTimezone } from './lib/BrowserTimezone.mjs';
 import { CollectorRunner } from './lib/CollectorRunner.mjs';
 import { FreshInstallFixture } from './lib/FreshInstallFixture.mjs';
+import { JournalTimezoneSeedAudit } from './lib/JournalTimezoneSeedAudit.mjs';
 import { MockSullaAppBridge } from './lib/MockSullaAppBridge.mjs';
 import { PackageLayout } from './lib/PackageLayout.mjs';
 import { PackagePaths } from './lib/PackagePaths.mjs';
@@ -105,7 +106,7 @@ describe('S7 timezone follows the browser on a fresh install', () => {
 
   // risk: data accuracy — first load adopts the browser zone so the collector stops guessing
   it('first load with empty settings.timezone writes the browser zone through the bridge and keeps other settings', async () => {
-    seedJournal({ timezone: '', displayName: 'Test Person', weekStartsOn: 'monday' });
+    const seeded = seedJournal({ timezone: '', displayName: 'Test Person', weekStartsOn: 'monday' });
     seedSystemUtcData();
     const { h, bridge } = await openIndex();
 
@@ -113,7 +114,7 @@ describe('S7 timezone follows the browser on a fresh install', () => {
       .catch(() => assert.fail(`no journal.json write set settings.timezone=${ BROWSER_ZONE } (writes: ${ JSON.stringify(bridge.writes.map(w => w.path)) })`));
     assert.deepEqual(h.errors, []);
     assert.deepEqual(bridge.protocolErrors, []);
-    assert.ok(bridge.writes.every(w => w.path === PackagePaths.JOURNAL), `unexpected writes: ${ bridge.writes.map(w => w.path).join(', ') }`);
+    assert.deepEqual(new JournalTimezoneSeedAudit({ before: seeded }).check(bridge.writes, BROWSER_ZONE, { expectSeed: true }), []);
     const saved = readJournal();
 
     assert.equal(saved.settings.timezone, BROWSER_ZONE);
