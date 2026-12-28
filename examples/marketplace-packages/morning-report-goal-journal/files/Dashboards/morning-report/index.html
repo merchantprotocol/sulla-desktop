@@ -3116,15 +3116,17 @@
   }
 
   /**
-   * PtCalendarClock — user-timezone date keys, sprint calendar math, and time formatters.
+   * CalendarClock — user-timezone date keys, sprint calendar math, and time formatters.
    * Timezone precedence: journal.json settings.timezone → legacy journal.json timezone →
    * this browser's local timezone (empty = local).
    */
-  class PtCalendarClock {
+  class CalendarClock {
     constructor(dom, defaultTimezone = '') {
       this.dom = dom;
       this.localTimezone = this.detectLocalTimezone();
       this.defaultTimezone = this.isValidTimezone(defaultTimezone) ? defaultTimezone.trim() : this.localTimezone;
+      /** 'journal' once journal.json names a valid zone, otherwise 'local' (this browser). */
+      this.timezoneSource = 'local';
     }
 
     detectLocalTimezone() {
@@ -3135,6 +3137,15 @@
         // Fall through to UTC.
       }
       return 'UTC';
+    }
+
+    /** Zone-provider interface used by JournalTimezoneSeeder. */
+    detectedZone() {
+      return this.localTimezone;
+    }
+
+    isValidZone(candidate) {
+      return this.isValidTimezone(candidate);
     }
 
     isValidTimezone(candidate) {
@@ -3152,27 +3163,34 @@
       const raw = journalRaw && typeof journalRaw === 'object' && !Array.isArray(journalRaw) ? journalRaw : {};
       const settings = raw.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings) ? raw.settings : {};
       let next = this.localTimezone;
+      let source = 'local';
       if (this.isValidTimezone(settings.timezone)) {
         next = settings.timezone.trim();
+        source = 'journal';
       } else if (this.isValidTimezone(raw.timezone)) {
         next = raw.timezone.trim();
+        source = 'journal';
       }
+      this.timezoneSource = source;
       const changed = next !== this.defaultTimezone;
       this.defaultTimezone = next;
       return changed;
     }
 
-    resolveTimezone(candidate) {
-      const tz = this.dom.cleanString(candidate, this.defaultTimezone);
-      try {
-        new Intl.DateTimeFormat('en-US', { timeZone: tz }).format(0);
-        return tz;
-      } catch (_) {
-        return this.defaultTimezone;
-      }
+    /**
+     * Zone the ops sections render in. The page's own zone wins (journal setting, else this
+     * browser). The snapshot's zone is used only when the collector took it from the journal
+     * and this page has not loaded a journal zone itself; a collector zone from the VM's
+     * system/env/default (usually UTC) is never used for display.
+     */
+    resolveDisplayTimezone(snapshotTimezone, snapshotSource) {
+      if (this.timezoneSource === 'journal') return this.defaultTimezone;
+      const fromJournal = typeof snapshotSource === 'string' && snapshotSource.trim().indexOf('journal') === 0;
+      if (fromJournal && this.isValidTimezone(snapshotTimezone)) return snapshotTimezone.trim();
+      return this.defaultTimezone;
     }
 
-    ptDateKey(dateInput) {
+    localDateKey(dateInput) {
       const d = dateInput instanceof Date ? dateInput : (typeof dateInput === 'number' ? new Date(dateInput) : new Date());
       return new Intl.DateTimeFormat('en-CA', {
         timeZone: this.defaultTimezone,
@@ -3194,7 +3212,7 @@
 
     addDays(isoDate, deltaDays) {
       const ms = this.isoToUtcNoonMs(isoDate);
-      if (!Number.isFinite(ms)) return this.ptDateKey();
+      if (!Number.isFinite(ms)) return this.localDateKey();
       const next = new Date(ms + deltaDays * 86400000);
       const y = next.getUTCFullYear();
       const m = String(next.getUTCMonth() + 1).padStart(2, '0');
@@ -3211,7 +3229,7 @@
 
     weekStartMonday(isoDate) {
       const ms = this.isoToUtcNoonMs(isoDate);
-      if (!Number.isFinite(ms)) return this.ptDateKey();
+      if (!Number.isFinite(ms)) return this.localDateKey();
       const dayOfWeek = new Date(ms).getUTCDay(); // 0 Sun .. 6 Sat
       const offset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
       return this.addDays(isoDate, offset);
@@ -3425,7 +3443,7 @@
     }
 
     createEmptyState(ptDate) {
-      const todayDate = this.clock.isIsoDate(ptDate) ? ptDate : this.clock.ptDateKey();
+      const todayDate = this.clock.isIsoDate(ptDate) ? ptDate : this.clock.localDateKey();
       const year = todayDate.slice(0, 4);
       const month = Number(todayDate.slice(5, 7));
       const quarter = Math.floor((month - 1) / 3) + 1;
@@ -3490,7 +3508,7 @@
 
     normalizeState(raw, ptDate) {
       if (this.clock.applyPreferredTimezone(raw)) {
-        ptDate = this.clock.ptDateKey();
+        ptDate = this.clock.localDateKey();
       }
       const base = this.createEmptyState(ptDate);
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -3573,7 +3591,7 @@
     }
 
     getTodayDailyItems(state, dateKey) {
-      const targetDate = dateKey || (state.today && state.today.date) || this.clock.ptDateKey();
+      const targetDate = dateKey || (state.today && state.today.date) || this.clock.localDateKey();
       const all = Array.isArray(state.goals && state.goals.daily) ? state.goals.daily : [];
       return all.filter(d => d && (!d.date || d.date === targetDate));
     }
@@ -3977,7 +3995,7 @@
       this.filePath = 'journal.json';
       this.autosaveDelayMs = 2600;
 
-      this._state = this.calculator.createEmptyState(this.clock.ptDateKey());
+      this._state = this.calculator.createEmptyState(this.clock.localDateKey());
       this._versionId = null;
       this._lastWrittenVersionId = null;
       this._writeChain = Promise.resolve();
@@ -3985,6 +4003,7 @@
       this._loaded = false;
       this._revoked = false;
       this._corruptFile = false;
+      this._loadedFromFile = false;
       this._dirtyDraft = null;
       this._autosaveTimer = null;
       this._unwatchFiles = null;
@@ -4009,6 +4028,17 @@
 
     isCorrupt() {
       return this._corruptFile;
+    }
+
+    /** True only when journal.json was read and parsed successfully over the bridge. */
+    isLoadedFromFile() {
+      return this._loadedFromFile;
+    }
+
+    /** Re-reads journal.json after an out-of-band write (same path as a files.watch event). */
+    reloadFromFile() {
+      this._handleWatchEvent({ paths: ['journal.json'] });
+      return this._writeChain;
     }
 
     getState() {
@@ -4078,7 +4108,7 @@
     }
 
     async _readRemote() {
-      const todayPt = this.clock.ptDateKey();
+      const todayPt = this.clock.localDateKey();
       if (this.isGranted()) {
         try {
           const res = await this.win.sullaApp.files.read(this.filePath);
@@ -4152,15 +4182,16 @@
       this._state = remote.state;
       this._versionId = remote.versionId;
       this._loaded = true;
+      this._loadedFromFile = Boolean(this.isGranted() && remote.exists && !remote.corrupt && !remote.error);
 
-      const todayPt = this.clock.ptDateKey();
+      const todayPt = this.clock.localDateKey();
       if (!remote.corrupt) {
         const previewClone = JSON.parse(JSON.stringify(this._state));
         const needsRollover = this.calculator.applyRolloverIfNeeded(previewClone, todayPt);
         if (needsRollover) {
           if (this.isGranted() && remote.exists) {
             await this.mutate((draft) => {
-              this.calculator.applyRolloverIfNeeded(draft, this.clock.ptDateKey());
+              this.calculator.applyRolloverIfNeeded(draft, this.clock.localDateKey());
             });
           } else {
             this._state = previewClone;
@@ -4369,6 +4400,105 @@
   }
 
   /**
+   * JournalTimezoneSeeder — on first load, persists this browser's detected IANA timezone into
+   * journal.json settings.timezone when that setting is empty, so the collector (which runs in a
+   * UTC VM) resolves the user's zone from the journal. It edits the raw file: only
+   * settings.timezone changes, every other field (and updatedAt) stays byte-identical. It never
+   * overwrites a non-empty value, re-checks after a version conflict, and skips when the bridge
+   * can't write or journal.json wasn't loaded cleanly.
+   */
+  class JournalTimezoneSeeder {
+    constructor(files, store, zoneProvider) {
+      this._files = files || null;
+      this._store = store;
+      this._zoneProvider = zoneProvider;
+      this._path = 'journal.json';
+      this._maxAttempts = 4;
+    }
+
+    _isPlainObject(value) {
+      return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    _hasTimezone(settings) {
+      return this._isPlainObject(settings) && typeof settings.timezone === 'string' && Boolean(settings.timezone.trim());
+    }
+
+    _isConflict(err) {
+      const code = err && typeof err.code === 'string' ? err.code : '';
+      return code === 'VERSION_CONFLICT' || String((err && err.message) || err || '').indexOf('VERSION_CONFLICT') !== -1;
+    }
+
+    _canWrite() {
+      return Boolean(
+        this._files
+        && typeof this._files.read === 'function'
+        && typeof this._files.write === 'function'
+        && this._store.isGranted()
+        && this._store.isLoadedFromFile()
+      );
+    }
+
+    /**
+     * Splices the new value into the raw text so every other byte is unchanged. The splice is
+     * accepted only if it parses back to exactly the intended object; otherwise (e.g. no
+     * settings.timezone key yet) it falls back to a 2-space re-serialization.
+     */
+    _serialize(raw, intended, zone) {
+      const expected = JSON.stringify(intended);
+      const spliced = raw.replace(
+        /("settings"\s*:\s*\{[^{}]*?"timezone"\s*:\s*)"\s*"/,
+        (_, head) => head + JSON.stringify(zone)
+      );
+      if (spliced !== raw) {
+        try {
+          if (JSON.stringify(JSON.parse(spliced)) === expected) return spliced;
+        } catch (_) {
+          // Fall through to re-serialization.
+        }
+      }
+      const trailing = (raw.match(/\s*$/) || [''])[0];
+      return JSON.stringify(intended, null, 2) + trailing;
+    }
+
+    async seedIfEmpty() {
+      if (!this._canWrite()) return { seeded: false, reason: 'NOT_WRITABLE' };
+      const zone = this._zoneProvider.detectedZone();
+      if (!this._zoneProvider.isValidZone(zone)) return { seeded: false, reason: 'NO_ZONE' };
+
+      for (let attempt = 0; attempt < this._maxAttempts; attempt += 1) {
+        const res = await this._files.read(this._path);
+        const raw = String((res && res.content) || '');
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (_) {
+          return { seeded: false, reason: 'CORRUPT_FILE' };
+        }
+        if (!this._isPlainObject(parsed)) return { seeded: false, reason: 'CORRUPT_FILE' };
+        if (parsed.settings !== undefined && !this._isPlainObject(parsed.settings)) {
+          return { seeded: false, reason: 'UNEXPECTED_SETTINGS' };
+        }
+        if (this._hasTimezone(parsed.settings)) return { seeded: false, reason: 'ALREADY_SET' };
+
+        if (!parsed.settings) parsed.settings = {};
+        parsed.settings.timezone = zone;
+        try {
+          await this._files.write(this._path, this._serialize(raw, parsed, zone), {
+            expectedVersionId: res && res.versionId !== undefined ? res.versionId : null
+          });
+        } catch (err) {
+          if (this._isConflict(err)) continue;
+          return { seeded: false, reason: (err && err.code) || 'WRITE_ERROR' };
+        }
+        await this._store.reloadFromFile();
+        return { seeded: true, timezone: zone };
+      }
+      return { seeded: false, reason: 'CONFLICT_EXHAUSTED' };
+    }
+  }
+
+  /**
    * OpsDataLoader — loads and validates Dashboards/morning-report/data.json via window.sullaApp.files
    * when granted (CSP connect-src 'none') or fetch('./data.json') in pre-grant preview.
    */
@@ -4510,10 +4640,51 @@
   /**
    * FreshnessEvaluator — evaluates live data.json freshness (>24h stale), schedule, Decide, projects, and routines.
    */
+  /**
+   * LocalDayEventFilter — keeps only calendar events that touch the viewer's local day.
+   * The collector fetches a padded window (its zone may be UTC), so the page narrows it.
+   * All-day events carry a date, not an instant: their date is read at UTC midday so a
+   * midnight stored in any offset (UTC or the user's zone) lands on the intended date.
+   */
+  class LocalDayEventFilter {
+    constructor(clock) {
+      this.clock = clock;
+    }
+
+    allDayDateKey(ms) {
+      return this.clock.dayKey(ms + 12 * 60 * 60 * 1000, 'UTC');
+    }
+
+    touchesDay(item, todayKey, timeZone) {
+      const startMs = typeof item.startAt === 'string' ? Date.parse(item.startAt) : NaN;
+      const endMs = typeof item.endAt === 'string' ? Date.parse(item.endAt) : NaN;
+      if (!Number.isFinite(startMs)) return true;
+      if (item.allDay) {
+        const startKey = this.allDayDateKey(startMs);
+        const endKey = Number.isFinite(endMs) ? this.allDayDateKey(endMs) : '';
+        if (!endKey || endKey <= startKey) return startKey === todayKey;
+        return startKey <= todayKey && todayKey < endKey;
+      }
+      const startKey = this.clock.dayKey(startMs, timeZone);
+      const lastMs = Number.isFinite(endMs) && endMs > startMs ? endMs - 1 : startMs;
+      const endKey = this.clock.dayKey(lastMs, timeZone);
+      return startKey <= todayKey && todayKey <= endKey;
+    }
+
+    filterToDay(list, nowMs, timeZone) {
+      const todayKey = this.clock.dayKey(nowMs, timeZone);
+      return list.filter((raw) => {
+        const item = raw && typeof raw === 'object' ? raw : {};
+        return this.touchesDay(item, todayKey, timeZone);
+      });
+    }
+  }
+
   class FreshnessEvaluator {
-    constructor(dom, clock) {
+    constructor(dom, clock, dayFilter) {
       this.dom = dom;
       this.clock = clock;
+      this.dayFilter = dayFilter || new LocalDayEventFilter(clock);
       this.staleThresholdMs = 24 * 60 * 60 * 1000;
     }
 
@@ -4573,7 +4744,7 @@
     }
 
     evaluateSchedule(rawSchedule, nowMs, timeZone) {
-      const list = Array.isArray(rawSchedule) ? rawSchedule : [];
+      const list = this.dayFilter.filterToDay(Array.isArray(rawSchedule) ? rawSchedule : [], nowMs, timeZone);
       const tzShort = this.clock.shortTzLabel(timeZone, nowMs);
       let foundNext = false;
 
@@ -4794,7 +4965,7 @@
     }
 
     evaluateAll(data, nowMs) {
-      const timeZone = this.clock.resolveTimezone(data.timezone);
+      const timeZone = this.clock.resolveDisplayTimezone(data.timezone, data.timezoneSource);
       const tzShort = this.clock.shortTzLabel(timeZone, nowMs);
       const freshness = this.evaluateFreshness(data, nowMs, timeZone);
       const decisions = this.evaluateDecisions(data.decisions, nowMs);
@@ -5190,7 +5361,7 @@
     }
 
     buildKpiSummary(state) {
-      const todayPt = this.clock.ptDateKey();
+      const todayPt = this.clock.localDateKey();
       const sprint = this.calculator.computeSprintSummary(state, todayPt);
       const today = this.calculator.computeTodayCounts(state, todayPt);
       const week = this.calculator.computeWeekScore(state, sprint.currentWeek, todayPt);
@@ -5212,7 +5383,7 @@
 
     renderHeaderPills(state) {
       const today = state.today || {};
-      const todayDate = today.date || this.clock.ptDateKey();
+      const todayDate = today.date || this.clock.localDateKey();
       const morningTime = this.clock.formatIsoTimePt(today.morningCompletedAt);
       const eveningTime = this.clock.formatIsoTimePt(today.eveningCompletedAt);
       const hasMorningDraft = Boolean(
@@ -5270,7 +5441,7 @@
     }
 
     renderSprint(state) {
-      const todayPt = this.clock.ptDateKey();
+      const todayPt = this.clock.localDateKey();
       const sprint = this.calculator.computeSprintSummary(state, todayPt);
       const week = this.calculator.computeWeekScore(state, sprint.currentWeek, todayPt);
       const today = this.calculator.computeTodayCounts(state, todayPt);
@@ -5341,7 +5512,7 @@
       const startInput = this.dom.h('input', {
         type: 'date',
         class: 'mr-gp-input',
-        value: sp.startDate || this.clock.ptDateKey(),
+        value: sp.startDate || this.clock.localDateKey(),
         'aria-label': 'Sprint start date'
       });
       const targetInput = this.dom.h('input', {
@@ -5603,7 +5774,7 @@
         const key = existing ? ('edit-w-' + existing.id) : 'add-w';
         this.runGuardedAction(key, saveBtn, async () => {
           const nowIso = new Date().toISOString();
-          const weekStart = this.clock.weekStartMonday(this.clock.ptDateKey());
+          const weekStart = this.clock.weekStartMonday(this.clock.localDateKey());
           const newId = existing ? existing.id : this.clock.generateId('w');
           const res = await this.journalStore.mutate((draft) => {
             if (existing) {
@@ -5744,7 +5915,7 @@
         const key = existing ? ('edit-d-' + existing.id) : 'add-d';
         this.runGuardedAction(key, saveBtn, async () => {
           const nowIso = new Date().toISOString();
-          const todayPt = this.clock.ptDateKey();
+          const todayPt = this.clock.localDateKey();
           const newId = existing ? existing.id : this.clock.generateId('d');
           const res = await this.journalStore.mutate((draft) => {
             const targetDate = (draft.today && draft.today.date) || todayPt;
@@ -5842,7 +6013,7 @@
       confirmBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         this.runGuardedAction('del-' + scope + '-' + itemId, confirmBtn, async () => {
-          const todayPt = this.clock.ptDateKey();
+          const todayPt = this.clock.localDateKey();
           const res = await this.journalStore.mutate((draft) => {
             if (scope === 'twelveWeek') {
               draft.goals.twelveWeek = draft.goals.twelveWeek.filter(g => g && g.id !== itemId);
@@ -5898,7 +6069,7 @@
     renderCascade(state) {
       const goals = Array.isArray(state.goals.twelveWeek) ? state.goals.twelveWeek : [];
       const weeklies = Array.isArray(state.goals.weekly) ? state.goals.weekly : [];
-      const todayPt = this.clock.ptDateKey();
+      const todayPt = this.clock.localDateKey();
       const todayCounts = this.calculator.computeTodayCounts(state, todayPt);
       const dailies = todayCounts.items;
 
@@ -6166,7 +6337,7 @@
             (d.done ? 'Mark not done: ' : 'Mark done: ') + d.title,
             'toggle-d-' + d.id,
             async () => {
-              const ptDate = this.clock.ptDateKey();
+              const ptDate = this.clock.localDateKey();
               await this.journalStore.mutate((draft) => {
                 const target = draft.goals.daily.find(item => item && item.id === d.id);
                 if (!target) return;
@@ -6307,7 +6478,7 @@
         saveBtn.addEventListener('click', () => {
           const val = this.dom.cleanString(area.value, '');
           this.runGuardedAction('save-why', saveBtn, async () => {
-            const ptDate = this.clock.ptDateKey();
+            const ptDate = this.clock.localDateKey();
             const res = await this.journalStore.mutate((draft) => {
               draft.today.pinnedWhy = val;
               this.calculator.syncTodaySnapshotAndStreak(draft, ptDate);
@@ -6427,7 +6598,7 @@
       if (this.elAllDaysBtn) {
         this.elAllDaysBtn.addEventListener('click', () => {
           if (!this._lastState) return;
-          const todayPt = this.clock.ptDateKey();
+          const todayPt = this.clock.localDateKey();
           const sprint = this.calculator.computeSprintSummary(this._lastState, todayPt);
           this.ui.selectedWeek = this.ui.selectedWeek === 'all' ? sprint.currentWeek : 'all';
           this.render(this._lastState);
@@ -6541,7 +6712,7 @@
 
     render(state) {
       this._lastState = state;
-      const todayPt = this.clock.ptDateKey();
+      const todayPt = this.clock.localDateKey();
       const sprint = this.calculator.computeSprintSummary(state, todayPt);
       if (this.ui.selectedWeek === null) {
         this.ui.selectedWeek = sprint.currentWeek;
@@ -7437,6 +7608,7 @@
       this.win = deps.win;
       this.clock = deps.clock;
       this.journalStore = deps.journalStore;
+      this.timezoneSeeder = deps.timezoneSeeder;
       this.opsLoader = deps.opsLoader;
       this.evaluator = deps.evaluator;
       this.bridge = deps.bridge;
@@ -7495,6 +7667,15 @@
         this.reloadOps(),
         this.journalStore.init()
       ]);
+
+      if (this.timezoneSeeder) {
+        try {
+          await this.timezoneSeeder.seedIfEmpty();
+        } catch (_) {
+          // Seeding is best-effort; the page still renders in the browser's zone.
+        }
+      }
+      this.recomputeOpsAndRender();
 
       this.opsLoader.watch(() => {
         this.reloadOps();
@@ -7676,11 +7857,12 @@
 
   /* ── Composition root (zero module-level mutable state) ── */
   const dom = new SafeDomBuilder(document);
-  const clock = new PtCalendarClock(dom);
+  const clock = new CalendarClock(dom);
   const calculator = new JournalMetricsCalculator(clock, dom);
   const journalStore = new JournalStore({ win: window, clock, calculator });
   const opsLoader = new OpsDataLoader(window, 'data.json', 5000);
-  const evaluator = new FreshnessEvaluator(dom, clock);
+  const timezoneSeeder = new JournalTimezoneSeeder(window.sullaApp && window.sullaApp.files, journalStore, clock);
+  const evaluator = new FreshnessEvaluator(dom, clock, new LocalDayEventFilter(clock));
   const bridge = new PromptBridgeDispatcher(document, window, journalStore);
   const goalView = new GoalProgressView({
     doc: document,
@@ -7703,6 +7885,7 @@
     win: window,
     clock,
     journalStore,
+    timezoneSeeder,
     opsLoader,
     evaluator,
     bridge,

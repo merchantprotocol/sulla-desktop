@@ -621,7 +621,16 @@ class DateUtils {
     }
   }
 
-  getPtDate(date = new Date()) {
+  /** Zone-provider interface used by JournalTimezoneSeeder: this browser's IANA zone (UTC fallback). */
+  detectedZone() {
+    return this._localTimeZone;
+  }
+
+  isValidZone(candidate) {
+    return this.isValidTimeZone(candidate);
+  }
+
+  getLocalDate(date = new Date()) {
     return new Intl.DateTimeFormat('en-CA', {
       timeZone: this._timeZone,
       year: 'numeric',
@@ -631,25 +640,25 @@ class DateUtils {
   }
 
   getNextPtDate(ptDateStr) {
-    const parts = String(ptDateStr || this.getPtDate()).split('-').map(Number);
+    const parts = String(ptDateStr || this.getLocalDate()).split('-').map(Number);
     if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
-      return this.getPtDate(new Date(Date.now() + 86400000));
+      return this.getLocalDate(new Date(Date.now() + 86400000));
     }
     const utcMidday = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + 1, 12, 0, 0));
     return utcMidday.toISOString().slice(0, 10);
   }
 
   getPrevPtDate(ptDateStr) {
-    const parts = String(ptDateStr || this.getPtDate()).split('-').map(Number);
+    const parts = String(ptDateStr || this.getLocalDate()).split('-').map(Number);
     if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
-      return this.getPtDate(new Date(Date.now() - 86400000));
+      return this.getLocalDate(new Date(Date.now() - 86400000));
     }
     const utcMidday = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] - 1, 12, 0, 0));
     return utcMidday.toISOString().slice(0, 10);
   }
 
   formatPtShortDate(ptDateStr) {
-    const parts = String(ptDateStr || this.getPtDate()).split('-').map(Number);
+    const parts = String(ptDateStr || this.getLocalDate()).split('-').map(Number);
     if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return String(ptDateStr || '');
     const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], 12, 0, 0));
     return new Intl.DateTimeFormat('en-US', {
@@ -823,6 +832,7 @@ class JournalStore {
     this._unsubRevoked = null;
     this._isGranted = Boolean(this._bridge && this._bridge.files);
     this._isRevoked = false;
+    this._loadedFromFile = false;
     this._rateLimitNotice = null;
     this._saveStatusText = 'Draft saves automatically';
   }
@@ -835,9 +845,20 @@ class JournalStore {
     return this._isRevoked;
   }
 
+  /** True only when journal.json was read and parsed successfully over the bridge. */
+  isLoadedFromFile() {
+    return this._loadedFromFile;
+  }
+
+  /** Re-reads journal.json after an out-of-band write (same path as a files.watch event). */
+  reloadFromFile() {
+    this._handleWatchEvent({ paths: ['journal.json'] });
+    return this._writeChain.then(() => undefined, () => undefined);
+  }
+
   getState() {
     if (!this._state) {
-      this._state = this.createEmptyState(this._dateUtils.getPtDate());
+      this._state = this.createEmptyState(this._dateUtils.getLocalDate());
     }
     return this._state;
   }
@@ -879,7 +900,7 @@ class JournalStore {
   }
 
   createEmptyState(ptDate) {
-    const today = ptDate || this._dateUtils.getPtDate();
+    const today = ptDate || this._dateUtils.getLocalDate();
     return {
       schemaVersion: 1,
       timezone: '',
@@ -959,7 +980,7 @@ class JournalStore {
 
   normalizeState(raw) {
     this._dateUtils.applyPreferredTimeZone(raw);
-    const ptDate = this._dateUtils.getPtDate();
+    const ptDate = this._dateUtils.getLocalDate();
     const base = this.createEmptyState(ptDate);
     if (!raw || typeof raw !== 'object') return base;
     const state = this._clone(raw);
@@ -996,7 +1017,7 @@ class JournalStore {
   }
 
   applyRolloverIfNeeded(state) {
-    const currentPtDate = this._dateUtils.getPtDate();
+    const currentPtDate = this._dateUtils.getLocalDate();
     if (!state.today.date) {
       state.today.date = currentPtDate;
       return true;
@@ -1121,7 +1142,7 @@ class JournalStore {
   }
 
   needsRollover(state) {
-    const currentPtDate = this._dateUtils.getPtDate();
+    const currentPtDate = this._dateUtils.getLocalDate();
     return Boolean(!state || !state.today || !state.today.date || state.today.date < currentPtDate);
   }
 
@@ -1148,17 +1169,19 @@ class JournalStore {
       const parsed = JSON.parse(res.content || '{}');
       this._state = this.normalizeState(parsed);
       this._versionId = res.versionId || null;
+      this._loadedFromFile = true;
     } catch (err) {
+      this._loadedFromFile = false;
       const code = this._extractErrorCode(err);
       if (code === 'NOT_FOUND') {
-        this._state = this.createEmptyState(this._dateUtils.getPtDate());
+        this._state = this.createEmptyState(this._dateUtils.getLocalDate());
         this._versionId = null;
       } else if (code === 'SESSION_EXPIRED' || code === 'FORBIDDEN') {
         this._isRevoked = true;
-        this._state = this.createEmptyState(this._dateUtils.getPtDate());
+        this._state = this.createEmptyState(this._dateUtils.getLocalDate());
         this._emitStatus({ revoked: true, noticeTone: 'warning', noticeText: 'Access to journal.json is unavailable. Allow access in Sulla\u2019s trust banner and reload.' });
       } else {
-        this._state = this.createEmptyState(this._dateUtils.getPtDate());
+        this._state = this.createEmptyState(this._dateUtils.getLocalDate());
         this._versionId = null;
         const detail = code || (err instanceof SyntaxError ? 'CORRUPT_JSON' : 'READ_ERROR');
         this._emitStatus({
@@ -1181,7 +1204,7 @@ class JournalStore {
     } catch (_) {
       /* graceful pre-grant fallback */
     }
-    this._state = this.createEmptyState(this._dateUtils.getPtDate());
+    this._state = this.createEmptyState(this._dateUtils.getLocalDate());
   }
 
   _attachWatchers() {
@@ -2072,7 +2095,7 @@ class CommitmentLockController {
 
     this._locking = true;
     try {
-      const todayDate = this._dateUtils.getPtDate();
+      const todayDate = this._dateUtils.getLocalDate();
       const nowIso = new Date().toISOString();
       const cleanPremortem = String(premortem || '').trim();
       const cleanAvoidList = (Array.isArray(avoidList) ? avoidList : [])
@@ -2199,7 +2222,7 @@ class CommitmentLockController {
 
     this._locking = true;
     try {
-      const todayDate = this._dateUtils.getPtDate();
+      const todayDate = this._dateUtils.getLocalDate();
       const tomorrowDate = this._dateUtils.getNextPtDate(todayDate);
       const nowIso = new Date().toISOString();
       const cleanTrap = String(trapToKill || '').trim();
@@ -2472,7 +2495,7 @@ class FunnelStageRenderer {
     }
 
     // Evening validation (with Day-1 empty-goals fallbacks so Next is NEVER blocked!)
-    const todayPt = this._dateUtils.getPtDate();
+    const todayPt = this._dateUtils.getLocalDate();
     const todayDaily = ((journalState && journalState.goals && journalState.goals.daily) || []).filter((d) => d.date === todayPt);
     if (stageNum === 1) {
       if (todayDaily.length === 0 && !String(a.scoreboardSummary || '').trim()) {
@@ -2601,7 +2624,7 @@ class FunnelStageRenderer {
 
     const fm = proposal.firstMove || {};
     const wk2 = fm.weeklyId ? weekly.find((w) => w.id === fm.weeklyId) : null;
-    const tomorrowLabel = this._dateUtils.formatPtShortDate(this._dateUtils.getNextPtDate(this._dateUtils.getPtDate()));
+    const tomorrowLabel = this._dateUtils.formatPtShortDate(this._dateUtils.getNextPtDate(this._dateUtils.getLocalDate()));
     kids.push(h('div', { class: 'cf-bubble-title', text: 'Tomorrow, ' + tomorrowLabel }));
     if (fm.title) {
       kids.push(h('ol', { class: 'cf-plan' }, [
@@ -3036,7 +3059,7 @@ class FunnelStageRenderer {
   _appendEveningFields(container, stageNum, draft, journalState) {
     const h = this._dom.h.bind(this._dom);
     const a = draft.answers;
-    const todayPt = this._dateUtils.getPtDate();
+    const todayPt = this._dateUtils.getLocalDate();
     const todayDaily = ((journalState && journalState.goals && journalState.goals.daily) || []).filter((d) => d.date === todayPt);
     const weekly = (journalState && journalState.goals && journalState.goals.weekly) || [];
     const twelveWeek = ((journalState && journalState.goals && journalState.goals.twelveWeek) || []).filter((g) => g.status !== 'done');
@@ -3884,6 +3907,105 @@ class FunnelStageRenderer {
   }
 }
 
+/**
+ * JournalTimezoneSeeder — on first load, persists this browser's detected IANA timezone into
+ * journal.json settings.timezone when that setting is empty, so the collector (which runs in a
+ * UTC VM) resolves the user's zone from the journal. It edits the raw file: only
+ * settings.timezone changes, every other field (and updatedAt) stays byte-identical. It never
+ * overwrites a non-empty value, re-checks after a version conflict, and skips when the bridge
+ * can't write or journal.json wasn't loaded cleanly.
+ */
+class JournalTimezoneSeeder {
+  constructor(files, store, zoneProvider) {
+    this._files = files || null;
+    this._store = store;
+    this._zoneProvider = zoneProvider;
+    this._path = 'journal.json';
+    this._maxAttempts = 4;
+  }
+
+  _isPlainObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  _hasTimezone(settings) {
+    return this._isPlainObject(settings) && typeof settings.timezone === 'string' && Boolean(settings.timezone.trim());
+  }
+
+  _isConflict(err) {
+    const code = err && typeof err.code === 'string' ? err.code : '';
+    return code === 'VERSION_CONFLICT' || String((err && err.message) || err || '').indexOf('VERSION_CONFLICT') !== -1;
+  }
+
+  _canWrite() {
+    return Boolean(
+      this._files
+      && typeof this._files.read === 'function'
+      && typeof this._files.write === 'function'
+      && this._store.isGranted()
+      && this._store.isLoadedFromFile()
+    );
+  }
+
+  /**
+   * Splices the new value into the raw text so every other byte is unchanged. The splice is
+   * accepted only if it parses back to exactly the intended object; otherwise (e.g. no
+   * settings.timezone key yet) it falls back to a 2-space re-serialization.
+   */
+  _serialize(raw, intended, zone) {
+    const expected = JSON.stringify(intended);
+    const spliced = raw.replace(
+      /("settings"\s*:\s*\{[^{}]*?"timezone"\s*:\s*)"\s*"/,
+      (_, head) => head + JSON.stringify(zone)
+    );
+    if (spliced !== raw) {
+      try {
+        if (JSON.stringify(JSON.parse(spliced)) === expected) return spliced;
+      } catch (_) {
+        // Fall through to re-serialization.
+      }
+    }
+    const trailing = (raw.match(/\s*$/) || [''])[0];
+    return JSON.stringify(intended, null, 2) + trailing;
+  }
+
+  async seedIfEmpty() {
+    if (!this._canWrite()) return { seeded: false, reason: 'NOT_WRITABLE' };
+    const zone = this._zoneProvider.detectedZone();
+    if (!this._zoneProvider.isValidZone(zone)) return { seeded: false, reason: 'NO_ZONE' };
+
+    for (let attempt = 0; attempt < this._maxAttempts; attempt += 1) {
+      const res = await this._files.read(this._path);
+      const raw = String((res && res.content) || '');
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_) {
+        return { seeded: false, reason: 'CORRUPT_FILE' };
+      }
+      if (!this._isPlainObject(parsed)) return { seeded: false, reason: 'CORRUPT_FILE' };
+      if (parsed.settings !== undefined && !this._isPlainObject(parsed.settings)) {
+        return { seeded: false, reason: 'UNEXPECTED_SETTINGS' };
+      }
+      if (this._hasTimezone(parsed.settings)) return { seeded: false, reason: 'ALREADY_SET' };
+
+      if (!parsed.settings) parsed.settings = {};
+      parsed.settings.timezone = zone;
+      try {
+        await this._files.write(this._path, this._serialize(raw, parsed, zone), {
+          expectedVersionId: res && res.versionId !== undefined ? res.versionId : null
+        });
+      } catch (err) {
+        if (this._isConflict(err)) continue;
+        return { seeded: false, reason: (err && err.code) || 'WRITE_ERROR' };
+      }
+      await this._store.reloadFromFile();
+      return { seeded: true, timezone: zone };
+    }
+    return { seeded: false, reason: 'CONFLICT_EXHAUSTED' };
+  }
+}
+
 class CheckInFunnelApp {
   constructor(bridge) {
     this._bridge = bridge || null;
@@ -3891,6 +4013,11 @@ class CheckInFunnelApp {
     this._dom = new DomFactory();
     this._parser = new CoachProtocolParser();
     this._store = new JournalStore(this._bridge, this._dateUtils);
+    this._timezoneSeeder = new JournalTimezoneSeeder(
+      this._bridge && this._bridge.files,
+      this._store,
+      this._dateUtils
+    );
     this._lockController = new CommitmentLockController(this._store, this._dateUtils);
     this._chatRelay = new ChatRelayController(this._bridge, this._parser, this._dateUtils, {
       onStreamUpdate: (tk) => this._onStreamUpdate(tk),
@@ -3965,7 +4092,7 @@ class CheckInFunnelApp {
     const draft = this._ensureDraft(mode);
     if (!draft.committed) return null;
     const state = this._store.getState();
-    const todayPt = this._dateUtils.getPtDate();
+    const todayPt = this._dateUtils.getLocalDate();
     const histEntry = (state.history || []).find((h) => h && h.date === todayPt) || null;
     if (mode === 'morning') {
       const session = histEntry && histEntry.morningSession;
@@ -4043,7 +4170,7 @@ class CheckInFunnelApp {
   }
 
   _createFreshDraft(mode) {
-    const today = this._dateUtils.getPtDate();
+    const today = this._dateUtils.getLocalDate();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     if (mode === 'evening') {
@@ -4111,7 +4238,7 @@ class CheckInFunnelApp {
 
   _normalizeDraft(mode, raw) {
     const fresh = this._createFreshDraft(mode);
-    const today = this._dateUtils.getPtDate();
+    const today = this._dateUtils.getLocalDate();
     if (!raw || typeof raw !== 'object' || raw.date !== today) {
       return fresh;
     }
@@ -4327,6 +4454,11 @@ class CheckInFunnelApp {
     this._store.subscribeStatus((status) => this._onStoreStatus(status));
 
     await this._store.init();
+    try {
+      await this._timezoneSeeder.seedIfEmpty();
+    } catch (_) {
+      // Seeding is best-effort; the page still works in the browser's zone.
+    }
     this._drafts.morning = this._normalizeDraft('morning', this._store.getState().drafts.morning);
     this._drafts.evening = this._normalizeDraft('evening', this._store.getState().drafts.evening);
     this._coachPhase.morning = this._drafts.morning.coachPhase;
@@ -4765,7 +4897,7 @@ class CheckInFunnelApp {
   }
 
   async _onToggleDailyScore(dailyId, isDone) {
-    const todayPt = this._dateUtils.getPtDate();
+    const todayPt = this._dateUtils.getLocalDate();
     const nowIso = new Date().toISOString();
     await this._store.mutate((state) => {
       const item = state.goals.daily.find((d) => d.id === dailyId);
@@ -4859,7 +4991,7 @@ class CheckInFunnelApp {
 
   _buildGoalsContext() {
     const st = this._store.getState();
-    const todayPt = this._dateUtils.getPtDate();
+    const todayPt = this._dateUtils.getLocalDate();
     return {
       twelveWeek: (st.goals.twelveWeek || []).slice(0, 8).map((g) => ({ id: g.id, title: g.title, status: g.status, progressPct: g.progressPct })),
       weekly: (st.goals.weekly || []).slice(0, 8).map((w) => ({ id: w.id, title: w.title, goalId: w.goalId, done: w.done })),
@@ -4936,7 +5068,7 @@ class CheckInFunnelApp {
       };
       return this._boundSummaryParts(parts, assemble, maxBytes);
     }
-    const todayPt = this._dateUtils.getPtDate();
+    const todayPt = this._dateUtils.getLocalDate();
     const todayDaily = (this._store.getState().goals.daily || []).filter((d) => d.date === todayPt);
     let scoreText = String(a.scoreboardSummary || '').trim();
     if (!scoreText && todayDaily.length > 0) {
@@ -5806,7 +5938,7 @@ class CheckInFunnelApp {
     const state = this._store.getState();
     const draft = this._ensureDraft(this._mode);
     const meta = this._renderer.getMeta(this._mode);
-    const ptDate = this._dateUtils.getPtDate();
+    const ptDate = this._dateUtils.getLocalDate();
     const sprintInfo = this._dateUtils.computeSprintWeek(state.sprint, ptDate);
 
     this._el('cf-eyebrow').textContent = meta.eyebrow;

@@ -37,7 +37,7 @@ workflow's exec command points at
    `Dashboards/morning-report/data.json`.
 2. **The dashboard** (`index.html`) reads `data.json` and your `journal.json`. Before the first
    collector run it shows a friendly "No report yet" notice instead of an error.
-3. **Check-ins** (`checkin-funnel.html`) walk you through six short stages, then the goal-coach
+3. **Check-ins** (`checkin-funnel.html`) walk you through six short stages (morning and evening each have six before the commit step), then the goal-coach
    agent sharpens your plan, pushes back on hedges and locks your commitment into `journal.json`
    through fenced JSON blocks (`goal-coach-proposal`, `goal-coach-state`, `goal-coach-commit`).
 4. If a source is missing (no database, no `Memory/MEMORY.md`, no `Projects/`), the collector
@@ -50,7 +50,7 @@ All knobs are optional. Defaults work on a fresh install.
 | Knob | Where | Default | Effect |
 | --- | --- | --- | --- |
 | `settings.displayName` | `Dashboards/morning-report/journal.json` | `""` | Check-in greeting: "Morning, Alex." when set, "Morning." when empty. Also lets the collector flag "needs Alex" project lines as blocked. |
-| `settings.timezone` | `Dashboards/morning-report/journal.json` | `""` (local) | IANA name (e.g. `Europe/Berlin`) for day rollover in both pages and "today" in the collector. Empty = local timezone. |
+| `settings.timezone` | `Dashboards/morning-report/journal.json` | `""` (local) | IANA name (e.g. `Europe/Berlin`) for display times and day rollover in both pages and "today" in the collector. When empty, the first page load saves the browser's timezone here (never overwrites a set value). |
 | `timezone` (top level) | `journal.json` | `""` | Legacy field, honoured when `settings.timezone` is empty. |
 | Schedule `hour` / `minute` | `Use Cases/workflows/morning-report/workflow.yaml` | `6` / `30` | When the collector runs. |
 | Schedule `timezone` | `workflow.yaml` | `""` | Empty = the computer's local timezone (Sulla's scheduler default). |
