@@ -57,7 +57,7 @@ export interface DesktopTabDescriptor {
   url?:            string;
   assetId?:        string;
   lastAccessedAt?: number;
-  agentChat?:      { contractId?: string; agentId?: string };
+  agentChat?:      { contractId?: string; agentId?: string; openedByAgent?: boolean };
 }
 
 /** Turns a renderer tab into the snapshot agents see. Pure; no Vue or Electron. */
@@ -75,7 +75,8 @@ export class DesktopTabDescriptorClassifier {
     const kind = this.kindOf(tab.mode);
     const agentBrowser = kind === 'browser' && !!tab.assetId;
     const contractId = tab.agentChat?.contractId?.trim() || '';
-    const agentChat = kind === 'chat' && !!contractId;
+    // A human "Open in tab" click sets openedByAgent: false while keeping contractId bound to the thread.
+    const agentChat = kind === 'chat' && !!contractId && tab.agentChat?.openedByAgent !== false;
     return {
       id:            tab.id,
       kind,

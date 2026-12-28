@@ -120,6 +120,11 @@ export class DesktopTabService {
       : (await this.strip.close(tabId)).ok;
     if (!closed) return this.refuse('close', callerId, tabId, undefined, 'renderer', `"${ tab.title || tab.id }" stayed open.`);
     this.lease.release(tabId);
+    // S1 chat-tab foreground leases are keyed by contractId (jobId or jobId#taskIndex), not renderer tabId.
+    const held = this.lease.active();
+    if (tab.agentJobId && held && (held.tabId === tab.agentJobId || held.tabId.startsWith(`${ tab.agentJobId }#`))) {
+      this.lease.release(held.tabId);
+    }
     this.memory.forgetTab(tabId);
     this.audit.record({ action: 'close', callerId, tabId, outcome: 'closed', detail: { kind: tab.kind, agentJobId: tab.agentJobId } });
     return { ok: true, message: `Closed "${ tab.title || tab.id }".` };
