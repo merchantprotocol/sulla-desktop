@@ -96,4 +96,31 @@ describe('Live Agents heartbeat section', () => {
     expect(wrapper.find('.hb-row').text()).toContain('storage offline');
     wrapper.unmount();
   });
+
+  // Story: Jonathon can see every running heartbeat in Live Agents and turn one off with one click
+  // Asked: Dec 28, 2026 · Source: Jonathon in chat (heartbeat contracts epic)
+  // Catches: a heartbeat change that lands mid-load and never shows until the next unrelated refresh
+  it('reads the list again when a change arrives while a read is in flight', async() => {
+    const row = (threadId: string) => ({
+      threadId, label: threadId, setBy: 'agent' as const, contract: { done: 'x', maxMinutes: 60 },
+      intervalMinutes: 5, startedAt: 1, expiresAt: 2, nextAt: null,
+    });
+    const reads: Array<(value: unknown) => void> = [];
+    const invoke = vi.fn(() => new Promise(resolve => { reads.push(resolve) }));
+    let changed: (() => void) | undefined;
+    const controller = new LiveHeartbeatsController({
+      invoke, on: (_channel: string, listener: () => void) => { changed = listener }, removeListener: () => undefined,
+    } as any);
+    controller.start();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    changed!(); // a heartbeat turned on while the first read is still running
+    reads[0]({ success: true, heartbeats: [] });
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    reads[1]({ success: true, heartbeats: [row('new-one')] });
+    await flushPromises();
+    expect(controller.heartbeats.value.map(view => view.threadId)).toEqual(['new-one']);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    controller.dispose();
+  });
 });
