@@ -8,6 +8,46 @@ export const DEFAULT_CHAT_HEARTBEAT_MESSAGE =
 
 export type ChatHeartbeatSetBy = 'agent' | 'human' | 'manager';
 
+/** Default and ceiling for a heartbeat contract's lifetime. */
+export const CHAT_HEARTBEAT_DEFAULT_MAX_MINUTES = 360;
+export const CHAT_HEARTBEAT_MAX_MINUTES_CEILING = 1440;
+
+/**
+ * A heartbeat's self-given contract: what must be true for its job to be done, and how
+ * long it may run at most. The heartbeat turns off when the contract is reported met,
+ * the watched job resolves, the owner job ends or chat closes, or maxMinutes elapses.
+ */
+export interface ChatHeartbeatContract {
+  /** Stop condition in plain words ("all 3 sub-PRs merged into the epic"). */
+  done:        string;
+  /** Agent-chosen lifetime; default CHAT_HEARTBEAT_DEFAULT_MAX_MINUTES, never above the ceiling. */
+  maxMinutes:  number;
+  /** Optional delegated job whose terminal state also ends the heartbeat. */
+  watchJobId?: string | null;
+  /** True for heartbeats restored from before contracts existed. */
+  legacy?:     boolean;
+}
+
+export type ChatHeartbeatStopReason =
+  | 'contract_met' | 'watched_job_resolved' | 'owner_job_ended' | 'chat_closed'
+  | 'expired' | 'turned_off' | 'turned_off_live_agents';
+
+/** One running heartbeat as listed in Live Agents. */
+export interface ActiveChatHeartbeatView {
+  threadId:        string;
+  /** Display label of the agent or chat that owns it. */
+  label:           string;
+  agentId?:        string | null;
+  ownerJobId?:     string | null;
+  ownerTaskIndex?: number | null;
+  setBy:           ChatHeartbeatSetBy;
+  contract:        ChatHeartbeatContract;
+  intervalMinutes: number;
+  startedAt:       number;
+  expiresAt:       number;
+  nextAt:          number | null;
+}
+
 export interface ChatHeartbeatConfig {
   intervalMinutes: number | null;
   message:         string;
@@ -16,6 +56,10 @@ export interface ChatHeartbeatConfig {
   /** Optional explicit expiry; omitted heartbeats remain enabled until switched off. */
   expiresAt?:      number | null;
   setBy?:          ChatHeartbeatSetBy;
+  /** Required for every enabled heartbeat set from now on; legacy rows are migrated on restore. */
+  contract?:       ChatHeartbeatContract | null;
+  /** Why it last turned off, when it did. */
+  stopReason?:     ChatHeartbeatStopReason | null;
 }
 
 export interface ChatHeartbeatStatus extends ChatHeartbeatConfig {
