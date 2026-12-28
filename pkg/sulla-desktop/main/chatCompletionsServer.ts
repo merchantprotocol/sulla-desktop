@@ -157,6 +157,33 @@ function narrowCredentialScope(
   return { ...left, repository: left.repository ?? right.repository };
 }
 
+interface InternalToolSource {
+  createToolForCategory(category: string, requested: string): Promise<any>;
+  createTool(name: string): Promise<any>;
+}
+
+/**
+ * Finds the tool behind /v1/tools/internal/:slug/:endpoint. The tool inside the
+ * requested category wins (so browser/wait is the browser tool, not agents/wait,
+ * and browser/browser_wait works); then the legacy `<slug>_<endpoint>` key
+ * (github + create_issue → github_create_issue); then the bare endpoint across
+ * categories for CLI and session callers (github + git_status → git_status).
+ * Lookup never authorizes: the caller verifies any capability against the found
+ * tool's own category and name.
+ */
+class InternalToolLookup {
+  constructor(private readonly registry: InternalToolSource) {}
+
+  async find(slug: string, endpoint: string): Promise<any | null> {
+    const inCategory = await this.registry.createToolForCategory(slug, endpoint).catch(() => null);
+    if (inCategory) return inCategory;
+    const prefixed = await this.registry.createTool(`${ slug }_${ endpoint }`).catch(() => null);
+    if (prefixed) return prefixed;
+
+    return await this.registry.createTool(endpoint).catch(() => null);
+  }
+}
+
 export class ChatCompletionsServer {
   private readonly apiChatRunFactory = new ApiChatRunFactory(
     getCurrentUserId,
@@ -1572,13 +1599,8 @@ export class ChatCompletionsServer {
       // Route internal tool calls — reconstruct full tool name from slug + endpoint
       if (accountId === 'internal') {
         const { toolRegistry } = await import('@pkg/agent/tools/registry');
-        // Try prefixed name first (e.g. github + create_issue → github_create_issue),
-        // then fall back to endpoint as-is (e.g. github + git_status → git_status)
         const prefixed = `${ slug }_${ endpoint }`;
-        let tool = await toolRegistry.createTool(prefixed).catch(() => null);
-        if (!tool) {
-          tool = await toolRegistry.createTool(endpoint).catch(() => null);
-        }
+        const tool = await new InternalToolLookup(toolRegistry).find(slug, endpoint);
         if (!tool) {
           // Fuzzy-suggest the closest real tool names. Score both candidate
           // keys (prefixed + bare) and dedupe — agents hallucinate CLI
@@ -1771,8 +1793,16 @@ export class ChatCompletionsServer {
               ...await verifyCapabilityToken(bearer, deriveCapabilitySigningKey(this.apiToken!), { category: canonicalCategory, tool: toolName, lifecycles: launcherCapabilityLiveSet }),
               request_id: req.header('X-Request-Id') ?? crypto.randomUUID(),
             };
-          } catch {
-            return res.status(403).json({ success: false, error: 'Bearer capability does not match the requested tool' });
+          } catch (error) {
+            // The capability is still verified against the tool's REAL category and
+            // name; a scope minted for another category (meta/x for vault/x) is refused.
+            console.warn(`[ChatCompletionsServer] capability refused for ${ slug }/${ endpoint } (resolved ${ canonicalCategory }/${ toolName }): ${ (error as Error)?.message ?? 'invalid capability' }`);
+            return res.status(403).json({
+              success:       false,
+              error:         'Bearer capability does not match the requested tool',
+              requestedTool: `${ slug }/${ endpoint }`,
+              resolvedTool:  `${ canonicalCategory }/${ toolName }`,
+            });
           }
         }
         if (sessionContext && bearerContext) {
