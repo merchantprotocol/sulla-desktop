@@ -14,7 +14,7 @@ Sulla launches bounded agent jobs with `meta/spawn_agent`. The live directory de
 - `meta/spawn_agent` requires a non-empty `tasks` array, accepts at most 10 tasks, and defaults to parallel asynchronous execution.
 - Each task requires `prompt`; it may set `agentId`, `agentName`, `label`, `visibility`, `contract`, `runLocation`, `model`, `provider`, `workspacePath`, `projectTaskId`, and tab-only `focus`.
 - A non-empty `agentId` or `agentName` must resolve to an enabled definition. An invalid selector is rejected instead of falling back.
-- `visibility` defaults to `hidden`. `tab` requires an active chat thread and a routable enabled agent.
+- `visibility` defaults to `hidden`. `tab` requires an active chat thread and a routable enabled agent. A `tab` opens in the background without taking the human's active tab, closes when the child returns its contract, and closes after 30 minutes unused. A foreground tab needs an explicit reason, and only one agent-requested foreground tab can exist fleet-wide; a refused request still opens in the background.
 - Async launch returns a `jobId`. Completion is delivered to and wakes the parent graph; `check_agent_jobs` is a fallback and history read.
 - `agents/check_agent_jobs` returns job results and per-task status, elapsed time, visibility, contract, latest check-in, check-in history, blockers, files, and queued-message counts.
 - `agents/send_job_message` targets a running job and optional zero-based task index. Delivery is live when possible or queued for the next model-call boundary.
