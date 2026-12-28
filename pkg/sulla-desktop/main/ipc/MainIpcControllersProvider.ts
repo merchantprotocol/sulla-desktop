@@ -11,6 +11,7 @@ import { BookmarksIpcController } from '../bookmarksIpc';
 import { TabsIpcController } from '../browserTabs/tabsIpc';
 import { ChatArtifactsIpcController } from '../chatArtifactsIpc';
 import { ChatHeartbeatIpcController } from '../chatHeartbeatIpc';
+import { HeartbeatAdminIpcController } from '../heartbeatAdminIpc';
 import { ChatWindowHistoryRecorder } from '../ChatWindowHistoryRecorder';
 import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationToolPayloadStore } from '../conversationToolPayloadStore';
@@ -90,6 +91,7 @@ export class MainIpcControllersProvider {
   readonly conversationMessages: ConversationMessagesIpcController;
   readonly chatArtifacts:        ChatArtifactsIpcController;
   readonly chatHeartbeat:        ChatHeartbeatIpcController;
+  readonly heartbeatAdmin:       HeartbeatAdminIpcController;
   readonly chatWindowHistory:    ChatWindowHistoryRecorder;
   readonly usage:                UsageIpcController;
   readonly sullaBundle:          SullaBundleIpcController;
@@ -201,6 +203,7 @@ export class MainIpcControllersProvider {
     });
     this.chatHeartbeat = new ChatHeartbeatIpcController(raw, () => chatHeartbeatProvider.scheduler(),
       async(threadId, channel) => ({ ...await chatHeartbeatProvider.route(threadId, channel), minimumMinutes: 0.1 }));
+    this.heartbeatAdmin = new HeartbeatAdminIpcController(raw, () => chatHeartbeatProvider.admin(), channel => broadcastToWindows(channel, null));
     this.usage = new UsageIpcController(proxy, {
       summary:            (hours, profileId) => getUsageSummary(hours, profileId),
       insights:           (hours, profileId) => getTokenInsights({ windowHours: hours, profileId }),

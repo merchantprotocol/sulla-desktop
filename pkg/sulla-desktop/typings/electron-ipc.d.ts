@@ -349,6 +349,9 @@ export interface IpcMainInvokeEvents {
   'chat-heartbeat:set': (input: { threadId: string; config: import('@pkg/shared/chatHeartbeat').ChatHeartbeatConfig }) =>
     { success: true; status: import('@pkg/shared/chatHeartbeat').ChatHeartbeatStatus } | { success: false; error: string };
   'chat-heartbeat:unregister': (input: { threadId: string; viewId: string }) => { success: true };
+  // heartbeats-admin:* handlers live in main/heartbeatAdminIpc.ts (HeartbeatAdminIpcController.register).
+  'heartbeats-admin:list': () => import('@pkg/main/heartbeatAdminIpc').HeartbeatAdminListResult;
+  'heartbeats-admin:turn-off': (input: { threadId: string }) => import('@pkg/main/heartbeatAdminIpc').HeartbeatAdminTurnOffResult;
   'chat-workflow:get': (threadId: string, includePreviews?: boolean, picker?: import('@pkg/shared/productOwnerWorkflow').ChatModelPickerSelection) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:save': (input: import('@pkg/shared/productOwnerWorkflow').WorkflowSaveInput) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:outcomes': (threadId: string, conversationId: string) => import('@pkg/shared/productOwnerWorkflow').ChatOutcomeArchive;
@@ -1571,6 +1574,8 @@ export interface IpcMainInvokeEvents {
  */
 export interface IpcRendererEvents {
   'remote-web:status-changed': (status: import('@pkg/shared/remoteAccess').RemoteAccessStatus) => void;
+  /** Any chat's heartbeat changed; Live Agents re-reads heartbeats-admin:list. */
+  'heartbeats-admin:changed': () => void;
   'remote-tabs:command': (command: import('@pkg/shared/remoteAccess').RemoteTabCommand) => void;
   'inline-browser:session-updated': (snapshot: InlineBrowserSessionSnapshot) => void;
   'remote-chat:frame': (frame: Record<string, unknown>) => void;
