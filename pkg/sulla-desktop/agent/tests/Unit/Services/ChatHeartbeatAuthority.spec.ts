@@ -34,8 +34,9 @@ class Fixture {
   }
 
   write(actor: 'agent' | 'human', intervalMinutes: number | null, threadId = 'a', target?: ChatHeartbeatJobTarget) {
-    // Agent heartbeats need a contract (Dec 28, 2026 contracts epic); 24 h keeps expiry out of these scheduling tests.
-    const contract = actor === 'agent' && intervalMinutes ? { done: 'Test work finished', maxMinutes: 1440 } : undefined;
+    // Agent heartbeats need a contract (Dec 28, 2026 contracts epic); 12 h keeps expiry out of these scheduling tests
+    // and leaves room for renewals under the 24 h lifetime cap.
+    const contract = actor === 'agent' && intervalMinutes ? { done: 'Test work finished', maxMinutes: 720 } : undefined;
     return this.service.configure(threadId, { intervalMinutes, setBy: actor, contract }, async() => ({ channel: 'sulla-desktop', target }));
   }
 }
