@@ -8,7 +8,7 @@ import { DelegatedSilentTurnPolicy } from '../../../services/DelegatedSilentTurn
 import { DormantSilentTurnSettler, type DormantSilentTurnPorts } from '../../../services/DormantSilentTurnSettler';
 import { NoProgressParkNotifier } from '../../../services/NoProgressParkNotifier';
 
-function harness(opts: { silent: boolean; toolCalls?: boolean; wait?: { wakeAt: Date; reason: string } | null; openDescendants?: number; withWakePorts?: boolean }) {
+function harness(opts: { silent: boolean; toolCalls?: boolean; wait?: { wakeAt: Date; reason: string } | null; openDescendants?: number; withWakePorts?: boolean }, calls: { descendants: number } = { descendants: 0 }) {
   const task: Record<string, any> = { status: 'running', threadId: 'manager-thread', reminderSent: false, autoParkCount: 0, silentTurnCount: 1 };
   const blockers: string[] = [];
   const ports: DormantSilentTurnPorts = {
@@ -17,7 +17,7 @@ function harness(opts: { silent: boolean; toolCalls?: boolean; wait?: { wakeAt: 
     markJobMessagesDelivered: async() => undefined,
     ...(opts.withWakePorts === false ? {} : {
       pendingWait: async() => opts.wait ?? null,
-      openDescendants: async() => opts.openDescendants ?? 0,
+      openDescendants: async() => { calls.descendants++; return opts.openDescendants ?? 0 },
     }),
   };
   const probe = { silentOnly: () => opts.silent, toolCallsMade: () => opts.toolCalls ?? false, turnInputIds: ['m-1'] } as any;
@@ -72,5 +72,31 @@ describe('a restarted manager answering [SILENT] while it waits on something rea
     expect(h.task.wakeAt).toBe(wakeAt.getTime());
     expect(h.task.waitReason).toBe('wait for build');
     expect(h.blockers).toEqual([]);
+  });
+
+  // Story: A manager's turn does not pay for a descendant lookup it cannot use
+  // Asked: 2026-12-28 · Source: Coding Manager brief, epic review fix (sub-PR #4726; bug 1)
+  // Catches: every ordinary turn (and every turn with a real wait) querying open descendants again, slowing settle and failing on a flaky read
+  it('does not look up open descendants on a non-silent turn', async() => {
+    const calls = { descendants: 0 };
+    const h = harness({ silent: false, toolCalls: true, openDescendants: 3 }, calls);
+    await h.settle();
+    expect(calls.descendants).toBe(0);
+    expect(h.blockers).toEqual([]);
+  });
+
+  // Catches: a silent turn with a pending wait still querying descendants
+  it('does not look up open descendants when a wait is already pending', async() => {
+    const calls = { descendants: 0 };
+    const h = harness({ silent: true, wait: { wakeAt: new Date(1_800_000_600_000), reason: 'poll the PR' }, openDescendants: 3 }, calls);
+    await h.settle();
+    expect(calls.descendants).toBe(0);
+  });
+
+  // Catches: the optimisation also skipping the lookup that protects a silent turn with live children
+  it('still looks up open descendants on a silent turn with no pending wait', async() => {
+    const calls = { descendants: 0 };
+    await harness({ silent: true, openDescendants: 2 }, calls).settle();
+    expect(calls.descendants).toBe(1);
   });
 });

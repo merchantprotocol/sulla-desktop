@@ -22,8 +22,8 @@ function harness(jobs: AgentJob[], overrides: Partial<ParkedTaskWakeAuditPorts> 
     pendingWait: async() => null,
     openDescendants: async() => 0,
     waitingForDecision: async() => false,
-    park: async(jobId, taskIndex, request: any) => { parks.push({ jobId, taskIndex, seconds: request.seconds ?? request.durationSeconds ?? request.waitSeconds, reason: request.reason }) },
-    restoreMirror: async(jobId, _i, wakeAt, reason) => { mirrors.push({ jobId, wakeAt, reason }) },
+    park: async(jobId, taskIndex, request: any) => { parks.push({ jobId, taskIndex, seconds: request.seconds ?? request.durationSeconds ?? request.waitSeconds, reason: request.reason }); return true },
+    restoreMirror: async(jobId, _i, wakeAt, reason) => { mirrors.push({ jobId, wakeAt, reason }); return true },
     warn: message => { warnings.push(message) },
     ...overrides,
   };
@@ -86,5 +86,42 @@ describe('after a restart, a parked manager always has a way to wake', () => {
     expect(verdicts.get('bad#0')).toBe('skipped');
     expect(verdicts.get('good#0')).toBe('woken');
     expect(h.warnings.some(message => message.includes('bad#0'))).toBe(true);
+  });
+
+  // Story: A manager that resumed on its own while the restart audit was running is not re-parked or reported as rescued
+  // Asked: 2026-12-28 · Source: Coding Manager brief, epic review fix (sub-PR #4726; bug 1 restart wake audit race)
+  // Catches: the audit parking a task that already resumed (it would then sit parked with a wake nobody wants) and logging a false rescue
+  it('skips a task whose park was refused because it already resumed, with no rescue warning', async() => {
+    const h = harness([job('r', [parked()])], { park: async() => false });
+    expect((await h.audit.run()).get('r#0')).toBe('skipped');
+    expect(h.warnings).toEqual([]);
+  });
+
+  // Catches: a refused mirror write (task resumed) still being reported as restored
+  it('skips a task whose mirror restore was refused because it already resumed', async() => {
+    const h = harness([job('r', [parked()])], {
+      pendingWait: async() => ({ wakeAt: new Date(NOW + 300_000), reason: 'poll PR' }),
+      restoreMirror: async() => false,
+    });
+    expect((await h.audit.run()).get('r#0')).toBe('skipped');
+  });
+
+  // Catches: the audit rewriting the mirror or scheduling a second wake while the wait row is being delivered right now
+  it('leaves a claimed wait (being delivered now) alone: no mirror write, no park', async() => {
+    const h = harness([job('c', [parked({ wakeAt: NOW + 1 })])], {
+      pendingWait: async() => ({ wakeAt: new Date(NOW + 300_000), reason: 'poll PR', state: 'claimed' }),
+    });
+    expect((await h.audit.run()).get('c#0')).toBe('timer');
+    expect(h.mirrors).toEqual([]);
+    expect(h.parks).toEqual([]);
+  });
+
+  // Catches: restart audit touching a background agent tab, which recovery deliberately leaves alone
+  it('does not audit parked tasks of tab jobs', async() => {
+    const tab = { ...job('tab', [parked()]), visibility: 'tab' } as unknown as AgentJob;
+    const h = harness([tab, job('hidden', [parked()])]);
+    const verdicts = await h.audit.run();
+    expect([...verdicts.keys()]).toEqual(['hidden#0']);
+    expect(h.parks.map(park => park.jobId)).toEqual(['hidden']);
   });
 });
