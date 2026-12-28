@@ -222,7 +222,7 @@ export class ParkedTaskWakeAudit {
       let current: AgentJob | undefined = job;
       const visited = new Set<string>([job.jobId]);
       while (depth < ParkedTaskWakeAudit.MAX_TREE_DEPTH && current) {
-        const parent = (current.parentThreadId ? threadToJob.get(current.parentThreadId) : undefined)
+        const parent: AgentJob | undefined = (current.parentThreadId ? threadToJob.get(current.parentThreadId) : undefined)
           ?? (current.parentJobId ? jobById.get(current.parentJobId) : undefined);
         if (!parent || visited.has(parent.jobId)) break;
         visited.add(parent.jobId);
