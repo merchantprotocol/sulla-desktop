@@ -13,7 +13,7 @@ const artifactTarget: Record<string, any> = {
 export const chatToolManifests: ToolManifest[] = [
   {
     name:        'launch_agent_tab',
-    description: 'Legacy alias of meta/spawn_agent. Launches an enabled agent as a hidden background child with a return contract (agents never open visible tabs). Prefer meta/spawn_agent.',
+    description: 'Legacy alias of meta/spawn_agent with visibility "tab". Launches an enabled agent in a chat tab that opens in the BACKGROUND (the human\'s active tab never changes), closes when the child returns its contract, and auto-closes after 30 minutes unused (the child keeps running). Foreground needs foreground.reason and is capped at one agent foreground tab fleet-wide; a refused request opens in the background and says why. If a tab can\'t open, the child runs hidden and the response says why. Prefer meta/spawn_agent.',
     category:    'chat',
     schemaDef:   {
       agentId: { type: 'string', description: 'Enabled agent persona slug.' },
@@ -28,6 +28,13 @@ export const chatToolManifests: ToolManifest[] = [
         },
       },
       projectTaskId: { type: 'string', optional: true, description: 'Projects task the child works; its job owns the task until it returns.' },
+      foreground: {
+        type:        'object',
+        optional:    true,
+        description: 'Ask to bring the tab to the front. Requires reason (logged); capped at one agent foreground tab fleet-wide.',
+        properties:  { reason: { type: 'string', optional: true, description: 'Why this tab must be in the foreground.' } },
+      },
+      foregroundReason: { type: 'string', optional: true, description: 'Shorthand for foreground: {reason}. Same lease and cap.' },
     },
     operationTypes: ['create', 'execute'],
     loader:         () => import('./launch_agent_tab'),

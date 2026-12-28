@@ -161,6 +161,8 @@ export interface AgentJobTask extends ResultTracking {
   requestedVisibility?: 'tab';
   /** Why a requested tab ran hidden instead (see TabVisibilityResolver). */
   downgradeReason?: string;
+  /** An agent's foreground-tab request and its outcome (AgentTabForegroundPolicy); absent means background. */
+  foregroundRequest?: { granted: boolean; reason: string; refusal?: string; message: string; decidedAt: number };
   stoppedBy?: { agentId: string; threadId: string } | { system: string } | 'human';
   stopReason?: string;
   /** Durable leaf-worker wait details while status is parked. */

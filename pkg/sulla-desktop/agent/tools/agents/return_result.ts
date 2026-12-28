@@ -113,6 +113,10 @@ export class ReturnResultWorker extends BaseTool {
       };
     }
 
+    // Close the task's agent-opened chat tab (thread kept) and free its foreground lease.
+    const { AgentChatTabCloser } = await import('../../services/AgentChatTabCloser');
+    new AgentChatTabCloser().closeTask(recorded, taskIndex, 'returned');
+
     if (recorded.visibility !== 'tab') {
       // A rehydrated parked manager has no original promise chain left to
       // settle it after a restart, so its return commits and wakes its parent

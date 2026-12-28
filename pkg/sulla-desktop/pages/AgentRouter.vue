@@ -144,6 +144,9 @@ import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
 import { openDocumentTab, orderPinnedFirst, useBrowserTabs, getPersistedActiveTabId, persistActiveTabId } from '@pkg/composables/useBrowserTabs';
 import type { BrowserTab as BrowserTabDescriptor } from '@pkg/composables/useBrowserTabs';
 import { selectTabAfterRemoval } from '@pkg/composables/tabSelection';
+import { ActiveTabHistory } from '@pkg/composables/ActiveTabHistory';
+import { AgentChatTabCommandHandler } from '@pkg/composables/AgentChatTabCommandHandler';
+import { AgentTabIdleReaper } from '@pkg/shared/AgentTabIdleReaper';
 import { supportsDocumentEditor } from '@pkg/pages/files/editor/editorTypes';
 import { BookmarksPaneOpener } from '@pkg/pages/BookmarksPaneOpener';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
@@ -473,6 +476,23 @@ watch(visualTabOrderKey, () => {
   router.replace(`/Browser/${ nextId }`);
 });
 
+// Agent chat tabs open in the background and close on return/stop or after 30 min unused.
+const activeBrowserTabId = () => /^\/Browser\/(.+)$/.exec(route.path)?.[1];
+const agentTabIdleReaper = new AgentTabIdleReaper(tabId => agentChatTabs.closeIdle(tabId), tabId => activeBrowserTabId() === tabId);
+const agentChatTabs = new AgentChatTabCommandHandler({
+  tabs:        () => browserTabs,
+  createTab:   (url, opts) => createTab(url, opts),
+  closeTab,
+  updateTab:   (tabId, patch) => updateTab(tabId, patch),
+  activeTabId: activeBrowserTabId,
+  activate:    tabId => router.push(`/Browser/${ tabId }`),
+  switchTo:    tabId => router.replace(`/Browser/${ tabId }`),
+  bindThread:  (tabId, threadId) => localStorage.setItem(`chat_threadId_sulla-desktop_${ tabId }`, threadId),
+}, new ActiveTabHistory(), agentTabIdleReaper);
+agentChatTabs.adoptOpenTabs();
+watch(activeBrowserTabId, (next, previous) => agentChatTabs.onActiveTabChanged(next, previous), { immediate: true });
+watch(() => browserTabs.map(tab => tab.id).join(','), () => agentChatTabs.onTabsChanged(browserTabs.map(tab => tab.id)));
+
 useRemoteChatTabsSync({
   tabs:        browserTabs,
   tabOrder,
@@ -663,29 +683,12 @@ function onAgentCommand(_event: any, args: any) {
     break;
   }
   case 'open-agent-chat-tab': {
-    const threadId = typeof args.threadId === 'string' ? args.threadId.trim() : '';
-    const agentId = typeof args.agentId === 'string' ? args.agentId.trim() : '';
-    const contractId = typeof args.contractId === 'string' ? args.contractId.trim() : '';
-    if (!threadId || !agentId || !contractId) break;
-
-    const existing = browserTabs.find(t => t.mode === 'chat' && t.agentChat?.contractId === contractId);
-    const tab = existing ?? createTab('about:blank', {
-      mode: 'chat',
-      title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : (args.agentName || agentId),
-      agentChat: {
-        threadId,
-        agentId,
-        agentName: String(args.agentName || agentId),
-        parentThreadId: String(args.parentThreadId || ''),
-        parentAgentId: String(args.parentAgentId || ''),
-        parentAgentName: String(args.parentAgentName || args.parentAgentId || 'parent agent'),
-        contractId,
-        depth: Number(args.depth || 1),
-      },
-    });
-
-    localStorage.setItem(`chat_threadId_sulla-desktop_${ tab.id }`, threadId);
-    if (args.focus === true) router.push(`/Browser/${ tab.id }`);
+    // Background unless main sends focus:true (granted foreground lease or a human "Open in tab").
+    agentChatTabs.open(args);
+    break;
+  }
+  case 'close-agent-chat-tab': {
+    void agentChatTabs.close(args);
     break;
   }
   case 'vault-integration-saved': {
@@ -931,6 +934,7 @@ const presenceTracker = getHumanPresenceTracker();
 
 onMounted(async() => {
   ownerChatNavigation.start();
+  agentTabIdleReaper.start();
   window.addEventListener(HiddenChatTabPageState.ACTIVITY_EVENT, onHiddenChatPageActivity);
   window.addEventListener('sulla:chrome-ready', onChromeReady, { once: true });
   ipcRenderer.on('app:shutting-down' as any, onAppShuttingDown as any);
@@ -979,6 +983,7 @@ onMounted(async() => {
 });
 
 onUnmounted(() => {
+  agentTabIdleReaper.stop();
   WorkspaceTabLauncher.resetShared();
   legacyHiddenTabReleaser.dispose();
   window.removeEventListener(HiddenChatTabPageState.ACTIVITY_EVENT, onHiddenChatPageActivity);
