@@ -154,3 +154,30 @@ describe('PlaybookController · tool-call failures (S3b #4688)', () => {
     expect(graph.execute).not.toHaveBeenCalled();
   });
 });
+
+describe('PlaybookController · nested failure unwinds every level (S5 #4694)', () => {
+  // risk: stuck settlement — a failure two workflows deep must settle the child, the middle and the root as failed;
+  // popping one level would strand the grandparent running forever.
+  it('settles a 2-deep nested failure failed at every level and releases the root', async() => {
+    const { instance, graph, released, events } = controller();
+    const state = workflowState();
+    const parentPlaybook = (executionId: string) => ({ ...workflowState().metadata.activeWorkflow, executionId, currentNodeIds: ['exec'] });
+    state.metadata.activeWorkflow.executionId = 'child';
+    state.metadata.workflowStack = [
+      { nodeId: 'root-subworkflow-node', playbook: parentPlaybook('root') },
+      { nodeId: 'middle-subworkflow-node', playbook: parentPlaybook('middle') },
+    ];
+
+    await instance.applyToolOrFunctionFailure(state, 'exec', 'Run command', 'tool-call', { success: false, result: 'Command failed with exit code 2' });
+
+    const settled = (instance.settlePlaybookExecution as any).mock.calls.map(([playbook, outcome]: any[]) => [playbook.executionId, outcome]);
+    expect(settled).toEqual([['child', 'failed'], ['middle', 'failed']]);
+    expect(state.metadata.workflowStack).toEqual([]);
+    expect(released).toHaveLength(1);
+    expect(released[0]).toMatchObject({ outcome: 'failed', playbook: { executionId: 'root', status: 'failed' } });
+    expect(events.filter(event => event.type === 'node_failed').map(event => event.data.nodeId))
+      .toEqual(expect.arrayContaining(['middle-subworkflow-node', 'root-subworkflow-node']));
+    expect(events.filter(event => event.type === 'workflow_failed').length).toBeGreaterThanOrEqual(3);
+    expect(graph.execute).not.toHaveBeenCalled();
+  });
+});

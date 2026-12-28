@@ -209,6 +209,44 @@ describe('DesktopAgentLauncher · parks', () => {
     expect(error).not.toBeInstanceOf(AgentStepQuotaExhausted);
     expect(error.kind).toBe('parked');
   });
+
+  it('keeps polling a 90-minute non-quota park inside the 4h step deadline (S5 #4694)', async() => {
+    // risk: availability — a routine agent that schedules a 90-minute wake must not be killed at the old 1h cut-off.
+    const harness = new LauncherHarness([
+      { jobId: 'j1', status: 'parked', tasks: [{ taskIndex: 0, lifecycleStatus: 'parked', status: 'parked', wakeAt: new Date(NOW + 90 * 60_000).toISOString(), waitReason: 'waiting for the nightly export' }] },
+      completedJob({ status: 'completed', summary: 'Export checked', output: { rows: 12 } }),
+    ]);
+
+    await expect(harness.run()).resolves.toEqual({ output: { rows: 12 } });
+    expect(harness.tools.stopped).toEqual([]);
+    expect(harness.tools.polls).toBe(2);
+  });
+
+  it('fails a park that wakes after the 4h step deadline as parked and stops the job (S5 #4694)', async() => {
+    // risk: availability — a park past the deadline fails the step now instead of waiting it out, and the job is stopped.
+    const harness = new LauncherHarness([{ jobId: 'j1', status: 'parked', tasks: [{ taskIndex: 0, lifecycleStatus: 'parked', status: 'parked', wakeAt: new Date(NOW + 4 * HOUR + 60_000).toISOString(), waitReason: 'scheduled tomorrow' }] }]);
+
+    const error = await harness.run().catch(caught => caught);
+
+    expect(error).toBeInstanceOf(AgentStepFailed);
+    expect(error).not.toBeInstanceOf(AgentStepQuotaExhausted);
+    expect(error.kind).toBe('parked');
+    expect(harness.tools.stopped).toEqual([{ jobId: 'j1' }]);
+    expect(harness.tools.polls).toBe(1);
+  });
+});
+
+describe('AgentJobOutcomeExtractor · park versus step deadline (S5 #4694)', () => {
+  const extractor = new AgentJobOutcomeExtractor({ now: () => NOW });
+  const parked = (wakeAt: number) => ({ jobId: 'j1', status: 'parked', tasks: [{ taskIndex: 0, lifecycleStatus: 'parked', wakeAt: new Date(wakeAt).toISOString(), waitReason: 'later' }] });
+
+  // risk: availability — only a wake after the caller's deadline is terminal; the 1h fallback applies only with no deadline.
+  it('judges a non-quota park against the deadline when one is given', () => {
+    const deadline = NOW + 4 * HOUR;
+    expect(extractor.inspect(parked(NOW + 90 * 60_000), 'j1', 0, deadline)).toEqual({ state: 'pending' });
+    expect(extractor.inspect(parked(deadline + 1), 'j1', 0, deadline)).toMatchObject({ state: 'parked', quota: false });
+    expect(extractor.inspect(parked(NOW + 90 * 60_000), 'j1', 0)).toMatchObject({ state: 'parked', quota: false });
+  });
 });
 
 describe('DesktopAgentLauncher · timeout and missing jobs', () => {
