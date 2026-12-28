@@ -398,7 +398,11 @@ export async function mobileCompanionRequest(method: string, params: Record<stri
     await service.configure(conversationId, normalizeChatHeartbeatConfig({
       intervalMinutes: params.enabled ? intervalMinutes : null,
       message: params.message,
-    }), async() => ({ channel: 'sulla-desktop', minimumMinutes: 0.1 }));
+      setBy: 'human',
+    }), async() => {
+      const { chatHeartbeatProvider } = await import('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider');
+      return { ...await chatHeartbeatProvider.route(conversationId, 'sulla-desktop'), minimumMinutes: 0.1 };
+    });
     return companionHeartbeatState(conversationId);
   }
   case 'heartbeat.read':

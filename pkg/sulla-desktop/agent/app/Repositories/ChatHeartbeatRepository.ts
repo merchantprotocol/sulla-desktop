@@ -13,6 +13,9 @@ export interface ChatHeartbeatRecord extends ChatHeartbeatStatus {
   changedAt: number;
   channel: string;
   target?: ChatHeartbeatJobTarget;
+  /** Display label of the owning agent task or chat, captured when it was set. */
+  label?: string | null;
+  agentId?: string | null;
 }
 
 export interface ChatHeartbeatRecordStore {
