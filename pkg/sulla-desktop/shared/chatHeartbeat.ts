@@ -60,6 +60,10 @@ export interface ChatHeartbeatConfig {
   contract?:       ChatHeartbeatContract | null;
   /** Why it last turned off, when it did. */
   stopReason?:     ChatHeartbeatStopReason | null;
+  /** One-line evidence or reason given when it was turned off. */
+  stopNote?:       string | null;
+  /** When it last turned off. */
+  stoppedAt?:      number | null;
 }
 
 export interface ChatHeartbeatStatus extends ChatHeartbeatConfig {
@@ -108,6 +112,31 @@ export function normalizeChatHeartbeatConfig(input?: Partial<ChatHeartbeatConfig
   const setBy = input?.setBy === 'agent' || input?.setBy === 'manager' ? input.setBy : 'human';
   const startedAt = typeof input?.startedAt === 'number' && Number.isFinite(input.startedAt) ? input.startedAt : null;
   const expiresAt = typeof input?.expiresAt === 'number' && Number.isFinite(input.expiresAt) ? input.expiresAt : null;
+  const contract = normalizeChatHeartbeatContract(input?.contract);
+  const stopReason = typeof input?.stopReason === 'string' && CHAT_HEARTBEAT_STOP_REASONS.includes(input.stopReason)
+    ? input.stopReason : null;
+  const stopNote = typeof input?.stopNote === 'string' && input.stopNote.trim() ? input.stopNote.trim() : null;
+  const stoppedAt = typeof input?.stoppedAt === 'number' && Number.isFinite(input.stoppedAt) ? input.stoppedAt : null;
 
-  return { intervalMinutes, message, startedAt, expiresAt, setBy };
+  return { intervalMinutes, message, startedAt, expiresAt, setBy, contract, stopReason, stopNote, stoppedAt };
+}
+
+export const CHAT_HEARTBEAT_STOP_REASONS: readonly ChatHeartbeatStopReason[] = [
+  'contract_met', 'watched_job_resolved', 'owner_job_ended', 'chat_closed',
+  'expired', 'turned_off', 'turned_off_live_agents',
+];
+
+/** Keeps a well-formed contract; anything else is dropped (null), never guessed. */
+export function normalizeChatHeartbeatContract(input: unknown): ChatHeartbeatContract | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const raw = input as Partial<ChatHeartbeatContract>;
+  const done = typeof raw.done === 'string' ? raw.done.trim() : '';
+  const maxMinutes = Number(raw.maxMinutes);
+  if (!done || !Number.isFinite(maxMinutes) || maxMinutes <= 0) return null;
+  const watchJobId = typeof raw.watchJobId === 'string' && raw.watchJobId.trim() ? raw.watchJobId.trim() : null;
+  return {
+    done, maxMinutes,
+    ...(watchJobId ? { watchJobId } : {}),
+    ...(raw.legacy === true ? { legacy: true } : {}),
+  };
 }

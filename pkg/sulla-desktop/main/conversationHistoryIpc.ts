@@ -159,7 +159,12 @@ export function initConversationHistoryIpc(): void {
   ipcMain.handle('conversation-history:delete', async(_event, id: string) => {
     try {
       // Recoverable soft delete: preserve transcript and thread state.
+      const row = await ConversationHistoryModel.getById(id);
       await ConversationHistoryModel.deleteConversation(id);
+      // A deleted chat's heartbeat ends with it (stopReason chat_closed).
+      void import('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider')
+        .then(({ chatHeartbeatProvider }) => chatHeartbeatProvider.conversationClosed([row?.thread_id, id]))
+        .catch(error => console.warn('[ConversationHistoryIpc] Heartbeat cleanup failed:', error));
 
       // Trigger menu rebuild
       mainEvents.emit('conversation-history:changed' as any);

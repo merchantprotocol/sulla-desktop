@@ -24,7 +24,7 @@ scope: [sulla-chat, sulla-heartbeat]
 6. After every move, check for human edits first (read the published Playbook file or run `sulla chat/artifact_read '{"idOrName":"Playbook · <goal title>"}'`), carry any human edits into your spec, add a Log line, and rerun `sulla chat/publish_playbook`.
 7. Set `"focus":true` in `sulla chat/publish_playbook` (or call `sulla chat/artifact_focus '{"idOrName":"Playbook · <goal title>"}'`) when the human should look.
 8. If `sulla chat/publish_playbook` fails, read its error and fix the spec. Never fall back to a Markdown artifact.
-9. When every chunk is final, republish with `"status":"done"` and `"focus":true`, include the final clock-stamped log entry, and turn off the chat heartbeat (`sulla chat/set_heartbeat '{"intervalMinutes":0}'`).
+9. When every chunk is final, republish with `"status":"done"` and `"focus":true`, include the final clock-stamped log entry, and report the chat heartbeat's contract met (`sulla chat/set_heartbeat '{"contractMet":"Playbook final: <one-line outcome>"}'`).
 
 **Don't:**
 - Don't materialize or copy `chat-dashboard-components` or run `npm install` to publish a Playbook.

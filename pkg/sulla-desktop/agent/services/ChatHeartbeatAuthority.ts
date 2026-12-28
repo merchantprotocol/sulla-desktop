@@ -6,10 +6,12 @@
 
 import {
   defaultChatHeartbeatConfig, normalizeChatHeartbeatConfig,
-  type ChatHeartbeatBeat, type ChatHeartbeatConfig, type ChatHeartbeatStatus,
+  type ActiveChatHeartbeatView, type ChatHeartbeatBeat, type ChatHeartbeatConfig, type ChatHeartbeatStatus,
+  type ChatHeartbeatStopReason,
 } from '@pkg/shared/chatHeartbeat';
 
 import type { ChatHeartbeatRecord, ChatHeartbeatRecordStore } from '../app/Repositories/ChatHeartbeatRepository';
+import { ChatHeartbeatContractError, ChatHeartbeatContractPolicy, type ChatHeartbeatContractDraft } from './ChatHeartbeatContractPolicy';
 import type { ChatHeartbeatDeliver, ChatHeartbeatJobTarget } from './ChatHeartbeatScheduler';
 import { HeartbeatNoticeBuilder } from './HeartbeatNoticeBuilder';
 
@@ -17,7 +19,31 @@ export interface ChatHeartbeatRoute {
   channel: string;
   minimumMinutes?: number;
   target?: ChatHeartbeatJobTarget;
+  /** Owning agent task / chat label, when the route resolver knows it. */
+  label?: string | null;
+  agentId?: string | null;
+  /** Set when this thread must not get a heartbeat (e.g. a job thread whose task already ended). */
+  refuse?: string;
 }
+
+/** Input accepted by configure(): a config plus the raw contract draft and stop details. */
+export type ChatHeartbeatConfigureInput = Omit<Partial<ChatHeartbeatConfig>, 'contract'> & {
+  contract?: ChatHeartbeatContractDraft | ChatHeartbeatConfig['contract'];
+};
+
+/** Live state of a job (and optionally one of its tasks) as the heartbeat sees it. */
+export type ChatHeartbeatJobState = 'open' | 'terminal' | 'missing';
+
+/** What restore needs to know about a thread that holds an enabled heartbeat. */
+export interface ChatHeartbeatThreadState {
+  status: 'open' | 'job_ended' | 'closed' | 'unknown';
+  /** A job task this thread belongs to, when it was found by thread. */
+  target?: ChatHeartbeatJobTarget;
+  label?: string | null;
+  agentId?: string | null;
+}
+
+type ChangeListener = (status: ChatHeartbeatStatus) => void;
 
 interface Runtime {
   state?: ChatHeartbeatRecord;
@@ -41,6 +67,7 @@ export class ChatHeartbeatAuthority {
   private readonly threads = new Map<string, Runtime>();
   private readonly operations = new Map<string, Promise<unknown>>();
   private readonly listeners = new Map<string, Set<HeartbeatListener>>();
+  private readonly changeListeners = new Set<ChangeListener>();
   private hydration?: Promise<void>;
   private readonly setTimer: typeof setTimeout;
   private readonly clearTimer: typeof clearTimeout;
@@ -55,7 +82,12 @@ export class ChatHeartbeatAuthority {
     legacy(): Promise<ChatHeartbeatRecord[]>;
     setActive(threadId: string, active: boolean): void;
     pendingWait(target: ChatHeartbeatJobTarget): Promise<boolean>;
-  }, private readonly notices = new HeartbeatNoticeBuilder()) {
+    /** Job / task liveness for owner and watched-job checks. Omitted: treated as unknown (kept). */
+    jobState?(jobId: string, taskIndex?: number, threadId?: string): Promise<ChatHeartbeatJobState>;
+    /** Restore-time thread check: closed chats and ended job threads lose their heartbeat. */
+    threadState?(threadId: string): Promise<ChatHeartbeatThreadState>;
+  }, private readonly notices = new HeartbeatNoticeBuilder(),
+  private readonly policy = new ChatHeartbeatContractPolicy()) {
     this.setTimer = ports.setTimer ?? setTimeout;
     this.clearTimer = ports.clearTimer ?? clearTimeout;
   }
@@ -88,11 +120,14 @@ export class ChatHeartbeatAuthority {
       const deadlineElapsed = record.nextAt === null || record.nextAt <= now;
       const recoverDeadline = record.enabled && record.intervalMinutes !== null
         && (deadlineElapsed || record.paused === true);
-      const state = recoverDeadline
-        ? { ...record, paused: false, nextAt: deadlineElapsed ? now : record.nextAt, revision: record.revision + 1 }
+      const recovered = recoverDeadline
+        ? { ...record, paused: false, nextAt: deadlineElapsed ? now : record.nextAt }
         : record.paused
-          ? { ...record, paused: false, revision: record.revision + 1 }
+          ? { ...record, paused: false }
           : record;
+      // One pass, one revision bump: legacy contract migration plus owner / watched-job / chat checks.
+      const restored = record.enabled ? await this.restoreContract(recovered, now) : recovered;
+      const state = restored === record ? record : { ...restored, revision: record.revision + 1 };
       if (state !== record) await this.store.save(state);
       runtime.state = state;
       this.ports.setActive(id, state.enabled && (state.expiresAt === null || state.expiresAt > now));
@@ -110,52 +145,194 @@ export class ChatHeartbeatAuthority {
     };
   }
 
+  /** Fires after every committed change on any thread (Live Agents refresh). */
+  onAnyChange(listener: ChangeListener): () => void {
+    this.changeListeners.add(listener);
+    return () => { this.changeListeners.delete(listener) };
+  }
+
+  /** Every enabled, unexpired heartbeat across chats and job threads. Labels fall back to the thread id. */
+  async listActive(): Promise<ActiveChatHeartbeatView[]> {
+    await this.hydrate();
+    const now = this.ports.now();
+    const views: ActiveChatHeartbeatView[] = [];
+    for (const [threadId, runtime] of this.threads) {
+      const state = runtime.state;
+      if (!state?.enabled || state.intervalMinutes === null) continue;
+      if (state.expiresAt !== null && state.expiresAt <= now) continue;
+      const contract = state.contract ?? { done: ChatHeartbeatContractPolicy.LEGACY_DONE, maxMinutes: this.policy.defaultMaxMinutes, legacy: true };
+      views.push({
+        threadId,
+        label: state.label?.trim() || threadId,
+        agentId: state.agentId ?? null,
+        ownerJobId: state.target?.jobId ?? null,
+        ownerTaskIndex: state.target?.taskIndex ?? null,
+        setBy: state.setBy ?? 'human',
+        contract,
+        intervalMinutes: state.intervalMinutes,
+        startedAt: state.startedAt ?? state.changedAt,
+        expiresAt: state.expiresAt ?? (state.startedAt ?? state.changedAt) + contract.maxMinutes * 60_000,
+        nextAt: state.nextAt,
+      });
+    }
+    return views.sort((a, b) => a.startedAt - b.startedAt);
+  }
+
+  /** Turns a heartbeat off with a recorded reason; a no-op returning current status when already off. */
+  turnOff(threadId: string, reason: ChatHeartbeatStopReason, note?: string | null): Promise<ChatHeartbeatStatus> {
+    return this.serial(threadId, async(runtime) => {
+      const state = runtime.state;
+      if (state?.enabled) await this.off(runtime, state, reason, note ?? null);
+      return runtime.state ? this.status(runtime.state) : this.emptyStatus(threadId);
+    });
+  }
+
+  /** A chat/tab conversation was closed or deleted: its heartbeat ends with it. */
+  async clear(threadId: string, reason: ChatHeartbeatStopReason = 'chat_closed'): Promise<void> {
+    if (!threadId) return;
+    await this.hydrate();
+    if (!this.threads.get(threadId)?.state?.enabled) return;
+    await this.turnOff(threadId, reason);
+  }
+
+  /** A watched job reached a terminal state: every heartbeat watching it turns off. */
+  async resolveWatchedJob(jobId: string): Promise<void> {
+    await this.hydrate();
+    const watching = [...this.threads].filter(([, runtime]) =>
+      runtime.state?.enabled && runtime.state.contract?.watchJobId === jobId).map(([id]) => id);
+    await Promise.all(watching.map(id => this.serial(id, async(runtime) => {
+      const state = runtime.state;
+      if (state?.enabled && state.contract?.watchJobId === jobId) await this.off(runtime, state, 'watched_job_resolved');
+    })));
+  }
+
   read(threadId: string): Promise<ChatHeartbeatStatus> {
     return this.serial(threadId, async(runtime) => {
       const state = runtime.state;
       if (state?.enabled && state.expiresAt !== null && state.expiresAt <= this.ports.now()) {
         // Project deadline state without writing or touching the timer. Expiry
         // owns the system tombstone; its forthcoming revision is not invented.
-        return { ...this.status(state), enabled: false, intervalMinutes: null, nextAt: null, paused: false };
+        return { ...this.status(state), enabled: false, intervalMinutes: null, nextAt: null, paused: false, stopReason: 'expired' };
       }
-      return state ? this.status(state) : {
-        ...defaultChatHeartbeatConfig(), threadId, revision: 0, actor: null, changedAt: null,
-        enabled: false, pending: false, nextAt: null, startedAt: null, expiresAt: null,
-      };
+      return state ? this.status(state) : this.emptyStatus(threadId);
     });
   }
 
-  configure(threadId: string, config: Partial<ChatHeartbeatConfig>,
+  private emptyStatus(threadId: string): ChatHeartbeatStatus {
+    return {
+      ...defaultChatHeartbeatConfig(), threadId, revision: 0, actor: null, changedAt: null,
+      enabled: false, pending: false, nextAt: null, startedAt: null, expiresAt: null,
+    };
+  }
+
+  /**
+   * The one choke point for every heartbeat change (agent tool, composer IPC, remote web, mobile).
+   * Enabling always produces a contract and a bounded window via ChatHeartbeatContractPolicy;
+   * a caller-supplied expiresAt is ignored. Rejections throw ChatHeartbeatContractError.
+   */
+  configure(threadId: string, config: ChatHeartbeatConfigureInput,
     resolveRoute: () => Promise<ChatHeartbeatRoute>): Promise<ChatHeartbeatStatus> {
     return this.serial(threadId, async(runtime) => {
-      const { channel, target, minimumMinutes = 1 } = await resolveRoute();
+      const route = await resolveRoute();
+      const { channel, target, minimumMinutes = 1 } = route;
       await this.expireIfDue(runtime);
       const previous = runtime.state;
       const now = this.ports.now();
-      const requested = normalizeChatHeartbeatConfig({ ...config, message: config.message ?? previous?.message });
+      const requested = normalizeChatHeartbeatConfig({
+        ...config, contract: undefined, message: config.message ?? previous?.message,
+      } as Partial<ChatHeartbeatConfig>);
       const desiredInterval = requested.intervalMinutes === null ? null : Math.max(minimumMinutes, requested.intervalMinutes);
-      const requestedExpiry = Object.prototype.hasOwnProperty.call(config, 'expiresAt')
-        ? requested.expiresAt ?? null
-        : previous?.enabled ? previous.expiresAt : null;
-      const enabled = desiredInterval !== null && (requestedExpiry === null || requestedExpiry > now);
-      const intervalMinutes = enabled ? desiredInterval : null;
-      const expiresAt = enabled ? requestedExpiry : null;
-      const startedAt = !enabled ? null
-        : previous?.enabled ? previous.startedAt ?? requested.startedAt ?? now : requested.startedAt ?? now;
-      const nextAt = intervalMinutes === null ? null
-        : previous?.enabled && previous.intervalMinutes === intervalMinutes && previous.nextAt !== null
-            && previous.nextAt > now
-          ? previous.nextAt : now + intervalMinutes * 60_000;
+      const actor = requested.setBy ?? 'human';
+      const label = route.label ?? previous?.label ?? null;
+      const agentId = route.agentId ?? previous?.agentId ?? null;
+
+      if (desiredInterval === null) {
+        const stopReason = requested.stopReason ?? 'turned_off';
+        const state: ChatHeartbeatRecord = {
+          ...(previous ?? {}), ...requested, threadId, channel: previous?.channel ?? channel, target: previous?.target ?? target,
+          label, agentId,
+          contract: previous?.contract ?? null, intervalMinutes: null, enabled: false, paused: false, pending: false,
+          nextAt: null, startedAt: null, expiresAt: null,
+          stopReason: previous?.enabled ? stopReason : previous?.stopReason ?? null,
+          stopNote: previous?.enabled ? requested.stopNote ?? null : previous?.stopNote ?? null,
+          stoppedAt: previous?.enabled ? now : previous?.stoppedAt ?? null,
+          revision: (previous?.revision ?? 0) + 1, changedAt: now, actor,
+        };
+        await this.commit(runtime, state);
+        runtime.coalescedWake = false;
+        return this.status(state);
+      }
+
+      if (route.refuse) throw new ChatHeartbeatContractError(route.refuse);
+      const previousWindow = previous ? {
+        enabled: previous.enabled, startedAt: previous.startedAt, contract: previous.contract ?? null,
+      } : undefined;
+      const window = actor === 'human'
+        // A human never supplies a contract: a renewal keeps the running one, otherwise "Set by you in this chat".
+        ? this.policy.humanWindow(previousWindow, now)
+        : this.policy.agentWindow(this.policy.contractFrom(config.contract as ChatHeartbeatContractDraft | null | undefined), previousWindow, now);
+      if (window.contract.watchJobId) await this.assertWatchable(window.contract.watchJobId);
+
+      const intervalMinutes = desiredInterval;
+      const nextAt = previous?.enabled && previous.intervalMinutes === intervalMinutes && previous.nextAt !== null
+          && previous.nextAt > now
+        ? previous.nextAt : now + intervalMinutes * 60_000;
       const state: ChatHeartbeatRecord = {
-        ...requested, threadId, channel, target, intervalMinutes, enabled, paused: false, pending: false, nextAt,
-        startedAt,
-        expiresAt,
-        revision: (previous?.revision ?? 0) + 1, changedAt: now, actor: requested.setBy ?? 'human',
+        ...requested, threadId, channel, target, label, agentId, intervalMinutes, enabled: true,
+        paused: false, pending: false, nextAt,
+        contract: window.contract, startedAt: window.startedAt, expiresAt: window.expiresAt,
+        stopReason: null, stopNote: null, stoppedAt: null,
+        revision: (previous?.revision ?? 0) + 1, changedAt: now, actor,
       };
       await this.commit(runtime, state);
       runtime.coalescedWake = false;
       return this.status(state);
     });
+  }
+
+  private async assertWatchable(jobId: string): Promise<void> {
+    if (!this.ports.jobState) return;
+    const state = await this.ports.jobState(jobId).catch(() => 'missing' as const);
+    if (state === 'missing') {
+      throw new ChatHeartbeatContractError(`contract.watchJobId "${ jobId }" is not a known job. Use the jobId that spawn_agent returned, or leave watchJobId out.`);
+    }
+    if (state === 'terminal') {
+      throw new ChatHeartbeatContractError(`contract.watchJobId "${ jobId }" has already finished, so there is nothing to watch. Report the contract met or set the heartbeat without watchJobId.`);
+    }
+  }
+
+  /**
+   * Restore-time contract pass for one enabled record: migrates a contract-less row, then turns it
+   * off when its owner job ended, its watched job resolved, or its chat was closed. Returns the
+   * same object when nothing changed.
+   */
+  private async restoreContract(record: ChatHeartbeatRecord, now: number): Promise<ChatHeartbeatRecord> {
+    let state = record;
+    const migration = this.policy.migrate(state, now);
+    if (migration) state = { ...state, contract: migration.contract, expiresAt: migration.expiresAt, startedAt: state.startedAt ?? now };
+    const stop = (stopReason: ChatHeartbeatStopReason): ChatHeartbeatRecord => ({
+      ...state, enabled: false, intervalMinutes: null, nextAt: null, paused: false, pending: false,
+      startedAt: null, expiresAt: null, stopReason, stopNote: null, stoppedAt: now, actor: 'system', changedAt: now,
+    });
+    try {
+      if (state.target && this.ports.jobState) {
+        const owner = await this.ports.jobState(state.target.jobId, state.target.taskIndex, state.threadId);
+        if (owner !== 'open') return stop('owner_job_ended');
+      } else if (this.ports.threadState) {
+        const thread = await this.ports.threadState(state.threadId);
+        if (thread.status === 'job_ended') return stop('owner_job_ended');
+        if (thread.status === 'closed') return stop('chat_closed');
+        // Adopt an open task found by thread so its end clears this heartbeat later.
+        if (thread.target) state = { ...state, target: thread.target };
+        if (thread.label && !state.label) state = { ...state, label: thread.label, agentId: thread.agentId ?? state.agentId ?? null };
+      }
+      const watched = state.contract?.watchJobId;
+      if (watched && this.ports.jobState && await this.ports.jobState(watched) !== 'open') return stop('watched_job_resolved');
+    } catch (error) {
+      // An unreadable job/thread keeps the (now bounded) heartbeat rather than guessing it ended.
+      console.warn(`[ChatHeartbeat] restore check failed for thread ${ record.threadId }:`, error);
+    }
+    return state;
   }
 
   /** Called by the execution owner, not by renderer playback or tab lifecycle. */
@@ -168,12 +345,16 @@ export class ChatHeartbeatAuthority {
       .catch(error => this.retry(threadId, runtime, error));
   }
 
+  /**
+   * The task that runs on this thread ended. Its heartbeat ends too, including one whose owner
+   * target was never captured (route lookup failed at set time); a heartbeat bound to a different
+   * job is left alone.
+   */
   settle(threadId: string, target: ChatHeartbeatJobTarget): Promise<void> {
     return this.serial(threadId, async(runtime) => {
       const state = runtime.state;
-      if (state?.enabled && state.target?.jobId === target.jobId && state.target.taskIndex === target.taskIndex) {
-        await this.off(runtime, state);
-      }
+      const owned = !state?.target || (state.target.jobId === target.jobId && state.target.taskIndex === target.taskIndex);
+      if (state?.enabled && owned) await this.off(runtime, state, 'owner_job_ended');
     });
   }
 
@@ -197,7 +378,7 @@ export class ChatHeartbeatAuthority {
     return value;
   }
 
-  private status({ channel: _channel, target: _target, ...status }: ChatHeartbeatRecord): ChatHeartbeatStatus {
+  private status({ channel: _channel, target: _target, label: _label, agentId: _agentId, ...status }: ChatHeartbeatRecord): ChatHeartbeatStatus {
     return status;
   }
 
@@ -212,21 +393,40 @@ export class ChatHeartbeatAuthority {
       for (const listener of this.listeners.get(state.threadId) ?? []) {
         try { listener.status(this.status(state)) } catch (error) { console.warn('[ChatHeartbeat] status listener failed:', error) }
       }
+      for (const listener of this.changeListeners) {
+        try { listener(this.status(state)) } catch (error) { console.warn('[ChatHeartbeat] change listener failed:', error) }
+      }
     } finally {
       runtime.writing = false;
     }
   }
 
-  private async off(runtime: Runtime, state: ChatHeartbeatRecord): Promise<void> {
+  private async off(runtime: Runtime, state: ChatHeartbeatRecord, stopReason: ChatHeartbeatStopReason,
+    stopNote: string | null = null): Promise<void> {
+    const now = this.ports.now();
     await this.commit(runtime, {
       ...state, enabled: false, intervalMinutes: null, nextAt: null, paused: false,
-      actor: 'system', changedAt: this.ports.now(), revision: state.revision + 1,
+      startedAt: null, expiresAt: null, stopReason, stopNote, stoppedAt: now,
+      actor: 'system', changedAt: now, revision: state.revision + 1,
     });
   }
 
   private async expireIfDue(runtime: Runtime): Promise<void> {
     const state = runtime.state;
-    if (state?.enabled && state.expiresAt !== null && state.expiresAt <= this.ports.now()) await this.off(runtime, state);
+    if (!state?.enabled || state.expiresAt === null || state.expiresAt > this.ports.now()) return;
+    await this.off(runtime, state, 'expired');
+    // Exactly one final notice; it runs outside the serial queue so a slow wake never blocks it.
+    void this.deliverExpiredNotice(state).catch(error =>
+      console.warn(`[ChatHeartbeat] expiry notice failed for thread ${ state.threadId }:`, error));
+  }
+
+  private async deliverExpiredNotice(state: ChatHeartbeatRecord): Promise<void> {
+    const interval = state.intervalMinutes ?? 1;
+    const message = this.notices.buildMessage({
+      message: 'Heartbeat expired.', intervalMinutes: interval, startedAt: state.startedAt ?? state.changedAt,
+      expiresAt: state.expiresAt, setBy: state.setBy, contract: state.contract, autoOff: true, now: this.ports.now(),
+    });
+    await this.ports.deliver(state.channel, state.threadId, message, interval, state.target, { final: true });
   }
 
   private arm(id: string, runtime: Runtime, retryMs?: number): void {
@@ -309,7 +509,7 @@ export class ChatHeartbeatAuthority {
       if (!canDispatch()) return;
       const message = this.notices.buildMessage({
         message: state.message, intervalMinutes: interval, startedAt: state.startedAt ?? state.changedAt,
-        expiresAt: state.expiresAt, setBy: state.setBy, pendingWait,
+        expiresAt: state.expiresAt, setBy: state.setBy, pendingWait, contract: state.contract, now: this.ports.now(),
       });
       const createdAt = this.ports.now();
       const result = await this.ports.deliver(state.channel, id, message, interval, state.target, {
@@ -343,7 +543,7 @@ export class ChatHeartbeatAuthority {
       await this.serial(id, async(active) => {
         if (active.wake !== token) return;
         active.wake = undefined;
-        if (terminal && !token.signal.aborted && active.state?.enabled) await this.off(active, active.state);
+        if (terminal && !token.signal.aborted && active.state?.enabled) await this.off(active, active.state, 'owner_job_ended');
         else if (active.coalescedWake && !token.signal.aborted && active.state?.enabled) {
           active.coalescedWake = false;
           this.dispatch(id, active, active.state);

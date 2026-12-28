@@ -44,6 +44,14 @@ export class CloseAgentConversationWorker extends BaseTool {
 
     deleteConversation(conversationId);
 
+    // A closed agent conversation keeps no heartbeat (stopReason chat_closed).
+    try {
+      const { chatHeartbeatProvider } = await import('../../app/Providers/ChatHeartbeatServiceProvider');
+      await chatHeartbeatProvider.conversationClosed([conv.threadId]);
+    } catch {
+      // best-effort — the heartbeat's own contract window still ends it
+    }
+
     return {
       successBoolean: true,
       responseString: `Conversation "${ conversationId }" (${ conv.label }) closed after ${ conv.transcript.length } turn(s).`,
