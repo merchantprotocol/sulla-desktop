@@ -61,6 +61,8 @@ export class AgentContainerPruneEligibilityPolicy {
     }
 
     const jobId = container.labels['com.sulla.job-id'];
+    // R0: a live chat or job keeps its container on every path.
+    if (evidence?.status === 'owner-live') return this.skip('owner-live', jobId);
     // C8: top-level chat containers are never removed, on any path; only their deps are reclaimed.
     // Spawned tab leads (chat-spawn-*) are delegated tasks and follow their job's state below.
     if (new AgentContainerJobIdentity(jobId).isPlainChat()) return this.skip('chat-never-removed', jobId);

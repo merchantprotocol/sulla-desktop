@@ -50,7 +50,8 @@ import { PersistenceKeyHasher } from './AgentWorkspacePersistenceKeyHasher';
 import { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
 import { AgentWorkspaceSweeper } from './AgentWorkspaceSweeper';
 import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './repositories/AgentWorkspaceTaskThreadRepository';
-import { AgentChatThreadActivityRepository, type AgentChatThreadActivityPort } from './repositories/AgentChatThreadActivityRepository';
+import { AgentContainerOwnerLivenessGuard, type AgentContainerOwnerLivenessSources } from './AgentContainerOwnerLivenessGuard';
+import { DesktopAgentOwnerLivenessSources } from './DesktopAgentOwnerLivenessSources';
 import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import { SettingsDrivenAgentContainerPruner, type AgentContainerPruneSettingsPort } from './SettingsDrivenAgentContainerPruner';
 import { StoppedAgentContainerGitStateProbe } from './StoppedAgentContainerGitStateProbe';
@@ -70,7 +71,7 @@ export class AgentContainerPruneRuntimeFactory {
     private readonly userDataPath: string = Electron.app.getPath('userData'),
     private readonly environment: NodeJS.ProcessEnv = process.env,
     private readonly guestCommand: (args: string[]) => Promise<string> = args => runGuest(args),
-    private readonly jobsRepository: Pick<typeof agentJobProvider.jobs, 'job'> & Partial<Pick<typeof agentJobProvider.jobs, 'findByTaskThread'>> = agentJobProvider.jobs,
+    private readonly jobsRepository: Pick<typeof agentJobProvider.jobs, 'job'> & Partial<Pick<typeof agentJobProvider.jobs, 'findByTaskThread' | 'openChildrenForThread'>> = agentJobProvider.jobs,
     private readonly readStatfs: StatfsReader = pathValue => statfsSync(pathValue),
     private readonly logger: AgentContainerPruneLogger = Logging['agent-prune'],
     private readonly guestScript: GuestScriptRunnerPort = { run: (args, input, timeoutMs) => runGuest(args, input, timeoutMs) },
@@ -84,8 +85,8 @@ export class AgentContainerPruneRuntimeFactory {
     /** The AgentDependencyReclaimer for the C6 deps step, under the shared removal gate. */
     private readonly dependencyReclaimer: () => AgentContainerDependencyReclaimerPort | undefined =
       () => new AgentDependencyReclaimRuntimeFactory().createPruneReclaimer(AgentWorkspaceRemovalGateRegistry.shared()),
-    /** Durable chat-thread activity (live child jobs) that gates removal of exited chat containers. */
-    private readonly chatThreads: () => AgentChatThreadActivityPort = () => new AgentChatThreadActivityRepository(new DesktopPostgresConnection(postgresClient)),
+    /** Epic B's live-runtime signals; a container whose chat or job is live is never removed (R0). */
+    private readonly ownerLiveness: () => AgentContainerOwnerLivenessSources = () => new DesktopAgentOwnerLivenessSources(),
   ) {}
 
   createPruner(retentionMs?: number, lifecycle?: AgentContainerLifecycleSettings): AgentContainerPruner {
@@ -101,7 +102,7 @@ export class AgentContainerPruneRuntimeFactory {
     const diskUsage = new AgentContainerDiskUsageProbe(vmProbe, macProbe);
     const hasher = new PersistenceKeyHasher();
     const inventory = new AgentContainerInventory(docker, hasher);
-    const jobs = new DurableAgentContainerJobRegistry(this.jobsRepository, this.chatThreads());
+    const jobs = new DurableAgentContainerJobRegistry(this.jobsRepository);
     const results = new AgentContainerPruneLastResultStore(path.join(this.userDataPath, AGENT_CONTAINER_PRUNE_RESULT_FILE));
     const lock = new FileAgentContainerPruneExecutionLock(path.join(this.userDataPath, AGENT_CONTAINER_PRUNE_LOCK_FILE));
     // The one remover for containers and workspace directories, on the gate the launcher shares.
@@ -137,6 +138,7 @@ export class AgentContainerPruneRuntimeFactory {
       config,
       workspaces: this.createWorkspaceSweeper(config, inventory, hasher, remover),
       lifecycle: this.createLifecycle(config, remover, lifecycle),
+      liveness: new AgentContainerOwnerLivenessGuard(this.ownerLiveness()),
     });
   }
 

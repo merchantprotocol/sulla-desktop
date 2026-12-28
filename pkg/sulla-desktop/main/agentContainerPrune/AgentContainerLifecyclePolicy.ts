@@ -55,6 +55,8 @@ export class AgentContainerLifecyclePolicy {
     if (!container.name.startsWith('sulla-agent-')) return this.keep('name-prefix-mismatch');
     if (container.running) return this.keep('container-running');
     const jobId = container.labels['com.sulla.job-id'];
+    // R0: a live chat or job keeps its container in every mode, superseded or not.
+    if (evidence?.status === 'owner-live') return this.keep('owner-live', jobId);
     if (!['exited', 'dead'].includes(container.status)) return this.keep('container-state-not-prunable');
     const idleSinceMs = container.finishedAtMs;
     if (idleSinceMs === null || !Number.isFinite(idleSinceMs) || idleSinceMs <= 0 || idleSinceMs > now) return this.keep('invalid-finished-at');
@@ -137,6 +139,7 @@ export class AgentContainerLifecyclePolicy {
   }
 
   private stateOf(evidence: AgentContainerPruneEvidence | undefined): AgentContainerLifecycleState | { keep: string } {
+    if (evidence?.status === 'owner-live') return { keep: 'owner-live' };
     if (!evidence || evidence.status === 'unknown' || evidence.status === 'chat-lifecycle') return { keep: 'job-state-unknown' };
     if (evidence.status === 'missing-job') return 'finished';
     if (this.parkedRule.isParked(evidence)) return { keep: 'job-parked' };

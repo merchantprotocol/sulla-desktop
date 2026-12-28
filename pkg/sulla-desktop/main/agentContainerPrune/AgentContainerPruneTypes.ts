@@ -56,7 +56,16 @@ export interface AgentContainerChatLifecycleEvidence {
   threadActive: boolean;
 }
 
-export type AgentContainerPruneEvidence = AgentContainerJobState | AgentContainerChatLifecycleEvidence;
+/**
+ * The container's chat or job is live by the runtime signals epic B uses (AgentContainerOwnerLivenessGuard).
+ * Every policy keeps it, on every path, whatever its durable status or age says (R0).
+ */
+export interface AgentContainerOwnerLiveEvidence {
+  status: 'owner-live';
+  reason: string;
+}
+
+export type AgentContainerPruneEvidence = AgentContainerJobState | AgentContainerChatLifecycleEvidence | AgentContainerOwnerLiveEvidence;
 
 export interface AgentContainerPruneDecision {
   eligible: boolean;

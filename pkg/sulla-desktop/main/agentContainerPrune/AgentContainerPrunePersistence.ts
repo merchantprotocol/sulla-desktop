@@ -6,7 +6,6 @@ import { open, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/
 import path from 'node:path';
 
 import type { AgentContainerJobState } from './AgentContainerPruneTypes';
-import type { AgentChatThreadActivityPort } from './repositories/AgentChatThreadActivityRepository';
 import type { AgentJobRepository } from '@pkg/agent/app/Repositories/AgentJobRepository';
 import type { AgentContainerPruneLastResult } from './AgentContainerPruneTypes';
 
@@ -27,14 +26,17 @@ export interface AgentContainerJobRegistryPort {
 /** Reads durable Postgres state; confirmed missing job rows stay distinct from lookup failures. */
 export class DurableAgentContainerJobRegistry implements AgentContainerJobRegistryPort {
   constructor(
-    private readonly jobs: Pick<AgentJobRepository, 'job'> & Partial<Pick<AgentJobRepository, 'findByTaskThread'>>,
-    private readonly chatThreads?: AgentChatThreadActivityPort,
+    private readonly jobs: Pick<AgentJobRepository, 'job'> & Partial<Pick<AgentJobRepository, 'findByTaskThread' | 'openChildrenForThread'>>,
   ) {}
 
+  /**
+   * The same open-child count epic B's runtime-ownership probe and wait/park paths use
+   * (AgentJobRepository.openChildrenForThread), so cleanup and liveness never disagree.
+   */
   async hasActiveChildJob(threadId: string): Promise<boolean> {
-    if (!this.chatThreads || !threadId) throw new Error('chat thread activity is not readable');
+    if (!this.jobs.openChildrenForThread || !threadId) throw new Error('chat thread activity is not readable');
 
-    return this.chatThreads.hasActiveChildJob(threadId);
+    return (await this.jobs.openChildrenForThread(threadId)) > 0;
   }
 
   async getTaskStateByThread(threadId: string): Promise<AgentContainerJobState> {

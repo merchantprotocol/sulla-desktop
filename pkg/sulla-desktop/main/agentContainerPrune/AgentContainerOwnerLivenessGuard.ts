@@ -1,0 +1,64 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
+
+/**
+ * The live-runtime signals the "chats keep their Sulla tools after a reset" work (epic B) reads
+ * to decide a chat or job is still live. The cleanup guard reads exactly these, never its own copy:
+ * - `hasLiveLifecycle`: LauncherCapabilityLiveSet still holds this container's capability jti
+ *   (its lifecycle is open, so its tokens still verify).
+ * - `runtimeBound`: AgentContainerRuntimeRegistry.probe for the thread (`undefined` while the
+ *   registry is still rehydrating after an app start, which counts as live).
+ * - `isRecovering`: ActiveContainerRecoveryRegistry (a first launch, wake or mid-turn rebuild is in flight).
+ * - `isExecutionOwned`: BackendGraphWebSocketService.isThreadExecutionOwned (a turn is running).
+ */
+export interface AgentContainerOwnerLivenessSources {
+  hasLiveLifecycle(capabilityJti: string): boolean;
+  runtimeBound(threadId: string): boolean | undefined;
+  isRecovering(threadId: string): boolean;
+  isExecutionOwned(threadId: string): Promise<boolean> | boolean;
+}
+
+export type AgentContainerOwnerLiveness =
+  | { live: true; reason: 'lifecycle-live' | 'runtime-bound' | 'runtime-rehydrating' | 'recovering' | 'execution-owned' | 'liveness-unreadable' }
+  | { live: false };
+
+/**
+ * R0: a live chat's or job's container is never removed by any cleanup (low disk, timer, startup).
+ * Every prune decision and every under-gate recheck reads this guard first, so a container whose
+ * owner is live is kept whatever its durable status, age, mode or supersession says. A container
+ * that exited during a restart while its thread is still running a turn or rebuilding is live
+ * here. Any source that throws counts as live (fail closed).
+ */
+export class AgentContainerOwnerLivenessGuard {
+  constructor(private readonly sources: AgentContainerOwnerLivenessSources) {}
+
+  async check(container: AgentContainerInventoryItem): Promise<AgentContainerOwnerLiveness> {
+    const jti = container.labels['com.sulla.capability-jti'];
+    const threadId = this.threadIdOf(container);
+    try {
+      if (jti && this.sources.hasLiveLifecycle(jti)) return { live: true, reason: 'lifecycle-live' };
+      if (!threadId) return { live: false };
+      const bound = this.sources.runtimeBound(threadId);
+      if (bound === undefined) return { live: true, reason: 'runtime-rehydrating' };
+      if (bound) return { live: true, reason: 'runtime-bound' };
+      if (this.sources.isRecovering(threadId)) return { live: true, reason: 'recovering' };
+      if (await this.sources.isExecutionOwned(threadId)) return { live: true, reason: 'execution-owned' };
+    } catch {
+      return { live: true, reason: 'liveness-unreadable' };
+    }
+
+    return { live: false };
+  }
+
+  /** The owning thread: the thread label, or `<thread>` from a chat container's `chat-<thread>` job id. */
+  private threadIdOf(container: AgentContainerInventoryItem): string | undefined {
+    const labelled = container.labels['com.sulla.thread-id']?.trim();
+    if (labelled) return labelled;
+    const jobId = container.labels['com.sulla.job-id'] ?? '';
+
+    return jobId.startsWith('chat-') && jobId.length > 'chat-'.length ? jobId.slice('chat-'.length) : undefined;
+  }
+}

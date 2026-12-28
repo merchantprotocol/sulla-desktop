@@ -32,6 +32,7 @@ import { AgentContainerRemover } from './AgentContainerRemover';
 import type { AgentContainerGitSafetyPort } from './AgentContainerGitSafetyGate';
 import { AgentContainerSupersessionIndex } from './AgentContainerSupersessionIndex';
 import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
+import type { AgentContainerOwnerLivenessGuard } from './AgentContainerOwnerLivenessGuard';
 
 /** Idle-removal lifecycle (C2'/C4'/C6). No save step; removals go through the remover. */
 export interface AgentContainerLifecycleDependencies {
@@ -67,6 +68,11 @@ export interface AgentContainerPrunerDependencies {
   /** Conversation-workspace sweep run in the same single-flight pass; absent keeps container-only behavior. */
   workspaces?: AgentWorkspaceSweeper;
   lifecycle?: AgentContainerLifecycleDependencies;
+  /**
+   * R0 guard over epic B's live-runtime signals, read before every decision and every under-gate
+   * recheck. Absent = only durable job/thread state decides (tests and hosts without a launcher).
+   */
+  liveness?: AgentContainerOwnerLivenessGuard;
   /** Git-safety check for the legacy remover (used when no lifecycle remover is wired). Absent = every container is kept. */
   gitSafety?: AgentContainerGitSafetyPort;
   now?: () => number;
@@ -532,7 +538,15 @@ export class AgentContainerPruner {
     return { container, jobId: decision.jobId, taskIndex: decision.taskIndex, finishedAtMs: decision.finishedAtMs };
   }
 
+  /** The one evidence read for every path and recheck: a live owner (R0) wins over any durable state. */
   private async readPruneEvidence(container: AgentContainerInventoryItem): Promise<AgentContainerPruneEvidence> {
+    const owner = await this.dependencies.liveness?.check(container);
+    if (owner?.live) return { status: 'owner-live', reason: owner.reason };
+
+    return this.readDurableEvidence(container);
+  }
+
+  private async readDurableEvidence(container: AgentContainerInventoryItem): Promise<AgentContainerPruneEvidence> {
     const jobId = container.labels['com.sulla.job-id'];
     // A spawned tab lead (`chat-spawn-agent-*`) is a delegated task: it follows its job's state.
     const spawnedThread = new AgentContainerJobIdentity(jobId).spawnedTabThreadId();
@@ -578,7 +592,7 @@ export class AgentContainerPruner {
   }
 
   private isActive(container: AgentContainerInventoryItem, evidence?: AgentContainerPruneEvidence): boolean {
-    if (container.running || !evidence || evidence.status === 'unknown') return true;
+    if (container.running || !evidence || evidence.status === 'unknown' || evidence.status === 'owner-live') return true;
     if (evidence.status === 'chat-lifecycle') return container.running || evidence.threadActive;
     if (evidence.status === 'missing-job') return false;
     const terminalJob = ['completed', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.jobStatus);
