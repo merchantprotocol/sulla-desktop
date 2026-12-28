@@ -40,18 +40,17 @@ export class SullaFilesIpcPreviewService {
       const file = input.fileId ? await this.api.json(`/v1/files/${ encodeURIComponent(input.fileId) }`) : undefined;
       const filePath = String(file?.path ?? input.path ?? '');
       if (!/\.html?$/i.test(filePath) || this.paths.resolve('', filePath) !== filePath) throw new Error('Choose an HTML file in this collection');
-      const rootFolder = FilesPreviewFolderIndexCache.parentFolder(filePath);
-      this.folderCache.invalidateSubtree(input.collectionId, rootFolder);
-      const rootCacheEpoch = this.folderCache.currentEpoch(input.collectionId, rootFolder);
-      const match = await this.findFile(input.collectionId, rootFolder, filePath);
+      const documentFolder = FilesPreviewFolderIndexCache.parentFolder(filePath);
+      this.folderCache.invalidateSubtree(input.collectionId, '');
+      const rootCacheEpoch = this.folderCache.currentEpoch(input.collectionId, documentFolder);
+      const match = await this.findFile(input.collectionId, documentFolder, filePath);
       if (!match || (input.fileId && String(match.id) !== input.fileId)) throw new Error('Choose an HTML file in this collection');
       if (!file) await this.api.json(`/v1/files/${ encodeURIComponent(String(match.id)) }`);
-      const rootDocument = rootFolder ? filePath.slice(rootFolder.length + 1) : filePath;
-      const token = this.tokens.issue(input.collectionId, rootFolder, rootDocument, false, {
+      const token = this.tokens.issue(input.collectionId, '', filePath, false, {
         rootFileId:     String(match.id),
         rootCacheEpoch,
       });
-      return { token, url:`sulla-files-preview://${ token }/${ rootDocument.split('/').map(encodeURIComponent).join('/') }` };
+      return { token, url:`sulla-files-preview://${ token }/${ filePath.split('/').map(encodeURIComponent).join('/') }` };
     });
     ipc.handle('files:preview:revoke', (event, input:{token:string}) => {
       this.assertApp(event.senderFrame?.url);
@@ -117,7 +116,8 @@ export class SullaFilesIpcPreviewService {
     const isExplicitReload = parsedUrl.searchParams.has('_r');
     if (isExplicitReload) {
       if (targetPath === documentPath) {
-        this.folderCache.invalidateSubtree(binding.collectionId, binding.rootFolder || folder);
+        const invalidationRoot = binding.filesApp ? (binding.rootFolder || folder) : binding.rootFolder;
+        this.folderCache.invalidateSubtree(binding.collectionId, invalidationRoot);
         this.tokens.clearRootFastPath(token);
       } else {
         this.folderCache.invalidateFolder(binding.collectionId, folder);
