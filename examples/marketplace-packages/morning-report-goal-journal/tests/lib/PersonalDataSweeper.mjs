@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Scans every package file (harness excluded) for personal identifiers and data shapes.
+// Scans every shipped package file (tests/ harness excluded via PackageLayout.allPackageFiles) for personal identifiers and data shapes.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -10,6 +10,7 @@ export class PersonalDataSweeper {
     { id: 'org:praxeic', re: /praxeic/i },
     { id: 'org:ripplecore', re: /ripplecore/i },
     { id: 'org:dataripple', re: /dataripple/i },
+    { id: 'org:merchantprotocol', re: /merchant\s*protocol/i },
     { id: 'email', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/ },
     { id: 'phone', re: /(?<![\w.#-])(?:\+?1[\s.-]?)?\(?[2-9]\d{2}\)?[\s.-]\d{3}[\s.-]\d{4}(?![\w-])/ },
     { id: 'path:/Users/', re: /\/Users\/[A-Za-z0-9._-]+/ },

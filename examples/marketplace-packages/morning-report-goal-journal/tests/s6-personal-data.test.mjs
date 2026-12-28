@@ -7,6 +7,8 @@
 // committed or printed (hits are reported as "[redacted goal text]").
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import { PackageLayout } from './lib/PackageLayout.mjs';
@@ -46,5 +48,28 @@ describe('S6 personal-data sweep', () => {
       assert.ok(PersonalDataSweeper.RULES.some(r => r.re.test(sample)), `no rule catches ${ sample }`);
     }
     assert.ok(sweeper.isAllowedEmail('noreply@example.com'));
+  });
+
+  // risk: privacy — the publisher's org name must be caught in a shipped file, and the sweep must stay scoped
+  it('org:merchantprotocol fires on a planted shipped file; the tests/ harness is outside the sweep', () => {
+    const rule = PersonalDataSweeper.RULES.find(r => r.id === 'org:merchantprotocol');
+
+    assert.ok(rule, 'org:merchantprotocol rule missing');
+    for (const sample of ['Merchant Protocol', 'merchantprotocol/sulla-desktop', 'MERCHANT  PROTOCOL']) assert.ok(rule.re.test(sample), `rule misses ${ sample }`);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrgj-sweep-'));
+
+    try {
+      const planted = path.join(dir, 'README.md');
+
+      fs.writeFileSync(planted, '# Demo\nBuilt by Merchant Protocol.\n');
+      const hits = new PersonalDataSweeper([planted], dir).scan();
+
+      assert.deepEqual(hits.map(h => `${ h.file }:${ h.line }:${ h.rule }`), ['README.md:2:org:merchantprotocol']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const swept = layout.allPackageFiles();
+
+    assert.ok(!swept.some(f => f.startsWith(path.join(layout.packageDir, 'tests') + path.sep)), 'tests/ must stay out of the shipped-file sweep');
   });
 });

@@ -108,6 +108,27 @@ describe('S2 manifests', () => {
     assert.ok(layout.findCollector(), `${ PackagePaths.COLLECTOR_BASENAME } not shipped in the package`);
   });
 
+  // risk: irreversible side effect — the maintainer's fixture test must never ship, the workflow's script must
+  it('real BundlePreparer excludes collector/test_projects_collector.py and includes collector/generate_morning_report.py', async () => {
+    const item = layout.appFilesItem();
+    const dir = layout.localDirForFilesItem(item);
+
+    assert.ok(fs.existsSync(path.join(dir, PackagePaths.COLLECTOR_TEST_REL)), `source folder lacks ${ PackagePaths.COLLECTOR_TEST_REL }; the exclusion check would be vacuous`);
+    const prepared = (await BundlePreparer.create()).prepare({
+      bundleRoot: dir,
+      targetPath: String(item.targetPath ?? item.sourcePath).replace(/\/+$/, ''),
+      seedOnly:   item.seedOnly ?? [],
+      exclude:    item.exclude ?? [],
+    });
+
+    assert.ok(prepared.ok, prepared.errors?.join('\n'));
+    const shipped = prepared.files.map(f => f.relativePath);
+
+    assert.ok(!shipped.includes(PackagePaths.COLLECTOR_TEST_REL), `${ PackagePaths.COLLECTOR_TEST_REL } leaked into the bundle`);
+    assert.ok(prepared.excluded.includes(PackagePaths.COLLECTOR_TEST_REL), `expected ${ PackagePaths.COLLECTOR_TEST_REL } in excluded, got ${ JSON.stringify(prepared.excluded) }`);
+    assert.ok(shipped.includes(PackagePaths.COLLECTOR_REL), `${ PackagePaths.COLLECTOR_REL } missing from the bundle (shipped: ${ shipped.join(', ') })`);
+  });
+
   // risk: core business rule — on a fresh install the daily workflow must find its script
   it('workflow exec path points at a file a package files item actually installs', async () => {
     const wf = YAML.parse(fs.readFileSync(path.join(layout.workflowDir(PackagePaths.WORKFLOW_SLUG), 'workflow.yaml'), 'utf8'), { maxAliasCount: 0 });
