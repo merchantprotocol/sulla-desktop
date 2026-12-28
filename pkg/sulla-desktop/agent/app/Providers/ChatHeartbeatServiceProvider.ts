@@ -61,7 +61,11 @@ export class ChatHeartbeatServiceProvider {
       const row = await ConversationHistoryModel.getByThread(threadId) ?? await ConversationHistoryModel.getById(threadId);
       if (!row) return null;
       const deleted = Boolean((row as { deleted_at?: string | null }).deleted_at);
-      return { title: row.title ?? null, closed: deleted || row.archived === true };
+      if (deleted || row.archived === true) return { title: row.title ?? null, closed: true };
+      // A reopened thread gets its own row, so it is closed only when no live row for it is still open.
+      const live = row.thread_id ? await ConversationHistoryModel.listByThread(row.thread_id) : [row];
+      const open = live.some(entry => entry.status !== 'closed' && entry.archived !== true);
+      return { title: row.title ?? null, closed: !open };
     });
     const delivery = new ChatHeartbeatDeliveryService({
       getJob: this.getJob,

@@ -273,12 +273,17 @@ export class ChatHeartbeatAuthority {
         : this.policy.agentWindow(this.policy.contractFrom(config.contract as ChatHeartbeatContractDraft | null | undefined), previousWindow, now);
       if (window.contract.watchJobId) await this.assertWatchable(window.contract.watchJobId);
 
+      // A human edit of an agent's running heartbeat keeps the agent as setter, so its beats still
+      // carry the agent's contract and the "report it met" command.
+      const keepAgentSetter = actor === 'human' && previous?.enabled && previous.setBy && previous.setBy !== 'human'
+        && window.contract.done !== ChatHeartbeatContractPolicy.HUMAN_DONE;
       const intervalMinutes = desiredInterval;
       const nextAt = previous?.enabled && previous.intervalMinutes === intervalMinutes && previous.nextAt !== null
           && previous.nextAt > now
         ? previous.nextAt : now + intervalMinutes * 60_000;
       const state: ChatHeartbeatRecord = {
-        ...requested, threadId, channel, target, label, agentId, intervalMinutes, enabled: true,
+        ...requested, ...(keepAgentSetter ? { setBy: previous?.setBy } : {}),
+        threadId, channel, target, label, agentId, intervalMinutes, enabled: true,
         paused: false, pending: false, nextAt,
         contract: window.contract, startedAt: window.startedAt, expiresAt: window.expiresAt,
         stopReason: null, stopNote: null, stoppedAt: null,
@@ -387,13 +392,15 @@ export class ChatHeartbeatAuthority {
     try {
       await this.store.save(state);
       if (invalidate) runtime.wake?.abort();
+      const before = runtime.state;
       runtime.state = state;
       this.ports.setActive(state.threadId, state.enabled && (state.expiresAt === null || state.expiresAt > this.ports.now()));
       this.arm(state.threadId, runtime);
       for (const listener of this.listeners.get(state.threadId) ?? []) {
         try { listener.status(this.status(state)) } catch (error) { console.warn('[ChatHeartbeat] status listener failed:', error) }
       }
-      for (const listener of this.changeListeners) {
+      // Live Agents only shows what a row looks like; a beat's nextAt advance is not a list change.
+      for (const listener of this.listChanged(before, state) ? this.changeListeners : []) {
         try { listener(this.status(state)) } catch (error) { console.warn('[ChatHeartbeat] change listener failed:', error) }
       }
     } finally {
@@ -476,6 +483,11 @@ export class ChatHeartbeatAuthority {
       return;
     }
     if (!tick || state.nextAt > now) return this.arm(id, runtime);
+    // A watched-job event can be missed (race with configure, pruned job): re-check before each beat.
+    if (await this.watchedJobDone(state)) {
+      await this.off(runtime, state, 'watched_job_resolved');
+      return;
+    }
 
     // Keep cadence anchored to the due deadline. If the timer was delayed long
     // enough to cross another interval, skip catch-up and re-arm from now.
@@ -483,6 +495,21 @@ export class ChatHeartbeatAuthority {
     await this.commit(runtime, { ...state, paused: false, nextAt, revision: state.revision + 1 }, false);
     runtime.coalescedWake = false;
     this.dispatch(id, runtime, state);
+  }
+
+  private listChanged(before: ChatHeartbeatRecord | null | undefined, after: ChatHeartbeatRecord): boolean {
+    const view = (state: ChatHeartbeatRecord | null | undefined) => JSON.stringify(state ? [
+      state.enabled, state.intervalMinutes, state.expiresAt, state.startedAt, state.contract ?? null, state.label ?? null,
+      state.setBy ?? null, state.paused,
+    ] : null);
+    return view(before) !== view(after);
+  }
+
+  private async watchedJobDone(state: ChatHeartbeatRecord): Promise<boolean> {
+    const jobId = state.contract?.watchJobId;
+    if (!jobId || !this.ports.jobState) return false;
+    const jobState = await this.ports.jobState(jobId).catch(() => 'open' as const);
+    return jobState === 'terminal' || jobState === 'missing';
   }
 
   private nextDeadline(deadline: number, now: number, intervalMs: number): number {

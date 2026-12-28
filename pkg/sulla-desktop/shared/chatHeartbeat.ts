@@ -53,7 +53,7 @@ export interface ChatHeartbeatConfig {
   message:         string;
   /** Original activation time; persisted in tab state and delegated-job records. */
   startedAt?:      number | null;
-  /** Optional explicit expiry; omitted heartbeats remain enabled until switched off. */
+  /** When it turns off on its own. Set by the contract window (6 h default, 24 h ceiling), never by a caller. */
   expiresAt?:      number | null;
   setBy?:          ChatHeartbeatSetBy;
   /** Required for every enabled heartbeat set from now on; legacy rows are migrated on restore. */
