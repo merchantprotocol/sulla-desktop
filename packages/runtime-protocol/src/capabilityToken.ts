@@ -104,7 +104,15 @@ export function issueCapabilityToken(input: CapabilityTokenInput, signingKey: st
 
 export function scopeAllows(scopes: string[], category: string, tool: string): boolean {
   const unprefixed = tool.startsWith(`${ category }_`) ? tool.slice(category.length + 1) : tool;
-  const candidates = new Set([tool, unprefixed, `${ category }/${ tool }`, `${ category }/${ unprefixed }`, `${ category }/*`, '*']);
+  // `<category>/<category>_<tool>` and `<category>/<tool>` name the same tool:
+  // ToolRegistry registers colliding names as `<category>_<tool>` while the
+  // instance keeps `<tool>`. Only the SAME category is normalized; another
+  // category or a wider wildcard never matches.
+  const candidates = new Set([
+    tool, unprefixed,
+    `${ category }/${ tool }`, `${ category }/${ unprefixed }`, `${ category }/${ category }_${ unprefixed }`,
+    `${ category }/*`, '*',
+  ]);
 
   return scopes.some(scope => candidates.has(scope));
 }
