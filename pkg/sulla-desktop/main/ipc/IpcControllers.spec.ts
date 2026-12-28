@@ -264,6 +264,25 @@ describe('IpcController delegation', () => {
     expect(service.configure).not.toHaveBeenCalled();
   });
 
+  // Story: a heartbeat runs 6 h by default and can never run longer than 24 h, whoever sets it
+  // Asked: Dec 28, 2026 · Source: Jonathon in chat (heartbeat contracts epic)
+  // Catches: the chat UI passing a stale or forged contract, expiry or stop reason past main's cap
+  it('chat heartbeat: set from the chat UI passes only interval and message to main', async() => {
+    const ipc = new FakeIpc();
+    const service = {
+      subscribe: vi.fn(() => () => undefined), read: vi.fn(async() => null), configure: vi.fn(async() => null),
+    };
+    new ChatHeartbeatIpcController(ipc, () => service as any, async() => ({ channel: 'sulla-desktop' })).register();
+    const sender = { once: vi.fn(), isDestroyed: () => false, send: vi.fn() };
+    expect(await ipc.invoke('chat-heartbeat:register', { sender }, { threadId: 't', viewId: 'v' })).toMatchObject({ success: true });
+    await ipc.invoke('chat-heartbeat:set', { sender }, { threadId: 't', config: {
+      intervalMinutes: 10, message: 'Check in.', contract: { done: 'x', maxMinutes: 10_000 },
+      expiresAt: Date.now() + 100 * 3_600_000, startedAt: 1, stopReason: 'expired', setBy: 'agent',
+    } });
+    expect(service.configure).toHaveBeenCalledOnce();
+    expect((service.configure.mock.calls[0] as unknown[])[1]).toEqual({ intervalMinutes: 10, message: 'Check in.', setBy: 'human' });
+  });
+
   // Story: Jonathon can see every running heartbeat in Live Agents and turn one off with one click
   // Asked: Dec 28, 2026 · Source: Jonathon in chat (heartbeat contracts epic)
   // Catches: Turn off hitting the wrong thread or a silent failure, or the list not refreshing on change
