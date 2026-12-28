@@ -125,6 +125,22 @@ describe('ConversationThreadSnapshotCoalescer (A14 S1 snapshot bursts)', () => {
     expect(harness.written).toEqual([['m1=a'], ['m1=b']]);
   });
 
+  it('keeps both writes when the remote binding flips between snapshots', async() => {
+    // risk: data accuracy — a remote-bound save writes a different row set, so a flip must never coalesce
+    for (const [earlierRemote, laterRemote] of [[undefined, { serverThreadId: 'srv' }], [{ serverThreadId: 'srv' }, undefined]]) {
+      const harness = new CoalescerHarness();
+      const blocker = harness.block();
+      const earlier = CoalescerHarness.state([{ id: 'm1', text: 'a' }]);
+      const later = CoalescerHarness.state([{ id: 'm1', text: 'b' }]);
+      if (earlierRemote) (earlier.thread as any).remote = earlierRemote;
+      if (laterRemote) (later.thread as any).remote = laterRemote;
+      const saves = [harness.save(earlier), harness.save(later)];
+      harness.unblock();
+      await Promise.all([blocker, ...saves]);
+      expect(harness.written).toEqual([['m1=a'], ['m1=b']]);
+    }
+  });
+
   it('keeps both writes when the newer snapshot regresses a reply attempt or disposition', async() => {
     // risk: data accuracy — a stale retry view must not replace a newer final answer
     const reply = (attempt: number, disposition?: string) => ({

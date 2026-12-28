@@ -69,11 +69,12 @@ class ChatFixture {
 
   constructor(private readonly pool: Pool) {}
 
-  static state(messages: Array<Record<string, unknown>>): ChatThreadState {
+  static state(messages: Array<Record<string, unknown>>, remote?: Record<string, unknown>): ChatThreadState {
     return {
       thread: {
         id: ChatFixture.tab, title: 'A14 chat', backendThreadId: ChatFixture.backend,
         messages: messages.map(message => ({ kind: 'user', ...message })),
+        ...(remote ? { remote } : {}),
       },
     } as unknown as ChatThreadState;
   }
@@ -173,6 +174,29 @@ dbDescribe('ConversationThreadStore same-process write queue on real Postgres (A
     ]);
   }, 60_000);
 
+  it('collapses a remote-bound burst whose older snapshots carried a streaming row the store never writes', async() => {
+    // risk: lock pile-up — remote threads drop streaming rows, so a finished stream must still let the burst collapse
+    const { ConversationThreadStore } = store;
+    const remote = { serverThreadId: 'srv-a14' };
+    const saves = [
+      ConversationThreadStore.saveThreadState(ChatFixture.tab, ChatFixture.state([ChatFixture.message('q1', 1_000, 'question')], remote)),
+      ...Array.from({ length: 5 }, (_, i) => ConversationThreadStore.saveThreadState(ChatFixture.tab, ChatFixture.state([
+        ChatFixture.message('q1', 1_000, 'question'),
+        ChatFixture.message('live', 2_000, `partial ${ i }`, 'streaming'),
+      ], remote))),
+      ConversationThreadStore.saveThreadState(ChatFixture.tab, ChatFixture.state([
+        ChatFixture.message('q1', 1_000, 'question'),
+        ChatFixture.message('a1', 2_000, 'final answer', 'sulla'),
+      ], remote)),
+    ];
+    await Promise.all(saves);
+    expect(probe.total).toBeLessThanOrEqual(2);
+    expect((await fixture.transcript()).map(row => [row.id, row.text])).toEqual([
+      [`${ ChatFixture.tab }:q1`, 'question'],
+      [`${ ChatFixture.tab }:a1`, 'final answer'],
+    ]);
+  }, 60_000);
+
   it('serialises agent appends with snapshot saves on one thread and loses or reorders no message', async() => {
     // risk: message loss/reorder + pool exhaustion — appendMessages used to bypass the per-thread FIFO
     const { ConversationThreadStore } = store;
@@ -233,6 +257,29 @@ dbDescribe('ConversationThreadStore same-process write queue on real Postgres (A
     });
     expect(db.recounted()).toBe(true);
     expect(await fixture.messageCount()).toBe(2);
+  }, 60_000);
+
+  it('recounts an unchanged save once the last recount is at least 10 minutes old, then not again', async() => {
+    // risk: data accuracy — header drift must self-heal without rescanning on every unchanged save
+    const { saveThreadStateWith, ConversationHeaderRecountSchedule } = store;
+    let now = 5_000_000;
+    const schedule = new ConversationHeaderRecountSchedule(10 * 60_000, 100, () => now);
+    const state = ChatFixture.state([ChatFixture.message('q1', 1_000, 'question')]);
+    const save = () => fixture.withTransaction(async(client) => {
+      const recording = new RecordingQueryable(client);
+      await saveThreadStateWith(recording, ChatFixture.tab, structuredClone(state), schedule);
+      return recording.recounted();
+    });
+    expect(await save()).toBe(true); // a message row was written
+    // Simulate incremental drift that only a full recount repairs.
+    await pool.query('UPDATE conversation_history SET message_count = 99 WHERE id = $1', [ChatFixture.tab]);
+    now += 10 * 60_000 - 1;
+    expect(await save()).toBe(false);
+    expect(await fixture.messageCount()).toBe(99);
+    now += 1;
+    expect(await save()).toBe(true);
+    expect(await fixture.messageCount()).toBe(1);
+    expect(await save()).toBe(false);
   }, 60_000);
 
   it('falls back to recounting when the driver does not report rowCount', async() => {
