@@ -33,7 +33,7 @@ describe('DecisionExpiryRepository orphaned worker questions', () => {
   beforeEach(async() => { await database.exec('TRUNCATE human_decisions, agent_job_tasks, agent_jobs') });
 
   const makeQuestion = (id: string, conversationId: string, channel: string, patch: Partial<DecisionRecord> = {}): DecisionRecord => ({
-    id, conversationId, channel, kind: 'question', status: 'pending', title: id, createdAt: 1, expiresAt: Date.now() + 60_000,
+    id, conversationId, channel, kind: 'question', status: 'pending', title: id, createdAt: Date.now(), expiresAt: Date.now() + 60_000,
     questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }],
     payload: { answerRoute: 'inbox', askedVia: 'ask_user_question' },
     ...patch,
@@ -63,7 +63,7 @@ describe('DecisionExpiryRepository orphaned worker questions', () => {
       makeQuestion('live-worker', 'thread_live_worker', 'codex-sol-worker'),
       {
         id: 'files-publish-approval', conversationId: 'thread_files_worker', channel: 'test-implementer',
-        kind: 'approval', status: 'pending', title: 'Publish file?', createdAt: 1, expiresAt: now + 60_000,
+        kind: 'approval', status: 'pending', title: 'Publish file?', createdAt: now, expiresAt: now + 60_000,
         payload: { filesPublishRequestId: 'publish-request-1' },
       } as DecisionRecord,
     ];
