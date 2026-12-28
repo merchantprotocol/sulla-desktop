@@ -11,6 +11,7 @@ import { BookmarksIpcController } from '../bookmarksIpc';
 import { TabsIpcController } from '../browserTabs/tabsIpc';
 import { ChatArtifactsIpcController } from '../chatArtifactsIpc';
 import { ChatHeartbeatIpcController } from '../chatHeartbeatIpc';
+import { HeartbeatAdminIpcController, SchedulerHeartbeatAdminAdapter } from '../heartbeatAdminIpc';
 import { ChatWindowHistoryRecorder } from '../ChatWindowHistoryRecorder';
 import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationToolPayloadStore } from '../conversationToolPayloadStore';
@@ -50,6 +51,8 @@ import { modelRouter, recommendedState } from '@pkg/agent/languagemodels/modelRo
 import { acknowledgeAgentTabReady, getAgentTabThreadSnapshot } from '@pkg/agent/services/AgentTabOpener';
 import { configureChatArtifactBookmarkSync, configureChatArtifactFilesRegistration, getChatArtifactService } from '@pkg/agent/services/ChatArtifactService';
 import { chatHeartbeatProvider } from '@pkg/agent/app/Providers/ChatHeartbeatServiceProvider';
+import { ChatHeartbeatRepository } from '@pkg/agent/app/Repositories/ChatHeartbeatRepository';
+import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import { IpcMessageBus } from '@pkg/agent/services/IpcMessageBus';
 import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
@@ -90,6 +93,7 @@ export class MainIpcControllersProvider {
   readonly conversationMessages: ConversationMessagesIpcController;
   readonly chatArtifacts:        ChatArtifactsIpcController;
   readonly chatHeartbeat:        ChatHeartbeatIpcController;
+  readonly heartbeatAdmin:       HeartbeatAdminIpcController;
   readonly chatWindowHistory:    ChatWindowHistoryRecorder;
   readonly usage:                UsageIpcController;
   readonly sullaBundle:          SullaBundleIpcController;
@@ -201,6 +205,18 @@ export class MainIpcControllersProvider {
     });
     this.chatHeartbeat = new ChatHeartbeatIpcController(raw, () => chatHeartbeatProvider.scheduler(),
       async(threadId, channel) => ({ ...await chatHeartbeatProvider.route(threadId, channel), minimumMinutes: 0.1 }));
+    // TEMPORARY: switch to the ChatHeartbeatAdminService accessor once hb/contract-core lands.
+    const heartbeatAdminAdapter = new SchedulerHeartbeatAdminAdapter({
+      records:   new ChatHeartbeatRepository(postgresClient),
+      configure: (threadId, config, route) => chatHeartbeatProvider.scheduler().configure(threadId, config, route),
+      route:     (threadId, channel) => chatHeartbeatProvider.route(threadId, channel),
+      taskLabel: async(jobId, taskIndex) => {
+        const task = (await (await import('@pkg/agent/tools/agents/jobRegistry')).getJob(jobId))?.tasks[taskIndex];
+        return task ? { label: task.label, agentId: task.agentId } : null;
+      },
+      now: Date.now,
+    });
+    this.heartbeatAdmin = new HeartbeatAdminIpcController(raw, () => heartbeatAdminAdapter, channel => broadcastToWindows(channel, null));
     this.usage = new UsageIpcController(proxy, {
       summary:            (hours, profileId) => getUsageSummary(hours, profileId),
       insights:           (hours, profileId) => getTokenInsights({ windowHours: hours, profileId }),

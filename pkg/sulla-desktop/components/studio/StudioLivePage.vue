@@ -145,6 +145,14 @@
             </div><b>{{ attentionCount }}</b><small>{{ attentionCount ? 'quiet, blocked, failed, or lost' : 'Nothing needs attention' }}</small>
           </div>
         </div>
+        <LiveHeartbeatsSection
+          :controller="heartbeats"
+          :presenter="heartbeatPresenter"
+          :now="now"
+          :search="search"
+          :selectable="heartbeatRow"
+          @select="selectHeartbeatOwner"
+        />
         <div
           v-if="!filteredGroups.length"
           class="card empty"
@@ -288,12 +296,19 @@ import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { LiveAgentsKillController } from './LiveAgentsKillController';
 import { AgentDetailFeed, type FeedDetail } from './live/AgentDetailFeed';
 import { LiveAgentOpener } from './live/LiveAgentOpener';
+import LiveHeartbeatsSection from './live/LiveHeartbeatsSection.vue';
+import { LiveHeartbeatPresenter } from './live/LiveHeartbeatPresenter';
+import { LiveHeartbeatsController } from './live/LiveHeartbeatsController';
+import type { ActiveChatHeartbeatView } from '@pkg/shared/chatHeartbeat';
 
 const client = inject(AGENT_STATE_CLIENT_KEY);
 if (!client) throw new Error('AgentStateClient is not provided');
 const actions = new AgentActionController(ipcRenderer as any, client);
 const rowPresenter = new AgentStateRowPresenter(new StopAttributionFormatter());
 const now = ref(Date.now()); const search = ref(''); const selected = ref<AgentStateRow | null>(null); const selectedMissing = ref(false); const detail = ref<FeedDetail | null>(null); const contentScroller = ref<HTMLElement | null>(null); const detailLoading = ref(false); const messageTarget = ref<AgentStateRow | null>(null); const stopTarget = ref<AgentStateRow | null>(null); const message = ref(''); const actionError = ref(''); const pending = ref(new Set<string>()); const killController = new LiveAgentsKillController(ipcRenderer); const killConfirmRoot = ref<string | null>(null); const confirmSwitchOn = ref(false); let clockTimer: ReturnType<typeof setInterval> | undefined;
+const heartbeats = new LiveHeartbeatsController(ipcRenderer as any); const heartbeatPresenter = new LiveHeartbeatPresenter();
+function heartbeatRow(view: ActiveChatHeartbeatView): AgentStateRow | undefined { return view.ownerJobId ? client!.snapshot.value.rows.find(row => row.jobId === view.ownerJobId && (view.ownerTaskIndex == null || row.taskIndex === view.ownerTaskIndex)) : undefined }
+function selectHeartbeatOwner(view: ActiveChatHeartbeatView): void { const row = heartbeatRow(view); if (row) selectRow(row) }
 const builder = computed(() => new AgentTreeBuilder(client.snapshot.value.rows));
 const groups = computed(() => builder.value.groups());
 const filteredGroups = computed(() => { const q = search.value.trim().toLowerCase(); if (!q) return groups.value; return groups.value.flatMap(group => { const matching = flatten(group.tree).filter(node => [node.row.label, node.row.agentId, node.row.lastCheckinSummary].some(value => value?.toLowerCase().includes(q))); return matching.length ? [{ ...group, tree: matching.map(node => ({ ...node, children: [] })) }] : [] }) });
@@ -337,6 +352,7 @@ function elapsed(value: string | null): string { if (!value) return 'not started
 function age(value: string | null): string { return value ? `${ elapsed(value) } ago` : 'not recorded' } function when(value: string | null): string { return value ? new Date(value).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : 'not recorded' } function clock(value: string): string { const date = new Date(value); return Number.isNaN(date.getTime()) ? '' : date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) } function entryWho(entry: AgentConversationDetail['entries'][number]): string { if (entry.kind === 'user') return 'You'; if (entry.kind === 'tool') return entry.toolName || 'Tool'; if (entry.kind === 'event') return 'Run'; return selected.value?.label || 'Agent' }
 watch(() => selected.value?.threadId, threadId => detailFeed.select(threadId));
 watch(() => client.snapshot.value, snapshot => {
+  heartbeats.snapshotChanged();
   const current = new Map(snapshot.rows.map(row => [row.key, row]));
   if (selected.value) {
     const fresh = current.get(selected.value.key);
@@ -359,7 +375,7 @@ watch(() => client.snapshot.value, snapshot => {
   if (messageTarget.value) messageTarget.value = current.get(messageTarget.value.key) ?? null;
   if (stopTarget.value) stopTarget.value = current.get(stopTarget.value.key) ?? null;
 });
-onMounted(() => { detailFeed.start(); void killController.loadSwitch(); clockTimer = setInterval(() => { now.value = Date.now() }, 1000) }); onUnmounted(() => { detailFeed.dispose(); if (clockTimer) clearInterval(clockTimer); });
+onMounted(() => { detailFeed.start(); heartbeats.start(); void killController.loadSwitch(); clockTimer = setInterval(() => { now.value = Date.now() }, 1000) }); onUnmounted(() => { detailFeed.dispose(); heartbeats.dispose(); if (clockTimer) clearInterval(clockTimer); });
 </script>
 
 <style scoped lang="scss">
