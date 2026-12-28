@@ -23,9 +23,9 @@ class FakeScheduler implements IdleReaperScheduler {
 }
 
 /** In-memory tab bar standing in for useBrowserTabs + the router. */
-function harness(initial: { id: string; human?: boolean }[] = [{ id: 'human-1' }]) {
+function harness(initial: { id: string; human?: boolean }[] = [{ id: 'human-1' }], opts: { immutableUpdate?: boolean } = {}) {
   const clock = new FakeClock();
-  const tabs: any[] = initial.map(t => ({ id: t.id, mode: 'chat', agentChat: t.human ? undefined : undefined }));
+  const tabs: any[] = initial.map(t => ({ id: t.id, mode: 'chat', agentChat: undefined }));
   let active: string | undefined = initial[0]?.id;
   let seq = 0;
   const history = new ActiveTabHistory();
@@ -33,7 +33,10 @@ function harness(initial: { id: string; human?: boolean }[] = [{ id: 'human-1' }
     tabs:      () => tabs,
     createTab: vi.fn((_url: string, opts: any) => { const tab = { id: `agent-tab-${ ++seq }`, mode: 'chat', agentChat: opts.agentChat }; tabs.push(tab); return tab as any; }),
     closeTab:  vi.fn(async(id: string) => { const i = tabs.findIndex(t => t.id === id); if (i >= 0) tabs.splice(i, 1); return i >= 0; }),
-    updateTab: vi.fn((id: string, patch: any) => { Object.assign(tabs.find(t => t.id === id), patch); }),
+    updateTab: vi.fn((id: string, patch: any) => {
+      const i = tabs.findIndex(t => t.id === id);
+      if (opts.immutableUpdate) tabs[i] = { ...tabs[i], ...patch }; else Object.assign(tabs[i], patch);
+    }),
     activeTabId: () => active,
     activate:  vi.fn((id: string) => { active = id; }),
     switchTo:  vi.fn(async(id: string) => { active = id; }),
@@ -129,6 +132,20 @@ describe('idle close at 30 minutes', () => {
     await h.sweepFor(240 * MIN);
     expect(h.ports.closeTab).not.toHaveBeenCalled();
     expect(h.tabs.map(t => t.id)).toEqual(expect.arrayContaining([humanOpened.id, claimed.id, 'plain-human']));
+  });
+
+  // Story: when I open an agent's tab myself, it stays mine and never auto-closes, even when the tab list swaps objects instead of editing them
+  // Asked: 2026-12-28 · Source: epic #4703 R1 review fixes (PR #4725), Jonathon chat Dec 28
+  // Catches: a claimed tab still tracked as agent-owned (closed after 30 minutes under my hands)
+  it('a human claiming an agent tab untracks it from idle close when updateTab replaces the tab object', async() => {
+    const h = harness([{ id: 'human-1' }], { immutableUpdate: true });
+    const opened = h.handler.open(agentArgs(1))!;
+    expect(h.reaper.isTracked(opened.id)).toBe(true);
+    h.handler.open(agentArgs(1, { openedBy: 'human' }));
+    h.handler.onTabsChanged(h.tabs.map(t => t.id));
+    await h.sweepFor(240 * MIN);
+    expect(h.ports.closeTab).not.toHaveBeenCalled();
+    expect(h.tabs.some(t => t.id === opened.id)).toBe(true);
   });
 
   it('closeIdle refuses the active tab directly', async() => {

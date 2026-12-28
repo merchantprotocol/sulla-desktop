@@ -8,7 +8,6 @@ import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { BrowserTabForegroundPolicy } from './BrowserTabForegroundPolicy';
 
-const MIN = 60 * 1000;
 const quiet = { info: () => undefined };
 const REASON = 'Site only renders in a focused tab';
 
