@@ -117,7 +117,7 @@ export class ParkedTaskWakeAudit {
             jobId: job.jobId,
             taskIndex,
             threadId: task.threadId ?? '',
-            ...(job.parentChannel ? { channelId: job.parentChannel } : {}),
+            ...(task.agentId ? { channelId: task.agentId } : job.parentChannel ? { channelId: job.parentChannel } : {}),
           },
           order: order++,
         });
@@ -140,9 +140,11 @@ export class ParkedTaskWakeAudit {
           // A claimed row is being delivered right now: never rewrite the mirror from it or schedule another wake.
           if (wait.state === 'claimed' || candidate.task.wakeAt === wait.wakeAt.getTime()) {
             verdicts.set(candidate.key, 'timer');
+            if (candidate.ref.threadId) wakingThreads.add(candidate.ref.threadId);
           } else {
             const restored = await this.ports.restoreMirror(candidate.job.jobId, candidate.taskIndex, wait.wakeAt.getTime(), wait.reason);
             verdicts.set(candidate.key, restored ? 'timer_mirror_restored' : 'skipped');
+            if (restored && candidate.ref.threadId) wakingThreads.add(candidate.ref.threadId);
           }
           continue;
         }
@@ -168,7 +170,9 @@ export class ParkedTaskWakeAudit {
 
     for (const candidate of orphaned) {
       try {
-        verdicts.set(candidate.key, await this.auditOrphan(candidate, jobs, wakingThreads));
+        const verdict = await this.auditOrphan(candidate, jobs, wakingThreads);
+        verdicts.set(candidate.key, verdict);
+        if (verdict === 'woken' && candidate.ref.threadId) wakingThreads.add(candidate.ref.threadId);
       } catch (error) {
         verdicts.set(candidate.key, 'skipped');
         this.ports.warn(`[ParkedTaskWakeAudit] ${ candidate.key } audit failed: ${ this.describe(error) }`);
