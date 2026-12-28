@@ -2,7 +2,8 @@ id: morning-report
 name: "Morning Report"
 description: |
   Daily at 6:30 AM in your local time (and on demand), runs the deterministic
-  stdlib Python collector to refresh Dashboards/morning-report/data.json from
+  stdlib Python collector (Dashboards/morning-report/collector/
+  generate_morning_report.py) to refresh Dashboards/morning-report/data.json from
   live Sulla Postgres tables (calendar_events, human_decisions,
   decision_chat_cards, workflows, workflow_executions) and active Sulla Files
   project notes (Memory/MEMORY.md, Projects/*/TASKS.md), with secret redaction
@@ -41,8 +42,10 @@ nodes:
       config:
         toolName: exec
         defaults:
-          # Runs where Sulla installs this workflow: <Files root>/Use Cases/workflows/morning-report/.
-          command: "python3 -I -B \"${SULLA_FILES_ROOT:-/mnt/sulla-files}/Use Cases/workflows/morning-report/generate_morning_report.py\""
+          # The collector ships in the package's Files item, so the Marketplace installer
+          # writes it to <Files root>/Dashboards/morning-report/collector/ (workflow items
+          # carry only this YAML, never sibling scripts).
+          command: "python3 -I -B \"${SULLA_FILES_ROOT:-/mnt/sulla-files}/Dashboards/morning-report/collector/generate_morning_report.py\""
           timeout: 120000
 edges:
   - id: edge-1797549600001

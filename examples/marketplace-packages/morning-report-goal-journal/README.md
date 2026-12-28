@@ -17,14 +17,20 @@ names, timezone and schedule are all configurable, and the starter journal is em
 | `files/Dashboards/morning-report/checkin-funnel.html` | The Morning Ignition and Evening Excuse Autopsy check-in funnel with live goal-coach chat. |
 | `files/Dashboards/morning-report/journal.json` | Clean starter Goal Journal (empty goals, history and drafts; empty settings). Seed-only. |
 | `agents/goal-coach/` | `config.yaml` + `prompt.md` for the narrow, zero-tool accountability coach. |
-| `workflows/morning-report/workflow.yaml` | Daily schedule trigger (6:30 AM local time by default) and one exec node. |
-| `workflows/morning-report/generate_morning_report.py` | Deterministic stdlib-only collector that writes `data.json`. |
-| `workflows/morning-report/test_projects_collector.py` | Fixture test for the projects collector (`python3 -I -B test_projects_collector.py`). |
+| `files/Dashboards/morning-report/collector/generate_morning_report.py` | Deterministic stdlib-only collector that writes `data.json`. Ships in the Files item and installs to `Dashboards/morning-report/collector/`. |
+| `files/Dashboards/morning-report/collector/test_projects_collector.py` | Maintainer fixture test for the projects collector (`python3 -I -B test_projects_collector.py`). Excluded from the published bundle. |
+| `workflows/morning-report/workflow.yaml` | Daily schedule trigger (6:30 AM local time by default) and one exec node that runs the installed collector. |
 | `workflows/morning-report/_folder-metadata.yaml` | Folder description for Sulla Files. |
+
+Why the collector lives under `files/`: a Marketplace workflow item carries only its
+workflow definition, not sibling scripts, and a Files item can only install under
+`Dashboards/`, `Templates/` or `Documents/`. So the script ships with the Files App and the
+workflow's exec command points at
+`${SULLA_FILES_ROOT:-/mnt/sulla-files}/Dashboards/morning-report/collector/generate_morning_report.py`.
 
 ## How it works
 
-1. **Every morning** the `morning-report` workflow runs `generate_morning_report.py`. It reads
+1. **Every morning** the `morning-report` workflow runs `collector/generate_morning_report.py`. It reads
    (read-only) today's calendar events, pending Decide approvals/questions and workflow health
    from Sulla's Postgres, plus active projects from `Memory/MEMORY.md` and `Projects/*/TASKS.md`
    in your Sulla Files. It redacts secrets, validates the `schemaVersion: 1` contract and writes
@@ -58,8 +64,10 @@ When this package is **published**, the Marketplace bundle contains only the fil
 folder's shape:
 
 - **Uploaded:** the two HTML pages, `_sulla-app.yaml`, the empty starter `journal.json`
-  (seed-only), the goal-coach `config.yaml`/`prompt.md`, and the workflow files.
-- **Never uploaded:** `data.json` (excluded in `package.yaml`), your real `journal.json`
+  (seed-only), `collector/generate_morning_report.py`, the goal-coach `config.yaml`/`prompt.md`,
+  and the workflow definition.
+- **Never uploaded:** `data.json` and `collector/test_projects_collector.py` (excluded in
+  `package.yaml`), your real `journal.json`
   contents (as long as you publish from a profile holding the starter copy, see INSTALL.md),
   calendar events, Decide items, project notes, chat threads or any database rows.
   The publish pipeline also blocks secrets and local home-folder paths.
