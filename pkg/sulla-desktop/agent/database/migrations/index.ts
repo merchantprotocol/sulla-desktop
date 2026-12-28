@@ -209,6 +209,7 @@ import { CreateRunawayAlarmIncidentsMigration } from './0222_create_runaway_alar
 import { ProviderUsageBackfillStateMigration } from './0223_provider_usage_backfill_state';
 import { up as up_0224, down as down_0224 } from './0224_agent_job_detached_parent';
 import { up as up_0225, down as down_0225 } from './0225_optional_domain_memory_provenance';
+import { up as up_0226, down as down_0226 } from './0226_agent_job_task_sync_indexed';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -413,4 +414,5 @@ export const migrationsRegistry = [
   { name: '0211_partition_agent_transcript_messages', up: PartitionAgentTranscriptMessagesMigration.up, down: PartitionAgentTranscriptMessagesMigration.down, transactional: false },
   { name: '0224_agent_job_detached_parent', up: up_0224, down: down_0224 },
   { name: '0225_optional_domain_memory_provenance', up: up_0225, down: down_0225 },
+  { name: '0226_agent_job_task_sync_indexed', up: up_0226, down: down_0226 },
 ] as const;
