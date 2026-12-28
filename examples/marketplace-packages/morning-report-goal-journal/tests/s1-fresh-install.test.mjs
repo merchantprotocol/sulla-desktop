@@ -9,9 +9,10 @@ import { after, before, describe, it } from 'node:test';
 
 import { FreshInstallFixture } from './lib/FreshInstallFixture.mjs';
 import { PackageLayout } from './lib/PackageLayout.mjs';
+import { PackagePaths } from './lib/PackagePaths.mjs';
 
 const layout = new PackageLayout();
-const TARGET = 'Dashboards/morning-report';
+const TARGET = PackagePaths.APP_TARGET;
 
 describe('S1 fresh install', () => {
   let fx;
@@ -142,8 +143,8 @@ describe('S1 fresh install', () => {
     const agents = items.filter(i => i.kind === 'agent');
     const workflows = items.filter(i => ['workflow', 'routine'].includes(i.kind));
 
-    assert.ok(agents.some(a => a.slug === 'goal-coach'), 'package.yaml must include agent goal-coach');
-    assert.ok(workflows.some(w => w.slug === 'morning-report'), 'package.yaml must include workflow morning-report');
+    assert.ok(agents.some(a => a.slug === PackagePaths.AGENT_SLUG), `package.yaml must include agent ${ PackagePaths.AGENT_SLUG }`);
+    assert.ok(workflows.some(w => w.slug === PackagePaths.WORKFLOW_SLUG), `package.yaml must include workflow ${ PackagePaths.WORKFLOW_SLUG }`);
     for (const a of agents) assert.ok(fs.existsSync(path.join(layout.agentDir(a.slug), 'config.yaml')), `agents/${ a.slug }/config.yaml missing`);
     for (const w of workflows) assert.ok(fs.existsSync(path.join(layout.workflowDir(w.slug), 'workflow.yaml')), `workflows/${ w.slug }/workflow.yaml missing`);
   });

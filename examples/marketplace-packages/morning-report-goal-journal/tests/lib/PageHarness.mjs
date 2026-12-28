@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { JSDOM, VirtualConsole } from 'jsdom';
+import { PackagePaths } from './PackagePaths.mjs';
 
 export class PageHarness {
   constructor({ appDir, page, bridge, hash = '' }) {
@@ -67,7 +68,7 @@ export class PageHarness {
     virtualConsole.on('log', (...args) => this.logs.push(`log: ${ args.join(' ') }`));
 
     this.dom = new JSDOM(html, {
-      url:               `https://files.sulla.test/Dashboards/morning-report/${ this.page }${ this.hash }`,
+      url:               `https://files.sulla.test/${ PackagePaths.APP_TARGET }/${ this.page }${ this.hash }`,
       runScripts:        'dangerously',
       pretendToBeVisual: true,
       virtualConsole,

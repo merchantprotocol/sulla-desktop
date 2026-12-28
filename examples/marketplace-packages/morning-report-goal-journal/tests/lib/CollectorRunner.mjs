@@ -5,6 +5,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { PackagePaths } from './PackagePaths.mjs';
 
 export class CollectorRunner {
   constructor({ collectorPath, filesRoot, python = 'python3' }) {
@@ -42,7 +43,7 @@ export class CollectorRunner {
   }
 
   dataJsonPath() {
-    return path.join(this.filesRoot, 'Dashboards', 'morning-report', 'data.json');
+    return path.join(this.filesRoot, ...PackagePaths.dataJsonRel().split('/'));
   }
 
   readDataJson() {

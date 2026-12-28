@@ -8,11 +8,13 @@ import { before, describe, it } from 'node:test';
 
 import YAML from 'yaml';
 
+import { BundlePreparer } from './lib/BundlePreparer.mjs';
 import { PackageItemRules } from './lib/PackageItemRules.mjs';
 import { PackageLayout } from './lib/PackageLayout.mjs';
+import { PackagePaths } from './lib/PackagePaths.mjs';
 
 const layout = new PackageLayout();
-const TARGET = 'Dashboards/morning-report';
+const TARGET = PackagePaths.APP_TARGET;
 
 describe('S2 manifests', () => {
   let parser;
@@ -37,7 +39,7 @@ describe('S2 manifests', () => {
     for (const page of appManifest.allowedPages) assert.ok(fs.existsSync(path.join(layout.appDir(), page)), `page ${ page } missing`);
     assert.deepEqual(appManifest.files.write, ['.json'], 'pages must only be able to write .json');
     assert.equal(appManifest.chat.enabled, true);
-    assert.equal(appManifest.chat.agentId, 'goal-coach');
+    assert.equal(appManifest.chat.agentId, PackagePaths.AGENT_SLUG);
     for (const key of ['morning-checkin', 'evening-autopsy']) assert.ok(appManifest.chat.allowedThreadKeys.includes(key), `thread key ${ key } not allowed`);
   });
 
@@ -73,7 +75,7 @@ describe('S2 manifests', () => {
   });
 
   it('goal-coach agent config parses and is bound to the Files App chat', () => {
-    const dir = layout.agentDir('goal-coach');
+    const dir = layout.agentDir(PackagePaths.AGENT_SLUG);
     const config = YAML.parse(fs.readFileSync(path.join(dir, 'config.yaml'), 'utf8'), { maxAliasCount: 0 });
 
     for (const key of ['name', 'type', 'version', 'description']) assert.ok(config[key], `config.yaml missing ${ key }`);
@@ -86,10 +88,10 @@ describe('S2 manifests', () => {
   });
 
   it('morning-report workflow yaml parses, is well-formed, and runs a collector shipped in the package', () => {
-    const file = path.join(layout.workflowDir('morning-report'), 'workflow.yaml');
+    const file = path.join(layout.workflowDir(PackagePaths.WORKFLOW_SLUG), 'workflow.yaml');
     const wf = YAML.parse(fs.readFileSync(file, 'utf8'), { maxAliasCount: 0 });
 
-    assert.equal(wf.id, 'morning-report');
+    assert.equal(wf.id, PackagePaths.WORKFLOW_SLUG);
     assert.ok(Array.isArray(wf.nodes) && wf.nodes.length >= 2);
     const ids = new Set(wf.nodes.map(n => n.id));
 
@@ -103,6 +105,27 @@ describe('S2 manifests', () => {
 
     assert.match(command, /generate_morning_report\.py/);
     assert.doesNotMatch(command, /\/Users\//);
-    assert.ok(layout.findCollector(), 'generate_morning_report.py not shipped in the package');
+    assert.ok(layout.findCollector(), `${ PackagePaths.COLLECTOR_BASENAME } not shipped in the package`);
+  });
+
+  // risk: core business rule — on a fresh install the daily workflow must find its script
+  it('workflow exec path points at a file a package files item actually installs', async () => {
+    const wf = YAML.parse(fs.readFileSync(path.join(layout.workflowDir(PackagePaths.WORKFLOW_SLUG), 'workflow.yaml'), 'utf8'), { maxAliasCount: 0 });
+    const command = String(wf.nodes.find(n => n.data?.config?.toolName === 'exec')?.data?.config?.defaults?.command ?? '');
+    const scriptRel = PackagePaths.filesPathFromCommand(command);
+
+    assert.ok(scriptRel, `cannot resolve a Files-root-relative script path from: ${ command }`);
+    const preparer = await BundlePreparer.create();
+    const installed = new Set();
+
+    for (const item of layout.items('files')) {
+      const dir = layout.localDirForFilesItem(item);
+      const targetPath = String(item.targetPath ?? item.sourcePath).replace(/\/+$/, '');
+      const prepared = dir ? preparer.prepare({ bundleRoot: dir, targetPath, seedOnly: item.seedOnly ?? [], exclude: item.exclude ?? [] }) : { ok: false, errors: ['no local dir'] };
+
+      assert.ok(prepared.ok, `files item ${ targetPath }: ${ prepared.errors?.join('; ') }`);
+      for (const f of prepared.files) installed.add(`${ prepared.targetPath }/${ f.relativePath }`);
+    }
+    assert.ok(installed.has(scriptRel), `workflow runs "${ scriptRel }" but no package files item installs it (files items install: ${ [...installed].filter(p => p.endsWith('.py')).join(', ') || 'no .py files' })`);
   });
 });

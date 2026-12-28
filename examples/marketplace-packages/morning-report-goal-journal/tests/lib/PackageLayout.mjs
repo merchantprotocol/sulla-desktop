@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import YAML from 'yaml';
+import { PackagePaths } from './PackagePaths.mjs';
 
 export class PackageLayout {
   constructor(packageDir = PackageLayout.defaultPackageDir()) {
@@ -68,7 +69,7 @@ export class PackageLayout {
   }
 
   appDir() {
-    if (!fs.existsSync(this.manifestPath())) return this.localDirForFilesItem({ targetPath: 'Dashboards/morning-report' });
+    if (!fs.existsSync(this.manifestPath())) return this.localDirForFilesItem({ targetPath: PackagePaths.APP_TARGET });
     const item = this.appFilesItem();
 
     return item ? this.localDirForFilesItem(item) : null;
@@ -106,6 +107,6 @@ export class PackageLayout {
   }
 
   findCollector() {
-    return this.allPackageFiles().find(file => path.basename(file) === 'generate_morning_report.py') ?? null;
+    return this.allPackageFiles().find(file => path.basename(file) === PackagePaths.COLLECTOR_BASENAME) ?? null;
   }
 }

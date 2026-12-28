@@ -13,9 +13,10 @@ import { FunnelWalker } from './lib/FunnelWalker.mjs';
 import { MockSullaAppBridge } from './lib/MockSullaAppBridge.mjs';
 import { PackageLayout } from './lib/PackageLayout.mjs';
 import { PageHarness } from './lib/PageHarness.mjs';
+import { PackagePaths } from './lib/PackagePaths.mjs';
 
 const layout = new PackageLayout();
-const TARGET = 'Dashboards/morning-report';
+const TARGET = PackagePaths.APP_TARGET;
 const PERSONAL_NAME_RE = /jonathon|byrdziak/i;
 
 describe('S4 check-in funnel on a fresh install', () => {

@@ -9,9 +9,10 @@ import path from 'node:path';
 import { BundlePreparer } from './BundlePreparer.mjs';
 import { FilesInstallSimulator } from './FilesInstallSimulator.mjs';
 import { PackageLayout } from './PackageLayout.mjs';
+import { PackagePaths } from './PackagePaths.mjs';
 
 export class FreshInstallFixture {
-  static DEFAULT_TARGET = 'Dashboards/morning-report';
+  static DEFAULT_TARGET = PackagePaths.APP_TARGET;
 
   constructor({ layout = new PackageLayout(), preparer, filesRoot }) {
     this.layout = layout;
@@ -36,7 +37,7 @@ export class FreshInstallFixture {
       if (item) return { item, fromManifest: true };
     }
 
-    return { item: { kind: 'files', targetPath: FreshInstallFixture.DEFAULT_TARGET, seedOnly: ['journal.json'], exclude: ['data.json'] }, fromManifest: false };
+    return { item: { kind: 'files', targetPath: FreshInstallFixture.DEFAULT_TARGET, seedOnly: [PackagePaths.JOURNAL], exclude: [PackagePaths.DATA_JSON] }, fromManifest: false };
   }
 
   targetPathOf(item) {

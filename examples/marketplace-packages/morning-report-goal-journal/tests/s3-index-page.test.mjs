@@ -12,9 +12,10 @@ import { FreshInstallFixture } from './lib/FreshInstallFixture.mjs';
 import { MockSullaAppBridge } from './lib/MockSullaAppBridge.mjs';
 import { PackageLayout } from './lib/PackageLayout.mjs';
 import { PageHarness } from './lib/PageHarness.mjs';
+import { PackagePaths } from './lib/PackagePaths.mjs';
 
 const layout = new PackageLayout();
-const TARGET = 'Dashboards/morning-report';
+const TARGET = PackagePaths.APP_TARGET;
 
 describe('S3 index.html on a fresh install', () => {
   let fx;
