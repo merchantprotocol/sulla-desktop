@@ -12,7 +12,9 @@ import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
  * - `runtimeBound`: AgentContainerRuntimeRegistry.probe for the job or the thread (`undefined` while
  *   the registry is still rehydrating after an app start, which counts as live).
  * - `isRecovering`: ActiveContainerRecoveryRegistry (a first launch, wake or mid-turn rebuild is in flight).
- * - `isExecutionOwned`: BackendGraphWebSocketService.isThreadExecutionOwned (a turn is running).
+ * - `isExecutionOwned`: BackendGraphWebSocketService.isThreadOwnedForCleanup (a turn is running or
+ *   queued for readiness, a completion wake or handoff is in flight, or a runner owns the thread;
+ *   owned whenever the service is not initialized yet).
  */
 export interface AgentContainerOwnerLivenessSources {
   hasLiveLifecycle(capabilityJti: string): boolean;

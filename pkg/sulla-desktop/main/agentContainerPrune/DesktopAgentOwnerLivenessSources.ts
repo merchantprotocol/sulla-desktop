@@ -19,7 +19,7 @@ export class DesktopAgentOwnerLivenessSources implements AgentContainerOwnerLive
     private readonly probeRuntime: (jobId?: string, threadId?: string) => boolean | undefined = probeAgentContainerRuntime,
     // Loaded on first use, as agentsIpc does, so the WebSocket service stays out of this module's load order.
     private readonly executionOwned: (threadId: string) => Promise<boolean> = async threadId =>
-      (await import('@pkg/agent/services/BackendGraphWebSocketService')).BackendGraphWebSocketService.isThreadExecutionOwned(threadId),
+      (await import('@pkg/agent/services/BackendGraphWebSocketService')).BackendGraphWebSocketService.isThreadOwnedForCleanup(threadId),
   ) {}
 
   hasLiveLifecycle(capabilityJti: string): boolean {
