@@ -516,6 +516,7 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
         order.push('backup-verified');
         return { path: '/mnt/data/sulla-agent-recovery-backups/agent-job-backup-copy', repositories: 1 };
       },
+      discard: async() => { order.push('discarded') },
     };
 
     const result = await pruner(docker, SETTINGS, undefined, undefined, recoveryBackup).runScheduledPass();
@@ -525,6 +526,86 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
     expect(result.removed[0]?.backupPath).toContain('/mnt/data/sulla-agent-recovery-backups/');
   });
 
+  /** A recovery backup that records each verified copy and each discard, in order. */
+  function recordingBackup(events: string[]): AgentContainerRecoveryBackupPort {
+    return {
+      create:  async container => { events.push(`backup:${ container.id }`); return { path: `/mnt/data/sulla-agent-recovery-backups/${ container.id }`, repositories: 1 } },
+      discard: async path => { events.push(`discard:${ path.split('/').pop() }`) },
+    };
+  }
+
+  function unpushed(id: string, jobId: string): AgentContainerInventoryItem {
+    const container = generation(id, jobId, 7 * HOUR);
+    docker.add(container, COMPLETED).receipt(container, {
+      repos: [{ path: '/workspace/repo', branch: 'feature', head: 'abc123', dirtyFiles: 1, unpushedCommits: 2, upstream: 'origin/feature' }],
+    });
+    return container;
+  }
+
+  // risk: irreversible side effect — H2: a job that resumes after the first under-gate check, before docker rm -v, keeps its container
+  it('keeps a backed-up container whose job resumes between the under-gate check and docker rm -v', async() => {
+    const events: string[] = [];
+    const container = unpushed('resumes', 'agent-job-resumes');
+    let inspects = 0;
+    // The final reinspect is the last await before removal: the resume lands there, after the first stillRemovable passed.
+    docker.onInspect = id => { if (id === 'resumes' && ++inspects === 2) docker.executingThreads.add(container.labels['com.sulla.thread-id']) };
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, recordingBackup(events)).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('resumes')).toBe(true);
+    expect(result.skippedCounts['recheck-not-removable']).toBe(1);
+    // M4: the kept container still holds its work, so the copy made for removing it is deleted.
+    expect(events).toEqual(['backup:resumes', 'discard:resumes']);
+  });
+
+  // risk: irreversible side effect — H2: a clean chat that resumes during the under-gate git re-read keeps its container
+  it('keeps a clean container whose chat resumes during the under-gate git re-read', async() => {
+    const container = chatGeneration('clean-resume', 'thread_resume', 30 * HOUR);
+    docker.addClean(container);
+    const read = docker.readGitStates.bind(docker);
+    let reads = 0;
+    docker.readGitStates = async hashes => {
+      if (++reads === 2) docker.executingThreads.add('thread_resume');
+      return read(hashes);
+    };
+
+    await pruner(docker).runScheduledPass();
+
+    expect(reads).toBe(2);
+    expect(docker.removed).toEqual([]);
+  });
+
+  // risk: disk full — H2 control: with nothing resuming, a backed-up container is removed and no git re-check runs under the gate
+  it('removes a backed-up container without re-running the git check under the gate', async() => {
+    const events: string[] = [];
+    unpushed('backed-up', 'agent-job-backed-up');
+    const read = docker.readGitStates.bind(docker);
+    let reads = 0;
+    docker.readGitStates = async hashes => { reads++; return read(hashes) };
+
+    await pruner(docker, SETTINGS, undefined, undefined, recordingBackup(events)).runScheduledPass();
+
+    expect(docker.removed).toEqual(['backed-up']);
+    expect(events).toEqual(['backup:backed-up']);
+    expect(reads).toBe(1);
+  });
+
+  // risk: disk full — M4: a container that is live before the backup is never copied to the data disk
+  it('takes no recovery backup of a container whose job is live when the backup would start', async() => {
+    const events: string[] = [];
+    const container = unpushed('live-before-backup', 'agent-job-live-before-backup');
+    docker.readGitStates = (read => async (hashes: string[]) => {
+      docker.recoveringThreads.add(container.labels['com.sulla.thread-id']);
+      return read(hashes);
+    })(docker.readGitStates.bind(docker));
+
+    await pruner(docker, SETTINGS, undefined, undefined, recordingBackup(events)).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
   // risk: data loss — an unverifiable bundle must leave the only original container layer intact.
   it('keeps an unpushed-work container when the recovery backup cannot be verified', async() => {
     const container = generation('backup-fails', 'agent-job-backup-fails', 7 * HOUR);
@@ -532,7 +613,7 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
       repos: [{ path: '/workspace/repo', branch: 'feature', head: 'abc123', dirtyFiles: 1, unpushedCommits: 1, upstream: null }],
     });
 
-    const result = await pruner(docker, SETTINGS, undefined, undefined, { create: async() => { throw new Error('bundle verification failed') } }).runScheduledPass();
+    const result = await pruner(docker, SETTINGS, undefined, undefined, { create: async() => { throw new Error('bundle verification failed') }, discard: async() => {} }).runScheduledPass();
 
     expect(docker.removed).toEqual([]);
     expect(docker.containers.has('backup-fails')).toBe(true);

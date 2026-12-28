@@ -20,7 +20,12 @@ export interface AgentContainerRemovalRequest {
 
 export interface AgentContainerRecoveryBackupPort {
   create(container: AgentContainerInventoryItem): Promise<{ path: string; repositories: number }>;
+  /** Deletes a backup this remover made for a container it then kept (the container still holds the work). */
+  discard(path: string): Promise<void>;
 }
+
+/** The git proof for one stopped run: clean, or a verified recovery backup of exactly that run. */
+type AgentContainerRemovalSafety = { safe: true; proof?: string; backupPath?: string };
 
 /** Outcome of a gated workspace-directory removal attempt. */
 export type AgentWorkspaceRemovalAttempt<T> = { ran: true; value: T } | { ran: false; reason: string };
@@ -70,18 +75,18 @@ export class AgentContainerRemover {
       return { status: 'skipped', reason: 'launch-waiting' };
     }
     // Slow proof outside the gate; the offline probe caches its answer for this exact stopped run.
-    const early = await this.prepareSafety(request.container);
+    const early = await this.prepareSafety(request);
     if (!early.safe) {
       this.dependencies.logger.warn(`Kept ${ name } (${ early.reason }): ${ early.message }`);
       return { status: 'skipped', reason: early.reason };
     }
-    const attempt = await this.dependencies.gate.tryRunExclusive(key, () => this.removeHeld(request, key, early.backupPath), 'removal');
-    if (!attempt.ran) {
-      this.dependencies.logger.info(`Kept ${ name }: its workspace is held by a ${ attempt.heldBy } in progress; retrying next pass.`);
-      return { status: 'skipped', reason: `gate-held-by-${ attempt.heldBy }` };
-    }
+    const attempt = await this.dependencies.gate.tryRunExclusive(key, () => this.removeHeld(request, key, early), 'removal');
+    const outcome: AgentContainerRemovalOutcome = attempt.ran ? attempt.value : { status: 'skipped', reason: `gate-held-by-${ attempt.heldBy }` };
+    if (!attempt.ran) this.dependencies.logger.info(`Kept ${ name }: its workspace is held by a ${ attempt.heldBy } in progress; retrying next pass.`);
+    // A kept container still holds its own work, so the backup made for removing it is only disk.
+    if (outcome.status !== 'removed' && early.backupPath) await this.discardBackup(name, early.backupPath);
 
-    return attempt.value;
+    return outcome;
   }
 
   /**
@@ -107,7 +112,7 @@ export class AgentContainerRemover {
     return { ran: true, value: attempt.value.value };
   }
 
-  private async removeHeld(request: AgentContainerRemovalRequest, key: string, backupPath?: string): Promise<AgentContainerRemovalOutcome> {
+  private async removeHeld(request: AgentContainerRemovalRequest, key: string, safety: AgentContainerRemovalSafety): Promise<AgentContainerRemovalOutcome> {
     const inventory = this.dependencies.inventory;
     const name = request.container.name;
     if (!inventory) return { status: 'skipped', reason: 'remover-has-no-inventory' };
@@ -120,12 +125,16 @@ export class AgentContainerRemover {
       this.dependencies.logger.info(`Kept ${ name }: it was woken or changed before removal.`);
       return { status: 'skipped', reason: 'recheck-not-removable' };
     }
-    // Same stopped run as the check before the gate (proven above), so this re-reads the receipt and
-    // the probe's cached per-run answer instead of probing again while the gate is held.
-    const gitSafety = await this.checkGitSafety(current);
-    if (!gitSafety.safe && !backupPath) {
-      this.dependencies.logger.warn(`Kept ${ name } (${ gitSafety.reason }): ${ gitSafety.message }`);
-      return { status: 'skipped', reason: gitSafety.reason };
+    // A verified backup already covers this same stopped run (proven above), so the git check is not
+    // repeated under the gate. Without one, ask again: it re-reads the receipt and the probe's cached
+    // per-run answer, and a receipt that turned unsafe since keeps the container.
+    let gitSafety: AgentContainerGitSafetyVerdict = safety;
+    if (!safety.backupPath) {
+      gitSafety = await this.checkGitSafety(current);
+      if (!gitSafety.safe) {
+        this.dependencies.logger.warn(`Kept ${ name } (${ gitSafety.reason }): ${ gitSafety.message }`);
+        return { status: 'skipped', reason: gitSafety.reason };
+      }
     }
     // The git proof only covers the run it inspected, so the container must still be that same
     // stopped run right before docker rm -v.
@@ -142,6 +151,12 @@ export class AgentContainerRemover {
       this.dependencies.logger.info(`Kept ${ name }: a launch queued on its workspace during the re-check; abandoning this removal.`);
       return { status: 'skipped', reason: 'launch-waiting' };
     }
+    // R0, last word: a chat or job that resumed during the checks above (its launch may not have
+    // reached the gate yet) is live now, so liveness and durable state are read once more.
+    if (!await request.stillRemovable(confirmed)) {
+      this.dependencies.logger.info(`Kept ${ name }: its chat or job became live during the re-check.`);
+      return { status: 'skipped', reason: 'recheck-not-removable' };
+    }
     try {
       await inventory.removeStopped(confirmed.id);
     } catch (error) {
@@ -151,23 +166,38 @@ export class AgentContainerRemover {
     const sizeRwBytes = current.sizeRwBytes ?? request.container.sizeRwBytes;
     const jobId = confirmed.labels['com.sulla.job-id'] ?? 'unknown';
     const proof = gitSafety.safe && gitSafety.proof ? `; git ${ gitSafety.proof }` : '';
+    const backupPath = safety.backupPath;
     this.dependencies.logger.info(`Removed agent container name=${ name } job=${ jobId } reason=${ request.reason } freedBytes=${ String(sizeRwBytes) } backupPath=${ backupPath ?? 'none (git clean)' }${ proof }`);
 
     return { status: 'removed', sizeRwBytes, ...(backupPath ? { backupPath } : {}) };
   }
 
-  /** Unsafe or unknown Git state can be removed only after every listed repository is backed up and verified. */
-  private async prepareSafety(container: AgentContainerInventoryItem): Promise<AgentContainerGitSafetyVerdict & { backupPath?: string }> {
+  /**
+   * Unsafe or unknown Git state can be removed only after every listed repository is backed up and
+   * verified. The backup is slow and writes to the data disk, so it runs only for a container that
+   * is still removable right now (a woken or live one is skipped before any copy).
+   */
+  private async prepareSafety(request: AgentContainerRemovalRequest): Promise<AgentContainerRemovalSafety | { safe: false; reason: string; message: string }> {
+    const container = request.container;
     const verdict = await this.checkGitSafety(container);
     if (verdict.safe) return verdict;
     const backup = this.dependencies.recoveryBackup;
     if (!backup) return { safe: false, reason: verdict.reason, message: `${ verdict.message }; no recovery backup is wired` };
+    if (!await request.stillRemovable(container)) return { safe: false, reason: 'recheck-not-removable', message: 'its chat or job is live or changed; no backup taken' };
     try {
       const result = await backup.create(container);
       if (!result.path || result.repositories < 1) throw new Error('backup did not verify every repository');
       return { safe: true, proof: `recovery backup verified for ${ result.repositories } repositories`, backupPath: result.path };
     } catch (error) {
       return { safe: false, reason: 'recovery-backup-failed', message: `${ verdict.message }; recovery backup failed: ${ String(error) }` };
+    }
+  }
+
+  private async discardBackup(name: string, path: string): Promise<void> {
+    try {
+      await this.dependencies.recoveryBackup?.discard(path);
+    } catch (error) {
+      this.dependencies.logger.warn(`Kept ${ name }; its unused recovery backup ${ path } could not be deleted: ${ String(error) }`);
     }
   }
 

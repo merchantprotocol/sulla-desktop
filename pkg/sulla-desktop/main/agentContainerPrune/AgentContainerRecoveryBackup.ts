@@ -45,6 +45,28 @@ export class AgentContainerRecoveryBackup {
     return { path: value.path, repositories: Number(value.repositories) };
   }
 
+  /** Deletes one finished backup directory directly under the backup root (never anything else). */
+  async discard(path: string): Promise<void> {
+    if (!path.startsWith(`${ this.backupRoot }/`) || path.slice(this.backupRoot.length + 1).includes('/') || path.endsWith('/.') || path.endsWith('/..')) {
+      throw new Error('refusing to delete a path outside the recovery backup root');
+    }
+    const output = await this.guest.run(['python3', '-I', '-c', AgentContainerRecoveryBackup.DISCARD_SCRIPT], JSON.stringify({ path, backupRoot: this.backupRoot }), 60_000);
+    if (output.trim() !== 'discarded') throw new Error(`recovery backup could not be deleted: ${ output.trim().slice(0, 200) }`);
+  }
+
+  private static readonly DISCARD_SCRIPT = String.raw`
+import json, os, shutil, sys
+request = json.loads(sys.stdin.read() or "{}")
+root, path = str(request.get("backupRoot") or ""), str(request.get("path") or "")
+name = os.path.basename(path)
+if not root.startswith("/mnt/data/") or os.path.dirname(path) != root or name in ("", ".", "..") or name.startswith(".") \
+        or os.path.realpath(root) != root or os.path.islink(path) or not os.path.isdir(path):
+    print("refused")
+else:
+    shutil.rmtree(path)
+    print("discarded")
+`;
+
   private static readonly SCRIPT = String.raw`
 import hashlib, json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile, time
 
