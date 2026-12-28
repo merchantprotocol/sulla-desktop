@@ -9,8 +9,8 @@ import type { TranscriptReadInput, TranscriptReadRow, TranscriptReadService } fr
 export interface BoundedTranscriptReadInput extends TranscriptReadInput {
   /** Response byte budget (default 256 KiB, clamped to 16–768 KiB). */
   maxBytes?: number;
-  /** Read one stored row's field in byte windows instead of a page. */
-  rowId?: string;
+  /** Read one stored row's field in byte windows instead of a page; a positive decimal string or safe integer. */
+  rowId?: string | number;
   /** JSON Pointer within the row, e.g. `/rawLine` (default) or `/rawEvent/message/content/0/text`. */
   fieldPath?: string;
   fieldOffset?: number;
@@ -70,13 +70,19 @@ export class BoundedTranscriptReadService {
   }
 
   private async readField(input: BoundedTranscriptReadInput, maxBytes: number): Promise<BoundedTranscriptFieldRead> {
-    const raw = typeof input.rowId === 'string' ? input.rowId.trim() : '';
+    const raw = this.rawRowId(input.rowId);
     if (!/^\d+$/.test(raw) || BigInt(raw) < BigInt(1)) throw new Error('rowId must be a positive transcript row id; fieldPath reads one row\'s field.');
     const rowId = BigInt(raw).toString();
     const page = await this.transcripts.read({ ...input, afterId: (BigInt(rowId) - BigInt(1)).toString(), limit: 1 });
     const row = page.rows[0];
     if (!row || row.id !== rowId) throw new Error(`Row ${ rowId } is not in this transcript.`);
     return { rowId, maxBytes, ...this.output.slice(row, input.fieldPath ?? '/rawLine', input.fieldOffset, maxBytes) };
+  }
+
+  /** Models may send the row id as a number: accept positive safe integers as well as decimal strings. */
+  private rawRowId(rowId: unknown): string {
+    if (typeof rowId === 'number') return Number.isSafeInteger(rowId) && rowId > 0 ? String(rowId) : '';
+    return typeof rowId === 'string' ? rowId.trim() : '';
   }
 
   /** The lookup keys the caller used, echoed into fetch hints. */

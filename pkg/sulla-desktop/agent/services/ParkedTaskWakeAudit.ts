@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { AgentTaskWaitState } from '../app/Repositories/AgentTaskWaitRepository';
 import type { AgentJob, AgentJobTask } from '../tools/agents/jobRegistry';
 import { AgentWaitRequest } from './AgentWaitRequest';
 import { DelegatedSilentTurnPolicy } from './DelegatedSilentTurnPolicy';
@@ -11,16 +12,19 @@ import { NoProgressParkDeadline } from './NoProgressParkDeadline';
 /** What the restart audit needs from the rest of Sulla; injected so tests run without a database. */
 export interface ParkedTaskWakeAuditPorts {
   liveJobs(): Promise<AgentJob[]>;
-  /** The task's durable wait row while it is still scheduled or being delivered. */
-  pendingWait(jobId: string, taskIndex: number): Promise<{ wakeAt: Date; reason: string } | null>;
+  /** The task's durable wait row while it is still scheduled or being delivered ('claimed'). */
+  pendingWait(jobId: string, taskIndex: number): Promise<{ wakeAt: Date; reason: string; state?: AgentTaskWaitState } | null>;
   /** Open work below the thread that settles on its own (DelegatedDescendantCounter). */
   openDescendants(threadId: string): Promise<number>;
   /** True when a pending decision card or human-input wait will wake this thread. */
   waitingForDecision(threadId: string): Promise<boolean>;
-  /** Schedules a durable timed wait (agentWaitProvider.parking.park). */
-  park(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<unknown>;
-  /** Writes the task's wakeAt/waitReason mirror of its durable wait row. */
-  restoreMirror(jobId: string, taskIndex: number, wakeAt: number, waitReason: string): Promise<unknown>;
+  /**
+   * Compare-and-set: schedules a durable timed wait only while the task is still
+   * parked and open on its latest state. False when it already resumed or settled.
+   */
+  park(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<boolean>;
+  /** Compare-and-set: writes the wakeAt/waitReason mirror only while the task is still parked and open. */
+  restoreMirror(jobId: string, taskIndex: number, wakeAt: number, waitReason: string): Promise<boolean>;
   warn(message: string): void;
 }
 
@@ -38,6 +42,12 @@ export type ParkedTaskWakeVerdict = 'timer' | 'timer_mirror_restored' | 'childre
  * rest of the no_progress deadline, or a short recovery wake otherwise.
  * It also repairs a task whose wakeAt mirror was dropped while its wait row
  * is still scheduled, so stall policies see the timer.
+ *
+ * Recovery resumes work (wake scheduler, inbox replay, decision retries)
+ * before this audit runs, so the job snapshot can be stale: every write is a
+ * compare-and-set on the task's latest state, and a task that resumed in the
+ * meantime is skipped. A wait row that is 'claimed' is being delivered right
+ * now and is left alone. Tab jobs are skipped like the rest of recovery.
  */
 export class ParkedTaskWakeAudit {
   static readonly RECOVERY_SECONDS = 60;
@@ -54,6 +64,7 @@ export class ParkedTaskWakeAudit {
     let jobs: AgentJob[] = [];
     try { jobs = await this.ports.liveJobs() } catch (error) { this.ports.warn(`[ParkedTaskWakeAudit] could not list live jobs: ${ this.describe(error) }`); return verdicts }
     for (const job of jobs) {
+      if (job.visibility === 'tab') continue;
       for (const [taskIndex, task] of (job.tasks ?? []).entries()) {
         if (!this.isParkedOpen(task)) continue;
         try {
@@ -70,9 +81,10 @@ export class ParkedTaskWakeAudit {
   private async audit(jobId: string, taskIndex: number, task: AgentJobTask): Promise<ParkedTaskWakeVerdict> {
     const wait = await this.ports.pendingWait(jobId, taskIndex);
     if (wait) {
-      if (task.wakeAt === wait.wakeAt.getTime()) return 'timer';
-      await this.ports.restoreMirror(jobId, taskIndex, wait.wakeAt.getTime(), wait.reason);
-      return 'timer_mirror_restored';
+      // A claimed row is being delivered right now: never rewrite the mirror from it or schedule another wake.
+      if (wait.state === 'claimed' || task.wakeAt === wait.wakeAt.getTime()) return 'timer';
+      const restored = await this.ports.restoreMirror(jobId, taskIndex, wait.wakeAt.getTime(), wait.reason);
+      return restored ? 'timer_mirror_restored' : 'skipped';
     }
     const threadId = task.threadId ?? '';
     if (!threadId) return 'skipped';
@@ -80,7 +92,10 @@ export class ParkedTaskWakeAudit {
     if (await this.ports.waitingForDecision(threadId)) return 'decision';
     const noProgress = task.waitReason === DelegatedSilentTurnPolicy.WAIT_REASON;
     const seconds = noProgress ? this.remainingNoProgressSeconds(task) : ParkedTaskWakeAudit.RECOVERY_SECONDS;
-    await this.ports.park(jobId, taskIndex, AgentWaitRequest.create(seconds, noProgress ? ParkedTaskWakeAudit.NO_PROGRESS_REASON : ParkedTaskWakeAudit.RECOVERY_REASON));
+    const parked = await this.ports.park(jobId, taskIndex,
+      AgentWaitRequest.create(seconds, noProgress ? ParkedTaskWakeAudit.NO_PROGRESS_REASON : ParkedTaskWakeAudit.RECOVERY_REASON));
+    // The task resumed (or settled) after the snapshot was taken: nothing to wake.
+    if (!parked) return 'skipped';
     this.ports.warn(`[ParkedTaskWakeAudit] ${ jobId }#${ taskIndex } was parked with no wake source after restart; scheduled a wake in ${ Math.round(seconds) }s`);
     return 'woken';
   }
