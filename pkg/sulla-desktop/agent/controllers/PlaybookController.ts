@@ -1299,10 +1299,9 @@ export class PlaybookController<TState = any> {
                 this.emitEdgeActivations(state, pendingPlaybook.definition, resolvedNodeId, 'outgoing');
                 await this.saveCheckpoint(resolved.updatedPlaybook, resolvedNodeId, rNodeLabel, rNodeSubtype, lastAssistant.content);
               }
-              if (resolved.action === 'workflow_completed' || resolved.action === 'workflow_failed') {
+              if (resolved.action === 'workflow_completed') {
                 this.emitPlaybookEvent(state, resolved.action, {});
-                const outcome = resolved.action === 'workflow_completed' ? 'completed' : 'failed';
-                state = await this.releaseWorkflow(state, resolved.updatedPlaybook, outcome);
+                state = await this.releaseWorkflow(state, resolved.updatedPlaybook, 'completed');
                 return state;
               }
               break;
