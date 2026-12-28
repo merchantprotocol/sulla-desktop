@@ -226,8 +226,8 @@ describe('SullaFilesIpcPreviewService', () => {
 
     // Serving root HTML + two sibling assets performs ZERO additional /v1/files listings.
     const rootRes = await handler!({ url, method:'GET' } as Request);
-    const jsonRes = await handler!({ url:`sulla-files-preview://${ token }/data.json`, method:'GET' } as Request);
-    const cssRes = await handler!({ url:`sulla-files-preview://${ token }/site.css`, method:'GET' } as Request);
+    const jsonRes = await handler!({ url:`sulla-files-preview://${ token }/dashboards/kpi/data.json`, method:'GET' } as Request);
+    const cssRes = await handler!({ url:`sulla-files-preview://${ token }/dashboards/kpi/site.css`, method:'GET' } as Request);
 
     expect(rootRes.status).toBe(200);
     expect(jsonRes.status).toBe(200);
@@ -352,7 +352,7 @@ describe('SullaFilesIpcPreviewService', () => {
     );
 
     // Prime nested subfolder cache with css-v1.
-    const cssV1 = await handler!({ url:`sulla-files-preview://${ opened1.token }/assets/app.css`, method:'GET' } as Request);
+    const cssV1 = await handler!({ url:`sulla-files-preview://${ opened1.token }/reports/assets/app.css`, method:'GET' } as Request);
     expect(cssV1.status).toBe(200);
     expect(await cssV1.text()).toBe('body{color:red}');
 
@@ -361,7 +361,7 @@ describe('SullaFilesIpcPreviewService', () => {
     const reloadedRoot = await handler!({ url:`${ opened1.url }?_r=1`, method:'GET' } as Request);
     expect(reloadedRoot.status).toBe(200);
 
-    const cssV2 = await handler!({ url:`sulla-files-preview://${ opened1.token }/assets/app.css`, method:'GET' } as Request);
+    const cssV2 = await handler!({ url:`sulla-files-preview://${ opened1.token }/reports/assets/app.css`, method:'GET' } as Request);
     expect(cssV2.status).toBe(200);
     expect(await cssV2.text()).toBe('body{color:green}');
 
@@ -371,7 +371,7 @@ describe('SullaFilesIpcPreviewService', () => {
       { senderFrame: { url: 'app://./index.html' } },
       { collectionId: 'col-1', fileId: 'file-html' },
     );
-    const cssV3 = await handler!({ url:`sulla-files-preview://${ opened2.token }/assets/app.css`, method:'GET' } as Request);
+    const cssV3 = await handler!({ url:`sulla-files-preview://${ opened2.token }/reports/assets/app.css`, method:'GET' } as Request);
     expect(cssV3.status).toBe(200);
     expect(await cssV3.text()).toBe('body{color:blue}');
   });
