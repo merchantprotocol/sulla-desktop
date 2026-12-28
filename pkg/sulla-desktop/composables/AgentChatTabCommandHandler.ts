@@ -44,10 +44,10 @@ export class AgentChatTabCommandHandler {
     private readonly reaper: AgentTabIdleReaper,
   ) {}
 
-  /** Track agent-opened chat tabs restored from a previous session. */
+  /** Track agent-opened chat tabs restored from a previous session or moved in from another window. */
   adoptOpenTabs(): void {
     for (const tab of this.ports.tabs()) {
-      if (tab.mode === 'chat' && tab.agentChat?.openedByAgent === true) this.reaper.track(tab.id, 'chat', true);
+      if (tab.mode === 'chat' && tab.agentChat?.openedByAgent === true && !this.reaper.isTracked(tab.id)) this.reaper.track(tab.id, 'chat', true);
     }
   }
 
@@ -58,9 +58,10 @@ export class AgentChatTabCommandHandler {
     this.history.visit(nextId);
   }
 
-  /** The open tab set changed: forget closed tabs. */
+  /** The open tab set changed: forget closed tabs, adopt restored agent tabs. */
   onTabsChanged(openTabIds: readonly string[]): void {
     this.reaper.retain(openTabIds);
+    this.adoptOpenTabs();
   }
 
   open(args: Record<string, unknown>): BrowserTab | undefined {

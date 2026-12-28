@@ -714,6 +714,22 @@ export class SpawnAgentWorker extends BaseTool {
     return (await resolveRoutableAgent(taskAgentSelector(task) || (task.model ? 'sulla' : inheritedSelector))) ?? undefined;
   }
 
+  /** A task's foreground outcome; a request on a hidden task is answered too, never dropped. */
+  private foregroundField(task: SpawnTask, decision: TabVisibilityDecision): { foreground?: AgentTabForegroundOutcome } {
+    const outcome = this.foregroundOutcomes.get(task);
+    if (outcome) return { foreground: outcome };
+    const requested = AgentTabForegroundPolicy.fromToolInput(task);
+    if (requested === undefined || decision.visibility !== 'hidden') return {};
+    return {
+      foreground: {
+        granted:   false,
+        reason:    AgentTabForegroundPolicy.reasonOf(requested),
+        message:   'This task runs hidden, so it has no tab to bring to the front.',
+        decidedAt: Date.now(),
+      },
+    };
+  }
+
   /** Adds each task's requested visibility and downgrade reason to the response (never silent). */
   private withTaskVisibility(response: ToolResponse, decisions: TabVisibilityDecision[], tasks: SpawnTask[] = []): ToolResponse {
     if (!response.result || typeof response.result !== 'object') return response;
@@ -724,7 +740,7 @@ export class SpawnAgentWorker extends BaseTool {
         visibility: decision.visibility,
         ...(decision.requestedVisibility ? { requestedVisibility: decision.requestedVisibility } : {}),
         ...(decision.downgradeReason ? { downgradeReason: decision.downgradeReason } : {}),
-        ...(tasks[index] && this.foregroundOutcomes.has(tasks[index]) ? { foreground: this.foregroundOutcomes.get(tasks[index]) } : {}),
+        ...(tasks[index] ? this.foregroundField(tasks[index], decision) : {}),
       })),
     };
     return { ...response, result, responseString: JSON.stringify(result, null, 2) };
