@@ -30,6 +30,17 @@ describe('the in-process question tool', () => {
     expect(result.responseString).toContain('remains open until answered or dismissed');
     expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'tool-thread', questions: [expect.objectContaining({ question: 'Choose?', options: questions[0].options })] }), undefined);
   });
+  it('passes the verified worker job/task identity to durable question creation', async() => {
+    // risk: orphaned decisions — an inbox question must retain the task identity needed to expire it after its asker exits.
+    const tool = worker();
+    tool.executionContext = { agent_id: 'test-implementer', job_id: 'job-1', task_index: 2 };
+
+    await tool._validatedCall({ questions });
+
+    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'tool-thread' }), undefined, {
+      asker: { agentId: 'test-implementer', jobId: 'job-1', taskIndex: 2 },
+    });
+  });
   it('does not emit a second card for an exact repeat', async() => {
     f.requestQuestion.mockResolvedValue({ record: { id: 'tool-question' }, reused: true });
     await worker()._validatedCall({ questions }); expect(f.emit).not.toHaveBeenCalled();
