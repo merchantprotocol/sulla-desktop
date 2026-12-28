@@ -136,7 +136,7 @@ export const agentToolManifests: ToolManifest[] = [
       afterId: { type: 'string', optional: true, description: 'Return only rows whose id is greater than this decimal row id; use nextAfterId from the prior page.' },
       limit: { type: 'number', optional: true, default: 200, description: 'Maximum rows in this page (default 200; no application maximum). The byte budget may end a page sooner.' },
       maxBytes: { type: 'number', optional: true, description: 'Response byte budget (default 262144; clamped to 16384–786432).' },
-      rowId: { type: 'string', optional: true, description: 'Read one row\'s field in byte windows instead of a page; use the row id named in a truncation marker.' },
+      rowId: { type: 'any', optional: true, description: 'Positive transcript row id (decimal string or integer). Read one row\'s field in byte windows instead of a page; use the row id named in a truncation marker.' },
       fieldPath: { type: 'string', optional: true, description: 'With rowId: JSON Pointer within the row, e.g. "/rawLine" (default) or "/rawEvent/content". Returns {text, encoding, totalBytes, nextFieldOffset, done}.' },
       fieldOffset: { type: 'number', optional: true, description: 'Byte offset into the field; pass nextFieldOffset from the previous read. Defaults to 0.' },
     },

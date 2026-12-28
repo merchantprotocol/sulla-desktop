@@ -14,6 +14,20 @@ export interface ParkedTaskWait { jobId: string; taskIndex: number; reason: stri
 export type ParkTaskHandler = (wait: ParkedTaskWait) => Promise<boolean>;
 export type ReturnedTaskSettleHandler = (jobId: string, taskIndex: number) => Promise<boolean>;
 
+/**
+ * Compare-and-set access to a task that must still be parked (status 'parked',
+ * not returned, no completion) on its latest durable state. Used by restart
+ * recovery, which must never flip a task that already resumed back to parked.
+ */
+export interface StillParkedTaskGuard {
+  /** Fresh read: true while the task is still parked and open. */
+  isStillParked(jobId: string, taskIndex: number): Promise<boolean>;
+  /** Mirrors the wait onto the task only while it is still parked and open; false when refused. */
+  parkIfStillParked(wait: ParkedTaskWait): Promise<boolean>;
+  /** Writes the wakeAt/waitReason mirror only while the task is still parked and open; false when refused. */
+  mirrorIfStillParked(jobId: string, taskIndex: number, wakeAt: number, waitReason: string): Promise<boolean>;
+}
+
 export class AgentTaskParkingService {
   /**
    * The job with this task parked on a timed wait, or undefined when the task
@@ -36,18 +50,37 @@ export class AgentTaskParkingService {
         ? { ...task, status: 'parked', waitReason: wait.reason, wakeAt: wait.wakeAt.getTime() } : task) };
   }
 
+  /** True only for a task that is parked and open (never a running or settled one). */
+  static isStillParked(task: ParkableJob['tasks'][number] | undefined): boolean {
+    return task?.status === 'parked' && task.returnedAt === undefined && !task.completion;
+  }
+
+  /** Like parkedJob, but refuses anything that is not still parked and open (compare-and-set for restart recovery). */
+  static stillParkedJob<J extends ParkableJob>(
+    current: J,
+    wait: { taskIndex: number; reason: string; wakeAt: Date },
+    waitingOnChildren = 0,
+  ): J | undefined {
+    if (!AgentTaskParkingService.isStillParked(current.tasks[wait.taskIndex])) return undefined;
+    return AgentTaskParkingService.parkedJob(current, wait, waitingOnChildren);
+  }
+
+  /** The job with the task's wakeAt/waitReason mirror rewritten, or undefined when the task is no longer parked and open. */
+  static mirroredJob<J extends ParkableJob>(current: J, taskIndex: number, wakeAt: number, waitReason: string): J | undefined {
+    if (!AgentTaskParkingService.isStillParked(current.tasks[taskIndex])) return undefined;
+    return { ...current, tasks: current.tasks.map((task, index) => index === taskIndex ? { ...task, wakeAt, waitReason } : task) };
+  }
+
   constructor(
     private readonly waits: AgentTaskWaitRepository,
     private readonly parkTask: ParkTaskHandler,
     private readonly scheduler: AgentWakeScheduler,
     private readonly settleReturnedTask: ReturnedTaskSettleHandler = async() => false,
+    private readonly stillParked?: StillParkedTaskGuard,
   ) {}
 
   async park(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<AgentTaskWait> {
-    const wait = { jobId, taskIndex, wakeAt: request.wakeAt, reason: request.reason, state: 'scheduled' as const };
-    const scheduledWait = Number.isFinite(request.seconds) && request.seconds > 0
-      ? await this.waits.schedule(wait, { delayMs: request.seconds * 1_000 })
-      : await this.waits.schedule(wait);
+    const scheduledWait = await this.scheduleWait(jobId, taskIndex, request);
     let parked = false;
     try {
       parked = await this.parkTask(scheduledWait);
@@ -67,10 +100,47 @@ export class AgentTaskParkingService {
     return scheduledWait;
   }
 
+  /**
+   * Schedules a durable wait only for a task that is still parked and open on
+   * its latest state; null when it already resumed or settled. The wait row is
+   * rolled back when the compare-and-set park is refused, and the wake timer is
+   * armed only after the park succeeded, so a refused park leaves nothing behind.
+   */
+  async parkIfStillParked(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<AgentTaskWait | null> {
+    if (!this.stillParked || !await this.stillParked.isStillParked(jobId, taskIndex)) return null;
+    const scheduledWait = await this.scheduleWait(jobId, taskIndex, request);
+    let parked = false;
+    try {
+      parked = await this.stillParked.parkIfStillParked(scheduledWait);
+    } catch (error) {
+      await this.waits.cancel(jobId, taskIndex, scheduledWait.waitId).catch(() => undefined);
+      throw error;
+    }
+    if (!parked) {
+      await this.waits.cancel(jobId, taskIndex, scheduledWait.waitId).catch(() => undefined);
+      return null;
+    }
+    this.scheduler.schedule(scheduledWait);
+    return scheduledWait;
+  }
+
+  /** Restores the task's wakeAt/waitReason mirror only while it is still parked and open; false when refused. */
+  async restoreMirrorIfStillParked(jobId: string, taskIndex: number, wakeAt: number, waitReason: string): Promise<boolean> {
+    if (!this.stillParked) return false;
+    return this.stillParked.mirrorIfStillParked(jobId, taskIndex, wakeAt, waitReason);
+  }
+
   /** Re-schedules a still-wanted wait (same identity) without parking the task, e.g. after a resume retry displaced it. */
   async restore(wait: AgentTaskWait): Promise<AgentTaskWait> {
     const scheduledWait = await this.waits.schedule({ ...wait, state: 'scheduled' });
     this.scheduler.schedule(scheduledWait);
     return scheduledWait;
+  }
+
+  private async scheduleWait(jobId: string, taskIndex: number, request: AgentWaitRequest): Promise<AgentTaskWait> {
+    const wait = { jobId, taskIndex, wakeAt: request.wakeAt, reason: request.reason, state: 'scheduled' as const };
+    return Number.isFinite(request.seconds) && request.seconds > 0
+      ? this.waits.schedule(wait, { delayMs: request.seconds * 1_000 })
+      : this.waits.schedule(wait);
   }
 }

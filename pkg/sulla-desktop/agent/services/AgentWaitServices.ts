@@ -59,6 +59,17 @@ export class AgentWaitServiceProvider {
       if (!task?.returnedAt) return false;
       const { returnedTaskSettlement } = await import('./AgentJobLifecycleService');
       return returnedTaskSettlement.settle(jobId, taskIndex);
+    }, {
+      // Restart recovery compare-and-set: every check reads the latest durable row
+      // so a task that already resumed is never flipped back to parked.
+      isStillParked: async(jobId, taskIndex) => AgentTaskParkingService.isStillParked((await this.loadJob(jobId))?.tasks[taskIndex]),
+      parkIfStillParked: async(wait) => {
+        const waitingOnChildren = await this.waitingResolver.countForTask(wait.jobId, wait.taskIndex);
+        return Boolean(await this.mutateJob(wait.jobId, current =>
+          AgentTaskParkingService.stillParkedJob(current, wait, waitingOnChildren)));
+      },
+      mirrorIfStillParked: async(jobId, taskIndex, wakeAt, waitReason) => Boolean(await this.mutateJob(jobId, current =>
+        AgentTaskParkingService.mirroredJob(current, taskIndex, wakeAt, waitReason))),
     });
   }
 
