@@ -157,6 +157,12 @@ export class AgentContainerRemover {
       this.dependencies.logger.info(`Kept ${ name }: its chat or job became live during the re-check.`);
       return { status: 'skipped', reason: 'recheck-not-removable' };
     }
+    // stillRemovable awaits durable and guest reads, so a launch can queue on the gate meanwhile.
+    // Read the gate again with no await between this check and docker rm -v.
+    if (this.dependencies.gate.hasWaiter(key)) {
+      this.dependencies.logger.info(`Kept ${ name }: a launch queued on its workspace during the final re-check; abandoning this removal.`);
+      return { status: 'skipped', reason: 'launch-waiting' };
+    }
     try {
       await inventory.removeStopped(confirmed.id);
     } catch (error) {
