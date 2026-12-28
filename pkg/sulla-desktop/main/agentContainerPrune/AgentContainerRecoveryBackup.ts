@@ -72,7 +72,10 @@ export class AgentContainerRecoveryBackup implements AgentContainerRecoveryBacku
     const value = result as Record<string, unknown>;
     if (value.status !== 'verified' || typeof value.path !== 'string' || !value.path.startsWith(`${ backupRoot }/`) ||
       !Number.isSafeInteger(value.repositories) || Number(value.repositories) !== listing.roots.length) {
-      throw new Error(typeof value.error === 'string' ? value.error : 'bundle and dirty-file archive verification failed');
+      const errorMessage = typeof value.error === 'string' && value.error.trim()
+        ? value.error.trim()
+        : 'bundle and dirty-file archive verification failed';
+      throw new Error(errorMessage);
     }
     return { path: value.path, repositories: Number(value.repositories) };
   }
@@ -135,6 +138,8 @@ DIRTY_EXCLUDED = EXCLUDED | {".git"}
 SAFE_ID = re.compile(r"[a-f0-9]{12,64}")
 # [monotonic deadline]; set once in entry().
 DEADLINE = [0.0]
+STEP = ["starting"]
+STEP_MARKER = "SULLA_BACKUP_STEP="
 
 class Deadline(BaseException):
     pass
@@ -150,7 +155,19 @@ def reply(value):
     sys.exit(0)
 
 def run(args, timeout):
-    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=max(1, timeout), check=False)
+    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=max(1, timeout), check=False)
+
+def parse_sandbox_stderr(raw):
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    step = None
+    details = []
+    for line in text.splitlines():
+        if line.startswith(STEP_MARKER):
+            step = line[len(STEP_MARKER):].strip() or step
+            details = []
+        elif line.strip():
+            details.append(line.strip())
+    return step, " | ".join(details)[:160]
 
 def own(path):
     # The sandbox runs as the guest user, so the copy it reads must belong to that user too.
@@ -164,26 +181,30 @@ def stream_copy(docker, cid, root, dest, budget):
     # Returns the bytes extracted; dependency/build caches are streamed past, never written.
     if not hasattr(tarfile, "data_filter"):
         raise RuntimeError("safe archive extraction is unavailable")
-    proc = subprocess.Popen([docker, "cp", cid + ":" + root, "-"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    total = 0
-    try:
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
-            for member in archive:
-                parts = member.name.replace("\\", "/").split("/")
-                if any(part == ".." for part in parts):
-                    raise RuntimeError("repository archive contains an unsafe path")
-                if any(part in EXCLUDED for part in parts):
-                    continue
-                total += max(0, int(member.size))
-                if total > budget:
-                    raise RuntimeError("repository copy exceeds the " + str(budget) + "-byte backup bound")
-                archive.extract(member, dest, filter="data")
-        if proc.wait(timeout=30) != 0:
-            raise RuntimeError("docker cp failed")
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+    with tempfile.TemporaryFile() as err_file:
+        proc = subprocess.Popen([docker, "cp", cid + ":" + root, "-"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err_file)
+        total = 0
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+                for member in archive:
+                    parts = member.name.replace("\\", "/").split("/")
+                    if any(part == ".." for part in parts):
+                        raise RuntimeError("repository archive contains an unsafe path")
+                    if any(part in EXCLUDED for part in parts):
+                        continue
+                    total += max(0, int(member.size))
+                    if total > budget:
+                        raise RuntimeError("copy of " + root + " exceeds the " + str(budget) + "-byte backup bound")
+                    archive.extract(member, dest, filter="data")
+            rc = proc.wait(timeout=30)
+            if rc != 0:
+                err_file.seek(0)
+                detail = " | ".join(line.strip() for line in err_file.read(512).decode("utf-8", "replace").splitlines() if line.strip())[:160]
+                raise RuntimeError("docker cp failed for " + root + " (exit " + str(rc) + ")" + (": " + detail if detail else ""))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
     return total
 
 def remove_sandboxes(docker, label, cid):
@@ -216,20 +237,24 @@ def sweep_stale_staging(root, max_age):
         except OSError:
             pass
 
-def run_git_sandbox(docker, image, label, cid, source, destination, name, git_seconds):
+def run_git_sandbox(docker, image, label, cid, source, destination, name, repo_path, git_seconds):
     if any(ch in source + destination for ch in ",\n\r\t"):
         raise RuntimeError("backup path cannot be bind-mounted safely")
     budget = min(git_seconds, remaining() - 5)
     if budget < 5:
-        raise RuntimeError("backup deadline reached before the git bundle of " + name)
+        raise RuntimeError("backup deadline reached before git bundle create of " + repo_path)
     bundle_name = name + ".bundle"
     patch_name = name + "-tracked.patch"
-    script = "set -e; export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0; " + \
-        "git -c safe.directory='*' -C /source bundle create /backup/" + bundle_name + " --all HEAD; " + \
-        "git -c safe.directory='*' -C /source bundle verify /backup/" + bundle_name + " >/dev/null; " + \
-        "git -c safe.directory='*' -C /source diff --binary HEAD > /backup/" + patch_name + "; " + \
-        "git -c safe.directory='*' -C /source ls-files -z --cached > /backup/" + name + "-tracked.list; " + \
-        "git -c safe.directory='*' -C /source status --porcelain -z --untracked-files=all"
+    steps = [
+        ("git bundle create", "git -c safe.directory='*' -C /source bundle create /backup/" + bundle_name + " --all HEAD"),
+        ("git bundle verify", "git -c safe.directory='*' -C /source bundle verify /backup/" + bundle_name + " >/dev/null"),
+        ("git diff", "git -c safe.directory='*' -C /source diff --binary HEAD > /backup/" + patch_name),
+        ("git ls-files", "git -c safe.directory='*' -C /source ls-files -z --cached > /backup/" + name + "-tracked.list"),
+        ("git status", "git -c safe.directory='*' -C /source status --porcelain -z --untracked-files=all"),
+    ]
+    script = "set -e; export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0; " + "; ".join(
+        "echo '" + STEP_MARKER + step_name + "' >&2; " + command for step_name, command in steps
+    )
     user = str(os.getuid()) + ":" + str(os.getgid())
     try:
         result = run([docker, "run", "--rm", "--pull", "never", "--label", label + "=" + cid, "--user", user,
@@ -238,10 +263,14 @@ def run_git_sandbox(docker, image, label, cid, source, destination, name, git_se
             "--mount", "type=bind,source=" + source + ",target=/source,readonly",
             "--mount", "type=bind,source=" + destination + ",target=/backup",
             "--entrypoint", "sh", image, "-c", script], budget)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("sandboxed git bundle timed out")
+    except subprocess.TimeoutExpired as error:
+        step, detail = parse_sandbox_stderr(error.stderr)
+        label_step = step or "sandboxed git"
+        raise RuntimeError(label_step + " timed out after " + str(int(budget)) + "s for " + repo_path + (": " + detail if detail else ""))
     if result.returncode != 0:
-        raise RuntimeError("sandboxed git bundle, verification, or status failed")
+        step, detail = parse_sandbox_stderr(result.stderr)
+        label_step = step or "sandboxed git run"
+        raise RuntimeError(label_step + " failed for " + repo_path + " (exit " + str(result.returncode) + ")" + (": " + detail if detail else ""))
     return result.stdout
 
 def dirty_paths(status):
@@ -345,9 +374,12 @@ def main(request, docker, cid):
     sweep_stale_staging(root, int(request.get("staleStagingSeconds") or 0))
     # Worst case on disk: the capped copy plus its bundle, patch and dirty-file archive (each at most
     # the copy's size); the data disk must still keep its reserve after that, or nothing is copied.
+    STEP[0] = "checking disk headroom"
     free = shutil.disk_usage(volume).free
-    if free - 2 * max_copy < min_free:
-        reply({"status": "failed", "error": "not enough free space on the VM data disk for a recovery backup (" + str(free) + " bytes free)"})
+    needed = 2 * max_copy + min_free
+    if free < needed:
+        reply({"status": "failed", "error": "headroom refusal: not enough free space on the VM data disk for a recovery backup (" + str(free) + " bytes free, need " + str(needed) + ")"})
+    STEP[0] = "inspecting container"
     info_result = run([docker, "inspect", "--type", "container", cid], 15)
     if info_result.returncode != 0:
         reply({"status": "failed", "error": "container could not be inspected"})
@@ -370,12 +402,15 @@ def main(request, docker, cid):
             name = "repo-" + str(index + 1).zfill(2)
             copy_dir = os.path.join(stage, ".copy-" + name)
             os.mkdir(copy_dir, 0o700)
+            STEP[0] = "copying " + repo_path
             copied_total += stream_copy(docker, cid, repo_path, copy_dir, max_copy - copied_total)
             repo = os.path.join(copy_dir, os.path.basename(repo_path.rstrip("/")))
             if not os.path.isdir(repo) or not os.path.exists(os.path.join(repo, ".git")):
                 raise RuntimeError("repository copy is incomplete")
+            STEP[0] = "preparing sandbox for " + repo_path
             own(copy_dir)
-            output = run_git_sandbox(docker, image, label, cid, repo, stage, name, git_seconds)
+            STEP[0] = "running git sandbox for " + repo_path
+            output = run_git_sandbox(docker, image, label, cid, repo, stage, name, repo_path, git_seconds)
             bundle = os.path.join(stage, name + ".bundle")
             patch = os.path.join(stage, name + "-tracked.patch")
             dirty = os.path.join(stage, name + "-dirty.tar.gz")
@@ -384,10 +419,12 @@ def main(request, docker, cid):
                 raise RuntimeError("verified git bundle was not written")
             if not os.path.isfile(tracked):
                 raise RuntimeError("tracked-file inventory was not written")
+            STEP[0] = "archiving dirty files for " + repo_path
             make_dirty_tar(repo, dirty, output, tracked)
             os.unlink(tracked)
             manifest["repositories"].append({"path": repo_path, "bundle": os.path.basename(bundle), "trackedPatch": os.path.basename(patch), "dirtyFiles": os.path.basename(dirty), "bundleSha256": digest(bundle), "trackedPatchSha256": digest(patch), "dirtyFilesSha256": digest(dirty)})
             shutil.rmtree(copy_dir)
+        STEP[0] = "writing manifest"
         manifest_path = os.path.join(stage, "manifest.json")
         with open(manifest_path, "x", encoding="utf-8") as handle:
             json.dump(manifest, handle, separators=(",", ":"))
@@ -422,10 +459,10 @@ def entry():
         main(request, docker, cid)
     except Deadline:
         signal.alarm(0)
-        reply({"status": "failed", "error": "recovery backup passed its " + str(budget) + "s deadline"})
+        reply({"status": "failed", "error": "recovery backup passed its " + str(budget) + "s deadline during " + STEP[0]})
     except Exception as error:
         signal.alarm(0)
-        reply({"status": "failed", "error": str(error)[:240]})
+        reply({"status": "failed", "error": str(error)[:300]})
     finally:
         signal.alarm(0)
         remove_sandboxes(docker, str(request.get("sandboxLabel") or ""), cid)

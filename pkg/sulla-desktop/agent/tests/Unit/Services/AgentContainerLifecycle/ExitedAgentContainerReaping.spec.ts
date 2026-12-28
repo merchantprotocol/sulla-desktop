@@ -12,8 +12,11 @@
 // clean. Unpushed, missing, stale or foreign receipts keep the container.
 
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { WORKSPACE_GIT_STATE_RECEIPT_VERSION } from '@pkg/agent/services/AgentWorkspaceGitStateRecorder';
 
@@ -25,7 +28,11 @@ import { AgentContainerOwnerLivenessGuard, type AgentContainerOwnerLivenessSourc
 import type { AgentContainerDependencyReclaimerPort, AgentContainerLifecycleSettings } from '@pkg/main/agentContainerPrune/AgentContainerLifecycleTypes';
 import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
-import { AgentContainerPruner } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
+import {
+  AgentContainerRecoveryBackupBackoffStore,
+  type AgentContainerRecoveryBackupBackoffPort,
+} from '@pkg/main/agentContainerPrune/AgentContainerPrunePersistence';
+import { AgentContainerPruner, type AgentContainerPruneLogger } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
 import type {
   AgentContainerInventoryItem,
   AgentContainerJobState,
@@ -226,6 +233,11 @@ function pruner(
   reclaim?: AgentContainerDependencyReclaimerPort,
   stoppedProbe?: Partial<StoppedAgentContainerGitStatePort>,
   recoveryBackup?: AgentContainerRecoveryBackupPort,
+  options: {
+    now?: () => number;
+    logger?: AgentContainerPruneLogger;
+    recoveryBackupBackoff?: AgentContainerRecoveryBackupBackoffPort;
+  } = {},
 ): AgentContainerPruner {
   // Default offline port: the docker-diff listing finds exactly the receipt's repos (so a clean receipt cross-checks), and the full probe proves nothing.
   const port: StoppedAgentContainerGitStatePort = {
@@ -235,8 +247,17 @@ function pruner(
       roots: (docker.receipts.get(container.persistenceHash ?? '')?.gitState?.repos ?? []).map(repo => repo.path),
     })),
   };
+  const logger = options.logger ?? silent;
+  const now = options.now ?? (() => NOW);
   const gitSafety = new AgentContainerGitSafetyGate({ directories: docker, stoppedProbe: port });
-  const remover = new AgentContainerRemover({ inventory: docker, gate: new AgentWorkspaceRemovalGate(), logger: silent, gitSafety, recoveryBackup });
+  const remover = new AgentContainerRemover({
+    inventory: docker,
+    gate: new AgentWorkspaceRemovalGate(),
+    logger,
+    gitSafety,
+    recoveryBackup,
+    recoveryBackupBackoff: options.recoveryBackupBackoff,
+  });
   let held = false;
   return new AgentContainerPruner({
     inventory: docker,
@@ -252,9 +273,9 @@ function pruner(
     usage:     { read: async() => docker.snapshot() },
     results:   { read: async() => undefined, save: async() => {} },
     lock:      { tryAcquire: async() => (held ? false : (held = true)), release: async() => { held = false } },
-    logger:    silent,
+    logger,
     config:    new AgentContainerPruneConfig(settings.idleRetentionMs, 90),
-    now:       () => NOW,
+    now,
     lifecycle: { settings, policy: new AgentContainerLifecyclePolicy(settings), remover, reclaimer: reclaim, concurrency: 2 },
     liveness:  new AgentContainerOwnerLivenessGuard(docker),
   });
@@ -1129,5 +1150,201 @@ describe('R0 · a live chat or job keeps its exited container on every cleanup p
 
     expect(docker.removed).toEqual([]);
     expect(docker.containers.has('cr')).toBe(true);
+  });
+});
+
+// Story: A failing recovery backup backs off exponentially per stopped container run and persists across restarts
+// Asked: 2026-12-28 · Source: production agent-prune.log (sulla-agent-chat-* retried recovery backup 12+ times every 5m)
+// Catches: repeated CPU/disk churn and log spam every 5-minute pass, backoff lost across app restart, backoff not
+// resetting when a container restarts, or a failed backup ever authorizing removal of an unsafe container
+describe('recovery-backup failure backoff', () => {
+  let stateDir: string;
+  let backoffFile: string;
+
+  beforeEach(() => {
+    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-backup-backoff-'));
+    backoffFile = path.join(stateDir, 'agent-container-recovery-backup-backoff.json');
+  });
+
+  afterEach(() => {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  function dirtyChat(id: string, threadId: string, idleMs: number, overrides: Partial<AgentContainerInventoryItem> = {}): AgentContainerInventoryItem {
+    const container = chatGeneration(id, threadId, idleMs, overrides);
+    docker.add(container).receipt(container, {
+      repos: [{ path: '/tmp/sd', branch: 'main', head: 'abc123', dirtyFiles: 8010, unpushedCommits: 0, upstream: 'origin/main' }],
+    });
+    return container;
+  }
+
+  function makeLogger() {
+    return { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  }
+
+  // risk: CPU/disk churn + data loss — no retry and no repeated warning inside the 6 h window, container stays kept
+  it('does not retry or re-log inside the backoff window and still keeps the container', async() => {
+    let clock = NOW;
+    const logger = makeLogger();
+    dirtyChat('dirty-1', 'thread_dirty_1', 7 * HOUR);
+    const create = vi.fn(async() => { throw new Error('git bundle create failed for /tmp/sd (exit 128): fatal: Refusing to create empty bundle.') });
+    const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
+    const runPass = () => pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, logger, recoveryBackupBackoff: backoff,
+    }).runScheduledPass();
+
+    const first = await runPass();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('dirty-1')).toBe(true);
+    expect(first.skippedCounts['recovery-backup-failed']).toBe(1);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(logger.warn.mock.calls[0][0]).toContain('git bundle create failed for /tmp/sd');
+
+    // 5 minutes later and 5h 59m later: still inside the 6 h backoff window.
+    clock += 5 * MIN;
+    const second = await runPass();
+    clock = NOW + 6 * HOUR - 1;
+    const third = await runPass();
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('dirty-1')).toBe(true);
+    expect(second.skippedCounts['recovery-backup-backoff']).toBe(1);
+    expect(third.skippedCounts['recovery-backup-backoff']).toBe(1);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  // risk: CPU/disk churn + eventual recovery — retries after 6 h, doubles to 12 h, caps at 24 h, logs once per reason, and clears on success
+  it('retries after the backoff window, doubles up to the 24 h cap, and removes once backup succeeds', async() => {
+    let clock = NOW;
+    const logger = makeLogger();
+    dirtyChat('dirty-2', 'thread_dirty_2', 7 * HOUR);
+    let mode: 'fail-same' | 'fail-new' | 'succeed' = 'fail-same';
+    const create = vi.fn(async() => {
+      if (mode === 'fail-same') throw new Error('git status failed for /tmp/sd (exit 128): fatal: index file corrupt');
+      if (mode === 'fail-new') throw new Error('git status timed out after 120s for /tmp/sd');
+      return { path: '/mnt/data/sulla-agent-recovery-backups/dirty-2', repositories: 1 };
+    });
+    const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
+    const runPass = () => pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, logger, recoveryBackupBackoff: backoff,
+    }).runScheduledPass();
+
+    // Failure #1 at t = 0 -> 6 h window, logged once.
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+
+    // Retry #2 at t = 6 h with same error -> 12 h window (until 18 h), not re-logged for the same run/reason.
+    clock = NOW + 6 * HOUR;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+
+    // Still backed off at t = 17 h 59 m.
+    clock = NOW + 18 * HOUR - 1;
+    const skipped12h = await runPass();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(skipped12h.skippedCounts['recovery-backup-backoff']).toBe(1);
+
+    // Retry #3 at t = 18 h with a different error -> 24 h window (until 42 h), logged because reason changed.
+    mode = 'fail-new';
+    clock = NOW + 18 * HOUR;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    expect(logger.warn.mock.calls[1][0]).toContain('git status timed out after 120s');
+
+    // Retry #4 at t = 42 h -> still capped at 24 h (until 66 h, not 48 h).
+    clock = NOW + 42 * HOUR;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(4);
+    clock = NOW + 66 * HOUR - 1;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(4);
+
+    // Retry #5 at t = 66 h succeeds -> container removed and backoff entry cleared.
+    mode = 'succeed';
+    clock = NOW + 66 * HOUR;
+    const finalResult = await runPass();
+    expect(create).toHaveBeenCalledTimes(5);
+    expect(docker.removed).toEqual(['dirty-2']);
+    expect(finalResult.removed).toEqual([expect.objectContaining({ id: 'dirty-2', backupPath: '/mnt/data/sulla-agent-recovery-backups/dirty-2' })]);
+    const persisted = JSON.parse(fs.readFileSync(backoffFile, 'utf8'));
+    expect(persisted.entries['dirty-2']).toBeUndefined();
+  });
+
+  // risk: CPU/disk churn — an app restart must not wipe persisted backoff and trigger immediate retries
+  it('persists backoff across a restart of the pruner/store', async() => {
+    let clock = NOW;
+    dirtyChat('dirty-persist', 'thread_dirty_persist', 7 * HOUR);
+    const create = vi.fn(async() => { throw new Error('copy of /tmp/sd exceeds the 1073741824-byte backup bound') });
+
+    const beforeRestart = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
+    await pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, recoveryBackupBackoff: beforeRestart,
+    }).runScheduledPass();
+    expect(create).toHaveBeenCalledTimes(1);
+
+    // Brand-new store and pruner instances reading the same userData file after restart.
+    clock = NOW + 1 * HOUR;
+    const loggerAfterRestart = makeLogger();
+    const afterRestart = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
+    const afterResult = await pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, logger: loggerAfterRestart, recoveryBackupBackoff: afterRestart,
+    }).runScheduledPass();
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('dirty-persist')).toBe(true);
+    expect(afterResult.skippedCounts['recovery-backup-backoff']).toBe(1);
+    expect(loggerAfterRestart.warn).not.toHaveBeenCalled();
+
+    // After the persisted 6 h window elapses, the restarted instance retries.
+    clock = NOW + 6 * HOUR;
+    await pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, logger: loggerAfterRestart, recoveryBackupBackoff: afterRestart,
+    }).runScheduledPass();
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  // risk: stale backoff — restarting the container starts a new run and resets backoff immediately
+  it('resets backoff when the container has a new startedAt/finishedAt run', async() => {
+    let clock = NOW;
+    const logger = makeLogger();
+    const run1 = dirtyChat('dirty-restart', 'thread_dirty_restart', 7 * HOUR);
+    const create = vi.fn(async() => { throw new Error('git bundle verify failed for /tmp/sd (exit 128): bad checksum') });
+    const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
+    const runPass = () => pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, logger, recoveryBackupBackoff: backoff,
+    }).runScheduledPass();
+
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+
+    // Container restarted with a new StartedAt/FinishedAt (still idle > 6 h relative to new clock, but within run1's 6 h window).
+    clock = NOW + 2 * HOUR;
+    const restarted: AgentContainerInventoryItem = {
+      ...run1,
+      startedAt:    new Date(NOW - 8 * HOUR).toISOString(),
+      finishedAt:   new Date(NOW - 5 * HOUR).toISOString(),
+      finishedAtMs: NOW - 5 * HOUR,
+    };
+    docker.containers.set(restarted.id, restarted);
+    docker.receipt(restarted, {
+      checkedAt: restarted.finishedAtMs!,
+      repos:     [{ path: '/tmp/sd', branch: 'main', head: 'def456', dirtyFiles: 12, unpushedCommits: 0, upstream: 'origin/main' }],
+    });
+
+    const result = await runPass();
+
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('dirty-restart')).toBe(true);
+    expect(result.skippedCounts['recovery-backup-failed']).toBe(1);
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    expect(logger.warn.mock.calls[1][0]).toContain('attempt #1');
   });
 });

@@ -34,7 +34,7 @@ const JOB = 'agent-job-backup-1';
  * dropped) a user that does not own the 0700 staging directory cannot write to it.
  */
 const DOCKER_SHIM = String.raw`
-import json, os, subprocess, sys, tarfile, time
+import json, os, re, subprocess, sys, tarfile, time
 state = os.environ["FAKE_DOCKER_STATE"]
 args = sys.argv[1:]
 with open(os.path.join(state, "log.jsonl"), "a") as log:
@@ -64,6 +64,15 @@ elif command == "run":
             sys.stderr.write("sh: /backup: Permission denied\n")
             sys.exit(2)
         script = script.replace(mount["target"], mount["source"])
+    fail_step = behaviour.get("failGitStep")
+    if fail_step:
+        marker = "SULLA_BACKUP_STEP=" + str(fail_step)
+        replacement = "echo '" + str(behaviour.get("failGitMessage", "injected step failure")) + "' >&2; false"
+        script = re.sub(r"(echo '" + re.escape(marker) + r"' >&2; )[^;]+", lambda m: m.group(1) + replacement, script)
+    sleep_step = behaviour.get("sleepGitStep")
+    if sleep_step:
+        marker = "SULLA_BACKUP_STEP=" + str(sleep_step)
+        script = re.sub(r"(echo '" + re.escape(marker) + r"' >&2; )[^;]+", lambda m: m.group(1) + "sleep " + str(behaviour.get("sleepGitSeconds", 30)), script)
     sys.exit(subprocess.run(["sh", "-c", script], env={"PATH": os.environ["PATH"], "HOME": state}).returncode)
 else:
     sys.exit(125)
@@ -273,5 +282,74 @@ describe.skipIf(!CAN_RUN)('AgentContainerRecoveryBackup runs its real guest scri
     expect(fs.existsSync(result.path)).toBe(true);
     await backup.discard(result.path);
     expect(fs.existsSync(result.path)).toBe(false);
+  });
+
+  // risk: diagnostics — a failed sandbox step reports the exact git step and stderr, not a generic aggregate error
+  it('reports the exact failing sandbox step for git bundle create, git bundle verify, and git status', async() => {
+    fixture.seedWorkInProgress();
+
+    // Fail bundle create via an unborn HEAD (real git failure, no shim injection needed).
+    const unborn = new BackupFixture();
+    try {
+      unborn.git('init', '-q', '-b', 'empty');
+      unborn.write('dirty.txt', 'uncommitted\n');
+      await expect(unborn.backup().create(stoppedContainer())).rejects.toThrow(/git bundle create failed for \/workspace\/repo \(exit \d+\):/);
+    } finally {
+      unborn.remove();
+    }
+
+    // Fail bundle verify inside the sandbox.
+    fixture.setBehaviour({
+      failGitStep:    'git bundle verify',
+      failGitMessage: 'error: bundle checksum mismatch',
+    });
+    await expect(fixture.backup().create(stoppedContainer())).rejects.toThrow(/git bundle verify failed for \/workspace\/repo \(exit \d+\):.*bundle checksum mismatch/);
+
+    // Fail status inside the sandbox.
+    fixture.setBehaviour({
+      failGitStep:    'git status',
+      failGitMessage: 'fatal: index file corrupt',
+    });
+    await expect(fixture.backup().create(stoppedContainer())).rejects.toThrow(/git status failed for \/workspace\/repo \(exit \d+\):.*index file corrupt/);
+  });
+
+  // risk: diagnostics — a sandbox timeout names the exact git step that hung
+  it('reports which sandbox step timed out when git hangs', async() => {
+    fixture.seedWorkInProgress();
+    fixture.setBehaviour({ sleepGitStep: 'git status', sleepGitSeconds: 30 });
+
+    await expect(fixture.backup({ gitSeconds: 5, timeoutMs: 25_000, guestReserveMs: 5_000 }).create(stoppedContainer()))
+      .rejects.toThrow(/git status timed out after \d+s for \/workspace\/repo/);
+  }, 20_000);
+});
+
+describe('AgentContainerRecoveryBackup specific failure reasons (portable)', () => {
+  let fixture: BackupFixture;
+
+  beforeEach(() => { fixture = new BackupFixture() });
+  afterEach(() => { fixture.remove() });
+
+  // risk: disk full + diagnostics — headroom refusal runs before any copy and names headroom refusal with free/needed bytes
+  it('reports a specific headroom refusal from the real guest script without copying', async() => {
+    await expect(fixture.backup({ minFreeBytesAfterCopy: Number.MAX_SAFE_INTEGER }).create(stoppedContainer()))
+      .rejects.toThrow(/headroom refusal: not enough free space/);
+    expect(fixture.dockerCalls().some(call => call[0] === 'cp')).toBe(false);
+  });
+
+  // risk: diagnostics — every specific failure step reported by the guest script is propagated verbatim
+  it.each([
+    ['copy cap', 'copy of /tmp/sd exceeds the 1073741824-byte backup bound'],
+    ['headroom refusal', 'headroom refusal: not enough free space on the VM data disk for a recovery backup (100 bytes free, need 500)'],
+    ['git bundle create', 'git bundle create failed for /tmp/sd (exit 128): fatal: Refusing to create empty bundle.'],
+    ['git bundle verify', 'git bundle verify failed for /tmp/sd (exit 128): error: /backup/repo-01.bundle does not look like a v2 or v3 bundle file'],
+    ['git status', 'git status failed for /tmp/sd (exit 128): fatal: index file corrupt'],
+    ['timeout', 'git status timed out after 120s for /tmp/sd'],
+  ])('propagates the specific %s error returned by the guest script', async(_label, expectedError) => {
+    const backup = new AgentContainerRecoveryBackup(
+      { run: async() => JSON.stringify({ status: 'failed', error: expectedError }) },
+      { listGitRoots: async() => ({ state: 'listed', roots: ['/tmp/sd'] }) },
+    );
+
+    await expect(backup.create(stoppedContainer())).rejects.toThrow(expectedError);
   });
 });
