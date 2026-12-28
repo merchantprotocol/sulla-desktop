@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "timezone": "",
+  "settings": {
+    "displayName": "",
+    "timezone": ""
+  },
+  "sprint": {
+    "id": "sprint-1",
+    "label": "12-Week Sprint",
+    "startDate": null,
+    "totalWeeks": 12,
+    "targetWeeklyPct": 85
+  },
+  "goals": {
+    "twelveWeek": [],
+    "weekly": [],
+    "daily": []
+  },
+  "today": {
+    "date": null,
+    "feelGoodWin": "",
+    "pinnedWhy": "",
+    "cutItem": "",
+    "premortem": "",
+    "avoidList": [],
+    "morningCompletedAt": null,
+    "eveningCompletedAt": null
+  },
+  "tomorrowPlan": {
+    "date": null,
+    "feelGoodWin": "",
+    "trapToKill": "",
+    "firstMove": null,
+    "pinnedWhy": ""
+  },
+  "streak": {
+    "current": 0,
+    "best": 0,
+    "lastCompletedDate": null
+  },
+  "drafts": {
+    "morning": null,
+    "evening": null
+  },
+  "history": [],
+  "excuses": [],
+  "updatedAt": null
+}
