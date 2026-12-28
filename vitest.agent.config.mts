@@ -199,6 +199,8 @@ if (agentTestConfig.test) {
     'services/sulla-vault/test/StartupFailureReporter.spec.ts',
     'services/sulla-vault/test/brokerStreamingAdmission.spec.ts',
     'services/sulla-vault/test/vaultObservability.spec.ts',
+    // A14 S3b: vault migration 023 partial audit index (needs SULLA_TEST_DATABASE_URL).
+    'services/sulla-vault/test/auditLogAgentItemCreatedIndex.spec.ts',
     'pkg/sulla-desktop/main/update/index.spec.ts',
     'pkg/sulla-desktop/pages/chat/components/chrome/ModeRailTooltip.spec.ts',
     'pkg/sulla-desktop/main/modeRailTooltipWindow.spec.ts',
