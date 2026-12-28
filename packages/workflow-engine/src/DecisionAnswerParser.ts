@@ -14,6 +14,7 @@ export class DecisionAnswerParser {
   private static readonly FALSE_WORDS = new Set(['false', 'no']);
   private static readonly WRAPPING = /^[\s"'`*_.:!()[\]-]+|[\s"'`*_.:!()[\]-]+$/g;
   private static readonly MAX_ITERATION_ANSWER_CHARS = 80;
+  private static readonly LEADING_VERDICT = /^(true|false|yes|no)(?:[ \t]*(?:[—–:,;!]|\.(?!\w)|-(?!\w))|[ \t]*\r?\n|\s+because\b)/;
 
   constructor(private readonly maxIterations = 1000) {}
 
@@ -23,8 +24,11 @@ export class DecisionAnswerParser {
     if (DecisionAnswerParser.TRUE_WORDS.has(normalized)) return true;
     if (DecisionAnswerParser.FALSE_WORDS.has(normalized)) return false;
 
-    // Allow a short justification after a leading verdict: "false — nothing new".
-    const leading = /^(true|false|yes|no)\b(?:\s*[-—–:,.;]\s*|\s+because\b)/.exec(normalized);
+    // Allow a justification after a leading verdict ("false — nothing new",
+    // "true\nThe repo changed", "Yes, because …"), but only when the verdict
+    // word is followed by a newline, punctuation or ` because` — so prose like
+    // "No new items" or "no-op" is never read as a verdict.
+    const leading = DecisionAnswerParser.LEADING_VERDICT.exec(normalized);
     if (leading) return DecisionAnswerParser.TRUE_WORDS.has(leading[1]);
 
     return undefined;

@@ -1737,9 +1737,10 @@ export interface ResolveDecisionOptions {
    * True when `agentResponse` was produced by an LLM/agent; the answer is then
    * screened for provider quota/error banners and a match fails the run.
    *
-   * Default when omitted: `false` for response nodes (a deterministic render
-   * must never be screened — PLAN must-fix 1) and for user-input nodes (human
-   * text); `true` for router / condition / loop / loop-ask-orchestrator, which
+   * Default when omitted: for response nodes, `pendingDecision.respondWithAgent === true`
+   * (an agent-written response is screened; a deterministic render never is —
+   * PLAN must-fix 1); `false` for user-input nodes (human text); `true` for
+   * router / condition / loop / loop-ask-orchestrator, which
    * only ever get their answer from an agent. Runtimes should pass it explicitly.
    */
   fromAgent?: boolean;
@@ -1787,7 +1788,12 @@ export function resolveDecision(
   const label = nodeLabelOf(node, decision.nodeId);
   const answer = typeof agentResponse === 'string' ? agentResponse : String(agentResponse ?? '');
   const subtype = decision.subtype as string;
-  const fromAgent = options.fromAgent ?? (subtype !== 'response' && subtype !== 'user-input');
+  // Response nodes are agent-written (and screened) only when the author opted
+  // into `respondWithAgent`; a deterministic render is never screened.
+  const defaultFromAgent = subtype === 'response'
+    ? decision.respondWithAgent === true
+    : subtype !== 'user-input';
+  const fromAgent = options.fromAgent ?? defaultFromAgent;
 
   if (fromAgent && subtype !== 'user-input') {
     const quota = quotaDetector.detect(answer);
