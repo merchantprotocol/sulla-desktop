@@ -11,10 +11,12 @@
  * the tab goes away (its thread stays and can be reopened).
  *
  * Lives in the renderer (AgentRouter owns one instance) because only the
- * renderer knows which tab is active and when the human switched tabs. It has
- * no DOM or Electron dependency, so it sits in `shared/`: browser tabs (S2)
- * register here with kind 'browser', and tests drive it with a fake clock and
- * a fake close action.
+ * renderer knows which tab is active and when the human switched tabs; main
+ * never sees a chat tab's activation. It has no DOM or Electron dependency, so
+ * it sits in `shared/` and tests drive it with a fake clock and a fake close
+ * action. Kind 'browser' is accepted for any renderer-owned browser tab; the
+ * main-owned agent browser sessions use BrowserTabIdleReaper (agent/services)
+ * because main is where their tool activity is seen.
  *
  * Interaction tracking: the active tab is never reaped, and switching tabs
  * touches both the tab being left and the tab being shown. So a tab's idle

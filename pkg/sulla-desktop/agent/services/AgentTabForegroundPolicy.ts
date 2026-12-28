@@ -46,6 +46,19 @@ export class AgentTabForegroundPolicy {
     private readonly now: () => number = () => Date.now(),
   ) {}
 
+  /**
+   * Normalize the accepted request shapes into one raw request:
+   * `foreground: {reason}` (canonical), `foregroundReason: "<reason>"` (shorthand),
+   * and legacy `focus: true`, which is a reason-less request (refused, background).
+   */
+  static fromToolInput(input: { foreground?: unknown; foregroundReason?: unknown; focus?: unknown } | undefined): unknown {
+    if (!input) return undefined;
+    if (AgentTabForegroundPolicy.requested(input.foreground)) return input.foreground;
+    if (typeof input.foregroundReason === 'string' && input.foregroundReason.trim()) return { reason: input.foregroundReason };
+    if (input.focus === true) return { reason: '' };
+    return undefined;
+  }
+
   /** True when the tool input carries a foreground request at all (even an invalid one). */
   static requested(foreground: unknown): boolean {
     return foreground !== undefined && foreground !== null && foreground !== false;

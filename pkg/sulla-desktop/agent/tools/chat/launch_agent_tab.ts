@@ -30,6 +30,8 @@ export class LaunchAgentTabWorker extends BaseTool {
         projectTaskId: input.projectTaskId,
         visibility:    'tab',
         ...(input.foreground !== undefined ? { foreground: input.foreground } : {}),
+        ...(input.foregroundReason !== undefined ? { foregroundReason: input.foregroundReason } : {}),
+        ...(input.focus !== undefined ? { focus: input.focus } : {}),
       }],
       async: true,
     }, this.state);

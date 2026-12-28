@@ -161,6 +161,10 @@ interface SpawnTask {
    * Model input never sets focus directly; AgentTabForegroundPolicy decides.
    */
   foreground?: { reason?: string };
+  /** Shorthand for `foreground: { reason }`. */
+  foregroundReason?: string;
+  /** Legacy: treated as a foreground request with no reason (refused; the tab opens in the background). */
+  focus?:      boolean;
   /** Internal launch metadata populated during validation. */
   modelDecision?: ModelDecision;
   modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
@@ -809,7 +813,7 @@ export class SpawnAgentWorker extends BaseTool {
     const delegationId = await safeStartDelegation(this.delegationFor(task, { via: 'agent_tab', childThreadId, refId: job.jobId }));
 
     // Background by default. Only a granted foreground lease focuses the tab.
-    const placement = this.foregroundPolicy.place({ holderId: job.jobId, tabId: job.jobId, foreground: task.foreground });
+    const placement = this.foregroundPolicy.place({ holderId: job.jobId, tabId: job.jobId, foreground: AgentTabForegroundPolicy.fromToolInput(task) });
     if (placement.foreground) {
       this.foregroundOutcomes.set(task, placement.foreground);
       await updateJobTask(job.jobId, 0, { foregroundRequest: placement.foreground }).catch(() => undefined);
