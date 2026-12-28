@@ -4,7 +4,7 @@
   "description": "Disposable fresh-install verification harness for the morning-report-goal-journal marketplace package. Not part of the published bundle.",
   "type": "module",
   "scripts": {
-    "test": "node --experimental-transform-types --no-warnings --import ./lib/register-ts-loader.mjs --test --test-concurrency=1 ./*.test.mjs"
+    "test": "node --experimental-transform-types --no-warnings --import ./lib/register-ts-loader.mjs --test --test-reporter=spec --test-concurrency=1 ./*.test.mjs"
   },
   "devDependencies": {
     "jsdom": "26.1.0",

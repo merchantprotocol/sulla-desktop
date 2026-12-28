@@ -65,8 +65,10 @@ export class FunnelWalker {
     return picked;
   }
 
+  /** @returns {Promise<'advanced'|'sent-to-coach'>} */
   async advanceStage() {
     const before = this.stageNumber();
+    const sendsBefore = this.harness.bridge.chatSends.length;
 
     for (let attempt = 0; attempt < 4; attempt += 1) {
       this.fillTextControls();
@@ -75,7 +77,12 @@ export class FunnelWalker {
       if (this.stageNumber() > before) {
         this.trace.push(`stage ${ before } -> ${ this.stageNumber() }`);
 
-        return true;
+        return 'advanced';
+      }
+      if (this.harness.bridge.chatSends.length > sendsBefore) {
+        this.trace.push(`stage ${ before } -> sent to coach`);
+
+        return 'sent-to-coach';
       }
       if (this.pickChoicesInInvalidFields() === 0 && attempt > 0) break;
       await this.harness.settle(60);
