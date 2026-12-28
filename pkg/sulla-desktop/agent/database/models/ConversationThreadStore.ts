@@ -343,9 +343,9 @@ async function readSavedSnapshotReceipt(threadId: string, snapshot: ChatThreadSt
   });
 }
 
-async function saveSnapshotWithReceipt(threadId: string, snapshot: ChatThreadState): Promise<string> {
+async function saveSnapshotWithReceipt(threadId: string, snapshot: ChatThreadState, recounts?: ConversationHeaderRecountSchedule): Promise<string> {
   try {
-    return await postgresClient.transaction(client => saveThreadStateWith(client, threadId, snapshot));
+    return await postgresClient.transaction(client => saveThreadStateWith(client, threadId, snapshot, recounts));
   } catch (error) {
     if (!postgresClient.unavailableClassifier.isUnavailable(error)) throw error;
     try {
@@ -634,7 +634,50 @@ class ConversationMessageProducerReconciler {
   }
 }
 
-export async function saveThreadStateWith(db: Queryable, threadId: string, state: ChatThreadState): Promise<string> {
+/**
+ * Decides when an unchanged snapshot save still runs the full header recount.
+ *
+ * Saves that wrote no message row skip refreshHeader (it scans the whole
+ * transcript). Deltas keep the header current incrementally
+ * (ConversationThreadDeltaHeaderRefresher), and any drift there used to be
+ * healed by the next snapshot's recount; this keeps that self-healing by
+ * recounting a thread whose last full recount is older than the interval.
+ * A thread first seen by this process starts its interval then, so a burst of
+ * saves at startup does not recount every open thread at once. Bounded LRU.
+ */
+export class ConversationHeaderRecountSchedule {
+  private readonly lastRecountAt = new Map<string, number>();
+
+  constructor(
+    private readonly intervalMs = 10 * 60_000,
+    private readonly capacity = 4_096,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** True when an unchanged save of this header should still run the full recount. */
+  isDue(headerId: string): boolean {
+    const last = this.lastRecountAt.get(headerId);
+    if (last === undefined) {
+      this.remember(headerId, this.now());
+      return false;
+    }
+    return this.now() - last >= this.intervalMs;
+  }
+
+  markRecounted(headerId: string): void {
+    this.remember(headerId, this.now());
+  }
+
+  private remember(headerId: string, at: number): void {
+    this.lastRecountAt.delete(headerId);
+    this.lastRecountAt.set(headerId, at);
+    if (this.lastRecountAt.size <= this.capacity) return;
+    const [oldest] = this.lastRecountAt.keys();
+    this.lastRecountAt.delete(oldest);
+  }
+}
+
+export async function saveThreadStateWith(db: Queryable, threadId: string, state: ChatThreadState, recounts?: ConversationHeaderRecountSchedule): Promise<string> {
   if (!threadId) throw new Error('saveThreadState: threadId is required');
   const remote = state?.thread?.remote;
   const title = typeof state?.thread?.title === 'string' ? state.thread.title : null;
@@ -889,8 +932,12 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
       AND (thread_state IS DISTINCT FROM $2::jsonb
         OR (source = 'thread-placeholder' AND title IS DISTINCT FROM COALESCE($3, title)))
   `, [headerId, JSON.stringify(stored), typeof stored.thread.title === 'string' ? stored.thread.title : null]);
-  // The recount scans the whole transcript; nothing to recount when no message row was written.
-  if (messagesChanged) await refreshHeader(db, headerId);
+  // The recount scans the whole transcript; an unchanged save skips it unless
+  // this thread's last full recount is old enough to heal incremental drift.
+  if (messagesChanged || recounts?.isDue(headerId)) {
+    await refreshHeader(db, headerId);
+    recounts?.markRecounted(headerId);
+  }
   return headerId;
 }
 
@@ -1785,9 +1832,11 @@ export class ConversationThreadStore {
    * they wait in Node rather than on a pooled connection blocked in Postgres.
    */
   private static readonly writes = new ConversationThreadWriteQueue();
+  private static readonly headerRecounts = new ConversationHeaderRecountSchedule();
   private static readonly snapshots = new ConversationThreadSnapshotCoalescer(
     ConversationThreadStore.writes,
-    (threadId, state) => threadStateToRows(threadId, state).map(row => ({
+    // Same rows saveThreadStateWith writes: a remote-bound thread never stores streaming rows.
+    (threadId, state) => threadStateToRows(threadId, state).filter(row => !state?.thread?.remote || row.kind !== 'streaming').map(row => ({
       id: row.id,
       meta: row.meta,
       superseded: row.payload?.superseded === true,
@@ -1809,7 +1858,7 @@ export class ConversationThreadStore {
     // A burst of snapshots queued behind another write collapses into the newest
     // one when that one alone stores the same result (see ConversationThreadSnapshotCoalescer).
     const snapshot = JSON.parse(serialized) as ChatThreadState;
-    return this.snapshots.save(threadId, snapshot, latest => saveSnapshotWithReceipt(threadId, latest));
+    return this.snapshots.save(threadId, snapshot, latest => saveSnapshotWithReceipt(threadId, latest, this.headerRecounts));
   }
 
   static loadThreadState(idOrThreadId: string): Promise<ChatThreadState | null> {

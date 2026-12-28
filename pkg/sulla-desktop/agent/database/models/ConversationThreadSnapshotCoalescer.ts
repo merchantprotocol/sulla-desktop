@@ -26,8 +26,10 @@ interface QueuedSnapshot {
  * adopt) is ever reordered around it. A later snapshot replaces it only when
  * writing the later one alone stores exactly what writing both in order would:
  * both are complete (not tail-only) views, the later carries no settings patch,
- * the earlier carries no one-shot cache removals, and the later contains every
- * row of the earlier without regressing a reply attempt or disposition.
+ * the earlier carries no one-shot cache removals, both agree on the remote
+ * binding, and the later contains every row the store would write for the
+ * earlier without regressing a reply attempt or disposition. `rowsOf` must
+ * return the rows the store actually writes (same filters as the save path).
  */
 export class ConversationThreadSnapshotCoalescer {
   private readonly queued = new Map<string, QueuedSnapshot>();
@@ -62,6 +64,8 @@ export class ConversationThreadSnapshotCoalescer {
   private covers(threadId: string, later: ChatThreadState, earlier: ChatThreadState): boolean {
     if (later?.partialHistory === true || earlier?.partialHistory === true) return false;
     if (later?.settingsPatch !== undefined && later?.settingsPatch !== null) return false;
+    // A remote binding changes which rows the store writes (streaming rows are dropped), so a flip never coalesces.
+    if (Boolean(earlier?.thread?.remote) !== Boolean(later?.thread?.remote)) return false;
     const removed = earlier?.thread?.remote?.removedFromCache;
     if (Array.isArray(removed) && removed.length > 0) return false;
     const laterRows = new Map(this.rowsOf(threadId, later).map(row => [row.id, row]));
