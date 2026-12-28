@@ -42,6 +42,13 @@ async function flushTranscripts(records: ConversationHistoryRecord[]): Promise<v
 /**
  * Initialize conversation history IPC handlers.
  */
+/** Ends the heartbeats of chats that were closed, deleted or cleared (stopReason chat_closed). Best-effort. */
+function endHeartbeats(threadIds: Array<string | null | undefined>): void {
+  void import('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider')
+    .then(({ chatHeartbeatProvider }) => chatHeartbeatProvider.conversationClosed(threadIds))
+    .catch(error => console.warn('[ConversationHistoryIpc] Heartbeat cleanup failed:', error));
+}
+
 export function initConversationHistoryIpc(): void {
   // ── Fire-and-forget events (renderer → main) ──
 
@@ -67,9 +74,15 @@ export function initConversationHistoryIpc(): void {
       .catch(err => console.error('[ConversationHistoryIpc] Failed to link threads:', err));
   });
 
-  ipcMain.on('conversation-history:close', (_event, id: string) => {
-    ConversationHistoryModel.closeConversation(id)
-      .catch(err => console.error('[ConversationHistoryIpc] Failed to close:', err));
+  ipcMain.on('conversation-history:close', async(_event, id: string) => {
+    try {
+      const row = await ConversationHistoryModel.getById(id);
+      await ConversationHistoryModel.closeConversation(id);
+      // Closing a chat tab ends its heartbeat (stopReason chat_closed), same as archive/delete.
+      endHeartbeats([row?.thread_id, id]);
+    } catch (err) {
+      console.error('[ConversationHistoryIpc] Failed to close:', err);
+    }
   });
 
   ipcMain.on('conversation-history:clear', async(_event, olderThan?: string) => {
@@ -78,6 +91,7 @@ export function initConversationHistoryIpc(): void {
       const deleted = await ConversationHistoryModel.clearHistory(cutoff);
 
       await flushTranscripts(deleted);
+    endHeartbeats(deleted.flatMap(row => [row.thread_id, row.id]));
 
       // Notify renderer that history was cleared
       mainEvents.emit('conversation-history:cleared' as any, olderThan);
@@ -97,6 +111,7 @@ export function initConversationHistoryIpc(): void {
     const cutoff = olderThan ? new Date(olderThan) : undefined;
     const deleted = await ConversationHistoryModel.clearHistory(cutoff);
     await flushTranscripts(deleted);
+    endHeartbeats(deleted.flatMap(row => [row.thread_id, row.id]));
     mainEvents.emit('conversation-history:cleared' as any, olderThan);
     mainEvents.emit('conversation-history:changed' as any);
 
@@ -162,9 +177,7 @@ export function initConversationHistoryIpc(): void {
       const row = await ConversationHistoryModel.getById(id);
       await ConversationHistoryModel.deleteConversation(id);
       // A deleted chat's heartbeat ends with it (stopReason chat_closed).
-      void import('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider')
-        .then(({ chatHeartbeatProvider }) => chatHeartbeatProvider.conversationClosed([row?.thread_id, id]))
-        .catch(error => console.warn('[ConversationHistoryIpc] Heartbeat cleanup failed:', error));
+      endHeartbeats([row?.thread_id, id]);
 
       // Trigger menu rebuild
       mainEvents.emit('conversation-history:changed' as any);
@@ -183,6 +196,7 @@ export function initConversationHistoryIpc(): void {
       const deleted = await ConversationHistoryModel.clearHistory(cutoff);
 
       await flushTranscripts(deleted);
+    endHeartbeats(deleted.flatMap(row => [row.thread_id, row.id]));
 
       // Notify all renderer windows
       const { BrowserWindow } = await import('electron');

@@ -28,6 +28,8 @@ export class LiveHeartbeatsController {
   private lastRefreshAt = 0;
   private readonly onChanged = () => { void this.refresh() };
 
+  private rerun = false;
+
   constructor(private readonly ipc: LiveHeartbeatsIpc, private readonly now: () => number = Date.now,
     private readonly minSnapshotGapMs = 5_000) {}
 
@@ -47,9 +49,19 @@ export class LiveHeartbeatsController {
   }
 
   refresh(): Promise<void> {
-    if (this.inFlight) return this.inFlight;
+    if (this.inFlight) {
+      // A change arrived mid-read: that read may predate it, so run one more read when it ends.
+      this.rerun = true;
+      return this.inFlight;
+    }
     this.lastRefreshAt = this.now();
-    this.inFlight = this.load().finally(() => { this.inFlight = null });
+    this.inFlight = this.load().finally(() => {
+      this.inFlight = null;
+      if (this.rerun) {
+        this.rerun = false;
+        void this.refresh();
+      }
+    });
     return this.inFlight;
   }
 

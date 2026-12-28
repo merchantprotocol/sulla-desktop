@@ -52,7 +52,7 @@ export class HeartbeatNoticeBuilder {
     const lines = [
       `--- HEARTBEAT NOTICE --- Sent automatically every ${ interval } (set ${ this.formatLocalTime(input.startedAt) } by ${ this.setterLabel(setBy) }), not typed by your manager.`,
       `Contract: ${ this.contractText(input.contract, setBy) } · ${ this.timeLeft(input) }.`,
-      `Post a short visible check-in, then move the work forward. Never answer a heartbeat silently.${ input.pendingWait ? ' Your agents/wait timer is still pending and will still wake you.' : '' }`,
+      `Post a short visible check-in, then move the work forward. Never use <overheard> or a silent turn on a heartbeat wake.${ input.pendingWait ? ' Your agents/wait timer is still pending and will still wake you.' : '' }`,
       setBy === 'human'
         ? `The human set this; leave it on unless they ask. Off: ${ HeartbeatNoticeBuilder.TURN_OFF_COMMAND }`
         : `Met? ${ HeartbeatNoticeBuilder.CONTRACT_MET_COMMAND } · Off: ${ HeartbeatNoticeBuilder.TURN_OFF_COMMAND }`,
@@ -67,6 +67,7 @@ export class HeartbeatNoticeBuilder {
     const lines = [
       `--- HEARTBEAT EXPIRED --- System: your heartbeat reached its time limit${ at } and is now off.`,
       `Its contract was not confirmed met: ${ this.contractText(input.contract, setBy) }`,
+      'Post a short visible check-in saying where the work stands. Never use <overheard> or a silent turn on this notice.',
     ];
     if (setBy === 'human') lines.push('The human set this heartbeat. Leave it off unless they ask you to turn it back on.');
     else lines.push(`If the work is still open, set a new one with a contract: sulla chat/set_heartbeat '{"intervalMinutes":${ input.intervalMinutes },"message":"...","contract":{"done":"..."}}'.`);

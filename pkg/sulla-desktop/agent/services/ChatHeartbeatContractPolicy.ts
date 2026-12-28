@@ -102,17 +102,21 @@ export class ChatHeartbeatContractPolicy {
   }
 
   /**
-   * Human-set heartbeats never ask the human for a contract. A renewal that still fits inside
-   * the 24 h lifetime keeps its start; otherwise the human's click opens a fresh window.
+   * Human-set heartbeats never ask the human for a contract. A renewal of a running heartbeat
+   * keeps its start and is clamped to the 24 h lifetime; only a heartbeat that was off starts fresh.
    */
   humanWindow(previous: ChatHeartbeatPreviousWindow | undefined, now: number): ChatHeartbeatContractWindow {
     const chosen = (previous?.enabled && previous.contract ? previous.contract : null)
       ?? { done: ChatHeartbeatContractPolicy.HUMAN_DONE, maxMinutes: this.defaultMaxMinutes };
     const maxMinutes = Math.min(Math.max(chosen.maxMinutes, 1), this.ceilingMinutes);
-    const expiresAt = now + maxMinutes * ChatHeartbeatContractPolicy.MINUTE_MS;
+    const wanted = now + maxMinutes * ChatHeartbeatContractPolicy.MINUTE_MS;
     const kept = previous?.enabled && previous.startedAt !== null ? previous.startedAt : null;
-    const startedAt = kept !== null && expiresAt <= kept + this.ceilingMinutes * ChatHeartbeatContractPolicy.MINUTE_MS ? kept : now;
-    return { contract: { ...chosen, maxMinutes }, startedAt, expiresAt };
+    const lifetimeEnd = kept === null ? null : kept + this.ceilingMinutes * ChatHeartbeatContractPolicy.MINUTE_MS;
+    // A renewal of a running heartbeat keeps its start and never runs past 24 h in total.
+    if (kept !== null && lifetimeEnd !== null && lifetimeEnd > now) {
+      return { contract: { ...chosen, maxMinutes }, startedAt: kept, expiresAt: Math.min(wanted, lifetimeEnd) };
+    }
+    return { contract: { ...chosen, maxMinutes }, startedAt: now, expiresAt: wanted };
   }
 
   /**
