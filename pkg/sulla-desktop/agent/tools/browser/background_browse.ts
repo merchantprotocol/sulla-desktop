@@ -11,6 +11,7 @@ import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { getChromeApi } from '@pkg/main/chromeApi';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import { AgentScreenshotMaskingSetting } from '@pkg/agent/services/AgentScreenshotMaskingSetting';
+import { BrowserTabIdleReaperRegistry, type BrowserTabIdleReaper } from '@pkg/agent/services/BrowserTabIdleReaper';
 
 const DEFAULT_PAGE_TEXT_SCRIPT = `(function() {
   var values = [];
@@ -48,6 +49,11 @@ export class BackgroundBrowseWorker extends BaseTool {
   name = '';
   description = '';
 
+  /** Hidden tabs are agent-opened and unseen: they close after 30 minutes unused. */
+  protected idleReaper(): BrowserTabIdleReaper {
+    return BrowserTabIdleReaperRegistry.get();
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const action = ChatToolReporting.hiddenOperation(input.action);
     if (!action) return { successBoolean: false, responseString: 'Unknown hidden browser action.' };
@@ -62,6 +68,7 @@ export class BackgroundBrowseWorker extends BaseTool {
     try {
       const caller = TabCaller.fromToolState(this.state);
       const chrome = getChromeApi();
+      if (input.tabId) this.idleReaper().touch(String(input.tabId));
       switch (action) {
       case 'open': {
         if (!input.url) {
@@ -69,6 +76,7 @@ export class BackgroundBrowseWorker extends BaseTool {
         }
 
         const tab = await chrome.tabs.create({ url: input.url, hidden: true, viewport: input.viewport }, caller);
+        this.idleReaper().track(String(tab.id), true, 'hidden');
 
         // Wait for page to load
         const waitMs = input.waitMs || 3000;
@@ -196,6 +204,7 @@ export class BackgroundBrowseWorker extends BaseTool {
         }
 
         await chrome.tabs.remove(input.tabId, caller);
+        this.idleReaper().untrack(String(input.tabId));
 
         return { successBoolean: true, responseString: `Hidden tab ${ input.tabId } closed.` };
       }

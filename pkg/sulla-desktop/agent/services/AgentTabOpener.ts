@@ -74,7 +74,8 @@ export async function getAgentTabThreadSnapshot(contractId: string, threadId: st
   return { messages: Array.isArray(state?.messages) ? state.messages : [] };
 }
 
-function sendAgentCommand(payload: Record<string, unknown>): boolean {
+/** Send one `agent-command` to the agent window; false when no window is open. */
+export function sendAgentCommand(payload: Record<string, unknown>): boolean {
   const agentWindow = getActiveAgentWindow();
   if (!agentWindow) return false;
   const dispatch = () => agentWindow.webContents.send('agent-command', payload);
@@ -107,6 +108,7 @@ export interface OpenAgentTabInput {
   parentAgentId:     string;
   parentAgentName:   string;
   depth:             number;
+  /** True only on a granted foreground lease (AgentTabForegroundPolicy); agent tabs default to the background. */
   focus:             boolean;
   /** Full first-turn message: brief plus contract footer. */
   prompt:            string;
@@ -161,6 +163,7 @@ export async function openAgentTab(input: OpenAgentTabInput): Promise<void> {
     contractId:      input.jobId,
     depth:           input.depth,
     focus:           input.focus,
+    openedBy:        'agent',
   });
   if (!opened) {
     cancelAgentTabReadiness(input.jobId);
@@ -200,7 +203,8 @@ export async function promoteJobTaskToTab(input: {
 }): Promise<boolean> {
   const job = await getJob(input.jobId);
   if (!job || job.parentThreadId !== input.parentThreadId) return false;
-  return openHiddenTaskTab(job, input.taskIndex, true);
+  // Human "Open in tab" click: it may focus, and the tab is never auto-closed.
+  return openHiddenTaskTab(job, input.taskIndex, true, 'human');
 }
 
 /**
@@ -209,7 +213,7 @@ export async function promoteJobTaskToTab(input: {
  * task's history. The renderer reuses one tab per contractId, so reopening is
  * idempotent. Returns false when the task has no thread or the renderer is gone.
  */
-export function openHiddenTaskTab(job: AgentJob, taskIndex: number, focus: boolean): boolean {
+export function openHiddenTaskTab(job: AgentJob, taskIndex: number, focus: boolean, openedBy: 'agent' | 'human' = 'agent'): boolean {
   const task = job.tasks[taskIndex];
   if (!task?.threadId) return false;
   return sendAgentCommand({
@@ -224,6 +228,7 @@ export function openHiddenTaskTab(job: AgentJob, taskIndex: number, focus: boole
     contractId:      job.visibility === 'tab' ? job.jobId : `${ job.jobId }#${ taskIndex }`,
     depth:           Number(task.depth) || 1,
     focus,
+    openedBy,
   });
 }
 

@@ -8,7 +8,7 @@ import type { ToolManifest } from '../registry';
 export const agentToolManifests: ToolManifest[] = [
   {
     name:        'spawn_agent',
-    description: 'The one way to delegate. Launch one or more child agents, each with a return contract. Every child runs hidden in the background (visible tabs are disabled; the human can open any child from the sub-agent rail). Every child shows in your sub-agent rail and your <subagent_directory> block, finishes with agents/return_result, and its result wakes you. Supports parallel execution and async (fire-and-forget) mode for hidden children.',
+    description: 'The one way to delegate. Launch one or more child agents, each with a return contract. Children run hidden in the background by default; the human can open any child from the sub-agent rail. Hidden is the default. A visibility "tab" task opens a live chat tab in the BACKGROUND: it never becomes the human\'s active tab, it closes when the child returns its contract (or is stopped), and it auto-closes after 30 minutes unused (the job keeps running hidden). Foreground is opt-in: pass foreground: {reason: "<why the human must see it now>"}; only one agent foreground tab can exist fleet-wide, so a missing reason or a held slot opens the tab in the background and the response says why (taskVisibility[i].foreground). Every child shows in your sub-agent rail and your <subagent_directory> block, finishes with agents/return_result, and its result wakes you. Supports parallel execution and async (fire-and-forget) mode for hidden children.',
     category:    'meta',
     schemaDef:   {
       tasks: {
@@ -50,7 +50,14 @@ export const agentToolManifests: ToolManifest[] = [
                 schema:      { type: 'object', optional: true, description: 'JSON Schema the result must match.' },
               },
             },
-            focus:     { type: 'boolean', optional: true, description: 'Tab only: focus the new tab. Defaults to false so the parent composer keeps focus.' },
+            foreground: {
+              type:        'object',
+              optional:    true,
+              description: 'Tab only: ask to bring the new tab to the front. Requires reason (why the human must see it now; logged). At most one agent foreground tab exists fleet-wide; when refused (no reason, or the slot is held) the tab still opens in the background and the response carries foreground.granted=false with the refusal and message. Omit for the default background tab.',
+              properties:  { reason: { type: 'string', optional: true, description: 'Why this tab must be in the foreground. Required for a grant.' } },
+            },
+            foregroundReason: { type: 'string', optional: true, description: 'Shorthand for foreground: {reason}. Same lease and cap.' },
+            focus:     { type: 'boolean', optional: true, description: 'Deprecated. focus:true without a reason is a reason-less foreground request: refused, the tab opens in the background, and the response says why. Use foreground.reason.' },
           },
         },
       },
@@ -193,11 +200,19 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'promote_to_tab',
-    description: 'Open a running hidden task in a visible chat tab. The tab binds to the task\'s existing thread, so nothing restarts and its history shows. Only the job\'s ancestors or the human may promote it. Returns the tab handle (tabId) and sets promotedToTab on the task.',
+    description: 'Open a running hidden task in a chat tab. The tab binds to the task\'s existing thread, so nothing restarts and its history shows. It opens in the BACKGROUND (the human\'s active tab never changes), closes when the task returns its contract or is stopped, and auto-closes after 30 minutes unused (the task keeps running). Foreground needs foreground.reason and is capped at one agent foreground tab fleet-wide; a refused request still opens in the background and says why. Only the job\'s ancestors or the human may promote it. Returns the tab handle (tabId) and sets promotedToTab on the task.',
     category:    'agents',
     schemaDef:   {
       jobId:     { type: 'string', description: 'The job that owns the running task (its jobId from spawn_agent).' },
       taskIndex: { type: 'number', optional: true, description: 'Zero-based task to open; defaults to 0.' },
+      foreground: {
+        // 'any' so foreground:true or a bare reason string reach AgentTabForegroundPolicy (refused/handled, background) instead of failing input validation.
+        type:        'any',
+        optional:    true,
+        description: 'Ask to bring the tab to the front: {"reason": "<why the human must see it now>"}. Requires reason (logged); capped at one agent foreground tab fleet-wide. Refused requests open in the background and the response says why.',
+      },
+      foregroundReason: { type: 'string', optional: true, description: 'Shorthand for foreground: {reason}. Same lease and cap.' },
+      focus:     { type: 'boolean', optional: true, description: 'Deprecated: tabs open in the background by default; use foreground with a reason instead. focus:true without a reason is refused and the tab opens in the background.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./promote_to_tab'),
