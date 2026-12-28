@@ -37,7 +37,7 @@
       "relayable": true
     },
     "desktopLocal": {
-      "categories": ["applescript", "desktop", "fs", "function", "kubectl", "pg", "redis", "support", "workspace", "workspaces"],
+      "categories": ["applescript", "desktop", "desktop_tabs", "fs", "function", "kubectl", "pg", "redis", "support", "workspace", "workspaces"],
       "placements": ["desktop"],
       "relayable": false
     }

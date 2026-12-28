@@ -148,6 +148,7 @@ import { supportsDocumentEditor } from '@pkg/pages/files/editor/editorTypes';
 import { BookmarksPaneOpener } from '@pkg/pages/BookmarksPaneOpener';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
 import { FilesOpenCommandHandler } from '@pkg/pages/files/FilesOpenCommandHandler';
+import { AgentDesktopTabCommandResponder } from '@pkg/pages/AgentDesktopTabCommandResponder';
 import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/useVaultUnlock';
 import { useRemoteChatTabsSync } from '@pkg/composables/useRemoteChatTabsSync';
 import { restoreChatFromHistory } from '@pkg/pages/chat/services/historyRestore';
@@ -190,6 +191,14 @@ const filesOpenCommandHandler = new FilesOpenCommandHandler({
   },
   reply: (requestId, result) => ipcRenderer.send(`agent-command-result:${ requestId }` as any, result),
 }, filesOpenDestinationRouter);
+// desktop_tabs/* tools: main asks this window to list, focus or close tabs; main owns the access rules.
+const desktopTabResponder = new AgentDesktopTabCommandResponder({
+  tabs:        () => browserTabs,
+  activeTabId: () => /^\/Browser\/(.+)$/.exec(route.path)?.[1] ?? null,
+  focus:       tabId => router.push(`/Browser/${ tabId }`).then(failure => !failure || isNavigationFailure(failure, NavigationFailureType.duplicated)),
+  close:       tabId => closeTab(tabId),
+  reply:       (requestId, result) => ipcRenderer.send(`agent-command-result:${ requestId }` as any, result),
+});
 const shutdownMode = ref(false);
 const onAppShuttingDown = () => { shutdownMode.value = true; };
 const { tryAutoLogin, invalidateStatus, statusResolved: vaultStatusResolved, loggedIn: vaultLoggedIn, waitingOnUnlock } = useVaultUnlock();
@@ -655,6 +664,7 @@ function openSingleTab(mode: 'preferences' | 'docker', section?: unknown) {
 
 function onAgentCommand(_event: any, args: any) {
   if (!args?.command) return;
+  if (desktopTabResponder.handles(args.command)) { void desktopTabResponder.handle(args); return; }
 
   switch (args.command) {
   case 'find-chat': {

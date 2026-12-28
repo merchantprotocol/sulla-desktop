@@ -76,7 +76,7 @@ export class ToolRegistry {
   /** Native tool definitions that bypass convertToolToLLM (e.g. Anthropic computer use). */
   private nativeToolDefs = new Map<string, Record<string, any>>();
   private categoriesList = [
-    'agents', 'applescript', 'birch', 'desktop', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'workspace', 'workspaces', 'workflow',
+    'agents', 'applescript', 'birch', 'desktop', 'desktop_tabs', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'workspace', 'workspaces', 'workflow',
     // Integration catalog categories (AP backed)
     'communication', 'developer_tools', 'productivity', 'project_management', 'crm_sales', 'marketing', 'customer_support', 'social_media', 'finance', 'file_storage', 'ecommerce', 'analytics', 'automation', 'database', 'design', 'hr_recruiting', 'ai_ml',
   ];
@@ -86,6 +86,7 @@ export class ToolRegistry {
     clerk:              'Manage Clerk users, orgs, invitations, and sessions through your saved Clerk integration.',
     twilio:             'Manage Twilio accounts, phone numbers, voice calls, SMS/MMS messages, TwiML apps, and messaging services through your saved Twilio integration.',
     desktop:            'See and operate macOS apps through the accessibility tree when Administrative Access is enabled.',
+    desktop_tabs:       'List, read (text + optional screenshot) and close Sulla Desktop tabs without switching them; focus a tab only with a logged reason (one agent at a time), then restore the human\'s tab.',
     applescript:        'Execute AppleScript to control macOS applications when Administrative Access is enabled.',
     meta:               'Tools for browsing available tools, installing skills, and meta management.',
     memory:             'Tools for the memory recall subconscious agent — Redis citation index lookup/store, tool discovery, and catalog browsing.',
