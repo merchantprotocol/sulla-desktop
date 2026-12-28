@@ -21,6 +21,13 @@ const RUNTIME_ROOT = '/var/lib/sulla/files-fuse';
 const TOKEN_FILE = `${ RUNTIME_ROOT }/token`;
 const MOUNT_PATH = SULLA_FILES_GUEST_MOUNT_PATH;
 const TOKEN_REFRESH_MS = 4 * 60_000;
+/**
+ * How often the token's wall-clock age is checked. A 4-minute setInterval alone left the
+ * 5-minute capability expired for up to 4 minutes after host sleep (timers pause, expiry
+ * does not), and every FUSE call answered EACCES after its 75s auth retry. A short check
+ * re-mints within the FUSE retry window after wake.
+ */
+const TOKEN_FRESHNESS_CHECK_MS = 15_000;
 const DISABLED_REASON = 'The Files mount is unavailable.';
 const HEALTH_CHECK_MS = 60_000;
 const MOUNT_PROBE_TIMEOUT_SECONDS = 15;
@@ -299,14 +306,14 @@ export class SullaFilesMountManager extends EventEmitter {
   private armRefresh(generation:number):void {
     this.clearRefresh();
     this.refreshTimer = setInterval(() => {
-      this.credentialService.refresh(generation).catch(error => {
+      this.credentialService.refreshIfStale(generation, TOKEN_REFRESH_MS).catch(error => {
         if (generation !== this.credentialGeneration) return;
         // A transient Files/API timeout does not invalidate an already-live
-        // capability or mount. Retry on the next interval; health probing is
+        // capability or mount. Retry on the next check; health probing is
         // responsible for deciding whether the mount itself has died.
         console.warn(`[SullaFiles] FUSE capability refresh failed; keeping the current mount: ${ error instanceof Error ? error.message : String(error) }`);
       });
-    }, TOKEN_REFRESH_MS);
+    }, TOKEN_FRESHNESS_CHECK_MS);
     this.refreshTimer.unref?.();
     // Notice an adapter that disappears (container exit, external unmount).
     let probing = false;
