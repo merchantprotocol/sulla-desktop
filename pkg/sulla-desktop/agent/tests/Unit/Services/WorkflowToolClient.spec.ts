@@ -24,15 +24,17 @@ describe('workflow tool category routing', () => {
     await client.call('spawn_agent', {});
     expect(paths).toEqual(['/internal/tools/notify/notify_user', '/internal/tools/meta/spawn_agent']);
   });
-  it('preserves qualified names, explicit categories and the unknown-tool default', async() => {
+  // S2/S3b (#4681, #4688): the catalog's category wins over a stale explicit one (recall_index_lookup is memory/*),
+  // and an unknown tool is refused before any request instead of defaulting to meta/<name>.
+  it('preserves qualified names and explicit categories and refuses an unknown tool without a request', async() => {
     const paths: string[] = [];
     const request = vi.fn((url: string) => { paths.push(new URL(url).pathname); return Promise.resolve(new Response('{}')) });
     const client = new Client('test-only-capability', request as unknown as typeof globalThis.fetch);
     await client.call('observation/write_file', {});
     await client.call('check_agent_jobs', {}, 'agents');
     await client.call('recall_index_lookup', {}, 'meta');
-    await client.call('unknown_tool', {});
-    expect(paths).toEqual(['/internal/tools/observation/write_file', '/internal/tools/agents/check_agent_jobs', '/internal/tools/meta/recall_index_lookup', '/internal/tools/meta/unknown_tool']);
+    await expect(client.call('unknown_tool', {})).rejects.toThrow(/Unknown tool "unknown_tool"/);
+    expect(paths).toEqual(['/internal/tools/observation/write_file', '/internal/tools/agents/check_agent_jobs', '/internal/tools/memory/recall_index_lookup']);
   });
   it('surfaces the validation message from a structured HTTP 400 rejection', async() => {
     const message = 'Input validation failed: missing workflow argument';

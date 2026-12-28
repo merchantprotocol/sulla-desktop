@@ -2,6 +2,7 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 // risk: duplicate side effects — a Desktop workflow agent node must use the local Sulla agent orchestration API.
+// S3b (#4688): the launcher calls the canonical qualified names meta/spawn_agent and agents/check_agent_jobs.
 describe('Desktop workflow agent launcher', () => {
   let DesktopAgentLauncher: typeof import('../../../../../../services/sulla-workflows/src/toolClient.js').DesktopAgentLauncher;
 
@@ -19,10 +20,10 @@ describe('Desktop workflow agent launcher', () => {
     await expect(launcher.run('research-agent', 'check the data', 'Research node')).resolves.toEqual({
       output: 'local result', threadId: 'thread-1',
     });
-    expect(call).toHaveBeenNthCalledWith(1, 'spawn_agent', {
+    expect(call).toHaveBeenNthCalledWith(1, 'meta/spawn_agent', {
       tasks: [{ prompt: 'check the data', agentId: 'research-agent', label: 'Research node' }],
     });
-    expect(call).toHaveBeenNthCalledWith(2, 'check_agent_jobs', { jobId: 'job-1' }, 'agents');
+    expect(call).toHaveBeenNthCalledWith(2, 'agents/check_agent_jobs', { jobId: 'job-1' });
   });
 
   it('fails when the local agent orchestration reports a failed job', async() => {
