@@ -7,7 +7,7 @@ import { AgentForegroundTabLease } from '@pkg/agent/services/AgentForegroundTabL
 import { DesktopTabContentReader } from '@pkg/main/desktopTabs/DesktopTabContentReader';
 import { DesktopTabAuditLog, type DesktopTabAuditEntry } from '@pkg/main/desktopTabs/DesktopTabAuditLog';
 import { DesktopTabService } from '@pkg/main/desktopTabs/DesktopTabService';
-import type { DesktopTabSnapshot } from '@pkg/shared/DesktopTabCommands';
+import { DesktopTabDescriptorClassifier, type DesktopTabSnapshot } from '@pkg/shared/DesktopTabCommands';
 
 
 function tab(id: string, over: Partial<DesktopTabSnapshot> = {}): DesktopTabSnapshot {
@@ -269,5 +269,94 @@ describe('desktop_tabs read_tab', () => {
     expect(c.read.capture).toBe('unavailable');
     expect(c.read.captureReason).toBeTruthy();
     expect(c.read.summary).toBeNull();
+  });
+});
+
+describe('desktop_tabs focus rollback (R1 fixes, PR #4725)', () => {
+  const OTHER = tab('other', { openedByAgent: true });
+  const REASON = 'Show the human the result';
+  const holding = async() => {
+    const h = build([HUMAN, AGENT_CHAT, OTHER], 'human-chat');
+    await h.service.focus('a', 'agent-chat', REASON);
+    h.strip.focus.mockClear();
+    return h;
+  };
+
+  // Story: a too-short reason never costs an agent the foreground tab it already holds
+  // Asked: 2026-12-28 · Source: epic #4703 R1 review fixes (PR #4725), Jonathon chat Dec 28
+  // Catches: validation running after the old slot was released, leaving the holder with nothing
+  it('a short reason refuses with reason_required and keeps the current slot', async() => {
+    const { service, lease, strip } = await holding();
+    expect(await service.focus('a', 'other', 'short')).toMatchObject({ ok: false, refusal: 'reason_required' });
+    expect(lease.active()).toMatchObject({ holderId: 'a', tabId: 'agent-chat' });
+    expect(strip.focus).not.toHaveBeenCalled();
+  });
+
+  // Story: a failed tab switch leaves the human's screen and the agent's slot exactly as before
+  // Asked: 2026-12-28 · Source: epic #4703 R1 review fixes (PR #4725), Jonathon chat Dec 28
+  // Catches: lease on a tab that never came forward, lost old slot, or corrupted restore memory
+  it.each([
+    ['returns !ok', (strip: FakeStrip) => strip.focus.mockImplementationOnce(async() => ({ ok: false, error: 'boom' }))],
+    ['throws', (strip: FakeStrip) => strip.focus.mockImplementationOnce(async() => { throw new Error('boom'); })],
+  ])('switching when the renderer %s: renderer refusal, old slot restored, memory untouched', async(_n, fail) => {
+    const { service, lease, strip } = await holding();
+    const before = await service.list('a');
+    fail(strip);
+    expect(await service.focus('a', 'other', REASON)).toMatchObject({ ok: false, refusal: 'renderer' });
+    expect(lease.active()).toMatchObject({ holderId: 'a', tabId: 'agent-chat' });
+    const after = await service.list('a');
+    expect(after.agentForeground?.tabId).toBe('agent-chat');
+    expect(after.previousActiveTabId).toBe(before.previousActiveTabId);
+    expect(after.previousActiveTabId).toBe('human-chat');
+  });
+
+  it.each([
+    ['returns !ok', (strip: FakeStrip) => strip.focus.mockImplementationOnce(async() => ({ ok: false, error: 'boom' }))],
+    ['throws', (strip: FakeStrip) => strip.focus.mockImplementationOnce(async() => { throw new Error('boom'); })],
+  ])('a fresh focus when the renderer %s: renderer refusal, no lease, no memory', async(_n, fail) => {
+    const { service, lease, strip } = build([HUMAN, AGENT_CHAT], 'human-chat');
+    fail(strip);
+    expect(await service.focus('a', 'agent-chat', REASON)).toMatchObject({ ok: false, refusal: 'renderer' });
+    expect(lease.active()).toBeNull();
+    expect((await service.list('a')).previousActiveTabId).toBeNull();
+  });
+});
+
+describe('agent-opened chat tab ownership and close (R1 fixes, PR #4724/#4725)', () => {
+  const classifier = new DesktopTabDescriptorClassifier();
+  const LEASE_REASON = 'the human must see this now';
+
+  // Story: a tab I claimed by opening it myself is mine; agents can never close it
+  // Asked: 2026-12-28 · Source: epic #4703 R1 review fixes (PR #4724), Jonathon chat Dec 28
+  // Catches: a human-claimed sub-agent tab still reported as agent-opened and closable by an agent
+  it('a human-claimed sub-agent chat tab is not agent-opened and close refuses it', async() => {
+    const snap = classifier.snapshot({ id: 'tab-1', mode: 'chat', agentChat: { contractId: 'job-1', openedByAgent: false } }, null);
+    expect(snap.openedByAgent).toBe(false);
+    const { service, strip } = build([HUMAN, snap], 'human-chat');
+    expect(await service.close('a', 'tab-1')).toMatchObject({ ok: false, refusal: 'human_tab' });
+    expect(strip.close).not.toHaveBeenCalled();
+  });
+
+  // Story: closing an agent's foreground chat tab frees the single foreground slot
+  // Asked: 2026-12-28 · Source: epic #4703 R1 review fixes (PR #4725), Jonathon chat Dec 28
+  // Catches: a lease keyed by contract id left behind after its tab closed, blocking every other agent
+  it('closing a foreground chat tab releases the lease held under its contract id', async() => {
+    const snap = classifier.snapshot({ id: 'tab-1', mode: 'chat', agentChat: { contractId: 'job-1', openedByAgent: true } }, null);
+    const { service, lease } = build([HUMAN, snap], 'human-chat');
+    lease.request({ holderId: 'job-1', tabId: 'job-1', reason: LEASE_REASON });
+    expect(await service.close('a', 'tab-1')).toMatchObject({ ok: true });
+    expect(lease.active()).toBeNull();
+  });
+
+  // Story: closing one task's tab never takes the foreground from a sibling task of the same job
+  // Asked: 2026-12-28 · Source: epic #4703 R1 review fixes (PR #4725), Jonathon chat Dec 28
+  // Catches: prefix-matched lease release freeing job-1#1 when job-1#0's tab closes
+  it('closing job-1#0 keeps the foreground lease held by job-1#1', async() => {
+    const t0 = classifier.snapshot({ id: 'tab-0', mode: 'chat', agentChat: { contractId: 'job-1#0', openedByAgent: true } }, null);
+    expect(t0).toMatchObject({ agentContractId: 'job-1#0', agentJobId: 'job-1' });
+    const { service, lease } = build([HUMAN, t0], 'human-chat');
+    lease.request({ holderId: 'job-1#1', tabId: 'job-1#1', reason: LEASE_REASON });
+    expect(await service.close('a', 'tab-0')).toMatchObject({ ok: true });
+    expect(lease.active()).toMatchObject({ holderId: 'job-1#1' });
   });
 });

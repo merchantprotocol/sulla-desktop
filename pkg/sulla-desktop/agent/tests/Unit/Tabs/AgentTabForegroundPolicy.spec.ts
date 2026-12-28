@@ -19,6 +19,8 @@ describe('agent foreground tab policy', () => {
     ['blank reason', { foreground: { reason: '   ' } }, 'reason_required'],
     ['short reason', { foreground: { reason: 'demo' } }, 'reason_required'],
     ['short shorthand', { foregroundReason: 'now' }, 'reason_required'],
+    ['empty shorthand', { foregroundReason: '' }, 'reason_required'],
+    ['blank shorthand', { foregroundReason: ' ' }, 'reason_required'],
   ])('%s never takes the foreground', (_name, input, refusal) => {
     const policy = new AgentTabForegroundPolicy(makeLease);
     const placement = policy.place({ holderId: 'job-1', tabId: 'job-1', foreground: AgentTabForegroundPolicy.fromToolInput(input as any) });
