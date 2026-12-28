@@ -46,6 +46,8 @@ export class BoundedJsonOutput {
   static readonly HARD_MAX_BYTES = 768 * 1024;
   static readonly MIN_MAX_BYTES = 16 * 1024;
   private static readonly MIN_FIELD_BYTES = 256;
+  /** Root keys that carry pagination/budget control; the final bounding pass keeps them as long as possible. */
+  private static readonly CONTROL_KEYS: ReadonlySet<string> = new Set(['truncated', 'maxBytes', 'nextCursor', 'nextAfterId', 'total', 'hasMore', 'count']);
   /** Room kept for slice/page metadata around a payload. */
   private static readonly ENVELOPE_RESERVE_BYTES = 2 * 1024;
 
@@ -73,7 +75,8 @@ export class BoundedJsonOutput {
 
   /**
    * Shrinks `value` until it fits `budget` bytes, halving the per-field cap from `initialFieldBytes`.
-   * Always returns a value that fits: below the minimum field cap, oversized containers are collapsed.
+   * Always returns a value that fits: below the minimum field cap, oversized containers are collapsed,
+   * then the root's largest remaining children are bounded until the serialized size is within `budget`.
    */
   fit<T>(value: T, budget: number, hint: TruncationHint, initialFieldBytes = budget): FittedJson<T> {
     if (this.bytes(value) <= budget) return { value, truncated: [], fieldBytes: initialFieldBytes };
@@ -83,8 +86,8 @@ export class BoundedJsonOutput {
       const shortened = this.shortenStrings(value, '', fieldBytes, hint, truncated) as T;
       if (this.bytes(shortened) <= budget) return { value: shortened, truncated, fieldBytes };
       if (fieldBytes <= BoundedJsonOutput.MIN_FIELD_BYTES) {
-        const collapsed = this.collapseContainers(shortened, '', Math.max(BoundedJsonOutput.MIN_FIELD_BYTES, Math.floor(budget / 8)), hint, truncated) as T;
-        return { value: collapsed, truncated, fieldBytes };
+        const collapsed = this.collapseContainers(shortened, '', Math.max(BoundedJsonOutput.MIN_FIELD_BYTES, Math.floor(budget / 8)), hint, truncated);
+        return { value: this.boundRoot(collapsed, budget, hint, truncated) as T, truncated, fieldBytes };
       }
       fieldBytes = Math.max(BoundedJsonOutput.MIN_FIELD_BYTES, Math.floor(fieldBytes / 2));
     }
@@ -208,6 +211,109 @@ export class BoundedJsonOutput {
     if (size <= containerBytes) return children;
     truncated.push({ path, bytes: Buffer.byteLength(this.serialize(value), 'utf8') });
     return `[omitted ${ Array.isArray(value) ? `array of ${ value.length } items` : 'object' }; ${ hint(path) }]`;
+  }
+
+  /**
+   * Final hard cap: collapseContainers never touches the root and spares children under budget/8,
+   * so many mid-sized children (or many short scalars) can still exceed `budget`. Arrays lose their
+   * tail behind an omitted-count marker; objects have their largest non-control children replaced
+   * by markers, then compact markers, then dropped. Falls back to an empty container, so the result
+   * always fits.
+   */
+  private boundRoot(value: unknown, budget: number, hint: TruncationHint, truncated: TruncatedField[]): unknown {
+    if (this.bytes(value) <= budget) return value;
+    if (Array.isArray(value)) return this.boundRootArray(value, budget, hint, truncated);
+    if (value && typeof value === 'object') return this.boundRootObject(value as Record<string, unknown>, budget, hint, truncated);
+    const size = Buffer.byteLength(this.serialize(value), 'utf8');
+    for (const marker of [`[omitted ${ typeof value } of ${ size } bytes; ${ hint('') }]`, '[omitted]']) {
+      if (this.bytes(marker) > budget) continue;
+      truncated.push({ path: '', bytes: size });
+      return marker;
+    }
+    return null;
+  }
+
+  private boundRootArray(items: unknown[], budget: number, hint: TruncationHint, truncated: TruncatedField[]): unknown[] {
+    const build = (kept: number, withHint: boolean): unknown[] => {
+      const omitted = items.length - kept;
+      if (omitted === 0) return items.slice();
+      const marker = withHint ? `[omitted ${ omitted } trailing items; ${ hint(`/${ kept }`) }]` : `[omitted ${ omitted } trailing items]`;
+      return [...items.slice(0, kept), marker];
+    };
+    for (const withHint of [true, false]) {
+      const kept = this.largestFitting(items.length, count => build(count, withHint), budget);
+      if (kept === null) continue;
+      if (kept < items.length) truncated.push({ path: `/${ kept }`, bytes: Buffer.byteLength(this.serialize(items.slice(kept)), 'utf8') });
+      return build(kept, withHint);
+    }
+    truncated.push({ path: '', bytes: Buffer.byteLength(this.serialize(items), 'utf8') });
+    return [];
+  }
+
+  private boundRootObject(record: Record<string, unknown>, budget: number, hint: TruncationHint, truncated: TruncatedField[]): Record<string, unknown> {
+    const sizes = new Map(Object.keys(record).map(key => [key, Buffer.byteLength(this.serialize(record[key]), 'utf8')]));
+    const keysBySize = (keys: string[]) => keys.sort((left, right) => (sizes.get(right) ?? 0) - (sizes.get(left) ?? 0));
+    const payloadKeys = keysBySize(Object.keys(record).filter(key => !BoundedJsonOutput.CONTROL_KEYS.has(key)));
+    const marker = (key: string, compact: boolean): string => {
+      const item = record[key];
+      if (compact) return '[omitted]';
+      const kind = Array.isArray(item) ? `array of ${ item.length } items` : item && typeof item === 'object' ? 'object' : typeof item;
+      return `[omitted ${ kind }; ${ hint(`/${ this.escape(key) }`) }]`;
+    };
+    const build = (bounded: ReadonlySet<string>, mode: 'marker' | 'compact' | 'drop'): Record<string, unknown> => {
+      const out: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(record)) {
+        if (!bounded.has(key)) { out[key] = item; continue }
+        if (mode === 'drop') continue;
+        // Only replace when the marker is smaller, so bounding more keys never grows the result.
+        const replacement = marker(key, mode === 'compact');
+        out[key] = Buffer.byteLength(this.serialize(replacement), 'utf8') < (sizes.get(key) ?? 0) ? replacement : item;
+      }
+      return out;
+    };
+    const attempt = (keys: string[], mode: 'marker' | 'compact' | 'drop'): Record<string, unknown> | undefined => {
+      const count = this.fewestFitting(keys.length, bounded => build(new Set(keys.slice(0, bounded)), mode), budget);
+      if (count === null) return undefined;
+      const bounded = new Set(keys.slice(0, count));
+      const result = build(bounded, mode);
+      for (const key of bounded) {
+        const path = `/${ this.escape(key) }`;
+        if (result[key] !== record[key] && !truncated.some(entry => entry.path === path)) truncated.push({ path, bytes: sizes.get(key) ?? 0 });
+      }
+      return result;
+    };
+    for (const mode of ['marker', 'compact', 'drop'] as const) {
+      const result = attempt(payloadKeys, mode);
+      if (result) return result;
+    }
+    // Control keys alone exceed the budget: drop the largest of those too.
+    return attempt(keysBySize(Object.keys(record)), 'drop') ?? {};
+  }
+
+  /** Largest count in [0, total] whose build fits `budget` (build size grows with count); null when even 0 does not fit. */
+  private largestFitting(total: number, build: (count: number) => unknown, budget: number): number | null {
+    if (this.bytes(build(0)) > budget) return null;
+    let low = 0;
+    let high = total;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (this.bytes(build(middle)) <= budget) low = middle;
+      else high = middle - 1;
+    }
+    return low;
+  }
+
+  /** Smallest count in [0, total] whose build fits `budget` (build size shrinks with count); null when even total does not fit. */
+  private fewestFitting(total: number, build: (count: number) => unknown, budget: number): number | null {
+    if (this.bytes(build(total)) > budget) return null;
+    let low = 0;
+    let high = total;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (this.bytes(build(middle)) <= budget) high = middle;
+      else low = middle + 1;
+    }
+    return low;
   }
 
   /** Longest prefix of `text` within `maxBytes` UTF-8 bytes, never splitting a character. */

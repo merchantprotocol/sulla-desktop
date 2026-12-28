@@ -81,13 +81,16 @@ export class DormantSilentTurn {
     else if (this.policy.counters(task).silentTurnCount > 0 || timer) await this.ports.updateJobTask(jobId, taskIndex, { silentTurnCount: 0, ...timer });
   }
 
-  /** Never throws: an unreadable source counts as none, the old (no_progress_park) behavior. */
+  /**
+   * Never throws: an unreadable source counts as none, the old (no_progress_park) behavior.
+   * Reads only what the turn needs: the wait row always (it restores the wakeAt mirror), and
+   * open descendants only on a silent-only turn that has no pending wait.
+   */
   private async wakeSource(jobId: string, taskIndex: number, threadId: string | undefined): Promise<DormantWakeSource> {
-    const [wait, openDescendants] = await Promise.all([
-      this.ports.pendingWait?.(jobId, taskIndex).catch(() => null) ?? Promise.resolve(null),
-      threadId && this.ports.openDescendants ? this.ports.openDescendants(threadId).catch(() => 0) : Promise.resolve(0),
-    ]);
-    return { wait: wait ?? null, openDescendants };
+    const wait = (await (this.ports.pendingWait?.(jobId, taskIndex).catch(() => null) ?? Promise.resolve(null))) ?? null;
+    if (wait || !this.probe.silentOnly() || !threadId || !this.ports.openDescendants) return { wait, openDescendants: 0 };
+    const openDescendants = await this.ports.openDescendants(threadId).catch(() => 0);
+    return { wait, openDescendants };
   }
 }
 

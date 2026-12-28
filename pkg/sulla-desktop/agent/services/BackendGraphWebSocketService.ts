@@ -2884,15 +2884,22 @@ export class BackendGraphWebSocketService {
     return this.ensureQuotaWaitPolicy().checkRecordedWait(state);
   }
 
-  private parkedTaskWakeAudit(): ParkedTaskWakeAudit {
+  /**
+   * Builds the restart wake audit. Defaults to the production wiring; tests can
+   * replace it with an audit over fake ports without touching real providers.
+   */
+  parkedTaskWakeAuditFactory: () => ParkedTaskWakeAudit = () => this.productionParkedTaskWakeAudit();
+
+  private productionParkedTaskWakeAudit(): ParkedTaskWakeAudit {
     return new ParkedTaskWakeAudit({
       liveJobs:           () => agentJobProvider.jobs.liveJobs(),
       pendingWait:        (jobId, taskIndex) => agentWaitProvider.repository.current(jobId, taskIndex),
       openDescendants:    threadId => new DelegatedDescendantCounter(() => agentJobProvider.states.refreshLive()).openDescendantsForThread(threadId),
       waitingForDecision: async threadId => GraphRegistry.get(threadId)?.state.metadata.waitingForUser === true
         || await this.hasPendingDecision(threadId).catch(() => true),
-      park:               (jobId, taskIndex, request) => agentWaitProvider.parking.park(jobId, taskIndex, request),
-      restoreMirror:      (jobId, taskIndex, wakeAt, waitReason) => agentJobProvider.service.updateJobTask(jobId, taskIndex, { wakeAt, waitReason }),
+      // Compare-and-set on the latest task state: a task resumed since the snapshot is never re-parked or re-mirrored.
+      park:               async(jobId, taskIndex, request) => Boolean(await agentWaitProvider.parking.parkIfStillParked(jobId, taskIndex, request)),
+      restoreMirror:      (jobId, taskIndex, wakeAt, waitReason) => agentWaitProvider.parking.restoreMirrorIfStillParked(jobId, taskIndex, wakeAt, waitReason),
       warn:               message => console.warn(message),
     });
   }
@@ -3255,7 +3262,7 @@ export class BackendGraphWebSocketService {
     await Promise.resolve().then(() => this.agentInbox.replayPending()).catch(error => console.warn('[BackendGraphWS] Inbox replay failed:', error));
     await this.retryDecisionAnswers();
     // Every parked task must still have a wake source after the restart (its wait row, live work below it or a decision).
-    await this.parkedTaskWakeAudit().run().catch(error => console.warn('[BackendGraphWS] Parked task wake audit failed:', error));
+    await this.parkedTaskWakeAuditFactory().run().catch(error => console.warn('[BackendGraphWS] Parked task wake audit failed:', error));
     type Job = import('../tools/agents/jobRegistry').AgentJob;
     const keyOf = (task: Job['tasks'][number], index: number) => JSON.stringify([index, task.threadId, task.generation ?? 1]);
     const runningKeys = (job: Job) => new Set(job.tasks.flatMap((task, index) =>

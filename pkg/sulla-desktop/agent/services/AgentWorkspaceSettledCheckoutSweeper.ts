@@ -31,7 +31,10 @@ export interface AgentWorkspaceSweepResult {
 /**
  * When a delegated task has COMPLETED, deletes the git checkouts in its own container
  * workspace whose work is all on a remote: clean tree, no local-only commits on HEAD or
- * any branch, no stash. Anything else is kept for recovery and the 24 h prune.
+ * any branch, no stash. Any other checkout is kept for recovery and the 24 h prune.
+ * When the workspace root itself is a clean, fully pushed git repo, its contents are
+ * removed too (the root directory stays): the completed sandboxed task already returned,
+ * so nothing in it is needed for recovery.
  *
  * Workers cannot do this themselves reliably: their provider harness moves its working
  * directory into the clone after a `cd`, then refuses `rm -rf <clone>` as "removing a
