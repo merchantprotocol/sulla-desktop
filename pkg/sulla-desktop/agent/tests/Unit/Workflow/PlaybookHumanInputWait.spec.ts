@@ -47,7 +47,9 @@ function workflowState(extra: Record<string, unknown> = {}) {
     metadata: {
       threadId: 'wf-thread', wsChannel: 'sulla-desktop',
       activeWorkflow: {
-        workflowId: 'wf', executionId: '', status: 'running', definition: { nodes: [], edges: [] },
+        workflowId: 'wf', executionId: '', status: 'running', // S3b (#4688) fails the run when a completion names a node missing from the definition, so the
+        // fixture carries the real "research" agent node.
+        definition: { nodes: [{ id: 'research', type: 'workflow', position: { x: 0, y: 0 }, data: { subtype: 'agent', category: 'agent', label: 'Research', config: {} } }], edges: [] },
         currentNodeIds: ['next'], completedNodeIds: [], nodeOutputs: {}, startedAt: 'now', ...extra,
       },
     } as any,

@@ -92,13 +92,14 @@ describe('workflow runner credentials', () => {
     };
     const gateway = new WorkflowToolGateway(credentials, 'http://tool-api.test', fakeToolApi);
 
-    const response = await gateway.forward(runnerCredential, 'memory', 'dream_recent_memories', { query: 'fixture' });
+    // S3b (#4688): the gateway answers names missing from the tool catalog with 400, so the fixture uses a real catalog tool.
+    const response = await gateway.forward(runnerCredential, 'memory', 'episodic_recall', { query: 'fixture' });
     expect(response?.status).toBe(200);
     expect(await response?.json()).toEqual({ result: { accepted: true } });
-    expect(new URL(requests[0].url).pathname).toBe('/v1/tools/internal/memory/dream_recent_memories/call');
+    expect(new URL(requests[0].url).pathname).toBe('/v1/tools/internal/memory/episodic_recall/call');
     expect(new Headers(requests[0].init?.headers).get('x-sulla-workflow-execution')).toBe(identity.executionId);
     const bearer = new Headers(requests[0].init?.headers).get('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
-    await expect(verifyCapabilityToken(bearer, signingKey, { category: 'memory', tool: 'dream_recent_memories' }))
+    await expect(verifyCapabilityToken(bearer, signingKey, { category: 'memory', tool: 'episodic_recall' }))
       .resolves.toMatchObject({ workflow_execution_id: identity.executionId });
   });
 
