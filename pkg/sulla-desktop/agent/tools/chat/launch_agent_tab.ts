@@ -7,9 +7,11 @@ import { BaseTool, ToolResponse } from '../base';
 import { SpawnAgentWorker } from '../agents/spawn_agent';
 
 /**
- * Legacy alias of spawn_agent. Agents never open visible tabs (Jonathon,
- * 2026-11-02), so this launches a hidden async child with the same contract;
- * it shows in the parent's sub-agent rail and the human can open it there.
+ * Legacy alias of spawn_agent with `visibility: "tab"`. The tab opens in the
+ * BACKGROUND (it never takes the active tab) unless `foreground.reason` wins
+ * the one fleet-wide foreground lease; it closes when the child returns or
+ * after 30 minutes unused. If a tab can't open, spawn_agent runs it hidden and
+ * says why.
  */
 export class LaunchAgentTabWorker extends BaseTool {
   name = '';
@@ -26,19 +28,23 @@ export class LaunchAgentTabWorker extends BaseTool {
         label:         typeof input.title === 'string' ? input.title : undefined,
         contract:      input.contract,
         projectTaskId: input.projectTaskId,
-        visibility:    'hidden',
+        visibility:    'tab',
+        ...(input.foreground !== undefined ? { foreground: input.foreground } : {}),
       }],
       async: true,
     }, this.state);
     if (!result.successBoolean) return result;
 
     const launched = JSON.parse(result.responseString);
+    const task = Array.isArray(launched.taskVisibility) ? launched.taskVisibility[0] : undefined;
     return {
       successBoolean: true,
       responseString: JSON.stringify({
         contractId: launched.contractId ?? launched.jobId,
         jobId:      launched.jobId,
-        visibility: 'hidden',
+        visibility: task?.visibility ?? 'hidden',
+        ...(task?.downgradeReason ? { downgradeReason: task.downgradeReason } : {}),
+        ...(task?.foreground ? { foreground: task.foreground } : {}),
       }),
     };
   }

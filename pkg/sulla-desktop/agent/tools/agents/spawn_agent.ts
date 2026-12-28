@@ -79,6 +79,7 @@ import { workerModelRouting, installWorkerRoute } from '../../services/WorkerMod
 import { RunActivity } from '../../services/RunActivity';
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 import { JobLineageRootChatThreadFinder, TabVisibilityResolver, type TabVisibilityDecision } from '../../services/TabVisibilityResolver';
+import { AgentTabForegroundPolicy, type AgentTabForegroundOutcome } from '../../services/AgentTabForegroundPolicy';
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 import { AgentTaskLastStateSnapshot, AgentTaskWorkspaceInspector } from '../../app/Services/AgentTaskOperationalSnapshot';
 import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTerminalErrorFormatter';
@@ -155,8 +156,11 @@ interface SpawnTask {
   contract?:   unknown;
   /** 'hidden' (default) runs in the background; 'tab' opens a live chat tab. */
   visibility?: AgentJobVisibility;
-  /** Tab only: focus the new tab. */
-  focus?:      boolean;
+  /**
+   * Tab only: ask for the one fleet-wide agent foreground tab, with a reason.
+   * Model input never sets focus directly; AgentTabForegroundPolicy decides.
+   */
+  foreground?: { reason?: string };
   /** Internal launch metadata populated during validation. */
   modelDecision?: ModelDecision;
   modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
@@ -170,6 +174,8 @@ interface LaunchedTab {
   title:         string;
   status:        string;
   deduplicated?: boolean;
+  /** Present only when the task asked for the foreground: granted, or why it opened in the background. */
+  foreground?:   AgentTabForegroundOutcome;
 }
 
 /** Projects tasks the calling graph already owns (its parent job). */
@@ -245,8 +251,11 @@ interface TabPlan {
   routable?: RoutableAgent;
 }
 
-// Every agent-launched sub-agent runs hidden unless the worker's
-// `allowVisibleTabs` is set in code (never from the model's tool input). A
+// A `visibility: "tab"` task opens a live chat tab in the BACKGROUND: it never
+// becomes the active tab unless it asks for `foreground.reason` and wins the
+// one fleet-wide foreground lease. The tab closes when its job returns or is
+// stopped, and after 30 minutes unused (renderer AgentTabIdleReaper).
+// `allowVisibleTabs` is the code-only kill switch (never from tool input). A
 // requested "tab" that can't open is downgraded by TabVisibilityResolver, and
 // the downgrade is recorded on the response and the task, never silent.
 export class SpawnAgentWorker extends BaseTool {
@@ -265,8 +274,9 @@ export class SpawnAgentWorker extends BaseTool {
   name = '';
   description = '';
 
-  /** Code-only switch for visible tabs. Agents can't set it: tool input never reaches it. */
-  allowVisibleTabs = false;
+  /** Code-only kill switch for visible tabs. Agents can't set it: tool input never reaches it. */
+  allowVisibleTabs = true;
+  private readonly foregroundOutcomes = new WeakMap<SpawnTask, AgentTabForegroundOutcome>();
   private readonly heartbeatLineage = new HeartbeatLineage();
 
   constructor(
@@ -286,6 +296,7 @@ export class SpawnAgentWorker extends BaseTool {
     private readonly workspaceNote = new WorkspacePromptNote(),
     private readonly legacyWorkspaceMode = new LegacyTaskWorkspaceMode(),
     private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence(),
+    private readonly foregroundPolicy = new AgentTabForegroundPolicy(),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
@@ -679,13 +690,13 @@ export class SpawnAgentWorker extends BaseTool {
           childThreadId: tabs[0].childThreadId,
           tabs,
           agents: { running },
-          message:       `${ tabs.length } agent tab(s) opened. Each stays open until its agent returns its contract; the result wakes this graph. Your <subagent_directory> shows their progress every turn.`,
-      }), decisions);
+          message:       `${ tabs.length } agent tab(s) opened in the background. Each closes when its agent returns its contract (or after 30 minutes unused; the job keeps running); the result wakes this graph. Your <subagent_directory> shows their progress every turn.`,
+      }), decisions, tasks);
     }
 
     const hidden = await this.launchHidden(hiddenTasks, input, parentDepth, hiddenDecisions);
-    if (tabs.length === 0 || !hidden.successBoolean) return this.withTaskVisibility(hidden, decisions);
-    return this.withTaskVisibility(this.response({ ...(hidden.result as Record<string, unknown>), tabs }, hidden.successBoolean), decisions);
+    if (tabs.length === 0 || !hidden.successBoolean) return this.withTaskVisibility(hidden, decisions, tasks);
+    return this.withTaskVisibility(this.response({ ...(hidden.result as Record<string, unknown>), tabs }, hidden.successBoolean), decisions, tasks);
   }
 
   /** The agent a visible tab would open with, or undefined when it isn't routable. */
@@ -700,7 +711,7 @@ export class SpawnAgentWorker extends BaseTool {
   }
 
   /** Adds each task's requested visibility and downgrade reason to the response (never silent). */
-  private withTaskVisibility(response: ToolResponse, decisions: TabVisibilityDecision[]): ToolResponse {
+  private withTaskVisibility(response: ToolResponse, decisions: TabVisibilityDecision[], tasks: SpawnTask[] = []): ToolResponse {
     if (!response.result || typeof response.result !== 'object') return response;
     const result = {
       ...(response.result as Record<string, unknown>),
@@ -709,6 +720,7 @@ export class SpawnAgentWorker extends BaseTool {
         visibility: decision.visibility,
         ...(decision.requestedVisibility ? { requestedVisibility: decision.requestedVisibility } : {}),
         ...(decision.downgradeReason ? { downgradeReason: decision.downgradeReason } : {}),
+        ...(tasks[index] && this.foregroundOutcomes.has(tasks[index]) ? { foreground: this.foregroundOutcomes.get(tasks[index]) } : {}),
       })),
     };
     return { ...response, result, responseString: JSON.stringify(result, null, 2) };
@@ -796,6 +808,13 @@ export class SpawnAgentWorker extends BaseTool {
 
     const delegationId = await safeStartDelegation(this.delegationFor(task, { via: 'agent_tab', childThreadId, refId: job.jobId }));
 
+    // Background by default. Only a granted foreground lease focuses the tab.
+    const placement = this.foregroundPolicy.place({ holderId: job.jobId, tabId: job.jobId, foreground: task.foreground });
+    if (placement.foreground) {
+      this.foregroundOutcomes.set(task, placement.foreground);
+      await updateJobTask(job.jobId, 0, { foregroundRequest: placement.foreground }).catch(() => undefined);
+    }
+
     try {
       await openAgentTab({
         jobId:           job.jobId,
@@ -806,7 +825,7 @@ export class SpawnAgentWorker extends BaseTool {
         parentAgentId,
         parentAgentName:  parentName,
         depth,
-        focus:            task.focus === true,
+        focus:            placement.focus,
         prompt:           `[Agent tab launched by ${ parentName }]\n\n${ task.prompt }\n\n${ contractFooter({ jobId: job.jobId, contract, visibility: 'tab' }) }`,
         activityKeys:     RunActivity.inherit(metadata, job.jobId, `${ job.jobId }#0`),
         workerModelRoute: workerRoute,
@@ -818,6 +837,7 @@ export class SpawnAgentWorker extends BaseTool {
         runOverrides: { model: task.model, provider: task.provider, effort: task.effort, runLocation: task.runLocation },
       });
     } catch (err) {
+      this.foregroundPolicy.release(job.jobId);
       failJob(job.jobId, (err as Error).message);
       await safeFinishDelegation(delegationId, { outcome: 'failed', detail: `error: ${ (err as Error).message }` });
       throw err;
@@ -835,7 +855,10 @@ export class SpawnAgentWorker extends BaseTool {
       conversationId: childThreadId,
     });
 
-    return { jobId: job.jobId, contractId: job.jobId, childThreadId, agentId: childAgent.graphAgentId, title, status: job.status };
+    return {
+      jobId: job.jobId, contractId: job.jobId, childThreadId, agentId: childAgent.graphAgentId, title, status: job.status,
+      ...(placement.foreground ? { foreground: placement.foreground } : {}),
+    };
   }
 
   /** Background children: one job for the batch, each child a full graph run. */
