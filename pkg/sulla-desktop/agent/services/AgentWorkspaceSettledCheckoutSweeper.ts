@@ -50,19 +50,47 @@ export class AgentWorkspaceSettledCheckoutSweeper {
    * Re-checks each candidate right before deleting it, so work written after the scan is
    * never lost: `$1` is the workspace root, the rest are repo paths. A repo must resolve to
    * itself (no symlink hops) strictly inside the root, or be the root (then only its
-   * contents go). Prints `X\t<path>` for each removal and `K\t<path>` for each kept repo.
+   * contents go), own no active linked worktrees, and contain no nested `.git` repository
+   * that is dirty, unpushed, stashed, owns linked worktrees, or cannot be verified. Prints
+   * `X\t<path>` for each removal and `K\t<path>` for each kept repo.
    */
   static readonly REMOVE_SCRIPT = [
     'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0',
-    'g() { git -c safe.directory="*" -c core.fsmonitor=false "$@"; }',
+    'g() { git -c safe.directory="*" -c core.fsmonitor=false -c status.showUntrackedFiles=normal "$@"; }',
+    'check_repo() { (',
+    '  dir=$1',
+    '  [ -e "$dir/.git" ] && cd "$dir" 2>/dev/null || exit 1',
+    '  [ "$(g rev-parse --show-toplevel 2>/dev/null)" = "$dir" ] || exit 1',
+    '  if [ -d "$dir/.git/worktrees" ]; then',
+    '    wt=$(ls -A "$dir/.git/worktrees" 2>/dev/null) || exit 1',
+    '    [ -z "$wt" ] || exit 1',
+    '  fi',
+    '  gd=$(g rev-parse --git-dir 2>/dev/null) && [ -n "$gd" ] || exit 1',
+    '  if [ -d "$gd/worktrees" ]; then',
+    '    wt=$(ls -A "$gd/worktrees" 2>/dev/null) || exit 1',
+    '    [ -z "$wt" ] || exit 1',
+    '  fi',
+    '  g rev-parse --verify --quiet HEAD >/dev/null 2>&1 || exit 1',
+    '  out=$(g status --porcelain 2>/dev/null) && [ -z "$out" ] || exit 1',
+    '  n=$(g rev-list --count HEAD --branches --not --remotes 2>/dev/null) && [ "$n" = 0 ] || exit 1',
+    '  g rev-parse --verify --quiet refs/stash >/dev/null 2>&1 && exit 1',
+    '  exit 0',
+    '); }',
+    'check_nested() { (',
+    '  cd "$1" 2>/dev/null || exit 1',
+    '  { find . -xdev -path ./.git -prune -o -name .git -print -prune 2>/dev/null || printf "!find-error\\n"; } | while IFS= read -r m; do',
+    '    [ "$m" = "!find-error" ] && exit 1',
+    '    rel=${m#./}',
+    '    sub="$1/${rel%/.git}"',
+    '    [ "$(realpath "$sub" 2>/dev/null)" = "$sub" ] && check_repo "$sub" || exit 1',
+    '  done',
+    '); }',
     'root=$1; shift',
     '[ -n "$root" ] && [ "$root" != / ] && [ "$(realpath "$root" 2>/dev/null)" = "$root" ] || exit 73',
     'for d in "$@"; do',
     '  case "$d" in "$root"|"$root"/*) ;; *) printf "K\\t%s\\n" "$d"; continue ;; esac',
-    '  [ "$(realpath "$d" 2>/dev/null)" = "$d" ] && cd "$d" 2>/dev/null || { printf "K\\t%s\\n" "$d"; continue; }',
-    '  out=$(g status --porcelain 2>/dev/null) && [ -z "$out" ] || { printf "K\\t%s\\n" "$d"; continue; }',
-    '  n=$(g rev-list --count HEAD --branches --not --remotes 2>/dev/null) && [ "$n" = 0 ] || { printf "K\\t%s\\n" "$d"; continue; }',
-    '  g rev-parse --verify --quiet refs/stash >/dev/null 2>&1 && { printf "K\\t%s\\n" "$d"; continue; }',
+    '  [ "$(realpath "$d" 2>/dev/null)" = "$d" ] || { printf "K\\t%s\\n" "$d"; continue; }',
+    '  check_repo "$d" && check_nested "$d" || { printf "K\\t%s\\n" "$d"; continue; }',
     '  cd /',
     '  if [ "$d" = "$root" ]; then find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + ; else rm -rf -- "$d"; fi',
     '  [ -e "$d/.git" ] && printf "K\\t%s\\n" "$d" || printf "X\\t%s\\n" "$d"',
@@ -130,15 +158,17 @@ export class AgentWorkspaceSettledCheckoutSweeper {
   }
 
   /**
-   * A repo is removable when it is clean and fully pushed and no repo that must be kept
-   * lives inside it (a nested clone the parent ignores would otherwise be deleted with it).
+   * A repo is removable when it is clean and fully pushed, no repo that must be kept lives
+   * inside it (a nested clone the parent ignores would otherwise be deleted with it), and it
+   * does not live inside a repo that must be kept (a clean submodule or nested checkout must
+   * not be deleted out from under a retained parent repo).
    */
   private select(root: string, repos: AgentWorkspaceGitRepoState[]): { candidates: string[]; retained: string[] } {
     const settled = (repo: AgentWorkspaceGitRepoState) => Boolean(repo.head) && repo.dirtyFiles === 0 && repo.unpushedCommits === 0;
     const kept = repos.filter(repo => !settled(repo)).map(repo => repo.path);
     const inside = (parent: string, child: string) => parent === root ? child !== root : child.startsWith(`${ parent }/`);
     const removable = repos
-      .filter(repo => settled(repo) && !kept.some(keptPath => inside(repo.path, keptPath)))
+      .filter(repo => settled(repo) && !kept.some(keptPath => inside(repo.path, keptPath) || inside(keptPath, repo.path)))
       .map(repo => repo.path);
     // A removable repo inside another removable repo goes with its parent.
     const candidates = removable.filter(repoPath => !removable.some(parent => parent !== repoPath && inside(parent, repoPath)));

@@ -81,6 +81,7 @@ export class SullaFilesMountManager extends EventEmitter {
   status():SullaFilesNativeRuntimeStatus { return { ...this.statusValue } }
 
   configureGuest(executor:VMExecutor, recover?:SullaFilesGuestRecovery):void {
+    if (this.executor && this.executor !== executor) this.clearGuest(this.executor);
     this.executor = executor;
     this.recoverGuest = recover;
     if (!sullaFilesNativeSourceRolloutRequested()) this.publish('disabled', DISABLED_REASON);
@@ -104,8 +105,17 @@ export class SullaFilesMountManager extends EventEmitter {
       this.executor = undefined;
       this.recoverGuest = undefined;
       this.guestAnchorConfirmed = false;
+      this.guestPreparationFailure = undefined;
       ++this.lifecycle;
+      ++this.credentialGeneration;
       this.cancelRetry();
+      this.clearRefresh();
+      if (this.statusValue.ready) {
+        this.publish(
+          sullaFilesNativeSourceRolloutRequested() ? 'starting' : 'disabled',
+          sullaFilesNativeSourceRolloutRequested() ? 'The guest backend is not ready for the Files mount.' : DISABLED_REASON,
+        );
+      }
     }
   }
 
@@ -163,6 +173,7 @@ export class SullaFilesMountManager extends EventEmitter {
         }
       }
       await this.startInternal(provider);
+      if (lifecycle !== this.lifecycle) return;
       this.retryFailures = 0;
       if (this.lastLoggedFailure) console.log('[SullaFiles] Files guest mount recovered');
       this.lastLoggedFailure = undefined;
@@ -231,12 +242,15 @@ export class SullaFilesMountManager extends EventEmitter {
           console.warn(`[SullaFiles] Could not reattach every running agent mount: ${ error instanceof Error ? error.message : String(error) }`);
         });
       });
+      if (credentialGeneration !== this.credentialGeneration || this.executor !== executor) return;
       this.publish('ready', undefined, MOUNT_PATH);
       this.onMounted?.();
       this.armRefresh(credentialGeneration);
     } catch (error) {
       await this.stopGuest().catch(() => undefined);
-      this.publish('error', error instanceof Error ? error.message : String(error));
+      if (credentialGeneration === this.credentialGeneration) {
+        this.publish('error', error instanceof Error ? error.message : String(error));
+      }
       throw error;
     }
   }
