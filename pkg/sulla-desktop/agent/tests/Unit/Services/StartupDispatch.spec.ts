@@ -120,6 +120,9 @@ describe('startup-only dispatch guard', () => {
     service.recoveryCutoff = Date.now(); service.agentInbox = { replayPending: vi.fn() };
     service.subscribeToAgentChannels = vi.fn(); service.hasPendingDecision = vi.fn().mockResolvedValue(true);
     service.hasActiveRun = vi.fn((_channel: string, threadId: string) => threadId === 'busy-sibling');
+    // The restart wake audit reads live jobs from the real provider; it has its own spec, so stub it here.
+    const auditRun = vi.fn(async() => []);
+    service.parkedTaskWakeAuditFactory = () => ({ run: auditRun }) as never;
     const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
     const { agentWaitProvider } = await import('../../../services/AgentWaitServices');
     const completion = await import('../../../services/AgentCompletionRecoveryService');
@@ -155,6 +158,7 @@ describe('startup-only dispatch guard', () => {
     service.hasPendingDecision.mockResolvedValue(false);
     await vi.advanceTimersByTimeAsync(30000);
     await run;
+    expect(auditRun).toHaveBeenCalledTimes(1);
     expect(service.executeReadyTurn.mock.calls.map((args: any[]) => args[3])).toEqual(['old-thread', 'decision-sibling']);
     // A live sibling makes this an already-owned job: the re-check may dispatch
     // its abandoned siblings, but must not claim or spend its restart budget.
