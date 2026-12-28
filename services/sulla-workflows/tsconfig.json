@@ -23,6 +23,7 @@
     "src/**/*.test.ts",
     "../../packages/runtime-protocol/src/**/*.spec.ts",
     "../../packages/runtime-protocol/src/**/*.test.ts",
+    "../../packages/workflow-engine/src/**/*.spec.ts",
     "../../packages/workflow-engine/src/**/*.test.ts"
   ]
 }

@@ -7,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import tar from 'tar-stream';
 
+import { ToolCallFailureClassifier } from '../../../packages/workflow-engine/src/ToolCallFailureClassifier.js';
+
 import { config } from './config.js';
 import { pool } from './db.js';
 import { DockerApi } from './docker.js';
@@ -52,9 +54,18 @@ async function runtimePost(baseUrl: string, route: string, body: unknown): Promi
 }
 
 export class OnDemandRuntimeLauncher {
-  constructor(private readonly docker = new DockerApi()) {}
+  constructor(
+    private readonly docker = new DockerApi(),
+    private readonly classifier: ToolCallFailureClassifier = new ToolCallFailureClassifier(),
+  ) {}
 
-  async run(functionRef: string, inputs: Record<string, string>): Promise<any> {
+  /**
+   * Run a container-backed function. `inputs` are the engine's typed inputs
+   * (booleans such as `prod: true`, numbers, objects pass through unchanged).
+   * Returns the function's outputs; the caller decides whether a structured
+   * failure in them fails the node (continueOnError).
+   */
+  async run(functionRef: string, inputs: Record<string, unknown>): Promise<any> {
     const result = await pool.query(
       'SELECT slug, manifest, runtime, files, COALESCE(version, \'1.0.0\') AS version FROM function_definitions WHERE slug = $1',
       [functionRef],
@@ -95,12 +106,15 @@ export class OnDemandRuntimeLauncher {
       const version = fn.version ?? '1.0.0';
       await runtimePost(baseUrl, '/load', { name: fn.slug, version, path: `/var/db-functions/${ fn.slug }` });
       const invoked = await runtimePost(baseUrl, '/invoke', { name: fn.slug, version, inputs });
+      const outputs = invoked.outputs ?? invoked;
+      // Record the run honestly: a structured failure (success:false, non-zero exit code…) is not a success.
+      const succeeded = !this.classifier.isFailure(outputs);
       await pool.query(
         `INSERT INTO function_runs (slug, version, runtime, inputs, outputs, success, duration_ms, started_at, completed_at)
-         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, TRUE, $6, NOW(), NOW())`,
-        [fn.slug, version, fn.runtime, JSON.stringify(inputs), JSON.stringify(invoked.outputs ?? {}), invoked.duration_ms ?? 0],
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $7, $6, NOW(), NOW())`,
+        [fn.slug, version, fn.runtime, JSON.stringify(inputs), JSON.stringify(invoked.outputs ?? {}), invoked.duration_ms ?? 0, succeeded],
       );
-      return invoked.outputs ?? invoked;
+      return outputs;
     } finally {
       await this.docker.remove(id, true);
     }

@@ -36,6 +36,18 @@ import type {
   LoopIterationState,
 } from './types';
 
+import { PlaybookTemplateContextBuilder } from './PlaybookTemplateContextBuilder.js';
+import { DecisionAnswerParser } from './DecisionAnswerParser.js';
+import { ResponseNodeRenderer } from './ResponseNodeRenderer.js';
+import { TemplateResolver, type LoopTemplateContext } from './TemplateResolver.js';
+import { WorkflowQuotaError, WorkflowQuotaErrorDetector } from './WorkflowQuotaErrorDetector.js';
+
+// Stateless collaborators shared by the walker's functions (no mutable state).
+const templateResolver = new TemplateResolver();
+const templateContexts = new PlaybookTemplateContextBuilder();
+const responseRenderer = new ResponseNodeRenderer(templateResolver, templateContexts);
+const quotaDetector = new WorkflowQuotaErrorDetector();
+
 const PLAYBOOK_LOG_PATH = pathUtil.join(osUtil.homedir(), 'sulla', 'logs', 'playbook-debug.log');
 function playbookLog(tag: string, data: Record<string, unknown> = {}): void {
   try {
@@ -517,7 +529,7 @@ export type PlaybookStepResult =
   | { action: 'wait'; nodeId: string; durationMs: number; updatedPlaybook: WorkflowPlaybookState }
   | { action: 'await_user_input'; nodeId: string; promptText: string; updatedPlaybook: WorkflowPlaybookState }
   | { action: 'execute_tool_call'; nodeId: string; toolName: string; params: Record<string, unknown>; updatedPlaybook: WorkflowPlaybookState }
-  | { action: 'execute_function'; nodeId: string; functionRef: string; inputs: Record<string, string>; integrationAccounts: Record<string, string | null>; timeoutOverride: string | null; updatedPlaybook: WorkflowPlaybookState }
+  | { action: 'execute_function'; nodeId: string; functionRef: string; inputs: Record<string, unknown>; integrationAccounts: Record<string, string | null>; timeoutOverride: string | null; updatedPlaybook: WorkflowPlaybookState }
   | { action: 'transfer_workflow'; nodeId: string; targetWorkflowId: string; payload: unknown; updatedPlaybook: WorkflowPlaybookState }
   | { action: 'waiting_for_sub_agents'; blockedNodeIds: string[]; missingUpstream: string[]; updatedPlaybook: WorkflowPlaybookState };
 
@@ -535,11 +547,7 @@ export function failWorkflow(
 
 // ── Template resolution ──
 
-interface LoopTemplateContext {
-  index:       number;
-  currentItem: { nodeId: string; label: string; result: unknown } | null;
-}
-
+/** Thin delegate kept for existing call sites; the logic lives in TemplateResolver. */
 function resolveTemplate(
   template: string,
   triggerPayload: unknown,
@@ -547,45 +555,7 @@ function resolveTemplate(
   upstreamOutputs: PlaybookNodeOutput[],
   loopContext?: LoopTemplateContext,
 ): string {
-  return template.replace(/\{\{(\s*[\w\-. ]+\s*)\}\}/g, (_match, expr: string) => {
-    const parts = expr.trim().split('.');
-    const name = parts[0];
-    const field = parts[1] || 'result';
-
-    if (name === 'trigger') {
-      return typeof triggerPayload === 'string' ? triggerPayload : JSON.stringify(triggerPayload ?? '');
-    }
-
-    // Handle loop.* variables (for-each mode)
-    if (name === 'loop' && loopContext) {
-      if (field === 'index') {
-        return String(loopContext.index);
-      }
-      if (field === 'currentItem') {
-        const subField = parts[2];
-        if (!loopContext.currentItem) return _match;
-        if (!subField || subField === 'result') {
-          const r = loopContext.currentItem.result;
-          return typeof r === 'string' ? r : JSON.stringify(r ?? '');
-        }
-        if (subField === 'label') return loopContext.currentItem.label;
-        if (subField === 'nodeId') return loopContext.currentItem.nodeId;
-        return _match;
-      }
-      return _match;
-    }
-
-    // Find by label or nodeId
-    const output = upstreamOutputs.find(o => o.label === name || o.nodeId === name) ??
-      Object.values(nodeOutputs).find(o => o.label === name || o.nodeId === name);
-
-    if (!output) return _match;
-    if (field === 'threadId') return output.threadId ?? '';
-    if (field === 'result') {
-      return typeof output.result === 'string' ? output.result : JSON.stringify(output.result ?? '');
-    }
-    return _match;
-  });
+  return templateResolver.resolve(template, { triggerPayload, nodeOutputs, upstreamOutputs, loopContext });
 }
 
 /**
@@ -595,17 +565,7 @@ function getLoopContextForNode(
   playbook: WorkflowPlaybookState,
   nodeId: string,
 ): LoopTemplateContext | undefined {
-  if (!playbook.loopState) return undefined;
-
-  for (const iterState of Object.values(playbook.loopState)) {
-    if (iterState.bodyNodeIds.includes(nodeId) && iterState.currentItem) {
-      return {
-        index:       iterState.currentIteration,
-        currentItem: iterState.currentItem,
-      };
-    }
-  }
-  return undefined;
+  return templateContexts.loopContext(playbook, nodeId);
 }
 
 // ── Parallelization ──
@@ -646,6 +606,15 @@ export function isParallelizable(subtype: WorkflowNodeSubtype): boolean {
  */
 export function processNextStep(playbook: WorkflowPlaybookState): PlaybookStepResult {
   const { definition, currentNodeIds, completedNodeIds, nodeOutputs } = playbook;
+
+  if (playbook.status === 'failed') {
+    // A failed run must never be reported as completed by a later step call.
+    return {
+      action:          'workflow_failed',
+      error:           playbook.error || 'Workflow failed',
+      updatedPlaybook: { ...playbook, pendingDecision: undefined },
+    };
+  }
 
   if (playbook.status !== 'running') {
     return {
@@ -822,7 +791,7 @@ function processNode(
     return handleNativeToolCallNode(
       playbook,
       nodeId,
-      { ...config, toolName: 'notify_user' },
+      { ...config, toolName: 'notify/notify_user' },
       upstreamOutputs,
       triggerPayload,
     );
@@ -973,12 +942,7 @@ export function resolveToolArgument(
   upstreamOutputs: PlaybookNodeOutput[],
   loopContext?: LoopTemplateContext,
 ): unknown {
-  if (typeof value === 'string') return resolveTemplate(value, triggerPayload, nodeOutputs, upstreamOutputs, loopContext);
-  if (Array.isArray(value)) return value.map(item => resolveToolArgument(item, triggerPayload, nodeOutputs, upstreamOutputs, loopContext));
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveToolArgument(item, triggerPayload, nodeOutputs, upstreamOutputs, loopContext)]));
-  }
-  return value;
+  return templateResolver.resolveValue(value, { triggerPayload, nodeOutputs, upstreamOutputs, loopContext });
 }
 
 function handleNativeToolCallNode(
@@ -1013,7 +977,7 @@ function handleFunctionNode(
   triggerPayload: unknown,
 ): PlaybookStepResult {
   const functionRef = (config.functionRef as string) || '';
-  const inputsTemplates = (config.inputs as Record<string, string>) || {};
+  const inputsTemplates = (config.inputs as Record<string, unknown>) || {};
   const timeoutOverride = (config.timeoutOverride as string | null) ?? null;
   // Integration account bindings map integration slug → accountId (or null
   // meaning "orchestrator picks at runtime"). These are references only —
@@ -1023,9 +987,10 @@ function handleFunctionNode(
   const integrationAccounts = (config.integrationAccounts as Record<string, string | null>) || {};
 
   const loopCtx = getLoopContextForNode(playbook, nodeId);
-  const resolvedInputs: Record<string, string> = {};
+  // Inputs keep their JSON types (e.g. `prod: true`); only string leaves are interpolated.
+  const resolvedInputs: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(inputsTemplates)) {
-    resolvedInputs[key] = resolveTemplate(value, triggerPayload, playbook.nodeOutputs, upstreamOutputs, loopCtx);
+    resolvedInputs[key] = resolveToolArgument(value, triggerPayload, playbook.nodeOutputs, upstreamOutputs, loopCtx);
   }
 
   return {
@@ -1504,34 +1469,24 @@ function handleResponseNode(
   upstreamOutputs: PlaybookNodeOutput[],
   triggerPayload: unknown,
 ): PlaybookStepResult {
-  const template = (config.responseTemplate as string) || '';
-
-  // Build upstream context for the orchestrator
-  const upstreamContext = upstreamOutputs
-    .map(o => `[${ o.label }]: ${ typeof o.result === 'string' ? o.result : JSON.stringify(o.result) }`)
-    .join('\n\n');
-
-  let prompt: string;
-  if (template.trim()) {
-    // The template is an instruction to the orchestrator (e.g. "let the user know what the first step is")
-    prompt = `[Workflow Response Node]\nYou need to respond to the user.\n\nInstruction: ${ template }\n\n${ upstreamContext ? `Upstream context:\n${ upstreamContext }\n\n` : '' }Respond directly to the user based on the instruction above.`;
-  } else {
-    // No template — pass through upstream output as the response instruction
-    const passthrough = upstreamOutputs.length > 0
-      ? upstreamOutputs.map(o => typeof o.result === 'string' ? o.result : JSON.stringify(o.result)).join('\n\n')
-      : String(triggerPayload || '');
-    prompt = `[Workflow Response Node]\nRespond to the user with the following:\n\n${ passthrough }`;
-  }
+  const rendered = responseRenderer.renderConfig(nodeId, config, {
+    triggerPayload,
+    nodeOutputs: playbook.nodeOutputs,
+    upstreamOutputs,
+    loopContext: getLoopContextForNode(playbook, nodeId),
+  });
 
   return {
     action:          'prompt_agent',
-    prompt,
+    prompt:          rendered.prompt,
     updatedPlaybook: {
       ...playbook,
       pendingDecision: {
         nodeId,
-        subtype: 'response' as any,
-        prompt,
+        subtype:          'response' as any,
+        prompt:           rendered.prompt,
+        renderedResponse: rendered.renderedResponse,
+        respondWithAgent: rendered.respondWithAgent,
       },
     },
   };
@@ -1776,6 +1731,40 @@ function matchRoute(
 
 // ── Decision resolution ──
 
+/** Options for {@link resolveDecision}. */
+export interface ResolveDecisionOptions {
+  /**
+   * True when `agentResponse` was produced by an LLM/agent; the answer is then
+   * screened for provider quota/error banners and a match fails the run.
+   *
+   * Default when omitted: for response nodes, `pendingDecision.respondWithAgent === true`
+   * (an agent-written response is screened; a deterministic render never is —
+   * PLAN must-fix 1); `false` for user-input nodes (human text); `true` for
+   * router / condition / loop / loop-ask-orchestrator, which
+   * only ever get their answer from an agent. Runtimes should pass it explicitly.
+   */
+  fromAgent?: boolean;
+}
+
+/** Options for {@link completeSubAgent}. */
+export interface CompleteSubAgentOptions {
+  /**
+   * True when `result` was produced by an LLM/agent and must be screened for
+   * provider quota/error banners. Default when omitted: true for `agent` and
+   * `orchestrator-prompt` nodes, false for every other subtype (tool, function,
+   * wait, integration… outputs may legitimately quote such text).
+   */
+  fromAgent?: boolean;
+  /** The node failed but is configured to continue; marks its output `failed: true`. */
+  failed?: boolean;
+}
+
+const decisionAnswers = new DecisionAnswerParser();
+
+function nodeLabelOf(node: WorkflowNodeSerialized | undefined, nodeId: string): string {
+  return node?.data.label || nodeId;
+}
+
 /**
  * Called when the orchestrating agent responds to a router/condition/user-input prompt.
  * Resolves the pending decision and advances the DAG.
@@ -1783,22 +1772,45 @@ function matchRoute(
 export function resolveDecision(
   playbook: WorkflowPlaybookState,
   agentResponse: string,
+  options: ResolveDecisionOptions = {},
 ): PlaybookStepResult {
   const decision = playbook.pendingDecision;
 
   if (!decision) {
-    return { action: 'workflow_failed', error: 'No pending decision to resolve', updatedPlaybook: playbook };
+    return failWorkflow(playbook, 'No pending decision to resolve');
   }
 
   const node = getNode(playbook.definition, decision.nodeId);
   if (!node) {
-    return { action: 'workflow_failed', error: `Decision node "${ decision.nodeId }" not found`, updatedPlaybook: playbook };
+    return failWorkflow({ ...playbook, pendingDecision: undefined }, `Decision node "${ decision.nodeId }" not found`);
+  }
+
+  const label = nodeLabelOf(node, decision.nodeId);
+  const answer = typeof agentResponse === 'string' ? agentResponse : String(agentResponse ?? '');
+  const subtype = decision.subtype as string;
+  // Response nodes are agent-written (and screened) only when the author opted
+  // into `respondWithAgent`; a deterministic render is never screened.
+  const defaultFromAgent = subtype === 'response'
+    ? decision.respondWithAgent === true
+    : subtype !== 'user-input';
+  const fromAgent = options.fromAgent ?? defaultFromAgent;
+
+  if (fromAgent && subtype !== 'user-input') {
+    const quota = quotaDetector.detect(answer);
+    if (quota) {
+      return failWorkflow({ ...playbook, pendingDecision: undefined }, new WorkflowQuotaError(label, quota, decision.nodeId).message);
+    }
   }
 
   switch (decision.subtype) {
   case 'router': {
     const routes = decision.routes || [];
-    const response = agentResponse.trim();
+    const response = answer.trim();
+
+    if (routes.length === 0) {
+      return failWorkflow({ ...playbook, pendingDecision: undefined }, `Router node "${ label }" has no routes to choose from.`);
+    }
+
     const result = matchRoute(response, routes);
 
     if (result.matched) {
@@ -1825,21 +1837,19 @@ export function resolveDecision(
         .join(', ');
 
       if (!bestFallback || bestFallback.score <= 0) {
-        return {
-          action:          'workflow_failed',
-          error:           `Router node "${ decision.nodeId }" failed after retry — no route overlap at all. ` +
-                         `Agent response: "${ response }". Scores: [${ scoreDetail }]`,
-          updatedPlaybook: { ...playbook, pendingDecision: undefined },
-        };
+        return failWorkflow(
+          { ...playbook, pendingDecision: undefined },
+          `Router node "${ decision.nodeId }" failed after retry — no route overlap at all. ` +
+          `Agent response: "${ response }". Scores: [${ scoreDetail }]`,
+        );
       }
 
       const fallbackRoute = routes.find(r => r.label === bestFallback.label);
       if (!fallbackRoute) {
-        return {
-          action:          'workflow_failed',
-          error:           `Router node "${ decision.nodeId }" failed after retry — best route label not found. Scores: [${ scoreDetail }]`,
-          updatedPlaybook: { ...playbook, pendingDecision: undefined },
-        };
+        return failWorkflow(
+          { ...playbook, pendingDecision: undefined },
+          `Router node "${ decision.nodeId }" failed after retry — best route label not found. Scores: [${ scoreDetail }]`,
+        );
       }
 
       playbookLog('router_soft_fallback', {
@@ -1881,30 +1891,40 @@ export function resolveDecision(
   }
 
   case 'condition': {
-    const response = agentResponse.trim().toLowerCase();
-    const passed = response === 'true' || response === 'yes';
-    const handleId = passed ? 'condition-true' : 'condition-false';
+    const passed = decisionAnswers.parseBoolean(answer);
+    if (passed === undefined) {
+      // Never take the false branch on an unclear answer (quota banner, apology…).
+      return failWorkflow(
+        { ...playbook, pendingDecision: undefined },
+        `Condition node "${ label }" got an answer that is not true/false: "${ answer.trim().slice(0, 200) }"`,
+      );
+    }
 
     return completeNodeAndAdvance(
       { ...playbook, pendingDecision: undefined },
       decision.nodeId,
       node,
       passed,
-      handleId,
+      passed ? 'condition-true' : 'condition-false',
     );
   }
 
   case 'loop' as any: {
     // LLM condition evaluation response — "true" means stop, "false" means continue
-    const response = agentResponse.trim().toLowerCase();
-    const shouldStop = response === 'true' || response === 'yes';
+    const shouldStop = decisionAnswers.parseBoolean(answer);
     const loopNodeId = decision.nodeId;
 
     const loopState = { ...(playbook.loopState || {}) };
     const iterState = loopState[loopNodeId];
 
     if (!iterState) {
-      return { action: 'workflow_failed', error: `No loop state for node "${ loopNodeId }"`, updatedPlaybook: playbook };
+      return failWorkflow({ ...playbook, pendingDecision: undefined }, `No loop state for node "${ loopNodeId }"`);
+    }
+    if (shouldStop === undefined) {
+      return failWorkflow(
+        { ...playbook, pendingDecision: undefined },
+        `Loop node "${ label }" got a stop-condition answer that is not true/false: "${ answer.trim().slice(0, 200) }"`,
+      );
     }
 
     const clearedPlaybook = { ...playbook, pendingDecision: undefined };
@@ -1919,16 +1939,20 @@ export function resolveDecision(
 
   case 'loop-ask-orchestrator' as any: {
     // Orchestrator responded with the number of iterations to run
-    const responseText = agentResponse.trim();
-    const parsed = parseInt(responseText.replace(/[^0-9]/g, ''), 10);
-    const iterationCount = parsed > 0 ? parsed : 0;
+    const iterationCount = decisionAnswers.parseIterationCount(answer);
     const loopNodeId = decision.nodeId;
 
     const loopState = { ...(playbook.loopState || {}) };
     const iterState = loopState[loopNodeId];
 
     if (!iterState) {
-      return { action: 'workflow_failed', error: `No loop state for node "${ loopNodeId }"`, updatedPlaybook: playbook };
+      return failWorkflow({ ...playbook, pendingDecision: undefined }, `No loop state for node "${ loopNodeId }"`);
+    }
+    if (iterationCount === undefined) {
+      return failWorkflow(
+        { ...playbook, pendingDecision: undefined },
+        `Loop node "${ label }" expected an iteration count but got: "${ answer.trim().slice(0, 200) }"`,
+      );
     }
 
     const clearedPlaybook = { ...playbook, pendingDecision: undefined };
@@ -1950,7 +1974,7 @@ export function resolveDecision(
       { ...playbook, pendingDecision: undefined },
       decision.nodeId,
       node,
-      agentResponse,
+      answer,
     );
   }
 
@@ -1959,27 +1983,42 @@ export function resolveDecision(
       { ...playbook, pendingDecision: undefined },
       decision.nodeId,
       node,
-      agentResponse,
+      answer,
     );
   }
 }
 
 /**
  * Called when a sub-agent node completes. Stores the result and advances the DAG.
+ *
+ * The 4th parameter stays `threadId` for existing callers; options are the 5th.
  */
 export function completeSubAgent(
   playbook: WorkflowPlaybookState,
   nodeId: string,
   result: unknown,
   threadId?: string,
+  options: CompleteSubAgentOptions = {},
 ): PlaybookStepResult {
   const node = getNode(playbook.definition, nodeId);
   if (!node) {
-    return { action: 'workflow_failed', error: `Sub-agent node "${ nodeId }" not found`, updatedPlaybook: playbook };
+    return failWorkflow(playbook, `Sub-agent node "${ nodeId }" not found`);
+  }
+
+  // Subtypes whose sub-agent result is LLM-produced by default.
+  const fromAgent = options.fromAgent ?? (node.data.subtype === 'agent' || node.data.subtype === 'orchestrator-prompt');
+  if (fromAgent && !options.failed) {
+    const quota = quotaDetector.detect(result);
+    if (quota) {
+      return failWorkflow(
+        { ...playbook, pendingDecision: undefined },
+        new WorkflowQuotaError(nodeLabelOf(node, nodeId), quota, nodeId).message,
+      );
+    }
   }
 
   const now = new Date().toISOString();
-  const updatedOutputs = {
+  const updatedOutputs: Record<string, PlaybookNodeOutput> = {
     ...playbook.nodeOutputs,
     [nodeId]: {
       nodeId,
@@ -1989,6 +2028,7 @@ export function completeSubAgent(
       result,
       threadId,
       completedAt: now,
+      ...(options.failed ? { failed: true } : {}),
     },
   };
 

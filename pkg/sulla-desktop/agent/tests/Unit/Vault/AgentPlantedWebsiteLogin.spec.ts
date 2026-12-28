@@ -692,6 +692,9 @@ describe('agent logins saved with vault/create_password (A13)', () => {
     };
     const approval = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
     const load = vi.spyOn(toolRegistry, 'createTool').mockImplementation(name => registry.createTool(name));
+    // S3b (#4688): the workflow resolves tools canonically and checks isRegistered before createTool, so the
+    // synthetic registry answers that check too.
+    const registered = vi.spyOn(toolRegistry, 'isRegistered').mockImplementation(name => registry.isRegistered(name));
     try {
       broker.integrationMetadata.mockClear();
       broker.issueLocalBrokerContext.mockReset();
@@ -723,6 +726,7 @@ describe('agent logins saved with vault/create_password (A13)', () => {
     } finally {
       approval.mockRestore();
       load.mockRestore();
+      registered.mockRestore();
       broker.issueLocalBrokerContext.mockReset();
     }
   });

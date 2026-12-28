@@ -52,6 +52,8 @@ interface FleetReadContext {
 export class AgentFleetProjectionService {
   /** Status changes reach presentation readers within this bound; every job write would otherwise miss the cache. */
   static readonly PRESENTATION_MAX_STALE_MS = 5_000;
+  /** The ` account=<ref>` part of a QuotaWaitParkingPolicy `[quota-wait provider=… account=…]` marker. */
+  private static readonly QUOTA_WAIT_ACCOUNT = /(?<=\[quota-wait provider=[^\s\]]+) account=[^\]]*/gi;
 
   constructor(
     private readonly states: AgentStateService,
@@ -227,6 +229,7 @@ export class AgentFleetProjectionService {
       latestCheckin: this.checkin(latestCheckin, !detailed),
       descendantsRunning: context.waits.runningDescendantsOf(task),
       wakeAt: task.wakeAt ? new Date(task.wakeAt).toISOString() : null,
+      ...this.waitReasonField(task),
       stranded: stranded ? { ...stranded, detectedAt: 0, alertedAt: 0 } : null,
       result: task.result,
       completion: task.completion,
@@ -235,6 +238,18 @@ export class AgentFleetProjectionService {
       openReviewItems: this.openReviewItemsFor(context.reviews[job.jobId] ?? [], taskIndex),
       ...(detailed ? { checkins: (telemetry?.checkins ?? []).map(item => this.checkin(item, false)) } : {}),
     };
+  }
+
+  /**
+   * The durable wait reason, only while the task is parked, so readers (e.g.
+   * the workflow service's AgentJobOutcomeExtractor) can see a
+   * `[quota-wait provider=…]` park and fail fast with the reset time. The
+   * marker's `account=` reference (a hash of the account key) is removed:
+   * it identifies the account and no reader of this view needs it.
+   */
+  private waitReasonField(task: AgentJobTask): { waitReason?: string } {
+    if (task.status !== 'parked' || typeof task.waitReason !== 'string' || !task.waitReason.trim()) return {};
+    return { waitReason: task.waitReason.replace(AgentFleetProjectionService.QUOTA_WAIT_ACCOUNT, '') };
   }
 
   private openReviewItemsFor(items: AgentJobReviewItem[], taskIndex: number): FleetReviewItemView[] {

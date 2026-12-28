@@ -8,6 +8,8 @@ on:
     paths:
       - 'services/sulla-workflows/**'
       - 'pkg/sulla-desktop/agent/workflow/**'
+      - 'packages/workflow-engine/**'
+      - 'packages/runtime-protocol/**'
       - 'pkg/sulla-desktop/runtime/containerRuntime.ts'
       - 'pkg/sulla-desktop/pages/editor/workflow/types.ts'
       - 'contracts/server-split/**'
