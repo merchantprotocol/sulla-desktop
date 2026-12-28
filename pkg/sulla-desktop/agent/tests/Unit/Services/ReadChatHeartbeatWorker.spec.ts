@@ -18,7 +18,7 @@ vi.mock('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider', () => ({
 vi.mock('@pkg/agent/tools/agents/jobRegistry', () => ({ getJob: mocks.getJob }));
 
 class Setter extends SetChatHeartbeatWorker {
-  set(intervalMinutes: number, message?: string) { return this._validatedCall({ intervalMinutes, ...(message !== undefined ? { message } : {}) }) }
+  set(intervalMinutes: number, message?: string) { return this._validatedCall({ intervalMinutes, ...(message !== undefined ? { message } : {}), ...(intervalMinutes > 0 ? { contract: { done: 'Test work finished', maxMinutes: 1440 } } : {}) }) }
 }
 
 class Reader extends ReadChatHeartbeatWorker {

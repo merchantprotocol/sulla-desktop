@@ -70,7 +70,7 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'read_heartbeat',
-    description: 'Read the heartbeat for your current chat or delegated task. Returns ON/OFF, interval, next scheduled wake (Unix milliseconds), paused state, expiry, the active saved message (or null when off), and the last actor/change time. Read-only; it does not change or restart the schedule. Use set_heartbeat to change it.',
+    description: 'Read the heartbeat for your current chat or delegated task. Returns ON/OFF, interval, next scheduled wake (Unix milliseconds), its contract (done, maxMinutes, watchJobId), startedAt, expiresAt, time left, the active saved message (or null when off), the last actor/change time, and when off the stopReason (contract_met, watched_job_resolved, owner_job_ended, chat_closed, expired, turned_off, turned_off_live_agents) with its note. Read-only; it does not change or restart the schedule. Use set_heartbeat to change it.',
     category:    'chat',
     schemaDef:   {},
     operationTypes: ['read'],
@@ -78,11 +78,21 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'set_heartbeat',
-    description: 'Read or set the current chat or delegated agent task heartbeat. Prefer read_heartbeat for a read-only status query. Omit intervalMinutes (pass {}) to read ON/OFF, interval, next time, pause, the active saved message (or null when off), and the last actor and change time without changing the schedule; this remains supported for compatibility. The heartbeat text parameter is "message" (not "prompt"); unknown parameter keys are rejected without changing the schedule, and the status response returns the active saved message field. Numeric times are Unix milliseconds. Use any positive interval, including one minute for delegated tasks. Beats follow the configured interval while the thread is active; the execution owner routes them safely. Heartbeats remain on until switched off with intervalMinutes=0 or an explicit expiry is reached.',
+    description: 'Set, end or read the heartbeat for your current chat or delegated agent task. Every heartbeat is a self-given contract and always ends. Enable: {"intervalMinutes":5,"message":"...","contract":{"done":"<what must be true for this heartbeat\'s job to be done>","maxMinutes":120,"watchJobId":"<optional job id>"}}. contract.done is required; maxMinutes is optional (default 360 = 6 h, at most 1440 = 24 h; over 24 h is rejected, not clamped); watchJobId is optional and must be a known, still-running job: when it finishes the heartbeat turns off. Calling again while on may change interval, message or contract; the window restarts at now + maxMinutes but total life since it first turned on never exceeds 24 h. Report it met: {"contractMet":"<one-line evidence>"}. Plain turn off: {"intervalMinutes":0,"reason":"<why>"}. It also turns off by itself when its owner job/task ends, its chat is closed, or maxMinutes elapses (one final notice is delivered). Every beat shows the contract, time left and these commands. Pass {} to read status (prefer read_heartbeat). The beat text parameter is "message" (not "prompt"); unknown keys are rejected without changing the schedule. Times are Unix milliseconds.',
     category:    'chat',
     schemaDef:   {
-      intervalMinutes: { type: 'number', optional: true, description: 'Omit to read status. Use 0 to turn the heartbeat off or any positive interval, including 1 minute for delegated tasks, to turn it on.' },
-      message:         { type: 'string', optional: true, description: 'Message delivered to this chat or delegated agent task on every beat (parameter name is "message", not "prompt"). Requires intervalMinutes when set; keeps the current/default message when omitted.' },
+      intervalMinutes: { type: 'number', optional: true, description: 'Omit to read status. 0 turns the heartbeat off; a positive interval (1 minute or more for delegated tasks) turns it on and requires contract.' },
+      message:         { type: 'string', optional: true, description: 'Message delivered on every beat (parameter name is "message", not "prompt"). Requires intervalMinutes; keeps the current/default message when omitted.' },
+      contract:        {
+        type: 'object', optional: true, description: 'Required when intervalMinutes > 0. What must be true for this heartbeat to end, and how long it may run.',
+        properties: {
+          done:       { type: 'string', description: 'Plain-words stop condition, e.g. "all 3 sub-PRs merged into the epic".' },
+          maxMinutes: { type: 'number', optional: true, description: 'Lifetime in minutes; default 360, at most 1440 (24 h).' },
+          watchJobId: { type: 'string', optional: true, description: 'Optional delegated job id; when that job finishes the heartbeat turns off.' },
+        },
+      },
+      contractMet:     { type: 'string', optional: true, description: 'One-line evidence that the contract is met. Send alone; turns the heartbeat off with stopReason contract_met.' },
+      reason:          { type: 'string', optional: true, description: 'Why you are turning it off; only with intervalMinutes 0.' },
     },
     operationTypes: ['read', 'update'],
     loader:         () => import('./set_heartbeat'),

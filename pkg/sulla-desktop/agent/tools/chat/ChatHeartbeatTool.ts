@@ -28,11 +28,28 @@ export abstract class ChatHeartbeatTool extends BaseTool {
   }
 
   protected report(status: ChatHeartbeatStatus): string {
+    const now = Date.now();
+    const timeLeftMinutes = status.enabled && status.expiresAt !== null
+      ? Math.max(0, Math.round((status.expiresAt - now) / 60_000)) : null;
     return JSON.stringify({
       enabled: status.enabled, intervalMinutes: status.intervalMinutes, nextAt: status.nextAt,
       paused: status.paused ?? false, actor: status.actor ?? null, changedAt: status.changedAt ?? null,
+      startedAt: status.enabled ? status.startedAt : null,
       expiresAt: status.enabled ? status.expiresAt : null,
+      timeLeftMinutes,
+      timeLeft: timeLeftMinutes === null ? null : this.formatMinutes(timeLeftMinutes),
       message: status.enabled ? (status.message ?? null) : null,
+      contract: status.contract ?? null,
+      stopReason: status.enabled ? null : (status.stopReason ?? null),
+      stopNote: status.enabled ? null : (status.stopNote ?? null),
+      stoppedAt: status.enabled ? null : (status.stoppedAt ?? null),
     });
+  }
+
+  private formatMinutes(total: number): string {
+    const hours = Math.floor(total / 60);
+    const rest = total % 60;
+    if (!hours) return `${ rest }m`;
+    return rest ? `${ hours }h ${ rest }m` : `${ hours }h`;
   }
 }

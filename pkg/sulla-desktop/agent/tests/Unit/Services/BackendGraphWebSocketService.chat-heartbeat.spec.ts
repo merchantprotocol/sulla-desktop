@@ -102,6 +102,8 @@ async function fixture(saved: BaseThreadState | null = null) {
   const records = new MemoryChatHeartbeatStore();
   const makeAuthority = (now: () => number = Date.now) => new ChatHeartbeatServiceProvider({
     records, jobHeartbeats: new MemoryHeartbeatStore(), now,
+    // Restore checks whether the chat or job task still exists; keep those lookups off the real database.
+    conversationForThread: async() => null, taskForThread: async() => null,
   }).scheduler();
   const sendHuman = (target = humanChannel) => (service as any).handleChannelMessage(target, 'sulla-desktop', {
     type: 'user_message',

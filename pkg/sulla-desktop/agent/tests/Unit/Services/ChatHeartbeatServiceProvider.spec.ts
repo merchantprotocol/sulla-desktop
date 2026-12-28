@@ -32,8 +32,8 @@ describe('Desktop heartbeat composition', () => {
     expect(getChatHeartbeatService()).toBe(chatHeartbeatProvider.scheduler());
   });
 
-  it('imports exact delegated records once without retaining the former automatic cutoff', async() => {
-    // risk: stale linkage wakes another task or the former floor/expiry silently survives restart.
+  it('imports exact delegated records once, bounded to 6 h from restore', async() => {
+    // risk: stale linkage wakes another task, or a pre-contract heartbeat restores with no end (Dec 28, 2026 contracts epic).
     vi.setSystemTime(8 * 60 * 60_000);
     let changed: ((before: AgentJob, after: AgentJob) => void | Promise<void>) | undefined;
     const record: ChatHeartbeatJobRecord = {
@@ -56,7 +56,7 @@ describe('Desktop heartbeat composition', () => {
     });
     const provider = make();
     await provider.rehydrateJobHeartbeats();
-    expect(await provider.scheduler().read('task-thread')).toMatchObject({ enabled: true, intervalMinutes: 1, expiresAt: null, actor: 'agent' });
+    expect(await provider.scheduler().read('task-thread')).toMatchObject({ enabled: true, intervalMinutes: 1, expiresAt: 14 * 60 * 60_000, actor: 'agent' });
     expect(await provider.scheduler().read('other-thread')).toMatchObject({ enabled: false, revision: 0 });
     expect(await provider.scheduler().read('expired-thread')).toMatchObject({ enabled: false, revision: 0 });
     await vi.advanceTimersByTimeAsync(60_000);
@@ -68,9 +68,10 @@ describe('Desktop heartbeat composition', () => {
     expect(await make().scheduler().read('task-thread')).toMatchObject({ enabled: false, actor: 'system' });
   });
 
-  it('delivers to the authenticated thread when a historical or missing job link cannot be used', async() => {
-    // risk: stale linkage either rejects the caller or silently wakes a dead/sibling job task.
-    const callerThreads = ['closed-task-thread', 'missing-task-thread', 'unverified-task-thread', 'lookup-error-thread'];
+  it('delivers to the authenticated chat thread when no job link applies, and refuses ended job tasks', async() => {
+    // risk: stale linkage silently wakes a dead/sibling job task, or arms a heartbeat no job end can stop.
+    // Dec 28, 2026 contracts epic: a heartbeat on a job thread whose task ended or can't be verified is refused.
+    const callerThreads = ['missing-task-thread', 'lookup-error-thread'];
     const lookups = new Map([
       ['closed-task-thread', { jobId: 'closed-job', taskIndex: 0, jobStatus: 'completed', taskStatus: 'completed' }],
       ['missing-task-thread', null],
@@ -86,12 +87,13 @@ describe('Desktop heartbeat composition', () => {
       hasRunningChildren: async() => false,
     });
 
-    for (const threadId of callerThreads) {
-      const status = await provider.scheduler().configure(threadId, {
-        intervalMinutes: 5, message: `Check ${ threadId }`, setBy: 'agent',
-      }, () => provider.route(threadId, 'authenticated-caller-channel'));
-      expect(status.enabled).toBe(true);
+    const set = (threadId: string) => provider.scheduler().configure(threadId, {
+      intervalMinutes: 5, message: `Check ${ threadId }`, setBy: 'agent', contract: { done: 'Checked' },
+    }, () => provider.route(threadId, 'authenticated-caller-channel'));
+    for (const threadId of ['closed-task-thread', 'unverified-task-thread']) {
+      await expect(set(threadId)).rejects.toThrow(/already ended/);
     }
+    for (const threadId of callerThreads) expect((await set(threadId)).enabled).toBe(true);
 
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     await vi.dynamicImportSettled();
@@ -118,7 +120,7 @@ describe('Desktop heartbeat composition', () => {
       taskForThread: async() => ({ jobId: 'open-job', taskIndex: 0, jobStatus: 'running', taskStatus }),
     });
 
-    await expect(provider.route('open-thread', 'caller-channel')).resolves.toEqual({
+    await expect(provider.route('open-thread', 'caller-channel')).resolves.toMatchObject({
       channel: 'manager-channel', target: { jobId: 'open-job', taskIndex: 0 },
     });
   });
