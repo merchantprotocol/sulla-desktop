@@ -55,7 +55,7 @@ class Fixture {
   }
 
   write(threadId = 'thread-a') {
-    return this.authority.configure(threadId, { intervalMinutes: 1, setBy: 'agent' }, async() => ({ channel: 'sulla-desktop' }));
+    return this.authority.configure(threadId, { intervalMinutes: 1, setBy: 'agent', contract: { done: 'Test work finished' } }, async() => ({ channel: 'sulla-desktop' }));
   }
 }
 

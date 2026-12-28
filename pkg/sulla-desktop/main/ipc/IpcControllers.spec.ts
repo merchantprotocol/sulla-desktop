@@ -31,6 +31,7 @@ import { BookmarksIpcController } from '../bookmarksIpc';
 import { TabsIpcController } from '../browserTabs/tabsIpc';
 import { ChatArtifactsIpcController } from '../chatArtifactsIpc';
 import { ChatHeartbeatIpcController } from '../chatHeartbeatIpc';
+import { HeartbeatAdminIpcController } from '../heartbeatAdminIpc';
 import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationMessagesIpcController } from '../conversationMessagesIpc';
 import { DashboardPromptBridgeGuard } from '../dashboard/DashboardPromptBridgeGuard';
@@ -77,6 +78,7 @@ describe('IpcController channel registration', () => {
     ['tabs', ipc => new TabsIpcController(ipc, { list: vi.fn(), getActiveAssetId: vi.fn(), open: vi.fn(), close: vi.fn(), setActive: vi.fn(), onChange: vi.fn() }, { allWebContents: () => [], browserSession: () => null, send: vi.fn() }), ['tabs:list', 'tabs:active', 'tabs:open', 'tabs:close', 'tabs:setActive']],
     ['model routing', ipc => new ModelRoutingIpcController(ipc, { router: { onStatusChange: vi.fn() } as any, recommendedState: vi.fn(), listAgents: vi.fn(), onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }), ['model-routing:preview', 'chat-workflow:outcomes', 'chat-workflow:history', 'chat-workflow:get', 'chat-workflow:save', 'chat-workflow:execution', 'model-routing:get', 'model-routing:set', 'model-routing:reset', 'model-routing:worker-set', 'model-routing:refresh', 'model-routing:cli-check', 'model-routing:cli-update']],
     ['chat heartbeat', ipc => new ChatHeartbeatIpcController(ipc, () => ({}) as any, async() => ({ channel: 'sulla-desktop' })), ['chat-heartbeat:register', 'chat-heartbeat:set', 'chat-heartbeat:unregister']],
+    ['heartbeat admin', ipc => new HeartbeatAdminIpcController(ipc, () => ({ listActive: vi.fn(), turnOff: vi.fn(), onChange: vi.fn() }), vi.fn()), ['heartbeats-admin:list', 'heartbeats-admin:turn-off']],
     ['extension ui', ipc => new ExtensionUiIpcController(ipc, { readGuard: guard as any, onHookAudit: vi.fn(async() => undefined), broadcast: vi.fn() }), ['extensions-ui:list', 'extension-permissions:local', 'extension-permissions:list', 'extension-permissions:audit', 'extension-permissions:set-hook', 'extension-permissions:revoke-all', 'extension-permissions:set-rail-hidden']],
     ['chat messages', ipc => new ChatMessagesIpcController(ipc, { saveThreadDelta: vi.fn(), loadThreadState: vi.fn(), loadThreadStatePage: vi.fn(), loadMessagesBefore: vi.fn(), deleteThreadState: vi.fn(), deleteMessages: vi.fn(), getMessageCount: vi.fn() }, log), ['chat-messages:save', 'chat-messages:load', 'chat-messages:tool-payload', 'chat-messages:load-before', 'chat-messages:delete', 'chat-messages:delete-messages', 'chat-messages:message-count']],
     ['chat artifacts', ipc => new ChatArtifactsIpcController(ipc, { service: () => ({}) as any, readGuard: guard as any, getArtifactById: vi.fn(), getHistoryByThread: vi.fn() }), ['chat-artifacts:list', 'chat-artifacts:get', 'chat-artifacts:open-file', 'chat-artifacts:get-by-id', 'chat-artifacts:save', 'chat-artifacts:close', 'chat-artifacts:focus', 'chat-artifacts:reopen', 'chat-artifacts:retry-files-registration']],
@@ -260,6 +262,29 @@ describe('IpcController delegation', () => {
     expect(await ipc.invoke('chat-heartbeat:set', { sender: {} }, { threadId: 't', config: {} })).toEqual({ success: false, error: 'chat heartbeat is not registered' });
     expect(ipc.invoke('chat-heartbeat:unregister', { sender: {} }, { threadId: ' t ', viewId: 'view' })).toEqual({ success: true });
     expect(service.configure).not.toHaveBeenCalled();
+  });
+
+  // Story: Jonathon can see every running heartbeat in Live Agents and turn one off with one click
+  // Asked: Dec 28, 2026 · Source: Jonathon in chat (heartbeat contracts epic)
+  // Catches: Turn off hitting the wrong thread or a silent failure, or the list not refreshing on change
+  it('heartbeat admin: lists, turns off with the Live Agents reason, and broadcasts changes', async() => {
+    const ipc = new FakeIpc();
+    let changed: (() => void) | undefined;
+    const port = {
+      listActive: vi.fn(async() => [{ threadId: 't1' }] as any),
+      turnOff: vi.fn(async() => undefined),
+      onChange: vi.fn((listener: () => void) => { changed = listener; return () => undefined }),
+    };
+    const broadcast = vi.fn();
+    new HeartbeatAdminIpcController(ipc, () => port, broadcast).register();
+    expect(await ipc.invoke('heartbeats-admin:list', {})).toEqual({ success: true, heartbeats: [{ threadId: 't1' }] });
+    expect(await ipc.invoke('heartbeats-admin:turn-off', {}, { threadId: ' t1 ' })).toEqual({ success: true });
+    expect(port.turnOff).toHaveBeenCalledWith('t1', 'turned_off_live_agents');
+    expect(await ipc.invoke('heartbeats-admin:turn-off', {}, { threadId: '  ' })).toEqual({ success: false, error: 'threadId is required' });
+    port.turnOff.mockRejectedValueOnce(new Error('storage offline'));
+    expect(await ipc.invoke('heartbeats-admin:turn-off', {}, { threadId: 't1' })).toMatchObject({ success: false, error: expect.stringContaining('storage offline') });
+    changed?.();
+    expect(broadcast).toHaveBeenCalledWith('heartbeats-admin:changed');
   });
 
   it('chat artifacts: get-by-id hides deleted histories', async() => {
