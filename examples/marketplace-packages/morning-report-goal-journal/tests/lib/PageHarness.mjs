@@ -8,8 +8,9 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 import { PackagePaths } from './PackagePaths.mjs';
 
 export class PageHarness {
-  constructor({ appDir, page, bridge, hash = '' }) {
+  constructor({ appDir, page, bridge, hash = '', clock = null }) {
     this.appDir = appDir;
+    this.clock = clock;
     this.page = page;
     this.bridge = bridge;
     this.hash = hash;
@@ -74,6 +75,7 @@ export class PageHarness {
       virtualConsole,
       beforeParse: (win) => {
         this.stubBrowserApis(win);
+        this.clock?.install(win);
         this.bridge.install(win);
         win.addEventListener('error', ev => this.errors.push(`uncaught: ${ this.shortStack(ev.error) || ev.message }`));
         win.addEventListener('unhandledrejection', ev => this.errors.push(`unhandledrejection: ${ this.shortStack(ev.reason) || ev.reason }`));
