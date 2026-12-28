@@ -40,19 +40,21 @@ export class AgentContainerOwnerLivenessGuard {
   async check(container: AgentContainerInventoryItem): Promise<AgentContainerOwnerLiveness> {
     const jti = container.labels['com.sulla.capability-jti'];
     const jobId = container.labels['com.sulla.job-id']?.trim() || undefined;
-    const threadId = this.threadIdOf(container);
+    const threadIds = this.threadIdsOf(container, jobId);
     try {
       if (jti && this.sources.hasLiveLifecycle(jti)) return { live: true, reason: 'lifecycle-live' };
-      if (!jobId && !threadId) return { live: true, reason: 'owner-unknown' };
-      // Both keys, before anything else: a legacy or thread-less job container is still bound by its job id.
+      if (!jobId && threadIds.length === 0) return { live: true, reason: 'owner-unknown' };
+      // Every key, before anything else: a legacy or thread-less job container is still bound by its job id.
       const probes = [
         ...(jobId ? [this.sources.runtimeBound({ jobId })] : []),
-        ...(threadId ? [this.sources.runtimeBound({ threadId })] : []),
+        ...threadIds.map(threadId => this.sources.runtimeBound({ threadId })),
       ];
       if (probes.includes(undefined)) return { live: true, reason: 'runtime-rehydrating' };
       if (probes.includes(true)) return { live: true, reason: 'runtime-bound' };
-      if (threadId && this.sources.isRecovering(threadId)) return { live: true, reason: 'recovering' };
-      if (threadId && await this.sources.isExecutionOwned(threadId)) return { live: true, reason: 'execution-owned' };
+      for (const threadId of threadIds) {
+        if (this.sources.isRecovering(threadId)) return { live: true, reason: 'recovering' };
+        if (await this.sources.isExecutionOwned(threadId)) return { live: true, reason: 'execution-owned' };
+      }
     } catch {
       return { live: true, reason: 'liveness-unreadable' };
     }
@@ -60,12 +62,15 @@ export class AgentContainerOwnerLivenessGuard {
     return { live: false };
   }
 
-  /** The owning thread: the thread label, or `<thread>` from a chat container's `chat-<thread>` job id. */
-  private threadIdOf(container: AgentContainerInventoryItem): string | undefined {
+  /**
+   * Every thread that may own the container: the thread label and `<thread>` from a chat
+   * container's `chat-<thread>` job id. When the two disagree both are checked, so a mislabelled
+   * container is not-live only when neither thread is live.
+   */
+  private threadIdsOf(container: AgentContainerInventoryItem, jobId: string | undefined): string[] {
     const labelled = container.labels['com.sulla.thread-id']?.trim();
-    if (labelled) return labelled;
-    const jobId = container.labels['com.sulla.job-id']?.trim() ?? '';
+    const fromJob = jobId?.startsWith('chat-') ? jobId.slice('chat-'.length) : '';
 
-    return jobId.startsWith('chat-') && jobId.length > 'chat-'.length ? jobId.slice('chat-'.length) : undefined;
+    return [...new Set([labelled, fromJob].filter((thread): thread is string => Boolean(thread)))];
   }
 }

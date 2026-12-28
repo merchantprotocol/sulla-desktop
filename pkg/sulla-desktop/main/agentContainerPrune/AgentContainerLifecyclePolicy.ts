@@ -97,7 +97,7 @@ export class AgentContainerLifecyclePolicy {
    * the remover proves pushed or backs up first). So an exited chat container is removable after
    * the terminal grace (shorter under disk pressure) when its thread owns no nonterminal delegated
    * job, and an older generation a newer one superseded is removable after the same grace whatever
-   * the thread is doing, because recovery never resumes it again. Unknown thread state keeps it.
+   * the thread is doing, because recovery never resumes it again. Unknown thread state keeps it, superseded or not.
    */
   private assessChat(
     evidence: AgentContainerPruneEvidence | undefined,
@@ -108,10 +108,10 @@ export class AgentContainerLifecyclePolicy {
     jobId: string,
     taskIndex: number,
   ): AgentContainerLifecycleDecision {
-    if (!context.supersededBy) {
-      if (evidence?.status !== 'chat-lifecycle') return this.keep('chat-thread-state-unknown', jobId, taskIndex);
-      if (evidence.threadActive) return this.keep('chat-thread-active', jobId, taskIndex);
-    }
+    // Unknown state (an unreadable thread, or a thread label that disagrees with chat-<thread>) keeps
+    // even a superseded generation: supersession only waives an active thread, never missing evidence.
+    if (evidence?.status !== 'chat-lifecycle') return this.keep('chat-thread-state-unknown', jobId, taskIndex);
+    if (evidence.threadActive && !context.supersededBy) return this.keep('chat-thread-active', jobId, taskIndex);
     const regular = this.settings.terminalGraceMs ?? DEFAULT_AGENT_CONTAINER_TERMINAL_GRACE_MS;
     const requiredAgeMs = mode === 'low-disk' ? Math.min(regular, this.settings.lowDiskGraceMs ?? DEFAULT_AGENT_CONTAINER_LOW_DISK_GRACE_MS) : regular;
     if (ageMs < requiredAgeMs) return this.keep(`${ mode === 'low-disk' ? 'low-disk' : 'idle-chat' }-grace-not-met`, jobId, taskIndex);

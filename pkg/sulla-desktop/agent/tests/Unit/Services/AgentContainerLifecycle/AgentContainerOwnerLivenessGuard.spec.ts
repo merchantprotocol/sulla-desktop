@@ -138,6 +138,36 @@ describe('AgentContainerOwnerLivenessGuard without a thread label (H1)', () => {
   });
 });
 
+describe('a chat container whose thread label disagrees with chat-<thread> (M2)', () => {
+  const mislabelled = () => container({ 'com.sulla.job-id': 'chat-threadA', 'com.sulla.thread-id': 'threadB' });
+
+  // risk: irreversible side effect — the job-id thread is checked even when the label names another thread
+  it.each([
+    ['recovering', { isRecovering: (thread: string) => thread === 'threadA' }],
+    ['execution-owned', { isExecutionOwned: async(thread: string) => thread === 'threadA' }],
+    ['runtime-bound', { runtimeBound: (owner: { threadId?: string }) => owner.threadId === 'threadA' }],
+  ] as const)('keeps it when only the chat-<thread> thread is %s', async(reason, override) => {
+    const guard = new AgentContainerOwnerLivenessGuard(sources(override as Partial<AgentContainerOwnerLivenessSources>));
+
+    expect(await guard.check(mislabelled())).toEqual({ live: true, reason });
+  });
+
+  // risk: disk full — control: neither thread live, the guard is not a blanket keep
+  it('reports not live when neither thread is live', async() => {
+    expect(await new AgentContainerOwnerLivenessGuard(sources()).check(mislabelled())).toEqual({ live: false });
+  });
+
+  // risk: irreversible side effect — supersession never waives unknown chat state
+  it.each(['timer', 'low-disk'] as const)('lifecycle policy keeps a superseded chat generation with unknown thread state in %s mode', (mode) => {
+    const settings = { enabled: true, idleRetentionMs: 24 * HOUR, lowDiskTriggerFreeBytes: 1, lowDiskTargetFreeBytes: 2, terminalGraceMs: 6 * HOUR, recoveryGraceMs: 6 * HOUR, lowDiskGraceMs: HOUR };
+    const policy = new AgentContainerLifecyclePolicy(settings);
+
+    expect(policy.assess(mislabelled(), { status: 'unknown' }, NOW, mode, { supersededBy: 'newer' })).toMatchObject({ action: 'keep', reason: 'chat-thread-state-unknown' });
+    // control: a superseded generation with readable state is still removable while its thread is active
+    expect(policy.assess(mislabelled(), { status: 'chat-lifecycle', threadActive: true }, NOW, mode, { supersededBy: 'newer' })).toMatchObject({ action: 'remove', state: 'superseded' });
+  });
+});
+
 describe('DesktopAgentOwnerLivenessSources reads the launcher capability set itself', () => {
   // risk: irreversible side effect — a lifecycle opened in LauncherCapabilityLiveSet is live to cleanup until released
   it('reports an open hold as live and a released one as not live', async() => {
