@@ -97,7 +97,7 @@ describe('PendingDecisionRepository', () => {
     const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("NULLIF(record#>>'{payload,filesPublishRequestId}','') IS NOT NULL");
     expect(sql).toContain('RETURNING record');
-    expect(params).toEqual(['new-session', 500]);
+    expect(params).toEqual(['new-session', 500, 500 - 24 * 60 * 60 * 1000]);
   });
 
   it('includes system decision envelopes in every durable answer-mailbox claim and recovery filter', async() => {
@@ -320,6 +320,47 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       await expect(repository.findById(inbox.id)).resolves.toMatchObject({ status: 'pending' });
     } finally {
       await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [records.map(row => row.id)]);
+    }
+  });
+
+  // Story: Unanswered questions expire on their own after 24 hours so Decide never fills with stale questions
+  // Asked: 2026-12-24 · Source: Jonathon approved auto-archiving stale decision cards (Memory/sulla/goals.md)
+  // Catches: inbox or top-level questions staying open forever, or the age rule expiring approvals, fresh questions, or settled rows
+  it('expires open questions older than 24 hours as stale while keeping fresh questions, approvals, and settled rows', async() => {
+    const prefix = `stale-question-${ randomUUID() }`;
+    const now = Date.now();
+    const old = now - (24 * 60 * 60 * 1000) - 1;
+    const row = (name: string, patch: Partial<DecisionRecord> = {}): DecisionRecord => ({
+      id: `${ prefix }-${ name }`, conversationId: `${ prefix }-top-level`, channel: 'sulla-desktop', kind: 'question',
+      status: 'pending', title: name, createdAt: old, expiresAt: now + 60_000, attention: 'active',
+      questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }], payload: { answerRoute: 'inbox' }, ...patch,
+    } as DecisionRecord);
+    const records = [
+      row('old-inbox'),
+      row('old-deferred', { status: 'deferred' }),
+      row('old-top-level', { payload: {} }),
+      row('fresh-inbox', { createdAt: now - 60_000 }),
+      row('old-approval', { kind: 'approval', questions: undefined, payload: {} }),
+      row('old-answered', { status: 'answered' }),
+    ];
+    try {
+      for (const record of records) await database.query(
+        'INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
+        [record.id, 'current-session', record.status, JSON.stringify(record)],
+      );
+
+      const expired = await repository.expireOpenDecisions('current-session', now, { ids: records.map(record => record.id) });
+      expect(expired.map(record => record.id).sort())
+        .toEqual(['old-deferred', 'old-inbox', 'old-top-level'].map(name => `${ prefix }-${ name }`).sort());
+      for (const record of expired) {
+        expect(record).toMatchObject({ status: 'expired', expiredReason: 'stale_question' });
+        expect(record).not.toHaveProperty('attention');
+      }
+      await expect(repository.findById(`${ prefix }-fresh-inbox`)).resolves.toMatchObject({ status: 'pending' });
+      await expect(repository.findById(`${ prefix }-old-approval`)).resolves.toMatchObject({ status: 'pending' });
+      await expect(repository.findById(`${ prefix }-old-answered`)).resolves.toMatchObject({ status: 'answered' });
+    } finally {
+      await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [records.map(record => record.id)]);
     }
   });
 
