@@ -293,7 +293,7 @@ export class AgentContainerPruner {
     const usedBefore = this.vmUsedPercent(before);
     const usedTrigger = settings.lowDiskTriggerUsedPercent;
     const overUsedTrigger = usedTrigger !== undefined && usedBefore !== undefined && usedBefore >= usedTrigger;
-    const underTrigger = (freeBefore !== undefined && freeBefore < settings.lowDiskTriggerFreeBytes) || overUsedTrigger;
+    const underTrigger = (freeBefore !== undefined && freeBefore <= settings.lowDiskTriggerFreeBytes) || overUsedTrigger;
     const mode: AgentContainerLifecycleMode = underTrigger || settings.pressureLowDisk === true ? 'low-disk' : 'timer';
     const path: AgentContainerPrunePath = mode === 'low-disk' || input.path === 'pressure' ? 'pressure' : 'timer';
     const skippedCounts: Record<string, number> = {};
@@ -312,7 +312,7 @@ export class AgentContainerPruner {
     }
     this.orderLifecycleCandidates(candidates);
     if (mode === 'low-disk') {
-      const cause = overUsedTrigger ? `VM disk ${ usedBefore }% used >= trigger ${ usedTrigger }%` : underTrigger ? `VM free ${ freeBefore } bytes < trigger ${ settings.lowDiskTriggerFreeBytes }` : `storage pressure at the 95% tier (VM free ${ freeBefore } bytes)`;
+      const cause = overUsedTrigger ? `VM disk ${ usedBefore }% used >= trigger ${ usedTrigger }%` : underTrigger ? `VM free ${ freeBefore } bytes <= trigger ${ settings.lowDiskTriggerFreeBytes }` : `storage pressure at the 95% tier (VM free ${ freeBefore } bytes)`;
       this.dependencies.logger.warn(`Low disk: ${ cause }; timers overridden until free > ${ settings.lowDiskTargetFreeBytes }.`);
     }
 

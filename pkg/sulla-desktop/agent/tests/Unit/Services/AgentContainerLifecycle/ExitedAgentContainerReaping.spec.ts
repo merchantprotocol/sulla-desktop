@@ -504,6 +504,18 @@ describe('terminal jobs wait their grace, then need a clean receipt', () => {
     expect(policy.assess(candidate, COMPLETED, NOW, 'low-disk')).toMatchObject({ action: 'remove', reason: 'low-disk' });
   });
 
+  // risk: disk full — L2: free space exactly at the trigger is low disk for the pass too, as it is for the scheduler that started it
+  it('runs in low-disk mode when VM free space equals the trigger exactly', async() => {
+    const settings = { ...SETTINGS, lowDiskTriggerUsedPercent: undefined };
+    docker.freeBytes = settings.lowDiskTriggerFreeBytes;
+    // Past the 1 h low-disk grace, inside the 6 h terminal grace: only a low-disk pass removes it.
+    docker.addClean(generation('at-trigger', 'agent-job-at-trigger', 2 * HOUR), COMPLETED);
+
+    await pruner(docker, settings).runScheduledPass();
+
+    expect(docker.removed).toEqual(['at-trigger']);
+  });
+
   // risk: data loss — backup must be fully verified before docker rm can destroy unpushed or dirty work.
   it('verifies a recovery backup before removing a terminal container with unpushed work', async() => {
     const order: string[] = [];

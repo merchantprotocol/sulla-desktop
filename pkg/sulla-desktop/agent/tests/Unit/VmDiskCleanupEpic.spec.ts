@@ -350,6 +350,34 @@ describe('S4 · low disk stops wake admission from starving the agent-container 
     await scheduler.stop();
   });
 
+  // risk: irreversible side effect — L1: a scheduler stopped while a low-disk check waits on the in-flight pass starts no new pass
+  it('starts no pressure pass after stop() lands while the low-disk check awaits the in-flight pass', async() => {
+    let finishPass!: () => void;
+    const firstPass = new Promise<never>(resolve => { finishPass = () => resolve({} as never) });
+    const pruner = { runScheduledPass: vi.fn().mockReturnValueOnce(firstPass).mockResolvedValue({} as never) };
+    const timers: PruneSchedulerTimers = {
+      setTimeout: () => ({} as ReturnType<typeof setTimeout>),
+      clearTimeout: () => undefined,
+      setInterval: () => ({} as ReturnType<typeof setInterval>),
+      clearInterval: () => undefined,
+    };
+    const check = { read: vi.fn(async() => lowReading) };
+    const scheduler = new AgentContainerPruneScheduler(pruner, logger(), 300_000, 5_000, timers, () => ({ defer: false, reasons: [] }), { check });
+    scheduler.start();
+    const healthyPass = scheduler.runNow();
+    await vi.waitFor(() => expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1));
+
+    const lowDisk = scheduler.checkForLowDisk();
+    await vi.waitFor(() => expect(check.read).toHaveBeenCalled());
+    // Let the check read the disk and park on the in-flight pass before stop() lands.
+    await new Promise(resolve => setImmediate(resolve));
+    const stopped = scheduler.stop();
+    finishPass();
+    await Promise.all([healthyPass, lowDisk, stopped]);
+
+    expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1);
+  });
+
   describe('AgentContainerPruneLowDiskCheck', () => {
     const usage = (freeGiB: number | null) => ({
       read: async() => ({

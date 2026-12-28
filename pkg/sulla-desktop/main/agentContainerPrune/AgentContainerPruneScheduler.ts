@@ -138,6 +138,8 @@ export class AgentContainerPruneScheduler {
     // then run again so the pressure-specific one-hour grace is actually applied.
     const active = this.inFlight;
     if (active) await active;
+    // stop() may have run while that pass finished; a stopped scheduler starts no new pass.
+    if (!this.started) return;
     await this.runNow();
   }
 
