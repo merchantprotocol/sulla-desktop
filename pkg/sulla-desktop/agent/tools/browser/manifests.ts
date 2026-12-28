@@ -44,7 +44,7 @@ export const browserToolManifests: ToolManifest[] = [
 
   {
     name:        'tab',
-    description: 'Open or navigate the inline browser card for this chat, remove its session, or ask the human to take over. When opening (action=upsert), the response includes a dehydrated DOM snapshot. Reuse the same assetId to navigate that session; opening another site creates a separate session. For sign-in, 2FA, or captcha, call action=needs_human with a reason so the human gets a durable task in this chat. Agent calls never activate or control the human\'s browser tabs.',
+    description: 'Open or navigate the inline browser card for this chat, remove its session, or ask the human to take over. When opening (action=upsert), the response includes a dehydrated DOM snapshot. Reuse the same assetId to navigate that session; opening another site creates a separate session. Tabs open in the background by default: they never take focus or change the human\'s active Desktop tab. A sub-agent\'s browser session closes automatically after 30 minutes with no tool call against it. Foreground is opt-in: pass foreground.reason only when the human must see the page or the site only works in a focused tab; at most one agent foreground tab exists across the whole fleet, so a request without a reason or while another agent holds it is refused and the tab opens in the background (the response says why). Call action=remove when done to free the foreground slot. For sign-in, 2FA, or captcha, call action=needs_human with a reason so the human gets a durable task in this chat.',
     category:    'browser',
     schemaDef:   {
       action:    { type: 'enum', enum: ['upsert', 'remove', 'needs_human'], default: 'upsert', description: 'upsert opens or navigates an inline browser session; remove closes it by assetId; needs_human posts a durable human task and pauses the agent until hand-back.' },
@@ -55,7 +55,9 @@ export const browserToolManifests: ToolManifest[] = [
       url:       { type: 'string', optional: true, description: 'Required when action=upsert and assetType=browser.' },
       reason:    { type: 'string', optional: true, description: 'Required for action=needs_human. Explain why human control is needed, e.g. sign-in, 2FA, or captcha.' },
       content:   { type: 'string', optional: true, description: 'Document HTML/markdown content (for assetType=document).' },
-      active:    { type: 'boolean', optional: true, default: false, description: 'Ignored by agent callers; agent browser sessions never activate a tab.' },
+      active:    { type: 'boolean', optional: true, default: false, description: 'Do not use. active=true without foreground.reason is a foreground request with no reason: refused, and the tab opens in the background.' },
+      foreground: { type: 'object', optional: true, properties: { reason: { type: 'string', description: 'Why this tab must be the human\'s active Desktop tab (logged). Required, at least 8 characters.' } }, description: 'Opt-in foreground for action=upsert: opens the session as the active Desktop tab if the fleet-wide single foreground slot is free. Otherwise the tab opens in the background and the response explains the refusal.' },
+      foregroundReason: { type: 'string', optional: true, description: 'Shorthand for foreground.reason.' },
       collapsed: { type: 'boolean', optional: true, default: true },
       refKey:    { type: 'string', optional: true },
     },
@@ -265,7 +267,7 @@ export const browserToolManifests: ToolManifest[] = [
   },
   {
     name:        'background_browse',
-    description: 'Browse the web in a hidden tab without disrupting the user\'s visible browser. Open pages, read content, capture screenshots, navigate, and close — all in the background. Ideal for research, checking URLs, or scraping data while the user works.',
+    description: 'Browse the web in a hidden tab without disrupting the user\'s visible browser. Open pages, read content, capture screenshots, navigate, and close — all in the background; hidden tabs never take focus or change the active Desktop tab. Close tabs when done: a hidden tab with no read, navigate or screenshot call for 30 minutes is closed automatically. Ideal for research, checking URLs, or scraping data while the user works.',
     category:    'browser',
     schemaDef:   {
       viewport: { type: 'object', optional: true, properties: viewportProperties, description: 'CSS dimensions. Persistent for open (default 1440x900), one-shot for screenshot.' },
