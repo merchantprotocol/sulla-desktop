@@ -86,6 +86,37 @@ describe('AgentJobRepository.recentSpawnJob', () => {
   });
 });
 
+describe('AgentJobRepository.recentSpawnJob with a dead task under a live job (PR #4729)', () => {
+  // Story: Relaunching a worker whose task errored is never answered with the dead job just because the job row still reads running or completed
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 6, spawn dedupe), review finding S4
+  // Catches: the dedupe SQL matching on job status alone, so a retry gets handed a task that already ended in error/stopped/lost/blocked
+  it('does not return a job whose only task ended badly, but still returns one whose task is live', async() => {
+    const db = new PGlite();
+    try {
+      await db.exec(`CREATE TABLE agent_jobs (
+        job_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ,
+        task_count INTEGER DEFAULT 1, results JSONB DEFAULT '[]'::jsonb, tasks JSONB NOT NULL DEFAULT '[]'::jsonb, error TEXT,
+        parent_channel TEXT, parent_thread_id TEXT, parent_agent_id TEXT, visibility TEXT, parent_job_id TEXT, parent_task_index INTEGER,
+        parent_job_detached BOOLEAN DEFAULT FALSE, project_task_ids JSONB DEFAULT '[]'::jsonb, completion_delivered_at TIMESTAMPTZ,
+        waiting_on_children INTEGER DEFAULT 0, restart_resume_count INTEGER DEFAULT 0, dismissed_at TIMESTAMPTZ,
+        stopped_by JSONB, stop_reason TEXT, orphaned_child_notices JSONB DEFAULT '[]'::jsonb)`);
+      const repo = new AgentJobRepository({ select: async(sql: string, params?: unknown[]) => (await db.query(sql, params as any[])).rows } as any);
+      const insert = (jobId: string, jobStatus: string, taskStatus: string) => db.query(
+        `INSERT INTO agent_jobs (job_id, status, parent_thread_id, tasks, created_at) VALUES ($1, $2, 'parent-a', $3::jsonb, to_timestamp($4 / 1000.0))`,
+        [jobId, jobStatus, JSON.stringify([{ label: 'build-it', agentId: 'worker', status: taskStatus }]), NOW - 1_000]);
+      for (const [index, taskStatus] of ['error', 'stopped', 'lost', 'blocked'].entries()) {
+        await insert(`dead-running-${ index }`, 'running', taskStatus);
+        await insert(`dead-completed-${ index }`, 'completed', taskStatus);
+      }
+      expect(await repo.recentSpawnJob('parent-a', undefined, 'build-it', NOW - 30_000)).toBeUndefined();
+      await insert('live', 'running', 'running');
+      expect((await repo.recentSpawnJob('parent-a', undefined, 'build-it', NOW - 30_000))?.jobId).toBe('live');
+    } finally {
+      await db.close();
+    }
+  });
+});
+
 describe('SpawnJobCreator after a failed job', () => {
   const task = (label: string): AgentJobTask => ({ agentId: 'worker', label, prompt: 'work', status: 'queued' });
 

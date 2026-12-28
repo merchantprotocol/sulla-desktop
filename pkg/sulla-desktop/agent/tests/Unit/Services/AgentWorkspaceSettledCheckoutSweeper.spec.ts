@@ -138,3 +138,72 @@ describe('when the sweep runs', () => {
     for (const reason of ['delegated-job-failed', 'delegated-job-stopped', 'delegated-job-cancelled', 'idle-timeout', '']) expect(sweeper.appliesTo(reason), reason).toBe(false);
   });
 });
+
+describe('sweep safety for repos that other work depends on (PR #4728)', () => {
+  // Story: A worker's finished task never deletes a clean checkout that still owns a linked git worktree, so the work living in that worktree isn't orphaned
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 4, workspace sweeper), cross-company review finding M1
+  // Catches: a clean/pushed repo being removed while `.git/worktrees` still lists a live linked worktree
+  it('keeps a clean checkout that owns a linked worktree', async() => {
+    const root = workspace('main-repo');
+    const repo = path.join(root, 'main-repo');
+    const linked = path.join(base, `linked-${ counter }`); // outside the workspace root, still registered in the repo
+    git(repo, 'worktree', 'add', '-q', '-b', 'side', linked);
+
+    const result = await sweep(root);
+
+    expect(result.removed).not.toContain(repo);
+    expect(fs.existsSync(path.join(repo, '.git', 'worktrees'))).toBe(true);
+    expect(fs.existsSync(path.join(linked, '.git'))).toBe(true);
+  });
+
+  // Story: A retained repo that holds unsaved work keeps its nested clean checkouts (submodule-style clones) too, so nothing is deleted from inside it
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 4), review finding M2
+  // Catches: a clean nested clone being deleted out from under a dirty parent; and over-correcting by keeping unrelated clean siblings
+  it('keeps a clean nested clone inside a dirty parent but still sweeps clean siblings', async() => {
+    const root = workspace('parent', 'sibling');
+    const parent = path.join(root, 'parent');
+    const nested = path.join(parent, 'nested');
+    git(parent, 'clone', '-q', remote, 'nested');
+    fs.appendFileSync(path.join(parent, '.git', 'info', 'exclude'), 'nested/\n');
+    fs.appendFileSync(path.join(parent, 'a.txt'), 'unsaved\n');
+
+    const result = await sweep(root);
+
+    expect(fs.existsSync(path.join(nested, '.git'))).toBe(true);
+    expect(fs.readFileSync(path.join(parent, 'a.txt'), 'utf8')).toContain('unsaved');
+    expect(result.removed).toEqual([path.join(root, 'sibling')]);
+  });
+
+  // Story: Unpushed work buried deep inside a clean checkout is never deleted with it
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 4), review finding S1
+  // Catches: the workspace scan (4 levels deep) missing a nested repo with unpushed commits, so the clean parent is removed
+  it('keeps a clean checkout whose nested repo below scan depth has unpushed commits', async() => {
+    const root = workspace('outer');
+    const outer = path.join(root, 'outer');
+    const deepDir = path.join(outer, 'a', 'b', 'c', 'd', 'e');
+    fs.mkdirSync(path.dirname(deepDir), { recursive: true });
+    git(path.dirname(deepDir), 'clone', '-q', remote, 'e');
+    fs.writeFileSync(path.join(deepDir, 'work.txt'), 'x\n');
+    git(deepDir, 'add', '.'); git(deepDir, 'commit', '-q', '-m', 'local only');
+    fs.appendFileSync(path.join(outer, '.git', 'info', 'exclude'), 'a/\n');
+
+    const result = await sweep(root);
+
+    expect(result.removed).toEqual([]);
+    expect(fs.existsSync(path.join(deepDir, 'work.txt'))).toBe(true);
+  });
+
+  // Story: Untracked files are never deleted even if the repo's own config hides them from `git status`
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 4), review finding S1 hardening
+  // Catches: `status.showUntrackedFiles=no` in a repo making the re-check see a clean tree and delete real work
+  it('keeps a checkout with untracked files even when its config hides untracked files', async() => {
+    const root = workspace('quiet');
+    const repo = path.join(root, 'quiet');
+    git(repo, 'config', 'status.showUntrackedFiles', 'no');
+    fs.writeFileSync(path.join(repo, 'precious.txt'), 'x\n');
+    // The scan may or may not see the file; the delete-time re-check must keep it either way.
+    const stdout = (await run('sh', ['-c', AgentWorkspaceSettledCheckoutSweeper.REMOVE_SCRIPT, 'x', root, repo], { env: GIT_ENV })).stdout;
+    expect(stdout).toContain(`K\t${ repo }`);
+    expect(fs.readFileSync(path.join(repo, 'precious.txt'), 'utf8')).toBe('x\n');
+  });
+});

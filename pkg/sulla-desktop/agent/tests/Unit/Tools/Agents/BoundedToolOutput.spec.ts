@@ -7,6 +7,7 @@ import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
 import type { TranscriptReadInput, TranscriptReadPage, TranscriptReadRow } from '../../../../app/Services/TranscriptReadService';
 import { BoundedJsonOutput } from '../../../../app/Formatters/BoundedJsonOutput';
+import { BoundedTranscriptReadService } from '../../../../app/Services/BoundedTranscriptReadService';
 import { CheckAgentJobsWorker } from '../../../../tools/agents/check_agent_jobs';
 import { ReadTranscriptWorker } from '../../../../tools/agents/read_transcript';
 
@@ -220,5 +221,94 @@ describe('check_agent_jobs stays under the relay result cap', () => {
       fieldOffset = body.nextFieldOffset;
     }
     expect(rebuilt).toBe(original);
+  });
+});
+
+describe('truncation summary stays honest and bounded (PR #4729)', () => {
+  const out = new BoundedJsonOutput();
+  const hint = (path: string) => `read ${ path }`;
+  const manyLongFields = (count: number) => Array.from({ length: count }, (_, index) => ({
+    path: `/${ 'deeply_nested_key_'.repeat(6) }${ index }/${ 'child_'.repeat(8) }${ index }`, bytes: 1_000_000 + index,
+  }));
+
+  // Story: Jonathon's agents get a tool result that fits the relay cap even when many fields were truncated, and the result still says how many
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 2, bounded JSON output), review finding S3
+  // Catches: the truncated-field list itself pushing the final envelope over maxBytes (relay rejects it), or silently dropping the count
+  it('attachSummary keeps the whole envelope within maxBytes with more than 50 long truncated paths', () => {
+    const maxBytes = 16_384;
+    const envelope = { count: 3, nextCursor: 'abc', maxBytes, payload: 'p'.repeat(maxBytes - 3_400) };
+    const result = out.attachSummary(envelope, manyLongFields(80), maxBytes);
+    expect(out.bytes(result)).toBeLessThanOrEqual(maxBytes);
+    expect(result.truncatedFieldCount).toBe(80);
+    expect(result.truncatedFields?.length ?? 0).toBeLessThan(80);
+    expect(result.nextCursor).toBe('abc');
+  });
+
+  it('attachSummary lists everything when it fits, and summarize(…, maxBytes) obeys the same cap', () => {
+    const few = manyLongFields(3);
+    const small = out.attachSummary({ maxBytes: 16_384 }, few, 16_384);
+    expect(small.truncatedFields).toEqual(few);
+    expect(small.truncatedFieldCount).toBeUndefined();
+    const capped = out.summarize(manyLongFields(80), 50, 4_096);
+    expect(out.bytes(capped)).toBeLessThanOrEqual(4_096);
+    expect(capped.truncatedFieldCount).toBe(80);
+  });
+
+  // Story: The "truncated fields" list tells an agent exactly which paths to fetch in full, without listing paths that no longer exist
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 2), review finding S3
+  // Catches: a collapsed container being reported alongside its already-removed child paths, or reporting the shortened size instead of the real size to fetch
+  it('reports a collapsed container once, at its original size, with no entries for its dead children', () => {
+    const big = (tag: string) => Object.fromEntries(Array.from({ length: 40 }, (_, index) => [`${ tag }${ index }`, `${ tag }`.repeat(2_000)]));
+    const root = { count: 1, a: big('a'), b: big('b'), c: big('c') };
+    const fitted = out.fit(root, 16_384, hint);
+    expect(out.bytes(fitted.value)).toBeLessThanOrEqual(16_384);
+    const paths = fitted.truncated.map(entry => entry.path);
+    expect(new Set(paths).size).toBe(paths.length);
+    for (const path of paths) {
+      for (const other of paths) expect(path !== other && path.startsWith(`${ other }/`), `${ path } is under ${ other }`).toBe(false);
+    }
+    for (const container of ['a', 'b', 'c']) {
+      const entry = fitted.truncated.find(candidate => candidate.path === `/${ container }`);
+      if (entry) expect(entry.bytes).toBe(Buffer.byteLength(JSON.stringify((root as any)[container]), 'utf8'));
+    }
+    expect(paths.some(path => path.startsWith('/a') || path.startsWith('/b') || path.startsWith('/c'))).toBe(true);
+  });
+
+  // Catches: omitted root-array tail items still listed individually, or the tail reported at its shortened size
+  it('reports an omitted array tail once, at its original size, without entries for omitted items', () => {
+    const items = Array.from({ length: 400 }, (_, index) => ({ id: index, body: 'x'.repeat(3_000) }));
+    const fitted = out.fit(items, 16_384, hint);
+    expect(out.bytes(fitted.value)).toBeLessThanOrEqual(16_384);
+    const kept = (fitted.value as unknown[]).filter(item => typeof item === 'object').length;
+    const tail = fitted.truncated.find(entry => entry.path === `/${ kept }` || /^\/\d+$/.test(entry.path) && Number(entry.path.slice(1)) >= kept);
+    expect(tail).toBeDefined();
+    for (const entry of fitted.truncated) {
+      const index = /^\/(\d+)\//.exec(entry.path);
+      if (index) expect(Number(index[1])).toBeLessThan(Number(tail!.path.slice(1)));
+    }
+    expect(tail!.bytes).toBeGreaterThan(3_000 * 100); // the real omitted size, not a shortened one
+  });
+});
+
+describe('read_transcript cursor never skips rows (PR #4729)', () => {
+  // Story: Jonathon's agents reading a long transcript page by page never lose a row, even when the last returned row was boiled down to a marker
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 2/6, transcript cursor), review finding S5
+  // Catches: nextAfterId taken from the shortened output item (no id once a row is omitted) so the cursor jumps to the end of the page and skips rows
+  it('advances nextAfterId to the last row actually returned, even when that row came back as an omission marker', async() => {
+    class DroppingOutput extends BoundedJsonOutput {
+      // Worst case for the cursor: the packer returns the first two rows with the second reduced to a bare marker string.
+      pack<T>(items: readonly T[]): { items: T[]; truncated: []; count: number } {
+        return { items: [items[0], '[omitted object]' as unknown as T], truncated: [], count: 2 };
+      }
+    }
+    const rows = [1, 2, 3, 4].map(id => row(id, `line-${ id }`));
+    const service = new BoundedTranscriptReadService(new FakeTranscripts(rows) as any, new DroppingOutput());
+    const page = await service.read({ threadId: 'thread-1', limit: 4 }) as any;
+    expect(page.rows).toHaveLength(2);
+    expect(page.nextAfterId).toBe('2');
+    expect(page.nextCursor).toBe('2');
+    expect(page.done).toBe(false);
+    const next = await service.read({ threadId: 'thread-1', limit: 4, afterId: page.nextAfterId }) as any;
+    expect(next.rows[0].id).toBe('3'); // row 3 is not skipped
   });
 });

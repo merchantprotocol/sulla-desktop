@@ -83,3 +83,49 @@ describe('restart recovery never re-parks a task that already resumed', () => {
     expect(AgentTaskParkingService.mirroredJob(parked, 0, 99, 'later')?.tasks[0]).toMatchObject({ wakeAt: 99, waitReason: 'later' });
   });
 });
+
+describe('restart recovery never overwrites a real agents/wait timer (PR #4729)', () => {
+  function raceHarness(scheduleIfAbsent: (wait: any) => Promise<any>) {
+    const waits = {
+      schedule: vi.fn(async(wait: any) => ({ ...wait, waitId: 'overwrite' })),
+      scheduleIfAbsent: vi.fn(scheduleIfAbsent),
+      cancel: vi.fn(async() => true),
+    };
+    const scheduler = { schedule: vi.fn() };
+    const park = vi.fn(async() => true);
+    const guard: StillParkedTaskGuard = { isStillParked: async() => true, parkIfStillParked: park, mirrorIfStillParked: async() => true };
+    return { service: new AgentTaskParkingService(waits as any, async() => true, scheduler as any, async() => false, guard), waits, scheduler, park };
+  }
+
+  // Story: A manager that scheduled its own agents/wait timer while the restart audit was running keeps that timer instead of being overwritten by a 60 s recovery wake
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 1, wake-audit races), review finding M3
+  // Catches: the audit replacing or cancelling a live user-scheduled wait row, so the manager wakes at the wrong time or twice
+  it('does nothing when an active wait row already exists for the task', async() => {
+    const h = raceHarness(async() => null);
+    expect(await h.service.parkIfStillParked('job-1', 0, request)).toBeNull();
+    expect(h.waits.scheduleIfAbsent).toHaveBeenCalledTimes(1);
+    expect(h.waits.schedule).not.toHaveBeenCalled(); // never the overwriting upsert
+    expect(h.waits.cancel).not.toHaveBeenCalled(); // never cancels the existing row
+    expect(h.park).not.toHaveBeenCalled();
+    expect(h.scheduler.schedule).not.toHaveBeenCalled();
+  });
+
+  // Catches: the guarded park still being used with the overwriting upsert when no active wait exists
+  it('schedules through the insert-if-absent path when nothing else owns the wake', async() => {
+    const h = raceHarness(async(wait: any) => ({ ...wait, waitId: 'wait-new' }));
+    expect((await h.service.parkIfStillParked('job-1', 0, request))?.waitId).toBe('wait-new');
+    expect(h.waits.schedule).not.toHaveBeenCalled();
+    expect(h.scheduler.schedule).toHaveBeenCalledTimes(1);
+  });
+
+  // Catches: a task that already re-parked on a real timer (wakeAt mirror set) being treated as an unscheduled orphan and flipped to a recovery wake
+  it('stillParkedJob refuses a parked task that already carries a wakeAt mirror, but the mirror can still be repaired', () => {
+    const wait = { taskIndex: 0, reason: 'recovery', wakeAt: new Date(1_800_000_000_000) };
+    const withTimer = { tasks: [{ status: 'parked', wakeAt: 123, waitReason: 'real timer' }] } as any;
+    expect(AgentTaskParkingService.stillParkedJob(withTimer, wait)).toBeUndefined();
+    const unscheduled = { tasks: [{ status: 'parked' }] } as any;
+    expect(AgentTaskParkingService.stillParkedJob(unscheduled, wait)?.tasks[0]).toMatchObject({ waitReason: 'recovery' });
+    // Mirror repair of a stale/missing wakeAt on a still-parked task keeps working.
+    expect(AgentTaskParkingService.mirroredJob(withTimer, 0, 456, 'fixed')?.tasks[0]).toMatchObject({ wakeAt: 456, waitReason: 'fixed' });
+  });
+});
