@@ -9,7 +9,7 @@
  * - `pending`   keep polling.
  * - `succeeded` the task settled with a deliverable (never the raw job snapshot).
  * - `failed`    the task settled as failed/blocked/stopped/error, or the job is gone.
- * - `parked`    the job is parked for a provider quota, or until a wake time too far away to poll for.
+ * - `parked`    the job is parked for a provider quota, or until a wake time past the step's deadline.
  */
 export type AgentJobOutcome =
   | { state: 'pending' }
@@ -55,7 +55,10 @@ export class AgentStepQuotaExhausted extends AgentStepFailed {
 export interface AgentJobOutcomeExtractorOptions {
   /** Clock used to judge how far away a parked job's wake time is. */
   now?: () => number;
-  /** A non-quota park whose wake time is further away than this is reported as `parked`. */
+  /**
+   * Fallback for callers that pass no step deadline to `inspect()`: a non-quota park whose wake
+   * time is further away than this is reported as `parked`.
+   */
   farParkMs?: number;
 }
 
@@ -92,7 +95,11 @@ export class AgentJobOutcomeExtractor {
     this.farParkMs = options.farParkMs ?? AgentJobOutcomeExtractor.DEFAULT_FAR_PARK_MS;
   }
 
-  inspect(snapshot: unknown, jobId: string, taskIndex = 0): AgentJobOutcome {
+  /**
+   * `deadlineAt` is the step's absolute deadline (epoch ms). A non-quota park fails the step only
+   * when it wakes after that deadline; earlier wakes keep polling. Quota parks always fail fast.
+   */
+  inspect(snapshot: unknown, jobId: string, taskIndex = 0, deadlineAt?: number): AgentJobOutcome {
     const job = this.locate(snapshot, jobId);
     if (!job) return { state: 'failed', status: 'not_found', message: `job ${ jobId } was not found` };
 
@@ -117,7 +124,7 @@ export class AgentJobOutcomeExtractor {
     }
 
     if (jobStatus === 'parked' || this.normalized(task?.lifecycleStatus) === 'parked') {
-      return this.parkedOutcome(job, task) ?? { state: 'pending' };
+      return this.parkedOutcome(job, task, deadlineAt) ?? { state: 'pending' };
     }
 
     return { state: 'pending' };
@@ -267,16 +274,22 @@ export class AgentJobOutcomeExtractor {
     return { status, summary, ...('output' in value ? { output: value.output } : {}) };
   }
 
-  private parkedOutcome(job: JsonRecord, task: JsonRecord | undefined): AgentJobOutcome | undefined {
+  private parkedOutcome(job: JsonRecord, task: JsonRecord | undefined, deadlineAt: number | undefined): AgentJobOutcome | undefined {
     const wakeAt = this.timestamp(task?.wakeAt) ?? this.timestamp(job.wakeAt);
     const quota = this.quotaSignal(job, task);
     if (quota) {
       return { state: 'parked', quota: true, reason: quota.reason, ...(wakeAt !== undefined ? { wakeAt } : {}), ...(quota.providerId ? { providerId: quota.providerId } : {}) };
     }
-    if (wakeAt !== undefined && wakeAt - this.now() > this.farParkMs) {
-      return { state: 'parked', quota: false, reason: this.firstText(task?.waitReason, task?.stateReason) ?? 'parked until a distant wake time', wakeAt };
+    if (wakeAt !== undefined && this.wakesTooLate(wakeAt, deadlineAt)) {
+      return { state: 'parked', quota: false, reason: this.firstText(task?.waitReason, task?.stateReason) ?? 'parked until after the step deadline', wakeAt };
     }
     return undefined;
+  }
+
+  /** Past the step's deadline when one is known; otherwise further away than `farParkMs`. */
+  private wakesTooLate(wakeAt: number, deadlineAt: number | undefined): boolean {
+    if (deadlineAt !== undefined && Number.isFinite(deadlineAt)) return wakeAt > deadlineAt;
+    return wakeAt - this.now() > this.farParkMs;
   }
 
   /** Structured, system-written quota markers only; agent-written text (check-ins, output) is never screened. */
