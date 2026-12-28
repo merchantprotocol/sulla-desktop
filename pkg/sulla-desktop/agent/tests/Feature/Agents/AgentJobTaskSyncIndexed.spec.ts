@@ -112,7 +112,7 @@ class RecordingConnection {
   constructor(private readonly database: TestDatabase) {}
 
   connection(): PostgresConnection {
-    return new PostgresConnection({ query: async(sql: string, bindings?: readonly unknown[]) => {
+    return new PostgresConnection({ query: async(sql, bindings) => {
       const rows = await this.database.query(sql, [...(bindings ?? [])]);
       if (sql.includes('row_unchanged')) this.reads.push(rows);
       return { rows, rowCount: rows.length };
