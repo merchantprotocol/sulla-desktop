@@ -671,7 +671,7 @@ app.post('/v1/runs/:id/resume', requireOwner, requireMutationRole, async(request
     )).rows[0];
     if (!row) return response.status(404).json({ error: 'run not found' });
     let state = row.playbook_state as WorkflowPlaybookState;
-    if (row.wait_kind === 'user-input' && state.pendingDecision) state = resolveDecision(state, String(request.body.input ?? '')).updatedPlaybook;
+    if (row.wait_kind === 'user-input' && state.pendingDecision) state = resolveDecision(state, String(request.body.input ?? ''), { fromAgent: false }).updatedPlaybook;
     const resumed = await pool.query(
       `UPDATE workflow_executions
           SET playbook_state=$2::jsonb,resume_input=NULL,status='running',updated_at=NOW()
