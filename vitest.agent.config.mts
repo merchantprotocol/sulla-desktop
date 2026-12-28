@@ -224,6 +224,11 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/utils/SullaDockerEnvironment.spec.ts',
     'pkg/sulla-desktop/main/extensions/recipeExtension.dockerEnv.spec.ts',
     'pkg/sulla-desktop/main/sullaRecipeDockerEvents.spec.ts',
+    // Agent tabs open in background (epic #4703): idle reaper, foreground policy, parallel tabs, access rules.
+    'pkg/sulla-desktop/agent/services/BrowserTabIdleReaper.spec.ts',
+    'pkg/sulla-desktop/agent/tools/browser/BrowserTabForegroundPolicy.spec.ts',
+    'pkg/sulla-desktop/agent/tools/browser/tab.parallel.spec.ts',
+    'pkg/sulla-desktop/agent/tools/browser/background_browse.access.spec.ts',
   ];
 }
 
