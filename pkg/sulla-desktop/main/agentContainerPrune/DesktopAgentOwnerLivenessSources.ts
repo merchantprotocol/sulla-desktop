@@ -16,7 +16,7 @@ export class DesktopAgentOwnerLivenessSources implements AgentContainerOwnerLive
   constructor(
     private readonly liveSet: Pick<LauncherCapabilityLiveSet, 'hasLiveRun'> = launcherCapabilityLiveSet,
     private readonly recoveries: Pick<ActiveContainerRecoveryRegistry, 'isRecovering'> = ActiveContainerRecoveryRegistry.shared,
-    private readonly probeRuntime: (threadId: string) => boolean | undefined = threadId => probeAgentContainerRuntime(undefined, threadId),
+    private readonly probeRuntime: (jobId?: string, threadId?: string) => boolean | undefined = probeAgentContainerRuntime,
     // Loaded on first use, as agentsIpc does, so the WebSocket service stays out of this module's load order.
     private readonly executionOwned: (threadId: string) => Promise<boolean> = async threadId =>
       (await import('@pkg/agent/services/BackendGraphWebSocketService')).BackendGraphWebSocketService.isThreadExecutionOwned(threadId),
@@ -26,8 +26,8 @@ export class DesktopAgentOwnerLivenessSources implements AgentContainerOwnerLive
     return this.liveSet.hasLiveRun(capabilityJti);
   }
 
-  runtimeBound(threadId: string): boolean | undefined {
-    return this.probeRuntime(threadId);
+  runtimeBound(owner: { jobId: string } | { threadId: string }): boolean | undefined {
+    return 'jobId' in owner ? this.probeRuntime(owner.jobId, undefined) : this.probeRuntime(undefined, owner.threadId);
   }
 
   isRecovering(threadId: string): boolean {

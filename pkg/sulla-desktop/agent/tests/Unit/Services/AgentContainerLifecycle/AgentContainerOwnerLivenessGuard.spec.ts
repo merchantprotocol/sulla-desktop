@@ -9,6 +9,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { AgentContainerRuntimeRegistry, type AgentContainerRuntimeBinding } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { LauncherCapabilityLiveSet } from '@pkg/agent/services/LauncherCapabilityLiveSet';
 import { AgentContainerLifecyclePolicy } from '@pkg/main/agentContainerPrune/AgentContainerLifecyclePolicy';
 import { AgentContainerOwnerLivenessGuard, type AgentContainerOwnerLivenessSources } from '@pkg/main/agentContainerPrune/AgentContainerOwnerLivenessGuard';
@@ -53,7 +54,7 @@ describe('AgentContainerOwnerLivenessGuard', () => {
   // risk: irreversible side effect — each epic B signal on its own keeps the container
   it.each([
     ['lifecycle-live', { hasLiveLifecycle: (jti: string) => jti === 'jti-1' }],
-    ['runtime-bound', { runtimeBound: (thread: string) => thread === 'thread-1' }],
+    ['runtime-bound', { runtimeBound: (owner: { threadId?: string }) => owner.threadId === 'thread-1' }],
     ['runtime-rehydrating', { runtimeBound: () => undefined }],
     ['recovering', { isRecovering: (thread: string) => thread === 'thread-1' }],
     ['execution-owned', { isExecutionOwned: async(thread: string) => thread === 'thread-1' }],
@@ -84,6 +85,56 @@ describe('AgentContainerOwnerLivenessGuard', () => {
 
     expect(result).toEqual({ live: true, reason: 'execution-owned' });
     expect(executing).toHaveBeenCalledWith('thread_42');
+  });
+});
+
+describe('AgentContainerOwnerLivenessGuard without a thread label (H1)', () => {
+  function binding(overrides: Partial<AgentContainerRuntimeBinding> = {}): AgentContainerRuntimeBinding {
+    return { podId: 'pod-1', subject: 's', jobId: 'agent-job-1', deviceId: 'd', workspacePath: '/w', ...overrides };
+  }
+
+  /** The real runtime registry behind the real adapter; `rehydration` stays pending until resolved. */
+  function realSources() {
+    let finish!: (bindings: AgentContainerRuntimeBinding[]) => void;
+    const registry = new AgentContainerRuntimeRegistry({ liveBindings: () => new Promise(resolve => { finish = resolve }) } as any);
+    const adapter = new DesktopAgentOwnerLivenessSources(
+      { hasLiveRun: () => false }, { isRecovering: () => false },
+      (jobId, threadId) => registry.probe(jobId, threadId), async() => false,
+    );
+    return { registry, guard: new AgentContainerOwnerLivenessGuard(adapter), finish: (bindings: AgentContainerRuntimeBinding[] = []) => finish(bindings) };
+  }
+
+  // risk: irreversible side effect — an app start's rehydration window keeps a container whose thread label is empty
+  it('keeps a job container with an empty thread label while the runtime registry rehydrates', async() => {
+    const { registry, guard, finish } = realSources();
+    const rehydrated = registry.rehydrate();
+
+    expect(await guard.check(container({ 'com.sulla.thread-id': '' }))).toEqual({ live: true, reason: 'runtime-rehydrating' });
+    finish();
+    await rehydrated;
+    expect(await guard.check(container({ 'com.sulla.thread-id': '' }))).toEqual({ live: false });
+  });
+
+  // risk: irreversible side effect — a legacy container with no thread label is bound by its job id
+  it('keeps a legacy job container that a live runtime binding holds by job id', async() => {
+    const { registry, guard, finish } = realSources();
+    const rehydrated = registry.rehydrate();
+    finish([binding({ jobId: 'agent-job-1', threadId: 'thread-from-legacy-config' })]);
+    await rehydrated;
+    const legacy = container();
+    delete legacy.labels['com.sulla.thread-id'];
+
+    expect(await guard.check(legacy)).toEqual({ live: true, reason: 'runtime-bound' });
+    expect(await guard.check(container({ 'com.sulla.job-id': 'agent-job-other', 'com.sulla.thread-id': '' }))).toEqual({ live: false });
+  });
+
+  // risk: irreversible side effect — a container whose owner can't be named is never reported not-live
+  it('keeps a container with neither a job id nor a thread id', async() => {
+    const probe = vi.fn(() => false);
+    const guard = new AgentContainerOwnerLivenessGuard(sources({ runtimeBound: probe }));
+
+    expect(await guard.check(container({ 'com.sulla.job-id': ' ', 'com.sulla.thread-id': '' }))).toEqual({ live: true, reason: 'owner-unknown' });
+    expect(probe).not.toHaveBeenCalled();
   });
 });
 

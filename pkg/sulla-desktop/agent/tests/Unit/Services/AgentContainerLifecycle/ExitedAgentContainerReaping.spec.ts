@@ -109,6 +109,7 @@ class FakeDocker implements AgentContainerInventoryPort, AgentContainerOwnerLive
   /** Epic B live-runtime signals the R0 guard reads (empty = nothing live in memory). */
   readonly liveJtis = new Set<string>();
   readonly boundThreads = new Set<string>();
+  readonly boundJobs = new Set<string>();
   readonly recoveringThreads = new Set<string>();
   readonly executingThreads = new Set<string>();
   /** The runtime registry is still rehydrating after an app start. */
@@ -132,8 +133,9 @@ class FakeDocker implements AgentContainerInventoryPort, AgentContainerOwnerLive
     return this.liveJtis.has(jti);
   }
 
-  runtimeBound(threadId: string): boolean | undefined {
-    return this.rehydrating ? undefined : this.boundThreads.has(threadId);
+  runtimeBound(owner: { jobId: string } | { threadId: string }): boolean | undefined {
+    if (this.rehydrating) return undefined;
+    return 'jobId' in owner ? this.boundJobs.has(owner.jobId) : this.boundThreads.has(owner.threadId);
   }
 
   isRecovering(threadId: string): boolean {
@@ -976,6 +978,22 @@ describe('R0 · a live chat or job keeps its exited container on every cleanup p
 
     expect(docker.removed).toEqual([]);
     expect(result.skippedCounts['owner-live']).toBe(2);
+  });
+
+  // risk: irreversible side effect — H1: a container with an empty thread label is not exempt from the rehydration hold or the job-id probe
+  it('startup: keeps thread-less containers while rehydrating, and a job-id-bound one after, even at 97% used', async() => {
+    docker.freeBytes = 3 * GB;
+    const unlabelled = (item: AgentContainerInventoryItem) => ({ ...item, labels: { ...item.labels, 'com.sulla.thread-id': '' } });
+    docker.addClean(unlabelled(generation('t1', 'agent-job-t1', 30 * HOUR)), COMPLETED).addClean(unlabelled(generation('t2', 'agent-job-t2', 30 * HOUR)), COMPLETED);
+    docker.rehydrating = true;
+
+    await pruner(docker).runScheduledPass();
+    expect(docker.removed).toEqual([]);
+
+    docker.rehydrating = false;
+    docker.boundJobs.add('agent-job-t1');
+    await pruner(docker).runScheduledPass();
+    expect(docker.removed).toEqual(['t2']);
   });
 
   // risk: disk full — once rehydrated with nothing live, the same idle containers go (control: the guard is not a blanket keep)

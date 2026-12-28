@@ -9,20 +9,21 @@ import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
  * to decide a chat or job is still live. The cleanup guard reads exactly these, never its own copy:
  * - `hasLiveLifecycle`: LauncherCapabilityLiveSet still holds this container's capability jti
  *   (its lifecycle is open, so its tokens still verify).
- * - `runtimeBound`: AgentContainerRuntimeRegistry.probe for the thread (`undefined` while the
- *   registry is still rehydrating after an app start, which counts as live).
+ * - `runtimeBound`: AgentContainerRuntimeRegistry.probe for the job or the thread (`undefined` while
+ *   the registry is still rehydrating after an app start, which counts as live).
  * - `isRecovering`: ActiveContainerRecoveryRegistry (a first launch, wake or mid-turn rebuild is in flight).
  * - `isExecutionOwned`: BackendGraphWebSocketService.isThreadExecutionOwned (a turn is running).
  */
 export interface AgentContainerOwnerLivenessSources {
   hasLiveLifecycle(capabilityJti: string): boolean;
-  runtimeBound(threadId: string): boolean | undefined;
+  /** Exactly one of `jobId` / `threadId` is set per call; an empty probe would match every binding. */
+  runtimeBound(owner: { jobId: string } | { threadId: string }): boolean | undefined;
   isRecovering(threadId: string): boolean;
   isExecutionOwned(threadId: string): Promise<boolean> | boolean;
 }
 
 export type AgentContainerOwnerLiveness =
-  | { live: true; reason: 'lifecycle-live' | 'runtime-bound' | 'runtime-rehydrating' | 'recovering' | 'execution-owned' | 'liveness-unreadable' }
+  | { live: true; reason: 'lifecycle-live' | 'runtime-bound' | 'runtime-rehydrating' | 'recovering' | 'execution-owned' | 'liveness-unreadable' | 'owner-unknown' }
   | { live: false };
 
 /**
@@ -30,22 +31,28 @@ export type AgentContainerOwnerLiveness =
  * Every prune decision and every under-gate recheck reads this guard first, so a container whose
  * owner is live is kept whatever its durable status, age, mode or supersession says. A container
  * that exited during a restart while its thread is still running a turn or rebuilding is live
- * here. Any source that throws counts as live (fail closed).
+ * here. Any source that throws counts as live (fail closed), and so does a container whose owner
+ * the guard cannot name: not-live is only ever a proven answer.
  */
 export class AgentContainerOwnerLivenessGuard {
   constructor(private readonly sources: AgentContainerOwnerLivenessSources) {}
 
   async check(container: AgentContainerInventoryItem): Promise<AgentContainerOwnerLiveness> {
     const jti = container.labels['com.sulla.capability-jti'];
+    const jobId = container.labels['com.sulla.job-id']?.trim() || undefined;
     const threadId = this.threadIdOf(container);
     try {
       if (jti && this.sources.hasLiveLifecycle(jti)) return { live: true, reason: 'lifecycle-live' };
-      if (!threadId) return { live: false };
-      const bound = this.sources.runtimeBound(threadId);
-      if (bound === undefined) return { live: true, reason: 'runtime-rehydrating' };
-      if (bound) return { live: true, reason: 'runtime-bound' };
-      if (this.sources.isRecovering(threadId)) return { live: true, reason: 'recovering' };
-      if (await this.sources.isExecutionOwned(threadId)) return { live: true, reason: 'execution-owned' };
+      if (!jobId && !threadId) return { live: true, reason: 'owner-unknown' };
+      // Both keys, before anything else: a legacy or thread-less job container is still bound by its job id.
+      const probes = [
+        ...(jobId ? [this.sources.runtimeBound({ jobId })] : []),
+        ...(threadId ? [this.sources.runtimeBound({ threadId })] : []),
+      ];
+      if (probes.includes(undefined)) return { live: true, reason: 'runtime-rehydrating' };
+      if (probes.includes(true)) return { live: true, reason: 'runtime-bound' };
+      if (threadId && this.sources.isRecovering(threadId)) return { live: true, reason: 'recovering' };
+      if (threadId && await this.sources.isExecutionOwned(threadId)) return { live: true, reason: 'execution-owned' };
     } catch {
       return { live: true, reason: 'liveness-unreadable' };
     }
@@ -57,7 +64,7 @@ export class AgentContainerOwnerLivenessGuard {
   private threadIdOf(container: AgentContainerInventoryItem): string | undefined {
     const labelled = container.labels['com.sulla.thread-id']?.trim();
     if (labelled) return labelled;
-    const jobId = container.labels['com.sulla.job-id'] ?? '';
+    const jobId = container.labels['com.sulla.job-id']?.trim() ?? '';
 
     return jobId.startsWith('chat-') && jobId.length > 'chat-'.length ? jobId.slice('chat-'.length) : undefined;
   }
