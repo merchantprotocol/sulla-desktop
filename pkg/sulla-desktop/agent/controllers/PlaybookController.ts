@@ -73,9 +73,14 @@ import {
   resolveDecision,
   completeSubAgent,
   createPlaybookState,
+  failWorkflow,
   type PlaybookStepResult,
 } from '../workflow/WorkflowPlaybook';
 import { detectAgentNodeError } from '../workflow/agentNodeError';
+import { CanonicalToolTargetResolver } from '../../../../packages/runtime-protocol/src/CanonicalToolTargetResolver.js';
+import { ToolCallFailureClassifier } from '../../../../packages/workflow-engine/src/ToolCallFailureClassifier.js';
+import { WorkflowNodeFailureHandler } from '../../../../packages/workflow-engine/src/WorkflowNodeFailureHandler.js';
+import { WorkflowQuotaError, WorkflowQuotaErrorDetector } from '../../../../packages/workflow-engine/src/WorkflowQuotaErrorDetector.js';
 import { WorkflowHumanInputRequester, type WorkflowHumanInputReason } from '../workflow/WorkflowHumanInputRequester';
 import {
   inheritSubAgentToolPolicy,
@@ -195,6 +200,18 @@ export interface PlaybookGraphInterface<TState> {
 // PLAYBOOK CONTROLLER
 // ============================================================================
 
+/**
+ * Carries a tool / function result that ToolCallFailureClassifier flagged out
+ * of the try block, so the failure policy sees the structured result (exit
+ * code, stderr) instead of a flattened string.
+ */
+class WorkflowToolResultFailure extends Error {
+  constructor(readonly result: unknown) {
+    super('Workflow tool or function reported failure');
+    this.name = 'WorkflowToolResultFailure';
+  }
+}
+
 export class PlaybookController<TState = any> {
   private readonly graph: PlaybookGraphInterface<TState>;
 
@@ -245,8 +262,123 @@ export class PlaybookController<TState = any> {
   }
 
   constructor(graph: PlaybookGraphInterface<TState>, private readonly agentJobLivenessPolicy = new AgentJobLivenessPolicy(),
-    private readonly humanInput = new WorkflowHumanInputRequester()) {
+    private readonly humanInput = new WorkflowHumanInputRequester(),
+    private readonly toolTargets = new CanonicalToolTargetResolver(),
+    private readonly toolFailures = new ToolCallFailureClassifier(),
+    private readonly nodeFailures = new WorkflowNodeFailureHandler(toolFailures),
+    private readonly quotaErrors = new WorkflowQuotaErrorDetector()) {
     this.graph = graph;
+  }
+
+  /**
+   * Instantiate the tool a workflow tool-call node names (PLAN must-fix 4).
+   * Bare (`notify_user`), qualified (`notify/notify_user`) and registry-key
+   * qualified (`browser/browser_wait`) names resolve through
+   * CanonicalToolTargetResolver to the manifest category, then the registry's
+   * category-scoped lookup. Names the generated catalog does not know (tools
+   * registered at runtime) fall back to the exact registry key.
+   */
+  private async createWorkflowTool(toolName: string): Promise<any> {
+    const { toolRegistry } = await import('../tools/registry');
+    const resolution = this.toolTargets.tryResolve(toolName);
+    if (resolution.ok) {
+      const { category, registryKey, tool } = resolution.target;
+      const inCategory = await toolRegistry.createToolForCategory(category, registryKey).catch(() => null) ??
+        await toolRegistry.createToolForCategory(category, tool).catch(() => null);
+      if (inCategory) return inCategory;
+      if (toolRegistry.isRegistered(registryKey)) return toolRegistry.createTool(registryKey);
+    }
+    if (toolRegistry.isRegistered(toolName)) return toolRegistry.createTool(toolName);
+
+    throw new Error(resolution.ok
+      ? `Tool ${ resolution.target.scope } is not registered in this Desktop`
+      : resolution.error.message);
+  }
+
+  /**
+   * Fail the active workflow (and any parent workflows on the nested stack)
+   * with `error`. Shared by the walker's `workflow_failed` step and every node
+   * whose completion the engine turned into `workflow_failed`.
+   */
+  private async failActiveWorkflow(state: TState, failedPlaybook: WorkflowPlaybookState, error: string): Promise<TState> {
+    const meta = (state as any).metadata;
+    let failed: WorkflowPlaybookState = { ...failedPlaybook, status: 'failed', error };
+    meta.activeWorkflow = failed;
+    if (!(meta.workflowStack?.length > 0)) console.error(`[PlaybookController] Workflow failed: ${ error }`);
+    this.emitPlaybookEvent(state, 'workflow_failed', { error });
+
+    // Unwind every nested level (as the walker-crash handler does): settle each
+    // sub-workflow failed with the same error, fail the parent node that ran it,
+    // then release the root. Popping one level would strand a grandparent.
+    while (meta.workflowStack?.length > 0) {
+      const parent = meta.workflowStack.pop()!;
+      console.error(`[PlaybookController] Sub-workflow failed: ${ error }, propagating to parent node "${ parent.nodeId }"`);
+      await this.settlePlaybookExecution(failed, 'failed', error);
+      this.emitPlaybookEvent(state, 'node_failed', { nodeId: parent.nodeId, error });
+
+      failed = { ...parent.playbook, status: 'failed', error };
+      meta.activeWorkflow = failed;
+      this.emitPlaybookEvent(state, 'workflow_failed', { error });
+    }
+
+    return await this.releaseWorkflow(state, failed, 'failed', error);
+  }
+
+  /**
+   * Quota/error-banner screen of an agent's raw answer, run before anything
+   * (e.g. an orchestrator evaluation) is appended that would hide the banner
+   * from the detector's size/shape limits. Returns the engine's failure step,
+   * or undefined when the answer is not a banner.
+   */
+  private screenRawAgentOutput(playbook: WorkflowPlaybookState, nodeId: string, nodeLabel: string, output: unknown): PlaybookStepResult | undefined {
+    const quota = this.quotaErrors.detect(output);
+    if (!quota) return undefined;
+
+    return failWorkflow({ ...playbook, pendingDecision: undefined }, new WorkflowQuotaError(nodeLabel, quota, nodeId).message);
+  }
+
+  /**
+   * When the engine turned a node's completion into `workflow_failed` (quota
+   * banner in an agent answer, missing node, …), emit node_failed and fail the
+   * run; returns undefined when the step did not fail.
+   */
+  private async failIfStepFailed(state: TState, step: PlaybookStepResult, nodeId: string, nodeLabel: string): Promise<TState | undefined> {
+    if (step.action !== 'workflow_failed') return undefined;
+    this.emitPlaybookEvent(state, 'node_failed', { nodeId, nodeLabel, error: step.error });
+
+    return await this.failActiveWorkflow(state, step.updatedPlaybook, step.error);
+  }
+
+  /**
+   * Tool-call / function failure, matching the sulla-workflows runner: with
+   * `continueOnError: true` the node completes with the failure text and
+   * `failed: true` and the walk continues (returns undefined, or the released
+   * state when that was the last node); otherwise the node and run fail.
+   */
+  private async applyToolOrFunctionFailure(
+    state: TState,
+    nodeId: string,
+    nodeLabel: string,
+    subtype: 'tool-call' | 'function',
+    failure: unknown,
+  ): Promise<TState | undefined> {
+    const meta = (state as any).metadata;
+    const handled = this.nodeFailures.handle(meta.activeWorkflow, nodeId, failure);
+    if (handled.action === 'workflow_failed') return await this.failIfStepFailed(state, handled, nodeId, nodeLabel);
+
+    meta.activeWorkflow = handled.updatedPlaybook;
+    const output = handled.updatedPlaybook.nodeOutputs?.[nodeId]?.result;
+    this.emitPlaybookEvent(state, 'node_completed', { nodeId, nodeLabel, output, failed: true });
+    this.emitEdgeActivations(state, handled.updatedPlaybook.definition, nodeId, 'outgoing');
+    await this.saveCheckpoint(handled.updatedPlaybook, nodeId, nodeLabel, subtype, output);
+    this.injectWorkflowMessage(state, `[Workflow ${ subtype === 'tool-call' ? 'Tool Call' : 'Function' } Failed (continueOnError): ${ nodeLabel }]\n${ String(output ?? '') }`, true);
+
+    if (handled.action === 'workflow_completed') {
+      this.emitPlaybookEvent(state, 'workflow_completed', {});
+      return await this.releaseWorkflow(state, handled.updatedPlaybook, 'completed');
+    }
+
+    return undefined;
   }
 
   /** Ask the human through the one decision funnel: a Decide row and a chat card with the same id. */
@@ -643,11 +775,14 @@ export class PlaybookController<TState = any> {
 
       if (resolveContent) {
         const pendNodeId = playbook.pendingDecision.nodeId;
-        const resolved = resolveDecision(playbook, resolveContent);
+        // A human answer (user-input) is never quota-screened; an orchestrator answer is.
+        const resolved = resolveDecision(playbook, resolveContent, { fromAgent: pendingSubtype !== 'user-input' });
         meta.activeWorkflow = resolved.updatedPlaybook;
 
         const pendNodeLabel = this.getPlaybookNodeLabel(playbook, pendNodeId);
         const pendNodeSubtype = this.getPlaybookNodeSubtype(playbook, pendNodeId);
+        const pendFailed = await this.failIfStepFailed(state, resolved, pendNodeId, pendNodeLabel);
+        if (pendFailed) return pendFailed;
         this.emitPlaybookEvent(state, 'node_completed', {
           nodeId:    pendNodeId,
           nodeLabel: pendNodeLabel,
@@ -686,6 +821,12 @@ export class PlaybookController<TState = any> {
       const contractContent = contractMatch ? contractMatch[1].trim() : null;
 
       if (pendingSuccessCriteria.trim()) {
+        // Screen the raw agent answer now: once the evaluation is appended the
+        // combined text exceeds the banner detector's limits (silent green).
+        const rawScreen = this.screenRawAgentOutput(meta.activeWorkflow, completion.nodeId, completionLabel, completion.output);
+        const rawFailed = rawScreen && await this.failIfStepFailed(state, rawScreen, completion.nodeId, completionLabel);
+        if (rawFailed) return rawFailed;
+
         const evalMsg = `[Sub-agent Complete: ${ completionLabel }]\n\n` +
           (contractContent
             ? `Completion contract response:\n${ contractContent }\n\nFull output:\n${ resultText }\n\n`
@@ -702,8 +843,10 @@ export class PlaybookController<TState = any> {
         finalOutput = `${ resultText }\n\n[Orchestrator Evaluation — automated internal quality-check note generated by this workflow's own orchestrator, not a message from a person or another party]\n${ evalText }`;
       }
 
-      const completed = completeSubAgent(meta.activeWorkflow, completion.nodeId, finalOutput, completion.threadId);
+      const completed = completeSubAgent(meta.activeWorkflow, completion.nodeId, finalOutput, completion.threadId, { fromAgent: true });
       meta.activeWorkflow = completed.updatedPlaybook;
+      const completionFailed = await this.failIfStepFailed(state, completed, completion.nodeId, completionLabel);
+      if (completionFailed) return completionFailed;
 
       const finalResultText = typeof finalOutput === 'string' ? finalOutput : JSON.stringify(finalOutput);
       this.emitPlaybookEvent(state, 'node_completed', { nodeId: completion.nodeId, nodeLabel: completionLabel, output: finalResultText, threadId: completion.threadId });
@@ -1073,8 +1216,10 @@ export class PlaybookController<TState = any> {
             outputPreview: (typeof opResult === 'string' ? opResult : JSON.stringify(opResult)).slice(0, 300),
           });
 
-          const opCompleted = completeSubAgent(meta.activeWorkflow, opNodeId, opResult);
+          const opCompleted = completeSubAgent(meta.activeWorkflow, opNodeId, opResult, undefined, { fromAgent: true });
           meta.activeWorkflow = opCompleted.updatedPlaybook;
+          const opFailed = await this.failIfStepFailed(state, opCompleted, opNodeId, opLabel);
+          if (opFailed) return opFailed;
 
           this.emitPlaybookEvent(state, 'node_completed', { nodeId: opNodeId, nodeLabel: opLabel, output: opResult });
           this.emitEdgeActivations(state, currentPlaybook.definition, opNodeId, 'outgoing');
@@ -1136,8 +1281,13 @@ export class PlaybookController<TState = any> {
               }
 
               const resolvedNodeId = pendingPlaybook.pendingDecision?.nodeId;
-              const resolved = resolveDecision(pendingPlaybook, String(lastAssistant.content));
+              // The orchestrator wrote this answer, so it is quota/error-banner screened.
+              const resolved = resolveDecision(pendingPlaybook, String(lastAssistant.content), { fromAgent: true });
               meta.activeWorkflow = resolved.updatedPlaybook;
+              if (resolved.action === 'workflow_failed') {
+                const failedNodeId = resolvedNodeId ?? 'decision';
+                return (await this.failIfStepFailed(state, resolved, failedNodeId, resolvedNodeId ? this.getPlaybookNodeLabel(pendingPlaybook, resolvedNodeId) : 'decision'))!;
+              }
               if (resolvedNodeId) {
                 const rNodeLabel = this.getPlaybookNodeLabel(pendingPlaybook, resolvedNodeId);
                 const rNodeSubtype = this.getPlaybookNodeSubtype(pendingPlaybook, resolvedNodeId);
@@ -1149,10 +1299,9 @@ export class PlaybookController<TState = any> {
                 this.emitEdgeActivations(state, pendingPlaybook.definition, resolvedNodeId, 'outgoing');
                 await this.saveCheckpoint(resolved.updatedPlaybook, resolvedNodeId, rNodeLabel, rNodeSubtype, lastAssistant.content);
               }
-              if (resolved.action === 'workflow_completed' || resolved.action === 'workflow_failed') {
+              if (resolved.action === 'workflow_completed') {
                 this.emitPlaybookEvent(state, resolved.action, {});
-                const outcome = resolved.action === 'workflow_completed' ? 'completed' : 'failed';
-                state = await this.releaseWorkflow(state, resolved.updatedPlaybook, outcome);
+                state = await this.releaseWorkflow(state, resolved.updatedPlaybook, 'completed');
                 return state;
               }
               break;
@@ -1197,8 +1346,10 @@ export class PlaybookController<TState = any> {
 
               this.injectWorkflowMessage(state, `[Tool Call Result: ${ subNodeLabel }]\n${ resultText }`, true);
 
-              const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, result.output, result.threadId);
+              const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, result.output, result.threadId, { fromAgent: false });
               meta.activeWorkflow = completed.updatedPlaybook;
+              const integrationFailed = await this.failIfStepFailed(state, completed, step.nodeId, subNodeLabel);
+              if (integrationFailed) return integrationFailed;
 
               this.emitPlaybookEvent(state, 'node_completed', { nodeId: step.nodeId, nodeLabel: subNodeLabel, output: resultText });
               this.emitEdgeActivations(state, currentPlaybook.definition, step.nodeId, 'outgoing');
@@ -1417,8 +1568,10 @@ export class PlaybookController<TState = any> {
               }
 
               const firstThread = successes[0]?.threadId;
-              const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, finalOutput, firstThread);
+              const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, finalOutput, firstThread, { fromAgent: true });
               meta.activeWorkflow = completed.updatedPlaybook;
+              const batchFailed = await this.failIfStepFailed(state, completed, step.nodeId, subNodeLabel);
+              if (batchFailed) return batchFailed;
 
               this.emitPlaybookEvent(state, 'node_completed', { nodeId: step.nodeId, nodeLabel: subNodeLabel, output: JSON.stringify(finalOutput), instanceCount: cappedPrompts.length, succeeded: successes.length, failed: failures.length });
               this.emitEdgeActivations(state, currentPlaybook.definition, step.nodeId, 'outgoing');
@@ -1535,8 +1688,11 @@ export class PlaybookController<TState = any> {
 
               const resultText = typeof result.output === 'string' ? result.output : JSON.stringify(result.output);
 
-              const completed = completeSubAgent(meta.activeWorkflow, nId, result.output, result.threadId);
+              const nodeIsLlm = ['agent', 'orchestrator-prompt'].includes(this.getPlaybookNodeSubtype(currentPlaybook, nId));
+              const completed = completeSubAgent(meta.activeWorkflow, nId, result.output, result.threadId, { fromAgent: nodeIsLlm });
               meta.activeWorkflow = completed.updatedPlaybook;
+              const parallelFailed = await this.failIfStepFailed(state, completed, nId, label);
+              if (parallelFailed) return parallelFailed;
 
               this.emitPlaybookEvent(state, 'node_completed', { nodeId: nId, nodeLabel: label, output: resultText, threadId: result.threadId });
               this.emitEdgeActivations(state, currentPlaybook.definition, nId, 'outgoing');
@@ -1585,9 +1741,9 @@ export class PlaybookController<TState = any> {
           this.emitEdgeActivations(state, currentPlaybook.definition, step.nodeId, 'incoming');
           this.emitPlaybookEvent(state, 'node_started', { nodeId: step.nodeId, nodeLabel: toolNodeLabel });
 
+          let toolFailure: { readonly cause: unknown } | undefined;
           try {
-            const { toolRegistry } = await import('../tools/registry');
-            const tool = await toolRegistry.createTool(step.toolName);
+            const tool = await this.createWorkflowTool(step.toolName);
             throwIfAborted(signal);
             const toolActionId = randomUUID();
             RunActivity.recordActionForMetadata((state as any).metadata, 'tool_start', step.toolName, toolActionId);
@@ -1596,12 +1752,15 @@ export class PlaybookController<TState = any> {
             });
 
             throwIfAborted(signal);
-            const resultText = toolResult.success
-              ? (toolResult.result || 'Tool completed successfully')
-              : `Tool error: ${ toolResult.error || toolResult.result || 'Unknown error' }`;
+            // Same failure shapes as the sulla-workflows runner: success/ok false,
+            // non-zero exit code, bare error payload, `Command failed with exit code N`.
+            if (this.toolFailures.isFailure(toolResult)) throw new WorkflowToolResultFailure(toolResult);
+            const resultText = toolResult?.result || 'Tool completed successfully';
 
-            const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, resultText, undefined);
+            const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, resultText, undefined, { fromAgent: false });
             meta.activeWorkflow = completed.updatedPlaybook;
+            const toolStepFailed = await this.failIfStepFailed(state, completed, step.nodeId, toolNodeLabel);
+            if (toolStepFailed) return toolStepFailed;
 
             this.emitPlaybookEvent(state, 'node_completed', { nodeId: step.nodeId, nodeLabel: toolNodeLabel, output: resultText });
             this.emitEdgeActivations(state, currentPlaybook.definition, step.nodeId, 'outgoing');
@@ -1622,21 +1781,12 @@ export class PlaybookController<TState = any> {
             if (err?.name === 'AbortError') throw err;
             throwIfAborted(signal);
             console.error(`[PlaybookController] Native tool call failed:`, err);
-            const errMsg = err.message || String(err);
+            toolFailure = { cause: err instanceof WorkflowToolResultFailure ? err.result : err };
+          }
 
-            const errorResult = `Tool call failed: ${ errMsg }`;
-            const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, errorResult, undefined);
-            meta.activeWorkflow = completed.updatedPlaybook;
-
-            this.emitPlaybookEvent(state, 'node_completed', { nodeId: step.nodeId, nodeLabel: toolNodeLabel, output: errorResult });
-            this.emitEdgeActivations(state, currentPlaybook.definition, step.nodeId, 'outgoing');
-
-            const errorMsg = `[Workflow Tool Call Failed: ${ toolNodeLabel }]\n` +
-            `Tool: ${ step.toolName }\n` +
-            `Error: ${ errMsg }\n\n` +
-            `The workflow will continue — review the error and decide how to proceed.`;
-            this.injectWorkflowMessage(state, errorMsg);
-            state = await reenterGraph();
+          if (toolFailure !== undefined) {
+            const released = await this.applyToolOrFunctionFailure(state, step.nodeId, toolNodeLabel, 'tool-call', toolFailure.cause);
+            if (released) return released;
           }
 
           break;
@@ -1672,6 +1822,7 @@ export class PlaybookController<TState = any> {
           // results, and no account property VALUES are cached on this side
           // at all — only references (integrationId, accountId, property).
           // The runtime fetches plaintexts just-in-time via /secrets/fetch.
+          let functionFailure: { readonly cause: unknown } | undefined;
           let mintedToken: string | null = null;
           let browserInvocation: import('@pkg/agent/services/FunctionBrowserInvocation').FunctionBrowserInvocation | null = null;
           let materializedFunctionDir: string | null = null;
@@ -1927,9 +2078,12 @@ export class PlaybookController<TState = any> {
             const durationMs = Number(payload?.duration_ms) || 0;
 
             const result = { outputs, durationMs };
+            if (this.toolFailures.isFailure(result)) throw new WorkflowToolResultFailure(result);
 
-            const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, result, undefined);
+            const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, result, undefined, { fromAgent: false });
             meta.activeWorkflow = completed.updatedPlaybook;
+            const fnStepFailed = await this.failIfStepFailed(state, completed, step.nodeId, fnNodeLabel);
+            if (fnStepFailed) return fnStepFailed;
 
             const resultText = JSON.stringify(result);
             this.emitPlaybookEvent(state, 'node_completed', { nodeId: step.nodeId, nodeLabel: fnNodeLabel, output: resultText });
@@ -1960,19 +2114,7 @@ export class PlaybookController<TState = any> {
               `invocation=${ invocationId } node=${ step.nodeId } fn=${ step.functionRef } — ${ errMsg }`,
             );
 
-            const errorResult = `Function call failed: ${ errMsg }`;
-            const completed = completeSubAgent(meta.activeWorkflow, step.nodeId, errorResult, undefined);
-            meta.activeWorkflow = completed.updatedPlaybook;
-
-            this.emitPlaybookEvent(state, 'node_completed', { nodeId: step.nodeId, nodeLabel: fnNodeLabel, output: errorResult });
-            this.emitEdgeActivations(state, currentPlaybook.definition, step.nodeId, 'outgoing');
-
-            const errorMsg = `[Workflow Function Failed: ${ fnNodeLabel }]\n` +
-              `Function: ${ step.functionRef }\n` +
-              `Error: ${ errMsg }\n\n` +
-              `The workflow will continue — review the error and decide how to proceed.`;
-            this.injectWorkflowMessage(state, errorMsg);
-            state = await reenterGraph();
+            functionFailure = { cause: err instanceof WorkflowToolResultFailure ? err.result : new Error(errMsg) };
           } finally {
             if (browserInvocation) {
               try { await browserInvocation.close() } catch { /* expiry sweep is the fallback */ }
@@ -2007,6 +2149,11 @@ export class PlaybookController<TState = any> {
               } catch { /* next guest cache sweep can remove it */ }
               materializedFunctionDir = null;
             }
+          }
+
+          if (functionFailure !== undefined) {
+            const released = await this.applyToolOrFunctionFailure(state, step.nodeId, fnNodeLabel, 'function', functionFailure.cause);
+            if (released) return released;
           }
 
           break;
@@ -2271,10 +2418,12 @@ export class PlaybookController<TState = any> {
             const childSettled = await this.settlePlaybookExecution(step.updatedPlaybook, 'completed');
             if (!childSettled) throw new Error(`Nested workflow ${ step.updatedPlaybook.executionId } lost terminal settlement ownership.`);
 
-            const completed = completeSubAgent(parent.playbook, parent.nodeId, subResult);
+            const completed = completeSubAgent(parent.playbook, parent.nodeId, subResult, undefined, { fromAgent: false });
             meta.activeWorkflow = completed.updatedPlaybook;
 
             const parentNodeLabel = this.getPlaybookNodeLabel(parent.playbook, parent.nodeId);
+            const parentFailed = await this.failIfStepFailed(state, completed, parent.nodeId, parentNodeLabel);
+            if (parentFailed) return parentFailed;
             this.emitPlaybookEvent(state, 'node_completed', { nodeId: parent.nodeId, nodeLabel: parentNodeLabel, output: subResult });
             this.emitEdgeActivations(state, parent.playbook.definition, parent.nodeId, 'outgoing');
             await this.saveCheckpoint(completed.updatedPlaybook, parent.nodeId, parentNodeLabel, 'sub-workflow', subResult);
@@ -2297,24 +2446,7 @@ export class PlaybookController<TState = any> {
             workflowId: step.updatedPlaybook?.definition?.id,
             error:      step.error,
           });
-          if (meta.workflowStack?.length > 0) {
-            const parent = meta.workflowStack.pop()!;
-            console.error(`[PlaybookController] Sub-workflow failed: ${ step.error }, propagating to parent node "${ parent.nodeId }"`);
-            this.emitPlaybookEvent(state, 'workflow_failed', { error: step.error });
-            await this.settlePlaybookExecution(step.updatedPlaybook, 'failed', step.error);
-            this.emitPlaybookEvent(state, 'node_failed', { nodeId: parent.nodeId, error: step.error });
-
-            const failedParent = { ...parent.playbook, status: 'failed' as const, error: step.error };
-            meta.activeWorkflow = failedParent;
-            this.emitPlaybookEvent(state, 'workflow_failed', { error: step.error });
-            state = await this.releaseWorkflow(state, failedParent, 'failed', step.error);
-            return state;
-          }
-
-          console.error(`[PlaybookController] Workflow failed: ${ step.error }`);
-          this.emitPlaybookEvent(state, 'workflow_failed', { error: step.error });
-          state = await this.releaseWorkflow(state, step.updatedPlaybook, 'failed', step.error);
-          return state;
+          return await this.failActiveWorkflow(state, step.updatedPlaybook, step.error);
         }
         case 'waiting_for_sub_agents': {
           const waitingLabels = step.blockedNodeIds.map(id => this.getPlaybookNodeLabel(currentPlaybook, id));

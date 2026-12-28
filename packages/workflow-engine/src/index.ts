@@ -11,3 +11,11 @@ export {
 } from './types.js';
 export * from './WorkflowPlaybook.js';
 export * from './workflowConcurrency.js';
+export * from './TemplateResolver.js';
+export * from './PlaybookTemplateContextBuilder.js';
+export * from './ResponseNodeRenderer.js';
+export * from './DecisionAnswerParser.js';
+export * from './FailureMessageSanitizer.js';
+export * from './ToolCallFailureClassifier.js';
+export * from './WorkflowQuotaErrorDetector.js';
+export * from './WorkflowNodeFailureHandler.js';

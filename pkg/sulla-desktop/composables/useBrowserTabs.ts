@@ -97,6 +97,8 @@ export interface BrowserTab {
     parentAgentName: string;
     contractId:      string;
     depth:           number;
+    /** True when an agent opened the tab: it opens in the background and auto-closes (AgentChatTabCommandHandler). */
+    openedByAgent?:  boolean;
   };
 }
 

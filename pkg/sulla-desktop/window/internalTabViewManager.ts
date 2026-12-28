@@ -951,6 +951,13 @@ export class InternalTabViewManager {
     return hosts;
   }
 
+  /** Live renderer of one tab for the desktop tab tools. Read-only: never attaches, shows or focuses. */
+  captureSurface(tabId: string): { view: WebContentsView; owner: Electron.BrowserWindow; visible: boolean; attached: boolean; bounds: Electron.Rectangle } | null {
+    const tab = this.tabs.get(tabId);
+    if (!tab?.view || tab.crashed || tab.transferring || tab.releasing || tab.owner.isDestroyed() || tab.view.webContents.isDestroyed()) return null;
+    return { view: tab.view, owner: tab.owner, visible: tab.visible, attached: tab.attached, bounds: { ...tab.bounds } };
+  }
+
   /** Find the live host window for a tab descriptor matching the predicate. */
   ownerForDescriptor(predicate: (descriptor: unknown) => boolean): Electron.BrowserWindow | null {
     for (const tab of this.tabs.values()) {

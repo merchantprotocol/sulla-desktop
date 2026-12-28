@@ -2,7 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it, vi } from 'vitest';
+import { PGlite } from '@electric-sql/pglite';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentTaskWaitRepository } from '../../../app/Repositories/AgentTaskWaitRepository';
 
@@ -152,5 +153,77 @@ describe('AgentTaskWaitRepository SQL clock-skew contract', () => {
 
     await repository.release('job-1', 0, retryAt, claimedUntil, 'wait-1');
     expect(query.mock.calls[1][1]?.[5]).toBeNull();
+  });
+});
+
+// Real SQL (in-process PGlite, no server) for the wait-row races fixed in PR #4729.
+describe('AgentTaskWaitRepository restart-recovery races (PR #4729)', () => {
+  let db: PGlite;
+  let repo: AgentTaskWaitRepository;
+  beforeAll(async() => {
+    db = new PGlite();
+    await db.exec(`CREATE TABLE agent_task_waits (
+      job_id TEXT NOT NULL, task_index INTEGER NOT NULL CHECK (task_index >= 0), wake_at TIMESTAMPTZ NOT NULL, reason TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('scheduled', 'claimed', 'cancelled')), created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), wait_id TEXT, claimed_until TIMESTAMPTZ(3), PRIMARY KEY (job_id, task_index))`);
+    const database = { query: async(sql: string, params?: unknown[]) => (await db.query(sql, params as any[])).rows } as any;
+    let n = 0;
+    repo = new AgentTaskWaitRepository(database, () => `gen-${ ++n }`);
+  });
+  afterAll(async() => { await db.close() });
+  beforeEach(async() => { await db.exec('DELETE FROM agent_task_waits') });
+
+  const row = async(jobId = 'job-1') => (await db.query<any>('SELECT wait_id, reason, state FROM agent_task_waits WHERE job_id=$1 AND task_index=0', [jobId])).rows[0];
+  const seed = (state: string, reason: string, waitId: string) => db.query(
+    `INSERT INTO agent_task_waits (job_id, task_index, wake_at, reason, state, wait_id) VALUES ('job-1', 0, now() + interval '1 hour', $1, $2, $3)`, [reason, state, waitId]);
+  const wait = (reason: string) => ({ jobId: 'job-1', taskIndex: 0, wakeAt: new Date(Date.now() + 60_000), reason, state: 'scheduled' as const });
+
+  // Story: A manager's own agents/wait timer is never replaced by the restart-recovery wake that races it
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 1, wake-audit races), review finding M3
+  // Catches: the recovery upsert overwriting (or re-arming) a live 'scheduled' or 'claimed' wait row for the same task
+  it('scheduleIfAbsent inserts when no wait exists and leaves an active wait untouched', async() => {
+    const inserted = await repo.scheduleIfAbsent(wait('recovery'));
+    expect(inserted?.waitId).toBe('gen-1');
+    expect(await row()).toMatchObject({ reason: 'recovery', state: 'scheduled' });
+
+    await db.exec('DELETE FROM agent_task_waits');
+    for (const state of ['scheduled', 'claimed']) {
+      await db.exec('DELETE FROM agent_task_waits');
+      await seed(state, 'user timer', 'user-wait');
+      expect(await repo.scheduleIfAbsent(wait('recovery')), state).toBeNull();
+      expect(await row(), state).toEqual({ wait_id: 'user-wait', reason: 'user timer', state });
+    }
+  });
+
+  // Catches: a finished (cancelled) wait row blocking a legitimate new wake forever
+  it('scheduleIfAbsent re-arms a cancelled row', async() => {
+    await seed('cancelled', 'old', 'old-wait');
+    const rescheduled = await repo.scheduleIfAbsent(wait('recovery'));
+    expect(rescheduled).not.toBeNull();
+    expect(await row()).toMatchObject({ reason: 'recovery', state: 'scheduled' });
+  });
+
+  // Story: When a manager really wakes, a leftover restart-recovery timer is cancelled, but the manager's own agents/wait timer is not
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 1), review finding M4
+  // Catches: a stale recovery wait firing a spurious second wake, or a user-scheduled wait being cancelled by a real wake
+  it('cancelIfReasonIn cancels only a matching active wait and honours excludeWaitId', async() => {
+    await seed('scheduled', 'user timer', 'user-wait');
+    expect(await repo.cancelIfReasonIn('job-1', 0, ['recovery'])).toBe(false);
+    expect((await row()).state).toBe('scheduled');
+
+    await db.exec('DELETE FROM agent_task_waits');
+    await seed('scheduled', 'recovery', 'rec-wait');
+    expect(await repo.cancelIfReasonIn('job-1', 0, ['recovery'], 'rec-wait')).toBe(false); // the timer wake delivering itself
+    expect((await row()).state).toBe('scheduled');
+    expect(await repo.cancelIfReasonIn('job-1', 0, ['other', 'recovery', 'recovery'], 'someone-else')).toBe(true);
+    expect((await row()).state).toBe('cancelled');
+    expect(await repo.cancelIfReasonIn('job-1', 0, ['recovery'])).toBe(false); // already cancelled
+  });
+
+  it('cancelIfReasonIn cancels a claimed matching wait and does nothing for an empty reason list', async() => {
+    await seed('claimed', 'recovery', 'rec-wait');
+    expect(await repo.cancelIfReasonIn('job-1', 0, [])).toBe(false);
+    expect((await row()).state).toBe('claimed');
+    expect(await repo.cancelIfReasonIn('job-1', 0, ['recovery'])).toBe(true);
   });
 });

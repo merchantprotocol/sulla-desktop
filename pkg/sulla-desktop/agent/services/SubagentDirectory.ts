@@ -43,7 +43,7 @@ export class SubagentDirectoryBuilder {
     const finishedAt = task.finishedAt ? Date.parse(task.finishedAt) : job.finishedAt ? Date.parse(job.finishedAt) : undefined;
     const open = ['working', 'quiet', 'queued', 'parked', 'blocked'].includes(task.state);
     if (!open && task.completionDeliveredAt && finishedAt && this.now() - finishedAt > SUBAGENT_DONE_TTL_MS) return null;
-    const lastActivity = Date.parse(task.lastActivityAt); const stalled = open && this.now() - lastActivity >= SUBAGENT_STALL_MS;
+    const lastActivity = Date.parse(task.lastActivityAt); const stalled = open && !this.waitingOnWakeSource(task) && this.now() - lastActivity >= SUBAGENT_STALL_MS;
     const visibility = task.promotedToTab ? 'hidden→tab' : String(task.visibility ?? 'hidden');
     const descendants = task.descendantsRunning ?? 0;
     const descendantLabel = `${ descendants } running descendant${ descendants === 1 ? '' : 's' }`;
@@ -59,6 +59,20 @@ export class SubagentDirectoryBuilder {
     if (stalled) parts.push(`⚠ stalled (${ task.state } ${ this.span(this.now() - lastActivity) })`);
     parts.push(`job ${ job.tasks.length > 1 ? `${ job.jobId }#${ task.taskIndex }` : job.jobId }`);
     return { line: `- ${ parts.join(' · ') }`, stalled, undelivered: !open && (task.returned || !!task.completion) && !task.completionDeliveredAt, label: task.label || task.agentId, output: this.resultText(task.completion ?? task.result) };
+  }
+
+  /**
+   * A parked child that is waiting on live work below it, or on its own
+   * future agents/wait timer, is intentionally quiet: it is not stalled. A
+   * parked child with neither (its children all finished, no timer) still is.
+   * Uses the live descendant count, never the park-time waitingOnChildren
+   * snapshot, which stays positive after those children die.
+   */
+  private waitingOnWakeSource(task: FleetTaskView): boolean {
+    if (task.state !== 'parked') return false;
+    if ((task.descendantsRunning ?? 0) > 0) return true;
+    const wakeAt = task.wakeAt ? Date.parse(task.wakeAt) : NaN;
+    return Number.isFinite(wakeAt) && wakeAt > this.now();
   }
 
   private resultText(value: unknown): string {

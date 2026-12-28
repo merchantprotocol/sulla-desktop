@@ -8,7 +8,7 @@ import type { ToolManifest } from '../registry';
 export const agentToolManifests: ToolManifest[] = [
   {
     name:        'spawn_agent',
-    description: 'The one way to delegate. Launch one or more child agents, each with a return contract. Every child runs hidden in the background (visible tabs are disabled; the human can open any child from the sub-agent rail). Every child shows in your sub-agent rail and your <subagent_directory> block, finishes with agents/return_result, and its result wakes you. Supports parallel execution and async (fire-and-forget) mode for hidden children.',
+    description: 'The one way to delegate. Launch one or more child agents, each with a return contract. Children run hidden in the background by default; the human can open any child from the sub-agent rail. Hidden is the default. A visibility "tab" task opens a live chat tab in the BACKGROUND: it never becomes the human\'s active tab, it closes when the child returns its contract (or is stopped), and it auto-closes after 30 minutes unused (the job keeps running hidden). Foreground is opt-in: pass foreground: {reason: "<why the human must see it now>"}; only one agent foreground tab can exist fleet-wide, so a missing reason or a held slot opens the tab in the background and the response says why (taskVisibility[i].foreground). Every child shows in your sub-agent rail and your <subagent_directory> block, finishes with agents/return_result, and its result wakes you. Supports parallel execution and async (fire-and-forget) mode for hidden children.',
     category:    'meta',
     schemaDef:   {
       tasks: {
@@ -50,7 +50,14 @@ export const agentToolManifests: ToolManifest[] = [
                 schema:      { type: 'object', optional: true, description: 'JSON Schema the result must match.' },
               },
             },
-            focus:     { type: 'boolean', optional: true, description: 'Tab only: focus the new tab. Defaults to false so the parent composer keeps focus.' },
+            foreground: {
+              type:        'object',
+              optional:    true,
+              description: 'Tab only: ask to bring the new tab to the front. Requires reason (why the human must see it now; logged). At most one agent foreground tab exists fleet-wide; when refused (no reason, or the slot is held) the tab still opens in the background and the response carries foreground.granted=false with the refusal and message. Omit for the default background tab.',
+              properties:  { reason: { type: 'string', optional: true, description: 'Why this tab must be in the foreground. Required for a grant.' } },
+            },
+            foregroundReason: { type: 'string', optional: true, description: 'Shorthand for foreground: {reason}. Same lease and cap.' },
+            focus:     { type: 'boolean', optional: true, description: 'Deprecated. focus:true without a reason is a reason-less foreground request: refused, the tab opens in the background, and the response says why. Use foreground.reason.' },
           },
         },
       },
@@ -109,28 +116,36 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'check_agent_jobs',
-    description: 'Inspect delegated jobs with lineage. A jobId returns global full detail; scope mine (default) lists only descendants of this chat, while all returns the fleet.',
+    description: 'Inspect delegated jobs with lineage. A jobId returns global full detail; scope mine (default) lists only descendants of this chat, while all returns the fleet. Every response stays under a byte budget (maxBytes, default 256 KiB): list mode caps each text field at 2 KiB and pages jobs (pass nextCursor back as cursor while hasMore); by-id detail shortens oversized fields with a "[truncated: …]" marker and lists them in truncatedFields. Read any field in full with {jobId, fieldPath} (JSON Pointer such as "/tasks/0/result"), continuing with fieldOffset=nextFieldOffset until done.',
     category:    'agents',
     schemaDef:   {
       jobId: { type: 'string', optional: true, description: 'The job ID returned by an async spawn_agent call. Omit to list all jobs.' },
       limit: { type: 'number', optional: true, description: 'Maximum finished jobs in the list (default 25, maximum 100). Active jobs are always included.' },
       includeFinished: { type: 'boolean', optional: true, description: 'Include recent finished jobs in the list. Defaults to true.' },
       scope: { type: 'enum', enum: ['mine', 'all'], optional: true, default: 'mine', description: 'mine returns only this calling chat’s children and descendants; all returns the fleet. Ignored for explicit jobId history lookups.' },
-      view: { type: 'enum', enum: ['list', 'tree', 'implementation_source'], optional: true, default: 'list', description: 'list returns full job projections (default); tree returns a compact depth-first task tree; implementation_source returns the exact saved implementation bytes assigned to the calling review or acceptance task. Omit jobId for implementation_source.' },
+      view: { type: 'enum', enum: ['list', 'tree', 'implementation_source'], optional: true, default: 'list', description: 'list returns job projections with text fields capped at 2 KiB (default); tree returns a compact depth-first task tree; implementation_source returns the exact saved implementation bytes assigned to the calling review or acceptance task. Omit jobId for implementation_source.' },
+      cursor: { type: 'string', optional: true, description: 'List/tree paging: the nextCursor from the previous page. Omit for the first page.' },
+      maxBytes: { type: 'number', optional: true, description: 'Response byte budget (default 262144; clamped to 16384–786432).' },
+      fieldPath: { type: 'string', optional: true, description: 'With jobId: JSON Pointer of one job-detail field to read in full, e.g. "/tasks/0/result", "/results", "/tasks/0/checkins". Returns {text, encoding, totalBytes, nextFieldOffset, done}.' },
+      fieldOffset: { type: 'number', optional: true, description: 'Byte offset into the fieldPath value; pass nextFieldOffset from the previous read. Defaults to 0.' },
     },
     operationTypes: ['read'],
     loader:         () => import('./check_agent_jobs'),
   },
   {
     name:        'read_transcript',
-    description: 'Read stored transcript rows for any worker by job/task or thread, whether it is running, stopped, or finished. This tool adds no ownership/status gate or read-time redaction. Pages are ordered by transcript row id and include decoded stored lines.',
+    description: 'Read stored transcript rows for any worker by job/task or thread, whether it is running, stopped, or finished. This tool adds no ownership/status gate or read-time redaction. Pages are ordered by transcript row id and include decoded stored lines. Each page stays under a byte budget (maxBytes, default 256 KiB), so it may hold fewer than limit rows: page with afterId=nextAfterId while hasMore (done=false). A row too large for one page has fields shortened with a "[truncated: …]" marker listed in truncatedFields; read a field in full with {rowId, fieldPath} (default "/rawLine"), continuing with fieldOffset=nextFieldOffset until done.',
     category:    'agents',
     schemaDef:   {
       jobId: { type: 'string', optional: true, description: 'Worker job id. Use with taskIndex (defaults to 0) unless threadId is supplied.' },
       taskIndex: { type: 'number', optional: true, description: 'Zero-based task index; defaults to 0 for jobId lookups.' },
       threadId: { type: 'string', optional: true, description: 'Transcript thread id. Takes precedence over jobId when both are supplied.' },
       afterId: { type: 'string', optional: true, description: 'Return only rows whose id is greater than this decimal row id; use nextAfterId from the prior page.' },
-      limit: { type: 'number', optional: true, default: 200, description: 'Maximum rows in this page (default 200; no application maximum).' },
+      limit: { type: 'number', optional: true, default: 200, description: 'Maximum rows in this page (default 200; no application maximum). The byte budget may end a page sooner.' },
+      maxBytes: { type: 'number', optional: true, description: 'Response byte budget (default 262144; clamped to 16384–786432).' },
+      rowId: { type: 'any', optional: true, description: 'Positive transcript row id (decimal string or integer). Read one row\'s field in byte windows instead of a page; use the row id named in a truncation marker.' },
+      fieldPath: { type: 'string', optional: true, description: 'With rowId: JSON Pointer within the row, e.g. "/rawLine" (default) or "/rawEvent/content". Returns {text, encoding, totalBytes, nextFieldOffset, done}.' },
+      fieldOffset: { type: 'number', optional: true, description: 'Byte offset into the field; pass nextFieldOffset from the previous read. Defaults to 0.' },
     },
     operationTypes: ['read'],
     loader:         () => import('./read_transcript'),
@@ -193,11 +208,19 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'promote_to_tab',
-    description: 'Open a running hidden task in a visible chat tab. The tab binds to the task\'s existing thread, so nothing restarts and its history shows. Only the job\'s ancestors or the human may promote it. Returns the tab handle (tabId) and sets promotedToTab on the task.',
+    description: 'Open a running hidden task in a chat tab. The tab binds to the task\'s existing thread, so nothing restarts and its history shows. It opens in the BACKGROUND (the human\'s active tab never changes), closes when the task returns its contract or is stopped, and auto-closes after 30 minutes unused (the task keeps running). Foreground needs foreground.reason and is capped at one agent foreground tab fleet-wide; a refused request still opens in the background and says why. Only the job\'s ancestors or the human may promote it. Returns the tab handle (tabId) and sets promotedToTab on the task.',
     category:    'agents',
     schemaDef:   {
       jobId:     { type: 'string', description: 'The job that owns the running task (its jobId from spawn_agent).' },
       taskIndex: { type: 'number', optional: true, description: 'Zero-based task to open; defaults to 0.' },
+      foreground: {
+        // 'any' so foreground:true or a bare reason string reach AgentTabForegroundPolicy (refused/handled, background) instead of failing input validation.
+        type:        'any',
+        optional:    true,
+        description: 'Ask to bring the tab to the front: {"reason": "<why the human must see it now>"}. Requires reason (logged); capped at one agent foreground tab fleet-wide. Refused requests open in the background and the response says why.',
+      },
+      foregroundReason: { type: 'string', optional: true, description: 'Shorthand for foreground: {reason}. Same lease and cap.' },
+      focus:     { type: 'boolean', optional: true, description: 'Deprecated: tabs open in the background by default; use foreground with a reason instead. focus:true without a reason is refused and the tab opens in the background.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./promote_to_tab'),

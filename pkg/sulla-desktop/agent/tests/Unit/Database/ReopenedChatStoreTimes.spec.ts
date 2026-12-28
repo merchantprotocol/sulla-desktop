@@ -375,7 +375,14 @@ describe('long chat paging is NULL-safe (ConversationMessagePageReader)', () => 
 });
 
 describe('question cards settle on a real human reply by original time (QuestionChatSyncRepository)', () => {
-  beforeEach(async() => { await pg.exec('CREATE TABLE IF NOT EXISTS agent_job_tasks (job_id TEXT, task_index INTEGER, thread_id TEXT)') });
+  beforeEach(async() => {
+    await pg.exec('CREATE TABLE IF NOT EXISTS agent_job_tasks (job_id TEXT, task_index INTEGER, thread_id TEXT)');
+    // hasHumanReplyAfter also reads phone-relay receipts from claude_messages.
+    await pg.exec(`CREATE TABLE IF NOT EXISTS claude_messages (
+      id TEXT PRIMARY KEY, contractor_id TEXT NOT NULL DEFAULT 'c1', conversation_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user',
+      content TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'sent', routed_to TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ)`);
+  });
   const repoOver = () => new QuestionChatSyncRepository({
     query: async<T>(sql: string, params?: unknown[]) => (await pg.query(sql, params as any[])).rows as T[],
   });

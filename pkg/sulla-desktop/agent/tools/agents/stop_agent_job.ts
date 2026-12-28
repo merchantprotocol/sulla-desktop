@@ -66,6 +66,13 @@ export async function stopAgentJob(jobId: string, principal: StopPrincipalValue 
       if (threadId) await stopAgentTab(threadId, `The parent agent stopped job ${ jobId }. This tab no longer reports back.`);
       await safeFinishDelegationByRef(jobId, { outcome: 'failed', detail: 'stopped by parent' });
     }
+    if (job) {
+      // Close the stopped task tabs (thread kept) and free the job's foreground lease.
+      const { AgentChatTabCloser } = await import('../../services/AgentChatTabCloser');
+      const closer = new AgentChatTabCloser();
+      if (taskIndex === undefined) closer.closeJob(job, 'stopped');
+      else closer.closeTask(job, taskIndex, 'stopped');
+    }
     const killedByHuman = principal.kind === 'human';
     await Promise.all((job?.tasks ?? []).map((task, currentTaskIndex) => taskIndex !== undefined && currentTaskIndex !== taskIndex ? Promise.resolve() : emitSubAgentExchange(
       job?.parentChannel, job?.parentThreadId, {

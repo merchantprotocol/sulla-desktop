@@ -9,7 +9,7 @@ import type { AgentWorkspaceDirectoryPort } from './GuestConversationWorkspaceRe
 import type { StoppedAgentContainerGitRoots, StoppedAgentContainerGitState, StoppedAgentContainerGitStatePort } from './StoppedAgentContainerGitStateProbe';
 
 /** Why a container must be kept: proven unpushed/dirty work, or git state that cannot be proven clean. */
-export type AgentContainerGitSafetyKeepReason = 'unpushed-work' | 'git-state-unknown';
+export type AgentContainerGitSafetyKeepReason = 'unpushed-work' | 'git-state-unknown' | 'recovery-backup-failed';
 
 export type AgentContainerGitSafetyVerdict =
   /** `proof` says how the clean state was proven (receipt or offline probe); logged with the removal. */

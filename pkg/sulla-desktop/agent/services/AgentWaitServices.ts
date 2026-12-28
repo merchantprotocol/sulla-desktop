@@ -5,6 +5,7 @@
 import { waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
 import { AgentTaskParkingService } from './AgentTaskParkingService';
 import { AgentWakeScheduler } from './AgentWakeScheduler';
+import { ParkedTaskWakeAudit } from './ParkedTaskWakeAudit';
 import { WaitingChildrenResolver, type OpenChildrenCounter } from './WaitingChildrenResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { AgentTaskWaitRepository } from '../app/Repositories/AgentTaskWaitRepository';
@@ -59,6 +60,17 @@ export class AgentWaitServiceProvider {
       if (!task?.returnedAt) return false;
       const { returnedTaskSettlement } = await import('./AgentJobLifecycleService');
       return returnedTaskSettlement.settle(jobId, taskIndex);
+    }, {
+      // Restart recovery compare-and-set: every check reads the latest durable row
+      // so a task that already resumed or re-parked on a real timer is never overwritten.
+      isStillParked: async(jobId, taskIndex) => AgentTaskParkingService.isStillParkedWithoutWake((await this.loadJob(jobId))?.tasks[taskIndex]),
+      parkIfStillParked: async(wait) => {
+        const waitingOnChildren = await this.waitingResolver.countForTask(wait.jobId, wait.taskIndex);
+        return Boolean(await this.mutateJob(wait.jobId, current =>
+          AgentTaskParkingService.stillParkedJob(current, wait, waitingOnChildren)));
+      },
+      mirrorIfStillParked: async(jobId, taskIndex, wakeAt, waitReason) => Boolean(await this.mutateJob(jobId, current =>
+        AgentTaskParkingService.mirroredJob(current, taskIndex, wakeAt, waitReason))),
     });
   }
 
@@ -66,6 +78,21 @@ export class AgentWaitServiceProvider {
   async cancel(jobId: string, taskIndex: number, waitId?: string): Promise<boolean> {
     const cancelled = await this.repository.cancel(jobId, taskIndex, waitId);
     if (cancelled || !waitId) this.scheduler.cancel(jobId, taskIndex);
+    return cancelled;
+  }
+
+  /**
+   * Cancels any active restart-recovery wait row (and its in-process timer) when a task
+   * wakes for real work, without ever touching a normal user-scheduled agents/wait timer.
+   */
+  async cancelRestartRecoveryWait(jobId: string, taskIndex: number, excludeWaitId?: string): Promise<boolean> {
+    const cancelled = await this.repository.cancelIfReasonIn(
+      jobId,
+      taskIndex,
+      ParkedTaskWakeAudit.RECOVERY_REASONS,
+      excludeWaitId,
+    );
+    if (cancelled) this.scheduler.cancel(jobId, taskIndex);
     return cancelled;
   }
 }

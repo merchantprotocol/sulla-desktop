@@ -20,6 +20,7 @@ import { clerkToolManifests } from './clerk/manifests';
 import { twilioToolManifests } from './twilio/manifests';
 import { conversationServersToolManifests } from './conversation_servers/manifests';
 import { desktopToolManifests } from './desktop/manifests';
+import { desktopTabsToolManifests } from './desktop_tabs/manifests';
 import { dockerToolManifests } from './docker/manifests';
 import { domainMemoryToolManifests } from './domainmemory/manifests';
 import { episodicToolManifests } from './episodic/manifests';
@@ -68,6 +69,7 @@ export const allToolManifests: ToolManifest[] = [
   ...conversationServersToolManifests,
   ...captureToolManifests,
   ...desktopToolManifests,
+  ...desktopTabsToolManifests,
   ...dockerToolManifests,
   ...domainMemoryToolManifests,
   ...extensionsToolManifests,

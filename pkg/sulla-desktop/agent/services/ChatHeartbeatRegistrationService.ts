@@ -13,6 +13,8 @@ export interface ChatHeartbeatThreadTask {
   taskIndex:  number;
   jobStatus:  string;
   taskStatus: string;
+  label?:     string;
+  agentId?:   string;
 }
 
 export interface ChatHeartbeatRegistrationPorts {

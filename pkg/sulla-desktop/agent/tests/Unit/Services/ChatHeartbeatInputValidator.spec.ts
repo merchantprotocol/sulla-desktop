@@ -92,24 +92,26 @@ describe('ChatHeartbeatInputValidator', () => {
       expect(validator.validate(empty)).toEqual({ valid: true, input: {} });
     }
 
-    expect(validator.validate({ intervalMinutes: 0 })).toEqual({ valid: true, input: { intervalMinutes: 0 } });
-    expect(validator.validate({ intervalMinutes: 5 })).toEqual({ valid: true, input: { intervalMinutes: 5 } });
-    expect(validator.validate({ intervalMinutes: 1, message: 'hi' })).toEqual({
+    // Enables carry a contract since the Dec 28, 2026 contracts epic; the validated input keeps it.
+    const contract = { done: 'PR merged' };
+    expect(validator.validate({ intervalMinutes: 0 })).toMatchObject({ valid: true, input: { intervalMinutes: 0 } });
+    expect(validator.validate({ intervalMinutes: 5, contract })).toMatchObject({ valid: true, input: { intervalMinutes: 5, contract } });
+    expect(validator.validate({ intervalMinutes: 1, message: 'hi', contract })).toMatchObject({
       valid: true,
-      input: { intervalMinutes: 1, message: 'hi' },
+      input: { intervalMinutes: 1, message: 'hi', contract },
     });
-    expect(validator.validate({ input: { intervalMinutes: 5, message: 'nested hi' } })).toEqual({
+    expect(validator.validate({ input: { intervalMinutes: 5, message: 'nested hi', contract } })).toMatchObject({
       valid: true,
-      input: { intervalMinutes: 5, message: 'nested hi' },
+      input: { intervalMinutes: 5, message: 'nested hi', contract },
     });
-    expect(validator.validate(JSON.stringify({ intervalMinutes: 5, message: 'from json' }))).toEqual({
+    expect(validator.validate(JSON.stringify({ intervalMinutes: 5, message: 'from json', contract }))).toMatchObject({
       valid: true,
-      input: { intervalMinutes: 5, message: 'from json' },
+      input: { intervalMinutes: 5, message: 'from json', contract },
     });
 
     const longUnicode = `Check 🚀 進捗確認 ${ 'a'.repeat(2000) }`;
     for (const message of ['', '   ', longUnicode]) {
-      expect(validator.validate({ intervalMinutes: 1, message })).toEqual({
+      expect(validator.validate({ intervalMinutes: 1, message, contract })).toMatchObject({
         valid: true,
         input: { intervalMinutes: 1, message },
       });

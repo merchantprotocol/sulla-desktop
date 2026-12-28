@@ -37,7 +37,7 @@ export class DesktopRemoteHeartbeatController implements RemoteHeartbeatControll
       {
         intervalMinutes: input.intervalMinutes,
         ...(typeof input.message === 'string' ? { message: input.message } : {}),
-        ...(Object.prototype.hasOwnProperty.call(input, 'expiresAt') ? { expiresAt: input.expiresAt ?? null } : {}),
+        // Expiry comes from the heartbeat contract (ChatHeartbeatContractPolicy), never from the caller.
         setBy:           'human',
       },
       async() => ({ ...await chatHeartbeatProvider.route(canonical, 'sulla-desktop'), minimumMinutes: 0.1 }),

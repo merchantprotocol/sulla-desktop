@@ -107,6 +107,13 @@ if (agentTestConfig.test) {
   agentTestConfig.test.include = [
     ...(agentTestConfig.test.include ?? []),
     'services/sulla-workflows/src/toolClient.spec.ts',
+    // Workflow engine stability (epic #4677): engine core, canonical tool targets, agent-step outcomes
+    'packages/workflow-engine/src/*.spec.ts',
+    'packages/runtime-protocol/src/*.spec.ts',
+    'services/sulla-workflows/src/DesktopAgentLauncher.spec.ts',
+    'services/sulla-workflows/src/WorkflowToolGateway.spec.ts',
+    'services/sulla-workflows/src/StandaloneResponsePolicy.spec.ts',
+    'services/sulla-workflows/src/runner.spec.ts',
     'pkg/sulla-desktop/components/studio/teams/TeamsListEditor.spec.ts',
     // Chat tabs never go black (epic #3974)
     'pkg/sulla-desktop/window/ChatViewOnScreenProbe.spec.ts',
@@ -199,6 +206,8 @@ if (agentTestConfig.test) {
     'services/sulla-vault/test/StartupFailureReporter.spec.ts',
     'services/sulla-vault/test/brokerStreamingAdmission.spec.ts',
     'services/sulla-vault/test/vaultObservability.spec.ts',
+    // A14 S3b: vault migration 023 partial audit index (needs SULLA_TEST_DATABASE_URL).
+    'services/sulla-vault/test/auditLogAgentItemCreatedIndex.spec.ts',
     'pkg/sulla-desktop/main/update/index.spec.ts',
     'pkg/sulla-desktop/pages/chat/components/chrome/ModeRailTooltip.spec.ts',
     'pkg/sulla-desktop/main/modeRailTooltipWindow.spec.ts',
@@ -215,6 +224,11 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/utils/SullaDockerEnvironment.spec.ts',
     'pkg/sulla-desktop/main/extensions/recipeExtension.dockerEnv.spec.ts',
     'pkg/sulla-desktop/main/sullaRecipeDockerEvents.spec.ts',
+    // Agent tabs open in background (epic #4703): idle reaper, foreground policy, parallel tabs, access rules.
+    'pkg/sulla-desktop/agent/services/BrowserTabIdleReaper.spec.ts',
+    'pkg/sulla-desktop/agent/tools/browser/BrowserTabForegroundPolicy.spec.ts',
+    'pkg/sulla-desktop/agent/tools/browser/tab.parallel.spec.ts',
+    'pkg/sulla-desktop/agent/tools/browser/background_browse.access.spec.ts',
   ];
 }
 

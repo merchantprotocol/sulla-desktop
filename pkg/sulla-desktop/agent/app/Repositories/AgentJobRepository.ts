@@ -4,10 +4,11 @@
 
 import { randomUUID } from 'node:crypto';
 
-import { Repository } from '@sulla/foundation';
+import { Repository, type Clock, type Connection } from '@sulla/foundation';
 
 import { resultTracking, type ResultActivityRecord } from '../../../shared/agentResults/AgentResultCard';
 import { AgentJob as AgentJobModel } from '../Models/AgentJob';
+import { AgentJobLiveRowCache } from './AgentJobLiveRowCache';
 import type { AgentJob, AgentJobResult, AgentJobTask, OrphanedChildNotice } from '../../tools/agents/jobRegistry';
 
 const JOB_SELECT_COLUMNS = `job_id, status, created_at, finished_at, task_count, results, tasks, error,
@@ -17,6 +18,10 @@ const JOB_SELECT_COLUMNS = `job_id, status, created_at, finished_at, task_count,
 
 export class AgentJobRepository extends Repository<AgentJobModel> {
   protected readonly model = AgentJobModel;
+
+  constructor(connection: Connection, clock?: Clock, private readonly liveRows: AgentJobLiveRowCache = new AgentJobLiveRowCache()) {
+    super(connection, clock);
+  }
 
   map(row: Record<string, any>): AgentJob {
     return {
@@ -50,7 +55,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   }
 
   async replaceState(job: AgentJob): Promise<void> {
-    await this.connection.run(`UPDATE agent_jobs SET status = CASE WHEN status = 'stopped' THEN status ELSE $2 END, tasks = $3::jsonb, results = $4::jsonb,
+    await this.connection.run(`UPDATE agent_jobs SET status = CASE WHEN status = 'stopped' THEN status ELSE $2 END, ${ this.keepIfUnchanged('tasks', '$3') }, ${ this.keepIfUnchanged('results', '$4') },
       error = $5, finished_at = CASE WHEN $6::bigint IS NULL THEN NULL ELSE to_timestamp($6 / 1000.0) END,
       waiting_on_children = $7,
       completion_delivered_at = CASE WHEN $8::bigint IS NULL THEN NULL ELSE to_timestamp($8 / 1000.0) END,
@@ -63,7 +68,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   }
 
   async replaceStateIfActivityUnchanged(job: AgentJob, taskIndex: number, observedActivity: number | null): Promise<boolean> {
-    const rows = await this.connection.select(`UPDATE agent_jobs SET status = $2, tasks = $3::jsonb, results = $4::jsonb,
+    const rows = await this.connection.select(`UPDATE agent_jobs SET status = $2, ${ this.keepIfUnchanged('tasks', '$3') }, ${ this.keepIfUnchanged('results', '$4') },
       error = $5, finished_at = CASE WHEN $6::bigint IS NULL THEN NULL ELSE to_timestamp($6 / 1000.0) END,
       waiting_on_children = $7 WHERE job_id = $1 AND COALESCE(
         (SELECT (extract(epoch from max(created_at))*1000)::bigint FROM agent_job_checkins WHERE job_id = $1 AND task_index = $8),
@@ -110,7 +115,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
         task_status = EXCLUDED.task_status, result = EXCLUDED.result, completion = EXCLUDED.completion,
         summary = EXCLUDED.summary, returned_at = EXCLUDED.returned_at, finished_at = EXCLUDED.finished_at,
         completion_delivered_at = EXCLUDED.completion_delivered_at, recorded_at = now()
-    ) UPDATE agent_jobs SET tasks = $11::jsonb, results = $12::jsonb WHERE job_id = $1`,
+    ) UPDATE agent_jobs SET ${ this.keepIfUnchanged('tasks', '$11') }, ${ this.keepIfUnchanged('results', '$12') } WHERE job_id = $1`,
     [jobId, taskIndex, generation, task?.status ?? 'error', JSON.stringify(task?.result ?? null),
       JSON.stringify(task?.completion ?? results[taskIndex] ?? null), task?.summary ?? null, task?.returnedAt ?? null,
       task?.finishedAt ?? null, task?.completionDeliveredAt ?? null, JSON.stringify(tasks), JSON.stringify(results)]);
@@ -163,8 +168,9 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
       FROM agent_jobs
       WHERE (($1::text IS NOT NULL AND parent_thread_id = $1) OR ($1::text IS NULL AND parent_thread_id IS NULL AND parent_agent_id = $2))
         AND created_at >= to_timestamp($3 / 1000.0)
-        AND status <> 'stopped'
+        AND status IN ('running', 'parked', 'completed')
         AND jsonb_array_length(tasks) = 1
+        AND tasks -> 0 ->> 'status' IN ('queued', 'running', 'parked', 'completed')
         AND tasks -> 0 ->> 'label' = $4
       ORDER BY created_at DESC LIMIT 1`, [parentThreadId ?? null, parentAgentId ?? null, since, label]);
     return rows[0] ? this.map(rows[0]) : undefined;
@@ -304,11 +310,30 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   /**
    * Every running/parked job with full task payloads. The working set is a handful of rows (partial
    * index idx_agent_jobs_projection_active), unlike an all-history read which hydrates every job ever run.
+   * This is the refreshLive() poll, re-run after every job write anywhere: rows whose physical
+   * version (xmin:ctid) matches the last read come back without their large JSON columns, which are
+   * filled from AgentJobLiveRowCache, so a poll transfers only the jobs that actually changed.
    */
   async liveJobs(): Promise<AgentJob[]> {
-    const rows = await this.connection.select(`SELECT ${ JOB_SELECT_COLUMNS } FROM agent_jobs
-      WHERE status IN ('running', 'parked') ORDER BY created_at ASC LIMIT 1000`);
-    return rows.map(row => this.map(row));
+    const known = this.liveRows.known();
+    let merged = this.liveRows.merge(await this.liveJobRows(known.jobIds, known.versions));
+    if (merged.missing.length > 0) merged = this.liveRows.merge(await this.liveJobRows([], []));
+    return merged.rows.map(row => this.map(row));
+  }
+
+  private liveJobRows(knownJobIds: string[], knownVersions: string[]): Promise<Record<string, any>[]> {
+    return this.connection.select(`SELECT job_id, status, created_at, finished_at, task_count, error,
+        parent_channel, parent_thread_id, parent_agent_id, visibility, parent_job_id, parent_task_index,
+        parent_job_detached, project_task_ids, completion_delivered_at, waiting_on_children, restart_resume_count, dismissed_at,
+        stopped_by, stop_reason, version.row_version, known.known_version IS NOT NULL AS row_unchanged,
+        CASE WHEN known.known_version IS NULL THEN tasks END AS tasks,
+        CASE WHEN known.known_version IS NULL THEN results END AS results,
+        CASE WHEN known.known_version IS NULL THEN orphaned_child_notices END AS orphaned_child_notices
+      FROM agent_jobs
+      CROSS JOIN LATERAL (SELECT agent_jobs.xmin::text || ':' || agent_jobs.ctid::text AS row_version) version
+      LEFT JOIN unnest($1::text[], $2::text[]) AS known(known_job_id, known_version)
+        ON known.known_job_id = agent_jobs.job_id AND known.known_version = version.row_version
+      WHERE status IN ('running', 'parked') ORDER BY created_at ASC LIMIT 1000`, [knownJobIds as unknown as string, knownVersions as unknown as string]);
   }
 
   /** Compact active rows with only the execution/cleanup metadata its operational readers use. */
@@ -515,11 +540,11 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   }
 
   async saveStoppedResults(jobId: string, results: AgentJobResult[], tasks: AgentJobTask[]): Promise<void> {
-    await this.connection.run(`UPDATE agent_jobs SET results = $2::jsonb, tasks = $3::jsonb WHERE job_id = $1`, [jobId, JSON.stringify(results), JSON.stringify(tasks)]);
+    await this.connection.run(`UPDATE agent_jobs SET ${ this.keepIfUnchanged('results', '$2') }, ${ this.keepIfUnchanged('tasks', '$3') } WHERE job_id = $1`, [jobId, JSON.stringify(results), JSON.stringify(tasks)]);
   }
 
   async complete(job: AgentJob): Promise<void> {
-    await this.connection.run(`UPDATE agent_jobs SET status = $2, finished_at = now(), waiting_on_children = 0, error = $3, results = $4::jsonb, tasks = $5::jsonb WHERE job_id = $1 AND status <> 'stopped'`, [job.jobId, job.status, job.error ?? null, JSON.stringify(job.results), JSON.stringify(job.tasks)]);
+    await this.connection.run(`UPDATE agent_jobs SET status = $2, finished_at = now(), waiting_on_children = 0, error = $3, ${ this.keepIfUnchanged('results', '$4') }, ${ this.keepIfUnchanged('tasks', '$5') } WHERE job_id = $1 AND status <> 'stopped'`, [job.jobId, job.status, job.error ?? null, JSON.stringify(job.results), JSON.stringify(job.tasks)]);
   }
 
   async markCompletionDelivered(jobId: string): Promise<void> {
@@ -578,4 +603,13 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   }
 
   async deleteJob(jobId: string): Promise<void> { await this.query().where('job_id', jobId).delete(); }
+
+  /**
+   * Whole-row writes resend tasks/results even when only a status or one sibling changed. Keeping
+   * the stored value when the payload is equal avoids rewriting (and WAL-logging) a large TOASTed
+   * column, and lets the task-sync trigger's WHEN clause skip the agent_job_tasks resync.
+   */
+  private keepIfUnchanged(column: 'tasks' | 'results', parameter: string): string {
+    return `${ column } = CASE WHEN ${ column } = ${ parameter }::jsonb THEN ${ column } ELSE ${ parameter }::jsonb END`;
+  }
 }

@@ -50,7 +50,7 @@ export class AgentContainerWorkspaceLocator {
     return info;
   }
 
-  /** Top-level chat containers (C8): their job id starts with `chat-`. Never removed; deps still reclaimed. */
+  /** Top-level chat containers (C8): their job id starts with `chat-`. */
   isTopLevelChat(info: Pick<AgentContainerWorkspaceInfo, 'labels'>): boolean {
     return (info.labels[AgentContainerWorkspaceLocator.JOB_LABEL] ?? '').startsWith('chat-');
   }

@@ -4,7 +4,8 @@
 
 /**
  * Reads what an agent container's `com.sulla.job-id` label says about its owner.
- * - `chat-<thread>`: a top-level chat thread's container (C8: never removed).
+ * - `chat-<thread>`: a top-level chat thread's container (removed only once idle
+ *   or superseded; see AgentContainerLifecyclePolicy).
  * - `chat-spawn-<rest>`: a spawned tab lead. Its thread `spawn-<rest>` belongs to
  *   a durable delegated task, so its container follows that job's state.
  * - anything else: a delegated job id.
@@ -24,7 +25,7 @@ export class AgentContainerJobIdentity {
     return threadId.length > 'spawn-'.length ? threadId : undefined;
   }
 
-  /** A top-level chat thread container, which is never removed (spawned tab leads excluded). */
+  /** A top-level chat thread container (spawned tab leads excluded). */
   isPlainChat(): boolean {
     return (this.jobId ?? '').startsWith(AgentContainerJobIdentity.CHAT_PREFIX) && this.spawnedTabThreadId() === undefined;
   }
