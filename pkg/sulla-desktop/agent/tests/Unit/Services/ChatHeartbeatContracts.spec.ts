@@ -129,6 +129,33 @@ describe('heartbeat contracts', () => {
       expect(renewed.expiresAt! - renewed.startedAt!).toBeLessThanOrEqual(24 * HOUR);
     });
 
+    it('keeps the first start on a human renewal and clamps it to 24 h in total', async() => {
+      const f = new Fixture();
+      await f.set('renew-h', { intervalMinutes: 5, setBy: 'human' });
+      // Renew every 5 h so it never lapses (each renewal asks for a fresh 6 h).
+      for (const hour of [5, 10, 15]) {
+        vi.setSystemTime(START + hour * HOUR);
+        expect(await f.set('renew-h', { intervalMinutes: 5, setBy: 'human' }))
+          .toMatchObject({ enabled: true, startedAt: START, expiresAt: START + (hour + 6) * HOUR });
+      }
+      vi.setSystemTime(START + 20 * HOUR);
+      // A fresh 6 h window would end at 26 h; the lifetime cap holds it at 24 h from the first start.
+      expect(await f.set('renew-h', { intervalMinutes: 10, setBy: 'human' }))
+        .toMatchObject({ enabled: true, startedAt: START, expiresAt: START + 24 * HOUR });
+      vi.setSystemTime(START + 23 * HOUR);
+      expect(await f.set('renew-h', { intervalMinutes: 15, setBy: 'human' }))
+        .toMatchObject({ enabled: true, startedAt: START, expiresAt: START + 24 * HOUR });
+    });
+
+    it('keeps the agent as setter and its contract when the human edits an agent heartbeat', async() => {
+      const f = new Fixture();
+      await f.agent('edited', { done: 'Migration verified', maxMinutes: 120 });
+      expect(await f.set('edited', { intervalMinutes: 15, setBy: 'human' })).toMatchObject({
+        enabled: true, intervalMinutes: 15, setBy: 'agent', contract: { done: 'Migration verified' },
+        startedAt: START, expiresAt: START + 2 * HOUR,
+      });
+    });
+
   });
 
   describe('3 · expiry', () => {
@@ -186,6 +213,16 @@ describe('heartbeat contracts', () => {
         async() => ({ channel: 'sulla-desktop' }));
       await changed?.(running, { ...running, status: 'completed' } as AgentJob);
       expect(await provider.scheduler().read('watcher')).toMatchObject({ enabled: false, stopReason: 'watched_job_resolved' });
+    });
+
+    it('turns off before the next beat when the watched job ended without an event', async() => {
+      const f = new Fixture();
+      f.jobs.set('quiet-job', 'open');
+      await f.agent('rechecks', { done: 'quiet job finished', watchJobId: 'quiet-job' }, 5);
+      f.jobs.set('quiet-job', 'terminal'); // no resolveWatchedJob call: the job event was missed
+      await vi.advanceTimersByTimeAsync(5 * MINUTE);
+      expect(await f.service.read('rechecks')).toMatchObject({ enabled: false, stopReason: 'watched_job_resolved' });
+      expect(f.deliver.mock.calls.filter(call => call[1] === 'rechecks' && call[5]?.final !== true)).toHaveLength(0);
     });
 
     it('refuses to watch a job that already finished or does not exist', async() => {
@@ -344,6 +381,22 @@ describe('heartbeat contracts', () => {
       expect(await f.service.read('chat-1')).toMatchObject({ enabled: false, stopReason: 'turned_off_live_agents' });
       expect(changes.some(status => status.threadId === 'chat-1' && !status.enabled)).toBe(true);
       expect((await admin.listActive()).map(view => view.threadId)).toEqual(['job-thread']);
+    });
+
+    it('signals a list change on visible changes only, not on each beat', async() => {
+      const f = new Fixture();
+      const admin = new ChatHeartbeatAdminService(f.service, { labelFor: async() => null });
+      const changes: ChatHeartbeatStatus[] = [];
+      const unsubscribe = admin.onChange(status => changes.push(status));
+      await f.agent('beating', { done: 'done' }, 5);
+      expect(changes.filter(status => status.threadId === 'beating' && status.enabled)).not.toHaveLength(0);
+      changes.length = 0;
+      await vi.advanceTimersByTimeAsync(10 * MINUTE);
+      expect(f.deliver.mock.calls.some(call => call[1] === 'beating')).toBe(true);
+      expect(changes).toHaveLength(0);
+      await admin.turnOff('beating');
+      expect(changes.some(status => status.threadId === 'beating' && !status.enabled)).toBe(true);
+      unsubscribe();
     });
   });
 });
