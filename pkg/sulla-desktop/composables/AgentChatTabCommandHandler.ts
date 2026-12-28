@@ -90,7 +90,8 @@ export class AgentChatTabCommandHandler {
 
     // A human reopening an agent tab claims it: it no longer auto-closes.
     if (existing?.agentChat && !openedByAgent) this.ports.updateTab(existing.id, { agentChat: { ...existing.agentChat, openedByAgent: false } });
-    const agentOwned = tab.agentChat?.openedByAgent === true;
+    // Computed from inputs, not read back from `tab`: updateTab may replace the tab object rather than mutate it.
+    const agentOwned = existing ? (openedByAgent && existing.agentChat?.openedByAgent === true) : openedByAgent;
     if (!existing || !agentOwned) this.reaper.track(tab.id, 'chat', agentOwned);
 
     this.ports.bindThread(tab.id, threadId);
