@@ -41,6 +41,8 @@ import { RunActivity } from './RunActivity';
 import { ChatRunLoopGuard, type ChatRunCompletionDecision, type ChatRunStartDecision } from './ChatRunLoopGuard';
 import { TurnOutputCounter } from './TurnOutputCounter';
 import { DormantSilentTurnSettler } from './DormantSilentTurnSettler';
+import { DelegatedDescendantCounter } from './DelegatedDescendantCounter';
+import { ParkedTaskWakeAudit } from './ParkedTaskWakeAudit';
 import { agentJobLifecycle, returnedTaskSettlement } from './AgentJobLifecycleService';
 import { delegatedThreadPersistenceKey } from './DelegatedContainerKey';
 import { AgentJobTaskStatusPolicy } from './AgentJobTaskStatusPolicy';
@@ -2882,6 +2884,19 @@ export class BackendGraphWebSocketService {
     return this.ensureQuotaWaitPolicy().checkRecordedWait(state);
   }
 
+  private parkedTaskWakeAudit(): ParkedTaskWakeAudit {
+    return new ParkedTaskWakeAudit({
+      liveJobs:           () => agentJobProvider.jobs.liveJobs(),
+      pendingWait:        (jobId, taskIndex) => agentWaitProvider.repository.current(jobId, taskIndex),
+      openDescendants:    threadId => new DelegatedDescendantCounter(() => agentJobProvider.states.refreshLive()).openDescendantsForThread(threadId),
+      waitingForDecision: async threadId => GraphRegistry.get(threadId)?.state.metadata.waitingForUser === true
+        || await this.hasPendingDecision(threadId).catch(() => true),
+      park:               (jobId, taskIndex, request) => agentWaitProvider.parking.park(jobId, taskIndex, request),
+      restoreMirror:      (jobId, taskIndex, wakeAt, waitReason) => agentJobProvider.service.updateJobTask(jobId, taskIndex, { wakeAt, waitReason }),
+      warn:               message => console.warn(message),
+    });
+  }
+
   private startQuotaWaitHandling(): Promise<void> {
     if (this.quotaWaitHandling) return this.quotaWaitHandling;
     this.quotaWaitHandling = (async() => {
@@ -3239,6 +3254,8 @@ export class BackendGraphWebSocketService {
     // A failed release/replay must not skip decision retries and job restarts; the next claim releases stale claims again.
     await Promise.resolve().then(() => this.agentInbox.replayPending()).catch(error => console.warn('[BackendGraphWS] Inbox replay failed:', error));
     await this.retryDecisionAnswers();
+    // Every parked task must still have a wake source after the restart (its wait row, live work below it or a decision).
+    await this.parkedTaskWakeAudit().run().catch(error => console.warn('[BackendGraphWS] Parked task wake audit failed:', error));
     type Job = import('../tools/agents/jobRegistry').AgentJob;
     const keyOf = (task: Job['tasks'][number], index: number) => JSON.stringify([index, task.threadId, task.generation ?? 1]);
     const runningKeys = (job: Job) => new Set(job.tasks.flatMap((task, index) =>
@@ -4367,7 +4384,7 @@ export class BackendGraphWebSocketService {
       if (restartTurn && !restartIdentityValid && !knownTerminalTask
           && !(await parkedAgentRehydrator.terminalDelegatedTask(threadId))) return 'deferred';
       // A wake that only re-offers input a no_progress_park task already consumed runs no turn.
-      const dormantSilentTurns = new DormantSilentTurnSettler({ getTask: async(jobId, taskIndex) => (await agentJobProvider.service.getJob(jobId))?.tasks[taskIndex], updateJobTask: (jobId, taskIndex, patch) => agentJobProvider.service.updateJobTask(jobId, taskIndex, patch), markJobMessagesDelivered: (ids, deliveredThreadId) => AgentJobMessagingModel.markMessagesDelivered(ids, deliveredThreadId) });
+      const dormantSilentTurns = new DormantSilentTurnSettler({ getTask: async(jobId, taskIndex) => (await agentJobProvider.service.getJob(jobId))?.tasks[taskIndex], updateJobTask: (jobId, taskIndex, patch) => agentJobProvider.service.updateJobTask(jobId, taskIndex, patch), markJobMessagesDelivered: (ids, deliveredThreadId) => AgentJobMessagingModel.markMessagesDelivered(ids, deliveredThreadId), pendingWait: (jobId, taskIndex) => agentWaitProvider.repository.pending(jobId, taskIndex), openDescendants: threadId => new DelegatedDescendantCounter(() => agentJobProvider.states.refreshLive()).openDescendantsForThread(threadId) });
       if (!decisionTurn && !restartTurn && parkedIdentity?.task.status === 'parked' && await dormantSilentTurns.ignoreStaleWake(parkedIdentity.task, metadata, threadId)) return 'accepted';
       if (heartbeat && !heartbeat.canDispatch?.()) return 'deferred';
       if (heartbeat && this.hasParentInputRun(channelId, threadId)) {
