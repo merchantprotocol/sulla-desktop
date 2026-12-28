@@ -350,6 +350,7 @@ describe('top-level chat containers are removed once idle or superseded, with th
       if (fail) throw new Error('disk full while writing the bundle');
       return { path: `/mnt/data/sulla-agent-recovery-backups/${ container.id }`, repositories: 1 };
     },
+    discard: async path => { log.push(`discard:${ path.split('/').pop() }`) },
   });
 
   // risk: disk full — an exited chat container whose thread owns no live work is removed after the 6 h grace; data loss — not before.

@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { AgentContainerRecoveryBackupPort } from './AgentContainerRemover';
 import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
 import type { GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import type { StoppedAgentContainerGitStatePort } from './StoppedAgentContainerGitStateProbe';
@@ -11,17 +12,51 @@ export interface AgentContainerRecoveryBackupResult {
   repositories: number;
 }
 
-/** A verified, persistent backup of git refs and dirty working files before removing an unsafe layer. */
-export class AgentContainerRecoveryBackup {
-  static readonly DEFAULT_ROOT = '/mnt/data/sulla-agent-recovery-backups';
-  static readonly DEFAULT_TIMEOUT_MS = 5 * 60_000;
+export interface AgentContainerRecoveryBackupOptions {
+  /** The VM data disk every backup (and its staging copy) lives on; never the RAM-backed root or /tmp. */
+  dataVolume: string;
+  backupRoot: string;
+  /** The guest command's timeout; the script's own SIGALRM deadline is `guestReserveMs` below it. */
+  timeoutMs: number;
+  guestReserveMs: number;
+  /** Most repository bytes one backup may copy out of the container, over all its repositories. */
+  maxCopyBytes: number;
+  /** The data disk must keep at least this much free after the worst-case copy and artifacts, or no backup is taken. */
+  minFreeBytesAfterCopy: number;
+  gitSeconds: number;
+}
+
+const DEFAULT_OPTIONS: AgentContainerRecoveryBackupOptions = {
+  dataVolume:            '/mnt/data',
+  backupRoot:            '/mnt/data/sulla-agent-recovery-backups',
+  timeoutMs:             5 * 60_000,
+  guestReserveMs:        30_000,
+  maxCopyBytes:          1024 ** 3,
+  minFreeBytesAfterCopy: 5 * 1024 ** 3,
+  gitSeconds:            120,
+};
+
+/**
+ * A verified, persistent backup of git refs and dirty working files before removing an unsafe layer.
+ * The repositories are copied out of the stopped container onto the VM data disk, owned by the
+ * guest user, and git runs in a sandbox of the container's own image AS THAT SAME USER (the agent
+ * image's default user cannot write the 0700 staging directory with every capability dropped),
+ * with no network, a read-only root, no capabilities and a label naming the container. The script
+ * refuses (so the container is kept) when the data disk lacks headroom for the capped copy, stops at
+ * its own deadline, and always removes its staging directory and sandboxes; leftovers from a killed
+ * earlier run (stale `.staging-*` directories, labelled sandboxes) are removed when the next run starts.
+ */
+export class AgentContainerRecoveryBackup implements AgentContainerRecoveryBackupPort {
+  static readonly SANDBOX_LABEL = 'com.sulla.recovery-backup-for';
+  private readonly options: AgentContainerRecoveryBackupOptions;
 
   constructor(
     private readonly guest: GuestScriptRunnerPort,
     private readonly roots: Pick<StoppedAgentContainerGitStatePort, 'listGitRoots'>,
-    private readonly backupRoot = AgentContainerRecoveryBackup.DEFAULT_ROOT,
-    private readonly timeoutMs = AgentContainerRecoveryBackup.DEFAULT_TIMEOUT_MS,
-  ) {}
+    options: Partial<AgentContainerRecoveryBackupOptions> = {},
+  ) {
+    this.options = { ...DEFAULT_OPTIONS, ...options };
+  }
 
   async create(container: AgentContainerInventoryItem): Promise<AgentContainerRecoveryBackupResult> {
     if (container.running || !container.id) throw new Error('only a stopped, identified agent container can be backed up');
@@ -29,16 +64,13 @@ export class AgentContainerRecoveryBackup {
     if (listing.state !== 'listed' || listing.roots.length === 0) {
       throw new Error(`repository roots could not be completely listed: ${ listing.state === 'unknown' ? listing.detail : 'no repositories found' }`);
     }
-    const output = await this.guest.run(
-      ['python3', '-I', '-c', AgentContainerRecoveryBackup.SCRIPT],
-      JSON.stringify({ id: container.id, name: container.name, roots: listing.roots, backupRoot: this.backupRoot }),
-      this.timeoutMs,
-    );
+    const { backupRoot } = this.options;
+    const output = await this.guest.run(['python3', '-I', '-c', AgentContainerRecoveryBackup.SCRIPT], JSON.stringify(this.request(container, listing.roots)), this.options.timeoutMs);
     let result: unknown;
     try { result = JSON.parse(output) } catch { throw new Error('backup command returned invalid JSON') }
     if (!result || typeof result !== 'object') throw new Error('backup command returned no result');
     const value = result as Record<string, unknown>;
-    if (value.status !== 'verified' || typeof value.path !== 'string' || !value.path.startsWith(`${ this.backupRoot }/`) ||
+    if (value.status !== 'verified' || typeof value.path !== 'string' || !value.path.startsWith(`${ backupRoot }/`) ||
       !Number.isSafeInteger(value.repositories) || Number(value.repositories) !== listing.roots.length) {
       throw new Error(typeof value.error === 'string' ? value.error : 'bundle and dirty-file archive verification failed');
     }
@@ -47,20 +79,46 @@ export class AgentContainerRecoveryBackup {
 
   /** Deletes one finished backup directory directly under the backup root (never anything else). */
   async discard(path: string): Promise<void> {
-    if (!path.startsWith(`${ this.backupRoot }/`) || path.slice(this.backupRoot.length + 1).includes('/') || path.endsWith('/.') || path.endsWith('/..')) {
+    const { backupRoot } = this.options;
+    const name = path.slice(backupRoot.length + 1);
+    if (!path.startsWith(`${ backupRoot }/`) || !name || name.includes('/') || name.startsWith('.')) {
       throw new Error('refusing to delete a path outside the recovery backup root');
     }
-    const output = await this.guest.run(['python3', '-I', '-c', AgentContainerRecoveryBackup.DISCARD_SCRIPT], JSON.stringify({ path, backupRoot: this.backupRoot }), 60_000);
+    const output = await this.guest.run(['python3', '-I', '-c', AgentContainerRecoveryBackup.DISCARD_SCRIPT], JSON.stringify({ path, backupRoot, dataVolume: this.options.dataVolume }), 60_000);
     if (output.trim() !== 'discarded') throw new Error(`recovery backup could not be deleted: ${ output.trim().slice(0, 200) }`);
+  }
+
+  private request(container: AgentContainerInventoryItem, roots: string[]): Record<string, unknown> {
+    const { dataVolume, backupRoot, maxCopyBytes, minFreeBytesAfterCopy, gitSeconds, timeoutMs } = this.options;
+
+    return {
+      id:                 container.id,
+      name:               container.name,
+      roots,
+      dataVolume,
+      backupRoot,
+      maxCopyBytes,
+      minFreeBytesAfterCopy,
+      gitSeconds,
+      deadlineSeconds:    this.guestDeadlineSeconds(),
+      // A staging directory older than a whole guest timeout belongs to a run that is certainly dead.
+      staleStagingSeconds: Math.ceil(timeoutMs / 1000),
+      sandboxLabel:       AgentContainerRecoveryBackup.SANDBOX_LABEL,
+    };
+  }
+
+  /** The script's own deadline: below the guest timeout by the reserve (time to clean up), never under 5 s. */
+  private guestDeadlineSeconds(): number {
+    return Math.max(5, Math.floor((this.options.timeoutMs - this.options.guestReserveMs) / 1000));
   }
 
   private static readonly DISCARD_SCRIPT = String.raw`
 import json, os, shutil, sys
 request = json.loads(sys.stdin.read() or "{}")
-root, path = str(request.get("backupRoot") or ""), str(request.get("path") or "")
+volume, root, path = str(request.get("dataVolume") or ""), str(request.get("backupRoot") or ""), str(request.get("path") or "")
 name = os.path.basename(path)
-if not root.startswith("/mnt/data/") or os.path.dirname(path) != root or name in ("", ".", "..") or name.startswith(".") \
-        or os.path.realpath(root) != root or os.path.islink(path) or not os.path.isdir(path):
+if not volume.startswith("/") or not root.startswith(volume.rstrip("/") + "/") or os.path.dirname(path) != root \
+        or name in ("", ".", "..") or name.startswith(".") or os.path.realpath(root) != root or os.path.islink(path) or not os.path.isdir(path):
     print("refused")
 else:
     shutil.rmtree(path)
@@ -68,24 +126,44 @@ else:
 `;
 
   private static readonly SCRIPT = String.raw`
-import hashlib, json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile, time
+import hashlib, json, os, re, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time
 
-DATA_ROOT = "/mnt/data"
 # Keep .git while staging the repo: git bundle needs every local ref/object. Exclude
 # it only from the dirty-file archive below, where refs are already in the bundle.
 EXCLUDED = {"node_modules", ".yarncache", "dist", ".cache", "cache", "caches", ".npm", ".pnpm-store", ".yarn", ".turbo", ".vite", "coverage", "__pycache__", ".pytest_cache", ".mypy_cache", "target"}
 DIRTY_EXCLUDED = EXCLUDED | {".git"}
 SAFE_ID = re.compile(r"[a-f0-9]{12,64}")
-MAX_STREAM_BYTES = 30 * 1024 ** 3
+# [monotonic deadline]; set once in entry().
+DEADLINE = [0.0]
+
+class Deadline(BaseException):
+    pass
+
+def on_alarm(signum, frame):
+    raise Deadline()
+
+def remaining():
+    return DEADLINE[0] - time.monotonic()
 
 def reply(value):
     print(json.dumps(value))
     sys.exit(0)
 
-def run(args, timeout=180):
-    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+def run(args, timeout):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=max(1, timeout), check=False)
 
-def stream_copy(docker, cid, root, dest):
+def own(path):
+    # The sandbox runs as the guest user, so the copy it reads must belong to that user too.
+    uid, gid = os.getuid(), os.getgid()
+    for current, directories, files in os.walk(path):
+        for name in directories + files:
+            os.lchown(os.path.join(current, name), uid, gid)
+    os.lchown(path, uid, gid)
+
+def stream_copy(docker, cid, root, dest, budget):
+    # Returns the bytes extracted; dependency/build caches are streamed past, never written.
+    if not hasattr(tarfile, "data_filter"):
+        raise RuntimeError("safe archive extraction is unavailable")
     proc = subprocess.Popen([docker, "cp", cid + ":" + root, "-"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     total = 0
     try:
@@ -97,10 +175,8 @@ def stream_copy(docker, cid, root, dest):
                 if any(part in EXCLUDED for part in parts):
                     continue
                 total += max(0, int(member.size))
-                if total > MAX_STREAM_BYTES:
-                    raise RuntimeError("repository stream exceeds the 30 GiB safety bound")
-                if not hasattr(tarfile, "data_filter"):
-                    raise RuntimeError("safe archive extraction is unavailable")
+                if total > budget:
+                    raise RuntimeError("repository copy exceeds the " + str(budget) + "-byte backup bound")
                 archive.extract(member, dest, filter="data")
         if proc.wait(timeout=30) != 0:
             raise RuntimeError("docker cp failed")
@@ -108,10 +184,44 @@ def stream_copy(docker, cid, root, dest):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+    return total
 
-def run_git_sandbox(docker, image, source, destination, name):
+def remove_sandboxes(docker, label, cid):
+    # Every sandbox carries the label of the container it backs up; remove any a killed earlier run left behind.
+    try:
+        listed = run([docker, "ps", "-aq", "--filter", "label=" + label + "=" + cid], 15)
+        ids = [line.strip() for line in listed.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+        if ids:
+            run([docker, "rm", "-f"] + ids, 30)
+    except Exception:
+        pass
+
+def sweep_stale_staging(root, max_age):
+    # Staging directories older than a whole guest timeout belong to a run that was killed mid-copy.
+    if max_age <= 0:
+        return
+    cutoff = time.time() - max_age
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(".staging-"):
+            continue
+        entry = os.path.join(root, name)
+        try:
+            info = os.lstat(entry)
+            if stat.S_ISDIR(info.st_mode) and info.st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
+def run_git_sandbox(docker, image, label, cid, source, destination, name, git_seconds):
     if any(ch in source + destination for ch in ",\n\r\t"):
         raise RuntimeError("backup path cannot be bind-mounted safely")
+    budget = min(git_seconds, remaining() - 5)
+    if budget < 5:
+        raise RuntimeError("backup deadline reached before the git bundle of " + name)
     bundle_name = name + ".bundle"
     patch_name = name + "-tracked.patch"
     script = "set -e; export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0; " + \
@@ -120,16 +230,32 @@ def run_git_sandbox(docker, image, source, destination, name):
         "git -c safe.directory='*' -C /source diff --binary HEAD > /backup/" + patch_name + "; " + \
         "git -c safe.directory='*' -C /source ls-files -z --cached > /backup/" + name + "-tracked.list; " + \
         "git -c safe.directory='*' -C /source status --porcelain -z --untracked-files=all"
-    result = run([docker, "run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "128", "--env", "HOME=/tmp", "--mount", "type=bind,source=" + source + ",target=/source,readonly", "--mount", "type=bind,source=" + destination + ",target=/backup", "--entrypoint", "sh", image, "-c", script], 180)
+    user = str(os.getuid()) + ":" + str(os.getgid())
+    try:
+        result = run([docker, "run", "--rm", "--pull", "never", "--label", label + "=" + cid, "--user", user,
+            "--network", "none", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", "128", "--env", "HOME=/tmp",
+            "--mount", "type=bind,source=" + source + ",target=/source,readonly",
+            "--mount", "type=bind,source=" + destination + ",target=/backup",
+            "--entrypoint", "sh", image, "-c", script], budget)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("sandboxed git bundle timed out")
     if result.returncode != 0:
         raise RuntimeError("sandboxed git bundle, verification, or status failed")
     return result.stdout
 
 def dirty_paths(status):
+    # git status --porcelain -z: "XY path\0"; a rename or copy is "XY new\0old\0", and its source entry is skipped.
     paths = []
-    for entry in status.split(b"\0"):
+    entries = status.split(b"\0")
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
         if len(entry) < 4:
             continue
+        if b"R" in entry[:2] or b"C" in entry[:2]:
+            index += 1
         raw = entry[3:]
         try:
             value = os.fsdecode(raw)
@@ -197,75 +323,113 @@ def digest(path):
             value.update(chunk)
     return value.hexdigest()
 
-def main(request):
-    cid = str(request.get("id") or "")
-    if not SAFE_ID.fullmatch(cid):
-        reply({"status": "failed", "error": "container id is invalid"})
+def main(request, docker, cid):
+    volume = str(request.get("dataVolume") or "")
     root = str(request.get("backupRoot") or "")
-    if not root.startswith(DATA_ROOT + "/") or os.path.normpath(root) != root:
+    label = str(request.get("sandboxLabel") or "")
+    if not volume.startswith("/") or os.path.normpath(volume) != volume or not root.startswith(volume.rstrip("/") + "/") or os.path.normpath(root) != root:
         reply({"status": "failed", "error": "backup root is not on the VM data disk"})
-    if not os.path.isdir(DATA_ROOT) or os.path.realpath(DATA_ROOT) != DATA_ROOT:
+    if not os.path.isdir(volume) or os.path.realpath(volume) != volume:
         reply({"status": "failed", "error": "VM data disk is unavailable"})
+    if not re.fullmatch(r"[a-z0-9.-]+", label):
+        reply({"status": "failed", "error": "sandbox label is invalid"})
+    max_copy = int(request.get("maxCopyBytes") or 0)
+    min_free = int(request.get("minFreeBytesAfterCopy") or 0)
+    git_seconds = int(request.get("gitSeconds") or 0)
+    if max_copy <= 0 or min_free <= 0 or git_seconds <= 0:
+        reply({"status": "failed", "error": "backup limits are missing"})
     os.makedirs(root, mode=0o700, exist_ok=True)
     if os.path.realpath(root) != root:
         reply({"status": "failed", "error": "backup root resolves through a symlink"})
-    info_result = run(["docker", "inspect", "--type", "container", cid], 15)
+    remove_sandboxes(docker, label, cid)
+    sweep_stale_staging(root, int(request.get("staleStagingSeconds") or 0))
+    # Worst case on disk: the capped copy plus its bundle, patch and dirty-file archive (each at most
+    # the copy's size); the data disk must still keep its reserve after that, or nothing is copied.
+    free = shutil.disk_usage(volume).free
+    if free - 2 * max_copy < min_free:
+        reply({"status": "failed", "error": "not enough free space on the VM data disk for a recovery backup (" + str(free) + " bytes free)"})
+    info_result = run([docker, "inspect", "--type", "container", cid], 15)
     if info_result.returncode != 0:
         reply({"status": "failed", "error": "container could not be inspected"})
+    info = json.loads(info_result.stdout)[0]
+    state = info.get("State") or {}
+    if state.get("Running") or state.get("Restarting") or state.get("Paused"):
+        reply({"status": "failed", "error": "container is not stopped"})
+    image = str(info.get("Image") or "")
+    roots = request.get("roots")
+    if not image or not isinstance(roots, list) or not roots or any(not isinstance(p, str) or not p.startswith("/") or "\n" in p or "\r" in p for p in roots):
+        reply({"status": "failed", "error": "container image or repository list is invalid"})
+    job = re.sub(r"[^A-Za-z0-9._-]", "_", str((info.get("Config") or {}).get("Labels", {}).get("com.sulla.job-id") or "unknown-job"))[:100].lstrip(".") or "unknown-job"
+    final = os.path.join(root, job + "-" + cid[:12] + "-" + str(int(time.time())))
+    stage = tempfile.mkdtemp(prefix=".staging-" + cid[:12] + "-", dir=root)
     try:
-        info = json.loads(info_result.stdout)[0]
-        if (info.get("State") or {}).get("Running") or (info.get("State") or {}).get("Restarting") or (info.get("State") or {}).get("Paused"):
-            reply({"status": "failed", "error": "container is not stopped"})
-        image = str(info.get("Image") or "")
-        roots = request.get("roots")
-        if not image or not isinstance(roots, list) or not roots or any(not isinstance(p, str) or not p.startswith("/") or "\n" in p or "\r" in p for p in roots):
-            reply({"status": "failed", "error": "container image or repository list is invalid"})
-        job = re.sub(r"[^A-Za-z0-9._-]", "_", str((info.get("Config") or {}).get("Labels", {}).get("com.sulla.job-id") or "unknown-job"))[:100]
-        final = os.path.join(root, job + "-" + cid[:12] + "-" + str(int(time.time())))
-        stage = tempfile.mkdtemp(prefix=".staging-" + cid[:12] + "-", dir=root)
         os.chmod(stage, 0o700)
-        docker = shutil.which("docker")
-        if not docker:
-            raise RuntimeError("docker is unavailable")
         manifest = {"containerId": cid, "containerName": str(request.get("name") or ""), "createdAt": int(time.time()), "repositories": []}
-        try:
-            for index, repo_path in enumerate(roots):
-                name = "repo-" + str(index + 1).zfill(2)
-                copy_dir = os.path.join(stage, ".copy-" + name)
-                os.mkdir(copy_dir, 0o700)
-                stream_copy(docker, cid, repo_path, copy_dir)
-                repo = os.path.join(copy_dir, os.path.basename(repo_path.rstrip("/")))
-                if not os.path.isdir(repo) or not os.path.exists(os.path.join(repo, ".git")):
-                    raise RuntimeError("repository copy is incomplete")
-                output = run_git_sandbox(docker, image, repo, stage, name)
-                bundle = os.path.join(stage, name + ".bundle")
-                patch = os.path.join(stage, name + "-tracked.patch")
-                dirty = os.path.join(stage, name + "-dirty.tar.gz")
-                tracked = os.path.join(stage, name + "-tracked.list")
-                if not os.path.isfile(bundle) or os.path.getsize(bundle) == 0:
-                    raise RuntimeError("verified git bundle was not written")
-                if not os.path.isfile(tracked):
-                    raise RuntimeError("tracked-file inventory was not written")
-                make_dirty_tar(repo, dirty, output, tracked)
-                os.unlink(tracked)
-                manifest["repositories"].append({"path": repo_path, "bundle": os.path.basename(bundle), "trackedPatch": os.path.basename(patch), "dirtyFiles": os.path.basename(dirty), "bundleSha256": digest(bundle), "trackedPatchSha256": digest(patch), "dirtyFilesSha256": digest(dirty)})
-                shutil.rmtree(copy_dir)
-            manifest_path = os.path.join(stage, "manifest.json")
-            with open(manifest_path, "x", encoding="utf-8") as handle:
-                json.dump(manifest, handle, separators=(",", ":"))
-                handle.write("\n")
-            os.chmod(manifest_path, 0o600)
-            os.rename(stage, final)
-        except BaseException:
-            shutil.rmtree(stage, ignore_errors=True)
-            raise
-        reply({"status": "verified", "path": final, "repositories": len(roots)})
-    except Exception as error:
-        reply({"status": "failed", "error": str(error)[:240]})
+        copied_total = 0
+        for index, repo_path in enumerate(roots):
+            name = "repo-" + str(index + 1).zfill(2)
+            copy_dir = os.path.join(stage, ".copy-" + name)
+            os.mkdir(copy_dir, 0o700)
+            copied_total += stream_copy(docker, cid, repo_path, copy_dir, max_copy - copied_total)
+            repo = os.path.join(copy_dir, os.path.basename(repo_path.rstrip("/")))
+            if not os.path.isdir(repo) or not os.path.exists(os.path.join(repo, ".git")):
+                raise RuntimeError("repository copy is incomplete")
+            own(copy_dir)
+            output = run_git_sandbox(docker, image, label, cid, repo, stage, name, git_seconds)
+            bundle = os.path.join(stage, name + ".bundle")
+            patch = os.path.join(stage, name + "-tracked.patch")
+            dirty = os.path.join(stage, name + "-dirty.tar.gz")
+            tracked = os.path.join(stage, name + "-tracked.list")
+            if not os.path.isfile(bundle) or os.path.getsize(bundle) == 0:
+                raise RuntimeError("verified git bundle was not written")
+            if not os.path.isfile(tracked):
+                raise RuntimeError("tracked-file inventory was not written")
+            make_dirty_tar(repo, dirty, output, tracked)
+            os.unlink(tracked)
+            manifest["repositories"].append({"path": repo_path, "bundle": os.path.basename(bundle), "trackedPatch": os.path.basename(patch), "dirtyFiles": os.path.basename(dirty), "bundleSha256": digest(bundle), "trackedPatchSha256": digest(patch), "dirtyFilesSha256": digest(dirty)})
+            shutil.rmtree(copy_dir)
+        manifest_path = os.path.join(stage, "manifest.json")
+        with open(manifest_path, "x", encoding="utf-8") as handle:
+            json.dump(manifest, handle, separators=(",", ":"))
+            handle.write("\n")
+        os.chmod(manifest_path, 0o600)
+        signal.alarm(0)
+        os.rename(stage, final)
+    except BaseException:
+        # Stop the deadline first so SIGALRM cannot cut the cleanup short and leave a partial copy.
+        signal.alarm(0)
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    reply({"status": "verified", "path": final, "repositories": len(roots)})
 
-try:
-    main(json.loads(sys.stdin.read() or "{}"))
-except Exception as error:
-    reply({"status": "failed", "error": str(error)[:240]})
+def entry():
+    request = json.loads(sys.stdin.read() or "{}")
+    cid = str(request.get("id") or "")
+    if not SAFE_ID.fullmatch(cid):
+        reply({"status": "failed", "error": "container id is invalid"})
+    docker = shutil.which("docker")
+    if not docker:
+        reply({"status": "failed", "error": "docker is unavailable"})
+    budget = int(request.get("deadlineSeconds") or 0)
+    if budget <= 0:
+        reply({"status": "failed", "error": "recovery backup has no deadline"})
+    DEADLINE[0] = time.monotonic() + budget
+    # One overall deadline: SIGALRM interrupts whatever step is running (docker cp, the sandbox, the
+    # archive); main() still deletes its staging directory and the sandboxes are removed below.
+    signal.signal(signal.SIGALRM, on_alarm)
+    signal.alarm(budget)
+    try:
+        main(request, docker, cid)
+    except Deadline:
+        signal.alarm(0)
+        reply({"status": "failed", "error": "recovery backup passed its " + str(budget) + "s deadline"})
+    except Exception as error:
+        signal.alarm(0)
+        reply({"status": "failed", "error": str(error)[:240]})
+    finally:
+        signal.alarm(0)
+        remove_sandboxes(docker, str(request.get("sandboxLabel") or ""), cid)
+
+entry()
 `;
 }
