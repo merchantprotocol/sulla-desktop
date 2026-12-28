@@ -14,8 +14,11 @@ description: >-
   by the goal-coach agent. All data stays in your own Sulla Files.
 items:
   # 1. The Files App: index.html (dashboard), checkin-funnel.html (check-ins),
-  #    _sulla-app.yaml (manifest) and journal.json. Installs to
-  #    Dashboards/morning-report in the installer's Sulla Files.
+  #    _sulla-app.yaml (manifest), journal.json and collector/generate_morning_report.py
+  #    (the workflow's script). Installs to Dashboards/morning-report in the
+  #    installer's Sulla Files. The collector rides here because workflow items
+  #    export only their YAML definition and Files items can't target Use Cases/.
+  #    It is a normal (non-seed) file: updates replace it unless edited locally.
   - kind: files
     targetPath: Dashboards/morning-report
     # journal.json is the user's own goal journal. seedOnly = written on first
@@ -24,15 +27,18 @@ items:
       - journal.json
     # data.json is generated on the installer's machine by the morning-report
     # workflow. Never ship one (it would carry the publisher's calendar/decisions).
+    # test_projects_collector.py is the maintainer's fixture test; it stays in
+    # the source folder and is not shipped.
     exclude:
       - data.json
+      - collector/test_projects_collector.py
   # 2. The goal-coach agent used by the Files App chat threads
   #    (_sulla-app.yaml chat.agentId). Published from the local agent definition
   #    with this slug (source: agents/goal-coach/).
   - kind: agent
     slug: goal-coach
   # 3. The daily morning-report workflow that writes data.json. Published from
-  #    the local workflow with this slug (source: workflows/morning-report/,
-  #    installs to Use Cases/workflows/morning-report/).
+  #    the local workflow with this slug (source: workflows/morning-report/workflow.yaml).
+  #    Its exec node runs <Files root>/Dashboards/morning-report/collector/generate_morning_report.py.
   - kind: workflow
     slug: morning-report

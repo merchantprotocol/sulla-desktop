@@ -10,9 +10,11 @@ sulla marketplace/download '{"kind":"package","slug":"morning-report-goal-journa
 
 This installs three things in one transaction:
 
-- `Dashboards/morning-report/` in your Sulla Files (the Files App; `journal.json` is a clean starter)
+- `Dashboards/morning-report/` in your Sulla Files (the Files App; `journal.json` is a clean starter,
+  and `collector/generate_morning_report.py` is the script the workflow runs)
 - the `goal-coach` agent
-- the `morning-report` workflow in `Use Cases/workflows/morning-report/`
+- the `morning-report` workflow in `Use Cases/workflows/morning-report/` (its exec node runs
+  `${SULLA_FILES_ROOT:-/mnt/sulla-files}/Dashboards/morning-report/collector/generate_morning_report.py`)
 
 ## 2. First open and the trust banner
 
@@ -55,7 +57,8 @@ Advanced, for the collector only: `SULLA_FILES_ROOT` (default `/mnt/sulla-files`
 
 - **Update:** `sulla marketplace/update '{"kind":"package","slug":"morning-report-goal-journal"}'`.
   `journal.json` is seed-only, so updates never overwrite your goals, history or settings.
-  Locally edited pages are left alone unless you pass `"overwrite": true`.
+  The pages and `collector/generate_morning_report.py` are replaced with the new version;
+  if you edited one locally the update stops and lists it, and only `"overwrite": true` replaces it.
 - **Uninstall:** `sulla marketplace/uninstall '{"kind":"package","slug":"morning-report-goal-journal"}'`.
   By default your `journal.json`, your generated `data.json` and any file you edited are kept.
   Add `"removeData": true` only if you also want `journal.json` moved to Sulla Files Trash.
@@ -68,12 +71,14 @@ Run this **once Marketplace Files support is live in Sulla Cloud**. Not before.
 and workflow from the publisher's local definitions. So publish **only from a profile whose
 local copies are exactly this package**:
 
-1. `Dashboards/morning-report/` holds the four files from `files/Dashboards/morning-report/`,
-   including the **empty starter `journal.json`** (seed-only files are uploaded; a real
-   journal here would ship someone's goals). No `data.json` is needed; it's excluded anyway.
+1. `Dashboards/morning-report/` holds everything from `files/Dashboards/morning-report/`:
+   the four app files plus `collector/generate_morning_report.py` (and optionally
+   `collector/test_projects_collector.py`, which is excluded from the bundle). It must include
+   the **empty starter `journal.json`** (seed-only files are uploaded; a real journal here
+   would ship someone's goals). No `data.json` is needed; it's excluded anyway.
 2. The local `goal-coach` agent is `agents/goal-coach/config.yaml` + `prompt.md`.
-3. The local `morning-report` workflow is `workflows/morning-report/` (in
-   `Use Cases/workflows/morning-report/`).
+3. The local `morning-report` workflow is `workflows/morning-report/workflow.yaml` (in
+   `Use Cases/workflows/morning-report/`). Only its definition is published.
 
 Never publish from a daily-use profile whose `Dashboards/morning-report/journal.json` holds
 real entries.
@@ -82,7 +87,7 @@ Optional dry run with the same items:
 
 ```bash
 sulla marketplace/validate - <<'JSON'
-{"kind":"package","slug":"morning-report-goal-journal","items":[{"kind":"files","targetPath":"Dashboards/morning-report","seedOnly":["journal.json"],"exclude":["data.json"]},{"kind":"agent","slug":"goal-coach"},{"kind":"workflow","slug":"morning-report"}]}
+{"kind":"package","slug":"morning-report-goal-journal","items":[{"kind":"files","targetPath":"Dashboards/morning-report","seedOnly":["journal.json"],"exclude":["data.json","collector/test_projects_collector.py"]},{"kind":"agent","slug":"goal-coach"},{"kind":"workflow","slug":"morning-report"}]}
 JSON
 ```
 
@@ -90,7 +95,7 @@ Publish:
 
 ```bash
 sulla marketplace/publish - <<'JSON'
-{"kind":"package","slug":"morning-report-goal-journal","title":"Morning Report & Goal Journal","version":"1.0.0","description":"A daily Morning Report dashboard plus a 12-week to daily Rule-of-3 Goal Journal with guided Morning and Evening check-ins coached by the goal-coach agent. All data stays in your own Sulla Files.","items":[{"kind":"files","targetPath":"Dashboards/morning-report","seedOnly":["journal.json"],"exclude":["data.json"]},{"kind":"agent","slug":"goal-coach"},{"kind":"workflow","slug":"morning-report"}]}
+{"kind":"package","slug":"morning-report-goal-journal","title":"Morning Report & Goal Journal","version":"1.0.0","description":"A daily Morning Report dashboard plus a 12-week to daily Rule-of-3 Goal Journal with guided Morning and Evening check-ins coached by the goal-coach agent. All data stays in your own Sulla Files.","items":[{"kind":"files","targetPath":"Dashboards/morning-report","seedOnly":["journal.json"],"exclude":["data.json","collector/test_projects_collector.py"]},{"kind":"agent","slug":"goal-coach"},{"kind":"workflow","slug":"morning-report"}]}
 JSON
 ```
 
