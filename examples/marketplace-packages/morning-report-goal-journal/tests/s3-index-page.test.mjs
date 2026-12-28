@@ -57,7 +57,17 @@ describe('S3 index.html on a fresh install', () => {
     assert.match(h.text('#mr-banner-title'), /no report yet/i);
     assert.doesNotMatch(h.text('#mr-banner'), /invalid|malformed|could not parse/i);
     assert.ok(!shown(h, 'mr-bridge-banner'), 'granted bridge still shows the read-only preview banner');
-    assert.deepEqual(bridge.writes, [], 'opening the dashboard must not write anything');
+    // Opening may only adopt the browser timezone into an empty journal settings.timezone (S7); nothing else.
+    const starter = JSON.parse(fs.readFileSync(path.join(layout.appDir(), 'journal.json'), 'utf8'));
+
+    for (const w of bridge.writes) {
+      assert.equal(w.path, 'journal.json', `opening the dashboard wrote ${ w.path }`);
+      const j = JSON.parse(w.content);
+
+      assert.ok(typeof j.settings?.timezone === 'string' && j.settings.timezone.length > 0, 'opening wrote journal.json without adopting a timezone');
+      assert.deepEqual(j.goals, starter.goals, 'opening the dashboard changed goals');
+      assert.equal(j.settings.displayName, starter.settings.displayName, 'opening the dashboard changed displayName');
+    }
     assert.deepEqual(bridge.protocolErrors, []);
   });
 

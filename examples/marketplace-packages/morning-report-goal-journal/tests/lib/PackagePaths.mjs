@@ -18,6 +18,12 @@ export class PackagePaths {
   /** Located by basename anywhere in the package, so moving it needs no change here. */
   static COLLECTOR_BASENAME = 'generate_morning_report.py';
 
+  /** App-relative path of the collector the workflow runs (must ship). */
+  static COLLECTOR_REL = 'collector/generate_morning_report.py';
+
+  /** App-relative path of the maintainer's fixture test (must never ship). */
+  static COLLECTOR_TEST_REL = 'collector/test_projects_collector.py';
+
   /** Prefixes the workflow exec command may use for the Files root. */
   static FILES_ROOT_TOKENS = Object.freeze(['${SULLA_FILES_ROOT:-/mnt/sulla-files}/', '${SULLA_FILES_ROOT}/', '$SULLA_FILES_ROOT/', '/mnt/sulla-files/']);
 
