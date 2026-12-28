@@ -284,3 +284,74 @@ describe('Files mount token freshness survives host sleep', () => {
     }
   });
 });
+
+// Story: Agent containers keep a clean Files mount across VM restarts: tearing the guest down stops the token-refresh and health timers, and a re-attached guest starts fresh
+// Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 5, Files mount timers), PR #4728 review finding S2
+// Catches: a 15 s refresh timer still firing against a dead VM after teardown, a stale "ready" status, or a stale guest-preparation failure blocking the next guest
+describe('Files mount guest teardown (PR #4728)', () => {
+  afterEach(() => vi.useRealTimers());
+
+  type Internals = {
+    executor?:VMExecutor; credentialProvider:() => Promise<{ token:string }>; credentialGeneration:number;
+    refreshTimer?:unknown; healthTimer?:unknown; guestPreparationFailure?:string;
+    armRefresh:(generation:number) => void; publish:(state:string, reason?:string, path?:string) => void;
+  };
+  const armed = async(guest:FakeGuestWriter) => {
+    const manager = new SullaFilesMountManager();
+    const internals = manager as unknown as Internals;
+    manager.configureGuest(guest.executor);
+    internals.credentialProvider = async() => ({ token: VALID_TOKEN });
+    internals.publish('ready', undefined, '/mnt/sulla/files');
+    internals.armRefresh(internals.credentialGeneration);
+    return { manager, internals };
+  };
+
+  it('clearGuest stops both timers, bumps the credential generation and leaves the ready state', async() => {
+    vi.useFakeTimers();
+    const guest = new FakeGuestWriter();
+    const { manager, internals } = await armed(guest);
+    const generation = internals.credentialGeneration;
+    expect(manager.status().ready).toBe(true);
+    expect(internals.refreshTimer).toBeDefined();
+    expect(internals.healthTimer).toBeDefined();
+    internals.guestPreparationFailure = 'stale failure from the previous VM';
+
+    manager.clearGuest(guest.executor);
+    vi.setSystemTime(Date.now() + 10 * 60_000); // token would be stale if any timer were still alive
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(internals.refreshTimer).toBeUndefined();
+    expect(internals.healthTimer).toBeUndefined();
+    expect(guest.writes).toHaveLength(0); // no refresh fired against the dead guest
+    expect(internals.credentialGeneration).toBeGreaterThan(generation);
+    expect(internals.guestPreparationFailure).toBeUndefined();
+    expect(manager.status().ready).toBe(false);
+  });
+
+  it('configuring a new guest tears the previous guest down first', async() => {
+    vi.useFakeTimers();
+    const oldGuest = new FakeGuestWriter();
+    const { manager, internals } = await armed(oldGuest);
+
+    const newGuest = new FakeGuestWriter();
+    manager.configureGuest(newGuest.executor);
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(internals.executor).toBe(newGuest.executor);
+    expect(internals.refreshTimer).toBeUndefined();
+    expect(oldGuest.writes).toHaveLength(0);
+    expect(newGuest.writes).toHaveLength(0);
+    expect(manager.status().ready).toBe(false);
+  });
+
+  it('ignores clearGuest for an executor that is no longer the current guest', async() => {
+    vi.useFakeTimers();
+    const guest = new FakeGuestWriter();
+    const { manager, internals } = await armed(guest);
+    manager.clearGuest(new FakeGuestWriter().executor);
+    expect(internals.executor).toBe(guest.executor);
+    expect(internals.refreshTimer).toBeDefined();
+    manager.clearGuest(guest.executor);
+  });
+});

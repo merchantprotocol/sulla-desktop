@@ -125,3 +125,51 @@ describe('after a restart, a parked manager always has a way to wake', () => {
     expect(h.parks.map(park => park.jobId)).toEqual(['hidden']);
   });
 });
+
+describe('restart audit does not double-wake a tree that is already waking (PR #4729)', () => {
+  const tree = () => [
+    // Parent listed first on purpose: the audit must still handle children before parents.
+    { ...job('parent', [parked({ threadId: 'thread-p' })]), createdAt: 1 } as unknown as AgentJob,
+    { ...job('child', [parked({ threadId: 'thread-c' })]), parentThreadId: 'thread-p', createdAt: 2 } as unknown as AgentJob,
+  ];
+
+  // Story: A manager whose wake is already queued (a child's completion, an inbox flush, a running turn) is not also given a 60 s recovery wake
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 1, wake-audit races), review finding M4
+  // Catches: the audit scheduling a recovery wake on top of a real pending wake, so the manager wakes twice
+  it('skips a task with a pending real wake and gives its parent no recovery wake either', async() => {
+    const h = harness(tree(), { hasPendingWake: ref => ref.threadId === 'thread-c' });
+    const verdicts = await h.audit.run();
+    expect(verdicts.get('child#0')).toBe('skipped');
+    expect(verdicts.get('parent#0')).toBe('children'); // openDescendants reported 0; the waking child still protects the parent
+    expect(h.parks).toEqual([]);
+  });
+
+  // Catches: a parent being checked before its child's recovery wake exists, so it is parked while the child will wake and report
+  it('audits children before parents, and a freshly woken child keeps its parent from being woken', async() => {
+    const h = harness(tree());
+    const verdicts = await h.audit.run();
+    expect(verdicts.get('child#0')).toBe('woken');
+    expect(verdicts.get('parent#0')).toBe('children');
+    expect(h.parks.map(park => park.jobId)).toEqual(['child']);
+  });
+
+  // Catches: a child's durable wait row (or restored mirror) not counting as "waking" for its parent when the open-children count is stale
+  it('treats a child with a durable wait row as waking, so its parent is not rescued', async() => {
+    const wakeAt = NOW + 120_000;
+    const h = harness(tree(), { pendingWait: async(jobId: string) => jobId === 'child' ? { wakeAt: new Date(wakeAt), reason: 'poll', state: 'scheduled' } as any : null });
+    const verdicts = await h.audit.run();
+    expect(verdicts.get('child#0')).toBe('timer_mirror_restored');
+    expect(verdicts.get('parent#0')).toBe('children');
+    expect(h.parks).toEqual([]);
+  });
+
+  // Catches: the pending-wake check being asked about the wrong channel (the task's own agent), so a live parent-input run is missed
+  it('identifies the task by its own agent channel when asking whether a wake is pending', async() => {
+    const seen: Array<{ threadId: string; channelId?: string }> = [];
+    const jobs = [{ ...job('j', [parked({ agentId: 'task-agent' })]), parentChannel: 'parent-channel' } as unknown as AgentJob];
+    const h = harness(jobs, { hasPendingWake: ref => { seen.push({ threadId: ref.threadId, channelId: ref.channelId }); return false } });
+    await h.audit.run();
+    expect(seen.length).toBeGreaterThan(0);
+    for (const ref of seen) expect(ref).toEqual({ threadId: 'thread-a', channelId: 'task-agent' });
+  });
+});
