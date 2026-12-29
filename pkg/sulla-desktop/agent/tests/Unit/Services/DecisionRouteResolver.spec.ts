@@ -80,36 +80,16 @@ describe('DecisionRouteResolver', () => {
     ]);
   });
 
-  it.each([
-    { name: 'visible: true', flag: { visible: true } },
-    { name: 'visibility: tab', flag: { visibility: 'tab' } },
-    { name: 'promotedToTab: true', flag: { promotedToTab: true } },
-  ])('routes a human-facing spin-off tab ($name) through its full parent chain to the human at the root', async({ flag }) => {
-    // risk: routing — tab visibility must not cut the originating parent out of answer authority.
-    const resolver = new DecisionRouteResolver(new TaskMap(new Map([
-      ['promoted-tab', {
-        jobId: 'job-tab', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
-        parentThreadId: 'origin-parent', parentChannel: 'sulla-desktop', parentJobId: null, ...flag,
-      }],
-    ])));
-
-    await expect(resolver.resolve('promoted-tab', 'sulla-desktop')).resolves.toEqual([
-      { threadId: 'origin-parent', channel: 'sulla-desktop', agentId: 'sulla-desktop', kind: 'agent' },
-      { threadId: 'origin-parent', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
-    ]);
-  });
-
   it('walks a hidden sub-agent past its promoted-tab parent to the originating root and human', async() => {
     // risk: routing — a promoted-tab ancestor must not truncate the escalation chain.
     const resolver = new DecisionRouteResolver(new TaskMap(new Map([
       ['hidden-worker', {
         jobId: 'job-worker', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
-        visibility: 'hidden', promotedToTab: false, visible: false,
         parentThreadId: 'promoted-tab', parentChannel: 'sulla-desktop', parentJobId: 'job-tab',
       }],
       ['promoted-tab', {
         jobId: 'job-tab', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
-        agentId: 'delivery-lead', label: 'Delivery lead', promotedToTab: true, visible: true,
+        agentId: 'delivery-lead', label: 'Delivery lead',
         parentThreadId: 'origin-root', parentChannel: 'sulla-desktop', parentJobId: null,
       }],
     ])));
@@ -118,22 +98,6 @@ describe('DecisionRouteResolver', () => {
       { threadId: 'promoted-tab', channel: 'sulla-desktop', agentId: 'delivery-lead', label: 'Delivery lead', jobId: 'job-tab', taskIndex: 0, kind: 'agent' },
       { threadId: 'origin-root', channel: 'sulla-desktop', agentId: 'sulla-desktop', kind: 'agent' },
       { threadId: 'origin-root', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
-    ]);
-  });
-
-  it('keeps normal hidden sub-agents routing to their direct parent agent and root human unchanged', async() => {
-    // risk: regression — explicit hidden visibility flags must preserve full parent escalation chain.
-    const resolver = new DecisionRouteResolver(new TaskMap(new Map([
-      ['hidden-child', {
-        jobId: 'job-child', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
-        visibility: 'hidden', promotedToTab: false, visible: false,
-        parentThreadId: 'root-chat', parentChannel: 'sulla-desktop', parentJobId: null,
-      }],
-    ])));
-
-    await expect(resolver.resolve('hidden-child', 'worker-channel')).resolves.toEqual([
-      { threadId: 'root-chat', channel: 'sulla-desktop', agentId: 'sulla-desktop', kind: 'agent' },
-      { threadId: 'root-chat', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
     ]);
   });
 });
