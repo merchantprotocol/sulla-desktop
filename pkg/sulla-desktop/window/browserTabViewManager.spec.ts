@@ -1222,7 +1222,7 @@ describe('reclaimChromeFocus for InternalTabView senders', () => {
   const makeFocusManager = () => {
     const manager = Object.create(BrowserTabViewManager.prototype);
     manager.lastPageUserInputAt = 0;
-    return manager as BrowserTabViewManager & { lastPageUserInputAt: number };
+    return manager as Pick<BrowserTabViewManager, 'reclaimChromeFocus'> & { lastPageUserInputAt: number };
   };
 
   it('resolves the owner window via InternalTabViewManager, focuses the chat tab webContents, and returns true', () => {

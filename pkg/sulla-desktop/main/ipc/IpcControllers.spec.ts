@@ -71,7 +71,7 @@ const guard = { run: (_label: string, read: () => Promise<any>) => read() };
 describe('IpcController channel registration', () => {
   const cases: [string, (ipc: FakeIpc) => { register(): void }, string[]][] = [
     ['integration grants', ipc => new IntegrationGrantIpcController(ipc, { setGrant: vi.fn(), refreshCatalog: vi.fn() }), ['integration-grants:grant', 'integration-grants:revoke']],
-    ['agent tab contract', ipc => new AgentTabContractIpcController(ipc, { acknowledgeReady: vi.fn(), snapshot: vi.fn() }), ['agent-tab:ready']],
+    ['agent tab contract', ipc => new AgentTabContractIpcController(ipc, { acknowledgeReady: vi.fn(), snapshot: vi.fn() }), ['agent-tab:closed', 'agent-tab:ready']],
     ['model defaults', ipc => new ModelDefaultsIpcController(ipc, { state: vi.fn(), set: vi.fn(), reset: vi.fn() }), ['model-defaults:get', 'model-defaults:set', 'model-defaults:reset']],
     ['support sessions', ipc => new SupportSessionIpcController(ipc, new SupportSessionCloudClient(vi.fn())), ['support-session:get', 'support-session:events', 'support-session:end', 'support-session:extend', 'support-session:verify-rpc', 'support-session:presence']],
     ['conversation messages', ipc => new ConversationMessagesIpcController(ipc, { appendMany: vi.fn(), list: vi.fn(), count: vi.fn() }, log), ['conversation-messages:append', 'conversation-messages:list', 'conversation-messages:count']],
