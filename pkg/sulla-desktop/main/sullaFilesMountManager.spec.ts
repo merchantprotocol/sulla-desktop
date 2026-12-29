@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { EventEmitter } from 'node:events';
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { VMExecutor } from '@pkg/backend/backend';
 import { SullaFilesMountAdapterService } from './SullaFilesMountAdapterService';
 import { SullaFilesMountCredentialService } from './SullaFilesMountCredentialService';
+import { SullaFilesMountManager } from './sullaFilesMountManager';
 
 // Logging mkdirs under $HOME at import; keep the spec hermetic.
 vi.mock('@pkg/utils/logging', () => {
@@ -39,6 +40,8 @@ class FakeGuestWriter {
   finish():void {
     this.pending.splice(0).forEach(exit => exit());
   }
+
+  pendingCount():number { return this.pending.length }
 }
 
 describe('SullaFilesMountAdapterService agent mount recovery', () => {
@@ -170,5 +173,185 @@ describe('SullaFilesMountCredentialService token custody', () => {
 
     await expect(service.refresh(1)).rejects.toThrow('Files mount credential generation changed');
     expect(guest.executor.spawn).not.toHaveBeenCalled();
+  });
+});
+
+// Story: Agent containers can always read and write /mnt/sulla-files, including after the Mac has slept
+// Asked: 2026-12-28 · Source: PO brief to the bug sweep ("agent containers get permission denied on /mnt/sulla-files Memory/"), PR #4714
+// Catches: the 5-minute FUSE capability expiring during host sleep because the refresh was judged by paused timer ticks, not wall-clock age
+describe('Files mount token freshness survives host sleep', () => {
+  afterEach(() => vi.useRealTimers());
+
+  const MAX_AGE = 4 * 60_000;
+  const service = (guest:FakeGuestWriter, now:() => number, provider:() => Promise<{ token:string }> = async() => ({ token: VALID_TOKEN })) =>
+    new SullaFilesMountCredentialService(() => guest.executor, () => provider, () => 1, '/var/lib/sulla/files-fuse/token', now);
+  const writeAndLand = async(svc:SullaFilesMountCredentialService, guest:FakeGuestWriter) => {
+    const pending = svc.refresh(1);
+    await vi.waitFor(() => expect(guest.pendingCount()).toBeGreaterThan(0));
+    guest.finish();
+    await pending;
+  };
+
+  it('treats a token as stale by wall-clock age, with no timer ticks needed', async() => {
+    const guest = new FakeGuestWriter();
+    let clock = 1_000_000;
+    const svc = service(guest, () => clock);
+    expect(svc.isStale(MAX_AGE)).toBe(true); // never written
+    await writeAndLand(svc, guest);
+    expect(svc.isStale(MAX_AGE)).toBe(false);
+    clock += MAX_AGE - 1;
+    expect(svc.isStale(MAX_AGE)).toBe(false);
+    clock += 10 * 60_000; // host slept: ten minutes pass with no interval ticks
+    expect(svc.isStale(MAX_AGE)).toBe(true);
+  });
+
+  it('re-mints immediately when stale, and does nothing while the token is fresh', async() => {
+    const guest = new FakeGuestWriter();
+    let clock = 1_000_000;
+    const svc = service(guest, () => clock);
+    await writeAndLand(svc, guest);
+    expect(await svc.refreshIfStale(1, MAX_AGE)).toBe(false);
+    expect(guest.writes).toHaveLength(1);
+    clock += 10 * 60_000;
+    const refreshed = svc.refreshIfStale(1, MAX_AGE);
+    await vi.waitFor(() => expect(guest.writes).toHaveLength(2));
+    guest.finish();
+    expect(await refreshed).toBe(true);
+    expect(svc.isStale(MAX_AGE)).toBe(false);
+  });
+
+  it('does not start a second write while one is in flight', async() => {
+    const guest = new FakeGuestWriter();
+    const svc = service(guest, () => 1_000_000);
+    const first = svc.refresh(1);
+    await vi.waitFor(() => expect(guest.writes).toHaveLength(1));
+    expect(await svc.refreshIfStale(1, MAX_AGE)).toBe(false);
+    expect(guest.writes).toHaveLength(1);
+    guest.finish();
+    await first;
+  });
+
+  it('counts a clock that moved backwards as stale', async() => {
+    const guest = new FakeGuestWriter();
+    let clock = 5_000_000;
+    const svc = service(guest, () => clock);
+    await writeAndLand(svc, guest);
+    clock -= 60_000;
+    expect(svc.isStale(MAX_AGE)).toBe(true);
+  });
+
+  it('stays stale after a failed refresh so the next check retries', async() => {
+    const guest = new FakeGuestWriter();
+    let clock = 1_000_000;
+    let failing = false;
+    const svc = service(guest, () => clock, async() => { if (failing) throw new Error('files api timeout'); return { token: VALID_TOKEN } });
+    await writeAndLand(svc, guest);
+    clock += 10 * 60_000;
+    failing = true;
+    await expect(svc.refreshIfStale(1, MAX_AGE)).rejects.toThrow('files api timeout');
+    expect(svc.isStale(MAX_AGE)).toBe(true);
+    failing = false;
+    const retry = svc.refreshIfStale(1, MAX_AGE);
+    await vi.waitFor(() => expect(guest.writes).toHaveLength(2));
+    guest.finish();
+    expect(await retry).toBe(true);
+  });
+
+  // Catches: the manager only checking every 4 minutes of timer ticks, so a wake from sleep leaves an expired token until ticks accumulate
+  it('the running mount re-mints on its first 15 s check after the wall clock jumps past the token age', async() => {
+    vi.useFakeTimers();
+    const guest = new FakeGuestWriter();
+    const manager = new SullaFilesMountManager();
+    const internals = manager as unknown as { executor:VMExecutor; credentialProvider:() => Promise<{ token:string }>; credentialService:SullaFilesMountCredentialService; armRefresh:(generation:number) => void; clearRefresh:() => void };
+    internals.executor = guest.executor;
+    internals.credentialProvider = async() => ({ token: VALID_TOKEN });
+
+    const first = internals.credentialService.refresh(0);
+    await vi.waitFor(() => expect(guest.writes).toHaveLength(1));
+    guest.finish();
+    await first;
+    internals.armRefresh(0);
+    try {
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(guest.writes).toHaveLength(1); // fresh token: first check does not write
+
+      vi.setSystemTime(Date.now() + 10 * 60_000); // host slept; no timer ticks happened meanwhile
+      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.waitFor(() => expect(guest.writes).toHaveLength(2));
+    } finally {
+      guest.finish();
+      internals.clearRefresh();
+    }
+  });
+});
+
+// Story: Agent containers keep a clean Files mount across VM restarts: tearing the guest down stops the token-refresh and health timers, and a re-attached guest starts fresh
+// Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 5, Files mount timers), PR #4728 review finding S2
+// Catches: a 15 s refresh timer still firing against a dead VM after teardown, a stale "ready" status, or a stale guest-preparation failure blocking the next guest
+describe('Files mount guest teardown (PR #4728)', () => {
+  afterEach(() => vi.useRealTimers());
+
+  type Internals = {
+    executor?:VMExecutor; credentialProvider:() => Promise<{ token:string }>; credentialGeneration:number;
+    refreshTimer?:unknown; healthTimer?:unknown; guestPreparationFailure?:string;
+    armRefresh:(generation:number) => void; publish:(state:string, reason?:string, path?:string) => void;
+  };
+  const armed = async(guest:FakeGuestWriter) => {
+    const manager = new SullaFilesMountManager();
+    const internals = manager as unknown as Internals;
+    manager.configureGuest(guest.executor);
+    internals.credentialProvider = async() => ({ token: VALID_TOKEN });
+    internals.publish('ready', undefined, '/mnt/sulla/files');
+    internals.armRefresh(internals.credentialGeneration);
+    return { manager, internals };
+  };
+
+  it('clearGuest stops both timers, bumps the credential generation and leaves the ready state', async() => {
+    vi.useFakeTimers();
+    const guest = new FakeGuestWriter();
+    const { manager, internals } = await armed(guest);
+    const generation = internals.credentialGeneration;
+    expect(manager.status().ready).toBe(true);
+    expect(internals.refreshTimer).toBeDefined();
+    expect(internals.healthTimer).toBeDefined();
+    internals.guestPreparationFailure = 'stale failure from the previous VM';
+
+    manager.clearGuest(guest.executor);
+    vi.setSystemTime(Date.now() + 10 * 60_000); // token would be stale if any timer were still alive
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(internals.refreshTimer).toBeUndefined();
+    expect(internals.healthTimer).toBeUndefined();
+    expect(guest.writes).toHaveLength(0); // no refresh fired against the dead guest
+    expect(internals.credentialGeneration).toBeGreaterThan(generation);
+    expect(internals.guestPreparationFailure).toBeUndefined();
+    expect(manager.status().ready).toBe(false);
+  });
+
+  it('configuring a new guest tears the previous guest down first', async() => {
+    vi.useFakeTimers();
+    const oldGuest = new FakeGuestWriter();
+    const { manager, internals } = await armed(oldGuest);
+
+    const newGuest = new FakeGuestWriter();
+    manager.configureGuest(newGuest.executor);
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(internals.executor).toBe(newGuest.executor);
+    expect(internals.refreshTimer).toBeUndefined();
+    expect(oldGuest.writes).toHaveLength(0);
+    expect(newGuest.writes).toHaveLength(0);
+    expect(manager.status().ready).toBe(false);
+  });
+
+  it('ignores clearGuest for an executor that is no longer the current guest', async() => {
+    vi.useFakeTimers();
+    const guest = new FakeGuestWriter();
+    const { manager, internals } = await armed(guest);
+    manager.clearGuest(new FakeGuestWriter().executor);
+    expect(internals.executor).toBe(guest.executor);
+    expect(internals.refreshTimer).toBeDefined();
+    manager.clearGuest(guest.executor);
   });
 });

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -30,6 +30,7 @@ export interface TranscriptReadRepositoryPort {
   readByJobTask(jobId: string, taskIndex: number, afterId: string, limit: number): Promise<TranscriptReadRecord[]>;
 }
 
+/** Direct cursor reads are normally consistent within the 250 ms batch window (longer during outages or replay). */
 export class TranscriptReadRepository implements TranscriptReadRepositoryPort {
   constructor(private readonly database: Pick<PostgresClient, 'query'> = postgresClient) {}
 

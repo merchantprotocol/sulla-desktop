@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { InMemoryOrgMessagingTransport, MessageAdmissionService, MessageEnvelope, ParticipantAddress, type ContactRequestChoice, type InboxCursor, type OrgMessagingTransport } from '@sulla/domain';
@@ -43,7 +43,7 @@ class MemoryInboxRepository implements AgentInboxRepository {
     for (const row of rows) row.owner = owner;
     return { owner, target, entries: rows.map(row => row.entry) };
   }
-  async renew() {}
+  async releaseAllClaims() {}
   async acknowledge(claim: { owner: string; entries: AgentInboxEntry[] }) { this.forOwned(claim, id => this.entries.delete(id)); }
   async acknowledgeIds(target: AgentInboxTarget, messageIds: string[]) { for (const id of messageIds) { const row = this.entries.get(id); if (row?.entry.target.channel === target.channel && row.entry.target.threadId === target.threadId) this.entries.delete(id); } }
   async release(claim: { owner: string; entries: AgentInboxEntry[] }) { this.forOwned(claim, id => { const row = this.entries.get(id); if (row) delete row.owner; }); }

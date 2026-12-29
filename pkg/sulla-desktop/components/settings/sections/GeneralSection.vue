@@ -1,6 +1,6 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
@@ -207,6 +207,14 @@ onBeforeUnmount(() => ipcRenderer.removeListener('updater:state', onState));
           :disabled="isLocked('application.updater.enabled')"
           label="Check for updates automatically"
           @update:model-value="set('application.updater.enabled', $event)"
+        />
+      </PrefRow>
+      <PrefRow title="Install updates automatically and restart">
+        <PrefToggle
+          :model-value="get('application.updater.autoInstall')"
+          :disabled="isLocked('application.updater.autoInstall')"
+          label="Install updates automatically and restart"
+          @update:model-value="set('application.updater.autoInstall', $event)"
         />
       </PrefRow>
       <PrefRow

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -84,9 +84,8 @@ describe('DecisionRouteResolver', () => {
     { name: 'visible: true', flag: { visible: true } },
     { name: 'visibility: tab', flag: { visibility: 'tab' } },
     { name: 'promotedToTab: true', flag: { promotedToTab: true } },
-    { name: 'parentJobDetached: true', flag: { parentJobDetached: true } },
   ])('routes a human-facing spin-off tab ($name) directly to the human in that tab without leaking to parent', async({ flag }) => {
-    // risk: routing — promoted/visible/detached tabs must not escalate back to their originating parent agent.
+    // risk: routing — promoted/visible tabs must not escalate back to their originating parent agent.
     const resolver = new DecisionRouteResolver(new TaskMap(new Map([
       ['promoted-tab', {
         jobId: 'job-tab', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
@@ -125,7 +124,7 @@ describe('DecisionRouteResolver', () => {
     const resolver = new DecisionRouteResolver(new TaskMap(new Map([
       ['hidden-child', {
         jobId: 'job-child', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
-        visibility: 'hidden', promotedToTab: false, visible: false, parentJobDetached: false,
+        visibility: 'hidden', promotedToTab: false, visible: false,
         parentThreadId: 'root-chat', parentChannel: 'sulla-desktop', parentJobId: null,
       }],
     ])));

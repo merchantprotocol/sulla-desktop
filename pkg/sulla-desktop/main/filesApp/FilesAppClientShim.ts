@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 export interface FilesAppClientShimBootstrapInput {
@@ -18,7 +18,7 @@ const VALID_PREVIEW_TOKEN_RE = /^[A-Za-z0-9-]+$/;
 
 /**
  * Generates strict per-token Content-Security-Policy headers and the frozen
- * `window.sullaApp` MessageChannel client shim injected into approved Files App
+ * `window.sullaApp` MessageChannel client shim injected into Files App
  * HTML entry/page documents.
  */
 export class FilesAppClientShim {

@@ -1,10 +1,13 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 
-import { ChatHeartbeatAuthority, type ChatHeartbeatRoute } from '../../services/ChatHeartbeatAuthority';
+import {
+  ChatHeartbeatAuthority, type ChatHeartbeatJobState, type ChatHeartbeatRoute, type ChatHeartbeatThreadState,
+} from '../../services/ChatHeartbeatAuthority';
+import { ChatHeartbeatAdminService } from '../../services/ChatHeartbeatAdminService';
 import { ChatHeartbeatDeliveryService } from '../../services/ChatHeartbeatDeliveryService';
 import { HeartbeatNoticeBuilder } from '../../services/HeartbeatNoticeBuilder';
 import type { ChatHeartbeatThreadTask } from '../../services/ChatHeartbeatRegistrationService';
@@ -30,6 +33,8 @@ interface ChatHeartbeatProviderDependencies {
   getJob?: (jobId: string) => Promise<AgentJob | undefined>;
   hasRunningChildren?: (jobId: string, taskIndex: number) => Promise<boolean>;
   taskForThread?: (threadId: string) => Promise<ChatHeartbeatThreadTask | null>;
+  /** Conversation-history lookup for chat labels and closed/deleted chats. */
+  conversationForThread?: (threadId: string) => Promise<{ title?: string | null; closed: boolean } | null>;
   noticeBuilder?: HeartbeatNoticeBuilder;
   now?: () => number;
 }
@@ -37,6 +42,8 @@ interface ChatHeartbeatProviderDependencies {
 /** Desktop main's composition root for the shared chat and delegated-task authority. */
 export class ChatHeartbeatServiceProvider {
   private readonly authority: ChatHeartbeatAuthority;
+  private readonly adminService: ChatHeartbeatAdminService;
+  private readonly conversationForThread: (threadId: string) => Promise<{ title?: string | null; closed: boolean } | null>;
   private readonly jobHeartbeats: ChatHeartbeatJobRecordStore;
   private readonly getJob: (jobId: string) => Promise<AgentJob | undefined>;
   private readonly taskForThread: (threadId: string) => Promise<ChatHeartbeatThreadTask | null>;
@@ -49,6 +56,17 @@ export class ChatHeartbeatServiceProvider {
     this.taskForThread = deps.taskForThread ?? (async(threadId) =>
       (await import('./AgentJobServiceProvider')).agentJobProvider.messaging.taskForThread(threadId));
     this.now = deps.now ?? Date.now;
+    this.conversationForThread = deps.conversationForThread ?? (async(threadId) => {
+      const { ConversationHistoryModel } = await import('../../database/models/ConversationHistoryModel');
+      const row = await ConversationHistoryModel.getByThread(threadId) ?? await ConversationHistoryModel.getById(threadId);
+      if (!row) return null;
+      const deleted = Boolean((row as { deleted_at?: string | null }).deleted_at);
+      if (deleted || row.archived === true) return { title: row.title ?? null, closed: true };
+      // A reopened thread gets its own row, so it is closed only when no live row for it is still open.
+      const live = row.thread_id ? await ConversationHistoryModel.listByThread(row.thread_id) : [row];
+      const open = live.some(entry => entry.status !== 'closed' && entry.archived !== true);
+      return { title: row.title ?? null, closed: !open };
+    });
     const delivery = new ChatHeartbeatDeliveryService({
       getJob: this.getJob,
       hasRunningChildren: deps.hasRunningChildren ?? (async(jobId, taskIndex) =>
@@ -75,14 +93,61 @@ export class ChatHeartbeatServiceProvider {
       pendingWait: async({ jobId, taskIndex }) =>
         Boolean(await (await import('../../services/AgentWaitServices')).agentWaitProvider.repository.pending(jobId, taskIndex)),
       legacy: () => this.legacyRecords(),
+      jobState: (jobId, taskIndex, threadId) => this.jobState(jobId, taskIndex, threadId),
+      threadState: threadId => this.threadState(threadId),
     }, deps.noticeBuilder);
+    this.adminService = new ChatHeartbeatAdminService(this.authority, {
+      ready: () => this.ensureJobLifecycleSubscription().catch(error => console.warn('[ChatHeartbeat] lifecycle subscription failed:', error)),
+      labelFor: async(threadId) => (await this.conversationForThread(threadId).catch(() => null))?.title ?? null,
+    });
   }
 
   scheduler(): ChatHeartbeatAuthority {
     return this.authority;
   }
 
+  /** Live Agents entry point: list every running heartbeat and turn one off. */
+  admin(): ChatHeartbeatAdminService {
+    return this.adminService;
+  }
+
+  /** A chat/tab conversation was closed or deleted; its heartbeat ends with it. */
+  async conversationClosed(threadIds: Array<string | null | undefined>): Promise<void> {
+    for (const threadId of new Set(threadIds.filter((id): id is string => typeof id === 'string' && !!id.trim()))) {
+      await this.authority.clear(threadId, 'chat_closed')
+        .catch(error => console.warn(`[ChatHeartbeat] could not clear heartbeat for closed chat ${ threadId }:`, error));
+    }
+  }
+
+  private async jobState(jobId: string, taskIndex?: number, threadId?: string): Promise<ChatHeartbeatJobState> {
+    const job = await this.getJob(jobId);
+    if (!job) return 'missing';
+    if (taskIndex === undefined) return this.isOpen(job.status) ? 'open' : 'terminal';
+    const task = job.tasks[taskIndex];
+    if (!task || (threadId && task.threadId !== threadId)) return 'missing';
+    return this.isOpen(job.status) && this.isNonterminalTask(task) ? 'open' : 'terminal';
+  }
+
+  private async threadState(threadId: string): Promise<ChatHeartbeatThreadState> {
+    const task = await this.taskForThread(threadId);
+    if (task) {
+      const open = this.isOpen(task.jobStatus) && this.isTaskOpenStatus(task.taskStatus);
+      return open
+        ? { status: 'open', target: { jobId: task.jobId, taskIndex: task.taskIndex }, label: task.label ?? null, agentId: task.agentId ?? null }
+        : { status: 'job_ended' };
+    }
+    const conversation = await this.conversationForThread(threadId);
+    if (!conversation) return { status: 'unknown' };
+    return { status: conversation.closed ? 'closed' : 'open', label: conversation.title ?? null };
+  }
+
   async route(threadId: string, channel: string): Promise<ChatHeartbeatRoute> {
+    // A heartbeat on a job thread must have a live owner, or nothing could ever end it with the job.
+    const ownerless = (why: string): ChatHeartbeatRoute => ({
+      channel,
+      refuse: `This thread belongs to a delegated job task that ${ why }, so a heartbeat here would have no owner to end it. If your task is still running, try again in a moment; otherwise there is nothing to keep alive.`,
+    });
+    const looksLikeJobThread = threadId.startsWith('spawn-agent-');
     let task: ChatHeartbeatThreadTask | null;
     try {
       task = await this.taskForThread(threadId);
@@ -90,21 +155,27 @@ export class ChatHeartbeatServiceProvider {
       // The caller's authenticated thread remains valid when an older task link
       // cannot be read. Fall back to that same thread, never another job/task.
       console.warn('[ChatHeartbeat] could not confirm task membership; using the caller thread route');
-      return { channel };
+      return looksLikeJobThread ? ownerless('could not be confirmed right now') : { channel };
     }
-    if (!task || !this.isOpen(task.jobStatus) || !this.isTaskOpenStatus(task.taskStatus)) return { channel };
+    if (!task) return looksLikeJobThread ? ownerless('could not be found') : { channel };
+    if (!this.isOpen(task.jobStatus) || !this.isTaskOpenStatus(task.taskStatus)) return ownerless('has already ended');
     let job: AgentJob | undefined;
     try {
       job = await this.getJob(task.jobId);
     } catch {
-      console.warn('[ChatHeartbeat] could not confirm the task job; using the caller thread route');
-      return { channel };
+      console.warn('[ChatHeartbeat] could not confirm the task job; refusing an ownerless job heartbeat');
+      return ownerless('could not be confirmed right now');
     }
     const jobTask = job?.tasks[task.taskIndex];
-    if (!job || jobTask?.threadId !== threadId || !this.isOpen(job.status) || !this.isNonterminalTask(jobTask)) return { channel };
+    if (!job || jobTask?.threadId !== threadId || !this.isOpen(job.status) || !this.isNonterminalTask(jobTask)) {
+      return ownerless('has already ended');
+    }
     // Only a currently-open, exact thread membership gets the delegated wake
     // path. A historical or incomplete link never sends to that stale job.
-    return { channel: job.parentChannel || channel, target: { jobId: task.jobId, taskIndex: task.taskIndex } };
+    return {
+      channel: job.parentChannel || channel, target: { jobId: task.jobId, taskIndex: task.taskIndex },
+      label: jobTask.label || task.label || null, agentId: jobTask.agentId || task.agentId || null,
+    };
   }
 
   async ensureJobLifecycleSubscription(): Promise<void> {
@@ -126,6 +197,10 @@ export class ChatHeartbeatServiceProvider {
   }
 
   private async settleTasks(before: AgentJob, after: AgentJob): Promise<void> {
+    if (this.isOpen(before.status) && !this.isOpen(after.status)) {
+      await this.authority.resolveWatchedJob(after.jobId)
+        .catch(error => console.warn('[ChatHeartbeat] could not resolve watched-job heartbeats:', error));
+    }
     await Promise.all(before.tasks.map(async(task, index) => {
       if (!task.threadId || !this.isNonterminalTask(task)) return;
       if (this.isOpen(after.status) && this.isNonterminalTask(after.tasks[index])

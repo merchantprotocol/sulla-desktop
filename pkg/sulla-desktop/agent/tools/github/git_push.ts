@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -174,6 +174,10 @@ export class GitPushWorker extends GitToolBase {
         const expectedHead = localHead.stdout.trim();
         const actualHead = remoteHead.exitCode === 0 ? remoteHead.stdout.trim().split(/\s+/)[0] : '';
         if (localHead.exitCode === 0 && remoteHead.exitCode === 0 && actualHead === expectedHead) {
+          // Pushing to an ephemeral URL leaves refs/remotes/<remote>/<branch> stale, so the
+          // checkout still looks unpushed to git (and to the completed-task workspace sweep).
+          // Record the verified remote head exactly as a named-remote push would. Best effort.
+          await runCommand(`git -C "${ repoRoot }" update-ref "refs/remotes/${ remote }/${ targetBranch }" "${ expectedHead }"`, [], { runInGuest: true, timeoutMs: 10_000 }).catch(() => undefined);
           const note = result.exitCode === 0 ? `Pushed to ${ remote }/${ targetBranch }` : `Push reported an error, but ${ remote }/${ targetBranch } now points to local HEAD ${ expectedHead }`;
           return { successBoolean: true, responseString: redact(`${ note }.`, token) };
         }

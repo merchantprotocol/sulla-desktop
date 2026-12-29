@@ -38,10 +38,11 @@ export class MarketplaceFacetVocabulary {
     agent:       'Agent',
     recipe:      'Recipe',
     integration: 'Integration',
+    files:       'Files',
     package:     'Package',
   };
 
-  private static readonly KIND_ORDER:      readonly string[] = ['skill', 'routine', 'function', 'agent', 'recipe', 'integration', 'package'];
+  private static readonly KIND_ORDER:      readonly string[] = ['skill', 'routine', 'function', 'agent', 'recipe', 'integration', 'files', 'package'];
   private static readonly MEDIA_ORDER:     readonly string[] = ['video', 'photos'];
   private static readonly PRICE_ORDER:     readonly string[] = ['free', 'paid'];
   private static readonly LENGTH_ORDER:    readonly string[] = ['short', 'medium', 'long'];

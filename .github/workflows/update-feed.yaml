@@ -3,13 +3,25 @@ name: Update feed
 
 # Promotes a release to the update channel in the releases bucket
 # (https://releases.sulladesktop.com, see docs/releasing.md):
-#   channels/latest/latest.json     LTS manifest for the website and installers
-#   channels/latest/latest-mac.yml  LTS electron-updater feed
+#   channels/latest/*                LTS manifest and electron-updater feed
+#   channels/nightly/*               rolling nightly manifest and feeds
 #
 # Runs when a release is published. The Package workflow already uploaded the
 # zips and releases/v<version>/latest.json; this job checks every zip is there
 # with the right size, adds the release notes, and writes the channel files,
-# the feed last, so the app never sees a feed that points at a missing file.
+# the manifest first and feeds last, so the app never sees a feed that points at
+# a missing file. Manual nightly promotion can use the staged manifest without
+# requiring a GitHub Release to exist.
+#
+# Nightly runs on its own: when a scheduled Package run on main succeeds it
+# leaves a nightly-promotion artifact naming the staged version, and the
+# workflow_run trigger below promotes that version to channels/nightly/.
+# Manual nightly-staged builds carry no such artifact and stay staged.
+#
+# The channel is a pair (latest.json + latest-mac.yml, plus nightly-mac.yml on
+# nightly) written as separate objects. Before writing, the job snapshots the
+# live pair; if any write or the live verification fails, it restores the
+# snapshot so the channel is never left half-promoted.
 #
 # Run it by hand to re-promote a version (for example to roll back) or to
 # rebuild the manifest from zips already in the bucket: "rehash" downloads
@@ -18,6 +30,9 @@ name: Update feed
 on:
   release:
     types: [ published ]
+  workflow_run:
+    workflows: [ Package ]
+    types: [ completed ]
   workflow_dispatch:
     inputs:
       tag:
@@ -36,29 +51,95 @@ on:
         description: 'Allow promoting a version older than the one on the channel (rollback)'
         type: boolean
         default: false
+      fail_after_first_write:
+        description: 'Drill: fail right after the first channel write to prove the rollback (nightly only)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: update-feed
-  cancel-in-progress: false
-
 jobs:
+  # Decide what to promote. Release and dispatch events name the tag directly;
+  # a finished Package run promotes only a scheduled nightly from main that
+  # succeeded and handed over its version.
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: >-
+      ${{ github.event_name != 'workflow_run'
+      || (github.event.workflow_run.conclusion == 'success'
+          && github.event.workflow_run.event == 'schedule'
+          && github.event.workflow_run.head_branch == 'main') }}
+    permissions:
+      actions: read
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      channel: ${{ steps.pick.outputs.channel }}
+    steps:
+    - name: Download the nightly handoff
+      if: ${{ github.event_name == 'workflow_run' }}
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: nightly-promotion
+        path: handoff
+        run-id: ${{ github.event.workflow_run.id }}
+        github-token: ${{ github.token }}
+    - id: pick
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        INPUT_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        INPUT_CHANNEL: ${{ inputs.channel || 'latest' }}
+        RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        DRILL: ${{ inputs.fail_after_first_write }}
+      run: |
+        set -euo pipefail
+        if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+          tag=$(jq -r '.tag' handoff/nightly-promotion.json)
+          sha=$(jq -r '.sha' handoff/nightly-promotion.json)
+          if [[ "$sha" != "$RUN_SHA" ]]; then
+            echo "::error::Handoff names $sha but the Package run built $RUN_SHA; refusing to promote."
+            exit 1
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]; then
+            echo "::error::Handoff tag '$tag' is not a nightly tag."
+            exit 1
+          fi
+          channel=nightly
+        else
+          tag="$INPUT_TAG"
+          channel="$INPUT_CHANNEL"
+        fi
+        if [[ "$DRILL" == "true" && "$channel" != "nightly" ]]; then
+          echo "::error::The rollback drill may only run against the nightly channel."
+          exit 1
+        fi
+        echo "Promoting $tag to $channel"
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
   mac-feed:
+    needs: resolve
     # The rolling sulla-runtime-latest release carries runtime bundles, not app
     # zips, and prereleases never go to the latest channel.
     if: >-
-      ${{ !startsWith(inputs.tag || github.event.release.tag_name, 'sulla-runtime')
+      ${{ needs.resolve.outputs.tag != ''
+      && !startsWith(needs.resolve.outputs.tag, 'sulla-runtime')
       && !(github.event_name == 'release' && github.event.release.prerelease) }}
     runs-on: ubuntu-24.04
+    # Serialize channel writes on the job, not the workflow: every finished
+    # Package run starts this workflow, and a workflow-level group would let a
+    # no-op run (artifacts-only build) cancel a pending real promotion.
+    concurrency:
+      group: update-feed
+      cancel-in-progress: false
     # A rehash downloads two ~2.9 GB zips.
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       RELEASES_UPLOAD_URL: ${{ vars.RELEASES_UPLOAD_URL }}
       RELEASES_BASE_URL: ${{ vars.RELEASES_BASE_URL }}
-      TAG: ${{ inputs.tag || github.event.release.tag_name }}
-      CHANNEL: ${{ inputs.channel || 'latest' }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      CHANNEL: ${{ needs.resolve.outputs.channel }}
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
@@ -156,15 +237,48 @@ jobs:
           echo "::error::${TAG} is older than the version on the channel. Run this workflow by hand with allow_older to roll back."
         fi
         exit "$status"
+    - name: Snapshot the live channel for rollback
+      id: snapshot
+      run: |
+        set -euo pipefail
+        base="${RELEASES_BASE_URL%/}/channels/${CHANNEL}"
+        names=(latest.json latest-mac.yml)
+        [[ "$CHANNEL" == "nightly" ]] && names+=(nightly-mac.yml)
+        mkdir -p feed/previous
+        for name in "${names[@]}"; do
+          code=$(curl -sS --retry 5 --retry-all-errors -H 'Cache-Control: no-cache' \
+            -o "feed/previous/$name" -w '%{http_code}' "$base/$name?snapshot=${GITHUB_RUN_ID}")
+          if [[ "$code" == "200" ]]; then
+            echo "snapshot $name: $(sha256sum < "feed/previous/$name" | cut -c1-16)"
+          elif [[ "$code" == "404" ]]; then
+            rm -f "feed/previous/$name"
+            echo "snapshot $name: not published yet"
+          else
+            echo "::error::Could not snapshot $base/$name (HTTP $code); refusing to publish without a rollback copy."
+            exit 1
+          fi
+        done
     - name: Publish the channel (feed last)
+      id: publish
       env:
         RELEASES_UPLOAD_TOKEN: ${{ secrets.RELEASES_UPLOAD_TOKEN }}
+        DRILL: ${{ inputs.fail_after_first_write }}
       run: |
         set -euo pipefail
         node scripts/release/publish-to-releases.mjs feed/channel/latest.json channels/${CHANNEL}/latest.json --cache-control no-cache
+        if [[ "$DRILL" == "true" ]]; then
+          echo "::warning::Rollback drill: failing after the first channel write."
+          exit 1
+        fi
         node scripts/release/publish-to-releases.mjs feed/channel/latest-mac.yml channels/${CHANNEL}/latest-mac.yml --cache-control no-cache
+        if [[ "$CHANNEL" == "nightly" ]]; then
+          # -nightly apps derive their feed filename from their app version.
+          # Keep it as the final write just like latest-mac.yml.
+          node scripts/release/publish-to-releases.mjs feed/channel/latest-mac.yml channels/nightly/nightly-mac.yml --cache-control no-cache
+        fi
         echo "Promoted ${TAG}: ${RELEASES_BASE_URL%/}/channels/${CHANNEL}/latest-mac.yml"
     - name: Verify the live feed and downloaded zips
+      id: verify
       run: |
         set -euo pipefail
         base="${RELEASES_BASE_URL%/}"
@@ -172,16 +286,21 @@ jobs:
           -o feed/live.json "$base/channels/${CHANNEL}/latest.json?verify=${GITHUB_RUN_ID}"
         curl -fsSL --retry 5 --retry-all-errors -H 'Cache-Control: no-cache' \
           -o feed/live.yml "$base/channels/${CHANNEL}/latest-mac.yml?verify=${GITHUB_RUN_ID}"
-        TAG="$TAG" node - <<'NODE'
+        if [[ "$CHANNEL" == "nightly" ]]; then
+          curl -fsSL --retry 5 --retry-all-errors -H 'Cache-Control: no-cache' \
+            -o feed/live-nightly.yml "$base/channels/nightly/nightly-mac.yml?verify=${GITHUB_RUN_ID}"
+        fi
+        TAG="$TAG" CHANNEL="$CHANNEL" node - <<'NODE'
         const fs = require('fs');
         const manifest = JSON.parse(fs.readFileSync('feed/live.json', 'utf8'));
-        const feed = fs.readFileSync('feed/live.yml', 'utf8');
+        const feeds = [fs.readFileSync('feed/live.yml', 'utf8')];
+        if (process.env.CHANNEL === 'nightly') feeds.push(fs.readFileSync('feed/live-nightly.yml', 'utf8'));
         if (manifest.tag !== process.env.TAG || manifest.version !== process.env.TAG.replace(/^v/, '')) {
           throw new Error(`Live manifest is ${manifest.tag}/${manifest.version}, expected ${process.env.TAG}`);
         }
         for (const file of Object.values(manifest.files || {})) {
-          if (!feed.includes(file.url) || !feed.includes(file.sha512)) {
-            throw new Error(`Live feed does not contain ${file.name} with its sha512`);
+          if (!feeds.every(feed => feed.includes(file.url) && feed.includes(file.sha512))) {
+            throw new Error(`Live channel feed(s) do not contain ${file.name} with its sha512`);
           }
         }
         NODE
@@ -207,3 +326,42 @@ jobs:
           }
         })().catch(error => { console.error(error); process.exit(1); });
         NODE
+    - name: Roll the channel back to the snapshot
+      if: ${{ (failure() || cancelled()) && steps.snapshot.outcome == 'success' && steps.publish.outcome != 'skipped' && steps.verify.outcome != 'success' }}
+      timeout-minutes: 15
+      env:
+        RELEASES_UPLOAD_TOKEN: ${{ secrets.RELEASES_UPLOAD_TOKEN }}
+      run: |
+        set -uo pipefail
+        base="${RELEASES_BASE_URL%/}/channels/${CHANNEL}"
+        # Feeds first, manifest last: the reverse of the publish order.
+        names=(latest-mac.yml latest.json)
+        [[ "$CHANNEL" == "nightly" ]] && names=(nightly-mac.yml "${names[@]}")
+        failed=()
+        # Try every file even if one fails, so a single bad upload never
+        # leaves the channel half restored.
+        for name in "${names[@]}"; do
+          if [[ ! -f "feed/previous/$name" ]]; then
+            echo "::warning::channels/${CHANNEL}/$name did not exist before this run; it cannot be deleted from here and may now point at ${TAG}."
+            continue
+          fi
+          restored=""
+          for attempt in 1 2 3; do
+            if node scripts/release/publish-to-releases.mjs "feed/previous/$name" "channels/${CHANNEL}/$name" --cache-control no-cache \
+              && curl -fsSL --retry 5 --retry-all-errors -H 'Cache-Control: no-cache' \
+                   -o "feed/rolled-back-$name" "$base/$name?rollback=${GITHUB_RUN_ID}-${attempt}" \
+              && cmp -s "feed/previous/$name" "feed/rolled-back-$name"; then
+              restored=1
+              echo "rolled back $name: live copy matches the snapshot"
+              break
+            fi
+            echo "::warning::rollback of $name attempt $attempt failed"
+            sleep $((attempt * 10))
+          done
+          [[ -n "$restored" ]] || failed+=("$name")
+        done
+        if (( ${#failed[@]} )); then
+          echo "::error::Rollback incomplete. These channels/${CHANNEL} files do not match the snapshot: ${failed[*]}. Re-run Update feed with tag=<previous tag> channel=${CHANNEL} allow_older=true to repair."
+          exit 1
+        fi
+        echo "::error::Promotion of ${TAG} failed; channels/${CHANNEL} restored to its previous version."

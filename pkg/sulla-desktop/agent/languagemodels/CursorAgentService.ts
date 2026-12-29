@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -100,7 +100,7 @@ export function parseCursorEvent(event: any): CliAgentEventResult {
 }
 
 export class CursorAgentService extends CliAgentService {
-  constructor(diagnostics?: ModelCliErrorDiagnostics) {
+  constructor(diagnostics?: ModelCliErrorDiagnostics, startDependencies: ConstructorParameters<typeof CliAgentService>[2] = {}) {
     super({
       id:                        'cursor',
       name:                      'Cursor Agent',
@@ -112,7 +112,7 @@ export class CursorAgentService extends CliAgentService {
       parseEvent:                parseCursorEvent,
       writeMcpConfig:            session => writeCursorMcpPlugin(session),
       isResumeFailure:           message => /(?:failed|unable) to (?:load|resume|find).*(?:session|chat)|(?:session|chat).*(?:not found|does not exist|invalid|expired)/i.test(message),
-    }, diagnostics);
+    }, diagnostics, startDependencies);
   }
 }
 

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it } from 'vitest';
@@ -13,7 +13,7 @@ import type { FilesAppSessionInfo } from '@pkg/shared/filesAppBridge';
 function makeSessionInfo(overrides: Partial<FilesAppSessionInfo> = {}): FilesAppSessionInfo {
   return {
     sessionId:      'sess_nav_1',
-    grantId:        'grant_goal_journal',
+    scopeId:        'scope_goal_journal',
     collectionId:   'col_home',
     rootFolder:     'Projects/goal-journal',
     activePage:     'checkin.html',

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -11,6 +11,7 @@ import { BookmarksIpcController } from '../bookmarksIpc';
 import { TabsIpcController } from '../browserTabs/tabsIpc';
 import { ChatArtifactsIpcController } from '../chatArtifactsIpc';
 import { ChatHeartbeatIpcController } from '../chatHeartbeatIpc';
+import { HeartbeatAdminIpcController } from '../heartbeatAdminIpc';
 import { ChatWindowHistoryRecorder } from '../ChatWindowHistoryRecorder';
 import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationToolPayloadStore } from '../conversationToolPayloadStore';
@@ -53,7 +54,7 @@ import { chatHeartbeatProvider } from '@pkg/agent/app/Providers/ChatHeartbeatSer
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import { IpcMessageBus } from '@pkg/agent/services/IpcMessageBus';
 import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
-import { getAgentThreadTokenUsageSummary, getUsageSummary } from '@pkg/agent/usage/providerUsage';
+import { getAgentThreadTokenUsageSummary, getTokenInsights, getUsageSummary } from '@pkg/agent/usage/providerUsage';
 import { getArtifactBookmarkSync } from '@pkg/main/bookmarks/artifactBookmarkSync';
 import { bookmarkService } from '@pkg/main/bookmarks/bookmarkService';
 import { getChatArtifactFilesRegistration } from '@pkg/main/chatArtifactFilesRegistration';
@@ -90,6 +91,7 @@ export class MainIpcControllersProvider {
   readonly conversationMessages: ConversationMessagesIpcController;
   readonly chatArtifacts:        ChatArtifactsIpcController;
   readonly chatHeartbeat:        ChatHeartbeatIpcController;
+  readonly heartbeatAdmin:       HeartbeatAdminIpcController;
   readonly chatWindowHistory:    ChatWindowHistoryRecorder;
   readonly usage:                UsageIpcController;
   readonly sullaBundle:          SullaBundleIpcController;
@@ -141,6 +143,12 @@ export class MainIpcControllersProvider {
       listAgents:               async() => (await import('@pkg/agent/database/models/AgentDefinitionModel')).AgentDefinitionModel.list() as any,
       onIntegrationValueChange: listener => getIntegrationService().onValueChange(listener as any),
       broadcast:                broadcastToWindows,
+      onWorkerBindingChanged:   async slug => {
+        const [{ getSullaFilesWatcher }, { UseCasePackageIdentity }] = await Promise.all([
+          import('../SullaFilesWatcherProvider'), import('../UseCasePackageActivationRetrier'),
+        ]);
+        await getSullaFilesWatcher().resyncPublishedUseCases(new UseCasePackageIdentity('agents', slug));
+      },
       confirmCliUpdate:         async(provider, version) => {
         const options = {
           type: 'question' as const,
@@ -173,12 +181,13 @@ export class MainIpcControllersProvider {
     });
     const dashboardPromptBridgeGuard = new DashboardPromptBridgeGuard();
     this.dashboardPromptBridge = new DashboardPromptBridgeIpc(raw, dashboardPromptBridgeGuard, {
-      isAppWindow:        sender => !!agentWindowFromSender(sender) || !!BrowserWindow.fromWebContents(sender),
+      isAppWindow:        sender => !!agentWindowFromSender(sender),
       resolveOwnerWindow: sender => agentWindowFromSender(sender),
       attachWebContents:  attach => {
         for (const wc of webContents.getAllWebContents()) attach(wc);
         app.on('web-contents-created', (_event, contents) => attach(contents));
       },
+      warn:               message => log.warn(message),
     });
     this.chatMessages = new ChatMessagesIpcController(raw, ConversationThreadStore as any, log, new ConversationToolPayloadStore(new ConversationHistoryReader()));
     this.conversationMessages = new ConversationMessagesIpcController(raw, ConversationMessagesModel, log);
@@ -194,8 +203,10 @@ export class MainIpcControllersProvider {
     });
     this.chatHeartbeat = new ChatHeartbeatIpcController(raw, () => chatHeartbeatProvider.scheduler(),
       async(threadId, channel) => ({ ...await chatHeartbeatProvider.route(threadId, channel), minimumMinutes: 0.1 }));
+    this.heartbeatAdmin = new HeartbeatAdminIpcController(raw, () => chatHeartbeatProvider.admin(), channel => broadcastToWindows(channel, null));
     this.usage = new UsageIpcController(proxy, {
       summary:            (hours, profileId) => getUsageSummary(hours, profileId),
+      insights:           (hours, profileId) => getTokenInsights({ windowHours: hours, profileId }),
       agentThreadSummary: threadId => getAgentThreadTokenUsageSummary(threadId),
       activeContractorId: async() => (await import('../sullaCloudAuth')).getActiveContractorId(),
     });

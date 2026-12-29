@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { WORKSPACE_GIT_STATE_RECEIPT_VERSION } from '@pkg/agent/services/AgentWorkspaceGitStateRecorder';
@@ -9,7 +9,7 @@ import type { AgentWorkspaceDirectoryPort } from './GuestConversationWorkspaceRe
 import type { StoppedAgentContainerGitRoots, StoppedAgentContainerGitState, StoppedAgentContainerGitStatePort } from './StoppedAgentContainerGitStateProbe';
 
 /** Why a container must be kept: proven unpushed/dirty work, or git state that cannot be proven clean. */
-export type AgentContainerGitSafetyKeepReason = 'unpushed-work' | 'git-state-unknown';
+export type AgentContainerGitSafetyKeepReason = 'unpushed-work' | 'git-state-unknown' | 'recovery-backup-failed';
 
 export type AgentContainerGitSafetyVerdict =
   /** `proof` says how the clean state was proven (receipt or offline probe); logged with the removal. */

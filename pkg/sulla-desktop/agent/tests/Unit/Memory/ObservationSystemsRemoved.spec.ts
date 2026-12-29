@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 // Observation memory and identity observations are removed. The real tool registry, the real
@@ -41,6 +41,9 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({
     queryOne: (sql: string) => f.db.queryOne(sql),
     queryAll: (sql: string) => f.db.queryAll(sql),
     queryWithResult: (sql: string) => f.db.queryWithResult(sql),
+    // The transcript runtime started by the logger reads Postgres availability.
+    isConnected: () => false,
+    onAvailable: () => () => {},
   },
 }));
 

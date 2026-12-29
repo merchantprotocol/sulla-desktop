@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -24,6 +24,8 @@ vi.mock('@pkg/agent/services/WebSocketClientService', () => ({
 
 const dbMock = vi.hoisted(() => ({
   query: vi.fn(async() => []),
+  isConnected: () => true,
+  onAvailable: () => () => undefined,
 }));
 vi.mock('../../../database/PostgresClient', () => ({
   postgresClient: dbMock,
@@ -37,6 +39,7 @@ import { BrokerSlackApiTransport } from '../../../integrations/slack/BrokerSlack
 import { VaultRequestWorker } from '../../../tools/integrations/vault_request';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import { ChatCompletionsServer } from '../../../../main/chatCompletionsServer';
+import { getMCPServerHost } from '../../../../main/MCPServerHost';
 import {
   configuredVaultBrokerProvider,
   LocalVaultApprovalClient,
@@ -726,6 +729,30 @@ describe('VaultAskFirstApprovalBridge wiring across VaultRequestWorker, BrokerSl
     const integrationSvc = getIntegrationService();
     vi.spyOn(integrationSvc, 'initialize').mockResolvedValue(undefined);
     vi.spyOn(integrationSvc, 'getIntegrationValue').mockResolvedValue({ value: 'https://slack.com/api' } as any);
+    vi.spyOn(integrationSvc, 'getAccounts').mockResolvedValue([{ account_id: 'team-a' }] as any);
+
+    // The generic proxy now requires an authenticated caller: a live container tool session.
+    // Thread and channel for the approval card come from that verified session, not from x-sulla-* headers.
+    const sessionToken = 'synthetic-proxy-session-token';
+    const liveSession = {
+      clerk:            'ordinary',
+      id:               sessionToken,
+      clerkGeneration:  'gen-1',
+      state:            { metadata: { wsChannel: 'sulla-desktop' } },
+      createdAt:        Date.now(),
+      lastUsedAt:       Date.now(),
+      expiresAt:        Date.now() + 60_000,
+      ttlMs:            60_000,
+      executionContext: {
+        ...TRUSTED_CTX,
+        thread_id: 'thread-proxy-1',
+        exp:       Math.floor(Date.now() / 1000) + 600,
+        scopes:    ['*'],
+      },
+    };
+    vi.spyOn(getMCPServerHost(), 'getToolSession').mockImplementation(
+      (token: string) => (token === sessionToken ? liveSession as any : null),
+    );
 
     const response = new EventEmitter() as unknown as ExpressResponse & { statusCode?: number; jsonBody?: unknown };
     Object.assign(response, {
@@ -734,10 +761,10 @@ describe('VaultAskFirstApprovalBridge wiring across VaultRequestWorker, BrokerSl
       json:          vi.fn((payload: unknown) => { Object.assign(response, { writableEnded: true, jsonBody: payload }); return response }),
     });
     const reqHeaders: Record<string, string> = {
-      'x-sulla-thread-id': 'thread-proxy-1',
-      'x-sulla-channel':   'sulla-desktop',
+      authorization: `Bearer ${ sessionToken }`,
     };
     const req = {
+      path:    '/v1/proxy/team-a/slack',
       params:  { accountId: 'team-a', slug: 'slack' },
       body:    { method: 'POST', path: '/chat.postMessage', body: { channel: 'C1', text: 'hi' } },
       headers: reqHeaders,

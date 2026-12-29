@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -14,6 +14,7 @@ import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
   requireContainerToolConfig,
+  type ProviderExecutionTransport,
   type ProviderFileRef,
   type ProviderTransportContext,
 } from './ProviderExecutionTransport';
@@ -53,12 +54,17 @@ import type { ProviderCliBridgeLease } from '../../vault-broker';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { normalizeClaudeLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
+import type { UsageAttribution } from '../app/Services/ProviderUsage/ProviderUsageTypes';
 import { buildEditPatch, buildWritePatch, type FilePatchInfo } from '../util/linePatch';
 import { RecallDedupe } from '../utils/recallDedupe';
 import { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } from '../utils/steerChannel';
 import { ClaudeSteerAdmission } from './ClaudeSteerAdmission';
 import { UsageRecorder } from './UsageRecorder';
 import { CliTranscriptRecorder, type CliTranscriptLogger } from './CliTranscriptRecorder';
+import { NativeSubagentToolClassifier } from './NativeSubagentToolClassifier';
+import { isClaudeToolDeniedOnEverySpawn } from './claudeToolPolicy';
+import { NativeSubagentTurnTracker } from './NativeSubagentTurnTracker';
+import { NativeSubagentActivity } from '../app/Services/NativeSubagentActivityRegistry';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { getMCPServerHost, type RegisteredSession } from '@pkg/main/MCPServerHost';
@@ -269,7 +275,8 @@ export function resumeSessionUnusable(stderr: string): boolean {
 export class ClaudeCodeService extends BaseLanguageModel {
   private readonly toolPolicy: ClaudeToolPolicy;
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
-  private readonly spawnAdmission = new ModelCliStartAdmission();
+  private readonly spawnAdmission: ModelCliStartAdmission;
+  private readonly transportProvider: () => ProviderExecutionTransport;
   override managesOwnLoop(): boolean {
     return true;
   }
@@ -307,22 +314,28 @@ export class ClaudeCodeService extends BaseLanguageModel {
    * stamped into any conversation on this install. Subconscious output is not
    * part of this tier; it travels only in the synthetic assistant message.
    */
+  private static readonly STATELESS_CONVERSATION_ID = '__default__';
   private readonly STABLE_CTX_KEY = 'claude_code_stable_ctx_hash';
 
+  /**
+   * The durable store is authoritative: container idle teardown or reset drops
+   * stored session ids when an ephemeral container home disappears, and this
+   * long-lived service must not keep resuming that id from memory. The in-memory
+   * copy is only a fallback when the store is unavailable.
+   */
   private async getSession(convId: string): Promise<string | undefined> {
-    const cached = this.sessions.get(convId);
-    if (cached) return cached;
+    if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return undefined;
     try {
       const stored = await providerSessionStore.get(`${ this.SESSION_KEY_PREFIX }${ convId }`);
-      if (stored) {
-        this.sessions.set(convId, stored);
-        return stored;
-      }
-    } catch { /* Redis unavailable — start fresh session */ }
-    return undefined;
+      if (stored) this.sessions.set(convId, stored);
+      else this.sessions.delete(convId);
+      return stored || undefined;
+    } catch { /* Durable store unavailable — fall back to this process's copy */ }
+    return this.sessions.get(convId);
   }
 
   private async setSession(convId: string, sessionId: string): Promise<void> {
+    if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return;
     this.sessions.set(convId, sessionId);
     try {
       await providerSessionStore.set(`${ this.SESSION_KEY_PREFIX }${ convId }`, sessionId);
@@ -330,6 +343,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
   }
 
   private async deleteSession(convId: string): Promise<void> {
+    if (convId === ClaudeCodeService.STATELESS_CONVERSATION_ID) return;
     this.sessions.delete(convId);
     this.recallDedupe.reset(convId);
     try {
@@ -524,10 +538,16 @@ export class ClaudeCodeService extends BaseLanguageModel {
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
     private readonly transcriptLogger: CliTranscriptLogger = getSullaLogger(),
+    startDependencies: {
+      spawnAdmission?: ModelCliStartAdmission;
+      transportProvider?: () => ProviderExecutionTransport;
+    } = {},
   ) {
     super({ id: 'claude-code', model: 'claude-code', baseUrl: 'local-vm' });
     this.toolPolicy = toolPolicy;
     this.agentAwarenessPolicy = agentAwarenessPolicy;
+    this.spawnAdmission = startDependencies.spawnAdmission ?? new ModelCliStartAdmission();
+    this.transportProvider = startDependencies.transportProvider ?? getProviderExecutionTransport;
   }
 
   /** Non-streaming chat — buffers the whole response and returns it. */
@@ -687,7 +707,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
       const ext = mediaType.split('/')[1]?.split('+')[0] || 'png';
       const filename = `attachment-${ Date.now() }-${ crypto.randomBytes(4).toString('hex') }.${ ext }`;
       if (context) {
-        const ref = await getProviderExecutionTransport().files.write({
+        const ref = await this.transportProvider().files.write({
           context, purpose: 'attachment', suggestedName: filename, data: Buffer.from(data, 'base64'), mode: 0o600,
         });
         refs?.push(ref);
@@ -958,7 +978,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const runPhaseMarks: Record<string, number> = {};
     let lastSetupMark = runPhaseStart;
     const markPhase = (name: string) => { const now = Date.now(); runPhaseMarks[name] = now - lastSetupMark; lastSetupMark = now };
-    const convId = options.conversationId ?? '__default__';
+    const convId = options.conversationId ?? ClaudeCodeService.STATELESS_CONVERSATION_ID;
     // Signal immediately, before credential/config/file setup starts.
     try { callbacks.onActivity?.('Preparing your turn…', 'status') } catch { /* renderer unavailable */ }
     // A process still held open for this conversation's background tasks
@@ -983,7 +1003,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
     markPhase('session');
     agentContainerOwnershipGuard.assertOwns(options.state, currentAgentContainerRuntime());
-    const transport = getProviderExecutionTransport();
+    const transport = this.transportProvider();
     const mcpOnlyTools = this.toolPolicy.isMcpOnlyTools(options.state?.metadata);
     if (mcpOnlyTools && transport.runtime === 'guest') {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
@@ -1199,7 +1219,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             guestCommand: { executable: runtimePath, args, env: { ...process.env, TERM: 'dumb' } },
           }
           : {}),
-      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs });
+      }), (_process, startedAtMs) => { processSpawnedAt = startedAtMs }, options.state);
     } catch (error) {
       cleanupMcp(true);
       releaseLease(authLease);
@@ -1222,9 +1242,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     // true while the process outlives its turn for background tasks, which
     // tells finally to leave MCP cleanup to the end of that hold.
     let holding = false;
+    // Provider-native Agent/Task calls become rows in the activity chart, settled when this turn ends.
+    const nativeSubagents = new NativeSubagentTurnTracker(NativeSubagentActivity.shared, new NativeSubagentToolClassifier(),
+      'claude-code', task?.threadId ?? options.state?.metadata?.threadId ?? options.conversationId, undefined,
+      toolName => !isClaudeToolDeniedOnEverySpawn(toolName));
 
     try {
-      return await new Promise((resolve, reject) => {
+      return await nativeSubagents.run(options.signal, new Promise<{ text: string; usage?: any; reportedModel?: string }>((resolve, reject) => {
         // Feed the prompt through stdin instead of the command line. sulla-runtime's
         // SSH mux caps how large a session-request (command line) can be; a long
         // transcript blows past it. stdin is a plain data channel with no such
@@ -1240,33 +1264,14 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           transcriptRecorder.recordPrompt(stdinPayload, prompt, systemPromptContents);
         } catch { /* stdin already closed */ }
 
-        // Heartbeat ticker — keeps the renderer (and routine canvas) informed
-        // during the 60–120s cold-start gap between spawn and the first
-        // Anthropic token. Without this the UI looks dead. Cleared on first
-        // real stream event (token, tool_use, thinking) or close/error/abort.
-        let heartbeatTimer: NodeJS.Timeout | null = null;
-        const heartbeatStart = Date.now();
         const directActivity = (msg: string) => {
           if (!msg) return;
           try { callbacks.onActivity?.(msg, 'status') } catch { /* ignore */ }
-        };
-        const stopHeartbeat = () => {
-          if (heartbeatTimer) {
-            clearInterval(heartbeatTimer);
-            heartbeatTimer = null;
-          }
         };
 
         const onSpawned = () => {
           options.diagnosticRun?.processStarted();
           directActivity('Booting isolated environment…');
-          let tick = 0;
-          heartbeatTimer = setInterval(() => {
-            tick += 1;
-            const elapsed = Math.round((Date.now() - heartbeatStart) / 1000);
-          // Don't emit transient status messages as separate thinking bubbles
-          // Tool activities and model thinking will provide feedback
-          }, 3000);
 
           liveness.start();
           stallEvidence.event('spawn');
@@ -1334,7 +1339,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           barrier.then(async() => {
             if (settled) return;
             settled = true;
-            stopHeartbeat();
             stopStallWatchdog();
             closeSteering();
             options.signal?.removeEventListener('abort', onAbort);
@@ -1349,7 +1353,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }, async(error) => {
             if (settled) return;
             settled = true;
-            stopHeartbeat();
             stopStallWatchdog();
             closeSteering();
             options.signal?.removeEventListener('abort', onAbort);
@@ -1420,6 +1423,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const toolEvents = new ClaudeToolEventTracker({
           onToolStarted: (event) => {
             liveness.toolStarted(event.toolUseId, event.toolName);
+            nativeSubagents.onStart(event.toolUseId, event.toolName, event.input);
             callbacks.onToolStarted?.(event);
             // A tool is now running: a system input held back while Claude
             // was writing can be folded in at this tool's boundary.
@@ -1427,6 +1431,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           },
           onToolEvent: (event) => {
             liveness.toolFinished(event.toolUseId);
+            nativeSubagents.onEnd(event.toolUseId, event.isError === true);
             callbacks.onToolEvent?.(event);
           },
         }, Date.now);
@@ -1520,7 +1525,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         };
 
         const onAbort = () => {
-          stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
           cleanupMcp(true);
@@ -1782,8 +1786,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           }
 
           // System init — claude has booted, auth done, MCP tools loaded.
-          // Update the heartbeat phase but keep ticking because the model
-          // call itself can still add 20–60s.
+          // The model call itself can still add 20–60s after this.
           if (parsed.type === 'system' && parsed.subtype === 'init') {
             if (!initAt) initAt = Date.now();
             const initCandidate = this.nonSyntheticModel(parsed.model);
@@ -1816,7 +1819,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // Text chunks → stream to caller as content
             if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && typeof ev.delta.text === 'string') {
               if (!promptConsumed) return;   // a CLI-initiated turn's text, not ours
-              stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
               if (!firstTokenAt) { firstTokenAt = Date.now(); logRunPhase() }
               textDeltaCount++;
@@ -1828,7 +1830,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
             // Thinking deltas → live reasoning trace (lossless chunked stream).
             if (ev.type === 'content_block_delta' && ev.delta?.type === 'thinking_delta' && typeof ev.delta.thinking === 'string') {
-              stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
               thinkingStream.append(ev.delta.thinking);
               return;
@@ -1849,7 +1850,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // starts generic and content_block_stop below refines it.
             if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
               toolSinceText = true;
-              stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
               const name = ev.content_block.name ?? 'tool';
               noteIfNativeAsk(name);
@@ -1860,7 +1860,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // Tool use complete — input is fully populated now, emit the
             // refined "Running Bash: ls" style message.
             if (ev.type === 'content_block_stop' && ev.content_block?.type === 'tool_use') {
-              stopHeartbeat();
               const name = ev.content_block.name ?? 'tool';
               // Input is fully streamed → the CLI is about to RUN the tool. Start
               // the clock here so input-generation time isn't counted as tool time.
@@ -1870,9 +1869,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               return;
             }
 
-            // Thinking block starting → stop the heartbeat
+            // Thinking block starting
             if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
-              stopHeartbeat();
               if (!firstContentAt) firstContentAt = Date.now();
               const spanId = String(ev.index ?? 'claude-thinking');
               try { (callbacks.onLiveness as (event?: { type: string; spanId: string }) => void)?.({ type: 'reasoning_start', spanId }) } catch { /* timing observer */ }
@@ -1911,6 +1909,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 // Idempotent — won't override an earlier stream-path start.
                 toolSinceText = true;
                 toolEvents.noteStart(b.id, b.name, b.input);
+                // Batched assistant messages carry the complete input: refine a row the stream started blank.
+                nativeSubagents.onStart(b.id, b.name, b.input);
                 emitToolActivity(b.id, b.name, b.input);
                 emitFilePatch(b.name, b.input);
               }
@@ -1983,7 +1983,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
                 try { callbacks.onToken?.(parsed.result) } catch { /* ignore */ }
               }
               // Usage capture is best-effort — never block on failure.
-              recordUsage(parsed, resolvedModel).catch(() => { /* ignore */ });
+              recordUsage(parsed, resolvedModel, {
+                thread_id:      options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId,
+                cli_session_id: capturedSessionId ?? existingSession ?? null,
+                job_id:         task?.jobId ?? null,
+                task_index:     task?.taskIndex ?? null,
+                agent_id:       resolveAgentIdentity(options.state?.metadata ?? {} as any) || null,
+              }).catch(() => { /* ignore */ });
             }
             assistantMessages.finish();
             // A steer written after Claude's last tool boundary hasn't been
@@ -2054,7 +2060,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
         const onProcError = (err: Error) => {
           transcriptRecorder.recordExit({ error: err.message });
-          stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
           options.signal?.removeEventListener('abort', onAbort);
@@ -2160,7 +2165,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           if (settled) return;
           settled = true;
           holding = true;
-          stopHeartbeat();
           stopStallWatchdog();
           options.signal?.removeEventListener('abort', onAbort);
           if (capturedSessionId) this.setSession(convId, capturedSessionId).catch(() => {});
@@ -2183,7 +2187,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed', CliExitEvidence.from(code, signal, stderrBuffer));
           logRunPhase();
           const awaitingForcedSettlement = !!terminationPromise && (options.signal?.aborted || stalled);
-          stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
           options.signal?.removeEventListener('abort', onAbort); if (stalled && !terminationPromise) return;
@@ -2285,7 +2288,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           resolve({ text: textCollected, usage: lastUsage, reportedModel });
         };
         proc.on('close', onProcClose);
-      });
+      }));
     } finally {
       // A process held for background tasks keeps its MCP session until the
       // hold ends (endHold cleans up then).
@@ -2325,7 +2328,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         },
       },
     };
-    return await getProviderExecutionTransport().files.write({
+    return await this.transportProvider().files.write({
       context,
       purpose:       'mcp-config',
       suggestedName: `mcp-${ session.id }.json`,
@@ -2411,7 +2414,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
  * Append a single usage sample from Claude Code's result event to
  * the shared provider usage registry.
  */
-async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
+async function recordUsage(result: any, resolvedModel?: string, attribution: UsageAttribution = {}): Promise<void> {
   const u = result?.usage;
   if (!u) return;
   const fallbackModel = typeof result.model === 'string' && result.model.trim() && !result.model.trim().startsWith('<')
@@ -2427,6 +2430,9 @@ async function recordUsage(result: any, resolvedModel?: string): Promise<void> {
     cache_read_input_tokens:     typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : undefined,
     cost_usd:                    typeof result.total_cost_usd === 'number' ? result.total_cost_usd : undefined,
     model:                       resolvedModel ?? fallbackModel,
+    ...attribution,
+    cli_session_id:              (typeof result.session_id === 'string' && result.session_id) || attribution.cli_session_id || null,
+    result_uuid:                 typeof result.uuid === 'string' ? result.uuid : null,
   });
 }
 

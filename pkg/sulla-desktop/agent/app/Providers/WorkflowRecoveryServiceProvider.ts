@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { WorkflowExecutionRepository } from '../Repositories/WorkflowExecutionRepository';
@@ -26,10 +26,12 @@ class DesktopRecoveryNotifier {
 }
 class DesktopWorkflowRecoveryRegistry {
   async activate(execution: SuspendedExecution): Promise<void> {
-    const { GraphRegistry } = await import('../../services/GraphRegistry');
-    const { activateWorkflowOnState } = await import('../../tools/workflow/execute_workflow');
-    const { state } = await GraphRegistry.getOrCreateOverlordGraph('heartbeat', `[Recovery] Auto-restarting workflow "${ execution.workflowName }" that was interrupted on last shutdown.`);
-    await activateWorkflowOnState(state, { workflowId: execution.workflowSlug, resumeExecutionId: execution.executionId });
+    const { getHeartbeatService } = await import('../../services/HeartbeatService');
+    getHeartbeatService().requestWorkflowRecovery({
+      executionId: execution.executionId,
+      workflowId: execution.workflowSlug,
+      workflowName: execution.workflowName,
+    });
   }
 }
 

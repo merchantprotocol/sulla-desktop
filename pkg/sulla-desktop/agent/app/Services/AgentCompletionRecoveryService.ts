@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { Service } from '@sulla/foundation';
@@ -138,6 +138,7 @@ export class AgentCompletionRecoveryService extends Service {
         inputProducerId: CompletionKey.inputProducerId({ jobId: job.jobId, taskIndex }),
         results: [result],
         acceptedResult: task.returnedAt !== undefined,
+        ...(job.parentJobDetached ? { detachedFromParentJob: true } : {}),
         queuedAtMs,
         notice: task.completionFirstDeliveredAt
           ? `[re-delivery: first delivered at ${new Date(task.completionFirstDeliveredAt).toISOString()}] [job state: ${job.status}]\n\n${result.output}`

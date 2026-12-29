@@ -2,11 +2,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({
+  listModels: vi.fn(),
   containerVault: false,
   runtimeConfig: vi.fn(),
   executionContext: vi.fn(),
   providerFetch: vi.fn(),
 }));
+vi.mock('../../../languagemodels/sharedModelCatalog', () => ({ sharedModelCatalog: {
+  listModels: f.listModels,
+  getStatus: () => ({ authority: 'shared-model-catalog', state: 'fresh' }),
+} }));
 vi.mock('@pkg/vault-broker', () => ({ usesContainerVaultAuthority: () => f.containerVault }));
 vi.mock('../../../languagemodels/providerBroker', () => ({
   loadProviderRuntimeConfig: f.runtimeConfig,
@@ -31,6 +36,7 @@ import { ModelDiscoveryService } from '../../../languagemodels/ModelDiscoverySer
 import { getModelProviderService } from '../../../services/ModelProviderService';
 
 beforeEach(() => {
+  f.listModels.mockReset();
   f.containerVault = false;
   f.runtimeConfig.mockReset();
   f.executionContext.mockReset();
@@ -38,39 +44,41 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-describe('live model discovery for AI Models refresh', () => {
-  it('does not turn an empty live response into a fresh catalog or reuse the ordinary fallback cache', async() => {
-    const service = new ModelDiscoveryService();
-    const fetch = vi.fn(async() => new Response(JSON.stringify({ data: [] }), { status: 200 }));
+describe('model discovery under the shared Cloud catalog', () => {
+  // Sulla Cloud's shared catalog is the listing authority for public providers; account
+  // discovery and bundled fallbacks were removed, so a refresh never calls the provider.
+  it('lists a public provider from the shared catalog without any provider request', async() => {
+    // risk: credential egress — listing models must not send an account key to the provider.
+    const fetch = vi.fn(async() => new Response(JSON.stringify({ data: [{ id: 'leaked' }] }), { status: 200 }));
     vi.stubGlobal('fetch', fetch);
-
-    const ordinary = await service.fetchModelsForProvider('deepseek', 'key', { liveOnly: false });
-    expect(ordinary.length).toBeGreaterThan(0);
-    await expect(service.fetchModelsForProvider('deepseek', 'key', { liveOnly: true })).resolves.toEqual([]);
-    await expect(service.fetchModelsForProvider('deepseek', 'key', { liveOnly: false })).resolves.toEqual(ordinary);
-    expect(fetch).toHaveBeenCalledTimes(2);
-  });
-
-  it('does not fall back to static or expired cached models after a live discovery error', async() => {
+    f.listModels.mockResolvedValue([{ id: 'deepseek-chat', name: 'DeepSeek Chat', contextWindow: 64_000 }]);
     const service = new ModelDiscoveryService();
-    vi.stubGlobal('fetch', vi.fn(async() => new Response(JSON.stringify({ data: [] }), { status: 200 })));
-    const ordinary = await service.fetchModelsForProvider('cohere', 'key', { liveOnly: false });
-    expect(ordinary.length).toBeGreaterThan(0);
 
-    vi.stubGlobal('fetch', vi.fn(async() => { throw new Error('offline fixture'); }));
-    await expect(service.fetchModelsForProvider('cohere', 'key', { liveOnly: true })).resolves.toEqual([]);
+    for (const liveOnly of [false, true]) {
+      await expect(service.fetchModelsForProvider('deepseek', 'key', { liveOnly })).resolves.toEqual([
+        { id: 'deepseek-chat', name: 'DeepSeek Chat', provider: 'deepseek', capabilities: undefined, contextLength: 64_000 },
+      ]);
+    }
+    expect(f.listModels).toHaveBeenCalledWith('deepseek');
+    expect(fetch).not.toHaveBeenCalled();
+    expect(f.providerFetch).not.toHaveBeenCalled();
   });
 
-  it('uses the requested connected account and live list for secure-vault metadata discovery', async() => {
+  it('returns an empty catalog as empty instead of inventing fallback models', async() => {
+    f.listModels.mockResolvedValue([]);
+    await expect(new ModelDiscoveryService().fetchModelsForProvider('cohere', 'key', { liveOnly: true })).resolves.toEqual([]);
+  });
+
+  it('serves AI Models refresh for a connected public provider from the shared catalog', async() => {
+    // risk: data accuracy — the secure-vault account lane must not bypass Cloud for public metadata.
     f.containerVault = true;
-    f.runtimeConfig.mockResolvedValue({ accountId: 'kimi-owner', values: { region: 'international' } });
-    f.executionContext.mockResolvedValue({ credential_scope: { integration_id: 'kimi', account_id: 'kimi-owner' } });
-    f.providerFetch.mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 'moonshot-new', name: 'Moonshot New' }] }), { status: 200 }));
-    const { modelDiscoveryService } = await import('../../../languagemodels/ModelDiscoveryService');
-    modelDiscoveryService.clearCache();
-    const model = await getModelProviderService().getModelsForProvider('kimi', { liveOnly: true });
-    expect(model).toEqual([{ id: 'moonshot-new', name: 'moonshot-new', description: undefined, selectionMode: 'exact' }]);
-    expect(f.runtimeConfig).toHaveBeenCalledWith('kimi', 'kimi-owner');
-    expect(f.providerFetch.mock.calls[0][4]).toMatchObject({ operation: 'provider.discovery', streaming: false });
+    f.listModels.mockResolvedValue([{ id: 'moonshot-new', name: 'Moonshot New' }]);
+
+    const models = await getModelProviderService().getModelsForProvider('kimi', { liveOnly: true });
+
+    expect(models).toEqual([expect.objectContaining({ id: 'moonshot-new', name: 'Moonshot New', selectionMode: 'exact', source: 'shared-model-catalog' })]);
+    expect(f.listModels).toHaveBeenCalledWith('kimi');
+    expect(f.providerFetch).not.toHaveBeenCalled();
+    expect(f.runtimeConfig).not.toHaveBeenCalled();
   });
 });

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -7,7 +7,7 @@ import { chatHeartbeatProvider } from '../../app/Providers/ChatHeartbeatServiceP
 import { HeartbeatNoticeBuilder } from '../../services/HeartbeatNoticeBuilder';
 import type { ToolResult } from '../../types';
 import type { ToolResponse } from '../base';
-import { ChatHeartbeatInputValidator } from './ChatHeartbeatInputValidator';
+import { ChatHeartbeatInputValidator, type ValidatedChatHeartbeatInput } from './ChatHeartbeatInputValidator';
 import { ChatHeartbeatTool } from './ChatHeartbeatTool';
 
 export class SetChatHeartbeatWorker extends ChatHeartbeatTool {
@@ -30,7 +30,17 @@ export class SetChatHeartbeatWorker extends ChatHeartbeatTool {
     return super.call(validation.input);
   }
 
-  protected async _validatedCall(input: { intervalMinutes?: number; message?: string }): Promise<ToolResponse> {
+  /**
+   * call() already ran the strict validator and handed over its normalized output
+   * (contract, stopReason, stopNote). Re-parsing through the public schemaDef would
+   * strip the internal stopReason/stopNote keys, so contractMet would record
+   * turned_off instead of contract_met. Pass the validated object through untouched.
+   */
+  protected parseInput(raw: unknown): Record<string, unknown> {
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {};
+  }
+
+  protected async _validatedCall(input: ValidatedChatHeartbeatInput): Promise<ToolResponse> {
     try {
       const { threadId, channel } = this.resolveCaller();
       const service = chatHeartbeatProvider.scheduler();
@@ -40,28 +50,33 @@ export class SetChatHeartbeatWorker extends ChatHeartbeatTool {
       if (!Number.isFinite(input.intervalMinutes) || input.intervalMinutes < 0) {
         throw new Error('Heartbeat interval must be a finite nonnegative number.');
       }
+      const before = input.intervalMinutes === 0 ? await service.read(threadId) : null;
       const status = await service.configure(threadId, {
         intervalMinutes: input.intervalMinutes, message: input.message, setBy: 'agent',
+        contract: input.contract, stopReason: input.stopReason, stopNote: input.stopNote,
       }, async() => {
         // Resolve exact task membership from the authenticated caller thread at
         // the serialized write boundary. Persisted delegation metadata can be stale.
         return { ...await chatHeartbeatProvider.route(threadId, channel), minimumMinutes: 1 };
       });
-      const notice = status.enabled && status.intervalMinutes !== null && status.startedAt !== null
-        ? this.notices.buildNotice({
+      if (status.enabled && status.intervalMinutes !== null && status.startedAt !== null) {
+        const notice = this.notices.buildNotice({
           intervalMinutes: status.intervalMinutes, startedAt: status.changedAt ?? status.startedAt,
-          expiresAt: status.expiresAt, setBy: status.setBy,
-        }) : '';
-      return {
-        successBoolean: true,
-        responseString: status.enabled
-          ? `Heartbeat is on every ${ status.intervalMinutes } minute(s).
+          expiresAt: status.expiresAt, setBy: status.setBy, contract: status.contract,
+        });
+        return {
+          successBoolean: true,
+          responseString: `Heartbeat is on every ${ status.intervalMinutes } minute(s) until its contract is met or it auto-offs.
 ${ this.report(status) }
 
-${ notice }`
-          : `Heartbeat is off.
-${ this.report(status) }`,
-      };
+${ notice }`,
+        };
+      }
+      const why = before?.enabled
+        ? `Heartbeat is off (${ status.stopReason === 'contract_met' ? 'contract met' : 'turned off' }${ status.stopNote ? `: ${ status.stopNote }` : '' }).`
+        : 'Heartbeat is off (it was already off).';
+      return { successBoolean: true, responseString: `${ why }
+${ this.report(status) }` };
     } catch (error) {
       return { successBoolean: false, responseString: error instanceof Error ? error.message : 'Heartbeat could not be saved.' };
     }

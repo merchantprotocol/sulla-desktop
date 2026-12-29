@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2026 Merchant Protocol LLC.
+// Copyright (c) 2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { A2A_DM_LEDGER_SERVER_ID, type A2aPostRequest, type AgentDmScopeType } from '../../../shared/conversationServerA2a';

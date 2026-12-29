@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 /** The eight memory domains, each owned by one singleton writer. */
@@ -13,7 +13,7 @@ export type MultiDomainObservationDomain =
   | 'skills'
   | 'world';
 
-/** Memory is installation-wide today; provenance columns say where each sentence came from. */
+/** Memory is installation-wide today; optional provenance columns say where a transcript-backed sentence came from. */
 export type MultiDomainObservationScope = 'global';
 
 /** A fact was stated or shown in the material; an inference was concluded from it. */
@@ -33,11 +33,25 @@ export interface MultiDomainObservationProvenance {
   readonly evidence: string;
 }
 
-export interface MultiDomainObservationAddInput extends MultiDomainObservationProvenance {
+/** Origin summary for a stored revision: transcript conversation or manual/agent-added without provenance. */
+export type MultiDomainObservationRecordSource =
+  | { readonly kind: 'conversation'; readonly conversationId: string }
+  | { readonly kind: 'manual' };
+
+/** Per-call write context passed from tool/service boundaries. */
+export interface MultiDomainObservationWriteOptions {
+  /** Verified execution thread id; domain-writer threads must attach full provenance. */
+  readonly executionThreadId?: string | null;
+  /** Explicitly require full transcript provenance regardless of caller thread. */
+  readonly requireProvenance?: boolean;
+}
+
+export interface MultiDomainObservationAddInput {
   readonly domain: MultiDomainObservationDomain;
   readonly content: string;
   readonly level: MultiDomainObservationLevel;
   readonly basis?: string;
+  readonly provenance: MultiDomainObservationProvenance | null;
   readonly writtenBy: string;
 }
 
@@ -48,7 +62,7 @@ export interface MultiDomainObservationMergeEvidenceInput extends MultiDomainObs
   readonly writtenBy: string;
 }
 
-export interface MultiDomainObservationSupersedeInput extends MultiDomainObservationProvenance {
+export interface MultiDomainObservationSupersedeInput {
   readonly observationId: string;
   /** Compare-and-set: the revision the caller read as current. */
   readonly expectedRevisionId: string;
@@ -56,6 +70,7 @@ export interface MultiDomainObservationSupersedeInput extends MultiDomainObserva
   readonly level: MultiDomainObservationLevel;
   readonly basis?: string;
   readonly reason: string;
+  readonly provenance: MultiDomainObservationProvenance | null;
   readonly writtenBy: string;
 }
 
@@ -100,7 +115,8 @@ export interface MultiDomainObservationRecord {
   readonly content: string;
   readonly level: MultiDomainObservationLevel;
   readonly basis: string | null;
-  readonly provenance: MultiDomainObservationProvenance;
+  readonly provenance: MultiDomainObservationProvenance | null;
+  readonly source?: MultiDomainObservationRecordSource;
   readonly evidenceCount: number;
   readonly supersedesRevisionId: string | null;
   readonly writtenBy: string;
@@ -108,7 +124,7 @@ export interface MultiDomainObservationRecord {
 }
 
 export interface MultiDomainObservationWriteResult {
-  readonly outcome: 'created' | 'duplicate' | 'superseded' | 'merged' | 'archived' | 'already-archived';
+  readonly outcome: 'created' | 'duplicate' | 'archived_duplicate' | 'superseded' | 'merged' | 'archived' | 'already-archived';
   readonly record: MultiDomainObservationRecord;
 }
 

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -10,8 +10,6 @@ import type { DecisionCardTarget } from './DecisionChatCard';
 export interface DecisionCardHop {
   /** True when the thread is shown to the human in its own tab. */
   visible:         boolean;
-  /** True when the job has been detached from its originating parent. */
-  detached?:       boolean;
   parentThreadId?: string | null;
   parentChannel?:  string | null;
 }
@@ -22,13 +20,13 @@ export interface DecisionCardHopReader {
 
 type ResolvableRecord = Pick<DecisionRecord, 'conversationId' | 'channel'>;
 
-/** Places hidden task decision cards in their immediate parent's thread while keeping visible/detached tabs in their own tab. */
+/** Places hidden task decision cards in their immediate parent's thread while keeping visible tabs in their own tab. */
 export class DecisionCardTargetResolver {
   constructor(private readonly hops: DecisionCardHopReader) {}
 
   async resolve(record: ResolvableRecord): Promise<DecisionCardTarget> {
     const hop = await this.hop(record.conversationId);
-    if (!hop || hop.visible || hop.detached) {
+    if (!hop || hop.visible) {
       return { threadId: record.conversationId, channel: record.channel };
     }
     return hop.parentThreadId

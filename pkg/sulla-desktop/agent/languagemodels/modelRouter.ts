@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -12,14 +12,17 @@ import { LiveProviderSnapshot, type LiveProviderMap } from './LiveProviderSnapsh
 import { LegacyRoutingMigrator } from './LegacyRoutingMigrator';
 import { MODEL_CLASSES, type AgentModelChoice, type ClassModel, type EditableRoutingState, type ModelCatalogReport, type ModelClass, type RoutingModelInfo, type RoutingProviderInfo, type RoutingRow } from './modelRoutingTypes';
 import { classifyLLMFailure, redactLLMFailureMessage } from './providerRecovery';
-import { copyWorkerBindings, fileOwnedBinding } from './workerModelBindings';
+import { copyWorkerBindings } from './workerModelBindings';
 import type { WorkerInheritanceChoices, WorkerModelBinding } from './workerModelBindings';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
+import { postgresClient } from '../database/PostgresClient';
 import { isSubscriptionAccess, type ProviderAccessMethod } from '@pkg/shared/providerAccess';
 import { ModelCliQuotaGateService } from './quota/ModelCliQuotaGateService';
 import type { QuotaGateDecision } from './quota/QuotaGateTypes';
 
 import type { PoolClient } from 'pg';
+import { ProviderResolutionFailureClassifier } from '../services/ProviderResolutionFailureClassifier';
+import type { ProviderResolutionTimingContext } from '../services/ProviderResolutionStepTimer';
 
 export interface ModelCandidate { provider: string; model: string; effort?: string }
 export type EditableState = EditableRoutingState;
@@ -42,6 +45,8 @@ type Health = { status: 'cooling'|'error'; failures: number; until: number; last
 export const BACKOFF_FREE_FAILURES = 2;
 const BACKOFF_BASE_MS = 30_000;
 const BACKOFF_MAX_MS = 15 * 60_000;
+/** Verified quota exhaustion cools down immediately instead of spending free-failure probes. */
+const QUOTA_DEFAULT_COOLDOWN_MS = 5 * 60_000;
 /** A provider-stated reset (quota / rate limit) is honoured, but we still re-probe at least this often. */
 const PROVIDER_RESET_MAX_MS = 60 * 60_000;
 
@@ -159,12 +164,15 @@ export class ModelRouter {
   /** Optional provider-service source; tests inject one because ESM jest has no `require`. */
   constructor(private readonly providerService?: () => any) {}
   private readonly quotaGate = new ModelCliQuotaGateService();
+  private readonly resolutionFailures = new ProviderResolutionFailureClassifier();
   private health = new Map<string, Health>();
   private epochs = new Map<string, number>();
   private loadedHealth = false;
+  private healthLoad: Promise<void> | null = null;
   private listeners = new Set<() => void>();
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly liveSnapshot = new LiveProviderSnapshot(() => this.loadLiveProviders());
+  private readonly liveSnapshot = new LiveProviderSnapshot(() =>
+    postgresClient.detached(() => postgresClient.withStatementTimeout(12_000, () => this.loadLiveProviders())));
   private providerListenerAttached = false;
   private readonly clientCompatibility = new ModelCompatibilityService(provider => new ProviderClientStatus(
     () => SullaSettingsModel.get('approvedProviderCliVersions', {}),
@@ -333,8 +341,10 @@ export class ModelRouter {
 
   /**
    * An approved publication or local import's mapping write, compare-and-set against the exact entry the caller
-   * observed (null: none). It never writes over an owner's explicit return to shared routing. `next`
-   * null removes the observed file-owned entry. Returns the written entry's identity.
+   * observed (null: none). The approved publication is the newest decision for this agent, so it replaces the
+   * observed entry (or an earlier return to shared routing) whoever wrote it; `next` null removes the observed
+   * entry. A change made after the caller's observation fails the compare-and-set and is kept. Returns the
+   * written entry's identity.
    */
   async writeFilePublishedBinding(
     slug: string,
@@ -362,12 +372,14 @@ export class ModelRouter {
         (!next || (next.filePublication?.fileId === settlement.fileId && next.filePublication?.versionId === settlement.versionId));
       const same = expected === null ? !existing : !!existing && existing.agentId === agentId && (existing.editToken ?? '') === (expected.editToken ?? '') && existing.revision === expected.revision;
       if (!same) throw new Error(existing?.agentId === agentId && !reusableForPublication(existing, next?.pendingPublication) ? STALE_PUBLICATION_MAPPING : STALE_FILE_PUBLICATION);
-      if (existing && (!fileOwnedBinding(existing, agentId) || (!reusableForPublication(existing, next?.pendingPublication) && !settlingPending))) throw new Error(STALE_FILE_PUBLICATION);
-      if (binding && current.workerInheritance?.[slug]?.agentId === agentId) throw new Error(STALE_FILE_PUBLICATION);
+      if (existing && !reusableForPublication(existing, next?.pendingPublication) && !settlingPending) throw new Error(STALE_FILE_PUBLICATION);
       const workerBindings = { ...(current.workerBindings ?? {}) };
-      if (binding) workerBindings[slug] = binding;
-      else delete workerBindings[slug];
-      return normalize({ ...current, workerBindings }, recommendedState());
+      const workerInheritance: WorkerInheritanceChoices = { ...(current.workerInheritance ?? {}) };
+      if (binding) {
+        workerBindings[slug] = binding;
+        if (workerInheritance[slug]?.agentId === agentId) delete workerInheritance[slug];
+      } else delete workerBindings[slug];
+      return normalize({ ...current, workerBindings, workerInheritance }, recommendedState());
     };
     return this.serializeWrite(async() => {
       await options.recheck?.();
@@ -410,11 +422,17 @@ export class ModelRouter {
   // fresh. The old build persisted hard lockouts under HEALTH_SETTING; wipe them once so they cannot strand us.
   private async loadHealth(): Promise<void> {
     if (this.loadedHealth) return;
-    this.loadedHealth = true;
-    try {
-      const saved = await SullaSettingsModel.get(HEALTH_SETTING, {});
-      if (!saved || typeof saved !== 'object' || Object.keys(saved).length) await SullaSettingsModel.set(HEALTH_SETTING, {}, 'json');
-    } catch { /* best effort */ }
+    if (this.healthLoad) return this.healthLoad;
+    let load: Promise<void>;
+    load = postgresClient.detached(() => postgresClient.withStatementTimeout(12_000, async() => {
+      try {
+        const saved = await SullaSettingsModel.get(HEALTH_SETTING, {});
+        if (!saved || typeof saved !== 'object' || Object.keys(saved).length) await SullaSettingsModel.set(HEALTH_SETTING, {}, 'json');
+        this.loadedHealth = true;
+      } catch { /* best effort; a later route retries an aborted or unavailable first load */ }
+    })).finally(() => { if (this.healthLoad === load) this.healthLoad = null });
+    this.healthLoad = load;
+    return load;
   }
   /** Is this provider currently backed off? Expired entries keep their failure count so the next failure backs off longer. */
   private backedOff(provider: string, now = Date.now()): boolean { const h = this.health.get(canonicalProviderId(provider)); return !!h && h.until > now }
@@ -429,13 +447,16 @@ export class ModelRouter {
   attemptToken(provider: string): number { return this.epochs.get(canonicalProviderId(provider)) || 0 }
   async markFailure(provider: string, error: unknown, headers?: Record<string, string>, attemptEpoch?: number): Promise<void> {
     await this.loadHealth(); provider = canonicalProviderId(provider); const failure = classifyLLMFailure(error); const text = redactLLMFailureMessage(error);
-    // A model the account cannot use says nothing about the provider's health.
-    if (failure.kind === 'interrupted' || failure.kind === 'infrastructure' || failure.kind === 'model_unavailable') return;
+    // A model or turn incompatibility says nothing about the provider's health.
+    if (failure.kind === 'interrupted' || failure.kind === 'infrastructure' || failure.kind === 'model_unavailable' || failure.kind === 'candidate_incompatible') return;
     if (attemptEpoch !== undefined && attemptEpoch !== (this.epochs.get(provider) || 0)) return;
     const usage = failure.kind === 'quota' || failure.kind === 'rate_limit';
     const failures = (this.health.get(provider)?.failures || 0) + 1;
     const now = Date.now();
-    let until = now + backoffMs(failures);
+    const baseDelay = failure.kind === 'quota'
+      ? Math.max(QUOTA_DEFAULT_COOLDOWN_MS, backoffMs(failures + BACKOFF_FREE_FAILURES))
+      : backoffMs(failures);
+    let until = now + baseDelay;
     if (usage) {
       const errorHeaders = (error as any)?.headers || (error as any)?.response?.headers || {};
       const readHeader = (name: string) => headers?.[name] || errorHeaders?.[name] || errorHeaders?.get?.(name);
@@ -456,18 +477,48 @@ export class ModelRouter {
     if (this.health.delete(provider)) { this.expire(); this.emit() }
   }
   async clear(provider: string): Promise<void> { await this.loadHealth(); provider = canonicalProviderId(provider); if (this.health.delete(provider)) { this.expire(); this.emit() } }
+  /** Clear in-memory backoff hints when provider credentials or accounts change so a fresh account does not inherit old cooldowns. */
+  private resetHealthOnProviderChange(): void {
+    const hadHealth = this.health.size > 0;
+    for (const provider of this.health.keys()) {
+      this.epochs.set(provider, (this.epochs.get(provider) || 0) + 1);
+    }
+    this.health.clear();
+    if (hadHealth) {
+      this.expire();
+      this.emit();
+    }
+  }
   /** True while the provider is backed off. Backed-off providers are still routed, just after the healthy ones. */
   async isUnavailable(provider: string): Promise<boolean> { await this.loadHealth(); return this.backedOff(provider) }
 
-  private liveProviders(): Promise<LiveProviderMap> {
-    return this.liveSnapshot.get();
+  private async liveProviders(propagateTransientErrors = false): Promise<LiveProviderMap> {
+    try {
+      return await this.liveSnapshot.get();
+    } catch (error) {
+      if (propagateTransientErrors && this.resolutionFailures.isTransient(error)) throw error;
+      return this.emptyLiveProviderMap();
+    }
+  }
+
+  private emptyLiveProviderMap(): LiveProviderMap {
+    return new Map(providerOrder.map(id => [id, {
+      connected: false,
+      connectionUnknown: false,
+      models: [],
+      confirmedModelIds: new Set<string>(),
+      discoveryReason: 'model discovery failed',
+    }] as const));
   }
 
   private async loadLiveProviders(): Promise<LiveProviderMap> {
     const mps = (() => { try { return this.providerService ? this.providerService() : require('../services/ModelProviderService').getModelProviderService() } catch { return null } })();
     if (!this.providerListenerAttached && mps?.onChange) {
       this.providerListenerAttached = true;
-      mps.onChange(() => this.invalidateLiveProviders());
+      mps.onChange(() => {
+        this.resetHealthOnProviderChange();
+        this.invalidateLiveProviders();
+      });
     }
     let available = new Map<string, { connected: boolean; connectionUnknown: boolean; accessMethod?: ProviderAccessMethod; accessLabel?: string }>();
     try {
@@ -480,7 +531,10 @@ export class ModelRouter {
         accessMethod: provider.accessMethod as ProviderAccessMethod | undefined,
         accessLabel: typeof provider.accessLabel === 'string' ? provider.accessLabel : undefined,
       }]))
-    } catch { /* fail closed */ }
+    } catch (error) {
+      if (this.resolutionFailures.isTransient(error)) throw error;
+      /* fail closed for non-transient discovery errors */
+    }
     const entries = await Promise.all(providerOrder.map(async id => {
       const connected = available.get(id)?.connected === true;
       const connectionUnknown = available.get(id)?.connectionUnknown === true;
@@ -509,7 +563,9 @@ export class ModelRouter {
             ...(model.selectionMode ? { selectionMode: model.selectionMode } : {}),
           }));
           if (!models.length) discoveryReason = 'No validated Cloud catalog models available (or private endpoint unavailable)';
-        } catch { discoveryReason = 'model discovery failed'; }
+        } catch (error) {
+          discoveryReason = 'model discovery failed';
+        }
       }
       return [id, { connected, connectionUnknown, accessMethod: available.get(id)?.accessMethod, accessLabel: available.get(id)?.accessLabel, models, confirmedModelIds, discoveryReason }] as const;
     }));
@@ -517,8 +573,11 @@ export class ModelRouter {
   }
 
   /** Reopen the inherited worker on its last selection using its original authentication path. */
-  async checkInheritedResume(candidate: ModelCandidate): Promise<ModelCandidate> {
-    const [settings, live] = await Promise.all([this.getEditableState(), this.liveProviders()]);
+  async checkInheritedResume(candidate: ModelCandidate, timing?: ProviderResolutionTimingContext): Promise<ModelCandidate> {
+    const [settings, live] = await Promise.all([
+      this.measure(timing, 'modelRouter.settings.read', () => this.getEditableState()),
+      this.measure(timing, 'modelRouter.liveProviderCatalog.lookup', () => this.liveProviders(Boolean(timing))),
+    ]);
     const provider = live.get(candidate.provider);
     if (!provider?.connected && !provider?.connectionUnknown) throw new InheritedModelUnavailableError(candidate, 'disconnected');
     if (isPairBlocked(settings.neverUse, candidate.provider, candidate.model, effectiveEffort(candidate, provider?.models ?? []))) throw new InheritedModelUnavailableError(candidate, 'blocked');
@@ -548,18 +607,19 @@ export class ModelRouter {
     choice: AgentModelChoice = { mode: 'list' },
     previewState?: EditableState,
     runtimeState?: unknown,
+    timing?: ProviderResolutionTimingContext,
   ): Promise<ModelCandidate[]> {
-    const state = previewState ?? await this.getEditableState();
+    const state = previewState ?? await this.measure(timing, 'modelRouter.settings.read', () => this.getEditableState());
     const pinned = choice.mode === 'pin'
       ? { provider: canonicalProviderId(choice.provider), model: choice.model, ...(choice.effort !== undefined ? { effort: choice.effort } : {}) }
       : null;
     if (pinned) {
-      const quota = await this.quotaGate.check(pinned.provider, runtimeState);
+      const quota = await this.measure(timing, 'modelRouter.quotaGate.check', () => this.quotaGate.check(pinned.provider, runtimeState));
       if (quota.decision.blocked) {
         this.throwQuotaWait(quota.decision, runtimeState);
       }
     }
-    const live = await this.liveProviders();
+    const live = await this.measure(timing, 'modelRouter.liveProviderCatalog.lookup', () => this.liveProviders(Boolean(timing)));
     // A human's explicit selector choice is a hard route boundary. Recovery may retry this
     // exact route, but it must never substitute a configured alternate provider or model.
     if (pinned) {
@@ -567,7 +627,7 @@ export class ModelRouter {
       if (!provider?.connected && !provider?.connectionUnknown) throw new Error(`Provider ${ pinned.provider } is not connected for the selected account`);
       const advertised = provider?.models.find(model => model.id === pinned.model);
       if (!advertised) throw new Error(`Model ${ pinned.provider }/${ pinned.model } is unavailable in the validated catalog; saved pin retained`);
-      await this.clientCompatibility.assertClient(pinned.provider, advertised);
+      await this.measure(timing, 'modelRouter.clientCompatibility.assertClient', () => this.clientCompatibility.assertClient(pinned.provider, advertised));
       if (pinned.effort !== undefined) {
         const levels = live.get(pinned.provider)?.models.find(model => model.id === pinned.model)?.efforts;
         if (!levels?.some(level => level.id === pinned.effort)) {
@@ -582,8 +642,8 @@ export class ModelRouter {
     const startClass: ModelClass = choice.mode === 'class'
       ? choice.class
       : target === 'subconscious' ? 'subconscious' : 'standard';
-    if (!previewState) await this.loadHealth();
-    return this.resolveClassChain(startClass, classes, state, live, !previewState, runtimeState);
+    if (!previewState) await this.measure(timing, 'modelRouter.providerHealth.load', () => this.loadHealth());
+    return this.resolveClassChain(startClass, classes, state, live, !previewState, runtimeState, timing);
   }
 
   private async resolveClassChain(
@@ -593,6 +653,7 @@ export class ModelRouter {
     live: LiveProviderMap,
     allowHealthClear: boolean,
     runtimeState?: unknown,
+    timing?: ProviderResolutionTimingContext,
   ): Promise<ModelCandidate[]> {
     const now = Date.now();
     const skipped: string[] = [];
@@ -608,6 +669,7 @@ export class ModelRouter {
         live,
         now,
         runtimeState,
+        timing,
       );
       if (healthy.length + backedOff.length > 0) {
         // If every connected candidate is backed off, health has stopped being useful. Reset it so the next
@@ -636,13 +698,14 @@ export class ModelRouter {
     live: LiveProviderMap,
     now: number,
     runtimeState?: unknown,
+    timing?: ProviderResolutionTimingContext,
   ): Promise<{
     healthy: ModelCandidate[];
     backedOff: ModelCandidate[];
     skipped: string[];
     blocked: Extract<QuotaGateDecision, { blocked: true }>[];
   }> {
-    const quotaFiltered = await this.quotaGate.filterCandidates(source, runtimeState);
+    const quotaFiltered = await this.measure(timing, 'modelRouter.quotaGate.filterCandidates', () => this.quotaGate.filterCandidates(source, runtimeState));
     // Every connected provider stays in the result. Backed-off providers keep their relative order but move
     // behind the healthy ones, so they are still tried as a last resort instead of producing "no provider".
     const healthy: ModelCandidate[] = [];
@@ -655,7 +718,10 @@ export class ModelRouter {
       const advertised = provider?.models.find(model => model.id === item.model);
       if (!advertised) continue;
       // One provider's missing or outdated CLI must not sink the whole list: record why and try the next row.
-      const incompatible = await this.clientCompatibility.assertClient(item.provider, advertised).then(() => undefined, (error: unknown) => redactLLMFailureMessage(error));
+      const incompatible = await this.measure(timing, 'modelRouter.clientCompatibility.assertClient', () => this.clientCompatibility.assertClient(item.provider, advertised))
+        .then(() => undefined, (error: unknown) => {
+          return redactLLMFailureMessage(error);
+        });
       if (incompatible) {
         skipped.push(`${ item.provider }/${ item.model }: ${ incompatible }`);
         console.warn(`[ModelRouter] skipped ${ item.provider }/${ item.model }: ${ incompatible }`);
@@ -684,16 +750,20 @@ export class ModelRouter {
     throw this.quotaGate.refusal(decision);
   }
 
+  private measure<T>(timing: ProviderResolutionTimingContext | undefined, step: string, work: () => Promise<T>): Promise<T> {
+    return timing ? timing.timer.measure(step, work, timing.signal, timing.depth ?? 1) : work();
+  }
+
   /**
    * Refresh models: re-fetch every connected provider's list past its cache, re-resolve rules,
    * and record what changed since the previous check.
    */
   async refreshCatalog(): Promise<ModelCatalogReport> {
-    const [{ clearAntigravityStatus }, { grokModelCatalog }] = await Promise.all([
+    const [{ refreshAntigravityStatus }, { grokModelCatalog }] = await Promise.all([
       import('../tools/models/shared'),
       import('./GrokModelCatalog'),
     ]);
-    clearAntigravityStatus();
+    refreshAntigravityStatus();
     grokModelCatalog.clear();
     const { sharedModelCatalog } = await import('./sharedModelCatalog');
     await sharedModelCatalog.refreshNow();

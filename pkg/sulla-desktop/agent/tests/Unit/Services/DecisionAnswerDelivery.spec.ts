@@ -51,6 +51,9 @@ async function answerTurnFixture(parked = false) {
   vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(parked ? { job: { jobId: 'parked-job' }, task: { status: 'parked' }, taskIndex: 0 } as any : null);
   vi.spyOn(parkedAgentRehydrator, 'apply').mockImplementation(() => true);
   vi.spyOn(agentJobLifecycle, 'beginWakeTurn').mockResolvedValue(undefined);
+  // The dormant silent-turn settler reads the parked task from the job store; no real store in this unit test.
+  const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
+  vi.spyOn(agentJobProvider.service, 'getJob').mockResolvedValue(undefined as any);
   vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ run_location: 'vm' } as any);
   vi.spyOn(store, 'saveThreadState').mockResolvedValue(undefined);
   vi.spyOn(decisionService, 'find').mockResolvedValue(undefined);
@@ -242,13 +245,14 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, title TEXT, status TEXT DEFAULT 'active',
       message_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now(), last_active_at TIMESTAMPTZ DEFAULT now(),
       pinned BOOLEAN DEFAULT FALSE, hidden BOOLEAN NOT NULL DEFAULT FALSE, source TEXT, last_message_preview TEXT,
-      channel_id TEXT, agent_id TEXT, log_file TEXT, summary TEXT, last_summary TEXT, deleted_at TIMESTAMPTZ, thread_state JSONB
+      channel_id TEXT, agent_id TEXT, log_file TEXT, summary TEXT, last_summary TEXT, deleted_at TIMESTAMPTZ, thread_state JSONB, tags TEXT[] NOT NULL DEFAULT '{}'
     );
     CREATE TABLE conversation_messages (
       id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation_history(id) ON DELETE CASCADE,
       seq BIGINT GENERATED ALWAYS AS IDENTITY, producer_id TEXT, role TEXT NOT NULL, content TEXT, tool_calls JSONB, tool_call_id TEXT,
       tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, meta JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB,
+      tags TEXT[] NOT NULL DEFAULT '{}'
     );
     CREATE TABLE human_decisions (
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -259,7 +263,8 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       parent_channel TEXT, parent_thread_id TEXT, parent_agent_id TEXT, visibility TEXT, parent_job_id TEXT,
       parent_task_index INTEGER, project_task_ids JSONB NOT NULL DEFAULT '[]', completion_delivered_at TIMESTAMPTZ,
       waiting_on_children INTEGER NOT NULL DEFAULT 0, restart_resume_count INTEGER NOT NULL DEFAULT 0,
-      dismissed_at TIMESTAMPTZ, stopped_by JSONB, stop_reason TEXT, orphaned_child_notices JSONB NOT NULL DEFAULT '[]'
+      dismissed_at TIMESTAMPTZ, stopped_by JSONB, stop_reason TEXT, orphaned_child_notices JSONB NOT NULL DEFAULT '[]',
+      parent_job_detached BOOLEAN NOT NULL DEFAULT FALSE
     );
     CREATE TABLE agent_job_tasks (job_id TEXT NOT NULL, thread_id TEXT NOT NULL);
   `;

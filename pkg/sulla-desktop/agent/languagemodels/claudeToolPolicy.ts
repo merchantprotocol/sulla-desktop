@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -23,6 +23,11 @@ import { resolveModelSlot } from './modelSlotRouting';
  * See ClaudeCodeService.buildSpawnArgs for the full rationale.
  */
 export const BASE_DISALLOWED_TOOLS = 'AskUserQuestion TaskCreate TaskUpdate TaskList TaskGet TodoWrite TodoRead Task Agent';
+
+/** True for a tool Claude Code is told to deny on every spawn: such a call never runs. */
+export function isClaudeToolDeniedOnEverySpawn(toolName: string): boolean {
+  return BASE_DISALLOWED_TOOLS.split(/\s+/).includes(toolName);
+}
 
 /** Native agent-management controls are unavailable to every acting Claude spawn. */
 export const ACTING_NATIVE_TOOL_DENYLIST = 'SendMessage TaskStop Workflow CronCreate CronDelete CronList RemoteTrigger';

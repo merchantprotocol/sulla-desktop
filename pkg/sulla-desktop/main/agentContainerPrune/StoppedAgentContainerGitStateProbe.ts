@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import {
@@ -527,7 +527,7 @@ entry()
         continue;
       }
       const scan = this.parser.parse(run.stdout);
-      if (!scan.completed || scan.scanErrors.length || scan.unknownCounts.length || !scan.repos.length) {
+      if (!scan.completed || scan.scanErrors.length || scan.unknownCounts.length || scan.missingHeads.length || !scan.repos.length) {
         unknown.push(`${ source }: git state could not be counted`);
         continue;
       }

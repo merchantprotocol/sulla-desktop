@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -29,7 +29,7 @@ import { BaseTool, ToolResponse } from '../base';
  *
  * "search" covers message text AND every tool call any agent made (including
  * sub-agent and worker jobs), through the shared ToolCallSearchService, with
- * filters: tool, failedOnly, since/before, agent, jobId, conversationId and
+ * filters: tool, failedOnly, since/before, agent, jobId, conversationId, tag and
  * excludeConversationIds (drops those conversations and every worker they
  * launched). `search_conversations` uses the same search.
  *

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Sulla Desktop · https://sulladesktop.com
-# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# Copyright (c) 2025-2026 Praxeic Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -41,10 +41,15 @@ mv -f "$state/public/.ca-bundle.pem.tmp" "$state/public/ca-bundle.pem"
 
 # connection_strategy=lazy: the upstream connection is opened only after the
 # request hooks ran, so a blocked URL never gets a TCP/TLS connection.
+# Exact-host TLS passthrough for unmodified Google Antigravity (`agy`) so Google
+# sees `agy`'s native TLS stack and the proxy never decrypts Google OAuth tokens.
 exec mitmdump \
   --mode "$mode" \
   --listen-host "${SULLA_PROXY_LISTEN_HOST:-0.0.0.0}" \
   --listen-port "$port" \
+  --ignore-hosts '^(daily-)?cloudcode-pa\.googleapis\.com:443$' \
+  --ignore-hosts '^oauth2\.googleapis\.com:443$' \
+  --ignore-hosts '^www\.googleapis\.com:443$' \
   --set confdir="$state/mitm" \
   --set connection_strategy=lazy \
   --set block_global=false \

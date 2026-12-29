@@ -1,10 +1,11 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import path from 'node:path';
 
 import { FilesListingPager } from '../../agent/files/FilesListingPager';
+import type { FilesPreviewFolderIndexCache } from '../FilesPreviewFolderIndexCache';
 import { FilesChangeFeed } from '../sullaFilesChangeFeed';
 import { SULLA_FILES_UUID, type SullaFilesIpcApi } from '../SullaFilesIpcSupport';
 import { FilesAppPathPolicy } from './FilesAppPathPolicy';
@@ -28,8 +29,8 @@ export interface FilesAppChangeFeedHandle {
 }
 
 export type FilesAppChangeFeedFactory = (
-  read: (after: string, head: boolean) => Promise<{ seq: string; paths: string[]; more: boolean }>,
-  changed: (seq: string, paths: string[]) => void,
+  read: (after: string, head: boolean, signal?:AbortSignal) => Promise<{ seq: string; paths: string[]; fileIds?:string[]; more: boolean }>,
+  changed: (seq: string, paths: string[], fileIds?:string[]) => void | Promise<void>,
 ) => FilesAppChangeFeedHandle;
 
 export type FilesAppFileChangedCallback = (event: FilesAppFileChangedEvent) => void;
@@ -66,7 +67,7 @@ const DATA_EXTENSION_MIME: Readonly<Record<string, string>> = Object.freeze({
 
 /**
  * Folder-confined Sulla Files data access and dedicated change watcher for
- * approved Files Apps. Enforces extension allowlists, byte caps, optimistic
+ * Files Apps. Enforces extension allowlists, byte caps, optimistic
  * concurrency via PUT /v1/files/upload, and isolated per-collection feeds.
  */
 export class FilesAppFilesService {
@@ -79,6 +80,7 @@ export class FilesAppFilesService {
     private readonly rateLimiter: FilesAppRateLimiter = new FilesAppRateLimiter(),
     private readonly changeFeedFactory: FilesAppChangeFeedFactory = (read, changed) => new FilesChangeFeed(read, changed),
     private readonly now: () => number = () => Date.now(),
+    private readonly previewFolderCache?: FilesPreviewFolderIndexCache,
   ) {}
 
   async read(
@@ -192,7 +194,7 @@ export class FilesAppFilesService {
         return this.fail('TOO_LARGE', `File content exceeds maximum allowed size of ${ maxBytes } bytes.`);
       }
 
-      const rate = this.rateLimiter.checkWriteRate(session.grantId);
+      const rate = this.rateLimiter.checkWriteRate(session.scopeId);
 
       if (!rate.ok) {
         return {
@@ -233,6 +235,7 @@ export class FilesAppFilesService {
       });
 
       if (response.status === 409) {
+        this.previewFolderCache?.invalidateFolder(session.collectionId, this.parentFolder(pathCheck.fullPath));
         const body = await response.json().catch(() => ({})) as {
           error?:              string;
           message?:            string;
@@ -281,6 +284,8 @@ export class FilesAppFilesService {
         : typeof saved.updatedAt === 'string'
           ? saved.updatedAt
           : null;
+
+      this.previewFolderCache?.invalidateFolder(session.collectionId, this.parentFolder(pathCheck.fullPath));
 
       return {
         ok:   true,
@@ -386,10 +391,11 @@ export class FilesAppFilesService {
         subscribers,
         initialTickSeen: false,
         feed:            this.changeFeedFactory(
-          async (after, head) => {
-            const endpoint = `/v1/collections/${ encodeURIComponent(collectionId) }/journal?after=${ encodeURIComponent(after) }&changesOnly=true${ head ? '&head=true' : '' }`;
+          async (after, head, signal) => {
+            const wait = head ? '' : '&waitMs=25000';
+            const endpoint = `/v1/collections/${ encodeURIComponent(collectionId) }/journal?after=${ encodeURIComponent(after) }&changesOnly=true${ head ? '&head=true' : wait }`;
 
-            return this.api.json(endpoint, { signal: AbortSignal.timeout(5000) });
+            return this.api.json(endpoint, { signal });
           },
           (_seq, paths) => {
             this.handleFeedTick(created, paths);
@@ -543,6 +549,8 @@ export class FilesAppFilesService {
     if (!Array.isArray(paths) || paths.length === 0) {
       return;
     }
+
+    this.previewFolderCache?.invalidatePaths(entry.collectionId, paths);
 
     const timestamp = this.now();
 

@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('electron', () => ({
+  app:         { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  net:         { fetch: vi.fn() },
+  safeStorage: { isEncryptionAvailable: () => false },
+  default:     {
+    app:         { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+    net:         { fetch: vi.fn() },
+    safeStorage: { isEncryptionAvailable: () => false },
+  },
+}));
+vi.mock('../../cloudFetch', () => ({ cloudRequest: vi.fn(), isCloudSignedIn: vi.fn(async () => false) }));
+
 import { OrgCollectionSyncDriver } from '../OrgCollectionSyncDriver';
+import { OrgFilesCloudError } from '../OrgFilesCloudClient';
 
 class FakeDirectory {
   constructor(public orgs: Array<{ orgId: string; name: string; memberCount: number }> = []) {}
@@ -85,5 +99,105 @@ describe('OrgCollectionSyncDriver', () => {
       cloud as never, new FakeKeyring() as never, files as never);
     await driver.tick();
     expect(files.calls).toContain('enroll:healthy');
+  });
+
+  it('includes HTTP status, method, path, and response body snippet in OrgFilesCloudError', () => {
+    const err = new OrgFilesCloudError(422, 'POST', '/v1/orgs/org-1/recipient-keys', '{"error":"invalid_key"}');
+
+    expect(err.status).toBe(422);
+    expect(err.message).toBe('Org Files Cloud request failed (422) POST /v1/orgs/org-1/recipient-keys: {"error":"invalid_key"}');
+  });
+
+  it('warns once and still syncs collections when wrapPendingMembers returns a non-404 4xx', async () => {
+    const files = new FakeFiles();
+    const keyring = new FakeKeyring();
+    const warn = vi.fn();
+
+    keyring.wrapPendingMembers = async () => {
+      throw new OrgFilesCloudError(422, 'POST', '/v1/orgs/org-1/key-wraps', '{"error":"missing_recipient_key"}');
+    };
+    const driver = new OrgCollectionSyncDriver(
+      new FakeDirectory([{ orgId: 'org-1', name: 'Acme', memberCount: 2 }]) as never,
+      new FakeCloud([collection('collection-1')]) as never,
+      keyring as never,
+      files as never,
+      { warn },
+    );
+
+    await driver.tick();
+    await driver.tick();
+
+    expect(files.calls).toContain('enroll:collection-1');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain('continuing collection sync');
+  });
+
+  it('backs off non-retryable 422 org sync errors (1m to 15m cap), ignores wake/tick during backoff, preserves local collections, and resets on success', async () => {
+    let clock = 1_000_000;
+    const files = new FakeFiles();
+
+    files.entries = [{ id: 'existing-local', orgId: 'org-1', level: 'view' }];
+    const keyring = new FakeKeyring();
+    let calls = 0;
+    let shouldFail = true;
+    const warn = vi.fn();
+
+    keyring.ensureRecipientKey = async () => {
+      calls += 1;
+      if (shouldFail) {
+        throw new OrgFilesCloudError(422, 'POST', '/v1/orgs/org-1/recipient-keys', '{"error":"bad_payload"}');
+      }
+    };
+    const driver = new OrgCollectionSyncDriver(
+      new FakeDirectory([{ orgId: 'org-1', name: 'Acme', memberCount: 2 }]) as never,
+      new FakeCloud([collection('existing-local')]) as never,
+      keyring as never,
+      files as never,
+      { warn },
+      60_000,
+      () => clock,
+    );
+
+    // Attempt 1 fails -> backoff 1m (60s), warns once.
+    await driver.tick();
+    expect(calls).toBe(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(files.calls).not.toContain('unenroll:existing-local');
+
+    // Within 60s window, repeated tick() is skipped (wake() cannot bypass).
+    clock += 59_999;
+    await driver.tick();
+    expect(calls).toBe(1);
+
+    // At 60s, attempt 2 fails -> backoff 2m (120s), warning suppressed for identical signature.
+    clock += 1;
+    await driver.tick();
+    expect(calls).toBe(2);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // Skip ahead through exponential doubling up to 15m cap.
+    clock += 119_999;
+    await driver.tick();
+    expect(calls).toBe(2);
+    clock += 1; // attempt 3 -> 4m
+    await driver.tick();
+    expect(calls).toBe(3);
+    clock += 4 * 60_000; // attempt 4 -> 8m
+    await driver.tick();
+    expect(calls).toBe(4);
+    clock += 8 * 60_000; // attempt 5 -> 15m cap (900s)
+    await driver.tick();
+    expect(calls).toBe(5);
+    clock += 14 * 60_000 + 59_999;
+    await driver.tick();
+    expect(calls).toBe(5);
+
+    // At 15m, recovery succeeds and resets backoff immediately.
+    shouldFail = false;
+    clock += 1;
+    await driver.tick();
+    expect(calls).toBe(6);
+    await driver.tick();
+    expect(calls).toBe(7);
   });
 });

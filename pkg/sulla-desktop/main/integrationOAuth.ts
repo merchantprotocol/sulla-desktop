@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -349,7 +349,8 @@ function registerAntigravityLogin(): void {
   };
   const connected = async() => {
     const { getModelProviderService } = await import('@pkg/agent/services/ModelProviderService');
-    await getModelProviderService().notifyProviderConnectionChanged();
+    // status() already cleared and re-probed the CLI; keep that fresh definite result.
+    await getModelProviderService().notifyProviderConnectionChanged('antigravity', { keepCliStatus: true });
   };
 
   ipcMain.handle('antigravity-login:disconnect', async(event) => {
@@ -357,6 +358,10 @@ function registerAntigravityLogin(): void {
     const unlock = acquireAntigravityProfileChange();
     try {
       await rotateAntigravityProfile();
+      const { AntigravityDirectAuthService } = await import('@pkg/agent/languagemodels/AntigravityDirectAuthService');
+      await new AntigravityDirectAuthService().purgeAllContainerTokens().catch(error => {
+        console.warn(`${ LOG_PREFIX } Failed to purge Antigravity container tokens on disconnect:`, error);
+      });
       const { runCommand } = await import('@pkg/agent/tools/util/CommandRunner');
       const result = await runCommand(antigravityGuestCommand('acp', '--sandbox'), [], {
         runInGuest: true,
@@ -409,6 +414,10 @@ function registerAntigravityLogin(): void {
       ]);
       if (active !== session) throw new Error('Antigravity sign-in was canceled.');
       await rotateAntigravityProfile();
+      const { AntigravityDirectAuthService } = await import('@pkg/agent/languagemodels/AntigravityDirectAuthService');
+      await new AntigravityDirectAuthService().purgeAllContainerTokens().catch(error => {
+        console.warn(`${ LOG_PREFIX } Failed to purge Antigravity container tokens on sign-in:`, error);
+      });
       if (active !== session) throw new Error('Antigravity sign-in was canceled.');
       const terminal = spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', antigravityGuestCommand('acp', '--login')], {
         name: 'xterm-256color',

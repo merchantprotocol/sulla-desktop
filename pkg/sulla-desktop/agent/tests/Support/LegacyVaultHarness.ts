@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Test-only harness for the legacy local-vault crypto characterization (M3 S7a).
@@ -58,7 +58,7 @@ export class LegacyVaultDatabase {
   async open(): Promise<this> {
     if (this.url) {
       this.schema = `legacy_crypto_${ randomUUID().replaceAll('-', '') }`;
-      this.pool = new Pool({ connectionString: this.url, options: `-csearch_path=${ this.schema },public` });
+      this.pool = new Pool({ connectionString: this.url, options: `-csearch_path=${ this.schema },pg_catalog,public` });
       await this.pool.query(`CREATE SCHEMA "${ this.schema }"`);
       this.database = this.pool;
     } else {
@@ -70,11 +70,32 @@ export class LegacyVaultDatabase {
     for (const file of (await readdir(dir)).filter(name => /^\d{3}_.+\.sql$/.test(name)).sort()) {
       const sql = await readFile(resolve(dir, file), 'utf8');
       if (this.pglite) await this.pglite.exec(sql.replace('CREATE EXTENSION IF NOT EXISTS pgcrypto;', ''));
-      else await this.db.query(sql);
+      else await this.db.query(sql.replaceAll('public.audit_log', `"${ this.schema }".audit_log`));
     }
     if (this.pglite) await this.pglite.exec(SYNC_SCHEMA_SQL);
     else await this.db.query(SYNC_SCHEMA_SQL);
     return this;
+  }
+
+  /**
+   * Makes the database clock read a fixed instant. PGlite's clock is the JS clock, so a pinned `Date.now`
+   * already pins it; a real Postgres reads wall time. On Postgres an unqualified `now()` resolves to this
+   * schema's `now()` because the search path lists the schema before pg_catalog. Column defaults were bound
+   * when the migrations ran, so `now()` / CURRENT_TIMESTAMP defaults are rewritten to the same instant.
+   */
+  async pinClock(atMs: number): Promise<void> {
+    const instant = new Date(atMs).toISOString();
+    if (this.pool) {
+      await this.db.query(`CREATE FUNCTION "${ this.schema }".now() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT '${ instant }'::timestamptz $$`);
+    }
+    const columns = await this.db.query<{ table_name: string; column_name: string }>(
+      `SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND (column_default ILIKE '%now()%' OR column_default ILIKE '%current_timestamp%')
+        ORDER BY table_name, column_name`);
+    for (const column of columns.rows) {
+      await this.db.query(`ALTER TABLE "${ column.table_name }" ALTER COLUMN "${ column.column_name }" SET DEFAULT '${ instant }'::timestamptz`);
+    }
   }
 
   async close(): Promise<void> {

@@ -1,8 +1,9 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { ExtensionHookAuditLog, SettingsExtensionHookAuditStorage } from './ExtensionHookAuditLog';
 import { ExtensionSafeHookDispatcher } from './ExtensionSafeHookDispatcher';
 export { isValidExtensionHookPayload } from './ExtensionHookPayloadValidator';
 
@@ -437,30 +438,10 @@ async function persistedFunctionEnabled(extensionId: string): Promise<boolean> {
   return await FunctionDefinitionModel.findBySlug(extensionId.slice(prefix.length)) !== null;
 }
 
-const AUDIT_LIMIT = 500;
-const auditListeners = new Set<(event: HookAuditEvent) => void>();
-export function onExtensionHookAudit(listener: (event: HookAuditEvent) => void): () => void { auditListeners.add(listener); return () => auditListeners.delete(listener) }
-let auditWrite = Promise.resolve();
-let pendingAudit: HookAuditEvent[] = [];
-let auditTimer: ReturnType<typeof setTimeout> | undefined;
-async function persistAuditEvents(events: HookAuditEvent[]): Promise<void> {
-  const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
-  const current = await SullaSettingsModel.get('extensionHookAuditEvents', []);
-  await SullaSettingsModel.set('extensionHookAuditEvents', [...(current || []), ...events].slice(-AUDIT_LIMIT), 'json');
-}
-function queueAuditEvent(event: HookAuditEvent): void {
-  for (const listener of auditListeners) { try { listener(event) } catch { /* listeners never affect hooks */ } }
-  pendingAudit.push(event);
-  if (auditTimer) return;
-  auditTimer = setTimeout(() => {
-    auditTimer = undefined;
-    const batch = pendingAudit.splice(0);
-    auditWrite = auditWrite.then(() => persistAuditEvents(batch)).catch(error => console.warn('[ExtensionHookAudit] Could not persist events', error));
-  }, 1_000);
-}
+const extensionHookAuditLog = new ExtensionHookAuditLog(new SettingsExtensionHookAuditStorage());
+export function onExtensionHookAudit(listener: (event: HookAuditEvent) => void): () => void { return extensionHookAuditLog.subscribe(listener) }
 export async function listExtensionHookAuditEvents(): Promise<HookAuditEvent[]> {
-  const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
-  return await SullaSettingsModel.get('extensionHookAuditEvents', []);
+  return await extensionHookAuditLog.list();
 }
 export const extensionHooks = new HookRegistry({
   granted: persistedGrant,
@@ -470,7 +451,7 @@ export const extensionHooks = new HookRegistry({
     on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA,
     theme_contributions: EXTENSION_THEME_CONTRIBUTIONS_SCHEMA,
   },
-  audit: queueAuditEvent,
+  audit: event => extensionHookAuditLog.record(event),
 });
 
 /** Persistence hooks are injectable so the durable mutation window can be tested without a database. */

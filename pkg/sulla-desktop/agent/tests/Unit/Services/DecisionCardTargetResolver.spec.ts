@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it } from 'vitest';
@@ -45,15 +45,6 @@ describe('DecisionCardTargetResolver', () => {
 
     await expect(new DecisionCardTargetResolver(ancestry).resolve({ conversationId: 'promoted-tab', channel: 'sulla-desktop' }))
       .resolves.toEqual({ threadId: 'promoted-tab', channel: 'sulla-desktop' });
-  });
-
-  it('keeps a detached tab card in its own thread even when visible is false', async() => {
-    // risk: routing — a detached spin-off job no longer reports to its originating parent thread.
-    const ancestry = new AncestryFixture();
-    ancestry.hops.set('detached-tab', { visible: false, detached: true, parentThreadId: 'origin-parent', parentChannel: 'sulla-desktop' });
-
-    await expect(new DecisionCardTargetResolver(ancestry).resolve({ conversationId: 'detached-tab', channel: 'sulla-desktop' }))
-      .resolves.toEqual({ threadId: 'detached-tab', channel: 'sulla-desktop' });
   });
 
   it('still routes a hidden sub-agent under a visible tab to that visible tab', async() => {
