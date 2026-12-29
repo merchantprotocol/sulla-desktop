@@ -11,6 +11,14 @@ export interface BuiltinAgentFilesProvenanceSqlClient {
   queryOne<T = any>(sql: string, params?: unknown[]): Promise<T | null>;
 }
 
+/**
+ * Result of inspecting a built-in row's Files link against
+ * `use_case_files_export_ledger`. Returning `ledger-export` or
+ * `pre-ledger-export` only means the ledger has not proven the link to be a
+ * newer post-ledger Files publication; `builtin_hash` mismatch (and
+ * `user_edited`) in the seeder/refresh policy is the real guard against
+ * overwriting human Files publications, not the `ledger-export` label.
+ */
 export type BuiltinFilesLinkProvenance =
   | { kind: 'ledger-export' }
   | { kind: 'pre-ledger-export' }
@@ -31,11 +39,15 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const SUPERSEDED_ARTIFACT_HASH = 'builtin-refresh-superseded';
 
 /**
- * Classifies whether an agent row's Sulla Files link (`use_case_file_id` +
- * `use_case_version_id`) came from the automatic Postgres-to-Files export or
- * from an explicit Files publication, and records superseded pre-ledger
- * auto-exports so `SullaUseCaseFiles` does not overwrite a refreshed built-in
- * with its stale exported `agent.json`.
+ * Inspects an agent row's Sulla Files link (`use_case_file_id` +
+ * `use_case_version_id`) against `use_case_files_export_ledger`, and records
+ * superseded pre-ledger auto-exports so `SullaUseCaseFiles` does not overwrite
+ * a refreshed built-in with its stale exported `agent.json`.
+ *
+ * `builtin_hash` mismatch (and `user_edited`) in `seedBuiltinAgents` /
+ * `BuiltinAgentRefreshPolicy` — not the `ledger-export` or `pre-ledger-export`
+ * classification returned here — is the real guard against overwriting human
+ * Files publications.
  */
 export class BuiltinAgentFilesProvenanceRepository {
   constructor(private readonly db: BuiltinAgentFilesProvenanceSqlClient = postgresClient) {}
@@ -55,6 +67,9 @@ export class BuiltinAgentFilesProvenanceRepository {
       throw error;
     }
 
+    // Matching a completed ledger anchor means the link is not a newer post-ledger Files
+    // publication. The real guard against overwriting human Files publications or edits is
+    // builtin_hash mismatch (and user_edited) downstream, not this `ledger-export` label.
     if (ledgerRows.some(row => row.completed_at != null && row.anchor_file_id === fileId && row.anchor_version_id === versionId)) {
       return { kind: 'ledger-export' };
     }
@@ -62,7 +77,11 @@ export class BuiltinAgentFilesProvenanceRepository {
     // link is either mid-export or a newer Files publication after the initial export.
     if (ledgerRows.length > 0) return { kind: 'files-published' };
 
-    // Pre-0186 installs completed initialExport() before use_case_files_export_ledger existed.
+    // Pre-0186 installs completed initialExport() before use_case_files_export_ledger existed,
+    // so the ledger cannot distinguish an untouched auto-export from a pre-0186 human Files
+    // publication. Returning `pre-ledger-export` only permits hash verification downstream,
+    // where builtin_hash mismatch (and user_edited) is the real guard against overwriting
+    // human Files publications.
     let state: UseCaseFilesStateRow | null;
     try {
       state = await this.db.queryOne<UseCaseFilesStateRow>(
@@ -78,25 +97,29 @@ export class BuiltinAgentFilesProvenanceRepository {
   }
 
   /**
-   * Record a superseded pre-0186 auto-export in `use_case_files_export_ledger` so
+   * Atomically record a superseded pre-0186 auto-export in
+   * `use_case_files_export_ledger` across all alias package keys for `slug` so
    * `SullaUseCaseFiles.projectPublishedRuntimePackages` skips the stale exported
    * version via `isExportedVersion`, while any newer published Files version still
    * activates normally.
    */
   async recordSupersededExport(slug: string, fileId: string, versionId: string): Promise<void> {
     if (!UUID_PATTERN.test(fileId) || !UUID_PATTERN.test(versionId)) return;
-    for (const packageKey of this.agentPackageKeys(slug)) {
-      try {
-        await this.db.query(
-          `INSERT INTO use_case_files_export_ledger (package_key, artifact_hash, anchor_file_id, anchor_version_id, completed_at)
-           VALUES ($1, $2, $3::uuid, $4::uuid, NOW())
-           ON CONFLICT (package_key) DO NOTHING`,
-          [packageKey, SUPERSEDED_ARTIFACT_HASH, fileId, versionId],
-        );
-      } catch (error) {
-        if (this.isMissingRelationError(error)) return;
-        throw error;
-      }
+    const packageKeys = this.agentPackageKeys(slug);
+    const params: unknown[] = [packageKeys[0], SUPERSEDED_ARTIFACT_HASH, fileId, versionId, ...packageKeys.slice(1)];
+    const values = packageKeys
+      .map((_, index) => `($${ index === 0 ? 1 : index + 4 }, $2, $3::uuid, $4::uuid, NOW())`)
+      .join(', ');
+    try {
+      await this.db.query(
+        `INSERT INTO use_case_files_export_ledger (package_key, artifact_hash, anchor_file_id, anchor_version_id, completed_at)
+         VALUES ${ values }
+         ON CONFLICT (package_key) DO NOTHING`,
+        params,
+      );
+    } catch (error) {
+      if (this.isMissingRelationError(error)) return;
+      throw error;
     }
   }
 
