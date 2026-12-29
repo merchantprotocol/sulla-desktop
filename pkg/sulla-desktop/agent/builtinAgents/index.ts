@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -25,9 +25,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 import bundle from './builtin-agents.json';
+import { HeartbeatAgentDefinition } from '../prompts/heartbeatAgentPrompt';
 import { AgentModelCategoryPolicy } from '../languagemodels/AgentModelCategoryPolicy';
 
-import type { AgentCostTier, AgentDefinition, AgentModelSlot, ModelPriorityEntry } from '../database/models/AgentDefinitionModel';
+import type { AgentCostTier, AgentDefinition, AgentModelSlot, AgentRunLocation, ModelPriorityEntry } from '../database/models/AgentDefinitionModel';
 
 export interface BuiltinAgentCard {
   whenToCall:    string;
@@ -56,6 +57,7 @@ export interface BuiltinAgentSpec {
   provider:          string | null;
   model?:            string | null;
   modelSlot?:         AgentModelSlot | null;
+  runLocation?:       AgentRunLocation;
   card:              BuiltinAgentCard;
   tools?:            string[];
   skills?:           string[];
@@ -133,7 +135,31 @@ const MANAGED_FIELDS: (keyof BuiltinManagedContent)[] = [
 ];
 
 export function getBuiltinAgentSpecs(): BuiltinAgentSpec[] {
-  return (bundle as { agents: BuiltinAgentSpec[] }).agents;
+  const shipped = (bundle as { agents: BuiltinAgentSpec[] }).agents;
+  const heartbeat: BuiltinAgentSpec = {
+    slug:        HeartbeatAgentDefinition.slug,
+    name:        HeartbeatAgentDefinition.displayName,
+    description: HeartbeatAgentDefinition.description,
+    provider:    null,
+    runLocation: 'vm',
+    card: {
+      frontDoor:    false,
+      whenToCall:   'Background Heartbeat operator; selected in Preferences → AI models → Defaults → Heartbeat.',
+      whenNotToCall: 'Do not choose as the front-door agent; this persona is for autonomous Heartbeat wakes.',
+      send:         'A Heartbeat wake and the protected Heartbeat system context.',
+      returns:      'Progress from one autonomous Heartbeat wake, with blockers surfaced rather than hidden.',
+      costTier:     'low',
+      canCall:      [],
+    },
+    tools:   [],
+    skills:  [],
+    routines: [],
+    config:  { type: 'worker', front_door: false },
+    prompt:  HeartbeatAgentDefinition.prompt,
+  };
+  // The persona and prompt have one source in HeartbeatAgentDefinition; replace any stale JSON
+  // copy if an older bundle included the slug, and keep the normal builtin seeder/ledger path.
+  return [...shipped.filter(spec => spec.slug !== heartbeat.slug), heartbeat];
 }
 
 /** Slugs the bundle used to ship and no longer does (see retireBuiltinAgents). */
@@ -247,6 +273,9 @@ const POLICY_REWRITTEN_FIELDS: readonly string[] = ['provider', 'model', 'model_
  */
 const MANAGED_HASH_PREFIX = 'sha256-v2:';
 
+const LEGACY_V1_HASH_PREFIX = 'sha256:';
+const LEGACY_V1_FIELDS: readonly (keyof BuiltinManagedContent)[] = MANAGED_FIELDS.filter(field => field !== 'agent_awareness');
+
 /** Hashes the persisted form of bundled agent content, including older format rows. */
 export class BuiltinAgentHasher {
   static hashManagedContent(content: BuiltinManagedContent | AgentDefinition): string {
@@ -255,6 +284,92 @@ export class BuiltinAgentHasher {
 
   static hashManagedContentBeforeAgentAwareness(content: BuiltinManagedContent | AgentDefinition): string {
     return this.hashFields(content, MANAGED_FIELDS.filter(field => field !== 'agent_awareness'));
+  }
+
+  /**
+   * Computes the pre-`sha256-v2:` hash format over an unnormalized database row
+   * (before `AgentModelCategoryPolicy` strips `provider`, `model`, `model_slot`,
+   * `model_priority` and injects `config.modelChoice`).
+   */
+  static hashLegacyRawContent(raw: Record<string, unknown>): string {
+    const normalized = this.normalizeLegacyRawRow(raw);
+    const picked: Record<string, unknown> = {};
+    for (const field of LEGACY_V1_FIELDS) {
+      const value = normalized[field];
+      picked[field] = field === 'provider' || field === 'model' || field === 'model_slot' || field === 'cost_tier'
+        ? (value || null)
+        : value;
+    }
+    return `${ LEGACY_V1_HASH_PREFIX }${ createHash('sha256').update(this.canonicalJson(picked)).digest('hex') }`;
+  }
+
+  /**
+   * True when an unnormalized pre-`sha256-v2:` database row still cryptographically
+   * matches its stored `sha256:` hash — either directly or after inverting migration
+   * 0174's exact `(name, can_call)` built-in identity renames.
+   */
+  static matchesLegacyRawHash(raw: Record<string, unknown> | null | undefined, expectedHash: string | null | undefined): boolean {
+    if (!raw || !expectedHash || !expectedHash.startsWith(LEGACY_V1_HASH_PREFIX)) return false;
+    const normalized = this.normalizeLegacyRawRow(raw);
+    if (this.hashLegacyRawContent(normalized) === expectedHash) return true;
+
+    const slug = String(raw.slug ?? '');
+    const rename = BUILTIN_AGENT_RENAMES.find(([, canonical]) => canonical === slug);
+    const revertedName = rename && normalized.name === rename[3] ? rename[2] : normalized.name;
+    const revertedCanCall = (normalized.can_call as string[]).map(callee =>
+      BUILTIN_AGENT_RENAMES.find(([, canonical]) => canonical === callee)?.[0] ?? callee,
+    );
+    const canCallChanged = revertedCanCall.some((callee, index) => callee !== (normalized.can_call as string[])[index]);
+    if (revertedName === normalized.name && !canCallChanged) return false;
+    return this.hashLegacyRawContent({ ...normalized, name: revertedName, can_call: revertedCanCall }) === expectedHash;
+  }
+
+  /** Mirrors the seeder's untouched-row check and excludes any Files-owned definition. */
+  static isUnmodifiedShippedBuiltin(row: AgentDefinition): boolean {
+    if (!row.is_builtin || (row.use_case_file_id && row.use_case_version_id) || !row.builtin_hash) return false;
+    return this.hashManagedContent(row) === row.builtin_hash
+      || this.hashManagedContentBeforeAgentAwareness(row) === row.builtin_hash;
+  }
+
+  private static normalizeLegacyRawRow(raw: Record<string, unknown>): Record<string, unknown> {
+    const parseJson = <T>(value: unknown, fallback: T): T => {
+      if (typeof value === 'string') {
+        try {
+          return JSON.parse(value) as T;
+        } catch {
+          return fallback;
+        }
+      }
+      return value == null ? fallback : value as T;
+    };
+    const toStrings = (value: unknown): string[] =>
+      Array.isArray(value) ? value.map(item => String(item).trim()).filter(Boolean) : [];
+    const promptFiles = parseJson<Record<string, string>>(raw.prompt_files, {});
+    const config = parseJson<Record<string, unknown>>(raw.config, {});
+    const modelPriority = parseJson<unknown[]>(raw.model_priority, []);
+    return {
+      name:             String(raw.name ?? ''),
+      description:      String(raw.description ?? ''),
+      system_prompt:    String(raw.system_prompt ?? ''),
+      prompt_content:   String(raw.prompt_content ?? ''),
+      soul_content:     String(raw.soul_content ?? ''),
+      goals_content:    String(raw.goals_content ?? ''),
+      prompt_files:     promptFiles && typeof promptFiles === 'object' && !Array.isArray(promptFiles) ? promptFiles : {},
+      allowed_tools:    toStrings(raw.allowed_tools),
+      skill_refs:       toStrings(raw.skill_refs),
+      routine_refs:     toStrings(raw.routine_refs),
+      model_priority:   Array.isArray(modelPriority) ? modelPriority : [],
+      provider:         raw.provider ? String(raw.provider) : null,
+      model:            raw.model ? String(raw.model) : null,
+      model_slot:       raw.model_slot ? String(raw.model_slot) : null,
+      config:           config && typeof config === 'object' && !Array.isArray(config) ? config : {},
+      when_to_call:     String(raw.when_to_call ?? ''),
+      when_not_to_call: String(raw.when_not_to_call ?? ''),
+      send:             String(raw.send ?? ''),
+      returns:          String(raw.returns ?? ''),
+      cost_tier:        raw.cost_tier ? String(raw.cost_tier) : null,
+      can_call:         toStrings(raw.can_call),
+    };
   }
 
   private static hashFields(content: BuiltinManagedContent | AgentDefinition, fields: readonly (keyof BuiltinManagedContent)[]): string {

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // M3 S7: business rules of the Desktop vault's domain-backed local crypto (services/sulla-vault/src/localCrypto).

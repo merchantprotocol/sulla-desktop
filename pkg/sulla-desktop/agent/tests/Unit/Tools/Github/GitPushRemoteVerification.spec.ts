@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -36,6 +36,25 @@ describe('GitPushWorker remote verification', () => {
     expect(result.successBoolean).toBe(true);
     expect(result.responseString).toContain('Pushed to origin/main');
     expect(runCommand).toHaveBeenCalledWith(expect.stringContaining('ls-remote'), [], expect.any(Object));
+  });
+
+  // Story: A worker's pushed checkout is recognised as fully pushed, so the runtime can delete it when the task completes
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep ("workers can't remove their own workspace, clones linger"), PR #4715
+  // Catches: git_push leaving refs/remotes/<remote>/<branch> stale, so every pushed clone still counts as having unpushed commits and is never cleaned up
+  it('records the verified remote head in refs/remotes after a verified push', async() => {
+    mockCommands(localHead);
+    const result = await (new GitPushWorker() as any)._validatedCall({ absolutePath: '/repo' });
+    expect(result.successBoolean).toBe(true);
+    const commands = (runCommand as any).mock.calls.map(([command]: [string]) => command as string);
+    expect(commands.some((command: string) => command.includes('update-ref') && command.includes('"refs/remotes/origin/main"') && command.includes(`"${ localHead }"`))).toBe(true);
+  });
+
+  it('does not move refs/remotes when the remote did not take the commit', async() => {
+    mockCommands('b'.repeat(40));
+    const result = await (new GitPushWorker() as any)._validatedCall({ absolutePath: '/repo' });
+    expect(result.successBoolean).toBe(false);
+    const commands = (runCommand as any).mock.calls.map(([command]: [string]) => command as string);
+    expect(commands.some((command: string) => command.includes('update-ref'))).toBe(false);
   });
 
   it('verifies the tip of an explicitly pushed branch rather than checked-out HEAD', async() => {

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -7,6 +7,7 @@ import { emitSubAgentExchange } from './jobExchange';
 import { BaseTool, ToolResponse } from '../base';
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 import { authorizeJobStop, getJob, stopJobCascade, stopJobTask } from './jobRegistry';
+import { StrandedTaskPolicy } from '../../app/Services/StrandedTaskPolicy';
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 import { safeFinishDelegationByRef } from '../../database/models/AgentDelegationModel';
 import { StopPrincipal, type StopPrincipalValue } from '../../app/ValueObjects/StopPrincipal';
@@ -65,6 +66,13 @@ export async function stopAgentJob(jobId: string, principal: StopPrincipalValue 
       if (threadId) await stopAgentTab(threadId, `The parent agent stopped job ${ jobId }. This tab no longer reports back.`);
       await safeFinishDelegationByRef(jobId, { outcome: 'failed', detail: 'stopped by parent' });
     }
+    if (job) {
+      // Close the stopped task tabs (thread kept) and free the job's foreground lease.
+      const { AgentChatTabCloser } = await import('../../services/AgentChatTabCloser');
+      const closer = new AgentChatTabCloser();
+      if (taskIndex === undefined) closer.closeJob(job, 'stopped');
+      else closer.closeTask(job, taskIndex, 'stopped');
+    }
     const killedByHuman = principal.kind === 'human';
     await Promise.all((job?.tasks ?? []).map((task, currentTaskIndex) => taskIndex !== undefined && currentTaskIndex !== taskIndex ? Promise.resolve() : emitSubAgentExchange(
       job?.parentChannel, job?.parentThreadId, {
@@ -80,11 +88,26 @@ export async function stopAgentJob(jobId: string, principal: StopPrincipalValue 
     };
   case 'forbidden':
     return { successBoolean: false, responseString: `Cannot stop job "${ jobId }": it is owned by ${ job?.parentAgentId ?? job?.parentChannel ?? 'another agent' }. Only its owner, an ancestor, or the human can stop it.` };
-  case 'already-finished':
+  case 'already-finished': {
+    const targetedTask = taskIndex !== undefined ? job?.tasks[taskIndex] : undefined;
+    const targetedStranded = Boolean(job && (taskIndex === undefined
+      ? StrandedTaskPolicy.isStrandedJob(job)
+      : targetedTask && (StrandedTaskPolicy.isStrandedTask(job, targetedTask) || StrandedTaskPolicy.isStoppedStrandedTask(job, targetedTask))));
+    if (job && targetedStranded) {
+      const authorization = await authorizeJobStop(jobId, principal);
+      if (authorization === 'forbidden') {
+        return { successBoolean: false, responseString: `Cannot stop job "${ jobId }": it is owned by ${ job.parentAgentId ?? job.parentChannel ?? 'another agent' }. Only its owner, an ancestor, or the human can stop it.` };
+      }
+      return {
+        successBoolean: true,
+        responseString: `Stranded job "${ jobId }"${ taskIndex === undefined ? '' : ` task ${ taskIndex }` } is already stopped.`,
+      };
+    }
     return {
       successBoolean: false,
       responseString: `Job "${ jobId }" is not running (already completed, failed, or stopped). Nothing to cancel.`,
     };
+  }
   case 'not-found':
   default:
     return {

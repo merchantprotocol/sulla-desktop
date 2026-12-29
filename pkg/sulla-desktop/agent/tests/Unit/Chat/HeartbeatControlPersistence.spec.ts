@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 // @vitest-environment jsdom
@@ -55,7 +55,7 @@ class Fixture {
   }
 
   write(threadId = 'thread-a') {
-    return this.authority.configure(threadId, { intervalMinutes: 1, setBy: 'agent' }, async() => ({ channel: 'sulla-desktop' }));
+    return this.authority.configure(threadId, { intervalMinutes: 1, setBy: 'agent', contract: { done: 'Test work finished' } }, async() => ({ channel: 'sulla-desktop' }));
   }
 }
 

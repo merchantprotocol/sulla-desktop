@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -81,6 +81,10 @@ export class ChatInterface {
     this.hasSentMessage = ref(localStorage.getItem(this.hasSentMessageKey) === 'true');
     this.registry = getAgentPersonaRegistry();
     this.persona = this.registry.getOrCreatePersonaService(channelId, tabId);
+    // The registry may reuse a persona whose previous ChatInterface disposed
+    // and stopped its WebSocket listener. Re-subscribing is idempotent while
+    // active and restores live message delivery after a view remount.
+    this.persona.startListening();
     this.onTabClosed = (event: Event) => {
       if ((event as CustomEvent<{ tabId?: string }>).detail?.tabId === this.tabId && this.tabId) {
         this.registry.release(this.channelId, this.tabId);

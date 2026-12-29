@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2026 Merchant Protocol LLC.
+// Copyright (c) 2026 Praxeic Inc.
 
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';

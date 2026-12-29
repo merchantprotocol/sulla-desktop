@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { app } from 'electron';
@@ -7,6 +7,7 @@ import { app } from 'electron';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { redisClient } from '@pkg/agent/database/RedisClient';
 import { getServiceLifecycleManager } from '@pkg/agent/services/ServiceLifecycleManager';
+import { getSullaLogger } from '@pkg/agent/services/SullaLogger';
 import Logging from '@pkg/utils/logging';
 
 const console = Logging.sulla;
@@ -40,6 +41,13 @@ export class SullaShutdown {
     await awaitWithBudget('agent execution drain', drainAgentExecution(), 10000);
     const lifecycle = getServiceLifecycleManager();
 
+    try {
+      const flushed = await getSullaLogger().flushAllTranscripts(5000);
+      if (!flushed) console.warn('[sullaEnd] Some transcript rows remain in the durable spool for restart replay');
+    } catch (err) {
+      console.warn('[sullaEnd] Transcript flush failed; durable spools will replay after restart:', err);
+    }
+
     // Stop the terminal WebSocket server (kills any live sulla-runtime exec PTYs).
     try {
       const { getTerminalServer } = await import('@pkg/main/terminalServer');
@@ -47,6 +55,17 @@ export class SullaShutdown {
       await getTerminalServer().stop();
     } catch (err) {
       console.warn('[sullaEnd] Terminal server stop failed:', err);
+    }
+
+    // Restore armed Twilio voice webhooks and stop any dedicated live-voice
+    // tunnel BEFORE ServiceLifecycleManager locks the Vault (idempotent if
+    // before-quit already ran TwilioVoiceShutdownRegistry.shutdownAll).
+    try {
+      const { TwilioVoiceShutdownRegistry } = await import('@pkg/main/voice/twilio/lifecycle');
+
+      await TwilioVoiceShutdownRegistry.shutdownAll(5_000);
+    } catch (err) {
+      console.warn('[sullaEnd] Twilio voice bridge shutdown failed:', err);
     }
 
     await lifecycle.stopAll(mode);

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -77,7 +77,7 @@ export class AgentTeamRecallService {
       fits.size
         ? 'Agents you can call, ranked for the current situation. “fits right now” is a semantic suggestion, not an order; you decide.'
         : 'Agents you can call. Nothing in the current situation clearly points to one of them.',
-      'Call: `sulla meta/spawn_agent \'{"tasks":[{"agentId":"<slug>","prompt":"<full brief>"}],"async":true}\'`; every child runs hidden (never open visible tabs). Full cards: `sulla agents/directory`.',
+      'Call: `sulla meta/spawn_agent \'{"tasks":[{"agentId":"<slug>","prompt":"<full brief>"}],"async":true}\'`; every child runs hidden by default; a `"visibility":"tab"` lead opens in the background, never as the active tab. Full cards: `sulla agents/directory`.',
     ].join('\n');
 
     const maxChars = opts.maxChars ?? TEAM_DIRECTORY_MAX_CHARS;

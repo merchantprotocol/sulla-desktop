@@ -23,7 +23,8 @@ scope: [sulla-agents]
    `tasks` must be a non-empty array and accepts at most 10 tasks. `parallel` and `async` both default to `true`. The async response contains `mode`, `jobId`, `taskCount`, `parallel`, and a message. Save the `jobId`.
 6. Use `visibility:"tab"` only for a visible lead that will run its own team or a Playbook the human may join. A tab launch requires an active chat thread and an enabled routable agent. `label` becomes its tab title; `focus` defaults to `false`:
    `sulla meta/spawn_agent '{"tasks":[{"agentId":"<lead-slug>","label":"Delivery lead","visibility":"tab","focus":false,"prompt":"<complete brief>","contract":{"name":"result"}}]}'`
-   A tab stays open until the child returns its contract or the parent stops it. Tab tasks never make the parent call block.
+   A tab opens in the background: it never takes focus or replaces the human's active tab. It closes when the child returns its contract or the parent stops it, and an unused background tab closes after 30 minutes. Tab tasks never make the parent call block.
+   Ask for a foreground tab only when the human must see it now, with an explicit reason. Only one agent-requested foreground tab can exist across the whole fleet; a refused request still opens the tab in the background and the response says why.
 7. Prefer async work. Completion is delivered into the parent graph and wakes it. Do not poll. Use this only for a fallback, a status request, or history:
    `sulla agents/check_agent_jobs '{"jobId":"<job-id>"}'`
    Omit `jobId` to list active and recent jobs. The result shows job and task status, elapsed time, visibility, contract, results, latest check-in, recent check-ins, blockers, touched files, and queued-message counts.

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -12,17 +12,22 @@ import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
   requireContainerToolConfig,
+  type ProviderExecutionTransport,
   type ProviderName,
 } from './ProviderExecutionTransport';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
 import { ModelCliStartAdmission } from './ModelCliStartAdmission';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
+import { CandidateIncompatible } from './failures';
 import { InfrastructureFailure } from './providerRecovery';
 import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun, type ModelCliId, type ModelCliProviderEvidence } from './ModelCliErrorDiagnostics';
 import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { providerSessionStore } from './providerSessionStore';
+import { NativeSubagentToolClassifier } from './NativeSubagentToolClassifier';
+import { NativeSubagentTurnTracker } from './NativeSubagentTurnTracker';
+import { NativeSubagentActivity } from '../app/Services/NativeSubagentActivityRegistry';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
 import { isSystemSteer, onSteer, reofferPendingSteers, steerText } from '../utils/steerChannel';
 import * as providerUsage from '../usage/providerUsage';
@@ -62,6 +67,8 @@ export interface CliAgentEventResult {
     toolName:  string;
     /** Anything but 'started' means the call is over (succeeded, failed or was cancelled). */
     status:    'started' | 'completed' | 'failed' | 'error' | 'cancelled';
+    /** Set only on the start of a native sub-agent call the provider's policy allows: label fields, never prompts. */
+    subagent?: Record<string, string>;
   };
   error?: string;
   failureEvidence?: ModelCliProviderEvidence;
@@ -215,14 +222,21 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
  */
 export class CliAgentService extends BaseLanguageModel {
   private readonly sessions = new Map<string, string>();
-  private readonly spawnAdmission = new ModelCliStartAdmission();
+  private readonly spawnAdmission: ModelCliStartAdmission;
+  protected readonly transportProvider: () => ProviderExecutionTransport;
   protected effort = '';
 
   constructor(
     protected readonly spec: CliAgentSpec,
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
+    startDependencies: {
+      spawnAdmission?: ModelCliStartAdmission;
+      transportProvider?: () => ProviderExecutionTransport;
+    } = {},
   ) {
     super({ id: spec.id, model: spec.autoModel, baseUrl: 'local-vm' });
+    this.spawnAdmission = startDependencies.spawnAdmission ?? new ModelCliStartAdmission();
+    this.transportProvider = startDependencies.transportProvider ?? getProviderExecutionTransport;
   }
 
   setEffort(effort?: string): void {
@@ -349,7 +363,12 @@ export class CliAgentService extends BaseLanguageModel {
    * keep resuming that id from memory. The in-memory copy is only a fallback when the
    * store is unavailable.
    */
+  private isStatelessConversation(conversationId: string): boolean {
+    return conversationId === '__default__';
+  }
+
   private async getSession(conversationId: string): Promise<string | undefined> {
+    if (this.isStatelessConversation(conversationId)) return undefined;
     try {
       const stored = await providerSessionStore.get(`${ this.spec.id }_session:${ conversationId }`);
       if (stored) this.sessions.set(conversationId, stored);
@@ -360,11 +379,13 @@ export class CliAgentService extends BaseLanguageModel {
   }
 
   private async setSession(conversationId: string, sessionId: string): Promise<void> {
+    if (this.isStatelessConversation(conversationId)) return;
     this.sessions.set(conversationId, sessionId);
     try { await providerSessionStore.set(`${ this.spec.id }_session:${ conversationId }`, sessionId) } catch { /* memory-only fallback */ }
   }
 
   private async deleteSession(conversationId: string): Promise<void> {
+    if (this.isStatelessConversation(conversationId)) return;
     this.sessions.delete(conversationId);
     try { await providerSessionStore.delete(`${ this.spec.id }_session:${ conversationId }`) } catch { /* non-fatal */ }
   }
@@ -421,10 +442,14 @@ export class CliAgentService extends BaseLanguageModel {
     }
     const prompt = format(preparedWorkerPrompt.prompt);
     if (maxPromptBytes && Buffer.byteLength(encode(preparedWorkerPrompt.prompt), 'utf8') > maxPromptBytes) {
-      throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
+      throw new CandidateIncompatible(
+        this.spec.id,
+        'input_limit',
+        `${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`,
+      );
     }
     const mcpOnlyTools = options.state?.metadata?.mcpOnlyTools === true;
-    const transport = this.spec.containerProvider && this.spec.containerBinary ? getProviderExecutionTransport() : null;
+    const transport = this.spec.containerProvider && this.spec.containerBinary ? this.transportProvider() : null;
     const useContainerTransport = transport?.runtime === 'container';
     if (mcpOnlyTools && !useContainerTransport) {
       throw new InfrastructureFailure('Subconscious writer CLI execution requires an isolated non-root container; VM guest fallback is forbidden.');
@@ -490,7 +515,7 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        });
+        }, options.state);
       } else {
         if (mcpSession && this.spec.writeMcpConfig) {
           mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
@@ -514,7 +539,7 @@ export class CliAgentService extends BaseLanguageModel {
         }), () => {
           options.diagnosticRun?.runtimeExecStarted();
           try { callbacks.onModelRequestStart?.() } catch { /* renderer unavailable */ }
-        });
+        }, options.state);
       }
     } catch (error) {
       if (!mcpSessionPersistent || !mcpSessionReused || !cliLeasePrepared) {
@@ -529,7 +554,9 @@ export class CliAgentService extends BaseLanguageModel {
       }
       throw error;
     }
-    return await new Promise((resolve, reject) => {
+    const nativeSubagents = new NativeSubagentTurnTracker(NativeSubagentActivity.shared, new NativeSubagentToolClassifier(),
+      this.spec.id === 'antigravity' ? 'antigravity' : 'cli', String(options.state?.metadata?.threadId ?? options.conversationId ?? '') || undefined);
+    return await nativeSubagents.run(options.signal, new Promise<{ text: string; usage?: any }>((resolve, reject) => {
       const started = Date.now();
       let stdoutBuffer = '';
       let stderrBuffer = '';
@@ -683,6 +710,8 @@ export class CliAgentService extends BaseLanguageModel {
         if (event.toolState?.toolUseId) {
           if (this.spec.avoidReplayAfterTools) sawToolExecution = true;
           // A failed, errored or cancelled call is over too; only 'started' holds the run open.
+          if (event.toolState.status === 'started') { if (event.toolState.subagent) nativeSubagents.onStart(event.toolState.toolUseId, event.toolState.toolName, event.toolState.subagent) }
+          else nativeSubagents.onEnd(event.toolState.toolUseId, event.toolState.status !== 'completed');
           if (event.toolState.status !== 'started') liveness.toolFinished(event.toolState.toolUseId);
           else {
             sawToolExecution = true;
@@ -815,7 +844,8 @@ export class CliAgentService extends BaseLanguageModel {
           void this.deleteSession(conversationId).then(() => this.runCli(messages, callbacks, options, true)).then(resolve, reject);
           return;
         }
-        if (code === 127) {
+        const isContainerExecError = /OCI runtime exec failed|chdir to cwd/i.test(combinedError);
+        if (code === 127 && !isContainerExecError) {
           reject(new InfrastructureFailure(this.spec.missingMessage));
           return;
         }
@@ -864,8 +894,9 @@ export class CliAgentService extends BaseLanguageModel {
         settled = true;
         resolve({ text, usage });
       });
-    });
+    }));
   }
+
 }
 
 /** A short-lived Cursor plugin is its supported per-process MCP config surface. */

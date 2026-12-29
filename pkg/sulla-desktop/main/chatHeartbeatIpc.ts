@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -64,7 +64,11 @@ export class ChatHeartbeatIpcController implements IpcController {
     this.ipc.handle('chat-heartbeat:set', async(event, input: { threadId: string; config: ChatHeartbeatConfig }) => {
       const threadId = this.threadId(input?.threadId);
       if (!this.subscriptions.get(event.sender)?.has(threadId)) return { success: false, error: 'chat heartbeat is not registered' };
-      const status = await service.configure(threadId, { ...input.config, setBy: 'human' }, () => this.route(threadId, 'sulla-desktop'));
+      // The renderer may hold a stale status: only interval and message come from it; main owns contract and stop reason.
+      const { intervalMinutes, message } = input?.config ?? {} as ChatHeartbeatConfig;
+      const status = await service.configure(threadId, {
+        intervalMinutes, ...(typeof message === 'string' ? { message } : {}), setBy: 'human',
+      }, () => this.route(threadId, 'sulla-desktop'));
       return { success: true, status };
     });
 

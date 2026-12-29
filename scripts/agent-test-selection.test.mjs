@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import assert from 'node:assert/strict';
@@ -35,6 +35,14 @@ test('shared test infrastructure without changed specs retains the fixed smoke c
   assert.equal(selection.mode, 'smoke');
   assert.equal(selection.source, 'fixed-smoke');
   assert.deepEqual(selection.testFiles, PerPrTestRunner.smokeSpecs);
+});
+
+test('the heartbeat allowlist change executes every protected regression spec', () => { // risk: a green PR selecting zero heartbeat regressions
+  const runner = new PerPrTestRunner({ processRunner: {}, selector: {}, clock: { now: () => 0 }, output: {}, vitestArgs: [] });
+  const selection = runner.createSelection(['vitest.agent.config.mts']);
+
+  assert.equal(selection.mode, 'smoke');
+  assert.deepEqual(selection.testFiles, [...PerPrTestRunner.smokeSpecs, ...PerPrTestRunner.heartbeatReplySpecs]);
 });
 
 test('ordinary spec changes continue through Vitest related-file selection', () => { // risk: changed-file test coverage

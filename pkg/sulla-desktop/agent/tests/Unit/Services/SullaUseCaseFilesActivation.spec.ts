@@ -77,6 +77,7 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
 } }));
 
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
+import { UseCaseContentRequest } from '../../Support/UseCaseContentRequest';
 
 type PackageRow = { id: string; path: string; published_version_id?: string | null; draft_version_id?: string | null; current_version_id?: string | null };
 const defaultPackageRow: PackageRow = { id: 'grok-file', path: 'Use Cases/agents/grok-pr-reviewer/agent.json', published_version_id: 'published-v1', draft_version_id: 'draft-v2' };
@@ -119,10 +120,9 @@ function request(endpoint: string, init: RequestInit = {}): Promise<Response> {
     return Promise.resolve(ingestFailure.status ? new Response(null, { status: ingestFailure.status }) : ingest(endpoint, init));
   }
   if (endpoint.startsWith('/v1/files?')) return Promise.resolve(response(packageRows));
-  const preview = endpoint.match(/^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/);
+  const preview = UseCaseContentRequest.parse(endpoint);
   if (preview) {
-    const fileId = decodeURIComponent(preview[1]);
-    const versionId = decodeURIComponent(preview[2]);
+    const { fileId, versionId } = preview;
     const content = versionContents.get(versionKey(fileId, versionId)) ??
       (fileId === 'grok-file' && versionId === 'published-v1' ? currentPackageText : fileId === 'grok-file' ? versions.get(versionId) : undefined);
     if (content !== undefined) return Promise.resolve(new Response(content));
@@ -149,7 +149,7 @@ describe('published legacy agent registration retry', () => {
       goals_content text, prompt_files jsonb, provider text, model text, model_slot text, source_kind text,
       when_to_call text, when_not_to_call text, send text, returns text, cost_tier text, can_call text[],
       front_door boolean, use_case_file_id text, use_case_version_id text, agent_awareness boolean,
-      model_choice jsonb, run_location text DEFAULT 'container', user_edited boolean DEFAULT false, updated_at timestamptz
+      model_choice jsonb, run_location text DEFAULT 'container', run_sandboxed boolean NOT NULL DEFAULT false, user_edited boolean DEFAULT false, updated_at timestamptz
     )`);
   });
   afterAll(async() => { await db.close() });
@@ -475,6 +475,42 @@ describe('published legacy agent registration retry', () => {
     expect((await db.query(`SELECT ${ runtimeColumns } FROM agent_definitions WHERE slug=$1`, [slug])).rows[0]).toEqual(before);
     expect((await db.query('SELECT use_case_file_id,use_case_version_id,user_edited FROM agent_definitions WHERE slug=$1', [slug])).rows)
       .toEqual([{ use_case_file_id: configId, use_case_version_id: packageRows[0].current_version_id, user_edited: false }]);
+  });
+
+  // Story: Publishing prompt.md after config.yaml re-projects the agent without overwriting an owner-edited runtime row.
+  // Asked: 2026-12-23 · Source: Heartbeat Autopilot ACCEPTANCE.md A1 / Defect 1
+  // Catches: a prompt-only publication being ignored because the config version did not change.
+  it('re-projects a newly published prompt when the config version is unchanged, but preserves owner edits', async() => {
+    const slug = 'prompt-republish-test';
+    f.failRegistrations = 0;
+    seedPackage(slug, [
+      ['republish-config', 'config.yaml', 'name: Prompt Republish Agent\n', 'config-v1'],
+      ['republish-prompt', 'prompt.md', 'Prompt version one.', 'prompt-v1'],
+    ]);
+    await new SullaUseCaseFiles(request).scan();
+    expect((await db.query('SELECT system_prompt,prompt_content FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
+      .toEqual({ system_prompt: 'Prompt version one.', prompt_content: 'Prompt version one.' });
+
+    packageRows[1].published_version_id = 'prompt-v2';
+    packageRows[1].current_version_id = 'prompt-v2';
+    versionContents.set(versionKey('republish-prompt', 'prompt-v2'), 'Prompt version two.');
+    await new SullaUseCaseFiles(request).scan();
+    expect((await db.query('SELECT system_prompt,prompt_content,use_case_version_id,user_edited FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
+      .toEqual({ system_prompt: 'Prompt version two.', prompt_content: 'Prompt version two.', use_case_version_id: 'config-v1', user_edited: false });
+
+    // Exercise the real Studio/editor entry rather than manufacturing ownership with SQL. The
+    // agent-definitions:update IPC handler maps an editor prompt onto both systemPrompt and promptContent.
+    const { agentDefinitionService } = await import('../../../services/AgentDefinitionService');
+    const linked = await agentDefinitionService.findBySlug(slug);
+    expect(linked?.use_case_file_id).toBe('republish-config');
+    const edited = await agentDefinitionService.update(linked!.id, { systemPrompt: 'Owner prompt.', promptContent: 'Owner prompt.' }, undefined, { fromEditor: true });
+    expect(edited?.user_edited).toBe(true);
+    packageRows[1].published_version_id = 'prompt-v3';
+    packageRows[1].current_version_id = 'prompt-v3';
+    versionContents.set(versionKey('republish-prompt', 'prompt-v3'), 'Prompt version three.');
+    await new SullaUseCaseFiles(request).scan();
+    expect((await db.query('SELECT system_prompt,prompt_content,user_edited FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
+      .toEqual({ system_prompt: 'Owner prompt.', prompt_content: 'Owner prompt.', user_edited: true });
   });
 
   it('keeps a directory card when a newly published config.yaml omits it', async() => {

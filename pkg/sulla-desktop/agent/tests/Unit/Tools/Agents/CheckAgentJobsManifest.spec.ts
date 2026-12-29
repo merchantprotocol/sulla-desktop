@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it } from 'vitest';
@@ -18,6 +18,7 @@ describe('check_agent_jobs registered manifest', () => {
     const response = await tool._validatedCall(validated);
     expect(validated).toMatchObject({ scope: 'mine', view: 'tree' });
     expect(response.successBoolean).toBe(true);
-    expect(JSON.parse(response.responseString)).toEqual({ count: 0, tasks: [] });
+    // Output now also carries paging metadata (total/nextCursor/maxBytes); the story is that tree view reaches the worker.
+    expect(JSON.parse(response.responseString)).toMatchObject({ count: 0, tasks: [] });
   });
 });

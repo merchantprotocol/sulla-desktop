@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -7,10 +7,12 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { AntigravityService } from '../../../languagemodels/AntigravityService';
+import { AntigravityQuotaNotice, AntigravityService } from '../../../languagemodels/AntigravityService';
+import { QuotaExceeded } from '../../../languagemodels/failures';
 import { withProviderExecutionTransport, type ProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
+import { ProviderQuotaGateHolder } from '../../../languagemodels/quota';
 import { agentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
 import { injectSteer, isPendingSteer } from '../../../utils/steerChannel';
 
@@ -39,6 +41,19 @@ vi.mock('../../../tools/agents/workerMessaging', () => ({
 }));
 vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: () => Promise.resolve(), recordAgentThreadTokenUsage: () => Promise.resolve() }));
 vi.mock('../../../database/models/MeterableUsageModel', () => ({ MeterableUsageModel: { accrue: () => Promise.resolve() } }));
+vi.mock('../../../languagemodels/antigravityProfile', () => ({
+  antigravityConversationKey: (threadId: string) => Promise.resolve(threadId),
+}));
+// CLI start admission (#3854) is covered by WakeAdmission specs; these unit turns use fake EventEmitter child processes.
+vi.mock('../../../languagemodels/ModelCliStartAdmission', () => ({
+  ModelCliStartAdmission: class {
+    start(_signal: unknown, _priority: unknown, spawn: () => any, onSpawn?: (proc: any, startedAtMs: number) => void) {
+      const proc = spawn();
+      onSpawn?.(proc, Date.now());
+      return Promise.resolve(proc);
+    }
+  },
+}));
 
 const state = { metadata: { threadId: 'chat-1', wsChannel: 'sulla-desktop', desktopChatVisible: true } } as unknown as BaseThreadState;
 
@@ -82,6 +97,8 @@ describe('Antigravity CLI turns', () => {
     mocks.deleteSession.mockResolvedValue(undefined);
     mocks.acknowledge.mockResolvedValue(undefined);
   });
+  // The quota-notice turn records a real Antigravity wait on the shared gate; drop it so later turns are not refused.
+  afterEach(() => ProviderQuotaGateHolder.reset());
 
   it('binds a fresh Sulla tool lease on resume and ignores historical tool updates', async() => {
     mocks.mcpRunning = true;
@@ -183,6 +200,7 @@ describe('Antigravity CLI turns', () => {
     expect(onToken.mock.calls).toEqual([['Hello'], [' world']]);
     expect(mocks.setSession).toHaveBeenCalledWith('antigravity_session:chat-1', 'agy-session');
 
+    mocks.getSession.mockResolvedValueOnce('agy-session');
     queueProcess([{ event: 'result', result: { status: 'SUCCESS', response: 'Still here' } }]);
     const second = await desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Continue' }], { onToken }, { state }));
 
@@ -257,6 +275,30 @@ describe('Antigravity CLI turns', () => {
       }))).rejects.toThrow('requires an active Sulla Desktop chat or agent container');
     }
     expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it('rejects a reply that is only the agy quota notice instead of completing the turn', async() => {
+    const notice = '\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 16h8m49s.';
+    queueProcess([
+      { event: 'step_update', step_update: { step_type: 'agent_response', text_delta: notice } },
+      { event: 'result', result: { status: 'SUCCESS', conversation_id: 'agy-session', response: notice } },
+    ]);
+    const service = new AntigravityService();
+
+    const failure = await desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Do the work' }], { onToken: vi.fn() }, { state })).catch(error => error);
+
+    expect(failure).toBeInstanceOf(QuotaExceeded);
+    expect(failure).toMatchObject({ providerId: 'antigravity', retryAfterSeconds: (16 * 3600) + (8 * 60) + 49 });
+  });
+
+  it('only treats a short reply that leads with the quota notice as a quota failure', () => {
+    const notice = new AntigravityQuotaNotice();
+
+    expect(notice.failureFor('Quota exceeded. Resets in 2d 3h')).toMatchObject({ retryAfterSeconds: (2 * 86_400) + (3 * 3600) });
+    expect(notice.failureFor('\u26a0\ufe0f Individual quota reached.')).toMatchObject({ retryAfterSeconds: undefined });
+    expect(notice.failureFor('The tests explain why the individual quota reached zero.')).toBeUndefined();
+    expect(notice.failureFor(`Quota reached ${ 'x'.repeat(500) }`)).toBeUndefined();
+    expect(notice.failureFor(undefined)).toBeUndefined();
   });
 
   it('does not replay a failed turn after a tool action', async() => {
@@ -341,7 +383,7 @@ describe('Antigravity CLI turns', () => {
       providerCommand: expect.objectContaining({
         executable: '/opt/sulla-provider-clis/antigravity/agy',
         cwd:        '/workspace/sulla-agents/session-1',
-        args:       ['acp', '--gemini-dir', '/home/sulla/.gemini', '--cloud_code_endpoint', 'http://sulla-host-relay:30124/_sulla/45000/scoped', '--disable-telemetry'],
+        args:       ['acp'],
         env:        expect.objectContaining({ SULLA_TOOL_SESSION: 'test-lease' }),
       }),
     }));
@@ -352,6 +394,7 @@ describe('Antigravity CLI turns', () => {
         mcpServers: [{ name: 'sulla-native', type: 'http', url: 'http://sulla-host-relay:30124/_sulla/54005/mcp' }],
       },
     });
+    expect(requests.find(r => r.method === 'session/prompt')?.params?.prompt?.[0]?.text).toContain('Never invoke built-in Antigravity orchestration tools');
     expect(requests.find(r => r.id === 60)?.result.outcome).toEqual({ outcome: 'selected', optionId: 'allow' });
     expect(requests.find(r => r.id === 61)?.result.outcome).toEqual({ outcome: 'selected', optionId: 'deny' });
     expect(onToolEvent).toHaveBeenCalledWith(expect.objectContaining({
@@ -1303,5 +1346,24 @@ describe('Antigravity CLI turns', () => {
     expect(revokePersistent).not.toHaveBeenCalled();
     expect(spawnMock.mock.calls[0][0].providerCommand.env).toMatchObject({ SULLA_TOOL_SESSION: 'stable-session-id' });
     expect(spawnMock.mock.calls[1][0].providerCommand.env).toMatchObject({ SULLA_TOOL_SESSION: 'stable-session-id' });
+  });
+
+  it('rejects directApiTurn requests even inside a live container without spawning agy', async() => {
+    const spawn = vi.fn();
+    const transport: ProviderExecutionTransport = {
+      runtime:   'container',
+      context:   vi.fn(),
+      spawn,
+      terminate: vi.fn(),
+      files:     { write: vi.fn() },
+    };
+    const apiState = {
+      metadata: { threadId: 'chat-1', wsChannel: 'sulla-desktop', desktopChatVisible: false, directApiTurn: true },
+    } as unknown as BaseThreadState;
+
+    await expect(withProviderExecutionTransport(transport, () =>
+      desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'Hi' }], { onToken: vi.fn() }, { state: apiState }))))
+      .rejects.toThrow('requires an active Sulla Desktop chat or agent container');
+    expect(spawn).not.toHaveBeenCalled();
   });
 });

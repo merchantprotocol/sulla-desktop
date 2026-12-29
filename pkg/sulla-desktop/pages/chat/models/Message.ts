@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -342,6 +342,9 @@ export interface ErrorMessage extends MessageBase {
 export interface NoticeMessage extends MessageBase {
   kind:    'notice';
   text:    string;
+  /** Transient memory-admission state; omitted from both transcript persistence paths. */
+  memoryWait?: true;
+  title?:  string;
   detail?: string;
   action?: { label: string; kind: 'retry' | 'continue' | 'dismiss' | 'connect' };
 }

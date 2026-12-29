@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -110,6 +110,7 @@ export function initSullaEvents(): void {
   ipcControllers.conversationMessages.register();
   ipcControllers.chatArtifacts.register();
   ipcControllers.chatHeartbeat.register();
+  ipcControllers.heartbeatAdmin.register();
   ipcControllers.remoteAccess.register();
   initClaudeOAuthEvents();
   initIntegrationOAuthEvents();
@@ -1030,6 +1031,18 @@ export function initSullaEvents(): void {
   // resets connectivity; reinitializing the graph is reserved for suspend/wake.
   powerMonitor.on('unlock-screen', () => runStagedSystemRecovery('unlock-screen'));
   powerMonitor.on('resume', () => runStagedSystemRecovery('resume'));
+
+  // Agent container liveness recovers on these real events, never on a timer:
+  // resume, unlock and VM-ready restart and reconcile the docker-events stream;
+  // will-quit stops its long-lived child so it never outlives Electron.
+  try {
+    const { sharedAgentContainerEvents } = require('@pkg/agent/services/AgentContainerLauncher');
+    const { AgentContainerEventStreamWakeBinding } = require('@pkg/agent/services/AgentContainerEventStream');
+    const { default: mainEvents } = require('@pkg/main/mainEvents');
+    new AgentContainerEventStreamWakeBinding(sharedAgentContainerEvents).attach({ power: powerMonitor, runtime: mainEvents, app });
+  } catch (err) {
+    console.warn('[Power] Failed to bind agent container event stream to wake events:', err);
+  }
 
   // Gateway lobby auto-connect moved into the DB-gated boot block above —
   // its single unretried dbManager.initialize() died with ECONNREFUSED on

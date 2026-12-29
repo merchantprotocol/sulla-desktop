@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -538,6 +538,17 @@ export class SharedDomainWriterContainerManager {
 
       const live = this.lifecycle;
       if (live && live.closed !== true) {
+        const reuseCheck = live.verifyReusable ? await live.verifyReusable() : { reusable: true as const };
+        if (!reuseCheck.reusable) {
+          this.logger.warn(`[MemoryWriter] ${ JSON.stringify({
+            event:         'shared_writer_container_liveness_lost',
+            containerName: live.containerName,
+            reason:        reuseCheck.reason ?? 'capability-liveness-lost',
+            ...(reuseCheck.detail ? { detail: reuseCheck.detail } : {}),
+          }) }`);
+          await this.handleLifecycleLost(live);
+          continue;
+        }
         if (!this.hasMissingRequiredBinary(live, request.requiredBinaries)) {
           return live;
         }

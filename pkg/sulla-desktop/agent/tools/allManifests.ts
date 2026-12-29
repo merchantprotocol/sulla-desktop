@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -20,6 +20,7 @@ import { clerkToolManifests } from './clerk/manifests';
 import { twilioToolManifests } from './twilio/manifests';
 import { conversationServersToolManifests } from './conversation_servers/manifests';
 import { desktopToolManifests } from './desktop/manifests';
+import { desktopTabsToolManifests } from './desktop_tabs/manifests';
 import { dockerToolManifests } from './docker/manifests';
 import { domainMemoryToolManifests } from './domainmemory/manifests';
 import { episodicToolManifests } from './episodic/manifests';
@@ -49,6 +50,7 @@ import { slackToolManifests } from './slack/manifests';
 import { uiToolManifests } from './ui/manifests';
 import { supportToolManifests } from './support/manifests';
 import { workflowToolManifests } from './workflow/manifests';
+import { workspacesToolManifests } from './workspaces/manifests';
 
 import type { ToolManifest } from './registry';
 
@@ -67,6 +69,7 @@ export const allToolManifests: ToolManifest[] = [
   ...conversationServersToolManifests,
   ...captureToolManifests,
   ...desktopToolManifests,
+  ...desktopTabsToolManifests,
   ...dockerToolManifests,
   ...domainMemoryToolManifests,
   ...extensionsToolManifests,
@@ -96,4 +99,5 @@ export const allToolManifests: ToolManifest[] = [
   ...uiToolManifests,
   ...supportToolManifests,
   ...workflowToolManifests,
+  ...workspacesToolManifests,
 ];

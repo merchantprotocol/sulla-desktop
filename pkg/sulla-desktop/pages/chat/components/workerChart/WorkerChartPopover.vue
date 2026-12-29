@@ -1,6 +1,6 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
@@ -88,7 +88,7 @@
         type="button"
         @click.stop="openWorkerBrowser"
       >Browser</button>
-      <button class="worker-chart__open" type="button" @click.stop="$emit('open', agent.id)">
+      <button v-if="agent.canOpen !== false" class="worker-chart__open" type="button" @click.stop="$emit('open', agent.id)">
         {{ openLabel }}
       </button>
     </template>

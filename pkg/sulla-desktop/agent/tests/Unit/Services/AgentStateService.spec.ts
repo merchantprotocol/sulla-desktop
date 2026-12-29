@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -345,8 +345,13 @@ describe('authoritative live agent state', () => {
     expect(history).not.toHaveBeenCalled();
     // A live read must not evict terminal jobs it never looked at.
     expect(cache.jobs.has('old')).toBe(true);
-    // A cached job that is no longer live in the database is dropped.
+    // An unchanged poll reuses the same live snapshot instead of querying storage again.
     cache.jobs.set('gone', job('gone', [task()]));
+    await states.refreshLive();
+    expect(cache.jobs.has('gone')).toBe(true);
+    // Once a write invalidates that snapshot, the next changed poll evicts jobs
+    // that truly left the durable live set.
+    states.touch();
     await states.refreshLive();
     expect(cache.jobs.has('gone')).toBe(false);
   });
@@ -367,7 +372,7 @@ describe('authoritative live agent state', () => {
     expect(history).toHaveBeenCalledTimes(1); // only the fake's own filter, not a service-level refresh
   });
 
-  it('shares an outstanding history refresh and permits another after it settles', async() => {
+  it('shares an outstanding history refresh and reuses it after it settles', async() => {
     const { states, store } = harness([job('worker', [task()])]);
     const durable = await store.allJobs();
     let release!: (jobs: AgentJob[]) => void;
@@ -378,7 +383,7 @@ describe('authoritative live agent state', () => {
     release(durable);
     expect(await first).toEqual(await second);
     await states.jobsBeforeReady();
-    expect(read).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
   it('clears a failed refresh so the next read can recover', async() => {
@@ -397,7 +402,7 @@ describe('authoritative live agent state', () => {
     const history = vi.spyOn(store, 'allJobs');
     const write = vi.spyOn(store, 'replaceState');
     expect((await states.list(500))[0].status).toBe('completed');
-    expect(read).toHaveBeenCalledWith(100, true);
+    expect(read).toHaveBeenCalledWith(100, true, false);
     expect(cache.jobs.get('worker')?.tasks[0].prompt).toBe('keep this complete prompt');
     expect(history).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
@@ -410,12 +415,12 @@ describe('authoritative live agent state', () => {
     const older = job('old', [], { status: 'completed', createdAt: 2 });
     const read = vi.spyOn(store, 'jobsForList').mockResolvedValue([older, live, stale]);
     expect((await states.list(1, false)).map(job => job.jobId)).toEqual(['live']);
-    expect(read).toHaveBeenLastCalledWith(1, false);
+    expect(read).toHaveBeenLastCalledWith(1, false, false);
     expect((await states.list(1, true)).map(job => job.jobId)).toEqual(['stale-running', 'live']);
     await states.list(Number.NaN);
-    expect(read).toHaveBeenLastCalledWith(25, true);
+    expect(read).toHaveBeenLastCalledWith(25, true, false);
     await states.list(2.9);
-    expect(read).toHaveBeenLastCalledWith(2, true);
+    expect(read).toHaveBeenLastCalledWith(2, true, false);
   });
 
   it('reuses one bounded lineage read across rapid refreshes for the same chat', async() => {
@@ -902,5 +907,27 @@ describe('authoritative live agent state', () => {
       expect.objectContaining({ jobId: 'heartbeat-owner', tasks: [expect.objectContaining({ status: 'running' })] }),
       expect.objectContaining({ jobId: 'heartbeat-owner', status: 'completed', tasks: [expect.objectContaining({ status: 'completed' })] }),
     );
+  });
+
+  it('projects parentThreadId on rows and roots detached children and grandchildren at the reused chat thread', async() => {
+    // risk: without parentThreadId and detached root resolution, reused delegated chat tabs project empty activity charts.
+    const completedOwner = job('old-owner', [task({ status: 'completed', finishedAt: 1_000, threadId: 'reused-tab' })], {
+      status: 'completed', finishedAt: 1_000, parentThreadId: 'old-root',
+    });
+    const detachedChild = job('detached-child', [task({ threadId: 'child-tab' })], {
+      parentThreadId: 'reused-tab', parentJobId: null, parentTaskIndex: null,
+      ...({ parentJobDetached: true } as any),
+    });
+    const grandchild = job('detached-grandchild', [task({ threadId: 'grandchild-tab' })], {
+      parentThreadId: 'child-tab', parentJobId: 'detached-child', parentTaskIndex: 0,
+    });
+    const { states } = harness([completedOwner, detachedChild, grandchild]);
+
+    const snapshot = await new AgentStateProjector(states, new EmptyTelemetry(), () => 500_000).snapshot();
+    const childRow = snapshot.rows.find(row => row.key === 'detached-child:0');
+    const grandchildRow = snapshot.rows.find(row => row.key === 'detached-grandchild:0');
+
+    expect(childRow).toMatchObject({ parentThreadId: 'reused-tab', rootThreadId: 'reused-tab', depth: 0 });
+    expect(grandchildRow).toMatchObject({ parentThreadId: 'child-tab', rootThreadId: 'reused-tab', depth: 1 });
   });
 });

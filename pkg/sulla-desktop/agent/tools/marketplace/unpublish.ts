@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -24,7 +24,7 @@ export class MarketplaceUnpublishWorker extends BaseTool {
     }
     const mk = toMarketplaceKind(kind);
     if (!mk) {
-      return { successBoolean: false, responseString: 'Agents aren\'t distributed through the marketplace.' };
+      return { successBoolean: false, responseString: `"${ kind }" artifacts aren't distributed through the marketplace.` };
     }
     if (!confirm) {
       return {

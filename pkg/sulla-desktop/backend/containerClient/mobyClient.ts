@@ -2,7 +2,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Portions Copyright SUSE LLC and the Rancher Desktop contributors, licensed under
 // the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-// Modifications Copyright (c) 2025-2026 Merchant Protocol LLC, licensed under the
+// Modifications Copyright (c) 2025-2026 Praxeic Inc, licensed under the
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -319,6 +319,11 @@ export class MobyClient implements ContainerEngineClient {
         PATH:        `${ process.env.PATH }${ path.delimiter }${ dirsToAdd.join(path.delimiter) }`,
       },
     });
+    delete opts.env.DOCKER_CONTEXT;
+    if (this.endpoint.startsWith('unix://')) {
+      delete opts.env.DOCKER_TLS_VERIFY;
+      delete opts.env.DOCKER_CERT_PATH;
+    }
 
     // Due to TypeScript reasons, we have to make each branch separately.
     switch (stdio) {

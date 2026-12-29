@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -13,6 +13,9 @@ export interface ChatHeartbeatRecord extends ChatHeartbeatStatus {
   changedAt: number;
   channel: string;
   target?: ChatHeartbeatJobTarget;
+  /** Display label of the owning agent task or chat, captured when it was set. */
+  label?: string | null;
+  agentId?: string | null;
 }
 
 export interface ChatHeartbeatRecordStore {

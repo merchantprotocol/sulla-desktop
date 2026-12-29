@@ -1,12 +1,13 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { BaseTool, ToolResponse } from '../base';
 import { AgentTabPromoter, type PromotableJobStore } from '../../services/AgentTabPromoter';
 import { openHiddenTaskTab } from '../../services/AgentTabOpener';
-import { authorizeJobStop, getJob, markTaskPromoted } from './jobRegistry';
+import { AgentTabForegroundPolicy } from '../../services/AgentTabForegroundPolicy';
+import { authorizeJobStop, getJob, markTaskPromoted, updateJobTask } from './jobRegistry';
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 import { StopPrincipal } from '../../app/ValueObjects/StopPrincipal';
 
@@ -15,6 +16,7 @@ const jobRegistryStore: PromotableJobStore = {
   getJob:           jobId => getJob(jobId),
   authorize:        (jobId, principal) => authorizeJobStop(jobId, principal),
   markTaskPromoted: (jobId, taskIndex) => markTaskPromoted(jobId, taskIndex),
+  recordForeground: (jobId, taskIndex, outcome) => updateJobTask(jobId, taskIndex, { foregroundRequest: outcome }),
 };
 
 /**
@@ -39,10 +41,10 @@ export class PromoteToTabWorker extends BaseTool {
     if (!principal) return { successBoolean: false, responseString: 'Cannot promote: cannot verify caller.' };
 
     const taskIndex = input.taskIndex === undefined ? undefined : Number(input.taskIndex);
-    const result = await this.promoter.promote(jobId, taskIndex, principal);
+    const result = await this.promoter.promote(jobId, taskIndex, principal, AgentTabForegroundPolicy.fromToolInput(input));
     if (!result.successBoolean) return { successBoolean: false, responseString: result.error ?? 'Promotion failed.' };
 
-    const payload = { jobId, taskIndex: taskIndex ?? 0, visibility: 'tab', promotedToTab: true, tabId: result.tabId, alreadyVisible: result.alreadyVisible === true };
+    const payload = { jobId, taskIndex: taskIndex ?? 0, visibility: 'tab', promotedToTab: true, tabId: result.tabId, alreadyVisible: result.alreadyVisible === true, ...(result.foreground ? { foreground: result.foreground } : {}) };
     return { successBoolean: true, responseString: JSON.stringify(payload, null, 2), result: payload };
   }
 }

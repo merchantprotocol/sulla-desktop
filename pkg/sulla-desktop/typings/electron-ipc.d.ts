@@ -2,7 +2,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Portions Copyright SUSE LLC and the Rancher Desktop contributors, licensed under
 // the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-// Modifications Copyright (c) 2025-2026 Merchant Protocol LLC, licensed under the
+// Modifications Copyright (c) 2025-2026 Praxeic Inc, licensed under the
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -13,6 +13,8 @@
 import Electron from 'electron';
 import semver from 'semver';
 
+import type { MarketplaceKind } from '@pkg/composables/marketplaceKinds';
+import type { FilesSummary } from '@pkg/main/marketplace/filesBundleTypes';
 import { SnapshotDialog, SnapshotEvent } from '@pkg/main/snapshots/types';
 import type { ChatTabActivityArgs } from '@pkg/shared/ChatTabActivity';
 import type {
@@ -26,8 +28,6 @@ import type {
   FilesAppCloseSessionRequest,
   FilesAppCloseSessionResponse,
   FilesAppFileChangedEvent,
-  FilesAppGrantRecord,
-  FilesAppGrantRequest,
   FilesAppInspectRequest,
   FilesAppInspectResult,
   FilesAppListRequest,
@@ -36,8 +36,6 @@ import type {
   FilesAppReadRequest,
   FilesAppReadResponse,
   FilesAppResult,
-  FilesAppRevokeRequest,
-  FilesAppRevokeResponse,
   FilesAppSessionInfo,
   FilesAppSessionRevokedEvent,
   FilesAppWatchRequest,
@@ -59,7 +57,7 @@ import type { Direction, RecursivePartial } from '@pkg/utils/typeUtils';
  */
 export interface MarketplaceBrowseRow {
   id:                   string;
-  kind:                 'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+  kind:                 MarketplaceKind;
   slug:                 string;
   name:                 string;
   description?:         string | null;
@@ -78,6 +76,8 @@ export interface MarketplaceBrowseRow {
   kind_label?:          string;
   desktop_only?:        boolean;
   summary?:             Record<string, unknown> | null;
+  filesSummary?:        FilesSummary | null;
+  files?:               FilesSummary | null;
   // Optional listing facets from the browse API. Missing = no data; never invented.
   price_cents?:             number | null;
   currency?:                string | null;
@@ -349,6 +349,9 @@ export interface IpcMainInvokeEvents {
   'chat-heartbeat:set': (input: { threadId: string; config: import('@pkg/shared/chatHeartbeat').ChatHeartbeatConfig }) =>
     { success: true; status: import('@pkg/shared/chatHeartbeat').ChatHeartbeatStatus } | { success: false; error: string };
   'chat-heartbeat:unregister': (input: { threadId: string; viewId: string }) => { success: true };
+  // heartbeats-admin:* handlers live in main/heartbeatAdminIpc.ts (HeartbeatAdminIpcController.register).
+  'heartbeats-admin:list': () => import('@pkg/main/heartbeatAdminIpc').HeartbeatAdminListResult;
+  'heartbeats-admin:turn-off': (input: { threadId: string }) => import('@pkg/main/heartbeatAdminIpc').HeartbeatAdminTurnOffResult;
   'chat-workflow:get': (threadId: string, includePreviews?: boolean, picker?: import('@pkg/shared/productOwnerWorkflow').ChatModelPickerSelection) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:save': (input: import('@pkg/shared/productOwnerWorkflow').WorkflowSaveInput) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:outcomes': (threadId: string, conversationId: string) => import('@pkg/shared/productOwnerWorkflow').ChatOutcomeArchive;
@@ -511,6 +514,7 @@ export interface IpcMainInvokeEvents {
   'sulla-runtime:start-failure': () => { reason: string; message: string } | undefined;
   'storage-retention:get-status': () => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionStatusView;
   'storage-retention:update-policy': (input: import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateInput) => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateResult;
+  'storage-retention:get-agent-transcript-storage-usage': () => import('@pkg/shared/storageRetentionSettingsContract').AgentTranscriptStorageUsage;
   'app-quit':               () => void;
 
   // Accounts owner sessions and authorization URLs remain main-only. These
@@ -567,7 +571,10 @@ export interface IpcMainInvokeEvents {
 
   // #region Dashboard Actions
   'dashboard-action:mark-ready':  () => void;
-  'dashboard-action:send-prompt': (payload: { action: 'send-prompt'; prompt: string; mode?: 'new-chat' | 'prefill' }) => { ok: boolean; reason?: string };
+  'dashboard-action:send-prompt': (
+    payload: { action: 'send-prompt'; prompt: string; mode?: 'new-chat' | 'prefill' },
+    hostContext?: { userActivationActive: boolean; iframeFocused: boolean },
+  ) => { ok: boolean; reason?: string };
   // #endregion
   'browser-tab:exec-in-frame':      (code: string, targetUrl?: string) => unknown;
   'browser-tab:send-input-event':   (inputEvent: { key: string; type: 'keyDown' | 'keyUp' | 'char' }) => boolean;
@@ -900,16 +907,13 @@ export interface IpcMainInvokeEvents {
   'files-app:chat-send':         (request: FilesAppChatSendRequest) => FilesAppResult<FilesAppChatSendResponse>;
   'files-app:chat-stop':         (request: FilesAppChatStopRequest) => FilesAppResult<FilesAppChatStopResponse>;
   'files-app:close-session':     (request: FilesAppCloseSessionRequest) => FilesAppResult<FilesAppCloseSessionResponse>;
-  'files-app:deny':              (request: FilesAppGrantRequest) => FilesAppResult<FilesAppGrantRecord>;
   'files-app:files-list':        (request: FilesAppListRequest) => FilesAppResult<FilesAppListResponse>;
   'files-app:files-read':        (request: FilesAppReadRequest) => FilesAppResult<FilesAppReadResponse>;
   'files-app:files-watch-start': (request: FilesAppWatchRequest) => FilesAppResult<FilesAppWatchResponse>;
   'files-app:files-watch-stop':  (request: FilesAppWatchRequest) => FilesAppResult<FilesAppWatchResponse>;
   'files-app:files-write':       (request: FilesAppWriteRequest) => FilesAppResult<FilesAppWriteResponse>;
-  'files-app:grant':             (request: FilesAppGrantRequest) => FilesAppResult<FilesAppGrantRecord>;
   'files-app:inspect':           (request: FilesAppInspectRequest) => FilesAppResult<FilesAppInspectResult>;
   'files-app:open-session':      (request: FilesAppOpenSessionRequest) => FilesAppResult<FilesAppSessionInfo>;
-  'files-app:revoke':            (request: FilesAppRevokeRequest) => FilesAppResult<FilesAppRevokeResponse>;
   // #endregion
 
   'filesystem-get-root':        () => string;
@@ -979,6 +983,7 @@ export interface IpcMainInvokeEvents {
   'workflow-run-detail':    (executionId: string) => import('@pkg/main/workflowRunSummaries').WorkflowRunDetail | null;
 
   'usage:summary': (options?: { hours?: number; profileId?: string }) => import('@pkg/agent/usage/providerUsage').UsageSummary;
+  'usage:insights': (options?: { hours?: number; profileId?: string }) => import('@pkg/agent/usage/providerUsage').TokenInsights;
   'usage:agent-thread-summary': (threadId: string) => import('@pkg/shared/agentThreadTokenUsage').AgentThreadTokenUsageSummary;
 
   // Approval gate — renderer resolves a pending user-approval request
@@ -1055,8 +1060,8 @@ export interface IpcMainInvokeEvents {
   // kind's install target, and (for recipes) run the existing extension
   // install pipeline against local assets. Does NOT auto-start recipes —
   // the user clicks Launch separately from the library UI.
-  'bundles-install-from-marketplace': (templateId: string) => {
-    kind:              'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+  'bundles-install-from-marketplace': (templateId: string, opts?: { overwrite?: boolean; replaces?: string }) => {
+    kind:              MarketplaceKind;
     slug:              string;
     path:              string;
     name:              string;
@@ -1073,10 +1078,20 @@ export interface IpcMainInvokeEvents {
   // Publish: build a sulla/v3 manifest from a local bundle folder, then
   // two-step submit (POST /submit-manifest → PUT /bundle).
   'bundles-publish': (args: {
-    kind:         'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+    kind:         'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration' | 'files';
     slug?:        string;
     extensionId?: string;
-    overrides?:   { name?: string; description?: string; version?: string; tags?: string[] };
+    overrides?:   {
+      name?:         string;
+      description?:  string;
+      version?:      string;
+      tags?:         string[];
+      targetPath?:   string;
+      sourcePath?:   string;
+      collectionId?: string;
+      seedOnly?:     readonly string[];
+      exclude?:      readonly string[];
+    };
   }) => {
     templateId:    string;
     slug:          string;
@@ -1091,7 +1106,7 @@ export interface IpcMainInvokeEvents {
   // individual errors; per-folder results + summary counts come back.
   'bundles-publish-bulk-from-dir': (args: {
     sourceDir: string;
-    kind:      'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+    kind:      'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration' | 'files';
     filter?:   string[];
     dryRun?:   boolean;
   }) => {
@@ -1110,8 +1125,8 @@ export interface IpcMainInvokeEvents {
   // takedown need a session. `{ error }` comes back on network failure or
   // a non-2xx response.
   'marketplace-browse':  (opts?: {
-    kind?:     'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
-    kinds?:    ('package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration')[];
+    kind?:     MarketplaceKind;
+    kinds?:    MarketplaceKind[];
     q?:        string;
     category?: string;
     sort?:  'popular' | 'newest' | 'featured';
@@ -1124,12 +1139,16 @@ export interface IpcMainInvokeEvents {
     limit:     number;
   } | { error: string };
   'marketplace-detail':  (id: string) => {
-    template: MarketplaceBrowseRow & { manifest: Record<string, unknown> };
+    template: MarketplaceBrowseRow & {
+      manifest:      Record<string, unknown>;
+      filesSummary?: FilesSummary | null;
+      files?:        FilesSummary | null;
+    };
   } | { error: string };
   'marketplace-checkout': (id: string) => { url: string; sessionId: string } | { error: string };
   'marketplace-entitlements': () => { entitlements: { template_id?: string; templateId?: string }[] } | { error: string };
   'marketplace-install': (id: string, opts?: { overwrite?: boolean; replaces?: string }) => {
-    kind:              'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+    kind:              MarketplaceKind;
     slug:              string;
     path:              string;
     name:              string;
@@ -1141,7 +1160,7 @@ export interface IpcMainInvokeEvents {
     warnings?:         string[];
   } | { error: string };
   'marketplace-install-all': (id: string, opts?: { overwrite?: boolean; replaces?: string }) => {
-    kind:              'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+    kind:              MarketplaceKind;
     slug:              string;
     path:              string;
     name:              string;
@@ -1152,13 +1171,13 @@ export interface IpcMainInvokeEvents {
     updated?:          boolean;
     warnings?:         string[];
   } | { error: string };
-  'marketplace-resolve': (kind: 'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration', slug: string) => {
+  'marketplace-resolve': (kind: MarketplaceKind, slug: string) => {
     template: MarketplaceBrowseRow;
   } | { error: string };
   'marketplace-installed': () => {
     installed: {
       templateId: string;
-      kind:       'package' | 'routine' | 'skill' | 'function' | 'agent' | 'recipe' | 'integration';
+      kind:       MarketplaceKind;
       slug:       string;
       version:    string;
       path:       string;
@@ -1188,7 +1207,7 @@ export interface IpcMainInvokeEvents {
     description: string;
     topic?: string;
     version?: string;
-    items: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string }[];
+    items: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
   }) => {
     templateId: string;
     slug: string;
@@ -1197,16 +1216,23 @@ export interface IpcMainInvokeEvents {
     status: 'pending' | 'approved';
   } | { error: string };
 
-  'packages:install': (input: { templateId: string }) => {
+  'packages:install': (input: { templateId: string; overwrite?: boolean }) => {
     ok: boolean;
     package: { slug: string; version: string };
-    installed: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string }[];
-    skipped?: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string; reason: string }[];
+    installed: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
+    skipped?: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string; reason: string }[];
+    error?: string;
+  };
+  'packages:update': (input: { slug: string; templateId?: string; overwrite?: boolean }) => {
+    ok: boolean;
+    package?: { slug: string; version: string };
+    installed?: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
+    skipped?: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string; reason: string }[];
     error?: string;
   };
   'packages:uninstall': (input: { slug: string; removeData?: boolean }) => {
     ok: boolean;
-    removed: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string }[];
+    removed: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
     error?: string;
   };
   'packages:set-active': (input: { slug: string; active: boolean }) => { ok: boolean; active?: boolean; recipes?: string[]; error?: string };
@@ -1219,7 +1245,7 @@ export interface IpcMainInvokeEvents {
     installedAt: string;
     manifest: Record<string, unknown>;
     active: boolean;
-    items: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe'; slug: string }[];
+    items: { kind: 'agent' | 'skill' | 'routine' | 'function' | 'integration' | 'recipe' | 'files'; slug: string }[];
   }[];
 
   // Library — reads the local on-disk registries populated by marketplace installs
@@ -1548,6 +1574,8 @@ export interface IpcMainInvokeEvents {
  */
 export interface IpcRendererEvents {
   'remote-web:status-changed': (status: import('@pkg/shared/remoteAccess').RemoteAccessStatus) => void;
+  /** Any chat's heartbeat changed; Live Agents re-reads heartbeats-admin:list. */
+  'heartbeats-admin:changed': () => void;
   'remote-tabs:command': (command: import('@pkg/shared/remoteAccess').RemoteTabCommand) => void;
   'inline-browser:session-updated': (snapshot: InlineBrowserSessionSnapshot) => void;
   'remote-chat:frame': (frame: Record<string, unknown>) => void;

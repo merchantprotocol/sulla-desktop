@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -143,6 +143,16 @@ export class TwilioAccountMetadata {
 
     if (this.credentialFormat.isPhoneNumber(source.default_from_number)) {
       properties.default_from_number = source.default_from_number;
+    }
+
+    const voiceAllowedCallers = this.credentialFormat.normalizeAllowedCallers(source.voice_allowed_callers);
+    if (voiceAllowedCallers !== undefined) {
+      properties.voice_allowed_callers = voiceAllowedCallers;
+    }
+
+    const voiceForwardTo = this.credentialFormat.normalizePhoneNumber(source.voice_forward_to);
+    if (voiceForwardTo !== undefined) {
+      properties.voice_forward_to = voiceForwardTo;
     }
 
     properties.region = this.credentialFormat.isRegion(source.region) ? source.region : 'us1';

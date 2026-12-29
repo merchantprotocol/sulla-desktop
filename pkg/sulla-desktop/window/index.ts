@@ -2,7 +2,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Portions Copyright SUSE LLC and the Rancher Desktop contributors, licensed under
 // the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-// Modifications Copyright (c) 2025-2026 Merchant Protocol LLC, licensed under the
+// Modifications Copyright (c) 2025-2026 Praxeic Inc, licensed under the
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -19,6 +19,7 @@ import { WindowBoundsStore } from './WindowBoundsStore';
 import { AgentWindowPersistence } from './AgentWindowPersistence';
 import { shouldQuitOnAgentWindowClosed } from './agentWindowClose';
 import { agentWindowRegistry, initialTabsQuery, setAgentWindowCreator, setAgentWindowMapping, type AgentWindowOptions } from './agentWindows';
+import { supportWindowHost } from './SupportWindowHost';
 import { TabTransferService } from '@pkg/main/tabs/TabTransferService';
 import { FilesPreviewFrameNavigationGuard } from '@pkg/main/FilesPreviewFrameNavigationGuard';
 import { InternalTabViewManager } from './internalTabViewManager';
@@ -47,6 +48,8 @@ setAgentWindowMapping(windowMapping);
 
 export { webRoot, mainUrl, agentWindowUrl } from './agentWindowUrl';
 import { webRoot, mainUrl } from './agentWindowUrl';
+
+supportWindowHost.register({ getWindow, createWindow, send, webRoot });
 
 /**
  * Restore or focus a window if it is already open
@@ -426,6 +429,10 @@ export function openUrlInApp(url: string, options: { agentOrigin?: boolean; owne
     if (target && !target.isDestroyed() && !target.webContents.isDestroyed()) {
       target.webContents.send('agent-command', { command: 'open-url', url, agentOrigin: true });
     }
+    return;
+  }
+  if (options.ownerWindow && !options.ownerWindow.isDestroyed() && !options.ownerWindow.webContents.isDestroyed()) {
+    options.ownerWindow.webContents.send('agent-command', { command: 'open-url', url });
     return;
   }
   sendToMain({ command: 'open-url', url });

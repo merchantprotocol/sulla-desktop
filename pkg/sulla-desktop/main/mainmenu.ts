@@ -2,7 +2,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Portions Copyright SUSE LLC and the Rancher Desktop contributors, licensed under
 // the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-// Modifications Copyright (c) 2025-2026 Merchant Protocol LLC, licensed under the
+// Modifications Copyright (c) 2025-2026 Praxeic Inc, licensed under the
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -411,6 +411,20 @@ function updateChannelLabel(): string {
   return `Update channel: ${ channel } · v${ Electron.app.getVersion() } · ${ new BuildIdentityDisplay().shortSha }`;
 }
 
+async function starSullaOnGitHubFromMenu(): Promise<void> {
+  try {
+    const [{ GitHubStarRepoService }, { createGitHubServiceOctokit }] = await Promise.all([
+      import('@pkg/agent/tools/github/GitHubStarRepoService'),
+      import('@pkg/agent/tools/github/octokit'),
+    ]);
+    await new GitHubStarRepoService({
+      createOctokit: () => createGitHubServiceOctokit('support-menu'),
+    }).starDefault();
+  } catch (err) {
+    console.warn('[MainMenu] Star Sulla on GitHub failed:', err);
+  }
+}
+
 function getSupportMenu(): MenuItem {
   return new MenuItem({
     label: '&Support',
@@ -419,6 +433,10 @@ function getSupportMenu(): MenuItem {
       { type: 'separator' },
       { label: 'Logs', accelerator: 'Alt+CmdOrCtrl+L', click: () => openSupportCenter('logs') },
       { label: 'Send Feedback…', click: () => openSupportCenter('feedback') },
+      { label: 'Share a Testimonial…', click: () => openSupportCenter('testimonial') },
+      { label: 'Refer a Friend…', click: () => openSupportCenter('referral') },
+      { label: 'Star Sulla on GitHub', click: () => { void starSullaOnGitHubFromMenu(); } },
+      { type: 'separator' },
       { label: 'Open a Ticket…', click: () => openSupportCenter('tickets') },
       { label: 'My Tickets', click: () => openSupportCenter('tickets') },
       { type: 'separator' },

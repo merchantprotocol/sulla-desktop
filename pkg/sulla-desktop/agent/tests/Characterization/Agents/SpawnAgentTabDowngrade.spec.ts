@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import '../../Support/TestHomeEnv';
@@ -25,9 +25,10 @@ dbDescribe('spawn_agent records a tab downgrade instead of hiding it (real tool 
   let settingsDirectory: string | undefined;
   let registry: typeof import('../../../tools/agents/jobRegistry');
 
-  // Visible tabs stay off (the production default): allowVisibleTabs is never set here.
+  // The code-only kill switch is set off explicitly: tabs are on by default, and this spec covers the off path.
   class SpawnHarness extends SpawnAgentWorker {
     name = 'spawn_agent';
+    constructor() { super(); this.allowVisibleTabs = false; }
     schemaDef: any = {
       tasks: { type: 'array', items: { type: 'any' } },
       async: { type: 'boolean', optional: true },

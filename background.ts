@@ -2,7 +2,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Portions Copyright SUSE LLC and the Rancher Desktop contributors, licensed under
 // the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-// Modifications Copyright (c) 2025-2026 Merchant Protocol LLC, licensed under the
+// Modifications Copyright (c) 2025-2026 Praxeic Inc, licensed under the
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -19,6 +19,8 @@ import '@pkg/main/sullaFilesTls';
 import '@pkg/main/firstRun/firstRunTrace';
 // Side effect: hands tool calls the real approval inbox. Without it, base.ts refuses approval-gated tools.
 import '@pkg/main/toolDecisionPortRegistration';
+// Side effect: wires main-app Support Center bridges before any early startup code can mint a device ID.
+import '@pkg/main/SupportMainAppWiring';
 
 import { execFile } from 'child_process';
 import fs from 'fs';
@@ -83,7 +85,7 @@ import { ImageEventHandler } from '@pkg/main/imageEvents';
 import { IpcRegistrationGate } from '@pkg/main/ipcRegistrationGate';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import mainEvents from '@pkg/main/mainEvents';
-import { completeRestart, isRestartRequested, restartKind } from '@pkg/main/restartCoordinator';
+import { completeRestart, isRestartRequested, restartKind, shouldHoldQuitForFirstRun } from '@pkg/main/restartCoordinator';
 import { acquireSingleInstanceLock } from '@pkg/main/restartMarker';
 import buildApplicationMenu, { sendAgentCommand } from '@pkg/main/mainmenu';
 import setupNetworking from '@pkg/main/networking';
@@ -99,6 +101,7 @@ import { hookSullaEnd, sullaEnd, onMainProxyLoad } from '@pkg/sulla';
 import { initSecretaryModeStateIpc } from '@pkg/main/secretaryModeState';
 import { initSullaEvents } from '@pkg/main/sullaEvents';
 import { initChromeApiIpc } from '@pkg/main/chromeApi';
+import { SullaDockerEnvironment } from '@pkg/utils/SullaDockerEnvironment';
 import { spawnFile } from '@pkg/utils/childProcess';
 import getCommandLineArgs from '@pkg/utils/commandLine';
 import dockerDirManager from '@pkg/utils/dockerDirManager';
@@ -709,6 +712,20 @@ Electron.app.whenReady().then(async() => {
       console.warn('[Sulla] Failed to start secrets server:', err);
     }
 
+    // Register the live Twilio voice bridge service (stays idle until explicitly started).
+    try {
+      const { TwilioVoiceBridgeBootstrap, TwilioVoiceTokenRedactor } = await import('@pkg/main/voice/twilio');
+      const voiceLogger = new TwilioVoiceTokenRedactor().wrapLogger({
+        debug: (message, meta) => (meta ? console.debug(message, meta) : console.debug(message)),
+        info:  (message, meta) => (meta ? console.info(message, meta) : console.info(message)),
+        warn:  (message, meta) => (meta ? console.warn(message, meta) : console.warn(message)),
+        error: (message, meta) => (meta ? console.error(message, meta) : console.error(message)),
+      });
+      TwilioVoiceBridgeBootstrap.install({ logger: voiceLogger });
+    } catch (err) {
+      console.warn('[Sulla] Failed to install Twilio voice bridge:', err);
+    }
+
     // Install secrets are machine credentials, not wizard input. Generate them
     // before boot so the VM and managed services can start alongside onboarding.
     await ensureFirstLaunchInstallSecrets();
@@ -934,8 +951,8 @@ async function initUI() {
 
   Electron.app.setAboutPanelOptions({
     // also needs to be updated in electron-builder.yml
-    copyright:          'Copyright © 2025-2026 Merchant Protocol LLC',
-    applicationName:    `${ Electron.app.name } by Merchant Protocol`,
+    copyright:          'Copyright © 2025-2026 Praxeic Inc',
+    applicationName:    `${ Electron.app.name } by Praxeic`,
     applicationVersion: `Version ${ new BuildIdentityDisplay().withVersion(await getVersion()) }`,
     iconPath:           path.join(paths.resources, 'icons', 'sulla-app-icon.png'),
   });
@@ -1301,16 +1318,27 @@ Electron.app.on('before-quit', async(event) => {
   }
   // Quitting on Finishing drops sign-ins held only in memory: the wizard
   // asks first and quits again itself if the owner confirms.
-  if (!isRestartRequested() && window.holdQuitForFirstRun()) {
+  if (shouldHoldQuitForFirstRun(() => window.holdQuitForFirstRun())) {
     console.log('[Shutdown] before-quit: held while the first-run wizard asks to confirm');
     event.preventDefault();
 
     return;
   }
   shuttingDown = true;
+  try { getWakeAdmission().dispose() } catch { /* not ready */ }
+  const shutdownStartedAt = Date.now();
+  let shutdownDeadlineReached = false;
+  const logShutdownPhase = (label: string, startedAt: number, result: string = 'ok') => {
+    const message = `phase=${ label } ms=${ Date.now() - startedAt } result=${ result }`;
+
+    console.log(`[Shutdown] ${ message }`);
+    sullaLog({ topic: 'shutdown', level: result === 'ok' ? 'info' : 'warn', message });
+  };
   event.preventDefault();
   // Remove native page surfaces immediately so each agent renderer can paint
   // the original StartupOverlay in shutdown mode during the slower phases.
+  const overlayStartedAt = Date.now();
+  let overlayResult = 'ok';
   const agentWindows = window.getAgentWindows();
   for (const agentWindow of agentWindows) {
     if (agentWindow.isDestroyed()) continue;
@@ -1320,34 +1348,65 @@ Electron.app.on('before-quit', async(event) => {
       }
       agentWindow.webContents.send('app:shutting-down');
     } catch (error) {
+      overlayResult = 'partial';
       console.warn(`[Shutdown] Could not prepare shutdown overlay for agent window ${ agentWindow.id }:`, error);
     }
   }
+  logShutdownPhase('agent-window-overlays', overlayStartedAt, overlayResult);
+  const internalTabsStartedAt = Date.now();
+  console.log('[Shutdown] phase=internal-tab-views.beginShutdown status=starting');
   void import('@pkg/window/internalTabViewManager')
-    .then(({ InternalTabViewManager }) => InternalTabViewManager.getInstance().beginShutdown())
-    .catch(error => console.warn('[Shutdown] Internal tab view shutdown gate failed:', error));
+    .then(({ InternalTabViewManager }) => {
+      InternalTabViewManager.getInstance().beginShutdown();
+      logShutdownPhase('internal-tab-views.beginShutdown', internalTabsStartedAt);
+    })
+    .catch(error => {
+      console.warn('[Shutdown] Internal tab view shutdown gate failed:', error);
+      logShutdownPhase('internal-tab-views.beginShutdown', internalTabsStartedAt, 'error');
+    });
+  const browserTabsStartedAt = Date.now();
+  console.log('[Shutdown] phase=browser-tab-views.beginShutdown status=starting');
   void import('@pkg/window/browserTabViewManager')
-    .then(({ BrowserTabViewManager }) => BrowserTabViewManager.getInstance().beginShutdown())
-    .catch(error => console.warn('[Shutdown] Browser tab view shutdown gate failed:', error));
+    .then(({ BrowserTabViewManager }) => {
+      BrowserTabViewManager.getInstance().beginShutdown();
+      logShutdownPhase('browser-tab-views.beginShutdown', browserTabsStartedAt);
+    })
+    .catch(error => {
+      console.warn('[Shutdown] Browser tab view shutdown gate failed:', error);
+      logShutdownPhase('browser-tab-views.beginShutdown', browserTabsStartedAt, 'error');
+    });
+  const readinessStartedAt = Date.now();
   agentExecutionReadiness.close();
+  logShutdownPhase('agent-execution-readiness.close', readinessStartedAt);
   const agentDrain = import('@pkg/agent/services/BackendGraphWebSocketService').then(({ drainAgentExecution }) => drainAgentExecution());
   console.log('[Shutdown] before-quit: preventDefault called, closing HTTP servers');
 
-  // ── Safety-net: force-exit if graceful shutdown exceeds 90 seconds ──
-  // Increased from 30s to 90s to allow database containers (MySQL, Postgres)
-  // enough time to flush buffers and shut down cleanly.
-  const SHUTDOWN_DEADLINE_MS = 90_000;
+  // ── Safety-net: force-exit if graceful shutdown exceeds 60 seconds ──
+  // The detached macOS installer has its own process-tree stop/kill sequence;
+  // never let this deadline await VM teardown and strand the update handoff.
+  const SHUTDOWN_DEADLINE_MS = 60_000;
   const forceExitTimer = setTimeout(() => {
-    void (async() => {
-      sullaLog({ topic: 'shutdown', level: 'error', message: `Graceful shutdown exceeded ${ SHUTDOWN_DEADLINE_MS / 1000 }s — force-exiting` });
-      console.error(`[Shutdown] Graceful shutdown exceeded ${ SHUTDOWN_DEADLINE_MS / 1000 }s — force-exiting`);
-      if (isRestartRequested()) {
-        gone = true;
-        console.error('[Restart] Hard shutdown deadline reached; terminating the owned runtime before restart handoff');
-        await forceStopOwnedSullaRuntime().catch(error => console.error('[Restart] Forced runtime stop failed', error));
-        completeRestart();
-      } else process.exit(1);
-    })();
+    shutdownDeadlineReached = true;
+    const deadlineMessage = `Graceful shutdown exceeded ${ SHUTDOWN_DEADLINE_MS / 1000 }s — force-exiting`;
+
+    sullaLog({ topic: 'shutdown', level: 'error', message: deadlineMessage });
+    console.error(`[Shutdown] ${ deadlineMessage }`);
+    logShutdownPhase('graceful-total', shutdownStartedAt, 'deadline');
+    if (isRestartRequested()) {
+      gone = true;
+      console.error('[Restart] Hard shutdown deadline reached; terminating the owned runtime before restart handoff');
+      const runtimeStopStartedAt = Date.now();
+      try {
+        forceStopOwnedSullaRuntime();
+        logShutdownPhase('runtime.force-stop.deadline', runtimeStopStartedAt);
+      } catch (error) {
+        console.error('[Restart] Forced runtime stop failed', error);
+        logShutdownPhase('runtime.force-stop.deadline', runtimeStopStartedAt, 'error');
+      }
+      // The synchronous SIGKILL above cannot be delayed by runtime teardown;
+      // update handoff now reaches app.exit instead of waiting on a promise.
+      completeRestart();
+    } else process.exit(1);
   }, SHUTDOWN_DEADLINE_MS);
 
   // Keep this referenced: otherwise the safety deadline cannot rescue a process
@@ -1389,7 +1448,7 @@ Electron.app.on('before-quit', async(event) => {
   if (isRestartRequested()) {
     console.log(`[Restart] Graceful shutdown started for ${ restartKind() } restart`);
   }
-  // Restart phases are budgeted to finish before the 90s overall deadline.
+  // Restart phases are budgeted to finish before the 60s overall deadline.
   const restart = isRestartRequested();
   const phaseTimeout = (quitMs: number, restartMs: number) => restart ? restartMs : quitMs;
 
@@ -1421,6 +1480,16 @@ Electron.app.on('before-quit', async(event) => {
     await withTimeout('previewShares.closeAll', phaseTimeout(3_000, 2_000), previewShares.closeAll());
   } catch (err) {
     console.error('[Shutdown] Preview share shutdown error:', err);
+  }
+
+  // Restore armed Twilio voice webhooks and stop any dedicated live-voice tunnel
+  // BEFORE the secrets server and Vault shut down so credentials remain available.
+  try {
+    const { TwilioVoiceShutdownRegistry } = await import('@pkg/main/voice/twilio/lifecycle');
+
+    await withTimeout('twilioVoiceBridge.shutdownAll', phaseTimeout(6_000, 4_000), TwilioVoiceShutdownRegistry.shutdownAll(6_000));
+  } catch (err) {
+    console.error('[Shutdown] Twilio voice bridge shutdown error:', err);
   }
 
   // Shut down threat-proxy host-side refresh timer. The proxy container lives
@@ -1467,14 +1536,15 @@ Electron.app.on('before-quit', async(event) => {
     await withTimeout('docker-containers-stop', phaseTimeout(45_000, 10_000), (async() => {
       try {
         const run = util.promisify(execFile);
-        const { stdout } = await run('docker', ['ps', '-q'], { timeout: 5_000 });
+        const env = new SullaDockerEnvironment().buildEnv();
+        const { stdout } = await run('docker', ['ps', '-q'], { timeout: 5_000, env });
         const ids = stdout.trim();
 
         if (ids) {
           const containerIds = ids.split('\n').filter(Boolean);
 
           sullaLog({ topic: 'shutdown', level: 'info', message: `Gracefully stopping ${ containerIds.length } container(s) with 30s timeout` });
-          await run('docker', ['stop', '-t', '30', ...containerIds], { timeout: phaseTimeout(40_000, 9_000) });
+          await run('docker', ['stop', '-t', '30', ...containerIds], { timeout: phaseTimeout(40_000, 9_000), env });
           sullaLog({ topic: 'shutdown', level: 'info', message: 'All containers stopped gracefully' });
         }
       } catch (err: any) {
@@ -1503,6 +1573,7 @@ Electron.app.on('before-quit', async(event) => {
     handleFailure(ex);
   } finally {
     gone = true;
+    if (!shutdownDeadlineReached) logShutdownPhase('graceful-total', shutdownStartedAt);
     sullaLog({ topic: 'shutdown', level: 'info', message: 'Calling app.quit()' });
     if (process.env['APPIMAGE']) {
       await integrationManager.removeSymlinksOnly();

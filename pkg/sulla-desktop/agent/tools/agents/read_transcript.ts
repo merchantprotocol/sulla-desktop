@@ -1,20 +1,28 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { TranscriptReadRepository } from '../../app/Repositories/TranscriptReadRepository';
-import { TranscriptReadService, type TranscriptReadInput } from '../../app/Services/TranscriptReadService';
+import { BoundedTranscriptReadService, type BoundedTranscriptReadInput } from '../../app/Services/BoundedTranscriptReadService';
+import { TranscriptReadService } from '../../app/Services/TranscriptReadService';
 import { BaseTool, ToolResponse } from '../base';
 
 export class ReadTranscriptWorker extends BaseTool {
   name = '';
   description = '';
 
-  constructor(private readonly transcripts: TranscriptReadService = new TranscriptReadService(new TranscriptReadRepository())) { super(); }
+  private readonly transcripts: BoundedTranscriptReadService;
 
-  protected async _validatedCall(input: TranscriptReadInput): Promise<ToolResponse> {
+  /** Accepts a plain reader (wrapped in the byte budget) or an already-bounded one. */
+  constructor(transcripts: TranscriptReadService | BoundedTranscriptReadService = new TranscriptReadService(new TranscriptReadRepository())) {
+    super();
+    this.transcripts = transcripts instanceof BoundedTranscriptReadService ? transcripts : new BoundedTranscriptReadService(transcripts);
+  }
+
+  protected async _validatedCall(input: BoundedTranscriptReadInput): Promise<ToolResponse> {
     const page = await this.transcripts.read(input);
-    return { successBoolean: true, responseString: JSON.stringify(page, null, 2) };
+    // Compact JSON: the bounded reader budgets the exact compact bytes sent over the relay.
+    return { successBoolean: true, responseString: JSON.stringify(page) };
   }
 }

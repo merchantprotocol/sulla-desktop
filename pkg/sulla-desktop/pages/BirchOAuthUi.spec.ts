@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 // @vitest-environment jsdom
@@ -23,7 +23,7 @@ const uiMocks = vi.hoisted(() => {
       beta:            false,
       comingSoon:      false,
       version:         '1.0.0',
-      developer:       'Merchant Protocol',
+      developer:       'Praxeic',
       authType:        'oauth',
       oauth:           true,
       oauthProviderId: 'birch',
@@ -42,7 +42,7 @@ const uiMocks = vi.hoisted(() => {
       beta:            false,
       comingSoon:      false,
       version:         '1.0.0',
-      developer:       'Merchant Protocol',
+      developer:       'Praxeic',
       authType:        'oauth',
       oauth:           true,
       oauthProviderId: 'google',

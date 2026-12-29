@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -113,6 +113,18 @@ export interface AgentJobTask extends ResultTracking {
   /** Route-independent exact override marker, including Grok's approved subscription identity. */
   modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
   runLocation?: 'vm' | 'container';
+  /** Per-launch "Run sandboxed" override; undefined defers to the agent definition. */
+  sandboxed?: boolean;
+  /** Per-launch shared-workspace repo (canonical owner/name). */
+  workspaceRepo?: string;
+  /** Per-launch requested branch in workspaceRepo. Distinct from `branch`, the branch observed for workspacePath. */
+  workspaceBranch?: string;
+  /** Per-launch workspace need override (spawn_agent `workspace`): code or none. */
+  workspaceNeed?: import('../../services/workspaces/WorkspaceNeedPolicy').WorkspaceNeed;
+  /** The first launch's workspace decision; every later launch of this task reuses it (TaskWorkspacePin). */
+  workspaceDecision?: import('../../services/workspaces/WorkspaceNeedPolicy').WorkspaceNeedDecision;
+  /** The mode the first lifecycle actually ran in; resumes are pinned to it (AgentContainerLifecycleRun.pinnedWorkspaceMode). */
+  workspaceMode?: import('../../services/workspaces/TaskWorkspacePin').PinnedWorkspaceMode;
   workspacePath?: string;
   /** Git branch observed for workspacePath when the task was launched. */
   branch?: string;
@@ -149,16 +161,30 @@ export interface AgentJobTask extends ResultTracking {
   requestedVisibility?: 'tab';
   /** Why a requested tab ran hidden instead (see TabVisibilityResolver). */
   downgradeReason?: string;
+  /** An agent's foreground-tab request and its outcome (AgentTabForegroundPolicy); absent means background. */
+  foregroundRequest?: { granted: boolean; reason: string; refusal?: string; message: string; decidedAt: number };
   stoppedBy?: { agentId: string; threadId: string } | { system: string } | 'human';
   stopReason?: string;
   /** Durable leaf-worker wait details while status is parked. */
   waitReason?: string;
+  /** Number of open direct child tasks this task was waiting on when parked. */
+  waitingOnChildren?: number;
   /** Atomic, per-transition outbox; cleared only after the durable parent inbox accepts the notice. */
   parentLifecycleNotices?: AgentParentLifecycleNotice[];
   /** A stopped-task lifecycle notice owns the parent wake; late results remain persisted but do not notify twice. */
   parentLifecycleWakeOwner?: 'lifecycle';
   /** Consecutive delegated wake turns that produced no assistant output. */
   emptyWakeCount?: number;
+  /** Durable settlement state: the one contract reminder was sent (survives restarts and dormant wakes). */
+  reminderSent?: boolean;
+  /** Durable settlement state: auto-parks taken for turns that ended without returning. */
+  autoParkCount?: number;
+  /** Consecutive turns that ended with only "[SILENT]" and no tool call. */
+  silentTurnCount?: number;
+  /** Stable input ids a no_progress_park already consumed; a wake carrying only these is ignored. */
+  consumedInputIds?: string[];
+  /** Set once a no_progress_park raised its one manager blocker; cleared when fresh input resumes the task. */
+  noProgressBlockerPostedAt?: number;
   wakeAt?: number;
   /** Monotonic execution generation; legacy tasks are generation 1. */
   generation?: number;
@@ -194,6 +220,8 @@ export interface AgentJob {
   /** Normalized relational parent task identity populated by persistence. */
   parentJobId?: string | null;
   parentTaskIndex?: number | null;
+  /** True when spawned from a reused completed delegated chat; detached from the finished job's lineage. */
+  parentJobDetached?: boolean;
   visibility?: AgentJobVisibility;
   projectTaskIds?: string[];
   completionDeliveredAt?: number | null;

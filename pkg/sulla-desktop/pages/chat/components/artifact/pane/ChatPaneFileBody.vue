@@ -1,53 +1,78 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
   <div class="cpane-file" :class="{ 'cpane-file--fill': fills }">
     <FilesAppFrame
-      v-if="isGrantedFilesApp && filesAppInspect"
+      v-if="isInteractiveFilesApp && filesAppInspect"
+      :key="`${props.fileId}:${filesAppMountEpoch}`"
       :file-id="activeFileId"
       :inspect="filesAppInspect"
       :ipc="filesAppIpc"
-      :page-updated="pageUpdated"
-      @allow="allowFilesApp"
-      @deny="denyFilesApp"
-      @revoke="revokeFilesApp"
-      @reload-page="handleReloadFilesApp"
       @open-external="openExternalUrl"
       @navigated="handleFilesAppNavigated"
       @session-revoked="handleFilesAppSessionRevoked"
+      @open-failed="handleFilesAppOpenFailed"
     />
     <template v-else>
-      <FilesAppTrustBanner
-        v-if="showFilesAppBanner && filesAppInspect"
-        :inspect="filesAppInspect"
-        :busy="filesAppBusy"
-        :error="filesAppError"
-        @allow="allowFilesApp"
-        @deny="denyFilesApp"
-        @revoke="revokeFilesApp"
-      />
       <ChatPaneNotice v-if="!view" tone="loading" message="Loading preview…" />
       <ChatPaneNotice v-else-if="view.status === 'notice'" :tone="view.reason === 'empty' ? 'info' : 'error'" :message="view.message">
         <button v-if="view.canOpenInTab" type="button" @click="emit('open-in-tab')">Open in tab</button>
         <button v-if="view.reason === 'error' || view.reason === 'offline'" type="button" @click="reload">Try again</button>
       </ChatPaneNotice>
       <template v-else-if="view.status === 'ready'">
-        <InlineHtmlPreview
-          v-if="view.body.kind === 'html'"
-          :key="'html-' + view.document.versionId"
-          class="cpane-html"
-          :file-id="view.document.fileId"
-          :name="view.document.name"
-          :path="view.document.path"
-          :source="view.body.source"
-          :asset-base-url="view.body.assetBaseUrl"
-          view="desktop"
-          @open-in-tab="emit('open-in-tab')"
-        />
+        <div v-if="view.body.kind === 'html'" class="cpane-html-wrap">
+          <div class="cpane-html-bar" role="toolbar" :aria-label="'Preview controls for ' + view.document.name">
+            <button
+              class="cpane-html-action"
+              type="button"
+              :aria-label="'Desktop width for ' + view.document.name"
+              title="Desktop width"
+              :aria-pressed="htmlView === 'desktop'"
+              @click="htmlView = 'desktop'"
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="8" rx="1.5" /><path d="M6 13.5h4" /></svg><span>Desktop</span>
+            </button>
+            <button
+              class="cpane-html-action"
+              type="button"
+              :aria-label="'Phone width for ' + view.document.name"
+              title="Phone width"
+              :aria-pressed="htmlView === 'phone'"
+              @click="htmlView = 'phone'"
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="2" width="7" height="12" rx="1.5" /><path d="M7.3 12h1.4" /></svg><span>Phone</span>
+            </button>
+            <span class="cpane-html-spacer" />
+            <button
+              class="cpane-html-action"
+              type="button"
+              :aria-label="'Full screen preview of ' + view.document.name"
+              title="Full screen"
+              @click="openHtmlFullscreen"
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5H2.5V6M10 2.5h3.5V6M6 13.5H2.5V10M10 13.5h3.5V10" /></svg><span>Full screen</span>
+            </button>
+          </div>
+          <InlineHtmlPreview
+            ref="htmlPreviewComponent"
+            :key="'html-' + view.document.versionId"
+            class="cpane-html"
+            :file-id="view.document.fileId"
+            :name="view.document.name"
+            :path="view.document.path"
+            :source="view.body.source"
+            :asset-base-url="view.body.assetBaseUrl"
+            :view="htmlView"
+            :download-busy="downloadAction.state.busy"
+            :download-error="downloadAction.state.error"
+            @download="downloadActiveFile"
+            @open-in-tab="emit('open-in-tab')"
+          />
+        </div>
         <div v-else-if="view.body.kind === 'image'" class="cpane-well cpane-image">
           <InlineImagePreview
             :key="'image-' + view.document.versionId"
@@ -88,7 +113,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 
 import InlineHtmlPreview from '@pkg/pages/chat/components/files/InlineHtmlPreview.vue';
 import InlineImagePreview from '@pkg/pages/chat/components/files/InlineImagePreview.vue';
@@ -98,8 +123,9 @@ import type { ChatPaneFileDocument, ChatPaneFileView } from '@pkg/pages/chat/ser
 import type { ChatPaneServices } from '@pkg/pages/chat/services/pane/ChatPaneServices';
 import FilesAppFrame from '@pkg/pages/files/apps/FilesAppFrame.vue';
 import { FilesAppIpcClient } from '@pkg/pages/files/apps/FilesAppIpcClient';
-import FilesAppTrustBanner from '@pkg/pages/files/apps/FilesAppTrustBanner.vue';
-import type { FilesAppInspectResult } from '@pkg/shared/filesAppBridge';
+import { FileDownloadAction } from '@pkg/pages/files/FileDownloadAction';
+import type { FilesAppInspectResult, FilesAppSessionRevokedEvent } from '@pkg/shared/filesAppBridge';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import ChatPaneNotice from './ChatPaneNotice.vue';
 import ChatPanePdfBody from './ChatPanePdfBody.vue';
@@ -110,25 +136,31 @@ const emit = defineEmits<{ meta: [meta: ChatPaneBodyMeta]; 'active-file': [fileI
 type ShownView = Exclude<ChatPaneFileView, { status: 'cancelled' }>;
 const view = shallowRef<ShownView | null>(null);
 const activeFileId = ref(props.fileId);
+const htmlView = ref<'desktop' | 'phone'>('desktop');
+const htmlPreviewComponent = ref<InstanceType<typeof InlineHtmlPreview> | null>(null);
+const downloadAction = FileDownloadAction.forIpc(ipcRenderer, () => activeFileId.value);
 const filesAppIpc = new FilesAppIpcClient();
 const filesAppInspect = shallowRef<FilesAppInspectResult | null>(null);
-const filesAppBusy = ref(false);
-const filesAppError = ref('');
-const pageUpdated = ref(false);
+const filesAppMountEpoch = ref(0);
+const filesAppOpenFailed = ref(false);
 
-const isGrantedFilesApp = computed(() => Boolean(
-  filesAppInspect.value?.hasManifest
+const isInteractiveFilesApp = computed(() => Boolean(
+  !filesAppOpenFailed.value
+  && filesAppInspect.value?.hasManifest
   && filesAppInspect.value.valid
-  && filesAppInspect.value.pageAllowed
-  && filesAppInspect.value.grantStatus === 'granted',
-));
-const showFilesAppBanner = computed(() => Boolean(
-  filesAppInspect.value && (filesAppInspect.value.hasManifest || filesAppInspect.value.rootFolderRejectedReason),
+  && filesAppInspect.value.pageAllowed,
 ));
 const fills = computed(() => (
-  isGrantedFilesApp.value
+  isInteractiveFilesApp.value
   || (view.value?.status === 'ready' && view.value.body.kind === 'html')
 ));
+function openHtmlFullscreen(event: MouseEvent): void {
+  htmlPreviewComponent.value?.openFullscreen(event.currentTarget as HTMLElement);
+}
+function downloadActiveFile(): Promise<void> {
+  if (view.value?.status !== 'ready') return Promise.resolve();
+  return downloadAction.download(view.value.document.name, view.value.document.versionId || undefined);
+}
 const watcher = props.services.createFileWatcher();
 const requestId = `pane-${ crypto.randomUUID() }`;
 let releaseCurrent: () => void = () => undefined;
@@ -152,7 +184,7 @@ async function inspectFilesApp(fileId: string): Promise<FilesAppInspectResult | 
   try {
     const result = await filesAppIpc.inspect(fileId);
     if (!result.ok) return null;
-    if (result.data.hasManifest || result.data.rootFolderRejectedReason) {
+    if (result.data.hasManifest && result.data.valid && result.data.pageAllowed) {
       return result.data;
     }
     return null;
@@ -167,17 +199,17 @@ function watchActiveDocument(fileId: string, versionId: string): void {
     return;
   }
   watcher.watch(fileId, versionId, nextVersion => {
-    if (isGrantedFilesApp.value && nextVersion !== 'deleted') {
-      // Non-destructive update indicator: never auto-remount a live Files App iframe.
-      pageUpdated.value = true;
-      return;
-    }
+    if (isInteractiveFilesApp.value && nextVersion !== 'deleted') return;
     void load(activeFileId.value);
   });
 }
 
-async function load(targetFileId = activeFileId.value): Promise<void> {
+async function load(targetFileId = activeFileId.value, options?: { allowInteractive?: boolean }): Promise<void> {
   const mine = ++sequence;
+  if (targetFileId !== activeFileId.value) {
+    htmlView.value = 'desktop';
+    downloadAction.state.error = '';
+  }
   activeFileId.value = targetFileId;
   const result = await props.services.fileLoader.load(targetFileId, requestId);
   if (disposed || mine !== sequence || result.view.status === 'cancelled') {
@@ -185,8 +217,9 @@ async function load(targetFileId = activeFileId.value): Promise<void> {
     return;
   }
 
+  const allowInteractive = options?.allowInteractive !== false;
   let nextInspect: FilesAppInspectResult | null = null;
-  if (isHtmlCandidate(result.view)) {
+  if (allowInteractive && isHtmlCandidate(result.view)) {
     nextInspect = await inspectFilesApp(targetFileId);
     if (disposed || mine !== sequence) {
       result.release();
@@ -194,26 +227,22 @@ async function load(targetFileId = activeFileId.value): Promise<void> {
     }
   }
 
-  const granted = Boolean(
-    nextInspect?.hasManifest
+  const interactive = Boolean(
+    allowInteractive
+    && nextInspect?.hasManifest
     && nextInspect.valid
-    && nextInspect.pageAllowed
-    && nextInspect.grantStatus === 'granted',
+    && nextInspect.pageAllowed,
   );
 
-  // Swap only once the new version is ready, so a live refresh never flashes a blank pane.
+  // Keep the fallback preview grant alive so @open-failed can fall back cleanly
+  // to read-only InlineHtmlPreview with working relative assets.
   const previousRelease = releaseCurrent;
-  if (granted) {
-    result.release();
-    releaseCurrent = () => undefined;
-  } else {
-    releaseCurrent = result.release;
-  }
-  filesAppInspect.value = nextInspect;
-  pageUpdated.value = false;
+  releaseCurrent = result.release;
+  filesAppOpenFailed.value = !allowInteractive;
+  filesAppInspect.value = interactive ? nextInspect : null;
   view.value = result.view;
   previousRelease();
-  publishMeta(result.view, granted);
+  publishMeta(result.view, interactive);
 
   const document = 'document' in result.view ? result.view.document : undefined;
   const deleted = result.view.status === 'notice' && result.view.reason === 'deleted';
@@ -223,10 +252,13 @@ async function load(targetFileId = activeFileId.value): Promise<void> {
 
 function reload(): void {
   view.value = null;
+  filesAppOpenFailed.value = false;
+  filesAppInspect.value = null;
+  filesAppMountEpoch.value += 1;
   void load(activeFileId.value);
 }
 
-function publishMeta(next: ShownView, grantedFilesApp = false): void {
+function publishMeta(next: ShownView, interactiveFilesApp = false): void {
   const document = 'document' in next ? next.document : undefined;
   if (!document) {
     emit('meta', { canOpenInTab: false });
@@ -239,96 +271,45 @@ function publishMeta(next: ShownView, grantedFilesApp = false): void {
     location:     document.path,
     updatedAt:    document.updatedAt ?? null,
     icon,
-    canOpenInTab: grantedFilesApp || next.status === 'ready' || next.canOpenInTab,
+    canOpenInTab: interactiveFilesApp || next.status === 'ready' || next.canOpenInTab,
   });
 }
 
-async function allowFilesApp(): Promise<void> {
-  const inspected = filesAppInspect.value;
-  if (!inspected?.manifestSha256 || filesAppBusy.value) return;
-  filesAppBusy.value = true;
-  filesAppError.value = '';
-  try {
-    const result = await filesAppIpc.grant({
-      collectionId:   inspected.collectionId,
-      rootFolder:     inspected.rootFolder,
-      manifestSha256: inspected.manifestSha256,
-    });
-    if (disposed) return;
-    if (!result.ok) {
-      filesAppError.value = result.error;
-      return;
-    }
-    const refreshed = await inspectFilesApp(activeFileId.value);
-    if (disposed) return;
-    filesAppInspect.value = refreshed;
-    pageUpdated.value = false;
-    if (refreshed?.grantStatus === 'granted') {
-      releaseCurrent();
-      releaseCurrent = () => undefined;
-      if (view.value) publishMeta(view.value, true);
-    }
-  } finally {
-    if (!disposed) filesAppBusy.value = false;
+function fallbackToReadOnlyPreview(): void {
+  htmlView.value = 'desktop';
+  downloadAction.state.error = '';
+  filesAppOpenFailed.value = true;
+  if (view.value) {
+    publishMeta(view.value, false);
+  }
+  const currentDocId = view.value && 'document' in view.value ? view.value.document?.fileId : undefined;
+  if (!view.value || currentDocId !== activeFileId.value) {
+    void load(activeFileId.value, { allowInteractive: false });
   }
 }
 
-async function denyFilesApp(): Promise<void> {
-  const inspected = filesAppInspect.value;
-  if (!inspected?.manifestSha256 || filesAppBusy.value) return;
-  filesAppBusy.value = true;
-  filesAppError.value = '';
-  try {
-    const result = await filesAppIpc.deny({
-      collectionId:   inspected.collectionId,
-      rootFolder:     inspected.rootFolder,
-      manifestSha256: inspected.manifestSha256,
-    });
-    if (disposed) return;
-    if (!result.ok) {
-      filesAppError.value = result.error;
-      return;
-    }
-    filesAppInspect.value = await inspectFilesApp(activeFileId.value);
-  } finally {
-    if (!disposed) filesAppBusy.value = false;
+function handleFilesAppOpenFailed(): void {
+  fallbackToReadOnlyPreview();
+}
+
+function handleFilesAppSessionRevoked(reason?: FilesAppSessionRevokedEvent['reason']): void {
+  if (reason === 'closed' || reason === 'shutdown') {
+    filesAppInspect.value = null;
+    fallbackToReadOnlyPreview();
+    return;
   }
-}
-
-async function revokeFilesApp(): Promise<void> {
-  const inspected = filesAppInspect.value;
-  if (!inspected || filesAppBusy.value) return;
-  filesAppBusy.value = true;
-  filesAppError.value = '';
-  try {
-    const result = await filesAppIpc.revoke({
-      collectionId: inspected.collectionId,
-      rootFolder:   inspected.rootFolder,
-    });
-    if (disposed) return;
-    if (!result.ok) {
-      filesAppError.value = result.error;
-      return;
-    }
-    pageUpdated.value = false;
-    await load(activeFileId.value);
-  } finally {
-    if (!disposed) filesAppBusy.value = false;
-  }
-}
-
-function handleReloadFilesApp(): void {
-  pageUpdated.value = false;
-}
-
-function handleFilesAppSessionRevoked(): void {
-  pageUpdated.value = false;
+  filesAppOpenFailed.value = false;
+  filesAppInspect.value = null;
+  filesAppMountEpoch.value += 1;
   void load(activeFileId.value);
 }
 
 async function handleFilesAppNavigated(target: { fileId: string; name: string; path: string }): Promise<void> {
+  const mountEpoch = filesAppMountEpoch.value;
   activeFileId.value = target.fileId;
-  pageUpdated.value = false;
+  htmlView.value = 'desktop';
+  downloadAction.state.error = '';
+  filesAppOpenFailed.value = false;
   emit('active-file', target.fileId);
   emit('meta', {
     name:         target.name,
@@ -337,14 +318,14 @@ async function handleFilesAppNavigated(target: { fileId: string; name: string; p
     canOpenInTab: true,
   });
   const refreshed = await inspectFilesApp(target.fileId);
-  if (disposed || activeFileId.value !== target.fileId) return;
+  if (disposed || activeFileId.value !== target.fileId || filesAppMountEpoch.value !== mountEpoch) return;
   if (refreshed) {
     filesAppInspect.value = refreshed;
   }
   watcher.stop();
   const nextResult = await props.services.fileLoader.load(target.fileId, requestId);
   nextResult.release();
-  if (disposed || activeFileId.value !== target.fileId) return;
+  if (disposed || activeFileId.value !== target.fileId || filesAppMountEpoch.value !== mountEpoch) return;
   const document = 'document' in nextResult.view ? nextResult.view.document : undefined;
   if (document?.versionId) {
     watchActiveDocument(target.fileId, document.versionId);
@@ -354,6 +335,19 @@ async function handleFilesAppNavigated(target: { fileId: string; name: string; p
 function openExternalUrl(href: string): void {
   void props.services.tabs.openUrl(href);
 }
+
+watch(
+  () => props.fileId,
+  nextFileId => {
+    if (!nextFileId || nextFileId === activeFileId.value) return;
+    htmlView.value = 'desktop';
+    downloadAction.state.error = '';
+    filesAppOpenFailed.value = false;
+    filesAppInspect.value = null;
+    filesAppMountEpoch.value += 1;
+    void load(nextFileId);
+  },
+);
 
 onMounted(() => { void load(props.fileId) });
 onBeforeUnmount(() => {
@@ -366,9 +360,19 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .cpane-file.cpane-file--fill { flex: 1 1 0; min-height: 0; }
+.cpane-html-wrap { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.cpane-html-bar { display: flex; flex: none; align-items: center; gap: 4px; height: 38px; padding: 0 12px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface); }
+.cpane-html-spacer { flex: 1; }
+.cpane-html-action { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 28px; height: 28px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; }
+.cpane-html-action:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+.cpane-html-action:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
+.cpane-html-action[aria-pressed='true'] { background: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-surface)); color: var(--primary-color-text-override, var(--accent-primary)); }
+.cpane-html-action svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .cpane-html { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .cpane-html :deep(.html-stage) { flex: 1; min-height: 0; background: var(--bg-page); }
-.cpane-html :deep(.html-stage webview) { height: 100%; min-height: 0; }
+.cpane-html :deep(.html-stage.view-desktop webview) { height: 100%; min-height: 0; }
+.cpane-html :deep(.html-stage.view-phone) { overflow: auto; background: var(--bg-surface-alt); }
+.cpane-html :deep(.html-stage.view-phone webview) { height: min(760px, calc(100% - 16px)); min-height: 560px; }
 .cpane-file { display: flex; flex: 1 0 auto; flex-direction: column; }
 .cpane-well { display: flex; flex: 1 0 auto; align-items: flex-start; justify-content: center; padding: 28px; background: var(--bg-surface-alt); }
 .cpane-image :deep(.inline-image-preview) { background: transparent; }

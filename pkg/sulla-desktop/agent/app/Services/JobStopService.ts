@@ -1,10 +1,11 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { Service, type Clock } from '@sulla/foundation';
 import { StopPrincipal, type StopPrincipalValue } from '../ValueObjects/StopPrincipal';
 import { JobRuntimeRegistry } from './JobRuntimeRegistry';
 import { JobTaskLocator } from './JobTaskLocator';
+import { StrandedTaskPolicy } from './StrandedTaskPolicy';
 import type { AgentStateService } from './AgentStateService';
 
 export type StopOutcome = 'stopped' | 'not-found' | 'already-finished' | 'forbidden';
@@ -29,13 +30,19 @@ export class JobStopService extends Service {
   async stopTask(jobId: string, taskIndex: number, principal: StopPrincipalValue, reason: string): Promise<StopOutcome> {
     const job = await this.states.jobForWrite(jobId); const task = job?.tasks[taskIndex];
     if (!job || !task) return 'not-found';
-    if (!['running','parked'].includes(job.status) || !['queued','running','parked'].includes(task.status)) return 'already-finished';
+    const strandedTask = StrandedTaskPolicy.isStrandedTask(job, task);
+    const stoppableJob = ['running', 'parked'].includes(job.status) || (job.status === 'failed' && strandedTask);
+    const stoppableTask = ['queued', 'running', 'parked'].includes(task.status) || strandedTask;
+    if (!stoppableJob || !stoppableTask) return 'already-finished';
     if (principal.kind === 'agent' && !await this.taskLocator.isAncestorThread(job, principal.threadId)) return 'forbidden';
     const stoppedAt = this.clock.now().getTime(); const stoppedBy = StopPrincipal.attribution(principal);
     const updated = await this.states.mutateJob(jobId, current => {
-      const currentTask = current.tasks[taskIndex]; if (!currentTask || !['queued','running','parked'].includes(currentTask.status)) return undefined;
+      const currentTask = current.tasks[taskIndex];
+      if (!currentTask) return undefined;
+      const canStop = ['queued', 'running', 'parked'].includes(currentTask.status) || StrandedTaskPolicy.isStrandedTask(current, currentTask);
+      if (!canStop) return undefined;
       const tasks = current.tasks.map((item, index) => index === taskIndex ? { ...item, status: 'stopped' as const, finishedAt: stoppedAt, stoppedBy, stopReason: reason } : item);
-      const settlesJob = tasks.every(item => !['queued','running','parked'].includes(item.status));
+      const settlesJob = tasks.every(item => !['queued', 'running', 'parked'].includes(item.status));
       return { ...current, tasks, ...(settlesJob ? { status: 'stopped' as const, finishedAt: stoppedAt, stoppedBy, stopReason: reason } : {}) };
     });
     if (!updated) return 'already-finished'; this.runtime.abortScopes.get(jobId)?.abortTask(taskIndex); return 'stopped';
@@ -48,7 +55,8 @@ export class JobStopService extends Service {
 
   async stopCascade(jobId: string, principal: StopPrincipalValue, reason: string): Promise<StopOutcome> {
     const root = await this.states.jobForWrite(jobId); if (!root) return 'not-found';
-    if (!['running','parked'].includes(root.status)) return 'already-finished';
+    const strandedRoot = root.status === 'failed' && StrandedTaskPolicy.isStrandedJob(root);
+    if (!['running', 'parked'].includes(root.status) && !strandedRoot) return 'already-finished';
     if (principal.kind === 'agent' && !await this.taskLocator.isAncestorThread(root, principal.threadId)) return 'forbidden';
     const stoppedIds = await this.states.stopCascade(jobId, StopPrincipal.attribution(principal), reason);
     for (const stoppedId of stoppedIds) this.runtime.abortScopes.get(stoppedId)?.abortJob();

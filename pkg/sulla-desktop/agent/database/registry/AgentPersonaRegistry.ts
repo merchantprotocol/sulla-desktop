@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -30,6 +30,8 @@ export interface ChatMessage {
   content:   string;
   metadata?: ChatMessageMetadata;
   readinessCleared?: boolean;
+  /** Stable key for a transient memory-admission notice. */
+  memoryWaitNoticeId?: string;
   terminalRunError?: boolean;
   decisionFollowUpId?: string;
   chatToolActivity?: import('../../tools/ChatToolReporting').ChatToolActivity;

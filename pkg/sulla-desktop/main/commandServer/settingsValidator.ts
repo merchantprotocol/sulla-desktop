@@ -2,7 +2,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Portions Copyright SUSE LLC and the Rancher Desktop contributors, licensed under
 // the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-// Modifications Copyright (c) 2025-2026 Merchant Protocol LLC, licensed under the
+// Modifications Copyright (c) 2025-2026 Praxeic Inc, licensed under the
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -99,8 +99,8 @@ export default class SettingsValidator {
         },
         pathManagementStrategy: this.checkMac(this.checkEnum(...Object.values(PathManagementStrategy))),
         telemetry:              { enabled: this.checkBoolean },
-        /** Whether we should check for updates and apply them. */
-        updater:                { enabled: this.checkBoolean },
+        /** Whether we should check for and download updates. */
+        updater:                { enabled: this.checkBoolean, autoInstall: this.checkBoolean },
         autoStart:              this.checkBoolean,
         startInBackground:      this.checkBoolean,
         hideNotificationIcon:   this.checkBoolean,
@@ -150,7 +150,6 @@ export default class SettingsValidator {
         remoteTimeoutSeconds:      this.checkNumber(1, 300),
         heartbeatEnabled:          this.checkBoolean,
         heartbeatDelayMinutes:     this.checkNumber(1, 1440),
-        heartbeatPrompt:           this.checkString,
         heartbeatProvider:         this.checkString,
         externalWaitMonitorEnabled: this.checkBoolean,
         externalWaitCommentSuppressionEnabled: this.checkBoolean,

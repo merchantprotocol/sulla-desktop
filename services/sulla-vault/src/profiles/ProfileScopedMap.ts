@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2026 Merchant Protocol LLC.
+// Copyright (c) 2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 /** In-memory profile-keyed map that presents the original local key to its single-profile owner. */

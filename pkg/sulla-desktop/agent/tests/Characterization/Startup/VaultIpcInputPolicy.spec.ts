@@ -1,12 +1,21 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Characterization of the vault/accounts IPC input checks moved out of
 // sulla.ts. risk: permissions (untrusted renderer frames reaching vault
 // metadata or Accounts), and secret egress through the legacy channels.
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+// The policy reaches Electron through agentWindowTrust; the suite installs without the Electron binary.
+vi.mock('electron', () => ({
+  default: { app: { isPackaged: true }, BrowserWindow: { fromWebContents: () => null } },
+  app: { isPackaged: true },
+  BrowserWindow: { fromWebContents: () => null },
+  WebContentsView: class {},
+}));
+vi.mock('@pkg/window', () => ({ windowMapping: {} }));
 
 import { VaultIpcInputPolicy } from '../../../../main/startup/VaultIpcInputPolicy';
 

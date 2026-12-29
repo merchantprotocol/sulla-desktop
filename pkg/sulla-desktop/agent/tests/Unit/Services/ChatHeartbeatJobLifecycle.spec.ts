@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -88,7 +88,7 @@ describe('delegated job heartbeat lifecycle', () => {
     // risk: sending a delegated heartbeat as a plain user turn or losing the exact target after restart.
     const { configure, records } = harness([job('tab-job', [task({ threadId: 'other' }), task({ threadId: 'tab-thread' })], { visibility: 'tab' })]);
     const status = await configure('tab-thread', { intervalMinutes: 1, message: 'Check in.', setBy: 'human' });
-    expect(status).toMatchObject({ enabled: true, intervalMinutes: 1, setBy: 'human', expiresAt: null });
+    expect(status).toMatchObject({ enabled: true, intervalMinutes: 1, setBy: 'human', expiresAt: START + SIX_HOURS_MS });
     expect(await records.all()).toEqual([expect.objectContaining({
       threadId: 'tab-thread', target: { jobId: 'tab-job', taskIndex: 1 }, enabled: true, intervalMinutes: 1,
     })]);
@@ -105,7 +105,7 @@ describe('delegated job heartbeat lifecycle', () => {
   });
 
   it('rehydrates the exact job target and delivers one overdue beat on restart', async() => {
-    // risk: restart loses a due beat, bursts old intervals, or keeps the former six-hour cutoff.
+    // risk: restart loses a due beat, bursts old intervals, or moves the contract's 6 h default expiry.
     const jobs = [job('restarted-job', [task({ threadId: 'restarted-thread' })], { visibility: 'tab' })];
     const { configure, records } = harness(jobs);
     const initial = await configure('restarted-thread', { intervalMinutes: 2, message: 'Keep going.' });
@@ -114,14 +114,14 @@ describe('delegated job heartbeat lifecycle', () => {
 
     const { authority } = harness(jobs, new MemoryHeartbeatStore(), records);
     expect(await authority.read('restarted-thread')).toMatchObject({
-      enabled: true, intervalMinutes: 2, startedAt: initial.startedAt, expiresAt: null,
+      enabled: true, intervalMinutes: 2, startedAt: initial.startedAt, expiresAt: START + SIX_HOURS_MS,
       nextAt: START + 2 * MINUTE,
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(network.wake).toHaveBeenCalledTimes(1);
     expect(await authority.read('restarted-thread')).toMatchObject({ nextAt: START + 4 * MINUTE });
     expect(await records.all()).toEqual([expect.objectContaining({
-      target: { jobId: 'restarted-job', taskIndex: 0 }, intervalMinutes: 2, startedAt: START, expiresAt: null,
+      target: { jobId: 'restarted-job', taskIndex: 0 }, intervalMinutes: 2, startedAt: START, expiresAt: START + SIX_HOURS_MS,
     })]);
   });
 
@@ -137,22 +137,25 @@ describe('delegated job heartbeat lifecycle', () => {
 
     const initial = await authority.read('raced-thread');
     await provider.rehydrateJobHeartbeats();
-    expect(initial).toMatchObject({ enabled: true, intervalMinutes: 10, expiresAt: null });
+    // Legacy contract-less rows get the 6 h default from restore time (Dec 28, 2026 contracts epic).
+    expect(initial).toMatchObject({ enabled: true, intervalMinutes: 10, expiresAt: START + SIX_HOURS_MS });
     expect(await authority.read('raced-thread')).toEqual(initial);
     expect(await records.all()).toHaveLength(1);
     expect(legacy.records).toEqual([record]);
   });
 
-  it('keeps plain chats and finished job threads on the chat delivery path', async() => {
-    // risk: binding to a finished job silently suppresses a legitimate chat beat.
+  // Story: a heartbeat never outlives the job task that owns it
+  // Asked: Dec 28, 2026 · Source: Jonathon in chat (heartbeat contracts epic) — replaces the earlier
+  // rule that a finished job thread fell back to the chat delivery path.
+  // Catches: a heartbeat armed on a finished job thread that nothing will ever turn off
+  it('keeps plain chats on the chat delivery path and refuses finished job threads', async() => {
     const { configure, records } = harness([job('done-job', [task({ threadId: 'done-thread', status: 'completed' })], { status: 'completed' })]);
-    for (const threadId of ['plain-chat', 'done-thread']) {
-      expect(await configure(threadId, { intervalMinutes: 1 })).toMatchObject({ enabled: true, intervalMinutes: 1 });
-    }
-    expect((await records.all()).map(row => row.target)).toEqual([undefined, undefined]);
+    expect(await configure('plain-chat', { intervalMinutes: 1 })).toMatchObject({ enabled: true, intervalMinutes: 1 });
+    await expect(configure('done-thread', { intervalMinutes: 1 })).rejects.toThrow(/already ended/);
+    expect((await records.all()).map(row => [row.threadId, row.target])).toEqual([['plain-chat', undefined]]);
 
     await vi.advanceTimersByTimeAsync(MINUTE);
-    expect(network.wakeChat.mock.calls.map(call => call[1])).toEqual(['plain-chat', 'done-thread']);
+    expect(network.wakeChat.mock.calls.map(call => call[1])).toEqual(['plain-chat']);
     expect(network.wake).not.toHaveBeenCalled();
   });
 
@@ -175,7 +178,7 @@ describe('delegated job heartbeat lifecycle', () => {
   it('persists OFF when the job is stopped through the real stop cascade', async() => {
     // risk: stopping a worker leaves a schedule that wakes it again.
     const { authority, states, configure, records } = harness([job('stopped-job', [task({ threadId: 'stopped-thread' })])]);
-    await configure('stopped-thread', { intervalMinutes: 5, setBy: 'agent' });
+    await configure('stopped-thread', { intervalMinutes: 5, setBy: 'agent', contract: { done: 'Worker finished' } } as any);
     expect((await records.all())[0]?.enabled).toBe(true);
 
     expect(await states.stopCascade('stopped-job', 'human', 'Stopped by manager')).toEqual(['stopped-job']);
@@ -191,10 +194,9 @@ describe('delegated job heartbeat lifecycle', () => {
   it('keeps the heartbeat of a resumed job on its original deadline', async() => {
     // risk: restart recovery is mistaken for terminal settlement.
     const startedAt = START - 60 * MINUTE;
-    const expiresAt = startedAt + SIX_HOURS_MS;
     const legacy = new MemoryHeartbeatStore([{
       jobId: 'resumed-job', taskIndex: 0, threadId: 'resumed-thread', channel: 'sulla-desktop',
-      config: { intervalMinutes: 15, message: 'Keep going.' }, startedAt, expiresAt, setBy: 'agent',
+      config: { intervalMinutes: 15, message: 'Keep going.' }, startedAt, expiresAt: startedAt + SIX_HOURS_MS, setBy: 'agent',
     }]);
     const { provider, authority, states, records } = harness(
       [job('resumed-job', [task({ threadId: 'resumed-thread', status: 'running' })], { status: 'running' })], legacy,
@@ -203,7 +205,7 @@ describe('delegated job heartbeat lifecycle', () => {
     await provider.rehydrateJobHeartbeats();
     const claimed = await states.claimInterruptedJobs();
     expect(claimed.resumable.map(entry => entry.jobId)).toEqual(['resumed-job']);
-    expect(await authority.read('resumed-thread')).toMatchObject({ enabled: true, intervalMinutes: 15, startedAt, expiresAt: null });
+    expect(await authority.read('resumed-thread')).toMatchObject({ enabled: true, intervalMinutes: 15, startedAt, expiresAt: START + SIX_HOURS_MS });
     expect((await records.all())[0]?.target).toEqual({ jobId: 'resumed-job', taskIndex: 0 });
   });
 });

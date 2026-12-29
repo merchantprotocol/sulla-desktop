@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
@@ -104,5 +104,30 @@ describe('AgentCompletionInboxService', () => {
     expect(tasks.markTaskCompletionDelivered).not.toHaveBeenCalled();
     expect(tasks.releaseTaskCompletion).not.toHaveBeenCalled();
     expect(claims.acknowledge).toHaveBeenCalledWith(notice);
+  });
+});
+
+describe('AgentCompletionInboxService.hasPendingForThread (PR #4729)', () => {
+  // Story: The restart audit does not give a recovery wake to a manager that already has a child completion waiting for it
+  // Asked: 2026-12-28 · Source: PO brief to the bug sweep (bug 1, wake-audit races), review finding M4
+  // Catches: a queued or in-flight completion not counting as a pending wake (double wake), or a stopped inbox counting as one (manager never rescued)
+  it('is true for a queued or claimed completion on any channel, false for other threads and stopped inboxes', () => {
+    const { inbox } = createInbox();
+    expect(inbox.hasPendingForThread('thread')).toBe(false);
+    expect(inbox.hasPendingForThread('')).toBe(false);
+
+    inbox.enqueue('parent', 'thread', completion('job-1', 0));
+    expect(inbox.hasPendingForThread('thread')).toBe(true);
+    expect(inbox.hasPendingForThread('other-thread')).toBe(false);
+
+    inbox.setStopped('parent', 'thread', true);
+    expect(inbox.hasPendingForThread('thread')).toBe(false); // stopped inbox will not deliver
+
+    inbox.setStopped('parent', 'thread', false);
+    const [claimed] = inbox.take('parent', 'thread');
+    expect(inbox.hasQueued('parent', 'thread')).toBe(false);
+    expect(inbox.hasPendingForThread('thread')).toBe(true); // claimed, still being delivered
+    inbox.acknowledge(claimed);
+    expect(inbox.hasPendingForThread('thread')).toBe(false);
   });
 });

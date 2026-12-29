@@ -1,4 +1,4 @@
-<!-- Sulla Desktop · https://sulladesktop.com | Copyright (c) 2025-2026 Merchant Protocol LLC. | SPDX-License-Identifier: GPL-2.0-or-later | "Sulla" is a trademark. See TRADEMARK.md. -->
+<!-- Sulla Desktop · https://sulladesktop.com | Copyright (c) 2025-2026 Praxeic Inc. | SPDX-License-Identifier: GPL-2.0-or-later | "Sulla" is a trademark. See TRADEMARK.md. -->
 <template>
   <div class="max-w-lg mx-0 p-6 frm-page">
     <div class="fr-step-body">

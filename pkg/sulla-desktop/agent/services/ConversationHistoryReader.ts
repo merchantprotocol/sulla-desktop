@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -11,6 +11,7 @@ import {
   ConversationMessageQueryRepository,
   type ConversationMessageRecord,
 } from '../database/models/ConversationMessageQueryRepository';
+import { getSullaLogger } from './SullaLogger';
 
 /** One event of a conversation's history, from either Postgres source. */
 export interface ConversationHistoryEvent {
@@ -79,7 +80,7 @@ export class ConversationContentRenderer {
  */
 export class ConversationHistoryReader {
   constructor(
-    private readonly transcript: AgentTranscriptQueryRepository = new AgentTranscriptQueryRepository(),
+    private readonly transcript: AgentTranscriptQueryRepository = new AgentTranscriptQueryRepository(undefined, undefined, getSullaLogger()),
     private readonly chat: ConversationMessageQueryRepository = new ConversationMessageQueryRepository(),
     private readonly renderer: ConversationContentRenderer = new ConversationContentRenderer(),
   ) {}

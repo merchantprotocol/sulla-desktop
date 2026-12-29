@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -43,6 +43,14 @@ export class CloseAgentConversationWorker extends BaseTool {
     }
 
     deleteConversation(conversationId);
+
+    // A closed agent conversation keeps no heartbeat (stopReason chat_closed).
+    try {
+      const { chatHeartbeatProvider } = await import('../../app/Providers/ChatHeartbeatServiceProvider');
+      await chatHeartbeatProvider.conversationClosed([conv.threadId]);
+    } catch {
+      // best-effort — the heartbeat's own contract window still ends it
+    }
 
     return {
       successBoolean: true,

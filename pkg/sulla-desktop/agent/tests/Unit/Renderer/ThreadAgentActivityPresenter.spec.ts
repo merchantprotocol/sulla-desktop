@@ -46,6 +46,22 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(projection.decisionIds).toEqual(['current-decision']);
   });
 
+  it('keeps native sub-agent activity nested in the selected child worker and marks it non-openable', () => {
+    const factory = new RowFactory();
+    const worker = factory.create('worker:0', 'root', null, 'worker-thread');
+    const native = factory.create('native-call:0', 'root', 'worker:0');
+    native.parentThreadId = 'worker-thread';
+    native.canOpen = false;
+    native.canStop = false;
+    native.canMessage = false;
+    const presenter = new ThreadAgentActivityPresenter();
+    const projection = presenter.project(snapshot(1, [worker, native]), 'worker-thread', at);
+    const chart = new ThreadAgentActivityMapper(undefined as any).chartRoot(projection, 'worker-thread');
+
+    expect(chart?.children?.[0]).toMatchObject({ id: 'native-call:0', canOpen: false });
+    expect(projection.scope).toBe('child');
+  });
+
   it('limits an exact child-tab match to its descendants within the proven root', () => {
     // risk: cross-thread agent data disclosure
     const factory = new RowFactory();
@@ -620,5 +636,52 @@ describe('ThreadAgentActivityPresenter', () => {
     const reopened = presenter.project(originalSnapshot, 'root', at, [humanAnswered, newQuestion]);
     expect(reopened.openDecisionIds).toEqual(['question-2']);
     expect(reopened.agents[0].urgency).toBe('needs-you');
+  });
+
+  it('scopes direct children and descendants of a reused completed delegated chat even after its old job ages out', () => {
+    // risk: a human reusing a completed delegated chat tab sees an empty WorkerChart when its own old job expired from the snapshot.
+    const factory = new RowFactory();
+    const child = {
+      ...factory.create('reused-child:0', 'old-root', 'completed-manager:0', 'reused-child-tab'),
+      parentThreadId: 'reused-tab',
+    } as AgentStateRow;
+    const grandchild = {
+      ...factory.create('reused-grandchild:0', 'old-root', child.key, 'reused-grandchild-tab'),
+      parentThreadId: 'reused-child-tab',
+    } as AgentStateRow;
+    const unrelatedSibling = {
+      ...factory.create('other-child:0', 'old-root', 'other-manager:0', 'other-child-tab'),
+      parentThreadId: 'other-tab',
+    } as AgentStateRow;
+
+    const presenter = new ThreadAgentActivityPresenter();
+    const mapper = new ThreadAgentActivityMapper({} as any);
+    const initial = snapshot(1, [child, grandchild, unrelatedSibling]);
+    const projection = presenter.project(initial, 'reused-tab', at);
+
+    expect(projection.scope).toBe('root');
+    expect(projection.agents.map(agent => agent.row.key)).toEqual(['reused-child:0', 'reused-grandchild:0']);
+    const chart = mapper.chartRoot(projection, 'reused-tab');
+    expect(chart).toMatchObject({ id: 'chat:reused-tab', role: 'main' });
+    expect(chart?.children?.map(node => node.id)).toEqual(['reused-child:0']);
+    expect(chart?.children?.[0].children?.map(node => node.id)).toEqual(['reused-grandchild:0']);
+
+    vi.useFakeTimers();
+    vi.setSystemTime(at);
+    try {
+      const blips: string[] = [];
+      const scheduler = new ThreadAgentActivitySnapshotScheduler(initial, {
+        publish: () => undefined,
+        actionBlips: agentKeys => blips.push(...agentKeys),
+      });
+      scheduler.observe(initial, 'reused-tab');
+      const updatedChild = { ...child, actionCount: 2, lastActivityAt: new Date(at + 1_000).toISOString() };
+      scheduler.observe(snapshot(2, [updatedChild, grandchild, unrelatedSibling]), 'reused-tab');
+      vi.advanceTimersByTime(100);
+      expect(blips).toEqual(['reused-child:0']);
+      scheduler.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1,6 +1,6 @@
 /*
  * Sulla Desktop · https://sulladesktop.com
- * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * Copyright (c) 2025-2026 Praxeic Inc.
  * SPDX-License-Identifier: GPL-2.0-or-later
  * "Sulla" is a trademark. See TRADEMARK.md.
  */
@@ -279,6 +279,7 @@ export class ThreadAgentActivityMapper {
         return Number.isFinite(sample.at) && sample.count > 0 ? [{ timestamp: sample.at, value: sample.count }] : [];
       }),
       children: node.children.map(child => this.chartNode(child)),
+      canOpen: row.canOpen,
     };
   }
 
