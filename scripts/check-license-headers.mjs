@@ -28,11 +28,6 @@ const FAIR_CODE_PATTERN = new RegExp(['Sulla', 'Fair-Code'].join('[ -]'), 'i');
 const SPDX_PATTERN = /SPDX-License-Identifier:\s*([^\s*<>]+)/;
 // Praxeic Inc holds the copyright since the Dec 2026 IP transfer; new headers must not name the former holder.
 const FORMER_HOLDER_PATTERN = /^.*copyright.*Merchant Protocol,? LLC.*$/im;
-// Historical changelog entries and verbatim quotes of other repositories keep their original wording.
-const FORMER_HOLDER_ALLOWLIST = new Set([
-  'CHANGELOG.md',
-  'pkg/sulla-desktop/agent/tests/Feature/ServerEnrollment/fixtures/device-proof-vectors.json',
-]);
 
 /**
  * Checks that every tracked source file declares a GPL-compatible SPDX identifier, either in its
@@ -41,6 +36,12 @@ const FORMER_HOLDER_ALLOWLIST = new Set([
  * same identifier rules as an inline header.
  */
 export class LicenseHeaderScanner {
+  /** Historical changelog entries and verbatim quotes of other repositories keep their original wording. */
+  static FORMER_HOLDER_ALLOWLIST = Object.freeze([
+    'CHANGELOG.md',
+    'pkg/sulla-desktop/agent/tests/Feature/ServerEnrollment/fixtures/device-proof-vectors.json',
+  ]);
+
   /** @param {{ read(file: string): string | null }} files  `read` returns null for a missing or binary file. */
   constructor(files) {
     this.files = files;
@@ -55,7 +56,7 @@ export class LicenseHeaderScanner {
       if (!THIRD_PARTY_NOTICE_ALLOWLIST.has(file) && FAIR_CODE_PATTERN.test(contents)) {
         errors.push(`${file}: mentions the removed non-GPL license`);
       }
-      if (!FORMER_HOLDER_ALLOWLIST.has(file) && FORMER_HOLDER_PATTERN.test(contents)) {
+      if (!LicenseHeaderScanner.FORMER_HOLDER_ALLOWLIST.includes(file) && FORMER_HOLDER_PATTERN.test(contents)) {
         errors.push(`${file}: copyright line names the former holder; the holder is Praxeic Inc`);
       }
       if (!SOURCE_EXTENSIONS.has(extname(file).toLowerCase())) continue;
