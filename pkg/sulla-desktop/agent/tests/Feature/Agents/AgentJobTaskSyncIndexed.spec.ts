@@ -7,7 +7,8 @@
 // scans and skips no-op resyncs; liveJobs() stops re-transferring unchanged rows. These specs prove,
 // on the real migrated schema, that 0226 migrates up and down, that status/parent-link results are
 // identical to the old (0224) trigger, and that the live read returns the same jobs with less payload.
-import { PostgresConnection } from '@sulla/foundation/postgres';
+import type { Binding, Row } from '@sulla/foundation';
+import { PostgresConnection, type PostgresClient, type PostgresQueryResult } from '@sulla/foundation/postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({}));
@@ -106,17 +107,21 @@ class AgentJobSyncFixture {
 }
 
 /** Records the raw rows liveJobs() receives from Postgres so payload size is observable. */
-class RecordingConnection {
+class RecordingConnection implements PostgresClient {
   readonly reads: Array<Record<string, any>[]> = [];
 
   constructor(private readonly database: TestDatabase) {}
 
   connection(): PostgresConnection {
-    return new PostgresConnection({ query: async(sql: string, bindings?: readonly unknown[]) => {
-      const rows = await this.database.query(sql, [...(bindings ?? [])]);
-      if (sql.includes('row_unchanged')) this.reads.push(rows);
-      return { rows, rowCount: rows.length };
-    } });
+    return new PostgresConnection(this);
+  }
+
+  async query<T = Row>(text: string, values?: readonly Binding[]): Promise<PostgresQueryResult<T>> {
+    const rows = await this.database.query(text, [...(values ?? [])]);
+    if (text.includes('row_unchanged')) this.reads.push(rows);
+
+    // Postgres rows are untyped at this boundary; the repository under test names their shape, as pg does.
+    return { rows: rows as T[], rowCount: rows.length };
   }
 
   heavyBytes(read: Record<string, any>[]): number {

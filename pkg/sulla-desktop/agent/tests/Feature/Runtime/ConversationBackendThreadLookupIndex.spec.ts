@@ -40,10 +40,10 @@ class LookupIndexCatalog {
 }
 
 /** A migration client on one dedicated connection that counts the statements it sends. */
-class CountingMigrationClient {
+class CountingMigrationClient implements Pick<PoolClient, 'query'> {
   statements = 0;
   constructor(private readonly client: PoolClient) {}
-  query = (text: string, params?: unknown[]) => { this.statements += 1; return this.client.query(text, params as any[]) as any };
+  readonly query = ((text: string, params?: unknown[]) => { this.statements += 1; return this.client.query(text, params as any[]) }) as PoolClient['query'];
 }
 
 /**

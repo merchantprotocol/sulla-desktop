@@ -27,7 +27,10 @@ function setup() {
   };
   const service = new DesktopTabService(strip, lease, { read: vi.fn() } as any, { close: () => true }, undefined, undefined, new DesktopTabAuditLog({ write: () => undefined }), clock);
   const worker = (name: string, metadata: Record<string, unknown>) => {
-    class Tool extends DesktopTabsWorker { protected service() { return service; } }
+    class Tool extends DesktopTabsWorker {
+      protected service() { return service; }
+      validatedCall(input: Record<string, unknown>) { return this._validatedCall(input); }
+    }
     const tool = new Tool();
     tool.name = name;
     tool.setState({ metadata } as any);
@@ -44,7 +47,7 @@ describe('desktop_tabs holder id matches the job id', () => {
 
   it('focus_tab leases under the job id, so the job return/stop release frees it', async() => {
     const { lease, worker } = setup();
-    const result = await worker('focus_tab', state)._validatedCall({ tabId: 't-a', reason: REASON });
+    const result = await worker('focus_tab', state).validatedCall({ tabId: 't-a', reason: REASON });
     expect(result.successBoolean).toBe(true);
     expect(lease.active()?.holderId).toBe('job-42');
     const send = vi.fn(() => true);
@@ -55,10 +58,10 @@ describe('desktop_tabs holder id matches the job id', () => {
   it('a job already holding a foreground lease can switch and restore through the tools', async() => {
     const { lease, worker } = setup();
     lease.request({ holderId: 'job-42', tabId: 'job-42', reason: REASON });
-    const focused = await worker('focus_tab', state)._validatedCall({ tabId: 't-a', reason: REASON });
+    const focused = await worker('focus_tab', state).validatedCall({ tabId: 't-a', reason: REASON });
     expect(focused.successBoolean).toBe(true);
     expect(lease.active()).toMatchObject({ holderId: 'job-42', tabId: 't-a' });
-    const restored = await worker('restore_active_tab', state)._validatedCall({});
+    const restored = await worker('restore_active_tab', state).validatedCall({});
     expect(restored.successBoolean).toBe(true);
     expect(lease.active()).toBeNull();
   });

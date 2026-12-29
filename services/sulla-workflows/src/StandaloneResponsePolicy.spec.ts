@@ -28,7 +28,7 @@ function playbook(
     },
     currentNodeIds:   ['resp'],
     completedNodeIds: ['health'],
-    nodeOutputs:      { health: { nodeId: 'health', label: 'Health', subtype: 'agent', result: 'all green', completedAt: '2026-12-28T00:00:00.000Z' } },
+    nodeOutputs:      { health: { nodeId: 'health', label: 'Health', subtype: 'agent', category: 'agent', result: 'all green', completedAt: '2026-12-28T00:00:00.000Z' } },
     status:           'running',
     startedAt:        '2026-12-28T00:00:00.000Z',
     pendingDecision:  pendingDecision as any,
