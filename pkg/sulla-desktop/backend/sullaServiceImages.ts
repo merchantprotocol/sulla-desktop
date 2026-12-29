@@ -52,7 +52,7 @@ export function resolveSullaServiceImage(
     return { image: override };
   }
 
-  const repository = `ghcr.io/merchantprotocol/${ name }`;
+  const repository = `ghcr.io/praxeic/${ name }`;
   const tag = pinnedTag?.trim();
 
   // SULLA_SERVICE_IMAGE_TAG pins a specific registry tag (e.g. a release) for all services.

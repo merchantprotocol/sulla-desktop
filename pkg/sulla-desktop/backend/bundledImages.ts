@@ -33,9 +33,9 @@ export interface BundledImageLayer {
 export interface BundledImage {
   /** Short name from packaging/bundled-images.yaml, e.g. `sulla-vault`. */
   name:              string;
-  /** The reference the manifest tracks, e.g. `ghcr.io/merchantprotocol/sulla-vault:latest`. */
+  /** The reference the manifest tracks, e.g. `ghcr.io/praxeic/sulla-vault:latest`. */
   source:            string;
-  /** The immutable reference Desktop runs, e.g. `ghcr.io/merchantprotocol/sulla-vault:sha-<commit>`. */
+  /** The immutable reference Desktop runs, e.g. `ghcr.io/praxeic/sulla-vault:sha-<commit>`. */
   ref:               string;
   /** Digest `source` pointed at when the bundle was built (index or manifest). */
   sourceDigest:      string;

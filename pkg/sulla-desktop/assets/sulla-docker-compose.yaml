@@ -5,7 +5,7 @@
 
 services:
   postgres:
-    image: ghcr.io/merchantprotocol/sulla-postgres:latest
+    image: ghcr.io/praxeic/sulla-postgres:latest
     container_name: sulla_postgres
     ports:
       - "127.0.0.1:${SULLA_PORT_30116:-30116}:5432"

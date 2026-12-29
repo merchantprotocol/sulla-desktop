@@ -104,7 +104,7 @@ export class BundledImageManifestParser {
   static parse(manifest) {
     const images = [];
     for (const line of manifest.split(/\r?\n/)) {
-      const match = line.match(/^\s*-\s*\{\s*name:\s*([\w-]+)\s*,\s*source:\s*['"]?ghcr\.io\/(merchantprotocol\/[\w-]+):([^,'"\s}]+)['"]?/);
+      const match = line.match(/^\s*-\s*\{\s*name:\s*([\w-]+)\s*,\s*source:\s*['"]?ghcr\.io\/(praxeic\/[\w-]+):([^,'"\s}]+)['"]?/);
       if (!match) continue;
       images.push({ name: match[1], repository: match[2], tag: match[3] });
     }

@@ -15,7 +15,7 @@ WebSockets use `websockets==15.0.1` client HTTP-proxy support (`proxy=http://pro
 Set `IMAGE` to the disposable proxy image under test, then run any scenario:
 
 ```sh
-IMAGE='ghcr.io/merchantprotocol/sulla-threat-proxy:TAG'
+IMAGE='ghcr.io/praxeic/sulla-threat-proxy:TAG'
 scripts/qa/threat-proxy/run.sh "$IMAGE" concurrent --size 15000000 --concurrency 12
 scripts/qa/threat-proxy/run.sh "$IMAGE" concurrent --size 5000000 --ctype text/markdown --concurrency 20
 scripts/qa/threat-proxy/run.sh "$IMAGE" gzip_bomb --decoded 1000000000 --concurrency 1

@@ -20,7 +20,7 @@ jobs:
         env:
           DOCKER_METADATA_SHORT_SHA_LENGTH: 12
         with:
-          images: ghcr.io/merchantprotocol/sulla-files-fuse
+          images: ghcr.io/praxeic/sulla-files-fuse
           tags: |
             type=sha
             type=sha,format=long

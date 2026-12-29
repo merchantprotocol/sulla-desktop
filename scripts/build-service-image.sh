@@ -38,7 +38,7 @@ fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 sha="$(git -C "$root" rev-parse HEAD)"
-tag="ghcr.io/merchantprotocol/${service}:sha-${sha}"
+tag="ghcr.io/praxeic/${service}:sha-${sha}"
 echo "building ${tag} for ${platform} only"
 # --load keeps a single-platform image in the local daemon when not pushing.
 [ -n "$push" ] || push="--load"

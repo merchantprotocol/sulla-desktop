@@ -1268,7 +1268,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     }
     if (!image.build && !image.bundled && !process.env.SULLA_THREAT_PROXY_IMAGE && !image.image.endsWith(':latest')) {
       this.#optionalSullaFallbackImages.set('threat_proxy', {
-        env: 'SULLA_THREAT_PROXY_IMAGE', image: 'ghcr.io/merchantprotocol/sulla-threat-proxy:latest',
+        env: 'SULLA_THREAT_PROXY_IMAGE', image: 'ghcr.io/praxeic/sulla-threat-proxy:latest',
       });
     }
     compose.services.threat_proxy = threatProxyComposeService({ ...composeImageFields(image), image: resolvedImage });
@@ -1359,7 +1359,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       }
       if (!accountsImage.build && !accountsImage.bundled && !process.env.SULLA_ACCOUNTS_IMAGE && !accountsImage.image.endsWith(':latest')) {
         this.#optionalSullaFallbackImages.set('sulla_accounts', {
-          env: 'SULLA_ACCOUNTS_IMAGE', image: 'ghcr.io/merchantprotocol/sulla-accounts:latest',
+          env: 'SULLA_ACCOUNTS_IMAGE', image: 'ghcr.io/praxeic/sulla-accounts:latest',
         });
       }
       compose.services.sulla_accounts = {
@@ -1417,7 +1417,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       }
       if (!vaultImage.build && !vaultImage.bundled && !process.env.SULLA_VAULT_IMAGE && !vaultImage.image.endsWith(':latest')) {
         this.#optionalSullaFallbackImages.set('sulla_vault', {
-          env: 'SULLA_VAULT_IMAGE', image: 'ghcr.io/merchantprotocol/sulla-vault:latest',
+          env: 'SULLA_VAULT_IMAGE', image: 'ghcr.io/praxeic/sulla-vault:latest',
         });
       }
       compose.services.sulla_vault = {
@@ -1476,7 +1476,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     }
     if (!workflowImage.build && !workflowImage.bundled && !process.env.SULLA_WORKFLOW_IMAGE && !workflowImage.image.endsWith(':latest')) {
       this.#optionalSullaFallbackImages.set('workflow_manager', {
-        env: 'SULLA_WORKFLOW_IMAGE', image: 'ghcr.io/merchantprotocol/sulla-workflows:latest',
+        env: 'SULLA_WORKFLOW_IMAGE', image: 'ghcr.io/praxeic/sulla-workflows:latest',
       });
     }
     compose.services.workflow_manager = {
@@ -1529,7 +1529,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     }
     if (!relayImage.build && !relayImage.bundled && !process.env.SULLA_RELAY_IMAGE && !relayImage.image.endsWith(':latest')) {
       this.#optionalSullaFallbackImages.set('sulla_relay', {
-        env: 'SULLA_RELAY_IMAGE', image: 'ghcr.io/merchantprotocol/sulla-relay:latest',
+        env: 'SULLA_RELAY_IMAGE', image: 'ghcr.io/praxeic/sulla-relay:latest',
       });
     }
     compose.services.sulla_relay = {
@@ -1562,7 +1562,7 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     }
     if (!toolsImage.build && !toolsImage.bundled && !process.env.SULLA_TOOLS_IMAGE && !toolsImage.image.endsWith(':latest')) {
       this.#optionalSullaFallbackImages.set('tools', {
-        env: 'SULLA_TOOLS_IMAGE', image: 'ghcr.io/merchantprotocol/sulla-tools:latest',
+        env: 'SULLA_TOOLS_IMAGE', image: 'ghcr.io/praxeic/sulla-tools:latest',
       });
     }
     compose.services.tools = {

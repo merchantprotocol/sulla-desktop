@@ -14,8 +14,8 @@ const MIB = 1024 ** 2;
 function imageOfSize(name: string, bytes: number): BundledImage {
   return {
     name,
-    source:            `ghcr.io/merchantprotocol/${ name }:latest`,
-    ref:               `ghcr.io/merchantprotocol/${ name }:sha-test`,
+    source:            `ghcr.io/praxeic/${ name }:latest`,
+    ref:               `ghcr.io/praxeic/${ name }:sha-test`,
     sourceDigest:      `sha256:${ '0'.repeat(64) }`,
     manifestDigest:    `sha256:${ '1'.repeat(64) }`,
     manifestMediaType: 'application/vnd.oci.image.manifest.v1+json',

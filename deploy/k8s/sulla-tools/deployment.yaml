@@ -18,7 +18,7 @@ spec:
     spec:
       containers:
         - name: sulla-tools
-          image: ghcr.io/merchantprotocol/sulla-tools:latest
+          image: ghcr.io/praxeic/sulla-tools:latest
           imagePullPolicy: IfNotPresent
           ports:
             - { name: http, containerPort: 3000 }
