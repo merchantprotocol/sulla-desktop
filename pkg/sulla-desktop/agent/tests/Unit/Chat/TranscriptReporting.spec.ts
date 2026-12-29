@@ -120,7 +120,7 @@ it('rechecks backend run state after a final reply in Standard, Detailed, and Br
 });
 
 // risk: stalled UI — background rechecks must be owned by the visible transcript without impersonating a manual click.
-it('starts and stops stalled checks across remote ownership and thread switches without flashing manual checking', async() => {
+it('starts and stops stalled checks across remote ownership and thread switches with the reconciler owning the checking state', async() => {
   vi.useFakeTimers();
   const start = 1_800_000_000_000;
   vi.setSystemTime(start);
@@ -136,8 +136,8 @@ it('starts and stops stalled checks across remote ownership and thread switches 
 
   live.reconciler.checking.value = true;
   await wrapper.vm.$nextTick();
-  expect(wrapper.get('button[aria-label="Check status"]').attributes('disabled')).toBeUndefined();
-  expect(wrapper.get('button[aria-label="Check status"]').text()).toBe('Check status');
+  expect(wrapper.get('button[aria-label="Check status"]').attributes('disabled')).toBeDefined();
+  expect(wrapper.get('button[aria-label="Check status"]').text()).toBe('Checking…');
 
   live.chat.remoteRunning.value = true;
   await wrapper.vm.$nextTick();

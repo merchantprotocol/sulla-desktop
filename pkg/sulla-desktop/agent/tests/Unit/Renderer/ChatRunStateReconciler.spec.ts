@@ -27,7 +27,7 @@ const deferred = <T>() => {
 function fixture(reply?: Promise<unknown> | (() => Promise<unknown>), timeoutMs = 10_000) {
   const controller = new ChatController({ threadId: asThreadId('thread-a') });
   controller.thread.value = { ...controller.thread.value, backendThreadId: 'backend-a' };
-  const invoke = vi.fn(() => typeof reply === 'function' ? reply() : reply ?? Promise.resolve(false));
+  const invoke = vi.fn(() => typeof reply === 'function' ? reply() : reply ?? Promise.resolve('idle'));
   const ipc: ChatRunStateIpc = { invoke };
   const reconciler = new ChatRunStateReconciler(controller, ipc, 'tab-a', ChatRunStateReconciler.RECHECK_INTERVAL_MS, timeoutMs);
   onTestFinished(() => { reconciler.dispose(); controller.dispose(); });
@@ -56,7 +56,7 @@ describe('ChatRunStateReconciler', () => {
   });
 
   it('restores the running indicator when the backend still owns an active run', async() => {
-    const { controller, reconciler } = fixture(Promise.resolve(true));
+    const { controller, reconciler } = fixture(Promise.resolve('running'));
 
     await reconciler.checkNow();
 
@@ -99,7 +99,7 @@ describe('ChatRunStateReconciler', () => {
     controller.send('new run');
     expect(controller.runGeneration).toBeGreaterThan(generation);
     expect(controller.runState.value.phase).toBe('thinking');
-    reply.resolve(false);
+    reply.resolve('idle');
     await check;
 
     expect(controller.runState.value.phase).toBe('thinking');
@@ -114,7 +114,7 @@ describe('ChatRunStateReconciler', () => {
 
     controller.thread.value = { ...controller.thread.value, id: asThreadId('thread-b'), backendThreadId: 'backend-b' };
     startRun(controller, 'thread-b-run');
-    reply.resolve(false);
+    reply.resolve('idle');
     await check;
 
     expect(controller.runState.value.phase).toBe('thinking');
@@ -128,7 +128,7 @@ describe('ChatRunStateReconciler', () => {
     startRun(controller);
     const check = reconciler.checkNow();
     controller.remoteRunning.value = true;
-    reply.resolve(false);
+    reply.resolve('idle');
     await check;
 
     expect(invoke).toHaveBeenCalledTimes(1);
@@ -164,7 +164,7 @@ describe('ChatRunStateReconciler', () => {
     expect(second).toBe(first);
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(reconciler.checking.value).toBe(true);
-    reply.resolve(true);
+    reply.resolve('running');
     await Promise.all([first, second]);
     expect(reconciler.checking.value).toBe(false);
   });
@@ -201,7 +201,7 @@ describe('ChatRunStateReconciler', () => {
     const check = reconciler.checkNow({ manual: true });
     controller.transitionRun({ type: 'idle' });
     controller.send('newer run');
-    reply.resolve(false);
+    reply.resolve('idle');
     await check;
 
     expect(controller.runState.value.phase).toBe('thinking');
@@ -218,8 +218,8 @@ describe('ChatRunStateReconciler', () => {
     const currentCheck = reconciler.checkNow();
     expect(invoke).toHaveBeenCalledTimes(2);
 
-    firstReply.resolve(false);
-    secondReply.resolve(true);
+    firstReply.resolve('idle');
+    secondReply.resolve('running');
     await Promise.all([staleCheck, currentCheck]);
     expect(controller.runState.value.phase).toBe('thinking');
   });
@@ -249,7 +249,7 @@ describe('ChatRunStateReconciler', () => {
       },
     };
     const adapter = new PersonaAdapter(controller, {}, ci);
-    const reconciler = new ChatRunStateReconciler(controller, { invoke: vi.fn(async() => false) });
+    const reconciler = new ChatRunStateReconciler(controller, { invoke: vi.fn(async() => 'idle') });
 
     await reconciler.checkNow();
     await nextTick();
