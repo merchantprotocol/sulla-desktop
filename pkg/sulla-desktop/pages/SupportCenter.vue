@@ -1,4 +1,4 @@
-<!-- Sulla Desktop · https://sulladesktop.com | Copyright (c) 2025-2026 Merchant Protocol LLC. | SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- Sulla Desktop · https://sulladesktop.com | Copyright (c) 2025-2026 Praxeic Inc. | SPDX-License-Identifier: GPL-2.0-or-later -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { ipcRenderer, webUtils } from 'electron';

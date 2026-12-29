@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sulla Desktop · https://sulladesktop.com
-# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# Copyright (c) 2025-2026 Praxeic Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 if [[ "$(uname -s)" != Darwin ]]; then echo "This real-VM simulator is macOS-only." >&2; exit 2; fi

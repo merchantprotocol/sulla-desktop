@@ -1,4 +1,4 @@
--- Copyright © 2026 Merchant Protocol, LLC.
+-- Copyright © 2026 Praxeic Inc.
 -- SPDX-License-Identifier: GPL-2.0-or-later
 --
 -- A file version that keeps failing Cloud backup is parked here so the rest of the

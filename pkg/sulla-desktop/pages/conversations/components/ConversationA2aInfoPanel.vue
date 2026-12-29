@@ -1,5 +1,5 @@
 <!-- Sulla Desktop · https://sulladesktop.com -->
-<!-- Copyright (c) 2026 Merchant Protocol LLC. -->
+<!-- Copyright (c) 2026 Praxeic Inc. -->
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <!-- A2A channel info panel from the approved mockup's sideHtml(). Pure: build the view with ConversationA2aInfoViewBuilder. -->
 <script setup lang="ts">

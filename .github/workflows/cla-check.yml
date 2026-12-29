@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   cla-check:
-    # Disabled until Merchant Protocol LLC approves CLA.md and the signature process.
+    # Disabled until Praxeic Inc approves CLA.md and the signature process.
     if: ${{ false }}
     runs-on: ubuntu-latest
     steps:

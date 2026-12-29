@@ -1,5 +1,5 @@
 Sulla Desktop
-Copyright (c) 2025-2026 Merchant Protocol LLC
+Copyright (c) 2025-2026 Praxeic Inc
 
 This product is a derivative work of Rancher Desktop, originally developed
 by SUSE LLC / Rancher Labs, Inc. and contributors
@@ -8,7 +8,7 @@ by SUSE LLC / Rancher Labs, Inc. and contributors
 Original Rancher Desktop source code is Copyright (c) 2021-2025 SUSE LLC
 and is licensed under the Apache License, Version 2.0 (LICENSES/Apache-2.0.txt).
 
-All modifications and new code are Copyright (c) 2025-2026 Merchant Protocol LLC
+All modifications and new code are Copyright (c) 2025-2026 Praxeic Inc
 and are licensed under the GNU General Public License v2.0 or later (LICENSE).
 
 Files carry a header that says which license applies. Files with only a

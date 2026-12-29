@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Sulla Desktop · https://sulladesktop.com
-# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# Copyright (c) 2025-2026 Praxeic Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # "Sulla" is a trademark. See TRADEMARK.md.
 """Files integrity checker (fsck). Run inside the Sulla VM; needs only python3 and docker.
