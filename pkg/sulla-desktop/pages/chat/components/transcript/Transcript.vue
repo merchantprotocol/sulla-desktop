@@ -193,7 +193,7 @@ const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadI
 watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
 watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThreadId.value), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
-const manualChecking = ref(false);
+const manualChecking = computed(() => reconciler?.checking.value ?? false);
 const dialogue = ref<HTMLElement | null>(null);
 const inheritedScrollMemory = inject<TranscriptScrollMemory | undefined>(TRANSCRIPT_SCROLL_MEMORY_KEY, undefined);
 const scrollMemory = inheritedScrollMemory ?? new TranscriptScrollMemory(typeof window === 'undefined' ? undefined : window.localStorage);
@@ -714,12 +714,7 @@ const typingInput = computed(() => typingInputBuilder.build({
 watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
 async function checkRunState(): Promise<void> {
   if (controller.remoteRunning.value) return;
-  manualChecking.value = true;
-  try {
-    await reconciler?.checkNow({ manual: true });
-  } finally {
-    manualChecking.value = false;
-  }
+  await reconciler?.checkNow({ manual: true });
 }
 watch(() => typingInput.value.needsRunStateVerification, needsVerification => {
   if (needsVerification && !controller.remoteRunning.value) void reconciler?.checkNow();

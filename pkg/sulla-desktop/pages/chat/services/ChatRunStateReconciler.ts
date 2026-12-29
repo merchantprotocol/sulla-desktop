@@ -32,6 +32,7 @@ export class ChatRunStateReconciler {
   private readonly stopThreadWatch: WatchStopHandle;
   private stalledInterval: ReturnType<typeof setInterval> | null = null;
   private stalledThreadId: string | null = null;
+  private stalled = false;
   private disposed = false;
 
   constructor(
@@ -42,7 +43,10 @@ export class ChatRunStateReconciler {
     private readonly checkTimeoutMs = ChatRunStateReconciler.CHECK_TIMEOUT_MS,
     private readonly localSendGraceMs = ChatRunStateReconciler.LOCAL_SEND_GRACE_MS,
   ) {
-    this.stopThreadWatch = watch(() => controller.thread.value.id, () => this.setStalled(false), { flush: 'sync' });
+    this.stopThreadWatch = watch(() => controller.thread.value.id, () => {
+      this.clearStalledInterval();
+      if (this.stalled) this.startStalledInterval();
+    }, { flush: 'sync' });
   }
 
   /** One check at a time per backend thread; rapid UI clicks share the same promise. */
@@ -70,37 +74,45 @@ export class ChatRunStateReconciler {
   /** Start or stop the periodic status check while this transcript is visibly stalled. */
   setStalled(stalled: boolean): void {
     if (this.disposed) return;
+    this.stalled = stalled;
     if (!stalled) {
       this.clearStalledInterval();
       return;
     }
-    if (this.stalledInterval !== null) return;
+    if (this.stalledInterval !== null && this.stalledThreadId === this.controller.thread.value.id) return;
+    this.clearStalledInterval();
+    this.startStalledInterval();
+  }
+
+  private startStalledInterval(): void {
+    if (this.disposed || !this.stalled) return;
     this.stalledThreadId = this.controller.thread.value.id;
     this.stalledInterval = setInterval(() => {
       if (this.disposed || this.controller.thread.value.id !== this.stalledThreadId) {
         this.setStalled(false);
         return;
       }
-      if (!this.controller.remoteRunning.value) this.checkNow();
+      if (!this.controller.remoteRunning.value) void this.checkNow().catch(() => undefined);
     }, this.recheckIntervalMs);
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.stalled = false;
     this.clearStalledInterval();
     this.stopThreadWatch();
     this.checking.value = false;
   }
 
   private async reconcile(threadId: string, backendThreadId: string, runGeneration: number, settlementCutoff: number, manual: boolean): Promise<void> {
-    let running: unknown;
+    let backendRunState: unknown;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const timedOut = new Promise<never>((_resolve, reject) => {
         timeout = setTimeout(() => reject(new Error('Chat run-state check timed out')), this.checkTimeoutMs);
       });
-      running = await Promise.race([
+      backendRunState = await Promise.race([
         this.ipc.invoke('chat:run-state', 'sulla-desktop', backendThreadId),
         timedOut,
       ]);
@@ -113,12 +125,12 @@ export class ChatRunStateReconciler {
       this.controller.thread.value.backendThreadId !== backendThreadId ||
       this.controller.remoteRunning.value || this.controller.runGeneration !== runGeneration) return;
 
-    if (running === false) {
+    if (backendRunState === 'idle' || backendRunState === 'parked') {
       if (!manual && this.controller.lastLocalSendAt > 0 && Date.now() - this.controller.lastLocalSendAt < this.localSendGraceMs) return;
       this.controller.reconcileIdleFromBackend(settlementCutoff, this.tabId);
       return;
     }
-    if (running === true && !this.controller.isRunning.value) {
+    if (backendRunState === 'running' && !this.controller.isRunning.value) {
       this.controller.restoreActiveRun();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('sulla:chat-running', {

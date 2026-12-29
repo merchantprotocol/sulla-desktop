@@ -1475,8 +1475,7 @@ export class ChatController {
     if (to === from) return;
     const fromMessageId = 'messageId' in from ? from.messageId : undefined;
     const toMessageId = 'messageId' in to ? to.messageId : undefined;
-    if ((isRunning(to) && !isRunning(from)) || (isRunning(to) && fromMessageId !== toMessageId) ||
-      ((to.phase === 'paused' || to.phase === 'error') && isRunning(from))) {
+    if (isRunning(to) !== isRunning(from) || (isRunning(to) && fromMessageId !== toMessageId)) {
       this.runGenerationCounter++;
     }
     this.runState.value = to;

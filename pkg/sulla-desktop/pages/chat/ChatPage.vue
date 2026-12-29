@@ -393,7 +393,9 @@ onMounted(() => {
   }
 });
 function reconcileOnForeground(): void {
-  if (controller.isRunning.value && !controller.remoteRunning.value) void runStateReconciler.checkNow();
+  if (controller.isRunning.value && controller.runState.value.phase !== 'awaiting_approval' && !controller.remoteRunning.value) {
+    void runStateReconciler.checkNow();
+  }
 }
 function reconcileOnVisible(): void {
   if (document.visibilityState === 'visible') reconcileOnForeground();
