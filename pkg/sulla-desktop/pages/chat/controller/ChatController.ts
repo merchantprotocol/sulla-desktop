@@ -1476,6 +1476,12 @@ export class ChatController {
     const to = nextRunState(from, ev);
     if (to === from) return;
     this.runState.value = to;
+    const settledWithoutContinue = isRunning(from) && (
+      to.phase === 'idle'
+      || to.phase === 'error'
+      || (to.phase === 'paused' && to.reason !== 'limit')
+    );
+    if (settledWithoutContinue) this.setStatusReport(null);
     this.bus.emit({ kind: 'runStateChanged', threadId: this.thread.value.id, from, to });
     if (!isRunning(to)) {
       const hasDelivered = this.queue.value.some(message => message.deliveryStatus === 'delivered');
