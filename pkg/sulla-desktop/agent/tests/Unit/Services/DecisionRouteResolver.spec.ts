@@ -84,8 +84,8 @@ describe('DecisionRouteResolver', () => {
     { name: 'visible: true', flag: { visible: true } },
     { name: 'visibility: tab', flag: { visibility: 'tab' } },
     { name: 'promotedToTab: true', flag: { promotedToTab: true } },
-  ])('routes a human-facing spin-off tab ($name) directly to the human in that tab without leaking to parent', async({ flag }) => {
-    // risk: routing — promoted/visible tabs must not escalate back to their originating parent agent.
+  ])('routes a human-facing spin-off tab ($name) through its full parent chain to the human at the root', async({ flag }) => {
+    // risk: routing — tab visibility must not cut the originating parent out of answer authority.
     const resolver = new DecisionRouteResolver(new TaskMap(new Map([
       ['promoted-tab', {
         jobId: 'job-tab', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
@@ -94,12 +94,13 @@ describe('DecisionRouteResolver', () => {
     ])));
 
     await expect(resolver.resolve('promoted-tab', 'sulla-desktop')).resolves.toEqual([
-      { threadId: 'promoted-tab', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+      { threadId: 'origin-parent', channel: 'sulla-desktop', agentId: 'sulla-desktop', kind: 'agent' },
+      { threadId: 'origin-parent', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
     ]);
   });
 
-  it('stops ancestry walk for a hidden sub-agent at its promoted-tab parent without leaking to originating root', async() => {
-    // risk: routing — hidden worker under a promoted tab routes to the promoted tab agent then its human, never to the originating root.
+  it('walks a hidden sub-agent past its promoted-tab parent to the originating root and human', async() => {
+    // risk: routing — a promoted-tab ancestor must not truncate the escalation chain.
     const resolver = new DecisionRouteResolver(new TaskMap(new Map([
       ['hidden-worker', {
         jobId: 'job-worker', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
@@ -115,7 +116,8 @@ describe('DecisionRouteResolver', () => {
 
     await expect(resolver.resolve('hidden-worker', 'worker-channel')).resolves.toEqual([
       { threadId: 'promoted-tab', channel: 'sulla-desktop', agentId: 'delivery-lead', label: 'Delivery lead', jobId: 'job-tab', taskIndex: 0, kind: 'agent' },
-      { threadId: 'promoted-tab', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+      { threadId: 'origin-root', channel: 'sulla-desktop', agentId: 'sulla-desktop', kind: 'agent' },
+      { threadId: 'origin-root', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
     ]);
   });
 

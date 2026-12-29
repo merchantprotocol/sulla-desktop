@@ -46,7 +46,6 @@ describe('PendingDecisionRepository', () => {
     expect(sql).toContain('COALESCE(candidate.visibility, j.visibility) AS visibility');
     expect(sql).toContain(`COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE) AS "promotedToTab"`);
     expect(sql).toContain(`(j.visibility = 'tab' OR candidate.visibility = 'tab' OR COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE)) AS visible`);
-    expect(sql).not.toContain('parent_job_detached');
     expect(sql).not.toMatch(/jsonb_array_elements\s*\(\s*j\.tasks/i);
     expect(params).toEqual(['child-thread']);
   });

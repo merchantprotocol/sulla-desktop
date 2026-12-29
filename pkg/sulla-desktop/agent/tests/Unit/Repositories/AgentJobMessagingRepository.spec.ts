@@ -124,7 +124,7 @@ dbDescribe('AgentJobMessagingRepository', () => {
 });
 
 describe('AgentJobMessagingRepository taskForThread visibility projection', () => {
-  it('projects visibility, promotedToTab, and visible fields from candidate_tasks without querying parent_job_detached', async() => {
+  it('projects visibility, promotedToTab, and visible fields from candidate_tasks', async() => {
     // risk: routing — promoted/tab task visibility must surface consistently on AgentJobTaskTarget.
     const calls: Array<{ sql: string; bindings: readonly unknown[] | undefined }> = [];
     const connection = new PostgresConnection({
@@ -164,7 +164,6 @@ describe('AgentJobMessagingRepository taskForThread visibility projection', () =
     expect(calls[0].sql).toContain('COALESCE(candidate.visibility, j.visibility) AS visibility');
     expect(calls[0].sql).toContain(`COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE) AS promoted_to_tab`);
     expect(calls[0].sql).toContain(`(j.visibility = 'tab' OR candidate.visibility = 'tab' OR COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE)) AS visible`);
-    expect(calls[0].sql).not.toContain('parent_job_detached');
     expect(calls[0].bindings).toEqual(['tab-thread']);
   });
 });
