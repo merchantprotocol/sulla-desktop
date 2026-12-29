@@ -45,6 +45,13 @@ jobs:
         run: node scripts/check-bundled-vault-image-freshness.mjs --registry
       - name: Bundled sulla-vault image freshness tests
         run: node --test scripts/check-bundled-vault-image-freshness.test.mjs
+      # Bundled service pins are checked on main/dispatch because a PR cannot
+      # pin an image that is only published after its input changes merge.
+      - name: Bundled service image freshness
+        if: github.event_name != 'pull_request'
+        run: node scripts/check-bundled-image-freshness.mjs --registry
+      - name: Bundled service image freshness tests
+        run: node --test scripts/check-bundled-image-freshness.test.mjs
       - name: Support standalone import policy
         run: node scripts/check-support-standalone.mjs
       - name: Support standalone import policy tests

@@ -74,6 +74,11 @@ vault-pin-check:
     node scripts/check-bundled-vault-image-freshness.mjs --registry
     node scripts/ts-wrapper.js scripts/check-bundled-image-platforms.ts --registry
 
+# Informational check for all bundled service image pins. Unlike vault-pin-check,
+# this stays report-only so unbuilt images do not block local packaging.
+image-pin-report:
+    node scripts/check-bundled-image-freshness.mjs
+
 # Synthetic upgrade smoke: OLD vault pin (origin/main) -> NEW pin on a throwaway
 # Postgres; proves item rows and the key row survive and the vault still unlocks.
 # Needs Docker. Override the pair with VAULT_SMOKE_OLD_IMAGE / VAULT_SMOKE_NEW_IMAGE.
