@@ -20,7 +20,10 @@ export class AgentWaitWorker extends BaseTool {
       }
       const request = AgentWaitRequest.create(input.seconds, input.reason);
       const scheduled = await agentWaitProvider.parking.park(task.jobId, task.taskIndex, request);
-      return { successBoolean: true, responseString: `Parked. End your turn now; you will be woken at ${ (scheduled?.wakeAt ?? request.wakeAt).toISOString() } or when your manager messages you.` };
+      const warning = request.usedDefaultReason
+        ? ' Warning: reason is required; next time say what you are waiting on.'
+        : '';
+      return { successBoolean: true, responseString: `Parked. End your turn now; you will be woken at ${ (scheduled?.wakeAt ?? request.wakeAt).toISOString() } or when your manager messages you.${ warning }` };
     } catch (error) {
       return { successBoolean: false, responseString: (error as Error).message };
     }

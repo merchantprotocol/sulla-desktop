@@ -109,7 +109,7 @@ export const agentToolManifests: ToolManifest[] = [
     category:    'agents',
     schemaDef:   {
       seconds: { type: 'number', description: 'Finite positive number of seconds to wait.' },
-      reason:  { type: 'string', description: 'Required concise plain-English reason explaining what the worker is waiting on; shown in live status and countdowns.' },
+      reason:  { type: 'string', optional: true, description: 'Required concise plain-English reason explaining what the worker is waiting on; shown in live status and countdowns. If omitted or blank, the worker parks with a generic fallback and receives a reminder.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./wait'),
