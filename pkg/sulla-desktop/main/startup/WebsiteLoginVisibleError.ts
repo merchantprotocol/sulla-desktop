@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 const REASONS = ['invalid_credentials', 'account_not_found', 'mfa_required', 'rate_limited', 'captcha', 'unknown_error', 'none'] as const;

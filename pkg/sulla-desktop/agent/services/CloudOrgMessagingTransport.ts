@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { EnvelopeCodec, type AgentHostLease, type ContactRequestChoice, type InboxCursor, type InboxPage, type MessageEnvelope, type OrgDirectory, type OrgMessagingTransport, type SubmitReceipt, type WakeHint } from '@sulla/domain';

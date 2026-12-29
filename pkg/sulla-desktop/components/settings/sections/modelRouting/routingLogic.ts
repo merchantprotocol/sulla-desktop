@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -55,7 +55,7 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   'vertex-ai':        { name: 'Google Vertex AI Express', letter: 'V' },
   opencode:           { name: 'OpenCode', letter: 'O' },
   cursor:             { name: 'Cursor CLI', letter: 'U' },
-  enterprise_gateway: { name: 'Merchant Protocol Enterprise Gateway', letter: 'M' },
+  enterprise_gateway: { name: 'Praxeic Enterprise Gateway', letter: 'P' },
   custom:             { name: 'OpenAI-compatible endpoint', letter: '·' },
   ollama:             { name: 'Ollama', letter: 'L' },
 };
