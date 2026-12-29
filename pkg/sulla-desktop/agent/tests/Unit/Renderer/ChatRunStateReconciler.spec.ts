@@ -145,8 +145,11 @@ describe('ChatRunStateReconciler', () => {
     reconciler.setStalled(false);
     expect(vi.getTimerCount()).toBe(0);
 
+    // Thread switch while still stalled: the old timer is dropped and one fresh timer restarts for the new thread.
     reconciler.setStalled(true);
     controller.thread.value = { ...controller.thread.value, id: asThreadId('thread-b'), backendThreadId: 'backend-b' };
+    expect(vi.getTimerCount()).toBe(1);
+    reconciler.setStalled(false);
     expect(vi.getTimerCount()).toBe(0);
 
     reconciler.setStalled(true);
