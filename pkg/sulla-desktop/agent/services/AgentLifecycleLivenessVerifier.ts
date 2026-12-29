@@ -5,6 +5,7 @@
 
 import type { LauncherCapabilityLiveSet } from './LauncherCapabilityLiveSet';
 import { LivenessProbeTimeout } from './LivenessProbeTimeout';
+import Logging from '@pkg/utils/logging';
 
 export type LifecycleUnusableReason =
   | 'lifecycle-closed'
@@ -186,7 +187,9 @@ export class AgentLifecycleLivenessVerifier {
  * Never logs capability tokens, JTIs, or run nonces.
  */
 export class LifecycleReconnectLogger {
-  constructor(private readonly log: { info(message: string): void } = console) {}
+  // Default to the persisted main-process `background` log: console output is
+  // not written to ~/Library/Logs/sulla-desktop in the packaged app.
+  constructor(private readonly log: { info(message: string): void } = Logging.background) {}
 
   logReconnect(entry: LifecycleReconnectLogEntry): void {
     const fields = [
