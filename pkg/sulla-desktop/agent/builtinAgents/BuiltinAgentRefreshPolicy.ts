@@ -3,10 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { newerBuiltinAgentSlug } from '../../shared/agentJobNames';
 import {
   BuiltinAgentFilesProvenanceRepository,
   type BuiltinFilesLinkProvenance,
 } from '../database/repositories/BuiltinAgentFilesProvenanceRepository';
+import { AgentAwarenessDefaults } from '../services/AgentAwarenessDefaults';
 import {
   BuiltinAgentHasher,
   matchesKnownLegacyRoutingPrompt,
@@ -67,9 +69,10 @@ export class BuiltinAgentRefreshPolicy {
     if (
       row.user_edited !== true
       && row.builtin_hash?.startsWith('sha256:')
+      && this.hasUnmodifiedLegacyAgentAwareness(row, content)
       && BuiltinAgentHasher.hashManagedContent(row) !== BuiltinAgentHasher.hashManagedContent(content)
     ) {
-      if (row.agent_awareness === content.agent_awareness && matchesKnownLegacyRoutingPrompt(row, home, git)) {
+      if (matchesKnownLegacyRoutingPrompt(row, home, git)) {
         matchesUntouchedLegacySeed = true;
       } else {
         const raw = await this.provenance.findRawDefinitionById(row.id);
@@ -83,5 +86,23 @@ export class BuiltinAgentRefreshPolicy {
   async recordSupersededExportIfNeeded(row: AgentDefinition, resolution: BuiltinRefreshResolution): Promise<void> {
     if (!resolution.needsSupersededExportRecord || !row.use_case_file_id || !row.use_case_version_id) return;
     await this.provenance.recordSupersededExport(row.slug, row.use_case_file_id, row.use_case_version_id);
+  }
+
+  /**
+   * Legacy `sha256:` hashes (`LEGACY_V1_FIELDS`) predate `agent_awareness` and do
+   * not cover it. Require `row.agent_awareness` to still equal the current bundle
+   * value or the default that migration `0172_agent_awareness_setting.ts` seeded
+   * for this built-in slug (`DEFAULT TRUE`, with `DEFAULT_OFF_AGENT_SLUGS` and
+   * their legacy rename aliases backfilled to `FALSE`); otherwise treat the row
+   * as human-edited and keep it.
+   */
+  private hasUnmodifiedLegacyAgentAwareness(row: AgentDefinition, content: BuiltinManagedContent): boolean {
+    const canonicalSlug = newerBuiltinAgentSlug(row.slug) ?? row.slug;
+    const seededDefault = AgentAwarenessDefaults.defaultAgentAwareness({
+      slug:       canonicalSlug,
+      is_builtin: row.is_builtin,
+      config:     row.config,
+    });
+    return row.agent_awareness === content.agent_awareness || row.agent_awareness === seededDefault;
   }
 }

@@ -317,8 +317,13 @@ export async function seedBuiltinAgents(
         // contentPatch replaces config, so an explicit null front door has to be copied back.
         const patch = contentPatch(content, bundleHash);
         if (hasExplicitFrontDoorChoice(row?.config)) patch.config = { ...(patch.config ?? {}), [FRONT_DOOR_CHOSEN_KEY]: null };
+        // Record any superseded pre-0186 auto-export in the ledger BEFORE committing the refresh
+        // so a ledger write failure aborts the refresh instead of leaving a refreshed row without
+        // a ledger entry (which SullaUseCaseFiles would overwrite with its stale auto-export).
+        // If the optimistic update then loses a race with a concurrent edit, marking the old
+        // auto-export version in the ledger is harmless and still prevents stale re-projection.
+        await refreshPolicy.recordSupersededExportIfNeeded(row!, resolution);
         if (await AgentDefinitionModel.update(row!.id, patch, row!.updated_at)) {
-          await refreshPolicy.recordSupersededExportIfNeeded(row!, resolution);
           summary.refreshed++;
         } else {
           summary.kept++;
