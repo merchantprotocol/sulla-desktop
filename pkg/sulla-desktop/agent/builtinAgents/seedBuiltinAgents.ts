@@ -46,13 +46,13 @@
 import { BUILTIN_AGENT_RENAMES } from '../../shared/agentJobNames';
 import os from 'node:os';
 
+import { BuiltinAgentRefreshPolicy } from './BuiltinAgentRefreshPolicy';
 import {
   BUILTIN_CARD_FIELDS,
   FRONT_DOOR_CHOSEN_KEY,
   getBuiltinAgentSpecs,
   getRetiredBuiltinSlugs,
   BuiltinAgentHasher,
-  matchesKnownLegacyRoutingPrompt,
   readGitIdentity,
   RETIRED_CODING_MANAGER_SLUGS,
   RETIRED_OBSERVATION_AGENT_SLUGS,
@@ -134,15 +134,28 @@ function applyCardPatch(row: AgentDefinition, patch: AgentDefinitionPatch): Agen
   };
 }
 
+export interface BuiltinSeedDecisionOptions {
+  /**
+   * True when the row's `(use_case_file_id, use_case_version_id)` link came from
+   * the automatic Postgres-to-Files export rather than an explicit Files publish.
+   * Untouched rows with this provenance refresh to the bundle; customized rows
+   * still mismatch `builtin_hash` (or carry `user_edited`) and are kept.
+   */
+  filesLinkIsShippedExport?: boolean;
+}
+
 /** Pure decision for one bundled agent. Exported for tests. */
 export function decideBuiltinSeedAction(
   content: BuiltinManagedContent,
   row: AgentDefinition | null,
   seenBefore: boolean,
+  options: BuiltinSeedDecisionOptions = {},
 ): BuiltinSeedAction {
   if (!row) return seenBefore ? { kind: 'deleted-by-human' } : { kind: 'insert' };
-  // Files is authoritative once a version has been published; the boot fallback must not overwrite it.
-  if (row.use_case_file_id && row.use_case_version_id) return { kind: 'kept' };
+  // Files is authoritative once a version has been published independently; an automatic
+  // DB-to-Files export of an unedited built-in still follows hash-based bundle refreshes.
+  if (row.use_case_file_id && row.use_case_version_id && !options.filesLinkIsShippedExport) return { kind: 'kept' };
+  if (row.user_edited === true) return { kind: 'kept' };
 
   const bundleHash = BuiltinAgentHasher.hashManagedContent(content);
   const liveHash = BuiltinAgentHasher.hashManagedContent(row);
@@ -244,7 +257,10 @@ export interface BuiltinSeedSummary {
   errors:    string[];
 }
 
-export async function seedBuiltinAgents(specs: BuiltinAgentSpec[] = getBuiltinAgentSpecs()): Promise<BuiltinSeedSummary> {
+export async function seedBuiltinAgents(
+  specs: BuiltinAgentSpec[] = getBuiltinAgentSpecs(),
+  refreshPolicy: BuiltinAgentRefreshPolicy = new BuiltinAgentRefreshPolicy(),
+): Promise<BuiltinSeedSummary> {
   const summary: BuiltinSeedSummary = { inserted: 0, refreshed: 0, adopted: 0, filled: 0, kept: 0, unchanged: 0, skipped: 0, errors: [] };
   // Retire these before the rest of the seed work so a transient builtin-ledger error cannot
   // prevent long-tail rows from being switched off at startup.
@@ -272,8 +288,11 @@ export async function seedBuiltinAgents(specs: BuiltinAgentSpec[] = getBuiltinAg
       const content = renderBuiltinAgent(spec, home, git);
       const bundleHash = BuiltinAgentHasher.hashManagedContent(content);
       const row = await AgentDefinitionModel.findBySlug(spec.slug);
-      const decision = decideBuiltinSeedAction(content, row, seen.has(spec.slug));
-      const action: BuiltinSeedAction = decision.kind === 'kept' && row && !(row.use_case_file_id && row.use_case_version_id) && row.agent_awareness === content.agent_awareness && matchesKnownLegacyRoutingPrompt(row, home, git)
+      const resolution = await refreshPolicy.resolve(row, content, home, git);
+      const decision = decideBuiltinSeedAction(content, row, seen.has(spec.slug), {
+        filesLinkIsShippedExport: resolution.filesLinkIsShippedExport,
+      });
+      const action: BuiltinSeedAction = decision.kind === 'kept' && resolution.matchesUntouchedLegacySeed
         ? { kind: 'refresh' }
         : decision;
 
@@ -298,8 +317,12 @@ export async function seedBuiltinAgents(specs: BuiltinAgentSpec[] = getBuiltinAg
         // contentPatch replaces config, so an explicit null front door has to be copied back.
         const patch = contentPatch(content, bundleHash);
         if (hasExplicitFrontDoorChoice(row?.config)) patch.config = { ...(patch.config ?? {}), [FRONT_DOOR_CHOSEN_KEY]: null };
-        if (await AgentDefinitionModel.update(row!.id, patch, row!.updated_at)) summary.refreshed++;
-        else summary.kept++;
+        if (await AgentDefinitionModel.update(row!.id, patch, row!.updated_at)) {
+          await refreshPolicy.recordSupersededExportIfNeeded(row!, resolution);
+          summary.refreshed++;
+        } else {
+          summary.kept++;
+        }
         break;
       }
       case 'adopt':
