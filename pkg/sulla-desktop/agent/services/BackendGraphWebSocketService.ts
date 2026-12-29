@@ -1072,6 +1072,10 @@ export class BackendGraphWebSocketService {
       || agentJobLifecycle.isRunnerOwned(threadId);
   }
 
+  private static hasActiveDelegatedRun(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
+    return (state?.metadata as (AgentGraphState['metadata'] & { delegatedRunActive?: boolean }) | undefined)?.delegatedRunActive === true;
+  }
+
   /**
    * True when the in-process spawn_agent runner owns this thread: mid-turn
    * (delegatedRunActive), parked in waitForWake, or anywhere in between (the
@@ -1348,6 +1352,18 @@ export class BackendGraphWebSocketService {
   /** True while a turn is in flight for this thread (an idle chat is not running). */
   hasActiveRun(channelId: string, threadId: string): boolean {
     return this.activeAborts.has(this.abortKey(channelId, threadId));
+  }
+
+  /** Describes active work separately from a runner that still owns a parked thread. */
+  hasActiveOrPendingRun(_channelId: string, threadId: string): 'running' | 'parked' | 'idle' {
+    const hasActiveOrPendingWork = this.hasActiveRunForThread(threadId)
+      || this.hasReadinessWaitForThread(threadId)
+      || this.hasCompletionWakeFlightForThread(threadId)
+      || BackendGraphWebSocketService.hasPendingCompletionHandoff(threadId)
+      || BackendGraphWebSocketService.hasActiveDelegatedRun(threadId);
+    if (hasActiveOrPendingWork) return 'running';
+    if (BackendGraphWebSocketService.hasRuntimeOwner(threadId)) return 'parked';
+    return 'idle';
   }
 
   /** Resolves whether this turn runs in the VM or a container. */

@@ -38,8 +38,8 @@ export class LocalAgentImage implements AgentImageProvider {
     if (this.explicit) return this.explicit;
     const current = (await this.guest.run(['docker', 'inspect', '-f', '{{.Config.Image}}', this.containerName]).catch(() => '')).trim();
     if (current) return current;
-    const listed = (await this.guest.run(['docker', 'images', 'ghcr.io/merchantprotocol/sulla-agent', '--format', '{{.Repository}}:{{.Tag}}'])).trim().split('\n')[0];
-    if (!listed) throw new Error('No local ghcr.io/merchantprotocol/sulla-agent image; pass --image');
+    const listed = (await this.guest.run(['docker', 'images', 'ghcr.io/praxeic/sulla-agent', '--format', '{{.Repository}}:{{.Tag}}'])).trim().split('\n')[0];
+    if (!listed) throw new Error('No local ghcr.io/praxeic/sulla-agent image; pass --image');
     return listed;
   }
 }

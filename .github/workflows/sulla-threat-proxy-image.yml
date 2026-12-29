@@ -25,7 +25,7 @@ jobs:
         uses: docker/metadata-action@v5
         env: {DOCKER_METADATA_SHORT_SHA_LENGTH: 12}
         with:
-          images: ghcr.io/merchantprotocol/sulla-threat-proxy
+          images: ghcr.io/praxeic/sulla-threat-proxy
           tags: |
             type=sha
             type=sha,format=long

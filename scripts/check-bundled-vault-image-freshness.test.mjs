@@ -8,7 +8,7 @@ import { BundledVaultImageFreshnessGuard, GhcrManifestRegistry } from './check-b
 
 const pinSha = 'a'.repeat(40);
 const lastInputSha = 'b'.repeat(40);
-const manifest = sha => `- { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:sha-${ sha } }`;
+const manifest = sha => `- { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:sha-${ sha } }`;
 
 class FakeRepository {
   constructor({ lastInput = lastInputSha, ancestor = true, existing = [pinSha] } = {}) {
@@ -56,18 +56,18 @@ test('rejects a pin commit that does not exist in the repository', async() => { 
 });
 
 test('rejects a mutable Vault image tag', async() => { // risk: release integrity
-  const guard = guardFor(new FakeRepository(), '- { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:latest }');
+  const guard = guardFor(new FakeRepository(), '- { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:latest }');
   await assert.rejects(() => guard.verify(), /immutable sha/);
 });
 
 test('--registry rejects a fresh pin whose tag was never published to GHCR', async() => { // risk: release integrity (app ships an image that cannot be pulled)
   const registry = new FakeRegistry([]);
   await assert.rejects(() => guardFor(new FakeRepository(), manifest(pinSha), registry).verify({ checkRegistry: true }), /is not published in GHCR/);
-  assert.deepEqual(registry.queries, [`merchantprotocol/sulla-vault:sha-${ pinSha }`]);
+  assert.deepEqual(registry.queries, [`praxeic/sulla-vault:sha-${ pinSha }`]);
 });
 
 test('--registry accepts a fresh pin whose tag is published', async() => { // risk: release integrity
-  const registry = new FakeRegistry([`merchantprotocol/sulla-vault:sha-${ pinSha }`]);
+  const registry = new FakeRegistry([`praxeic/sulla-vault:sha-${ pinSha }`]);
   await assert.doesNotReject(() => guardFor(new FakeRepository(), manifest(pinSha), registry).verify({ checkRegistry: true }));
 });
 
@@ -88,9 +88,9 @@ class FakeFetch {
 
 test('GHCR client reports a present tag via an authenticated manifest HEAD', async() => { // risk: release integrity
   const fake = new FakeFetch(200);
-  assert.equal(await new GhcrManifestRegistry(fake.call.bind(fake)).hasTag('merchantprotocol/sulla-vault', 'sha-x'), true);
-  assert.equal(fake.calls[0].url, 'https://ghcr.io/token?scope=repository:merchantprotocol/sulla-vault:pull');
-  assert.equal(fake.calls[1].url, 'https://ghcr.io/v2/merchantprotocol/sulla-vault/manifests/sha-x');
+  assert.equal(await new GhcrManifestRegistry(fake.call.bind(fake)).hasTag('praxeic/sulla-vault', 'sha-x'), true);
+  assert.equal(fake.calls[0].url, 'https://ghcr.io/token?scope=repository:praxeic/sulla-vault:pull');
+  assert.equal(fake.calls[1].url, 'https://ghcr.io/v2/praxeic/sulla-vault/manifests/sha-x');
   assert.equal(fake.calls[1].init.method, 'HEAD');
   assert.equal(fake.calls[1].init.headers.Authorization, 'Bearer anon-token');
   assert.match(fake.calls[1].init.headers.Accept, /application\/vnd\.oci\.image\.index\.v1\+json/);
@@ -98,7 +98,7 @@ test('GHCR client reports a present tag via an authenticated manifest HEAD', asy
 
 test('GHCR client reports a missing tag on 404', async() => { // risk: release integrity
   const fake = new FakeFetch(404);
-  assert.equal(await new GhcrManifestRegistry(fake.call.bind(fake)).hasTag('merchantprotocol/sulla-vault', 'sha-x'), false);
+  assert.equal(await new GhcrManifestRegistry(fake.call.bind(fake)).hasTag('praxeic/sulla-vault', 'sha-x'), false);
 });
 
 test('GHCR client fails loudly on other registry errors instead of passing', async() => { // risk: release integrity (outage must not read as published)

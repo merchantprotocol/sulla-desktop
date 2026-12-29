@@ -16,9 +16,9 @@ import { DockerApi } from './docker.js';
 type StoredFile = string | { content: string; encoding?: string };
 
 const RUNTIME_IMAGES: Record<string, string> = {
-  node: process.env.SULLA_NODE_RUNTIME_IMAGE ?? 'ghcr.io/merchantprotocol/sulla-node-runtime:latest',
-  python: process.env.SULLA_PYTHON_RUNTIME_IMAGE ?? 'ghcr.io/merchantprotocol/sulla-python-runtime:latest',
-  shell: process.env.SULLA_SHELL_RUNTIME_IMAGE ?? 'ghcr.io/merchantprotocol/sulla-shell-runtime:latest',
+  node: process.env.SULLA_NODE_RUNTIME_IMAGE ?? 'ghcr.io/praxeic/sulla-node-runtime:latest',
+  python: process.env.SULLA_PYTHON_RUNTIME_IMAGE ?? 'ghcr.io/praxeic/sulla-python-runtime:latest',
+  shell: process.env.SULLA_SHELL_RUNTIME_IMAGE ?? 'ghcr.io/praxeic/sulla-shell-runtime:latest',
 };
 
 async function makeArchive(slug: string, manifest: any, files: Record<string, StoredFile>): Promise<Buffer> {

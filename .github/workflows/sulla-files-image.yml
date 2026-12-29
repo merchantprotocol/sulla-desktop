@@ -24,7 +24,7 @@ jobs:
         env:
           DOCKER_METADATA_SHORT_SHA_LENGTH: 12
         with:
-          images: ghcr.io/merchantprotocol/sulla-files
+          images: ghcr.io/praxeic/sulla-files
           tags: |
             type=sha
             type=sha,format=long
@@ -34,7 +34,7 @@ jobs:
         uses: docker/build-push-action@v6
         with: { context: ., file: services/sulla-files/Dockerfile, platforms: 'linux/amd64,linux/arm64', push: true, tags: '${{ steps.meta.outputs.tags }}', labels: '${{ steps.meta.outputs.labels }}' }
       - name: Write immutable base image metadata
-        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/merchantprotocol/sulla-files ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-files-base-image.json
+        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/praxeic/sulla-files ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-files-base-image.json
       - name: Upload immutable base image metadata
         uses: actions/upload-artifact@v4
         with:

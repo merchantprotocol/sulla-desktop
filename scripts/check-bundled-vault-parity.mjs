@@ -32,7 +32,7 @@ export class BundledVaultParityGuard {
   }
 
   pinnedCommit(manifest) {
-    const match = manifest.match(/name:\s*sulla-vault,\s*source:\s*ghcr\.io\/merchantprotocol\/sulla-vault:sha-([0-9a-f]{40})/);
+    const match = manifest.match(/name:\s*sulla-vault,\s*source:\s*ghcr\.io\/praxeic\/sulla-vault:sha-([0-9a-f]{40})/);
     if (!match) throw new Error('sulla-vault must use an immutable sha-<40 hex> tag');
     return match[1];
   }

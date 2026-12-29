@@ -7,7 +7,7 @@ import test from 'node:test';
 import { BundledToolsParityGuard } from './check-bundled-tools-parity.mjs';
 
 const sha = '7'.repeat(40);
-const manifest = `- { name: sulla-tools, source: ghcr.io/merchantprotocol/sulla-tools:sha-${ sha } }`;
+const manifest = `- { name: sulla-tools, source: ghcr.io/praxeic/sulla-tools:sha-${ sha } }`;
 
 class FakeRepository {
   constructor({ ancestor = true, distance = 1, bundled = ['wait'], current = ['wait'] } = {}) {

@@ -43,7 +43,7 @@ export class ImageIndexPlatformPolicy {
 /** Selects the entries the platform check applies to: pinned, always-loaded GHCR images. */
 export class PinnedImageSelector {
   static readonly registry = 'ghcr.io';
-  static readonly namespace = 'merchantprotocol/';
+  static readonly namespace = 'praxeic/';
 
   select(images: ManifestEntry[]): ManifestEntry[] {
     return images.filter(image => !image.onDemand && this.isPinned(image.source));

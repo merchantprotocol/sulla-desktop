@@ -15,6 +15,19 @@ describe('ChatController human queue routing', () => {
     const controller = new ChatController();
     controller.restoreActiveRun();
     expect(controller.isRunning.value).toBe(true);
+    expect(controller.runState.value.phase).toBe('thinking');
+    controller.dispose();
+  });
+
+  it('restores into streaming only when the latest message is actually streaming', () => {
+    const controller = new ChatController();
+    controller.thread.value = { ...controller.thread.value, messages: [
+      { id: newMessageId(), kind: 'streaming', text: 'already arriving', createdAt: Date.now() } as any,
+    ] };
+
+    controller.restoreActiveRun();
+
+    expect(controller.runState.value.phase).toBe('streaming');
     controller.dispose();
   });
 

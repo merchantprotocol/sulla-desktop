@@ -12,17 +12,17 @@
 # Adding an image is one line. `onDemand: true` images load the first time
 # they are needed instead of before the services start.
 images:
-  - { name: sulla-postgres, source: ghcr.io/merchantprotocol/sulla-postgres:sha-0d3b8b5560c706fb1c1e80b479891e3183a0f11a }
+  - { name: sulla-postgres, source: ghcr.io/praxeic/sulla-postgres:sha-0d3b8b5560c706fb1c1e80b479891e3183a0f11a }
   - { name: redis, source: redis:7-alpine }
-  - { name: sulla-accounts, source: ghcr.io/merchantprotocol/sulla-accounts:sha-59f2d06f4e152b9feb87cbe9dbe4325c43a59785 }
-  - { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
-  - { name: sulla-relay, source: ghcr.io/merchantprotocol/sulla-relay:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
-  - { name: sulla-files, source: ghcr.io/merchantprotocol/sulla-files:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
-  - { name: sulla-files-fuse, source: ghcr.io/merchantprotocol/sulla-files-fuse:sha-271db4be60308ff2ff56c57f1bb8e7d62502bcdd }
-  - { name: sulla-tools, source: ghcr.io/merchantprotocol/sulla-tools:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
-  - { name: sulla-workflows, source: ghcr.io/merchantprotocol/sulla-workflows:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
-  - { name: sulla-threat-proxy, source: ghcr.io/merchantprotocol/sulla-threat-proxy:sha-9a53fc2f23dd5e29302d778f6fd9e03792c2f801 }
-  - { name: sulla-python-runtime, source: ghcr.io/merchantprotocol/sulla-python-runtime:latest }
-  - { name: sulla-shell-runtime, source: ghcr.io/merchantprotocol/sulla-shell-runtime:latest }
-  - { name: sulla-node-runtime, source: ghcr.io/merchantprotocol/sulla-node-runtime:latest }
-  - { name: sulla-agent, source: ghcr.io/merchantprotocol/sulla-agent:sha-367f7854e327024a030d099104c73b97cab09421, onDemand: true }
+  - { name: sulla-accounts, source: ghcr.io/praxeic/sulla-accounts:sha-59f2d06f4e152b9feb87cbe9dbe4325c43a59785 }
+  - { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
+  - { name: sulla-relay, source: ghcr.io/praxeic/sulla-relay:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
+  - { name: sulla-files, source: ghcr.io/praxeic/sulla-files:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
+  - { name: sulla-files-fuse, source: ghcr.io/praxeic/sulla-files-fuse:sha-271db4be60308ff2ff56c57f1bb8e7d62502bcdd }
+  - { name: sulla-tools, source: ghcr.io/praxeic/sulla-tools:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
+  - { name: sulla-workflows, source: ghcr.io/praxeic/sulla-workflows:sha-9efb8a4bae46639614ae9b7279e3d121096589c1 }
+  - { name: sulla-threat-proxy, source: ghcr.io/praxeic/sulla-threat-proxy:sha-9a53fc2f23dd5e29302d778f6fd9e03792c2f801 }
+  - { name: sulla-python-runtime, source: ghcr.io/praxeic/sulla-python-runtime:latest }
+  - { name: sulla-shell-runtime, source: ghcr.io/praxeic/sulla-shell-runtime:latest }
+  - { name: sulla-node-runtime, source: ghcr.io/praxeic/sulla-node-runtime:latest }
+  - { name: sulla-agent, source: ghcr.io/praxeic/sulla-agent:sha-367f7854e327024a030d099104c73b97cab09421, onDemand: true }

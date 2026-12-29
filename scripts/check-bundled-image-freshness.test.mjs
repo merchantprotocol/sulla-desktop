@@ -14,7 +14,7 @@ const pinSha = 'a'.repeat(40);
 const lastInputSha = 'b'.repeat(40);
 const replacementSha = 'c'.repeat(40);
 const headSha = 'HEAD';
-const repositoryName = 'merchantprotocol/sulla-example';
+const repositoryName = 'praxeic/sulla-example';
 const workflow = `on:
   push:
     paths:
@@ -191,7 +191,7 @@ test('skips sha-pinned images without a matching image workflow', async() => { /
 test('regression: flags the old workflows pin after #3816 input commit 63273c6', async() => { // risk: scheduled workflow routines must not ship without the merged workflow service code
   const oldWorkflowsPin = 'f12618ebd00a75030644e103dc8f4f86e5e01224';
   const workflowsInputCommit = '63273c6731245e2252d9595e76574d3e36af19fa';
-  const workflowsManifest = `images:\n  - { name: sulla-workflows, source: ghcr.io/merchantprotocol/sulla-workflows:sha-${ oldWorkflowsPin } }\n`;
+  const workflowsManifest = `images:\n  - { name: sulla-workflows, source: ghcr.io/praxeic/sulla-workflows:sha-${ oldWorkflowsPin } }\n`;
   const workflowsPaths = `on:\n  push:\n    paths:\n      - 'services/sulla-workflows/**'\n      - 'pkg/sulla-desktop/agent/workflow/**'\n      - 'pkg/sulla-desktop/runtime/containerRuntime.ts'\n      - 'pkg/sulla-desktop/pages/editor/workflow/types.ts'\n      - 'contracts/server-split/**'\n      - 'scripts/contracts/write-base-image-metadata.mjs'\n      - '.github/workflows/sulla-workflows-image.yml'\n`;
   const workflowsRepo = new FakeRepository({
     head: headSha,
@@ -199,7 +199,7 @@ test('regression: flags the old workflows pin after #3816 input commit 63273c6',
     changes: [{ sha: workflowsInputCommit, subject: 'scheduled workflows service changes (#3816)' }],
     ancestors: [[oldWorkflowsPin, headSha]],
   });
-  const workflowsRegistry = new FakeRegistry({ published: [`merchantprotocol/sulla-workflows:sha-${ oldWorkflowsPin }`] });
+  const workflowsRegistry = new FakeRegistry({ published: [`praxeic/sulla-workflows:sha-${ oldWorkflowsPin }`] });
   const { guard, output } = makeGuard({ repository: workflowsRepo, registry: workflowsRegistry, manifestText: workflowsManifest, workflowText: workflowsPaths });
   const result = await guard.verify({ checkRegistry: true });
   assert.equal(result.exitCode, 0);
@@ -219,12 +219,12 @@ test('GHCR tag listing follows the registry pagination link', async() => { // ri
   const fetchImpl = async(url) => {
     calls.push(url);
     if (url.includes('/token?')) return response(200, { token: 'anon-token' });
-    if (url.endsWith('n=1000')) return response(200, { tags: ['sha-first'] }, '</v2/merchantprotocol/sulla-example/tags/list?n=1000&last=sha-first>; rel="next"');
+    if (url.endsWith('n=1000')) return response(200, { tags: ['sha-first'] }, '</v2/praxeic/sulla-example/tags/list?n=1000&last=sha-first>; rel="next"');
     return response(200, { tags: ['sha-second'] });
   };
   const tags = await new GhcrManifestRegistry(fetchImpl).listTags(repositoryName);
   assert.deepEqual(tags, ['sha-first', 'sha-second']);
   assert.equal(calls.length, 3);
-  assert.ok(calls[1].includes('/v2/merchantprotocol/sulla-example/tags/list?n=1000'));
+  assert.ok(calls[1].includes('/v2/praxeic/sulla-example/tags/list?n=1000'));
   assert.ok(calls[2].includes('last=sha-first'));
 });

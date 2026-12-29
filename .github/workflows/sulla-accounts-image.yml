@@ -30,7 +30,7 @@ jobs:
         env:
           DOCKER_METADATA_SHORT_SHA_LENGTH: 12
         with:
-          images: ghcr.io/merchantprotocol/sulla-accounts
+          images: ghcr.io/praxeic/sulla-accounts
           tags: |
             type=sha
             type=sha,format=long
@@ -46,7 +46,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Write immutable base image metadata
-        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/merchantprotocol/sulla-accounts ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-accounts-base-image.json
+        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/praxeic/sulla-accounts ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-accounts-base-image.json
       - name: Upload immutable base image metadata
         uses: actions/upload-artifact@v4
         with:

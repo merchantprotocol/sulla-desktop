@@ -290,7 +290,7 @@ const TRANSPORT_IMAGE_LABEL = 'com.sulla.agent.transport-version';
 const WORKSPACE_RECOVERY_NOTICE = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
 interface TransportImage { image: string; version: '1' | '2' }
 const TRANSPORT_IMAGE_VERSION = '2';
-const TRANSPORT_COMPATIBILITY_IMAGE = `ghcr.io/merchantprotocol/sulla-agent:transport-v${ TRANSPORT_IMAGE_VERSION }`;
+const TRANSPORT_COMPATIBILITY_IMAGE = `ghcr.io/praxeic/sulla-agent:transport-v${ TRANSPORT_IMAGE_VERSION }`;
 const HOST_RELAY_NAME = 'sulla-host-relay';
 const HOST_RELAY_PORT = hostPort(30124);
 const HOST_RELAY_SOCKET = '/run/sulla-host-relay/relay.sock';
@@ -1127,7 +1127,7 @@ async function ensureAgentImage(): Promise<TransportImage> {
       }
       if (process.env.SULLA_AGENT_IMAGE) throw error;
       // The compatibility fallback keeps ordinary and Clerk tools usable while the configured image is unavailable.
-      const compatible = [TRANSPORT_COMPATIBILITY_IMAGE, 'ghcr.io/merchantprotocol/sulla-agent:transport-v1'];
+      const compatible = [TRANSPORT_COMPATIBILITY_IMAGE, 'ghcr.io/praxeic/sulla-agent:transport-v1'];
       // Check both local tags before attempting any network fallback.
       for (const ref of compatible) {
         try { return await requireTransportImage(ref); } catch { /* not cached */ }
