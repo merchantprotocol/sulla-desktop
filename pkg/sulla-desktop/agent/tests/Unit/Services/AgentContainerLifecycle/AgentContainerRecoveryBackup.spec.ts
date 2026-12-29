@@ -16,8 +16,16 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { AgentContainerRecoveryBackup, type AgentContainerRecoveryBackupOptions } from '@pkg/main/agentContainerPrune/AgentContainerRecoveryBackup';
-import type { AgentContainerInventoryItem } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
+import {
+  AgentContainerRecoveryBackup,
+  AgentContainerRecoveryBackupError,
+  RECOVERY_BACKUP_FAILURE_MARKER,
+  type AgentContainerRecoveryBackupOptions,
+} from '@pkg/main/agentContainerPrune/AgentContainerRecoveryBackup';
+import type {
+  AgentContainerInventoryItem,
+  AgentContainerRecoveryBackupFailureCode,
+} from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
 import type { GuestScriptRunnerPort } from '@pkg/main/agentContainerPrune/GuestConversationWorkspaceRemover';
 
 const PYTHON = process.env.SULLA_TEST_PYTHON ?? 'python3';
@@ -80,6 +88,8 @@ else:
 
 /** Runs guest commands on this machine, as the VM's guest runner does over the shell bridge. */
 class LocalGuestRunner implements GuestScriptRunnerPort {
+  lastStderr = '';
+
   constructor(private readonly env: NodeJS.ProcessEnv) {}
 
   run(args: string[], input: string, timeoutMs: number): Promise<string> {
@@ -87,10 +97,12 @@ class LocalGuestRunner implements GuestScriptRunnerPort {
     return new Promise((resolve, reject) => {
       const child = spawn(command === 'python3' ? PYTHON : command, rest, { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
       let stdout = '';
+      let stderr = '';
       const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('guest command timed out')) }, timeoutMs);
       child.stdout.on('data', chunk => { stdout += String(chunk) });
+      child.stderr.on('data', chunk => { stderr += String(chunk) });
       child.on('error', reject);
-      child.on('close', () => { clearTimeout(timer); resolve(stdout) });
+      child.on('close', () => { clearTimeout(timer); this.lastStderr = stderr; resolve(stdout) });
       child.stdin.end(input);
     });
   }
@@ -116,9 +128,11 @@ class BackupFixture {
     }));
     this.setBehaviour({});
     this.env = { ...process.env, PATH: `${ bin }:${ process.env.PATH }`, FAKE_DOCKER_STATE: this.state };
+    this.guestRunner = new LocalGuestRunner(this.env);
   }
 
   readonly env: NodeJS.ProcessEnv;
+  readonly guestRunner: LocalGuestRunner;
 
   setBehaviour(value: Record<string, unknown>): void {
     this.behaviour = value;
@@ -153,7 +167,7 @@ class BackupFixture {
 
   backup(options: Partial<AgentContainerRecoveryBackupOptions> = {}): AgentContainerRecoveryBackup {
     return new AgentContainerRecoveryBackup(
-      new LocalGuestRunner(this.env),
+      this.guestRunner,
       { listGitRoots: async() => ({ state: 'listed' as const, roots: ['/workspace/repo'] }) },
       { dataVolume: this.dataVolume, backupRoot: this.backupRoot, minFreeBytesAfterCopy: 1, maxCopyBytes: 64 * 1024 ** 2, gitSeconds: 30, ...options },
     );
@@ -234,7 +248,11 @@ describe.skipIf(!CAN_RUN)('AgentContainerRecoveryBackup runs its real guest scri
     fixture.seedWorkInProgress();
     fixture.write('pkg/big.bin', 'x'.repeat(256 * 1024));
 
-    await expect(fixture.backup({ maxCopyBytes: 128 * 1024 }).create(stoppedContainer())).rejects.toThrow(/backup bound/);
+    const caught = await fixture.backup({ maxCopyBytes: 128 * 1024 }).create(stoppedContainer()).catch(error => error);
+    expect(caught).toBeInstanceOf(AgentContainerRecoveryBackupError);
+    expect((caught as AgentContainerRecoveryBackupError).failureCode).toBe('copy-cap');
+    expect((caught as Error).message).toMatch(/backup bound/);
+    expect(fixture.guestRunner.lastStderr).toContain(`${ RECOVERY_BACKUP_FAILURE_MARKER }copy-cap`);
 
     expect(fixture.backupEntries()).toEqual([]);
   });
@@ -245,7 +263,11 @@ describe.skipIf(!CAN_RUN)('AgentContainerRecoveryBackup runs its real guest scri
     fixture.setBehaviour({ cpSleepSeconds: 60 });
     const started = Date.now();
 
-    await expect(fixture.backup({ timeoutMs: 15_000, guestReserveMs: 10_000 }).create(stoppedContainer())).rejects.toThrow(/deadline/);
+    const caught = await fixture.backup({ timeoutMs: 15_000, guestReserveMs: 10_000 }).create(stoppedContainer()).catch(error => error);
+    expect(caught).toBeInstanceOf(AgentContainerRecoveryBackupError);
+    expect((caught as AgentContainerRecoveryBackupError).failureCode).toBe('timeout');
+    expect((caught as Error).message).toMatch(/deadline/);
+    expect(fixture.guestRunner.lastStderr).toContain(`${ RECOVERY_BACKUP_FAILURE_MARKER }timeout`);
 
     expect(Date.now() - started).toBeLessThan(14_000);
     expect(fixture.backupEntries()).toEqual([]);
@@ -293,7 +315,10 @@ describe.skipIf(!CAN_RUN)('AgentContainerRecoveryBackup runs its real guest scri
     try {
       unborn.git('init', '-q', '-b', 'empty');
       unborn.write('dirty.txt', 'uncommitted\n');
-      await expect(unborn.backup().create(stoppedContainer())).rejects.toThrow(/git bundle create failed for \/workspace\/repo \(exit \d+\):/);
+      const caught = await unborn.backup().create(stoppedContainer()).catch(error => error);
+      expect(caught).toBeInstanceOf(AgentContainerRecoveryBackupError);
+      expect((caught as AgentContainerRecoveryBackupError).failureCode).toBe('bundle-create');
+      expect((caught as Error).message).toMatch(/git bundle create failed for \/workspace\/repo \(exit \d+\):/);
     } finally {
       unborn.remove();
     }
@@ -303,14 +328,20 @@ describe.skipIf(!CAN_RUN)('AgentContainerRecoveryBackup runs its real guest scri
       failGitStep:    'git bundle verify',
       failGitMessage: 'error: bundle checksum mismatch',
     });
-    await expect(fixture.backup().create(stoppedContainer())).rejects.toThrow(/git bundle verify failed for \/workspace\/repo \(exit \d+\):.*bundle checksum mismatch/);
+    const verifyErr = await fixture.backup().create(stoppedContainer()).catch(error => error);
+    expect(verifyErr).toBeInstanceOf(AgentContainerRecoveryBackupError);
+    expect((verifyErr as AgentContainerRecoveryBackupError).failureCode).toBe('bundle-verify');
+    expect((verifyErr as Error).message).toMatch(/git bundle verify failed for \/workspace\/repo \(exit \d+\):.*bundle checksum mismatch/);
 
     // Fail status inside the sandbox.
     fixture.setBehaviour({
       failGitStep:    'git status',
       failGitMessage: 'fatal: index file corrupt',
     });
-    await expect(fixture.backup().create(stoppedContainer())).rejects.toThrow(/git status failed for \/workspace\/repo \(exit \d+\):.*index file corrupt/);
+    const statusErr = await fixture.backup().create(stoppedContainer()).catch(error => error);
+    expect(statusErr).toBeInstanceOf(AgentContainerRecoveryBackupError);
+    expect((statusErr as AgentContainerRecoveryBackupError).failureCode).toBe('status');
+    expect((statusErr as Error).message).toMatch(/git status failed for \/workspace\/repo \(exit \d+\):.*index file corrupt/);
   });
 
   // risk: diagnostics — a sandbox timeout names the exact git step that hung
@@ -318,8 +349,10 @@ describe.skipIf(!CAN_RUN)('AgentContainerRecoveryBackup runs its real guest scri
     fixture.seedWorkInProgress();
     fixture.setBehaviour({ sleepGitStep: 'git status', sleepGitSeconds: 30 });
 
-    await expect(fixture.backup({ gitSeconds: 5, timeoutMs: 25_000, guestReserveMs: 5_000 }).create(stoppedContainer()))
-      .rejects.toThrow(/git status timed out after \d+s for \/workspace\/repo/);
+    const timeoutErr = await fixture.backup({ gitSeconds: 5, timeoutMs: 25_000, guestReserveMs: 5_000 }).create(stoppedContainer()).catch(error => error);
+    expect(timeoutErr).toBeInstanceOf(AgentContainerRecoveryBackupError);
+    expect((timeoutErr as AgentContainerRecoveryBackupError).failureCode).toBe('timeout');
+    expect((timeoutErr as Error).message).toMatch(/git status timed out after \d+s for \/workspace\/repo/);
   }, 20_000);
 });
 
@@ -329,27 +362,45 @@ describe('AgentContainerRecoveryBackup specific failure reasons (portable)', () 
   beforeEach(() => { fixture = new BackupFixture() });
   afterEach(() => { fixture.remove() });
 
-  // risk: disk full + diagnostics — headroom refusal runs before any copy and names headroom refusal with free/needed bytes
-  it('reports a specific headroom refusal from the real guest script without copying', async() => {
-    await expect(fixture.backup({ minFreeBytesAfterCopy: Number.MAX_SAFE_INTEGER }).create(stoppedContainer()))
-      .rejects.toThrow(/headroom refusal: not enough free space/);
+  // risk: disk full + diagnostics — headroom refusal emits typed failureCode=headroom before any copy
+  it('reports a typed headroom refusal from the real guest script without copying', async() => {
+    const caught = await fixture.backup({ minFreeBytesAfterCopy: Number.MAX_SAFE_INTEGER }).create(stoppedContainer()).catch(error => error);
+    expect(caught).toBeInstanceOf(AgentContainerRecoveryBackupError);
+    expect((caught as AgentContainerRecoveryBackupError).failureCode).toBe('headroom');
+    expect((caught as Error).message).toMatch(/headroom refusal: not enough free space/);
+    expect(fixture.guestRunner.lastStderr).toContain(`${ RECOVERY_BACKUP_FAILURE_MARKER }headroom`);
     expect(fixture.dockerCalls().some(call => call[0] === 'cp')).toBe(false);
   });
 
-  // risk: diagnostics — every specific failure step reported by the guest script is propagated verbatim
-  it.each([
-    ['copy cap', 'copy of /tmp/sd exceeds the 1073741824-byte backup bound'],
-    ['headroom refusal', 'headroom refusal: not enough free space on the VM data disk for a recovery backup (100 bytes free, need 500)'],
-    ['git bundle create', 'git bundle create failed for /tmp/sd (exit 128): fatal: Refusing to create empty bundle.'],
-    ['git bundle verify', 'git bundle verify failed for /tmp/sd (exit 128): error: /backup/repo-01.bundle does not look like a v2 or v3 bundle file'],
-    ['git status', 'git status failed for /tmp/sd (exit 128): fatal: index file corrupt'],
-    ['timeout', 'git status timed out after 120s for /tmp/sd'],
-  ])('propagates the specific %s error returned by the guest script', async(_label, expectedError) => {
+  // risk: diagnostics — every typed failure code and error returned by the guest script is preserved without string matching
+  it.each<[string, AgentContainerRecoveryBackupFailureCode, string]>([
+    ['copy cap', 'copy-cap', 'copy of /tmp/sd exceeds the 1073741824-byte backup bound'],
+    ['headroom refusal', 'headroom', 'generic message without prose keywords'],
+    ['git bundle create', 'bundle-create', 'git bundle create failed for /tmp/sd (exit 128): fatal: Refusing to create empty bundle.'],
+    ['git bundle verify', 'bundle-verify', 'git bundle verify failed for /tmp/sd (exit 128): error: /backup/repo-01.bundle does not look like a v2 or v3 bundle file'],
+    ['git status', 'status', 'git status failed for /tmp/sd (exit 128): fatal: index file corrupt'],
+    ['timeout', 'timeout', 'git status timed out after 120s for /tmp/sd'],
+  ])('propagates the typed %s failure code and error returned by the guest script', async(_label, expectedCode, expectedError) => {
     const backup = new AgentContainerRecoveryBackup(
-      { run: async() => JSON.stringify({ status: 'failed', error: expectedError }) },
+      { run: async() => JSON.stringify({ status: 'failed', failureCode: expectedCode, error: expectedError }) },
       { listGitRoots: async() => ({ state: 'listed', roots: ['/tmp/sd'] }) },
     );
 
-    await expect(backup.create(stoppedContainer())).rejects.toThrow(expectedError);
+    const caught = await backup.create(stoppedContainer()).catch(error => error);
+    expect(caught).toBeInstanceOf(AgentContainerRecoveryBackupError);
+    expect((caught as AgentContainerRecoveryBackupError).failureCode).toBe(expectedCode);
+    expect((caught as Error).message).toBe(expectedError);
+  });
+
+  // risk: diagnostics — missing or unrecognized failureCode falls back safely to unknown without guessing from text
+  it('maps missing or unknown failureCode to unknown rather than matching prose', async() => {
+    const backup = new AgentContainerRecoveryBackup(
+      { run: async() => JSON.stringify({ status: 'failed', error: 'headroom refusal: not enough free space' }) },
+      { listGitRoots: async() => ({ state: 'listed', roots: ['/tmp/sd'] }) },
+    );
+
+    const caught = await backup.create(stoppedContainer()).catch(error => error);
+    expect(caught).toBeInstanceOf(AgentContainerRecoveryBackupError);
+    expect((caught as AgentContainerRecoveryBackupError).failureCode).toBe('unknown');
   });
 });

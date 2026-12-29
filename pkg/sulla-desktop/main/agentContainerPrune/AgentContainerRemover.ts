@@ -9,12 +9,15 @@ import type { AgentContainerInventoryPort } from './AgentContainerInventory';
 import type { AgentContainerRemovalOutcome } from './AgentContainerLifecycleTypes';
 import type { AgentContainerRecoveryBackupBackoffPort } from './AgentContainerPrunePersistence';
 import type { AgentContainerPruneLogger } from './AgentContainerPruner';
-import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
+import type { AgentContainerInventoryItem, AgentContainerRecoveryBackupFailureCode } from './AgentContainerPruneTypes';
+import { AgentContainerRecoveryBackupError } from './AgentContainerRecoveryBackup';
 
 export interface AgentContainerRemovalRequest {
   container: AgentContainerInventoryItem;
   /** Why the pass removes it (parked/finished/stopped/failed/low-disk/legacy path); logged only. */
   reason: string;
+  /** True when the pass is reclaiming space under low disk / pressure. */
+  lowDisk?: boolean;
   /** Re-reads durable job state for the re-inspected container under the gate; false = it changed, keep it. */
   stillRemovable(current: AgentContainerInventoryItem): Promise<boolean>;
 }
@@ -67,6 +70,17 @@ export class AgentContainerRemover {
 
   gateKey(container: AgentContainerInventoryItem): string {
     return container.persistenceHash ?? `container-${ container.id.slice(0, 64) }`;
+  }
+
+  /** Drops persisted recovery-backup backoff entries for containers no longer present in Docker inventory. */
+  async retainRecoveryBackupBackoff(currentContainerIds: Iterable<string>): Promise<void> {
+    const retainOnly = this.dependencies.recoveryBackupBackoff?.retainOnly;
+    if (!retainOnly) return;
+    try {
+      await retainOnly.call(this.dependencies.recoveryBackupBackoff, currentContainerIds);
+    } catch (error) {
+      this.dependencies.logger.warn(`Could not prune stale recovery-backup backoff entries: ${ String(error) }`);
+    }
   }
 
   /** Re-inspect -> re-check -> docker rm -v, all under the gate. Any doubt keeps the container. */
@@ -172,6 +186,11 @@ export class AgentContainerRemover {
       this.dependencies.logger.warn(`Kept ${ name }: docker rm -v failed: ${ String(error) }`);
       return { status: 'skipped', reason: 'remove-failed' };
     }
+    if (this.dependencies.recoveryBackupBackoff) {
+      await this.dependencies.recoveryBackupBackoff.clear(confirmed).catch(error => {
+        this.dependencies.logger.warn(`Could not clear recovery-backup backoff for ${ name }: ${ String(error) }`);
+      });
+    }
     const sizeRwBytes = current.sizeRwBytes ?? request.container.sizeRwBytes;
     const jobId = confirmed.labels['com.sulla.job-id'] ?? 'unknown';
     const proof = gitSafety.safe && gitSafety.proof ? `; git ${ gitSafety.proof }` : '';
@@ -194,9 +213,10 @@ export class AgentContainerRemover {
     if (!backup) return { safe: false, reason: verdict.reason, message: `${ verdict.message }; no recovery backup is wired` };
     if (!await request.stillRemovable(container)) return { safe: false, reason: 'recheck-not-removable', message: 'its chat or job is live or changed; no backup taken' };
     const backoff = this.dependencies.recoveryBackupBackoff;
+    const lowDisk = request.lowDisk === true;
     if (backoff) {
       try {
-        const active = await backoff.activeFor(container);
+        const active = await backoff.activeFor(container, { lowDisk });
         if (active) {
           return {
             safe: false,
@@ -220,11 +240,14 @@ export class AgentContainerRemover {
       return { safe: true, proof: `recovery backup verified for ${ result.repositories } repositories`, backupPath: result.path };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
+      const failureCode: AgentContainerRecoveryBackupFailureCode = error instanceof AgentContainerRecoveryBackupError
+        ? error.failureCode
+        : 'unknown';
       let quiet = false;
       let suffix = '';
       if (backoff) {
         try {
-          const recorded = await backoff.recordFailure(container, detail);
+          const recorded = await backoff.recordFailure(container, detail, { lowDisk, failureCode });
           quiet = recorded.alreadyLogged;
           suffix = ` (attempt #${ recorded.failures }; next retry at ${ new Date(recorded.nextRetryAtMs).toISOString() })`;
         } catch (backoffError) {

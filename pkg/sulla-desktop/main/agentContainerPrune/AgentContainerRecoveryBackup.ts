@@ -3,9 +3,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentContainerRecoveryBackupPort } from './AgentContainerRemover';
-import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
+import type { AgentContainerInventoryItem, AgentContainerRecoveryBackupFailureCode } from './AgentContainerPruneTypes';
 import type { GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import type { StoppedAgentContainerGitStatePort } from './StoppedAgentContainerGitStateProbe';
+
+export const RECOVERY_BACKUP_FAILURE_MARKER = 'SULLA_BACKUP_FAILURE=';
+
+/** Typed failure returned by the recovery-backup guest script so callers never string-match error text. */
+export class AgentContainerRecoveryBackupError extends Error {
+  constructor(
+    message: string,
+    readonly failureCode: AgentContainerRecoveryBackupFailureCode = 'unknown',
+  ) {
+    super(message);
+    this.name = 'AgentContainerRecoveryBackupError';
+  }
+}
 
 export interface AgentContainerRecoveryBackupResult {
   path: string;
@@ -75,9 +88,19 @@ export class AgentContainerRecoveryBackup implements AgentContainerRecoveryBacku
       const errorMessage = typeof value.error === 'string' && value.error.trim()
         ? value.error.trim()
         : 'bundle and dirty-file archive verification failed';
-      throw new Error(errorMessage);
+      throw new AgentContainerRecoveryBackupError(errorMessage, AgentContainerRecoveryBackup.parseFailureCode(value.failureCode));
     }
     return { path: value.path, repositories: Number(value.repositories) };
+  }
+
+  private static readonly KNOWN_FAILURE_CODES: ReadonlySet<AgentContainerRecoveryBackupFailureCode> = new Set([
+    'headroom', 'copy-cap', 'bundle-create', 'bundle-verify', 'diff', 'ls-files', 'status', 'timeout', 'unknown',
+  ]);
+
+  private static parseFailureCode(value: unknown): AgentContainerRecoveryBackupFailureCode {
+    return typeof value === 'string' && AgentContainerRecoveryBackup.KNOWN_FAILURE_CODES.has(value as AgentContainerRecoveryBackupFailureCode)
+      ? value as AgentContainerRecoveryBackupFailureCode
+      : 'unknown';
   }
 
   /** Deletes one finished backup directory directly under the backup root (never anything else). */
@@ -140,9 +163,22 @@ SAFE_ID = re.compile(r"[a-f0-9]{12,64}")
 DEADLINE = [0.0]
 STEP = ["starting"]
 STEP_MARKER = "SULLA_BACKUP_STEP="
+FAILURE_MARKER = "SULLA_BACKUP_FAILURE="
+STEP_FAILURE_CODES = {
+    "git bundle create": "bundle-create",
+    "git bundle verify": "bundle-verify",
+    "git diff": "diff",
+    "git ls-files": "ls-files",
+    "git status": "status",
+}
 
 class Deadline(BaseException):
     pass
+
+class BackupFailure(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 def on_alarm(signum, frame):
     raise Deadline()
@@ -153,6 +189,10 @@ def remaining():
 def reply(value):
     print(json.dumps(value))
     sys.exit(0)
+
+def reply_failure(code, message):
+    sys.stderr.write(FAILURE_MARKER + code + "\n")
+    reply({"status": "failed", "failureCode": code, "error": message})
 
 def run(args, timeout):
     return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=max(1, timeout), check=False)
@@ -194,7 +234,7 @@ def stream_copy(docker, cid, root, dest, budget):
                         continue
                     total += max(0, int(member.size))
                     if total > budget:
-                        raise RuntimeError("copy of " + root + " exceeds the " + str(budget) + "-byte backup bound")
+                        raise BackupFailure("copy-cap", "copy of " + root + " exceeds the " + str(budget) + "-byte backup bound")
                     archive.extract(member, dest, filter="data")
             rc = proc.wait(timeout=30)
             if rc != 0:
@@ -242,7 +282,7 @@ def run_git_sandbox(docker, image, label, cid, source, destination, name, repo_p
         raise RuntimeError("backup path cannot be bind-mounted safely")
     budget = min(git_seconds, remaining() - 5)
     if budget < 5:
-        raise RuntimeError("backup deadline reached before git bundle create of " + repo_path)
+        raise BackupFailure("timeout", "backup deadline reached before git bundle create of " + repo_path)
     bundle_name = name + ".bundle"
     patch_name = name + "-tracked.patch"
     steps = [
@@ -266,11 +306,12 @@ def run_git_sandbox(docker, image, label, cid, source, destination, name, repo_p
     except subprocess.TimeoutExpired as error:
         step, detail = parse_sandbox_stderr(error.stderr)
         label_step = step or "sandboxed git"
-        raise RuntimeError(label_step + " timed out after " + str(int(budget)) + "s for " + repo_path + (": " + detail if detail else ""))
+        raise BackupFailure("timeout", label_step + " timed out after " + str(int(budget)) + "s for " + repo_path + (": " + detail if detail else ""))
     if result.returncode != 0:
         step, detail = parse_sandbox_stderr(result.stderr)
         label_step = step or "sandboxed git run"
-        raise RuntimeError(label_step + " failed for " + repo_path + " (exit " + str(result.returncode) + ")" + (": " + detail if detail else ""))
+        code = STEP_FAILURE_CODES.get(step, "unknown")
+        raise BackupFailure(code, label_step + " failed for " + repo_path + " (exit " + str(result.returncode) + ")" + (": " + detail if detail else ""))
     return result.stdout
 
 def dirty_paths(status):
@@ -357,19 +398,19 @@ def main(request, docker, cid):
     root = str(request.get("backupRoot") or "")
     label = str(request.get("sandboxLabel") or "")
     if not volume.startswith("/") or os.path.normpath(volume) != volume or not root.startswith(volume.rstrip("/") + "/") or os.path.normpath(root) != root:
-        reply({"status": "failed", "error": "backup root is not on the VM data disk"})
+        reply_failure("unknown", "backup root is not on the VM data disk")
     if not os.path.isdir(volume) or os.path.realpath(volume) != volume:
-        reply({"status": "failed", "error": "VM data disk is unavailable"})
+        reply_failure("unknown", "VM data disk is unavailable")
     if not re.fullmatch(r"[a-z0-9.-]+", label):
-        reply({"status": "failed", "error": "sandbox label is invalid"})
+        reply_failure("unknown", "sandbox label is invalid")
     max_copy = int(request.get("maxCopyBytes") or 0)
     min_free = int(request.get("minFreeBytesAfterCopy") or 0)
     git_seconds = int(request.get("gitSeconds") or 0)
     if max_copy <= 0 or min_free <= 0 or git_seconds <= 0:
-        reply({"status": "failed", "error": "backup limits are missing"})
+        reply_failure("unknown", "backup limits are missing")
     os.makedirs(root, mode=0o700, exist_ok=True)
     if os.path.realpath(root) != root:
-        reply({"status": "failed", "error": "backup root resolves through a symlink"})
+        reply_failure("unknown", "backup root resolves through a symlink")
     remove_sandboxes(docker, label, cid)
     sweep_stale_staging(root, int(request.get("staleStagingSeconds") or 0))
     # Worst case on disk: the capped copy plus its bundle, patch and dirty-file archive (each at most
@@ -378,19 +419,19 @@ def main(request, docker, cid):
     free = shutil.disk_usage(volume).free
     needed = 2 * max_copy + min_free
     if free < needed:
-        reply({"status": "failed", "error": "headroom refusal: not enough free space on the VM data disk for a recovery backup (" + str(free) + " bytes free, need " + str(needed) + ")"})
+        reply_failure("headroom", "headroom refusal: not enough free space on the VM data disk for a recovery backup (" + str(free) + " bytes free, need " + str(needed) + ")")
     STEP[0] = "inspecting container"
     info_result = run([docker, "inspect", "--type", "container", cid], 15)
     if info_result.returncode != 0:
-        reply({"status": "failed", "error": "container could not be inspected"})
+        reply_failure("unknown", "container could not be inspected")
     info = json.loads(info_result.stdout)[0]
     state = info.get("State") or {}
     if state.get("Running") or state.get("Restarting") or state.get("Paused"):
-        reply({"status": "failed", "error": "container is not stopped"})
+        reply_failure("unknown", "container is not stopped")
     image = str(info.get("Image") or "")
     roots = request.get("roots")
     if not image or not isinstance(roots, list) or not roots or any(not isinstance(p, str) or not p.startswith("/") or "\n" in p or "\r" in p for p in roots):
-        reply({"status": "failed", "error": "container image or repository list is invalid"})
+        reply_failure("unknown", "container image or repository list is invalid")
     job = re.sub(r"[^A-Za-z0-9._-]", "_", str((info.get("Config") or {}).get("Labels", {}).get("com.sulla.job-id") or "unknown-job"))[:100].lstrip(".") or "unknown-job"
     final = os.path.join(root, job + "-" + cid[:12] + "-" + str(int(time.time())))
     stage = tempfile.mkdtemp(prefix=".staging-" + cid[:12] + "-", dir=root)
@@ -443,13 +484,13 @@ def entry():
     request = json.loads(sys.stdin.read() or "{}")
     cid = str(request.get("id") or "")
     if not SAFE_ID.fullmatch(cid):
-        reply({"status": "failed", "error": "container id is invalid"})
+        reply_failure("unknown", "container id is invalid")
     docker = shutil.which("docker")
     if not docker:
-        reply({"status": "failed", "error": "docker is unavailable"})
+        reply_failure("unknown", "docker is unavailable")
     budget = int(request.get("deadlineSeconds") or 0)
     if budget <= 0:
-        reply({"status": "failed", "error": "recovery backup has no deadline"})
+        reply_failure("unknown", "recovery backup has no deadline")
     DEADLINE[0] = time.monotonic() + budget
     # One overall deadline: SIGALRM interrupts whatever step is running (docker cp, the sandbox, the
     # archive); main() still deletes its staging directory and the sandboxes are removed below.
@@ -459,10 +500,13 @@ def entry():
         main(request, docker, cid)
     except Deadline:
         signal.alarm(0)
-        reply({"status": "failed", "error": "recovery backup passed its " + str(budget) + "s deadline during " + STEP[0]})
+        reply_failure("timeout", "recovery backup passed its " + str(budget) + "s deadline during " + STEP[0])
+    except BackupFailure as error:
+        signal.alarm(0)
+        reply_failure(error.code, str(error)[:300])
     except Exception as error:
         signal.alarm(0)
-        reply({"status": "failed", "error": str(error)[:300]})
+        reply_failure("unknown", str(error)[:300])
     finally:
         signal.alarm(0)
         remove_sandboxes(docker, str(request.get("sandboxLabel") or ""), cid)

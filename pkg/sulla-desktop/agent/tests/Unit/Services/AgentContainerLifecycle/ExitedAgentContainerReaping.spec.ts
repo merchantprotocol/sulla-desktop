@@ -41,6 +41,8 @@ import type {
   DiskUsageSnapshot,
 } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
 import { AgentContainerRemover, type AgentContainerRecoveryBackupPort } from '@pkg/main/agentContainerPrune/AgentContainerRemover';
+import { AgentContainerRecoveryBackupError } from '@pkg/main/agentContainerPrune/AgentContainerRecoveryBackup';
+import { StoppedAgentContainerRunAnswerCache } from '@pkg/main/agentContainerPrune/StoppedAgentContainerRunAnswerCache';
 import type { StoppedAgentContainerGitStatePort } from '@pkg/main/agentContainerPrune/StoppedAgentContainerGitStateProbe';
 
 const NOW = Date.parse('2026-12-16T12:00:00.000Z');
@@ -1346,5 +1348,289 @@ describe('recovery-backup failure backoff', () => {
     expect(result.skippedCounts['recovery-backup-failed']).toBe(1);
     expect(logger.warn).toHaveBeenCalledTimes(2);
     expect(logger.warn.mock.calls[1][0]).toContain('attempt #1');
+  });
+
+  // risk: disk full + R0 — a headroom refusal is transient and uses the short 5m->30m window, never 6h, while still keeping the container
+  it('uses a short 5m->30m backoff for typed headroom refusals instead of 6h', async() => {
+    let clock = NOW;
+    const logger = makeLogger();
+    docker.freeBytes = 3 * GB;
+    dirtyChat('dirty-headroom', 'thread_dirty_headroom', 7 * HOUR);
+    let succeed = false;
+    // Deliberately omit "headroom" from the message text to prove typed failureCode drives the policy.
+    const create = vi.fn(async() => {
+      if (!succeed) throw new AgentContainerRecoveryBackupError('VM disk temporarily full', 'headroom');
+      return { path: '/mnt/data/sulla-agent-recovery-backups/dirty-headroom', repositories: 1 };
+    });
+    const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
+    const runPass = () => pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, logger, recoveryBackupBackoff: backoff,
+    }).runScheduledPass();
+
+    // Attempt #1 at t = 0 -> 5m short window, container kept.
+    const first = await runPass();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('dirty-headroom')).toBe(true);
+    expect(first.skippedCounts['recovery-backup-failed']).toBe(1);
+
+    // At t = 2m: inside the 5m short window -> backed off quietly.
+    clock = NOW + 2 * MIN;
+    const backedOff = await runPass();
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(backedOff.skippedCounts['recovery-backup-backoff']).toBe(1);
+
+    // At t = 5m (next pass interval, well under 6h): retries -> 10m window (until 15m).
+    clock = NOW + 5 * MIN;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(2);
+
+    // At t = 15m -> 20m window (until 35m); at t = 35m -> capped at 30m (until 65m).
+    clock = NOW + 15 * MIN;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(3);
+    clock = NOW + 35 * MIN;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(4);
+    clock = NOW + 65 * MIN - 1;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(4);
+
+    // Once disk frees up and backup succeeds at t = 65m, container is removed.
+    succeed = true;
+    clock = NOW + 65 * MIN;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(5);
+    expect(docker.removed).toEqual(['dirty-headroom']);
+  });
+
+  // risk: disk full + CPU churn — deadline-only timeouts use the short window during low-disk passes, 6h during timer passes, while hard errors keep 6h even on low disk
+  it('uses short backoff for deadline timeouts during low-disk passes, 6h during timer passes, and 6h for hard failures on low disk', async() => {
+    let clock = NOW;
+    const logger = makeLogger();
+    dirtyChat('to-lowdisk', 'thread_to_lowdisk', 7 * HOUR);
+    dirtyChat('hard-lowdisk', 'thread_hard_lowdisk', 7 * HOUR);
+    const create = vi.fn(async (container: AgentContainerInventoryItem) => {
+      if (container.id === 'to-lowdisk') {
+        throw new AgentContainerRecoveryBackupError('recovery backup passed its 270s deadline during copying /tmp/sd', 'timeout');
+      }
+      throw new AgentContainerRecoveryBackupError('git bundle create failed for /tmp/sd (exit 128)', 'bundle-create');
+    });
+    const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
+    const runPass = () => pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, logger, recoveryBackupBackoff: backoff,
+    }).runScheduledPass();
+
+    // Pass 1 in normal timer mode: both timeout and bundle-create get 6h backoff.
+    docker.freeBytes = 60 * GB;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(2);
+
+    // 10 min later still in timer mode: both remain backed off.
+    clock = NOW + 10 * MIN;
+    const timerSkip = await runPass();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(timerSkip.skippedCounts['recovery-backup-backoff']).toBe(2);
+
+    // Disk drops to low-disk: timeout retries immediately (short window elapsed), while bundle-create stays backed off for 6h.
+    docker.freeBytes = 3 * GB;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(create.mock.calls[2][0].id).toBe('to-lowdisk');
+
+    // 5 min later still in low-disk: timeout retries again; bundle-create is still backed off.
+    clock = NOW + 15 * MIN;
+    await runPass();
+    expect(create).toHaveBeenCalledTimes(4);
+    expect(create.mock.calls[3][0].id).toBe('to-lowdisk');
+    expect(docker.removed).toEqual([]);
+  });
+
+  // risk: stale/infinite backoff + R0 — oversized windows are clamped to maxBackoffMs and future-skewed timestamps are dropped on load and activeFor
+  it('clamps oversized backoff spans and drops clock-skewed future entries on load and activeFor', async() => {
+    let clock = NOW;
+    const clampedContainer = dirtyChat('clamped', 'thread_clamped', 7 * HOUR);
+    const futureContainer = dirtyChat('future-skew', 'thread_future_skew', 7 * HOUR);
+    const runtimeSkewContainer = dirtyChat('runtime-skew', 'thread_runtime_skew', 7 * HOUR);
+
+    // Seed file with: (1) a 1-year nextRetryAtMs window, and (2) a future lastFailedAtMs (+2h clock skew).
+    fs.writeFileSync(backoffFile, JSON.stringify({
+      version: 1,
+      entries: {
+        clamped: {
+          runKey:         StoppedAgentContainerRunAnswerCache.runKey(clampedContainer),
+          failures:       1,
+          lastFailedAtMs: NOW - 1 * HOUR,
+          nextRetryAtMs:  NOW + 365 * 24 * HOUR,
+          reason:         'corrupt far-future nextRetryAtMs',
+          failureCode:    'status',
+        },
+        'future-skew': {
+          runKey:         StoppedAgentContainerRunAnswerCache.runKey(futureContainer),
+          failures:       1,
+          lastFailedAtMs: NOW + 2 * HOUR,
+          nextRetryAtMs:  NOW + 8 * HOUR,
+          reason:         'future clock skew on disk',
+          failureCode:    'status',
+        },
+      },
+    }));
+
+    const create = vi.fn(async() => { throw new Error('still failing') });
+    const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
+    const runPass = () => pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, recoveryBackupBackoff: backoff,
+    }).runScheduledPass();
+
+    // Pass 1 at t = 0: future-skew was dropped on load -> retries; runtime-skew has no entry -> tries; clamped was clamped to NOW + 23h -> backed off.
+    await runPass();
+    expect(create.mock.calls.map(call => call[0].id).sort()).toEqual(['future-skew', 'runtime-skew']);
+
+    // Clock jumps backward by 10 minutes (beyond 5m slack) while store is live in memory: runtime-skew's entry is now in the future -> dropped by activeFor and retried.
+    clock = NOW - 10 * MIN;
+    await runPass();
+    expect(create.mock.calls.slice(2).map(call => call[0].id)).toEqual(['future-skew', 'runtime-skew'].sort());
+
+    // Advance to NOW + 23h (lastFailedAtMs was NOW - 1h, maxBackoffMs is 24h): clamped container retries instead of waiting 1 year!
+    clock = NOW + 23 * HOUR;
+    const beforeCount = create.mock.calls.length;
+    await runPass();
+    expect(create.mock.calls.slice(beforeCount).map(call => call[0].id)).toContain('clamped');
+    expect(docker.removed).toEqual([]);
+  });
+
+  // risk: unbounded backoff file growth — stale entries for vanished containers are pruned after inventory, and clean removals clear persisted backoff
+  it('prunes stale backoff entries for vanished containers and clears backoff on any successful removal', async() => {
+    let clock = NOW;
+    const kept = dirtyChat('still-present', 'thread_still_present', 7 * HOUR);
+    const cleanNow = chatGeneration('now-clean', 'thread_now_clean', 7 * HOUR);
+    docker.addClean(cleanNow);
+
+    fs.writeFileSync(backoffFile, JSON.stringify({
+      version: 1,
+      entries: {
+        'vanished-container': {
+          runKey:         'vanished-container|2026-12-16T00:00:00.000Z|2026-12-16T01:00:00.000Z',
+          failures:       2,
+          lastFailedAtMs: NOW - HOUR,
+          nextRetryAtMs:  NOW + 11 * HOUR,
+          reason:         'old container already gone',
+          failureCode:    'status',
+        },
+        'still-present': {
+          runKey:         StoppedAgentContainerRunAnswerCache.runKey(kept),
+          failures:       1,
+          lastFailedAtMs: NOW - HOUR,
+          nextRetryAtMs:  NOW + 5 * HOUR,
+          reason:         'still backed off',
+          failureCode:    'status',
+        },
+        'now-clean': {
+          runKey:         StoppedAgentContainerRunAnswerCache.runKey(cleanNow),
+          failures:       1,
+          lastFailedAtMs: NOW - HOUR,
+          nextRetryAtMs:  NOW + 5 * HOUR,
+          reason:         'previous failure before clean receipt',
+          failureCode:    'status',
+        },
+      },
+    }));
+
+    const create = vi.fn(async() => { throw new Error('should not run') });
+    const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
+    await pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => clock, recoveryBackupBackoff: backoff,
+    }).runScheduledPass();
+
+    expect(create).not.toHaveBeenCalled();
+    expect(docker.removed).toEqual(['now-clean']);
+    const persisted = JSON.parse(fs.readFileSync(backoffFile, 'utf8'));
+    expect(Object.keys(persisted.entries)).toEqual(['still-present']);
+  });
+
+  // risk: R0 data loss — a corrupt or garbage backoff file must still keep the container and retry the backup
+  it.each([
+    ['invalid JSON', '{not valid json!!!'],
+    ['malformed schema', JSON.stringify({ version: 1, entries: { 'corrupt-file': { runKey: 123, failures: 'bad' } } })],
+  ])('keeps the container and retries when the backoff file contains %s', async(_label, rawContent) => {
+    fs.writeFileSync(backoffFile, rawContent);
+    dirtyChat('corrupt-file', 'thread_corrupt_file', 7 * HOUR);
+    const create = vi.fn(async() => { throw new Error('git status failed for /tmp/sd (exit 128)') });
+    const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => NOW);
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => NOW, recoveryBackupBackoff: backoff,
+    }).runScheduledPass();
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('corrupt-file')).toBe(true);
+    expect(result.skippedCounts['recovery-backup-failed']).toBe(1);
+  });
+
+  // risk: R0 data loss — backoff store exceptions in activeFor or recordFailure must never authorize container removal
+  it.each([
+    ['activeFor throws', true, false],
+    ['recordFailure throws', false, true],
+    ['both activeFor and recordFailure throw', true, true],
+  ])('keeps the container when %s', async(_label, failActiveFor, failRecordFailure) => {
+    const logger = makeLogger();
+    dirtyChat('throw-backoff', 'thread_throw_backoff', 7 * HOUR);
+    const create = vi.fn(async() => { throw new Error('backup failed') });
+    const throwingBackoff: AgentContainerRecoveryBackupBackoffPort = {
+      activeFor: async() => {
+        if (failActiveFor) throw new Error('disk read EIO');
+        return undefined;
+      },
+      recordFailure: async(container, reason) => {
+        if (failRecordFailure) throw new Error('disk write ENOSPC');
+        return {
+          runKey:         StoppedAgentContainerRunAnswerCache.runKey(container),
+          failures:       1,
+          lastFailedAtMs: NOW,
+          nextRetryAtMs:  NOW + 6 * HOUR,
+          reason,
+          alreadyLogged:  false,
+        };
+      },
+      clear: async() => {},
+    };
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => NOW, logger, recoveryBackupBackoff: throwingBackoff,
+    }).runScheduledPass();
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('throw-backoff')).toBe(true);
+    expect(result.skippedCounts['recovery-backup-failed']).toBe(1);
+    expect(logger.warn).toHaveBeenCalled();
+  });
+
+  // risk: R0 live owner — a chat that resumes while backoff is active must be kept as recheck-not-removable without consulting backoff
+  it('keeps a resumed chat as recheck-not-removable without consulting active backoff', async() => {
+    const container = dirtyChat('live-backed-off', 'thread_live_backed_off', 7 * HOUR);
+    const create = vi.fn(async() => ({ path: '/mnt/data/sulla-agent-recovery-backups/live-backed-off', repositories: 1 }));
+    const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => NOW);
+    await backoff.recordFailure(container, 'git status failed for /tmp/sd (exit 128)', { failureCode: 'status' });
+    const activeForSpy = vi.spyOn(backoff, 'activeFor');
+
+    // Simulate the chat resuming after candidate planning, right before prepareSafety checks stillRemovable.
+    const originalReadGitStates = docker.readGitStates.bind(docker);
+    docker.readGitStates = async hashes => {
+      docker.executingThreads.add('thread_live_backed_off');
+      return originalReadGitStates(hashes);
+    };
+
+    const result = await pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
+      now: () => NOW + 5 * MIN, recoveryBackupBackoff: backoff,
+    }).runScheduledPass();
+
+    expect(docker.removed).toEqual([]);
+    expect(docker.containers.has('live-backed-off')).toBe(true);
+    expect(result.skippedCounts['recheck-not-removable']).toBe(1);
+    expect(result.skippedCounts['recovery-backup-backoff']).toBeUndefined();
+    expect(activeForSpy).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
   });
 });

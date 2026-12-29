@@ -186,6 +186,8 @@ export class AgentContainerPruner {
       return result;
     }
 
+    if (!dryRun) await this.remover.retainRecoveryBackupBackoff(inventory.map(item => item.id));
+
     if (this.dependencies.lifecycle?.settings.enabled) {
       return this.pruneLifecycle({ ...input, inventory, lifecycle: this.dependencies.lifecycle });
     }
@@ -233,6 +235,7 @@ export class AgentContainerPruner {
         const outcome = await this.remover.remove({
           container: current.container,
           reason: path === 'pressure' ? 'low-disk' : lifecycle?.policy.stateFor(await this.readPruneEvidence(current.container)) ?? 'finished',
+          lowDisk: path === 'pressure',
           stillRemovable: async latest => this.dependencies.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), path).eligible,
         });
         if (outcome.status === 'skipped') {
@@ -345,6 +348,7 @@ export class AgentContainerPruner {
         const outcome = await this.remover.remove({
           container: candidate.container,
           reason: candidate.decision.reason,
+          lowDisk: mode === 'low-disk',
           stillRemovable: async latest => lifecycle.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), mode,
             { supersededBy: await this.confirmSupersededBy(supersession, latest) }).action === 'remove',
         });
