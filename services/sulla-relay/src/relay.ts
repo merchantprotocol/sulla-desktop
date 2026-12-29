@@ -11,10 +11,11 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 import { bearerToken, tokenMatches, verifyDeviceToken } from './auth.js';
 import { DEFAULT_MAX_HUMAN_WAIT_MS, DEFAULT_MAX_HUMAN_WAIT_PER_DEVICE } from './config.js';
+import { InFlightResultFallback, type TrackedInFlightRouteInput } from './InFlightResultFallback.js';
 import { RedisHealthProbe } from './RedisHealthProbe.js';
 import { RelayHttpResponseStream } from './RelayHttpResponseStream.js';
 import { RelayPendingCallDeadline, type RelayHumanWaitTimeoutReason } from './RelayPendingCallDeadline.js';
-import { RelayRequestLedger } from './RequestLedger.js';
+import { RelayRequestLedger, type RelayLedgerRedis, type RelayRequestRecord, type RelayResultWrite } from './RequestLedger.js';
 import { HUMAN_WAIT_IDLE_LIMIT_MS } from '../../../packages/runtime-protocol/src/humanWaitHeartbeat.js';
 import { ToolDeadlinePolicy } from '../../../packages/runtime-protocol/src/toolDeadlinePolicy.js';
 import {
@@ -34,6 +35,29 @@ import type {
   RelayToolResultEnvelope,
 } from '../../../packages/relay-protocol/src/index.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+
+export interface RelayRedisClient extends RelayLedgerRedis {
+  status?: string;
+  connect(): Promise<unknown>;
+  set(key: string, value: string, mode: 'EX', ttlSeconds: number): Promise<unknown>;
+  set(key: string, value: string, mode: 'EX', ttlSeconds: number, condition: 'NX'): Promise<unknown>;
+  set(key: string, value: string, mode: 'PX', ttlMs: number, condition: 'NX'): Promise<unknown>;
+  del(key: string): Promise<number>;
+  publish(channel: string, message: string): Promise<number>;
+  ping(): Promise<string>;
+  quit(): Promise<unknown>;
+  disconnect(): void;
+  subscribe?(channel: string): Promise<unknown>;
+  on(event: string, listener: (...args: any[]) => void): unknown;
+}
+
+export interface RelayServiceDependencies {
+  redis?:           RelayRedisClient;
+  subscriber?:      RelayRedisClient;
+  ledger?:          RelayRequestLedger;
+  inFlightResults?: InFlightResultFallback;
+  clock?:           () => number;
+}
 
 interface DeviceConnection {
   socket:             WebSocket;
@@ -90,9 +114,10 @@ const replicaChannel = (replicaId: string) => `sulla:relay:replica:${ replicaId 
 const callKey = (deviceId: string, requestId: string) => `${ deviceId }\0${ requestId }`;
 const REFRESH_PRESENCE_SCRIPT = `
 local raw = redis.call('GET', KEYS[1])
-if not raw then return 0 end
-local current = cjson.decode(raw)
-if current.connectionId ~= ARGV[1] then return 0 end
+if raw then
+  local current = cjson.decode(raw)
+  if current.connectionId ~= ARGV[1] then return 0 end
+end
 redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
 return 1
 `;
@@ -123,10 +148,12 @@ async function readJson(request: IncomingMessage): Promise<Record<string, unknow
 
 export class RelayService {
   readonly webSockets = new WebSocketServer({ noServer: true, maxPayload: RELAY_TUNNEL_WIRE_MAX_BYTES });
-  private readonly redis:      Redis;
-  private readonly subscriber: Redis;
-  private readonly ledger: RelayRequestLedger;
-  private readonly redisHealth: RedisHealthProbe;
+  private readonly redis:           RelayRedisClient;
+  private readonly subscriber:      RelayRedisClient;
+  private readonly ledger:          RelayRequestLedger;
+  private readonly inFlightResults: InFlightResultFallback;
+  private readonly clock:           () => number;
+  private readonly redisHealth:     RedisHealthProbe;
   private readonly targetPolicy = new LocalRelayTargetPolicy();
   private readonly allowLocalToolSessionForwarding: boolean;
   private readonly maxHumanWaitMs: number;
@@ -137,7 +164,7 @@ export class RelayService {
   /** Transient same-replica local Twilio tool session tokens; never persisted, logged, or published. */
   private readonly localToolSessions = new Map<string, string>();
 
-  constructor(private readonly config: RelayConfig) {
+  constructor(private readonly config: RelayConfig, dependencies: RelayServiceDependencies = {}) {
     this.allowLocalToolSessionForwarding = config.allowLocalToolSessionForwarding === true;
     const rawMaxHumanWaitMs = config.maxHumanWaitMs ?? Math.min(config.maxDeadlineMs, DEFAULT_MAX_HUMAN_WAIT_MS);
     this.maxHumanWaitMs = Number.isFinite(rawMaxHumanWaitMs) && rawMaxHumanWaitMs > 0
@@ -147,19 +174,29 @@ export class RelayService {
     this.maxHumanWaitPerDevice = Number.isInteger(rawMaxHumanWaitPerDevice) && rawMaxHumanWaitPerDevice >= 1
       ? rawMaxHumanWaitPerDevice
       : DEFAULT_MAX_HUMAN_WAIT_PER_DEVICE;
-    this.redis = new Redis(config.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
-    this.subscriber = this.redis.duplicate();
-    this.ledger = new RelayRequestLedger(this.redis, RESULT_RETENTION_MS);
+    this.clock = dependencies.clock ?? Date.now;
+    this.redis = dependencies.redis ?? new Redis(config.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
+    const duplicable = this.redis as RelayRedisClient & { duplicate?: () => RelayRedisClient };
+    this.subscriber = dependencies.subscriber ?? (typeof duplicable.duplicate === 'function' ? duplicable.duplicate() : this.redis);
+    this.ledger = dependencies.ledger ?? new RelayRequestLedger(this.redis, RESULT_RETENTION_MS, this.clock);
+    this.inFlightResults = dependencies.inFlightResults ?? new InFlightResultFallback();
     // ioredis reconnects (and resubscribes) with backoff; /healthz reports the outage meanwhile.
-    for (const [label, client] of [['command', this.redis], ['subscriber', this.subscriber]] as const) {
-      client.on('error', (error: Error) => console.warn(`[sulla-relay] Redis ${ label } connection error; reconnecting:`, error.message));
+    this.redis.on('error', (error: Error) => console.warn('[sulla-relay] Redis command connection error; reconnecting:', error.message));
+    if (this.subscriber !== this.redis) {
+      this.subscriber.on('error', (error: Error) => console.warn('[sulla-relay] Redis subscriber connection error; reconnecting:', error.message));
     }
+    this.redis.on('ready', () => {
+      this.restoreConnectedDevicesPresence().catch(error =>
+        console.warn('[sulla-relay] Failed to restore device presence after Redis reconnect:', error instanceof Error ? error.message : String(error)),
+      );
+    });
     this.redisHealth = new RedisHealthProbe(this.redis);
   }
 
   async start(): Promise<void> {
-    await Promise.all([this.redis.connect(), this.subscriber.connect()]);
-    await this.subscriber.subscribe(replicaChannel(this.config.replicaId));
+    const clients = this.subscriber === this.redis ? [this.redis] : [this.redis, this.subscriber];
+    await Promise.all(clients.map(client => client.connect()));
+    await this.subscriber.subscribe?.(replicaChannel(this.config.replicaId));
     this.subscriber.on('message', (_channel: string, raw: string) => this.onBusMessage(raw));
     this.webSockets.on('connection', (socket, request) => {
       this.acceptDevice(socket, request).catch(error => console.error('[sulla-relay] Device admission failed:', error));
@@ -194,10 +231,12 @@ export class RelayService {
     for (const route of this.localRoutes.values()) clearTimeout(route.timer);
     this.pendingHttp.clear();
     this.localRoutes.clear();
+    this.inFlightResults.clear();
     this.webSockets.close();
     // Redis may already be closed (it is stopped alongside the relay); quit() then rejects
     // with "Connection is closed". Fall back to a hard disconnect so shutdown always completes.
-    await Promise.all([this.redis, this.subscriber].map(async client => {
+    const clients = this.subscriber === this.redis ? [this.redis] : [this.redis, this.subscriber];
+    await Promise.all(clients.map(async client => {
       try { await client.quit() } catch { client.disconnect() }
     }));
     // Continue closing service resources, then surface any presence failure.
@@ -269,17 +308,45 @@ export class RelayService {
       || ctx.request_id.length > 256 || !Number.isFinite(requestedDeadline) || requestedDeadline <= 0) {
       sendJson(response, 400, { error: relayError('BAD_REQUEST', 'ctx, request_id and a positive deadlineMs are required') }); return;
     }
-    const presence = await this.getPresence(deviceId);
+    let presence: { replicaId: string; userId: string; connectionId: string } | null;
+    try {
+      presence = await this.resolvePresence(deviceId);
+    } catch (error) {
+      console.warn('[sulla-relay] Redis unavailable during presence lookup:', error instanceof Error ? error.message : String(error));
+      sendJson(response, 503, {
+        error: {
+          code:              'INTERNAL' as const,
+          message:           'Relay Redis is temporarily unavailable; tool call was not dispatched',
+          retryable:         true,
+          sideEffectUnknown: false,
+        },
+      });
+      return;
+    }
     if (!presence) { sendJson(response, 503, { error: relayError('DEVICE_OFFLINE', 'Desktop device is offline', true) }); return }
     if (ctx.sub !== presence.userId || (ctx.device_id && ctx.device_id !== deviceId)) {
       sendJson(response, 403, { error: relayError('FORBIDDEN', 'Tool context does not match the target Desktop') }); return;
     }
     const deadlineMs = Math.min(requestedDeadline, this.config.maxDeadlineMs);
     const requestId = ctx.request_id;
-    const registration = await this.ledger.register({
-      requestId, deviceId, userId: presence.userId, originReplicaId: this.config.replicaId, deadlineMs,
-      identity: { ctx, category, tool, args: body.args },
-    });
+    let registration: Awaited<ReturnType<RelayRequestLedger['register']>>;
+    try {
+      registration = await this.ledger.register({
+        requestId, deviceId, userId: presence.userId, originReplicaId: this.config.replicaId, deadlineMs,
+        identity: { ctx, category, tool, args: body.args },
+      });
+    } catch (error) {
+      console.warn('[sulla-relay] Redis unavailable during request registration:', error instanceof Error ? error.message : String(error));
+      sendJson(response, 503, {
+        error: {
+          code:              'INTERNAL' as const,
+          message:           'Relay Redis is temporarily unavailable; tool call was not dispatched',
+          retryable:         true,
+          sideEffectUnknown: false,
+        },
+      });
+      return;
+    }
     if (registration.kind === 'conflict') {
       sendJson(response, 409, { error: relayError('REQUEST_ID_REUSE', 'request_id is already bound to a different user, context or tool payload') }); return;
     }
@@ -342,7 +409,20 @@ export class RelayService {
       });
     } else {
       this.localToolSessions.delete(key);
-      if (await this.publish(presence.replicaId, { kind: 'call', envelope }) === 0) {
+      let delivered = 0;
+      try {
+        delivered = await this.publish(presence.replicaId, { kind: 'call', envelope });
+      } catch (error) {
+        console.warn('[sulla-relay] Redis unavailable during cross-replica dispatch:', error instanceof Error ? error.message : String(error));
+        await this.completeBeforeDispatch(envelope, {
+          code:              'INTERNAL',
+          message:           'Relay Redis became unavailable before delivery; safe to retry',
+          retryable:         true,
+          sideEffectUnknown: false,
+        });
+        return;
+      }
+      if (delivered === 0) {
         await this.completeBeforeDispatch(envelope, relayError('DEVICE_OFFLINE', 'Desktop relay replica is offline', true));
       }
     }
@@ -368,7 +448,6 @@ export class RelayService {
       heartbeat:          setInterval(() => this.pingDevice(connection), HEARTBEAT_INTERVAL_MS),
     };
     this.devices.set(claims.device_id, connection);
-    await this.writePresence(connection);
     socket.on('pong', data => {
       this.onHeartbeatPong(connection, Buffer.from(data)).catch(error => console.error('[sulla-relay] Presence refresh failed:', error));
     });
@@ -381,6 +460,12 @@ export class RelayService {
     socket.on('error', () => {
       this.removeDevice(connection).catch(error => console.error('[sulla-relay] Device removal failed:', error));
     });
+    try {
+      await this.writePresence(connection);
+    } catch (error) {
+      // Keep the authenticated socket live; Redis 'ready' and heartbeat pongs restore presence when Redis returns.
+      console.warn('[sulla-relay] Failed to write initial device presence (will restore on Redis reconnect):', error instanceof Error ? error.message : String(error));
+    }
   }
 
   private pingDevice(connection: DeviceConnection): void {
@@ -416,6 +501,37 @@ export class RelayService {
     }), 'EX', this.config.presenceTtlSeconds);
   }
 
+  private async writePresenceIfAbsent(connection: DeviceConnection): Promise<void> {
+    await this.redis.set(
+      presenceKey(connection.deviceId),
+      JSON.stringify({ replicaId: this.config.replicaId, userId: connection.userId, connectionId: connection.connectionId }),
+      'EX',
+      this.config.presenceTtlSeconds,
+      'NX',
+    );
+  }
+
+  private async restoreConnectedDevicesPresence(): Promise<void> {
+    for (const connection of [...this.devices.values()]) {
+      if (connection.socket.readyState !== WebSocket.OPEN) continue;
+      if (this.devices.get(connection.deviceId)?.connectionId !== connection.connectionId) continue;
+      await this.writePresenceIfAbsent(connection);
+    }
+  }
+
+  private async resolvePresence(deviceId: string): Promise<{ replicaId: string; userId: string; connectionId: string } | null> {
+    const existing = await this.getPresence(deviceId);
+    if (existing) return existing;
+    const local = this.devices.get(deviceId);
+    if (!local || local.socket.readyState !== WebSocket.OPEN) return null;
+    await this.writePresenceIfAbsent(local);
+    return await this.getPresence(deviceId) ?? {
+      replicaId:    this.config.replicaId,
+      userId:       local.userId,
+      connectionId: local.connectionId,
+    };
+  }
+
   private async refreshPresence(deviceId: string, connectionId: string): Promise<void> {
     const connection = this.devices.get(deviceId);
     if (connection?.connectionId !== connectionId) return;
@@ -447,7 +563,20 @@ export class RelayService {
   private async dispatchLocal(envelope: RelayToolCallEnvelope): Promise<void> {
     const key = callKey(envelope.deviceId, envelope.requestId);
     if (this.localRoutes.has(key)) return;
-    const remainingMs = await this.ledger.remainingMs(envelope.deviceId, envelope.requestId);
+    let remainingMs: number;
+    try {
+      remainingMs = await this.ledger.remainingMs(envelope.deviceId, envelope.requestId);
+    } catch (error) {
+      this.localToolSessions.delete(key);
+      console.warn('[sulla-relay] Redis unavailable before local dispatch:', error instanceof Error ? error.message : String(error));
+      await this.completeBeforeDispatch(envelope, {
+        code:              'INTERNAL',
+        message:           'Relay Redis became unavailable before delivery; safe to retry',
+        retryable:         true,
+        sideEffectUnknown: false,
+      });
+      return;
+    }
     if (remainingMs <= 0) {
       this.localToolSessions.delete(key);
       await this.completeBeforeDispatch(envelope, relayError('DEADLINE_EXCEEDED', 'Tool request lease expired before delivery', true));
@@ -478,11 +607,13 @@ export class RelayService {
       envelope, connectionId: connection.connectionId, connection, startedAt: performance.now(),
     };
     this.localRoutes.set(key, route);
+    this.inFlightResults.track(this.routeFallbackInput(route, remainingMs));
     try {
       this.sendToDevice(connection, { ...envelope, action: 'offer', remainingMs });
     } catch {
       clearTimeout(timer);
       this.localRoutes.delete(key);
+      this.inFlightResults.delete(envelope.deviceId, envelope.requestId);
       this.localToolSessions.delete(key);
       connection.inflight.delete(key);
       await this.completeBeforeDispatch(envelope, relayError('DEVICE_OFFLINE', 'Desktop tunnel closed before the request was delivered', true));
@@ -495,7 +626,15 @@ export class RelayService {
     const route = this.localRoutes.get(key);
     if (!route || route.envelope.requestFingerprint !== claim.requestFingerprint || route.envelope.ctx?.sub !== connection.userId) return;
     const safetyMs = Math.max(MIN_DISPATCH_SAFETY_MS, Math.ceil(connection.lastHeartbeatRttMs));
-    const grant = await this.ledger.grantExecution(claim.deviceId, claim.requestId, claim.requestFingerprint, safetyMs);
+    let grant: Awaited<ReturnType<RelayRequestLedger['grantExecution']>>;
+    try {
+      grant = await this.ledger.grantExecution(claim.deviceId, claim.requestId, claim.requestFingerprint, safetyMs);
+    } catch (error) {
+      this.localToolSessions.delete(key);
+      console.warn('[sulla-relay] Redis unavailable during execution grant:', error instanceof Error ? error.message : String(error));
+      await this.failUnstartedClaim(key, route, connection);
+      return;
+    }
     if (grant.kind === 'expired') {
       this.localToolSessions.delete(key);
       await this.completeBeforeDispatch(route.envelope, relayError('DEADLINE_EXCEEDED', 'Tool request lease expired before execution was authorized', true));
@@ -503,6 +642,11 @@ export class RelayService {
       if (connection.socket.readyState === WebSocket.OPEN) {
         this.sendToDevice(connection, { type: 'tool-call', action: 'cancel', requestId: claim.requestId, deviceId: claim.deviceId });
       }
+      return;
+    }
+    if (grant.kind === 'missing') {
+      this.localToolSessions.delete(key);
+      await this.failUnstartedClaim(key, route, connection);
       return;
     }
     if (grant.kind !== 'granted') {
@@ -520,6 +664,8 @@ export class RelayService {
       route.connection = connection;
       route.connectionId = connection.connectionId;
     }
+    this.inFlightResults.ensureTracked(this.routeFallbackInput(route, grant.remainingMs));
+    this.inFlightResults.markGranted(claim.deviceId, claim.requestId, grant.remainingMs);
     // Pop the transient local Twilio session token so it exists only on this ephemeral execute frame.
     const localToolSession = this.localToolSessions.get(key);
     this.localToolSessions.delete(key);
@@ -538,12 +684,46 @@ export class RelayService {
     });
   }
 
+  private async failUnstartedClaim(key: string, route: LocalRoute, connection: DeviceConnection): Promise<void> {
+    if (this.inFlightResults.isGranted(route.deviceId, route.envelope.requestId)) return;
+    this.removeLocalRoute(key, route);
+    if (connection.socket.readyState === WebSocket.OPEN) {
+      this.sendToDevice(connection, {
+        type: 'tool-call', action: 'cancel', requestId: route.envelope.requestId, deviceId: route.deviceId,
+      });
+    }
+    const result: RelayToolResultEnvelope = {
+      type:               'tool-result',
+      requestId:          route.envelope.requestId,
+      deviceId:           route.deviceId,
+      requestFingerprint: route.envelope.requestFingerprint,
+      resultRevision:     1,
+      error:              {
+        code:              'INTERNAL',
+        message:           'Relay lease state was lost before tool execution started; safe to retry',
+        retryable:         true,
+        sideEffectUnknown: false,
+      },
+    };
+    try {
+      await this.routeResult(route.originReplicaId, result);
+    } catch (error) {
+      console.warn('[sulla-relay] Failed to route pre-dispatch claim error:', error instanceof Error ? error.message : String(error));
+    }
+  }
+
   private async expireLocalRoute(key: string): Promise<void> {
     const route = this.localRoutes.get(key);
     this.localToolSessions.delete(key);
     if (!route) return;
-    const record = await this.ledger.get(route.deviceId, route.envelope.requestId);
-    if (!record?.executionGranted && !record?.result) {
+    let record: RelayRequestRecord | null = null;
+    try {
+      record = await this.ledger.get(route.deviceId, route.envelope.requestId);
+    } catch {
+      record = null;
+    }
+    const inFlight = this.inFlightResults.get(route.deviceId, route.envelope.requestId);
+    if (!record?.executionGranted && !record?.result && !inFlight?.executionGranted && !inFlight?.hasResult) {
       await this.completeBeforeDispatch(route.envelope, relayError('DEADLINE_EXCEEDED', 'Tool request lease expired before execution was authorized', true));
     }
     this.removeLocalRoute(key, route);
@@ -557,6 +737,7 @@ export class RelayService {
     if (this.localRoutes.get(key) !== route) return;
     clearTimeout(route.timer);
     this.localRoutes.delete(key);
+    this.inFlightResults.delete(route.deviceId, route.envelope.requestId);
     route.connection.inflight.delete(key);
     this.humanWaitsFor(route.connection).delete(route.envelope.requestId);
   }
@@ -566,10 +747,28 @@ export class RelayService {
       type: 'tool-result', requestId: envelope.requestId, deviceId: envelope.deviceId,
       requestFingerprint: envelope.requestFingerprint, resultRevision: 1, error,
     };
-    const write = await this.ledger.storeResult(result);
-    if (write === 'missing' || write === 'fingerprint-mismatch' || write === 'conflict') return;
-    const record = await this.ledger.get(envelope.deviceId, envelope.requestId);
-    if (record?.result) await this.routeResult(record.originReplicaId, record.result);
+    let write: RelayResultWrite | null = null;
+    let record: RelayRequestRecord | null = null;
+    try {
+      write = await this.ledger.storeResult(result);
+      if (write === 'fingerprint-mismatch' || write === 'conflict') return;
+      if (write !== 'missing') {
+        record = await this.ledger.get(envelope.deviceId, envelope.requestId);
+      }
+    } catch (redisError) {
+      console.warn('[sulla-relay] Redis unavailable during pre-dispatch completion:', redisError instanceof Error ? redisError.message : String(redisError));
+    }
+    if (record?.result) {
+      await this.routeResult(record.originReplicaId, record.result);
+      return;
+    }
+    if (envelope.originReplicaId) {
+      try {
+        await this.routeResult(envelope.originReplicaId, result);
+      } catch (routeError) {
+        console.warn('[sulla-relay] Failed to deliver pre-dispatch error after Redis state loss:', routeError instanceof Error ? routeError.message : String(routeError));
+      }
+    }
   }
 
   private async onDeviceMessage(connection: DeviceConnection, raw: string): Promise<void> {
@@ -584,26 +783,139 @@ export class RelayService {
       return;
     }
     if (envelope.type !== 'tool-result' || envelope.deviceId !== connection.deviceId || !envelope.requestFingerprint) return;
-    const record = await this.ledger.get(envelope.deviceId, envelope.requestId);
-    if (!record || record.userId !== connection.userId) return;
-    const bounded = this.boundResult(envelope);
-    const write = await this.ledger.storeResult(bounded);
-    if (write === 'missing' || write === 'fingerprint-mismatch' || write === 'conflict') return;
-    const saved = await this.ledger.get(envelope.deviceId, envelope.requestId);
-    if (!saved?.result || !saved.fingerprint) return;
-    if (connection.socket.readyState === WebSocket.OPEN) {
-      this.sendToDevice(connection, {
-        type: 'tool-result-ack', requestId: envelope.requestId, deviceId: envelope.deviceId,
-        requestFingerprint: saved.fingerprint, resultRevision: saved.result.resultRevision ?? 1,
-      });
-    }
+    await this.handleDeviceResult(connection, envelope);
+  }
+
+  private async handleDeviceResult(connection: DeviceConnection, envelope: RelayToolResultEnvelope): Promise<void> {
     const key = callKey(envelope.deviceId, envelope.requestId);
     const route = this.localRoutes.get(key);
-    if (!saved.result.provisional) {
-      this.humanWaitsFor(connection).delete(envelope.requestId);
+    if (route) {
+      this.inFlightResults.ensureTracked(this.routeFallbackInput(route, this.config.maxDeadlineMs));
+    }
+    const bounded = this.boundResult(envelope);
+    let redisUnavailable = !this.isRedisReady();
+    let record: RelayRequestRecord | null = null;
+
+    if (!redisUnavailable) {
+      try {
+        record = await this.ledger.get(envelope.deviceId, envelope.requestId);
+      } catch (error) {
+        redisUnavailable = true;
+        console.warn('[sulla-relay] Redis unavailable reading request record for tool result:', error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    if (record) {
+      if (record.userId !== connection.userId) return;
+      let write: RelayResultWrite | null = null;
+      let saved: RelayRequestRecord | null = null;
+      try {
+        write = await this.ledger.storeResult(bounded);
+        if (write === 'fingerprint-mismatch' || write === 'conflict') return;
+        if (write !== 'missing') {
+          saved = await this.ledger.get(envelope.deviceId, envelope.requestId);
+        }
+      } catch (error) {
+        redisUnavailable = true;
+        console.warn('[sulla-relay] Redis unavailable storing tool result:', error instanceof Error ? error.message : String(error));
+      }
+
+      if (saved?.result && saved.fingerprint) {
+        this.inFlightResults.recordResult(saved.result, connection.userId);
+        await this.deliverAndAckResult(connection, key, route, saved.originReplicaId, saved.fingerprint, saved.result, false);
+        return;
+      }
+      if (write !== 'missing' && !redisUnavailable) return;
+    }
+
+    // Ephemeral Redis restarted (ledger record wiped) or is currently unreachable.
+    // Validate strictly against the live in-memory route (userId, SHA-256 fingerprint,
+    // revision monotonicity, hash conflict) before delivering the real Desktop result.
+    const decision = this.inFlightResults.recordResult(bounded, connection.userId);
+    if (decision.kind !== 'accepted') return;
+
+    if (!redisUnavailable) {
+      try {
+        const restored = await this.ledger.restoreResult(decision.ledgerRecord, decision.result);
+        if (restored === 'fingerprint-mismatch' || restored === 'conflict') return;
+      } catch (error) {
+        console.warn('[sulla-relay] Best-effort ledger restore failed after Redis restart:', error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    const delivered = await this.deliverAndAckResult(
+      connection,
+      key,
+      route,
+      decision.record.originReplicaId,
+      decision.record.fingerprint,
+      decision.result,
+      true,
+    );
+    if (delivered) {
+      console.warn(`[sulla-relay] Delivered in-flight result for ${ envelope.requestId } via local route fallback after Redis state loss`);
+    }
+  }
+
+  private async deliverAndAckResult(
+    connection: DeviceConnection,
+    key: string,
+    route: LocalRoute | undefined,
+    originReplicaId: string,
+    fingerprint: string,
+    result: RelayToolResultEnvelope,
+    requireCrossReplicaDelivery: boolean,
+  ): Promise<boolean> {
+    if (originReplicaId === this.config.replicaId) {
+      this.finishHttp(result);
+    } else {
+      let receivers = 0;
+      try {
+        receivers = await this.publish(originReplicaId, { kind: 'result', envelope: result });
+      } catch (error) {
+        console.warn('[sulla-relay] Cross-replica result publish failed; waiting for Desktop outbox retry:', error instanceof Error ? error.message : String(error));
+        return false;
+      }
+      if (requireCrossReplicaDelivery && receivers === 0) {
+        console.warn(`[sulla-relay] Origin replica ${ originReplicaId } not yet subscribed after Redis restart; waiting for Desktop outbox retry`);
+        return false;
+      }
+    }
+
+    if (connection.socket.readyState === WebSocket.OPEN) {
+      this.sendToDevice(connection, {
+        type:               'tool-result-ack',
+        requestId:          result.requestId,
+        deviceId:           result.deviceId,
+        requestFingerprint: fingerprint,
+        resultRevision:     result.resultRevision ?? 1,
+      });
+    }
+    if (!result.provisional) {
+      connection.inflight.delete(key);
+      this.humanWaitsFor(connection).delete(result.requestId);
       if (route) this.removeLocalRoute(key, route);
     }
-    await this.routeResult(saved.originReplicaId, saved.result);
+    return true;
+  }
+
+  private isRedisReady(): boolean {
+    return this.redis.status === undefined || this.redis.status === 'ready';
+  }
+
+  private routeFallbackInput(route: LocalRoute, fallbackDeadlineMs: number): TrackedInFlightRouteInput {
+    const pending = this.pendingHttp.get(callKey(route.deviceId, route.envelope.requestId));
+    return {
+      deviceId:        route.deviceId,
+      requestId:       route.envelope.requestId,
+      userId:          route.envelope.ctx?.sub ?? route.connection.userId,
+      originReplicaId: route.originReplicaId,
+      category:        route.envelope.category ?? '',
+      tool:            route.envelope.tool ?? '',
+      fingerprint:     route.envelope.requestFingerprint ?? '',
+      deadlineMs:      pending?.deadlineMs ?? fallbackDeadlineMs,
+      createdAt:       this.clock(),
+    };
   }
 
   private async handleDeviceProgress(connection: DeviceConnection, envelope: RelayToolCallProgressEnvelope): Promise<void> {
@@ -697,26 +1009,40 @@ export class RelayService {
       // Keep emitting HTTP whitespace heartbeats after resume until sendResult() completes (MF-3).
       const postResumeBudgetMs = pending.deadline.resumeFromHumanWait();
       this.rearmExactLocalRouteTimer(key, route, postResumeBudgetMs + RESULT_GRACE_MS + RESULT_RETENTION_MS);
+      try {
+        await this.ledger.extendForHumanWait(
+          envelope.deviceId,
+          envelope.requestId,
+          envelope.requestFingerprint,
+          postResumeBudgetMs + RESULT_RETENTION_MS,
+          maxTotalTtlMs,
+        );
+      } catch (error) {
+        console.warn('[sulla-relay] Failed to extend ledger TTL on human-wait resume:', error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
+    let record: RelayRequestRecord | null = null;
+    try {
+      record = await this.ledger.getForIdentity(envelope.deviceId, envelope.requestId, envelope.requestFingerprint);
+    } catch (error) {
+      console.warn('[sulla-relay] Redis unavailable reading ledger on cross-replica human-wait resume:', error instanceof Error ? error.message : String(error));
+    }
+    if (this.localRoutes.get(key) !== route) return;
+    const inFlight = this.inFlightResults.get(envelope.deviceId, envelope.requestId);
+    const fallbackBudgetMs = Math.min(record?.deadlineMs ?? inFlight?.deadlineMs ?? this.config.maxDeadlineMs, this.config.maxDeadlineMs);
+    this.rearmExactLocalRouteTimer(key, route, fallbackBudgetMs + RESULT_GRACE_MS + RESULT_RETENTION_MS);
+    try {
       await this.ledger.extendForHumanWait(
         envelope.deviceId,
         envelope.requestId,
         envelope.requestFingerprint,
-        postResumeBudgetMs + RESULT_RETENTION_MS,
+        fallbackBudgetMs + RESULT_RETENTION_MS,
         maxTotalTtlMs,
       );
-      return;
+    } catch (error) {
+      console.warn('[sulla-relay] Failed to extend ledger TTL on cross-replica human-wait resume:', error instanceof Error ? error.message : String(error));
     }
-    const record = await this.ledger.getForIdentity(envelope.deviceId, envelope.requestId, envelope.requestFingerprint);
-    if (this.localRoutes.get(key) !== route) return;
-    const fallbackBudgetMs = Math.min(record?.deadlineMs ?? this.config.maxDeadlineMs, this.config.maxDeadlineMs);
-    this.rearmExactLocalRouteTimer(key, route, fallbackBudgetMs + RESULT_GRACE_MS + RESULT_RETENTION_MS);
-    await this.ledger.extendForHumanWait(
-      envelope.deviceId,
-      envelope.requestId,
-      envelope.requestFingerprint,
-      fallbackBudgetMs + RESULT_RETENTION_MS,
-      maxTotalTtlMs,
-    );
     await this.publish(route.originReplicaId, { kind: 'progress', envelope });
   }
 
