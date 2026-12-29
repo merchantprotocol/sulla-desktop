@@ -110,10 +110,10 @@
           class="ta-body"
         >
           <dl class="ta-facts">
-            <template v-if="node.row.waitReason">
+            <template v-if="node.row.waitReason && !ProviderQuotaWaitState.hasExpired(node.row, now)">
               <dt>Wait reason</dt><dd>{{ node.row.waitReason }}</dd>
             </template>
-            <template v-if="node.row.wakeAt">
+            <template v-if="node.row.wakeAt && rowWakeFact(node.row)">
               <dt>Scheduled wake</dt><dd>{{ rowWakeFact(node.row) }}</dd>
             </template>
             <template v-if="node.row.waitingOnChildren > 0">
@@ -122,7 +122,7 @@
             <template v-if="node.row.lastCheckinSummary">
               <dt>{{ node.row.lastCheckinAt ? clock(node.row.lastCheckinAt) : 'Latest' }}</dt><dd>{{ node.row.lastCheckinSummary }}</dd>
             </template>
-            <template v-if="node.row.stateReason">
+            <template v-if="node.row.stateReason && !ProviderQuotaWaitState.hasExpired(node.row, now)">
               <dt>Status</dt><dd>{{ node.row.stateReason }}</dd>
             </template>
             <dt>Started</dt><dd>{{ node.row.startedAt ? clock(node.row.startedAt) : 'not yet' }}</dd>
@@ -258,6 +258,7 @@ import {
   deriveThreadActivity,
   formatCountdown,
   parkedActivity,
+  ProviderQuotaWaitState,
   quietDetail,
   runningDetail,
   waitTarget,
@@ -438,7 +439,7 @@ const traySub = computed(() => {
 function rowState(row: AgentStateRow): ThreadActivityState {
   if (row.state === 'quiet') return row.runtimeAlive ? 'quiet' : 'stalled';
   if (row.state === 'blocked') return 'waiting';
-  if (row.state === 'parked') return parkedActivity(row).state;
+  if (row.state === 'parked') return parkedActivity(row, now.value).state;
   return 'working';
 }
 const CHIP = {
@@ -456,6 +457,7 @@ const CHIP = {
 
 function rowCountdown(row: AgentStateRow): { text: string; expired: boolean } | null {
   if (row.state !== 'parked' || row.waitingOnChildren > 0 || !row.wakeAt) return null;
+  if (ProviderQuotaWaitState.hasExpired(row, now.value)) return null;
   const wakeMs = Date.parse(row.wakeAt);
   if (!Number.isFinite(wakeMs)) return null;
   const cd = formatCountdown(wakeMs - now.value, 'waking now…');
@@ -476,11 +478,13 @@ function shortShas(text: string): string { return text.replace(/\b([0-9a-f]{7})[
 
 function rowSummary(row: AgentStateRow): string {
   if (row.state === 'parked') {
+    const parked = parkedActivity(row, now.value);
+    if (parked.state === 'idle') return parked.detail;
     if (row.waitingOnChildren > 0) {
-      return row.lastCheckinSummary?.trim() || parkedActivity(row).detail;
+      return row.lastCheckinSummary?.trim() || parked.detail;
     }
     if (row.waitReason) return row.waitReason.trim();
-    return parkedActivity(row).detail;
+    return parked.detail;
   }
   if (row.state === 'quiet') return quietDetail(row, now.value);
   if (row.state === 'blocked') return blockedDetail(row);
@@ -496,6 +500,7 @@ function rowTooltip(row: AgentStateRow): string {
 }
 
 function rowWakeFact(row: AgentStateRow): string {
+  if (ProviderQuotaWaitState.hasExpired(row, now.value)) return '';
   const cd = rowCountdown(row);
   const at = row.wakeAt ? clock(row.wakeAt) : '';
   if (!cd) return at || 'scheduled';

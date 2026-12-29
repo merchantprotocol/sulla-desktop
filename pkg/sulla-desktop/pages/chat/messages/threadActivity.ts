@@ -69,6 +69,15 @@ export interface ThreadActivityInput {
   browserActivity?: ChatTabBrowserActivityState;
 }
 
+/** A quota wait's visible pause ends at its durable wake deadline, even if the next agent snapshot is late. */
+export class ProviderQuotaWaitState {
+  static hasExpired(row: Pick<AgentStateRow, 'waitReason' | 'wakeAt'>, now: number): boolean {
+    if (!/\[quota-wait provider=/i.test(row.waitReason ?? '') || !row.wakeAt) return false;
+    const wakeAt = Date.parse(row.wakeAt);
+    return Number.isFinite(wakeAt) && wakeAt <= now;
+  }
+}
+
 const LEAD: Record<ThreadActivityState, string> = {
   you:        'Needs you',
   stalled:    'No progress',
@@ -134,8 +143,9 @@ export function formatElapsed(elapsedMs: number): string {
  * wake-up. One re-parked after a turn that returned nothing waits on no one:
  * it sits idle until it is messaged or stopped.
  */
-export function parkedActivity(row: AgentStateRow): { state: 'waiting' | 'idle'; detail: string } {
+export function parkedActivity(row: AgentStateRow, now = Date.now()): { state: 'waiting' | 'idle'; detail: string } {
   if (row.waitingOnChildren > 0) return { state: 'waiting', detail: `waiting on ${ plural(row.waitingOnChildren, 'agent') }` };
+  if (ProviderQuotaWaitState.hasExpired(row, now)) return { state: 'idle', detail: 'idle, waiting for a message' };
   if (row.waitReason || row.wakeAt) return { state: 'waiting', detail: waitDetail(row) };
   if (row.stateReason) return { state: 'waiting', detail: `waiting on a ${ row.stateReason }` };
   return { state: 'idle', detail: 'idle, waiting for a message' };
@@ -206,7 +216,7 @@ function agentItem(row: AgentStateRow, now: number): ThreadActivityItem | null {
   case 'working': case 'queued':
     return { state: 'working', title: row.label, detail: runningDetail(row, now) || said || (row.state === 'queued' ? 'starting' : 'working'), at, ref };
   case 'parked': {
-    const parked = parkedActivity(row);
+    const parked = parkedActivity(row, now);
     return parked.state === 'waiting' ? { state: 'waiting', title: row.label, detail: parked.detail, at, ref } : null;
   }
   case 'quiet':
@@ -317,7 +327,7 @@ export function deriveThreadActivity(input: ThreadActivityInput): ThreadActivity
     detail = parts.join(' · ');
   } else if (has('waiting')) {
     state = 'waiting';
-    const parked = input.agents.filter(row => row.state === 'parked' && parkedActivity(row).state === 'waiting');
+    const parked = input.agents.filter(row => row.state === 'parked' && parkedActivity(row, now).state === 'waiting');
     const blocked = input.agents.filter(row => row.state === 'blocked');
     const onGitHub = parked.filter(row => waitTarget(row) === 'github').length;
     const others = parked.length - onGitHub;
@@ -367,7 +377,7 @@ export function deriveThreadActivity(input: ThreadActivityInput): ThreadActivity
     countdown = heartbeatCountdown;
   } else {
     state = 'idle';
-    const idleAgents = input.agents.filter(row => row.state === 'parked' && parkedActivity(row).state === 'idle').length;
+    const idleAgents = input.agents.filter(row => row.state === 'parked' && parkedActivity(row, now).state === 'idle').length;
     parts = [idleAgents ? `${ plural(idleAgents, 'agent') } idle, waiting for a message` : 'nothing running or scheduled'];
     detail = '';
   }
