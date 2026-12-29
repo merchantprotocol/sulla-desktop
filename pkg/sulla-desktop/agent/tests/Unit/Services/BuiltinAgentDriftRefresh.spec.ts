@@ -5,7 +5,7 @@
 // is an in-memory fake (agent_definitions + the Files export ledger/state tables).
 import { createHash } from 'node:crypto';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
 import { AgentDefinitionTableFake } from '../../Support/AgentDefinitionTableFake';
 
@@ -81,7 +81,7 @@ const STALE = 'Worktrees only at /mnt/worktrees/<repo>-<branch-slug>. UI tests: 
 let fake: FakeDb;
 let repo: BuiltinAgentFilesProvenanceRepository;
 let policy: BuiltinAgentRefreshPolicy;
-let recordSpy: ReturnType<typeof vi.spyOn>;
+let recordSpy: MockInstance<BuiltinAgentFilesProvenanceRepository['recordSupersededExport']>;
 
 function spec(overrides: Partial<BuiltinAgentSpec> = {}): BuiltinAgentSpec {
   return {
