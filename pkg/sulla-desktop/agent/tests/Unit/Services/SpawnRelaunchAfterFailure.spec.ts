@@ -122,12 +122,12 @@ describe('SpawnJobCreator after a failed job', () => {
 
   it('inserts a fresh job when the same-label job just failed, even if the repository hands the failed one back', async() => {
     const jobs: AgentJob[] = [];
-    const repository: SpawnJobRepository = {
+    const repository: SpawnJobRepository & { insertJob(job: AgentJob): Promise<void> } = {
       insertJob: async(job: AgentJob) => { jobs.push(job) },
       findInlineReview: async() => undefined,
       // Worst case: the lookup returns the most recent same-label job whatever its status.
       recentSpawnJob: async(_t, _a, label) => [...jobs].reverse().find(job => job.tasks[0].label === label),
-    } as any;
+    };
     const runtime = new JobRuntimeRegistry();
     const creator = new SpawnJobCreator(
       repository, runtime, { ensureHydrated: async() => {} } as any, clock, new JobIdGenerator(clock),
