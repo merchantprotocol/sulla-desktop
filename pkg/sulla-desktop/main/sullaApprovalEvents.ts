@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -48,7 +48,10 @@ export function initSullaApprovalEvents(): void {
   // Agent file publish requests: once the human decides in Decide or chat,
   // apply that same decision to Files as the human (agents cannot publish).
   const files = getSullaFilesClient();
-  const batches = new FilesPublishBatch(decisionService, files);
+  const batches = new FilesPublishBatch(decisionService, files,
+    identity => getSullaFilesWatcher().resyncPublishedUseCases(identity).catch(() => {
+      console.warn(`[UseCases] Teams batch activation failed for ${ identity.key }; a later package event can retry it`);
+    }));
   const teamsDrafts = new TeamsDraftWriteFlow(
     async slug => (await import('@pkg/agent/services/AgentDefinitionService')).agentDefinitionService.findBySlug(slug),
     async fileId => {
@@ -70,6 +73,7 @@ export function initSullaApprovalEvents(): void {
     },
     (message, error) => error === undefined ? console.error(message) : console.error(message, error),
     undefined, batches,
+    identity => getSullaFilesWatcher().resyncPublishedUseCases(identity),
   );
   filePublishApplier.start();
   // Both listeners must be subscribed before the first sweep: an approval that expired while the

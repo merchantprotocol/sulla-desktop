@@ -20,7 +20,9 @@ class LongRunningWorkflowAgentTools {
   ) {}
 
   async call(tool: string): Promise<any> {
-    if (tool === 'spawn_agent') return { jobId: 'workflow-agent-job' };
+    // S3b #4688: qualified names; a best-effort stop on park/timeout is not a poll.
+    if (tool === 'meta/spawn_agent') return { jobId: 'workflow-agent-job' };
+    if (tool === 'agents/stop_agent_job') return { stopped: true };
     this.polls++;
     if (this.completionStatus !== 'completed') {
       return { jobId: 'workflow-agent-job', status: this.completionStatus, error: 'fixture failure' };
@@ -37,7 +39,9 @@ class WorkflowAgentSnapshotTools {
   constructor(private readonly snapshot: unknown) {}
 
   async call(tool: string): Promise<any> {
-    if (tool === 'spawn_agent') return { jobId: 'workflow-agent-job' };
+    // S3b #4688: qualified names; a best-effort stop on park/timeout is not a poll.
+    if (tool === 'meta/spawn_agent') return { jobId: 'workflow-agent-job' };
+    if (tool === 'agents/stop_agent_job') return { stopped: true };
     this.polls++;
     return this.snapshot;
   }
@@ -115,8 +119,31 @@ describe('workflow agent wait', () => {
     expect(wait).not.toHaveBeenCalled();
   });
 
-  it('settles on a terminal task status when the job rollup has not updated yet', async() => {
-    // risk: availability — a finished agent task must not leave a workflow waiting on a stale job-level status.
+  it('keeps polling when the task looks done but the job is running with no results, and never stores the snapshot', async() => {
+    // risk: data accuracy — S3a #4679: the presentation task status is not an outcome; the raw
+    // FleetJobView ({jobId, tasks, results:[]}) must never become the workflow node output.
+    const snapshots = [
+      { jobId: 'workflow-agent-job', status: 'running', results: [], tasks: [{ taskIndex: 0, status: 'done', lifecycleStatus: 'running' }] },
+      {
+        jobId: 'workflow-agent-job', status: 'completed',
+        results: [{ status: 'completed', output: 'settled output', threadId: 'fixture-task-thread' }],
+        tasks: [{ taskIndex: 0, status: 'done', lifecycleStatus: 'completed', completion: { status: 'completed', output: 'settled output', threadId: 'fixture-task-thread' } }],
+      },
+    ];
+    let polls = 0;
+    const tools = { call: async(tool: string) => (tool === 'meta/spawn_agent' ? { jobId: 'workflow-agent-job' } : tool === 'agents/stop_agent_job' ? { stopped: true } : snapshots[Math.min(polls++, 1)]) };
+    const wait = vi.fn(async() => {});
+    const launcher = new DesktopAgentLauncher(tools, wait);
+
+    const result = await launcher.run('researcher', 'Finish this task', 'Finished node');
+    expect(result).toEqual({ output: 'settled output', threadId: 'fixture-task-thread' });
+    expect(polls).toBe(2);
+    expect(wait).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(result.output)).not.toContain('results');
+  });
+
+  it('settles on a durable task completion when the job rollup has not updated yet', async() => {
+    // risk: availability — a task.completion record is authoritative, so the step does not wait on a stale rollup.
     const tools = new WorkflowAgentSnapshotTools({
       jobId: 'workflow-agent-job',
       status: 'running',
@@ -132,6 +159,31 @@ describe('workflow agent wait', () => {
       output: 'task completion output',
       threadId: 'fixture-task-thread',
     });
+    expect(tools.polls).toBe(1);
+    expect(wait).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['failed', { status: 'error', result: { status: 'failed', summary: 'DB down' } }, 'failed', 'DB down'],
+    ['blocked', { status: 'blocked', result: { status: 'blocked', summary: 'Need creds' } }, 'completed', 'Need creds'],
+  ])('throws on a %s contract instead of recording success', async(_name, completion, jobStatus, text) => {
+    // risk: data accuracy — failed/blocked returns used to be stored as a successful step.
+    const tools = new WorkflowAgentSnapshotTools({ jobId: 'workflow-agent-job', status: jobStatus, results: [completion], tasks: [{ taskIndex: 0, completion }] });
+    const launcher = new DesktopAgentLauncher(tools, async() => {});
+
+    await expect(launcher.run('researcher', 'Task', 'Contract node')).rejects.toMatchObject({ name: 'AgentStepFailed', message: expect.stringContaining(text) });
+  });
+
+  it('fails fast when the job is parked on a provider quota', async() => {
+    // risk: availability — a 76h quota park must fail the step on the first poll, not wait.
+    const tools = new WorkflowAgentSnapshotTools({
+      jobId: 'workflow-agent-job', status: 'parked',
+      tasks: [{ taskIndex: 0, lifecycleStatus: 'parked', providerQuotaWaitActive: true, wakeAt: new Date(Date.now() + 76 * 3_600_000).toISOString() }],
+    });
+    const wait = vi.fn(async() => { throw new Error('unexpected extra poll'); });
+    const launcher = new DesktopAgentLauncher(tools, wait);
+
+    await expect(launcher.run('researcher', 'Task', 'Quota node')).rejects.toMatchObject({ name: 'AgentStepQuotaExhausted', providerQuotaWaitActive: true });
     expect(tools.polls).toBe(1);
     expect(wait).not.toHaveBeenCalled();
   });

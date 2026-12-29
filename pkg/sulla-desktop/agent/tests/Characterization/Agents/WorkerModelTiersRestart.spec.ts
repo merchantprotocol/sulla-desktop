@@ -93,7 +93,10 @@ suite('model tiers, parking and restart', () => {
     vi.spyOn(modelRouter, 'resolve').mockImplementation(router.resolve.bind(router));
     vi.spyOn(modelRouter, 'checkInheritedResume').mockImplementation(candidate => router.checkInheritedResume(candidate));
     vi.spyOn(workerModelRouting, 'subscriptionConnections').mockResolvedValue({ codex: 'test-subscription' });
-    const dispatch = new ModelDispatchService(router.resolve.bind(router), getServiceByProvider);
+    const dispatch = new ModelDispatchService(
+      (target, choice, timing) => router.resolve(target, choice, undefined, undefined, timing),
+      getServiceByProvider,
+    );
     vi.mocked(modelRouteService.resolve).mockImplementation(dispatch.resolve.bind(dispatch));
     const threadId = 'tier-parked-worker';
     const state = (id: string, jobId: string): BaseThreadState => ({ messages: [], metadata: {

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -20,13 +20,13 @@ export const popularIntegrations: Record<string, Integration> = {
     beta:        false,
     comingSoon:  false,
     connected:   false,
-    name:        'Merchant Protocol Enterprise Gateway',
+    name:        'Praxeic Enterprise Gateway',
     description: 'Connect to your Enterprise Gateway for centralized LLM routing, voice services, agent management, and webhook orchestration.',
     category:    'AI Infrastructure',
     icon:        'merchant-protocol-shield.png',
     version:     '1.0.0',
     lastUpdated: '2026-03-21 00:00:00',
-    developer:   'Merchant Protocol',
+    developer:   'Praxeic',
   },
   // Subscription sign-in (ChatGPT / Claude) lives only on these two cards.
   codex:         { ...aiInfrastructure.codex, sort: 1.1 },

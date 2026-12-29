@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 // The real DomainMemoryWriter and DomainMemoryWriteLedger run against a small fake inbox, bookmark store and
@@ -190,7 +190,8 @@ describe('DomainMemoryWriter with refused domain writes', () => {
     expect(writer.stats().parked).toBe(1);
     expect(bookmarks.value).toBe('0'); // parked, never marked as reviewed
     expect(bookmarks.advances).toBe(0);
-    expect(warnings.some(line => line.includes('keeps failing; parking it unreviewed'))).toBe(true);
+    // #4105 logs structured writer events; parking is the thread_parked event.
+    expect(warnings.some(line => line.includes('thread_parked') && line.includes('thread-1'))).toBe(true);
   });
 
   // Story: the writer waits before retrying a failed batch (backoff), not hammering the model

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // A removed agent container's conversation workspace is swept in the same
@@ -83,6 +83,9 @@ function lifecycleSettings(enabled: boolean): AgentContainerLifecycleSettings {
     idleRetentionMs: HOUR,
     lowDiskTriggerFreeBytes: 1,
     lowDiskTargetFreeBytes: 2,
+    terminalGraceMs: HOUR,
+    recoveryGraceMs: HOUR,
+    lowDiskGraceMs: HOUR,
   };
 }
 

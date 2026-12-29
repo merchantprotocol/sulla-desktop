@@ -61,7 +61,9 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
 } }));
 
 import { up as renameBuiltins } from '@pkg/agent/database/migrations/0174_builtin_agent_identities';
+import { UseCaseFilesMigrationRepository } from '@pkg/agent/database/repositories/UseCaseFilesMigrationRepository';
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
+import { UseCaseContentRequest } from '../../Support/UseCaseContentRequest';
 
 const OWNER = 'owner-principal';
 const HOME = '11111111-1111-4111-8111-111111111111';
@@ -104,7 +106,7 @@ const APP_SCHEMA = `
     soul_content TEXT NOT NULL DEFAULT '', allowed_tools TEXT[] NOT NULL DEFAULT '{}', skill_refs TEXT[] NOT NULL DEFAULT '{}', routine_refs TEXT[] NOT NULL DEFAULT '{}',
     model_priority JSONB NOT NULL DEFAULT '[]'::jsonb, version TEXT, status TEXT NOT NULL DEFAULT 'draft', enabled BOOLEAN NOT NULL DEFAULT TRUE,
     config JSONB NOT NULL DEFAULT '{}'::jsonb, prompt_content TEXT NOT NULL DEFAULT '', goals_content TEXT NOT NULL DEFAULT '', prompt_files JSONB NOT NULL DEFAULT '{}'::jsonb,
-    provider TEXT, model TEXT, model_slot TEXT, model_choice JSONB, agent_awareness BOOLEAN NOT NULL DEFAULT TRUE, source_kind TEXT NOT NULL DEFAULT 'local', user_edited BOOLEAN NOT NULL DEFAULT FALSE, when_to_call TEXT NOT NULL DEFAULT '', when_not_to_call TEXT NOT NULL DEFAULT '',
+    provider TEXT, model TEXT, model_slot TEXT, model_choice JSONB, agent_awareness BOOLEAN NOT NULL DEFAULT TRUE, run_location TEXT NOT NULL DEFAULT 'container', run_sandboxed BOOLEAN NOT NULL DEFAULT FALSE, source_kind TEXT NOT NULL DEFAULT 'local', user_edited BOOLEAN NOT NULL DEFAULT FALSE, when_to_call TEXT NOT NULL DEFAULT '', when_not_to_call TEXT NOT NULL DEFAULT '',
     send TEXT NOT NULL DEFAULT '', returns TEXT NOT NULL DEFAULT '', cost_tier TEXT, can_call TEXT[] NOT NULL DEFAULT '{}', front_door BOOLEAN,
     use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
@@ -122,7 +124,7 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
     return Response.json(query.get('collectionId') === HOME ? [{ id: FILE, path: ROOT_PATH, published_version_id: V1 }] : []);
   }
   if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: [] });
-  if (endpoint.startsWith(`/v1/files/${ FILE }/preview`)) return new Response(`slug: ${ SLUG }\nname: QA chat Grok\nprovider: grok\nmodel: grok-4.7\nsystemPrompt: Answer MENU_AGENT_OK.\n`);
+  if (UseCaseContentRequest.parse(endpoint)?.fileId === FILE) return new Response(`slug: ${ SLUG }\nname: QA chat Grok\nprovider: grok\nmodel: grok-4.7\nsystemPrompt: Answer MENU_AGENT_OK.\n`);
   if (endpoint === '/v1/local/system-areas/audit') return Response.json({ ok: true });
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
 }
@@ -177,9 +179,10 @@ function publication(rows: Root[] = [yamlRoot, jsonRoot], content = winner) {
     if (endpoint.startsWith('/v1/files?')) return Response.json(rows);
     if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: [] });
     if (endpoint === '/v1/local/system-areas/audit') { audits.push(JSON.parse(String(init?.body))); return Response.json({ ok: true }) }
+    const preview = UseCaseContentRequest.parse(endpoint);
+    if (preview && rows.some(r => r.id === preview.fileId)) return new Response(preview.fileId === JSON_FILE ? content : 'slug: opus-worker\nname: Opus Worker\nsystemPrompt: YAML prompt');
     const row = rows.find(r => endpoint.startsWith('/v1/files/' + r.id));
     if (!row) throw new Error(endpoint);
-    if (endpoint.includes('/preview?')) return new Response(row.id === JSON_FILE ? content : 'slug: opus-worker\nname: Opus Worker\nsystemPrompt: YAML prompt');
     return Response.json(row);
   };
   const scanner = () => new SullaUseCaseFiles((endpoint, init) => Promise.resolve(response(endpoint, init)), { announce });
@@ -355,6 +358,29 @@ describe('publication ownership after the identity migration', () => {
       last_error: expect.stringContaining('workflows/legacy-export-failure: legacy export must not run'),
     });
   });
+
+  // risk: data-integrity — pg parses TIMESTAMPTZ into JS Date (ms precision), truncating microseconds and making exact updated_at=$4 fail forever.
+  it('links an exported version across JS Date millisecond truncation while still rejecting a 1ms change', async() => {
+    await f.app.query(`INSERT INTO agent_definitions(id,slug,name,system_prompt,status,enabled,updated_at,use_case_file_id,use_case_version_id)
+      VALUES ('micro-ts','micro-agent','Micro Agent','prompt','production',TRUE,'2026-12-09T16:25:33.190745Z',NULL,NULL)`);
+    const repo = new UseCaseFilesMigrationRepository({
+      query:    async(sql: string, params?: unknown[]) => (await f.app.query(sql, params)).rows as any,
+      queryOne: async(sql: string, params?: unknown[]) => ((await f.app.query(sql, params)).rows[0] ?? null) as any,
+    });
+    const candidate = (await repo.listExportCandidates()).find(row => row.slug === 'micro-agent')!;
+    expect(candidate.updated_at).toBeInstanceOf(Date);
+
+    // Real 1ms drift must still fail closed.
+    await expect(repo.linkExportedVersion('agent', 'micro-agent', new Date((candidate.updated_at as Date).getTime() + 1), FILE, V1))
+      .rejects.toThrow('the database row changed while its Files version was being exported');
+
+    // Truncated JS Date matching the same millisecond links cleanly.
+    await expect(repo.linkExportedVersion('agent', 'micro-agent', candidate.updated_at, FILE, V1)).resolves.toBeUndefined();
+    expect((await f.app.query(`SELECT use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug='micro-agent'`)).rows[0]).toEqual({
+      use_case_file_id:    FILE,
+      use_case_version_id: V1,
+    });
+  });
 });
 
 describe('Use Cases home collection from the Files system-areas producer', () => {
@@ -377,14 +403,16 @@ describe('Use Cases home collection from the Files system-areas producer', () =>
       const row = { id:FILE, path:'Use Cases/agents/opus-worker/agent.yaml', published_version_id:version };
       if (endpoint === '/v1/local/system-areas') return Response.json([{ id:HOME, systemArea:'sulla' }]);
       if (endpoint.startsWith('/v1/files?')) return Response.json([row]);
-      if (endpoint.startsWith(`/v1/files/${ FILE }/preview`)) return new Response(`slug: opus-worker\nname: Opus Worker\nsystemPrompt: ${ version }\n`);
+      if (UseCaseContentRequest.parse(endpoint)?.fileId === FILE) return new Response(`slug: opus-worker\nname: Opus Worker\nsystemPrompt: ${ version }\n`);
       if (endpoint === `/v1/files/${ FILE }`) return Response.json(row);
       throw new Error(endpoint);
     });
+    // Since #4499 an unedited linked row is re-projected whenever its runtime content differs from the
+    // published package, even when the anchor version is unchanged, so V1 replaces the stale seeded prompt.
     for (version of [V1, V2]) {
       await scanner.scan();
       expect((await f.app.query('SELECT id,slug,name,enabled,status,system_prompt,use_case_file_id,use_case_version_id FROM agent_definitions')).rows)
-        .toEqual([{ id:'original',slug:'advisor',name:'Advisor',enabled:true,status:'production',system_prompt:version === V1 ? 'original prompt' : version,
+        .toEqual([{ id:'original',slug:'advisor',name:'Advisor',enabled:true,status:'production',system_prompt:version,
           use_case_file_id:FILE,use_case_version_id:version }]);
     }
   });

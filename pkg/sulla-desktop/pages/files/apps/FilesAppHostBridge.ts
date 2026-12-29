@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type {
@@ -50,8 +50,6 @@ export class FilesAppHostBridge {
     'INVALID_REQUEST',
     'INVALID_MANIFEST',
     'FORBIDDEN',
-    'NOT_GRANTED',
-    'MANIFEST_CHANGED',
     'PATH_DENIED',
     'NOT_FOUND',
     'VERSION_CONFLICT',
@@ -90,7 +88,7 @@ export class FilesAppHostBridge {
   }
 
   /**
-   * Attaches handshake and IPC push listeners for a granted session.
+   * Attaches handshake and IPC push listeners for an active Files App session.
    * Must be called BEFORE setting `frame.src = session.previewUrl` so the
    * window message listener is active before the guest iframe runs.
    */

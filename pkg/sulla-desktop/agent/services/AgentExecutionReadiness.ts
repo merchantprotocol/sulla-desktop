@@ -8,9 +8,14 @@ export class AgentExecutionReadiness {
   private probe?: Promise<ExecutionWaitReason | undefined>;
   private shutdown = new AbortController();
   private runtimeActive = false;
-  constructor(private readonly inspect: () => Promise<ExecutionWaitReason | undefined>, private readonly pollMs = 1000) {}
+  constructor(
+    private readonly inspect: () => Promise<ExecutionWaitReason | undefined>,
+    private readonly pollMs = 1000,
+    private readonly random: () => number = Math.random,
+  ) {}
 
   get draining(): boolean { return this.shutdown.signal.aborted }
+  get shutdownSignal(): AbortSignal { return this.shutdown.signal }
   get active(): boolean { return this.runtimeActive }
   activate(): void {
     if (this.draining) { this.shutdown = new AbortController(); this.probe = undefined }
@@ -27,7 +32,8 @@ export class AgentExecutionReadiness {
       if (combined.aborted) throw executionAbort();
       if (!reason) return;
       if (reason !== last) { waiting?.(reason); last = reason }
-      await this.cancellable(new Promise<void>(resolve => { const timer = setTimeout(resolve, this.pollMs); timer.unref?.() }), combined);
+      const pollDelayMs = Math.floor(this.pollMs / 2 + this.random() * this.pollMs / 2);
+      await this.cancellable(new Promise<void>(resolve => { const timer = setTimeout(resolve, pollDelayMs); timer.unref?.() }), combined);
     }
     throw executionAbort();
   }
@@ -82,7 +88,7 @@ export const agentExecutionReadiness = new AgentExecutionReadiness(async() => {
   if (!lifecycle.isStarted('database-manager')) return 'database';
   try {
     const { postgresClient } = await import('../database/PostgresClient');
-    await postgresClient.query('SELECT 1');
+    await postgresClient.withStatementTimeout(4_000, () => postgresClient.query('SELECT 1'));
   } catch { return 'database' }
   try {
     const { redisClient } = await import('../database/RedisClient');

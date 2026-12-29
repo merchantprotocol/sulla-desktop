@@ -1,12 +1,12 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <template>
   <div class="w-notice">
-    <div class="head">Sulla · connect an AI</div>
+    <div class="head">{{ msg.title || 'Sulla · connect an AI' }}</div>
     <p>{{ msg.text }}</p>
     <div v-if="msg.detail" class="detail">{{ msg.detail }}</div>
     <button

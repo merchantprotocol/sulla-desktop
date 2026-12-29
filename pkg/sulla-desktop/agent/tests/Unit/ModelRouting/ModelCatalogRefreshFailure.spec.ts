@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -53,6 +53,29 @@ describe('model catalog refresh failure preservation', () => {
     await expect(router.getEditableState()).resolves.toMatchObject({
       classes:    { standard: [{ provider: 'codex', model: 'gpt-saved' }], fast: [{ provider: 'codex', model: 'gpt-saved-fast' }] },
       agentsList: [{ provider: 'codex', class: 'standard', enabled: true }],
+    });
+  });
+
+  // Story: One provider's transient catalog failure does not prevent another healthy provider from routing
+  // Asked: 2026-12-23 · Source: PR #4433 regression scenario 1
+  // Catches: rethrowing a provider-local ETIMEDOUT from the parallel catalog refresh
+  it('keeps a healthy provider routable when another provider catalog times out', async() => {
+    const timeout = Object.assign(new Error('catalog request ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    const router = new ModelRouter(() => ({
+      getAvailableProviders: () => Promise.resolve([
+        { id: 'codex', connected: true },
+        { id: 'openai', connected: true },
+      ]),
+      getModelsForProvider: (provider: string) => provider === 'codex'
+        ? Promise.reject(timeout)
+        : Promise.resolve([{ id: 'gpt-healthy', name: 'Healthy model' }]),
+    }));
+
+    await expect(router.refreshCatalog()).resolves.toMatchObject({
+      checks: expect.arrayContaining([
+        { provider: 'codex', status: 'unavailable', reason: 'model discovery failed' },
+        { provider: 'openai', status: 'refreshed' },
+      ]),
     });
   });
 

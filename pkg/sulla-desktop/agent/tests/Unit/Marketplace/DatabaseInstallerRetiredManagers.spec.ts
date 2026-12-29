@@ -1,9 +1,17 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('electron', () => ({
+  default:       { app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false } },
+  app:           { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
+  BrowserWindow: { getAllWindows: () => [] },
+  webContents:   { getAllWebContents: () => [] },
+  safeStorage:   {},
+}));
 
 import type { PoolClient } from 'pg';
 import type { MarketplaceTemplateDetail } from '@pkg/main/marketplace/client';

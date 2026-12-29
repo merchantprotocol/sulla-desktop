@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -121,17 +121,25 @@ describe('a chat thread always says what it is doing', () => {
     expect(due.countdown).toEqual({ text: 'checking now…', expired: true, kind: 'monitoring' });
   });
 
-  it('counts parked agents with live children as waiting with descendant count and latest check-in (T2-3)', () => {
+  // risk: a parked parent with child jobs and a timer looked stalled instead of monitored.
+  it('shows a parked manager with a scheduled child wake as monitoring and keeps its latest check-in (T2-3)', () => {
+    const now = 1_700_000_000_000;
     const manager = row('parked', {
       label:              'Coding Manager',
       waitingOnChildren:  2,
       lastCheckinSummary: 'PR #3801 review in progress',
     });
-    const a = deriveThreadActivity({ ...base, agents: [manager] });
-    expect(a.state).toBe('waiting');
+    const worker = row('working', { key: 'worker:0', parentJobId: 'job', parentTaskIndex: 0 });
+    const a = deriveThreadActivity({
+      ...base,
+      now,
+      agents:    [manager, worker],
+      heartbeat: { enabled: true, intervalMinutes: 15, nextAt: now + 60_000 },
+    });
+    expect(a.state).toBe('monitoring');
     expect(a.detail).toContain('Coding Manager waiting on 2 agents');
     expect(a.detail).toContain('PR #3801 review in progress');
-    expect(a.countdown).toEqual({ text: '2 active', expired: false, kind: 'waiting' });
+    expect(a.countdown).toEqual({ text: 'next wake in 1m 00s', expired: false, kind: 'monitoring' });
   });
 
   // risk: a worker re-parked after an empty turn waits on no one, yet the thread said "waiting on others"

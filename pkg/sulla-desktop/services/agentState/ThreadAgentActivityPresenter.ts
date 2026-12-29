@@ -78,7 +78,7 @@ export class ThreadAgentActivityPresenter {
     const openDecisions = decisions.filter(decision => DecisionAttention.active(decision, now) &&
       (scopedThreads.has(decision.conversationId) || (decisionIds.includes(decision.id) && decision.conversationId === scoped.ownerThreadId)));
     const openDecisionIds = openDecisions.map(decision => decision.id);
-    const humanActionableDecisions = openDecisions.filter(decision => DecisionAttention.humanActionable(decision, now));
+    const humanActionableDecisions = openDecisions.filter(decision => DecisionAttention.humanActionable(decision, now) && !DecisionAttention.heldByAgent(decision, now));
     const openByThread = new Set(humanActionableDecisions.map(decision => decision.conversationId));
     const openByOwner = new Set(humanActionableDecisions.filter(decision => decision.conversationId === scoped.ownerThreadId).map(decision => decision.id));
     const needsYouRows = new Set(flat.filter(node => openByThread.has(node.row.threadId ?? '') ||
@@ -101,15 +101,28 @@ export class ThreadAgentActivityPresenter {
     if (threadId === undefined) return { scope: 'empty', roots: [] };
 
     const rootRows = rows.filter(row => row.rootThreadId === threadId);
-    if (rootRows.length) return { scope: 'root', ownerThreadId: threadId, roots: builder.forThread(threadId) };
+    if (rootRows.length) {
+      const roots = builder.forThread(threadId);
+      const seen = new Set(builder.flatten(roots).map(node => node.row.key));
+      const extraDirect = builder.forParentThread(threadId).filter(node => !seen.has(node.row.key));
+      return { scope: 'root', ownerThreadId: threadId, roots: extraDirect.length ? [...roots, ...extraDirect] : roots };
+    }
 
     const matches = rows.filter(row => row.threadId === threadId && row.rootThreadId !== null);
-    const rootIds = [...new Set(matches.map(row => row.rootThreadId!))];
-    // An exact child-thread match proves descendants only when it identifies one root.
-    if (rootIds.length !== 1 || matches.length === 0) return { scope: 'empty', roots: [] };
-    const allRoots = builder.forThread(rootIds[0]);
-    const matchKeys = new Set(matches.map(row => row.key));
-    return { scope: 'child', ownerThreadId: rootIds[0], roots: this.matchedSubtrees(allRoots, matchKeys) };
+    if (matches.length > 0) {
+      const rootIds = [...new Set(matches.map(row => row.rootThreadId!))];
+      // An exact child-thread match proves descendants only when it identifies one root.
+      if (rootIds.length !== 1) return { scope: 'empty', roots: [] };
+      const allRoots = builder.forThread(rootIds[0]);
+      const matchKeys = new Set(matches.map(row => row.key));
+      return { scope: 'child', ownerThreadId: rootIds[0], roots: this.matchedSubtrees(allRoots, matchKeys) };
+    }
+
+    // Reused completed delegated chat whose own historical job has aged out of
+    // the snapshot: scope directly to children launched from this chat thread.
+    const directRoots = builder.forParentThread(threadId);
+    if (directRoots.length) return { scope: 'root', ownerThreadId: threadId, roots: directRoots };
+    return { scope: 'empty', roots: [] };
   }
 
   private matchedSubtrees(nodes: readonly AgentTreeNode[], matches: ReadonlySet<string>): AgentTreeNode[] {

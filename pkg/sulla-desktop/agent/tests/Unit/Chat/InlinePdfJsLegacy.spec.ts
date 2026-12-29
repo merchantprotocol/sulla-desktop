@@ -1,6 +1,6 @@
 // @vitest-environment node
 /*
- * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * Copyright (c) 2025-2026 Praxeic Inc.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 import { readFileSync } from 'node:fs';

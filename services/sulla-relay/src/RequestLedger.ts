@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -13,6 +13,7 @@ export interface RelayLedgerRedis {
   eval(script: string, numberOfKeys: number, ...args: string[]): Promise<unknown>;
   get(key: string): Promise<string | null>;
   pttl(key: string): Promise<number>;
+  set?(key: string, value: string, mode: 'PX', ttlMs: number, condition: 'NX'): Promise<unknown>;
 }
 
 export interface RelayRequestRecord {
@@ -223,6 +224,32 @@ export class RelayRequestLedger {
     if (stored === -2) return 'fingerprint-mismatch';
     if (stored === 0) return 'duplicate';
     return 'conflict';
+  }
+
+  /**
+   * Restores a completed request record into an empty Redis instance (e.g.
+   * after an ephemeral Redis restart) without overwriting an existing key. If
+   * another writer already re-created the key, falls back to `storeResult`.
+   */
+  async restoreResult(record: RelayRequestRecord, envelope: RelayToolResultEnvelope): Promise<RelayResultWrite> {
+    if (!envelope.requestFingerprint || record.fingerprint !== envelope.requestFingerprint) return 'fingerprint-mismatch';
+    if (typeof this.redis.set !== 'function') return 'missing';
+    const encoded = JSON.stringify(envelope);
+    const resultHash = createHash('sha256').update(encoded, 'utf8').digest('hex');
+    const restored = JSON.stringify({
+      ...record,
+      result: envelope,
+      resultHash,
+    });
+    const wrote = await this.redis.set(
+      this.requestKey(envelope.deviceId, envelope.requestId),
+      restored,
+      'PX',
+      this.resultRetentionMs,
+      'NX',
+    );
+    if (wrote === 'OK') return 'stored';
+    return await this.storeResult(envelope);
   }
 
   async getForIdentity(deviceId: string, requestId: string, fingerprint: string): Promise<RelayRequestRecord | null> {

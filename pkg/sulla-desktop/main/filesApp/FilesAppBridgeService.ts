@@ -1,18 +1,19 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import path from 'node:path';
 
 import { FilesPreviewTokenRegistry } from '../FilesPreviewTokenRegistry';
+import type { FilesPreviewFolderIndexCache } from '../FilesPreviewFolderIndexCache';
 import type { SullaFilesIpcApi } from '../SullaFilesIpcSupport';
 
 import { FilesAppChatRelay } from './FilesAppChatRelay';
 import { FilesAppFilesService } from './FilesAppFilesService';
-import { FilesAppGrantStore } from './FilesAppGrantStore';
 import { FilesAppManifestParser } from './FilesAppManifestParser';
 import { FilesAppPathPolicy } from './FilesAppPathPolicy';
 import { FilesAppRateLimiter } from './FilesAppRateLimiter';
+import { FilesAppScopeIdResolver } from './FilesAppScopeIdResolver';
 import { FilesAppSessionRegistry, type FilesAppSessionRecord } from './FilesAppSessionRegistry';
 import { FilesAppTeardownBus, type FilesAppTeardownReason } from './FilesAppTeardownBus';
 
@@ -29,8 +30,6 @@ import {
   type FilesAppCloseSessionResponse,
   type FilesAppErrorCode,
   type FilesAppFileChangedEvent,
-  type FilesAppGrantRecord,
-  type FilesAppGrantRequest,
   type FilesAppInspectRequest,
   type FilesAppInspectResult,
   type FilesAppListRequest,
@@ -40,8 +39,6 @@ import {
   type FilesAppReadRequest,
   type FilesAppReadResponse,
   type FilesAppResult,
-  type FilesAppRevokeRequest,
-  type FilesAppRevokeResponse,
   type FilesAppSessionInfo,
   type FilesAppSessionRevokedEvent,
   type FilesAppWatchRequest,
@@ -57,20 +54,20 @@ export interface FilesAppBridgeEventSink {
 }
 
 export interface FilesAppBridgeServiceDependencies extends FilesAppBridgeEventSink {
-  api:                SullaFilesIpcApi;
-  previewTokens:      FilesPreviewTokenRegistry;
-  grantStore:         FilesAppGrantStore;
-  sessions:           FilesAppSessionRegistry;
-  manifestParser?:    FilesAppManifestParser;
-  pathPolicy?:        FilesAppPathPolicy;
-  rateLimiter?:       FilesAppRateLimiter;
-  filesService?:      FilesAppFilesService;
-  chatRelay?:         FilesAppChatRelay;
-  authorityProvider?: () => Promise<string>;
+  api:                 SullaFilesIpcApi;
+  previewTokens:       FilesPreviewTokenRegistry;
+  previewFolderCache?: FilesPreviewFolderIndexCache;
+  scopeIdResolver?:    FilesAppScopeIdResolver;
+  sessions:            FilesAppSessionRegistry;
+  manifestParser?:     FilesAppManifestParser;
+  pathPolicy?:         FilesAppPathPolicy;
+  rateLimiter?:        FilesAppRateLimiter;
+  filesService?:       FilesAppFilesService;
+  chatRelay?:          FilesAppChatRelay;
+  authorityProvider?:  () => Promise<string>;
 }
 
 const MANIFEST_STREAM_READ_LIMIT_BYTES = 32 * 1024;
-const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 
 type ManifestLoadResult =
   | { state: 'missing' }
@@ -79,15 +76,16 @@ type ManifestLoadResult =
 
 /**
  * Main-process orchestrator for Sulla Files Apps. Enforces manifest parsing,
- * hash-pinned trust grants, composite authority re-verification on every
- * session-scoped RPC, atomic preview-token/session lifecycle, and teardown.
+ * deterministic scope ID derivation, composite authority re-verification on
+ * every session-scoped RPC, atomic preview-token/session lifecycle, and teardown.
  */
 export class FilesAppBridgeService {
   private readonly api: SullaFilesIpcApi;
   private readonly previewTokens: FilesPreviewTokenRegistry;
-  private readonly grantStore: FilesAppGrantStore;
+  private readonly previewFolderCache?: FilesPreviewFolderIndexCache;
   private readonly sessions: FilesAppSessionRegistry;
   private readonly pathPolicy: FilesAppPathPolicy;
+  private readonly scopeIdResolver: FilesAppScopeIdResolver;
   private readonly manifestParser: FilesAppManifestParser;
   private readonly rateLimiter: FilesAppRateLimiter;
   private readonly filesService: FilesAppFilesService;
@@ -98,12 +96,20 @@ export class FilesAppBridgeService {
   constructor(deps: FilesAppBridgeServiceDependencies) {
     this.api = deps.api;
     this.previewTokens = deps.previewTokens;
-    this.grantStore = deps.grantStore;
+    this.previewFolderCache = deps.previewFolderCache;
     this.sessions = deps.sessions;
     this.pathPolicy = deps.pathPolicy ?? new FilesAppPathPolicy();
+    this.scopeIdResolver = deps.scopeIdResolver ?? new FilesAppScopeIdResolver(this.pathPolicy);
     this.manifestParser = deps.manifestParser ?? new FilesAppManifestParser(this.pathPolicy);
     this.rateLimiter = deps.rateLimiter ?? new FilesAppRateLimiter();
-    this.filesService = deps.filesService ?? new FilesAppFilesService(this.api, this.pathPolicy, this.rateLimiter);
+    this.filesService = deps.filesService ?? new FilesAppFilesService(
+      this.api,
+      this.pathPolicy,
+      this.rateLimiter,
+      undefined,
+      undefined,
+      this.previewFolderCache,
+    );
     this.chatRelay = deps.chatRelay ?? new FilesAppChatRelay({ rateLimiter: this.rateLimiter });
     this.authorityProvider = deps.authorityProvider ?? (() => this.api.client.currentAuthorityId());
     this.eventSink = {
@@ -155,7 +161,6 @@ export class FilesAppBridgeService {
             rootFolder,
             requestedPage,
             pageAllowed:              false,
-            grantStatus:              'none',
             rootFolderRejectedReason: rootCheck.error,
           },
         };
@@ -173,7 +178,6 @@ export class FilesAppBridgeService {
             rootFolder:    rootCheck.rootFolder,
             requestedPage,
             pageAllowed:   false,
-            grantStatus:   'none',
           },
         };
       }
@@ -188,7 +192,6 @@ export class FilesAppBridgeService {
             rootFolder:      rootCheck.rootFolder,
             requestedPage,
             pageAllowed:     false,
-            grantStatus:     'none',
             validationError: loaded.error,
           },
         };
@@ -199,13 +202,6 @@ export class FilesAppBridgeService {
         requestedPage,
         loaded.manifest.allowedPages,
       ).ok;
-      const grantStatus = this.grantStore.inspectStatus(
-        authorityId,
-        collectionId,
-        rootCheck.rootFolder,
-        loaded.manifestSha256,
-      );
-      const existingGrant = this.grantStore.getGrant(authorityId, collectionId, rootCheck.rootFolder);
 
       let agentAvailable: boolean | undefined;
       let agentUnavailableReason: string | undefined;
@@ -229,8 +225,6 @@ export class FilesAppBridgeService {
           rootFolder:     rootCheck.rootFolder,
           requestedPage,
           pageAllowed,
-          grantStatus,
-          ...(existingGrant ? { grantId: existingGrant.grantId } : {}),
           manifestSha256: loaded.manifestSha256,
           manifest:       loaded.manifest,
           ...(agentAvailable !== undefined ? { agentAvailable } : {}),
@@ -239,49 +233,6 @@ export class FilesAppBridgeService {
       };
     } catch (error: unknown) {
       return this.fail(this.errorCode(error), this.errorMessage(error, 'Failed to inspect Files App.'));
-    }
-  }
-
-  async grant(request: FilesAppGrantRequest): Promise<FilesAppResult<FilesAppGrantRecord>> {
-    return this.persistGrantDecision(request, 'allow');
-  }
-
-  async deny(request: FilesAppGrantRequest): Promise<FilesAppResult<FilesAppGrantRecord>> {
-    return this.persistGrantDecision(request, 'deny');
-  }
-
-  async revoke(request: FilesAppRevokeRequest): Promise<FilesAppResult<FilesAppRevokeResponse>> {
-    try {
-      if (!request || typeof request.collectionId !== 'string' || !request.collectionId.trim()) {
-        return this.fail('INVALID_REQUEST', 'collectionId is required.');
-      }
-
-      const rootCheck = this.pathPolicy.validateRootFolder(request.rootFolder);
-
-      if (!rootCheck.ok) {
-        return this.fail('PATH_DENIED', rootCheck.error);
-      }
-
-      const authorityId = await this.resolveAuthorityId();
-
-      if (!authorityId) {
-        return this.fail('AUTHORITY_CHANGED', 'Files authority is currently unavailable.');
-      }
-
-      const collectionId = request.collectionId.trim();
-      const grantId = this.grantStore.computeGrantId(authorityId, collectionId, rootCheck.rootFolder);
-      const revoked = this.grantStore.revoke(authorityId, collectionId, rootCheck.rootFolder);
-
-      this.rateLimiter.resetGrant(grantId);
-      this.chatRelay.clearGrantBuffers(grantId);
-      this.revokeGrantSessions(authorityId, collectionId, rootCheck.rootFolder, 'revoked');
-
-      return {
-        ok:   true,
-        data: { revoked },
-      };
-    } catch (error: unknown) {
-      return this.fail('INTERNAL_ERROR', this.errorMessage(error, 'Failed to revoke Files App grant.'));
     }
   }
 
@@ -343,29 +294,6 @@ export class FilesAppBridgeService {
         return this.fail('INVALID_MANIFEST', loaded.error);
       }
 
-      const grantStatus = this.grantStore.inspectStatus(
-        authorityId,
-        collectionId,
-        rootCheck.rootFolder,
-        loaded.manifestSha256,
-      );
-
-      if (grantStatus === 'manifest-changed') {
-        this.revokeGrantSessions(authorityId, collectionId, rootCheck.rootFolder, 'manifest-changed');
-
-        return this.fail('MANIFEST_CHANGED', 'Files App manifest changed since approval; re-approval is required.');
-      }
-
-      if (grantStatus !== 'granted') {
-        return this.fail('NOT_GRANTED', 'Files App has not been approved by the user.');
-      }
-
-      const grantRecord = this.grantStore.getGrant(authorityId, collectionId, rootCheck.rootFolder);
-
-      if (!grantRecord || grantRecord.decision !== 'allow' || grantRecord.manifestSha256 !== loaded.manifestSha256) {
-        return this.fail('NOT_GRANTED', 'Files App grant record is not active.');
-      }
-
       const split = rawPage ? this.splitPageTarget(rawPage) : { page: loaded.manifest.entry, query: '', hash: '' };
       const targetPageName = split.page || loaded.manifest.entry;
       const pageCheck = this.pathPolicy.resolveAllowedPage(
@@ -377,6 +305,11 @@ export class FilesAppBridgeService {
       if (!pageCheck.ok) {
         return this.fail('PATH_DENIED', pageCheck.error);
       }
+
+      const targetFolder = this.parentFolder(pageCheck.fullPath);
+
+      this.previewFolderCache?.invalidateFolder(collectionId, targetFolder);
+      const rootCacheEpoch = this.previewFolderCache?.currentEpoch(collectionId, targetFolder);
 
       const targetFile = await this.filesService.findFileInFolder(
         collectionId,
@@ -392,6 +325,8 @@ export class FilesAppBridgeService {
         return this.fail('NOT_FOUND', 'Requested file does not match the folder entry in this collection.');
       }
 
+      const scopeId = this.scopeIdResolver.resolve(authorityId, collectionId, rootCheck.rootFolder);
+
       const previousSession = typeof request.previousSessionId === 'string' && request.previousSessionId.trim()
         ? this.sessions.getOwned(request.previousSessionId.trim(), ownerWebContentsId)
         : null;
@@ -401,6 +336,9 @@ export class FilesAppBridgeService {
         rootCheck.rootFolder,
         pageCheck.page,
         true,
+        rootCacheEpoch !== undefined
+          ? { rootFileId: String(targetFile.id), rootCacheEpoch }
+          : undefined,
       );
 
       let session: FilesAppSessionRecord;
@@ -409,7 +347,7 @@ export class FilesAppBridgeService {
         session = this.sessions.create({
           ownerWebContentsId,
           authorityId,
-          grantId:        grantRecord.grantId,
+          scopeId,
           collectionId,
           rootFolder:     rootCheck.rootFolder,
           manifestSha256: loaded.manifestSha256,
@@ -427,6 +365,7 @@ export class FilesAppBridgeService {
 
       this.sessions.addCleanup(session.sessionId, () => {
         this.previewTokens.revoke(previewToken);
+        this.previewFolderCache?.invalidateFolder(collectionId, targetFolder);
         this.filesService.stopWatch(session.sessionId);
         this.chatRelay.abortSessionTurns(session.sessionId);
       });
@@ -442,7 +381,7 @@ export class FilesAppBridgeService {
         ok:   true,
         data: {
           sessionId:      session.sessionId,
-          grantId:        session.grantId,
+          scopeId:        session.scopeId,
           collectionId:   session.collectionId,
           rootFolder:     session.rootFolder,
           activePage:     session.activePage,
@@ -627,15 +566,7 @@ export class FilesAppBridgeService {
 
         this.emitChatEvent(session.ownerWebContentsId, event);
       },
-      () => Boolean(
-        this.sessions.getOwned(session.sessionId, ownerWebContentsId) &&
-        this.grantStore.inspectStatus(
-          session.authorityId,
-          session.collectionId,
-          session.rootFolder,
-          session.manifestSha256,
-        ) === 'granted',
-      ),
+      () => Boolean(this.sessions.getOwned(session.sessionId, ownerWebContentsId)),
     );
   }
 
@@ -708,96 +639,6 @@ export class FilesAppBridgeService {
     this.chatRelay.dispose();
   }
 
-  private async persistGrantDecision(
-    request: FilesAppGrantRequest,
-    decision: 'allow' | 'deny',
-  ): Promise<FilesAppResult<FilesAppGrantRecord>> {
-    try {
-      if (
-        !request ||
-        typeof request.collectionId !== 'string' ||
-        !request.collectionId.trim() ||
-        typeof request.manifestSha256 !== 'string' ||
-        !SHA256_HEX_RE.test(request.manifestSha256.trim())
-      ) {
-        return this.fail('INVALID_REQUEST', 'collectionId, rootFolder, and valid manifestSha256 are required.');
-      }
-
-      const rootCheck = this.pathPolicy.validateRootFolder(request.rootFolder);
-
-      if (!rootCheck.ok) {
-        return this.fail('PATH_DENIED', rootCheck.error);
-      }
-
-      const authorityId = await this.resolveAuthorityId();
-
-      if (!authorityId) {
-        return this.fail('AUTHORITY_CHANGED', 'Files authority is currently unavailable.');
-      }
-
-      const collectionId = request.collectionId.trim();
-      const loaded = await this.loadManifest(collectionId, rootCheck.rootFolder);
-
-      if (loaded.state === 'missing') {
-        return this.fail('NOT_FOUND', `Manifest "${ FILES_APP_MANIFEST_FILENAME }" was not found.`);
-      }
-
-      if (loaded.state === 'invalid') {
-        return this.fail('INVALID_MANIFEST', loaded.error);
-      }
-
-      const requestedSha = request.manifestSha256.trim().toLowerCase();
-
-      if (loaded.manifestSha256 !== requestedSha) {
-        return this.fail(
-          'MANIFEST_CHANGED',
-          'Files App manifest changed before decision was recorded; inspect again.',
-        );
-      }
-
-      const previousGrant = this.grantStore.getGrant(authorityId, collectionId, rootCheck.rootFolder);
-      const mutation = {
-        authorityId,
-        collectionId,
-        rootFolder:     rootCheck.rootFolder,
-        manifestSha256: loaded.manifestSha256,
-        appName:        loaded.manifest.name,
-      };
-      const record = decision === 'allow'
-        ? this.grantStore.grant(mutation)
-        : this.grantStore.deny(mutation);
-
-      if (decision === 'deny') {
-        this.rateLimiter.resetGrant(record.grantId);
-        this.chatRelay.clearGrantBuffers(record.grantId);
-        this.revokeGrantSessions(authorityId, collectionId, rootCheck.rootFolder, 'revoked');
-      } else {
-        const staleRevoked = this.sessions.revokeByGrantWithMismatchedManifest(
-          authorityId,
-          collectionId,
-          rootCheck.rootFolder,
-          loaded.manifestSha256,
-        );
-
-        if (staleRevoked.length > 0 || (previousGrant && previousGrant.manifestSha256 !== loaded.manifestSha256)) {
-          this.rateLimiter.resetGrant(record.grantId);
-          this.chatRelay.clearGrantBuffers(record.grantId);
-        }
-
-        for (const staleRecord of staleRevoked) {
-          this.emitSessionRevoked(staleRecord.ownerWebContentsId, {
-            sessionId: staleRecord.sessionId,
-            reason:    'manifest-changed',
-          });
-        }
-      }
-
-      return { ok: true, data: record };
-    } catch (error: unknown) {
-      return this.fail('INTERNAL_ERROR', this.errorMessage(error, 'Failed to save Files App grant decision.'));
-    }
-  }
-
   private async resolveOwnedSession(
     sessionId: string,
     ownerWebContentsId: number,
@@ -828,26 +669,6 @@ export class FilesAppBridgeService {
       return this.fail('AUTHORITY_CHANGED', 'Account or Files authority changed; Files App session was revoked.');
     }
 
-    const grantStatus = this.grantStore.inspectStatus(
-      session.authorityId,
-      session.collectionId,
-      session.rootFolder,
-      session.manifestSha256,
-    );
-
-    if (grantStatus !== 'granted') {
-      const revokeReason = grantStatus === 'manifest-changed' ? 'manifest-changed' : 'revoked';
-
-      this.revokeSingleSession(session.sessionId, revokeReason);
-
-      return this.fail(
-        'SESSION_EXPIRED',
-        grantStatus === 'manifest-changed'
-          ? 'Files App manifest changed; session was revoked.'
-          : 'Files App grant is no longer active; session was revoked.',
-      );
-    }
-
     return { ok: true, session };
   }
 
@@ -860,22 +681,6 @@ export class FilesAppBridgeService {
     if (removed) {
       this.emitSessionRevoked(removed.ownerWebContentsId, {
         sessionId: removed.sessionId,
-        reason,
-      });
-    }
-  }
-
-  private revokeGrantSessions(
-    authorityId: string,
-    collectionId: string,
-    rootFolder: string,
-    reason: FilesAppSessionRevokedEvent['reason'],
-  ): void {
-    const revoked = this.sessions.revokeByGrant(authorityId, collectionId, rootFolder);
-
-    for (const record of revoked) {
-      this.emitSessionRevoked(record.ownerWebContentsId, {
-        sessionId: record.sessionId,
         reason,
       });
     }

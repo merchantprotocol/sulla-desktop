@@ -2,7 +2,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Portions Copyright SUSE LLC and the Rancher Desktop contributors, licensed under
 // the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-// Modifications Copyright (c) 2025-2026 Merchant Protocol LLC, licensed under the
+// Modifications Copyright (c) 2025-2026 Praxeic Inc, licensed under the
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -11,14 +11,10 @@
 
 import os from 'os';
 
-import { heartbeatPrompt } from '../agent/prompts/heartbeat';
-
 import { PathManagementStrategy } from '@pkg/integrations/pathManager';
 import { RecursivePartial } from '@pkg/utils/typeUtils';
 
-// Import heartbeat prompt from TypeScript file
-
-export const CURRENT_SETTINGS_VERSION = 19 as const;
+export const CURRENT_SETTINGS_VERSION = 20 as const;
 
 export enum VMType {
   QEMU = 'qemu',
@@ -92,8 +88,8 @@ export const defaultSettings = {
     },
     pathManagementStrategy: PathManagementStrategy.RcFiles,
     telemetry:              { enabled: true },
-    /** Whether we should check for updates and apply them. */
-    updater:                { enabled: true },
+    /** Whether we should check for and download updates. */
+    updater:                { enabled: true, autoInstall: false },
     autoStart:              false,
     startInBackground:      false,
     hideNotificationIcon:   false,
@@ -166,7 +162,6 @@ export const defaultSettings = {
     /** Heartbeat settings */
     heartbeatEnabled:          false,
     heartbeatDelayMinutes:     15,
-    heartbeatPrompt,
     /** Durable external waits run in shadow mode until comment suppression is enabled. */
     externalWaitMonitorEnabled:          true,
     externalWaitCommentSuppressionEnabled: false,

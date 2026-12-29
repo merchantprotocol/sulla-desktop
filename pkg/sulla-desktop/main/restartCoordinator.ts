@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import Electron from 'electron';
@@ -52,6 +52,10 @@ export function isRestartRequested(): boolean {
 
 export function restartKind(): RestartKind | undefined {
   return state.kind;
+}
+
+export function shouldHoldQuitForFirstRun(holdQuitForFirstRun: () => boolean): boolean {
+  return state.shouldHoldForFirstRun(holdQuitForFirstRun);
 }
 
 /**

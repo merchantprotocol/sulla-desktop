@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -13,13 +13,14 @@ import { Pool } from 'pg';
 import './toolDecisionPortRegistration.js';
 import { executeCatalogTool, initializeCatalog, listTools, resolveTool, scopeToolExecutionContext } from './catalog.js';
 import { config, validateConfig } from './config.js';
-import { RedisRevocationStore, RequestStore } from './stores.js';
+import { RedisLifecycleLiveness, RedisRevocationStore, RequestStore } from './stores.js';
 import { ProcessGuard } from './ProcessGuard.js';
 import { RedisHealthProbe } from './RedisHealthProbe.js';
 import { DatabaseHealthRepository } from './Repositories/DatabaseHealthRepository.js';
 import { StartupDatabaseWait } from './StartupDatabaseWait.js';
 import { CapabilityTokenClockRecovery } from './CapabilityTokenClockRecovery.js';
 import { HostClockSyncClient } from './HostClockSyncClient.js';
+import { IntegrationProxyRouteHandler, ToolsProxyTargetError } from './IntegrationProxyRouteHandler.js';
 import { CapabilityTokenError } from '../../../packages/runtime-protocol/src/capabilityToken.js';
 import { RelayDesktopExecutor } from '../../../packages/relay-protocol/src/relayDesktopExecutor.js';
 import { HttpDesktopExecutor, toolRequestRejectionStatus } from '../../../packages/runtime-protocol/src/desktopExecutor.js';
@@ -60,6 +61,7 @@ pool.on('error', error => console.warn('[sulla-tools] idle database connection l
 const databaseHealth = new DatabaseHealthRepository(pool);
 const redisHealth = new RedisHealthProbe(redis);
 const revocations = new RedisRevocationStore(redis);
+const lifecycles = new RedisLifecycleLiveness(redis);
 const requests = new RequestStore(redis, pool);
 const desktop: DesktopExecutor = config.relayUrl && config.relayToken
   ? new RelayDesktopExecutor({
@@ -83,6 +85,18 @@ async function assertAgentContainerCaller(request: express.Request, ctx: ToolExe
   const source = normalizedAddress(request.socket.remoteAddress);
   if (!source || !callers.has(source)) throw new Error('Agent-local capability does not belong to the calling container');
 }
+
+const integrationProxyRouteHandler = new IntegrationProxyRouteHandler({
+  signingKey:            () => config.signingKey,
+  requestTimeoutMs:      () => config.requestTimeoutMs,
+  allowRemoteIssuers:    () => Boolean(config.relayUrl) && !config.relayLocalMode,
+  revocations,
+  lifecycles,
+  desktop,
+  verifyToken:           (token, key, options) => capabilityTokenRecovery.verify(token, key, options),
+  assertContainerCaller: assertAgentContainerCaller,
+  persistAudit:          row => requests.audit(row),
+});
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '1mb' }));
@@ -117,8 +131,27 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
   // Track the caller from route entry, so a disconnect during verification is not missed.
   const callerGone = new AbortController();
   response.on('close', () => { if (!response.writableEnded) callerGone.abort() });
-  if (request.params.slug !== 'clerk') {
-    return response.status(501).json({ success: false, error: { code: 'proxy_unavailable', message: 'Generic integration proxy is unavailable from this tool endpoint; use sulla slack/* for Slack Web API calls.' }, request_id: requestId });
+  let slugClassification: ReturnType<IntegrationProxyRouteHandler['classifySlug']>;
+  try {
+    slugClassification = integrationProxyRouteHandler.classifySlug(
+      request.params.slug,
+      typeof request.path === 'string' ? request.path : undefined,
+    );
+  } catch (error) {
+    const status = error instanceof ToolsProxyTargetError ? error.statusCode : 400;
+    const code = error instanceof ToolsProxyTargetError ? error.code : 'invalid_proxy_target';
+    const message = error instanceof Error ? error.message : 'Proxy target is invalid';
+    return response.status(status).json({ success: false, error: { code, message }, request_id: requestId });
+  }
+  if (slugClassification.kind !== 'clerk') {
+    await integrationProxyRouteHandler.handleNonClerk(
+      request,
+      response,
+      requestId,
+      callerGone,
+      { canonicalSlug: slugClassification.canonicalSlug, kind: slugClassification.kind },
+    );
+    return;
   }
   const tool = resolveTool('clerk', 'raw_request');
   if (!tool) return response.status(503).json({ success: false, error: { code: 'clerk_unavailable', message: 'Clerk is not available in this tool catalog.' }, request_id: requestId });
@@ -130,7 +163,7 @@ app.post('/v1/proxy/:accountId/:slug', async(request, response) => {
   const bearer = request.headers.authorization?.replace(/^Bearer\s+/i, '').trim();
   let ctx: ToolExecutionContext;
   try {
-    const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, { category: 'clerk', tool: tool.name, revocations });
+    const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, { category: 'clerk', tool: tool.name, revocations, lifecycles });
     ctx = { ...claims, request_id: requestId };
   } catch (error) {
     const auth = error instanceof CapabilityTokenError ? error : new CapabilityTokenError('invalid', 'Capability verification failed');
@@ -178,7 +211,7 @@ app.post('/v1/tools/internal/:category/:tool/call', async(request, response) => 
   const bearer = request.headers.authorization?.replace(/^Bearer\s+/i, '');
   let ctx: ToolExecutionContext;
   try {
-    const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, { category, tool: tool.name, revocations });
+    const claims = await capabilityTokenRecovery.verify(bearer, config.signingKey, { category, tool: tool.name, revocations, lifecycles });
     ctx = { ...claims, request_id: requestId };
     if (tool.executionTarget === 'agent-local') await assertAgentContainerCaller(request, ctx);
   } catch (error) {

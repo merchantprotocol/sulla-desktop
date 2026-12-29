@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 // @vitest-environment jsdom
@@ -14,7 +14,7 @@ import { OWNER_CHAT_OPEN_CHANNEL } from '@pkg/shared/ownerChatNavigation';
 const invoke = vi.hoisted(() => vi.fn());
 const routerPush = vi.hoisted(() => vi.fn());
 
-vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() } }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: routerPush }), useRoute: () => ({ params: {}, query: {} }) }));
 
 import DecidePage from '@pkg/pages/DecidePage.vue';

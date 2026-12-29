@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { Clock } from '@sulla/foundation';
@@ -7,6 +7,7 @@ import type { Clock } from '@sulla/foundation';
 export interface SpawnDedupeCandidate {
   createdAt: number;
   status: string;
+  tasks?: ReadonlyArray<{ status?: string }>;
 }
 
 export interface SpawnDedupeResult<T> {
@@ -44,6 +45,12 @@ export class SpawnKeyMutex {
  */
 export class SpawnDedupeGuard {
   static readonly WINDOW_MS = 30_000;
+  /**
+   * Only a live job, or one that completed with a usable result, may absorb a
+   * same-label retry. A failed or stopped job must never block a relaunch.
+   */
+  static readonly REUSABLE_JOB_STATUSES: ReadonlySet<string> = new Set(['running', 'parked', 'completed']);
+  static readonly REUSABLE_TASK_STATUSES: ReadonlySet<string> = new Set(['queued', 'running', 'parked', 'completed']);
 
   constructor(private readonly clock: Clock, private readonly windowMs = SpawnDedupeGuard.WINDOW_MS) {}
   private readonly mutex = new SpawnKeyMutex();
@@ -52,7 +59,9 @@ export class SpawnDedupeGuard {
 
   isEligible(candidate: SpawnDedupeCandidate): boolean {
     const age = this.clock.now().getTime() - candidate.createdAt;
-    return age >= 0 && age < this.windowMs && candidate.status !== 'stopped';
+    if (age < 0 || age >= this.windowMs) return false;
+    if (!SpawnDedupeGuard.REUSABLE_JOB_STATUSES.has(candidate.status)) return false;
+    return (candidate.tasks ?? []).every(task => !task.status || SpawnDedupeGuard.REUSABLE_TASK_STATUSES.has(task.status));
   }
 
   async run<T>(key: string | undefined, find: () => Promise<T | undefined>, create: () => Promise<T>): Promise<SpawnDedupeResult<T>> {

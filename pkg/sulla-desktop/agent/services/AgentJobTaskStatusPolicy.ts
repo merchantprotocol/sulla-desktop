@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { AGENT_JOB_TASK_STATUSES, type AgentJobTaskStatus } from '../tools/agents/AgentJobTaskStatus';
@@ -27,5 +27,15 @@ export class AgentJobTaskStatusPolicy {
     if (jobStatus === 'stopped' || jobStatus === 'failed') return false;
     if (taskStatus === 'running' || taskStatus === 'parked') return jobStatus === 'running' || jobStatus === 'parked';
     return taskStatus === 'completed' && (jobStatus === 'running' || jobStatus === 'parked' || jobStatus === 'completed');
+  }
+
+  /**
+   * True when the thread's delegated task has already completed normally and the
+   * chat is eligible for human reuse — never for live, failed, or stopped tasks.
+   */
+  isCompletedDelegatedOwner(jobStatus: string, taskStatus: string): boolean {
+    if (jobStatus === 'stopped' || jobStatus === 'failed') return false;
+    if (taskStatus === 'completed') return jobStatus === 'completed' || jobStatus === 'running' || jobStatus === 'parked';
+    return jobStatus === 'completed' && !['stopped', 'error', 'lost'].includes(taskStatus);
   }
 }

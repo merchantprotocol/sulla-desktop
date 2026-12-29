@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -427,9 +427,9 @@ export class LLMRegistryImpl {
 export const LLMRegistry = new LLMRegistryImpl();
 
 export const modelDispatchService = new ModelDispatchService(
-  async(target, choice) => {
+  async(target, choice, timing) => {
     const { modelRouter } = await import('./modelRouter');
-    return modelRouter.resolve(target, choice);
+    return modelRouter.resolve(target, choice, undefined, undefined, timing);
   },
   (provider, model, effort) => LLMRegistry.getServiceByProvider(provider, model, effort),
 );

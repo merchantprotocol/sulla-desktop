@@ -16,8 +16,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-14 is being retired by GitHub (brownouts until 2026-11-02 cancel the job).
-          - runner: macos-15
+          # Cross-compiled on the Intel runner: GitHub's hosted macOS arm64 pool
+          # repeatedly failed to acquire a runner (Dec 2026), cancelling the job
+          # and skipping the runtime bundle. Nothing here executes the binary, and
+          # `swift build --arch arm64` cross-compiles fine on x86_64 macOS.
+          - runner: macos-15-intel
             architecture: arm64
           # macos-13 was retired by GitHub; this is the current standard Intel runner.
           # Package.swift keeps the produced binary's deployment target at macOS 13.

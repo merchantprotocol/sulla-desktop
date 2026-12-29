@@ -23,7 +23,7 @@ class FakeConversationHistoryRepository {
 
 const historyRecord = (overrides: Partial<ConversationHistoryRecord> = {}): ConversationHistoryRecord => ({
   id: 'root-chat', type: 'graph', status: 'active', message_count: 3, created_at: '', last_active_at: '', updated_at: '',
-  pinned: false, archived: false, unread_count: 0, hidden: false, title: 'Root chat', ...overrides,
+  pinned: false, archived: false, unread_count: 0, hidden: false, tags: [], title: 'Root chat', ...overrides,
 });
 
 function setup(records = [historyRecord()], timeoutMs = 100) {

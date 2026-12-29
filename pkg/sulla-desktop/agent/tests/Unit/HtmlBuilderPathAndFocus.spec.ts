@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -61,6 +61,24 @@ describe('HTML viewer path and focus business logic', () => {
     expect(await success.copy('Projects/site/index.html')).toBe(true);
     expect(copiedPath).toBe('Projects/site/index.html');
     expect(successToasts).toEqual(['Path copied']);
+  });
+
+  // Story: Opening an HTML file in the builder always starts in preview-first 'builder' view when not editing, while honoring saved views once editing is enabled
+  // Asked: 2026-12-19 · Source: Desktop HTML Mockup Inline + Single-Pane Mirror spec (Epic PR #4343)
+  // Catches: inheriting a previous file's 'source' or 'workbench' view on preview-first open, or rejecting valid saved views while editing
+  it('resolves initialHtmlView to builder whenever not editing and honors valid saved views when editing', () => {
+    const initialHtmlView = internals.initialHtmlView as (editing: boolean, savedView: string | null | undefined) => string;
+
+    expect(initialHtmlView(false, 'source')).toBe('builder');
+    expect(initialHtmlView(false, 'workbench')).toBe('builder');
+    expect(initialHtmlView(false, 'builder')).toBe('builder');
+    expect(initialHtmlView(false, null)).toBe('builder');
+
+    expect(initialHtmlView(true, 'builder')).toBe('builder');
+    expect(initialHtmlView(true, 'workbench')).toBe('workbench');
+    expect(initialHtmlView(true, 'source')).toBe('source');
+    expect(initialHtmlView(true, 'unknown')).toBe('builder');
+    expect(initialHtmlView(true, null)).toBe('builder');
   });
 
 });

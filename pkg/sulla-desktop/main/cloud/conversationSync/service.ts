@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -23,7 +23,7 @@ import { DeltaValidator } from './deltaValidation';
 
 const console = Logging.background;
 type Role = 'user' | 'assistant';
-type Link = { id:string; remote_conversation_id:string; privacy_mode:LinkPrivacyMode; upload_cursor:number };
+type Link = { id:string; remote_conversation_id:string; privacy_mode:LinkPrivacyMode; upload_cursor:number; has_pending_cloud_results?:number | boolean | null };
 type CloudResult = { id:string; clientRequestId:string; ciphertext:string; nonce:string; keyVersion:number; messageId:string; responseCiphertext:string; responseNonce:string; responseKeyVersion:number; createdAt:string; completedAt:string };
 class LinkRateLimitError extends Error {
   constructor(readonly retryAfterMs:number) { super(`Link rate limited; retry after ${ retryAfterMs }ms`) }
@@ -36,7 +36,8 @@ const aad = (conversationId:string, role:Role, messageId:string) => Buffer.from(
 /** D1 datetime('now') is UTC without a zone. */
 const utc = (v:string) => (/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : `${ v.replace(' ', 'T') }Z`);
 
-class ConversationSyncServiceImpl {
+export class ConversationSyncServiceImpl {
+  private static readonly POLL_INTERVAL_MS = 120_000;
   private timer:ReturnType<typeof setInterval>|null = null;
   private keys = new Map<string, Buffer>();
   // Conversations this Desktop has ever linked. "Link all" only auto-links
@@ -52,9 +53,10 @@ class ConversationSyncServiceImpl {
   // back off instead of repeating the call (and a stack trace) for every link.
   private readonly linkBackoff = new CloudCallBackoff('conversation linking', console);
   private readonly resultsBackoff = new CloudCallBackoff('Cloud results pull', console);
+  private readonly skippedSummaryByLink = new Map<string, string>();
 
-  start() { if (this.timer) return; this.loadKeys(); this.timer=setInterval(()=>this.syncNow().catch(e=>console.warn('[ConversationSync] sync failed:',e)),30_000); void this.syncNow().catch(() => undefined); }
-  stop() { if(this.timer) clearInterval(this.timer); this.timer=null; if(this.linkRetryTimer)clearTimeout(this.linkRetryTimer);this.linkRetryTimer=null; }
+  start() { if (this.timer) return; this.loadKeys(); this.timer=setInterval(()=>this.syncNow().catch(e=>console.warn('[ConversationSync] sync failed:',e)),ConversationSyncServiceImpl.POLL_INTERVAL_MS); void this.syncNow().catch(() => undefined); }
+  stop() { if(this.timer) clearInterval(this.timer); this.timer=null; if(this.linkRetryTimer)clearTimeout(this.linkRetryTimer);this.linkRetryTimer=null;this.skippedSummaryByLink.clear(); }
   setDispatcher(fn:Dispatch) { this.dispatcher=fn; }
 
   // ── Keys (OS-sealed, never uploaded) ─────────────────────────
@@ -213,13 +215,14 @@ class ConversationSyncServiceImpl {
   }
   /** Profile › Conversations off with "delete the Cloud copy": unlink every chat and drop its Cloud copy. */
   async deleteAllCloudCopies(){
-    const r=await cloudRequest('GET','/cloud-chat-links');if(!r.ok)throw new Error(`Listing linked chats failed (${r.status})`);
+    const r=await cloudRequest('GET','/cloud-chat-links?includeCounts=0');if(!r.ok)throw new Error(`Listing linked chats failed (${r.status})`);
     const payload=await r.json() as any;
     for(const link of (payload.data?.conversations??[]) as Link[]){await this.unlink(link.id,true);this.linked.delete(link.remote_conversation_id)}
     this.historyLinked=false;
+    this.skippedSummaryByLink.clear();
     try{this.saveKeys()}catch{/* OS storage unavailable; links are already gone in Cloud */}
   }
-  async unlink(linkId:string,deleteCloudCopy=false){const r=await cloudRequest('DELETE',`/cloud-chat-links/${encodeURIComponent(linkId)}?deleteCloudCopy=${deleteCloudCopy}`);if(!r.ok)throw new Error(`Unlink failed (${r.status})`)}
+  async unlink(linkId:string,deleteCloudCopy=false){const r=await cloudRequest('DELETE',`/cloud-chat-links/${encodeURIComponent(linkId)}?deleteCloudCopy=${deleteCloudCopy}`);if(!r.ok)throw new Error(`Unlink failed (${r.status})`);this.skippedSummaryByLink.delete(linkId);}
 
   // ── Sync ─────────────────────────────────────────────────────
   private historyLinked=false;
@@ -232,23 +235,49 @@ class ConversationSyncServiceImpl {
     // Profile › Conversations links every chat: the first pass after start
     // covers the whole history, later passes only pick up new chats.
     this.historyLinked=await this.linkConversations(true,this.historyLinked?50:2000);
-    const r=await cloudRequest('GET','/cloud-chat-links');if(!r.ok)return;
+    const r=await cloudRequest('GET','/cloud-chat-links?includeCounts=0');if(!r.ok)return;
     const payload=await r.json() as any;
+    const activeLinkIds=new Set<string>();
     for(const link of (payload.data?.conversations??[]) as Link[]){
+      activeLinkIds.add(link.id);
       const conv=link.remote_conversation_id;
-      if(link.privacy_mode==='encrypted_bodies'&&this.resultsBackoff.canAttempt()) await this.pullCloudResults(link).catch(err=>{
+      const shouldPullCloudResults = link.has_pending_cloud_results !== 0 && link.has_pending_cloud_results !== false;
+      if(link.privacy_mode==='encrypted_bodies'&&shouldPullCloudResults&&this.resultsBackoff.canAttempt()) await this.pullCloudResults(link).catch(err=>{
         if(err instanceof CloudTransportError) this.resultsBackoff.failed(err.code);
         else console.warn(`[ConversationSync] cloud results failed for ${link.id}: ${err instanceof Error?err.message:String(err)}`);
       });
-      let before:string|number|undefined;const pending:any[]=[];
-      do{const rows=await ConversationMessagesModel.list(conv,{limit:250,beforeSeq:before,includeDeleted:true});pending.unshift(...rows.filter(m=>Number(m.seq)>Number(link.upload_cursor)));before=rows.length===250&&Number(rows[0].seq)>Number(link.upload_cursor)?rows[0].seq:undefined}while(before);
+      let after:string|undefined=String(link.upload_cursor??0);const pending:any[]=[];
+      do{
+        const rows=await ConversationMessagesModel.list(conv,{limit:250,afterSeq:after,includeDeleted:true});
+        pending.push(...rows);
+        after=rows.length===250?rows[rows.length-1].seq:undefined;
+      }while(after!==undefined);
+      const skippedByReason=new Map<string, number>();
+      let pushAborted=false;
       for(let i=0;i<pending.length;i+=100){
         const built=await Promise.all(pending.slice(i,i+100).map(m=>safeDelta(m,link.privacy_mode,async body=>this.encrypt(conv,m.role,m.id,body))));
         const prepared=this.deltaValidator.prepare(built.filter((item):item is SafeDelta=>item!==null));
-        for(const skip of prepared.skipped) console.warn(`[ConversationSync] skipped message ${skip.id} (${skip.reason})`);
+        for(const skip of prepared.skipped){
+          skippedByReason.set(skip.reason,(skippedByReason.get(skip.reason)??0)+1);
+        }
         if(!prepared.items.length)continue;
-        if(!await this.pushDeltas(link,prepared.items))break;
+        if(!await this.pushDeltas(link,prepared.items)){pushAborted=true;break;}
       }
+      if(skippedByReason.size>0){
+        const entries=[...skippedByReason.entries()].sort(([a],[b])=>a.localeCompare(b));
+        const total=entries.reduce((sum,[,count])=>sum+count,0);
+        const summary=entries.map(([reason,count])=>`${reason}=${count}`).join(', ');
+        const signature=`${total}:${summary}`;
+        if(this.skippedSummaryByLink.get(link.id)!==signature){
+          this.skippedSummaryByLink.set(link.id,signature);
+          console.warn(`[ConversationSync] skipped ${total} message(s) for ${link.id} (${summary})`);
+        }
+      } else if(!pushAborted){
+        this.skippedSummaryByLink.delete(link.id);
+      }
+    }
+    for(const trackedLinkId of this.skippedSummaryByLink.keys()){
+      if(!activeLinkIds.has(trackedLinkId))this.skippedSummaryByLink.delete(trackedLinkId);
     }
   }
   /**

@@ -1,10 +1,11 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { spawn } from 'child_process';
 
+import { AgentContainerExecArgs } from '../../services/AgentContainerExecTarget';
 import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
 
 import paths from '@pkg/utils/paths';
@@ -18,6 +19,8 @@ export interface CommandRunnerOptions {
   target?: 'vm';
   /** Override the canonical `paths.sullaRuntime` (rarely needed; tests/migrations only). */
   runtimePath?:    string;
+  /** Environment variables applied to host spawns only (ignored for VM/container targets). */
+  env?:            NodeJS.ProcessEnv;
 }
 
 export function commandExecutionTarget(hasContainerRuntime: boolean, runInGuest = false, target?: CommandRunnerOptions['target']): 'container' | 'vm' | 'host' {
@@ -45,6 +48,7 @@ function executeSpawn(
   command: string,
   args: string[],
   options: CommandRunnerOptions,
+  applyEnv = false,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const timeoutMs = options.timeoutMs ?? 30_000;
   const maxOutputChars = options.maxOutputChars ?? 200_000;
@@ -55,6 +59,7 @@ function executeSpawn(
       child = spawn(command, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: false,
+        ...(applyEnv && options.env ? { env: options.env } : {}),
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
@@ -141,7 +146,8 @@ export async function runCommand(
     const rawScript = args.length === 0
       ? command
       : [command, ...args.map(arg => quoteShellArg(arg))].join(' ');
-    const dockerArgs = ['exec', '--', 'docker', 'exec', '-i', runtime.podId, '/bin/bash', '-lc', rawScript];
+    // A shared-workspace session runs in its own worktree with its own HOME; a sandboxed binding is `-i <podId>` as before.
+    const dockerArgs = ['exec', '--', 'docker', 'exec', ...new AgentContainerExecArgs().dockerExecArgs(runtime), '/bin/bash', '-lc', rawScript];
 
     return executeSpawn(resolveRuntimePath(options), dockerArgs, options);
   }
@@ -173,5 +179,5 @@ export async function runCommand(
     finalArgs = ['-c', script];
   }
 
-  return executeSpawn(finalCommand, finalArgs, options);
+  return executeSpawn(finalCommand, finalArgs, options, true);
 }

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -27,6 +27,7 @@ class MemoryTranscriptRuntime implements AgentTranscriptRuntimePort {
   }
 
   async flushThread(): Promise<boolean> { return true }
+  async flushAll(): Promise<boolean> { return true }
   forgetPromptState(): void {}
   async backfill() { return { files: 0, lines: 0, inserted: 0, skipped: 0, malformed: 0, errors: 0 } }
 }

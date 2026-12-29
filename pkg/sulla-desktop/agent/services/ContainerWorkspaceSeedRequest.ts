@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -42,6 +42,10 @@ export class ContainerWorkspaceSeedRequest {
     const caller = this.currentCaller();
     if (!caller?.podId || caller.origin === 'inventory') {
       return 'workspacePath seeding needs a live calling agent container; omit workspacePath and let the worker clone the branch instead.';
+    }
+    // A shared-workspace session's podId is virtual: there is no container of that name to seed from.
+    if (caller.exec) {
+      return 'shared-workspace callers pass repo/branch instead of workspacePath; push your branch and pass it as branch.';
     }
     return undefined;
   }

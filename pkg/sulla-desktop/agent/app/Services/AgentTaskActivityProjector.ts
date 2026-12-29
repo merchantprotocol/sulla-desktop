@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
@@ -49,6 +49,16 @@ export class AgentTaskActivityProjector {
       actionCount: this.activity.actionCount?.(activityKey) ?? 0,
       ...(lastAction !== undefined ? { lastAction } : {}),
     };
+  }
+
+  /**
+   * Process-local RunActivity only (model/tool actions, or now while a tool is
+   * still running), without the durable start/check-in timestamps that
+   * `project()` folds in. `undefined` when this process saw no activity.
+   */
+  runActivityAt(jobId: string, taskIndex: number): number | undefined {
+    if (this.isBusy(this.toolInFlight(jobId, taskIndex))) return this.now();
+    return this.activity.lastActivityAt(`${ jobId }#${ taskIndex }`);
   }
 
   /** The oldest command this task is still running, if any. */

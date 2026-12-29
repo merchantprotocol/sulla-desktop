@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -226,6 +226,8 @@ export class ChatRunLoopGuard {
     ticket: ChatRunLoopTicket;
     outputCount: number;
     turnDone: boolean;
+    /** The run's only output was a "[SILENT]" reply (no tool call): not usable output. */
+    silentOnly?: boolean;
   }): ChatRunCompletionDecision {
     const state = this.stateFor(input.threadId, input.metadata);
     if (state.activeRunId !== input.ticket.runId) {
@@ -234,14 +236,15 @@ export class ChatRunLoopGuard {
     delete state.activeRunId;
 
     const messageCount = input.messages.length;
-    const usableOutput = input.outputCount > input.ticket.outputCountBefore;
+    const usableOutput = input.outputCount > input.ticket.outputCountBefore && input.silentOnly !== true;
     if (input.turnDone) {
       this.dispositionLedger.record(input.metadata, input.ticket.input, messageCount, usableOutput, this.now());
       const latestInput = this.dispositionLedger.captureInput(input.messages);
       const sameInputMessage = this.dispositionLedger.identityKey(latestInput)
         === this.dispositionLedger.identityKey(input.ticket.input);
       if (!usableOutput && input.ticket.input.source !== 'agent_heartbeat'
-          && sameInputMessage && messageCount === input.ticket.startMessageCount) {
+          // A silent reply appends its own assistant message; the input is still unchanged.
+          && sameInputMessage && (input.silentOnly === true || messageCount === input.ticket.startMessageCount)) {
         const inputKey = this.dispositionLedger.identityKey(input.ticket.input);
         if (state.emptyRunInputKey === inputKey) state.consecutiveEmptyRuns++;
         else state.consecutiveEmptyRuns = 1;

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -98,7 +98,7 @@ export function parseOpenCodeEvent(event: any): CliAgentEventResult {
 }
 
 export class OpenCodeService extends CliAgentService {
-  constructor(diagnostics?: ModelCliErrorDiagnostics) {
+  constructor(diagnostics?: ModelCliErrorDiagnostics, startDependencies: ConstructorParameters<typeof CliAgentService>[2] = {}) {
     super({
       id:              'opencode',
       name:            'OpenCode',
@@ -110,7 +110,7 @@ export class OpenCodeService extends CliAgentService {
       buildEnv:        opencodeEnv,
       parseEvent:      parseOpenCodeEvent,
       isResumeFailure: message => /(?:failed|unable) to (?:load|resume|find).*session|session.*(?:not found|does not exist|invalid|expired)/i.test(message),
-    }, diagnostics);
+    }, diagnostics, startDependencies);
   }
 }
 

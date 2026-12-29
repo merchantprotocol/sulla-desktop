@@ -1,22 +1,27 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { randomUUID } from 'node:crypto';
 
-import { Repository } from '@sulla/foundation';
+import { Repository, type Clock, type Connection } from '@sulla/foundation';
 
 import { resultTracking, type ResultActivityRecord } from '../../../shared/agentResults/AgentResultCard';
 import { AgentJob as AgentJobModel } from '../Models/AgentJob';
+import { AgentJobLiveRowCache } from './AgentJobLiveRowCache';
 import type { AgentJob, AgentJobResult, AgentJobTask, OrphanedChildNotice } from '../../tools/agents/jobRegistry';
 
 const JOB_SELECT_COLUMNS = `job_id, status, created_at, finished_at, task_count, results, tasks, error,
   parent_channel, parent_thread_id, parent_agent_id, visibility, parent_job_id, parent_task_index,
-  project_task_ids, completion_delivered_at, waiting_on_children, restart_resume_count, dismissed_at,
+  parent_job_detached, project_task_ids, completion_delivered_at, waiting_on_children, restart_resume_count, dismissed_at,
   stopped_by, stop_reason, orphaned_child_notices`;
 
 export class AgentJobRepository extends Repository<AgentJobModel> {
   protected readonly model = AgentJobModel;
+
+  constructor(connection: Connection, clock?: Clock, private readonly liveRows: AgentJobLiveRowCache = new AgentJobLiveRowCache()) {
+    super(connection, clock);
+  }
 
   map(row: Record<string, any>): AgentJob {
     return {
@@ -27,6 +32,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
       parentChannel: row.parent_channel ?? undefined, parentThreadId: row.parent_thread_id ?? undefined,
       parentAgentId: row.parent_agent_id ?? undefined, visibility: row.visibility === 'tab' ? 'tab' : 'hidden',
       parentJobId: row.parent_job_id ?? null, parentTaskIndex: row.parent_task_index == null ? null : Number(row.parent_task_index),
+      ...(row.parent_job_detached === true || row.parent_job_detached === 't' ? { parentJobDetached: true } : {}),
       projectTaskIds: Array.isArray(row.project_task_ids) ? row.project_task_ids : [],
       completionDeliveredAt: row.completion_delivered_at ? new Date(row.completion_delivered_at).getTime() : null,
       waitingOnChildren: Number(row.waiting_on_children) || 0,
@@ -44,12 +50,12 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
 
 
   async insertJob(job: AgentJob): Promise<void> {
-    await this.connection.run(`INSERT INTO agent_jobs (job_id, status, task_count, parent_channel, parent_thread_id, created_at, tasks, visibility, parent_agent_id) VALUES ($1, 'running', $2, $4, $5, to_timestamp($3 / 1000.0), $6::jsonb, $7, $8) ON CONFLICT (job_id) DO NOTHING`,
-      [job.jobId, job.taskCount, job.createdAt, job.parentChannel ?? null, job.parentThreadId ?? null, JSON.stringify(job.tasks), job.visibility ?? 'hidden', job.parentAgentId ?? null]);
+    await this.connection.run(`INSERT INTO agent_jobs (job_id, status, task_count, parent_channel, parent_thread_id, created_at, tasks, visibility, parent_agent_id, parent_job_detached) VALUES ($1, 'running', $2, $4, $5, to_timestamp($3 / 1000.0), $6::jsonb, $7, $8, $9) ON CONFLICT (job_id) DO NOTHING`,
+      [job.jobId, job.taskCount, job.createdAt, job.parentChannel ?? null, job.parentThreadId ?? null, JSON.stringify(job.tasks), job.visibility ?? 'hidden', job.parentAgentId ?? null, Boolean(job.parentJobDetached)]);
   }
 
   async replaceState(job: AgentJob): Promise<void> {
-    await this.connection.run(`UPDATE agent_jobs SET status = CASE WHEN status = 'stopped' THEN status ELSE $2 END, tasks = $3::jsonb, results = $4::jsonb,
+    await this.connection.run(`UPDATE agent_jobs SET status = CASE WHEN status = 'stopped' THEN status ELSE $2 END, ${ this.keepIfUnchanged('tasks', '$3') }, ${ this.keepIfUnchanged('results', '$4') },
       error = $5, finished_at = CASE WHEN $6::bigint IS NULL THEN NULL ELSE to_timestamp($6 / 1000.0) END,
       waiting_on_children = $7,
       completion_delivered_at = CASE WHEN $8::bigint IS NULL THEN NULL ELSE to_timestamp($8 / 1000.0) END,
@@ -62,7 +68,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   }
 
   async replaceStateIfActivityUnchanged(job: AgentJob, taskIndex: number, observedActivity: number | null): Promise<boolean> {
-    const rows = await this.connection.select(`UPDATE agent_jobs SET status = $2, tasks = $3::jsonb, results = $4::jsonb,
+    const rows = await this.connection.select(`UPDATE agent_jobs SET status = $2, ${ this.keepIfUnchanged('tasks', '$3') }, ${ this.keepIfUnchanged('results', '$4') },
       error = $5, finished_at = CASE WHEN $6::bigint IS NULL THEN NULL ELSE to_timestamp($6 / 1000.0) END,
       waiting_on_children = $7 WHERE job_id = $1 AND COALESCE(
         (SELECT (extract(epoch from max(created_at))*1000)::bigint FROM agent_job_checkins WHERE job_id = $1 AND task_index = $8),
@@ -109,7 +115,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
         task_status = EXCLUDED.task_status, result = EXCLUDED.result, completion = EXCLUDED.completion,
         summary = EXCLUDED.summary, returned_at = EXCLUDED.returned_at, finished_at = EXCLUDED.finished_at,
         completion_delivered_at = EXCLUDED.completion_delivered_at, recorded_at = now()
-    ) UPDATE agent_jobs SET tasks = $11::jsonb, results = $12::jsonb WHERE job_id = $1`,
+    ) UPDATE agent_jobs SET ${ this.keepIfUnchanged('tasks', '$11') }, ${ this.keepIfUnchanged('results', '$12') } WHERE job_id = $1`,
     [jobId, taskIndex, generation, task?.status ?? 'error', JSON.stringify(task?.result ?? null),
       JSON.stringify(task?.completion ?? results[taskIndex] ?? null), task?.summary ?? null, task?.returnedAt ?? null,
       task?.finishedAt ?? null, task?.completionDeliveredAt ?? null, JSON.stringify(tasks), JSON.stringify(results)]);
@@ -149,22 +155,22 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
       RETURNING r.generation, r.reopen_count, r.lease_id
     ) UPDATE agent_jobs j SET status = 'running', finished_at = NULL, completion_delivered_at = NULL,
       tasks = jsonb_set(j.tasks, ARRAY[$2::text],
-        ((j.tasks -> $2::int) - 'result' - 'summary' - 'returnedAt' - 'completion' - 'completionDeliveredAt' - 'completionFirstDeliveredAt' - 'finishedAt') ||
+        ((j.tasks -> $2::int) - 'result' - 'summary' - 'returnedAt' - 'completion' - 'completionDeliveredAt' - 'completionFirstDeliveredAt' - 'finishedAt'
+          -- A reopened generation starts with fresh "[SILENT]" settlement state (no inherited reminder, park or blocker marker).
+          - 'reminderSent' - 'autoParkCount' - 'silentTurnCount' - 'consumedInputIds' - 'noProgressBlockerPostedAt' - 'waitReason') ||
         jsonb_build_object('status', 'running', 'generation', claimed.generation, 'reopenCount', claimed.reopen_count, 'reopenLeaseId', claimed.lease_id), false)
       FROM claimed WHERE j.job_id = $1 RETURNING claimed.generation, claimed.lease_id`, [jobId, taskIndex, expectedGeneration, leaseId]);
     return rows[0] ? { generation: Number(rows[0].generation), leaseId: String(rows[0].lease_id) } : undefined;
   }
 
   async recentSpawnJob(parentThreadId: string | undefined, parentAgentId: string | undefined, label: string, since: number): Promise<AgentJob | undefined> {
-    const rows = await this.connection.select(`SELECT job_id, status, created_at, finished_at, task_count, results, tasks, error,
-      parent_channel, parent_thread_id, parent_agent_id, visibility, parent_job_id, parent_task_index,
-      project_task_ids, completion_delivered_at, waiting_on_children, restart_resume_count, dismissed_at,
-      stopped_by, stop_reason, orphaned_child_notices
+    const rows = await this.connection.select(`SELECT ${ JOB_SELECT_COLUMNS }
       FROM agent_jobs
       WHERE (($1::text IS NOT NULL AND parent_thread_id = $1) OR ($1::text IS NULL AND parent_thread_id IS NULL AND parent_agent_id = $2))
         AND created_at >= to_timestamp($3 / 1000.0)
-        AND status <> 'stopped'
+        AND status IN ('running', 'parked', 'completed')
         AND jsonb_array_length(tasks) = 1
+        AND tasks -> 0 ->> 'status' IN ('queued', 'running', 'parked', 'completed')
         AND tasks -> 0 ->> 'label' = $4
       ORDER BY created_at DESC LIMIT 1`, [parentThreadId ?? null, parentAgentId ?? null, since, label]);
     return rows[0] ? this.map(rows[0]) : undefined;
@@ -244,16 +250,16 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     // An empty saved task slot is returned in place: removing a key from a JSON null is an error
     // that would otherwise fail the whole chat's read.
     const rows = await this.connection.select(`WITH RECURSIVE up AS (
-      SELECT c.job_id AS candidate_id, c.created_at, c.parent_thread_id AS thread, 1 AS depth
+      SELECT c.job_id AS candidate_id, c.created_at, c.parent_thread_id AS thread, 1 AS depth, c.parent_job_detached AS detached
       FROM agent_jobs c
       WHERE c.dismissed_at IS NULL AND c.parent_thread_id IS NOT NULL
         AND (c.status IN ('running', 'parked') OR c.finished_at >= now() - INTERVAL '24 hours')
       UNION ALL
-      SELECT up.candidate_id, up.created_at, p.parent_thread_id, up.depth + 1
+      SELECT up.candidate_id, up.created_at, p.parent_thread_id, up.depth + 1, p.parent_job_detached
       FROM up
       JOIN agent_job_tasks t ON t.thread_id = up.thread
       JOIN agent_jobs p ON p.job_id = t.job_id
-      WHERE up.thread <> $1 AND up.depth < 6 AND p.dismissed_at IS NULL AND p.parent_thread_id IS NOT NULL
+      WHERE NOT up.detached AND up.thread <> $1 AND up.depth < 6 AND p.dismissed_at IS NULL AND p.parent_thread_id IS NOT NULL
     ), selected AS (
       SELECT candidate_id AS job_id, created_at, MIN(depth) AS lineage_depth FROM up WHERE thread = $1
       GROUP BY candidate_id, created_at ORDER BY created_at DESC LIMIT $2
@@ -263,7 +269,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
         WHEN $3::boolean THEN task.value ELSE task.value - 'result' - 'completion' END
         ORDER BY task.ordinality), '[]'::jsonb)
         FROM jsonb_array_elements(j.tasks) WITH ORDINALITY task(value, ordinality)) AS tasks,
-      j.error,j.parent_channel,j.parent_thread_id,j.parent_agent_id,j.visibility,j.parent_job_id,j.parent_task_index,j.project_task_ids,
+      j.error,j.parent_channel,j.parent_thread_id,j.parent_agent_id,j.visibility,j.parent_job_id,j.parent_task_index,j.parent_job_detached,j.project_task_ids,
       j.completion_delivered_at,j.waiting_on_children,j.restart_resume_count,j.dismissed_at,j.stopped_by,j.stop_reason,j.orphaned_child_notices
       FROM selected JOIN agent_jobs j ON j.job_id = selected.job_id
       ORDER BY j.created_at ASC, selected.lineage_depth ASC, j.job_id ASC`, [parentThreadId, Math.min(100, Math.max(1, limit)), includeReports]);
@@ -287,7 +293,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
       UNION
       SELECT child.job_id FROM descendants parent
         JOIN agent_job_tasks task ON task.job_id = parent.job_id AND task.thread_id IS NOT NULL
-        JOIN agent_jobs child ON child.parent_thread_id = task.thread_id
+        JOIN agent_jobs child ON child.parent_thread_id = task.thread_id AND NOT child.parent_job_detached
     )
     SELECT job_id, status, created_at, finished_at, task_count,
       '[]'::jsonb AS results, '[]'::jsonb AS tasks
@@ -304,18 +310,37 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   /**
    * Every running/parked job with full task payloads. The working set is a handful of rows (partial
    * index idx_agent_jobs_projection_active), unlike an all-history read which hydrates every job ever run.
+   * This is the refreshLive() poll, re-run after every job write anywhere: rows whose physical
+   * version (xmin:ctid) matches the last read come back without their large JSON columns, which are
+   * filled from AgentJobLiveRowCache, so a poll transfers only the jobs that actually changed.
    */
   async liveJobs(): Promise<AgentJob[]> {
-    const rows = await this.connection.select(`SELECT ${ JOB_SELECT_COLUMNS } FROM agent_jobs
-      WHERE status IN ('running', 'parked') ORDER BY created_at ASC LIMIT 1000`);
-    return rows.map(row => this.map(row));
+    const known = this.liveRows.known();
+    let merged = this.liveRows.merge(await this.liveJobRows(known.jobIds, known.versions));
+    if (merged.missing.length > 0) merged = this.liveRows.merge(await this.liveJobRows([], []));
+    return merged.rows.map(row => this.map(row));
+  }
+
+  private liveJobRows(knownJobIds: string[], knownVersions: string[]): Promise<Record<string, any>[]> {
+    return this.connection.select(`SELECT job_id, status, created_at, finished_at, task_count, error,
+        parent_channel, parent_thread_id, parent_agent_id, visibility, parent_job_id, parent_task_index,
+        parent_job_detached, project_task_ids, completion_delivered_at, waiting_on_children, restart_resume_count, dismissed_at,
+        stopped_by, stop_reason, version.row_version, known.known_version IS NOT NULL AS row_unchanged,
+        CASE WHEN known.known_version IS NULL THEN tasks END AS tasks,
+        CASE WHEN known.known_version IS NULL THEN results END AS results,
+        CASE WHEN known.known_version IS NULL THEN orphaned_child_notices END AS orphaned_child_notices
+      FROM agent_jobs
+      CROSS JOIN LATERAL (SELECT agent_jobs.xmin::text || ':' || agent_jobs.ctid::text AS row_version) version
+      LEFT JOIN unnest($1::text[], $2::text[]) AS known(known_job_id, known_version)
+        ON known.known_job_id = agent_jobs.job_id AND known.known_version = version.row_version
+      WHERE status IN ('running', 'parked') ORDER BY created_at ASC LIMIT 1000`, [knownJobIds as unknown as string, knownVersions as unknown as string]);
   }
 
   /** Compact active rows with only the execution/cleanup metadata its operational readers use. */
   async activeJobs(): Promise<AgentJob[]> {
     const rows = await this.connection.select(`SELECT j.job_id, j.status, j.created_at, j.finished_at, j.task_count,
       j.parent_channel, j.parent_thread_id, j.parent_agent_id, j.visibility, j.parent_job_id, j.parent_task_index,
-      j.project_task_ids, j.dismissed_at, '[]'::jsonb AS orphaned_child_notices,
+      j.parent_job_detached, j.project_task_ids, j.dismissed_at, '[]'::jsonb AS orphaned_child_notices,
       COALESCE((SELECT jsonb_agg(CASE WHEN result.value IS NULL THEN NULL
         ELSE jsonb_build_object('cleanupReceipt', result.value->'cleanupReceipt') END ORDER BY result.ordinality)
         FROM jsonb_array_elements(j.results) WITH ORDINALITY AS result(value, ordinality)), '[]'::jsonb) AS results,
@@ -337,7 +362,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   async jobsForRoster(): Promise<AgentJob[]> {
     const rows = await this.connection.select(`SELECT j.job_id, j.status, j.created_at, j.finished_at,
       j.task_count, j.parent_thread_id, j.parent_agent_id, j.dismissed_at, j.parent_channel, j.visibility,
-      j.parent_job_id, j.parent_task_index, j.project_task_ids, '[]'::jsonb AS results,
+      j.parent_job_id, j.parent_task_index, j.parent_job_detached, j.project_task_ids, '[]'::jsonb AS results,
       COALESCE((SELECT jsonb_agg(jsonb_build_object(
         'agentId', task.agent_id, 'label', task.label, 'threadId', task.thread_id, 'status', task.task_status,
         'finishedAt', task.finished_at_ms,
@@ -386,7 +411,8 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     ), selected_jobs AS MATERIALIZED (
       SELECT selected.job_id, selected.status, selected.created_at, selected.finished_at,
         selected.task_count, selected.error, selected.parent_channel, selected.parent_thread_id,
-        selected.parent_agent_id, selected.parent_job_id, selected.parent_task_index, selected.visibility,
+        selected.parent_agent_id, selected.parent_job_id, selected.parent_task_index, selected.parent_job_detached,
+        selected.visibility,
         selected.project_task_ids, selected.completion_delivered_at, selected.waiting_on_children,
         selected.restart_resume_count, selected.dismissed_at, selected.stopped_by, selected.stop_reason,
         selected.orphaned_child_notices, selected.tasks
@@ -394,7 +420,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
       JOIN LATERAL (
         SELECT job.job_id, job.status, job.created_at, job.finished_at, job.task_count, job.error,
           job.parent_channel, job.parent_thread_id, job.parent_agent_id, job.parent_job_id, job.parent_task_index,
-          job.visibility, job.project_task_ids, job.completion_delivered_at, job.waiting_on_children,
+          job.parent_job_detached, job.visibility, job.project_task_ids, job.completion_delivered_at, job.waiting_on_children,
           job.restart_resume_count, job.dismissed_at, job.stopped_by, job.stop_reason,
           job.orphaned_child_notices, job.tasks
         FROM agent_jobs job
@@ -435,7 +461,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     )
     SELECT j.job_id, j.status, j.created_at, j.finished_at, j.task_count, j.error,
       j.parent_channel, j.parent_thread_id, j.parent_agent_id, j.parent_job_id, j.parent_task_index,
-      j.visibility, j.project_task_ids,
+      j.parent_job_detached, j.visibility, j.project_task_ids,
       j.completion_delivered_at, j.waiting_on_children, j.restart_resume_count, j.dismissed_at,
       j.stopped_by, j.stop_reason, j.orphaned_child_notices, '[]'::jsonb AS results,
       COALESCE(projected_tasks.tasks, '[]'::jsonb) AS tasks
@@ -449,7 +475,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     // The compact projection below then yields a field-less entry at the same index.
     const rows = await this.connection.select(`WITH selected AS (
       (SELECT job_id, status, created_at, finished_at, task_count, error, parent_channel, parent_thread_id,
-        parent_agent_id, parent_job_id, parent_task_index, visibility, project_task_ids, completion_delivered_at,
+        parent_agent_id, parent_job_id, parent_task_index, parent_job_detached, visibility, project_task_ids, completion_delivered_at,
         dismissed_at, waiting_on_children, orphaned_child_notices, stopped_by, stop_reason,
         (SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(task.value) <> 'object' THEN task.value
           WHEN $3::boolean THEN task.value ELSE (task.value - 'result' - 'completion') ||
@@ -460,7 +486,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
        ORDER BY created_at DESC LIMIT 1000)
       UNION ALL
       (SELECT job_id, status, created_at, finished_at, task_count, error, parent_channel, parent_thread_id,
-        parent_agent_id, parent_job_id, parent_task_index, visibility, project_task_ids, completion_delivered_at,
+        parent_agent_id, parent_job_id, parent_task_index, parent_job_detached, visibility, project_task_ids, completion_delivered_at,
         dismissed_at, waiting_on_children, orphaned_child_notices, stopped_by, stop_reason,
         (SELECT COALESCE(jsonb_agg(CASE WHEN jsonb_typeof(task.value) <> 'object' THEN task.value
           WHEN $3::boolean THEN task.value ELSE (task.value - 'result' - 'completion') ||
@@ -469,7 +495,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
           FROM jsonb_array_elements(tasks) WITH ORDINALITY task(value, ordinality)) AS tasks
        FROM agent_jobs WHERE status NOT IN ('running', 'parked') AND dismissed_at IS NULL AND $2::boolean ORDER BY created_at DESC LIMIT $1)
     ) SELECT job_id, status, created_at, finished_at, task_count, error, parent_channel, parent_thread_id,
-      parent_agent_id, parent_job_id, parent_task_index, visibility, project_task_ids, completion_delivered_at, dismissed_at, waiting_on_children,
+      parent_agent_id, parent_job_id, parent_task_index, parent_job_detached, visibility, project_task_ids, completion_delivered_at, dismissed_at, waiting_on_children,
       orphaned_child_notices, stopped_by, stop_reason, '[]'::jsonb AS results,
       COALESCE((SELECT jsonb_agg(jsonb_build_object('agentId', task.value->>'agentId', 'label', task.value->>'label',
       'threadId', task.value->>'threadId',
@@ -514,11 +540,11 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   }
 
   async saveStoppedResults(jobId: string, results: AgentJobResult[], tasks: AgentJobTask[]): Promise<void> {
-    await this.connection.run(`UPDATE agent_jobs SET results = $2::jsonb, tasks = $3::jsonb WHERE job_id = $1`, [jobId, JSON.stringify(results), JSON.stringify(tasks)]);
+    await this.connection.run(`UPDATE agent_jobs SET ${ this.keepIfUnchanged('results', '$2') }, ${ this.keepIfUnchanged('tasks', '$3') } WHERE job_id = $1`, [jobId, JSON.stringify(results), JSON.stringify(tasks)]);
   }
 
   async complete(job: AgentJob): Promise<void> {
-    await this.connection.run(`UPDATE agent_jobs SET status = $2, finished_at = now(), waiting_on_children = 0, error = $3, results = $4::jsonb, tasks = $5::jsonb WHERE job_id = $1 AND status <> 'stopped'`, [job.jobId, job.status, job.error ?? null, JSON.stringify(job.results), JSON.stringify(job.tasks)]);
+    await this.connection.run(`UPDATE agent_jobs SET status = $2, finished_at = now(), waiting_on_children = 0, error = $3, ${ this.keepIfUnchanged('results', '$4') }, ${ this.keepIfUnchanged('tasks', '$5') } WHERE job_id = $1 AND status <> 'stopped'`, [job.jobId, job.status, job.error ?? null, JSON.stringify(job.results), JSON.stringify(job.tasks)]);
   }
 
   async markCompletionDelivered(jobId: string): Promise<void> {
@@ -530,10 +556,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
    * recovery tick from dragging an unbounded backlog of undelivered historical rows.
    */
   async pendingCompletions(limit = 500): Promise<AgentJob[]> {
-    const rows = await this.connection.select(`SELECT job_id, status, created_at, finished_at, task_count, results, tasks, error,
-      parent_channel, parent_thread_id, parent_agent_id, visibility, parent_job_id, parent_task_index,
-      project_task_ids, completion_delivered_at, waiting_on_children, restart_resume_count, dismissed_at,
-      stopped_by, stop_reason, orphaned_child_notices
+    const rows = await this.connection.select(`SELECT ${ JOB_SELECT_COLUMNS }
       FROM agent_jobs
       WHERE completion_delivered_at IS NULL
         AND (status <> 'stopped' OR tasks @? '$[*] ? (@.returnedAt != null && !exists(@.completionDeliveredAt))')
@@ -548,7 +571,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   async findByTaskThread(threadId: string): Promise<AgentJob | undefined> {
     const row = await this.connection.first(`SELECT j.job_id, j.status, j.created_at, j.finished_at, j.task_count,
         j.results, j.tasks, j.error, j.parent_channel, j.parent_thread_id, j.parent_agent_id, j.visibility,
-        j.parent_job_id, j.parent_task_index, j.project_task_ids, j.completion_delivered_at,
+        j.parent_job_id, j.parent_task_index, j.parent_job_detached, j.project_task_ids, j.completion_delivered_at,
         j.waiting_on_children, j.restart_resume_count, j.dismissed_at, j.stopped_by, j.stop_reason,
         j.orphaned_child_notices
       FROM agent_job_tasks t JOIN agent_jobs j ON j.job_id = t.job_id
@@ -566,6 +589,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     const row = await this.connection.first(`SELECT EXISTS (
       SELECT 1 FROM agent_jobs child
       WHERE child.parent_thread_id IN (SELECT jsonb_array_elements_text($1::jsonb))
+        AND NOT child.parent_job_detached
         AND (child.status = 'running' OR child.tasks @? '$[*] ? (@.status == "queued" || @.status == "running")')
     ) AS present`, [JSON.stringify(threadIds)]);
     return row?.present === true || row?.present === 't';
@@ -579,4 +603,13 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   }
 
   async deleteJob(jobId: string): Promise<void> { await this.query().where('job_id', jobId).delete(); }
+
+  /**
+   * Whole-row writes resend tasks/results even when only a status or one sibling changed. Keeping
+   * the stored value when the payload is equal avoids rewriting (and WAL-logging) a large TOASTed
+   * column, and lets the task-sync trigger's WHEN clause skip the agent_job_tasks resync.
+   */
+  private keepIfUnchanged(column: 'tasks' | 'results', parameter: string): string {
+    return `${ column } = CASE WHEN ${ column } = ${ parameter }::jsonb THEN ${ column } ELSE ${ parameter }::jsonb END`;
+  }
 }

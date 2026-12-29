@@ -37,7 +37,7 @@
       "relayable": true
     },
     "desktopLocal": {
-      "categories": ["applescript", "desktop", "fs", "function", "kubectl", "pg", "redis", "workspace"],
+      "categories": ["applescript", "desktop", "desktop_tabs", "fs", "function", "kubectl", "pg", "redis", "support", "workspace", "workspaces"],
       "placements": ["desktop"],
       "relayable": false
     }
@@ -60,6 +60,9 @@
     "github/github_release_files",
     "github/heartbeat_claim_issue",
     "github/heartbeat_new_issues",
+    "support/support_send_feedback",
+    "support/support_send_referral",
+    "support/support_submit_testimonial",
     "vault/vault_delete_credential",
     "vault/vault_is_enabled",
     "vault/vault_list_accounts",
@@ -96,7 +99,10 @@
     "github/heartbeat_claim_issue",
     "github/heartbeat_new_issues",
     "secretary/start",
-    "secretary/stop"
+    "secretary/stop",
+    "support/support_send_feedback",
+    "support/support_send_referral",
+    "support/support_submit_testimonial"
   ],
   "sideEffects": {
     "read": [
@@ -178,6 +184,7 @@
       "chat/artifact_update",
       "chat/launch_agent_tab",
       "chat/message_tab",
+      "chat/publish_playbook",
       "chat/return_contract",
       "chat/set_heartbeat",
       "desktop/act",
@@ -215,6 +222,7 @@
       "github/github_ready_pr",
       "github/github_release_files",
       "github/github_set_project_field",
+      "github/github_star_repo",
       "github/heartbeat_claim_issue",
       "mail/mail_mark_read",
       "marketplace/download",
@@ -253,6 +261,8 @@
       "skills/skill_disable",
       "skills/skill_save",
       "slack/slack_unreact",
+      "support/support_send_feedback",
+      "support/support_submit_testimonial",
       "ui/open_tab",
       "vault/vault_autofill",
       "vault/vault_create_password",
@@ -263,7 +273,9 @@
       "workflow/catch_up_schedules",
       "workflow/import_workflow",
       "workflow/refresh_schedules",
-      "workflow/set_workflow_status"
+      "workflow/set_workflow_status",
+      "workspaces/reset_workspace",
+      "workspaces/run_branch_tests"
     ],
     "irreversible": [
       "bookmarks/bookmarks_remove",
@@ -304,6 +316,7 @@
       "redis/redis_del",
       "slack/slack_send_message",
       "slack/slack_update",
+      "support/support_send_referral",
       "vault/vault_delete_credential",
       "vault/vault_request"
     ]

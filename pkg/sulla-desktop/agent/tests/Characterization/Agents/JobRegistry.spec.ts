@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { tmpdir } from 'node:os';
@@ -352,7 +352,7 @@ dbDescribe('agent job lifecycle with real Postgres', () => {
         ('my-builder','builder','My Builder',false,'Custom builder prompt',ARRAY[]::text[],true)`);
     await database.query("INSERT INTO agent_builtin_seed_ledger (slug) VALUES ('haiku-worker')");
     const binding = { agentId: 'quick-row', revision: 2, candidates: [{ provider: 'codex', model: 'saved-model', effort: 'low' }] };
-    await database.query("INSERT INTO sulla_settings (property,value) VALUES ('modelRouting',$1),('productOwnerWorkflow.qa.implementation',$2)",
+    await database.query("INSERT INTO sulla_settings (property,value) VALUES ('modelRouting',$1),('productOwnerWorkflow.qa.implementation',$2) ON CONFLICT (property) DO UPDATE SET value = EXCLUDED.value",
       [JSON.stringify({ workerBindings: { 'codex-luna-worker': binding } }), JSON.stringify({ agentSlug: 'codex-luna-worker', agentId: 'quick-row', revision: 'saved-revision' })]);
     const created = await registry.createJob([{ agentId: 'codex-luna-worker', label: 'Parked original', prompt: 'Keep', status: 'queued', threadId: 'alias-parked' }], 'parent', 'alias-root');
     await database.query("UPDATE agent_jobs SET status='parked' WHERE job_id=$1", [created.jobId]);
@@ -380,5 +380,7 @@ dbDescribe('agent job lifecycle with real Postgres', () => {
     expect(JSON.parse(settings[0].value).workerBindings).toEqual({ 'quick-fixer': binding });
     expect(JSON.parse(settings[1].value)).toEqual({ agentSlug: 'quick-fixer', agentId: 'quick-row', revision: 'saved-revision' });
     await database.query('DELETE FROM agent_jobs WHERE job_id=$1', [created.jobId]);
+    // The schema is shared across characterization specs; do not leak these settings to the next one.
+    await database.query("DELETE FROM sulla_settings WHERE property IN ('modelRouting','productOwnerWorkflow.qa.implementation')");
   });
 });

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -102,14 +102,25 @@ export function initThreadShelfIpc(store = new ThreadShelfStore(defaultShelfRequ
     const ids = [...new Set([...rows.map(row => row.id), ...(backend ? [backend.id] : [])])];
     return { model: ConversationHistoryModel, ids };
   };
+  // An archived or deleted chat's heartbeat ends with it (stopReason chat_closed).
+  const closeHeartbeats = async(chatThreadId: string, backendThreadId?: string) => {
+    try {
+      const { chatHeartbeatProvider } = await import('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider');
+      await chatHeartbeatProvider.conversationClosed([chatThreadId, backendThreadId]);
+    } catch (error) {
+      console.warn('[ThreadShelf] Heartbeat cleanup failed:', error);
+    }
+  };
   ipcMain.handle('thread-shelf:archive-conversation', wrap(async(chatThreadId: string, backendThreadId?: string) => {
     const { model, ids } = await historyRows(chatThreadId, backendThreadId);
     for (const id of ids) await model.archiveConversation(id);
+    await closeHeartbeats(chatThreadId, backendThreadId);
     return ids.length;
   }));
   ipcMain.handle('thread-shelf:delete-conversation', wrap(async(chatThreadId: string, backendThreadId?: string) => {
     const { model, ids } = await historyRows(chatThreadId, backendThreadId);
     for (const id of ids) await model.deleteConversation(id);
+    await closeHeartbeats(chatThreadId, backendThreadId);
     return ids.length;
   }));
 }

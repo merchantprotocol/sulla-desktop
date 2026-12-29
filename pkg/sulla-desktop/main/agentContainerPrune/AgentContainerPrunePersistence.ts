@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { open, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
@@ -16,11 +16,28 @@ export interface AgentContainerJobRegistryPort {
    * `spawn-agent-*` thread). Absent = such containers stay job-state-unknown.
    */
   getTaskStateByThread?(threadId: string): Promise<AgentContainerJobState>;
+  /**
+   * Whether a top-level chat thread still owns a nonterminal delegated job. Throws when unknown.
+   * Absent = chat containers stay state-unknown and are only removed once superseded.
+   */
+  hasActiveChildJob?(threadId: string): Promise<boolean>;
 }
 
 /** Reads durable Postgres state; confirmed missing job rows stay distinct from lookup failures. */
 export class DurableAgentContainerJobRegistry implements AgentContainerJobRegistryPort {
-  constructor(private readonly jobs: Pick<AgentJobRepository, 'job'> & Partial<Pick<AgentJobRepository, 'findByTaskThread'>>) {}
+  constructor(
+    private readonly jobs: Pick<AgentJobRepository, 'job'> & Partial<Pick<AgentJobRepository, 'findByTaskThread' | 'openChildrenForThread'>>,
+  ) {}
+
+  /**
+   * The same open-child count epic B's runtime-ownership probe and wait/park paths use
+   * (AgentJobRepository.openChildrenForThread), so cleanup and liveness never disagree.
+   */
+  async hasActiveChildJob(threadId: string): Promise<boolean> {
+    if (!this.jobs.openChildrenForThread || !threadId) throw new Error('chat thread activity is not readable');
+
+    return (await this.jobs.openChildrenForThread(threadId)) > 0;
+  }
 
   async getTaskStateByThread(threadId: string): Promise<AgentContainerJobState> {
     if (!this.jobs.findByTaskThread || !threadId) return { status: 'unknown' };
