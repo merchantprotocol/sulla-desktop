@@ -409,7 +409,7 @@ export class BackendGraphWebSocketService {
   /** An unpinned task whose own session still holds its shared writer lease wakes shared (its pin write failed). */
   private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence();
   private readonly capabilityRevocationDetector = new CapabilityRevocationDetector();
-  private readonly lifecycleReconnectLogger = new LifecycleReconnectLogger(console);
+  private readonly lifecycleReconnectLogger = new LifecycleReconnectLogger(Logging.background);
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
