@@ -439,6 +439,7 @@ export interface IpcMainInvokeEvents {
       metadata?:  Record<string, unknown>;
     }[];
   };
+  'agent-tab:closed': (payload: { contractId: string; threadId: string }) => { cleared: boolean };
   /** null while the database is not reachable yet; reload on `database:available`. */
   'chat-artifacts:list': (input: { threadId: string; includeClosed?: boolean }) => import('@pkg/shared/chatArtifacts').ChatArtifactRecord[] | null;
   'chat-artifacts:get': (input: { threadId: string; idOrName: string }) => import('@pkg/shared/chatArtifacts').ChatArtifactRecord;

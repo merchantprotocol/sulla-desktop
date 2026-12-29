@@ -58,9 +58,6 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
       agentId: row.agent_id || undefined,
       spawnMode: row.spawn_mode === 'sync' ? 'sync' : row.spawn_mode === 'async' ? 'async' : undefined,
       parentJobId: row.parent_job_id ?? null,
-      ...(row.visibility != null ? { visibility: row.visibility } : {}),
-      ...(row.promoted_to_tab !== undefined ? { promotedToTab: Boolean(row.promoted_to_tab) } : {}),
-      ...(row.visible !== undefined ? { visible: Boolean(row.visible) } : {}),
     };
   }
   private rowToMessage(row: any): AgentJobMessage { return { id: row.id, jobId: row.job_id, taskIndex: Number(row.task_index), message: row.message, messageKind: row.message_kind ?? 'orchestrator', createdAt: new Date(row.created_at).getTime(), deliveredAt: row.delivered_at ? new Date(row.delivered_at).getTime() : undefined }; }
@@ -69,17 +66,14 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
     const rows = await this.connection.select<any>(
       `WITH candidate_tasks AS MATERIALIZED (
-         SELECT job_id, task_index, thread_id, label, agent_id, visibility
+         SELECT job_id, task_index, thread_id, label, agent_id
            FROM agent_job_tasks
           WHERE thread_id = $1 AND thread_id IS NOT NULL
        )
        SELECT j.job_id, j.status AS job_status, j.parent_channel, j.parent_thread_id, j.parent_job_id,
               candidate.task_index AS task_index, (j.tasks -> candidate.task_index)->>'status' AS task_status,
               candidate.thread_id AS thread_id, candidate.label AS label, candidate.agent_id AS agent_id,
-              (j.tasks -> candidate.task_index)->>'spawnMode' AS spawn_mode,
-              COALESCE(candidate.visibility, j.visibility) AS visibility,
-              COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE) AS promoted_to_tab,
-              (j.visibility = 'tab' OR candidate.visibility = 'tab' OR COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE)) AS visible
+              (j.tasks -> candidate.task_index)->>'spawnMode' AS spawn_mode
          FROM candidate_tasks candidate
          JOIN agent_jobs j ON j.job_id = candidate.job_id
         ORDER BY j.created_at DESC, candidate.task_index ASC

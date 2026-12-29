@@ -18,9 +18,6 @@ export interface AgentJobTaskTarget {
   agentId?:        string;
   spawnMode?:         'sync' | 'async';
   parentJobId?:       string | null;
-  visibility?:        string;
-  promotedToTab?:     boolean;
-  visible?:           boolean;
 }
 
 export type AgentJobMessageKind = 'orchestrator' | 'decision' | 'decision-fyi';

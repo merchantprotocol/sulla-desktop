@@ -497,6 +497,7 @@ const agentChatTabs = new AgentChatTabCommandHandler({
   activate:    tabId => router.push(`/Browser/${ tabId }`),
   switchTo:    tabId => router.replace(`/Browser/${ tabId }`),
   bindThread:  (tabId, threadId) => localStorage.setItem(`chat_threadId_sulla-desktop_${ tabId }`, threadId),
+  tabClosed:   (contractId, threadId) => { void ipcRenderer.invoke('agent-tab:closed', { contractId, threadId }).catch(() => undefined); },
 }, new ActiveTabHistory(), agentTabIdleReaper);
 agentChatTabs.adoptOpenTabs();
 watch(activeBrowserTabId, (next, previous) => agentChatTabs.onActiveTabChanged(next, previous), { immediate: true });

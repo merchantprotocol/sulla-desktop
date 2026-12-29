@@ -18,7 +18,7 @@ export class DecisionRouteResolver {
 
   async resolve(conversationId: string, channel: string): Promise<DecisionRouteEntry[]> {
     const requester = await this.taskForThread(conversationId);
-    if (!requester || this.isHumanFacingTab(requester)) return [this.humanEntry(conversationId, channel)];
+    if (!requester) return [this.humanEntry(conversationId, channel)];
 
     const chain: DecisionRouteEntry[] = [];
     const visited = new Set([conversationId]);
@@ -48,10 +48,6 @@ export class DecisionRouteResolver {
         ...(parent.spawnMode ? { spawnMode: parent.spawnMode } : {}),
         kind: 'agent',
       });
-      if (this.isHumanFacingTab(parent)) {
-        chain.push(this.humanEntry(parentThreadId, parentChannel));
-        return chain;
-      }
       parentThreadId = parent.parentThreadId;
       parentChannel = parent.parentChannel || parentChannel;
       current = parent;
@@ -71,12 +67,6 @@ export class DecisionRouteResolver {
       chain.push(this.humanEntry(rootThreadId, parentChannel));
     }
     return chain;
-  }
-
-  private isHumanFacingTab(task: AgentJobTaskTarget): boolean {
-    return task.visible === true
-      || task.visibility === 'tab'
-      || task.promotedToTab === true;
   }
 
   private humanEntry(threadId: string, channel: string): DecisionRouteEntry {
