@@ -106,7 +106,8 @@
   border-radius: 50%;
 }
 .app-titlebar .tab-group-dot-working { background: var(--accent); }
-.app-titlebar .tab-group-dot-waiting { background: var(--text-muted); }
+.app-titlebar .tab-group-dot-waiting { background: color-mix(in srgb, var(--accent) 72%, var(--text-secondary)); }
+.app-titlebar .tab-group-dot-monitoring { border: 1.5px solid var(--accent); background: transparent; }
 .app-titlebar .tab-group-dot-quiet { background: var(--text-muted); }
 .app-titlebar .tab-group-dot-you { background: var(--status-warning); }
 .app-titlebar .tab-group-dot-stalled { background: var(--status-error); }
@@ -430,7 +431,8 @@ html.tab-pointer-dragging .app-titlebar .tab-anim-leave-active {
 }
 .app-titlebar .tab-activity-you { background: var(--status-warning); }
 .app-titlebar .tab-activity-stalled { background: var(--status-error); }
-.app-titlebar .tab-activity-waiting { border: 1.5px solid var(--text-muted); background: var(--bg-surface-alt); }
+.app-titlebar .tab-activity-waiting { background: color-mix(in srgb, var(--accent) 72%, var(--text-secondary)); }
+.app-titlebar .tab-activity-monitoring { border: 2px solid var(--accent); background: transparent; }
 .app-titlebar .tab-activity-quiet { border: 1.5px solid var(--text-muted); background: var(--bg-surface-alt); }
 .app-titlebar .tab-browser-activity-dot {
   position: absolute;

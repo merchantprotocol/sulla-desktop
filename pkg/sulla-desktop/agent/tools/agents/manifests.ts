@@ -105,11 +105,11 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'wait',
-    description: 'Park this delegated worker durably for any finite positive number of seconds or until its manager sends a message, whichever happens first. A reason is optional and defaults to a generic wait reason. End your turn immediately after it succeeds.',
+    description: 'Park this delegated worker durably for any finite positive number of seconds or until its manager sends a message, whichever happens first. A concise plain-English reason is required and shown in the live status countdown. End your turn immediately after it succeeds.',
     category:    'agents',
     schemaDef:   {
       seconds: { type: 'number', description: 'Finite positive number of seconds to wait.' },
-      reason:  { type: 'string', optional: true, description: 'Why the worker is waiting; shown in job status. Defaults to a generic wait reason.' },
+      reason:  { type: 'string', optional: true, description: 'Required concise plain-English reason explaining what the worker is waiting on; shown in live status and countdowns. If omitted or blank, the worker parks with a generic fallback and receives a reminder.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./wait'),

@@ -213,7 +213,7 @@ class TabContextMenuWindow {
     if (payload.update !== false || !anchor || ![anchor.x, anchor.y].every(Number.isFinite) || !palette || typeof palette !== 'object' || Array.isArray(palette)) return false;
     if (title !== undefined && (typeof title !== 'string' || title.length > 128)) return false;
     if (Object.entries(palette).some(([token, value]) => !allowedPaletteTokens.includes(token) || typeof value !== 'string' || value.length > 256 || /url\s*\(|[;{}]/i.test(value))) return false;
-    const allowedStates = ['you', 'stalled', 'working', 'waiting', 'quiet', 'idle'];
+    const allowedStates = ['you', 'stalled', 'working', 'waiting', 'monitoring', 'quiet', 'idle'];
 
     return payload.items.every(item => item && typeof item.id === 'string' && item.id.length > 0 && item.id.length <= 128 &&
       typeof item.title === 'string' && item.title.length <= 512 && typeof item.reason === 'string' && item.reason.length <= 512 &&

@@ -1453,7 +1453,7 @@ export class SpawnAgentWorker extends BaseTool {
             endContainerBoot();
             if (!resumedAuto) { returned = await returnedTask(); break; }
             beginRunnerTurn();
-            DeferredStallInput.appendActionable(subState, { role: 'user', content: 'You ended your turn without return_result. Continue your task; call return_result when done or agents/wait to wait.', metadata: { source: 'auto_park_resume' } });
+            DeferredStallInput.appendActionable(subState, { role: 'user', content: 'You ended your turn without return_result. Continue your task; call return_result when done or agents/wait with a finite positive seconds value and a concise plain-English reason explaining what you are waiting on.', metadata: { source: 'auto_park_resume' } });
             const turn = await runFreshTurn(finalState);
             finalState = turn.finalState;
             returned = turn.returned;
