@@ -31,6 +31,7 @@ import {
   AgentContainerPruneConfig,
   AGENT_CONTAINER_PRUNE_LOCK_FILE,
   AGENT_CONTAINER_PRUNE_RESULT_FILE,
+  AGENT_CONTAINER_RECOVERY_BACKUP_BACKOFF_FILE,
   DEFAULT_AGENT_CONTAINER_LOW_DISK_TARGET_FREE_BYTES,
   DEFAULT_AGENT_CONTAINER_LOW_DISK_TRIGGER_FREE_BYTES,
 } from './AgentContainerPruneConfig';
@@ -39,6 +40,7 @@ import { AgentContainerPruneLowDiskCheck } from './AgentContainerPruneLowDiskChe
 import {
   DurableAgentContainerJobRegistry,
   AgentContainerPruneLastResultStore,
+  AgentContainerRecoveryBackupBackoffStore,
   FileAgentContainerPruneExecutionLock,
 } from './AgentContainerPrunePersistence';
 import { AgentContainerPruner } from './AgentContainerPruner';
@@ -66,6 +68,8 @@ import { AgentContainerRecoveryBackup } from './AgentContainerRecoveryBackup';
 export class AgentContainerPruneRuntimeFactory {
   /** One offline probe for the life of this factory, so its per-run answers survive across prune passes. */
   private stoppedProbe: StoppedAgentContainerGitStateProbe | undefined;
+  /** Persisted per-run recovery-backup backoff shared across prune passes in this process and across restarts. */
+  private recoveryBackupBackoff: AgentContainerRecoveryBackupBackoffStore | undefined;
 
   constructor(
     private readonly userDataPath: string = Electron.app.getPath('userData'),
@@ -119,6 +123,7 @@ export class AgentContainerPruneRuntimeFactory {
       logger: this.logger,
       gitSafety,
       recoveryBackup: new AgentContainerRecoveryBackup(this.guestScript, stoppedProbe),
+      recoveryBackupBackoff: this.recoveryBackupBackoffStore(),
     });
 
     return new AgentContainerPruner({
@@ -148,6 +153,14 @@ export class AgentContainerPruneRuntimeFactory {
     });
 
     return this.stoppedProbe;
+  }
+
+  private recoveryBackupBackoffStore(): AgentContainerRecoveryBackupBackoffStore {
+    this.recoveryBackupBackoff ??= new AgentContainerRecoveryBackupBackoffStore(
+      path.join(this.userDataPath, AGENT_CONTAINER_RECOVERY_BACKUP_BACKOFF_FILE),
+    );
+
+    return this.recoveryBackupBackoff;
   }
 
   /** Always present, so every removal path uses the one remover; `enabled` only switches the C2'/C4' timers on. */

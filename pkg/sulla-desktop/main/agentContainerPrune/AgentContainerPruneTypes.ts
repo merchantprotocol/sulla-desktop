@@ -4,6 +4,16 @@
 
 export type AgentContainerPruneTrigger = 'timer' | 'pressure' | 'manual';
 export type AgentContainerPrunePath = 'timer' | 'pressure';
+export type AgentContainerRecoveryBackupFailureCode =
+  | 'headroom'
+  | 'copy-cap'
+  | 'bundle-create'
+  | 'bundle-verify'
+  | 'diff'
+  | 'ls-files'
+  | 'status'
+  | 'timeout'
+  | 'unknown';
 
 export interface DiskUsageReading {
   usedPercent: number;

@@ -7,13 +7,17 @@ import type { AgentWorkspaceRemovalGate } from '@pkg/main/agentContainerLifecycl
 import type { AgentContainerGitSafetyPort, AgentContainerGitSafetyVerdict } from './AgentContainerGitSafetyGate';
 import type { AgentContainerInventoryPort } from './AgentContainerInventory';
 import type { AgentContainerRemovalOutcome } from './AgentContainerLifecycleTypes';
+import type { AgentContainerRecoveryBackupBackoffPort } from './AgentContainerPrunePersistence';
 import type { AgentContainerPruneLogger } from './AgentContainerPruner';
-import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
+import type { AgentContainerInventoryItem, AgentContainerRecoveryBackupFailureCode } from './AgentContainerPruneTypes';
+import { AgentContainerRecoveryBackupError } from './AgentContainerRecoveryBackup';
 
 export interface AgentContainerRemovalRequest {
   container: AgentContainerInventoryItem;
   /** Why the pass removes it (parked/finished/stopped/failed/low-disk/legacy path); logged only. */
   reason: string;
+  /** True when the pass is reclaiming space under low disk / pressure. */
+  lowDisk?: boolean;
   /** Re-reads durable job state for the re-inspected container under the gate; false = it changed, keep it. */
   stillRemovable(current: AgentContainerInventoryItem): Promise<boolean>;
 }
@@ -42,6 +46,8 @@ export interface AgentContainerRemoverDependencies {
   gitSafety?: AgentContainerGitSafetyPort;
   /** Required when Git state is unsafe or unknown; removal requires a verified recovery snapshot. */
   recoveryBackup?: AgentContainerRecoveryBackupPort;
+  /** Persisted per-run backoff so repeated recovery-backup failures do not churn every pass. */
+  recoveryBackupBackoff?: AgentContainerRecoveryBackupBackoffPort;
 }
 
 /**
@@ -66,6 +72,17 @@ export class AgentContainerRemover {
     return container.persistenceHash ?? `container-${ container.id.slice(0, 64) }`;
   }
 
+  /** Drops persisted recovery-backup backoff entries for containers no longer present in Docker inventory. */
+  async retainRecoveryBackupBackoff(currentContainerIds: Iterable<string>): Promise<void> {
+    const retainOnly = this.dependencies.recoveryBackupBackoff?.retainOnly;
+    if (!retainOnly) return;
+    try {
+      await retainOnly.call(this.dependencies.recoveryBackupBackoff, currentContainerIds);
+    } catch (error) {
+      this.dependencies.logger.warn(`Could not prune stale recovery-backup backoff entries: ${ String(error) }`);
+    }
+  }
+
   /** Re-inspect -> re-check -> docker rm -v, all under the gate. Any doubt keeps the container. */
   async remove(request: AgentContainerRemovalRequest): Promise<AgentContainerRemovalOutcome> {
     const name = request.container.name;
@@ -77,7 +94,7 @@ export class AgentContainerRemover {
     // Slow proof outside the gate; the offline probe caches its answer for this exact stopped run.
     const early = await this.prepareSafety(request);
     if (!early.safe) {
-      this.dependencies.logger.warn(`Kept ${ name } (${ early.reason }): ${ early.message }`);
+      if (!early.quiet) this.dependencies.logger.warn(`Kept ${ name } (${ early.reason }): ${ early.message }`);
       return { status: 'skipped', reason: early.reason };
     }
     const attempt = await this.dependencies.gate.tryRunExclusive(key, () => this.removeHeld(request, key, early), 'removal');
@@ -169,6 +186,11 @@ export class AgentContainerRemover {
       this.dependencies.logger.warn(`Kept ${ name }: docker rm -v failed: ${ String(error) }`);
       return { status: 'skipped', reason: 'remove-failed' };
     }
+    if (this.dependencies.recoveryBackupBackoff) {
+      await this.dependencies.recoveryBackupBackoff.clear(confirmed).catch(error => {
+        this.dependencies.logger.warn(`Could not clear recovery-backup backoff for ${ name }: ${ String(error) }`);
+      });
+    }
     const sizeRwBytes = current.sizeRwBytes ?? request.container.sizeRwBytes;
     const jobId = confirmed.labels['com.sulla.job-id'] ?? 'unknown';
     const proof = gitSafety.safe && gitSafety.proof ? `; git ${ gitSafety.proof }` : '';
@@ -183,19 +205,56 @@ export class AgentContainerRemover {
    * verified. The backup is slow and writes to the data disk, so it runs only for a container that
    * is still removable right now (a woken or live one is skipped before any copy).
    */
-  private async prepareSafety(request: AgentContainerRemovalRequest): Promise<AgentContainerRemovalSafety | { safe: false; reason: string; message: string }> {
+  private async prepareSafety(request: AgentContainerRemovalRequest): Promise<AgentContainerRemovalSafety | { safe: false; reason: string; message: string; quiet?: boolean }> {
     const container = request.container;
     const verdict = await this.checkGitSafety(container);
     if (verdict.safe) return verdict;
     const backup = this.dependencies.recoveryBackup;
     if (!backup) return { safe: false, reason: verdict.reason, message: `${ verdict.message }; no recovery backup is wired` };
     if (!await request.stillRemovable(container)) return { safe: false, reason: 'recheck-not-removable', message: 'its chat or job is live or changed; no backup taken' };
+    const backoff = this.dependencies.recoveryBackupBackoff;
+    const lowDisk = request.lowDisk === true;
+    if (backoff) {
+      try {
+        const active = await backoff.activeFor(container, { lowDisk });
+        if (active) {
+          return {
+            safe: false,
+            reason: 'recovery-backup-backoff',
+            message: `${ verdict.message }; recovery backup backed off until ${ new Date(active.nextRetryAtMs).toISOString() } (attempt #${ active.failures }: ${ active.reason })`,
+            quiet: true,
+          };
+        }
+      } catch (error) {
+        this.dependencies.logger.warn(`Could not read recovery-backup backoff for ${ container.name }: ${ String(error) }`);
+      }
+    }
     try {
       const result = await backup.create(container);
       if (!result.path || result.repositories < 1) throw new Error('backup did not verify every repository');
+      if (backoff) {
+        await backoff.clear(container).catch(error => {
+          this.dependencies.logger.warn(`Could not clear recovery-backup backoff for ${ container.name }: ${ String(error) }`);
+        });
+      }
       return { safe: true, proof: `recovery backup verified for ${ result.repositories } repositories`, backupPath: result.path };
     } catch (error) {
-      return { safe: false, reason: 'recovery-backup-failed', message: `${ verdict.message }; recovery backup failed: ${ String(error) }` };
+      const detail = error instanceof Error ? error.message : String(error);
+      const failureCode: AgentContainerRecoveryBackupFailureCode = error instanceof AgentContainerRecoveryBackupError
+        ? error.failureCode
+        : 'unknown';
+      let quiet = false;
+      let suffix = '';
+      if (backoff) {
+        try {
+          const recorded = await backoff.recordFailure(container, detail, { lowDisk, failureCode });
+          quiet = recorded.alreadyLogged;
+          suffix = ` (attempt #${ recorded.failures }; next retry at ${ new Date(recorded.nextRetryAtMs).toISOString() })`;
+        } catch (backoffError) {
+          this.dependencies.logger.warn(`Could not persist recovery-backup backoff for ${ container.name }: ${ String(backoffError) }`);
+        }
+      }
+      return { safe: false, reason: 'recovery-backup-failed', message: `${ verdict.message }; recovery backup failed: ${ detail }${ suffix }`, quiet };
     }
   }
 
