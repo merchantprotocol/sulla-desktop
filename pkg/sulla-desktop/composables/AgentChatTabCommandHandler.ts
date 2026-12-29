@@ -35,19 +35,25 @@ export interface AgentChatTabCommandPorts {
   switchTo(tabId: string):   Promise<unknown>;
   /** Bind the tab's chat storage to the backend thread. */
   bindThread(tabId: string, threadId: string): void;
+  /** Clear promoted-task routing after a tab with a job contract is removed. */
+  tabClosed?(contractId: string, threadId: string): void | Promise<unknown>;
 }
 
 export class AgentChatTabCommandHandler {
+  private readonly contractTabs = new Map<string, { contractId: string; threadId: string }>();
+
   constructor(
     private readonly ports: AgentChatTabCommandPorts,
     private readonly history: ActiveTabHistory,
     private readonly reaper: AgentTabIdleReaper,
   ) {}
 
-  /** Track agent-opened chat tabs restored from a previous session or moved in from another window. */
+  /** Track job chat tabs restored from a previous session or moved in from another window. */
   adoptOpenTabs(): void {
     for (const tab of this.ports.tabs()) {
-      if (tab.mode === 'chat' && tab.agentChat?.openedByAgent === true && !this.reaper.isTracked(tab.id)) this.reaper.track(tab.id, 'chat', true);
+      if (tab.mode !== 'chat' || !tab.agentChat) continue;
+      this.rememberContractTab(tab.id, tab.agentChat.contractId, tab.agentChat.threadId);
+      if (tab.agentChat.openedByAgent === true && !this.reaper.isTracked(tab.id)) this.reaper.track(tab.id, 'chat', true);
     }
   }
 
@@ -60,8 +66,25 @@ export class AgentChatTabCommandHandler {
 
   /** The open tab set changed: forget closed tabs, adopt restored agent tabs. */
   onTabsChanged(openTabIds: readonly string[]): void {
+    const open = new Set(openTabIds);
+    for (const [tabId, contract] of this.contractTabs) {
+      if (open.has(tabId)) continue;
+      this.contractTabs.delete(tabId);
+      try {
+        void Promise.resolve(this.ports.tabClosed?.(contract.contractId, contract.threadId)).catch(error => {
+          console.warn('[AgentChatTabCommandHandler] promoted-tab close notification failed:', error);
+        });
+      } catch (error) {
+        console.warn('[AgentChatTabCommandHandler] promoted-tab close notification failed:', error);
+      }
+    }
     this.reaper.retain(openTabIds);
     this.adoptOpenTabs();
+  }
+
+  /** A transferred tab leaves this window without actually closing. */
+  forgetTransferred(tabId: string): void {
+    this.contractTabs.delete(tabId);
   }
 
   open(args: Record<string, unknown>): BrowserTab | undefined {
@@ -93,6 +116,7 @@ export class AgentChatTabCommandHandler {
     // Computed from inputs, not read back from `tab`: updateTab may replace the tab object rather than mutate it.
     const agentOwned = existing ? (openedByAgent && existing.agentChat?.openedByAgent === true) : openedByAgent;
     if (!existing || !agentOwned) this.reaper.track(tab.id, 'chat', agentOwned);
+    if (tab.agentChat) this.rememberContractTab(tab.id, tab.agentChat.contractId, tab.agentChat.threadId);
 
     this.ports.bindThread(tab.id, threadId);
     if (args.focus === true) this.ports.activate(tab.id);
@@ -130,6 +154,10 @@ export class AgentChatTabCommandHandler {
 
   private findByContract(contractId: string): BrowserTab | undefined {
     return this.ports.tabs().find(tab => tab.mode === 'chat' && tab.agentChat?.contractId === contractId);
+  }
+
+  private rememberContractTab(tabId: string, contractId: string, threadId: string): void {
+    if (contractId && threadId) this.contractTabs.set(tabId, { contractId, threadId });
   }
 
   private static text(value: unknown): string {

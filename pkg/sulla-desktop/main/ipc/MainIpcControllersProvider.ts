@@ -45,6 +45,7 @@ import { ChatArtifactModel } from '@pkg/agent/database/models/ChatArtifactModel'
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
 import { ConversationMessagesModel } from '@pkg/agent/database/models/ConversationMessagesModel';
 import { ConversationThreadStore } from '@pkg/agent/database/models/ConversationThreadStore';
+import { clearPromotedTaskForTab } from '@pkg/agent/tools/agents/jobRegistry';
 import { modelDefaultsState, resetModelDefaults, setModelDefaults } from '@pkg/agent/languagemodels/modelDefaults';
 import { initializeMainClaudeModelCatalogBoundary } from '@pkg/agent/languagemodels/claudeModelCatalog';
 import { modelRouter, recommendedState } from '@pkg/agent/languagemodels/modelRouter';
@@ -130,7 +131,11 @@ export class MainIpcControllersProvider {
     });
     this.integrationGrant = new IntegrationGrantIpcController(raw, new IntegrationGrantPackageStore());
     this.supportSession = new SupportSessionIpcController(proxy, new SupportSessionCloudClient((method, path, init) => cloudRequest(method, path, init)), (message, details) => log.error(message, details));
-    this.agentTabContract = new AgentTabContractIpcController(raw, { acknowledgeReady: acknowledgeAgentTabReady, snapshot: getAgentTabThreadSnapshot });
+    this.agentTabContract = new AgentTabContractIpcController(raw, {
+      acknowledgeReady: acknowledgeAgentTabReady,
+      snapshot: getAgentTabThreadSnapshot,
+      clearPromotion: clearPromotedTaskForTab,
+    });
     this.tabs = new TabsIpcController(raw, tabRegistry as any, {
       allWebContents: () => webContents.getAllWebContents(),
       browserSession: () => getBrowserSession(),

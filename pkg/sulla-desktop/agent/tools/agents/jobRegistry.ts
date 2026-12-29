@@ -273,4 +273,5 @@ export const resolveAgentDepth = (...args: Parameters<typeof agentJobProvider.se
 export const countOpenTabJobs = (...args: Parameters<typeof agentJobProvider.service.countOpenTabJobs>) => agentJobProvider.service.countOpenTabJobs(...args);
 export const recordTaskReturn = (...args: Parameters<typeof agentJobProvider.service.recordTaskReturn>) => agentJobProvider.service.recordTaskReturn(...args);
 export const markTaskPromoted = (...args: Parameters<typeof agentJobProvider.service.markTaskPromoted>) => agentJobProvider.service.markTaskPromoted(...args);
+export const clearPromotedTaskForTab = (...args: Parameters<typeof agentJobProvider.service.clearPromotedTaskForTab>) => agentJobProvider.service.clearPromotedTaskForTab(...args);
 export const failJob = (...args: Parameters<typeof agentJobProvider.service.failJob>) => agentJobProvider.service.failJob(...args);

@@ -96,6 +96,12 @@ export function useFocusGuard(elRef: Ref<HTMLElement | null>): void {
     timer = setTimeout(reclaim, RECLAIM_DELAY_MS);
   }
 
+  function onWindowBlur(): void {
+    const el = elRef.value;
+    if (!el || document.activeElement !== el) return;
+    onBlur();
+  }
+
   async function reclaim(): Promise<void> {
     timer = null;
     const el = elRef.value;
@@ -121,11 +127,13 @@ export function useFocusGuard(elRef: Ref<HTMLElement | null>): void {
     activity.listen();
     guarded = elRef.value;
     guarded?.addEventListener('blur', onBlur);
+    window.addEventListener('blur', onWindowBlur);
   });
 
   onUnmounted(() => {
     if (timer) clearTimeout(timer);
     guarded?.removeEventListener('blur', onBlur);
+    window.removeEventListener('blur', onWindowBlur);
     activity.unlisten();
   });
 }
