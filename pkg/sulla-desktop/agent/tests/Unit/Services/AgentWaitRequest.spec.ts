@@ -18,11 +18,12 @@ describe('AgentWaitRequest', () => {
     expect(AgentWaitRequest.create(8 * 60 * 60, 'overnight migration window', now).wakeAt).toEqual(new Date(28_801_000));
   });
 
-  it('rejects missing, empty, or whitespace-only reasons (T2-7)', () => {
-    // risk: blank reasons make parked threads look mysteriously stopped instead of explaining what is awaited.
+  it('falls back to a generic reason when missing or blank, and keeps real reasons (T2-7)', () => {
+    // risk: existing callers that omit a reason must still park, with a readable status instead of a blank one.
     for (const reason of [undefined, null, '', '   ', '\n\t  ', 123]) {
-      expect(() => AgentWaitRequest.create(60, reason)).toThrow(/reason/i);
+      expect(AgentWaitRequest.create(60, reason)).toMatchObject({ reason: 'Waiting for a scheduled check.', usedDefaultReason: true });
     }
+    expect(AgentWaitRequest.create(60, 'Waiting on CI')).toMatchObject({ reason: 'Waiting on CI', usedDefaultReason: false });
   });
 
   it('rejects non-finite or non-positive timer durations', () => {

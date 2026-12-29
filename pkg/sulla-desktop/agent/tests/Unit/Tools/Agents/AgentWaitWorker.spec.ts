@@ -56,11 +56,6 @@ describe('AgentWaitWorker', () => {
     toolDecisionPort.register(new UnavailableToolDecisionPort());
   });
 
-  it('declares reason as required in the wait tool manifest (T2-7)', () => {
-    const manifest = agentToolManifests.find(tool => tool.name === 'wait');
-    expect(manifest).toBeDefined();
-    expect((manifest?.schemaDef?.reason as { optional?: boolean })?.optional).not.toBe(true);
-  });
   it.each([
     { status: 'running', seconds: 5, reason: 'FE CI running on cecd3fb' },
     { status: 'parked', seconds: 8 * 60 * 60, reason: 'Waiting for staging deployment rollout' },
@@ -75,15 +70,16 @@ describe('AgentWaitWorker', () => {
     }));
   });
 
-  it('rejects missing or whitespace-only wait reasons without parking (T2-7)', async() => {
-    target('running');
-    const blank = await invokeWait({ seconds: 120, reason: '   ' });
-    expect(blank.success).toBe(false);
-    expect(blank.result).toMatch(/reason/i);
-    expect(runtime.park).not.toHaveBeenCalled();
-
-    await expect(invokeWait({ seconds: 120 })).rejects.toThrow(/Missing required field: reason/i);
-    expect(runtime.park).not.toHaveBeenCalled();
+  it('still parks a missing or blank reason and reminds the worker that reason is required (T2-7)', async() => {
+    // risk: existing callers without a reason must not be stranded unparked.
+    for (const input of [{ seconds: 120, reason: '   ' }, { seconds: 120 }]) {
+      runtime.park.mockClear();
+      target('running');
+      const result = await invokeWait(input);
+      expect(result.success).toBe(true);
+      expect(result.result).toMatch(/reason is required/i);
+      expect(runtime.park).toHaveBeenCalledWith('durable-job', 2, expect.objectContaining({ reason: 'Waiting for a scheduled check.' }));
+    }
   });
 
   it('refuses an unknown or mismatched thread without parking another task', async() => {
