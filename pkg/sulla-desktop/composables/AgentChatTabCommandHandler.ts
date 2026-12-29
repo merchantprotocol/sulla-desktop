@@ -70,10 +70,21 @@ export class AgentChatTabCommandHandler {
     for (const [tabId, contract] of this.contractTabs) {
       if (open.has(tabId)) continue;
       this.contractTabs.delete(tabId);
-      try { void Promise.resolve(this.ports.tabClosed?.(contract.contractId, contract.threadId)).catch(() => undefined) } catch { /* tab removal must not be blocked by notification */ }
+      try {
+        void Promise.resolve(this.ports.tabClosed?.(contract.contractId, contract.threadId)).catch(error => {
+          console.warn('[AgentChatTabCommandHandler] promoted-tab close notification failed:', error);
+        });
+      } catch (error) {
+        console.warn('[AgentChatTabCommandHandler] promoted-tab close notification failed:', error);
+      }
     }
     this.reaper.retain(openTabIds);
     this.adoptOpenTabs();
+  }
+
+  /** A transferred tab leaves this window without actually closing. */
+  forgetTransferred(tabId: string): void {
+    this.contractTabs.delete(tabId);
   }
 
   open(args: Record<string, unknown>): BrowserTab | undefined {
