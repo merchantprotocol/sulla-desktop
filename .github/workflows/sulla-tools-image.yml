@@ -60,7 +60,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/merchantprotocol/sulla-tools
+          images: ghcr.io/praxeic/sulla-tools
           tags: |
             type=sha
             type=sha,format=long
@@ -77,7 +77,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
       - name: Write immutable base image metadata
         if: github.event_name != 'pull_request'
-        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/merchantprotocol/sulla-tools ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-tools-base-image.json
+        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/praxeic/sulla-tools ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-tools-base-image.json
       - name: Upload immutable base image metadata
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4

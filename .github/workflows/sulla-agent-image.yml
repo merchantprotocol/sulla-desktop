@@ -29,7 +29,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/merchantprotocol/sulla-agent
+          images: ghcr.io/praxeic/sulla-agent
           tags: |
             type=sha
             type=sha,format=long
@@ -46,7 +46,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Write immutable base image metadata
-        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/merchantprotocol/sulla-agent ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-agent-base-image.json
+        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/praxeic/sulla-agent ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-agent-base-image.json
       - name: Upload immutable base image metadata
         uses: actions/upload-artifact@v4
         with:

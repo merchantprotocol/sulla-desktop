@@ -371,7 +371,7 @@ export interface FetchBundledImagesOptions {
   manifestFile: string;
   imagesDir:    string;
   arch:         OciArch;
-  /** Track this registry tag for the ghcr.io/merchantprotocol images instead of the manifest's (e.g. a release). */
+  /** Track this registry tag for the ghcr.io/praxeic images instead of the manifest's (e.g. a release). */
   serviceTag?:  string;
   log?:         (message: string) => void;
 }
@@ -398,7 +398,7 @@ export async function fetchBundledImages(options: FetchBundledImagesOptions): Pr
     resolved = [];
     for (const entry of entries) {
       const ours = parseImageReference(entry.source);
-      const override = serviceTag && ours.registry === 'ghcr.io' && ours.repository.startsWith('merchantprotocol/') ? serviceTag : undefined;
+      const override = serviceTag && ours.registry === 'ghcr.io' && ours.repository.startsWith('praxeic/') ? serviceTag : undefined;
 
       resolved.push(await resolveImage(registryClient, entry, arch, override));
     }

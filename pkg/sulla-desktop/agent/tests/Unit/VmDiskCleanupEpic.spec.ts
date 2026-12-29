@@ -164,8 +164,8 @@ describe('S3 · one pass logs exactly one line with bytes and the reason per ste
 });
 
 describe('S2 · a broken `docker system df` does not block image cleanup', () => {
-  const NEWEST_PIN_TAG = 'ghcr.io/merchantprotocol/sulla-agent:current';
-  const repo = 'ghcr.io/merchantprotocol/sulla-agent';
+  const NEWEST_PIN_TAG = 'ghcr.io/praxeic/sulla-agent:current';
+  const repo = 'ghcr.io/praxeic/sulla-agent';
   const hex = (char: string) => char.repeat(64);
   const IMAGES = [
     { id: hex('1'), tag: `${ repo }:current`, created: '2026-12-10T04:00:00Z' },

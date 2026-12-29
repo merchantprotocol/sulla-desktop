@@ -38,7 +38,7 @@ The bridge between routines and functions is the new canvas node:
 
 ## 4. The three runtime containers
 
-Standalone repo: [`sulla-runtimes`](../../sulla-runtimes/). Each runtime container lives there — extracted out of sulla-desktop so CI can build + publish images to `ghcr.io/merchantprotocol/sulla-<name>` independently. Runtimes listen on `127.0.0.1:30118`, `:30119`, `:30120` respectively. Bind-mount `~/sulla/functions/` → `/var/functions` read-only. These execute **functions**, never routines.
+Standalone repo: [`sulla-runtimes`](../../sulla-runtimes/). Each runtime container lives there — extracted out of sulla-desktop so CI can build + publish images to `ghcr.io/praxeic/sulla-<name>` independently. Runtimes listen on `127.0.0.1:30118`, `:30119`, `:30120` respectively. Bind-mount `~/sulla/functions/` → `/var/functions` read-only. These execute **functions**, never routines.
 
 An earlier doc draft also listed an `agent-runtime` — that has been dropped. Agent-style LLM nodes live as the `agent` subtype in a routine and talk to the Sulla LLM gateway directly.
 

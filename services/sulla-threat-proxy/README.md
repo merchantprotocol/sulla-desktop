@@ -1,6 +1,6 @@
 # Sulla threat proxy
 
-`ghcr.io/merchantprotocol/sulla-threat-proxy` scans the web traffic of agent
+`ghcr.io/praxeic/sulla-threat-proxy` scans the web traffic of agent
 containers on the Sulla runtime: mitmdump in transparent mode with three addons.
 
 - `addons/url_filter.py`: URL reputation (URLhaus blocklist, then Google Safe
