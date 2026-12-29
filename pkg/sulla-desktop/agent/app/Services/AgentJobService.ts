@@ -319,6 +319,26 @@ async markTaskPromoted(jobId: string, taskIndex: number): Promise<AgentJobTask |
   return job?.tasks[taskIndex];
 }
 
+/** Clear a promoted hidden task's marker after its renderer tab closes. */
+async clearPromotedTaskForTab(contractId: string, threadId: string): Promise<boolean> {
+  const separator = contractId.lastIndexOf('#');
+  if (separator <= 0) return false;
+
+  const jobId = contractId.slice(0, separator);
+  const taskIndexText = contractId.slice(separator + 1);
+  if (!/^(0|[1-9]\d*)$/.test(taskIndexText)) return false;
+  const taskIndex = Number(taskIndexText);
+  if (!Number.isSafeInteger(taskIndex)) return false;
+
+  const job = await this.states.mutateJob(jobId, current => {
+    const task = current.tasks[taskIndex];
+    if (!task || current.visibility === 'tab' || task.visibility === 'tab' || task.threadId !== threadId || task.promotedToTab !== true) return undefined;
+    const tasks = current.tasks.map((candidate, index) => index === taskIndex ? { ...candidate, promotedToTab: false } : candidate);
+    return { ...current, tasks };
+  });
+  return Boolean(job);
+}
+
 /** Fail a whole job, or only taskIndex when one task's recovery failed. */
 async failJob(jobId: string, error: string, taskIndex?: number): Promise<AgentJobFailureOutcome> {
   if (taskIndex !== undefined) {

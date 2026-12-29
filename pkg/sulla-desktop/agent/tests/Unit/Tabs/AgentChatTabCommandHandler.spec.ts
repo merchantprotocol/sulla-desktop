@@ -41,6 +41,7 @@ function harness(initial: { id: string; human?: boolean }[] = [{ id: 'human-1' }
     activate:  vi.fn((id: string) => { active = id; }),
     switchTo:  vi.fn(async(id: string) => { active = id; }),
     bindThread: vi.fn(),
+    tabClosed: vi.fn(),
   } satisfies AgentChatTabCommandPorts;
   let handler!: AgentChatTabCommandHandler;
   const reaper = new AgentTabIdleReaper((id) => handler.closeIdle(id), id => active === id, clock);
@@ -187,5 +188,30 @@ describe('closing the active agent tab', () => {
     h.handler.open(agentArgs(1, { openedBy: 'human' }));
     expect(await h.handler.close({ contractId: 'job-1' })).toBe(false);
     expect(h.ports.closeTab).not.toHaveBeenCalled();
+  });
+});
+
+// Catches: a closed promoted tab leaving its task promoted, or a transferred tab being treated as closed
+describe('promoted tab close notification', () => {
+  it('fires tabClosed once per removed contract tab and never for tabs still open', () => {
+    // risk: routing — decision cards must return to the parent exactly when the tab really closes.
+    const h = harness();
+    const gone = h.handler.open(agentArgs(1))!;
+    h.handler.open(agentArgs(2));
+    h.tabs.splice(h.tabs.indexOf(gone), 1);
+    h.handler.onTabsChanged(h.tabs.map(t => t.id));
+    h.handler.onTabsChanged(h.tabs.map(t => t.id));
+    expect(h.ports.tabClosed).toHaveBeenCalledTimes(1);
+    expect(h.ports.tabClosed).toHaveBeenCalledWith('job-1', 'thread-1');
+  });
+
+  it('does not fire for a tab transferred to another window', () => {
+    // risk: routing — a transfer is not a close; the moved tab keeps its cards.
+    const h = harness();
+    const moved = h.handler.open(agentArgs(1))!;
+    h.handler.forgetTransferred(moved.id);
+    h.tabs.splice(h.tabs.indexOf(moved), 1);
+    h.handler.onTabsChanged(h.tabs.map(t => t.id));
+    expect(h.ports.tabClosed).not.toHaveBeenCalled();
   });
 });

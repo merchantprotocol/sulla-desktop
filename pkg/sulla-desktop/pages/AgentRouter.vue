@@ -497,8 +497,14 @@ const agentChatTabs = new AgentChatTabCommandHandler({
   activate:    tabId => router.push(`/Browser/${ tabId }`),
   switchTo:    tabId => router.replace(`/Browser/${ tabId }`),
   bindThread:  (tabId, threadId) => localStorage.setItem(`chat_threadId_sulla-desktop_${ tabId }`, threadId),
+  tabClosed:   (contractId, threadId) => ipcRenderer.invoke('agent-tab:closed', { contractId, threadId }),
 }, new ActiveTabHistory(), agentTabIdleReaper);
 agentChatTabs.adoptOpenTabs();
+const onAgentTabTransferRelease = (event: Event) => {
+  const tabId = (event as CustomEvent<{ tabId?: unknown }>).detail?.tabId;
+  if (typeof tabId === 'string') agentChatTabs.forgetTransferred(tabId);
+};
+window.addEventListener('sulla:browser-tab-transfer-release', onAgentTabTransferRelease);
 watch(activeBrowserTabId, (next, previous) => agentChatTabs.onActiveTabChanged(next, previous), { immediate: true });
 watch(() => browserTabs.map(tab => tab.id).join(','), () => agentChatTabs.onTabsChanged(browserTabs.map(tab => tab.id)));
 
@@ -997,6 +1003,7 @@ onUnmounted(() => {
   WorkspaceTabLauncher.resetShared();
   legacyHiddenTabReleaser.dispose();
   window.removeEventListener(HiddenChatTabPageState.ACTIVITY_EVENT, onHiddenChatPageActivity);
+  window.removeEventListener('sulla:browser-tab-transfer-release', onAgentTabTransferRelease);
   ownerChatNavigation.stop();
   window.removeEventListener('sulla:chrome-ready', onChromeReady);
   ipcRenderer.removeListener('app:shutting-down' as any, onAppShuttingDown as any);

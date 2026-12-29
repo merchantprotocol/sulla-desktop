@@ -94,9 +94,9 @@ class QuestionWaitFixture {
       ? [CHILD_THREAD, PARENT_THREAD, ROOT_THREAD]
       : [threadId],
     cardHop: async(threadId: string) => {
-      if (threadId === CHILD_THREAD) return { visible: false, parentThreadId: PARENT_THREAD, parentChannel: 'fixture-manager-channel' };
-      if (threadId === PARENT_THREAD) return { visible: false, parentThreadId: ROOT_THREAD, parentChannel: DESKTOP };
-      return threadId === ROOT_THREAD ? { visible: true } : null;
+      if (threadId === CHILD_THREAD) return { promotedToTab: false, parentThreadId: PARENT_THREAD, parentChannel: 'fixture-manager-channel' };
+      if (threadId === PARENT_THREAD) return { promotedToTab: false, parentThreadId: ROOT_THREAD, parentChannel: DESKTOP };
+      return threadId === ROOT_THREAD ? { promotedToTab: false } : null;
     },
     taskForThread: async(threadId: string) => {
       const task = this.tasks.get(threadId);
