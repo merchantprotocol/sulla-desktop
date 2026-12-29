@@ -144,7 +144,7 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
     service.activeAborts = new Map([['mobile-relay|cross-channel-thread', {}]]);
-    service.admittedTurns = new Map();
+    service.completionWakeFlights = new Map();
     service.readinessWaits = new Map();
     const handlers = new Map<string, (...args: any[]) => any>();
     const ipc = { handle: (channel: string, handler: (...args: any[]) => any) => handlers.set(channel, handler) };
@@ -152,8 +152,8 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     new ChatRunStateIpcController(ipc, agentWindows, () => service).register();
     const runState = handlers.get('chat:run-state')!;
 
-    expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'cross-channel-thread')).toBe(true);
-    expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'idle-thread')).toBe(false);
+    expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'cross-channel-thread')).toBe('running');
+    expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'idle-thread')).toBe('idle');
     expect(await runState({ sender: 'desktop-window' }, 'sulla-desktop', 'cross-channel-thread')).toBeNull();
   });
 
@@ -165,7 +165,7 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
     Object.assign(service, {
       activeAborts: new Map(),
-      admittedTurns: new Map(),
+      completionWakeFlights: new Map(),
       dispatchedRuns: new Set(),
       heartbeatTurnGates: new Map(),
       readinessWaits: new Map(),
@@ -179,12 +179,12 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const agentWindows = { isAgentWebContents: (sender: unknown) => sender === 'agent-window' };
     new ChatRunStateIpcController(ipc, agentWindows, () => service).register();
 
-    await expect(handlers.get('chat:run-state')!({ sender: 'agent-window' }, 'desktop', 'pending-thread')).resolves.toBe(true);
+    await expect(handlers.get('chat:run-state')!({ sender: 'agent-window' }, 'desktop', 'pending-thread')).resolves.toBe('running');
     expect(wait).toHaveBeenCalledOnce();
 
     releaseReadiness();
     await expect(dispatch).resolves.toBe('accepted');
-    expect(await handlers.get('chat:run-state')!({ sender: 'agent-window' }, 'desktop', 'pending-thread')).toBe(false);
+    expect(await handlers.get('chat:run-state')!({ sender: 'agent-window' }, 'desktop', 'pending-thread')).toBe('idle');
     wait.mockRestore();
   });
 
