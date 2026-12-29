@@ -4,7 +4,7 @@ Sulla Desktop is free software under **GPL-2.0-or-later** (`LICENSE`). Original,
 
 ## Rules for you, the agent
 
-- New Merchant Protocol source files must carry an `SPDX-License-Identifier: GPL-2.0-or-later` header.
+- New Praxeic source files must carry an `SPDX-License-Identifier: GPL-2.0-or-later` header.
 - Preserve all third-party copyright and license notices.
 - Do not copy proprietary Sulla Server source into this repository. Shared Desktop service cores and public interoperability contracts belong here; Server-only adapters, packaging, licensing, and deployment assets do not.
 - Run `node scripts/check-license-headers.mjs` before submitting source changes.

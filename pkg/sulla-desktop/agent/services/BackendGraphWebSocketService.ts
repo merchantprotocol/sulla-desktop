@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -409,7 +409,7 @@ export class BackendGraphWebSocketService {
   /** An unpinned task whose own session still holds its shared writer lease wakes shared (its pin write failed). */
   private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence();
   private readonly capabilityRevocationDetector = new CapabilityRevocationDetector();
-  private readonly lifecycleReconnectLogger = new LifecycleReconnectLogger(console);
+  private readonly lifecycleReconnectLogger = new LifecycleReconnectLogger(Logging.background);
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);

@@ -1,5 +1,5 @@
 <!-- Sulla Desktop · https://sulladesktop.com -->
-<!-- Copyright (c) 2026 Merchant Protocol LLC. -->
+<!-- Copyright (c) 2026 Praxeic Inc. -->
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 <!-- One .side section: <h3>Title <span>count</span></h3>, its rows, and the mockup's .more line. -->
 <script setup lang="ts">

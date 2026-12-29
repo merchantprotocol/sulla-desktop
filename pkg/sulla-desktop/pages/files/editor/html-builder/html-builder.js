@@ -1,6 +1,6 @@
 /*
  * Sulla Desktop · https://sulladesktop.com
- * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * Copyright (c) 2025-2026 Praxeic Inc.
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Origin: pkg/sulla-desktop/pages/files/editor/html-builder/html-builder.js
  * Cloud copy is vendored; edit only in sulla-desktop.

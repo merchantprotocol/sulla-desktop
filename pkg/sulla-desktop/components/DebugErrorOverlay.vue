@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
-<!-- Sulla Desktop · Copyright (c) 2025-2026 Merchant Protocol LLC. -->
+<!-- Sulla Desktop · Copyright (c) 2025-2026 Praxeic Inc. -->
 <script setup lang="ts">
 import { useDebugErrors } from '@pkg/composables/useDebugErrors';
 
