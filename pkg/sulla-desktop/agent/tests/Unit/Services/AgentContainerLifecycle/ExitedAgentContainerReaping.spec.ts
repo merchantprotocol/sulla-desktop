@@ -1476,7 +1476,7 @@ describe('recovery-backup failure backoff', () => {
       },
     }));
 
-    const create = vi.fn(async() => { throw new Error('still failing') });
+    const create = vi.fn(async(_container: AgentContainerInventoryItem) => { throw new Error('still failing') });
     const backoff = new AgentContainerRecoveryBackupBackoffStore(backoffFile, 6 * HOUR, 24 * HOUR, () => clock);
     const runPass = () => pruner(docker, SETTINGS, undefined, undefined, { create, discard: async() => {} }, {
       now: () => clock, recoveryBackupBackoff: backoff,
