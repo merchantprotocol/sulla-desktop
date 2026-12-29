@@ -393,27 +393,27 @@ describe('InFlightResultFallback.recordResult', () => {
 
   it('reports a lower revision as stale and keeps the stored result', () => {
     const f = tracked();
-    f.recordResult(envelope({ resultRevision: 3, result: { v: 3 } }), 'user-1');
-    const decision = f.recordResult(envelope({ resultRevision: 2, result: { v: 2 } }), 'user-1');
+    f.recordResult(envelope({ resultRevision: 3, result: { success: true, result: { v: 3 } } }), 'user-1');
+    const decision = f.recordResult(envelope({ resultRevision: 2, result: { success: true, result: { v: 2 } } }), 'user-1');
     expect(decision.kind).toBe('stale');
-    if (decision.kind === 'stale') expect(decision.result.result).toEqual({ v: 3 });
+    if (decision.kind === 'stale') expect(decision.result.result).toEqual({ success: true, result: { v: 3 } });
   });
 
   it('rejects the same revision with a different payload as a conflict', () => {
     const f = tracked();
-    f.recordResult(envelope({ result: { v: 'a' } }), 'user-1');
-    expect(f.recordResult(envelope({ result: { v: 'b' } }), 'user-1')).toEqual({ kind: 'rejected', reason: 'conflict' });
+    f.recordResult(envelope({ result: { success: true, result: { v: 'a' } } }), 'user-1');
+    expect(f.recordResult(envelope({ result: { success: true, result: { v: 'b' } } }), 'user-1')).toEqual({ kind: 'rejected', reason: 'conflict' });
   });
 
   it('lets a higher revision replace a provisional result, but not a final one', () => {
     const provisional = tracked();
-    provisional.recordResult(envelope({ provisional: true, result: { v: 'partial' } }), 'user-1');
-    expect(provisional.recordResult(envelope({ resultRevision: 2, result: { v: 'final' } }), 'user-1'))
+    provisional.recordResult(envelope({ provisional: true, result: { success: true, result: { v: 'partial' } } }), 'user-1');
+    expect(provisional.recordResult(envelope({ resultRevision: 2, result: { success: true, result: { v: 'final' } } }), 'user-1'))
       .toMatchObject({ kind: 'accepted', duplicate: false });
 
     const final = tracked();
-    final.recordResult(envelope({ result: { v: 'final' } }), 'user-1');
-    expect(final.recordResult(envelope({ resultRevision: 2, result: { v: 'later' } }), 'user-1'))
+    final.recordResult(envelope({ result: { success: true, result: { v: 'final' } } }), 'user-1');
+    expect(final.recordResult(envelope({ resultRevision: 2, result: { success: true, result: { v: 'later' } } }), 'user-1'))
       .toEqual({ kind: 'rejected', reason: 'conflict' });
   });
 
