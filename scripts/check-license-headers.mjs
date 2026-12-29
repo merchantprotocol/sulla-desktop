@@ -27,7 +27,8 @@ const THIRD_PARTY_NOTICE_ALLOWLIST = new Set([
 const FAIR_CODE_PATTERN = new RegExp(['Sulla', 'Fair-Code'].join('[ -]'), 'i');
 const SPDX_PATTERN = /SPDX-License-Identifier:\s*([^\s*<>]+)/;
 // Praxeic Inc holds the copyright since the Dec 2026 IP transfer; new headers must not name the former holder.
-const FORMER_HOLDER_PATTERN = /^.*copyright.*Merchant Protocol,? LLC.*$/im;
+// Matches the attribution form only ("Copyright (c) <years> <former holder>"), not prose that mentions both words.
+const FORMER_HOLDER_PATTERN = /copyright\s*(?:\(c\)|©)?\s*(?:\d{4}(?:\s*[-–,]\s*\d{4})*,?\s*)?Merchant Protocol,? LLC/i;
 
 /**
  * Checks that every tracked source file declares a GPL-compatible SPDX identifier, either in its
