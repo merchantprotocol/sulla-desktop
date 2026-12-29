@@ -104,6 +104,7 @@ export class RemoteTabRegistry {
     case 'working': return 'working';
     case 'quiet':   return 'quiet';
     case 'waiting': return 'waiting';
+    case 'monitoring': return 'waiting';
     case 'idle':    return running ? 'working' : 'idle';
     default:        return running ? 'working' : 'idle';
     }

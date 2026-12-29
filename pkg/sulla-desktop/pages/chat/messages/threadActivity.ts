@@ -242,14 +242,6 @@ export function deriveThreadActivity(input: ThreadActivityInput): ThreadActivity
   ];
   const has = (state: ThreadActivityState) => items.some(item => item.state === state);
   const count = (state: ThreadActivityState) => items.filter(item => item.state === state).length;
-  const monitoredManagers = input.agents.filter(row => row.state === 'parked' && row.waitingOnChildren > 0);
-  const nextWakeTimes = [
-    ...input.agents
-      .filter(row => row.state === 'parked' && row.wakeAt)
-      .map(row => Date.parse(row.wakeAt!)),
-    ...(armedHeartbeat?.nextAt != null ? [armedHeartbeat.nextAt] : []),
-  ].filter(Number.isFinite);
-  const nextWakeAt = nextWakeTimes.length ? Math.min(...nextWakeTimes) : undefined;
 
   let heartbeatCountdown: ThreadActivityCountdown | null = null;
   if (armedHeartbeat) {
@@ -293,20 +285,6 @@ export function deriveThreadActivity(input: ThreadActivityInput): ThreadActivity
       ...(count('quiet') ? [`${ plural(count('quiet'), 'agent') } quiet`] : []),
     ];
     detail = parts.join(' · ');
-  } else if (monitoredManagers.length > 0 && nextWakeAt !== undefined) {
-    state = 'monitoring';
-    const manager = monitoredManagers[0];
-    const totalChildren = monitoredManagers.reduce((sum, row) => sum + Math.max(0, row.waitingOnChildren), 0);
-    const latest = manager.lastCheckinSummary?.trim();
-    detail = `${ manager.label } waiting on ${ plural(manager.waitingOnChildren, 'agent') }${ latest ? ` · Latest: ${ latest }` : '' }`;
-    parts = [detail, ...(armedHeartbeat ? [`heartbeat every ${ armedHeartbeat.intervalMinutes } min`] : [])];
-    const cd = formatCountdown(nextWakeAt - now, 'waking now…');
-    countdown = {
-      text:    cd.expired ? cd.text : `next wake in ${ cd.text }`,
-      expired: cd.expired,
-      kind:    'monitoring',
-    };
-    if (totalChildren > manager.waitingOnChildren) parts.push(`${ totalChildren } active descendants`);
   } else if (input.running || has('working')) {
     state = 'working';
     const workingCount = count('working');

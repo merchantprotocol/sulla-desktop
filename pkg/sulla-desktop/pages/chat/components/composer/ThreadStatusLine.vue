@@ -582,7 +582,6 @@ watch(needsLiveTick, shouldTick => {
 
 watch(() => activity.value.state, state => {
   if (state === 'idle') {
-    stopTickTimer();
     open.value = false;
   }
 });
