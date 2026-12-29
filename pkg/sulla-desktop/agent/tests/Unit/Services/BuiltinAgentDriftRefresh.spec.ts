@@ -25,6 +25,10 @@ class FakeDb {
   initialExportCompletedAt: Date | null = null;
   missingTables = false;
   readonly inserted: { packageKey: string; fileId: string; versionId: string }[] = [];
+  /** Number of INSERT statements sent to the ledger (a multi-row insert counts once). */
+  insertStatements = 0;
+  /** Make the ledger INSERT throw (a transient database failure). */
+  failLedgerInsert = false;
 
   query = async(sql: string, params: unknown[] = []): Promise<any[]> => {
     if (sql.includes('FROM use_case_files_export_ledger')) {
@@ -34,8 +38,12 @@ class FakeDb {
     }
     if (sql.includes('INSERT INTO use_case_files_export_ledger')) {
       if (this.missingTables) throw Object.assign(new Error('relation "use_case_files_export_ledger" does not exist'), { code: '42P01' });
-      const [packageKey, , fileId, versionId] = params as string[];
-      if (!this.ledger.some(row => row.package_key === packageKey)) {
+      if (this.failLedgerInsert) throw new Error('connection terminated unexpectedly');
+      this.insertStatements++;
+      // Params: [firstKey, artifactHash, fileId, versionId, ...otherKeys] for one multi-row statement.
+      const [firstKey, , fileId, versionId, ...otherKeys] = params as string[];
+      for (const packageKey of [firstKey, ...otherKeys]) {
+        if (this.ledger.some(row => row.package_key === packageKey)) continue;
         this.ledger.push({ package_key: packageKey, anchor_file_id: fileId, anchor_version_id: versionId, completed_at: new Date() });
         this.inserted.push({ packageKey, fileId, versionId });
       }
@@ -276,9 +284,86 @@ describe('installed built-ins follow the bundle unless the human customized them
     expect(text).not.toContain('/mnt/worktrees/<repo>-uitest-<goal-slug>');
   });
 
-  // Pending Opus must-fix round 1 (sub-PR fix/builtin-drift-review-1, not on the epic yet); enable once it lands.
-  it.todo('does not leave a refreshed row without a ledger entry when the superseded-export insert throws (rolled back or retried next boot)');
-  it.todo('keeps a legacy sha256: row where only agent_awareness was changed by a human');
+  // Story: An untouched pre-0186 auto-exported built-in is never left refreshed without its superseded-export ledger row
+  //        (otherwise Files would overwrite the refreshed agent with its stale exported copy on the next boot).
+  // Asked: 2026-12-28 · Source: Coding Manager brief "built-in drift" (reset-fix follow-ups, PR #4745)
+  // Catches: the refresh committing while the ledger insert failed.
+  it('keeps the old row when the superseded-export insert throws, then commits both on the next boot', async() => {
+    await install(stale(), true);
+    fake.initialExportCompletedAt = new Date('2026-12-09T00:00:00Z');
+    const before = structuredClone(fake.table.stored('qa-manager')!);
+    const updatesBefore = fake.table.updates.length;
+    fake.failLedgerInsert = true;
+
+    const failed = await seedBuiltinAgents([spec()], policy);
+
+    expect(failed.refreshed).toBe(0);
+    expect(failed.errors).toHaveLength(1);
+    expect(failed.errors[0]).toContain('qa-manager');
+    expect(fake.table.updates).toHaveLength(updatesBefore);
+    expect(fake.table.stored('qa-manager')!.prompt_content).toBe(before.prompt_content);
+    expect(fake.table.stored('qa-manager')!.builtin_hash).toBe(before.builtin_hash);
+    expect(fake.ledger).toEqual([]);
+
+    fake.failLedgerInsert = false;
+    const retried = await seedBuiltinAgents([spec()], policy);
+
+    expect(retried.errors).toEqual([]);
+    expect(retried.refreshed).toBe(1);
+    expect(fake.table.stored('qa-manager')!.prompt_content).toBe(spec().prompt);
+    expect(fake.inserted).toEqual([{ packageKey: 'agents/qa-manager', fileId: FILE_ID, versionId: VERSION_ID }]);
+  });
+
+  // Story: A built-in whose awareness switch the human changed keeps that choice across an upgrade; untouched ones still update.
+  // Asked: 2026-12-28 · Source: Coding Manager brief "built-in drift" (reset-fix follow-ups, PR #4745)
+  // Catches: a legacy sha256: hash (which ignores agent_awareness) letting the refresh overwrite a human's awareness choice.
+  describe('legacy sha256: rows and agent_awareness', () => {
+    const lead = (prompt: string) => spec({ slug: 'coding-manager', name: 'Coding Manager', prompt });
+    const worker = (prompt: string, agentAwareness: boolean) => spec({ slug: 'builder', name: 'Builder', prompt, agentAwareness });
+
+    it('keeps a default-on lead the human switched off', async() => {
+      await installLegacy(lead(stale().prompt));
+      fake.table.write('coding-manager', { agent_awareness: false });
+
+      const summary = await seedBuiltinAgents([lead(spec().prompt)], policy);
+
+      expect(summary.refreshed).toBe(0);
+      expect(fake.table.stored('coding-manager')!.prompt_content).toBe(stale().prompt);
+      expect(fake.table.stored('coding-manager')!.agent_awareness).toBe(false);
+    });
+
+    it('keeps a default-off worker the human switched on', async() => {
+      await installLegacy(worker(stale().prompt, false));
+      fake.table.write('builder', { agent_awareness: true });
+
+      const summary = await seedBuiltinAgents([worker(spec().prompt, false)], policy);
+
+      expect(summary.refreshed).toBe(0);
+      expect(fake.table.stored('builder')!.prompt_content).toBe(stale().prompt);
+      expect(fake.table.stored('builder')!.agent_awareness).toBe(true);
+    });
+
+    it('still refreshes an untouched row that equals the bundle', async() => {
+      await installLegacy(lead(stale().prompt));
+
+      const summary = await seedBuiltinAgents([lead(spec().prompt)], policy);
+
+      expect(summary.errors).toEqual([]);
+      expect(summary.refreshed).toBe(1);
+      expect(fake.table.stored('coding-manager')!.prompt_content).toBe(spec().prompt);
+    });
+
+    it('still refreshes an untouched row still on the 0172 default when the bundle changed it', async() => {
+      await installLegacy(worker(stale().prompt, false));
+
+      const summary = await seedBuiltinAgents([worker(spec().prompt, true)], policy);
+
+      expect(summary.errors).toEqual([]);
+      expect(summary.refreshed).toBe(1);
+      expect(fake.table.stored('builder')!.prompt_content).toBe(spec().prompt);
+      expect(fake.table.stored('builder')!.agent_awareness).toBe(true);
+    });
+  });
 
   it('ships no built-in whose rendered text mentions /mnt/worktrees', () => {
     for (const bundled of getBuiltinAgentSpecs()) {
@@ -310,5 +395,6 @@ describe('Files link provenance', () => {
 
     await repo.recordSupersededExport('quick-fixer', FILE_ID, VERSION_ID);
     expect(fake.inserted.map(row => row.packageKey).sort()).toEqual(['agents/codex-luna-worker', 'agents/quick-fixer']);
+    expect(fake.insertStatements).toBe(1);
   });
 });
