@@ -65,7 +65,7 @@ export class CoreVendor {
         }
       }
       const manifest = {
-        sourceRepository: 'https://github.com/merchantprotocol/sulla-core',
+        sourceRepository: 'https://github.com/praxeic/sulla-core',
         sourceRef: this.ref,
         sourceCommit,
         packages: packages.map(({ name, version, file }) => ({

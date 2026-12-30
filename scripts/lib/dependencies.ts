@@ -366,7 +366,7 @@ export async function * iterateIterator<T, U>(input: AsyncIterable<T>, fn: (_: T
 export type IssueOrPullRequest = Awaited<ReturnType<Octokit['rest']['search']['issuesAndPullRequests']>>['data']['items'][0];
 
 /**
- * Represents the main Sulla Desktop repo (merchantprotocol/sulla-desktop
+ * Represents the main Sulla Desktop repo (praxeic/sulla-desktop
  * as of the time of writing) or one of its forks.
  */
 export class SullaDesktopRepository {

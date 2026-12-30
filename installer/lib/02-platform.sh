@@ -14,8 +14,8 @@
 # ---------------------------------------------------------------------------
 # Config constants
 # ---------------------------------------------------------------------------
-REPO_URL="https://github.com/merchantprotocol/sulla-desktop.git"
-REPO_OWNER="merchantprotocol"
+REPO_URL="https://github.com/praxeic/sulla-desktop.git"
+REPO_OWNER="praxeic"
 REPO_NAME="sulla-desktop"
 REPO_DIR=""
 INSTALL_DIR="$HOME/.sulla-desktop"

@@ -286,6 +286,54 @@ it('trims a freshly ingested old-event backfill', async() => {
   expect((await repository.getStorageStats()).rowCount).toBe(0);
 });
 
+// risk: transcript data loss — a CLI prompt snapshot must outlive the retention horizon by the full reuse window.
+it('keeps a CLI prompt snapshot until every reference can age out of retention', async() => {
+  const { db, repository } = await fixture();
+  const snapshotId = 'cli-prompt-snapshot';
+  const snapshot = {
+    ...message(0, {
+      type: 'prompt_snapshot', snapshotId, snapshotSource: 'cli_event_prompt',
+      snapshotField: 'prompt', payload: { prompt: 'reused prompt' },
+    }),
+    event_type: 'prompt_snapshot',
+  };
+  const reference = {
+    ...message(20, {
+      type: 'cli_event', direction: 'prompt', promptRef: snapshotId,
+      promptFieldRefs: { prompt: snapshotId }, event: { type: 'prompt' },
+    }),
+    event_type: 'cli_event',
+  };
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 40, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [snapshot, reference],
+  });
+  await db.exec(`
+    UPDATE agent_transcript_messages
+    SET event_at = CASE
+      WHEN event_type = 'prompt_snapshot' THEN now() - interval '3 days 23 hours'
+      ELSE now() - interval '2 days 23 hours'
+    END
+  `);
+
+  await repository.pruneOldest({ retentionAgeDays: 3, limit: 10 });
+  const retained = (await db.query<{ event_type: string | null; raw_event: Record<string, unknown> }>(
+    'SELECT event_type, raw_event FROM agent_transcript_messages ORDER BY id',
+  )).rows;
+  expect(retained.map(row => row.event_type)).toEqual(['prompt_snapshot', 'cli_event']);
+  expect(retained[0].raw_event.snapshotId).toBe(snapshotId);
+
+  await db.exec(`
+    UPDATE agent_transcript_messages
+    SET event_at = CASE
+      WHEN event_type = 'prompt_snapshot' THEN now() - interval '4 days 1 hour'
+      ELSE now() - interval '3 days 1 hour'
+    END
+  `);
+  expect((await repository.pruneOldest({ retentionAgeDays: 3, limit: 10 })).deletedRows).toBe(2);
+});
+
 // Story: A restart between bounded retention batches leaves live row and byte accounting exact
 // Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A9
 // Catches: restart-mid-sweep counter drift or a later reconciling sweep double-decrementing prior deletes

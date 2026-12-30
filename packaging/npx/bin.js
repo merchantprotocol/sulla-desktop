@@ -23,7 +23,7 @@ const os = require('os');
 const path = require('path');
 const { Readable } = require('stream');
 
-const REPO = 'merchantprotocol/sulla-desktop';
+const REPO = 'praxeic/sulla-desktop';
 const RELEASES_BASE = 'https://releases.sulladesktop.com';
 const APP_NAME = 'Sulla Desktop';
 const PKG = require('./package.json');

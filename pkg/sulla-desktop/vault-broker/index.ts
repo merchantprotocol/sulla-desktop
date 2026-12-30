@@ -88,7 +88,7 @@ export interface VaultBrokerServiceIdentity {
 export type VaultBrokerIdentityProvider = () => Promise<VaultBrokerServiceIdentity>;
 export type VaultBrokerFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
-/** Desktop always uses its local container vault; hosted vault mode moved to merchantprotocol/sulla-server. */
+/** Desktop always uses its local container vault; hosted vault mode moved to praxeic/sulla-server. */
 export function usesContainerVaultAuthority(): boolean {
   return true;
 }

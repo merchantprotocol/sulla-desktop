@@ -14,7 +14,7 @@ import semver from 'semver';
 
 import { readDependencyVersions, getOctokit, SullaDesktopRepository, IssueOrPullRequest } from 'scripts/lib/dependencies';
 
-const GITHUB_OWNER = process.env.GITHUB_REPOSITORY?.split('/')[0] || 'merchantprotocol';
+const GITHUB_OWNER = process.env.GITHUB_REPOSITORY?.split('/')[0] || 'praxeic';
 const GITHUB_REPO = process.env.GITHUB_REPOSITORY?.split('/')[1] || 'sulla-desktop';
 const DOCKER_CLI_OWNER = process.env.DOCKER_CLI_OWNER || 'docker';
 const DOCKER_CLI_REPO = process.env.DOCKER_CLI_REPO || 'cli';

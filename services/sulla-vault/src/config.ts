@@ -6,7 +6,7 @@
 /**
  * The Desktop vault runs only in local desktop mode. Hosted server mode
  * (Accounts-backed identity, org console, bootstrap CLI, browser sync origin)
- * lives in merchantprotocol/sulla-server; this image refuses to start as a server.
+ * lives in praxeic/sulla-server; this image refuses to start as a server.
  */
 export type VaultMode = 'desktop';
 

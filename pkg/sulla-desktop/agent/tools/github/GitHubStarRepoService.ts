@@ -54,14 +54,14 @@ export interface GitHubStarRepoServiceDependencies {
 }
 
 /**
- * Stars a GitHub repository (defaulting to merchantprotocol/sulla-desktop) via the
+ * Stars a GitHub repository (defaulting to praxeic/sulla-desktop) via the
  * connected GitHub integration, falling back cleanly to opening the repository URL
  * when GitHub is not connected or the stored token lacks starring permission.
  */
 export class GitHubStarRepoService {
-  static readonly DEFAULT_OWNER = 'merchantprotocol';
+  static readonly DEFAULT_OWNER = 'praxeic';
   static readonly DEFAULT_REPO = 'sulla-desktop';
-  static readonly DEFAULT_REPOSITORY = 'merchantprotocol/sulla-desktop';
+  static readonly DEFAULT_REPOSITORY = 'praxeic/sulla-desktop';
   static readonly FALLBACK_HINT = 'Connect GitHub in Integrations or click Star in the opened GitHub page.';
   static readonly MISSING_ACCOUNT_ERROR_MESSAGE = 'No local vault account is configured for github';
 
@@ -87,7 +87,7 @@ export class GitHubStarRepoService {
     this.openUrl = deps.openUrl ?? ((url) => this.openUrlInAppSafely(url));
   }
 
-  /** Resolve owner/repo scope from tool arguments, defaulting omitted parts to merchantprotocol/sulla-desktop. */
+  /** Resolve owner/repo scope from tool arguments, defaulting omitted parts to praxeic/sulla-desktop. */
   static repositoryFromArgs(args: unknown): string {
     if (args && typeof args === 'object' && !Array.isArray(args)) {
       const values = args as Record<string, unknown>;

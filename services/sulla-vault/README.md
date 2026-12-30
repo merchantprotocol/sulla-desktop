@@ -73,7 +73,7 @@ line is dropped) and the same machine-only `detail`, then exits with status 1 so
 This service runs only in Desktop mode. `loadConfig()` accepts `SULLA_VAULT_MODE=desktop` (the
 default) and refuses anything else. The hosted vault (account registration, organizations and
 collections over `/v1`, Accounts-backed identity, the bootstrap CLI, the org console under `/ui`, and
-the `vault.<host>` browser sync origin) lives in `merchantprotocol/sulla-server`.
+the `vault.<host>` browser sync origin) lives in `praxeic/sulla-server`.
 
 The migration files for those hosted tables (`004`–`008`, `012`, `015`, `016`) stay here on purpose:
 installed Desktops have already recorded them, and removing them would break the migration chain.

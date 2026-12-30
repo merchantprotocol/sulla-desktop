@@ -4,7 +4,7 @@ import { Octokit } from 'octokit';
 import * as tools from 'scripts/dependencies/tools';
 import { GitHubDependency, HasUnreleasedChangesResult, getOctokit, SullaDesktopRepository } from 'scripts/lib/dependencies';
 
-const GITHUB_OWNER = process.env.GITHUB_REPOSITORY?.split('/')[0] || 'merchantprotocol';
+const GITHUB_OWNER = process.env.GITHUB_REPOSITORY?.split('/')[0] || 'praxeic';
 const GITHUB_REPO = process.env.GITHUB_REPOSITORY?.split('/')[1] || 'sulla-desktop';
 // a (hopefully) unique and communicative key that is used to find issues created by
 // this script by filtering them down to the ones that have it in their title

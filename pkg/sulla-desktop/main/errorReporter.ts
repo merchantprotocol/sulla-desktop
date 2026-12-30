@@ -20,8 +20,8 @@ import { CLOUD_API_BASE } from '@pkg/main/cloud/cloudEndpoints';
 import { InstallIdStore } from '@pkg/main/installId';
 import { SupportStateStore } from '@pkg/main/supportState';
 import { supportTimeline } from '@pkg/main/supportTimeline';
+import { ERROR_REPORT_ORIGIN } from '@pkg/utils/cloudOrigin';
 
-const ERROR_REPORT_URL = 'https://error-reports.merchantprotocol.com';
 const MAX_ERROR_MESSAGE_LENGTH = 1_024;
 const MAX_STACK_TRACE_LENGTH = 8 * 1_024;
 
@@ -125,7 +125,7 @@ export async function submitErrorReport(report: ErrorReportPayload): Promise<{ s
   void submitCloudError(payload);
 
   try {
-    const response = await Electron.net.fetch(`${ ERROR_REPORT_URL }/`, {
+    const response = await Electron.net.fetch(`${ ERROR_REPORT_ORIGIN }/`, {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify(payload),

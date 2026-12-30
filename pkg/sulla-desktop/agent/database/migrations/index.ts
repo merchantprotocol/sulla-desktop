@@ -211,6 +211,7 @@ import { up as up_0224, down as down_0224 } from './0224_agent_job_detached_pare
 import { up as up_0225, down as down_0225 } from './0225_optional_domain_memory_provenance';
 import { up as up_0226, down as down_0226 } from './0226_agent_job_task_sync_indexed';
 import { ConversationBackendThreadLookupIndex } from './0227_conversation_backend_thread_lookup_index';
+import { AgentTranscriptCliPromptSnapshotIndex } from './0228_agent_transcript_cli_prompt_snapshot_index';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -417,4 +418,5 @@ export const migrationsRegistry = [
   { name: '0225_optional_domain_memory_provenance', up: up_0225, down: down_0225 },
   { name: '0226_agent_job_task_sync_indexed', up: up_0226, down: down_0226 },
   { name: '0227_conversation_backend_thread_lookup_index', up: ConversationBackendThreadLookupIndex.up, down: ConversationBackendThreadLookupIndex.down, transactional: false },
+  { name: '0228_agent_transcript_cli_prompt_snapshot_index', up: AgentTranscriptCliPromptSnapshotIndex.up, down: AgentTranscriptCliPromptSnapshotIndex.down, transactional: false },
 ] as const;

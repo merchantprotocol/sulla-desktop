@@ -152,7 +152,7 @@ async function starGitHub() {
   try {
     const result = await ipcRenderer.invoke('support:star-github') as GitHubStarRepoResult;
     notice.value = result?.starred
-      ? 'Starred merchantprotocol/sulla-desktop on GitHub ★'
+      ? 'Starred praxeic/sulla-desktop on GitHub ★'
       : 'Opened GitHub — click Star to support Sulla';
   } catch (error) {
     notice.value = errorParser.parse(error, 'Could not star Sulla on GitHub right now.').message;

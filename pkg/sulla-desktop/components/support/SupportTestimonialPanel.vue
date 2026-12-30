@@ -138,7 +138,7 @@ async function starSullaOnGitHub(): Promise<void> {
   try {
     const result = await ipcRenderer.invoke('support:star-github') as GitHubStarRepoResult;
     const message = result?.starred
-      ? 'Starred merchantprotocol/sulla-desktop on GitHub ★'
+      ? 'Starred praxeic/sulla-desktop on GitHub ★'
       : 'Opened GitHub — click Star to support Sulla';
     starFeedback.value = message;
     emit('notice', message);

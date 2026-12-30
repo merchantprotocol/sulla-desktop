@@ -21,7 +21,7 @@ export class VaultConsoleRoutes {
 
     // Any other /v1 path is refused. The local vault never exposes wrapped keys,
     // JWT CRUD, or the retired broker credential endpoint, even to a token issued
-    // before a lock. (The hosted ciphertext API moved to merchantprotocol/sulla-server.)
+    // before a lock. (The hosted ciphertext API moved to praxeic/sulla-server.)
     app.use('/v1', (_request, response) => {
       response.status(404).json({ error: 'not_found', message: 'This API is unavailable in local vault mode' });
     });

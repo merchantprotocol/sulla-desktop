@@ -42,7 +42,7 @@ const DEFAULT_SOCKET_PATH = process.platform === 'win32'
 const PLIST_LABEL = 'com.audiodriver.agent';
 const PLIST_PATH = '/Library/LaunchDaemons/com.audiodriver.agent.plist';
 const BINARY_PATH = '/usr/local/bin/audio-driver';
-const INSTALL_REPO = 'https://raw.githubusercontent.com/merchantprotocol/sulla-audio/main/install.sh';
+const INSTALL_REPO = 'https://raw.githubusercontent.com/praxeic/sulla-audio/main/install.sh';
 
 const HEADER_SIZE = 5; // 1 byte source + 4 bytes length
 

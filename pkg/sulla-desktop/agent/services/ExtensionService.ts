@@ -15,7 +15,7 @@ import paths from '@pkg/utils/paths';
 import { loopbackOrigin } from '@pkg/utils/instance';
 import { WindowBootTelemetry } from '@pkg/agent/startup/WindowBootTelemetry';
 
-const MARKETPLACE_URL = 'https://raw.githubusercontent.com/merchantprotocol/sulla-recipes/refs/heads/main/index.yaml';
+const MARKETPLACE_URL = 'https://raw.githubusercontent.com/praxeic/sulla-recipes/refs/heads/main/index.yaml';
 const CACHE_TTL_MS = 1 * 60 * 1000;
 
 export interface MarketplaceEntry {

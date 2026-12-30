@@ -18,7 +18,7 @@ scope: [tool-extensions]
 **Tools:**
 <!-- tools:generated:start -->
 - `sulla extensions/get_extension_status '{"id":"<id>"}'`: Check whether an extension is running, stopped, or not installed. Use before start/stop to avoid surprises. Required: id. Optional: none.
-- `sulla extensions/install_extension '{"id":"<id>"}'`: Install an extension from the marketplace. Provide the extension ID in slug:version format (e.g. "docker.io/merchantprotocol/stirling-pdf:2026.02"). The extension will be started automatically after installation. Required: id. Optional: none.
+- `sulla extensions/install_extension '{"id":"<id>"}'`: Install an extension from the marketplace. Provide the extension ID in slug:version format (e.g. "docker.io/<namespace>/<image>:<tag>"). The extension will be started automatically after installation. Required: id. Optional: none.
 - `sulla extensions/list_extension_catalog '{}'`: List all available extensions from the Sulla marketplace catalog. Optionally filter by category or search query. Required: none. Optional: category, query.
 - `sulla extensions/list_installed_extensions '{}'`: List all currently installed extensions with their versions, URLs, and upgrade status. Required: none. Optional: none.
 - `sulla extensions/start_extension '{"id":"<id>"}'`: Start a previously-installed extension (recipe). The container stack comes back up; web UIs and integrations become reachable again. Required: id. Optional: none.

@@ -36,10 +36,10 @@ npx wrangler deploy
 # Generate the token once and store it in both places without printing it.
 TOKEN=$(openssl rand -hex 32)
 printf %s "$TOKEN" | npx wrangler secret put UPLOAD_TOKEN
-printf %s "$TOKEN" | gh secret set RELEASES_UPLOAD_TOKEN -R merchantprotocol/sulla-desktop
+printf %s "$TOKEN" | gh secret set RELEASES_UPLOAD_TOKEN -R praxeic/sulla-desktop
 unset TOKEN
 
-gh variable set RELEASES_UPLOAD_URL --body "https://<worker>.workers.dev" -R merchantprotocol/sulla-desktop
+gh variable set RELEASES_UPLOAD_URL --body "https://<worker>.workers.dev" -R praxeic/sulla-desktop
 ```
 
 Notes:

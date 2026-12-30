@@ -11,7 +11,7 @@ running app or tasks. Only restart the disposable profile when testing recovery.
   composer/IPC regressions). The runtime suite is remote; do not install or
   run it in the shared VM checkout.
 - The package pipeline is not a pre-merge PR build. After integration into
-  main, dispatch [Package](https://github.com/merchantprotocol/sulla-desktop/actions/workflows/package.yaml)
+  main, dispatch [Package](https://github.com/praxeic/sulla-desktop/actions/workflows/package.yaml)
   with `publish_channel=artifacts-only` on main. Verify that run's head
   includes the repair. Open its Actions run → **Artifacts** →
   `Sulla Desktop-mac.arm64.zip` (Apple Silicon) or `Sulla Desktop-mac.x64.zip`

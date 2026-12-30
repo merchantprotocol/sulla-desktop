@@ -61,7 +61,7 @@ The zip contains a single top-level directory (the slug) with three required fil
 └── .recipe-meta.yaml       # AUTO — exporter-managed (bundleSchemaVersion + checksums)
 ```
 
-The three required files + icon match the existing layout in the [`sulla-recipes`](https://github.com/merchantprotocol/sulla-recipes) repo. Authors who already maintain a recipe there can publish to the marketplace by zipping the existing folder as-is.
+The three required files + icon match the existing layout in the [`sulla-recipes`](https://github.com/praxeic/sulla-recipes) repo. Authors who already maintain a recipe there can publish to the marketplace by zipping the existing folder as-is.
 
 ### The two "manifests"
 
@@ -176,7 +176,7 @@ Every other piece of the install pipeline — variable substitution, `.env` writ
 
 ## 8. Relationship to the `sulla-recipes` repo
 
-[`sulla-recipes`](https://github.com/merchantprotocol/sulla-recipes) is the pre-marketplace distribution: a single git repo with every extension's folder under `recipes/<slug>/`. Each folder is already exactly the bundle shape this doc describes.
+[`sulla-recipes`](https://github.com/praxeic/sulla-recipes) is the pre-marketplace distribution: a single git repo with every extension's folder under `recipes/<slug>/`. Each folder is already exactly the bundle shape this doc describes.
 
 Migration path: **no migration needed for bundle contents.** An author can publish an existing sulla-recipes folder to the marketplace by:
 

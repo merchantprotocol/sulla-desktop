@@ -6,6 +6,7 @@
 import { Buffer } from 'node:buffer';
 
 import type { TranscriptReadRecord, TranscriptReadRepositoryPort } from '../Repositories/TranscriptReadRepository';
+import { PromptSnapshotReferenceResolver } from '../../services/PromptSnapshotReferenceResolver';
 
 export interface TranscriptReadInput {
   jobId?: string;
@@ -45,7 +46,10 @@ export class TranscriptReadService {
   private static readonly DEFAULT_LIMIT = 200;
   private static readonly MAX_POSTGRES_BIGINT = BigInt('9223372036854775807');
 
-  constructor(private readonly repository: TranscriptReadRepositoryPort) {}
+  constructor(
+    private readonly repository: TranscriptReadRepositoryPort,
+    private readonly promptSnapshots: PromptSnapshotReferenceResolver = new PromptSnapshotReferenceResolver(),
+  ) {}
 
   async read(input: TranscriptReadInput): Promise<TranscriptReadPage> {
     const threadId = this.normalizedIdentifier(input.threadId);
@@ -55,11 +59,25 @@ export class TranscriptReadService {
     const afterId = this.parseAfterId(input.afterId);
     const limit = this.parseLimit(input.limit);
     const fetchLimit = limit === Number.MAX_SAFE_INTEGER ? limit : limit + 1;
-    const records = threadId
+    const scannedRecords = threadId
       ? await this.repository.readByThreadId(threadId, afterId, fetchLimit)
       : await this.repository.readByJobTask(jobId!, this.parseTaskIndex(input.taskIndex), afterId, fetchLimit);
+    // The SQL repository excludes these before LIMIT. Keep the service boundary
+    // defensive for alternate repository implementations and test doubles.
+    const records = scannedRecords.filter(record => !this.isInternalCliPromptSnapshot(record.raw_event));
     const hasMore = records.length > limit;
-    const rows = records.slice(0, limit).map(record => this.toRow(record));
+    const visibleRecords = records.slice(0, limit);
+    const promptRows = visibleRecords.map(record => ({ threadId: record.thread_id, event: record.raw_event }));
+    const missingSnapshots = this.promptSnapshots.missingSnapshots(promptRows);
+    const storedSnapshots = missingSnapshots.length > 0
+      ? await this.repository.readPromptSnapshots?.(missingSnapshots)
+      : [];
+    const snapshots = (storedSnapshots ?? []).map(snapshot => ({ threadId: snapshot.thread_id, event: snapshot.raw_event }));
+    const resolvedRows = this.promptSnapshots.resolve(promptRows, snapshots);
+    const rows = visibleRecords.map((record, index) => this.toRow({
+      ...record,
+      raw_event: resolvedRows[index]?.event ?? record.raw_event,
+    }));
 
     return {
       rows,
@@ -92,6 +110,12 @@ export class TranscriptReadService {
     const limit = Number(value);
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('limit must be a positive safe integer.');
     return limit;
+  }
+
+  private isInternalCliPromptSnapshot(value: unknown): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const event = value as Record<string, unknown>;
+    return event.type === 'prompt_snapshot' && event.snapshotSource === 'cli_event_prompt';
   }
 
   private toRow(record: TranscriptReadRecord): TranscriptReadRow {

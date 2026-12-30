@@ -34,7 +34,7 @@ const RECIPE_OWNERSHIP_LABEL = 'com.sulla.extension.id';
 /**
  * RecipeExtensionImpl implements the Extension interface for recipe-based
  * extensions that are driven by a remote installation.yaml file from the
- * Sulla marketplace (github.com/merchantprotocol/sulla-recipes).
+ * Sulla marketplace (github.com/praxeic/sulla-recipes).
  *
  * Install flow:
  *   1. Fetch installation.yaml from the `installable` URL in the marketplace catalog

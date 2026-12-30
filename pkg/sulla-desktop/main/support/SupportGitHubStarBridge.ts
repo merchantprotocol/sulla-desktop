@@ -40,8 +40,8 @@ export interface SupportGitHubStarProvider {
  * bridge is not wired: opens the repository page externally via Electron shell.
  */
 export class StandaloneSupportGitHubStarProvider implements SupportGitHubStarProvider {
-  static readonly DEFAULT_REPOSITORY = 'merchantprotocol/sulla-desktop';
-  static readonly DEFAULT_URL = 'https://github.com/merchantprotocol/sulla-desktop';
+  static readonly DEFAULT_REPOSITORY = 'praxeic/sulla-desktop';
+  static readonly DEFAULT_URL = 'https://github.com/praxeic/sulla-desktop';
   static readonly FALLBACK_HINT = 'Connect GitHub in Integrations or click Star in the opened GitHub page.';
 
   private readonly openUrl: (url: string) => void | Promise<void>;

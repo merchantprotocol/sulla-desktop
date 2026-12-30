@@ -14,7 +14,7 @@
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/merchantprotocol/sulla-desktop.git"
+    "url": "https://github.com/praxeic/sulla-desktop.git"
   },
   "scripts": {
     "start": "electron .",

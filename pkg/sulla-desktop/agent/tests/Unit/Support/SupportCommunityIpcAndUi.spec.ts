@@ -13,7 +13,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const menuMocks = vi.hoisted(() => ({
   templates:        [] as any[],
   openSupportCenter: vi.fn(),
-  starDefault:      vi.fn(async() => ({ starred: true, method: 'github_api' as const, repository: 'merchantprotocol/sulla-desktop', url: 'https://github.com/merchantprotocol/sulla-desktop' })),
+  starDefault:      vi.fn(async() => ({ starred: true, method: 'github_api' as const, repository: 'praxeic/sulla-desktop', url: 'https://github.com/praxeic/sulla-desktop' })),
 }));
 
 vi.mock('electron', () => {
@@ -203,7 +203,7 @@ describe('SupportCommunityIpcController authorization & routing', () => {
     }));
     const starDefault = vi.fn(async() => ({
       starred: true as const, method: 'github_api' as const,
-      repository: 'merchantprotocol/sulla-desktop', url: 'https://github.com/merchantprotocol/sulla-desktop',
+      repository: 'praxeic/sulla-desktop', url: 'https://github.com/praxeic/sulla-desktop',
     }));
     const list = vi.fn(async() => ({ testimonials: [] }));
     const submit = vi.fn(async() => ({

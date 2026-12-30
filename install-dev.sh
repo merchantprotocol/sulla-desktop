@@ -8,10 +8,10 @@
 # Sulla Desktop — One-Line Installer (Bootstrap)
 # ============================================================================
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/merchantprotocol/sulla-desktop/main/install-dev.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/praxeic/sulla-desktop/main/install-dev.sh | bash
 #
 # Install nightly (latest from main, may be unstable):
-#   curl -fsSL https://raw.githubusercontent.com/merchantprotocol/sulla-desktop/main/install-dev.sh | bash -s -- --nightly
+#   curl -fsSL https://raw.githubusercontent.com/praxeic/sulla-desktop/main/install-dev.sh | bash -s -- --nightly
 #
 # Or if you already cloned the repo:
 #   bash install-dev.sh
@@ -49,8 +49,8 @@ _log BOOT "Shell: $SHELL (bash $BASH_VERSION)"
 _log BOOT "User: $(whoami), HOME=$HOME"
 
 # --- Config ---
-REPO_URL="https://github.com/merchantprotocol/sulla-desktop.git"
-REPO_OWNER="merchantprotocol"
+REPO_URL="https://github.com/praxeic/sulla-desktop.git"
+REPO_OWNER="praxeic"
 REPO_NAME="sulla-desktop"
 INSTALL_DIR="$HOME/.sulla-desktop"
 USE_NIGHTLY=false

@@ -31,7 +31,7 @@ versioned zips with absolute URLs.
   "version": "1.7.0",
   "tag": "v1.7.0",
   "releaseDate": "2026-10-26T12:00:00.000Z",
-  "notesUrl": "https://github.com/merchantprotocol/sulla-desktop/releases/tag/v1.7.0",
+  "notesUrl": "https://github.com/praxeic/sulla-desktop/releases/tag/v1.7.0",
   "files": {
     "x64":   { "name": "Sulla-Desktop-1.7.0-x64-mac.zip",   "url": "https://releases.sulladesktop.com/releases/v1.7.0/Sulla-Desktop-1.7.0-x64-mac.zip",   "size": 0, "sha512": "<base64>", "sha256": "<hex>" },
     "arm64": { "name": "Sulla-Desktop-1.7.0-arm64-mac.zip", "url": "https://releases.sulladesktop.com/releases/v1.7.0/Sulla-Desktop-1.7.0-arm64-mac.zip", "size": 0, "sha512": "<base64>", "sha256": "<hex>" }

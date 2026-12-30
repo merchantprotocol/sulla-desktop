@@ -7,6 +7,7 @@ import type { PoolClient } from 'pg';
 import { postgresClient, type PostgresClient } from '../PostgresClient';
 import { AgentTranscriptPartitionRepository } from './AgentTranscriptPartitionRepository';
 import { HeartbeatLineage } from '../../services/HeartbeatLineage';
+import { PromptSnapshotDeduplicator } from '../../services/PromptSnapshotDeduplicator';
 import { AgentTurnFactsRepository } from './AgentTurnFactsRepository';
 
 export interface AgentTranscriptCursor {
@@ -582,13 +583,20 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
         WHERE id IN (
           SELECT id FROM agent_transcript_messages
           WHERE COALESCE(event_at, ingested_at) < now() - ($1::integer * interval '1 day')
+            AND (
+              event_type IS DISTINCT FROM 'prompt_snapshot'
+              OR raw_event->>'snapshotSource' IS DISTINCT FROM 'cli_event_prompt'
+              OR COALESCE(event_at, ingested_at) < now()
+                - ($1::integer * interval '1 day')
+                - ($3::bigint * interval '1 millisecond')
+            )
           ORDER BY COALESCE(event_at, ingested_at), id
           LIMIT $2
           -- Skip rows a writer holds (job link update) so the trim never waits on or deadlocks with inserts.
           FOR UPDATE SKIP LOCKED
         )
         RETURNING storage_bytes::text AS storage_bytes
-      `, [input.retentionAgeDays, input.limit]);
+      `, [input.retentionAgeDays, input.limit, PromptSnapshotDeduplicator.cliSnapshotReuseWindowMs]);
       const deletedRows = rows.rowCount ?? rows.rows.length;
       const deletedBytes = rows.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       if (!reconcile) {

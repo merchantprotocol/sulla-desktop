@@ -10,6 +10,9 @@ import { deriveCapabilitySigningKey } from './auth.js';
 import type { FilesKeyring } from './keyring.js';
 import type { LegacyPreflightStatus } from './legacyPreflight.js';
 
+// Epic C: flip this one line to the new Sulla Cloud domain.
+const SULLA_CLOUD_ORIGIN = 'https://sulla-workers.merchantprotocol.workers.dev';
+
 export interface Config {
   keyring?: FilesKeyring;
   legacyPreflight?: LegacyPreflightStatus;
@@ -127,7 +130,7 @@ export function loadConfig():Config {
     userId:           process.env.SULLA_FILES_USER_ID ?? 'desktop-user',
     orgId:            process.env.SULLA_FILES_ORG_ID,
     serverUrl:        process.env.SULLA_FILES_SERVER_URL,
-    cloudUrl:         (process.env.SULLA_CLOUD_API_URL ?? 'https://sulla-workers.merchantprotocol.workers.dev').replace(/\/+$/, ''),
+    cloudUrl:         (process.env.SULLA_CLOUD_API_URL ?? SULLA_CLOUD_ORIGIN).replace(/\/+$/, ''),
     paused:           process.env.SULLA_FILES_PAUSED === '1',
     modelDir:         resolve(process.env.SULLA_FILES_EMBEDDING_MODEL_DIR ?? '/app/models/potion-retrieval-32M'),
     fileRoots:        fileRoots(filesRoot),
