@@ -14,6 +14,7 @@
 import * as childProcess from 'child_process';
 
 import { ANTIGRAVITY_GUEST_BIN, ANTIGRAVITY_MIN_VERSION } from '@pkg/agent/languagemodels/antigravityCliConfig';
+import { CLI_PATH } from '@pkg/agent/tools/models/shared';
 import { PROVIDER_CLI_PINS } from '@pkg/shared/providerCliSelection';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import Logging from '@pkg/utils/logging';
@@ -48,6 +49,7 @@ interface GuestCliManagerDependencies {
 /** Owns install coalescing and all side effects for VM-managed provider CLIs. */
 class GuestCliManager {
   private readonly inFlight = new Map<GuestCli, { promise: Promise<void>; upgradeExisting: boolean }>();
+  private startupPreparationStarted = false;
 
   constructor(private readonly dependencies: GuestCliManagerDependencies) {}
 
@@ -66,7 +68,13 @@ class GuestCliManager {
     return run;
   }
 
-  prepare(): void {
+  beginBackendStart(): void {
+    this.startupPreparationStarted = false;
+  }
+
+  prepare(): boolean {
+    if (this.startupPreparationStarted) return false;
+    this.startupPreparationStarted = true;
     void (async() => {
       for (const cli of Object.keys(GUEST_CLI_PACKAGES) as (keyof typeof GUEST_CLI_PACKAGES)[]) {
         await this.ensure(cli, { upgradeExisting: true }).then(
@@ -79,6 +87,7 @@ class GuestCliManager {
         error => this.dependencies.logger.warn(`[guestClis] Antigravity startup check failed: ${ error instanceof Error ? error.message : String(error) }`),
       );
     })();
+    return true;
   }
 
   private async install(cli: GuestCli, options: EnsureGuestCliOptions): Promise<void> {
@@ -124,6 +133,7 @@ class GuestCliManager {
         settled = true;
         const before = this.marker(output, 'SULLA_GUEST_CLI_BEFORE') ?? 'unknown';
         const after = this.marker(output, 'SULLA_GUEST_CLI_AFTER') ?? 'unknown';
+        const commandPath = this.marker(output, 'SULLA_GUEST_CLI_PATH') ?? 'unknown';
         const fallback = this.marker(output, 'SULLA_GUEST_CLI_FALLBACK') === '1';
         const skipped = this.marker(output, 'SULLA_GUEST_CLI_SKIPPED') === '1';
         const deferred = this.marker(output, 'SULLA_GUEST_CLI_DEFERRED') === '1';
@@ -133,21 +143,22 @@ class GuestCliManager {
           pinnedVersion: targetVersion,
           installedVersionBefore: before,
           installedVersionAfter: after,
+          commandPath,
           fallback,
           deferred,
           skipped,
           outputTail: output.trim().split('\n').slice(-3).join(' '),
         });
         if (fallback) {
-          this.dependencies.logger.warn(`[guestClis] ${ cli } update to ${ targetVersion } did not complete; before=${ before }, after=${ after }, keeping the working CLI`);
+          this.dependencies.logger.warn(`[guestClis] ${ cli } update to ${ targetVersion } did not complete; path=${ commandPath }, before=${ before }, after=${ after }, keeping the working CLI`);
         } else if (skipped) {
-          this.dependencies.logger.log(`[guestClis] ${ cli } startup check skipped; before=${ before }, after=${ after }, target=${ targetVersion }`);
+          this.dependencies.logger.log(`[guestClis] ${ cli } startup check skipped; path=${ commandPath }, before=${ before }, after=${ after }, target=${ targetVersion }`);
         } else if (deferred) {
-          this.dependencies.logger.log(`[guestClis] ${ cli } update deferred until startup; before=${ before }, after=${ after }, target=${ targetVersion }`);
+          this.dependencies.logger.log(`[guestClis] ${ cli } update deferred until startup; path=${ commandPath }, before=${ before }, after=${ after }, target=${ targetVersion }`);
         } else if (code === 0) {
-          this.dependencies.logger.log(`[guestClis] ${ cli } version before=${ before }, after=${ after }, target=${ targetVersion }`);
+          this.dependencies.logger.log(`[guestClis] ${ cli } version path=${ commandPath }, before=${ before }, after=${ after }, target=${ targetVersion }`);
         } else {
-          this.dependencies.logger.warn(`[guestClis] ${ cli } operation failed; before=${ before }, after=${ after }, target=${ targetVersion }`);
+          this.dependencies.logger.warn(`[guestClis] ${ cli } operation failed; path=${ commandPath }, before=${ before }, after=${ after }, target=${ targetVersion }`);
         }
         if (code === 0) resolve();
         else reject(new Error(`Installing ${ cli } exited ${ code }: ${ output.trim().split('\n').slice(-3).join(' ') }`));
@@ -169,6 +180,7 @@ class GuestCliManager {
   private npmInstallScript(cli: 'claude' | 'codex', packageSpec: string, targetVersion: string, options: EnsureGuestCliOptions): string {
     const comparison = this.versionComparator();
     return [
+      CLI_PATH,
       'set -u',
       `cli=${ this.shellQuote(cli) }`,
       `package_spec=${ this.shellQuote(packageSpec) }`,
@@ -189,6 +201,7 @@ class GuestCliManager {
       'cleanup() { [ -z "$stage" ] || sudo rm -rf -- "$stage"; [ -z "$npm_cache" ] || sudo rm -rf -- "$npm_cache"; [ -z "$switch_path" ] || sudo rm -f -- "$switch_path"; if [ "$backup_created" = 1 ] && [ "$preserve_backup" = 0 ]; then sudo rm -f -- "$backup_path"; fi; }',
       'trap cleanup EXIT',
       'command_path=$(command -v "$cli" 2>/dev/null || true)',
+      'printf "SULLA_GUEST_CLI_PATH:%s\\n" "${command_path:-missing}"',
       'before=missing',
       'if [ -n "$command_path" ]; then',
       '  before=$(version_of "$cli" || true); [ -n "$before" ] || before=unparseable',
@@ -198,6 +211,7 @@ class GuestCliManager {
       'printf "SULLA_GUEST_CLI_WORKING_BEFORE:%s\\n" "$before_working"',
       'if [ "$only_if_installed" = 1 ] && [ "$command_path" = "" ]; then printf "SULLA_GUEST_CLI_AFTER:missing\\nSULLA_GUEST_CLI_SKIPPED:1\\n"; exit 0; fi',
       'if [ "$before_working" = 1 ] && [ "$upgrade_existing" = 0 ]; then printf "SULLA_GUEST_CLI_AFTER:%s\\nSULLA_GUEST_CLI_DEFERRED:1\\n" "$before"; exit 0; fi',
+      'if [ "$before_working" = 1 ] && [ "$before" = unparseable ]; then echo "Working CLI version is unparseable; keeping the existing command"; printf "SULLA_GUEST_CLI_AFTER:unparseable\\nSULLA_GUEST_CLI_SKIPPED:1\\n"; exit 0; fi',
       'if [ "$before_working" = 1 ] && [ -n "$before" ] && version_at_least "$before" "$target_version"; then printf "SULLA_GUEST_CLI_AFTER:%s\\n" "$before"; exit 0; fi',
       'parent=/mnt/data/sulla/guest-clis/' + cli,
       'version_prefix="$parent/$target_version"',
@@ -221,6 +235,7 @@ class GuestCliManager {
       '  if [ "$staged_version" != "$target_version" ]; then echo "The saved staged CLI prefix does not match the requested pin"; if [ "$before_working" = 1 ]; then printf "SULLA_GUEST_CLI_AFTER:%s\\nSULLA_GUEST_CLI_FALLBACK:1\\n" "$before"; exit 0; else exit 1; fi; fi',
       'fi',
       'if [ "$command_path" = "" ]; then global_prefix=$(sudo npm prefix -g 2>/dev/null || true); [ -n "$global_prefix" ] || global_prefix=/usr; command_path="$global_prefix/bin/$cli"; fi',
+      'printf "SULLA_GUEST_CLI_PATH:%s\\n" "$command_path"',
       'if ! sudo mkdir -p "$(dirname "$command_path")"; then echo "Could not prepare the provider CLI command directory"; if [ "$before_working" = 1 ]; then printf "SULLA_GUEST_CLI_AFTER:%s\\nSULLA_GUEST_CLI_FALLBACK:1\\n" "$before"; exit 0; else exit 1; fi; fi',
       'backup_path="$command_path.sulla-backup.$$"',
       'switch_path="$command_path.sulla-new.$$"',
@@ -310,7 +325,7 @@ class GuestCliManager {
   }
 
   private marker(output: string, name: string): string | undefined {
-    return output.match(new RegExp(`${ name }:([^\\r\\n]*)`))?.[1];
+    return [...output.matchAll(new RegExp(`${ name }:([^\\r\\n]*)`, 'g'))].at(-1)?.[1];
   }
 }
 
@@ -327,7 +342,12 @@ export function ensureGuestCli(cli: GuestCli, options: EnsureGuestCliOptions = {
   return guestCliManager.ensure(cli, options);
 }
 
+/** Reset the startup warm-up guard for a newly booted backend generation. */
+export function beginGuestCliBackendStart(): void {
+  guestCliManager.beginBackendStart();
+}
+
 /** Upgrade pinned CLIs before chats start and check Antigravity only if it is already installed. */
-export function prepareGuestClis(): void {
-  guestCliManager.prepare();
+export function prepareGuestClis(): boolean {
+  return guestCliManager.prepare();
 }

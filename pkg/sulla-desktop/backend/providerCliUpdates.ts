@@ -9,7 +9,7 @@ import {
   PROVIDER_CLI_IDS, PROVIDER_CLI_PINS, VERSIONED_PROVIDER_CLI_IDS, providerCliContainerSettings, providerCliPrefix,
   providerCliSnapshotForSelection, type ProviderCliSnapshot,
 } from '@pkg/shared/providerCliSelection';
-import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
+import { assertConfirmedCliUpdate, withImageDefaultCliReconciliation } from '@pkg/shared/providerCliUpdateAuthority';
 
 import { ProviderCliPostInstallPrune } from './ProviderCliVersionPruner';
 import { WorkerImageCliVersionProbe, type WorkerImageCommandResult } from './WorkerImageCliVersionProbe';
@@ -192,6 +192,76 @@ const workerImageCliVersionProbe = new WorkerImageCliVersionProbe({
 /** Read a version from the actual worker image, never from the host VM helper. Throws with the reason when it cannot. */
 export async function getWorkerImageCliVersion(provider: string): Promise<string | undefined> {
   return workerImageCliVersionProbe.read(provider);
+}
+
+interface ApprovedProviderCliSelectionStore {
+  read(): Promise<unknown>;
+  write(value: Record<string, unknown>): Promise<void>;
+}
+
+interface ProviderCliSelectionStartupDependencies {
+  settings: ApprovedProviderCliSelectionStore;
+  readImageDefault: (provider: string) => Promise<string | undefined>;
+  pins: typeof PROVIDER_CLI_PINS;
+  logger: Pick<Console, 'log' | 'warn'>;
+}
+
+/** Clears only approvals older than the immutable worker-image default; task snapshots live elsewhere. */
+export class ProviderCliSelectionStartupReconciler {
+  constructor(private readonly dependencies: ProviderCliSelectionStartupDependencies) {}
+
+  async clearSupersededApprovals(): Promise<void> {
+    let saved: unknown;
+    try {
+      saved = await this.dependencies.settings.read();
+    } catch (error) {
+      this.dependencies.logger.warn('[providerCliUpdates] Could not read approved CLI selections at startup; preserving them.', error);
+      return;
+    }
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+      this.dependencies.logger.warn('[providerCliUpdates] Saved CLI selections are invalid; preserving them.');
+      return;
+    }
+
+    const current = saved as Record<string, unknown>;
+    const next = { ...current };
+    const cleared: string[] = [];
+    for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
+      const approved = current[provider];
+      if (typeof approved !== 'string' || !VERSION.test(approved)) continue;
+      let imageDefault: string | undefined;
+      try {
+        imageDefault = await this.dependencies.readImageDefault(provider);
+      } catch (error) {
+        this.dependencies.logger.warn(`[providerCliUpdates] Could not inspect the ${ provider } image default; using the checked-in pin.`, error);
+      }
+      if (!imageDefault || !VERSION.test(imageDefault)) imageDefault = this.dependencies.pins[provider];
+      if (!newerCliRelease(approved, imageDefault)) continue;
+      delete next[provider];
+      cleared.push(`${ provider } ${ approved } → image default ${ imageDefault }`);
+    }
+    if (!cleared.length) return;
+
+    try {
+      await withImageDefaultCliReconciliation(() => this.dependencies.settings.write(next));
+      this.dependencies.logger.log(`[providerCliUpdates] Cleared superseded approved CLI selections: ${ cleared.join('; ') }`);
+    } catch (error) {
+      this.dependencies.logger.warn('[providerCliUpdates] Could not clear superseded approved CLI selections; preserving the saved setting.', error);
+    }
+  }
+}
+
+/** Drop only old approvals when the default CLI in the worker image is strictly newer. */
+export async function clearStaleApprovedProviderCliSelections(): Promise<void> {
+  await new ProviderCliSelectionStartupReconciler({
+    settings: {
+      read: () => SullaSettingsModel.get(SETTING, {}),
+      write: value => SullaSettingsModel.set(SETTING, value, 'json'),
+    },
+    readImageDefault: getWorkerImageCliVersion,
+    pins: PROVIDER_CLI_PINS,
+    logger: console,
+  }).clearSupersededApprovals();
 }
 
 async function latestVersion(provider: string): Promise<string> {
