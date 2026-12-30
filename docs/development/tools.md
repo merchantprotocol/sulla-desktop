@@ -40,6 +40,7 @@ tools/
 | `integrations` | Integration credentials & accounts | `integration_get_credentials`, `list_integration_accounts`, `set_active_integration_account` |
 | `playwright` | Web interaction | `click_element`, `fill_form`, `scroll`, `read_dom` |
 | `skills` | Reusable skills | Search, load, create skills |
+| `video` | Agent-container-local media editing | Recordings, probe, transcript, frames, edit, audio sync/cleanup, captions, export |
 | `workspace` | Workspace management | Folder operations |
 | `redis` | Redis operations | Key-value store operations |
 | `pg` | PostgreSQL | Database queries |

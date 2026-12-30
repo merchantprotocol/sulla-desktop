@@ -51,6 +51,7 @@ import { uiToolManifests } from './ui/manifests';
 import { supportToolManifests } from './support/manifests';
 import { workflowToolManifests } from './workflow/manifests';
 import { workspacesToolManifests } from './workspaces/manifests';
+import { videoToolManifests } from './video/manifests';
 
 import type { ToolManifest } from './registry';
 
@@ -97,6 +98,7 @@ export const allToolManifests: ToolManifest[] = [
   ...skillsToolManifests,
   ...slackToolManifests,
   ...uiToolManifests,
+  ...videoToolManifests,
   ...supportToolManifests,
   ...workflowToolManifests,
   ...workspacesToolManifests,
