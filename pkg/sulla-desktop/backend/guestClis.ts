@@ -111,7 +111,7 @@ class GuestCliManager {
       : PROVIDER_CLI_PINS[cli === 'claude' ? 'claude-code' : 'codex'];
     // Preserve the existing first-run trace area names consumed by the UI.
     const traceProvider = cli === 'codex' || cli === 'antigravity' ? cli : 'claude';
-    const script = packageSpec
+    const script = cli !== 'antigravity' && packageSpec
       ? this.npmInstallScript(cli, packageSpec, targetVersion, options)
       : this.antigravityInstallScript(options);
     this.dependencies.trace(traceProvider, 'CLI version check/install started', {
