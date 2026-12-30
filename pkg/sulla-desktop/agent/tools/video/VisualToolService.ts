@@ -8,6 +8,7 @@ import { MediaProcessRunner } from './MediaProcessRunner';
 import { MediaResultService } from './MediaResultService';
 import { MediaToolchain } from './MediaToolchain';
 import { MediaValidationService } from './MediaValidationService';
+import { BackgroundRemovalPreflight } from './BackgroundRemovalPreflight';
 import { ProbeService } from './ProbeService';
 import { SubtitleBuilder } from './SubtitleBuilder';
 import { TranscriptService, type TranscriptData } from './TranscriptService';
@@ -25,6 +26,7 @@ export class VisualToolService {
     private readonly results = new MediaResultService(),
     private readonly transcripts = new TranscriptService(),
     private readonly subtitles = new SubtitleBuilder(),
+    private readonly backgroundPreflight = new BackgroundRemovalPreflight(),
   ) {}
 
   async reframe(input: string, options: { aspect?: string; width?: number; height?: number; focus?: string | { x: number; y: number }; punchIn?: Array<{ start: number; end: number; zoom: number }>; output?: string } = {}): Promise<Record<string, unknown>> {
@@ -58,6 +60,7 @@ export class VisualToolService {
     if (options.mode === 'replace' && !options.background) throw new Error('replace mode requires background image or #RRGGBB color');
     if (options.background && !/^#[0-9a-f]{6}$/i.test(options.background)) await this.validation.media(options.background, 'background image');
     const media = await this.validation.media(input, 'input', 'video');
+    this.backgroundPreflight.assertFits(media.probe);
     const output = await this.files.allocate('background', 'mp4', options.output, [media.path], 3);
     const temp = `${ output }.segmented.mp4`;
     const segment = await this.toolchain.requireBinary('sulla-segment');
