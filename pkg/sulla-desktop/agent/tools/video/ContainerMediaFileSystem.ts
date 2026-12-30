@@ -96,7 +96,9 @@ export class ContainerMediaFileSystem {
       maxOutputChars: options.maxOutputChars ?? 2_000_000,
     });
     let result: FileOperationResult<T>;
-    try { result = JSON.parse(command.stdout) as FileOperationResult<T>; } catch {
+    const outputLines = command.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const finalOutputLine = outputLines[outputLines.length - 1];
+    try { result = JSON.parse(finalOutputLine ?? '') as FileOperationResult<T>; } catch {
       throw new Error(command.stderr || command.stdout || 'Container media filesystem returned invalid JSON');
     }
     if (command.exitCode !== 0 || !result.ok) {

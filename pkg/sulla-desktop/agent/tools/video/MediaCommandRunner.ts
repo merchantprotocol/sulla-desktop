@@ -40,6 +40,7 @@ export class MediaCommandRunner {
       onOutput: options.onOutput,
       target: options.target ?? this.target,
       containerOnly: true,
+      terminateContainerCommandOnAbort: true,
       commandIsExecutable: true,
     });
     if (result.exitCode === 125 && result.stderr === VIDEO_CONTAINER_REQUIRED) throw new VideoContainerExecutionError();

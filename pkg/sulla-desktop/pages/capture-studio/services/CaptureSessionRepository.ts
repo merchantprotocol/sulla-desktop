@@ -130,6 +130,9 @@ export class CaptureSessionRecovery {
     private readonly pathModule: typeof path = path,
     private readonly manifestWriter: CaptureSessionManifestWriter = new CaptureSessionManifestWriter(fileSystem, pathModule),
     private readonly processIsAlive: (pid: number) => boolean = pid => CaptureSessionRecovery.isProcessAlive(pid),
+    private readonly onSessionError: (sessionId: string, error: unknown) => void = (sessionId, error) => {
+      console.warn(`[Capture Studio] could not recover interrupted session ${ sessionId }:`, error);
+    },
   ) {}
 
   recover(): number {
@@ -139,21 +142,27 @@ export class CaptureSessionRecovery {
     let recovered = 0;
     for (const entry of this.fileSystem.readdirSync(stagingRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const stagingDirectory = this.pathModule.join(stagingRoot, entry.name);
-      if (this.isOwnedByLiveProcess(stagingDirectory)) continue;
-      const manifestPath = this.pathModule.join(stagingDirectory, 'manifest.json');
-      const manifest = this.readOrPreserveManifest(manifestPath, stagingDirectory, entry.name);
-      const recoveredId = this.availableRecoveredId(entry.name);
-      this.manifestWriter.write(stagingDirectory, {
-        ...manifest,
-        sessionId: recoveredId,
-        startedAt: typeof manifest.startedAt === 'string' ? manifest.startedAt : new Date().toISOString(),
-        status: 'interrupted',
-        interruptedAt: new Date().toISOString(),
-      });
-      this.removeActiveOwnerMarker(stagingDirectory);
-      this.fileSystem.renameSync(stagingDirectory, this.pathModule.join(this.capturesRoot, recoveredId));
-      recovered++;
+      try {
+        const stagingDirectory = this.pathModule.join(stagingRoot, entry.name);
+        if (this.isOwnedByLiveProcess(stagingDirectory)) continue;
+        const manifestPath = this.pathModule.join(stagingDirectory, 'manifest.json');
+        const manifest = this.readOrPreserveManifest(manifestPath, stagingDirectory, entry.name);
+        const recoveredId = this.availableRecoveredId(entry.name);
+        this.manifestWriter.write(stagingDirectory, {
+          ...manifest,
+          sessionId: recoveredId,
+          startedAt: typeof manifest.startedAt === 'string' ? manifest.startedAt : new Date().toISOString(),
+          status: 'interrupted',
+          interruptedAt: new Date().toISOString(),
+        });
+        this.removeActiveOwnerMarker(stagingDirectory);
+        this.fileSystem.renameSync(stagingDirectory, this.pathModule.join(this.capturesRoot, recoveredId));
+        recovered++;
+      } catch (error) {
+        try { this.onSessionError(entry.name, error) } catch (reportError) {
+          console.warn(`[Capture Studio] could not report recovery failure for session ${ entry.name }:`, reportError);
+        }
+      }
     }
     return recovered;
   }
