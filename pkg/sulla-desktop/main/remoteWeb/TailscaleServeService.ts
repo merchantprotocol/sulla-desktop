@@ -14,6 +14,11 @@ export type ExecCommandFn = (binary: string, args: string[], timeoutMs: number) 
 export type PathExistsFn = (candidate: string) => Promise<boolean>;
 export type ProbeUrlFn = (url: string, timeoutMs: number) => Promise<{ ok: boolean; status?: number; error?: string }>;
 
+export interface TailscaleCli { binary: string; baseArgs: string[] }
+export interface TailscaleCliProviderStatus { mode: 'built-in' | 'system' | 'off'; enabled: boolean; backendState: string; loggedIn: boolean }
+export interface TailscaleCliProvider { cli(): Promise<TailscaleCli | null>; status?(): Promise<TailscaleCliProviderStatus | null> }
+interface ResolvedTailscaleCli extends TailscaleCli { source: 'built-in' | 'system' }
+
 const DEFAULT_CANDIDATES_BY_PLATFORM: Readonly<Record<string, readonly string[]>> = {
   darwin: [
     '/usr/local/bin/tailscale',
@@ -83,6 +88,7 @@ export interface TailscaleServeServiceDeps {
   exec?:       ExecCommandFn;
   pathExists?: PathExistsFn;
   probeUrl?:   ProbeUrlFn;
+  cliProvider?: TailscaleCliProvider;
   platform?:   NodeJS.Platform;
   now?:        () => Date;
 }
@@ -95,6 +101,7 @@ export class TailscaleServeService {
   private readonly exec: ExecCommandFn;
   private readonly pathExists: PathExistsFn;
   private readonly probeUrl: ProbeUrlFn;
+  private readonly cliProvider?: TailscaleCliProvider;
   private readonly platform: NodeJS.Platform;
   private readonly now: () => Date;
 
@@ -102,17 +109,33 @@ export class TailscaleServeService {
     this.exec = deps.exec ?? defaultExec;
     this.pathExists = deps.pathExists ?? defaultPathExists;
     this.probeUrl = deps.probeUrl ?? defaultProbeUrl;
+    this.cliProvider = deps.cliProvider;
     this.platform = deps.platform ?? process.platform;
     this.now = deps.now ?? (() => new Date());
   }
 
   async findBinary(): Promise<string | null> {
+    return (await this.resolveCli())?.binary ?? null;
+  }
+
+  private async resolveCli(): Promise<ResolvedTailscaleCli | null> {
+    try {
+      const builtInCli = await this.cliProvider?.cli();
+      if (builtInCli) {
+        await this.execCli(builtInCli, ['version'], 4_000);
+        return { ...builtInCli, source: 'built-in' };
+      }
+    } catch {
+      // The system CLI remains available if the built-in runtime isn't ready.
+    }
+
     const candidates = DEFAULT_CANDIDATES_BY_PLATFORM[this.platform] ?? ['tailscale'];
     for (const candidate of candidates) {
       if (!(await this.pathExists(candidate))) continue;
       try {
-        await this.exec(candidate, ['version'], 4_000);
-        return candidate;
+        const cli: TailscaleCli = { binary: candidate, baseArgs: [] };
+        await this.execCli(cli, ['version'], 4_000);
+        return { ...cli, source: 'system' };
       } catch {
         continue;
       }
@@ -120,12 +143,26 @@ export class TailscaleServeService {
     return null;
   }
 
+  private async getBuiltInStatus(): Promise<TailscaleCliProviderStatus | null> {
+    try {
+      return await this.cliProvider?.status?.() ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private execCli(cli: TailscaleCli, args: string[], timeoutMs: number): Promise<ExecCommandResult> {
+    return this.exec(cli.binary, [...cli.baseArgs, ...args], timeoutMs);
+  }
   async inspect(httpsPort: number, localPort: number, probeReachability = true): Promise<TailscaleStatusSnapshot> {
     const checkedAt = this.now().toISOString();
-    const binaryPath = await this.findBinary();
+    const cli = await this.resolveCli();
+    const builtInStatus = cli ? null : await this.getBuiltInStatus();
+    const binaryPath = cli?.binary ?? null;
     const base: TailscaleStatusSnapshot = {
-      installed:          !!binaryPath,
+      installed:          !!binaryPath || !!builtInStatus,
       binaryPath,
+      source:             cli?.source ?? null,
       backendState:       binaryPath ? 'Unknown' : 'NotInstalled',
       connected:          false,
       dnsName:            null,
@@ -145,21 +182,14 @@ export class TailscaleServeService {
       issues:             [],
     };
 
-    if (!binaryPath) {
-      base.issues.push({
-        code:        'not_installed',
-        severity:    'error',
-        title:       'Tailscale is not installed',
-        detail:      'Install Tailscale on this Mac and on your phone so they share a private tailnet.',
-        actionLabel: 'Download Tailscale',
-        actionUrl:   TAILSCALE_DOWNLOAD_URL,
-      });
+    if (!cli) {
+      this.addUnavailableCliIssue(base, builtInStatus);
       return base;
     }
 
     let rawStatus: any;
     try {
-      const { stdout } = await this.exec(binaryPath, ['status', '--json'], 6_000);
+      const { stdout } = await this.execCli(cli, ['status', '--json'], 6_000);
       rawStatus = JSON.parse(stdout);
     } catch (error) {
       base.backendState = 'Stopped';
@@ -230,7 +260,7 @@ export class TailscaleServeService {
     }
 
     const expectedTarget = `http://127.0.0.1:${ localPort }`;
-    const serveInfo = await this.readServeRoute(binaryPath, base.dnsName, httpsPort);
+    const serveInfo = await this.readServeRoute(cli, base.dnsName, httpsPort);
     base.serveTarget = serveInfo.target;
     if (serveInfo.target) {
       if (this.normalizeTarget(serveInfo.target) === expectedTarget) {
@@ -275,7 +305,7 @@ export class TailscaleServeService {
 
     const target = `http://127.0.0.1:${ localPort }`;
     try {
-      await this.exec(pre.binaryPath, ['serve', '--bg', `--https=${ httpsPort }`, target], 15_000);
+      await this.execResolvedCli(pre, ['serve', '--bg', `--https=${ httpsPort }`, target], 15_000);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       const after = await this.inspect(httpsPort, localPort, false);
@@ -297,17 +327,16 @@ export class TailscaleServeService {
   }
 
   async disableServe(httpsPort: number, localPort: number): Promise<TailscaleStatusSnapshot> {
-    const binaryPath = await this.findBinary();
-    if (binaryPath) {
+    const cli = await this.resolveCli();
+    if (cli) {
       try {
-        await this.exec(binaryPath, ['serve', `--https=${ httpsPort }`, 'off'], 10_000);
+        await this.execCli(cli, ['serve', `--https=${ httpsPort }`, 'off'], 10_000);
       } catch {
         // Best effort: route may already be absent.
       }
     }
     return this.inspect(httpsPort, localPort, false);
   }
-
   private extractUserLogin(rawStatus: any, self: any): string | null {
     const userId = self?.UserID;
     const users = rawStatus?.User;
@@ -318,9 +347,9 @@ export class TailscaleServeService {
     return null;
   }
 
-  private async readServeRoute(binaryPath: string, dnsName: string | null, httpsPort: number): Promise<{ target: string | null }> {
+  private async readServeRoute(cli: ResolvedTailscaleCli, dnsName: string | null, httpsPort: number): Promise<{ target: string | null }> {
     try {
-      const { stdout } = await this.exec(binaryPath, ['serve', 'status', '--json'], 6_000);
+      const { stdout } = await this.execCli(cli, ['serve', 'status', '--json'], 6_000);
       if (!stdout.trim()) return { target: null };
       const parsed = JSON.parse(stdout);
       const web = parsed?.Web;
@@ -343,5 +372,28 @@ export class TailscaleServeService {
 
   private normalizeTarget(target: string): string {
     return target.trim().replace(/\/+$/, '').replace('://localhost:', '://127.0.0.1:');
+  }
+  private addUnavailableCliIssue(base: TailscaleStatusSnapshot, status: TailscaleCliProviderStatus | null): void {
+    const issue: TailscalePreflightIssue = !status
+      ? {
+          code: 'not_installed', severity: 'error', title: 'Tailscale is not installed',
+          detail: 'Install Tailscale on this Mac and on your phone so they share a private tailnet.',
+          actionLabel: 'Download Tailscale', actionUrl: TAILSCALE_DOWNLOAD_URL,
+        }
+      : !status.enabled || status.mode === 'off'
+        ? { code: 'not_enabled', severity: 'error', title: 'Tailscale is off', detail: 'Turn on Tailscale in Settings.', actionLabel: 'Open Settings' }
+        : !status.loggedIn || status.backendState === 'NeedsLogin'
+          ? { code: 'needs_login', severity: 'error', title: 'Sign in to Tailscale', detail: 'Sign in to Tailscale in Settings.', actionLabel: 'Open Settings' }
+          : { code: 'daemon_stopped', severity: 'error', title: 'Tailscale is not running', detail: 'Open Settings to start Tailscale, then click Re-check.' };
+    if (status) base.backendState = status.backendState;
+    base.issues.push(issue);
+  }
+
+  private async execResolvedCli(snapshot: TailscaleStatusSnapshot, args: string[], timeoutMs: number): Promise<ExecCommandResult> {
+    const cli = await this.resolveCli();
+    if (!cli || cli.binary !== snapshot.binaryPath || cli.source !== snapshot.source) {
+      throw new Error('Tailscale CLI changed before Serve could be configured');
+    }
+    return this.execCli(cli, args, timeoutMs);
   }
 }

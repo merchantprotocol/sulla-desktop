@@ -5,6 +5,7 @@
 
 export type TailscaleIssueCode =
   | 'not_installed'
+  | 'not_enabled'
   | 'daemon_stopped'
   | 'needs_login'
   | 'missing_dns_name'
@@ -26,6 +27,8 @@ export interface TailscalePreflightIssue {
 export interface TailscaleStatusSnapshot {
   installed:          boolean;
   binaryPath:         string | null;
+  /** Which local Tailscale CLI supplied this snapshot, when one is available. */
+  source?:            'built-in' | 'system' | null;
   backendState:       string;
   connected:          boolean;
   dnsName:            string | null;
