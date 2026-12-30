@@ -222,8 +222,8 @@ class NestedClaude {
       'printf \'%s\\n\' "args=$*" "token=$CLAUDE_CODE_OAUTH_TOKEN" "base=$ANTHROPIC_BASE_URL"',
     ].join('\n'));
     chmodSync(path.join(this.cliDir, 'claude'), 0o755);
-    // Debian's /etc/profile resets PATH in the image; the CI host's does not, so the login profile does it here.
-    writeFileSync(path.join(this.root, 'home', '.bash_profile'), `export PATH='${ this.basePath }'\n`);
+    // Debian's /etc/profile resets PATH in the image; the CI host's does not, so the stock ~/.profile does it here.
+    writeFileSync(path.join(this.root, 'home', '.profile'), `export PATH='${ this.basePath }'\n`);
     // The real install command, pointed at a scratch directory (no sudo here).
     const shim = new AgentContainerClaudeCliShim(async(args, input) => execFileSync(
       args[0],
@@ -236,6 +236,14 @@ class NestedClaude {
 
   /** The container's session file, for shells that carry no session in their environment. */
   writeSession(session: string): void { writeFileSync(path.join(path.dirname(this.launcher), 'SULLA_TOOL_SESSION'), session) }
+
+  /** Runs the login-profile command the launcher sent to the container, against this scratch home. */
+  installLoginProfile(command: string[] | undefined): void {
+    if (!command) return;
+    const args = command.slice(command.indexOf('sh') + 1, -2)
+      .map(arg => arg === '/home/sulla' ? path.join(this.root, 'home') : arg.replaceAll(SECRET_MOUNT, path.dirname(this.launcher)));
+    execFileSync('sh', [...args, String(process.getuid!()), String(process.getgid!())]);
+  }
 
   run(args: string[], env: Record<string, string>) { return this.exec([this.launcher, ...args], env) }
 
@@ -337,6 +345,7 @@ describe('nested claude in an agent container signs in through the vault', () =>
     } as any);
     session = register.mock.results[0].value.id;
     nested.writeSession(session);
+    nested.installLoginProfile(guest.commands.find(args => args.includes('sulla-claude-login-profile')));
     edges.vaultAuthority = true;
   });
 
@@ -516,10 +525,10 @@ describe('the Claude bridge endpoint after a container lifecycle ends', () => {
 
   // Story: same as above
   // Catches: a capability issued for a container that is no longer registered
-  it('hands out nothing once the container itself is unregistered', async() => {
+  it('answers 410 and hands out nothing once the container itself is unregistered', async() => {
     unregister();
     const reply = await post(endpoint(), session);
-    expect(reply.status).toBeGreaterThanOrEqual(400);
+    expect(reply.status).toBe(410);
     expect(reply.body).not.toContain('synthetic-capability');
     expect(create).not.toHaveBeenCalled();
   });
