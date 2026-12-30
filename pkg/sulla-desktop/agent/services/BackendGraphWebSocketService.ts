@@ -279,7 +279,7 @@ type DispatchToAgentArgs = [channelId: string, triggerType: string, message: str
 
 export class BackendGraphWebSocketService {
   private static readonly MAX_PENDING_TURN_PROOF_IDS = 200;
-  private readonly remoteA2aOriginValidator = new RemoteA2aOriginValidator();
+  private readonly remoteA2aOriginValidator: RemoteA2aOriginValidator | undefined = new RemoteA2aOriginValidator();
 
   /**
    * Update-install safety probe. It reads existing ownership signals without
@@ -1889,7 +1889,9 @@ export class BackendGraphWebSocketService {
   }
 
   private validateRemoteA2aOrigin(input: unknown): A2aInboundEnvelope['origin'] {
-    return this.remoteA2aOriginValidator.validate(input);
+    // Some legacy/test callers use Object.create and therefore skip field initializers.
+    const validator = this.remoteA2aOriginValidator ?? new RemoteA2aOriginValidator();
+    return validator.validate(input);
   }
 
   /** Human-authored rows keep their marker and, for a DM, the participant the agent answers. */

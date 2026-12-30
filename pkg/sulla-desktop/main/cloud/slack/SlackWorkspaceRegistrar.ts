@@ -73,8 +73,9 @@ export class SlackWorkspaceRegistrar {
         continue;
       }
       this.registeringAccounts.add(account.account_id);
+      let secretFingerprint: string | undefined;
       try {
-        const secretFingerprint = await this.signingSecretFingerprint(account.account_id);
+        secretFingerprint = await this.signingSecretFingerprint(account.account_id);
         const prior = this.registeredAccounts.get(account.account_id);
         if (prior?.registered && secretFingerprint !== undefined && prior.secretFingerprint === secretFingerprint &&
             Date.now() - prior.registeredAt < 5 * 60 * 1000) {
@@ -123,7 +124,7 @@ export class SlackWorkspaceRegistrar {
         });
       } catch (error) {
         const cloudError = error instanceof Error ? error.message : '';
-        if (['workspace_claimed', 'ownership_mismatch', 'verification_unavailable'].includes(cloudError)) {
+        if (['workspace_claimed', 'ownership_mismatch', 'verification_unavailable', 'slack_verification_unavailable'].includes(cloudError)) {
           this.recordFailure(account.account_id, cloudError, secretFingerprint);
           this.warnOnce(`${account.account_id}:${cloudError}`, cloudError, account.account_id);
           continue;

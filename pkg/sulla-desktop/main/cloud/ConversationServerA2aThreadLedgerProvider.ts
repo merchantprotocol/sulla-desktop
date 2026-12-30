@@ -15,6 +15,10 @@ export class ConversationServerA2aThreadLedgerProvider {
     this.ledger = ledger;
   }
 
+  getIfConfigured(): ConversationServerA2aThreadLedgerRepository | undefined {
+    return this.ledger ?? undefined;
+  }
+
   get(): ConversationServerA2aThreadLedgerRepository {
     if (!this.ledger) throw new Error('The shared A2A thread ledger has not been configured by the main process.');
     return this.ledger;
