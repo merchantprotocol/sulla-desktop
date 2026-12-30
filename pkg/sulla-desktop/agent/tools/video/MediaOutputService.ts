@@ -63,6 +63,14 @@ export class MediaOutputService {
     return output;
   }
 
+  /** Refuses to proceed when any sidecar path already exists, so a tool never overwrites (or later cleans up) a file it did not create. */
+  async refuseExisting(paths: string[]): Promise<void> {
+    for (const file of paths) {
+      const exists = await this.fileSystem.access(file).then(() => true, () => false);
+      if (exists) throw new Error(`output already exists: ${ file }; choose a different output path`);
+    }
+  }
+
   async cleanup(paths: string[]): Promise<void> {
     await Promise.all(paths.map(file => this.fileSystem.remove([file]).catch(() => undefined)));
   }
