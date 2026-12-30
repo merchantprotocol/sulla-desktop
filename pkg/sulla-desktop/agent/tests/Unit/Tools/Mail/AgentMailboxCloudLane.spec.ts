@@ -10,7 +10,7 @@ import {
   type AgentMailboxCloudSession,
 } from '../../../../../../../services/sulla-vault/src/sullaCloudSession/AgentMailboxCloudLane';
 
-const HOST = 'sulla-workers.merchantprotocol.workers.dev';
+const HOST = 'cloud.sulladesktop.com';
 const BASE = `https://${ HOST }`;
 const SESSION_TOKEN = 'eyJhbGciOiJIUzI1NiJ9.session-access-token.signature';
 const INJECTION = { field: 'access_token', target: 'header' as const, name: 'authorization', scheme: 'Bearer' as const };

@@ -85,7 +85,7 @@ describe('D-ID-1 every Sulla Cloud /auth/ call goes through ElectronCloudAccount
     const source = [
       "const a = await cloudFetch('/auth/logout', { method: 'POST' });",
       'const b = await fetch(`${ API_BASE }/auth/refresh`, init);',
-      "const c = await fetch('https://sulla-workers.merchantprotocol.workers.dev/auth/refresh', init);",
+      "const c = await fetch('https://cloud.sulladesktop.com/auth/refresh', init);",
       'const d = await cloudRequest("/auth/me");',
       "const e = await cloudFetch('/devices', init);",
       "const f = await accountTransport.logout({ refreshToken });",
