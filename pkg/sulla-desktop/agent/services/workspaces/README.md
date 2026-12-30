@@ -496,13 +496,13 @@ Docker's root, never starts a container of its own, and undoes every load
 job, worktree and harness branch it made in `finally` and on Ctrl-C.
 
 1. Get a copy of the harness into the VM (any disposable path on the data disk, not `/tmp`):
-   `git clone --depth 1 --filter=blob:none --sparse -b epic/shared-workspaces https://github.com/merchantprotocol/sulla-desktop /mnt/data/sulla-acceptance && git -C /mnt/data/sulla-acceptance sparse-checkout set scripts pkg/sulla-desktop/agent pkg/sulla-desktop/backend pkg/sulla-desktop/utils pkg/sulla-desktop/vault-broker`
+   `git clone --depth 1 --filter=blob:none --sparse -b epic/shared-workspaces https://github.com/praxeic/sulla-desktop /mnt/data/sulla-acceptance && git -C /mnt/data/sulla-acceptance sparse-checkout set scripts pkg/sulla-desktop/agent pkg/sulla-desktop/backend pkg/sulla-desktop/utils pkg/sulla-desktop/vault-broker`
 2. Check without starting anything:
    `cd /mnt/data/sulla-acceptance && sudo node --experimental-transform-types --no-warnings --import ./scripts/shared-workspace-acceptance/register.mjs ./scripts/shared-workspace-acceptance/run.ts --scenarios all --dry-run`
 3. W2 + W3 (shared, minutes, no model calls; `--warm` creates the workspace once if needed and removes it afterwards):
    `sudo node --experimental-transform-types --no-warnings --import ./scripts/shared-workspace-acceptance/register.mjs ./scripts/shared-workspace-acceptance/run.ts --scenarios w2,w3 --warm --sparse pkg/sulla-desktop/agent --json-out /mnt/data/sulla-acceptance/w2w3.json`
 4. W1 (10 vs 150 agents; spends model tokens, ramp is paced by the wake gate):
-   `... run.ts --scenarios w1 --levels 10,150 --samples 5 --task-extra '{"repo":"merchantprotocol/sulla-desktop"}'`
+   `... run.ts --scenarios w1 --levels 10,150 --samples 5 --task-extra '{"repo":"praxeic/sulla-desktop"}'`
    W7: `--scenarios w7 --w7-agents 500`. W8: `--scenarios w8 --w8-sandboxed 10`. Sandboxed W1/W3: `--mode sandboxed`.
 5. Delete the copy: `rm -rf /mnt/data/sulla-acceptance`.
 

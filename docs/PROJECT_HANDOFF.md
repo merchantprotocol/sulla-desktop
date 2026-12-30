@@ -18,7 +18,7 @@ A concise orientation for new contributors and AI coding agents joining Sulla De
 |---|---|
 | **Sulla Desktop (this repo, GPL-2.0-or-later)** | The Electron app, local agent runtime, VM/container orchestrator, Desktop-mode service cores, and public interoperability contracts. |
 | **Sulla Runtime (`sulla-runtime` VM)** | Native macOS VM host binary fetched into `resources/` (`just runtime`) that runs Docker and the local container stack (Postgres, Redis, Vault, Files, Accounts, Workflows, Threat Proxy, ephemeral agent sandboxes). |
-| **Sulla Server (`merchantprotocol/sulla-server`)** | Separately distributed, proprietary hosted/org server (Keycloak authority, hosted Vault, org console, entitlements). Desktop joins an org server only as an OIDC client; **never** copy Server-only code into this repo. |
+| **Sulla Server (`praxeic/sulla-server`)** | Separately distributed, proprietary hosted/org server (Keycloak authority, hosted Vault, org console, entitlements). Desktop joins an org server only as an OIDC client; **never** copy Server-only code into this repo. |
 | **Sulla Cloud / Relay & Sulla Mobile** | Desktop connects outbound to the relay (`services/sulla-relay`, [`docs/RELAY_PROTOCOL.md`](./RELAY_PROTOCOL.md)) for remote tool dispatch and mobile ↔ desktop chat sync without needing inbound network routes. |
 | **Vendored shared core (`vendor/sulla-core/`)** | Pre-built tarballs for `@sulla/foundation` and `@sulla/domain` shared across products. Do not fork domain-owned logic locally (enforced by the architecture guard). |
 | **Add-ons / Extensions** | User and marketplace skills, workflows, functions, recipes, and integrations loaded without modifying core ([`docs/extensions/build-first-addon.md`](./extensions/build-first-addon.md)). |

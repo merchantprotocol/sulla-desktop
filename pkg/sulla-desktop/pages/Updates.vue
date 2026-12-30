@@ -453,7 +453,7 @@ export default defineComponent({
     onOpenReleases() {
       const { shell } = require('electron');
 
-      shell.openExternal('https://github.com/merchantprotocol/sulla-desktop/releases/latest');
+      shell.openExternal('https://github.com/praxeic/sulla-desktop/releases/latest');
     },
   },
 });

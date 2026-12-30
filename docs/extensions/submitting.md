@@ -1,6 +1,6 @@
 # Submitting Your Extension
 
-All Sulla Desktop extensions are published through the [`merchantprotocol/sulla-recipes`](https://github.com/merchantprotocol/sulla-recipes) repository. To get your extension listed in the marketplace, you submit a pull request with your recipe files.
+All Sulla Desktop extensions are published through the [`praxeic/sulla-recipes`](https://github.com/praxeic/sulla-recipes) repository. To get your extension listed in the marketplace, you submit a pull request with your recipe files.
 
 ## Prerequisites
 
@@ -196,7 +196,7 @@ git push origin add-my-extension
 
 ### 10. Submit a Pull Request
 
-Go to [https://github.com/merchantprotocol/sulla-recipes/pulls](https://github.com/merchantprotocol/sulla-recipes/pulls) and create a new pull request from your branch.
+Go to [https://github.com/praxeic/sulla-recipes/pulls](https://github.com/praxeic/sulla-recipes/pulls) and create a new pull request from your branch.
 
 **Your PR should include:**
 
