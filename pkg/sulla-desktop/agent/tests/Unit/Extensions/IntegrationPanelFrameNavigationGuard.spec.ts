@@ -12,7 +12,13 @@ import { IntegrationPanelFrameNavigationGuard } from '@pkg/main/IntegrationPanel
 class FakeWebContents extends EventEmitter {
   readonly setWebRTCIPHandlingPolicy = vi.fn();
 
-  constructor(readonly mainFrame?: { processId: number; routingId: number; name: string; url: string }) {
+  constructor(readonly mainFrame?: {
+    processId: number;
+    routingId: number;
+    name: string;
+    url: string;
+    framesInSubtree?: Array<{ processId: number; routingId: number; name: string; url: string }>;
+  }) {
     super();
   }
 }
@@ -90,6 +96,31 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
     expect(guard.shouldBlockWindowOpen(webContents as never, {
       frame: { name: INTEGRATION_PANEL_FRAME_NAME, processId: 7, routingId: 9 },
     })).toBe(true);
+  });
+
+  // risk: popup escape — Electron omits the source frame; a no-referrer panel popup must not reach host URL routing.
+  it('blocks an unreferenced popup while a tracked plugin frame is mounted', () => {
+    const pluginFrame = { name: INTEGRATION_PANEL_FRAME_NAME, processId: 7, routingId: 9, url: 'about:srcdoc' };
+    const trustedHostFrame = {
+      processId: 3,
+      routingId: 4,
+      name: '',
+      url: 'app://./index.html',
+      framesInSubtree: [pluginFrame],
+    };
+    const webContents = new FakeWebContents(trustedHostFrame);
+    const guard = new IntegrationPanelFrameNavigationGuard();
+    guard.attach(webContents as never);
+    webContents.emit('frame-created', {}, { frame: pluginFrame });
+
+    expect(guard.shouldBlockWindowOpen(webContents as never, {
+      url: 'https://example.com',
+      referrer: { url: '' },
+    })).toBe(true);
+    expect(guard.shouldBlockWindowOpen(webContents as never, {
+      url: 'https://example.com',
+      referrer: { url: 'app://./index.html' },
+    })).toBe(false);
   });
 
   // risk: redirect escape — a response redirect cannot move a known panel frame to a network document.
