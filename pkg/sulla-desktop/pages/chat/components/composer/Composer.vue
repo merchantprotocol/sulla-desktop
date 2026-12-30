@@ -312,6 +312,7 @@ const statusCheckIns = computed(() => threadActivity?.checkIns.value ?? []);
 const remoteTransport: RemoteChatTransport = {
   connect: () => ipcRenderer.invoke('remote-chat:connect'),
   send: frame => ipcRenderer.invoke('remote-chat:send', frame),
+  pairedDevices: () => ipcRenderer.invoke('mac-link:peers').catch(() => []),
   listen: receive => {
     const listener = (_event: unknown, frame: Record<string, unknown>) => receive(frame);
     ipcRenderer.on('remote-chat:frame', listener);

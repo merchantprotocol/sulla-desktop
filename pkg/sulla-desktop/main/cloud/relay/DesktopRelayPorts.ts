@@ -99,6 +99,8 @@ export interface RelayIncomingFrame {
    * the mobile's copy the same row after sync, instead of a duplicate pair.
    */
   userMessageId?:  string;
+  text?: string;
+  subscriptionId?: string;
   clientRunId?:    string;
   outcome?:        string;
   role?:           'desktop' | 'mobile';

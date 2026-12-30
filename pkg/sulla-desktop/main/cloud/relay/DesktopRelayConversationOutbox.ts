@@ -64,10 +64,8 @@ export class DesktopRelayConversationOutbox {
       ? payload.clientRunId
       : this.relayRuns.get(conversationId)?.[0];
     const stamped = runId ? { ...payload, clientRunId: runId, userMessageId: payload.userMessageId ?? runId } : payload;
-    if (conversationId.startsWith('remote_')) {
-      this.sendScoped(conversationId, stamped);
-      return;
-    }
+    // Explicit secure routes take precedence over the legacy remote_ Cloud path.
+    // MacLink chat uses the existing remote thread ids while keeping durable output on its paired link.
     const secure = this.secureRoutes.get(conversationId);
     if (secure) {
       try {
@@ -75,6 +73,10 @@ export class DesktopRelayConversationOutbox {
       } catch (err) {
         this.log.warn('[DesktopRelay] Secure route send failed:', err);
       }
+      return;
+    }
+    if (conversationId.startsWith('remote_')) {
+      this.sendScoped(conversationId, stamped);
       return;
     }
     this.send({ ...stamped, conversationId, deviceId: this.transport.deviceId });

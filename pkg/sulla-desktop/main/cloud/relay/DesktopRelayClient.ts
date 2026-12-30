@@ -14,6 +14,7 @@ import { DesktopRelayShareServer } from './DesktopRelayShareServer';
 import { DesktopRelayTerminalDelivery } from './DesktopRelayTerminalDelivery';
 import { DesktopRelayTransport } from './DesktopRelayTransport';
 import { DesktopRelayTurnScribe } from './DesktopRelayTurnScribe';
+import type { PeerDirectory } from '@pkg/main/macLink/PeerDirectory';
 
 /**
  * Desktop relay client: connects to the Cloudflare Worker `/relay/:room`
@@ -32,7 +33,7 @@ export class DesktopRelayClient {
   private readonly handlers: DesktopRelayRequestHandlers;
   private readonly router: DesktopRelayInboundMessageRouter;
 
-  constructor(private readonly ports: DesktopRelayPortSet = new DesktopRelayRuntimePorts().create()) {
+  constructor(private readonly ports: DesktopRelayPortSet = new DesktopRelayRuntimePorts().create(), peerDirectory?: Pick<PeerDirectory, 'get'>) {
     const { log, timers } = ports;
     let terminal: DesktopRelayTerminalDelivery | undefined;
     this.transport = new DesktopRelayTransport(ports.sockets, ports.session, timers, log, {
@@ -50,7 +51,7 @@ export class DesktopRelayClient {
     const deviceId = () => ports.session.deviceId();
     if (ports.terminal) terminal = new DesktopRelayTerminalDelivery(ports.terminal, ports.chat, this.transport, timers, ports.scopedText);
     const bridge = new DesktopRelayAgentBridge(ports.agent, this.outbox, scribe, ports.chat, deviceId, log, terminal);
-    this.handlers = new DesktopRelayRequestHandlers(this.transport, deviceId, this.outbox, bridge, scribe, ports.agent, ports.chat, log);
+    this.handlers = new DesktopRelayRequestHandlers(this.transport, deviceId, this.outbox, bridge, scribe, ports.agent, ports.chat, log, peerDirectory);
     this.router = new DesktopRelayInboundMessageRouter({
       deviceId,
       surfaceSignInCode: payload => ports.signIn.surface(payload),
@@ -123,5 +124,20 @@ export class DesktopRelayClient {
   /** Commands from the secure desktop channel, already verified by secureChannel.ts. */
   handleRemoteCommand(msg: RelayIncomingFrame, reply: RelayFrameSink, respond: RelayFrameSink): Promise<void> {
     return this.handlers.handleRemoteCommand(msg, reply, respond);
+  }
+
+  /** Pairing startup supplies the durable directory so Cloud-scoped legacy chat refuses revoked Macs. */
+  setPairedPeerDirectory(directory: Pick<PeerDirectory, 'get'>): void { this.handlers.setPeerDirectory(directory) }
+
+  pairedPeerChatContext(peerDeviceId: string) { return this.handlers.pairedPeerChatContext(peerDeviceId) }
+
+  pairedPeerChatInventory(peerDeviceId: string) { return this.handlers.pairedPeerChatInventory(peerDeviceId) }
+
+  handlePairedPeerCommand(peerDeviceId: string, message: RelayIncomingFrame, reply: RelayFrameSink): Promise<void> {
+    return this.handlers.handlePairedPeerCommand(peerDeviceId, message, reply);
+  }
+
+  clearPairedPeerRoute(peerDeviceId: string, threadId: string): void {
+    this.handlers.clearPairedPeerRoute(peerDeviceId, threadId);
   }
 }

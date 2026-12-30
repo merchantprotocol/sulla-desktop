@@ -1,0 +1,119 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+type Frame = Record<string, unknown>;
+
+/** Keeps MacLink chat egress to text and explicitly allowlisted, non-actionable cards. */
+export class MacLinkChatEgressGuard {
+  sanitizeText(value: string): string {
+    return value
+      .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi, '[redacted private key]')
+      .replace(/(\bauthorization["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token|Digest)\s+)?[^"'\s,;}\]]+/gi, '$1[redacted]')
+      .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+      .replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/g, '[redacted token]')
+      .replace(/\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|xox[abprse]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{8,})/g, '[redacted credential]')
+      .replace(/(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|password|passwd|pwd|secret|credential|cookie)["']?\s*[:=]\s*["']?)[^"'\s,;}\]]+/gi, '$1[redacted]')
+      .replace(/((?:^|\n)(?:export\s+)?[A-Z_][A-Z0-9_]*=)[^\r\n]+(?=\r?\n(?:export\s+)?[A-Z_][A-Z0-9_]*=|$)/gm, '$1[redacted environment value]');
+  }
+
+  chatCommand(value: unknown, targetDeviceId: string): Frame | undefined {
+    if (!this.isRecord(value) || value.type !== 'chat' || typeof value.conversationId !== 'string'
+        || !/^remote_[A-Za-z0-9_-]{12,180}$/.test(value.conversationId)
+        || !this.safeId(value.userMessageId) || typeof value.text !== 'string'
+        || !value.text.trim() || value.text.length > 128000
+        || typeof value.providerId !== 'string' || !value.providerId.trim() || value.providerId.length > 200
+        || typeof value.modelId !== 'string' || !value.modelId.trim() || value.modelId.length > 200
+        || (value.agentId !== undefined && !this.safeId(value.agentId))) return undefined;
+    return {
+      type: 'chat', conversationId: value.conversationId, targetDeviceId,
+      userMessageId: value.userMessageId, providerId: value.providerId, modelId: value.modelId,
+      ...(typeof value.agentId === 'string' ? { agentId: value.agentId } : {}),
+      text: this.sanitizeText(value.text),
+    };
+  }
+
+  frame(value: unknown): Frame | undefined {
+    if (!this.isRecord(value) || typeof value.type !== 'string') return undefined;
+    const conversationId = typeof value.conversationId === 'string' ? value.conversationId : undefined;
+    const clientRunId = typeof value.clientRunId === 'string' ? value.clientRunId : undefined;
+    const userMessageId = typeof value.userMessageId === 'string' ? value.userMessageId : undefined;
+    const subscriptionId = typeof value.subscriptionId === 'string' ? value.subscriptionId : undefined;
+    const id = typeof value.id === 'string' ? value.id : undefined;
+    switch (value.type) {
+    case 'ack':
+    case 'relay_receipt':
+    case 'relay_subscribed':
+    case 'relay_cancel_requested':
+    case 'stopped':
+      return { type: value.type, ...(conversationId ? { conversationId } : {}), ...(clientRunId ? { clientRunId } : {}),
+        ...(userMessageId ? { userMessageId } : {}), ...(id ? { id } : {}),
+        ...(subscriptionId ? { subscriptionId } : {}),
+        ...(value.duplicate === true ? { duplicate: true } : {}), ...(value.accepted === true ? { accepted: true } : {}),
+        ...(value.outcome === 'stopped' ? { outcome: 'stopped' } : {}) };
+    case 'error':
+      return { type: 'error', ...(conversationId ? { conversationId } : {}), ...(clientRunId ? { clientRunId } : {}),
+        ...(userMessageId ? { userMessageId } : {}), reason: this.sanitizeText(typeof value.reason === 'string' ? value.reason : 'remote_error'),
+        ...(subscriptionId ? { subscriptionId } : {}),
+        ...(value.definitelyNotAccepted === true ? { definitelyNotAccepted: true } : {}) };
+    case 'chunk':
+      return typeof value.delta === 'string' && conversationId && clientRunId
+        ? { type: 'chunk', conversationId, clientRunId, delta: this.sanitizeText(value.delta) } : undefined;
+    case 'activity':
+      return typeof value.message === 'string' && conversationId && clientRunId
+        ? { type: 'activity', conversationId, clientRunId, message: this.sanitizeText(value.message) } : undefined;
+    case 'done':
+    case 'message':
+      return typeof value.content === 'string' && conversationId && id
+        ? { type: value.type, conversationId, ...(clientRunId ? { clientRunId } : {}), id,
+          content: this.sanitizeText(value.content), ...(value.outcome === 'completed' || value.outcome === 'failed' || value.outcome === 'stopped' ? { outcome: value.outcome } : {}) } : undefined;
+    case 'card': {
+      const card = this.allowlistedToolCard(value.content);
+      return card && conversationId && id ? { type: 'card', conversationId, id, content: card } : undefined;
+    }
+    case 'relay_history_changed':
+      return conversationId ? { type: 'relay_history_changed', conversationId } : undefined;
+    case 'relay_inventory_device': {
+      if (typeof value.requestId !== 'string' || !this.isRecord(value.device) || !this.safeId(value.device.id)) return undefined;
+      const device = value.device;
+      const models = Array.isArray(device.models) ? device.models.slice(0, 256).flatMap(model => {
+        if (!this.isRecord(model) || typeof model.providerId !== 'string' || typeof model.modelId !== 'string') return [];
+        return [{ providerId: this.sanitizeText(model.providerId).slice(0, 200), modelId: this.sanitizeText(model.modelId).slice(0, 200) }];
+      }) : [];
+      const threads = Array.isArray(device.threads) ? device.threads.slice(0, 32).flatMap(thread => {
+        if (!this.isRecord(thread) || !this.safeId(thread.id) || !Number.isFinite(thread.updatedAt)) return [];
+        return [{ id: thread.id, updatedAt: Number(thread.updatedAt) }];
+      }) : [];
+      return { type: 'relay_inventory_device', requestId: this.sanitizeText(value.requestId), device: {
+        id: device.id, name: this.sanitizeText(typeof device.name === 'string' ? device.name : 'Mac').slice(0, 100),
+        models, threads, source: 'mac-link',
+      } };
+    }
+    case 'relay_inventory_complete':
+      return typeof value.requestId === 'string' ? { type: 'relay_inventory_complete', requestId: this.sanitizeText(value.requestId),
+        offline: Array.isArray(value.offline) ? value.offline.filter((id): id is string => this.safeId(id)).slice(0, 24) : [] } : undefined;
+    default:
+      return undefined;
+    }
+  }
+
+  allowlistedToolCard(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    try {
+      const card = JSON.parse(value)?.sullaCard;
+      if (card?.version !== 1 || card.kind !== 'run_outcome'
+          || !this.safeId(card.runId)
+          || !['completed', 'failed', 'stopped'].includes(card.outcome)) return undefined;
+      return JSON.stringify({ sullaCard: { version: 1, kind: 'run_outcome', runId: card.runId, outcome: card.outcome } });
+    } catch { return undefined }
+  }
+
+  private safeId(value: unknown): value is string {
+    return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(value);
+  }
+
+  private isRecord(value: unknown): value is Frame {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+  }
+}

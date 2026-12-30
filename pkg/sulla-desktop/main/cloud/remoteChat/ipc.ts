@@ -6,16 +6,19 @@
 import { BrowserWindow, ipcMain, powerMonitor, type IpcMainInvokeEvent, type WebContents } from 'electron';
 
 import { RemoteChatViewer } from './RemoteChatViewer';
+import { RemoteChatTransportRouter } from './RemoteChatTransportRouter';
 
 export function initRemoteChatViewerIpc(): void {
   const trusted = (event: IpcMainInvokeEvent) => !!BrowserWindow.fromWebContents(event.sender)
     && event.senderFrame === event.sender.mainFrame && /^(file:|app:)/.test(event.senderFrame?.url ?? '');
   const windows = new Set<WebContents>();
-  const viewer = new RemoteChatViewer(frame => {
+  const emit = (frame: Record<string, unknown>) => {
     for (const window of windows) {
       if (!window.isDestroyed() && /^(file:|app:)/.test(window.getURL())) window.send('remote-chat:frame', frame);
     }
-  });
+  };
+  const cloud = new RemoteChatViewer(frame => emit({ ...frame, transport: 'cloud' }));
+  const viewer = new RemoteChatTransportRouter(cloud, emit);
   ipcMain.handle('remote-chat:connect', async (event) => {
     if (!trusted(event)) return null;
     if (!windows.has(event.sender)) {
@@ -26,8 +29,7 @@ export function initRemoteChatViewerIpc(): void {
         if (!windows.size) viewer.reset(true);
       });
     }
-    await viewer.connect();
-    return viewer.context();
+    return viewer.connect();
   });
   ipcMain.handle('remote-chat:send', (event, command: unknown) =>
     trusted(event) && windows.has(event.sender) ? viewer.send(command) : false);
@@ -35,6 +37,8 @@ export function initRemoteChatViewerIpc(): void {
     trusted(event) && windows.has(event.sender) ? viewer.history(thread, cursor, ids, reconcileOnly) : { status: 403 });
   ipcMain.handle('remote-chat:check-identity', event =>
     trusted(event) && windows.has(event.sender) ? viewer.checkIdentity().then(() => undefined) : undefined);
+  ipcMain.handle('remote-chat:metrics', event =>
+    trusted(event) && windows.has(event.sender) ? viewer.metrics() : undefined);
   powerMonitor.on('suspend', () => viewer.reset());
   powerMonitor.on('resume', () => { if (windows.size) void viewer.connect().catch(() => undefined) });
 }

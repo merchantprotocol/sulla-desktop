@@ -23,9 +23,13 @@ export interface RemoteChatTransport {
   send(frame: Frame): Promise<boolean>;
   listen(receive: (frame: Frame) => void): () => void;
   history: ConstructorParameters<typeof RemoteChatHistory>[0];
+  pairedDevices?(): Promise<unknown>;
 }
 export type RemoteModel = { providerId: string; modelId: string };
-export type RemoteDevice = { id: string; name: string; models: RemoteModel[]; keyTag?: string; threads?: { id: string; updatedAt: number }[] };
+export type RemoteDevice = {
+  id: string; name: string; models: RemoteModel[]; keyTag?: string; threads?: { id: string; updatedAt: number }[];
+  route?: 'direct' | 'cloud' | 'offline'; lastSeenAt?: number; rttMs?: number; source?: 'cloud' | 'mac-link'; online?: boolean;
+};
 type State = 'Connecting…' | 'Connected' | 'Connected · Catching up…' | 'Connected · History unavailable' | 'Offline' | 'Access unavailable';
 
 export class RemoteChatSession {
@@ -49,6 +53,11 @@ export class RemoteChatSession {
   private inventoryScope?: Scope;
   private inventory = '';
   private inventoryRows: RemoteDevice[] = [];
+  private macLinkPeers: RemoteDevice[] = [];
+  private readonly macLinkDeviceIds = new Set<string>();
+  private pendingMacLinkInventory = new Set<string>();
+  private cloudInventoryComplete = false;
+  private cloudInventoryOffline: unknown = [];
   private inventoryTimer?: ReturnType<typeof setTimeout>;
   private subscribed = '';
   private routeBinding?: RemoteThreadBinding;
@@ -117,13 +126,19 @@ export class RemoteChatSession {
   }
 
   private command(type: string, binding: RemoteThreadBinding, extra: Frame = {}): Frame {
-    return { type, conversationId: binding.threadId, targetDeviceId: binding.deviceId, ...extra };
+    return { type, conversationId: binding.threadId, targetDeviceId: binding.deviceId,
+      ...(this.isMacLinkDevice(binding.deviceId) ? { route: 'mac-link' } : {}), ...extra };
   }
 
   async refresh(catchUp = false): Promise<void> {
     try {
-      const scope = await this.transport.connect();
-      if (this.disposed || !scope) return;
+      const [scope, paired] = await Promise.all([
+        this.transport.connect(),
+        this.transport.pairedDevices ? this.transport.pairedDevices().catch(() => []) : Promise.resolve([]),
+      ]);
+      if (this.disposed) return;
+      this.updateMacLinkPeers(paired);
+      if (!scope) return;
       this.ready(scope);
       const binding = this.bound.value;
       if (catchUp && binding && this.subscribed === binding.threadId && !this.buffer && !binding.pending) {
@@ -134,13 +149,22 @@ export class RemoteChatSession {
 
   private ready(scope: Scope): void {
     const previous = this.inventoryScope;
-    if (previous && (previous.accountId !== scope.accountId || previous.workspaceId !== scope.workspaceId
+    const directBinding = this.bound.value && this.isMacLinkDevice(this.bound.value.deviceId);
+    if (previous && !directBinding && (previous.accountId !== scope.accountId || previous.workspaceId !== scope.workspaceId
         || previous.deviceId !== scope.deviceId)) this.offline(true, true);
     this.inventoryScope = this.scope = scope;
     if (this.active() && !this.inventory) {
       this.inventory = crypto.randomUUID();
       const requestId = this.inventory;
       this.inventoryRows = [];
+      this.pendingMacLinkInventory = new Set();
+      this.cloudInventoryComplete = false;
+      this.cloudInventoryOffline = [];
+      for (const peer of this.macLinkPeers) {
+        if (peer.online === false || peer.route === 'offline') continue;
+        this.pendingMacLinkInventory.add(peer.id);
+        void this.send({ type: 'maclink_inventory', targetDeviceId: peer.id, requestId });
+      }
       const cached = this.mergedKnownDevices(scope).slice(0, 24).map(({ id, keyTag }) => ({ id, keyTag }));
       void this.send({ type: 'relay_inventory', requestId, cached });
       this.inventoryTimer = setTimeout(() => {
@@ -151,7 +175,7 @@ export class RemoteChatSession {
     }
     const binding = this.bound.value;
     if (!binding || this.routing || this.subscribed) return;
-    if (binding.accountId !== scope.accountId || binding.workspaceId !== scope.workspaceId) {
+    if (!this.isMacLinkDevice(binding.deviceId) && (binding.accountId !== scope.accountId || binding.workspaceId !== scope.workspaceId)) {
       this.status.value = 'Access unavailable';
       return;
     }
@@ -163,7 +187,7 @@ export class RemoteChatSession {
     const seen = new Set<string>();
     const merged: { id: string; name: string; keyTag?: string }[] = [];
     const persisted = scope ? this.inventoryCache.read(scope) : [];
-    for (const device of [...this.pickerDevices.value, ...persisted]) {
+    for (const device of [...this.pickerDevices.value, ...this.macLinkPeers, ...persisted]) {
       if (seen.has(device.id)) continue;
       seen.add(device.id);
       merged.push({ id: device.id, name: device.name, keyTag: device.keyTag });
@@ -172,20 +196,32 @@ export class RemoteChatSession {
   }
 
   private applyInventory(offline: unknown = [], timedOut = false): void {
-    const current = new Set(this.inventoryRows.map(device => device.id));
+    const pairedIds = new Set(this.macLinkPeers.map(device => device.id));
+    const directRows = new Map(this.inventoryRows.filter(device => device.source === 'mac-link').map(device => [device.id, device]));
+    const cloudRows = this.inventoryRows.filter(device => !pairedIds.has(device.id) && device.source !== 'mac-link');
+    const current = new Set(cloudRows.map(device => device.id));
     if (timedOut) {
-      this.offlineDevices.value = this.offlineDevices.value.filter(device => !current.has(device.id));
+      const linkOffline = this.macLinkPeers.filter(device => device.online === false || device.route === 'offline')
+        .map(device => ({ ...device, models: [] }));
+      this.offlineDevices.value = [...this.offlineDevices.value.filter(device => !current.has(device.id) && !pairedIds.has(device.id)), ...linkOffline];
     } else {
       const pool = this.mergedKnownDevices(this.scope);
-      this.offlineDevices.value = Array.isArray(offline)
-        ? pool.filter(device => !current.has(device.id) && offline.includes(device.id))
-          .map(({ id, name, keyTag }) => ({ id, name, keyTag, models: [] }))
+      const cloudOffline = Array.isArray(offline)
+        ? pool.filter(device => !pairedIds.has(device.id) && !current.has(device.id) && offline.includes(device.id))
+          .map(({ id, name, keyTag }) => ({ id, name, keyTag, models: [], source: 'cloud' as const, route: 'offline' as const }))
         : [];
+      const linkOffline = this.macLinkPeers.filter(device => device.online === false || device.route === 'offline')
+        .map(device => ({ ...device, models: [] }));
+      this.offlineDevices.value = [...cloudOffline, ...linkOffline];
       if (this.scope) {
-        this.inventoryCache.write(this.scope, [...this.inventoryRows, ...this.offlineDevices.value]);
+        this.inventoryCache.write(this.scope, [...cloudRows, ...this.offlineDevices.value.filter(device => device.source !== 'mac-link')]);
       }
     }
-    this.devices.value = this.inventoryRows;
+    const onlineMacLink = this.macLinkPeers.filter(device => device.online !== false && device.route !== 'offline').map(peer => {
+      const inventory = directRows.get(peer.id);
+      return { ...peer, models: inventory?.models ?? peer.models, threads: inventory?.threads ?? peer.threads };
+    });
+    this.devices.value = [...cloudRows.map(device => ({ ...device, source: 'cloud' as const })), ...onlineMacLink];
     this.redactUnavailableSelection();
     const scope = this.scope;
     this.chat.remoteDiscoveries.value = scope ? this.devices.value.flatMap(device =>
@@ -314,6 +350,8 @@ export class RemoteChatSession {
     if (!target || !chosenModel || !scope) return;
     const previous = this.bound.value;
     const pending = { id: messageId ?? crypto.randomUUID(), text };
+    const direct = this.isMacLinkDevice(target.id);
+    if (direct && !messageId) this.unsent.hold(text, asMessageId(pending.id));
     const binding = { ...(previous ?? { accountId: scope.accountId, workspaceId: scope.workspaceId, threadId: `remote_${ crypto.randomUUID() }`, deviceId: target.id, name: target.name }), pending };
     // The bind is tentative until the device takes the send: a failure undoes it exactly.
     this.tentative = { pendingId: pending.id, prior: this.chat.recordedRemote() };
@@ -326,8 +364,11 @@ export class RemoteChatSession {
       this.routing = false;
       this.rollbackBinding(pending.id, previous);
       this.status.value = this.subscribed ? 'Connected' : 'Offline';
-      if (messageId) this.unsent.failed(messageId);
-      this.note.value = messageId ? 'Device unavailable. Your message wasn\'t sent.' : 'Device unavailable. Your draft stays here.';
+      if (messageId || direct) this.unsent.failed(asMessageId(pending.id));
+      if (direct) {
+        this.acceptedDraft(text);
+        this.note.value = 'Not sent. Your message is saved; retry it when the Mac is back online.';
+      } else this.note.value = messageId ? 'Device unavailable. Your message wasn\'t sent.' : 'Device unavailable. Your draft stays here.';
       return;
     }
     this.sendTimer = setTimeout(() => { this.routing = false; this.checkReceipt() }, 8000);
@@ -432,24 +473,36 @@ export class RemoteChatSession {
 
   private async receive(frame: Frame): Promise<void> {
     if (this.disposed) return;
-    if (frame.type === 'viewer_invalidated') { this.offline(true, true); return }
-    if (frame.type === 'viewer_disconnected') { this.offline(false, false); return }
+    const directBinding = this.bound.value && this.isMacLinkDevice(this.bound.value.deviceId);
+    if (frame.type === 'viewer_invalidated') { if (!directBinding) this.offline(true, true); return }
+    if (frame.type === 'viewer_disconnected') { if (!directBinding || frame.transport === 'mac-link') this.offline(false, false); return }
     if (frame.type === 'relay_device_ready' && typeof frame.accountId === 'string' && typeof frame.workspaceId === 'string') {
       this.ready({ accountId: frame.accountId, workspaceId: frame.workspaceId, deviceId: typeof frame.deviceId === 'string' ? frame.deviceId : undefined });
       return;
     }
     if (this.inventory && frame.requestId === this.inventory) {
-      if (frame.type === 'relay_inventory_device' && frame.device) this.inventoryRows.push(frame.device as RemoteDevice);
+      if (frame.type === 'relay_inventory_device' && frame.device) {
+        const device = frame.device as RemoteDevice;
+        if (frame.transport !== 'cloud' || !this.macLinkDeviceIds.has(device.id)) this.inventoryRows.push(device);
+        if (frame.transport === 'mac-link') this.pendingMacLinkInventory.delete(device.id);
+      }
       if (frame.type === 'relay_inventory_complete') {
-        clearTimeout(this.inventoryTimer);
-        this.applyInventory(frame.offline);
-        this.inventory = '';
+        if (frame.transport === 'mac-link' && typeof frame.deviceId === 'string') this.pendingMacLinkInventory.delete(frame.deviceId);
+        else { this.cloudInventoryComplete = true; this.cloudInventoryOffline = frame.offline; }
+        if (this.pendingMacLinkInventory.size === 0 && this.cloudInventoryComplete) this.finishInventory(this.cloudInventoryOffline);
       }
       return;
     }
     const b = this.bound.value;
-    if (!b || !this.scope || b.accountId !== this.scope.accountId || b.workspaceId !== this.scope.workspaceId
+    const direct = !!b && this.isMacLinkDevice(b.deviceId);
+    if (!b || !this.scope || (!direct && (b.accountId !== this.scope.accountId || b.workspaceId !== this.scope.workspaceId))
         || frame.conversationId !== b.threadId || (frame.deviceId != null && frame.deviceId !== b.deviceId)) return;
+
+    if (frame.type === 'card' && typeof frame.id === 'string' && typeof frame.content === 'string') {
+      const card = this.history.toolCard(frame.id, frame.content, this.frameTimestamp(frame));
+      if (card) this.committed(card);
+      return;
+    }
 
     if (b.pending && frame.userMessageId === b.pending.id) {
       if (frame.type === 'ack' || (frame.type === 'relay_receipt' && frame.accepted === true)) {
@@ -545,5 +598,41 @@ export class RemoteChatSession {
       }
     }
     return Date.now();
+  }
+
+  private updateMacLinkPeers(value: unknown): void {
+    const candidates = Array.isArray(value) ? value : [];
+    const peers = candidates.flatMap(candidate => {
+      if (!candidate || typeof candidate !== 'object') return [];
+      const entry = candidate as Record<string, unknown>;
+      const id = typeof entry.deviceId === 'string' ? entry.deviceId : entry.id;
+      if (typeof id !== 'string' || !/^[A-Za-z0-9_.:-]{1,200}$/.test(id)) return [];
+      const route = entry.route === 'direct' || entry.route === 'cloud' || entry.route === 'offline' ? entry.route : undefined;
+      const online = typeof entry.online === 'boolean' ? entry.online : route !== 'offline';
+      const models = Array.isArray(entry.models) ? entry.models.filter((model): model is RemoteModel => !!model && typeof model === 'object'
+        && typeof (model as RemoteModel).providerId === 'string' && typeof (model as RemoteModel).modelId === 'string') : [];
+      const threads = Array.isArray(entry.threads) ? entry.threads.filter((thread): thread is { id: string; updatedAt: number } => !!thread && typeof thread === 'object'
+        && typeof (thread as { id?: unknown }).id === 'string' && typeof (thread as { updatedAt?: unknown }).updatedAt === 'number'
+        && Number.isFinite((thread as { updatedAt: number }).updatedAt)) : [];
+      const lastSeenAt = typeof entry.lastSeenAt === 'number' && Number.isFinite(entry.lastSeenAt) ? entry.lastSeenAt : 0;
+      const rttMs = typeof entry.rttMs === 'number' && Number.isFinite(entry.rttMs) ? entry.rttMs : undefined;
+      this.macLinkDeviceIds.add(id);
+      return [{ id, name: typeof entry.name === 'string' && entry.name.trim() ? entry.name : 'Mac', models,
+        route: route ?? (online ? 'direct' : 'offline'), online, lastSeenAt, ...(rttMs !== undefined ? { rttMs } : {}),
+        source: 'mac-link' as const, ...(threads.length ? { threads } : {}) }];
+    });
+    for (const id of this.inventoryCache.readMacLinkPeerIds()) this.macLinkDeviceIds.add(id);
+    for (const peer of peers) this.macLinkDeviceIds.add(peer.id);
+    this.macLinkPeers = peers;
+    this.inventoryCache.writeMacLinkPeerIds(this.macLinkDeviceIds);
+  }
+
+  private isMacLinkDevice(deviceId: string): boolean { return this.macLinkDeviceIds.has(deviceId) }
+
+  private finishInventory(offline: unknown): void {
+    clearTimeout(this.inventoryTimer);
+    this.applyInventory(offline);
+    this.inventory = '';
+    this.pendingMacLinkInventory.clear();
   }
 }
