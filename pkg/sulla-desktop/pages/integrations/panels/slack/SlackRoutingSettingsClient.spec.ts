@@ -101,15 +101,43 @@ describe('SlackRoutingSettingsClient', () => {
     ]);
   });
 
-  it('falls back to typed ids when the backend has no channel list yet', async() => {
-    const client = new SlackRoutingSettingsClient({
-      invoke: vi.fn(async(channel: string) => {
-        if (channel === 'agent-definitions:list') return [{ slug: 'b', name: 'Beta', status: 'active' }, { slug: 'a', name: 'Alpha', status: 'active' }, { slug: 'old', name: 'Old', status: 'archive' }];
-        throw new Error(`No handler registered for '${ channel }'`);
-      }),
+  it('uses the legacy agent list only when the routing agent handler is missing', async() => {
+    const invoke = vi.fn(async(channel: string) => {
+      if (channel === 'agent-definitions:list') return [{ slug: 'b', name: 'Beta', status: 'active' }, { slug: 'a', name: 'Alpha', status: 'active' }, { slug: 'old', name: 'Old', status: 'archive' }];
+      throw new Error(`No handler registered for '${ channel }'`);
     });
+    const client = new SlackRoutingSettingsClient({ invoke });
     expect(await client.listChannels()).toBeNull();
     expect(await client.listAgents()).toEqual([{ slug: 'a', name: 'Alpha' }, { slug: 'b', name: 'Beta' }]);
+    expect(invoke).toHaveBeenCalledWith('slack-routing:list-agents');
+    expect(invoke).toHaveBeenCalledWith('agent-definitions:list');
+  });
+
+  it('prefers the Slack routing agent list and filters unavailable rows', async() => {
+    const invoke = vi.fn(async(channel: string) => {
+      if (channel === 'slack-routing:list-agents') return [
+        { slug: 'b', name: 'Beta', status: 'active' },
+        { slug: 'a', name: 'Alpha', status: 'active' },
+        { slug: 'old', name: 'Old', status: 'archive' },
+      ];
+      return [];
+    });
+    const client = new SlackRoutingSettingsClient({ invoke });
+
+    expect(await client.listAgents()).toEqual([{ slug: 'a', name: 'Alpha' }, { slug: 'b', name: 'Beta' }]);
+    expect(invoke).toHaveBeenCalledWith('slack-routing:list-agents');
+    expect(invoke).not.toHaveBeenCalledWith('agent-definitions:list');
+  });
+
+  it('does not use the legacy agent list when the routing list fails for another reason', async() => {
+    const invoke = vi.fn(async(channel: string) => {
+      if (channel === 'slack-routing:list-agents') throw new Error('Slack service unavailable');
+      return [{ slug: 'legacy', name: 'Legacy agent', status: 'active' }];
+    });
+    const client = new SlackRoutingSettingsClient({ invoke });
+
+    expect(await client.listAgents()).toEqual([]);
+    expect(invoke).toHaveBeenCalledTimes(1);
   });
 
   it('normalizes Slack workspace claim status and defaults unknown values safely', async() => {

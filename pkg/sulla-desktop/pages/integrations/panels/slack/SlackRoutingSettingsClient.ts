@@ -54,7 +54,14 @@ export class SlackRoutingSettingsClient {
   }
 
   async listAgents(): Promise<SlackAgentOption[]> {
-    const rows = await this.optional<any[]>('agent-definitions:list', []);
+    let rows: any[];
+    try {
+      const value = await this.ipc.invoke('slack-routing:list-agents');
+      rows = Array.isArray(value) ? value : [];
+    } catch (error) {
+      if (!this.isMissingHandler(error)) return [];
+      rows = await this.optional<any[]>('agent-definitions:list', []);
+    }
     return (Array.isArray(rows) ? rows : [])
       .filter(row => row && typeof row.slug === 'string' && row.status !== 'archive' && row.status !== 'disabled')
       .map(row => ({ slug: row.slug, name: String(row.name || row.slug) }))
@@ -92,6 +99,10 @@ export class SlackRoutingSettingsClient {
 
   private normalizeClaimStatus(value: unknown): SlackClaimStatus {
     return value === 'pending' || value === 'verified' ? value : 'unknown';
+  }
+
+  private isMissingHandler(error: unknown): boolean {
+    return /no handler registered/i.test(error instanceof Error ? error.message : String(error));
   }
 
   /** `null` (or the fallback) when the backend hasn't registered the handler yet or the list can't be read. */

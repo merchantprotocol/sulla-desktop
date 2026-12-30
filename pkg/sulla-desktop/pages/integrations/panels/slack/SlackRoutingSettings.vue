@@ -427,11 +427,12 @@ const saving = ref(false);
 const errors = ref<string[]>([]);
 const notice = ref('');
 const registrationErrorMessage = computed(() => {
-  switch (status.value?.lastRegistrationError) {
+  const error = status.value?.lastRegistrationError;
+  switch (error) {
     case 'workspace_claimed': return 'This Slack workspace is already connected to another Sulla organization';
     case 'invalid_signing_secret': return 'The signing secret format looks wrong';
     case 'secret_store_unavailable': return 'Sulla Cloud is temporarily unavailable, try again shortly';
-    default: return status.value?.lastRegistrationError ? `Slack registration failed: ${ status.value.lastRegistrationError }` : '';
+    default: return error ? `Slack registration failed: ${ error }` : '';
   }
 });
 

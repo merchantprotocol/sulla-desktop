@@ -28,7 +28,7 @@ describe('Slack Routing tab', () => {
         if (key === 'channels.slack.routing') return stored;
         if (key === 'channels.slack.ownerUserId') return 'U1';
       }
-      if (channel === 'agent-definitions:list') return [{ slug: 'slack-product-owner', name: 'Slack Product Owner', status: 'active' }];
+      if (channel === 'slack-routing:list-agents') return [{ slug: 'slack-product-owner', name: 'Slack Product Owner', status: 'active' }];
       if (channel === 'slack-routing:list-channels') return [{ id: 'C1', name: 'factory', isMember: true }, { id: 'C2', name: 'support', isMember: false }];
       if (channel === 'slack-routing:list-users') throw new Error("No handler registered for 'slack-routing:list-users'");
       return undefined;
