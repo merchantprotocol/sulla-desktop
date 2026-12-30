@@ -3961,10 +3961,16 @@ export class BackendGraphWebSocketService {
 
     if (msg.type === 'cancel_human_send') {
       const threadId = humanThreadId;
-      const sendIds = Array.isArray(humanData?.sendIds) ? humanData.sendIds : [];
+      const rawSendIds: unknown = humanData?.sendIds;
       if (!threadId) return;
-      const validSendIds = [...new Set(sendIds.filter((id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)))];
-      const cancellableSendIds = validSendIds.filter(sendId => !this.humanSendReceipts.has(this.humanSendKey(channelId, threadId, sendId)));
+      const validSendIds = new Set<string>();
+      if (Array.isArray(rawSendIds)) {
+        for (const id of rawSendIds) {
+          if (typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)) validSendIds.add(id);
+        }
+      }
+      const validSendIdList = [...validSendIds];
+      const cancellableSendIds = validSendIdList.filter(sendId => !this.humanSendReceipts.has(this.humanSendKey(channelId, threadId, sendId)));
       let durableCancellation = true;
       if (cancellableSendIds.length) {
         try {
@@ -3974,7 +3980,7 @@ export class BackendGraphWebSocketService {
           console.warn('[BackendGraphWS] Could not persist human-send cancellation:', error);
         }
       }
-      for (const sendId of validSendIds) {
+      for (const sendId of validSendIdList) {
         const key = this.humanSendKey(channelId, threadId, sendId);
         const prior = this.humanSendReceipts.get(key);
         const cancelledSend: HumanSendDispatch = {

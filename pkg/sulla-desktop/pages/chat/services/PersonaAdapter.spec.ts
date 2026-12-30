@@ -27,6 +27,7 @@ function fakeChatInterface(messages: BackendChatMessage[]) {
   return {
     messages: ref(messages), messagesRevision: ref(0), graphRunning: ref(false), showContinueButton: ref(false),
     threadId: ref('heartbeat-thread'), hasMessages: computed(() => messages.length > 0),
+    requestResumeSnapshot: async() => [],
     totalTokensUsed: zero, totalPromptTokens: zero, totalCompletionTokens: zero,
     totalInputCost: zero, totalOutputCost: zero, totalCost: zero,
     averageResponseTime: zero, responseCount: zero, tokensPerSecond: zero,
