@@ -57,6 +57,7 @@ describe('PersonaAdapter tool-step mapping', () => {
     controller.hydrate({ ...state, thread: { ...state.thread, messages: [tool] } });
     const ci = {
       messages: ref([]), messagesRevision: ref(0), graphRunning: ref(false), threadId: ref('backend-thread'),
+      requestResumeSnapshot: async() => [],
       hasMessages: ref(false), showContinueButton: ref(false), dispose: vi.fn(),
       onHumanSendReceipt: () => () => {}, onSpeakDispatch: () => () => {}, totalTokensUsed: ref(0), totalPromptTokens: ref(0), totalCompletionTokens: ref(0),
       totalInputCost: ref(0), totalOutputCost: ref(0), totalCost: ref(0), responseCount: ref(0),
@@ -138,6 +139,7 @@ describe('PersonaAdapter run-state sync efficiency', () => {
       messagesRevision: ref(0),
       graphRunning: ref(false),
       threadId: ref('backend-thread'),
+      requestResumeSnapshot: async() => [],
       hasMessages: ref(true),
       showContinueButton: ref(false),
       dispose: vi.fn(),

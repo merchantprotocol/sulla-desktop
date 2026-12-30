@@ -19,6 +19,7 @@ async function fixture() {
   service.completionWakeFlights = new Map();
   service.recoveryAbort = new AbortController();
   service.recoveryScheduler = new RecoveryScheduler();
+  service.startupPendingChatTurnRecovery = { start: vi.fn(() => Promise.resolve()) };
   service.workflowRecoveryScheduler = new RecoveryScheduler({ concurrency: 1 });
   service.hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery(
     { list: async() => [], getJob: async() => undefined },
@@ -158,6 +159,7 @@ describe('startup-only dispatch guard', () => {
     service.hasPendingDecision.mockResolvedValue(false);
     await vi.advanceTimersByTimeAsync(30000);
     await run;
+    expect(service.startupPendingChatTurnRecovery.start).toHaveBeenCalledOnce();
     expect(auditRun).toHaveBeenCalledTimes(1);
     expect(service.executeReadyTurn.mock.calls.map((args: any[]) => args[3])).toEqual(['old-thread', 'decision-sibling']);
     // A live sibling makes this an already-owned job: the re-check may dispatch

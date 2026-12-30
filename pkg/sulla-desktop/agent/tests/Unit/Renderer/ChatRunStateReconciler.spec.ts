@@ -234,6 +234,7 @@ describe('ChatRunStateReconciler', () => {
     const ci: any = {
       persona,
       threadId: ref('backend-a'),
+      requestResumeSnapshot: async() => [],
       hasMessages: computed(() => false),
       graphRunning: computed(() => persona.graphRunning.value),
       currentActivity: computed(() => persona.currentActivity.value),
