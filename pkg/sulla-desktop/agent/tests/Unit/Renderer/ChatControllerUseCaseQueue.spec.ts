@@ -113,7 +113,7 @@ describe('ChatController human queue routing', () => {
     controller.dispose();
   });
 
-  it('blocks live injection for attachment-only rows until Stop, then permits an explicit fresh turn', () => {
+  it('blocks live injection for attachment-only rows until Stop, then permits an explicit fresh turn', async() => {
     // risk: Send now must not discard binary attachment data, but Stop must leave the row explicitly sendable
     const controller = new ChatController();
     const send = vi.fn();
@@ -129,7 +129,7 @@ describe('ChatController human queue routing', () => {
     const queued = controller.queue.value[0];
 
     expect(controller.canInjectQueuedMessage(queued.id)).toBe(false);
-    controller.injectQueuedMessage(queued.id);
+    await controller.injectQueuedMessage(queued.id);
     expect(inject).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     expect(controller.queue.value).toMatchObject([{ attachments: [image], deliveryStatus: 'pending' }]);
@@ -137,7 +137,8 @@ describe('ChatController human queue routing', () => {
     controller.stop();
     expect(controller.isRunning.value).toBe(false);
     expect(controller.canInjectQueuedMessage(queued.id)).toBe(true);
-    controller.injectQueuedMessage(queued.id);
+    // Retiring the cancelled durable id is async; the explicit retry waits for that receipt before sending.
+    await controller.injectQueuedMessage(queued.id);
     expect(inject).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledWith('(attached)', [image], expect.objectContaining({ route: 'idle', path: 'sent_fresh' }));
     expect(cancelSends).toHaveBeenCalledWith([queued.sendId]);
