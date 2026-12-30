@@ -121,6 +121,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/main/TabOpenTelemetry.spec.ts',
     'pkg/sulla-desktop/pages/capture-studio/services/CapturePipAssignmentPolicy.spec.ts',
     'pkg/sulla-desktop/pages/capture-studio/services/CapturePipSlotPicker.spec.ts',
+    'pkg/sulla-desktop/pages/capture-studio/services/CaptureSessionRepository.spec.ts',
     'pkg/sulla-desktop/main/startup/OwnerChatNavigationService.spec.ts',
     'pkg/sulla-desktop/main/startup/InlineBrowserSessionIpc.spec.ts',
     'pkg/sulla-desktop/main/graphToolSurface.spec.ts',
