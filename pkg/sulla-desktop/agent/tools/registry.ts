@@ -76,7 +76,7 @@ export class ToolRegistry {
   /** Native tool definitions that bypass convertToolToLLM (e.g. Anthropic computer use). */
   private nativeToolDefs = new Map<string, Record<string, any>>();
   private categoriesList = [
-    'agents', 'applescript', 'birch', 'desktop', 'desktop_tabs', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'workspace', 'workspaces', 'workflow',
+    'agents', 'applescript', 'birch', 'desktop', 'desktop_tabs', 'bridge', 'bookmarks', 'browser', 'calendar', 'capture', 'chat', 'clerk', 'conversation_servers', 'docker', 'extensions', 'files', 'fs', 'function', 'gdrive', 'github', 'integrations', 'kubectl', 'ledger', 'mail', 'marketplace', 'memory', 'meta', 'mobile', 'models', 'notify', 'observation', 'org', 'pg', 'redis', 'rules', 'secretary', 'settings', 'skills', 'slack', 'twilio', 'ui', 'vault', 'video', 'workspace', 'workspaces', 'workflow',
     // Integration catalog categories (AP backed)
     'communication', 'developer_tools', 'productivity', 'project_management', 'crm_sales', 'marketing', 'customer_support', 'social_media', 'finance', 'file_storage', 'ecommerce', 'analytics', 'automation', 'database', 'design', 'hr_recruiting', 'ai_ml',
   ];
@@ -115,6 +115,7 @@ export class ToolRegistry {
     models:             'AI provider/model inventory — provider connection status, Sulla compatibility, CLI installation checks, model discovery, and locally tracked usage.',
     notify:             'Send desktop notifications to alert the user when async work completes or needs attention.',
     vault:              'Credential vault — create or generate passwords ingress-only, list safe metadata, check connections, and autofill without exposing secrets.',
+    video:              'Agent-container-local media editing — list Capture Studio recordings, probe, transcribe, extract frames, trim/cut/concat, sync and clean audio, reframe, segment backgrounds, caption, overlay, and export. Example: sulla video/export \'{"input":"clip.mp4","preset":"youtube_1080p"}\'.',
     function:           'Custom function runner — list installed functions and invoke them by slug across python, shell, and node runtimes. Returns full execution trace in one call.',
     ledger:             'Outcome-ledger measurement — historical scoreboard of WORKING / OUTCOMES / AUDIT at ~/sulla/ledger/. Files are archive/readout only; Projects project-state is the structured agenda.',
     rules:              'User-created rules the Security Conscience enforces. Distinct from global markdown under ~/sulla/rules/global/.',
