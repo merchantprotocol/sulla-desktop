@@ -9,6 +9,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 
+import { FileHandleRangeReader } from './FileHandleRangeReader';
 import { hostPort } from '@pkg/utils/instance';
 import {
   BIND_HOST,
@@ -158,8 +159,8 @@ export class SullaFilesSourceGateway {
     if (!before.isFile() || before.size > BigInt(MAX_SOURCE_BYTES) || before.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new SourceGatewayError(413, 'invalid_source', 'Registered source is not a bounded regular file');
     const hash = crypto.createHash('sha256');
     let total = 0;
-    const stream = before.size === 0n ? Readable.from([])
-      : source.file.createReadStream({ autoClose:false, start:0, end:Number(before.size) - 1, highWaterMark:4 * 1024 * 1024 });
+    const stream = before.size === BigInt(0) ? Readable.from([])
+      : new FileHandleRangeReader(source.file, 0, Number(before.size)).stream();
     try {
       for await (const part of stream) {
         total += part.byteLength;
@@ -189,9 +190,9 @@ export class SullaFilesSourceGateway {
       if (!info.isFile() || info.size > BigInt(MAX_SOURCE_BYTES) || info.size > BigInt(Number.MAX_SAFE_INTEGER)) {
         throw new SourceGatewayError(413, 'invalid_source', 'Registered source is not a bounded regular file');
       }
-      const stream = info.size === 0n
+      const stream = info.size === BigInt(0)
         ? Readable.from([])
-        : source.file.createReadStream({ autoClose:false, start:0, end:Number(info.size) - 1, highWaterMark:4 * 1024 * 1024 });
+        : new FileHandleRangeReader(source.file, 0, Number(info.size)).stream();
       stream.once('end', release);
       stream.once('close', release);
       stream.once('error', release);
