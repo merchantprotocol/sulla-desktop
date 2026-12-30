@@ -9,7 +9,7 @@
  * MacLink contract; both sides of Epic A build against these interfaces.
  */
 
-import type { PeerDeviceId } from './MacLinkContract';
+import type { LinkRoute, PeerDeviceId } from './MacLinkContract';
 
 export interface PairedPeerRecord {
   deviceId: PeerDeviceId;
@@ -25,6 +25,8 @@ export interface PairedPeerRecord {
   /** Peer's Tailscale Serve HTTPS port (default 8443). */
   httpsPort: number;
   pairedAt: number;
+  /** v1.1: pairing epoch; seq and dedupe are scoped to it. New on every (re-)pair. */
+  epoch: string;
   /** Set when revoked on this Mac or when the peer told us it revoked us. Revoked records are never listed as peers. */
   revokedAt?: number;
 }
@@ -36,7 +38,11 @@ export interface PeerDirectory {
   get(deviceId: PeerDeviceId): PairedPeerRecord | undefined;
   /** Fires after any add, update or revoke, synchronously after the change is persisted. */
   onChange(listener: (peers: PairedPeerRecord[]) => void): () => void;
+  /** v1.1: persist a newly paired peer (pairing calls this; re-pairing a revoked id replaces it with a new epoch). */
+  add(record: PairedPeerRecord): Promise<void>;
   revoke(deviceId: PeerDeviceId): Promise<void>;
+  /** v1.1: the peer told us (signed unpair or refused handshake) that it revoked us. */
+  markRevokedByPeer(deviceId: PeerDeviceId): Promise<void>;
   /** Update mutable fields learnt later (name, dnsName, httpsPort). */
   update(deviceId: PeerDeviceId, patch: Partial<Pick<PairedPeerRecord, 'name' | 'dnsName' | 'httpsPort'>>): Promise<void>;
 }
@@ -45,11 +51,12 @@ export interface PeerDirectory {
 export interface PeerAuthenticator {
   /** New random nonce for a handshake this Mac verifies. */
   createChallenge(): string;
-  /** Sign the peer's nonce with this Mac's device key, bound to both device ids. */
-  prove(nonce: string, localDeviceId: PeerDeviceId, peerDeviceId: PeerDeviceId): Promise<string>;
+  /** Sign the peer's nonce with this Mac's device key, purpose MAC_LINK_SIGNATURE_PURPOSE, bound to both device ids, route and epoch. */
+  prove(input: { nonce: string; localDeviceId: PeerDeviceId; peerDeviceId: PeerDeviceId; route: LinkRoute; epoch: string }): Promise<string>;
   /**
    * Accept only a non-revoked paired peer whose signature verifies against its pinned key
-   * and, when a Tailscale login is presented (direct route), whose login matches the pinned one.
+   * v1.1: on the direct route the Tailscale-User-Login header is REQUIRED and must exactly equal the pinned
+   * login, whatever the Remote Access config says. On the Cloud route tailnetLogin is null and the signature alone decides.
    */
-  verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; tailnetLogin: string | null }): Promise<PairedPeerRecord | null>;
+  verify(input: { deviceId: PeerDeviceId; localDeviceId: PeerDeviceId; nonce: string; signature: string; route: LinkRoute; epoch: string; tailnetLogin: string | null }): Promise<PairedPeerRecord | null>;
 }
