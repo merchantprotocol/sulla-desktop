@@ -1734,7 +1734,9 @@ export class BackendGraphWebSocketService {
     // One human row can address several local agents, so its inbox id is per agent; A2A rows have one recipient.
     const messageId = stop
       ? `cloud-a2a-stop:${ cloudMessageId }:${ localAgentId }`
-      : (envelope as A2aInboundEnvelope).authorKind === 'human'
+      : (envelope as A2aInboundEnvelope).origin
+        ? `${ (envelope as A2aInboundEnvelope).origin!.channel }:${ (envelope as A2aInboundEnvelope).origin!.eventId }:${ localAgentId }`
+        : (envelope as A2aInboundEnvelope).authorKind === 'human'
         ? `cloud-human:${ cloudMessageId }:${ localAgentId }`
         : `cloud-a2a:${ cloudMessageId }`;
     const inboxEnvelope = stop
@@ -1849,9 +1851,11 @@ export class BackendGraphWebSocketService {
     const seq = value.seq;
     const hopCount = value.hopCount;
     const body = value.body;
+    const origin = this.validateRemoteA2aOrigin(value.origin);
+    const minimumSequence = origin?.channel === 'slack' ? 0 : 1;
     if (!isLocalAgentId(recipientLocalAgentId)
-      || !Number.isSafeInteger(seq) || Number(seq) < 1
-      || !Number.isSafeInteger(hopCount) || Number(hopCount) < 1
+      || !Number.isSafeInteger(seq) || Number(seq) < minimumSequence
+      || !Number.isSafeInteger(hopCount) || Number(hopCount) < minimumSequence
       || typeof body !== 'string' || !body.trim() || body.length > 4000) {
       throw new Error('Invalid remote A2A message envelope');
     }
@@ -1878,6 +1882,30 @@ export class BackendGraphWebSocketService {
       receivedAt: requiredText('receivedAt', 64),
       ...this.validateRemoteA2aScope(value.scope),
       ...this.validateHumanAuthor(value),
+      ...(origin ? { origin } : {}),
+    };
+  }
+
+  private validateRemoteA2aOrigin(input: unknown): A2aInboundEnvelope['origin'] {
+    if (input === undefined || input === null) return undefined;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid remote A2A origin');
+    const value = input as Record<string, unknown>;
+    const text = (field: string, maxLength = 256): string => {
+      const candidate = value[field];
+      if (typeof candidate !== 'string' || !candidate.trim() || candidate.length > maxLength) throw new Error('Invalid remote A2A origin ' + field);
+      return candidate;
+    };
+    const channel = value.channel;
+    if (channel !== 'slack' && channel !== 'discord' && channel !== 'teams' && channel !== 'email') throw new Error('Invalid remote A2A origin channel');
+    if (value.trustLevel !== 'directive' && value.trustLevel !== 'information_only') throw new Error('Invalid remote A2A origin trustLevel');
+    return {
+      channel,
+      workspaceId: text('workspaceId'),
+      conversationId: text('conversationId'),
+      threadKey: text('threadKey'),
+      eventId: text('eventId'),
+      senderId: text('senderId'),
+      trustLevel: value.trustLevel,
     };
   }
 
@@ -5637,6 +5665,7 @@ export class BackendGraphWebSocketService {
   // ------------------------------------------------------------------
 
   private isHumanRunInput(metadata: Record<string, any> | undefined, decisionTurn: boolean, inputSource?: string): boolean {
+    if (metadata?.trustLevel === 'information_only' || metadata?.remoteA2a?.origin?.trustLevel === 'information_only') return false;
     if (decisionTurn || metadata?.humanSend || metadata?.source === 'slack' || metadata?.remoteA2a?.authorKind === 'human') return true;
     const metaInputSource = typeof metadata?.inputSource === 'string' ? metadata.inputSource.trim().toLowerCase() : '';
     const directInputSource = typeof inputSource === 'string' ? inputSource.trim().toLowerCase() : '';

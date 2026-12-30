@@ -304,7 +304,7 @@ class RemoteA2aMetadataReader {
   private isInboundEnvelope(value: unknown): value is A2aInboundEnvelope {
     const envelope = this.asRecord(value);
     const sender = this.asRecord(envelope?.sender);
-    if (!envelope || !sender) return false;
+    if (!envelope || !sender || (envelope.origin !== undefined && !this.isOrigin(envelope.origin))) return false;
 
     return typeof envelope.cloudMessageId === 'string' && !!envelope.cloudMessageId &&
       typeof envelope.serverId === 'string' && typeof envelope.channelId === 'string' &&
@@ -315,6 +315,14 @@ class RemoteA2aMetadataReader {
       (sender.deviceLabel === null || typeof sender.deviceLabel === 'string') &&
       typeof envelope.recipientRegistrationId === 'string' &&
       typeof envelope.recipientLocalAgentId === 'string' && typeof envelope.receivedAt === 'string';
+  }
+
+  private isOrigin(value: unknown): boolean {
+    const origin = this.asRecord(value);
+    return !!origin && ['slack', 'discord', 'teams', 'email'].includes(String(origin.channel)) &&
+      ['directive', 'information_only'].includes(String(origin.trustLevel)) &&
+      ['workspaceId', 'conversationId', 'threadKey', 'eventId', 'senderId'].every(field =>
+        typeof origin[field] === 'string' && (origin[field] as string).trim().length > 0 && (origin[field] as string).length <= 256);
   }
 
   private isStop(value: unknown): value is RemoteA2aStopMetadata {

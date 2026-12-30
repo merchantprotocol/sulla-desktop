@@ -8,15 +8,22 @@ export class InMemoryConversationBindingRepository implements ConversationBindin
   async findThread(channel: ChannelName, workspaceId: string, conversationId: string, threadKey: string): Promise<ConversationBinding | null> {
     return this.bindings.find(b => b.kind === 'thread_reply' && b.channel === channel && b.workspaceId === workspaceId && b.conversationId === conversationId && b.threadKey === threadKey) ?? null;
   }
-  async findFallback(kind: 'dm_person' | 'inbox', channel: ChannelName, workspaceId: string, senderId?: string): Promise<ConversationBinding | null> {
-    return this.bindings.find(b => b.kind === kind && b.channel === channel && b.workspaceId === workspaceId && (kind === 'inbox' || b.senderId === senderId)) ?? null;
+  async findFallback(kind: 'dm_person' | 'inbox' | 'channel', channel: ChannelName, workspaceId: string, senderId?: string, conversationId?: string): Promise<ConversationBinding | null> {
+    return this.bindings.find(b => b.kind === kind && b.channel === channel && b.workspaceId === workspaceId &&
+      (kind === 'inbox' || (kind === 'dm_person' ? b.senderId === senderId : b.conversationId === conversationId))) ?? null;
   }
   /** Lookup and insert run synchronously, like the Postgres ON CONFLICT insert, so concurrent saves cannot both win. */
   async save(binding: ConversationBinding): Promise<ConversationBinding> {
     const existing = binding.kind === 'thread_reply' && binding.threadKey
       ? this.bindings.find(b => b.kind === 'thread_reply' && b.channel === binding.channel && b.workspaceId === binding.workspaceId && b.conversationId === binding.conversationId && b.threadKey === binding.threadKey)
-      : this.bindings.find(b => b.kind === binding.kind && b.channel === binding.channel && b.workspaceId === binding.workspaceId && (binding.kind === 'inbox' || b.senderId === binding.senderId));
-    if (existing) return existing;
+      : this.bindings.find(b => b.kind === binding.kind && b.channel === binding.channel && b.workspaceId === binding.workspaceId &&
+        (binding.kind === 'inbox' || (binding.kind === 'dm_person' ? b.senderId === binding.senderId : b.conversationId === binding.conversationId)));
+    if (existing) {
+      if ((binding.kind === 'dm_person' || binding.kind === 'channel') && binding.agentId && existing.agentId !== binding.agentId) {
+        existing.agentId = binding.agentId;
+      }
+      return existing;
+    }
     this.bindings.push(binding); return binding;
   }
   async claimReceipt(channel: ChannelName, eventId: string): Promise<boolean> {
