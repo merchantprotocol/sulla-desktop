@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { readFile, writeFile } from 'node:fs/promises';
-import path from 'node:path';
+import path from 'node:path/posix';
 import { MediaOutputService } from './MediaOutputService';
 import { MediaProcessRunner } from './MediaProcessRunner';
 import { MediaResultService } from './MediaResultService';
@@ -28,7 +27,7 @@ export class ClipEditingService {
     const times = options.times?.length ? options.times : this.frameTimes(duration, options.every, options.count ?? 5);
     if (!times.length || times.length > 100) throw new Error('frames requires 1–100 timestamps');
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
-    const root = options.output ? this.frameBase(options.output) : undefined;
+    const root = options.output ? await this.frameBase(options.output) : undefined;
     const outputs: string[] = [];
     try {
       for (let index = 0; index < times.length; index += 1) {
@@ -99,7 +98,7 @@ export class ClipEditingService {
     const target = await this.files.allocate('cut', 'mp4', output, [media.path], 3);
     const edlPath = `${ target }.edl.json`;
     try {
-      await writeFile(edlPath, `${ JSON.stringify({ source: media.path, mode, segments: kept }, null, 2) }\n`, 'utf8');
+      await this.files.writeFile(edlPath, `${ JSON.stringify({ source: media.path, mode, segments: kept }, null, 2) }\n`);
       const rendered = await this.concatSegments([{ source: media.path, segments: kept }], target);
       if (rendered.durationDifference > 0.1) throw new Error(`cut output duration differs by ${ rendered.durationDifference.toFixed(3) } seconds`);
       return await this.results.output(target, { editDecisionList: edlPath, expectedDuration: rendered.expectedDuration, durationDifference: rendered.durationDifference, durationToleranceSeconds: 0.1 });
@@ -113,7 +112,7 @@ export class ClipEditingService {
     let sources: Array<{ source: string; segments?: EditSegment[] }>;
     if (segmentList) {
       const listPath = await this.files.validateInput(segmentList, 'segmentList');
-      const parsed = JSON.parse(await readFile(listPath, 'utf8'));
+      const parsed = JSON.parse(await this.files.readFile(listPath));
       if (Array.isArray(parsed.inputs)) sources = parsed.inputs.map((file: string) => ({ source: file }));
       else if (parsed.source && Array.isArray(parsed.segments)) sources = [{ source: parsed.source, segments: parsed.segments }];
       else throw new Error(`segmentList must contain {source,segments} or {inputs}: ${ listPath }`);
@@ -186,7 +185,7 @@ export class ClipEditingService {
         await this.runner.runFfmpeg(ffmpeg, args);
       } else {
         const list = `${ target }.concat.txt`;
-        await writeFile(list, parts.map(file => `file '${ file.replace(/'/g, "'\\''") }'`).join('\n') + '\n', 'utf8');
+        await this.files.writeFile(list, parts.map(file => `file '${ file.replace(/'/g, "'\\''") }'`).join('\n') + '\n');
         await this.runner.runFfmpeg(ffmpeg, ['-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', target]);
         await this.files.cleanup([list]);
       }
@@ -231,8 +230,8 @@ export class ClipEditingService {
     return Array.from({ length: total }, (_, index) => total === 1 ? 0 : duration * index / total);
   }
 
-  private frameBase(output: string): string {
-    const resolved = path.resolve(output);
+  private async frameBase(output: string): Promise<string> {
+    const resolved = await this.files.resolvePath(output);
     return /\.[a-z0-9]{2,5}$/i.test(resolved) ? resolved.replace(/\.[^.]+$/, '') : resolved;
   }
 

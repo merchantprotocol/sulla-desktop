@@ -17,6 +17,15 @@ export class VideoWorkerBase extends BaseTool {
     this.catalog = new MediaCatalogService(runtime.validation, runtime.probes, runtime.sessions);
   }
 
+  protected async runWithInput(
+    input: any,
+    action: (runtime: VideoToolRuntime, catalog: MediaCatalogService) => Promise<Record<string, unknown>>,
+  ): Promise<ToolResponse> {
+    const runtime = input?.target === 'vm' ? new VideoToolRuntime('vm') : this.runtime;
+    const catalog = runtime === this.runtime ? this.catalog : new MediaCatalogService(runtime.validation, runtime.probes, runtime.sessions);
+    return this.run(() => action(runtime, catalog));
+  }
+
   protected async run(action: () => Promise<Record<string, unknown>>): Promise<ToolResponse> {
     try {
       const result = await action();

@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { readdir, readFile, stat } from 'node:fs/promises';
-import path from 'node:path';
+import path from 'node:path/posix';
 import { MediaOutputService } from './MediaOutputService';
+import { VideoContainerExecutionError } from './MediaCommandRunner';
 import { ProbeService } from './ProbeService';
 
 interface CaptureStream {
@@ -26,11 +26,17 @@ export class CaptureSessionRepository {
   ) {}
 
   async findManifest(videoPath: string, explicit?: string): Promise<{ path: string; manifest: any } | undefined> {
-    if (explicit) return { path: explicit, manifest: await this.readManifest(explicit) };
-    let directory = path.dirname(path.resolve(videoPath));
+    if (explicit) {
+      const resolved = await this.files.resolvePath(explicit);
+      return { path: resolved, manifest: await this.readManifest(resolved) };
+    }
+    let directory = path.dirname(await this.files.resolvePath(videoPath));
     for (let depth = 0; depth < 5; depth += 1) {
       const candidate = path.join(directory, 'manifest.json');
-      try { return { path: candidate, manifest: await this.readManifest(candidate) }; } catch { /* keep looking in parent session directories */ }
+      try { return { path: candidate, manifest: await this.readManifest(candidate) }; } catch (error) {
+        if (error instanceof VideoContainerExecutionError) throw error;
+        /* keep looking in parent session directories */
+      }
       const parent = path.dirname(directory);
       if (parent === directory) break;
       directory = parent;
@@ -39,23 +45,26 @@ export class CaptureSessionRepository {
   }
 
   async readManifest(file: string): Promise<any> {
-    try { return JSON.parse(await readFile(file, 'utf8')); } catch (error) {
+    try { return JSON.parse(await this.files.readFile(file)); } catch (error) {
+      if (error instanceof VideoContainerExecutionError) throw error;
       throw new Error(`Cannot read capture manifest ${ file }: ${ error instanceof Error ? error.message : String(error) }`);
     }
   }
 
   async list(root = '/mnt/sulla-files/Recordings', limit = 100, includeLegacy = true, includeEvents = false): Promise<Record<string, unknown>[]> {
-    const entries = await readdir(root, { withFileTypes: true }).catch(error => {
+    const resolvedRoot = await this.files.resolvePath(root);
+    const entries = await this.files.readdir(resolvedRoot).catch(error => {
+      if (error instanceof VideoContainerExecutionError) throw error;
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw new Error(`Cannot list recordings at ${ root }: ${ (error as Error).message }`);
+      throw new Error(`Cannot list recordings at ${ resolvedRoot }: ${ (error as Error).message }`);
     });
     const sessions: Array<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> }> = [];
     for (const entry of entries) {
-      const entryPath = path.join(root, entry.name);
-      if (!entry.isDirectory()) continue;
+      const entryPath = path.join(resolvedRoot, entry.name);
+      if (!entry.isDirectory) continue;
       if (entry.name === '.in-progress') {
-        const staged = await readdir(entryPath, { withFileTypes: true }).catch(() => []);
-        for (const child of staged.filter(item => item.isDirectory())) {
+        const staged = await this.readdirOrEmpty(entryPath);
+        for (const child of staged.filter(item => item.isDirectory)) {
           const candidate = await this.readSession(path.join(entryPath, child.name), child.name, includeEvents);
           if (candidate) sessions.push(candidate);
         }
@@ -64,18 +73,18 @@ export class CaptureSessionRepository {
         if (candidate) sessions.push(candidate);
       }
     }
-    if (includeLegacy) sessions.push(...await this.readLegacy(root));
+    if (includeLegacy) sessions.push(...await this.readLegacy(resolvedRoot));
     sessions.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt) || right.modifiedAt - left.modifiedAt || right.id.localeCompare(left.id));
     return sessions.slice(0, Math.max(0, Math.min(500, limit))).map(({ item }) => item);
   }
 
   private async readSession(directory: string, id: string, includeEvents: boolean): Promise<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> } | undefined> {
     const manifestPath = path.join(directory, 'manifest.json');
-    const directoryInfo = await stat(directory).catch(() => undefined);
+    const directoryInfo = await this.statOrUndefined(directory);
     if (!directoryInfo) return undefined;
     let manifest: any;
     try { manifest = await this.readManifest(manifestPath); } catch {
-      const entries = await readdir(directory).catch(() => []);
+      const entries = (await this.readdirOrEmpty(directory)).map(entry => entry.name);
       const tracks = entries.filter(name => /\.(?:mp4|webm|wav|m4a|mp3)$/i.test(name));
       const unreadableManifestFile = entries.find(name => /^manifest\.unreadable-\d+\.json$/.test(name));
       const inProgress = directory.split(path.sep).includes('.in-progress');
@@ -92,8 +101,8 @@ export class CaptureSessionRepository {
       ? declared.map(stream => ({ type: stream.type || this.typeFromFilename(stream.filename || stream.id || 'track'), path: path.join(directory, stream.filename || ''), format: stream.format, startOffset: Number(stream.startOffset || 0), bytes: stream.bytes }))
       : await Promise.all(declared.map(stream => this.stream(path.join(directory, stream.filename || ''), stream.filename || stream.id || 'track', stream)));
     const missingTracks = streams.some(stream => stream.missing === true);
-    const manifestFiles = await readdir(directory).catch(() => []);
-    const unreadableManifest = manifestFiles.some(name => /^manifest\.unreadable-\d+\.json$/.test(name));
+    const manifestFiles = await this.readdirOrEmpty(directory);
+    const unreadableManifest = manifestFiles.some(entry => /^manifest\.unreadable-\d+\.json$/.test(entry.name));
     const status = inProgress ? 'in_progress' : missingTracks ? 'deleted-missing-tracks' : manifest.status === 'interrupted' || unreadableManifest ? 'interrupted' : 'complete';
     const events = Array.isArray(manifest.events) ? manifest.events : [];
     const eventCounts: Record<string, number> = {};
@@ -110,25 +119,28 @@ export class CaptureSessionRepository {
   }
 
   private async readLegacy(root: string): Promise<Array<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> }>> {
-    const files = await readdir(root, { withFileTypes: true }).catch(() => []);
+    const files = await this.readdirOrEmpty(root);
     const seen = new Set<string>();
     const result: Array<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> }> = [];
     for (const entry of files) {
-      if (!entry.isFile() || !/^Recording .+\.(?:mp4|webm|wav|m4a|mp3)$/i.test(entry.name)) continue;
+      if (!entry.isFile || !/^Recording .+\.(?:mp4|webm|wav|m4a|mp3)$/i.test(entry.name)) continue;
       const ext = path.extname(entry.name);
       const base = entry.name.replace(/-(?:mic|camera|speaker)\.[^.]+$/i, '').replace(/\.[^.]+$/, '');
       if (seen.has(base)) continue;
       seen.add(base);
       const capturePath = path.join(root, `${ base }.capture.json`);
       let capture: any;
-      try { capture = await this.readManifest(capturePath); } catch { capture = {}; }
-      const related = files.filter(item => item.isFile() && (item.name === `${ base }${ ext }` || item.name.startsWith(`${ base }-`)) && /\.(?:mp4|webm|wav|m4a|mp3)$/i.test(item.name));
+      try { capture = await this.readManifest(capturePath); } catch (error) {
+        if (error instanceof VideoContainerExecutionError) throw error;
+        capture = {};
+      }
+      const related = files.filter(item => item.isFile && (item.name === `${ base }${ ext }` || item.name.startsWith(`${ base }-`)) && /\.(?:mp4|webm|wav|m4a|mp3)$/i.test(item.name));
       const streams = await Promise.all(related.map(item => {
         const lower = item.name.toLowerCase();
         const type = lower.includes('-mic.') ? 'mic' : lower.includes('-speaker.') ? 'speaker' : lower.includes('-camera.') ? 'camera' : 'screen';
         return this.stream(path.join(root, item.name), item.name, (capture.streams || []).find((stream: any) => stream.filename === item.name) || { type });
       }));
-      const info = await stat(path.join(root, entry.name)).catch(() => undefined);
+      const info = await this.statOrUndefined(path.join(root, entry.name));
       if (!info) continue;
       const startedAt = String(capture.startedAt || new Date(info.mtimeMs).toISOString());
       const sessionId = capture.sessionId || capture.originalSessionId || capture.original?.sessionId;
@@ -142,16 +154,18 @@ export class CaptureSessionRepository {
     const base: Record<string, unknown> = { type: declared.type || this.typeFromFilename(filename), path: file, format: declared.format, startOffset: Number(declared.startOffset || 0), bytes: declared.bytes };
     try {
       await this.files.validateInput(file, 'recording track');
-    } catch {
+    } catch (error) {
+      if (error instanceof VideoContainerExecutionError) throw error;
       return { ...base, missing: true };
     }
     try {
       const info = await this.probes.inspect(file, false);
       const video = info.streams.find(stream => stream.type === 'video');
       const audio = info.streams.find(stream => stream.type === 'audio');
-      return { ...base, codec: video?.codec || audio?.codec, resolution: video ? `${ video.width }x${ video.height }` : undefined, sampleRate: audio?.sampleRate, bytes: (await stat(file)).size };
+      return { ...base, codec: video?.codec || audio?.codec, resolution: video ? `${ video.width }x${ video.height }` : undefined, sampleRate: audio?.sampleRate, bytes: (await this.files.stat(file)).size };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof VideoContainerExecutionError) throw error;
       if (/agent image too old; rebuild ghcr\.io\/praxeic\/sulla-agent/.test(message)) throw error;
       return { ...base, probeError: message };
     }
@@ -163,5 +177,19 @@ export class CaptureSessionRepository {
     if (lower.includes('speaker')) return 'speaker';
     if (lower.includes('camera')) return 'camera';
     return 'screen';
+  }
+
+  private async readdirOrEmpty(directory: string) {
+    try { return await this.files.readdir(directory); } catch (error) {
+      if (error instanceof VideoContainerExecutionError) throw error;
+      return [];
+    }
+  }
+
+  private async statOrUndefined(file: string) {
+    try { return await this.files.stat(file); } catch (error) {
+      if (error instanceof VideoContainerExecutionError) throw error;
+      return undefined;
+    }
   }
 }
