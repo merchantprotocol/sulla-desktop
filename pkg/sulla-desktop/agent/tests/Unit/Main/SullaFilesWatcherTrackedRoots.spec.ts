@@ -340,8 +340,64 @@ describe('SullaFilesWatcherTrackedRoots scan resilience', () => {
     const persisted = settingsStore.get('sullaFilesRootFingerprints') as Record<string, string>;
 
     expect(persisted['root-1:a.txt']).toMatch(/:v-a\.txt$/);
-    expect((watcher as any).queuedRescans.has('root-1')).toBe(true);
+    // #4797: a changed file is retried on a backoff timer, never an immediate rescan loop.
+    expect((watcher as any).queuedRescans.has('root-1')).toBe(false);
+    expect((watcher as any).changedFileRescanSkippedRoots.has('root-1')).toBe(true);
     expect(scanStates[scanStates.length - 1].lastError).toContain('changed after Files accepted the upload');
+  });
+
+  // Story: A recording still being written must not make Files rescan the folder in a tight loop
+  // Asked: 2026-12-29 · Source: Jonathon via Product Owner (tracked Recordings folder; Opus review must-fix: rescan loop with no backoff)
+  // Catches: the changed-file rescan delay not doubling from 5 s up to the 5 min cap, or surviving forgetRoot/shutdown
+  it('backs off changed-file rescans 5s, 10s, 20s ... capped at 5 minutes, and stops on forgetRoot', async() => {
+    vi.useFakeTimers();
+    try {
+      const { watcher } = createHarness(() => okUpload('v'));
+      const scan = vi.spyOn(watcher as any, 'scanBrokeredRoot').mockResolvedValue(undefined);
+      const schedule = () => (watcher as any).scheduleChangedFileRescan('root-1', tempRoot);
+      const delays = () => (watcher as any).changedFileRescanDelays.get('root-1');
+
+      schedule();
+      expect(delays()).toBe(5_000);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(scan).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(scan).toHaveBeenCalledTimes(1);
+
+      schedule();
+      expect(delays()).toBe(10_000);
+      schedule();
+      expect(delays()).toBe(20_000);
+      for (let i = 0; i < 10; i++) schedule();
+      expect(delays()).toBe(300_000);
+
+      await watcher.forgetRoot('root-1');
+      scan.mockClear();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(scan).not.toHaveBeenCalled();
+      schedule();
+      expect((watcher as any).changedFileRescanTimers.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story: Same as above, on app shutdown
+  // Asked: 2026-12-29 · Source: Opus review must-fix (rescan backoff)
+  // Catches: a pending retry timer firing a scan after shutdown
+  it('shutdown cancels pending changed-file rescans', async() => {
+    vi.useFakeTimers();
+    try {
+      const { watcher } = createHarness(() => okUpload('v'));
+      const scan = vi.spyOn(watcher as any, 'scanBrokeredRoot').mockResolvedValue(undefined);
+
+      (watcher as any).scheduleChangedFileRescan('root-1', tempRoot);
+      watcher.shutdown();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(scan).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('isolates version-mismatch conflicts without aborting sibling files', async() => {

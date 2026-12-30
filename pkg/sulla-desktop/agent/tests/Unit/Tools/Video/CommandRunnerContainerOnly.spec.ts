@@ -89,4 +89,21 @@ describe('video tools run only in the agent container', () => {
     expect(result.stderr).toContain('[aborted]');
     expect(Date.now() - started).toBeLessThan(5_000);
   });
+
+  // Story: Stopping a media run kills the ffmpeg process inside the container, not just the docker exec client
+  // Asked: 2026-12-29 · Source: Opus review must-fix (in-container ffmpeg kill)
+  // Catches: abort leaving an orphaned ffmpeg burning CPU/disk in the agent container
+  it('wraps the command in its own process group and runs a pid-file kill on abort', async() => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 100);
+    const result = await withAgentContainerRuntime(binding, () => runCommand(
+      'sleep forever', [], { containerOnly: true, terminateContainerCommandOnAbort: true, signal: controller.signal, timeoutMs: 20_000, runtimePath: runtime.executablePath },
+    ));
+    expect(result.exitCode).toBe(-1);
+    // The last runtime call (the kill) is a bash -c script that signals the whole group; the earlier run used setsid.
+    const killScript = runtime.argv.at(-1) ?? '';
+    expect(killScript).toContain('kill -TERM -- "-$pid"');
+    expect(killScript).toContain('kill -KILL -- "-$pid"');
+    expect(runtime.argv).toContain('--noprofile');
+  });
 });
