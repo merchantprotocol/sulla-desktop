@@ -430,9 +430,15 @@ const registrationErrorMessage = computed(() => {
   const error = status.value?.lastRegistrationError;
   switch (error) {
     case 'workspace_claimed': return 'This Slack workspace is already connected to another Sulla organization';
-    case 'invalid_signing_secret': return 'The signing secret format looks wrong';
-    case 'secret_store_unavailable': return 'Sulla Cloud is temporarily unavailable, try again shortly';
-    default: return error ? `Slack registration failed: ${ error }` : '';
+    case 'ownership_mismatch': return 'This Slack workspace does not match the workspace connected to your Sulla Cloud account. Reconnect the correct workspace.';
+    case 'verification_unavailable': return 'Sulla Cloud could not verify this Slack workspace right now. Try again shortly.';
+    case 'registration_failed': return 'Slack could not be connected. Check the workspace details and try again.';
+    case 'account_list_failed': return 'Could not load your Slack accounts. Refresh and try again.';
+    case 'missing_team_id': return 'Slack did not provide a workspace ID. Reconnect Slack and try again.';
+    case 'missing_bot_id': return 'Slack did not provide a bot ID. Reconnect Slack and try again.';
+    case 'missing_app_id': return 'Slack did not provide an app ID. Reconnect Slack and try again.';
+    case 'signing_secret_missing': return 'Add the Slack signing secret in Account settings before connecting this workspace.';
+    default: return error ? 'Slack registration failed. Try reconnecting Slack or check the Slack setup.' : '';
   }
 });
 

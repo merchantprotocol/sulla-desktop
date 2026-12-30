@@ -100,15 +100,16 @@ describe('Slack Routing tab', () => {
     expect(wrapper.find('[data-testid="slack-routing-registration-error"]').exists()).toBe(false);
   });
 
-  it('asks for the signing secret and shows the registration error plainly', async() => {
+  it('asks for the signing secret and hides unknown registration error codes', async() => {
     const base = invoke.getMockImplementation()!;
     invoke.mockImplementation(async(channel: string, ...args: unknown[]) => channel === 'slack-routing:status'
-      ? { signingSecretConfigured: false, workspaceRegistered: false, lastRegistrationError: 'invalid_auth' }
+      ? { signingSecretConfigured: false, workspaceRegistered: false, lastRegistrationError: 'unexpected_remote_error' }
       : base(channel, ...args));
     const wrapper = mount(SlackRoutingSettings);
     await flushPromises();
     expect(wrapper.find('[data-testid="slack-routing-signing-secret-banner"]').text()).toBe('Add your Slack signing secret (Account tab) to receive Slack messages');
-    expect(wrapper.find('[data-testid="slack-routing-registration-error"]').text()).toContain('invalid_auth');
+    expect(wrapper.find('[data-testid="slack-routing-registration-error"]').text()).toBe('Slack registration failed. Try reconnecting Slack or check the Slack setup.');
+    expect(wrapper.find('[data-testid="slack-routing-registration-error"]').text()).not.toContain('unexpected_remote_error');
   });
 
   it('shows the workspace verification hint while the first Slack event is pending', async() => {
@@ -124,8 +125,14 @@ describe('Slack Routing tab', () => {
 
   it.each([
     ['workspace_claimed', 'This Slack workspace is already connected to another Sulla organization'],
-    ['invalid_signing_secret', 'The signing secret format looks wrong'],
-    ['secret_store_unavailable', 'Sulla Cloud is temporarily unavailable, try again shortly'],
+    ['ownership_mismatch', 'This Slack workspace does not match the workspace connected to your Sulla Cloud account. Reconnect the correct workspace.'],
+    ['verification_unavailable', 'Sulla Cloud could not verify this Slack workspace right now. Try again shortly.'],
+    ['registration_failed', 'Slack could not be connected. Check the workspace details and try again.'],
+    ['account_list_failed', 'Could not load your Slack accounts. Refresh and try again.'],
+    ['missing_team_id', 'Slack did not provide a workspace ID. Reconnect Slack and try again.'],
+    ['missing_bot_id', 'Slack did not provide a bot ID. Reconnect Slack and try again.'],
+    ['missing_app_id', 'Slack did not provide an app ID. Reconnect Slack and try again.'],
+    ['signing_secret_missing', 'Add the Slack signing secret in Account settings before connecting this workspace.'],
   ])('shows actionable guidance for the %s registration error', async(error, message) => {
     const base = invoke.getMockImplementation()!;
     invoke.mockImplementation(async(channel: string, ...args: unknown[]) => channel === 'slack-routing:status'
