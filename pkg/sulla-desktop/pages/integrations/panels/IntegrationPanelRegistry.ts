@@ -49,7 +49,7 @@ export class IntegrationPanelRegistry {
 
   registerBuiltIn(panel: Omit<IntegrationPanel, 'source'> & { component: Component }): void {
     const { component, ...rest } = panel;
-    this.builtIns.set(this.key(panel.integrationId, panel.id), Object.freeze({ ...rest, source: { kind: 'builtin', component } }));
+    this.builtIns.set(this.key(panel.integrationId, panel.id), Object.freeze({ ...rest, source: { kind: 'builtin' as const, component } }));
   }
 
   /** Replaces every plugin panel with the given contributions; anything that isn't a valid integration panel is ignored. */
@@ -65,7 +65,7 @@ export class IntegrationPanelRegistry {
         title:     item.label,
         order:     Number.isFinite(item.order) ? Number(item.order) : 100,
         placement: 'tab',
-        source:    { kind: 'plugin', extensionId: item.extensionId, panelId: item.id },
+        source:    { kind: 'plugin' as const, extensionId: item.extensionId, panelId: item.id },
       }));
     }
   }
