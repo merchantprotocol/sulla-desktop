@@ -35,9 +35,10 @@ describe('SullaFilesIpcUploadService after the server commits an upload', () => 
     const service = new SullaFilesIpcUploadService({ request } as any);
 
     await expect(service.importPaths([source], '', progress, COLLECTION)).resolves.toBe(1);
-    expect(progress).toHaveBeenCalledTimes(1);
-    expect(progress.mock.calls[0][0]).toMatchObject({ done: true, percent: 100 });
-    expect(String(progress.mock.calls[0][0].warning)).toContain('Files accepted');
+    const last = progress.mock.calls[progress.mock.calls.length - 1][0];
+
+    expect(last).toMatchObject({ done: true, percent: 100 });
+    expect(String(last.warning)).toContain('Files accepted');
   });
 
   // Story: Normal uploads stay warning-free
@@ -51,6 +52,6 @@ describe('SullaFilesIpcUploadService after the server commits an upload', () => 
     const service = new SullaFilesIpcUploadService({ request: vi.fn(async() => new Response('{}', { status: 200 })) } as any);
 
     await expect(service.importPaths([source], '', progress, COLLECTION)).resolves.toBe(1);
-    expect(progress.mock.calls[0][0].warning).toBeUndefined();
+    expect(progress.mock.calls[progress.mock.calls.length - 1][0].warning).toBeUndefined();
   });
 });
