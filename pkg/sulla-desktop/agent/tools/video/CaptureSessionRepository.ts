@@ -1,0 +1,155 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { readdir, readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { MediaOutputService } from './MediaOutputService';
+import { ProbeService } from './ProbeService';
+
+interface CaptureStream {
+  id?: string;
+  type?: string;
+  filename?: string;
+  format?: string;
+  startOffset?: number;
+  bytes?: number;
+  mime?: string;
+  bitrate?: number;
+}
+
+export class CaptureSessionRepository {
+  constructor(
+    private readonly probes = new ProbeService(),
+    private readonly files = new MediaOutputService(),
+  ) {}
+
+  async findManifest(videoPath: string, explicit?: string): Promise<{ path: string; manifest: any } | undefined> {
+    if (explicit) return { path: explicit, manifest: await this.readManifest(explicit) };
+    let directory = path.dirname(path.resolve(videoPath));
+    for (let depth = 0; depth < 5; depth += 1) {
+      const candidate = path.join(directory, 'manifest.json');
+      try { return { path: candidate, manifest: await this.readManifest(candidate) }; } catch { /* keep looking in parent session directories */ }
+      const parent = path.dirname(directory);
+      if (parent === directory) break;
+      directory = parent;
+    }
+    return undefined;
+  }
+
+  async readManifest(file: string): Promise<any> {
+    try { return JSON.parse(await readFile(file, 'utf8')); } catch (error) {
+      throw new Error(`Cannot read capture manifest ${ file }: ${ error instanceof Error ? error.message : String(error) }`);
+    }
+  }
+
+  async list(root = '/mnt/sulla-files/Recordings', limit = 100, includeLegacy = true, includeEvents = false): Promise<Record<string, unknown>[]> {
+    const entries = await readdir(root, { withFileTypes: true }).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw new Error(`Cannot list recordings at ${ root }: ${ (error as Error).message }`);
+    });
+    const sessions: Array<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> }> = [];
+    for (const entry of entries) {
+      const entryPath = path.join(root, entry.name);
+      if (!entry.isDirectory()) continue;
+      if (entry.name === '.in-progress') {
+        const staged = await readdir(entryPath, { withFileTypes: true }).catch(() => []);
+        for (const child of staged.filter(item => item.isDirectory())) {
+          const candidate = await this.readSession(path.join(entryPath, child.name), child.name, includeEvents);
+          if (candidate) sessions.push(candidate);
+        }
+      } else {
+        const candidate = await this.readSession(entryPath, entry.name, includeEvents);
+        if (candidate) sessions.push(candidate);
+      }
+    }
+    if (includeLegacy) sessions.push(...await this.readLegacy(root));
+    sessions.sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt) || right.modifiedAt - left.modifiedAt || right.id.localeCompare(left.id));
+    return sessions.slice(0, Math.max(0, Math.min(500, limit))).map(({ item }) => item);
+  }
+
+  private async readSession(directory: string, id: string, includeEvents: boolean): Promise<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> } | undefined> {
+    const manifestPath = path.join(directory, 'manifest.json');
+    const directoryInfo = await stat(directory).catch(() => undefined);
+    if (!directoryInfo) return undefined;
+    let manifest: any;
+    try { manifest = await this.readManifest(manifestPath); } catch {
+      const tracks = (await readdir(directory).catch(() => [])).filter(name => /\.(?:mp4|webm|wav|m4a|mp3)$/i.test(name));
+      if (!tracks.length) return undefined;
+      const streams = await Promise.all(tracks.map(name => this.stream(path.join(directory, name), name, {})));
+      const item = { sessionId: id, name: id, status: 'interrupted', startedAt: new Date(directoryInfo.mtimeMs).toISOString(), duration: undefined, streams, manifest: undefined, eventCounts: {} };
+      return { startedAt: String(item.startedAt), modifiedAt: directoryInfo.mtimeMs, id, item };
+    }
+    const declared: CaptureStream[] = Array.isArray(manifest.streams) ? manifest.streams : [];
+    const streams = await Promise.all(declared.map(stream => this.stream(path.join(directory, stream.filename || ''), stream.filename || stream.id || 'track', stream)));
+    const missingTracks = streams.some(stream => stream.missing === true);
+    const status = manifest.status === 'recording' ? 'recording' : missingTracks ? 'deleted-missing-tracks' : manifest.status === 'interrupted' ? 'interrupted' : 'complete';
+    const events = Array.isArray(manifest.events) ? manifest.events : [];
+    const eventCounts: Record<string, number> = {};
+    for (const event of events) eventCounts[String(event.type || 'unknown')] = (eventCounts[String(event.type || 'unknown')] || 0) + 1;
+    const startedAt = String(manifest.startedAt || new Date(directoryInfo.mtimeMs).toISOString());
+    const item: Record<string, unknown> = {
+      sessionId: String(manifest.sessionId || id), name: String(manifest.name || id), status, startedAt,
+      duration: Number(manifest.duration ?? (Number(manifest.durationMs) / 1000) ?? 0) || undefined,
+      streams, manifest: manifestPath, eventCounts,
+    };
+    if (includeEvents) item.events = events;
+    return { startedAt, modifiedAt: directoryInfo.mtimeMs, id: String(item.sessionId), item };
+  }
+
+  private async readLegacy(root: string): Promise<Array<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> }>> {
+    const files = await readdir(root, { withFileTypes: true }).catch(() => []);
+    const seen = new Set<string>();
+    const result: Array<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> }> = [];
+    for (const entry of files) {
+      if (!entry.isFile() || !/^Recording .+\.(?:mp4|webm|wav|m4a|mp3)$/i.test(entry.name)) continue;
+      const ext = path.extname(entry.name);
+      const base = entry.name.replace(/-(?:mic|camera|speaker)\.[^.]+$/i, '').replace(/\.[^.]+$/, '');
+      if (seen.has(base)) continue;
+      seen.add(base);
+      const capturePath = path.join(root, `${ base }.capture.json`);
+      let capture: any;
+      try { capture = await this.readManifest(capturePath); } catch { capture = {}; }
+      const related = files.filter(item => item.isFile() && (item.name === `${ base }${ ext }` || item.name.startsWith(`${ base }-`)) && /\.(?:mp4|webm|wav|m4a|mp3)$/i.test(item.name));
+      const streams = await Promise.all(related.map(item => {
+        const lower = item.name.toLowerCase();
+        const type = lower.includes('-mic.') ? 'mic' : lower.includes('-speaker.') ? 'speaker' : lower.includes('-camera.') ? 'camera' : 'screen';
+        return this.stream(path.join(root, item.name), item.name, (capture.streams || []).find((stream: any) => stream.filename === item.name) || { type });
+      }));
+      const info = await stat(path.join(root, entry.name)).catch(() => undefined);
+      if (!info) continue;
+      const startedAt = String(capture.startedAt || new Date(info.mtimeMs).toISOString());
+      const item = { sessionId: capture.sessionId, name: base, status: 'complete', startedAt, duration: capture.duration, streams, manifest: capturePath, eventCounts: {} };
+      result.push({ startedAt, modifiedAt: info.mtimeMs, id: String(capture.sessionId || base), item });
+    }
+    return result;
+  }
+
+  private async stream(file: string, filename: string, declared: CaptureStream): Promise<Record<string, unknown>> {
+    const base: Record<string, unknown> = { type: declared.type || this.typeFromFilename(filename), path: file, format: declared.format, startOffset: Number(declared.startOffset || 0), bytes: declared.bytes };
+    try {
+      await this.files.validateInput(file, 'recording track', true);
+    } catch {
+      return { ...base, missing: true };
+    }
+    try {
+      const info = await this.probes.inspect(file, false);
+      const video = info.streams.find(stream => stream.type === 'video');
+      const audio = info.streams.find(stream => stream.type === 'audio');
+      return { ...base, codec: video?.codec || audio?.codec, resolution: video ? `${ video.width }x${ video.height }` : undefined, sampleRate: audio?.sampleRate, bytes: (await stat(file)).size };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/agent image too old; rebuild ghcr\.io\/praxeic\/sulla-agent/.test(message)) throw error;
+      return { ...base, probeError: message };
+    }
+  }
+
+  private typeFromFilename(name: string): string {
+    const lower = name.toLowerCase();
+    if (lower.includes('mic')) return 'mic';
+    if (lower.includes('speaker')) return 'speaker';
+    if (lower.includes('camera')) return 'camera';
+    return 'screen';
+  }
+}
