@@ -59,7 +59,7 @@
         data-testid="slack-routing-registration-error"
         class="rounded-lg border border-[var(--status-error)] bg-[var(--status-error-soft)] px-4 py-3 text-sm text-[var(--status-error)]"
       >
-        <span class="font-medium">Slack registration failed:</span> {{ status.lastRegistrationError }}
+        {{ registrationErrorMessage }}
       </div>
 
       <fieldset
@@ -426,6 +426,14 @@ const loading = ref(true);
 const saving = ref(false);
 const errors = ref<string[]>([]);
 const notice = ref('');
+const registrationErrorMessage = computed(() => {
+  switch (status.value?.lastRegistrationError) {
+    case 'workspace_claimed': return 'This Slack workspace is already connected to another Sulla organization';
+    case 'invalid_signing_secret': return 'The signing secret format looks wrong';
+    case 'secret_store_unavailable': return 'Sulla Cloud is temporarily unavailable, try again shortly';
+    default: return status.value?.lastRegistrationError ? `Slack registration failed: ${ status.value.lastRegistrationError }` : '';
+  }
+});
 
 /** Empty slug = Sulla's default agent, always first. */
 const agentOptions = computed<SlackAgentOption[]>(() => [{ slug: '', name: 'Sulla' }, ...agents.value.filter(agent => agent.slug)]);

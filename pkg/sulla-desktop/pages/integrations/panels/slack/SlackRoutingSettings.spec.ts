@@ -121,4 +121,19 @@ describe('Slack Routing tab', () => {
 
     expect(wrapper.get('[data-testid="slack-routing-claim-status"]').text()).toBe('Waiting for the first Slack event to verify this workspace');
   });
+
+  it.each([
+    ['workspace_claimed', 'This Slack workspace is already connected to another Sulla organization'],
+    ['invalid_signing_secret', 'The signing secret format looks wrong'],
+    ['secret_store_unavailable', 'Sulla Cloud is temporarily unavailable, try again shortly'],
+  ])('shows actionable guidance for the %s registration error', async(error, message) => {
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async(channel: string, ...args: unknown[]) => channel === 'slack-routing:status'
+      ? { signingSecretConfigured: true, workspaceRegistered: false, lastRegistrationError: error }
+      : base(channel, ...args));
+    const wrapper = mount(SlackRoutingSettings);
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="slack-routing-registration-error"]').text()).toBe(message);
+  });
 });
