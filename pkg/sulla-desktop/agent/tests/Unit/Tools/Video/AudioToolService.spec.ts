@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { AudioToolService } from '../../../../tools/video/AudioToolService';
 import { CaptureSessionRepository } from '../../../../tools/video/CaptureSessionRepository';
+import { hostOutputService } from './hostMedia';
 import type { ProbeService } from '../../../../tools/video/ProbeService';
 
 const probe = { container: 'mp4', duration: 10, streams: [{ type: 'video' }, { type: 'audio' }] };
@@ -31,7 +32,7 @@ function service(calls: string[][]) {
     validation: { media: async(p: string) => ({ path: p, probe }), duration: () => 10 },
     results: { output: async(file: string, checks: object) => ({ ok: true, outputs: [file], verification: { duration: 10, ...checks } }) },
   };
-  return new AudioToolService(fake.toolchain, fake.runner, fake.files, fake.validation, undefined, fake.results, new CaptureSessionRepository(noProbe));
+  return new AudioToolService(fake.toolchain, fake.runner, fake.files, fake.validation, undefined, fake.results, new CaptureSessionRepository(noProbe, hostOutputService()));
 }
 
 describe('AudioToolService.syncAudio', () => {

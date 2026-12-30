@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { CaptureSessionRepository } from '../../../../tools/video/CaptureSessionRepository';
+import { hostOutputService } from './hostMedia';
 import type { ProbeService } from '../../../../tools/video/ProbeService';
 
 // Probing needs real ffprobe; the repository only needs "probe failed" behavior here.
@@ -32,7 +33,7 @@ describe('CaptureSessionRepository.list', () => {
     await session(path.join(root, 'nomanifest'), null, ['screen.mp4']);
     await utimes(path.join(root, 'nomanifest'), new Date('2026-12-28T00:00:00Z'), new Date('2026-12-28T00:00:00Z'));
 
-    const items = await new CaptureSessionRepository(noProbe).list(root);
+    const items = await new CaptureSessionRepository(noProbe, hostOutputService()).list(root);
     expect(items.map(i => [i.sessionId, i.status])).toEqual([
       ['live', 'in_progress'],
       ['broken', 'interrupted'],
@@ -48,7 +49,7 @@ describe('CaptureSessionRepository.list', () => {
   it('reports exactly the declared tracks for no-mic and mic-only sessions', async() => {
     await session(path.join(root, 'nomic'), { sessionId: 'nomic', status: 'complete', startedAt: '2026-12-29T10:00:00Z', streams: [{ type: 'screen', filename: 'screen.mp4' }] }, ['screen.mp4']);
     await session(path.join(root, 'miconly'), { sessionId: 'miconly', status: 'complete', startedAt: '2026-12-29T11:00:00Z', streams: [{ type: 'mic', filename: 'mic.wav' }] }, ['mic.wav']);
-    const items = await new CaptureSessionRepository(noProbe).list(root);
+    const items = await new CaptureSessionRepository(noProbe, hostOutputService()).list(root);
     const types = Object.fromEntries(items.map(i => [i.sessionId, (i.streams as any[]).map(s => s.type)]));
     expect(types).toEqual({ nomic: ['screen'], miconly: ['mic'] });
   });
@@ -61,16 +62,16 @@ describe('CaptureSessionRepository.list', () => {
     await session(path.join(root, 'b'), { sessionId: 'b', name: 'Recording 10.00', status: 'complete', startedAt: '2026-12-29T10:00:40Z', streams: [] }, []);
     await writeFile(path.join(root, 'Recording 2026-01-02 at 09.00.00.mp4'), 'x');
     await writeFile(path.join(root, 'Recording 2026-01-02 at 09.00.00-mic.wav'), 'x');
-    const items = await new CaptureSessionRepository(noProbe).list(root);
+    const items = await new CaptureSessionRepository(noProbe, hostOutputService()).list(root);
     expect(items.map(i => i.sessionId ?? i.name)).toEqual(['b', 'a', 'Recording 2026-01-02 at 09.00.00']);
     expect((items[2].streams as any[]).map(s => s.type).sort()).toEqual(['mic', 'screen']);
-    expect(await new CaptureSessionRepository(noProbe).list(root, 100, false)).toHaveLength(2);
+    expect(await new CaptureSessionRepository(noProbe, hostOutputService()).list(root, 100, false)).toHaveLength(2);
   });
 
   // Story: Listing a missing Recordings folder is an empty list, not a crash
   // Asked: 2026-12-29 · Source: Product Owner brief (break-it: deleted session)
   // Catches: ENOENT bubbling up to the agent
   it('returns an empty list for a missing folder', async() => {
-    await expect(new CaptureSessionRepository(noProbe).list(path.join(root, 'nope'))).resolves.toEqual([]);
+    await expect(new CaptureSessionRepository(noProbe, hostOutputService()).list(path.join(root, 'nope'))).resolves.toEqual([]);
   });
 });

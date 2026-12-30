@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { MediaOutputService } from '../../../../tools/video/MediaOutputService';
+import { hostOutputService } from './hostMedia';
 
 let dir: string;
 beforeEach(async() => { dir = await mkdtemp(path.join(tmpdir(), 'media-out-')); });
@@ -22,7 +22,7 @@ describe('MediaOutputService', () => {
     await mkdir(flat);
     await writeFile(path.join(flat, 'screen.mp4'), 'x');
     await writeFile(path.join(flat, 'manifest.json'), JSON.stringify({ status: 'recording' }));
-    const svc = new MediaOutputService(dir);
+    const svc = hostOutputService(dir);
     await expect(svc.validateInput(path.join(staged, 'screen.mp4'))).rejects.toThrow(/still recording/);
     await expect(svc.validateInput(path.join(flat, 'screen.mp4'))).rejects.toThrow(/still recording/);
   });
@@ -33,7 +33,7 @@ describe('MediaOutputService', () => {
   it('accepts spaces/emoji names and rejects missing files', async() => {
     const odd = path.join(dir, 'Recording 2026-12-29 🎥 mic.wav');
     await writeFile(odd, 'x');
-    const svc = new MediaOutputService(dir);
+    const svc = hostOutputService(dir);
     await expect(svc.validateInput(odd)).resolves.toBe(odd);
     await expect(svc.validateInput(path.join(dir, 'gone.mp4'))).rejects.toThrow(/missing or unreadable/);
   });
@@ -46,7 +46,7 @@ describe('MediaOutputService', () => {
     const existing = path.join(dir, 'out.mp4');
     await writeFile(input, 'x');
     await writeFile(existing, 'x');
-    const svc = new MediaOutputService(dir);
+    const svc = hostOutputService(dir);
     await expect(svc.allocate('trim', 'mp4', input, [input])).rejects.toThrow(/must not overwrite an input/);
     await expect(svc.allocate('trim', 'mp4', existing, [input])).rejects.toThrow(/already exists/);
     const fresh = await svc.allocate('trim', 'mp4', path.join(dir, 'new dir 🎬', 'a.mp4'), [input]);
@@ -59,6 +59,6 @@ describe('MediaOutputService', () => {
   it('reports disk full when the reserve exceeds free space', async() => {
     const input = path.join(dir, 'in.mp4');
     await writeFile(input, 'x');
-    await expect(new MediaOutputService(dir).allocate('trim', 'mp4', path.join(dir, 'o.mp4'), [input], 1e15)).rejects.toThrow(/disk full at/);
+    await expect(hostOutputService(dir).allocate('trim', 'mp4', path.join(dir, 'o.mp4'), [input], 1e15)).rejects.toThrow(/disk full at/);
   });
 });
