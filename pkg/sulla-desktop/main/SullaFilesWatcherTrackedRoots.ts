@@ -176,6 +176,7 @@ export class SullaFilesWatcherTrackedRoots {
           throw error;
         }
         for (const entry of entries) {
+          if (directory === rootPath && entry.name === '.in-progress') continue;
           const absolute = path.join(directory, entry.name);
           const relative = path.relative(rootPath, absolute).split(path.sep).join('/');
           if (ignored(relative, DEFAULT_IGNORES) || ignored(relative, root.exclusions) || isSensitiveTrackedPath(relative)) continue;

@@ -27,19 +27,12 @@ export interface TrayScreenshot { readonly bytes:Buffer; readonly name:string; c
 interface RecorderResult { recording?:boolean; started?:boolean; stopped?:boolean; setup?:boolean; sessionDir?:string | null; reason?:string }
 
 const SCREENSHOTS = 'Screenshots';
-const RECORDINGS = 'Recordings';
 
 function stamp():string {
   const value = new Date();
   const pad = (number:number) => String(number).padStart(2, '0');
 
   return `${ value.getFullYear() }-${ pad(value.getMonth() + 1) }-${ pad(value.getDate()) } at ${ pad(value.getHours()) }.${ pad(value.getMinutes()) }.${ pad(value.getSeconds()) }`;
-}
-
-function safeStreamLabel(value:unknown):string {
-  const label = String(value ?? '').normalize('NFKC').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
-
-  return label.slice(0, 64) || 'track';
 }
 
 async function waitForFile(relativePath:string):Promise<RecentSullaFile | undefined> {
@@ -90,7 +83,6 @@ async function electronScreenshot(target:string, sourceType:'screen'|'window'):P
 }
 
 export class SullaFilesCaptureService {
-  private readonly recordingImports = new Map<string, Promise<CaptureResult>>();
   constructor(
     private readonly resolveLinks:() => Pick<import('@pkg/main/sullaFilesLinkService').LinkService, 'create'> = getSullaFilesLinkService,
     private readonly readExpiryDays:() => Promise<unknown> = () => SullaSettingsModel.get('sullaFilesCaptureExpiryDays', 30),
@@ -144,7 +136,7 @@ export class SullaFilesCaptureService {
     });
   }
 
-  async toggleRecording(input:{ mic:boolean; camera:boolean }, options:{ setup?:boolean } = {}):Promise<{ recording:boolean; setup?:boolean; capture?:CaptureResult; error?:string }> {
+  async toggleRecording(input:{ mic:boolean; camera:boolean }, options:{ setup?:boolean } = {}):Promise<{ recording:boolean; setup?:boolean; capture?:CaptureResult; sessionDir?:string; error?:string }> {
     let status:RecorderResult = { recording: false };
     if (isCaptureStudioReady()) {
       try { status = await callCaptureStudio<RecorderResult>('recorder.status', {}, { timeoutMs: 5_000 }) } catch { status = { recording: false } }
@@ -158,36 +150,7 @@ export class SullaFilesCaptureService {
     const stopped = await callCaptureStudio<RecorderResult>('recorder.stop', {}, { timeoutMs: 30_000 });
     if (!stopped.stopped || !stopped.sessionDir) return { recording: false, error: stopped.reason ?? 'Recording did not stop cleanly' };
 
-    return { recording: false, capture: await this.saveRecording(stopped.sessionDir) };
-  }
-
-  saveRecording(sessionDir:string):Promise<CaptureResult> {
-    const existing = this.recordingImports.get(sessionDir);
-    if (existing) return existing;
-    const importing = this.importRecording(sessionDir);
-    this.recordingImports.set(sessionDir, importing);
-    importing.catch(() => this.recordingImports.delete(sessionDir));
-    return importing;
-  }
-
-  private async importRecording(sessionDir:string):Promise<CaptureResult> {
-    const raw = JSON.parse(await fs.promises.readFile(path.join(sessionDir, 'manifest.json'), 'utf8'));
-    const streams:any[] = raw.streams ?? []; const primary = streams.find(stream => stream.type === 'screen') ?? streams.find(stream => stream.type === 'camera');
-    if (!primary) throw new Error('Capture Studio recording contains no video track');
-    const temporaryDirectory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sulla-recording-'));
-    try {
-      const stem = `Recording ${ stamp() }`; const outputs:string[] = []; const copied:any[] = [];
-      for (const [index, stream] of [primary, ...streams.filter(stream => stream !== primary && Number(stream.bytes) > 0)].entries()) {
-        const suffix = index ? `-${ safeStreamLabel(stream.type) }` : '';
-        const output = path.join(temporaryDirectory, `${ stem }${ suffix }${ path.extname(stream.filename) || '.webm' }`);
-        await fs.promises.copyFile(path.join(sessionDir, path.basename(stream.filename)), output, fs.constants.COPYFILE_EXCL);
-        outputs.push(output); copied.push({ ...stream, filename:path.basename(output) });
-      }
-      const manifest = path.join(temporaryDirectory, `${ stem }.capture.json`);
-      await fs.promises.writeFile(manifest, JSON.stringify({ ...raw, streams: copied }, null, 2), { flag:'wx', mode:0o600 });
-      const imported = await importChatFiles([...outputs, manifest], RECORDINGS);
-      return captureResult(importedReference(imported), 'recording');
-    } finally { await fs.promises.rm(temporaryDirectory, { recursive:true, force:true }) }
+    return { recording: false, sessionDir: stopped.sessionDir };
   }
 
   async upload():Promise<CaptureResult | undefined> {
