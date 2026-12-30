@@ -87,6 +87,24 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
     expect(preventDefault).toHaveBeenCalledOnce();
   });
 
+  // risk: host frame compatibility — same-origin host srcdoc documents are not plugin frames.
+  it('does not track a same-origin about:srcdoc child as a plugin frame', () => {
+    const trustedHostFrame = { processId: 3, routingId: 4, name: '', url: 'app://./index.html' };
+    const webContents = new FakeWebContents(trustedHostFrame);
+    const guard = new IntegrationPanelFrameNavigationGuard();
+    guard.attach(webContents as never);
+    const preventDefault = vi.fn();
+
+    webContents.emit('will-frame-navigate', {
+      frame: { name: '', processId: 7, routingId: 9, url: 'about:srcdoc', origin: 'app://.', parent: trustedHostFrame },
+      isMainFrame: false,
+      url: 'https://example.com',
+      preventDefault,
+    });
+
+    expect(preventDefault).not.toHaveBeenCalled();
+  });
+
   // risk: popup escape — a panel's window.open cannot be routed through the host app's URL handler.
   it('identifies plugin-panel popups for explicit denial before host URL routing', () => {
     const webContents = new FakeWebContents();

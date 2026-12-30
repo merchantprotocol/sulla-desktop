@@ -71,7 +71,8 @@ export class IntegrationPanelFrameNavigationGuard {
   }
 
   private isOpaqueSrcdocDescendant(frame: FrameIdentity, trustedHostFrame: FrameIdentity): boolean {
-    if (frame.url !== 'about:srcdoc' && frame.origin !== 'null') return false;
+    const url = frame.url ?? '';
+    if (frame.origin !== 'null' || (url !== 'about:srcdoc' && url !== 'about:blank' && url !== '')) return false;
     const hostFrameId = this.frameId(trustedHostFrame.processId, trustedHostFrame.routingId);
     if (!hostFrameId) return false;
     let parent = frame.parent;
