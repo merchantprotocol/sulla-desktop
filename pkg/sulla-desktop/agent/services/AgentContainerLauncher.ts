@@ -2202,7 +2202,10 @@ export async function createAgentContainerLifecycle(
     const antigravityBinDir = antigravityCliResult.value;
     providerFiles = providerFilesResult.value;
     secretDir = secretsResult.value;
-    await claudeCliShim.install(secretDir, identity);
+    // Nested `claude` runs are optional: a failed launcher install must not block the agent itself.
+    await claudeCliShim.install(secretDir, identity).catch(() => {
+      log.warn('[AgentContainer] Claude CLI launcher install failed; nested claude runs will use the plain CLI');
+    });
     workspacePath = dirs.workspace;
     const conversationId = metadata.threadId ?? '__default__';
     const hasStoredProviderSession = await new ProviderWorkspaceSessionDetector(providerSessionStore)
