@@ -43,6 +43,16 @@ describe('SlackRoutingConfig', () => {
       'Pick at least one person who can give it work.',
     ]);
   });
+
+  // risk: unsafe link handling — insecure staging URLs are rejected and HTTPS remains accepted.
+  it('requires HTTPS for optional staging URLs', () => {
+    const state = config.defaults();
+    state.routing.channels = [{ channelId: 'C1', agentId: '', replyWhen: 'mentions_only', stagingUrl: 'http://staging.example.com' }];
+    expect(config.validate(state)).toEqual(['C1: staging link must start with https://.']);
+
+    state.routing.channels[0].stagingUrl = 'https://staging.example.com';
+    expect(config.validate(state)).toEqual([]);
+  });
 });
 
 describe('SlackRoutingSettingsClient', () => {

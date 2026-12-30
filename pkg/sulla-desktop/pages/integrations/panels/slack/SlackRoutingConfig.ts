@@ -118,7 +118,7 @@ export class SlackRoutingConfig {
       else if (seen.has(rule.channelId)) errors.push(`${ label } is listed twice.`);
       seen.add(rule.channelId);
       if (rule.repo && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rule.repo)) errors.push(`${ label }: repo must look like owner/name.`);
-      if (rule.stagingUrl && !/^https?:\/\/\S+$/i.test(rule.stagingUrl)) errors.push(`${ label }: staging link must start with https://.`);
+      if (rule.stagingUrl && !/^https:\/\/\S+$/i.test(rule.stagingUrl)) errors.push(`${ label }: staging link must start with https://.`);
     });
     if (state.trustMode === 'picked_users' && !state.pickedUserIds.length) errors.push('Pick at least one person who can give it work.');
     return [...new Set(errors)];
