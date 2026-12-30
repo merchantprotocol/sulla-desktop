@@ -25,4 +25,4 @@ images:
   - { name: sulla-python-runtime, source: ghcr.io/praxeic/sulla-python-runtime:latest }
   - { name: sulla-shell-runtime, source: ghcr.io/praxeic/sulla-shell-runtime:latest }
   - { name: sulla-node-runtime, source: ghcr.io/praxeic/sulla-node-runtime:latest }
-  - { name: sulla-agent, source: ghcr.io/praxeic/sulla-agent:sha-30e69c0f81f4aae7b28ded39b5414bfda8181403, onDemand: true }
+  - { name: sulla-agent, source: ghcr.io/praxeic/sulla-agent:sha-4f156d649c6370d12b43b7c3437e73494b334876, onDemand: true }
