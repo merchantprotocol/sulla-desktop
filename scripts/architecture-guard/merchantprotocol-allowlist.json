@@ -45,21 +45,6 @@
       "reason": "Cloud host, single threat-proxy definition site; Epic C moves it."
     },
     {
-      "path": "installer/lib/01-errors.sh",
-      "pattern": "error-reports\\.merchantprotocol\\.",
-      "reason": "Error-report host, single installer definition site; Epic C moves it."
-    },
-    {
-      "path": "pkg/sulla-desktop/main/errorReporter.ts",
-      "pattern": "error-reports\\.merchantprotocol\\.",
-      "reason": "Error-report host, single Desktop definition site; Epic C moves it."
-    },
-    {
-      "path": "background.ts",
-      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
-      "reason": "Cloud reachability probe still points at the Cloud host until Epic C (story 2 should route it through cloudOrigin)."
-    },
-    {
       "path": "pkg/sulla-desktop/backend/FilesFuseConfigHashLabel.ts",
       "pattern": "com\\.merchantprotocol\\.sulla\\.files-fuse-config-hash",
       "reason": "LEGACY_KEY only: 1.8.2 containers carry this label and must be read on upgrade."
@@ -126,6 +111,66 @@
       "path": "installer/lib/01-errors.sh",
       "pattern": "error-reports\\.merchantprotocol\\.workers\\.dev",
       "reason": "Installer error-report Worker host; Epic C moves it."
+    },
+    {
+      "path": "pkg/sulla-desktop/backend/FilesFuseConfigHashLabel.spec.ts",
+      "pattern": "merchantprotocol",
+      "reason": "Upgrade spec asserts the legacy label key and the 1.8.2 image org on purpose."
+    },
+    {
+      "path": "docs/PRD_MCP_STDIO_AND_PROJECT_DISCOVERY.md",
+      "pattern": "Sites/merchantprotocol/",
+      "reason": "Local filesystem path in a PRD example, not a repo or URL."
+    },
+    {
+      "path": "docs/extensions/manifest-yaml.md",
+      "pattern": "raw\\.githubusercontent\\.com/merchantprotocol/sulla-recipes",
+      "reason": "Placeholder recipe URL in extension docs; recipes repo rename is separate."
+    },
+    {
+      "path": "docs/extensions/submitting.md",
+      "pattern": "raw\\.githubusercontent\\.com/merchantprotocol/sulla-recipes",
+      "reason": "Placeholder recipe URLs in extension docs; recipes repo rename is separate."
+    },
+    {
+      "path": "docs/routines/schema/examples/fetch-stripe-invoice/routine.yaml",
+      "pattern": "author: .*@merchantprotocol\\.com",
+      "reason": "Example routine author email, not a link."
+    },
+    {
+      "path": "pkg/sulla-desktop/agent/tools/extensions/manifests.ts",
+      "pattern": "docker\\.io/merchantprotocol/",
+      "reason": "Docker Hub extension ID examples (hub org unchanged)."
+    },
+    {
+      "path": "pkg/sulla-desktop/components/settings/sections/AdvancedSection.vue",
+      "pattern": "docker\\.io/merchantprotocol/",
+      "reason": "Docker Hub extension ID placeholder (hub org unchanged)."
+    },
+    {
+      "path": "resources/memory-seed/skills/sulla-tool-extensions.md",
+      "pattern": "docker\\.io/merchantprotocol/",
+      "reason": "Docker Hub extension ID example (hub org unchanged)."
+    },
+    {
+      "path": "pkg/sulla-desktop/utils/cloudOrigin.ts",
+      "pattern": "error-reports\\.merchantprotocol\\.com",
+      "reason": "Error-report host, single Desktop definition site; Epic C moves it."
+    },
+    {
+      "path": "services/sulla-accounts/entrypoint.sh",
+      "pattern": "ghcr\\.io/merchantprotocol/sulla-server-accounts",
+      "reason": "Private server-image name; separate repo rename not in Epic B."
+    },
+    {
+      "path": "services/sulla-accounts/README.md",
+      "pattern": "ghcr\\.io/merchantprotocol/sulla-server-accounts",
+      "reason": "Private server-image name; separate repo rename not in Epic B."
+    },
+    {
+      "path": "scripts/fetch-sulla-runtime.sh",
+      "pattern": "SULLA_RUNTIME_REPO:-merchantprotocol/sulla-desktop",
+      "reason": "FOUND MISS from story 1 (B3): default runtime repo still old org; GitHub redirect works. Remove entry when builder fixes."
     }
   ]
 }
