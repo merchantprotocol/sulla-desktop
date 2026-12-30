@@ -8,6 +8,7 @@ import { SullaSettingsModel } from '../agent/database/models/SullaSettingsModel'
 import { isExtensionPermissionHookName, listExtensionHookAuditEvents, revokeAllExtensionHookGrants, setExtensionHookGrant } from '../agent/extensions/HookRegistry';
 import type { ExtensionPermissionHookName } from '../agent/extensions/HookRegistry';
 import { extensionUI, ExtensionUISlot } from '../agent/extensions/ExtensionUIRegistry';
+import { IntegrationPanelDocumentReader } from '../agent/extensions/IntegrationPanelDocumentReader';
 import { LocalExtensionMetadataReader } from '../agent/extensions/LocalExtensionMetadataReader';
 import { resolveAllIntegrationsDirs, resolveSullaFunctionsDir } from '../agent/utils/sullaPaths';
 
@@ -22,6 +23,8 @@ export interface ExtensionUiIpcDependencies {
   broadcast(channel: string, payload: unknown): void;
   /** Reads installed extensions from disk. Defaults to the sulla home and resources directories. */
   localMetadata?: Pick<LocalExtensionMetadataReader, 'list'>;
+  /** Reads plugin integration panel HTML for the sandboxed frame. Defaults to the installed functions directory. */
+  panelDocuments?: Pick<IntegrationPanelDocumentReader, 'read'>;
 }
 
 type PermissionRows = Awaited<ReturnType<ExtensionUiIpcController['listPermissions']>>;
@@ -29,6 +32,7 @@ type PermissionRows = Awaited<ReturnType<ExtensionUiIpcController['listPermissio
 /** extensions-ui:* and extension-permissions:* — extension UI slots and hook/integration grants. */
 export class ExtensionUiIpcController implements IpcController {
   private readonly localMetadata: Pick<LocalExtensionMetadataReader, 'list'>;
+  private readonly panelDocuments: Pick<IntegrationPanelDocumentReader, 'read'>;
 
   constructor(private readonly ipc: IpcRegistrar, private readonly deps: ExtensionUiIpcDependencies) {
     this.localMetadata = deps.localMetadata ?? new LocalExtensionMetadataReader({
@@ -36,6 +40,10 @@ export class ExtensionUiIpcController implements IpcController {
       integrationsDirs: resolveAllIntegrationsDirs(),
       listUi:           extensionId => extensionUI.list().filter(item => item.extensionId === extensionId),
       logger:           { warn: message => console.warn(message) },
+    });
+    this.panelDocuments = deps.panelDocuments ?? new IntegrationPanelDocumentReader({
+      functionsDirs: [resolveSullaFunctionsDir()],
+      listUi:        () => extensionUI.list('integration_panel'),
     });
   }
 
@@ -80,6 +88,7 @@ export class ExtensionUiIpcController implements IpcController {
       if (event.outcome === 'permission_denied') this.deps.broadcast('extension-permission-needed', event);
     });
     this.ipc.handle('extensions-ui:list', (_event, slot?: ExtensionUISlot) => extensionUI.list(slot));
+    this.ipc.handle('extensions-ui:panel-document', (_event, input: { extensionId: string; panelId: string }) => this.panelDocuments.read(String(input?.extensionId || ''), String(input?.panelId || '')));
     // Disk-only: paints the installed list before the DB is up. Grants arrive with extension-permissions:list.
     this.ipc.handle('extension-permissions:local', () => this.localMetadata.list());
     // null while the DB is down (not []), so the UI shows "available when Sulla finishes starting" instead of "none installed".

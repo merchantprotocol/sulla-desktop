@@ -26,6 +26,7 @@ hooks:
   - {name: before_tool_call, priority: 5, timeoutMs: 500}
 ui:
   - {slot: settings_tab, id: call-guard-settings, label: Call guard, component: call-guard-settings, order: 20}
+  - {slot: integration_panel, integration: slack, id: call-guard-slack, label: Call guard, component: ui/slack-panel.html, order: 30}
 spec:
   runtime: python
   entrypoint: main.py::handler
@@ -40,7 +41,7 @@ spec:
 5. Every hook is deny-by-default until the human grants that exact extension-and-hook pair. Grants persist separately. Never design a hook that silently assumes permission.
 6. Treat hook input as a read-only snapshot. Keys matching `secret`, `token`, `password`, `credential`, `api_key`/`api-key`, `private_key`/`private-key`, `authorization`, or `cookie` are replaced with `[REDACTED]`. Circular values become `[Circular]`.
 7. A filter cannot replace protected values. If it returns `[REDACTED]`, injects a protected key, or changes one, the runtime restores the core value. Never infer, log, persist, or echo protected fields.
-8. UI slots are exactly `sidebar_entry`, `settings_tab`, and `chat_card`. Each contribution needs `slot`, `id`, `label`, and `component`; `icon` and `order` are optional. Contributions are declarative registry entries. Do not patch core renderer routes.
+8. UI slots are exactly `sidebar_entry`, `settings_tab`, `chat_card`, and `integration_panel`. Each contribution needs `slot`, `id`, `label`, and `component`; `icon` and `order` are optional. Contributions are declarative registry entries. Do not patch core renderer routes. An `integration_panel` also needs `integration` (the integration id) and a relative `.html` `component` inside the function folder; it becomes a tab on that integration's page, rendered in a sandboxed frame with no network, IPC or vault access. The frame receives `{type:'sulla-integration-panel:init', integrationId, isDark}` and may post `{type:'sulla-integration-panel:resize', height}`.
 9. Validate with `sulla marketplace/validate '{"kind":"function","slug":"call-guard"}'`. Publish the Files drafts and wait for Decide approval. Grant only the hook under test.
 10. Test filters with safe synthetic payloads: allowed value, replacement, explicit denial, handler error, timeout, and protected-key injection. Test actions for observation without mutation. Confirm audit outcomes show `ok`, `denied`, `error`, `timeout`, or `permission_denied` without secret data.
 11. Open the app and verify each declared contribution appears in its exact slot, has the expected ordering, and disappears when the function is disabled or removed. Check that core navigation still works.
