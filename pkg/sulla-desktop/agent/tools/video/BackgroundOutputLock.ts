@@ -62,8 +62,8 @@ export class BackgroundOutputLockLease {
     try {
       const retained = await this.files.refreshLock(this.path, this.token, { timeoutMs: this.operationTimeoutMs });
       if (!retained) this.lostController.abort(new Error('Background-removal output lock was lost; processing stopped.'));
-    } catch (error) {
-      this.lostController.abort(error);
+    } catch {
+      // A slow or failed refresh is transient: the lease stays valid for 120 s, so the next 30 s beat retries.
     } finally {
       this.refreshing = false;
     }

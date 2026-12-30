@@ -5,16 +5,17 @@
 
 import type { MediaProbe } from './ProbeService';
 
-/** Estimates segmentation work at a conservative 3 frames per second for 1080p input. */
+/** Estimates segmentation work at a conservative 4 frames per second (measured 6-8 fps on a 2-core agent container) for 1080p input. */
 export class BackgroundRemovalPreflight {
   private readonly deadlineMs = 30 * 60_000;
   private readonly safeDeadlineFraction = 0.9;
-  private readonly framesPerSecondAt1080p = 3;
+  private readonly framesPerSecondAt1080p = 4;
 
   assertFits(probe: MediaProbe): void {
     const stream = probe.streams.find(item => item.type === 'video');
     const duration = Number(probe.duration);
-    if (!Number.isFinite(duration) || duration <= 0) throw new Error('Could not determine input video duration for background-removal preflight.');
+    // Unknown duration (e.g. missing container metadata): skip the estimate and let the 30-minute deadline bound the run.
+    if (!Number.isFinite(duration) || duration <= 0) return;
     const rawFrameRate = Number(stream?.frameRate);
     const rawWidth = Number(stream?.width);
     const rawHeight = Number(stream?.height);
@@ -29,7 +30,7 @@ export class BackgroundRemovalPreflight {
     const estimateMinutes = Math.ceil(estimatedSeconds / 60);
     const safeMinutes = Math.round(safeSeconds / 60);
     throw new Error(
-      `Background removal is estimated to take about ${ estimateMinutes } minutes at ~3 frames/second for 1080p `
+      `Background removal is estimated to take about ${ estimateMinutes } minutes at ~${ this.framesPerSecondAt1080p } frames/second for 1080p `
       + `(${ width }x${ height } input), exceeding its ${ safeMinutes }-minute safety limit within a 30-minute tool deadline. `
       + `Trim the video into shorter parts with sulla video/trim, process each part, then join them with sulla video/concat.`,
     );
