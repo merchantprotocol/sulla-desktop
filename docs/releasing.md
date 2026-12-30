@@ -95,27 +95,23 @@ snapshot file, retrying each, and byte-compares the live copies. To drill the
 rollback, dispatch Update feed with `fail_after_first_write=true`; the run
 fails on purpose after the first write and the channel must end up unchanged.
 
-Manual nightlies and RCs below can be staged independently. Automatic nightlies
-use the run number, so a same-day manual nightly needs a higher last number or
-the next day's date to pass the version check.
+Manual nightlies below still work, but auto nightlies use the run number, so a
+same-day manual build needs a higher last number or the next day's date to
+pass the version check.
 
-## Manual staged prerelease: nightly or release candidate
+## Manual nightly: stage, verify, promote
 
-Nightlies and release candidates can be uploaded to their immutable version
-folder without moving either public channel. The Package workflow's
-`nightly_version` input accepts `X.Y.Z-nightly.YYYYMMDD.N` or `X.Y.Z-rc.N`;
-the input name is retained for compatibility. A pinned test Mac then checks and
-installs that exact version through the same app updater used in production.
-Promotion to `channels/nightly/` is optional and should happen only after the
-test Mac has relaunched successfully; staging itself never writes `channels/`.
+Nightlies can be uploaded to their immutable version folder without moving the
+public nightly channel. A pinned test Mac then checks and installs that exact
+version through the same app updater used in production. Promote only after the
+test Mac has relaunched successfully.
 
-1. **Stage the signed build.** Choose a fresh nightly or RC version and dispatch
-   the Package workflow from `main`. `nightly_version` is required, and the
-   build must target both Mac architectures. For the first 1.9.0 release
-   candidate:
+1. **Stage the signed build.** Choose a fresh nightly version and dispatch the
+   Package workflow from `main`. `nightly_version` is required, and the build
+   must target both Mac architectures:
 
    ```bash
-   VERSION=1.9.0-rc.1
+   VERSION=1.8.3-nightly.20261222.1
    gh workflow run package.yaml --ref main \
      -f publish_channel=nightly-staged \
      -f arch=all \
@@ -129,9 +125,6 @@ test Mac has relaunched successfully; staging itself never writes `channels/`.
    `https://releases.sulladesktop.com/releases/v${VERSION}/latest-mac.yml`.
    The workflow passes the release freeze, signing, notarization and public
    artifact verification gates, but does not write anything under `channels/`.
-   The staged versioned manifest/feeds, signed zips and blockmaps are the only
-   release artifacts written by this dispatch; it does not update
-   `channels/latest/`.
 
 2. **Pin the test Mac to the staged version.** Quit Sulla Desktop first. On
    macOS, the state file is
@@ -140,7 +133,7 @@ test Mac has relaunched successfully; staging itself never writes `channels/`.
    exact version (without the leading `v`). For example:
 
    ```bash
-   VERSION=1.9.0-rc.1
+   VERSION=1.8.3-nightly.20261222.1
    STATE="$HOME/Library/Application Support/sulla-desktop/electron/update-channel.json"
    python3 - "$STATE" "$VERSION" <<'PY'
    import json, os, sys
@@ -205,14 +198,13 @@ test Mac has relaunched successfully; staging itself never writes `channels/`.
    should have no `pendingInstall` and should show `lastUpdateResult.status` as
    `completed` with `newVersion` equal to the staged version.
 
-3. **Optionally promote to nightly.** Only after those checks pass, dispatch
-   Update feed from `main` with `channel=nightly`. This does not touch
-   `channels/latest/`. `rehash=false` reuses the staged version manifest; the
-   workflow accepts a missing GitHub Release and writes the channel manifest
-   before both nightly feeds:
+3. **Promote the verified version.** Only after those checks pass, dispatch
+   Update feed from `main`. `rehash=false` reuses the staged version manifest;
+   the workflow accepts a missing GitHub Release and writes the channel
+   manifest before both nightly feeds:
 
    ```bash
-   VERSION=1.9.0-rc.1
+   VERSION=1.8.3-nightly.20261222.1
    gh workflow run update-feed.yaml --ref main \
      -f tag="v${VERSION}" \
      -f channel=nightly \

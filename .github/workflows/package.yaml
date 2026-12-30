@@ -23,7 +23,7 @@ on:
         options: [artifacts-only, nightly-staged]
         default: artifacts-only
       nightly_version:
-        description: 'Exact staged version, e.g. 1.9.0-rc.1 or 1.8.3-nightly.20261222.1 (required for nightly-staged)'
+        description: 'Exact nightly semver, e.g. 1.7.6-nightly.20261102.1 (required for nightly-staged)'
         type: string
         required: false
       arch:
@@ -146,15 +146,15 @@ jobs:
 
         if [[ "$EVENT_NAME" =~ ^(workflow_dispatch|schedule)$ && "$PUBLISH_CHANNEL" =~ ^nightly(-staged)?$ ]]; then
           if [[ "$ARCH" != "all" ]]; then
-            echo "::error::staged prerelease builds require arch=all"
+            echo "::error::nightly builds require arch=all"
             exit 1
           fi
           if [[ -z "$NIGHTLY_VERSION" ]]; then
             echo "::error::nightly_version is required for publish_channel=$PUBLISH_CHANNEL."
             exit 1
           fi
-          if [[ ! "$NIGHTLY_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+|[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+)$ ]]; then
-            echo "::error::nightly_version must be a staged nightly version (X.Y.Z-nightly.YYYYMMDD.N) or release candidate (X.Y.Z-rc.N)."
+          if [[ ! "$NIGHTLY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]; then
+            echo "::error::nightly_version must be a nightly semver such as 1.7.6-nightly.20261102.1."
             exit 1
           fi
         fi
@@ -231,6 +231,13 @@ jobs:
   # commit on every release.
   runtime:
     needs: [ref-guard, freeze-gate]
+    # A called workflow can never get more token permissions than its caller.
+    # sulla-runtime.yml's publish job declares contents: write (skipped here via
+    # skip_publish, but GitHub checks permissions before any job starts). Without
+    # this grant the run inherits the org default token, and the praxeic org's
+    # read-only default makes the whole run a startup_failure with zero jobs.
+    permissions:
+      contents: write
     uses: ./.github/workflows/sulla-runtime.yml
     with:
       skip_publish: true
@@ -277,8 +284,8 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
         elif [[ "$PUBLISH_CHANNEL" == "nightly" || "$PUBLISH_CHANNEL" == "nightly-staged" ]]; then
           VERSION="$NIGHTLY_VERSION"
-          if [[ ! "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+|[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+)$ ]]; then
-            echo "::error::nightly_version must be a staged nightly version (X.Y.Z-nightly.YYYYMMDD.N) or release candidate (X.Y.Z-rc.N)."
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]; then
+            echo "::error::nightly_version must look like 1.7.6-nightly.YYYYMMDD.N"
             exit 1
           fi
         elif [[ -n "$VERSION_OVERRIDE" ]]; then
@@ -510,7 +517,7 @@ jobs:
           node scripts/release/publish-to-releases.mjs feed/latest-mac.yml "releases/v${version}/nightly-mac.yml" --cache-control 'public, max-age=300'
         fi
         if [[ "${{ needs.ref-guard.outputs.publish_channel }}" == "nightly-staged" ]]; then
-          echo "Staged prerelease ${version}: ${RELEASES_BASE_URL%/}/releases/v${version}/latest-mac.yml"
+          echo "Staged nightly ${version}: ${RELEASES_BASE_URL%/}/releases/v${version}/latest-mac.yml"
         fi
         if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
           # Handoff for update-feed.yaml (workflow_run): only scheduled
