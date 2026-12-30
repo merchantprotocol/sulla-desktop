@@ -269,7 +269,7 @@ describe('Slack routing settings and inbound agent routing', () => {
   it('routes only mentions when configured and preserves the inbox fallback for other channel messages', async() => {
     // risk: a mentions-only channel rule must not wake the custom agent for every message
     const accounts = new SlackWorkspaceAccountRegistry();
-    accounts.register('T1', 'account-1', 'B1');
+    accounts.register('T1', 'account-1', 'UBOT', 'B1');
     const threads = envelopeAdapter();
     const settingsForMentions = settings({ channels: [{ ...channelRule, replyWhen: 'mentions_only' as const }] });
     const create = vi.fn(async() => `thread-${create.mock.calls.length}`);
@@ -442,7 +442,8 @@ describe('Slack settings IPC and data sources', () => {
     // risk: Slack signing secrets must never enter Desktop memory or the JSON request body
     const logger = { warn: vi.fn(), info: vi.fn() };
     const cloud = { registerWorkspace: vi.fn(async() => ({ ok: true as const, signingSecretStored: true, claimStatus: 'pending' as const })) };
-    const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), {
+    const accounts = new SlackWorkspaceAccountRegistry();
+    const registrar = new SlackWorkspaceRegistrar(cloud as any, accounts, {
       getAccounts: async() => [{ account_id: 'a1', connected: false, credentialRequired: true }],
     } as any, { issue: async() => ({} as any) }, {
       authTest: async() => ({ team_id: 'T1', user_id: 'UBOT', bot_id: 'B1' }),
@@ -450,6 +451,8 @@ describe('Slack settings IPC and data sources', () => {
     } as any, logger);
     await registrar.registerConnectedWorkspaces();
     expect(cloud.registerWorkspace).toHaveBeenCalledWith('A1', 'T1', 'a1');
+    expect(accounts.mentionUserId('T1')).toBe('UBOT');
+    expect(accounts.botId('T1')).toBe('B1');
     expect(registrar.status()).toMatchObject({ signingSecretConfigured: true, workspaceRegistered: true, claimStatus: 'pending' });
     expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('secret');
     expect(JSON.stringify(logger.info.mock.calls)).not.toContain('secret');
