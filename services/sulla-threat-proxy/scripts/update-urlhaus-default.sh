@@ -5,6 +5,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TARGET="$ROOT/blocklist/urlhaus-default.txt"
 TMP="$TARGET.tmp"
+# Epic C: flip this one line to the new Sulla Cloud domain.
 URL="${URLHAUS_URL:-https://sulla-workers.merchantprotocol.workers.dev/threat-intel/urlhaus.txt}"
 trap 'rm -f "$TMP"' EXIT HUP INT TERM
 mkdir -p "$(dirname "$TARGET")"

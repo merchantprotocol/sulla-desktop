@@ -35,6 +35,7 @@ import semver from 'semver';
 import { SullaSettingsModel } from './pkg/sulla-desktop/agent/database/models/SullaSettingsModel';
 import { getServiceLifecycleManager } from './pkg/sulla-desktop/agent/services/ServiceLifecycleManager';
 
+import { PRODUCTION_CLOUD_ORIGIN } from '@pkg/utils/cloudOrigin';
 import { SullaWebRequestFixer, SullaWebRequestLogEvent } from '@pkg/SullaWebRequestFixer';
 import { agentExecutionReadiness } from '@pkg/agent/services/AgentExecutionReadiness';
 import { BackendError, FailureDetails, State } from '@pkg/backend/backend';
@@ -1751,7 +1752,7 @@ ipcMainProxy.handle('first-run-preflight' as any, async() => {
   const reach = (url: string) => Electron.net.fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(15_000) });
 
   try {
-    const response = await Promise.any([reach('https://sulladesktop.com/'), reach('https://sulla-workers.merchantprotocol.workers.dev/')]);
+    const response = await Promise.any([reach('https://sulladesktop.com/'), reach(PRODUCTION_CLOUD_ORIGIN)]);
 
     firstRunTrace('wizard', 'preflight: online', { httpStatus: response.status, url: response.url });
   } catch (err) {
