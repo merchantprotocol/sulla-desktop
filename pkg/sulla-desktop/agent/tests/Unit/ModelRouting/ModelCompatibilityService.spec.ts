@@ -30,6 +30,15 @@ describe('Cloud metadata versus installed CLI compatibility', () => {
     await expect(invalid.get('codex')).rejects.toThrow('selection is invalid');
   });
 
+  it('uses pinned antigravity version when selected and falls back to VM status when unpinned', async() => {
+    const pinned = new ProviderClientStatus(async() => ({ antigravity: '1.6.2' }), async() => undefined, async() => ({ required: true, installed: true, version: '1.6.1' }));
+    expect(await pinned.get('antigravity')).toEqual({ required: true, installed: true, version: '1.6.2' });
+    const unpinned = new ProviderClientStatus(async() => ({}), async() => undefined, async() => ({ required: true, installed: true, version: '1.6.1' }));
+    expect(await unpinned.get('antigravity')).toEqual({ required: true, installed: true, version: '1.6.1' });
+    const invalid = new ProviderClientStatus(async() => ({ antigravity: 'latest' }), async() => undefined, async() => ({ required: true, installed: true, version: '1.6.1' }));
+    await expect(invalid.get('antigravity')).rejects.toThrow('selection is invalid');
+  });
+
   it('rejects source identities and request formats that the selected native transport cannot execute', async() => {
     // risk: cross-transport identity substitution
     const service = new ModelCompatibilityService(async() => ({ required: false, installed: true }));

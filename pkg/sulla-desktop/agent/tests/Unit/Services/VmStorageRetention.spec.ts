@@ -126,6 +126,7 @@ describe('provider CLI retention', () => {
   const fullPins = () => new Map([
     ['claude-code' as const, new Set<string>()],
     ['codex' as const, new Set<string>()],
+    ['antigravity' as const, new Set<string>()],
   ]);
   const entries = (...names: string[]) => names.map(name => ({ name, type: 'd' as const, mtimeMs: 0 }));
   const isNewer = (current: string | undefined, candidate: string) => current === undefined || Number(candidate.split('.')[0]) > Number(current.split('.')[0]);
@@ -144,7 +145,7 @@ describe('provider CLI retention', () => {
         delete: async(_root, names) => { deleted.push([...names]); return []; },
       },
       isNewer,
-      pins: { pinnedVersions: async() => new Map([['claude-code', new Set(['1.0.0'])], ['codex', new Set<string>()]]) },
+      pins: { pinnedVersions: async() => new Map([['claude-code', new Set(['1.0.0'])], ['codex', new Set<string>()], ['antigravity', new Set<string>()]]) },
       ownership: fence.value,
       mutationGuard: { assertMutationAllowed: async() => true },
     });
@@ -198,6 +199,31 @@ describe('provider CLI retention', () => {
 
     expect(remove).not.toHaveBeenCalled();
     expect(result.every(row => row.note === 'ownership-unavailable:invalid-task-snapshot')).toBe(true);
+  });
+
+  it('prunes old antigravity versions while allowing legacy 4-key durable snapshots', async() => {
+    const deleted: string[][] = [];
+    const legacyFourKey = {
+      'claude-code': { mode: 'image-default' }, codex: { mode: 'image-default' },
+      opencode: { mode: 'image-default' }, cursor: { mode: 'image-default' },
+    };
+    const fence = ownership(authoritativeOwners([legacyFourKey]));
+    const pruner = new ProviderCliVersionPruner({
+      selections: { read: async() => ({ antigravity: '3.0.0' }) },
+      directory: {
+        list: async(root) => root.endsWith('/antigravity') ? entries('3.0.0', '2.0.0', '1.0.0', '0.5.0') : [],
+        delete: async(_root, names) => { deleted.push([...names]); return []; },
+      },
+      isNewer,
+      pins: { pinnedVersions: async() => new Map([['claude-code', new Set<string>()], ['codex', new Set<string>()], ['antigravity', new Set(['1.0.0'])]]) },
+      ownership: fence.value,
+      mutationGuard: { assertMutationAllowed: async() => true },
+    });
+
+    const result = await pruner.prune();
+    const ag = result.find(item => item.provider === 'antigravity');
+    expect(ag?.kept).toEqual(['3.0.0', '2.0.0', '1.0.0']);
+    expect(deleted).toContainEqual(['0.5.0']);
   });
 
   // Story: Provider CLI cleanup retains everything unless complete ownership evidence and the exclusive lease make deletion safe

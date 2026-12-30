@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-export const PROVIDER_CLI_IDS = ['claude-code', 'codex', 'opencode', 'cursor'] as const;
+export const PROVIDER_CLI_IDS = ['claude-code', 'codex', 'opencode', 'cursor', 'antigravity'] as const;
 export type ProviderCliId = typeof PROVIDER_CLI_IDS[number];
 
-/** Only container CLIs with an exact, script-free package install are pinned. */
-export const VERSIONED_PROVIDER_CLI_IDS = ['claude-code', 'codex'] as const;
+/** Providers required on every persisted snapshot, including legacy 4-key rows created before Antigravity pinning. */
+export const LEGACY_REQUIRED_PROVIDER_CLI_IDS = ['claude-code', 'codex', 'opencode', 'cursor'] as const;
+
+/** Only container CLIs with a verified, exact, script-free install are pinned. */
+export const VERSIONED_PROVIDER_CLI_IDS = ['claude-code', 'codex', 'antigravity'] as const;
 export type VersionedProviderCliId = typeof VERSIONED_PROVIDER_CLI_IDS[number];
 
 export type ProviderCliSelection =
@@ -13,8 +16,13 @@ export type ProviderCliSelection =
 export type ProviderCliSnapshot = Record<ProviderCliId, ProviderCliSelection>;
 
 const ROOT = '/mnt/data/sulla/provider-clis';
+const ANTIGRAVITY_CONTAINER_BIN_DIR = '/opt/sulla-provider-clis/antigravity';
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
 const IMAGE_PATH = '/mnt/data/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+
+export function providerCliExecutableRelativePath(provider: VersionedProviderCliId): string {
+  return provider === 'antigravity' ? 'agy' : `node_modules/.bin/${ provider === 'claude-code' ? 'claude' : 'codex' }`;
+}
 
 export function providerCliPrefix(provider: string, version: string): string {
   if (!(VERSIONED_PROVIDER_CLI_IDS as readonly string[]).includes(provider) || !VERSION.test(version)) {
@@ -37,19 +45,32 @@ export function providerCliSnapshotForSelection(selected: Record<string, unknown
 export function providerCliContainerSettings(snapshot?: ProviderCliSnapshot): { binds: string[]; env: Record<string, string>; pinned: { provider: VersionedProviderCliId; version: string; prefix: string }[] } {
   if (!snapshot) return { binds: [], env: {}, pinned: [] };
   if (Object.keys(snapshot).some(provider => !(PROVIDER_CLI_IDS as readonly string[]).includes(provider)) ||
-      PROVIDER_CLI_IDS.some(provider => !Object.prototype.hasOwnProperty.call(snapshot, provider))) {
+      LEGACY_REQUIRED_PROVIDER_CLI_IDS.some(provider => !Object.prototype.hasOwnProperty.call(snapshot, provider))) {
     throw new Error('Saved provider CLI snapshot is incomplete; refusing to use a newer image default.');
   }
+  for (const provider of LEGACY_REQUIRED_PROVIDER_CLI_IDS) {
+    if ((VERSIONED_PROVIDER_CLI_IDS as readonly string[]).includes(provider)) continue;
+    const selection = snapshot[provider];
+    if (!selection || selection.mode !== 'image-default') {
+      throw new Error(`Invalid saved ${ provider } CLI selection`);
+    }
+  }
   const pinned = VERSIONED_PROVIDER_CLI_IDS.flatMap(provider => {
+    if (provider === 'antigravity' && !Object.prototype.hasOwnProperty.call(snapshot, provider)) return [];
     const selection = snapshot[provider];
     if (!selection || selection.mode === 'image-default') return [];
     if (selection.mode !== 'versioned') throw new Error(`Invalid saved ${ provider } CLI selection`);
     return [{ provider, version: selection.version, prefix: providerCliPrefix(provider, selection.version) }];
   });
   if (!pinned.length) return { binds: [], env: {}, pinned: [] };
+  const pathPins = pinned.filter(row => row.provider !== 'antigravity');
   return {
-    binds: pinned.map(row => `${ row.prefix }:/opt/sulla-provider-clis/${ row.provider }/${ row.version }:ro`),
-    env: { PATH: [...pinned.map(row => `/opt/sulla-provider-clis/${ row.provider }/${ row.version }/node_modules/.bin`), IMAGE_PATH].join(':') },
+    binds: pinned.map(row => row.provider === 'antigravity'
+      ? `${ row.prefix }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`
+      : `${ row.prefix }:/opt/sulla-provider-clis/${ row.provider }/${ row.version }:ro`),
+    env: pathPins.length
+      ? { PATH: [...pathPins.map(row => `/opt/sulla-provider-clis/${ row.provider }/${ row.version }/node_modules/.bin`), IMAGE_PATH].join(':') }
+      : {},
     pinned,
   };
 }

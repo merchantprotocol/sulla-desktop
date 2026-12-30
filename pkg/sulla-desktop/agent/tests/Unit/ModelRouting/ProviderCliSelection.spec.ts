@@ -9,6 +9,7 @@ describe('durable provider CLI selections', () => {
     expect(snapshot).toEqual({
       'claude-code': { mode: 'image-default' }, codex: { mode: 'image-default' },
       opencode: { mode: 'image-default' }, cursor: { mode: 'image-default' },
+      antigravity: { mode: 'image-default' },
     });
     expect(providerCliContainerSettings(snapshot)).toEqual({ binds: [], env: {}, pinned: [] });
   });
@@ -22,6 +23,42 @@ describe('durable provider CLI selections', () => {
     ]);
     expect(result.env.PATH.startsWith('/opt/sulla-provider-clis/claude-code/2.2.0/node_modules/.bin:/opt/sulla-provider-clis/codex/0.163.0/node_modules/.bin:')).toBe(true);
     expect(snapshot.opencode).toEqual({ mode: 'image-default' });
+    expect(snapshot.antigravity).toEqual({ mode: 'image-default' });
+  });
+
+  it('binds pinned antigravity to /opt/sulla-provider-clis/antigravity without changing PATH', () => {
+    const onlyAg = providerCliContainerSettings(providerCliSnapshotForSelection({ antigravity: '1.6.2' }));
+    expect(onlyAg).toEqual({
+      binds: ['/mnt/data/sulla/provider-clis/antigravity/1.6.2:/opt/sulla-provider-clis/antigravity:ro'],
+      env: {},
+      pinned: [{ provider: 'antigravity', version: '1.6.2', prefix: '/mnt/data/sulla/provider-clis/antigravity/1.6.2' }],
+    });
+
+    const combined = providerCliContainerSettings(providerCliSnapshotForSelection({ 'claude-code': '2.2.0', antigravity: '1.6.2' }));
+    expect(combined.binds).toEqual([
+      '/mnt/data/sulla/provider-clis/claude-code/2.2.0:/opt/sulla-provider-clis/claude-code/2.2.0:ro',
+      '/mnt/data/sulla/provider-clis/antigravity/1.6.2:/opt/sulla-provider-clis/antigravity:ro',
+    ]);
+    expect(combined.env.PATH.startsWith('/opt/sulla-provider-clis/claude-code/2.2.0/node_modules/.bin:')).toBe(true);
+    expect(combined.env.PATH).not.toContain('antigravity');
+  });
+
+  it('keeps legacy 4-key snapshots valid while rejecting missing legacy keys or malformed antigravity values', () => {
+    const legacy = {
+      'claude-code': { mode: 'versioned' as const, version: '2.2.0' },
+      codex: { mode: 'image-default' as const },
+      opencode: { mode: 'image-default' as const },
+      cursor: { mode: 'image-default' as const },
+    } as any;
+    expect(providerCliContainerSettings(legacy)).toMatchObject({
+      binds: ['/mnt/data/sulla/provider-clis/claude-code/2.2.0:/opt/sulla-provider-clis/claude-code/2.2.0:ro'],
+      pinned: [{ provider: 'claude-code', version: '2.2.0', prefix: '/mnt/data/sulla/provider-clis/claude-code/2.2.0' }],
+    });
+    expect(() => providerCliSnapshotForSelection({ antigravity: 'latest' })).toThrow('invalid');
+    expect(() => providerCliContainerSettings({ ...legacy, antigravity: { mode: 'versioned', version: '../bad' } })).toThrow('Unsupported provider CLI version');
+    expect(() => providerCliContainerSettings({ ...legacy, cursor: undefined })).toThrow();
+    const { cursor: _cursor, ...missingCursor } = legacy;
+    expect(() => providerCliContainerSettings(missingCursor)).toThrow('incomplete');
   });
 
   it('rejects unrepresentable, incomplete, or corrupted snapshots instead of silently selecting the image default', () => {

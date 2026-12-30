@@ -334,6 +334,16 @@ export class AgentContainerWorkspacePolicy {
       if (target === ANTIGRAVITY_CONTAINER_BIN_DIR && /^(?:\/root|\/home\/[A-Za-z0-9_.-]+)\/\.local\/share\/sulla\/antigravity\/bin$/.test(source)) {
         return descriptor('antigravity-cli', 'read-only', 'app-managed provider CLI binary');
       }
+      const versionedAntigravity = target === ANTIGRAVITY_CONTAINER_BIN_DIR
+        ? /^\/mnt\/data\/sulla\/provider-clis\/antigravity\/([^/]+)$/.exec(source)
+        : null;
+      if (versionedAntigravity) {
+        try {
+          if (providerCliPrefix('antigravity', versionedAntigravity[1]) === source) {
+            return descriptor('provider-cli', 'read-only', 'pinned app-managed provider CLI version');
+          }
+        } catch { /* an unsupported version is not an app-managed fixture */ }
+      }
       const provider = /^\/opt\/sulla-provider-clis\/(claude-code|codex)\/([^/]+)$/.exec(target);
       if (provider) {
         try {

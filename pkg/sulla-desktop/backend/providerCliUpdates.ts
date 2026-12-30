@@ -3,24 +3,35 @@
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { withoutAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { getGuestRuntimeIdentity } from '@pkg/agent/services/GuestRuntimeTransport';
-import { getCliStatus, CLI_PROVIDERS } from '@pkg/agent/tools/models/shared';
+import { clearAntigravityStatus, getCliStatus, CLI_PROVIDERS } from '@pkg/agent/tools/models/shared';
 import { runCommand } from '@pkg/agent/tools/util/CommandRunner';
 import {
-  PROVIDER_CLI_IDS, VERSIONED_PROVIDER_CLI_IDS, providerCliContainerSettings, providerCliPrefix,
-  providerCliSnapshotForSelection, type ProviderCliSnapshot,
+  PROVIDER_CLI_IDS, providerCliContainerSettings, providerCliPrefix,
+  providerCliSnapshotForSelection, type ProviderCliSnapshot, type VersionedProviderCliId,
 } from '@pkg/shared/providerCliSelection';
 import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
 
 import { ProviderCliPostInstallPrune } from './ProviderCliVersionPruner';
 import { WorkerImageCliVersionProbe, type WorkerImageCommandResult } from './WorkerImageCliVersionProbe';
 
-const PACKAGES: Record<(typeof VERSIONED_PROVIDER_CLI_IDS)[number], string> = {
+const PACKAGES: Record<'claude-code' | 'codex', string> = {
   'claude-code': '@anthropic-ai/claude-code',
   codex:         '@openai/codex',
 };
+const ANTIGRAVITY_MANIFEST_BASE_URL = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests';
+const ANTIGRAVITY_DOWNLOAD_URL = /^https:\/\/storage\.googleapis\.com\/antigravity-public\/antigravity-cli\/[A-Za-z0-9._/%+-]+$/;
+const SHA512_HEX = /^[a-f0-9]{128}$/i;
+const ANTIGRAVITY_CONTAINER_BIN_DIR = '/opt/sulla-provider-clis/antigravity';
 const SETTING = 'approvedProviderCliVersions';
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
-const SAFE_IMAGE_COMMANDS: readonly string[] = VERSIONED_PROVIDER_CLI_IDS;
+const SAFE_IMAGE_COMMANDS: readonly string[] = Object.keys(PACKAGES);
+
+export interface AntigravityCliManifest {
+  version: string;
+  url:     string;
+  sha512:  string;
+  cpu:     'arm64' | 'x64';
+}
 
 /** Allows one provider CLI install at a time for this process. */
 class ProviderCliUpdateGate {
@@ -72,7 +83,7 @@ const UPDATE_STAGE_LABELS: Readonly<Record<ProviderCliUpdateStage, string>> = {
 
 export class ProviderCliUpdateError extends Error {
   constructor(readonly stage: ProviderCliUpdateStage, provider: string) {
-    const name = provider === 'codex' ? 'Codex' : provider === 'claude-code' ? 'Claude Code' : 'provider';
+    const name = provider === 'codex' ? 'Codex' : provider === 'claude-code' ? 'Claude Code' : provider === 'antigravity' ? 'Google Antigravity' : 'provider';
     super(`${ name } CLI update stopped while ${ UPDATE_STAGE_LABELS[stage] }. The current selection was preserved. Check the worker image and try again.`);
     this.name = 'ProviderCliUpdateError';
   }
@@ -194,7 +205,42 @@ export async function getWorkerImageCliVersion(provider: string): Promise<string
   return workerImageCliVersionProbe.read(provider);
 }
 
+async function runSelectedAntigravityVersion(image: string, prefix: string): Promise<WorkerImageCommandResult> {
+  const identity = await getGuestRuntimeIdentity();
+  const args = ['run', '--rm', '--pull=never', '--network=none', '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,size=16m',
+    '--user', `${ identity.uid }:${ identity.gid }`, '--env', 'HOME=/tmp',
+    '--label', 'com.sulla.workload=cli-version-check',
+    '--volume', `${ prefix }:${ ANTIGRAVITY_CONTAINER_BIN_DIR }:ro`,
+    '--entrypoint', `${ ANTIGRAVITY_CONTAINER_BIN_DIR }/agy`, image, '--version'];
+  return withoutAgentContainerRuntime(() => runCommand('docker', args, { runInGuest: true, timeoutMs: 15_000, maxOutputChars: 4_000 }));
+}
+
+function defaultWorkerCpu(): 'arm64' | 'x64' {
+  return process.arch === 'arm64' ? 'arm64' : 'x64';
+}
+
+async function latestAntigravityManifest(cpu: 'arm64' | 'x64' = defaultWorkerCpu()): Promise<AntigravityCliManifest> {
+  const platform = cpu === 'arm64' ? 'linux_arm64' : 'linux_amd64';
+  try {
+    const response = await fetch(`${ ANTIGRAVITY_MANIFEST_BASE_URL }/${ platform }.json`, { signal: AbortSignal.timeout(8_000) });
+    if (!response.ok) throw new Error('unavailable');
+    const body = await response.json() as { version?: unknown; url?: unknown; sha512?: unknown };
+    if (
+      typeof body.version !== 'string' || !VERSION.test(body.version) ||
+      typeof body.url !== 'string' || !ANTIGRAVITY_DOWNLOAD_URL.test(body.url) ||
+      typeof body.sha512 !== 'string' || !SHA512_HEX.test(body.sha512)
+    ) {
+      throw new Error('invalid');
+    }
+    return { version: body.version, url: body.url, sha512: body.sha512.toLowerCase(), cpu };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'invalid') throw new Error('The publisher returned an invalid CLI release.');
+    throw new Error('The publisher version check is unavailable.');
+  }
+}
+
 async function latestVersion(provider: string): Promise<string> {
+  if (provider === 'antigravity') return (await latestAntigravityManifest()).version;
   const packageName = supportedPackage(provider);
   if (!packageName) throw new Error('This CLI has no supported versioned package installer.');
   try {
@@ -211,6 +257,11 @@ async function latestVersion(provider: string): Promise<string> {
 
 async function selectedCliVersion(provider: string, version: string): Promise<string | undefined> {
   const prefix = providerCliPrefix(provider, version);
+  if (provider === 'antigravity') {
+    const result = await runSelectedAntigravityVersion(await workerImageRef(), prefix);
+    if (result.exitCode !== 0) return undefined;
+    return (result.stdout || result.stderr).trim() || undefined;
+  }
   return workerImageVersion(provider, prefix);
 }
 
@@ -226,7 +277,7 @@ export async function checkProviderCliVersions(providers: string[]): Promise<Pro
   return Promise.all(unique.map(async provider => {
     const errors: string[] = [];
     const packageName = supportedPackage(provider);
-    const updateSupported = Boolean(packageName);
+    const updateSupported = Boolean(packageName || provider === 'antigravity');
     let vmInstalled: string | undefined;
     let imageInstalled: string | undefined;
     let installed: string | undefined;
@@ -241,8 +292,15 @@ export async function checkProviderCliVersions(providers: string[]): Promise<Pro
       } else {
         installed = imageInstalled;
       }
+    } else if (provider === 'antigravity') {
+      if (typeof selectedVersion === 'string' && VERSION.test(selectedVersion)) {
+        try { installed = await selectedCliVersion(provider, selectedVersion) } catch { errors.push('Selected versioned CLI could not be checked in the worker image.') }
+        if (!installed) errors.push('Selected versioned CLI is missing or failed its read-only version check.');
+      } else {
+        installed = vmInstalled;
+      }
     }
-    if (packageName) {
+    if (updateSupported) {
       try { latest = await latestVersion(provider) } catch (error) { errors.push(error instanceof Error ? error.message : 'Publisher version check failed.') }
     } else {
       errors.push('This provider is VM-managed and has no safe versioned worker package update path.');
@@ -329,22 +387,132 @@ export function buildProviderCliInstallCommand(provider: keyof typeof PACKAGES, 
   ].join('\n');
 }
 
+export function buildAntigravityCliInstallCommand(manifest: AntigravityCliManifest, prefix: string, image: string, uid: number, gid: number): string {
+  const workerAbiProbe = String.raw`set -eu; os=$(uname -s); machine=$(uname -m); case "$machine" in aarch64|arm64) cpu=arm64;; x86_64|amd64) cpu=x64;; *) exit 72;; esac; libc=$(node -e 'const report=typeof process.report?.getReport==="function"?process.report.getReport():null;if(!report?.header)process.exit(2);process.stdout.write(report.header.glibcVersionRuntime?"glibc":"musl")'); case "$libc" in glibc|musl) ;; *) exit 72;; esac; printf '%s %s %s\n' "$os" "$cpu" "$libc"`;
+  const smoke = `set -eu; version=$(/opt/sulla-cli-check/agy --version 2>&1); printf '%s\\n' "$version" | grep -F -- ${ shellQuote(manifest.version) } >/dev/null; help=$(/opt/sulla-cli-check/agy --help 2>&1); printf '%s\\n' "$help" | grep -q -- --input-format; printf '%s\\n' "$help" | grep -q -- --output-format; /opt/sulla-cli-check/agy acp --help 2>&1 | grep -q -- --login`;
+  const workerAbi = `docker run --rm --pull=never --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --user ${ uid }:${ gid } --env HOME=/tmp --label com.sulla.workload=cli-update-check --entrypoint sh ${ shellQuote(image) } -c ${ shellQuote(workerAbiProbe) }`;
+  const containerSmoke = (source: string) => `docker run --rm --pull=never --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --user ${ uid }:${ gid } --env HOME=/tmp --label com.sulla.workload=cli-update-check --volume "${ source }:/opt/sulla-cli-check:ro" --entrypoint sh ${ shellQuote(image) } -c ${ shellQuote(smoke) }`;
+  const isTarGz = /\.tar\.gz(?:[?#].*)?$/i.test(manifest.url);
+  const payloadName = isTarGz ? 'agy.tar.gz' : 'agy';
+  const expectedSha = manifest.sha512.toLowerCase();
+  const extractSteps = isTarGz
+    ? [
+      '  tar -xzf "$payload" -C "$stage" antigravity',
+      '  test -f "$stage/antigravity" && test ! -L "$stage/antigravity"',
+      '  /bin/busybox mv "$stage/antigravity" "$stage/agy"',
+      '  /bin/busybox rm -f "$payload"',
+    ]
+    : [];
+  return [
+    'set -eu',
+    'umask 022',
+    'exec 3>&2 2>&1',
+    'phase=prepare',
+    'emit_failure() { if [ "$1" -ne 0 ]; then /bin/busybox printf \'SULLA_CLI_UPDATE_FAILURE:%s\\n\' "$phase" >&3; fi; }',
+    'trap \'status=$?; emit_failure "$status"; exit "$status"\' EXIT',
+    `parent=${ shellQuote(prefix.slice(0, prefix.lastIndexOf('/'))) }`,
+    `prefix=${ shellQuote(prefix) }`,
+    '/bin/busybox mkdir -p "$parent"',
+    'if [ -e "$prefix" ]; then',
+    '  phase=existing-binary-check',
+    '  test -f "$prefix/agy" && test ! -L "$prefix/agy" && test -x "$prefix/agy"',
+    '  phase=worker-smoke',
+    `  ${ containerSmoke('$prefix') }`,
+    'else',
+    '  stage=$(/bin/busybox mktemp -d "$parent/.install-XXXXXX")',
+    '  trap \'status=$?; /bin/busybox rm -rf "$stage"; emit_failure "$status"; exit "$status"\' EXIT',
+    '  phase=worker-abi',
+    `  worker_abi=$(${ workerAbi })`,
+    '  set -- $worker_abi',
+    '  [ "$#" -eq 3 ]',
+    '  worker_os="$1"; worker_cpu="$2"; worker_libc="$3"',
+    '  [ "$worker_os" = Linux ]',
+    '  [ "$worker_libc" = glibc ]',
+    `  [ "$worker_cpu" = ${ shellQuote(manifest.cpu) } ]`,
+    '  phase=dependency-install',
+    `  payload="$stage/${ payloadName }"`,
+    `  curl -fsSL --retry 2 --max-time 120 -o "$payload" ${ shellQuote(manifest.url) }`,
+    '  phase=dependency-audit',
+    '  actual_hash=$(sha512sum "$payload" | /bin/busybox awk \'{print $1}\')',
+    `  [ "$actual_hash" = ${ shellQuote(expectedSha) } ]`,
+    '  phase=native-materialization',
+    ...extractSteps,
+    '  /bin/busybox chmod 0755 "$stage/agy"',
+    '  /bin/busybox chmod -R a+rX,go-w "$stage"',
+    '  phase=staged-binary-check',
+    '  test -f "$stage/agy" && test ! -L "$stage/agy" && test -x "$stage/agy"',
+    '  phase=worker-smoke',
+    `  ${ containerSmoke('$stage') }`,
+    '  phase=activation',
+    '  /bin/busybox mv "$stage" "$prefix"',
+    'fi',
+    'trap - EXIT',
+    // Best-effort atomic sync of the VM helper so auth/model probes stay aligned
+    // without overwriting an open inode. On musl/Alpine VMs where a glibc agy
+    // binary cannot execute natively, install a container-backed wrapper instead.
+    'vm_dir="$HOME/.local/share/sulla/antigravity/bin"',
+    'if /bin/busybox mkdir -p "$vm_dir" 2>/dev/null; then',
+    '  vm_tmp="$vm_dir/.agy.new.$$"',
+    '  if "$prefix/agy" --version >/dev/null 2>&1; then',
+    '    /bin/busybox cp "$prefix/agy" "$vm_tmp" 2>/dev/null || true',
+    '  else',
+    '    {',
+    '      printf \'#!/bin/sh\\nset -eu\\n\'',
+    `      printf 'PREFIX=%s\\nIMAGE=%s\\n' ${ shellQuote(shellQuote(prefix)) } ${ shellQuote(shellQuote(image)) }`,
+    '      cat <<\'SULLA_AGY_WRAPPER\'',
+    'case "${1:-}" in',
+    '  --version|-v|-V|--help|-h)',
+    '    exec docker run --rm --pull=never --network=none --read-only \\',
+    '      --tmpfs /tmp:rw,noexec,nosuid,size=16m \\',
+    '      --user 0:0 --env HOME=/tmp \\',
+    '      --label com.sulla.workload=antigravity-vm-helper \\',
+    '      --volume "$PREFIX:/opt/sulla-provider-clis/antigravity:ro" \\',
+    '      --entrypoint /opt/sulla-provider-clis/antigravity/agy \\',
+    '      "$IMAGE" "$@"',
+    '    ;;',
+    'esac',
+    'mkdir -p "$HOME/.gemini" "$HOME/.config" "$HOME/.cache"',
+    'tty_flag=""',
+    'if [ -t 0 ] && [ -t 1 ]; then tty_flag="-t"; fi',
+    'exec docker run --rm --pull=never -i $tty_flag \\',
+    '  --user 0:0 --env HOME=/root \\',
+    '  --label com.sulla.workload=antigravity-vm-helper \\',
+    '  --volume "$PREFIX:/opt/sulla-provider-clis/antigravity:ro" \\',
+    '  --volume "$HOME/.gemini:/root/.gemini" \\',
+    '  --volume "$HOME/.config:/root/.config" \\',
+    '  --volume "$HOME/.cache:/root/.cache" \\',
+    '  --entrypoint /opt/sulla-provider-clis/antigravity/agy \\',
+    '  "$IMAGE" "$@"',
+    'SULLA_AGY_WRAPPER',
+    '    } > "$vm_tmp" 2>/dev/null || true',
+    '  fi',
+    '  if [ -s "$vm_tmp" ] && /bin/busybox chmod 0755 "$vm_tmp" && "$vm_tmp" --version >/dev/null 2>&1 && /bin/busybox mv -f "$vm_tmp" "$vm_dir/agy"; then',
+    '    :',
+    '  else',
+    '    /bin/busybox rm -f "$vm_tmp" 2>/dev/null || true',
+    '  fi',
+    'fi || true',
+  ].join('\n');
+}
+
 /** Install one checked release only after the main-process owner confirmed its exact version. */
 export async function installConfirmedProviderCli(provider: string, version: string): Promise<void> {
-  const packageName = supportedPackage(provider);
-  if (!packageName || !VERSION.test(version) || !CLI_PROVIDERS[provider]) throw new Error('Unsupported provider CLI update.');
+  const supported = Boolean(supportedPackage(provider) || provider === 'antigravity');
+  if (!supported || !VERSION.test(version) || !CLI_PROVIDERS[provider]) throw new Error('Unsupported provider CLI update.');
   assertConfirmedCliUpdate();
   // The shared CLI cache lease fences the install and its selection publish
   // from a concurrent prune; it is released before the post-install prune.
   const { providerCliCacheRuntime } = await import('@pkg/main/vmStorageRetention/ProviderCliCacheRuntime');
-  await providerCliUpdateGate.runExclusive(() => providerCliCacheRuntime.fence.run(() => installCheckedProviderCli(provider as keyof typeof PACKAGES, version)));
+  await providerCliUpdateGate.runExclusive(() => providerCliCacheRuntime.fence.run(() => installCheckedProviderCli(provider as VersionedProviderCliId, version)));
   await providerCliPostInstallPrune.run();
 }
 
-async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, version: string): Promise<void> {
+async function installCheckedProviderCli(typedProvider: VersionedProviderCliId, version: string): Promise<void> {
   const provider: string = typedProvider;
   const prefix = providerCliPrefix(typedProvider, version);
-  if (await latestVersion(provider) !== version) throw new Error('The available CLI release changed. Refresh and confirm the new version.');
+  const antigravityManifest = typedProvider === 'antigravity' ? await latestAntigravityManifest() : undefined;
+  const currentLatest = antigravityManifest ? antigravityManifest.version : await latestVersion(provider);
+  if (currentLatest !== version) throw new Error('The available CLI release changed. Refresh and confirm the new version.');
   let image: string;
   let identity: { uid: number; gid: number };
   try {
@@ -352,7 +520,9 @@ async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, v
   } catch {
     throw new ProviderCliUpdateError('prepare', typedProvider);
   }
-  const command = buildProviderCliInstallCommand(typedProvider, version, prefix, image, identity.uid, identity.gid);
+  const command = antigravityManifest
+    ? buildAntigravityCliInstallCommand(antigravityManifest, prefix, image, identity.uid, identity.gid)
+    : buildProviderCliInstallCommand(typedProvider as keyof typeof PACKAGES, version, prefix, image, identity.uid, identity.gid);
   let result: Awaited<ReturnType<typeof runCommand>>;
   try {
     result = await runCommand(command, [], { runInGuest: true, timeoutMs: 240_000, maxOutputChars: 4_000 });
@@ -371,6 +541,9 @@ async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, v
     await SullaSettingsModel.set(SETTING, { ...saved, [typedProvider]: version }, 'json');
   } catch {
     throw new ProviderCliUpdateError('activation', typedProvider);
+  }
+  if (typedProvider === 'antigravity' && typeof clearAntigravityStatus === 'function') {
+    clearAntigravityStatus();
   }
 }
 

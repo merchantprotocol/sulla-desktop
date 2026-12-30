@@ -35,12 +35,13 @@ export class ProviderClientStatus {
   ) {}
 
   async get(provider: string): Promise<ProviderClientState> {
-    if (provider !== 'codex' && provider !== 'claude-code') return this.readOtherStatus(provider);
+    if (provider !== 'codex' && provider !== 'claude-code' && provider !== 'antigravity') return this.readOtherStatus(provider);
     const selected = await this.readSelections();
     if (!selected || typeof selected !== 'object' || Array.isArray(selected)) throw new Error('Saved provider CLI selections are invalid');
     const pinned = (selected as Record<string, unknown>)[provider];
     if (pinned !== undefined && pinned !== null && (typeof pinned !== 'string' || !/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(pinned))) throw new Error(`Saved ${ provider } CLI selection is invalid`);
     if (typeof pinned === 'string') return { required: true, installed: true, version: pinned };
+    if (provider === 'antigravity') return this.readOtherStatus(provider);
     try {
       const version = await this.readImageVersion(provider);
       return { required: true, installed: Boolean(version), version };

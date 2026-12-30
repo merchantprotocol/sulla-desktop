@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import {
+  LEGACY_REQUIRED_PROVIDER_CLI_IDS,
   PROVIDER_CLI_IDS,
   VERSIONED_PROVIDER_CLI_IDS,
   providerCliContainerSettings,
@@ -212,13 +213,14 @@ export class ProviderCliSnapshotPins {
     if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)) return false;
     const snapshotFields = Object.keys(snapshot);
     if (
-      snapshotFields.length !== PROVIDER_CLI_IDS.length ||
-      snapshotFields.some(provider => !(PROVIDER_CLI_IDS as readonly string[]).includes(provider))
+      snapshotFields.some(provider => !(PROVIDER_CLI_IDS as readonly string[]).includes(provider)) ||
+      LEGACY_REQUIRED_PROVIDER_CLI_IDS.some(provider => !Object.prototype.hasOwnProperty.call(snapshot, provider))
     ) {
       return false;
     }
     const snapshotRecord = snapshot as Record<string, unknown>;
     for (const provider of PROVIDER_CLI_IDS) {
+      if (provider === 'antigravity' && !Object.prototype.hasOwnProperty.call(snapshotRecord, provider)) continue;
       if (!Object.prototype.hasOwnProperty.call(snapshotRecord, provider)) return false;
       const selection = snapshotRecord[provider];
       if (selection === null || typeof selection !== 'object' || Array.isArray(selection)) return false;
