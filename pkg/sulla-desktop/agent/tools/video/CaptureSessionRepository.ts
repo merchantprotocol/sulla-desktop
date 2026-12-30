@@ -124,8 +124,8 @@ export class CaptureSessionRepository {
     const result: Array<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> }> = [];
     for (const entry of files) {
       if (!entry.isFile || !/^Recording .+\.(?:mp4|webm|wav|m4a|mp3)$/i.test(entry.name)) continue;
-      const ext = path.extname(entry.name);
-      const base = entry.name.replace(/-(?:mic|camera|speaker)\.[^.]+$/i, '').replace(/\.[^.]+$/, '');
+      const withoutTrack = entry.name.replace(/-(?:mic|camera|speaker|system-audio)\.[^.]+$/i, '');
+      const base = withoutTrack === entry.name ? entry.name.replace(/\.[^.]+$/, '') : withoutTrack;
       if (seen.has(base)) continue;
       seen.add(base);
       const capturePath = path.join(root, `${ base }.capture.json`);
@@ -134,7 +134,7 @@ export class CaptureSessionRepository {
         if (error instanceof VideoContainerExecutionError) throw error;
         capture = {};
       }
-      const related = files.filter(item => item.isFile && (item.name === `${ base }${ ext }` || item.name.startsWith(`${ base }-`)) && /\.(?:mp4|webm|wav|m4a|mp3)$/i.test(item.name));
+      const related = files.filter(item => item.isFile && (/^\.[^.]+$/.test(item.name.slice(base.length)) && item.name.startsWith(base) || item.name.startsWith(`${ base }-`)) && /\.(?:mp4|webm|wav|m4a|mp3)$/i.test(item.name));
       const streams = await Promise.all(related.map(item => {
         const lower = item.name.toLowerCase();
         const type = lower.includes('-mic.') ? 'mic' : lower.includes('-speaker.') ? 'speaker' : lower.includes('-camera.') ? 'camera' : 'screen';

@@ -293,7 +293,7 @@ export function useRecorder(
     captureEvents = [];
     timerInterval = setInterval(() => { elapsedSeconds.value++ }, 1000);
 
-    return id;
+    return sessionId.value;
   }
 
   /**
