@@ -36,7 +36,7 @@ import { A2aWakeCatchUpService } from './A2aWakeCatchUpService';
 import { CloudResumeSync } from './cloudResumeSync';
 import { getDeviceKeyFingerprint } from './deviceKey';
 import { DeviceSyncGate } from './device/DeviceSyncGate';
-import { SecureDesktopChannel } from './secureChannel';
+import { SecureDesktopChannel, type MacLinkClientFrame } from './secureChannel';
 import { ConversationSyncService } from './conversationSync';
 import { ServerFrameRouter } from '@pkg/agent/channels/ServerFrameRouter';
 import { SlackCloudClient } from './slack/SlackCloudClient';
@@ -247,6 +247,11 @@ function getChannel(): SecureDesktopChannel {
     });
   }
   return channel;
+}
+
+/** Allows the Cloud MacLink route to receive only frames already verified by SecureDesktopChannel. */
+export function onMacLinkCloudFrame(listener: (frame: MacLinkClientFrame) => Promise<void> | void): () => void {
+  return getChannel().onMacLinkFrame(listener);
 }
 
 // Linked chats are opted in one by one (or all at once via the
