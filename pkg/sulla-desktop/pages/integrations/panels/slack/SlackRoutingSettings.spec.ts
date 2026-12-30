@@ -43,6 +43,10 @@ describe('Slack Routing tab', () => {
     expect(text).toContain('+ Watch another channel');
     expect(text).toContain("Ask in the thread when the repo isn't clear");
     expect(wrapper.findAll('[data-testid="slack-channel-row"]')).toHaveLength(1);
+    const channelRow = wrapper.get('[data-testid="slack-channel-row"]');
+    expect((channelRow.get('select[aria-label="Channel for row 1"]').element as HTMLSelectElement).value).toBe('C1');
+    expect((channelRow.get('select[aria-label="Agent for row 1"]').element as HTMLSelectElement).value).toBe('slack-product-owner');
+    expect((channelRow.get('select[aria-label="Reply when for row 1"]').element as HTMLSelectElement).value).toBe('every_message');
     expect((wrapper.find('input[name="slack-trust-mode"]:checked').element as HTMLInputElement).value).toBe('workspace_members');
     // No people list from the backend yet: the owner account falls back to a typed member ID.
     expect(wrapper.find('input[placeholder^="Your Slack member ID"]').exists()).toBe(true);
