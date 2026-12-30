@@ -6,10 +6,13 @@ name: Package runner retry
 # by Runner of type hosted even after multiple attempts"), which fails the whole
 # scheduled nightly. This re-runs only the failed/cancelled jobs of a scheduled
 # Package run on main, keeping the jobs that already succeeded. When the re-run
-# finishes, Update feed's workflow_run trigger evaluates it again as usual.
+# finishes, Update feed's workflow_run trigger evaluates it again as usual. A
+# cancelled runtime host can make the package's explicit runtime guard fail too;
+# that single known dependent failure is safe to retry.
 #
 # Limits: scheduled runs on main only, at most 2 extra attempts, and only when
-# at least one job was cancelled (capacity), never for real build failures.
+# at least one job was cancelled (capacity). Any failure must be the explicit
+# downstream runtime-unavailable guard; real build failures are not retried.
 
 on:
   workflow_run:
@@ -33,7 +36,9 @@ jobs:
       - name: Re-run cancelled package jobs
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          # workflow_run can retain the pre-transfer owner for a run that
+          # began before the move. The rerun API must target the canonical repo.
+          REPO: praxeic/sulla-desktop
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
@@ -41,9 +46,11 @@ jobs:
           jobs_json="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${ATTEMPT}/jobs?per_page=100")"
           cancelled="$(jq '[.jobs[] | select(.conclusion == "cancelled")] | length' <<<"$jobs_json")"
           failed="$(jq '[.jobs[] | select(.conclusion == "failure")] | length' <<<"$jobs_json")"
-          echo "attempt ${ATTEMPT}: cancelled=${cancelled} failed=${failed}"
-          if [[ "$cancelled" -eq 0 || "$failed" -gt 0 ]]; then
-            echo "Not a runner-capacity cancellation; leaving run ${RUN_ID} as is."
+          runtime_guard_failed="$(jq '[.jobs[] | select(.conclusion == "failure") | select(any(.steps[]?; .name == "Require the Sulla runtime build" and .conclusion == "failure"))] | length' <<<"$jobs_json")"
+          real_failed=$((failed - runtime_guard_failed))
+          echo "attempt ${ATTEMPT}: cancelled=${cancelled} failed=${failed} runtime_guard_failed=${runtime_guard_failed} real_failed=${real_failed}"
+          if [[ "$cancelled" -eq 0 || "$real_failed" -gt 0 ]]; then
+            echo "Not a recoverable runner-capacity cancellation; leaving run ${RUN_ID} as is."
             exit 0
           fi
           gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"
