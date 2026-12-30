@@ -8,7 +8,7 @@ set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 repository_root=$(git -C "$script_dir" rev-parse --show-toplevel)
-native_dependencies=${SULLA_FILES_PROOF_NATIVE_NODE_MODULES:-/Users/jonathonbyrdziak/Sites/sulla/sulla-desktop/node_modules}
+native_dependencies=${SULLA_FILES_PROOF_NATIVE_NODE_MODULES:-$HOME/Sites/sulla/sulla-desktop/node_modules}
 electron_binary="$native_dependencies/electron/dist/Electron.app/Contents/MacOS/Electron"
 
 if [ "$(uname -s)" != Darwin ]; then

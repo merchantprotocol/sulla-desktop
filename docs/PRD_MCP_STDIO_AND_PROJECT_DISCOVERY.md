@@ -587,17 +587,17 @@ A user with this `.mcp.json` in their project root:
       "args": ["-y", "mcp-wordpress"],
       "env": {
         "WORDPRESS_SITE_URL": "https://localhost",
-        "WORDPRESS_USERNAME": "jonathonbyrd@gmail.com",
+        "WORDPRESS_USERNAME": "admin@example.com",
         "WORDPRESS_PASSWORD": "${WP_APP_PASSWORD}",
         "NODE_TLS_REJECT_UNAUTHORIZED": "0"
       }
     },
     "simply-static": {
       "command": "node",
-      "args": ["/Users/jonathonbyrdziak/Sites/merchantprotocol/mcp-simply-static/index.js"],
+      "args": ["/path/to/mcp-simply-static/index.js"],
       "env": {
         "WP_SITE_URL": "https://localhost",
-        "WP_USER": "jonathonbyrd@gmail.com",
+        "WP_USER": "admin@example.com",
         "WP_PASS": "${WP_PASS}"
       }
     }
