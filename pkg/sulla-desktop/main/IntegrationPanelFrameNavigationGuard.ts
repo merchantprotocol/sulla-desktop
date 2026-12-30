@@ -7,7 +7,13 @@ import type { WebContents, WebFrameMain } from 'electron';
 
 import { INTEGRATION_PANEL_FRAME_NAME } from '../agent/extensions/IntegrationPanelFrameContract';
 
-type FrameIdentity = Pick<WebFrameMain, 'name' | 'processId' | 'routingId'>;
+type FrameIdentity = Pick<WebFrameMain, 'name' | 'processId' | 'routingId'> &
+  Partial<Pick<WebFrameMain, 'parent' | 'url'>> & { origin?: string };
+
+interface FrameTrackingState {
+  readonly pluginFrameIds: Set<string>;
+  readonly trustedHostFrame: FrameIdentity;
+}
 
 export interface IntegrationPanelWindowOpenDetails {
   frame?: FrameIdentity | null;
@@ -15,37 +21,60 @@ export interface IntegrationPanelWindowOpenDetails {
 
 /** Main-process containment for plugin `srcdoc` iframes. */
 export class IntegrationPanelFrameNavigationGuard {
-  private readonly pluginFrameIds = new WeakMap<object, Set<string>>();
+  private readonly frameTracking = new WeakMap<object, FrameTrackingState>();
 
-  attach(webContents: Pick<WebContents, 'on'>): void {
-    const knownFrameIds = new Set<string>();
-    this.pluginFrameIds.set(webContents as object, knownFrameIds);
+  attach(webContents: Pick<WebContents, 'mainFrame' | 'on'>): void {
+    const state: FrameTrackingState = {
+      pluginFrameIds: new Set<string>(),
+      trustedHostFrame: webContents.mainFrame,
+    };
+    this.frameTracking.set(webContents as object, state);
+
+    // Capture the renderer-provided name before plugin code can mutate window.name.
+    webContents.on('frame-created', (_event, details) => {
+      this.isPluginFrame(details.frame, state);
+    });
 
     webContents.on('will-frame-navigate', (details) => {
-      if (!this.isPluginFrame(details.frame, knownFrameIds)) return;
+      if (!this.isPluginFrame(details.frame, state)) return;
       if (!this.isLocalDocument(details.url)) details.preventDefault();
     });
 
     webContents.on('will-redirect', (event, url, _isInPlace, isMainFrame, frameProcessId, frameRoutingId) => {
-      if (isMainFrame || !knownFrameIds.has(this.frameId(frameProcessId, frameRoutingId))) return;
+      if (isMainFrame || !state.pluginFrameIds.has(this.frameId(frameProcessId, frameRoutingId))) return;
       if (!this.isLocalDocument(url)) event.preventDefault();
     });
   }
 
   /** A plugin frame must never hand a popup off to the host window's normal URL router. */
   shouldBlockWindowOpen(webContents: Pick<WebContents, 'on'>, details: IntegrationPanelWindowOpenDetails): boolean {
-    const knownFrameIds = this.pluginFrameIds.get(webContents as object);
-    return this.isPluginFrame(details.frame, knownFrameIds);
+    const state = this.frameTracking.get(webContents as object);
+    return !!state && this.isPluginFrame(details.frame, state);
   }
 
-  private isPluginFrame(frame: FrameIdentity | null | undefined, knownFrameIds?: Set<string>): boolean {
+  private isPluginFrame(frame: FrameIdentity | null | undefined, state: FrameTrackingState): boolean {
     if (!frame) return false;
     const id = this.frameId(frame.processId, frame.routingId);
     if (frame.name === INTEGRATION_PANEL_FRAME_NAME) {
-      if (id) knownFrameIds?.add(id);
+      if (id) state.pluginFrameIds.add(id);
       return true;
     }
-    return !!id && !!knownFrameIds?.has(id);
+    if (id && state.pluginFrameIds.has(id)) return true;
+    if (!id || !this.isOpaqueSrcdocDescendant(frame, state.trustedHostFrame)) return false;
+    state.pluginFrameIds.add(id);
+    return true;
+  }
+
+  private isOpaqueSrcdocDescendant(frame: FrameIdentity, trustedHostFrame: FrameIdentity): boolean {
+    if (frame.url !== 'about:srcdoc' && frame.origin !== 'null') return false;
+    const hostFrameId = this.frameId(trustedHostFrame.processId, trustedHostFrame.routingId);
+    if (!hostFrameId) return false;
+    let parent = frame.parent;
+    while (parent) {
+      if (this.frameId(parent.processId, parent.routingId) === hostFrameId) return true;
+      parent = parent.parent;
+    }
+    return false;
   }
 
   private frameId(processId: number | undefined, routingId: number | undefined): string {

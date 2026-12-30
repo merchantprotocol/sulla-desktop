@@ -27,6 +27,52 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
     expect(preventDefault).toHaveBeenCalledOnce();
   });
 
+  // risk: mutable frame name — a plugin cannot clear window.name after frame creation to evade navigation checks.
+  it('keeps the frame id recorded when plugin code changes its name after creation', () => {
+    const trustedHostFrame = { processId: 3, routingId: 4, name: '', url: 'app://./index.html' };
+    const webContents = Object.assign(new EventEmitter(), { mainFrame: trustedHostFrame });
+    const guard = new IntegrationPanelFrameNavigationGuard();
+    guard.attach(webContents as never);
+    const frame = {
+      name: INTEGRATION_PANEL_FRAME_NAME,
+      processId: 7,
+      routingId: 9,
+      url: 'about:blank',
+      parent: trustedHostFrame,
+    };
+    webContents.emit('frame-created', {}, { frame });
+    frame.name = '';
+    frame.url = 'about:srcdoc';
+    const preventDefault = vi.fn();
+
+    webContents.emit('will-frame-navigate', {
+      frame,
+      isMainFrame: false,
+      url: 'https://example.com',
+      preventDefault,
+    });
+
+    expect(preventDefault).toHaveBeenCalledOnce();
+  });
+
+  // risk: missed initial commit — a srcdoc plugin frame with a cleared name is still recognized without a prior frame-created record.
+  it('recognizes an opaque srcdoc child when its name is empty at navigation time', () => {
+    const trustedHostFrame = { processId: 3, routingId: 4, name: '', url: 'app://./index.html' };
+    const webContents = Object.assign(new EventEmitter(), { mainFrame: trustedHostFrame });
+    const guard = new IntegrationPanelFrameNavigationGuard();
+    guard.attach(webContents as never);
+    const preventDefault = vi.fn();
+
+    webContents.emit('will-frame-navigate', {
+      frame: { name: '', processId: 7, routingId: 9, url: 'about:srcdoc', parent: trustedHostFrame },
+      isMainFrame: false,
+      url: 'https://example.com',
+      preventDefault,
+    });
+
+    expect(preventDefault).toHaveBeenCalledOnce();
+  });
+
   // risk: popup escape — a panel's window.open cannot be routed through the host app's URL handler.
   it('identifies plugin-panel popups for explicit denial before host URL routing', () => {
     const webContents = new EventEmitter();
