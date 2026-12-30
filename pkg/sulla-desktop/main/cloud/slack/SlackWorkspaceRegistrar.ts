@@ -123,7 +123,7 @@ export class SlackWorkspaceRegistrar {
         });
       } catch (error) {
         const cloudError = error instanceof Error ? error.message : '';
-        if (['workspace_claimed', 'slack_ownership_mismatch', 'slack_verification_unavailable'].includes(cloudError)) {
+        if (['workspace_claimed', 'ownership_mismatch', 'slack_verification_unavailable'].includes(cloudError)) {
           this.recordFailure(account.account_id, cloudError, secretFingerprint);
           this.warnOnce(`${account.account_id}:${cloudError}`, cloudError, account.account_id);
           continue;

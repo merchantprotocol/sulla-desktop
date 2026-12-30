@@ -475,7 +475,7 @@ describe('Slack settings IPC and data sources', () => {
     expect(registrar.status()).toMatchObject({ workspaceRegistered: false, claimStatus: 'unknown', lastRegistrationError: 'workspace_claimed' });
   });
 
-  it.each(['slack_ownership_mismatch', 'slack_verification_unavailable'] as const)(
+  it.each(['ownership_mismatch', 'slack_verification_unavailable'] as const)(
     'keeps Cloud %s visible without counting the workspace as registered', async(reason) => {
       const registrar = new SlackWorkspaceRegistrar({ registerWorkspace: async() => { throw new Error(reason) } } as any,
         new SlackWorkspaceAccountRegistry(), { getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }] } as any,
@@ -489,7 +489,7 @@ describe('Slack settings IPC and data sources', () => {
   it('retains another account’s registration error after a different account succeeds', async() => {
     // risk: one connected Slack account must not hide another workspace's ownership or verification failure
     const cloud = { registerWorkspace: vi.fn(async(_app: string, _team: string, accountId: string) => {
-      if (accountId === 'a1') throw new Error('slack_ownership_mismatch');
+      if (accountId === 'a1') throw new Error('ownership_mismatch');
       return { ok: true as const, signingSecretStored: true, claimStatus: 'verified' as const };
     }) };
     const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), {
@@ -499,7 +499,7 @@ describe('Slack settings IPC and data sources', () => {
     } as any, { warn: vi.fn(), info: vi.fn() });
     await registrar.registerConnectedWorkspaces();
     expect(registrar.status()).toMatchObject({ signingSecretConfigured: true, workspaceRegistered: true,
-      claimStatus: 'verified', lastRegistrationError: 'slack_ownership_mismatch' });
+      claimStatus: 'verified', lastRegistrationError: 'ownership_mismatch' });
   });
 
   it('reports a successful workspace with no signing secret as missing that credential', async() => {
@@ -576,7 +576,7 @@ describe('Slack Cloud workspace registration contract', () => {
   });
 
   it.each([
-    [403, 'slack_ownership_mismatch'],
+    [403, 'ownership_mismatch'],
     [409, 'workspace_claimed'],
     [502, 'slack_verification_unavailable'],
   ] as const)('preserves the recognized Cloud %s ownership error', async(status, error) => {

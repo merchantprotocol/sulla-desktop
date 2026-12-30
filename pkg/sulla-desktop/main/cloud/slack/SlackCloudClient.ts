@@ -53,7 +53,7 @@ export class SlackCloudClient {
       const result = await response.json().catch(() => ({})) as { error?: string };
       const cloudErrors: Record<number, string> = {
         409: 'workspace_claimed',
-        403: 'slack_ownership_mismatch',
+        403: 'ownership_mismatch',
         502: 'slack_verification_unavailable',
       };
       const expectedError = cloudErrors[response.status];
