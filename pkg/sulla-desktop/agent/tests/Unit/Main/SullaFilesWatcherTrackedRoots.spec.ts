@@ -291,7 +291,10 @@ describe('SullaFilesWatcherTrackedRoots scan resilience', () => {
     }
   });
 
-  it('isolates files over the 2 GB limit without aborting sibling files', async() => {
+  // Story: Recordings above 2 GB are no longer refused; only an absurd (>16 GiB) size is isolated
+  // Asked: 2026-12-29 · Source: Jonathon, Product Owner chat ("remove the 72mb cap")
+  // Catches: the old 2 GB tracked-file limit coming back and stranding long recordings
+  it('isolates files over the 16 GiB stream limit without aborting sibling files', async() => {
     const huge = path.join(tempRoot, 'a-huge.bin');
 
     fs.writeFileSync(huge, 'tiny-placeholder');
@@ -302,7 +305,7 @@ describe('SullaFilesWatcherTrackedRoots scan resilience', () => {
       const st = await realStat(target);
 
       if (String(target) === huge) {
-        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { size: 2 * 1024 * 1024 * 1024 + 1 });
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { size: 16 * 1024 * 1024 * 1024 + 1 });
       }
       return st;
     });
@@ -314,10 +317,31 @@ describe('SullaFilesWatcherTrackedRoots scan resilience', () => {
 
       expect(uploadedPaths).toEqual(['b-ok.txt']);
       expect(scanStates[scanStates.length - 1].state).toBe('error');
-      expect(scanStates[scanStates.length - 1].lastError).toContain('exceeds the 2 GB tracked-file limit');
+      expect(scanStates[scanStates.length - 1].lastError).toContain('exceeds the configured 16 GiB stream limit');
     } finally {
       statSpy.mockRestore();
     }
+  });
+
+  // Story: A recording that changes right after Files accepted it keeps its saved version and is rescanned, not reported as lost
+  // Asked: 2026-12-29 · Source: Jonathon via Product Owner (tracked Recordings folder must not lose or duplicate uploads)
+  // Catches: dropping the accepted version id when the file changed post-commit (next scan then conflicts on a stale base)
+  it('keeps the accepted version id and queues a rescan when the file changes after upload commits', async() => {
+    const target = path.join(tempRoot, 'a.txt');
+
+    fs.writeFileSync(target, 'alpha');
+    const { watcher, scanStates } = createHarness((relative) => {
+      fs.appendFileSync(target, ' grew after commit');
+      return okUpload(`v-${ relative }`);
+    });
+
+    await (watcher as any).scanBrokeredRootNow('root-1', tempRoot);
+
+    const persisted = settingsStore.get('sullaFilesRootFingerprints') as Record<string, string>;
+
+    expect(persisted['root-1:a.txt']).toMatch(/:v-a\.txt$/);
+    expect((watcher as any).queuedRescans.has('root-1')).toBe(true);
+    expect(scanStates[scanStates.length - 1].lastError).toContain('changed after Files accepted the upload');
   });
 
   it('isolates version-mismatch conflicts without aborting sibling files', async() => {
