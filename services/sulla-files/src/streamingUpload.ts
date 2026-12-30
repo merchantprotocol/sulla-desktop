@@ -29,6 +29,7 @@ interface StreamingUploadInput {
   mime:          string;
   expectedBytes?: number;
   maxBytes?: number;
+  versionId?: string;
   actor:         FilesIdentity;
   body:          Readable;
   intentDb:      pg.Pool;
@@ -131,7 +132,7 @@ export class StreamingUploadService {
     for (const chunk of chunks) await this.assertChunkMetadata(client, input.collectionId, chunk);
     await this.registry.assertRegistered(client, input.collectionId, chunkIds);
     const version = await this.uploads.insertVersion(client, {
-      fileId: file.id, collectionId: input.collectionId, parentVersionId: input.existingFile?.current_version_id ?? null, manifestHash, size: totalSize,
+      fileId: file.id, collectionId: input.collectionId, versionId: input.versionId, parentVersionId: input.existingFile?.current_version_id ?? null, manifestHash, size: totalSize,
       createdByType, createdById, message: input.message ?? 'Imported into Files', deviceId: input.actor.deviceId || 'server-web', publicationStatus,
     });
     await this.uploads.setCurrentVersion(client, file.id, version.id);

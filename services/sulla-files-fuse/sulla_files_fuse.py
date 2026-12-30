@@ -19,6 +19,7 @@ Tunables (environment variables, read once at import):
 - SULLA_FILES_FUSE_NETWORK_THREADS (default 64): threads for Files HTTP calls.
 - SULLA_FILES_FUSE_MAX_TRANSFERS (default 4): concurrent file transfers.
 - SULLA_FILES_FUSE_SPOOL: disk-backed spool directory for open-file buffers.
+- SULLA_FILES_FUSE_MAX_FILE_BYTES (default 16 GiB): maximum writable/staged file size.
 - SULLA_FILES_FUSE_ATTR_TIMEOUT_S (default 5): kernel attr/entry cache lifetime while the
   authenticated change-feed poller is healthy; zero disables kernel caching.
 - SULLA_FILES_FUSE_CHANGE_FEED (default 1): set to 0 to disable change polling and
@@ -55,7 +56,7 @@ import trio
 
 
 # Keep per-handle data on the bounded container tmpfs, not in Python heap.
-MAX_FILE_BYTES = 64 * 1024 * 1024
+MAX_FILE_BYTES = max(16 * 1024 * 1024 * 1024, int(os.environ.get("SULLA_FILES_FUSE_MAX_FILE_BYTES", str(16 * 1024 * 1024 * 1024))))
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_OPEN_HANDLES = max(32, int(os.environ.get("SULLA_FILES_FUSE_MAX_OPEN_HANDLES", "4096")))
 # Open-file buffers spill to a disk-backed volume, never to RAM (tmpfs counts
@@ -579,18 +580,20 @@ class FilesApi:
                 length = response.headers.get("Content-Length")
                 limit = MAX_FILE_BYTES if sink is not None else MAX_RESPONSE_BYTES
                 if length and int(length) > limit:
-                    raise OSError(errno.EFBIG, "Files response exceeds the mount limit")
+                    raise OSError(errno.EFBIG, "Files response exceeds the configured mount limit")
                 if sink is not None:
                     received = 0
                     for chunk in response.stream(STREAM_CHUNK_BYTES, decode_content=False):
                         received += len(chunk)
                         if received > MAX_FILE_BYTES:
-                            raise OSError(errno.EFBIG, "Files response exceeds the mount limit")
+                            raise OSError(errno.EFBIG, "Files response exceeds the configured mount limit")
                         sink.write(chunk)
+                    if length and received != int(length):
+                        raise OSError(errno.EIO, "Files response ended before its declared size")
                     return response.status, dict(response.headers), b""
                 payload = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(payload) > MAX_RESPONSE_BYTES:
-                    raise OSError(errno.EFBIG, "Files response exceeds the mount limit")
+                    raise OSError(errno.EFBIG, "Files response exceeds the configured mount limit")
                 return response.status, dict(response.headers), payload
             finally:
                 response.release_conn()
@@ -635,6 +638,59 @@ class FilesApi:
 
     async def read_to_file(self, file_id, file):
         return await trio.to_thread.run_sync(self._read_to_file_sync, file_id, file, limiter=self.network_limiter)
+
+    def _read_range_sync(self, file_id, offset, length, version_id, size):
+        if length <= 0 or offset >= size:
+            return b""
+        if offset < 0 or size < 0:
+            raise OSError(errno.EINVAL, "Invalid Files byte range")
+        output = bytearray()
+        cursor = offset
+        end = min(size - 1, offset + length - 1)
+        while cursor <= end:
+            block_end = min(end, cursor + MAX_RESPONSE_BYTES - 1)
+            headers = {"Range": f"bytes={cursor}-{block_end}"}
+            if version_id:
+                headers["If-Match"] = f'"{version_id}"'
+            try:
+                status, response_headers, payload = self._request(
+                    f"/v1/fuse/files/{file_id}/content", headers=headers)
+            except OSError as error:
+                if getattr(error, "status", None) == 412:
+                    raise OSError(errno.ESTALE, "Files content changed while this file was open") from error
+                raise
+            expected_length = block_end - cursor + 1
+            content_range = response_headers.get("Content-Range", "")
+            expected_range = f"bytes {cursor}-{block_end}/{size}"
+            if status != 206 or content_range != expected_range:
+                raise OSError(errno.EIO, "Files returned an invalid byte-range response")
+            response_etag = response_headers.get("ETag", "").strip('"')
+            if version_id and response_etag != version_id:
+                raise OSError(errno.ESTALE, "Files content version changed while this file was open")
+            declared_length = response_headers.get("Content-Length")
+            if (declared_length and int(declared_length) != expected_length) or len(payload) != expected_length:
+                raise OSError(errno.EIO, "Files returned a truncated byte range")
+            output.extend(payload)
+            cursor += len(payload)
+        return bytes(output)
+
+    async def read_range(self, file_id, offset, length, version_id, size):
+        return await trio.to_thread.run_sync(
+            self._read_range_sync, file_id, offset, length, version_id, size,
+            limiter=self.network_limiter)
+
+    async def roots(self):
+        try:
+            _, _, body = await trio.to_thread.run_sync(
+                self._request, "/v1/fuse/roots", limiter=self.network_limiter)
+            roots = json.loads(body)
+            return roots if isinstance(roots, list) else []
+        except OSError as error:
+            # Watched folders can be disabled on a local install. The home Files collection
+            # remains available; only an actual service failure should fail the root listing.
+            if getattr(error, "status", None) == 409:
+                return []
+            raise
 
     async def require_strict_writes(self):
         try:
@@ -779,6 +835,8 @@ class SullaFiles(pyfuse3.Operations):
         self.invalidation_caching_disabled = False
         self.feed_revisions = {}
         self.mounted_collections = set()
+        self.collection_mount_paths = {}
+        self.tracked_root_names = {}
         self.feed_ready_collections = set()
         self.feed_failures = 0
         self.pending_invalidations = OrderedDict()
@@ -915,7 +973,7 @@ class SullaFiles(pyfuse3.Operations):
         if notified:
             self._finish_invalidation_pass(timeouts_before)
 
-    def consume_change_page(self, result):
+    def consume_change_page(self, result, collection_id=None):
         """Queue path events, reserving whole-tree invalidation for an explicit cursor reset."""
         if result.get("reset"):
             self.pending_tree_reset = True
@@ -923,6 +981,12 @@ class SullaFiles(pyfuse3.Operations):
         for change in result.get("changes", []):
             path = change.get("path")
             kind = change.get("kind")
+            mount_path = self.collection_mount_paths.get(collection_id)
+            if mount_path and path:
+                path = "/".join(filter(None, [mount_path, path]))
+            old_path = change.get("oldPath")
+            if mount_path and old_path:
+                old_path = "/".join(filter(None, [mount_path, old_path]))
             inode = self.path_inode.get(path) if path else None
             node = self.nodes.get(inode) if inode is not None else None
             version = change.get("versionId")
@@ -934,7 +998,7 @@ class SullaFiles(pyfuse3.Operations):
             if path and kind in ("insert", "delete", "rename"):
                 self.directory_complete.discard(os.path.dirname(path))
                 self.directory_etags.pop(os.path.dirname(path), None)
-            for event_path in (path, change.get("oldPath")):
+            for event_path in (path, old_path):
                 if event_path: self.queue_invalidation(event_path, membership_changed=kind in ("insert", "delete", "rename"))
 
     async def invalidate_tree(self):
@@ -961,6 +1025,7 @@ class SullaFiles(pyfuse3.Operations):
                 # by any live node, including that root, and drop IDs no longer mounted.
                 live_collections = {str(node["collectionId"]) for node in tuple(self.nodes.values())
                                     if node.get("collectionId")}
+                live_collections.update(self.collection_mount_paths)
                 self.mounted_collections = live_collections
                 self.feed_ready_collections.intersection_update(live_collections)
                 self.feed_revisions = {key: value for key, value in self.feed_revisions.items()
@@ -972,7 +1037,7 @@ class SullaFiles(pyfuse3.Operations):
                     since = self.feed_revisions.get(collection_id, "")
                     while True:
                         result = await self.api.changes(collection_id, since)
-                        self.consume_change_page(result)
+                        self.consume_change_page(result, collection_id)
                         since = str(result.get("cursor", since))
                         self.feed_revisions[collection_id] = since
                         if not result.get("more"): break
@@ -1078,11 +1143,54 @@ class SullaFiles(pyfuse3.Operations):
         path = "/".join(filter(None, [parent["path"], name]))
         inode = self.path_inode.get(path)
         cached_node = self.nodes.get(inode) if inode is not None else None
-        if inode is not None and cached_node is not None and not cached_node.get("stale") and (parent_inode != pyfuse3.ROOT_INODE or cached_node.get("collectionId")):
+        if parent.get("trackedCollectionIds"):
+            return await self._refresh_merged_child(parent, path)
+        if inode is not None and cached_node is not None and (cached_node.get("collectionRoot") or not cached_node.get("stale")) and (parent_inode != pyfuse3.ROOT_INODE or cached_node.get("collectionId")):
             return inode
         inode = await self._refresh_node(path, parent.get("collectionId"))
         if parent_inode == pyfuse3.ROOT_INODE:
             parent["collectionId"] = self.nodes[inode]["collectionId"]
+        return inode
+
+    async def _refresh_merged_child(self, parent, path):
+        """Resolve a merged home/tracked directory without relying on a prior readdir cache."""
+        home_collection_id = parent.get("collectionId")
+        candidates = []
+        if home_collection_id and parent.get("collectionRoot") and parent.get("readOnlyCollection"):
+            candidates.append((home_collection_id, True))
+        elif home_collection_id and not parent.get("readOnlyCollection"):
+            candidates.append((home_collection_id, False))
+        for collection_id in parent.get("trackedCollectionIds", []):
+            if collection_id and collection_id != home_collection_id:
+                candidates.append((collection_id, True))
+
+        row = None
+        selected_collection = None
+        read_only = False
+        for collection_id, tracked in candidates:
+            try:
+                candidate = await self.api.entry(collection_id, self._files_path(path, collection_id))
+            except OSError as error:
+                if getattr(error, "status", None) == 404 or error.errno == errno.ENOENT:
+                    continue
+                raise
+            row = candidate
+            selected_collection = collection_id
+            read_only = tracked
+        if row is None or not selected_collection:
+            if path in self.path_inode:
+                self._forget_subtree(path)
+            raise pyfuse3.FUSEError(errno.ENOENT)
+
+        inode = self.path_inode.get(path)
+        cached_node = self.nodes.get(inode)
+        if cached_node is None:
+            inode = self._node(path, row.get("kind") == "directory")
+        elif cached_node.get("versionId") != row.get("versionId"):
+            cached_node.pop("sourceHash", None)
+        self.nodes[inode].update({**row, "path": path, "filesPath": row.get("path", ""),
+            "collectionId": selected_collection, "readOnlyCollection": read_only,
+            "mtimeMs": _mtime_ms(row.get("updated_at")), "stale": False})
         return inode
 
     async def _refresh_node(self, path, collection_id):
@@ -1178,7 +1286,8 @@ class SullaFiles(pyfuse3.Operations):
             raise pyfuse3.FUSEError(errno.ENOENT)
         attrs = pyfuse3.EntryAttributes()
         attrs.st_ino = inode
-        attrs.st_mode = (stat.S_IFDIR | 0o777) if node["directory"] else (stat.S_IFREG | 0o666)
+        permissions = 0o555 if node.get("readOnlyCollection") else 0o777 if node["directory"] else 0o666
+        attrs.st_mode = (stat.S_IFDIR | permissions) if node["directory"] else (stat.S_IFREG | permissions)
         attrs.st_nlink = 2 if node["directory"] else 1
         attrs.st_uid = self.uid
         attrs.st_gid = self.gid
@@ -1264,7 +1373,7 @@ class SullaFiles(pyfuse3.Operations):
         collection_id = directory.get("collectionId")
         children = self.children.get(directory_path, {})
         marker = self.directory_etags.get(directory_path)
-        if directory_path in self.directory_complete and marker:
+        if directory_path and directory_path in self.directory_complete and marker and not directory.get("trackedCollectionIds"):
             page, _ = await self.api.directory_page(collection_id, self._files_path(directory_path, collection_id), etag=marker)
             if page is None:
                 return [(name, inode, self._attrs(inode)) for name, inode in sorted(children.items())]
@@ -1273,7 +1382,7 @@ class SullaFiles(pyfuse3.Operations):
         listed_fully = False
         cursor = None
         total = 0
-        entries = []
+        entries_by_name = OrderedDict()
         while True:
             page, marker = await self.api.directory_page(collection_id,
                 self._files_path(directory_path, collection_id) if collection_id else "", cursor)
@@ -1291,12 +1400,75 @@ class SullaFiles(pyfuse3.Operations):
                 seen_names.add(name)
                 inode = self._node(full_path, row["kind"] == "directory")
                 self.nodes[inode].update({**row, "path": full_path, "filesPath": row.get("path", ""),
-                    "collectionId": collection_id, "mtimeMs": _mtime_ms(row.get("updated_at"))})
-                entries.append((name, inode, self._attrs(inode)))
+                    "collectionId": collection_id, "readOnlyCollection": bool(directory.get("readOnlyCollection")),
+                    "mtimeMs": _mtime_ms(row.get("updated_at"))})
+                if fh == pyfuse3.ROOT_INODE:
+                    for stale_key in ("collectionRoot", "trackedCollectionIds", "trackedRootName"):
+                        self.nodes[inode].pop(stale_key, None)
+                entries_by_name[name] = (name, inode, self._attrs(inode))
             cursor = page.get("nextCursor")
             if not cursor:
                 listed_fully = True
                 break
+        if fh == pyfuse3.ROOT_INODE:
+            # Keep the home namespace in place and project tracked roots as read-only
+            # directories. A same-name home directory is merged rather than relocated.
+            roots = await self.api.roots()
+            grouped_roots = OrderedDict()
+            home_collection_id = directory.get("collectionId")
+            self.collection_mount_paths = {}
+            for root in roots:
+                name = str(root.get("name") or "").strip()
+                tracked_id = str(root.get("collectionId") or "")
+                if not name or name in (".", "..") or "\0" in name or not tracked_id or tracked_id == home_collection_id or "/" in name or "\\" in name:
+                    continue
+                grouped_roots.setdefault(name, []).append(tracked_id)
+                self.collection_mount_paths[tracked_id] = name
+            self.tracked_root_names = dict(grouped_roots)
+            for name, tracked_ids in grouped_roots.items():
+                inode = self.path_inode.get(name)
+                home_node = self.nodes.get(inode) if inode is not None else None
+                if home_node is not None and home_node.get("directory") and home_node.get("collectionId") == home_collection_id:
+                    home_node["trackedCollectionIds"] = list(tracked_ids)
+                    home_node["trackedRootName"] = name
+                    entries_by_name[name] = (name, inode, self._attrs(inode))
+                    continue
+                # The tracked collection wins an exact top-level collision with a home file.
+                inode = self._node(name, True)
+                primary_id, *additional_ids = tracked_ids
+                node = self.nodes[inode]
+                for stale_key in ("id", "versionId", "current_version_id", "size", "mime", "sourceHash", "updated_at"):
+                    node.pop(stale_key, None)
+                node.update({"path": name, "directory": True, "collectionId": primary_id,
+                    "filesPath": "", "collectionRoot": True, "readOnlyCollection": True,
+                    "trackedCollectionIds": list(additional_ids), "trackedRootName": name})
+                entries_by_name[name] = (name, inode, self._attrs(inode))
+                total += 1
+                seen_names.add(name)
+
+        # Merge each tracked collection's root entries into a same-named home directory.
+        # Assigning to the name map after home entries makes tracked entries win collisions.
+        if directory.get("trackedCollectionIds"):
+            for tracked_id in directory["trackedCollectionIds"]:
+                cursor = None
+                while True:
+                    page, _ = await self.api.directory_page(tracked_id, "", cursor)
+                    if page is None:
+                        break
+                    for row in page.get("entries", []):
+                        total += 1
+                        name = row["path"].rsplit("/", 1)[-1]
+                        full_path = "/".join(filter(None, [directory_path, name]))
+                        seen_names.add(name)
+                        inode = self._node(full_path, row["kind"] == "directory")
+                        self.nodes[inode].update({**row, "path": full_path, "filesPath": row.get("path", ""),
+                            "collectionId": tracked_id, "readOnlyCollection": True,
+                            "mtimeMs": _mtime_ms(row.get("updated_at"))})
+                        entries_by_name[name] = (name, inode, self._attrs(inode))
+                    cursor = page.get("nextCursor")
+                    if not cursor:
+                        break
+            listed_fully = True
         if listed_fully:
             if fh == pyfuse3.ROOT_INODE:
                 self.initial_tree_loaded = True
@@ -1306,7 +1478,7 @@ class SullaFiles(pyfuse3.Operations):
             self.directory_complete.add(directory_path)
         else:
             self.directory_complete.discard(directory_path)
-        return entries
+        return list(entries_by_name.values())
 
     async def _require_strict_writes(self):
         # Unit tests also inject in-process APIs; the HTTP adapter always negotiates.
@@ -1327,6 +1499,8 @@ class SullaFiles(pyfuse3.Operations):
         try:
             writable = truncating or bool(flags & (os.O_WRONLY | os.O_RDWR))
             if writable:
+                if node.get("readOnlyCollection"):
+                    raise OSError(errno.EROFS, "Tracked collections are read-only on the Files mount")
                 if node.get("virtualMetadata"):
                     raise OSError(errno.EROFS, "Virtual folder metadata is read-only")
                 await self._require_strict_writes()
@@ -1366,52 +1540,60 @@ class SullaFiles(pyfuse3.Operations):
                         node.pop("sourceHash", None)
                         node["versionId"] = fresh_version
                     node["size"] = int(current_entry.get("size") or 0)
+                    if current_entry.get("sourceHash") or current_entry.get("source_hash"):
+                        node["sourceHash"] = current_entry.get("sourceHash") or current_entry.get("source_hash")
                 # O_TRUNC discards the old bytes, so the download is skipped entirely. A version whose
                 # chunk the collection key can't decrypt must stay overwritable: the spool starts empty.
                 if truncating:
                     prior_size = int(node["size"]) if "size" in node else -1  # -1: unknown, treat as content
-                temporary = tempfile.TemporaryFile(mode="w+b", dir=SPOOL_DIR)
-                try:
-                    version_id = str(node.get("versionId") or node.get("current_version_id") or "")
-                    source_hash = None if truncating else str(node.get("sourceHash") or "")
-                    cache = self._cache() if current_entry is not None else None
-                    cache_hit = False
-                    if cache is not None and not truncating:
-                        try:
-                            cache_hit = callable(getattr(cache, "get", None)) and cache.get(
-                                version_id, source_hash, int(node.get("size", 0)), temporary)
-                        except Exception as error:
-                            emit("read-cache-read-failed", logging.WARNING, error=str(error))
-                    if not cache_hit and not truncating:
-                        version_id, source_hash = await self.api.read_to_file(node["id"], temporary)
-                        try:
-                            cache = self._cache()
-                            put = getattr(cache, "put", None) if cache else None
-                            if callable(put): put(version_id, source_hash, temporary, temporary.tell())
-                        except Exception as error: emit("read-cache-write-failed", logging.WARNING, error=str(error))
-                    if (truncating or flags & (os.O_WRONLY | os.O_RDWR)) and (not version_id or (not truncating and not source_hash)):
-                        raise OSError(errno.EAGAIN, "Cannot establish the Files write base")
-                    node["versionId"], node["sourceHash"] = version_id, source_hash
-                except BaseException:
-                    temporary.close()
-                    raise
-                temporary.flush()
+                version_id = str(node.get("versionId") or node.get("current_version_id") or "")
+                source_hash = None if truncating else str(node.get("sourceHash") or "")
+                remote_read = not writable and callable(getattr(self.api, "read_range", None))
+                temporary = None
+                if writable or not remote_read:
+                    temporary = tempfile.TemporaryFile(mode="w+b", dir=SPOOL_DIR)
+                    try:
+                        if not truncating:
+                            version_id, source_hash = await self.api.read_to_file(node["id"], temporary)
+                            node["size"] = temporary.tell()
+                            try:
+                                cache = self._cache()
+                                put = getattr(cache, "put", None) if cache else None
+                                if callable(put): put(version_id, source_hash, temporary, temporary.tell())
+                            except Exception as error:
+                                emit("read-cache-write-failed", logging.WARNING, error=str(error))
+                        if (truncating or writable) and not version_id:
+                            raise OSError(errno.EAGAIN, "Cannot establish the Files write base")
+                    except BaseException:
+                        temporary.close()
+                        raise
+                    temporary.flush()
+                elif not version_id:
+                    raise OSError(errno.EIO, "Files did not return a version for this file")
+                node["versionId"], node["sourceHash"] = version_id, source_hash
                 data = None
         except OSError as error:
             raise pyfuse3.FUSEError(error.errno) from error
-        return await self._open_handle(inode, flags, ctx, data, version_id, source_hash, current if node.get("virtualMetadata") else None, temporary if not node.get("virtualMetadata") else None, prior_size if truncating and not node.get("virtualMetadata") else None)
+        return await self._open_handle(inode, flags, ctx, data, version_id, source_hash,
+            current if node.get("virtualMetadata") else None,
+            temporary if not node.get("virtualMetadata") else None,
+            prior_size if truncating and not node.get("virtualMetadata") else None,
+            remote_read=bool(not writable and not node.get("virtualMetadata") and callable(getattr(self.api, "read_range", None))),
+            initial_size=int(node.get("size", 0)))
 
-    async def _open_handle(self, inode, flags, ctx, data, version_id, source_hash, metadata=None, temporary=None, prior_size=None):
+    async def _open_handle(self, inode, flags, ctx, data, version_id, source_hash, metadata=None, temporary=None, prior_size=None, remote_read=False, initial_size=0):
         node = self.nodes[inode]
         handle = self.next_handle
         self.next_handle += 1
-        temporary = temporary or tempfile.TemporaryFile(mode="w+b", dir=SPOOL_DIR)
+        if temporary is None and not remote_read:
+            temporary = tempfile.TemporaryFile(mode="w+b", dir=SPOOL_DIR)
         if data is not None: temporary.write(data)
-        temporary.flush()
+        if temporary is not None: temporary.flush()
         self.handles[handle] = {
-            "inode": inode, "fileId": node.get("id"), "file": temporary, "size": temporary.tell() if data is None else len(data),
+            "inode": inode, "fileId": node.get("id"), "file": temporary, "size": initial_size if remote_read else temporary.tell() if data is None else len(data),
             "versionId": version_id, "sourceHash": source_hash, "dirty": False, "failedErrno": None,
             "append": bool(flags & os.O_APPEND),
+            "remoteRead": remote_read,
             "metadata": metadata,
             "actor": await self._actor(ctx),
         }
@@ -1469,12 +1651,19 @@ class SullaFiles(pyfuse3.Operations):
     async def read(self, fh, offset, length):
         handle = self.handles.get(fh)
         if handle is None: raise pyfuse3.FUSEError(errno.EBADF)
+        if handle.get("remoteRead"):
+            try:
+                return await self.api.read_range(handle["fileId"], offset, length, handle["versionId"], handle["size"])
+            except OSError as error:
+                fuse_errno = errno.ENOENT if getattr(error, "status", None) == 404 else error.errno or errno.EIO
+                raise pyfuse3.FUSEError(fuse_errno) from error
         return os.pread(handle["file"].fileno(), length, offset)
 
     @traced("write", lambda s, a: s._handle_info(a[0]))
     async def write(self, fh, offset, buf):
         handle = self.handles.get(fh)
         if handle is None: raise pyfuse3.FUSEError(errno.EBADF)
+        if handle.get("remoteRead") or handle.get("file") is None: raise pyfuse3.FUSEError(errno.EROFS)
         if handle.get("committing"):
             raise pyfuse3.FUSEError(errno.EAGAIN)
         if handle["append"]:
@@ -1507,10 +1696,14 @@ class SullaFiles(pyfuse3.Operations):
 
     @traced("setattr", lambda s, a: s._inode_info(a[0], a[-1]), mutating=True)
     async def setattr(self, inode, attr, fields, fh, ctx):
+        node = self.nodes.get(inode)
+        if node and node.get("readOnlyCollection") and (fields.update_size or fields.update_mode or fields.update_uid or fields.update_gid or fields.update_atime or fields.update_mtime):
+            raise pyfuse3.FUSEError(errno.EROFS)
         if fields.update_size:
             if fh is None or fh not in self.handles:
                 raise pyfuse3.FUSEError(errno.EOPNOTSUPP)
             handle = self.handles[fh]
+            if handle.get("file") is None: raise pyfuse3.FUSEError(errno.EROFS)
             if handle.get("committing"):
                 raise pyfuse3.FUSEError(errno.EAGAIN)
             size = int(attr.st_size)
@@ -1606,7 +1799,7 @@ class SullaFiles(pyfuse3.Operations):
             await self._commit(fh)
         finally:
             handle = self.handles.pop(fh, None)
-            if handle is not None:
+            if handle is not None and handle.get("file") is not None:
                 handle["file"].close()
 
     async def statfs(self, ctx):
@@ -1635,6 +1828,9 @@ class SullaFiles(pyfuse3.Operations):
         return parent, "/".join(filter(None,[parent["path"],os.fsdecode(name)]))
 
     def _files_path(self, node_path, collection_id):
+        root_path = self.collection_mount_paths.get(collection_id)
+        if root_path:
+            return node_path[len(root_path):].lstrip("/") if node_path.startswith(root_path) else node_path
         node = next((value for value in self.nodes.values()
                      if value.get("collectionRoot") and value.get("collectionId") == collection_id), None)
         root = node.get("path", "") if node else ""
@@ -1645,6 +1841,17 @@ class SullaFiles(pyfuse3.Operations):
     @traced("create", lambda s, a: s._child_info(a[0], a[1], a[-1]), mutating=True)
     async def create(self, parent_inode, name, mode, flags, ctx):
         parent,path=self._child(parent_inode,name)
+        if parent.get("readOnlyCollection"):
+            raise pyfuse3.FUSEError(errno.EROFS)
+        if parent.get("trackedCollectionIds"):
+            try:
+                existing_inode = await self._resolve(parent_inode, name)
+            except pyfuse3.FUSEError as error:
+                if error.errno != errno.ENOENT:
+                    raise
+            else:
+                if self.nodes[existing_inode].get("readOnlyCollection"):
+                    raise pyfuse3.FUSEError(errno.EROFS)
         if parent.get("collectionRoot") is not True and not parent.get("collectionId"): raise pyfuse3.FUSEError(errno.EPERM)
         try:
             await self._require_strict_writes()
@@ -1670,7 +1877,10 @@ class SullaFiles(pyfuse3.Operations):
     async def rename(self, parent_inode, name, new_parent_inode, new_name, flags, ctx):
         parent,old_path=self._child(parent_inode,name); target_parent,new_path=self._child(new_parent_inode,new_name)
         inode=self.path_inode.get(old_path); node=self.nodes.get(inode) if inode else None
-        if not node or node.get("collectionRoot"): raise pyfuse3.FUSEError(errno.EOPNOTSUPP)
+        if not node: raise pyfuse3.FUSEError(errno.EOPNOTSUPP)
+        if node.get("readOnlyCollection") or parent.get("readOnlyCollection") or target_parent.get("readOnlyCollection"):
+            raise pyfuse3.FUSEError(errno.EROFS)
+        if node.get("collectionRoot"): raise pyfuse3.FUSEError(errno.EOPNOTSUPP)
         if old_path == new_path:
             return
         source_collection = node.get("collectionId") or parent.get("collectionId")
@@ -1681,6 +1891,8 @@ class SullaFiles(pyfuse3.Operations):
         try:
             target_inode = self.path_inode.get(new_path)
             target = self.nodes.get(target_inode) if target_inode else None
+            if target and target.get("readOnlyCollection"):
+                raise OSError(errno.EROFS, "Tracked collections are read-only on the Files mount")
             actor = await self._actor(ctx)
             if target and target.get("virtualMetadata"):
                 raise OSError(errno.EROFS, "Virtual folder metadata is read-only")
@@ -1725,8 +1937,9 @@ class SullaFiles(pyfuse3.Operations):
 
     @traced("unlink", lambda s, a: s._child_info(a[0], a[1], a[-1]), mutating=True)
     async def unlink(self, parent_inode, name, ctx):
-        _,path=self._child(parent_inode,name); inode=self.path_inode.get(path); node=self.nodes.get(inode) if inode else None
+        parent,path=self._child(parent_inode,name); inode=self.path_inode.get(path); node=self.nodes.get(inode) if inode else None
         if not node or node.get("directory"): raise pyfuse3.FUSEError(errno.ENOENT)
+        if node.get("readOnlyCollection") or parent.get("readOnlyCollection"): raise pyfuse3.FUSEError(errno.EROFS)
         try: await self._as_actor(await self._actor(ctx), self.api.delete(node["id"]))
         except OSError as error: raise pyfuse3.FUSEError(error.errno) from error
         self._forget(path)
@@ -1737,6 +1950,7 @@ class SullaFiles(pyfuse3.Operations):
     @traced("mkdir", lambda s, a: s._child_info(a[0], a[1], a[-1]), mutating=True)
     async def mkdir(self, parent_inode, name, mode, ctx):
         parent,path=self._child(parent_inode,name)
+        if parent.get("readOnlyCollection"): raise pyfuse3.FUSEError(errno.EROFS)
         if not parent.get("collectionId"): raise pyfuse3.FUSEError(errno.EPERM)
         try: await self._as_actor(await self._actor(ctx), self.api.mkdir(parent["collectionId"],self._files_path(path,parent["collectionId"])))
         except OSError as error: raise pyfuse3.FUSEError(error.errno) from error
@@ -1747,7 +1961,9 @@ class SullaFiles(pyfuse3.Operations):
     @traced("rmdir", lambda s, a: s._child_info(a[0], a[1], a[-1]), mutating=True)
     async def rmdir(self, parent_inode, name, ctx):
         parent,path=self._child(parent_inode,name); inode=self.path_inode.get(path); node=self.nodes.get(inode) if inode else None
-        if not node or node.get("collectionRoot"): raise pyfuse3.FUSEError(errno.EPERM)
+        if not node: raise pyfuse3.FUSEError(errno.ENOENT)
+        if node.get("readOnlyCollection") or parent.get("readOnlyCollection"): raise pyfuse3.FUSEError(errno.EROFS)
+        if node.get("collectionRoot"): raise pyfuse3.FUSEError(errno.EPERM)
         try: await self._as_actor(await self._actor(ctx), self.api.rmdir(parent["collectionId"],self._files_path(path,parent["collectionId"])))
         except OSError as error: raise pyfuse3.FUSEError(error.errno) from error
         self._forget(path)
@@ -1785,6 +2001,8 @@ class SullaFiles(pyfuse3.Operations):
         return [os.fsencode(f"user.sulla.{key}") for key in result.get("metadata", {})]
 
     async def _write_xattr(self, node, ctx, values, unset):
+        if node.get("readOnlyCollection"):
+            raise OSError(errno.EROFS, "Tracked collections are read-only on the Files mount")
         await self._require_strict_writes()
         collection_id, path = node["collectionId"], self._metadata_path(node)
         current = await self.api.metadata(collection_id, path)

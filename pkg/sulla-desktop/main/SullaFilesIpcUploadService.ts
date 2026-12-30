@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { FilesApiError, getSullaFilesClient } from './sullaFilesClient';
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 
-const MAX_DIRECT_UPLOAD_BYTES = 64 * 1024 * 1024;
 const FILES_RETRY_DELAY_MS = 1_500;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -72,31 +73,33 @@ export class SullaFilesIpcUploadService {
     return [normalized, path.basename(name)].filter(Boolean).join('/');
   }
 
-  private async readStableUpload(source:string):Promise<Buffer> {
+  private async openStableUpload(source:string):Promise<{ file:Awaited<ReturnType<typeof fs.promises.open>>; before:fs.BigIntStats; size:number; contentHash:string }> {
     const selected = await fs.promises.lstat(source, { bigint: true });
     if (!selected.isFile() || selected.isSymbolicLink()) throw new Error('Only regular files can be uploaded');
-    if (selected.size > BigInt(MAX_DIRECT_UPLOAD_BYTES)) throw new Error('Files selected in Desktop must be 64 MiB or smaller');
+    if (selected.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Selected file is too large to address safely');
     const file = await fs.promises.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     try {
       const before = await file.stat({ bigint: true });
       if (!this.stableUploadIdentity(selected, before)) throw new Error('Selected file changed before it could be read');
-      const chunks:Buffer[] = [];
+      const hash = crypto.createHash('sha256');
       let total = 0;
-      while (total <= MAX_DIRECT_UPLOAD_BYTES) {
-        const chunk = Buffer.allocUnsafe(Math.min(1024 * 1024, MAX_DIRECT_UPLOAD_BYTES - total + 1));
-        const { bytesRead } = await file.read(chunk, 0, chunk.byteLength, null);
-        if (!bytesRead) break;
-        total += bytesRead;
-        if (total > MAX_DIRECT_UPLOAD_BYTES) throw new Error('Files selected in Desktop must be 64 MiB or smaller');
-        chunks.push(chunk.subarray(0, bytesRead));
+      const stream = before.size ? file.createReadStream({ autoClose:false, start:0, end:Number(before.size) - 1, highWaterMark:4 * 1024 * 1024 }) : Readable.from([]);
+      try {
+        for await (const part of stream) { total += part.byteLength; hash.update(part) }
+      } finally { stream.destroy() }
+      const [after, pathname] = await Promise.all([file.stat({ bigint:true }), fs.promises.lstat(source, { bigint:true })]);
+      if (!this.stableUploadIdentity(before, after) || !this.stableUploadIdentity(after, pathname) || total !== Number(after.size)) {
+        throw new Error('Selected file changed while its upload was being prepared');
       }
-      const bytes = Buffer.concat(chunks, total);
-      const [after, pathname] = await Promise.all([file.stat({ bigint: true }), fs.promises.lstat(source, { bigint: true })]);
-      if (!this.stableUploadIdentity(before, after) || !this.stableUploadIdentity(after, pathname) || bytes.byteLength !== Number(after.size)) {
-        throw new Error('Selected file changed while it was being read. Nothing was uploaded.');
-      }
-      return bytes;
-    } finally { await file.close() }
+      return { file, before, size:Number(before.size), contentHash:hash.digest('hex') };
+    } catch (error) { await file.close(); throw error }
+  }
+
+  private async assertStableUpload(source:string, file:Awaited<ReturnType<typeof fs.promises.open>>, before:fs.BigIntStats, expectedSize:number):Promise<void> {
+    const [after, pathname] = await Promise.all([file.stat({ bigint: true }), fs.promises.lstat(source, { bigint: true })]);
+    if (!this.stableUploadIdentity(before, after) || !this.stableUploadIdentity(after, pathname) || Number(after.size) !== expectedSize) {
+      throw new Error('Selected file changed while it was being uploaded. Nothing was uploaded.');
+    }
   }
 
   async importPaths(paths:string[], destination = '', progress?:(value:{current:number;total:number;name:string;percent:number;done:boolean}) => void, collectionId?:string):Promise<number> {
@@ -105,12 +108,23 @@ export class SullaFilesIpcUploadService {
     let imported = 0;
     for (const [index, source] of paths.entries()) {
       progress?.({ current:index + 1, total:paths.length, name:path.basename(source), percent:12, done:false });
-      const bytes = await this.readStableUpload(source);
       const target = this.storedPath(destination, source);
-      const response = await this.filesClient.request(`/v1/files/import?collectionId=${ encodeURIComponent(collectionId) }&path=${ encodeURIComponent(target) }&conflict=keep-both`, {
-        method:'PUT', headers:{ 'content-type':'application/octet-stream' }, body:bytes as unknown as BodyInit,
-      });
-      if (!response.ok) throw new FilesApiError((await response.json().catch(() => ({})) as {error?:string}).error ?? `Files upload failed (${ response.status })`, response.status);
+      const upload = await this.openStableUpload(source);
+      let sourceStream:Readable | undefined;
+      try {
+        sourceStream = upload.size ? upload.file.createReadStream({ start:0, end:upload.size - 1, autoClose:false }) : undefined;
+        const stream = sourceStream ? Readable.toWeb(sourceStream) : undefined;
+        const init = {
+          method:'PUT',
+          headers:{ 'content-type':'application/octet-stream', 'content-length':String(upload.size), 'x-sulla-content-hash':upload.contentHash },
+          body:(stream ?? new Uint8Array(0)) as unknown as BodyInit,
+          duplex:'half',
+        } as RequestInit & { duplex:'half' };
+        const response = await this.filesClient.request(`/v1/files/import?collectionId=${ encodeURIComponent(collectionId) }&path=${ encodeURIComponent(target) }&conflict=keep-both`, init);
+        if (!response.ok) throw new FilesApiError((await response.json().catch(() => ({})) as {error?:string}).error ?? `Files upload failed (${ response.status })`, response.status);
+        await response.body?.cancel().catch(() => undefined);
+        await this.assertStableUpload(source, upload.file, upload.before, upload.size);
+      } finally { sourceStream?.destroy(); await upload.file.close() }
       imported++;
       progress?.({ current:index + 1, total:paths.length, name:path.basename(source), percent:100, done:index + 1 === paths.length });
     }

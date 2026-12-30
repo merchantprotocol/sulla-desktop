@@ -6,16 +6,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 
-import { decryptChunk } from './crypto.js';
 import { isProtectedPath } from './protectedFiles.js';
 import { TrackedPathFilter } from './TrackedPathFilter.js';
 
 import type { FilesIdentity } from './auth.js';
-import type { Config, FileRootConfig } from './config.js';
+import type { FileRootConfig } from './config.js';
 import type { FuseTrackedFile } from './NativeSourceOperations.js';
 import type { TrackedFileRepository } from './Repositories/TrackedFileRepository.js';
 import type { FilesMutationCoordinator, PinnedRegularFile, ReplacementReceipt } from './safeFilesystem.js';
-import type { Store } from './store.js';
 
 /** What the mount borrows from the manager: its serializer, a root rescan, and root lookups. */
 export interface TrackedMountHost {
@@ -32,8 +30,6 @@ export interface TrackedMountHost {
  */
 export class TrackedFuseMount {
   constructor(
-    private readonly config:Config,
-    private readonly store:Store,
     private readonly repository:TrackedFileRepository,
     private readonly rootMutations:Map<string, FilesMutationCoordinator>,
     private readonly host:TrackedMountHost,
@@ -48,19 +44,6 @@ export class TrackedFuseMount {
       id: row.id, collectionId: row.collection_id, path: row.path, mime: row.mime,
       size: Number(row.size), versionId: row.version_id, sourceHash: row.content_hash, mtimeMs: Number(row.mtime_ms),
     }));
-  }
-
-  async read(fileId:string):Promise<{ file:FuseTrackedFile; bytes:Buffer }> {
-    const row = await this.row(fileId);
-    if (row.native || row.storedNativeConflict) return { file: row, bytes: await this.readStoredVersion(fileId, row.versionId) };
-    const root = this.host.rootFor(row.collectionId);
-    const pinned = await this.rootMutations.get(root.id)!.pinVerified(row.path, file => this.verifyHash(file, row.sourceHash));
-    try {
-      const chunks:Buffer[] = [];
-      for await (const chunk of pinned.createReadStream()) chunks.push(Buffer.from(chunk));
-      await pinned.assertUnchanged();
-      return { file: row, bytes: Buffer.concat(chunks) };
-    } finally { await pinned.close() }
   }
 
   async write(fileId:string, expectedVersionId:string, expectedSourceHash:string, bytes:Buffer, actor:FilesIdentity):Promise<FuseTrackedFile & { conflictPath?:string }> {
@@ -148,17 +131,6 @@ export class TrackedFuseMount {
     const root = this.host.rootFor(row.collection_id);
     if (row.root_id !== root.id) throw Object.assign(new Error('Tracked file is not watched by its configured Files root'), { status: 409 });
     return { id: row.id, collectionId: row.collection_id, path: row.path, mime: row.mime, size: Number(row.size), versionId: row.version_id, sourceHash: row.content_hash, mtimeMs: Number(row.mtime_ms) };
-  }
-
-  async readStoredVersion(fileId:string, versionId:string):Promise<Buffer> {
-    const row = await this.repository.storedVersion(fileId, versionId);
-    if (!row || Number(row.size) > 64 * 1024 * 1024) throw Object.assign(new Error('Files version is unavailable or exceeds the native source bound'), { status: 413 });
-    const keys = await this.config.keyring!.keys(row.chunk_collection_id);
-    const chunks:Buffer[] = [];
-    for (const id of row.chunk_ids as string[]) chunks.push(Buffer.from(await decryptChunk(await this.store.get(row.chunk_collection_id, id), keys.data, id)));
-    const bytes = Buffer.concat(chunks).subarray(0, Number(row.size));
-    if (bytes.byteLength !== Number(row.size)) throw new Error('Files version length does not match its manifest');
-    return bytes;
   }
 
   private async verifyHash(file:PinnedRegularFile, expected:string):Promise<void> {

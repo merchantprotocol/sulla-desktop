@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { FilesListingPager } from '../agent/files/FilesListingPager';
 import { sullaAppGroupDefaultsDomain } from './sullaAppGroup';
@@ -25,7 +26,8 @@ export class SullaFilesWatcherTrackedRoots {
   private static readonly MAX_CONSECUTIVE_FILE_FAILURES = 25;
   private static readonly PER_FILE_HTTP_STATUSES = new Set([400, 409, 412, 413, 422, 428]);
   private static readonly MAX_ERROR_BODY_CHARS = 240;
-  private static readonly MAX_TRACKED_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+  private static readonly MAX_TRACKED_FILE_BYTES = 16 * 1024 * 1024 * 1024;
+  private static readonly STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 
   private readonly watchers = new Map<string, fs.FSWatcher>();
   private readonly fingerprints = new Map<string, string>();
@@ -99,6 +101,47 @@ export class SullaFilesWatcherTrackedRoots {
     return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
       ? error.code
       : undefined;
+  }
+
+  private async inspectTrackedFile(absolute:string, selected:fs.Stats):Promise<{ file:fs.promises.FileHandle; info:fs.Stats; size:number; hash:string }> {
+    const file = await fs.promises.open(absolute, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const [info, pathname] = await Promise.all([file.stat(), fs.promises.lstat(absolute)]);
+      if (!info.isFile() || pathname.isSymbolicLink() || !pathname.isFile() || info.dev !== pathname.dev || info.ino !== pathname.ino ||
+          info.dev !== selected.dev || info.ino !== selected.ino || info.size !== selected.size || info.mtimeMs !== selected.mtimeMs) {
+        throw new Error('Tracked file changed before it could be streamed');
+      }
+      if (!Number.isSafeInteger(info.size) || info.size > SullaFilesWatcherTrackedRoots.MAX_TRACKED_FILE_BYTES) {
+        throw new Error('Tracked file exceeds the configured 16 GiB stream limit');
+      }
+      const digest = crypto.createHash('sha256');
+      let total = 0;
+      const stream = file.createReadStream({ autoClose:false, start:0, highWaterMark:SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES });
+      try {
+        for await (const part of stream) {
+          total += part.byteLength;
+          if (total > SullaFilesWatcherTrackedRoots.MAX_TRACKED_FILE_BYTES) throw new Error('Tracked file exceeded the configured 16 GiB stream limit while hashing');
+          digest.update(part);
+        }
+      } finally { stream.destroy() }
+      const [after, finalPath] = await Promise.all([file.stat(), fs.promises.lstat(absolute)]);
+      if (total !== info.size || after.dev !== info.dev || after.ino !== info.ino || after.size !== info.size || after.mtimeMs !== info.mtimeMs ||
+          finalPath.isSymbolicLink() || finalPath.dev !== info.dev || finalPath.ino !== info.ino) {
+        throw new Error('Tracked file changed while it was being hashed');
+      }
+      return { file, info, size:total, hash:digest.digest('hex') };
+    } catch (error) {
+      await file.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async assertTrackedFileStable(absolute:string, file:fs.promises.FileHandle, expected:fs.Stats):Promise<void> {
+    const [after, pathname] = await Promise.all([file.stat(), fs.promises.lstat(absolute)]);
+    if (pathname.isSymbolicLink() || !pathname.isFile() || after.dev !== expected.dev || after.ino !== expected.ino ||
+        after.size !== expected.size || after.mtimeMs !== expected.mtimeMs || pathname.dev !== expected.dev || pathname.ino !== expected.ino) {
+      throw new Error('Tracked file changed while it was being uploaded');
+    }
   }
 
   private scanBrokeredRoot(id:string, rootPath:string):Promise<void> {
@@ -210,7 +253,7 @@ export class SullaFilesWatcherTrackedRoots {
           }
           if (cachedFailure && cachedFailure.stamp !== stamp) this.failedFileStamps.delete(key);
           if (stat.size > SullaFilesWatcherTrackedRoots.MAX_TRACKED_FILE_BYTES) {
-            recordFileFailure(key, stamp, `${ relative } exceeds the 2 GB tracked-file limit`);
+            recordFileFailure(key, stamp, `${ relative } exceeds the configured 16 GiB stream limit`);
             continue;
           }
           const previous = this.fingerprints.get(key);
@@ -220,10 +263,9 @@ export class SullaFilesWatcherTrackedRoots {
             consecutiveFailures = 0;
             continue;
           }
-          let bytes:Awaited<ReturnType<typeof fs.promises.readFile>>;
-
+          let opened:{ file:fs.promises.FileHandle; info:fs.Stats; size:number; hash:string };
           try {
-            bytes = await fs.promises.readFile(absolute);
+            opened = await this.inspectTrackedFile(absolute, stat);
           } catch (error) {
             const code = SullaFilesWatcherTrackedRoots.fsErrorCode(error);
 
@@ -234,38 +276,49 @@ export class SullaFilesWatcherTrackedRoots {
             }
             throw error;
           }
-          const fingerprint = `${ stamp }:${ crypto.createHash('sha256').update(bytes).digest('hex') }`;
-          if (previous?.split(':')[2] === fingerprint.split(':').pop() && Number(remote?.size) === stat.size) {
-            this.fingerprints.set(key, baseVersionId ? `${ fingerprint }:${ baseVersionId }` : fingerprint);
-            fingerprintsDirty = true;
-            consecutiveFailures = 0;
-            continue;
-          }
-          if (remote && (!baseVersionId || remote.current_version_id !== baseVersionId)) {
-            recordFileFailure(key, stamp, `Could not index ${ relative }: Files has no matching previously synced version; save a copy or reconcile the two versions`);
-            continue;
-          }
-          const base = remote && baseVersionId ? `&baseVersionId=${ encodeURIComponent(baseVersionId) }` : '';
-          const response = await this.context.requestFiles(`/v1/files/upload?collectionId=${ encodeURIComponent(root.collectionId) }&path=${ encodeURIComponent(relative) }${ base }`, {
-            method:'PUT', headers:{ 'content-type': trackedMime(relative) }, body:bytes,
-          });
-          if (!response.ok) {
-            const rawBody = await response.text().catch(() => '');
-            const snippet = rawBody.replace(/\s+/g, ' ').trim().slice(0, SullaFilesWatcherTrackedRoots.MAX_ERROR_BODY_CHARS);
-            const message = `Could not index ${ relative } (${ response.status })${ snippet ? `: ${ snippet }` : '' }`;
-
-            if (SullaFilesWatcherTrackedRoots.PER_FILE_HTTP_STATUSES.has(response.status)) {
-              recordFileFailure(key, stamp, message);
+          try {
+            const fingerprint = `${ stamp }:${ opened.hash }`;
+            if (previous?.split(':')[2] === opened.hash && Number(remote?.size) === stat.size) {
+              this.fingerprints.set(key, baseVersionId ? `${ fingerprint }:${ baseVersionId }` : fingerprint);
+              fingerprintsDirty = true;
+              consecutiveFailures = 0;
               continue;
             }
-            throw new Error(message);
+            if (remote && (!baseVersionId || remote.current_version_id !== baseVersionId)) {
+              recordFileFailure(key, stamp, `Could not index ${ relative }: Files has no matching previously synced version; save a copy or reconcile the two versions`);
+              continue;
+            }
+            const base = remote && baseVersionId ? `&baseVersionId=${ encodeURIComponent(baseVersionId) }` : '';
+            const localStream = opened.size ? opened.file.createReadStream({ autoClose:false, start:0, end:opened.size - 1, highWaterMark:SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES }) : Readable.from([]);
+            try {
+              const body = Readable.toWeb(localStream);
+              const init = { method:'PUT', headers:{
+                'content-type':trackedMime(relative), 'content-length':String(opened.size), 'x-sulla-content-hash':opened.hash,
+              }, body, duplex:'half' } as RequestInit & { duplex:'half' };
+              const response = await this.context.requestFiles(`/v1/files/upload?collectionId=${ encodeURIComponent(root.collectionId) }&path=${ encodeURIComponent(relative) }${ base }`, init);
+              if (!response.ok) {
+                const rawBody = await response.text().catch(() => '');
+                const snippet = rawBody.replace(/\s+/g, ' ').trim().slice(0, SullaFilesWatcherTrackedRoots.MAX_ERROR_BODY_CHARS);
+                const message = `Could not index ${ relative } (${ response.status })${ snippet ? `: ${ snippet }` : '' }`;
+
+                if (SullaFilesWatcherTrackedRoots.PER_FILE_HTTP_STATUSES.has(response.status)) {
+                  recordFileFailure(key, stamp, message);
+                  continue;
+                }
+                throw new Error(message);
+              }
+              const saved = await response.json() as { current_version_id:string; source_hash?:string };
+              if (saved.source_hash && saved.source_hash !== opened.hash) throw new Error(`Files returned a different content hash while indexing ${ relative }`);
+              await this.assertTrackedFileStable(absolute, opened.file, opened.info);
+              this.fingerprints.set(key, `${ fingerprint }:${ saved.current_version_id }`);
+              fingerprintsDirty = true;
+              this.failedFileStamps.delete(key);
+              consecutiveFailures = 0;
+              current.set(relative, { size: stat.size, ...saved });
+            } finally { localStream.destroy() }
+          } finally {
+            await opened.file.close();
           }
-          const saved = await response.json() as { current_version_id:string };
-          this.fingerprints.set(key, `${ fingerprint }:${ saved.current_version_id }`);
-          fingerprintsDirty = true;
-          this.failedFileStamps.delete(key);
-          consecutiveFailures = 0;
-          current.set(relative, { size: stat.size, ...saved });
         }
       };
       await walk(rootPath);

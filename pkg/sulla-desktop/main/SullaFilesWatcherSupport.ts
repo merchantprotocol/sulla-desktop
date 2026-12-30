@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 
 export const DEFAULT_IGNORES = ['.DS_Store', '._*', '*.tmp', '~$*', '.git/', 'node_modules/', '*.sulla-conflict-*', '.sulla-trash/'];
 export const NATIVE_POLL_ACTIVE_MS = 250;
@@ -29,7 +30,7 @@ export interface RecentSullaFile {
 }
 export interface SullaFilesCapabilityContext { agentId?:string; jobId?:string; threadId?:string }
 export interface NativeSourceIngestInput {
-  operationId:string; handle:string; sourceRevision:string; contentHash:string; name:string; mime?:string; bytes:Buffer;
+  operationId:string; handle:string; sourceRevision:string; contentHash:string; name:string; mime?:string; size:number; body:Readable;
   fileId?:string; baseVersionId?:string; filesPath?:string; collectionId?:string; internal?:boolean;
 }
 
