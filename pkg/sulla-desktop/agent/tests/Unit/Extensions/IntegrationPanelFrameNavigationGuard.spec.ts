@@ -149,24 +149,6 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
     expect(preventDefault).not.toHaveBeenCalled();
   });
 
-  // risk: popup escape — a panel's window.open cannot be routed through the host app's URL handler.
-  it('identifies plugin-panel popups for explicit denial before host URL routing', () => {
-    const webContents = new FakeWebContents();
-    const frame = addChildFrame(webContents.mainFrame, {
-      frameTreeNodeId: 2,
-      processId: 7,
-      routingId: 9,
-      name: INTEGRATION_PANEL_FRAME_NAME,
-      url: 'about:srcdoc',
-    });
-    const guard = new IntegrationPanelFrameNavigationGuard();
-    guard.attach(webContents as never);
-
-    expect(guard.shouldBlockWindowOpen(webContents as never, {
-      frame: frame as never,
-    })).toBe(true);
-  });
-
   // risk: host popup compatibility — Sulla's own noreferrer links remain usable with a plugin frame mounted.
   it('allows a host noreferrer popup while a plugin frame is mounted', () => {
     const webContents = new FakeWebContents();

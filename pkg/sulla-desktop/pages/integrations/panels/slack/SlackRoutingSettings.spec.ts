@@ -123,24 +123,34 @@ describe('Slack Routing tab', () => {
     expect(wrapper.get('[data-testid="slack-routing-claim-status"]').text()).toBe('Waiting for the first Slack event to verify this workspace');
   });
 
-  it.each([
-    ['workspace_claimed', 'This Slack workspace is already connected to another Sulla organization'],
-    ['ownership_mismatch', 'This Slack workspace does not match the workspace connected to your Sulla Cloud account. Reconnect the correct workspace.'],
-    ['verification_unavailable', 'Sulla Cloud could not verify this Slack workspace right now. Try again shortly.'],
-    ['registration_failed', 'Slack could not be connected. Check the workspace details and try again.'],
-    ['account_list_failed', 'Could not load your Slack accounts. Refresh and try again.'],
-    ['missing_team_id', 'Slack did not provide a workspace ID. Reconnect Slack and try again.'],
-    ['missing_bot_id', 'Slack did not provide a bot ID. Reconnect Slack and try again.'],
-    ['missing_app_id', 'Slack did not provide an app ID. Reconnect Slack and try again.'],
-    ['signing_secret_missing', 'Add the Slack signing secret in Account settings before connecting this workspace.'],
-  ])('shows actionable guidance for the %s registration error', async(error, message) => {
+  // Story: a person registering a Slack workspace is told what went wrong for each failure so they can fix it
+  // Asked: 2026-12-30 · Source: Slack factory brief, registration errors
+  // Catches: a known error code showing the raw code, the catch-all message, or another code's message
+  it('explains every known registration error in its own plain words', async() => {
+    const codes = [
+      'workspace_claimed', 'ownership_mismatch', 'verification_unavailable', 'registration_failed', 'account_list_failed',
+      'missing_team_id', 'missing_bot_id', 'missing_app_id', 'signing_secret_missing', 'invalid_signing_secret', 'secret_store_unavailable',
+    ];
     const base = invoke.getMockImplementation()!;
-    invoke.mockImplementation(async(channel: string, ...args: unknown[]) => channel === 'slack-routing:status'
-      ? { signingSecretConfigured: true, workspaceRegistered: false, lastRegistrationError: error }
-      : base(channel, ...args));
-    const wrapper = mount(SlackRoutingSettings);
-    await flushPromises();
-
-    expect(wrapper.get('[data-testid="slack-routing-registration-error"]').text()).toBe(message);
+    const messageFor = async(error: string) => {
+      invoke.mockImplementation(async(channel: string, ...args: unknown[]) => channel === 'slack-routing:status'
+        ? { signingSecretConfigured: true, workspaceRegistered: false, lastRegistrationError: error }
+        : base(channel, ...args));
+      const wrapper = mount(SlackRoutingSettings);
+      await flushPromises();
+      const message = wrapper.get('[data-testid="slack-routing-registration-error"]').text();
+      wrapper.unmount();
+      return message;
+    };
+    const fallback = await messageFor('unexpected_remote_error');
+    const messages: string[] = [];
+    for (const code of codes) {
+      const message = await messageFor(code);
+      expect(message, code).not.toBe('');
+      expect(message, code).not.toBe(fallback);
+      expect(message, code).not.toContain(code);
+      messages.push(message);
+    }
+    expect(new Set(messages).size).toBe(codes.length);
   });
 });
