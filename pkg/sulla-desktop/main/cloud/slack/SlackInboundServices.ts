@@ -39,7 +39,7 @@ export class ConversationHistorySlackThreadFactory implements PersistentThreadFa
   async create(title: string, metadata: { channel: 'slack'; workspaceId: string; conversationId: string; kind: BindingKind; senderId?: string; agentId?: string }): Promise<string> {
     const identity = metadata.kind === 'dm_person' && metadata.senderId
       ? `dm:${metadata.senderId}`
-      : metadata.kind === 'channel' ? `channel:${metadata.conversationId}` : 'inbox';
+      : metadata.kind === 'thread_reply' ? `channel:${metadata.conversationId}` : 'inbox';
     const digest = createHash('sha256').update(`${metadata.channel}:${metadata.workspaceId}:${identity}`).digest('hex').slice(0, 32);
     const threadId = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
     await this.threads.ensureThread(threadId, title);

@@ -26,6 +26,12 @@ import { SlackRoutingIpcRegistrar } from './SlackRoutingIpcRegistrar';
 import { conversationServerA2aThreadLedgerProvider } from '../ConversationServerA2aThreadLedgerProvider';
 import { ConversationServersA2aDeliveryEventStore } from '../ConversationServersA2aDeliveryObserver';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
+import type { A2aInboundEnvelope } from '@pkg/shared/conversationServerA2a';
+import Logging from '@pkg/utils/logging';
+
+const console = Logging.background;
+const RETRY_DRAIN_BASE_MS = 2_000;
+const RETRY_DRAIN_MAX_MS = 60_000;
 
 class SlackA2aThreadLedgerUnavailableError extends Error {
   readonly retryable = true;
@@ -50,6 +56,10 @@ class SlackA2aThreadLedgerProviderAdapter {
     return this.requireLedger().getLocalThreadId(serverId, channelId, threadRootId, localAgentId);
   }
 
+  assertConfigured(): void {
+    this.requireLedger();
+  }
+
   private requireLedger() {
     const ledger = this.provider.getIfConfigured();
     if (!ledger) throw new SlackA2aThreadLedgerUnavailableError();
@@ -64,6 +74,11 @@ export class SlackInboundRuntime {
   private readonly workspaceRegistrar: SlackWorkspaceRegistrar;
   private draining: Promise<void> | null = null;
   private workspaceRegistration: Promise<void> | null = null;
+  private retryDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryDrainDelayMs = RETRY_DRAIN_BASE_MS;
+  private stopped = false;
+  private disposed = false;
+  private unsubscribeLedgerConfiguration: (() => void) | null = null;
 
   constructor(
     private readonly cloud: SlackCloudClient,
@@ -86,25 +101,102 @@ export class SlackInboundRuntime {
     void this.registerWorkspacesBestEffort();
     const delivery = new ChannelInboundDelivery(new LocalSlackChatSender(), new ExistingSlackJobSender());
     const a2aInbox = {
-      receiveRemoteA2a: async envelope => (await import('@pkg/agent/services/BackendGraphWebSocketService')).getBackendGraphWebSocketService().receiveRemoteA2a(envelope),
+      receiveRemoteA2a: async(envelope: A2aInboundEnvelope) => (await import('@pkg/agent/services/BackendGraphWebSocketService')).getBackendGraphWebSocketService().receiveRemoteA2a(envelope),
     };
     this.processor = processor ?? new InboundEventProcessor(new SlackChannelAdapter(this.accountsByTeam), bindings, router, delivery,
       ids => cloud.ack(ids), a2aInbox, this.sharedDeliveries);
     if (!processor) {
       const channels = new SlackWorkspaceChannelCatalog(api, integrations, issuer);
-      new SlackRoutingIpcRegistrar(channels, routingEvents, this.workspaceRegistrar).register(getIpcMainProxy());
+      new SlackRoutingIpcRegistrar(channels, routingEvents, this.workspaceRegistrar).register(getIpcMainProxy(console));
     }
+    this.unsubscribeLedgerConfiguration = conversationServerA2aThreadLedgerProvider.onConfigured(() => this.onLedgerConfigured());
   }
 
   async handle(frame: Record<string, unknown>): Promise<void> {
+    if (this.disposed) return;
+    this.stopped = false;
     await this.registerWorkspacesBestEffort();
-    await this.processor.handle(frame);
+    try { await this.processor.handle(frame); }
+    catch (error) {
+      if (this.hasRetryableLedgerFailure(error)) this.scheduleRetryDrain();
+      throw error;
+    }
   }
 
   drain(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    this.stopped = false;
     if (this.draining) return this.draining;
-    this.draining = this.registerWorkspacesBestEffort().then(() => this.processPending()).finally(() => { this.draining = null; });
+    this.draining = this.registerWorkspacesBestEffort().then(() => this.processPending())
+      .then(() => { this.clearRetryDrain(); })
+      .catch(error => {
+        if (this.hasRetryableLedgerFailure(error)) this.scheduleRetryDrain();
+        throw error;
+      })
+      .finally(() => { this.draining = null; });
     return this.draining;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.clearRetryDrain();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.stop();
+    this.disposed = true;
+    this.unsubscribeLedgerConfiguration?.();
+    this.unsubscribeLedgerConfiguration = null;
+  }
+
+  private onLedgerConfigured(): void {
+    if (this.stopped || this.disposed) return;
+    this.clearRetryDrain(false);
+    const activeDrain = this.draining;
+    if (activeDrain) {
+      void activeDrain.then(
+        () => this.drainAfterLedgerConfiguration(),
+        () => this.drainAfterLedgerConfiguration(),
+      );
+      return;
+    }
+    this.drainAfterLedgerConfiguration();
+  }
+
+  private drainAfterLedgerConfiguration(): void {
+    if (this.stopped || this.disposed) return;
+    this.drain().catch(error => this.logDrainFailure(error));
+  }
+
+  private scheduleRetryDrain(): void {
+    if (this.stopped || this.disposed || this.retryDrainTimer) return;
+    const delayMs = this.retryDrainDelayMs;
+    this.retryDrainDelayMs = Math.min(this.retryDrainDelayMs * 2, RETRY_DRAIN_MAX_MS);
+    this.retryDrainTimer = setTimeout(() => {
+      this.retryDrainTimer = null;
+      if (this.stopped || this.disposed) return;
+      this.drain().catch(error => this.logDrainFailure(error));
+    }, delayMs);
+  }
+
+  private clearRetryDrain(resetDelay = true): void {
+    if (this.retryDrainTimer) {
+      clearTimeout(this.retryDrainTimer);
+      this.retryDrainTimer = null;
+    }
+    if (resetDelay) this.retryDrainDelayMs = RETRY_DRAIN_BASE_MS;
+  }
+
+  private hasRetryableLedgerFailure(error: unknown): boolean {
+    if (error instanceof AggregateError) return error.errors.some(item => this.hasRetryableLedgerFailure(item));
+    return typeof error === 'object' && error !== null && (error as { retryable?: unknown }).retryable === true;
+  }
+
+  private logDrainFailure(error: unknown): void {
+    console.warn('[SlackInboundRuntime] Slack inbound drain failed', {
+      errorName: error instanceof Error ? error.name : 'unknown',
+    });
   }
 
   /** Registration is best-effort: a failure is logged and never blocks inbound processing. */

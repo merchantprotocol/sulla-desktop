@@ -40,7 +40,7 @@ export class SlackWorkspaceRegistrar {
   constructor(
     private readonly cloud: SlackCloudClient,
     private readonly accountsByTeam: SlackWorkspaceAccountRegistry,
-    private readonly integrations: Pick<IntegrationService, 'getAccounts'> & Partial<Pick<IntegrationService, 'getIntegrationValue'>> = getIntegrationService(),
+    private readonly integrations: Pick<IntegrationService, 'getActiveAccountId' | 'getAccounts'> & Partial<Pick<IntegrationService, 'getIntegrationValue'>> = getIntegrationService(),
     private readonly issuer: Pick<SlackSystemContextIssuer, 'issue'> = new SlackSystemContextIssuer(),
     api?: SlackWebApiClient,
     private readonly logger: WarningLogger = console,

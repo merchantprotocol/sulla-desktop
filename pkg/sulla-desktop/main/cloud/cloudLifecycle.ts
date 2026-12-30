@@ -246,7 +246,10 @@ function getChannel(): SecureDesktopChannel {
     });
     channel.onStatus(status => {
       broadcast();
-      if (status.state === 'connected') slackInbound.drain().catch(err => console.warn('[CloudLifecycle] Slack inbound drain failed:', err));
+      if (status.state === 'stopped') slackInbound.stop();
+      if (status.state === 'connected') slackInbound.drain().catch(err => console.warn('[CloudLifecycle] Slack inbound drain failed', {
+        errorName: err instanceof Error ? err.name : 'unknown',
+      }));
     });
   }
   return channel;

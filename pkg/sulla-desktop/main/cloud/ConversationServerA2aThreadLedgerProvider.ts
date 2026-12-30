@@ -7,12 +7,20 @@ import type { ConversationServerA2aThreadLedgerRepository } from '../../agent/se
 /** Main-process-owned handoff so the listener and sender share the ledger's in-process lock. */
 export class ConversationServerA2aThreadLedgerProvider {
   private ledger: ConversationServerA2aThreadLedgerRepository | null = null;
+  private readonly configuredListeners = new Set<() => void>();
 
   set(ledger: ConversationServerA2aThreadLedgerRepository): void {
     if (this.ledger && this.ledger !== ledger) {
       throw new Error('The shared A2A thread ledger is already configured; reuse that instance across sign-ins.');
     }
     this.ledger = ledger;
+    for (const listener of this.configuredListeners) listener();
+  }
+
+  onConfigured(listener: () => void): () => void {
+    this.configuredListeners.add(listener);
+    if (this.ledger) listener();
+    return () => { this.configuredListeners.delete(listener); };
   }
 
   getIfConfigured(): ConversationServerA2aThreadLedgerRepository | undefined {

@@ -10,6 +10,7 @@ interface SlackA2aEnvelopePort {
   create(input: { message: InboundMessage; agentId: string; body: string; trustLevel: 'directive' | 'information_only' }): Promise<A2aInboundEnvelope>;
 }
 interface SlackA2aThreadLedgerPort {
+  assertConfigured?(): void;
   getLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string | undefined>;
 }
 
@@ -47,9 +48,11 @@ export class InboundRouterService implements InboundRouter {
     let binding: ConversationBinding | undefined;
     if (useA2a) {
       if (!this.a2aEnvelope) throw new Error('Slack A2A routing is selected but unavailable; retry inbound delivery.');
+      this.a2aThreads?.assertConfigured?.();
       if (!selection.agentId) throw new Error('Slack A2A routing is configured without an agent');
     } else {
-      binding = (await this.bindings.findThread(message.channel, message.workspaceId, message.conversationId, message.threadKey)) ?? undefined;
+      const existingBinding = await this.bindings.findThread(message.channel, message.workspaceId, message.conversationId, message.threadKey);
+      binding = existingBinding === null ? undefined : existingBinding;
       if (!binding) binding = await this.findOrCreateBinding(message, selection);
     }
 
