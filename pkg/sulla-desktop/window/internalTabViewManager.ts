@@ -15,6 +15,7 @@ import { sanitizeTabTitle } from '../shared/TabStripPopup';
 
 import { CHAT_VIEW_NATIVE_BACKGROUND, STARTUP_BACKGROUND } from '@pkg/config/theme';
 import { FilesPreviewFrameNavigationGuard } from '@pkg/main/FilesPreviewFrameNavigationGuard';
+import { IntegrationPanelFrameNavigationGuard } from '@pkg/main/IntegrationPanelFrameNavigationGuard';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { TabOpenTelemetry, type TabRevealReason } from '@pkg/main/TabOpenTelemetry';
 import { WorkspaceTabRequestValidator } from '@pkg/shared/workspaceTabRequest';
@@ -564,6 +565,7 @@ export class InternalTabViewManager {
   }
 
   private installPreviewContainment(webContents: Electron.WebContents): void {
+    new IntegrationPanelFrameNavigationGuard().attach(webContents);
     webContents.setWindowOpenHandler?.((details) => {
       // Internal tab views run with nodeIntegration: true and webSecurity: false.
       // Never spawn raw Electron child BrowserWindows — neither from preview iframes

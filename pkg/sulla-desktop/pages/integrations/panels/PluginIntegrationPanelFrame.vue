@@ -30,6 +30,7 @@
     <iframe
       v-else
       ref="frame"
+      :name="INTEGRATION_PANEL_FRAME_NAME"
       :title="title"
       sandbox="allow-scripts"
       referrerpolicy="no-referrer"
@@ -46,6 +47,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { PluginIntegrationPanelBridge } from './PluginIntegrationPanelBridge';
 
+import { INTEGRATION_PANEL_FRAME_NAME } from '@pkg/agent/extensions/IntegrationPanelFrameContract';
 import { useTheme } from '@pkg/composables/useTheme';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 

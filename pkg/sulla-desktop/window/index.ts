@@ -22,6 +22,7 @@ import { agentWindowRegistry, initialTabsQuery, setAgentWindowCreator, setAgentW
 import { supportWindowHost } from './SupportWindowHost';
 import { TabTransferService } from '@pkg/main/tabs/TabTransferService';
 import { FilesPreviewFrameNavigationGuard } from '@pkg/main/FilesPreviewFrameNavigationGuard';
+import { IntegrationPanelFrameNavigationGuard } from '@pkg/main/IntegrationPanelFrameNavigationGuard';
 import { InternalTabViewManager } from './internalTabViewManager';
 
 import type { FailureDetails } from '@pkg/backend/backend';
@@ -142,7 +143,12 @@ export function createWindow(name: string, url: string, options: Electron.Browse
     event.preventDefault();
   });
   new FilesPreviewFrameNavigationGuard().attach(window.webContents);
+  const integrationPanelFrameGuard = new IntegrationPanelFrameNavigationGuard();
+  integrationPanelFrameGuard.attach(window.webContents);
   window.webContents.setWindowOpenHandler((details) => {
+    if (integrationPanelFrameGuard.shouldBlockWindowOpen(window.webContents, details)) {
+      return { action: 'deny' };
+    }
     if (isInternalURL(details.url)) {
       window?.webContents.loadURL(details.url);
     } else {
