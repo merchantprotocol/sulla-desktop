@@ -171,7 +171,7 @@ export class LocalFilesManager {
     this.scanner = new NativeRootScanner(config, this.roots, this.rootCollections, new WatchedFolderRepository(db), this.ingestor, this.progress);
     this.files = new TrackedFileRepository(db);
     this.custody = new NativeCustody(db, config, this.store, this.roots, this.rootCollections, this.rootMutations, this.files, (pinned, hash) => this.recovery.verifyPinned(pinned, hash));
-    this.mount = new TrackedFuseMount(config, this.store, this.files, this.rootMutations, { serial: operation => this.serial(operation), scanRoot: root => this.scanRoot(root),
+    this.mount = new TrackedFuseMount(this.files, this.rootMutations, { serial: operation => this.serial(operation), scanRoot: root => this.scanRoot(root),
       rootIn: collectionId => this.roots.find(candidate => this.rootCollections.get(candidate.id) === collectionId), rootFor: collectionId => this.rootForCollection(collectionId) });
     this.nativeSources = new NativeSourceOperations(db, { serial: operation => this.serial(operation), fuseRow: fileId => this.fuseRow(fileId) });
   }
@@ -265,12 +265,10 @@ export class LocalFilesManager {
 
   /** Experimental Files mount view over watched roots and indexed native sources. */
   fuseSnapshot(collectionId:string):Promise<FuseTrackedFile[]> { return this.mount.snapshot(collectionId) }
-  fuseRead(fileId:string):Promise<{ file:FuseTrackedFile; bytes:Buffer }> { return this.mount.read(fileId) }
   fuseWrite(fileId:string, expectedVersionId:string, expectedSourceHash:string, bytes:Buffer, actor:FilesIdentity):Promise<FuseTrackedFile & { conflictPath?:string }> {
     return this.mount.write(fileId, expectedVersionId, expectedSourceHash, bytes, actor);
   }
   fuseRow(fileId:string):Promise<FuseTrackedFile & { native?:boolean; storedNativeConflict?:boolean; sourceRevision?:string; sourceHandle?:string }> { return this.mount.row(fileId) }
-  readStoredVersion(fileId:string, versionId:string):Promise<Buffer> { return this.mount.readStoredVersion(fileId, versionId) }
 
   configureRoot(id:string, input:{ paused?:boolean; syncMode?:'local' | 'server'; exclusions?:string[] }):Promise<FileRootStatus> {
     return this.catalog.configure(id, input, () => this.rescan());

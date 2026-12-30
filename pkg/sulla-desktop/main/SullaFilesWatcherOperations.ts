@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { shell } from 'electron';
 import { FilesListingPager } from '../agent/files/FilesListingPager';
 import { FINDER_BADGE_ATTRIBUTE, FinderBadgeSync } from './sullaFinderBadges';
@@ -121,17 +122,19 @@ export class SullaFilesWatcherOperations {
     const query = new URLSearchParams({ collectionId:collection.collectionId, path:input.filesPath ?? `Native Sources/${ name }` });
     if (input.fileId) query.set('fileId', input.fileId);
     const headers:Record<string, string> = {
-      'content-type':input.mime ?? 'application/octet-stream', 'x-sulla-operation-id':input.operationId,
+      'content-type':input.mime ?? 'application/octet-stream', 'content-length':String(input.size), 'x-sulla-operation-id':input.operationId,
       'x-sulla-source-handle':input.handle, 'x-sulla-source-revision':input.sourceRevision, 'x-sulla-source-hash':input.contentHash,
     };
     if (input.baseVersionId) headers['x-sulla-files-base-version'] = input.baseVersionId;
-    const body = new ArrayBuffer(input.bytes.byteLength);
-    new Uint8Array(body).set(input.bytes);
-    const response = input.internal
-      ? await this.requests.rawLocalRequest(`/v1/local/native-sources/ingest?${ query }`, { method:'PUT', headers, body })
-      : await this.request(`/v1/local/native-sources/ingest?${ query }`, { method:'PUT', headers, body });
-    if (!response.ok) throw new Error(`Native source ingestion failed (${ response.status }): ${ await response.text() }`);
-    return response.json() as Promise<NativeSourceFileResult>;
+    const body = Readable.toWeb(input.body);
+    try {
+      const init = { method:'PUT', headers, body, duplex:'half' } as RequestInit & { duplex:'half' };
+      // A one-shot stream cannot be replayed by the auth-recovery wrapper. Native source sessions
+      // are already unlocked by their caller, so make exactly one local request and surface any gate.
+      const response = await this.requests.rawLocalRequest(`/v1/local/native-sources/ingest?${ query }`, init, 15 * 60_000);
+      if (!response.ok) throw new Error(`Native source ingestion failed (${ response.status }): ${ await response.text() }`);
+      return response.json() as Promise<NativeSourceFileResult>;
+    } finally { input.body.destroy() }
   }
 
   async planNativePublication(input:{operationId:string;handle:string;sourceRevision:string;contentHash:string;fileId:string;baseVersionId:string}):Promise<void> {

@@ -12,6 +12,9 @@ import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
 import { sullaFilesCapabilityKey } from '@pkg/utils/sullaFilesKey';
 import { NATIVE_SOURCE_MAX_PAGES, NATIVE_SOURCE_PAGE_SIZE, requestHeaders, type SullaFilesCapabilityContext } from './SullaFilesWatcherSupport';
 
+const FILES_REQUEST_TIMEOUT_MS = 30_000;
+const FILES_STREAM_TIMEOUT_MS = 15 * 60_000;
+
 export class SullaFilesWatcherRequestService {
   constructor(
     private readonly ensureUnlocked:(force?: boolean) => Promise<void>,
@@ -33,6 +36,10 @@ export class SullaFilesWatcherRequestService {
     if (response.status !== 503) return false;
     const body = await response.clone().json().catch(() => ({}));
     return body.code === 'FILES_LOCKED';
+  }
+
+  private canReplayBody(body:BodyInit | null | undefined):boolean {
+    return body === undefined || body === null || typeof body !== 'object' || !('getReader' in body);
   }
 
   async localRequest(endpoint:string, init:RequestInit):Promise<Response> {
@@ -104,17 +111,19 @@ export class SullaFilesWatcherRequestService {
     if (base !== FILES_HTTPS_ORIGIN) {
       const token = await this.capabilityToken(undefined, capability);
       const headers = requestHeaders(init.headers, { authorization: `Bearer ${ token }` });
-      return fetch(url, { ...init, headers, redirect: 'error', signal: init.signal ?? AbortSignal.timeout(30_000) });
+      return fetch(url, { ...init, headers, redirect: 'error', signal: init.signal ?? AbortSignal.timeout(init.body ? FILES_STREAM_TIMEOUT_MS : FILES_REQUEST_TIMEOUT_MS) });
     }
     await this.ensureUnlocked();
     let principalId = await this.localPrincipalId();
     const send = async() => {
       const token = await this.capabilityToken(principalId, capability);
       const headers = requestHeaders(init.headers, { authorization: `Bearer ${ token }` });
-      return desktopFilesFetch(url, { ...init, headers, redirect: 'error' as const, signal: init.signal ?? AbortSignal.timeout(30_000) });
+      return desktopFilesFetch(url, { ...init, headers, redirect: 'error' as const,
+        signal: init.signal ?? AbortSignal.timeout(init.body ? FILES_STREAM_TIMEOUT_MS : FILES_REQUEST_TIMEOUT_MS) });
     };
     const response = await send();
     if (response.status !== 401 && !await this.isLockedResponse(response)) return response;
+    if (!this.canReplayBody(init.body)) return response;
     await response.body?.cancel();
     await this.ensureUnlocked(true);
     principalId = await this.localPrincipalId();
@@ -131,10 +140,12 @@ export class SullaFilesWatcherRequestService {
       const headers = requestHeaders(init.headers, {
         'x-sulla-files-token': localToken, authorization: `Bearer ${ capability }`,
       }, init.body ? { 'content-type': 'application/json' } : {});
-      return desktopFilesFetch(url, { ...init, headers, redirect: 'error' as const, signal: init.signal ?? AbortSignal.timeout(30_000) });
+      return desktopFilesFetch(url, { ...init, headers, redirect: 'error' as const,
+        signal: init.signal ?? AbortSignal.timeout(init.body ? FILES_STREAM_TIMEOUT_MS : FILES_REQUEST_TIMEOUT_MS) });
     };
     const response = await send();
     if (response.status !== 401 && !await this.isLockedResponse(response)) return response;
+    if (!this.canReplayBody(init.body)) return response;
     await response.body?.cancel();
     await this.ensureUnlocked(true);
     principalId = await this.localPrincipalId();
@@ -149,10 +160,11 @@ export class SullaFilesWatcherRequestService {
     const send = async() => {
       const token = await this.capabilityToken(principalId);
       const headers = requestHeaders(init.headers, { authorization: `Bearer ${ token }` });
-      return desktopFilesFetch(url, { ...init, headers, redirect: 'error' as const, signal });
+      return desktopFilesFetch(url, { ...init, headers, redirect: 'error' as const, signal: signal ?? AbortSignal.timeout(FILES_STREAM_TIMEOUT_MS) });
     };
     const response = await send();
     if (response.status !== 401 && !await this.isLockedResponse(response)) return response;
+    if (!this.canReplayBody(init.body)) return response;
     await response.body?.cancel();
     await this.ensureUnlocked(true);
     principalId = await this.localPrincipalId();

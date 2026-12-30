@@ -82,6 +82,17 @@ export class FuseReadRoutes {
       const entry = await this.tree.entry(collectionId, path);
       if (!entry) throw new HttpError(404, 'Files entry not found'); response.json(entry);
     } catch (error) { next(error) } });
+    app.get('/v1/fuse/roots', async(request:RequestWithIdentity, response, next) => { try {
+      this.requireMount(); this.access.identity(request);
+      const roots = await this.tree.trackedRoots(this.owner.userId);
+      const visible:typeof roots = [];
+      for (const root of roots) {
+        try { await this.access.requireCollection(request, root.collectionId, 'view'); visible.push(root) }
+        catch { /* A root the current capability cannot view must not leak into its mount. */ }
+      }
+      response.setHeader('Cache-Control', 'private, no-store');
+      response.json(visible);
+    } catch (error) { next(error) } });
     app.get('/v1/fuse/tree', async(request:RequestWithIdentity, response, next) => { try {
       this.requireMount();
       this.access.identity(request);
