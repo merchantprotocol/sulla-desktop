@@ -238,7 +238,7 @@ const agentStateProjector = new AgentStateProjector(agentJobProvider.states, {
       [jobId, Object.fromEntries(Object.entries(tasks).map(([index, item]) => [index, item.lastMessageDeliveredAt ?? null]))]));
   },
 }, Date.now, {}, agentJobProvider.activity, agentRuntimeLiveness, Date.now(), agentLaunchCapabilities, NativeSubagentActivity.shared,
-  new AgentJobRemoteLinkReader(postgresClient, MacLinkRegistry.instance()));
+  new AgentJobRemoteLinkReader(postgresClient, () => MacLinkRegistry.instance()));
 const stallDecisions = new PendingDecisionRepository(postgresClient);
 const parentStallNotices = new ParentStallNoticeService({
   jobs: () => agentJobProvider.jobs.liveJobs(),

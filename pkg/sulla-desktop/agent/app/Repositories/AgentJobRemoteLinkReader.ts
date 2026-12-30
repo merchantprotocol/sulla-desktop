@@ -35,7 +35,8 @@ interface AgentJobRemoteLinkRecord {
 
 /** Reads the renderer-safe remote metadata for the projected mirror jobs. */
 export class AgentJobRemoteLinkReader {
-  constructor(private readonly database: Pick<PostgresClient, 'query'>, private readonly peers?: AgentRemotePeerReader) {}
+  constructor(private readonly database: Pick<PostgresClient, 'query'>,
+    private readonly peerSource?: AgentRemotePeerReader | (() => AgentRemotePeerReader)) {}
 
   async forJobs(jobIds: readonly string[]): Promise<ReadonlyMap<string, AgentJobRemoteLinkSnapshot>> {
     if (!jobIds.length) return new Map();
@@ -44,6 +45,7 @@ export class AgentJobRemoteLinkReader {
       FROM agent_job_remote_links
       WHERE local_job_id = ANY($1::text[])
     `, [jobIds]);
+    const peers = typeof this.peerSource === 'function' ? this.peerSource() : this.peerSource;
     const links = new Map<string, AgentJobRemoteLinkSnapshot>();
     for (const row of rows) {
       const jobId = String(row.local_job_id ?? '').trim();
@@ -51,7 +53,7 @@ export class AgentJobRemoteLinkReader {
       const deviceId = String(row.peer_device_id ?? '').trim();
       if (!jobId || !Number.isInteger(taskIndex) || taskIndex < 0 || !deviceId) continue;
       const stopReceipt = this.readStopReceipt(row.stop_receipt);
-      const peer = this.peers?.peer(deviceId);
+      const peer = peers?.peer(deviceId);
       links.set(`${ jobId }:${ taskIndex }`, {
         device: { id: deviceId, name: String(row.peer_device_name ?? '').trim() || 'Remote Mac' },
         linkState: peer ? (peer.route === 'offline' ? 'down' : peer.route) : this.readLinkState(row.link_state),
