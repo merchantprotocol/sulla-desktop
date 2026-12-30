@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/opt/sulla-media/venv/bin/python3
 # Copyright (c) 2026 Praxeic Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Offline, frame-piped person segmentation for the Sulla agent image."""
@@ -177,9 +177,19 @@ class FrameCompositor:
             except (OSError, ValueError) as error:
                 raise ValueError(f"could not load background image: {error}") from error
 
+    # Person probabilities below LOW are background and above HIGH are foreground; the
+    # model leaves 5-25% residual probability on background, which otherwise bleeds through.
+    MATTE_LOW = 0.35
+    MATTE_HIGH = 0.65
+
+    def refine(self, mask: np.ndarray) -> np.ndarray:
+        """Turn soft class probabilities into a decisive matte with a smooth edge."""
+        ramp = np.clip((mask - self.MATTE_LOW) / (self.MATTE_HIGH - self.MATTE_LOW), 0.0, 1.0)
+        return ramp * ramp * (3.0 - 2.0 * ramp)
+
     def compose(self, frame: np.ndarray, mask: np.ndarray) -> np.ndarray:
         source = Image.fromarray(frame, mode="RGB")
-        soft_mask = Image.fromarray(np.uint8(np.clip(mask, 0.0, 1.0) * 255.0), mode="L")
+        soft_mask = Image.fromarray(np.uint8(self.refine(mask) * 255.0), mode="L")
         soft_mask = soft_mask.filter(ImageFilter.GaussianBlur(radius=min(4.0, max(1.0, self.blur * 0.08))))
 
         if self.mode == "blur":

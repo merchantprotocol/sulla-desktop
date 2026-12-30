@@ -33,13 +33,27 @@ sulla video/sync_audio '{"video":"screen.mp4","audio":"mic.wav","offsetMs":300}'
 sulla video/clean_audio '{"input":"synced.mp4","denoise":"arnndn","targetLufs":-14,"truePeak":-1}'
 sulla video/reframe '{"input":"clip.mp4","aspect":"9:16","focus":"center"}'
 sulla video/remove_or_blur_background '{"input":"clip.mp4","mode":"blur","blur":18}'
-sulla video/captions '{"input":"transcript.json","video":"clip.mp4","burnIn":true}'
-sulla video/overlay '{"input":"clip.mp4","items":[{"type":"text","text":"Hello","start":0,"end":4,"position":"center"}]}'
+sulla video/captions '{"input":"transcript.json","video":"clip.mp4","burnIn":true,"output":"captioned.mp4","srtOutput":"captions.srt"}'
+sulla video/overlay '{"input":"clip.mp4","items":[{"type":"lower_third","text":"Jane Doe","subtext":"Founder, Example Co","start":1,"end":6}]}'
 sulla video/export '{"input":"clip.mp4","preset":"youtube_1080p"}'
 ```
 
-`clean_audio` uses two-pass loudnorm and remeasures its output; it fails when
-integrated loudness is more than 1 LU from the requested target. `sync_audio`
+`clean_audio` denoises and gently compresses speech, then applies a measured gain
+through a limiter (1 dB under `truePeak`), remeasuring until integrated loudness
+is within 0.4 LU of the target (up to 4 tries). It fails when the final file is
+more than 1 LU from the requested target. Loudness readings use the last
+ebur128 summary, because ffmpeg 5.x prints an empty first one (-70 LUFS).
+
+`captions` writes the SRT to `output` unless `burnIn` is true; then `output` is
+the burned MP4 and `srtOutput` (optional) is the SRT. A video path as the SRT
+`output` is rejected. Burned captions are sized at ~5% of frame height, sit in
+the bottom 7% safe margin, and never exceed `maxLines` (libass auto-wrap is off;
+`maxCharsPerLine` is capped to what fits the frame width). `overlay`
+`lower_third` draws name over optional `subtext` on a translucent panel at the
+bottom-left of the title-safe area, above the caption zone.
+
+`remove_or_blur_background` runs `sulla-segment` with the bundled venv Python
+(`/opt/sulla-media/venv/bin/python3`), never the system `python3`. `sync_audio`
 uses the mic/video `startOffset` difference from the capture manifest when the
 caller omits `offsetMs`. `cut` writes an adjacent `.edl.json`, and `concat` can
 consume that EDL through `segmentList`.

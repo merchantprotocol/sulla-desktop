@@ -26,3 +26,20 @@ describe('ProbeService frame rate', () => {
     expect((await probe({ avg_frame_rate: '0/0', r_frame_rate: '25/1' })).streams[0].frameRate).toBe(25);
   });
 });
+
+describe('ProbeService loudness report', () => {
+  // Real ffmpeg 5.1 stderr: the discarded first ebur128 instance prints an empty summary before the real one.
+  const report = [
+    '[Parsed_ebur128_0 @ 0x1] Summary:', '', '  Integrated loudness:', '    I:         -70.0 LUFS', '    Threshold:   0.0 LUFS', '',
+    '  Loudness range:', '    LRA:         0.0 LU', 'size=N/A time=00:00:36.69 bitrate=N/A',
+    '[Parsed_ebur128_0 @ 0x2] Summary:', '', '  Integrated loudness:', '    I:         -19.4 LUFS', '    Threshold: -29.9 LUFS', '',
+    '  Loudness range:', '    LRA:         6.7 LU', '    Threshold: -39.8 LUFS', '', '  True peak:', '    Peak:        0.1 dBFS',
+  ].join('\n');
+
+  // Story: clean_audio and sync_audio report the recording's real loudness so -14 LUFS targets pass
+  // Asked: 2026-12-30 · Source: Jonathon live test of agent video tools (defect 1: every file read as -70 LUFS)
+  // Catches: parsing the empty first summary block instead of the real measurement
+  it('reads the last ebur128 summary, not the empty first one', () => {
+    expect(new ProbeService({} as any, {} as any).parseLoudnessReport(report)).toEqual({ integratedLufs: -19.4, truePeakDbfs: 0.1, lra: 6.7 });
+  });
+});

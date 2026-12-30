@@ -30,7 +30,13 @@ export class CaptureSessionRepository {
       const resolved = await this.files.resolvePath(explicit);
       return { path: resolved, manifest: await this.readManifest(resolved) };
     }
-    let directory = path.dirname(await this.files.resolvePath(videoPath));
+    const resolvedVideo = await this.files.resolvePath(videoPath);
+    for (const candidate of this.sidecarCandidates(resolvedVideo)) {
+      try { return { path: candidate, manifest: await this.readManifest(candidate) }; } catch (error) {
+        if (error instanceof VideoContainerExecutionError) throw error;
+      }
+    }
+    let directory = path.dirname(resolvedVideo);
     for (let depth = 0; depth < 5; depth += 1) {
       const candidate = path.join(directory, 'manifest.json');
       try { return { path: candidate, manifest: await this.readManifest(candidate) }; } catch (error) {
@@ -42,6 +48,13 @@ export class CaptureSessionRepository {
       directory = parent;
     }
     return undefined;
+  }
+
+  /** Flat Recordings layout: "<name>.mp4" (or "<name>-camera.webm") sits beside "<name>.capture.json". */
+  private sidecarCandidates(videoPath: string): string[] {
+    const stem = path.join(path.dirname(videoPath), path.basename(videoPath).replace(/\.[^.]+$/, ''));
+    const base = stem.replace(/-(?:camera|screen|mic|system-audio)$/, '');
+    return [...new Set([`${ stem }.capture.json`, `${ base }.capture.json`])];
   }
 
   async readManifest(file: string): Promise<any> {

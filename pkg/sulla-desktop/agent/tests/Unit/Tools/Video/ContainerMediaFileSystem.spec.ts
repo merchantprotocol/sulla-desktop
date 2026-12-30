@@ -31,3 +31,28 @@ describe('ContainerMediaFileSystem output parsing', () => {
     await expect(fsWith('not json', 1, 'node: command not found').stat('x')).rejects.toThrow('node: command not found');
   });
 });
+
+describe('ContainerMediaFileSystem wavDuration', () => {
+  // Story: transcribe reports the real clip duration
+  // Asked: 2026-12-30 · Source: Jonathon live test of agent video tools (defect 1: transcript.duration 0.0008)
+  // Catches: reading the data size at a fixed offset when ffmpeg writes a LIST chunk before "data"
+  it('walks RIFF chunks past a LIST chunk to the data chunk', async() => {
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const { hostFileSystem } = await import('./hostMedia');
+    const dir = await mkdtemp(path.join(tmpdir(), 'wav-'));
+    try {
+      const chunk = (id: string, body: Buffer) => { const head = Buffer.alloc(8); head.write(id, 0, 'latin1'); head.writeUInt32LE(body.length, 4); return Buffer.concat([head, body]); };
+      const fmt = Buffer.alloc(16);
+      fmt.writeUInt16LE(1, 0); fmt.writeUInt16LE(1, 2); fmt.writeUInt32LE(16000, 4); fmt.writeUInt32LE(32000, 8); fmt.writeUInt16LE(2, 12); fmt.writeUInt16LE(16, 14);
+      const body = Buffer.concat([Buffer.from('WAVE', 'latin1'), chunk('fmt ', fmt), chunk('LIST', Buffer.from('INFOISFT\x0e\x00\x00\x00Lavf59.27.100\x00', 'latin1')), chunk('data', Buffer.alloc(64000))]);
+      const riff = Buffer.alloc(8); riff.write('RIFF', 0, 'latin1'); riff.writeUInt32LE(body.length, 4);
+      const file = path.join(dir, 'audio.wav');
+      await writeFile(file, Buffer.concat([riff, body]));
+      await expect(hostFileSystem().wavDuration(file)).resolves.toBeCloseTo(2, 5);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

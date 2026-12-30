@@ -46,10 +46,20 @@ process.stdin.on('data',chunk=>input+=chunk).on('end',()=>{
         value=recording; break;
       }
       case 'wavDuration': {
-        const fd=fs.openSync(resolved,'r'), header=Buffer.alloc(44);
-        try { const count=fs.readSync(fd,header,0,header.length,0); if(count<44) throw new Error('truncated WAV header'); }
-        finally { fs.closeSync(fd); }
-        const dataSize=header.readUInt32LE(40), sampleRate=header.readUInt32LE(24), blockAlign=header.readUInt16LE(32);
+        // Walk RIFF chunks: ffmpeg and browsers write LIST/fact chunks, so fmt and data are not at fixed offsets.
+        const fd=fs.openSync(resolved,'r'), size=fs.fstatSync(fd).size, head=Buffer.alloc(12), chunk=Buffer.alloc(8), fmt=Buffer.alloc(16);
+        let sampleRate=0, blockAlign=0, dataSize=-1;
+        try {
+          if(fs.readSync(fd,head,0,12,0)<12||head.toString('latin1',0,4)!=='RIFF'||head.toString('latin1',8,12)!=='WAVE') throw new Error('not a RIFF WAVE file');
+          for(let offset=12; offset+8<=size && dataSize<0;){
+            fs.readSync(fd,chunk,0,8,offset);
+            const id=chunk.toString('latin1',0,4), length=chunk.readUInt32LE(4);
+            if(id==='fmt '){ if(fs.readSync(fd,fmt,0,16,offset+8)<16) throw new Error('truncated WAV fmt chunk'); sampleRate=fmt.readUInt32LE(4); blockAlign=fmt.readUInt16LE(12); }
+            else if(id==='data') dataSize=(length===0||length===0xFFFFFFFF||offset+8+length>size)?size-offset-8:length;
+            offset+=8+length+(length%2);
+          }
+        } finally { fs.closeSync(fd); }
+        if(dataSize<0) throw new Error('WAV file has no data chunk');
         value=sampleRate&&blockAlign?dataSize/(sampleRate*blockAlign):0; break;
       }
       case 'hasFaststart': {
