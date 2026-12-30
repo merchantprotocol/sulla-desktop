@@ -5,6 +5,7 @@
 
 import { randomUUID } from 'node:crypto';
 import path from 'node:path/posix';
+import { BackgroundOutputLock } from './BackgroundOutputLock';
 import { MediaOutputService } from './MediaOutputService';
 import { MediaProcessRunner } from './MediaProcessRunner';
 import { MediaResultService } from './MediaResultService';
@@ -29,7 +30,12 @@ export class VisualToolService {
     private readonly transcripts = new TranscriptService(),
     private readonly subtitles = new SubtitleBuilder(),
     private readonly backgroundPreflight = new BackgroundRemovalPreflight(),
-  ) {}
+    backgroundOutputLock?: BackgroundOutputLock,
+  ) {
+    this.backgroundOutputLock = backgroundOutputLock ?? new BackgroundOutputLock(files);
+  }
+
+  private readonly backgroundOutputLock: BackgroundOutputLock;
 
   async reframe(input: string, options: { aspect?: string; width?: number; height?: number; focus?: string | { x: number; y: number }; punchIn?: Array<{ start: number; end: number; zoom: number }>; output?: string } = {}): Promise<Record<string, unknown>> {
     const media = await this.validation.media(input, 'input', 'video');
@@ -64,7 +70,9 @@ export class VisualToolService {
     const media = await this.validation.media(input, 'input', 'video', signal);
     this.backgroundPreflight.assertFits(media.probe);
     const output = await this.files.allocate('background', 'mp4', options.output, [media.path], 3);
-    const operationSignal = signal;
+    if (signal?.aborted) throw new Error('Action cancelled; background-removal output was not published.');
+    const lock = await this.backgroundOutputLock.acquire(output);
+    const operationSignal = signal ? AbortSignal.any([signal, lock.signal]) : lock.signal;
     const tempSegment = `${ output }.segmented-${ randomUUID() }.mp4`;
     const tempOutput = this.tempOutputPath(output);
     let outputPublished = false;
@@ -95,10 +103,11 @@ export class VisualToolService {
       }
       return { ...verified, outputs: [output] };
     } catch (error) {
-      if (signal?.aborted && (outputPublished || renameAttempted)) await this.files.cleanup([output]);
+      if (operationSignal.aborted && (outputPublished || renameAttempted)) await this.files.cleanup([output]);
       throw this.diskError(error, output);
     } finally {
       await this.files.cleanup([tempSegment, tempOutput]);
+      await lock.release();
     }
   }
 
