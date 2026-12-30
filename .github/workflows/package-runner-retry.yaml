@@ -10,7 +10,9 @@ name: Package runner retry
 # cancelled runtime host can make the package's explicit runtime guard fail too;
 # that single known dependent failure is safe to retry.
 #
-# Limits: scheduled or manually dispatched runs on main only, at most 2 extra attempts, and only when
+# Re-run attempts send the arm64 leg to the macos-26 pool (see package.yaml).
+#
+# Limits: scheduled or manually dispatched runs on main only, at most 4 extra attempts, and only when
 # at least one job was cancelled (capacity). Any failure must be the explicit
 # downstream runtime-unavailable guard; real build failures are not retried.
 
@@ -30,7 +32,7 @@ jobs:
       || github.event.workflow_run.event == 'workflow_dispatch')
       && github.event.workflow_run.head_branch == 'main'
       && github.event.workflow_run.conclusion != 'success'
-      && github.event.workflow_run.run_attempt < 3 }}
+      && github.event.workflow_run.run_attempt < 5 }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
