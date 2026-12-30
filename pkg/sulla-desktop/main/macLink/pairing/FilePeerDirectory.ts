@@ -62,6 +62,10 @@ export class FilePeerDirectory implements PeerDirectory {
   }
 
   async revoke(deviceId: PeerDeviceId): Promise<void> {
+    await this.markRevokedByPeer(deviceId);
+  }
+
+  async markRevokedByPeer(deviceId: PeerDeviceId): Promise<void> {
     const timestamp = this.now();
     let changed = false;
     const next = this.records.map(record => {
@@ -102,7 +106,19 @@ export class FilePeerDirectory implements PeerDirectory {
     if (parsed.version !== 1 || !Array.isArray(parsed.peers)) {
       throw new Error('Paired Mac directory has an unsupported format; pairing is disabled to avoid losing revocation state.');
     }
-    return parsed.peers.filter((record): record is PairedPeerRecord => this.isValid(record)).map(record => ({ ...record }));
+    if (!parsed.peers.every(record => this.isValid(record))) {
+      throw new Error('Paired Mac directory contains an invalid record; pairing is disabled to avoid losing revocation state.');
+    }
+    const peers = parsed.peers as PairedPeerRecord[];
+    const activeIds = new Set<PeerDeviceId>();
+    for (const record of peers) {
+      if (record.revokedAt !== undefined) continue;
+      if (activeIds.has(record.deviceId)) {
+        throw new Error('Paired Mac directory contains duplicate active device IDs; pairing is disabled to avoid ambiguous trust state.');
+      }
+      activeIds.add(record.deviceId);
+    }
+    return peers.map(record => ({ ...record }));
   }
 
   private persist(peers: PairedPeerRecord[]): void {
@@ -128,6 +144,7 @@ export class FilePeerDirectory implements PeerDirectory {
       && typeof record.keyFingerprint === 'string' && !!record.keyFingerprint
       && typeof record.tailnetLogin === 'string' && !!record.tailnetLogin
       && typeof record.dnsName === 'string' && !!record.dnsName
+      && typeof record.epoch === 'string' && !!record.epoch
       && Number.isInteger(record.httpsPort) && record.httpsPort! >= 1 && record.httpsPort! <= 65535
       && Number.isFinite(record.pairedAt)
       && (record.revokedAt === undefined || Number.isFinite(record.revokedAt));

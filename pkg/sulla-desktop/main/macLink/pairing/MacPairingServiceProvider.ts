@@ -8,6 +8,7 @@ import { app } from 'electron';
 import { desktopDeviceIdentity } from '../../cloud/device/DesktopDeviceIdentity';
 import { getDevicePublicKey, signDeviceMessageExact } from '../../cloud/deviceKey';
 import { PrivateFile } from '../../cloud/device/PrivateFile';
+import { MAC_LINK_SIGNATURE_PURPOSE } from '../MacLinkContract';
 import { remoteAccessProvider } from '../../remoteWeb/RemoteAccessServiceProvider';
 import { TailscaleServeService } from '../../remoteWeb/TailscaleServeService';
 import { FilePeerDirectory } from './FilePeerDirectory';
@@ -28,7 +29,7 @@ export class MacPairingServiceProvider {
     const directory = new FilePeerDirectory(new PrivateFile(() => app.getPath('userData'), 'mac-link-peers.json'));
     const signer = {
       publicKey: () => getDevicePublicKey(),
-      sign: (parts: ReadonlyArray<string | number>) => signDeviceMessageExact('mac-link-v1', [...parts]),
+      sign: (parts: ReadonlyArray<string | number>) => signDeviceMessageExact(MAC_LINK_SIGNATURE_PURPOSE, [...parts]),
     };
     const authenticator = new DeviceKeyPeerAuthenticator(directory, signer);
     const tailscale = new TailscaleServeService();

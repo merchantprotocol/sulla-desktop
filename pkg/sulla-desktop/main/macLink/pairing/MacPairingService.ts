@@ -55,6 +55,7 @@ interface PairResponse {
   dnsName: string;
   httpsPort: number;
   tailnetLogin: string;
+  epoch: string;
   signature: string;
 }
 
@@ -141,6 +142,7 @@ export class MacPairingService {
       nonce,
       signature,
       tailnetLogin: peer.tailnetLogin,
+      epoch: peer.epoch,
       name: peer.name,
       platform: peer.platform,
       dnsName: peer.dnsName,
@@ -177,14 +179,17 @@ export class MacPairingService {
     value.name = sourceMac.name;
     const localDeviceId = await this.identity.deviceId();
     if (value.deviceId === localDeviceId) return this.incomingFailure('error', 'A Mac cannot pair with itself.');
-    if (this.directory.list().some(peer => peer.deviceId === value.deviceId)) {
-      return this.incomingFailure('already-paired', 'This Mac is already paired.');
+    const existing = this.directory.list().find(peer => peer.deviceId === value.deviceId);
+    if (existing && existing.publicKey !== value.publicKey) {
+      return this.incomingFailure('already-paired', 'That device ID is pinned to a different key. Revoke it locally before pairing a replacement device.');
     }
     const consumed = await auth.consumeMacPairingCode(value.code);
     if (consumed === 'expired') return this.incomingFailure('expired', 'The pairing code expired or was already used. Start a new code on this Mac.');
     if (consumed === 'bad-code') return this.incomingFailure('bad-code', 'The pairing code is incorrect.');
 
-    const peer = this.record(value, ownerLogin);
+    const epoch = crypto.randomUUID();
+    if (existing) await this.directory.revoke(existing.deviceId);
+    const peer = this.record(value, ownerLogin, epoch);
     const ownPublicKey = await this.authenticator.publicKey();
     const name = this.cleanName(this.hostName());
     const dnsName = this.discoveryResultSelfDns(peer.dnsName);
@@ -194,6 +199,7 @@ export class MacPairingService {
       localDeviceId,
       peerDeviceId: value.deviceId,
       tailnetLogin: ownerLogin,
+      epoch: peer.epoch,
       publicKey: ownPublicKey,
       name,
       platform: this.currentPlatform(),
@@ -215,6 +221,7 @@ export class MacPairingService {
         dnsName,
         httpsPort,
         tailnetLogin: ownerLogin,
+        epoch: peer.epoch,
         signature,
       },
     };
@@ -226,18 +233,20 @@ export class MacPairingService {
     const callerLogin = this.auth.getTailscaleLoginHeader(headers);
     const ownerLogin = this.auth.getOwnerTailscaleLogin();
     if (!callerLogin || !ownerLogin || !this.authenticator.sameLogin(callerLogin, ownerLogin)) return false;
-    if (typeof value.deviceId !== 'string' || typeof value.nonce !== 'string' || typeof value.signature !== 'string' || typeof value.issuedAt !== 'number') return false;
+    if (typeof value.deviceId !== 'string' || typeof value.nonce !== 'string' || typeof value.signature !== 'string'
+      || typeof value.epoch !== 'string' || typeof value.issuedAt !== 'number') return false;
     const localDeviceId = await this.identity.deviceId();
     const verified = await this.authenticator.verifyUnpair({
       deviceId: value.deviceId,
       localDeviceId,
+      epoch: value.epoch,
       issuedAt: value.issuedAt,
       nonce: value.nonce,
       signature: value.signature,
       tailnetLogin: callerLogin,
     });
     if (!verified) return false;
-    await this.directory.revoke(value.deviceId);
+    await this.directory.markRevokedByPeer(value.deviceId);
     return true;
   }
 
@@ -277,9 +286,10 @@ export class MacPairingService {
     const issuedAt = Date.now();
     const body = {
       deviceId: localDeviceId,
+      epoch: peer.epoch,
       nonce,
       issuedAt,
-      signature: await this.authenticator.signUnpair(localDeviceId, peer.deviceId, issuedAt, nonce),
+      signature: await this.authenticator.signUnpair(localDeviceId, peer.deviceId, peer.epoch, issuedAt, nonce),
     };
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2_500);
@@ -308,7 +318,7 @@ export class MacPairingService {
     };
   }
 
-  private record(peer: PairRequest | PairResponse, tailnetLogin: string): PairedPeerRecord {
+  private record(peer: PairRequest | PairResponse, tailnetLogin: string, epoch?: string): PairedPeerRecord {
     const key = Buffer.from(peer.publicKey, 'base64');
     return {
       deviceId: peer.deviceId,
@@ -320,6 +330,7 @@ export class MacPairingService {
       dnsName: peer.dnsName.trim().toLowerCase().replace(/\.$/, ''),
       httpsPort: peer.httpsPort,
       pairedAt: Date.now(),
+      epoch: 'epoch' in peer ? peer.epoch : (epoch ?? crypto.randomUUID()),
     };
   }
 
@@ -352,7 +363,8 @@ export class MacPairingService {
       || typeof row.publicKey !== 'string' || Buffer.from(row.publicKey, 'base64').length !== 32 || Buffer.from(row.publicKey, 'base64').toString('base64') !== row.publicKey
       || typeof row.dnsName !== 'string' || !row.dnsName.trim()
       || !Number.isInteger(row.httpsPort) || Number(row.httpsPort) < 1 || Number(row.httpsPort) > 65535
-      || typeof row.tailnetLogin !== 'string' || !row.tailnetLogin.trim() || typeof row.signature !== 'string') return null;
+      || typeof row.tailnetLogin !== 'string' || !row.tailnetLogin.trim() || typeof row.epoch !== 'string' || !row.epoch.trim()
+      || typeof row.signature !== 'string') return null;
     return {
       deviceId: row.deviceId,
       name: this.cleanName(row.name),
@@ -361,6 +373,7 @@ export class MacPairingService {
       dnsName: row.dnsName.trim().toLowerCase().replace(/\.$/, ''),
       httpsPort: Number(row.httpsPort),
       tailnetLogin: row.tailnetLogin.trim().toLowerCase(),
+      epoch: row.epoch,
       signature: row.signature,
     };
   }
