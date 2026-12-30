@@ -20,7 +20,7 @@ export type ProviderCliSnapshot = Record<ProviderCliId, ProviderCliSelection>;
 
 const ROOT = '/mnt/data/sulla/provider-clis';
 const VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
-const IMAGE_PATH = '/mnt/data/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+const IMAGE_PATH = '/mnt/data/npm-global/bin:/opt/sulla-media/bin:/opt/sulla-media/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
 export function providerCliPrefix(provider: string, version: string): string {
   if (!(VERSIONED_PROVIDER_CLI_IDS as readonly string[]).includes(provider) || !VERSION.test(version)) {

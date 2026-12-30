@@ -12,7 +12,8 @@ export type GuestClaudeShimCommand = (args: string[], input?: string) => Promise
 export class AgentContainerClaudeCliShim {
   static readonly SESSION_MOUNT_PATH = '/run/secrets/sulla-agent';
   static readonly BRIDGE_URL_ENV = 'SULLA_CLAUDE_BRIDGE_URL';
-  private static readonly DEFAULT_IMAGE_PATH = '/mnt/data/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+  static readonly SESSION_DIR_ENV = 'SULLA_AGENT_SESSION_DIR';
+  private static readonly DEFAULT_IMAGE_PATH = '/mnt/data/npm-global/bin:/opt/sulla-media/bin:/opt/sulla-media/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 
   constructor(private readonly guestCommand: GuestClaudeShimCommand) {}
 
@@ -42,8 +43,41 @@ export class AgentContainerClaudeCliShim {
     return {
       ...cliEnvironment,
       [AgentContainerClaudeCliShim.BRIDGE_URL_ENV]: bridgeEndpoint,
-      PATH: AgentContainerClaudeCliShim.pathWithShim(secretMountPath, cliEnvironment.PATH),
+      [AgentContainerClaudeCliShim.SESSION_DIR_ENV]: secretMountPath,
     };
+  }
+
+  /** Adds the session shim to login shells while preserving any existing profile. */
+  async installLoginProfile(
+    containerName: string,
+    homeDirectory: string,
+    secretMountPath: string,
+    identity: GuestRuntimeIdentity,
+  ): Promise<void> {
+    if (!/^[A-Za-z0-9_.-]+$/.test(containerName) || !homeDirectory.startsWith('/') || /[\0\r\n]/.test(homeDirectory) ||
+        !/^\/run\/secrets\/[A-Za-z0-9_.\/-]+$/.test(secretMountPath)) {
+      throw new Error('Invalid Claude login profile target');
+    }
+    const script = [
+      'set -eu',
+      'home="$1"; fallback="$2"; uid="$3"; gid="$4"',
+      '[ -d "$home" ] && [ ! -L "$home" ]',
+      'profile="$home/.bash_profile"',
+      'block=$(printf "%s\\n" "# Sulla Claude Code bridge shim" "_sulla_session_dir=\\${SULLA_AGENT_SESSION_DIR:-$fallback}" \'case ":${PATH:-}:" in *":${_sulla_session_dir}:"*) ;; *) PATH="${_sulla_session_dir}${PATH:+:${PATH}}";; esac\' "export PATH" "unset _sulla_session_dir")',
+      'if [ -e "$profile" ] || [ -L "$profile" ]; then',
+      '  [ -f "$profile" ] && [ ! -L "$profile" ] || exit 73',
+      '  if ! grep -Fq "# Sulla Claude Code bridge shim" "$profile"; then printf "\\n%s\\n" "$block" >> "$profile"; fi',
+      'else',
+      '  { printf "%s\\n" "$block"; printf "%s\\n" \'if [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login"; elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"; fi\'; printf "%s\\n" "$block"; } > "$profile"',
+      'fi',
+      'chown "$uid:$gid" "$profile"',
+      'chmod 0600 "$profile"',
+    ].join('\n');
+    await this.guestCommand([
+      'docker', 'exec', '--user', '0:0', '--env', `HOME=${ homeDirectory }`, containerName,
+      'sh', '-c', script, 'sulla-claude-login-profile', homeDirectory, secretMountPath,
+      String(identity.uid), String(identity.gid),
+    ]);
   }
 
   static pathWithShim(secretMountPath: string, existingPath?: string): string {
@@ -92,7 +126,7 @@ class ClaudeCodeChildLauncher {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + session, Accept: 'application/json' },
         redirect: 'error',
-        signal: AbortSignal.timeout(5_000),
+        signal: AbortSignal.timeout(25_000),
       });
     } catch {
       throw new Error('Claude Code vault bridge is unavailable');
@@ -116,11 +150,19 @@ class ClaudeCodeChildLauncher {
   }
 
   readSessionFromSecretMount() {
-    try {
-      const mountPath = (this.environment.PATH || '').split(path.delimiter)[0];
-      if (!mountPath.startsWith('/run/secrets/')) return '';
-      return fs.readFileSync(path.join(mountPath, 'SULLA_TOOL_SESSION'), 'utf8').trim();
-    } catch { return ''; }
+    const candidates = [
+      path.dirname(path.resolve(process.argv[1] || 'claude')),
+      this.environment.${ AgentContainerClaudeCliShim.SESSION_DIR_ENV },
+      '/run/secrets/sulla-agent',
+    ];
+    for (const mountPath of candidates) {
+      if (!mountPath || !mountPath.startsWith('/run/secrets/')) continue;
+      try {
+        const session = fs.readFileSync(path.join(mountPath, 'SULLA_TOOL_SESSION'), 'utf8').trim();
+        if (session) return session;
+      } catch { /* Continue to the next trusted per-session secret directory. */ }
+    }
+    return '';
   }
 
   findExecutable() {

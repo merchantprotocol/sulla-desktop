@@ -59,6 +59,7 @@ import {
 } from '@pkg/agent/tools/meta/askUserQuestionShared';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 import { ClaudeCodeVaultNotConnectedError, CLAUDE_CODE_VAULT_NOT_CONNECTED_MESSAGE } from '@pkg/agent/services/ProviderBridgeLeasePool';
+import { isContainerLifecycleLost } from '@pkg/agent/languagemodels/cliFaultRecovery';
 import { ClerkToolSessionResolver } from './ClerkToolSessionResolver';
 import { TwilioToolSessionResolver } from './TwilioToolSessionResolver';
 import { buildGraphToolHandler, resolveGraphToolSurface, type GraphToolCallResult } from './graphToolSurface';
@@ -445,6 +446,31 @@ export class MCPServerHost {
           }
           res.status(503).json({ error: 'Claude Code vault bridge is unavailable' });
         } catch (error) {
+          const errorRecord = error && typeof error === 'object' ? error as { name?: unknown; code?: unknown; reason?: unknown } : {};
+          const safeName = typeof errorRecord.name === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(errorRecord.name)
+            ? errorRecord.name
+            : 'UnknownError';
+          const safeCode = typeof errorRecord.code === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(errorRecord.code)
+            ? errorRecord.code
+            : 'none';
+          console.warn(`${ LOG } claude-code-bridge lease failed: name=${ safeName } code=${ safeCode }`);
+          const reason = typeof errorRecord.reason === 'string' ? errorRecord.reason : '';
+          let lifecycleEnded = isContainerLifecycleLost(error) ||
+            reason === 'container_not_registered' || reason === 'container_owner_not_rehydrated';
+          if (!lifecycleEnded && executionContext?.pod_id) {
+            try {
+              agentContainerRuntimeRegistry.require(executionContext);
+            } catch (registryError) {
+              const registryReason = registryError && typeof registryError === 'object'
+                ? (registryError as { reason?: unknown }).reason
+                : undefined;
+              lifecycleEnded = registryReason === 'container_not_registered' || registryReason === 'container_owner_not_rehydrated';
+            }
+          }
+          if (lifecycleEnded) {
+            res.status(410).json({ error: 'agent_container_lifecycle_ended' });
+            return;
+          }
           res.status(503).json({ error: error instanceof ClaudeCodeVaultNotConnectedError
             ? CLAUDE_CODE_VAULT_NOT_CONNECTED_MESSAGE
             : 'Claude Code vault bridge is unavailable' });
