@@ -54,6 +54,8 @@ asarUnpack:
   - 'node_modules/sherpa-onnx-*/**'
 electronLanguages: [ en-US ]
 extraResources:
+  # Tailscale CLI + daemon are staged here for the package's one target CPU;
+  # resources/ is copied outside app.asar and the macOS signing flow signs both Mach-O files.
   - resources/
   - '!resources/host/'
   # Lima was removed (#1535); stale local Lima/qemu downloads must never ship.
