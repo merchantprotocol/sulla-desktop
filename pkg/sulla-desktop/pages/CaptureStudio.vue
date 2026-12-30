@@ -511,6 +511,8 @@ const sessionRepository = new CaptureSessionRepository(
   new CaptureSessionManifestWriter(sessionFs, sessionPath),
   sessionFs,
   sessionPath,
+  undefined,
+  process.pid,
 );
 const recorder = useRecorder({ manageUnmount: false, sessionRepository });
 const inputTracker = useInputEventTracker(recorder.logEvent);
@@ -1101,6 +1103,16 @@ async function toggleRecord() {
   return captureLifecycle.run(async() => {
   if (captureLifecycle.isClosing) return;
   if (!recording.value) {
+    statusMessage.value = 'Preparing interrupted recordings…';
+    try {
+      await ipcRenderer.invoke('capture-studio:await-session-recovery');
+      statusMessage.value = '';
+    } catch (error) {
+      statusMessage.value = `Capture Studio could not finish recording recovery: ${ error instanceof Error ? error.message : String(error) }`;
+      setTimeout(() => { statusMessage.value = '' }, 8000);
+      return;
+    }
+
     // Check disk space before starting
     const spaceCheck = diskSpace.checkBeforeRecording();
     if (!spaceCheck.ok) {
@@ -1201,17 +1213,24 @@ async function toggleRecord() {
       }
     } catch (e: any) {
       console.error('[CaptureStudio] Failed to attach audio stream:', e.message || e);
-      await Promise.all([micRecording.stop(), speakerCapture.mode.value === 'blackhole' ? speakerCapture.stop() : Promise.resolve('')]);
-      await recorder.stopSession();
+      await Promise.all([micRecording.stop(), speakerCapture.mode.value === 'blackhole' ? speakerCapture.stop() : Promise.resolve('')])
+        .catch(stopError => console.warn('[CaptureStudio] Audio cleanup failed after recording start error:', stopError));
+      let finalizationError: unknown;
+      try { await recorder.stopSession() }
+      catch (stopError) { finalizationError = stopError }
       mediaSources.endAllCameraRecordings();
-      statusMessage.value = `Failed to start recording audio: ${ e.message || 'unknown error' }`;
+      statusMessage.value = finalizationError
+        ? `Failed to start recording audio, and the temporary session could not be finalized: ${ finalizationError instanceof Error ? finalizationError.message : String(finalizationError) }`
+        : `Failed to start recording audio: ${ e.message || 'unknown error' }`;
       setTimeout(() => { statusMessage.value = '' }, 5000);
       return;
     }
 
     if (captureLifecycle.isClosing) {
-      await recorder.stopSession();
-      mediaSources.endAllCameraRecordings();
+      try { await recorder.stopSession() }
+      catch (error) {
+        statusMessage.value = `Could not finalize the recording while closing. Its temporary session is preserved for recovery. ${ error instanceof Error ? error.message : String(error) }`;
+      } finally { mediaSources.endAllCameraRecordings() }
       return;
     }
     recording.value = true;
@@ -1230,17 +1249,38 @@ async function toggleRecord() {
   } else {
     // Stop event tracking + mic/speaker capture
     inputTracker.stopTracking();
-    await micRecording.stop();
-    if (speakerCapture.mode.value === 'blackhole') await speakerCapture.stop();
-    await recorder.stopSession();
+    const stopErrors: string[] = [];
+    try { await micRecording.stop() }
+    catch (error) { stopErrors.push(`microphone: ${ error instanceof Error ? error.message : String(error) }`) }
+    if (speakerCapture.mode.value === 'blackhole') {
+      try { await speakerCapture.stop() }
+      catch (error) { stopErrors.push(`speaker: ${ error instanceof Error ? error.message : String(error) }`) }
+    }
+    let sessionStopped = false;
+    try {
+      await recorder.stopSession();
+      sessionStopped = true;
+    } catch (error) {
+      stopErrors.push(`recording finalization: ${ error instanceof Error ? error.message : String(error) }`);
+    } finally {
+      mediaSources.endAllCameraRecordings();
+      recording.value = false;
+      diskSpace.stopMonitoring();
+    }
+
+    if (!sessionStopped) {
+      statusMessage.value = `Could not finalize the recording. Its temporary session is preserved for recovery. ${ stopErrors.join('; ') }`;
+      setTimeout(() => { statusMessage.value = '' }, 8000);
+      return;
+    }
+
     // The recorder atomically moves its completed session out of .in-progress.
     const capturedSessionDir = recorder.getSessionDir();
     lastSessionDir.value = capturedSessionDir;
     watchTrackFiles.value = readManifestTrackFiles(capturedSessionDir);
-    mediaSources.endAllCameraRecordings();
-    recording.value = false;
-    diskSpace.stopMonitoring();
-    statusMessage.value = 'Recording saved';
+    statusMessage.value = stopErrors.length
+      ? `Recording saved, but one or more sources reported a stop error: ${ stopErrors.join('; ') }`
+      : 'Recording saved';
     setTimeout(() => { statusMessage.value = '' }, 5000);
   }
   });

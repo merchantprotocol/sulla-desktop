@@ -22,6 +22,14 @@ export interface SullaFilesTrackedRoot {
   id:string; name:string; path:string; syncMode:'local' | 'server'; paused:boolean; exclusions:string[];
 }
 
+/** A file changed between the scan's stable reads; skip it and try on a later pass. */
+export class TrackedFileChangedDuringScanError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TrackedFileChangedDuringScanError';
+  }
+}
+
 export class SullaFilesWatcherTrackedRoots {
   private static readonly MAX_CONSECUTIVE_FILE_FAILURES = 25;
   private static readonly PER_FILE_HTTP_STATUSES = new Set([400, 409, 412, 413, 422, 428]);
@@ -109,7 +117,7 @@ export class SullaFilesWatcherTrackedRoots {
       const [info, pathname] = await Promise.all([file.stat(), fs.promises.lstat(absolute)]);
       if (!info.isFile() || pathname.isSymbolicLink() || !pathname.isFile() || info.dev !== pathname.dev || info.ino !== pathname.ino ||
           info.dev !== selected.dev || info.ino !== selected.ino || info.size !== selected.size || info.mtimeMs !== selected.mtimeMs) {
-        throw new Error('Tracked file changed before it could be streamed');
+        throw new TrackedFileChangedDuringScanError('Tracked file changed before it could be streamed');
       }
       if (!Number.isSafeInteger(info.size) || info.size > SullaFilesWatcherTrackedRoots.MAX_TRACKED_FILE_BYTES) {
         throw new Error('Tracked file exceeds the configured 16 GiB stream limit');
@@ -120,14 +128,16 @@ export class SullaFilesWatcherTrackedRoots {
       try {
         for await (const part of stream) {
           total += part.byteLength;
-          if (total > SullaFilesWatcherTrackedRoots.MAX_TRACKED_FILE_BYTES) throw new Error('Tracked file exceeded the configured 16 GiB stream limit while hashing');
+          if (total > SullaFilesWatcherTrackedRoots.MAX_TRACKED_FILE_BYTES) {
+            throw new TrackedFileChangedDuringScanError('Tracked file grew while it was being hashed');
+          }
           digest.update(part);
         }
       } finally { stream.destroy() }
       const [after, finalPath] = await Promise.all([file.stat(), fs.promises.lstat(absolute)]);
       if (total !== info.size || after.dev !== info.dev || after.ino !== info.ino || after.size !== info.size || after.mtimeMs !== info.mtimeMs ||
           finalPath.isSymbolicLink() || finalPath.dev !== info.dev || finalPath.ino !== info.ino) {
-        throw new Error('Tracked file changed while it was being hashed');
+        throw new TrackedFileChangedDuringScanError('Tracked file changed while it was being hashed');
       }
       return { file, info, size:total, hash:digest.digest('hex') };
     } catch (error) {
@@ -137,10 +147,19 @@ export class SullaFilesWatcherTrackedRoots {
   }
 
   private async assertTrackedFileStable(absolute:string, file:fs.promises.FileHandle, expected:fs.Stats):Promise<void> {
-    const [after, pathname] = await Promise.all([file.stat(), fs.promises.lstat(absolute)]);
+    let after:fs.Stats;
+    let pathname:fs.Stats;
+    try {
+      [after, pathname] = await Promise.all([file.stat(), fs.promises.lstat(absolute)]);
+    } catch (error) {
+      if (SullaFilesWatcherTrackedRoots.fsErrorCode(error) === 'ENOENT') {
+        throw new TrackedFileChangedDuringScanError('Tracked file disappeared while it was being uploaded');
+      }
+      throw error;
+    }
     if (pathname.isSymbolicLink() || !pathname.isFile() || after.dev !== expected.dev || after.ino !== expected.ino ||
         after.size !== expected.size || after.mtimeMs !== expected.mtimeMs || pathname.dev !== expected.dev || pathname.ino !== expected.ino) {
-      throw new Error('Tracked file changed while it was being uploaded');
+      throw new TrackedFileChangedDuringScanError('Tracked file changed while it was being uploaded');
     }
   }
 
@@ -270,7 +289,12 @@ export class SullaFilesWatcherTrackedRoots {
           } catch (error) {
             const code = SullaFilesWatcherTrackedRoots.fsErrorCode(error);
 
-            if (code === 'ENOENT') continue;
+            if (error instanceof TrackedFileChangedDuringScanError || code === 'ENOENT') {
+              failures.push(`${ relative } changed during inspection and was skipped for a later scan`);
+              this.queuedRescans.add(id);
+              consecutiveFailures = 0;
+              continue;
+            }
             if (code === 'EACCES' || code === 'EPERM') {
               recordFileFailure(key, stamp, `Could not read ${ relative } (${ code })`);
               continue;
@@ -309,13 +333,24 @@ export class SullaFilesWatcherTrackedRoots {
                 throw new Error(message);
               }
               const saved = await response.json() as { current_version_id:string; source_hash?:string };
-              if (saved.source_hash && saved.source_hash !== opened.hash) throw new Error(`Files returned a different content hash while indexing ${ relative }`);
-              await this.assertTrackedFileStable(absolute, opened.file, opened.info);
+              // The server has committed these bytes. Keep its version id even
+              // if the local path changed before the post-upload check; the next
+              // scan must use this accepted version as its compare-and-swap base.
               this.fingerprints.set(key, `${ fingerprint }:${ saved.current_version_id }`);
               fingerprintsDirty = true;
               this.failedFileStamps.delete(key);
+              current.set(relative, { size: opened.size, ...saved });
+              if (saved.source_hash && saved.source_hash !== opened.hash) throw new Error(`Files returned a different content hash while indexing ${ relative }`);
+              try {
+                await this.assertTrackedFileStable(absolute, opened.file, opened.info);
+              } catch (error) {
+                if (!(error instanceof TrackedFileChangedDuringScanError)) throw error;
+                failures.push(`${ relative } changed after Files accepted the upload; it was recorded and queued for a later scan`);
+                this.queuedRescans.add(id);
+                consecutiveFailures = 0;
+                continue;
+              }
               consecutiveFailures = 0;
-              current.set(relative, { size: stat.size, ...saved });
             } finally { localStream.destroy() }
           } finally {
             await opened.file.close();

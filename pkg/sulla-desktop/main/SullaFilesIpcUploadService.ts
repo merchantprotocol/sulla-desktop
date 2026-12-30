@@ -95,14 +95,32 @@ export class SullaFilesIpcUploadService {
     } catch (error) { await file.close(); throw error }
   }
 
-  private async assertStableUpload(source:string, file:Awaited<ReturnType<typeof fs.promises.open>>, before:fs.BigIntStats, expectedSize:number):Promise<void> {
-    const [after, pathname] = await Promise.all([file.stat({ bigint: true }), fs.promises.lstat(source, { bigint: true })]);
-    if (!this.stableUploadIdentity(before, after) || !this.stableUploadIdentity(after, pathname) || Number(after.size) !== expectedSize) {
-      throw new Error('Selected file changed while it was being uploaded. Nothing was uploaded.');
+  private async verifyCommittedUpload(
+    source:string,
+    file:Awaited<ReturnType<typeof fs.promises.open>>,
+    before:fs.BigIntStats,
+    expectedSize:number,
+    expectedHash:string,
+  ):Promise<string | undefined> {
+    try {
+      const [after, pathname] = await Promise.all([file.stat({ bigint: true }), fs.promises.lstat(source, { bigint: true })]);
+      if (this.stableUploadIdentity(before, after) && this.stableUploadIdentity(after, pathname) && Number(after.size) === expectedSize) return undefined;
+    } catch { /* The server already committed the upload; report the source's current state below. */ }
+
+    try {
+      const current = await this.openStableUpload(source);
+      try {
+        return current.contentHash === expectedHash
+          ? undefined
+          : 'the local file contents changed after Files accepted the upload; the server copy contains the uploaded bytes';
+      } finally { await current.file.close() }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return `Files accepted the upload, but the local source changed or became unavailable before it could be re-verified (${ detail })`;
     }
   }
 
-  async importPaths(paths:string[], destination = '', progress?:(value:{current:number;total:number;name:string;percent:number;done:boolean}) => void, collectionId?:string):Promise<number> {
+  async importPaths(paths:string[], destination = '', progress?:(value:{current:number;total:number;name:string;percent:number;done:boolean;warning?:string}) => void, collectionId?:string):Promise<number> {
     if (!collectionId || !UUID.test(collectionId)) throw new Error('Choose a Files collection before uploading');
     if (!Array.isArray(paths) || paths.length > 250) throw new Error('Choose no more than 250 files at once');
     let imported = 0;
@@ -123,10 +141,18 @@ export class SullaFilesIpcUploadService {
         const response = await this.filesClient.request(`/v1/files/import?collectionId=${ encodeURIComponent(collectionId) }&path=${ encodeURIComponent(target) }&conflict=keep-both`, init);
         if (!response.ok) throw new FilesApiError((await response.json().catch(() => ({})) as {error?:string}).error ?? `Files upload failed (${ response.status })`, response.status);
         await response.body?.cancel().catch(() => undefined);
-        await this.assertStableUpload(source, upload.file, upload.before, upload.size);
+        const warning = await this.verifyCommittedUpload(source, upload.file, upload.before, upload.size, upload.contentHash);
+        if (warning) console.warn(`[SullaFiles] Upload committed for ${ path.basename(source) }, but ${ warning }`);
+        imported++;
+        progress?.({
+          current:index + 1,
+          total:paths.length,
+          name:path.basename(source),
+          percent:100,
+          done:index + 1 === paths.length,
+          ...(warning ? { warning } : {}),
+        });
       } finally { sourceStream?.destroy(); await upload.file.close() }
-      imported++;
-      progress?.({ current:index + 1, total:paths.length, name:path.basename(source), percent:100, done:index + 1 === paths.length });
     }
     return imported;
   }
