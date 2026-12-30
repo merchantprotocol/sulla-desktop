@@ -5,7 +5,7 @@
 
 import type { MediaProbe } from './ProbeService';
 
-/** Estimates segmentation work at a conservative 4 frames per second (measured 6-8 fps on a 2-core agent container) for 1080p input. */
+/** Estimates segmentation work at a conservative 4 frames per second (measured 6.1 fps before and ~7.6 fps after segmenter speedup) for 1080p input. */
 export class BackgroundRemovalPreflight {
   private readonly deadlineMs = 30 * 60_000;
   private readonly safeDeadlineFraction = 0.9;
