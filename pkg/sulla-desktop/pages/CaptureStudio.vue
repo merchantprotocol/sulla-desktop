@@ -490,6 +490,8 @@ import { useRecorder } from './capture-studio/composables/useRecorder';
 import { useSettings } from './capture-studio/composables/useSettings';
 import { useSpeakerCapture } from './capture-studio/composables/useSpeakerCapture';
 import { useRmsWaveform, useAnalyserWaveform, levelToPercent } from './capture-studio/composables/useWaveform';
+import { CaptureSessionManifestWriter, CaptureSessionRepository } from './capture-studio/services/CaptureSessionRepository';
+import paths from '@pkg/utils/paths';
 
 
 // ─── Context menu for source switching ───
@@ -497,12 +499,20 @@ import type { CtxMenuItem } from './capture-studio/ContextMenuItem';
 
 const { ipcRenderer } = require('electron');
 const { shell } = require('electron');
+const sessionFs = require('fs');
+const sessionPath = require('path');
 const props = defineProps<{ tabId?: string }>();
 
 // ─── Composables ───
 const audioDriver = useAudioDriver();
 const mediaSources = useMediaSources();
-const recorder = useRecorder({ manageUnmount: false });
+const sessionRepository = new CaptureSessionRepository(
+  sessionPath.join(paths.sullaHome, 'captures'),
+  new CaptureSessionManifestWriter(sessionFs, sessionPath),
+  sessionFs,
+  sessionPath,
+);
+const recorder = useRecorder({ manageUnmount: false, sessionRepository });
 const inputTracker = useInputEventTracker(recorder.logEvent);
 const settings = useSettings();
 const diskSpace = useDiskSpace();
@@ -1218,13 +1228,13 @@ async function toggleRecord() {
       toggleRecord().finally(() => { _stoppingFromCritical = false });
     });
   } else {
-    // Capture session dir BEFORE stopSession clears it
-    const capturedSessionDir = recorder.getSessionDir();
     // Stop event tracking + mic/speaker capture
     inputTracker.stopTracking();
     await micRecording.stop();
     if (speakerCapture.mode.value === 'blackhole') await speakerCapture.stop();
     await recorder.stopSession();
+    // The recorder atomically moves its completed session out of .in-progress.
+    const capturedSessionDir = recorder.getSessionDir();
     lastSessionDir.value = capturedSessionDir;
     watchTrackFiles.value = readManifestTrackFiles(capturedSessionDir);
     mediaSources.endAllCameraRecordings();

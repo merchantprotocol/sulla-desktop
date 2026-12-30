@@ -222,18 +222,12 @@ export class CaptureStudioRpc {
   registerHandlers(): void {
     ipcMain.handle('capture-studio:get-sources', () => this.listSources());
 
-    ipcMain.on(RECORDING_STATE, (event: Electron.IpcMainEvent, state: { recording?: boolean; sessionDir?: string | null }) => {
+    ipcMain.on(RECORDING_STATE, (event: Electron.IpcMainEvent, state: { recording?: boolean }) => {
       const document = this.senderDocument(event);
       if (!document) return;
-      const wasRecording = this.recordingDocuments.has(document);
       const recording = state?.recording === true;
       this.setRecording(document, recording);
       if (this.activeDocument === document) this.broadcastRecordingState(recording);
-      if (wasRecording && !recording && state?.sessionDir) {
-        import('@pkg/main/sullaFilesCapture')
-          .then(({ getSullaFilesCaptureService }) => getSullaFilesCaptureService().saveRecording(state.sessionDir!))
-          .catch(error => console.warn('[CaptureStudioRpc] could not save recording to Files:', error));
-      }
     });
 
     ipcMain.on(RPC_REGISTER, (event: Electron.IpcMainEvent) => this.registerDocument(event));
