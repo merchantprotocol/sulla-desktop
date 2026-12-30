@@ -97,6 +97,8 @@ beforeEach(() => {
   fs.mkdirSync(mocks.sandbox.log, { recursive: true });
   fs.mkdirSync(mocks.sandbox.home, { recursive: true });
   writeExecutable(path.join(mocks.sandbox.bin, 'sudo'), 'exec "$@"');
+  // Fake docker: no running agent containers, so the Antigravity update path is never deferred by the host runner.
+  writeExecutable(path.join(mocks.sandbox.bin, 'docker'), 'exit 0');
   // Fake curl: fails unless a test supplies FAKE_AGY_INSTALL_SOURCE, then serves an installer that copies it to --dir.
   writeExecutable(path.join(mocks.sandbox.bin, 'curl'), [
     'echo "$@" >> "$FAKE_LOG/curl"',
@@ -110,6 +112,8 @@ beforeEach(() => {
     'prefix=; spec=',
     'while [ $# -gt 0 ]; do case "$1" in --prefix|--cache) [ "$1" = --prefix ] && prefix=$2; shift ;; -*|install) ;; *) spec=$1 ;; esac; shift; done',
     'echo "$spec" >> "$FAKE_LOG/npm-installs"',
+    // Optional gate: hold the install open until the test creates $FAKE_NPM_GATE.
+    'if [ -n "${FAKE_NPM_GATE:-}" ]; then n=0; while [ ! -e "$FAKE_NPM_GATE" ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n + 1)); done; fi',
     'if [ "${FAKE_NPM_FAIL:-0}" = 1 ]; then echo "npm ERR! synthetic failure"; exit 1; fi',
     'case "$spec" in @anthropic-ai/claude-code@*) cli=claude ;; @openai/codex@*) cli=codex ;; *) exit 1 ;; esac',
     'version=${FAKE_NPM_VERSION:-${spec##*@}}',
@@ -195,6 +199,27 @@ describe('pinned provider CLIs in the VM', () => {
 
     expect(run(path.join(mocks.sandbox.bin, 'claude'), '--version')).toContain(CLAUDE_PIN);
     expect(npmInstalls()).toEqual([`@anthropic-ai/claude-code@${ CLAUDE_PIN }`]);
+  });
+
+  // Story: A chat that needs Claude while Sulla's startup upgrade is running starts right away on the current CLI
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-c (epic review fix)
+  // Catches: a turn-time ensure blocking on the whole startup npm upgrade instead of its fast presence check
+  it('returns the fast presence check for a turn-time ensure while the startup upgrade is still installing', async() => {
+    fakeCli(path.join(mocks.sandbox.bin, 'claude'), OLD_CLAUDE);
+    const gate = path.join(mocks.sandbox.root, 'npm-gate');
+    mocks.sandbox.env.FAKE_NPM_GATE = gate;
+
+    const startup = ensureGuestCli('claude', { upgradeExisting: true });
+    await vi.waitFor(() => expect(npmInstalls()).toEqual([`@anthropic-ai/claude-code@${ CLAUDE_PIN }`]), { timeout: 10_000, interval: 25 });
+
+    // npm is held open, so this only resolves if the turn did not wait on the startup upgrade.
+    await expect(ensureGuestCli('claude')).resolves.toBeUndefined();
+    expect(run(path.join(mocks.sandbox.bin, 'claude'), '--version')).toContain(OLD_CLAUDE);
+
+    fs.writeFileSync(gate, '');
+    await expect(startup).resolves.toBeUndefined();
+    expect(run(path.join(mocks.sandbox.bin, 'claude'), '--version')).toContain(CLAUDE_PIN);
+    expect(npmInstalls()).toHaveLength(1);
   });
 });
 

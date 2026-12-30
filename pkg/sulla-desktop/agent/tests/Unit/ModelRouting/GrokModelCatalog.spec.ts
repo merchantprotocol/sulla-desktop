@@ -14,7 +14,7 @@ vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ getPendingCredential: 
 vi.mock('@pkg/utils/firstRunTraceSink', () => ({ firstRunTrace: vi.fn() }));
 
 import { GrokModelCatalog } from '../../../languagemodels/GrokModelCatalog';
-import { GrokService } from '../../../languagemodels/GrokService';
+import { GrokClientVersionRejectedError, GrokService } from '../../../languagemodels/GrokService';
 import { effectiveModelChoice } from '../../../languagemodels/threadModelChoice';
 
 describe('GrokModelCatalog', () => {
@@ -164,6 +164,26 @@ describe('GrokModelCatalog', () => {
     } finally {
       error.mockRestore();
       vi.unstubAllGlobals();
+    }
+  });
+  // Story: When xAI raises its minimum Grok client version, Jonathon keeps his model picker and sees why it can't refresh
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-f (epic review fix)
+  // Catches: a 426 on refresh blanking a known-good model list, or another account's models leaking in as the fallback
+  it('falls back to the last good same-account models on a 426 refresh and surfaces the rejection otherwise', async() => {
+    const rejection = new GrokClientVersionRejectedError('HTTP 426: synthetic upgrade required');
+    const transport = { getModels: vi.fn()
+      .mockResolvedValueOnce({ data: [{ id: 'grok-4.6' }] })
+      .mockRejectedValue(rejection) };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const catalog = new GrokModelCatalog(transport);
+      const good = await catalog.list({ accountId: 'synthetic-a' });
+      expect(good.map(model => model.id)).toEqual(['grok-4.6']);
+
+      await expect(catalog.list({ forceRefresh: true, accountId: 'synthetic-a' })).resolves.toEqual(good);
+      await expect(catalog.list({ forceRefresh: true, accountId: 'synthetic-b' })).rejects.toBeInstanceOf(GrokClientVersionRejectedError);
+    } finally {
+      warn.mockRestore();
     }
   });
 });
