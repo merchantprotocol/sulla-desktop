@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { open, readFile, stat, writeFile } from 'node:fs/promises';
-import path from 'node:path';
 import { MediaOutputService } from './MediaOutputService';
 import { MediaProcessRunner } from './MediaProcessRunner';
 import { MediaResultService } from './MediaResultService';
@@ -87,7 +85,7 @@ export class VisualToolService {
     let transcript: TranscriptData;
     let sourceVideo = options.video;
     try {
-      const raw = JSON.parse(await readFile(input, 'utf8'));
+      const raw = JSON.parse(await this.files.readFile(input));
       transcript = this.transcripts.parseTranscript(raw.transcript || raw, true);
     } catch {
       const media = await this.validation.media(input, 'input', 'video');
@@ -101,7 +99,7 @@ export class VisualToolService {
     const outputs = [srt];
     let videoOutput: string | undefined;
     try {
-      await writeFile(srt, this.subtitles.toSrt(captionSegments), 'utf8');
+      await this.files.writeFile(srt, this.subtitles.toSrt(captionSegments));
       let verification: Record<string, unknown> = { captionSegments: captionSegments.length, durationCovered: captionSegments.at(-1)?.end, maxCharsPerLine: options.maxCharsPerLine || 42, maxLines: options.maxLines || 2 };
       if (options.burnIn) {
         if (!sourceVideo) throw new Error('burnIn requires video when input is a transcript JSON file');
@@ -115,7 +113,7 @@ export class VisualToolService {
         await this.runner.runFfmpeg(ffmpeg, ['-i', media.path, '-vf', `subtitles='${ filterPath }':force_style='${ style }'`, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-fps_mode', 'cfr', '-r', String(frameRate), '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', videoOutput]);
         verification = { ...verification, burnIn: true, burnedVideo: videoOutput, video: (await this.results.output(videoOutput)).verification };
       }
-      const srtStat = await stat(srt);
+      const srtStat = await this.files.stat(srt);
       return { ok: true, outputs, verification: { ...verification, subtitleFileSize: srtStat.size }, warnings: [] };
     } catch (error) {
       await this.files.cleanup(outputs);
@@ -203,7 +201,7 @@ export class VisualToolService {
       const probe = await this.probes.inspect(target, true);
       const video = probe.streams.find(stream => stream.type === 'video');
       const audio = probe.streams.find(stream => stream.type === 'audio');
-      const faststart = await this.hasFaststart(target);
+      const faststart = await this.files.hasFaststart(target);
       if (Number(video?.width) !== config.width || Number(video?.height) !== config.height) throw new Error(`export resolution mismatch for ${ preset }: got ${ video?.width }x${ video?.height }`);
       if (video?.codec !== 'h264') throw new Error(`export expected H.264 but produced ${ video?.codec || 'no video' }`);
       if (!audio || audio.codec !== 'aac' || Number(audio.sampleRate) !== 48000 || Number(audio.channels) !== 2) throw new Error('export expected AAC 48 kHz stereo audio');
@@ -259,18 +257,6 @@ export class VisualToolService {
     if (position === 'left') return { x: 'w*0.06', y: 'h*0.88' };
     if (position === 'right') return { x: 'w*0.94-text_w', y: 'h*0.88' };
     return { x: type === 'logo' ? 'W-w-24' : '(w-text_w)/2', y: type === 'lower_third' ? 'h*0.78' : 'h*0.88' };
-  }
-
-  private async hasFaststart(file: string): Promise<boolean> {
-    const handle = await open(file, 'r');
-    try {
-      const buffer = Buffer.alloc(4 * 1024 * 1024);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      const content = buffer.subarray(0, bytesRead).toString('latin1');
-      const moov = content.indexOf('moov');
-      const mdat = content.indexOf('mdat');
-      return moov >= 0 && (mdat < 0 || moov < mdat);
-    } finally { await handle.close(); }
   }
 
   private diskError(error: unknown, output: string): Error {
