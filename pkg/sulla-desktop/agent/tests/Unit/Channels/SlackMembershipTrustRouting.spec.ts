@@ -463,7 +463,7 @@ describe('Slack settings IPC and data sources', () => {
   it('retains another account’s registration error after a different account succeeds', async() => {
     // risk: one connected Slack account must not hide another workspace's ownership or verification failure
     const cloud = { registerWorkspace: vi.fn(async(_app: string, _team: string, accountId: string) => {
-      if (accountId === 'a2') throw new Error('slack_ownership_mismatch');
+      if (accountId === 'a1') throw new Error('slack_ownership_mismatch');
       return { ok: true as const, signingSecretStored: true, claimStatus: 'verified' as const };
     }) };
     const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), {
