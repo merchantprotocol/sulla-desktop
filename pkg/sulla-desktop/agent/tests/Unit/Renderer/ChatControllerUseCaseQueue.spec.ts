@@ -117,10 +117,13 @@ describe('ChatController human queue routing', () => {
     // risk: Send now must not discard binary attachment data, but Stop must leave the row explicitly sendable
     const controller = new ChatController();
     const send = vi.fn();
+    const cancelSends = vi.fn(() => true);
     const inject = vi.fn();
     const image = { id: newAttachmentId(), name: 'diagram.png', kind: 'image' as const, size: '8 B' };
     controller.setSendHandler(send);
     controller.setInjectHandler(inject);
+    // A stopped sendId must be retired before an explicit retry can use a fresh one.
+    controller.setRunHandlers({ onCancelSends: cancelSends });
     controller.transitionRun({ type: 'send', messageId: newMessageId() });
     controller.send('', [image]);
     const queued = controller.queue.value[0];
@@ -137,6 +140,7 @@ describe('ChatController human queue routing', () => {
     controller.injectQueuedMessage(queued.id);
     expect(inject).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledWith('(attached)', [image], expect.objectContaining({ route: 'idle', path: 'sent_fresh' }));
+    expect(cancelSends).toHaveBeenCalledWith([queued.sendId]);
     controller.dispose();
   });
 
@@ -189,6 +193,7 @@ describe('ChatController human queue routing', () => {
   it('keeps rows paused after Stop and only sends one after an explicit retry', async() => {
     // risk: Stop must not turn a visible waiting send into an automatic new turn
     const controller = new ChatController();
+    const cancelSends = vi.fn(() => true);
     const send = vi.fn((text: string, _attachments: any[], options: any) => {
       controller.acknowledgeHumanSend({
         sendId: options.sendId, threadId: controller.thread.value.id,
@@ -196,6 +201,8 @@ describe('ChatController human queue routing', () => {
       });
     });
     controller.setSendHandler(send);
+    // A stopped sendId must be retired before an explicit retry can use a fresh one.
+    controller.setRunHandlers({ onCancelSends: cancelSends });
     controller.transitionRun({ type: 'send', messageId: newMessageId() });
     controller.send('keep until I retry');
     const queued = controller.queue.value[0];
@@ -211,6 +218,7 @@ describe('ChatController human queue routing', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(send).toHaveBeenCalledTimes(1);
+    expect(cancelSends).toHaveBeenCalledWith([queued.sendId]);
     expect(controller.queue.value).toHaveLength(0);
     controller.dispose();
   });
