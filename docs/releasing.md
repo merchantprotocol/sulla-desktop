@@ -114,6 +114,7 @@ test Mac has relaunched successfully.
    VERSION=1.8.3-nightly.20261222.1
    gh workflow run package.yaml --ref main \
      -f publish_channel=nightly-staged \
+     -f arch=all \
      -f nightly_version="$VERSION"
    ```
 

@@ -231,6 +231,13 @@ jobs:
   # commit on every release.
   runtime:
     needs: [ref-guard, freeze-gate]
+    # A called workflow can never get more token permissions than its caller.
+    # sulla-runtime.yml's publish job declares contents: write (skipped here via
+    # skip_publish, but GitHub checks permissions before any job starts). Without
+    # this grant the run inherits the org default token, and the praxeic org's
+    # read-only default makes the whole run a startup_failure with zero jobs.
+    permissions:
+      contents: write
     uses: ./.github/workflows/sulla-runtime.yml
     with:
       skip_publish: true
