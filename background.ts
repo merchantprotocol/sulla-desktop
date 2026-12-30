@@ -780,6 +780,18 @@ Electron.app.whenReady().then(async() => {
       // a too-small Mac never gets a VM and the first boot uses the chosen size.
       console.log('[FirstRun] Fresh install; the workspace starts after Welcome');
       firstRunTrace('wizard', 'fresh install: waiting for Welcome before starting the workspace');
+      const firstRunWindow = window.getWindow('first-run') as (Electron.BrowserWindow & { firstRunWindowLoaded?: boolean }) | null;
+
+      if (firstRunWindow && !firstRunWindow.isDestroyed()) {
+        const firstRunContents = firstRunWindow.webContents;
+        const emitWelcomeLoaded = () => mainEvents.emit('first-run-awaiting-welcome');
+
+        if (firstRunWindow.firstRunWindowLoaded) {
+          emitWelcomeLoaded();
+        } else if (firstRunContents.isLoadingMainFrame()) {
+          firstRunContents.once('did-finish-load', emitWelcomeLoaded);
+        }
+      }
     } else {
       console.log(`[startup-perf] calling startBackend at ${ Date.now() }`);
       let backendT = Date.now();
