@@ -66,7 +66,7 @@ class FakeFiles:
             self.content_requests.append(wanted)
             etag = {"ETag": '"v1"', "X-Sulla-Source-Hash": "h"}
             if wanted:
-                start, _, end = re.fullmatch(r"bytes=(\d*)-(\d*)", wanted).groups()
+                start, end = re.fullmatch(r"bytes=(\d*)-(\d*)", wanted).groups()
                 first, last = int(start), min(int(end) if end else SIZE - 1, SIZE - 1)
                 data = synthetic(first, last + 1)
                 self.content_bytes_served += len(data)
