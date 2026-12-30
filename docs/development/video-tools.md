@@ -59,8 +59,9 @@ to fit the safe width, then ellipsizes.
 
 `remove_or_blur_background` is synchronous and has a 30-minute tool deadline.
 Before segmentation it probes the video and estimates work at a conservative
-~4 processed frames/second for 1080p (measured 6-8 fps on a 2-core agent
-container), adjusting for source frame rate and larger pixel dimensions; a video
+~4 processed frames/second for 1080p (measured 6.1 fps before and ~7.6 fps after
+the segmenter speedup on a 2-core agent container), adjusting for source frame
+rate and larger pixel dimensions; a video
 with unknown duration skips the estimate. Jobs estimated above 27 minutes fail early; trim the source
 into shorter parts with `sulla video/trim`, process each part, then join the outputs
 with `sulla video/concat`. A concurrent background-removal call targeting the same
