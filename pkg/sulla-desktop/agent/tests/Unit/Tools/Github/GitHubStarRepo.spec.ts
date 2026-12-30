@@ -100,7 +100,7 @@ describe('createGitHubOctokit null-body status handling', () => {
 
     const octokit = await createGitHubOctokit(SYNTHETIC_GITHUB_CTX);
     const response = await octokit.request('PUT /user/starred/{owner}/{repo}', {
-      owner: 'merchantprotocol',
+      owner: 'praxeic',
       repo:  'sulla-desktop',
     });
 
@@ -122,7 +122,7 @@ describe('createGitHubOctokit null-body status handling', () => {
     let caught: unknown;
     try {
       await octokit.request('GET /repos/{owner}/{repo}', {
-        owner: 'merchantprotocol',
+        owner: 'praxeic',
         repo:  'sulla-desktop',
       });
     } catch (error) {
@@ -134,7 +134,7 @@ describe('createGitHubOctokit null-body status handling', () => {
     expect((caught as { status?: number })?.status).toBe(304);
   });
 
-  // Story: A user can star merchantprotocol/sulla-desktop end-to-end through createGitHubOctokit and GitHubStarRepoService
+  // Story: A user can star praxeic/sulla-desktop end-to-end through createGitHubOctokit and GitHubStarRepoService
   // Asked: 2026-12-18 · Source: Epic PR #4242 (Sulla Cloud Feedback, Open GitHub Star, Testimonial & Referral Funnels)
   // Catches: starRepoForAuthenticatedUser failing when GitHub returns 204 No Content via the vault broker
   it('completes starRepoForAuthenticatedUser cleanly on brokered 204 and fetches stargazers count on 200', async() => {
@@ -154,8 +154,8 @@ describe('createGitHubOctokit null-body status handling', () => {
     expect(result).toEqual({
       starred:         true,
       method:          'github_api',
-      repository:      'merchantprotocol/sulla-desktop',
-      url:             'https://github.com/merchantprotocol/sulla-desktop',
+      repository:      'praxeic/sulla-desktop',
+      url:             'https://github.com/praxeic/sulla-desktop',
       stargazersCount: 1337,
     });
   });
@@ -165,10 +165,10 @@ describe('GitHubStarRepoService & GitHubStarRepoWorker', () => {
   // Story: A user can star the default Sulla Desktop repository or a custom owner/repo via github_star_repo
   // Asked: 2026-12-18 · Source: Epic PR #4242 (Sulla Cloud Feedback, Open GitHub Star, Testimonial & Referral Funnels)
   // Catches: wrong default repository target, dropped custom owner/repo parameters, or failed JSON response formatting
-  it('stars default merchantprotocol/sulla-desktop and custom owner/repo through the service and tool worker', async() => {
+  it('stars default praxeic/sulla-desktop and custom owner/repo through the service and tool worker', async() => {
     const starRepoForAuthenticatedUser = vi.fn(async() => ({ status: 204 }));
     const getRepo = vi.fn(async({ owner, repo }: { owner: string; repo: string }) => ({
-      data: { stargazers_count: owner === 'merchantprotocol' && repo === 'sulla-desktop' ? 42 : 99 },
+      data: { stargazers_count: owner === 'praxeic' && repo === 'sulla-desktop' ? 42 : 99 },
     }));
     const fakeOctokit: GitHubStarOctokitLike = {
       activity: { starRepoForAuthenticatedUser },
@@ -185,12 +185,12 @@ describe('GitHubStarRepoService & GitHubStarRepoWorker', () => {
     expect(JSON.parse(String(defaultCall.result))).toEqual({
       starred:         true,
       method:          'github_api',
-      repository:      'merchantprotocol/sulla-desktop',
-      url:             'https://github.com/merchantprotocol/sulla-desktop',
+      repository:      'praxeic/sulla-desktop',
+      url:             'https://github.com/praxeic/sulla-desktop',
       stargazersCount: 42,
     });
     expect(starRepoForAuthenticatedUser).toHaveBeenCalledWith({
-      owner: 'merchantprotocol',
+      owner: 'praxeic',
       repo:  'sulla-desktop',
     });
 
@@ -224,8 +224,8 @@ describe('GitHubStarRepoService & GitHubStarRepoWorker', () => {
     expect(result).toEqual({
       starred:         true,
       method:          'github_api',
-      repository:      'merchantprotocol/sulla-desktop',
-      url:             'https://github.com/merchantprotocol/sulla-desktop',
+      repository:      'praxeic/sulla-desktop',
+      url:             'https://github.com/praxeic/sulla-desktop',
       stargazersCount: undefined,
     });
   });
@@ -235,11 +235,11 @@ describe('GitHubStarRepoService & GitHubStarRepoWorker', () => {
   // Catches: path traversal or URL injection via owner/repo inputs
   it.each([
     { owner: '../evil', repo: 'repo' },
-    { owner: 'merchantprotocol', repo: 'a/b' },
+    { owner: 'praxeic', repo: 'a/b' },
     { owner: '  ', repo: 'sulla-desktop' },
     { owner: '.', repo: 'sulla-desktop' },
     { owner: '..', repo: 'sulla-desktop' },
-    { owner: 'merchantprotocol', repo: 'repo?foo=1' },
+    { owner: 'praxeic', repo: 'repo?foo=1' },
   ])('rejects invalid repository segments $owner / $repo without calling octokit or openUrl', async(input) => {
     const createOctokit = vi.fn();
     const openUrl = vi.fn();
@@ -267,12 +267,12 @@ describe('GitHubStarRepoService & GitHubStarRepoWorker', () => {
       starred:        false,
       method:         'browser_fallback',
       fallbackOpened: true,
-      repository:     'merchantprotocol/sulla-desktop',
-      url:            'https://github.com/merchantprotocol/sulla-desktop',
+      repository:     'praxeic/sulla-desktop',
+      url:            'https://github.com/praxeic/sulla-desktop',
       reason:         'github_not_connected',
       hint:           GitHubStarRepoService.FALLBACK_HINT,
     });
-    expect(openUrl).toHaveBeenCalledWith('https://github.com/merchantprotocol/sulla-desktop');
+    expect(openUrl).toHaveBeenCalledWith('https://github.com/praxeic/sulla-desktop');
 
     // HTTP 403 and 404 from starRepoForAuthenticatedUser fall back with github_token_missing_star_scope.
     for (const status of [403, 404]) {
