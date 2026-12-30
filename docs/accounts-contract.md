@@ -3,7 +3,7 @@
 Sulla Accounts is the identity broker for one Sulla Desktop installation. It runs only in `desktop`
 mode on port `3020` and accepts nothing else. The hosted/server side (Keycloak authority, hosted
 console sessions, platform admin API, hosted membership resolver) lives in
-[`merchantprotocol/sulla-server`](https://github.com/merchantprotocol/sulla-server) and is not
+[`praxeic/sulla-server`](https://github.com/praxeic/sulla-server) and is not
 documented or shipped from this repository. Desktop only joins an org server as a client, by URL
 and OIDC enrollment (below).
 
@@ -145,7 +145,7 @@ compare the full context tuple.
 Workflow schedules never persist a user bearer or send runner tokens to Accounts. The workflow
 manager persists only the opaque grant returned by Accounts and treats it as a secret.
 
-Grants are issued by the joined org server's Accounts (`merchantprotocol/sulla-server`); Desktop only resolves and revokes them.
+Grants are issued by the joined org server's Accounts (`praxeic/sulla-server`); Desktop only resolves and revokes them.
 
 At every scheduled fire, catch-up, delayed continuation, and wait resume, the workflow manager
 calls `POST /v1/private/schedule-grants/resolve` with its normal

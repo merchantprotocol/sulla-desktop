@@ -153,9 +153,9 @@ class BirchCatalogCredentialScoper {
 
 class GitHubStarCatalogCredentialScoper {
   private static readonly TOOL_NAME = 'github_star_repo';
-  private static readonly DEFAULT_OWNER = 'merchantprotocol';
+  private static readonly DEFAULT_OWNER = 'praxeic';
   private static readonly DEFAULT_REPO = 'sulla-desktop';
-  private static readonly DEFAULT_REPOSITORY = 'merchantprotocol/sulla-desktop';
+  private static readonly DEFAULT_REPOSITORY = 'praxeic/sulla-desktop';
   private static readonly MISSING_ACCOUNT_ERROR_MESSAGE = 'No local vault account is configured for github';
 
   isStarRepoTool(toolName: string): boolean {

@@ -18,6 +18,7 @@ import merge from 'lodash/merge';
 import omit from 'lodash/omit';
 import yaml from 'yaml';
 
+import { FilesFuseConfigHashLabel } from './FilesFuseConfigHashLabel';
 import { SULLA_FILES_FUSE_HEALTHCHECK, SULLA_FILES_HEALTHCHECK } from './sullaFilesHealthchecks';
 import { decideFilesFuseRecovery, hashFilesFuseServiceDefinition, toFilesFuseContainerState } from './sullaFilesFuseRecovery';
 import { Architecture, BackendError, BackendEvents, BackendProgress, BackendSettings, execOptions, FailureDetails, RestartReasons, State, VMBackend, VMExecutor } from './backend';
@@ -1803,7 +1804,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
 
     if (filesFuseService) {
       this.#filesFuseConfigHash = hashFilesFuseServiceDefinition(filesFuseService);
-      filesFuseService.labels = { ...(filesFuseService.labels ?? {}), 'com.merchantprotocol.sulla.files-fuse-config-hash': this.#filesFuseConfigHash };
+      const labels = Object.fromEntries(Object.entries(filesFuseService.labels ?? {}).filter(([key]) => key !== FilesFuseConfigHashLabel.LEGACY_KEY));
+      filesFuseService.labels = { ...labels, ...FilesFuseConfigHashLabel.labelsFor(this.#filesFuseConfigHash) };
       composeYaml = yaml.stringify(compose, { defaultStringType: 'QUOTE_DOUBLE' });
       composeYaml = composeYaml.replace(/\{\{sullaFunctionsDir\}\}/g, sullaFunctionsDir);
       composeYaml = composeYaml.replace(/\{\{sullaRuntimeTempDir\}\}/g, sullaRuntimeTempDir);
@@ -1917,10 +1919,11 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     const target = this.#composeTargets.find(candidate => candidate.service === 'sulla_files_fuse');
 
     if (!target || !this.#filesFuseConfigHash) return;
-    const output = (await this.execCommand({ capture: true, root: true, expectFailure: true }, 'docker', 'inspect', '--format',
-      '{{.State.Status}} {{index .Config.Labels "com.merchantprotocol.sulla.files-fuse-config-hash"}}', target.container).catch(() => '')).trim();
+    const output = await this.execCommand({ capture: true, root: true, expectFailure: true }, 'docker', 'inspect', '--format',
+      FilesFuseConfigHashLabel.inspectFormat(true), target.container).catch(() => '');
+    const { hash } = FilesFuseConfigHashLabel.parse(output);
 
-    if (toFilesFuseContainerState(output) !== 'running' || output.split(/\s+/)[1] === this.#filesFuseConfigHash) return;
+    if (toFilesFuseContainerState(output) !== 'running' || hash === this.#filesFuseConfigHash) return;
     console.warn('[Sulla] Files FUSE adapter definition changed; recreating the adapter (stable service hash changed)');
     await reconcileComposeService({ composeCommand: ['docker', 'compose', '-f', '/tmp/sulla-docker-compose.yml', '-p', 'sulla'], service: target.service,
       run: (...command) => this.execCommand({ root: true }, ...command) });
@@ -1995,10 +1998,10 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
           // The mount manager only marks this after a failed mount probe and a
           // successful stale-layer detach. Restart the live process in-place;
           // a container recreate would break every consumer's bind mount.
-          const inspectOutput = (await this.execCommand({ capture: true, root: true, expectFailure: true },
-            'docker', 'inspect', '--format', '{{.State.Status}} {{index .Config.Labels "com.merchantprotocol.sulla.files-fuse-config-hash"}}', 'sulla_files_fuse').catch(() => '')).trim();
+          const inspectOutput = await this.execCommand({ capture: true, root: true, expectFailure: true },
+            'docker', 'inspect', '--format', FilesFuseConfigHashLabel.inspectFormat(true), 'sulla_files_fuse').catch(() => '');
+          const { hash: runningConfigHash } = FilesFuseConfigHashLabel.parse(inspectOutput);
           const state = toFilesFuseContainerState(inspectOutput);
-          const runningConfigHash = inspectOutput.split(/\s+/)[1];
           const action = decideFilesFuseRecovery({
             containerState: state,
             imageChanged: false,
@@ -2238,7 +2241,8 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
                   await startOptionalService(service);
                 } else {
                   const imageChanged = state === 'running healthy' && await this.#imageFreshness.isStale(container, service, generation);
-                  const runningConfigHash = (await this.execCommand({ capture: true, root: true, expectFailure: true }, 'docker', 'inspect', '--format', '{{index .Config.Labels "com.merchantprotocol.sulla.files-fuse-config-hash"}}', container).catch(() => '')).trim();
+                  const inspectOutput = await this.execCommand({ capture: true, root: true, expectFailure: true }, 'docker', 'inspect', '--format', FilesFuseConfigHashLabel.inspectFormat(false), container).catch(() => '');
+                  const { hash: runningConfigHash } = FilesFuseConfigHashLabel.parse(inspectOutput);
                   const recovery = decideFilesFuseRecovery({
                     containerState: 'running', imageChanged,
                     configChanged: !!this.#filesFuseConfigHash && runningConfigHash !== this.#filesFuseConfigHash,

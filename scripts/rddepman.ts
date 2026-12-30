@@ -22,7 +22,7 @@ import {
 } from 'scripts/lib/dependencies';
 
 const MAIN_BRANCH = 'main';
-const GITHUB_OWNER = process.env.GITHUB_REPOSITORY?.split('/')[0] || 'merchantprotocol';
+const GITHUB_OWNER = process.env.GITHUB_REPOSITORY?.split('/')[0] || 'praxeic';
 const GITHUB_REPO = process.env.GITHUB_REPOSITORY?.split('/')[1] || 'sulla-desktop';
 
 interface VersionComparison {

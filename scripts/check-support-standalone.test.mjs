@@ -93,7 +93,7 @@ test('extractSpecifiers strips comments while preserving URL strings, template l
   const source = [
     "// import '@pkg/agent/line-comment';",
     "/*\n * import '@pkg/agent/block-comment';\n * require('@pkg/vault-broker');\n */",
-    "const repoUrl = 'https://github.com/merchantprotocol/sulla-desktop';",
+    "const repoUrl = 'https://github.com/praxeic/sulla-desktop';",
     "import './after-url-string';",
     "const blockMarkers = '/* not a comment';",
     "import './after-block-marker-string';",

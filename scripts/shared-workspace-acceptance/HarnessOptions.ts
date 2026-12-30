@@ -42,7 +42,7 @@ export const USAGE = `Shared-workspace acceptance harness (W1-W3, W7, W8). Run i
     ./scripts/shared-workspace-acceptance/run.ts [options]
 
   --scenarios <list>       w1,w2,w3,w7,w8 (default w2,w3)
-  --repo <owner/name>      repo whose shared workspace is measured (default merchantprotocol/sulla-desktop)
+  --repo <owner/name>      repo whose shared workspace is measured (default praxeic/sulla-desktop)
   --mode shared|sandboxed  run mode for W1 load agents and W3 (default shared)
   --levels <n,n,...>       W1 agent counts; the first is the baseline (default 10,150)
   --w7-agents <n>          W7 level and W3 agent count (default 500)
@@ -70,7 +70,7 @@ Exit: 0 all selected checks pass, 1 a check failed, 2 refused or invalid options
 export class HarnessOptionsParser {
   parse(argv: string[]): HarnessOptions {
     const options: HarnessOptions = {
-      scenarios: ['w2', 'w3'], repo: 'merchantprotocol/sulla-desktop', mode: 'shared', levels: [10, 150], w7Agents: 500,
+      scenarios: ['w2', 'w3'], repo: 'praxeic/sulla-desktop', mode: 'shared', levels: [10, 150], w7Agents: 500,
       samples: 5, joins: 5, extraAgents: 10, w8Sandboxed: 10, loadAgent: 'haiku-worker', referenceAgent: 'haiku-worker',
       reference: 'delegated', rampTimeoutMs: 1800_000, taskExtra: {}, sparse: [], warm: false, keepWarmed: false, image: null,
       uid: null, gid: null, perfLog: null, jsonOut: null, minFreeBytes: 5e9, dryRun: false, help: false,

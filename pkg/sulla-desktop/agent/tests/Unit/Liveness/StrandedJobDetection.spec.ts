@@ -109,7 +109,7 @@ const isStranded = (t: AgentJobTask) => t.status !== 'running' && String(t.summa
 // Catches: a worker with no container staying "running" for 2 h, or a stranded result without the branch/followUpOf needed to resume
 describe('R3 stranded spawned jobs', () => {
   it('flags a hidden worker stranded on the sweep after its container disappears, with a resumable result', async() => {
-    const fleet = new Fleet([job('job-hidden', [task('worker-1', { branch: 'fix/b-stranded-jobs', workspaceRepo: 'merchantprotocol/sulla-desktop' })])]);
+    const fleet = new Fleet([job('job-hidden', [task('worker-1', { branch: 'fix/b-stranded-jobs', workspaceRepo: 'praxeic/sulla-desktop' })])]);
     fleet.world.container['worker-1'] = true;
     expect(await fleet.at(2 * MINUTE).sweep()).toBe(0);
     expect(fleet.task('job-hidden').status).toBe('running');
