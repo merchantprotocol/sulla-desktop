@@ -64,7 +64,7 @@ process.stdin.on('data',chunk=>input+=chunk).on('end',()=>{
         let snapshotStat, snapshotToken;
         try{snapshotStat=fs.statSync(resolved);try{snapshotToken=JSON.parse(fs.readFileSync(resolved,'utf8')).token;}catch{snapshotToken=null;}}catch(error){if(error&&error.code==='ENOENT'){value=create();break;}throw error;}
         if(Date.now()-snapshotStat.mtimeMs<=staleAfterMs){value=false;break;}
-        const reclaimPath=`${resolved}.reclaim`, reclaimToken=String(args.token||''), reclaimStaleAfterMs=10_000;
+        const reclaimPath=resolved+'.reclaim', reclaimToken=String(args.token||''), reclaimStaleAfterMs=10_000;
         const acquireReclaim=()=>{
           try{fs.writeFileSync(reclaimPath,JSON.stringify({token:reclaimToken}),{flag:'wx',mode:0o600});return true;}
           catch(error){
