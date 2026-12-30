@@ -22,8 +22,8 @@ export class ClipEditingService {
     private readonly results = new MediaResultService(),
   ) {}
 
-  async frames(input: string, options: { times?: number[]; every?: number; count?: number; width?: number; output?: string; allowInProgress?: boolean } = {}): Promise<Record<string, unknown>> {
-    const media = await this.validation.media(input, 'input', 'video', options.allowInProgress);
+  async frames(input: string, options: { times?: number[]; every?: number; count?: number; width?: number; output?: string } = {}): Promise<Record<string, unknown>> {
+    const media = await this.validation.media(input, 'input', 'video');
     const duration = this.validation.duration(media.probe);
     const times = options.times?.length ? options.times : this.frameTimes(duration, options.every, options.count ?? 5);
     if (!times.length || times.length > 100) throw new Error('frames requires 1–100 timestamps');
@@ -46,8 +46,8 @@ export class ClipEditingService {
     }
   }
 
-  async contactSheet(input: string, options: { columns?: number; rows?: number; width?: number; output?: string; allowInProgress?: boolean } = {}): Promise<Record<string, unknown>> {
-    const media = await this.validation.media(input, 'input', 'video', options.allowInProgress);
+  async contactSheet(input: string, options: { columns?: number; rows?: number; width?: number; output?: string } = {}): Promise<Record<string, unknown>> {
+    const media = await this.validation.media(input, 'input', 'video');
     const duration = this.validation.duration(media.probe);
     const columns = Math.max(1, Math.min(12, Math.round(options.columns || 4)));
     const rows = Math.max(1, Math.min(12, Math.round(options.rows || 3)));
@@ -67,18 +67,19 @@ export class ClipEditingService {
     }
   }
 
-  async trim(input: string, options: { start: number; end?: number; duration?: number; accurate?: boolean; output?: string; allowInProgress?: boolean }): Promise<Record<string, unknown>> {
-    const media = await this.validation.media(input, 'input', undefined, options.allowInProgress);
+  async trim(input: string, options: { start: number; end?: number; duration?: number; accurate?: boolean; output?: string }): Promise<Record<string, unknown>> {
+    const media = await this.validation.media(input, 'input', 'video');
     const total = this.validation.duration(media.probe);
     const start = Number(options.start);
     const end = options.end === undefined ? start + Number(options.duration) : Number(options.end);
     if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > total + 0.05) throw new Error(`Invalid trim range ${ start }–${ end } for ${ total.toFixed(3) } second media`);
+    const frameRate = Number(media.probe.streams.find(stream => stream.type === 'video')?.frameRate || 30);
     const output = await this.files.allocate('trim', 'mp4', options.output, [media.path]);
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
     try {
       const args = options.accurate === false
         ? ['-ss', String(start), '-i', media.path, '-t', String(end - start), '-map', '0:v?', '-map', '0:a?', '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-movflags', '+faststart', output]
-        : ['-ss', String(start), '-i', media.path, '-t', String(end - start), '-map', '0:v?', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', output];
+        : ['-ss', String(start), '-i', media.path, '-t', String(end - start), '-map', '0:v?', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-fps_mode', 'cfr', '-r', String(frameRate), '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', output];
       await this.runner.runFfmpeg(ffmpeg, args);
       const result = await this.results.output(output, { requestedRange: { start, end }, expectedDuration: end - start, durationToleranceSeconds: 0.1 });
       const actualDuration = Number((result.verification as any).duration || 0);
@@ -90,8 +91,8 @@ export class ClipEditingService {
     }
   }
 
-  async cut(input: string, segments: EditSegment[], mode: 'keep' | 'remove' = 'keep', output?: string, allowInProgress = false): Promise<Record<string, unknown>> {
-    const media = await this.validation.media(input, 'input', 'video', allowInProgress);
+  async cut(input: string, segments: EditSegment[], mode: 'keep' | 'remove' = 'keep', output?: string): Promise<Record<string, unknown>> {
+    const media = await this.validation.media(input, 'input', 'video');
     const duration = this.validation.duration(media.probe);
     const kept = mode === 'keep' ? this.validSegments(segments, duration) : this.complement(this.validSegments(segments, duration), duration);
     if (!kept.length) throw new Error('cut leaves no media to write');
@@ -99,7 +100,7 @@ export class ClipEditingService {
     const edlPath = `${ target }.edl.json`;
     try {
       await writeFile(edlPath, `${ JSON.stringify({ source: media.path, mode, segments: kept }, null, 2) }\n`, 'utf8');
-      const rendered = await this.concatSegments([{ source: media.path, segments: kept }], target, allowInProgress);
+      const rendered = await this.concatSegments([{ source: media.path, segments: kept }], target);
       if (rendered.durationDifference > 0.1) throw new Error(`cut output duration differs by ${ rendered.durationDifference.toFixed(3) } seconds`);
       return await this.results.output(target, { editDecisionList: edlPath, expectedDuration: rendered.expectedDuration, durationDifference: rendered.durationDifference, durationToleranceSeconds: 0.1 });
     } catch (error) {
@@ -108,20 +109,20 @@ export class ClipEditingService {
     }
   }
 
-  async concat(inputs: string[] | undefined, segmentList: string | undefined, output?: string, allowInProgress = false, crossfade = 0): Promise<Record<string, unknown>> {
+  async concat(inputs: string[] | undefined, segmentList: string | undefined, output?: string, crossfade = 0): Promise<Record<string, unknown>> {
     let sources: Array<{ source: string; segments?: EditSegment[] }>;
     if (segmentList) {
-      const listPath = await this.files.validateInput(segmentList, 'segmentList', allowInProgress);
+      const listPath = await this.files.validateInput(segmentList, 'segmentList');
       const parsed = JSON.parse(await readFile(listPath, 'utf8'));
       if (Array.isArray(parsed.inputs)) sources = parsed.inputs.map((file: string) => ({ source: file }));
       else if (parsed.source && Array.isArray(parsed.segments)) sources = [{ source: parsed.source, segments: parsed.segments }];
       else throw new Error(`segmentList must contain {source,segments} or {inputs}: ${ listPath }`);
     } else sources = (inputs || []).map(source => ({ source }));
     if (!sources.length) throw new Error('concat requires inputs or segmentList');
-    const checked = await Promise.all(sources.map(async source => ({ ...source, source: (await this.validation.media(source.source, 'input', 'video', allowInProgress)).path })));
+    const checked = await Promise.all(sources.map(async source => ({ ...source, source: (await this.validation.media(source.source, 'input', 'video')).path })));
     const target = await this.files.allocate('concat', 'mp4', output, checked.map(source => source.source), 4);
     try {
-      const rendered = await this.concatSegments(checked, target, allowInProgress, crossfade);
+      const rendered = await this.concatSegments(checked, target, crossfade);
       if (rendered.durationDifference > 0.1) throw new Error(`concat output duration differs by ${ rendered.durationDifference.toFixed(3) } seconds`);
       return await this.results.output(target, { expectedDuration: rendered.expectedDuration, durationDifference: rendered.durationDifference, durationToleranceSeconds: 0.1 });
     } catch (error) {
@@ -130,19 +131,20 @@ export class ClipEditingService {
     }
   }
 
-  private async concatSegments(sources: Array<{ source: string; segments?: EditSegment[] }>, target: string, allowInProgress = false, crossfade = 0): Promise<{ expectedDuration: number; durationDifference: number }> {
+  private async concatSegments(sources: Array<{ source: string; segments?: EditSegment[] }>, target: string, crossfade = 0): Promise<{ expectedDuration: number; durationDifference: number }> {
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
     const parts: string[] = [];
     const partDurations: number[] = [];
     let expectedDuration = 0;
     if (!Number.isFinite(crossfade) || crossfade < 0 || crossfade > 30) throw new Error('crossfade must be between 0 and 30 seconds');
-    const firstSource = await this.validation.media(sources[0]?.source, 'input', 'video', allowInProgress);
+    const firstSource = await this.validation.media(sources[0]?.source, 'input', 'video');
     const firstVideo = firstSource.probe.streams.find(stream => stream.type === 'video');
+    const outputFrameRate = Number(firstVideo?.frameRate || 30);
     const outputWidth = Math.max(2, Math.floor(Number(firstVideo?.width || 1280) / 2) * 2);
     const outputHeight = Math.max(2, Math.floor(Number(firstVideo?.height || 720) / 2) * 2);
     try {
       for (const source of sources) {
-        const media = await this.validation.media(source.source, 'input', 'video', allowInProgress);
+        const media = await this.validation.media(source.source, 'input', 'video');
         const duration = this.validation.duration(media.probe);
         const segments = source.segments || [{ start: 0, end: duration }];
         for (const segment of segments) {
@@ -152,8 +154,8 @@ export class ClipEditingService {
           const hasAudio = media.probe.streams.some(stream => stream.type === 'audio');
           const args = ['-ss', String(segment.start), '-i', media.path];
           if (!hasAudio) args.push('-f', 'lavfi', '-t', String(length), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
-          args.push('-vf', `scale=${ outputWidth }:${ outputHeight }:force_original_aspect_ratio=decrease,pad=${ outputWidth }:${ outputHeight }:(ow-iw)/2:(oh-ih)/2,fps=30`);
-          args.push('-t', String(length), '-map', '0:v:0', '-map', hasAudio ? '0:a:0?' : '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart', part);
+          args.push('-vf', `scale=${ outputWidth }:${ outputHeight }:force_original_aspect_ratio=decrease,pad=${ outputWidth }:${ outputHeight }:(ow-iw)/2:(oh-ih)/2,fps=${ outputFrameRate}`);
+          args.push('-t', String(length), '-map', '0:v:0', '-map', hasAudio ? '0:a:0?' : '1:a:0', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-fps_mode', 'cfr', '-r', String(outputFrameRate), '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart', part);
           await this.runner.runFfmpeg(ffmpeg, args);
           parts.push(part);
           partDurations.push(length);
@@ -180,7 +182,7 @@ export class ClipEditingService {
           accumulated += partDurations[index] - crossfade;
         }
         expectedDuration -= crossfade * (parts.length - 1);
-        args.push('-filter_complex', filters.join(';'), '-map', video, '-map', audio, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', target);
+        args.push('-filter_complex', filters.join(';'), '-map', video, '-map', audio, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-fps_mode', 'cfr', '-r', String(outputFrameRate), '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', target);
         await this.runner.runFfmpeg(ffmpeg, args);
       } else {
         const list = `${ target }.concat.txt`;

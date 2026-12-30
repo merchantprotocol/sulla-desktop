@@ -11,7 +11,7 @@ export class ListRecordingsWorker extends VideoWorkerBase {
 }
 
 export class ProbeWorker extends VideoWorkerBase {
-  protected async _validatedCall(input: any) { return this.run(() => this.catalog.probe(input.input, input.allowInProgress)); }
+  protected async _validatedCall(input: any) { return this.run(() => this.catalog.probe(input.input)); }
 }
 
 export class TranscribeWorker extends VideoWorkerBase {
@@ -31,11 +31,11 @@ export class TrimWorker extends VideoWorkerBase {
 }
 
 export class CutWorker extends VideoWorkerBase {
-  protected async _validatedCall(input: any) { return this.run(() => this.runtime.clips.cut(input.input, input.segments as EditSegment[], input.mode, input.output, input.allowInProgress)); }
+  protected async _validatedCall(input: any) { return this.run(() => this.runtime.clips.cut(input.input, input.segments as EditSegment[], input.mode, input.output)); }
 }
 
 export class ConcatWorker extends VideoWorkerBase {
-  protected async _validatedCall(input: any) { return this.run(() => this.runtime.clips.concat(input.inputs, input.segmentList, input.output, input.allowInProgress, input.crossfade)); }
+  protected async _validatedCall(input: any) { return this.run(() => this.runtime.clips.concat(input.inputs, input.segmentList, input.output, input.crossfade)); }
 }
 
 export class SyncAudioWorker extends VideoWorkerBase {
@@ -59,9 +59,9 @@ export class CaptionsWorker extends VideoWorkerBase {
 }
 
 export class OverlayWorker extends VideoWorkerBase {
-  protected async _validatedCall(input: any) { return this.run(() => this.runtime.visuals.overlay(input.input, input.items, input.output, input.allowInProgress)); }
+  protected async _validatedCall(input: any) { return this.run(() => this.runtime.visuals.overlay(input.input, input.items, input.output)); }
 }
 
 export class ExportWorker extends VideoWorkerBase {
-  protected async _validatedCall(input: any) { return this.run(() => this.runtime.visuals.export(input.input, input.preset, input.output, input.allowInProgress)); }
+  protected async _validatedCall(input: any) { return this.run(() => this.runtime.visuals.export(input.input, input.preset, input.output)); }
 }
