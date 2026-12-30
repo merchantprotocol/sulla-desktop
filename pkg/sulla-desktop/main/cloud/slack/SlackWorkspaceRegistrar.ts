@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { getIntegrationService, type IntegrationService } from '@pkg/agent/services/IntegrationService';
+import { createHash } from 'crypto';
 import { SlackAccountResolver } from '@pkg/agent/integrations/slack/SlackAccountResolver';
 import { BrokerSlackApiTransport } from '@pkg/agent/integrations/slack/BrokerSlackApiTransport';
 import { SlackSystemContextIssuer } from '@pkg/agent/integrations/slack/SlackSystemContextIssuer';
@@ -16,20 +17,28 @@ export interface SlackWorkspaceRegistrationStatus {
   lastRegistrationError?: string;
 }
 interface WarningLogger { warn(message: string, detail?: unknown): void; info(message: string, detail?: unknown): void }
-interface RegisteredWorkspace { registeredAt: number; registered: boolean; signingSecretStored: boolean; claimStatus: SlackWorkspaceClaimStatus }
+interface RegisteredWorkspace {
+  registeredAt: number;
+  registered: boolean;
+  signingSecretStored: boolean;
+  claimStatus: SlackWorkspaceClaimStatus;
+  secretFingerprint?: string;
+  lastRegistrationError?: string;
+  errorSequence?: number;
+}
 /** Registers each credential-capable Slack workspace and detects signing-secret changes without retaining plaintext. */
 export class SlackWorkspaceRegistrar {
   private readonly api: SlackWebApiClient;
   private readonly registeredAccounts = new Map<string, RegisteredWorkspace>();
   private readonly registeringAccounts = new Set<string>();
   private readonly warnedReasons = new Set<string>();
-  private signingSecretConfigured = false;
-  private lastRegistrationError: string | undefined;
+  private errorSequence = 0;
+  private globalRegistrationError: { reason: string; sequence: number } | undefined;
 
   constructor(
     private readonly cloud: SlackCloudClient,
     private readonly accountsByTeam: SlackWorkspaceAccountRegistry,
-    private readonly integrations: Pick<IntegrationService, 'getAccounts'> = getIntegrationService(),
+    private readonly integrations: Pick<IntegrationService, 'getAccounts'> & Partial<Pick<IntegrationService, 'getIntegrationValue'>> = getIntegrationService(),
     private readonly issuer: Pick<SlackSystemContextIssuer, 'issue'> = new SlackSystemContextIssuer(),
     api?: SlackWebApiClient,
     private readonly logger: WarningLogger = console,
@@ -38,14 +47,14 @@ export class SlackWorkspaceRegistrar {
   }
 
   async registerConnectedWorkspaces(): Promise<void> {
-    this.signingSecretConfigured = false;
     let accounts: Awaited<ReturnType<IntegrationService['getAccounts']>>;
     try { accounts = await this.integrations.getAccounts('slack') }
     catch (error) {
-      this.lastRegistrationError = 'account_list_failed';
+      this.globalRegistrationError = { reason: 'account_list_failed', sequence: ++this.errorSequence };
       this.warnOnce('all:account_list_failed', 'account_list_failed', undefined, error);
       return;
     }
+    this.globalRegistrationError = undefined;
     if (!accounts.length) {
       this.warnOnce('none:no_slack_accounts', 'no_slack_accounts');
       return;
@@ -65,9 +74,10 @@ export class SlackWorkspaceRegistrar {
       }
       this.registeringAccounts.add(account.account_id);
       try {
+        const secretFingerprint = await this.signingSecretFingerprint(account.account_id);
         const prior = this.registeredAccounts.get(account.account_id);
-        if (prior && Date.now() - prior.registeredAt < 5 * 60 * 1000) {
-          this.signingSecretConfigured = this.signingSecretConfigured || prior.signingSecretStored;
+        if (prior?.registered && secretFingerprint !== undefined && prior.secretFingerprint === secretFingerprint &&
+            Date.now() - prior.registeredAt < 5 * 60 * 1000) {
           continue;
         }
         const context = await this.issuer.issue(account.account_id);
@@ -77,28 +87,34 @@ export class SlackWorkspaceRegistrar {
         const botId = typeof auth.bot_id === 'string' ? auth.bot_id : '';
         if (teamId) this.accountsByTeam.register(teamId, account.account_id, botUserId || undefined, botId || undefined);
         if (!teamId) {
-          this.skip('missing_team_id', account.account_id);
+          this.skip('missing_team_id', account.account_id, secretFingerprint);
           continue;
         }
         if (!botId) {
-          this.skip('missing_bot_id', account.account_id);
+          this.skip('missing_bot_id', account.account_id, secretFingerprint);
           continue;
         }
         const bot = await this.api.botsInfo(botId, context, account.account_id);
         const apiAppId = typeof bot.bot?.app_id === 'string' ? bot.bot.app_id : '';
         if (!apiAppId) {
-          this.skip('missing_app_id', account.account_id);
+          this.skip('missing_app_id', account.account_id, secretFingerprint);
           continue;
         }
         const result = await this.cloud.registerWorkspace(apiAppId, teamId, account.account_id);
-        this.signingSecretConfigured = this.signingSecretConfigured || result.signingSecretStored;
-        this.lastRegistrationError = undefined;
         this.registeredAccounts.set(account.account_id, {
           registeredAt: Date.now(),
           registered: true,
           signingSecretStored: result.signingSecretStored,
           claimStatus: result.claimStatus ?? 'unknown',
+          ...(secretFingerprint !== undefined ? { secretFingerprint } : {}),
+          ...(!result.signingSecretStored ? {
+            lastRegistrationError: 'signing_secret_missing',
+            errorSequence: ++this.errorSequence,
+          } : {}),
         });
+        if (!result.signingSecretStored) {
+          this.warnOnce(`${account.account_id}:signing_secret_missing`, 'signing_secret_missing', account.account_id);
+        }
         this.logger.info('[SlackWorkspaceRegistrar] workspace_registered', {
           teamId,
           accountId: account.account_id,
@@ -106,13 +122,13 @@ export class SlackWorkspaceRegistrar {
           signingSecretStored: result.signingSecretStored,
         });
       } catch (error) {
-        if (error instanceof Error && error.message === 'workspace_claimed') {
-          this.registeredAccounts.set(account.account_id, { registeredAt: Date.now(), registered: false, signingSecretStored: false, claimStatus: 'unknown' });
-          this.lastRegistrationError = 'workspace_claimed';
-          this.warnOnce(`${account.account_id}:workspace_claimed`, 'workspace_claimed', account.account_id);
+        const cloudError = error instanceof Error ? error.message : '';
+        if (['workspace_claimed', 'slack_ownership_mismatch', 'slack_verification_unavailable'].includes(cloudError)) {
+          this.recordFailure(account.account_id, cloudError, secretFingerprint);
+          this.warnOnce(`${account.account_id}:${cloudError}`, cloudError, account.account_id);
           continue;
         }
-        this.lastRegistrationError = 'registration_failed';
+        this.recordFailure(account.account_id, 'registration_failed', secretFingerprint);
         this.logger.warn('[SlackWorkspaceRegistrar] workspace_registration_failed', {
           reason: 'registration_failed',
           accountId: account.account_id,
@@ -127,21 +143,51 @@ export class SlackWorkspaceRegistrar {
   status(): SlackWorkspaceRegistrationStatus {
     const registrations = [...this.registeredAccounts.values()];
     const claimedWorkspaces = registrations.filter(registration => registration.registered);
+    const latestError = registrations
+      .filter(registration => registration.lastRegistrationError)
+      .sort((left, right) => (right.errorSequence ?? 0) - (left.errorSequence ?? 0))[0];
+    const lastRegistrationError = this.globalRegistrationError &&
+      (!latestError || this.globalRegistrationError.sequence > (latestError.errorSequence ?? 0))
+      ? this.globalRegistrationError.reason
+      : latestError?.lastRegistrationError;
     const claimStatus: SlackWorkspaceClaimStatus = claimedWorkspaces.some(registration => registration.claimStatus === 'pending')
       ? 'pending'
       : claimedWorkspaces.length > 0 && claimedWorkspaces.every(registration => registration.claimStatus === 'verified')
         ? 'verified'
         : 'unknown';
     return {
-      signingSecretConfigured: this.signingSecretConfigured,
+      signingSecretConfigured: registrations.some(registration => registration.signingSecretStored),
       workspaceRegistered: claimedWorkspaces.length > 0,
       claimStatus,
-      ...(this.lastRegistrationError ? { lastRegistrationError: this.lastRegistrationError } : {}),
+      ...(lastRegistrationError ? { lastRegistrationError } : {}),
     };
   }
 
-  private skip(reason: string, accountId: string): void {
-    this.lastRegistrationError = reason;
+  private async signingSecretFingerprint(accountId: string): Promise<string | undefined> {
+    if (!this.integrations.getIntegrationValue) return undefined;
+    try {
+      const value = await this.integrations.getIntegrationValue('slack', 'signing_secret', accountId);
+      return createHash('sha256').update(value?.value ?? '').digest('hex');
+    } catch {
+      // If Vault cannot provide a fingerprint, bypass the cache instead of reusing stale registration state.
+      return undefined;
+    }
+  }
+
+  private recordFailure(accountId: string, reason: string, secretFingerprint?: string): void {
+    this.registeredAccounts.set(accountId, {
+      registeredAt: Date.now(),
+      registered: false,
+      signingSecretStored: false,
+      claimStatus: 'unknown',
+      ...(secretFingerprint !== undefined ? { secretFingerprint } : {}),
+      lastRegistrationError: reason,
+      errorSequence: ++this.errorSequence,
+    });
+  }
+
+  private skip(reason: string, accountId: string, secretFingerprint?: string): void {
+    this.recordFailure(accountId, reason, secretFingerprint);
     this.warnOnce(`${accountId}:${reason}`, reason, accountId);
   }
 

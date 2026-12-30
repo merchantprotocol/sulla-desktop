@@ -446,7 +446,65 @@ describe('Slack settings IPC and data sources', () => {
       { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }), botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any,
       { warn: vi.fn(), info: vi.fn() });
     await registrar.registerConnectedWorkspaces();
-    expect(registrar.status()).toMatchObject({ workspaceRegistered: false, claimStatus: 'unknown' });
+    expect(registrar.status()).toMatchObject({ workspaceRegistered: false, claimStatus: 'unknown', lastRegistrationError: 'workspace_claimed' });
+  });
+
+  it.each(['slack_ownership_mismatch', 'slack_verification_unavailable'] as const)(
+    'keeps Cloud %s visible without counting the workspace as registered', async(reason) => {
+      const registrar = new SlackWorkspaceRegistrar({ registerWorkspace: async() => { throw new Error(reason) } } as any,
+        new SlackWorkspaceAccountRegistry(), { getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }] } as any,
+        { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
+          botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any, { warn: vi.fn(), info: vi.fn() });
+      await registrar.registerConnectedWorkspaces();
+      expect(registrar.status()).toMatchObject({ workspaceRegistered: false, lastRegistrationError: reason });
+    },
+  );
+
+  it('retains another account’s registration error after a different account succeeds', async() => {
+    // risk: one connected Slack account must not hide another workspace's ownership or verification failure
+    const cloud = { registerWorkspace: vi.fn(async(_app: string, _team: string, accountId: string) => {
+      if (accountId === 'a2') throw new Error('slack_ownership_mismatch');
+      return { ok: true as const, signingSecretStored: true, claimStatus: 'verified' as const };
+    }) };
+    const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), {
+      getAccounts: async() => ['a1', 'a2'].map(account_id => ({ account_id, connected: true, credentialRequired: true })),
+    } as any, { issue: async() => ({} as any) }, {
+      authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }), botsInfo: async() => ({ bot: { app_id: 'A1' } }),
+    } as any, { warn: vi.fn(), info: vi.fn() });
+    await registrar.registerConnectedWorkspaces();
+    expect(registrar.status()).toMatchObject({ signingSecretConfigured: true, workspaceRegistered: true,
+      claimStatus: 'verified', lastRegistrationError: 'slack_ownership_mismatch' });
+  });
+
+  it('reports a successful workspace with no signing secret as missing that credential', async() => {
+    // risk: a workspace may be registered but unable to authenticate inbound Slack events without its signing secret
+    const registrar = new SlackWorkspaceRegistrar({ registerWorkspace: async() => ({ ok: true, signingSecretStored: false, claimStatus: 'pending' }) } as any,
+      new SlackWorkspaceAccountRegistry(), { getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }] } as any,
+      { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
+        botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any, { warn: vi.fn(), info: vi.fn() });
+    await registrar.registerConnectedWorkspaces();
+    expect(registrar.status()).toMatchObject({ signingSecretConfigured: false, workspaceRegistered: true,
+      claimStatus: 'pending', lastRegistrationError: 'signing_secret_missing' });
+  });
+
+  it('bypasses the five-minute registration cache after the stored signing secret changes', async() => {
+    // risk: a changed signing secret must update Cloud status before the normal retry window expires
+    const secret = { value: 'old-secret-value' };
+    const integrations = {
+      getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }],
+      getIntegrationValue: async() => ({ value: secret.value }),
+    };
+    const cloud = { registerWorkspace: vi.fn(async() => ({ ok: true as const, signingSecretStored: true, claimStatus: 'verified' as const })) };
+    const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), integrations as any,
+      { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
+        botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any, { warn: vi.fn(), info: vi.fn() });
+    await registrar.registerConnectedWorkspaces();
+    await registrar.registerConnectedWorkspaces();
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(1);
+    secret.value = 'new-secret-value';
+    await registrar.registerConnectedWorkspaces();
+    expect(cloud.registerWorkspace).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(registrar.status())).not.toContain('secret-value');
   });
 
   it('logs a reason for accounts skipped before Slack API registration', async() => {
@@ -488,5 +546,16 @@ describe('Slack Cloud workspace registration contract', () => {
     expect(requestCloud).toHaveBeenCalledWith('POST', '/slack/workspaces?deviceId=device-1', expect.objectContaining({
       vaultSlackSigningSecretAccountId: 'slack-account-1',
     }));
+  });
+
+  it.each([
+    [403, 'slack_ownership_mismatch'],
+    [409, 'workspace_claimed'],
+    [502, 'slack_verification_unavailable'],
+  ] as const)('preserves the recognized Cloud %s ownership error', async(status, error) => {
+    // risk: Cloud ownership outcomes must be mapped explicitly so registration status stays truthful
+    const requestCloud = vi.fn(async() => new Response(JSON.stringify({ error }), { status }));
+    const cloud = new SlackCloudClient(requestCloud as any, async() => 'device-1', async() => 'user-1', async() => ({ ts: 10, signature: 'device-proof' } as any));
+    await expect(cloud.registerWorkspace('A1', 'T1', 'slack-account-1')).rejects.toThrow(error);
   });
 });
