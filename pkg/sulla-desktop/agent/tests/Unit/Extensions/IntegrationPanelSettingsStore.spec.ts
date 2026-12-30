@@ -14,10 +14,10 @@ import type { ExtensionUIContribution } from '../../../extensions/ExtensionUIReg
 const panel: ExtensionUIContribution = { extensionId: 'function:repo-map', slot: 'integration_panel', id: 'repos', label: 'Repos', component: 'ui/panel.html', integration: 'slack' };
 const ref = { extensionId: 'function:repo-map', integrationId: 'slack', panelId: 'repos' };
 
-function makeStore(maxBytes?: number) {
+function makeStore(maxBytes?: number, registeredPanel: ExtensionUIContribution = panel) {
   const data = new Map<string, unknown>();
   const store = new IntegrationPanelSettingsStore({
-    listUi:   () => [panel, { ...panel, slot: 'settings_tab', id: 'other' }],
+    listUi:   () => [registeredPanel, { ...panel, slot: 'settings_tab', id: 'other' }],
     settings: { get: async(key, fallback) => data.has(key) ? data.get(key) : fallback, set: async(key, value) => { data.set(key, value) } },
     maxBytes,
   });
@@ -32,6 +32,20 @@ describe('IntegrationPanelSettingsStore', () => {
     expect(await store.set(ref, values)).toEqual({ ok: true, values });
     expect([...data.keys()]).toEqual(['extensions.function:repo-map.integrations.slack.repos']);
     expect(await store.get(ref)).toEqual({ ok: true, values });
+  });
+
+  it('accepts dots in registered identity segments', async() => {
+    const dottedPanel: ExtensionUIContribution = {
+      ...panel,
+      extensionId: 'function:repo.map',
+      integration: 'slack.routing',
+      id: 'repos.v2',
+    };
+    const dottedRef = { extensionId: dottedPanel.extensionId, integrationId: dottedPanel.integration!, panelId: dottedPanel.id };
+    const { store, data } = makeStore(undefined, dottedPanel);
+
+    expect(await store.set(dottedRef, { enabled: true })).toEqual({ ok: true, values: { enabled: true } });
+    expect([...data.keys()]).toEqual(['extensions.function:repo.map.integrations.slack.routing.repos.v2']);
   });
 
   it('cannot escape its key: unregistered panels and unsafe ids are refused and nothing is written', async() => {

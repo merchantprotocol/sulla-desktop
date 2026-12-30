@@ -30,7 +30,7 @@ export interface IntegrationPanelSettingsStoreOptions {
 export class IntegrationPanelSettingsStore {
   static readonly MAX_BYTES = 64 * 1024;
   static readonly MAX_DEPTH = 32;
-  private static readonly SEGMENT = /^[a-z0-9][a-z0-9:_-]*$/i;
+  private static readonly SEGMENT = /^[a-z0-9][a-z0-9._:-]*$/i;
 
   private readonly maxBytes: number;
 
