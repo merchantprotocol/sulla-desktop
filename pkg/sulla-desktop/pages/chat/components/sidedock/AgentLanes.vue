@@ -239,33 +239,34 @@
         <div
           v-for="row in finished"
           :key="row.key"
-          class="ln-fr"
+          class="ln-fr-wrap"
         >
-          <span
-            class="ln-dot"
-            :class="`ln-dot-${row.state}`"
-          />
-          <span class="ln-fr-label">{{ row.label }}</span>
-          <span
-            v-if="row.device"
-            class="ln-dev"
-            :class="{ warn: row.linkState === 'down' }"
-          ><svg class="ic" viewBox="0 0 16 16"><path d="M2 2.5h12v9H2zM8 12v2M5 14h6" /></svg>{{ row.device.name }}{{ row.linkState === 'down' ? ' · link down' : '' }}</span>
-          <span
+          <div class="ln-fr">
+            <span
+              class="ln-dot"
+              :class="`ln-dot-${row.state}`"
+            />
+            <span class="ln-fr-label">{{ row.label }}</span>
+            <span
+              v-if="row.device"
+              class="ln-dev"
+              :class="{ warn: row.linkState === 'down' }"
+            ><svg class="ic" viewBox="0 0 16 16"><path d="M2 2.5h12v9H2zM8 12v2M5 14h6" /></svg>{{ row.device.name }}{{ row.linkState === 'down' ? ' · link down' : '' }}</span>
+            <span class="ln-sp" />
+            <span class="ln-time">{{ row.state === 'done' ? '' : row.state }} {{ row.endedAt ? age(Date.parse(row.endedAt)) : '' }}</span>
+            <button
+              v-if="resultMessageFor(row)"
+              type="button"
+              class="ln-jump"
+              @click="jump(resultMessageFor(row)!)"
+            >
+              Jump to
+            </button>
+          </div>
+          <p
             v-if="row.stopReceipt"
-            class="ln-fr-remote-result"
-            :title="stopReceiptText(row)"
-          >{{ stopReceiptText(row) }}</span>
-          <span class="ln-sp" />
-          <span class="ln-time">{{ row.state === 'done' ? '' : row.state }} {{ row.endedAt ? age(Date.parse(row.endedAt)) : '' }}</span>
-          <button
-            v-if="resultMessageFor(row)"
-            type="button"
-            class="ln-jump"
-            @click="jump(resultMessageFor(row)!)"
-          >
-            Jump to
-          </button>
+            class="ln-fr-remote-status"
+          >{{ stopReceiptText(row) }}</p>
         </div>
       </details>
     </div>

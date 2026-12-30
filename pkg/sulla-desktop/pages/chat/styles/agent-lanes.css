@@ -110,7 +110,7 @@
 .ln-fin summary::-webkit-details-marker { display: none; }
 .ln-fr { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--border-default); color: var(--ln-ink-2); font-size: 12.5px; }
 .ln-fr-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ln-fr-remote-result { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ln-ink-2); font-size: 11.5px; }
+.ln-fr-remote-status { margin: 0; padding: 0 12px 6px 28px; color: var(--ln-ink-2); font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
 .ln-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--status-success); }
 .ln-dot-failed, .ln-dot-lost { background: var(--status-error); }
 .ln-dot-stopped { background: var(--ln-ink-3); }
