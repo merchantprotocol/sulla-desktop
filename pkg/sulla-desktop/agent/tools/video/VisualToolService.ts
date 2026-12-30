@@ -15,6 +15,7 @@ import { BackgroundRemovalPreflight } from './BackgroundRemovalPreflight';
 import { ProbeService } from './ProbeService';
 import { SubtitleBuilder } from './SubtitleBuilder';
 import { TranscriptService, type TranscriptData } from './TranscriptService';
+import type { MediaFileIdentity } from './ContainerMediaFileSystem';
 
 interface CaptionLayout { forceStyle: string; fontPixels: number; marginPixels: number; maxCharsPerLine: number }
 interface OverlayItem { type: string; text?: string; subtext?: string; image?: string; start: number; end: number; position?: string | { x?: number; y?: number }; style?: Record<string, unknown>; duration?: number }
@@ -75,9 +76,9 @@ export class VisualToolService {
     const operationSignal = signal ? AbortSignal.any([signal, lock.signal]) : lock.signal;
     const tempSegment = `${ output }.segmented-${ randomUUID() }.mp4`;
     const tempOutput = this.tempOutputPath(output);
-    let outputPublished = false;
-    let renameAttempted = false;
+    let publishedIdentity: MediaFileIdentity | undefined;
     try {
+      if (await this.files.exists(output)) throw new Error(`Output already exists: ${ output }. Choose a new output path; this tool never overwrites.`);
       const segment = await this.toolchain.requireBinary('sulla-segment');
       const python = await this.toolchain.requirePython();
       await this.toolchain.requireModel('selfie_multiclass_256x256.tflite');
@@ -93,17 +94,11 @@ export class VisualToolService {
       await this.runner.runFfmpeg(ffmpeg, ['-i', tempSegment, ...audioArgs, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', tempOutput], { signal: operationSignal });
       const verified = await this.results.output(tempOutput, { mode: options.mode, segmentation, sourceDuration: media.probe.duration, segmentedDuration: tempProbe.probe.duration }, [], operationSignal);
       if (operationSignal?.aborted) throw new Error('Action cancelled; background-removal output was not published.');
-      renameAttempted = true;
-      await this.files.rename(tempOutput, output, { timeoutMs: 5_000, signal: operationSignal });
-      outputPublished = true;
-      if (operationSignal?.aborted) {
-        await this.files.cleanup([output]);
-        outputPublished = false;
-        throw new Error('Action cancelled; background-removal output was not published.');
-      }
+      publishedIdentity = await this.files.publish(tempOutput, output, { timeoutMs: 5_000, signal: operationSignal });
+      if (operationSignal?.aborted) throw new Error('Action cancelled; background-removal output was not published.');
       return { ...verified, outputs: [output] };
     } catch (error) {
-      if (operationSignal.aborted && (outputPublished || renameAttempted)) await this.files.cleanup([output]);
+      if (publishedIdentity) await this.files.cleanupPublished(output, publishedIdentity);
       throw this.diskError(error, output);
     } finally {
       await this.files.cleanup([tempSegment, tempOutput]);

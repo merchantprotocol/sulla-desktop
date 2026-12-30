@@ -66,8 +66,10 @@ with unknown duration skips the estimate. Jobs estimated above 27 minutes fail e
 into shorter parts with `sulla video/trim`, process each part, then join the outputs
 with `sulla video/concat`. A concurrent background-removal call targeting the same
 output path is refused. Segmentation and muxing use unique temporary files in
-the output directory; only a verified result is atomically renamed to the final
-path. For either execution target, cancellation/deadline kills the media
+the output directory; only a verified result is published, and the tool never
+overwrites. An existing destination (including one created during processing)
+is an error.
+For either execution target, cancellation/deadline kills the media
 process group and removes temporary outputs. The same-output lock is renewed
 every 30 seconds and a stale lock is reclaimed after 120 seconds without a
 renewal.
