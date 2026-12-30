@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -13,6 +13,19 @@ function required(name: string, value: string | undefined): string {
   const result = value?.trim() ?? '';
   if (!result) throw new Error(`${ name } is required`);
   return result;
+}
+
+const DEFAULT_RUNNER_HANDSHAKE_TIMEOUT_MS = 45_000;
+const MIN_RUNNER_HANDSHAKE_TIMEOUT_MS = 5_000;
+const MAX_RUNNER_HANDSHAKE_TIMEOUT_MS = 300_000;
+
+function runnerHandshakeTimeoutMs(value: string | undefined): number {
+  const normalized = value?.trim();
+  if (!normalized || !/^-?\d+$/.test(normalized)) return DEFAULT_RUNNER_HANDSHAKE_TIMEOUT_MS;
+
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed)) return DEFAULT_RUNNER_HANDSHAKE_TIMEOUT_MS;
+  return Math.min(MAX_RUNNER_HANDSHAKE_TIMEOUT_MS, Math.max(MIN_RUNNER_HANDSHAKE_TIMEOUT_MS, parsed));
 }
 
 const role = (process.env.SULLA_WORKFLOW_ROLE ?? 'manager') as WorkflowRole;
@@ -34,6 +47,7 @@ export const config = {
   capabilitySigningKey: process.env.SULLA_CAPABILITY_SIGNING_KEY || (installationSecret ? deriveCapabilitySigningKey(installationSecret) : ''),
   workflowImage:        process.env.SULLA_WORKFLOW_IMAGE ?? 'sulla-workflows:local',
   dockerNetwork:        process.env.SULLA_DOCKER_NETWORK ?? 'sulla_default',
+  runnerHandshakeTimeoutMs: runnerHandshakeTimeoutMs(process.env.SULLA_WORKFLOW_RUNNER_HANDSHAKE_TIMEOUT_MS),
   // Desktop sets this only after it prepared the shared /mnt/sulla parent anchor.
   filesGuestMount:      process.env.SULLA_FILES_GUEST_MOUNT === '1',
   localToken,

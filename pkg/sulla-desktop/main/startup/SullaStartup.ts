@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { AccountsIpc } from './AccountsIpc';
@@ -26,6 +26,7 @@ import { InlineBrowserViewIpc } from './InlineBrowserViewIpc';
 import { WindowContextInitializer } from './WindowContextInitializer';
 import { AgentContainerPruneIpc } from '@pkg/main/agentContainerPrune/AgentContainerPruneIpc';
 import { VmStorageRetentionIpc } from '@pkg/main/vmStorageRetention/VmStorageRetentionIpc';
+import { AgentTranscriptStorageUsageIpc } from '@pkg/main/storageRetention/AgentTranscriptStorageUsageIpc';
 import { TrainingLogsIpc } from '@pkg/main/trainingLogs/TrainingLogsIpc';
 
 /**
@@ -62,6 +63,7 @@ export class SullaStartup {
     new InlineBrowserViewIpc(),
     new AgentContainerPruneIpc(),
     new VmStorageRetentionIpc(),
+    new AgentTranscriptStorageUsageIpc(),
     new TrainingLogsIpc(),
   ]);
 }

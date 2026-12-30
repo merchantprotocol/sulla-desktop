@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Fails when the bundled sulla-vault image pin predates the last commit that
@@ -64,7 +64,7 @@ export class GhcrManifestRegistry {
 
 export class BundledVaultImageFreshnessGuard {
   static manifestPath = 'packaging/bundled-images.yaml';
-  static imageRepository = 'merchantprotocol/sulla-vault';
+  static imageRepository = 'praxeic/sulla-vault';
   // Must match the `paths` filter of .github/workflows/sulla-vault-image.yml:
   // a commit touching any of these is the one that gets a sha-<commit> image.
   static inputPaths = [
@@ -84,7 +84,7 @@ export class BundledVaultImageFreshnessGuard {
   }
 
   pinnedCommit(manifest) {
-    const match = manifest.match(/name:\s*sulla-vault,\s*source:\s*ghcr\.io\/merchantprotocol\/sulla-vault:sha-([0-9a-f]{40})/);
+    const match = manifest.match(/name:\s*sulla-vault,\s*source:\s*ghcr\.io\/praxeic\/sulla-vault:sha-([0-9a-f]{40})/);
     if (!match) throw new Error('sulla-vault must use an immutable sha-<40 hex> tag');
     return match[1];
   }

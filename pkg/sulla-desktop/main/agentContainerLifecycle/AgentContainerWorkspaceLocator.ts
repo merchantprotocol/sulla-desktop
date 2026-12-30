@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import * as path from 'node:path';
@@ -50,7 +50,7 @@ export class AgentContainerWorkspaceLocator {
     return info;
   }
 
-  /** Top-level chat containers (C8): their job id starts with `chat-`. Never removed; deps still reclaimed. */
+  /** Top-level chat containers (C8): their job id starts with `chat-`. */
   isTopLevelChat(info: Pick<AgentContainerWorkspaceInfo, 'labels'>): boolean {
     return (info.labels[AgentContainerWorkspaceLocator.JOB_LABEL] ?? '').startsWith('chat-');
   }

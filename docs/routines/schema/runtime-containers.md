@@ -294,7 +294,7 @@ Ship them in this order. Each works standalone:
 2. **`shell-runtime`** — simplest (no language embedding), unlocks CLI-wrapping functions immediately.
 3. **`node-runtime`** — needed for anything requiring the npm ecosystem.
 
-Each runtime container lives in the standalone [`sulla-runtimes`](../../../../sulla-runtimes/) repository. CI builds publish dual-arch images to `ghcr.io/merchantprotocol/sulla-<name>`. The HTTP contract (`/health`, `/load`, `/invoke`, `/unload`, `/routines`) is stable.
+Each runtime container lives in the standalone [`sulla-runtimes`](../../../../sulla-runtimes/) repository. CI builds publish dual-arch images to `ghcr.io/praxeic/sulla-<name>`. The HTTP contract (`/health`, `/load`, `/invoke`, `/unload`, `/routines`) is stable.
 
 ```
 sulla-runtimes/python-runtime/

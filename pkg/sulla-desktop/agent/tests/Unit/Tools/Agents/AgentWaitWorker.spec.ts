@@ -1,9 +1,10 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { agentToolManifests } from '../../../../tools/agents/manifests';
 import { AgentWaitWorker } from '../../../../tools/agents/wait';
 import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionPort } from '../../../../tools/toolDecisionPort';
 
@@ -21,7 +22,8 @@ vi.mock('../../../../services/AgentWaitServices', () => ({
 
 const invokeWait = (input: Record<string, unknown>, metadata: Record<string, unknown> = { threadId: 'worker-thread' }) => {
   const worker = new AgentWaitWorker();
-  worker.schemaDef = { seconds: { type: 'number' }, reason: { type: 'string', optional: true } };
+  const manifest = agentToolManifests.find(tool => tool.name === 'wait');
+  worker.schemaDef = manifest?.schemaDef ?? { seconds: { type: 'number' }, reason: { type: 'string' } };
   return worker.invoke(input, { metadata } as any);
 };
 
@@ -55,27 +57,39 @@ describe('AgentWaitWorker', () => {
   });
 
   it.each([
-    { status: 'running', seconds: 5, reason: '' },
-    { status: 'parked', seconds: 8 * 60 * 60, reason: undefined },
-  ])('parks an exact durable $status task even when delegatedJobId is absent', async({ status, seconds, reason }) => {
+    { status: 'running', seconds: 5, reason: 'FE CI running on cecd3fb' },
+    { status: 'parked', seconds: 8 * 60 * 60, reason: 'Waiting for staging deployment rollout' },
+  ])('parks an exact durable $status task with an explicit plain-English reason', async({ status, seconds, reason }) => {
     // risk: restart-cleared metadata would otherwise prevent a manager from parking an active worker thread.
     target(status);
     const result = await invokeWait({ seconds, reason });
     expect(result.success).toBe(true);
     expect(runtime.taskForThread).toHaveBeenCalledWith('worker-thread');
     expect(runtime.park).toHaveBeenCalledWith('durable-job', 2, expect.objectContaining({
-      seconds, reason: reason || 'Waiting for a scheduled check.',
+      seconds, reason,
     }));
+  });
+
+  it('still parks a missing or blank reason and reminds the worker that reason is required (T2-7)', async() => {
+    // risk: existing callers without a reason must not be stranded unparked.
+    for (const input of [{ seconds: 120, reason: '   ' }, { seconds: 120 }]) {
+      runtime.park.mockClear();
+      target('running');
+      const result = await invokeWait(input);
+      expect(result.success).toBe(true);
+      expect(result.result).toMatch(/reason is required/i);
+      expect(runtime.park).toHaveBeenCalledWith('durable-job', 2, expect.objectContaining({ reason: 'Waiting for a scheduled check.' }));
+    }
   });
 
   it('refuses an unknown or mismatched thread without parking another task', async() => {
     // risk: a thread lookup bug could park a sibling worker instead of the caller.
-    const unknown = await invokeWait({ seconds: 5 });
+    const unknown = await invokeWait({ seconds: 5, reason: 'Waiting for CI checks' });
     expect(unknown.success).toBe(false);
     expect(unknown.result).toContain('not an open delegated task');
 
     runtime.taskForThread.mockResolvedValue({ jobId: 'durable-job', taskIndex: 2, threadId: 'different-thread', taskStatus: 'running' });
-    const mismatched = await invokeWait({ seconds: 5 });
+    const mismatched = await invokeWait({ seconds: 5, reason: 'Waiting for CI checks' });
     expect(mismatched.success).toBe(false);
     expect(mismatched.result).toContain('not an open delegated task');
     expect(runtime.park).not.toHaveBeenCalled();
@@ -84,11 +98,11 @@ describe('AgentWaitWorker', () => {
   it('refuses terminal tasks and clearly identifies a missing thread id', async() => {
     // risk: a settled worker can leave a durable timer that later wakes the wrong lifecycle.
     target('completed');
-    const terminal = await invokeWait({ seconds: 5 });
+    const terminal = await invokeWait({ seconds: 5, reason: 'Waiting for CI checks' });
     expect(terminal.success).toBe(false);
     expect(runtime.park).not.toHaveBeenCalled();
 
-    const missing = await invokeWait({ seconds: 5 }, {});
+    const missing = await invokeWait({ seconds: 5, reason: 'Waiting for CI checks' }, {});
     expect(missing.success).toBe(false);
     expect(missing.result).toContain('state.metadata.threadId is missing');
   });

@@ -1,6 +1,6 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
@@ -480,12 +480,13 @@ import { clampTabTitle, sanitizeTabTitle, type TabAttentionRow, type TabGroupMen
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 const ACTIVITY_LABEL: Record<ThreadActivityState, string> = {
-  working: 'Sulla is working',
-  waiting: 'Waiting on agents or a schedule',
-  you:     'Needs you',
-  stalled: 'No progress: an agent has gone quiet',
-  quiet:   'Quiet',
-  idle:    'Idle',
+  working:    'Sulla is working',
+  waiting:    'Waiting on agents or a schedule',
+  monitoring: 'Monitoring (heartbeat armed)',
+  you:        'Needs you',
+  stalled:    'No progress: an agent has gone quiet',
+  quiet:      'Quiet',
+  idle:       'Idle',
 };
 const GENERIC_TAB_ICON_PATH = 'M4 4h16v16H4zM8 8h8M8 12h8M8 16h5';
 

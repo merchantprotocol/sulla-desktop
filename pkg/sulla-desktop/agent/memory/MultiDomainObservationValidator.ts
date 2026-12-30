@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { createHash } from 'node:crypto';
@@ -33,6 +33,17 @@ export class MultiDomainObservationValidator {
   ];
 
   static readonly LEVELS: readonly MultiDomainObservationLevel[] = ['fact', 'inference'];
+  static readonly CORE_PROVENANCE_FIELDS = [
+    'source_thread_id',
+    'source_conversation_id',
+    'from_seq',
+    'to_seq',
+    'evidence',
+  ] as const;
+  static readonly OPTIONAL_PROVENANCE_FIELDS = [
+    'source_agent_id',
+    'source_channel_id',
+  ] as const;
   static readonly MAX_STATEMENT_LENGTH = 2_000;
   static readonly MAX_EVIDENCE_LENGTH = 4_000;
   static readonly MAX_LABEL_LENGTH = 500;
@@ -43,14 +54,18 @@ export class MultiDomainObservationValidator {
   /** Largest value of a Postgres BIGINT. */
   static readonly MAX_SEQ = BigInt('9223372036854775807');
 
-  validateAdd(raw: MultiDomainObservationRawInput, writtenBy: string): MultiDomainObservationAddInput {
+  validateAdd(
+    raw: MultiDomainObservationRawInput,
+    writtenBy: string,
+    options?: { readonly requireProvenance?: boolean },
+  ): MultiDomainObservationAddInput {
     return {
-      domain:  this.domain(raw.domain, 'domain'),
-      content: this.standaloneSentence(raw.content),
-      level:   this.level(raw.level),
+      domain:     this.domain(raw.domain, 'domain'),
+      content:    this.standaloneSentence(raw.content),
+      level:      this.level(raw.level),
       ...this.optionalBasis(raw.basis),
-      ...this.provenance(raw),
-      writtenBy: this.writer(writtenBy),
+      provenance: this.optionalProvenance(raw, options?.requireProvenance === true),
+      writtenBy:  this.writer(writtenBy),
     };
   }
 
@@ -64,7 +79,11 @@ export class MultiDomainObservationValidator {
     };
   }
 
-  validateSupersede(raw: MultiDomainObservationRawInput, writtenBy: string): MultiDomainObservationSupersedeInput {
+  validateSupersede(
+    raw: MultiDomainObservationRawInput,
+    writtenBy: string,
+    options?: { readonly requireProvenance?: boolean },
+  ): MultiDomainObservationSupersedeInput {
     return {
       observationId:      this.uuid(raw.observation_id, 'observation_id'),
       expectedRevisionId: this.uuid(raw.revision_id, 'revision_id'),
@@ -72,7 +91,7 @@ export class MultiDomainObservationValidator {
       level:              this.level(raw.level),
       ...this.optionalBasis(raw.basis),
       reason:             this.boundedText(raw.reason, 'reason', MultiDomainObservationValidator.MAX_CONTEXT_LENGTH),
-      ...this.provenance(raw),
+      provenance:         this.optionalProvenance(raw, options?.requireProvenance === true),
       writtenBy:          this.writer(writtenBy),
     };
   }
@@ -152,6 +171,43 @@ export class MultiDomainObservationValidator {
       throw new MultiDomainObservationValidationError('domain_invalid', `domains must name 1-8 of: ${ MultiDomainObservationValidator.DOMAINS.join(', ') }`);
     }
     return [...new Set(list.map(item => this.domain(item, 'domains')))];
+  }
+
+  /**
+   * All-or-none provenance for add/supersede: undefined, null and blank strings count as absent.
+   * When nothing is present, returns null unless requireProvenance is set (domain-writer threads).
+   * When any provenance field (including optional extras source_agent_id / source_channel_id) is
+   * given without all five core fields, refuses with provenance_partial naming the missing fields.
+   */
+  private optionalProvenance(
+    raw: MultiDomainObservationRawInput,
+    requireProvenance: boolean,
+  ): MultiDomainObservationProvenance | null {
+    const presentCore = MultiDomainObservationValidator.CORE_PROVENANCE_FIELDS.filter(field => !this.isBlank(raw[field]));
+    const presentOptional = MultiDomainObservationValidator.OPTIONAL_PROVENANCE_FIELDS.filter(field => !this.isBlank(raw[field]));
+    const presentAll = [...presentCore, ...presentOptional];
+
+    if (presentAll.length === 0) {
+      if (requireProvenance) {
+        throw new MultiDomainObservationValidationError(
+          'provenance_required_for_writer',
+          `Domain memory writers must provide full transcript provenance (${ MultiDomainObservationValidator.CORE_PROVENANCE_FIELDS.join(', ') })`,
+        );
+      }
+      return null;
+    }
+
+    const missingCore = MultiDomainObservationValidator.CORE_PROVENANCE_FIELDS.filter(field => this.isBlank(raw[field]));
+    if (missingCore.length > 0) {
+      const givenVerb = presentAll.length === 1 ? 'was' : 'were';
+      const missingVerb = missingCore.length === 1 ? 'is' : 'are';
+      throw new MultiDomainObservationValidationError(
+        'provenance_partial',
+        `Provenance is all-or-none: ${ presentAll.join(', ') } ${ givenVerb } given but ${ missingCore.join(', ') } ${ missingVerb } missing`,
+      );
+    }
+
+    return this.provenance(raw);
   }
 
   private provenance(raw: MultiDomainObservationRawInput): MultiDomainObservationProvenance {

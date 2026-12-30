@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import assert from 'node:assert/strict';
@@ -8,7 +8,7 @@ import { BundledVaultParityGuard } from './check-bundled-vault-parity.mjs';
 
 const currentSha = '7'.repeat(40);
 const oldSha = 'e'.repeat(40);
-const manifest = sha => `- { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:sha-${ sha } }`;
+const manifest = sha => `- { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:sha-${ sha } }`;
 const clientSource = `
   request('/v1/broker/sulla-cloud/enrollment-wrap');
   request('/v1/broker/sulla-cloud/enrollment-adopt');
@@ -54,6 +54,6 @@ test('rejects next-release Vault source missing Desktop enrollment routes', () =
 });
 
 test('rejects a mutable Vault image tag', () => { // risk: release integrity
-  const guard = new BundledVaultParityGuard(new FakeRepository(), () => '- { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:latest }');
+  const guard = new BundledVaultParityGuard(new FakeRepository(), () => '- { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:latest }');
   assert.throws(() => guard.verify(), /immutable sha/);
 });

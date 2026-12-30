@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it } from 'vitest';
@@ -36,7 +36,8 @@ class LinkedHistoryDb implements Queryable {
       return { rows: [], rowCount: 1 };
     }
     if (text.includes('INSERT INTO conversation_messages') && text.includes('VALUES (')) {
-      const [id, conversationId, producerId, , , , , , , , , , , position, , payload, createdAt] = params;
+      // $14 position, $15 meta, $16 tags, $17 payload, $18 created_at (see appendThreadMessagesWith INSERT).
+      const [id, conversationId, producerId, , , , , , , , , , , position, , , payload, createdAt] = params;
       this.rows.push({ id, conversationId, producerId, position, payload: JSON.parse(payload), createdAt });
       return { rows: [], rowCount: 1 };
     }

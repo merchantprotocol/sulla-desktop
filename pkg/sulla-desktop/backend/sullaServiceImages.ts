@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -52,7 +52,7 @@ export function resolveSullaServiceImage(
     return { image: override };
   }
 
-  const repository = `ghcr.io/merchantprotocol/${ name }`;
+  const repository = `ghcr.io/praxeic/${ name }`;
   const tag = pinnedTag?.trim();
 
   // SULLA_SERVICE_IMAGE_TAG pins a specific registry tag (e.g. a release) for all services.

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -81,6 +81,11 @@ export class RemoteTabRegistry {
     this.emitter.emit('change', this.listTabs());
   }
 
+  /** True once at least one Desktop window has reported its open chat tabs. */
+  hasSnapshots(): boolean {
+    return this.snapshotsByWindow.size > 0;
+  }
+
   updateTabActivity(tabId: string, running: boolean, activity?: unknown): void {
     if (!tabId) return;
     const raw = (activity && typeof activity === 'object') ? (activity as { state?: unknown; detail?: unknown }) : null;
@@ -99,6 +104,7 @@ export class RemoteTabRegistry {
     case 'working': return 'working';
     case 'quiet':   return 'quiet';
     case 'waiting': return 'waiting';
+    case 'monitoring': return 'waiting';
     case 'idle':    return running ? 'working' : 'idle';
     default:        return running ? 'working' : 'idle';
     }

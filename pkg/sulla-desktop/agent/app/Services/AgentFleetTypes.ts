@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentCliStallEvidence } from '../../tools/agents/jobRegistry';
@@ -38,6 +38,8 @@ export interface FleetTaskView {
   lastActivityAt: string;
   threadId: string | null;
   branch?: string | null;
+  /** Durable wait reason, only while parked (e.g. `Waiting for Claude quota reset at 3:00 PM [quota-wait provider=claude]`); account refs removed. */
+  waitReason?: string;
   lastState?: AgentTaskLastState | null;
   parentJobId: string | null;
   parentTaskIndex: number | null;

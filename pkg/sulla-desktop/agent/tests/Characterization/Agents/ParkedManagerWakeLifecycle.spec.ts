@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -22,7 +22,7 @@ vi.mock('../../../services/BackendGraphWebSocketService', () => ({
 }));
 
 // Tab settlement confirms the tab through the Electron-bound opener, which cannot load in CI.
-vi.mock('../../../services/AgentTabOpener', () => ({ confirmAgentTabReturn: vi.fn() }));
+vi.mock('../../../services/AgentTabOpener', () => ({ confirmAgentTabReturn: vi.fn(), sendAgentCommand: vi.fn(() => true) }));
 
 class CheckAgentJobsHarness extends CheckAgentJobsWorker {
   runHarness(input: unknown) { return this._validatedCall(input); }

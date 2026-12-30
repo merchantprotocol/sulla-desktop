@@ -31,7 +31,7 @@ describe('the agent status line', () => {
       client.snapshot.value = { version: 3, generatedAt: '', rows: [] };
       controller.heartbeat.value.intervalMinutes = 20 as any;
       await nextTick();
-      expect(line.find('.ta-line').text()).toContain('Waiting');
+      expect(line.find('.ta-line').text()).toContain('Monitoring');
       expect(line.find('.ta-line').text()).not.toContain('No progress');
     } finally { line.unmount(); vi.useRealTimers() }
   });

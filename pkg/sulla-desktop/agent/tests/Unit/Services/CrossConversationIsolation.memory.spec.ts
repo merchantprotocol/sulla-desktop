@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -103,7 +103,9 @@ describe('memory writers woken from a container chat turn', () => {
         return state;
       }),
     };
-    const runner = new GraphRegistryDomainWriterRunner();
+    // Writers resolve their subconscious runtime before running (#4105); pin the API lane so this case
+    // exercises only the container-runtime isolation.
+    const runner = new GraphRegistryDomainWriterRunner({ runtimePolicy: { decide: async() => ({ mode: 'api' }) } as any });
 
     const result = await withAgentContainerRuntime(chatA, () => runner.run({
       domain: 'human', threadId: 'memory-writer:human', systemPrompt: 'p', userMessage: 'm', tools: [],

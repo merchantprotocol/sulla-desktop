@@ -1,6 +1,6 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
@@ -298,7 +298,7 @@ const modelSelector = new AgentModelSelectorController({
 
 const displayMessages = computed(() => {
   return messages.value.filter((m: ChatMessage) => {
-    if (m.kind === 'speak') return false;
+    if (m.kind === 'speak' || m.kind === 'status_report') return false;
     if (m.role === 'assistant' && !m.content?.trim() && !m.image && !m.toolCard) return false;
     return true;
   });

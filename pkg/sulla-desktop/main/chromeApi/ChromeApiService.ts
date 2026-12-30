@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -351,6 +351,12 @@ export class ChromeApiService implements ChromeApi {
     }
 
     return ChromeApiService.instance;
+  }
+
+  /** Exact lookup for service-owned hidden tabs; callers must already know the tab id. */
+  getHiddenTabWebContents(tabId: string): Electron.WebContents | null {
+    const webContents = this.hiddenViews.get(tabId)?.webContents;
+    return webContents && !webContents.isDestroyed() ? webContents : null;
   }
 
   /**

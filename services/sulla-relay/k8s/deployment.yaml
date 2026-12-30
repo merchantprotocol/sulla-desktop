@@ -1,5 +1,5 @@
 # Sulla Desktop · https://sulladesktop.com
-# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# Copyright (c) 2025-2026 Praxeic Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -18,7 +18,7 @@ spec:
     spec:
       containers:
         - name: relay
-          image: ghcr.io/merchantprotocol/sulla-relay:latest
+          image: ghcr.io/praxeic/sulla-relay:latest
           imagePullPolicy: IfNotPresent
           ports:
             - { name: http, containerPort: 8790 }

@@ -1,6 +1,6 @@
 /*
  * Sulla Desktop · https://sulladesktop.com
- * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * Copyright (c) 2025-2026 Praxeic Inc.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -26,17 +26,27 @@ export class HtmlNavigation {
   }
 
   resolve(currentPath:string,href:string):string|null {
-    if(this.classify(href)!=='relative')return null;
-    const [pathname]=href.split(/[?#]/,1);
-    if(!pathname)return null;
+    const value=href.trim();
+    if(this.classify(value)!=='relative')return null;
+    const [pathname]=value.split(/[?#]/,1);
+    if(!pathname||pathname.startsWith('/')||pathname.includes('\\')||pathname.includes('\0'))return null;
     const parts=currentPath.split('/').filter(Boolean);
     parts.pop();
     for(const part of pathname.split('/')){
       if(!part||part==='.')continue;
       if(part==='..'){if(!parts.length)return null;parts.pop();continue;}
-      try{parts.push(decodeURIComponent(part));}catch{return null;}
+      const decoded=this.decodeSegment(part);
+      if(!decoded)return null;
+      parts.push(decoded);
     }
     return parts.join('/')||null;
+  }
+
+  private decodeSegment(part:string):string|null {
+    let decoded:string;
+    try{decoded=decodeURIComponent(part);}catch{return null;}
+    if(!decoded||decoded==='.'||decoded==='..'||decoded.includes('/')||decoded.includes('\\')||decoded.includes('\0'))return null;
+    return decoded;
   }
 
   push(path:string):void {

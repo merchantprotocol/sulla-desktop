@@ -1,5 +1,5 @@
 <!-- Sulla Desktop · https://sulladesktop.com
-     Copyright (c) 2025-2026 Merchant Protocol LLC.
+     Copyright (c) 2025-2026 Praxeic Inc.
      SPDX-License-Identifier: GPL-2.0-or-later -->
 <template>
   <router-link
@@ -22,7 +22,7 @@
         'tab-working': tab.working || tab.activity === 'working',
         'tab-pointer-dragging': dragging,
         'tab-preview': tab.preview,
-        'tab-busy': tab.working || ['you', 'stalled', 'working', 'waiting'].includes(tab.activity ?? ''),
+        'tab-busy': tab.working || ['you', 'stalled', 'working', 'waiting', 'monitoring'].includes(tab.activity ?? ''),
         'tab-idle': !renaming && !tab.working && (!tab.activity || tab.activity === 'idle' || tab.activity === 'quiet'),
         'tab-compact': compact,
         'tab-size-icon': iconOnly,

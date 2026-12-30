@@ -1,6 +1,6 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
@@ -28,7 +28,7 @@ let shadow: ShadowRoot | null = null;
 let resizeObserver: ResizeObserver | null = null;
 
 /**
- * Merchant Protocol "Noir Terminal Editorial" design system defaults.
+ * Praxeic "Noir Terminal Editorial" design system defaults.
  * These CSS variables and base styles are injected into every Shadow DOM
  * so agent HTML responses inherit the brand design language automatically.
  */

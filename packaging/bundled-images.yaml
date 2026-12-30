@@ -1,5 +1,5 @@
 # Sulla Desktop · https://sulladesktop.com
-# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# Copyright (c) 2025-2026 Praxeic Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -12,17 +12,17 @@
 # Adding an image is one line. `onDemand: true` images load the first time
 # they are needed instead of before the services start.
 images:
-  - { name: sulla-postgres, source: ghcr.io/merchantprotocol/sulla-postgres:sha-0d3b8b5560c706fb1c1e80b479891e3183a0f11a }
+  - { name: sulla-postgres, source: ghcr.io/praxeic/sulla-postgres:sha-0d3b8b5560c706fb1c1e80b479891e3183a0f11a }
   - { name: redis, source: redis:7-alpine }
-  - { name: sulla-accounts, source: ghcr.io/merchantprotocol/sulla-accounts:sha-59f2d06f4e152b9feb87cbe9dbe4325c43a59785 }
-  - { name: sulla-vault, source: ghcr.io/merchantprotocol/sulla-vault:sha-acf85326cf623d383e596001c2bbd82866430396 }
-  - { name: sulla-relay, source: ghcr.io/merchantprotocol/sulla-relay:sha-ebcb485f4708e24ec5a29ff719817b29ba5cc6a7 }
-  - { name: sulla-files, source: ghcr.io/merchantprotocol/sulla-files:sha-acf85326cf623d383e596001c2bbd82866430396 }
-  - { name: sulla-files-fuse, source: ghcr.io/merchantprotocol/sulla-files-fuse:sha-271db4be60308ff2ff56c57f1bb8e7d62502bcdd }
-  - { name: sulla-tools, source: ghcr.io/merchantprotocol/sulla-tools:sha-c28b1170094e2a65f9abedd545ae677b0bf0d13f }
-  - { name: sulla-workflows, source: ghcr.io/merchantprotocol/sulla-workflows:sha-f12618ebd00a75030644e103dc8f4f86e5e01224 }
-  - { name: sulla-threat-proxy, source: ghcr.io/merchantprotocol/sulla-threat-proxy:sha-e2628eb3c0735cb92e15d4c8fcb0c394b640f661 }
-  - { name: sulla-python-runtime, source: ghcr.io/merchantprotocol/sulla-python-runtime:latest }
-  - { name: sulla-shell-runtime, source: ghcr.io/merchantprotocol/sulla-shell-runtime:latest }
-  - { name: sulla-node-runtime, source: ghcr.io/merchantprotocol/sulla-node-runtime:latest }
-  - { name: sulla-agent, source: ghcr.io/merchantprotocol/sulla-agent:sha-97a2497d23f0de2320924de8e9a7bce560c17394, onDemand: true }
+  - { name: sulla-accounts, source: ghcr.io/praxeic/sulla-accounts:sha-e8531eecb26db08a09c849483e984a68058a17d9 }
+  - { name: sulla-vault, source: ghcr.io/praxeic/sulla-vault:sha-e8531eecb26db08a09c849483e984a68058a17d9 }
+  - { name: sulla-relay, source: ghcr.io/praxeic/sulla-relay:sha-e8531eecb26db08a09c849483e984a68058a17d9 }
+  - { name: sulla-files, source: ghcr.io/praxeic/sulla-files:sha-319a245299a593de8a9082ee396fca08e333970b }
+  - { name: sulla-files-fuse, source: ghcr.io/praxeic/sulla-files-fuse:sha-e8531eecb26db08a09c849483e984a68058a17d9 }
+  - { name: sulla-tools, source: ghcr.io/praxeic/sulla-tools:sha-500a198e2e65aaf7f021cb677d77f7773422cfd0 }
+  - { name: sulla-workflows, source: ghcr.io/praxeic/sulla-workflows:sha-e8531eecb26db08a09c849483e984a68058a17d9 }
+  - { name: sulla-threat-proxy, source: ghcr.io/praxeic/sulla-threat-proxy:sha-e8531eecb26db08a09c849483e984a68058a17d9 }
+  - { name: sulla-python-runtime, source: ghcr.io/praxeic/sulla-python-runtime:latest }
+  - { name: sulla-shell-runtime, source: ghcr.io/praxeic/sulla-shell-runtime:latest }
+  - { name: sulla-node-runtime, source: ghcr.io/praxeic/sulla-node-runtime:latest }
+  - { name: sulla-agent, source: ghcr.io/praxeic/sulla-agent:sha-e8531eecb26db08a09c849483e984a68058a17d9, onDemand: true }

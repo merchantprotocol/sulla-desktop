@@ -48,6 +48,8 @@ export interface AgentEditorDefinitionFields
   enabled:      boolean;
   provider?:    string;
   runLocation?: 'vm' | 'container';
+  /** "Run sandboxed": own private container instead of the shared repo workspace. */
+  runSandboxed?: boolean;
 }
 
 export interface AgentEditorCreateInput extends AgentEditorDefinitionFields {

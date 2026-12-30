@@ -196,27 +196,59 @@ describe('TypingIndicatorState', () => {
     state.dispose();
   });
 
-  it('stalls at the approved 60-second threshold and resets on a new run event', () => {
+  it('uses phase-aware quiet thresholds and exposes the stalled phase, activity time, and retry action', () => {
     vi.useFakeTimers();
     const start = 1_700_000_000_000;
     vi.setSystemTime(start);
     const state = new TypingIndicatorState();
-    state.update(input({ phase: 'thinking', startedAt: start, messageId }, { activityAt: start, activityKey: 'think:start' }));
+    state.update(input({ phase: 'thinking', startedAt: start, messageId }, {
+      activityAt: start, activityKey: 'think:start', retryAvailable: true,
+    }));
 
-    vi.advanceTimersByTime(59_999);
+    vi.advanceTimersByTime(TypingIndicatorState.thinkingStalledAfterMs - 1);
     expect(state.state.kind).toBe('running');
     vi.advanceTimersByTime(1);
     expect(state.state.kind).toBe('stalled');
     expect(state.state.bubbleVisible).toBe(true);
+    expect(state.state.stalledPhase).toBe('thinking');
+    expect(state.state.lastActivityAt).toBe(start);
+    expect(state.state.retryAvailable).toBe(true);
 
     const nextAt = Date.now();
     state.update(input({ phase: 'tool', startedAt: nextAt, messageId, tool: 'shell' }, { activityAt: nextAt, activityKey: 'tool:shell' }));
     expect(state.state.kind).toBe('tool');
-    vi.advanceTimersByTime(59_999);
+    vi.advanceTimersByTime(TypingIndicatorState.toolStalledAfterMs - 1);
     expect(state.state.kind).toBe('tool');
     vi.advanceTimersByTime(1);
     expect(state.state.kind).toBe('stalled');
     expect(state.state.toolName).toBe('shell');
+    expect(state.state.stalledPhase).toBe('tool');
+
+    const streamAt = Date.now();
+    state.update(input({ phase: 'thinking', startedAt: streamAt, messageId }, {
+      assistantStreaming: true, activityAt: streamAt, activityKey: 'think:stream',
+    }));
+    vi.advanceTimersByTime(TypingIndicatorState.streamingStalledAfterMs);
+    expect(state.state.kind).toBe('stalled');
+    expect(state.state.stalledPhase).toBe('streaming');
+    state.dispose();
+  });
+
+  it('uses a running tool card name and the tool quiet threshold while the root run is thinking', () => {
+    vi.useFakeTimers();
+    const start = 1_700_000_000_000;
+    vi.setSystemTime(start);
+    const state = new TypingIndicatorState();
+    state.update(input({ phase: 'thinking', startedAt: start, messageId }, {
+      activeToolName: 'read_file', activityAt: start, activityKey: 'thinking:tool:read_file',
+    }));
+
+    expect(state.state.kind).toBe('tool');
+    expect(state.state.toolName).toBe('read_file');
+    vi.advanceTimersByTime(180_000 - 1);
+    expect(state.state.kind).toBe('tool');
+    vi.advanceTimersByTime(1);
+    expect(state.state).toMatchObject({ kind: 'stalled', toolName: 'read_file', stalledPhase: 'tool' });
     state.dispose();
   });
 
@@ -231,11 +263,11 @@ describe('TypingIndicatorState', () => {
       activityAt: start, activityKey: 'turn:start', clientRunId: 'user-1', activitySource: 'tool_start',
     }));
 
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(TypingIndicatorState.thinkingStalledAfterMs);
     expect(state.state.kind).toBe('stalled');
     expect(transitions).toEqual([expect.objectContaining({
       transition: 'entered', source: 'timer', activitySource: 'tool_start',
-      quietMs: 60_000, lastActivityAt: start, clientRunId: 'user-1',
+      quietMs: TypingIndicatorState.thinkingStalledAfterMs, lastActivityAt: start, clientRunId: 'user-1',
     })]);
 
     const nextAt = Date.now();
@@ -264,18 +296,47 @@ describe('TypingIndicatorState', () => {
     state.dispose();
   });
 
-  // risk: false alarm or silent stall — a quiet remote run stalls on the same 60-second rule as a local run.
-  it('stalls a quiet remote run at the approved threshold', () => {
+  // risk: false alarm or silent stall — remote execution uses the longer thinking threshold.
+  it('stalls a quiet remote run at the thinking threshold', () => {
     vi.useFakeTimers();
     const start = 1_700_000_000_000;
     vi.setSystemTime(start);
     const state = new TypingIndicatorState();
-    state.update(input({ phase: 'idle' }, { remoteRunning: true, activityAt: start, activityKey: 'remote:on' }));
+    state.update(input({ phase: 'idle' }, { remoteRunning: true, retryAvailable: true, activityAt: start, activityKey: 'remote:on' }));
 
-    vi.advanceTimersByTime(59_999);
+    vi.advanceTimersByTime(TypingIndicatorState.thinkingStalledAfterMs - 1);
     expect(state.state.kind).toBe('running');
     vi.advanceTimersByTime(1);
     expect(state.state.kind).toBe('stalled');
+    expect(state.state.stalledPhase).toBe('remote');
+    expect(state.state.retryAvailable).toBe(false);
     state.dispose();
+  });
+
+  it('parks a quiet root run while workers are active without emitting a false stall trace', () => {
+    vi.useFakeTimers();
+    const start = 1_700_000_000_000;
+    vi.setSystemTime(start);
+    const transitions: Array<{ transition: string }> = [];
+    const state = new TypingIndicatorState(undefined, transition => transitions.push(transition));
+    state.update(input({ phase: 'thinking', startedAt: start, messageId }, {
+      activityAt: start, activityKey: 'root:start', agents: [workingAgent('worker')],
+    }));
+
+    vi.advanceTimersByTime(TypingIndicatorState.thinkingStalledAfterMs);
+    expect(state.state.kind).toBe('parked');
+    expect(state.state.agents.map(agent => agent.key)).toEqual(['worker']);
+    expect(transitions).toEqual([]);
+
+    state.dispose();
+  });
+
+  it('formats live quiet durations in whole seconds, minutes, and hours', () => {
+    expect(TypingIndicatorState.formatQuietDuration(0)).toBe('1s');
+    expect(TypingIndicatorState.formatQuietDuration(59_999)).toBe('59s');
+    expect(TypingIndicatorState.formatQuietDuration(60_000)).toBe('1m');
+    expect(TypingIndicatorState.formatQuietDuration(125_000)).toBe('2m');
+    expect(TypingIndicatorState.formatQuietDuration(3_600_000)).toBe('1h');
+    expect(TypingIndicatorState.formatQuietDuration(3_900_000)).toBe('1h 5m');
   });
 });

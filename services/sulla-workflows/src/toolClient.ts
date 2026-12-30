@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -7,55 +7,152 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { fetch as undiciFetch } from 'undici';
 
-import { config } from './config.js';
-import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
+import { FailureMessageSanitizer } from '../../../packages/workflow-engine/src/FailureMessageSanitizer.js';
+import { ToolCallFailureClassifier } from '../../../packages/workflow-engine/src/ToolCallFailureClassifier.js';
+
+import { AgentJobOutcomeExtractor, AgentStepFailed, AgentStepQuotaExhausted, type AgentJobOutcome } from './AgentJobOutcomeExtractor.js';
+import { WorkflowToolTargetResolver, type WorkflowToolTarget } from './WorkflowToolTargetResolver.js';
 import { WorkflowVmExecTransport } from './WorkflowVmExecTransport.js';
 
-function unwrap(value: any): any {
-  let current = value;
-  for (let i = 0; i < 8; i++) {
-    if (current && typeof current === 'object' && 'result' in current) {
-      current = current.result;
-      continue;
-    }
-    if (typeof current === 'string') {
-      try { current = JSON.parse(current); continue } catch { /* plain tool output */ }
-    }
-    break;
+/**
+ * A workflow tool call that failed: HTTP non-2xx, a non-JSON body, or a result
+ * the ToolCallFailureClassifier flags (success/ok false, non-zero exit code,
+ * bare error payload, `Command failed with exit code N` text). The message
+ * carries the tool's own failure text (stderr, exit code), sanitized.
+ */
+export class WorkflowToolCallFailure extends Error {
+  private static readonly sanitizer = new FailureMessageSanitizer(500);
+  private static readonly classifier = new ToolCallFailureClassifier();
+
+  constructor(toolName: string, failureText: string, readonly exitCode?: number, readonly httpStatus?: number) {
+    super(`${ toolName } failed: ${ WorkflowToolCallFailure.sanitizer.sanitize(failureText) || 'Tool reported failure without details.' }`);
+    this.name = 'WorkflowToolCallFailure';
   }
-  return current;
+
+  /** The failure in `result`, or undefined when the classifier says the result is a success. */
+  static fromResult(toolName: string, result: unknown, classifier: ToolCallFailureClassifier = WorkflowToolCallFailure.classifier): WorkflowToolCallFailure | undefined {
+    const failure = classifier.classify(result);
+
+    return failure ? new WorkflowToolCallFailure(toolName, failure.message, failure.exitCode) : undefined;
+  }
+}
+
+/** Parsed body of one manager tool response. */
+interface ToolHttpBody {
+  readonly json?: unknown;
+  readonly text:  string;
+  readonly isJson: boolean;
 }
 
 export class WorkflowToolClient {
-  constructor(
-    private readonly token: string,
-    private readonly request: typeof fetch = undiciFetch as unknown as typeof fetch,
-    private readonly vmExecTransport: WorkflowVmExecTransport = new WorkflowVmExecTransport(),
-  ) {}
+  private readonly token: string;
+  private readonly managerUrl: string;
+  private readonly request: typeof fetch;
+  private readonly vmExecTransport: WorkflowVmExecTransport;
+  private readonly targets: WorkflowToolTargetResolver;
+  private readonly classifier: ToolCallFailureClassifier;
 
+  constructor(token: string, request?: typeof fetch, vmExecTransport?: WorkflowVmExecTransport, targets?: WorkflowToolTargetResolver, classifier?: ToolCallFailureClassifier);
+  constructor(token: string, managerUrl: string, request?: typeof fetch, vmExecTransport?: WorkflowVmExecTransport, targets?: WorkflowToolTargetResolver, classifier?: ToolCallFailureClassifier);
+  constructor(
+    token: string,
+    managerUrlOrRequest: string | typeof fetch = process.env.SULLA_MANAGER_URL ?? 'http://sulla_workflow_manager:8788',
+    requestOrTransport?: typeof fetch | WorkflowVmExecTransport,
+    transportOrTargets?: WorkflowVmExecTransport | WorkflowToolTargetResolver,
+    targetsOrClassifier?: WorkflowToolTargetResolver | ToolCallFailureClassifier,
+    classifier?: ToolCallFailureClassifier,
+  ) {
+    this.token = token;
+    this.managerUrl = typeof managerUrlOrRequest === 'string' ? managerUrlOrRequest : (process.env.SULLA_MANAGER_URL ?? 'http://sulla_workflow_manager:8788');
+    this.request = typeof managerUrlOrRequest === 'function'
+      ? managerUrlOrRequest
+      : typeof requestOrTransport === 'function'
+        ? requestOrTransport
+        : undiciFetch as unknown as typeof fetch;
+    const optional = [requestOrTransport, transportOrTargets, targetsOrClassifier, classifier];
+    this.vmExecTransport = optional.find((value): value is WorkflowVmExecTransport => value instanceof WorkflowVmExecTransport) ?? new WorkflowVmExecTransport();
+    this.targets = optional.find((value): value is WorkflowToolTargetResolver => value instanceof WorkflowToolTargetResolver) ?? new WorkflowToolTargetResolver();
+    this.classifier = optional.find((value): value is ToolCallFailureClassifier => value instanceof ToolCallFailureClassifier) ?? new ToolCallFailureClassifier();
+  }
+
+  /**
+   * Call a tool by bare or qualified name. Throws WorkflowToolTargetError for
+   * an unresolvable name and WorkflowToolCallFailure for any failed call.
+   */
   async call(tool: string, input: Record<string, unknown>, category?: string): Promise<any> {
-    const slash = tool.indexOf('/');
-    const resolvedCategory = slash > 0 ? tool.slice(0, slash) : category ?? META_TOOL_CATEGORIES[tool] ?? 'meta';
-    const resolvedTool = slash > 0 ? tool.slice(slash + 1) : tool;
-    const requestPolicy = this.vmExecTransport.requestPolicy(resolvedCategory, resolvedTool, input, 'runner');
-    const response = await this.request(`${ config.managerUrl }/internal/tools/${ encodeURIComponent(resolvedCategory) }/${ encodeURIComponent(resolvedTool) }`, {
+    const target = this.targets.resolve(tool, category);
+    const requestPolicy = this.vmExecTransport.requestPolicy(target.category, target.tool, input, 'runner');
+    const response = await this.request(`${ this.managerUrl }/internal/tools/${ encodeURIComponent(target.category) }/${ encodeURIComponent(target.tool) }`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${ this.token }`,
       },
       body: JSON.stringify(requestPolicy.forwardedInput),
-      // The signal remains active through response.json(), covering both headers and body.
+      // The signal remains active through the body read, covering both headers and body.
       ...(requestPolicy.fetchOptions ?? {}),
     });
-    const json = await response.json().catch(() => response.ok ? { error: `non-JSON response (${ response.status })` } : null);
-    if (!response.ok) {
-      const error = json?.error;
-      if (typeof error === 'string') throw new Error(error);
-      if (typeof error?.message === 'string') throw new Error(error.message);
-      throw new Error(`Tool ${ tool } failed with HTTP ${ response.status }`);
+    const body = await this.readBody(response);
+    if (!response.ok) throw this.httpFailure(target, response.status, body);
+    if (!body.isJson) {
+      // The tool API always answers JSON; plain text is an upstream fallback page or raw
+      // command output. Keep its real text (e.g. `Command failed with exit code 2: …`).
+      const classified = this.classifier.classify(body.text);
+      throw new WorkflowToolCallFailure(
+        target.scope,
+        classified?.message ?? `non-JSON response (HTTP ${ response.status }): ${ body.text || '(empty body)' }`,
+        classified?.exitCode,
+        response.status,
+      );
     }
-    return unwrap(json);
+
+    const failure = WorkflowToolCallFailure.fromResult(target.scope, body.json, this.classifier);
+    if (failure) throw failure;
+
+    return this.unwrap(body.json);
+  }
+
+  private async readBody(response: Response): Promise<ToolHttpBody> {
+    const text = await response.text().catch(() => '');
+    const trimmed = text.trim();
+    if (!trimmed) return { text: '', isJson: false };
+    try {
+      return { json: JSON.parse(trimmed), text, isJson: true };
+    } catch {
+      return { text, isJson: false };
+    }
+  }
+
+  private httpFailure(target: WorkflowToolTarget, status: number, body: ToolHttpBody): WorkflowToolCallFailure {
+    const classified = body.isJson ? this.classifier.classify(body.json) : this.classifier.classify(body.text);
+    const json = body.json as Record<string, any> | undefined;
+    const error = json && typeof json === 'object' ? json.error : undefined;
+    const detail = classified?.message
+      ?? (typeof error === 'string' ? error : typeof error?.message === 'string' ? error.message : undefined)
+      ?? (body.text.trim() || 'no response body');
+
+    return new WorkflowToolCallFailure(target.scope, `HTTP ${ status }: ${ detail }`, classified?.exitCode, status);
+  }
+
+  private unwrap(value: unknown): unknown {
+    let current = value;
+    for (let i = 0; i < 8; i++) {
+      if (current && typeof current === 'object' && !Array.isArray(current)) {
+        const envelope = current as Record<string, unknown>;
+        // Do not discard a structured failure payload that itself also has a
+        // `result` field. Only successful transport envelopes may be unwrapped.
+        if (envelope.success === false || envelope.successBoolean === false) return current;
+        if ('result' in envelope) {
+          current = envelope.result;
+          continue;
+        }
+      }
+      if (typeof current === 'string') {
+        try { current = JSON.parse(current); continue } catch { /* plain tool output */ }
+      }
+      break;
+    }
+    return current;
   }
 }
 
@@ -63,104 +160,115 @@ export interface WorkflowToolInvoker {
   call(tool: string, input: Record<string, unknown>, category?: string): Promise<any>;
 }
 
-function findJob(value: any, jobId: string): any | null {
-  if (!value || typeof value !== 'object') return null;
-  if (value.jobId === jobId || value.id === jobId) return value;
-  for (const child of Array.isArray(value) ? value : Object.values(value)) {
-    const found = findJob(child, jobId);
-    if (found) return found;
-  }
-  return null;
+export interface DesktopAgentLauncherOptions {
+  /** Delay between check_agent_jobs polls. */
+  pollIntervalMs?: number;
+  /** Overall bound on one agent step; a job still unsettled after this fails the step. */
+  timeoutMs?: number;
+  /** Clock for the timeout guard. */
+  now?: () => number;
 }
 
 export class DesktopAgentLauncher {
+  static readonly DEFAULT_POLL_INTERVAL_MS = 2_000;
+  static readonly DEFAULT_TIMEOUT_MS = 4 * 60 * 60_000;
+
+  private readonly pollIntervalMs: number;
+  private readonly timeoutMs: number;
+  private readonly now: () => number;
+
   constructor(
     private readonly tools: WorkflowToolInvoker,
     private readonly wait: (milliseconds: number) => Promise<void> = delay,
-  ) {}
+    private readonly outcomes: AgentJobOutcomeExtractor = new AgentJobOutcomeExtractor(),
+    options: DesktopAgentLauncherOptions = {},
+  ) {
+    this.pollIntervalMs = options.pollIntervalMs ?? DesktopAgentLauncher.DEFAULT_POLL_INTERVAL_MS;
+    this.timeoutMs = options.timeoutMs ?? DesktopAgentLauncher.DEFAULT_TIMEOUT_MS;
+    this.now = options.now ?? Date.now;
+  }
 
   async run(agentId: string, prompt: string, label: string, nodeId?: string, occurrence = 0): Promise<{ output: unknown; threadId?: string }> {
     // `sulla-desktop` is the default Desktop persona, not an agent-definition
     // slug. Treat it exactly like an omitted selector.
     const task = agentId && agentId !== 'sulla-desktop' ? { prompt, agentId, label } : { prompt, label };
-    const launched = await this.tools.call('spawn_agent', { tasks: [task] });
+    const launched = await this.tools.call('meta/spawn_agent', { tasks: [task] });
     const jobId = launched?.jobId ?? launched?.id;
     if (!jobId) throw new Error(`meta/spawn_agent did not return a job id: ${ JSON.stringify(launched) }`);
 
+    const deadline = this.now() + this.timeoutMs;
     while (true) {
-      const snapshot = await this.tools.call('check_agent_jobs', { jobId }, 'agents');
-      const job = this.jobRecord(snapshot, jobId, label);
-      const status = this.terminalStatus(job);
-      if (['completed', 'done', 'succeeded', 'returned'].includes(status)) {
-        return {
-          output: job.result?.output ?? job.output ?? job.result ?? job.summary ?? this.taskResult(job)?.output ?? snapshot,
-          threadId: job.threadId ?? job.conversationId ?? this.taskResult(job)?.threadId,
-        };
+      const outcome = await this.poll(jobId, deadline);
+      switch (outcome.state) {
+      case 'succeeded':
+        return { output: outcome.output, ...(outcome.threadId ? { threadId: outcome.threadId } : {}) };
+      case 'failed':
+        throw new AgentStepFailed(
+          outcome.status === 'not_found'
+            ? `Agent ${ label } job ${ jobId } was not found`
+            : `Agent ${ label } ended ${ outcome.status }: ${ outcome.message }`,
+          outcome.status === 'not_found' ? 'missing' : 'failed',
+          label,
+          jobId,
+          outcome.status,
+        );
+      case 'parked':
+        // Quota parks fail fast; any other park reaches here only when it wakes after this step's
+        // deadline. Either way the job would otherwise sit on Desktop until its wake time.
+        await this.stopQuietly(jobId);
+        throw outcome.quota
+          ? new AgentStepQuotaExhausted(
+            `Agent ${ label } is parked: provider quota exhausted${ outcome.providerId ? ` (${ outcome.providerId })` : '' }, resets ${ this.outcomes.describeWake(outcome.wakeAt) }. Failing the step instead of waiting.`,
+            label,
+            jobId,
+            outcome.wakeAt,
+            outcome.providerId,
+          )
+          : new AgentStepFailed(
+            `Agent ${ label } is parked until after the step deadline (${ Math.round(this.timeoutMs / 60_000) } minutes), resumes ${ this.outcomes.describeWake(outcome.wakeAt) }: ${ outcome.reason }. Failing the step instead of waiting.`,
+            'parked',
+            label,
+            jobId,
+            'parked',
+          );
+      case 'pending':
+        break;
       }
-      if (['failed', 'blocked', 'stopped', 'cancelled', 'error', 'lost'].includes(status)) {
-        throw new Error(`Agent ${ label } ended ${ status }: ${ job.error ?? job.summary ?? this.taskResult(job)?.output ?? 'no detail' }`);
+      if (this.now() + this.pollIntervalMs > deadline) {
+        await this.stopQuietly(jobId);
+        throw new AgentStepFailed(
+          `Agent ${ label } job ${ jobId } did not settle within ${ Math.round(this.timeoutMs / 60_000) } minutes`,
+          'timeout',
+          label,
+          jobId,
+          'timeout',
+        );
       }
-      await this.wait(2_000);
+      await this.wait(this.pollIntervalMs);
     }
   }
 
-  private jobRecord(snapshot: any, jobId: string, label: string): any {
-    const job = findJob(snapshot, jobId);
-    if (job) return job;
-
-    if (this.isJobNotFound(snapshot, jobId)) {
-      throw new Error(`Agent ${ label } job ${ jobId } was not found`);
+  /**
+   * Best-effort stop of a Desktop job the step is abandoning (quota park, park
+   * past the deadline, timeout). Never throws: the step's own failure is what matters.
+   */
+  private async stopQuietly(jobId: string): Promise<void> {
+    try {
+      await this.tools.call('agents/stop_agent_job', { jobId });
+    } catch (error) {
+      console.warn(`[workflow-runner] could not stop abandoned agent job ${ jobId }:`, error instanceof Error ? error.message : String(error));
     }
-
-    // A direct by-id lookup may return the single record without an id field.
-    // Do not mistake a list response or a record for a different id for that job.
-    if (snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) && typeof snapshot.status === 'string') {
-      const snapshotId = snapshot.jobId ?? snapshot.id;
-      if (snapshotId === undefined) return snapshot;
-    }
-
-    throw new Error(`Agent ${ label } job ${ jobId } was not found`);
   }
 
-  private isJobNotFound(snapshot: any, jobId: string): boolean {
-    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
-      return typeof snapshot === 'string' && snapshot.toLowerCase().includes(jobId.toLowerCase()) && snapshot.toLowerCase().includes('not found');
+  private async poll(jobId: string, deadline: number): Promise<AgentJobOutcome> {
+    let snapshot: unknown;
+    try {
+      snapshot = await this.tools.call('agents/check_agent_jobs', { jobId });
+    } catch (error) {
+      const missing = this.outcomes.fromLookupError(error, jobId);
+      if (missing) return missing;
+      throw error;
     }
-    const status = String(snapshot.status ?? '').toLowerCase().replace(/[_\s]+/g, '-');
-    if (['not-found', 'notfound'].includes(status)) return true;
-    const details = [snapshot.error, snapshot.message, snapshot.responseString]
-      .filter((value): value is string => typeof value === 'string')
-      .join('\n');
-    return details.toLowerCase().includes(jobId.toLowerCase()) && details.toLowerCase().includes('not found');
-  }
-
-  private terminalStatus(job: any): string {
-    const status = String(job?.status ?? '').toLowerCase();
-    if (this.isTerminalStatus(status)) return status;
-
-    const taskStatuses = [
-      ...(Array.isArray(job?.tasks) ? job.tasks.map((task: any) => String(task?.status ?? '').toLowerCase()) : []),
-      ...(Array.isArray(job?.results) ? job.results.map((result: any) => String(result?.status ?? '').toLowerCase()) : []),
-    ].filter(value => value.length > 0);
-    if (taskStatuses.length > 0 && taskStatuses.every(taskStatus => this.isTerminalStatus(taskStatus))) {
-      return taskStatuses.find(taskStatus => ['failed', 'blocked', 'stopped', 'cancelled', 'error', 'lost'].includes(taskStatus))
-        ?? taskStatuses[0];
-    }
-    return status;
-  }
-
-  private isTerminalStatus(status: string): boolean {
-    return ['completed', 'done', 'succeeded', 'returned', 'failed', 'blocked', 'stopped', 'cancelled', 'error', 'lost'].includes(status);
-  }
-
-  private taskResult(job: any): { output?: unknown; threadId?: string } | undefined {
-    const task = Array.isArray(job?.tasks) ? job.tasks[0] : undefined;
-    const result = Array.isArray(job?.results) ? job.results[0] : undefined;
-    const completion = task?.completion ?? result;
-    if (!task && !result) return undefined;
-    return {
-      output: completion?.output ?? task?.result,
-      threadId: completion?.threadId ?? task?.threadId,
-    };
+    return this.outcomes.inspect(snapshot, jobId, 0, deadline);
   }
 }

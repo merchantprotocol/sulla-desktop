@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -12,7 +12,6 @@ import { NodeTimeoutHarness } from '../../Support/NodeTimeoutHarness';
 
 const MINUTE = 60_000;
 const START = 1_000_000;
-const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 class Fixture {
   readonly store = new MemoryChatHeartbeatStore();
@@ -35,7 +34,10 @@ class Fixture {
   }
 
   write(actor: 'agent' | 'human', intervalMinutes: number | null, threadId = 'a', target?: ChatHeartbeatJobTarget) {
-    return this.service.configure(threadId, { intervalMinutes, setBy: actor }, async() => ({ channel: 'sulla-desktop', target }));
+    // Agent heartbeats need a contract (Dec 28, 2026 contracts epic); 12 h keeps expiry out of these scheduling tests
+    // and leaves room for renewals under the 24 h lifetime cap.
+    const contract = actor === 'agent' && intervalMinutes ? { done: 'Test work finished', maxMinutes: 720 } : undefined;
+    return this.service.configure(threadId, { intervalMinutes, setBy: actor, contract }, async() => ({ channel: 'sulla-desktop', target }));
   }
 }
 
@@ -51,7 +53,7 @@ describe('durable chat heartbeat', () => {
     const initial = await f.write('agent', 10);
     await vi.advanceTimersByTimeAsync(MINUTE);
     const updated = await f.write('human', 10);
-    expect(updated).toMatchObject({ nextAt: initial.nextAt, expiresAt: null, actor: 'human' });
+    expect(updated).toMatchObject({ nextAt: initial.nextAt, actor: 'human' });
     await Promise.all([f.write('agent', 5), f.write('human', null)]);
     expect(statuses.map(state => [state.revision, state.actor, state.intervalMinutes])).toEqual([
       [1, 'agent', 10], [2, 'human', 10], [3, 'agent', 5], [4, 'human', null],
@@ -59,7 +61,7 @@ describe('durable chat heartbeat', () => {
     await vi.advanceTimersByTimeAsync(12 * MINUTE);
     expect(f.deliver).not.toHaveBeenCalled();
     expect(await f.service.read('a')).toMatchObject({ enabled: false, actor: 'human', nextAt: null });
-    expect(await f.write('agent', 10)).toMatchObject({ enabled: true, actor: 'agent', changedAt: Date.now(), expiresAt: null });
+    expect(await f.write('agent', 10)).toMatchObject({ enabled: true, actor: 'agent', changedAt: Date.now() });
     expect(vi.getTimerCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(10 * MINUTE);
     expect(f.deliver).toHaveBeenCalledTimes(1);
@@ -76,7 +78,7 @@ describe('durable chat heartbeat', () => {
     vi.clearAllTimers();
     vi.setSystemTime(restartedAt);
     f.service = f.restart();
-    expect(await f.service.read('a')).toMatchObject({ nextAt: initial.nextAt, expiresAt: null });
+    expect(await f.service.read('a')).toMatchObject({ nextAt: initial.nextAt, expiresAt: initial.expiresAt });
     await vi.advanceTimersByTimeAsync(6 * MINUTE);
     expect(f.deliver).toHaveBeenCalledTimes(1);
     await f.write('human', null);
@@ -97,12 +99,12 @@ describe('durable chat heartbeat', () => {
     f.service = f.restart();
     await f.service.hydrate();
     expect(await f.service.read('a')).toMatchObject({
-      enabled: true, paused: false, expiresAt: null, nextAt: Date.now(),
+      enabled: true, paused: false, nextAt: Date.now(),
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(f.deliver).toHaveBeenCalledTimes(1);
     expect(await f.service.read('a')).toMatchObject({
-      enabled: true, paused: false, expiresAt: null, nextAt: Date.now() + MINUTE,
+      enabled: true, paused: false, nextAt: Date.now() + MINUTE,
     });
     await vi.advanceTimersByTimeAsync(MINUTE);
     expect(f.deliver).toHaveBeenCalledTimes(2);
@@ -118,7 +120,7 @@ describe('durable chat heartbeat', () => {
     });
     f.busy = true;
     const status = await f.write('agent', 2);
-    expect(status).toMatchObject({ enabled: true, paused: false, nextAt: START + 2 * MINUTE, expiresAt: null });
+    expect(status).toMatchObject({ enabled: true, paused: false, nextAt: START + 2 * MINUTE });
 
     await vi.advanceTimersByTimeAsync(2 * MINUTE);
 
@@ -197,55 +199,6 @@ describe('durable chat heartbeat', () => {
     expect(f.deliver).toHaveBeenCalledTimes(1);
     expect(beats).toHaveBeenCalledTimes(1);
     expect(await f.service.read('a')).toMatchObject({ enabled: true, nextAt: START + 2 * MINUTE });
-  });
-
-  it('does not switch itself off after six hours without an explicit expiry', async() => {
-    // risk: a hidden automatic cutoff interrupts open work despite the heartbeat staying enabled.
-    const f = new Fixture();
-    await f.write('human', 360);
-
-    await vi.advanceTimersByTimeAsync(6 * 60 * MINUTE);
-
-    expect(f.deliver).toHaveBeenCalledTimes(1);
-    expect(await f.service.read('a')).toMatchObject({
-      enabled: true, intervalMinutes: 360, expiresAt: null, nextAt: START + 12 * 60 * MINUTE,
-    });
-  });
-
-  it('honors an explicit expiry and keeps reads observational before its timer commits OFF', async() => {
-    // risk: removing automatic expiry also disables explicit user-chosen expiry or makes reads mutate state.
-    const f = new Fixture();
-    const expiry = START + 5 * MINUTE;
-    const initial = await f.service.configure('a', { intervalMinutes: 60, setBy: 'human', expiresAt: expiry },
-      async() => ({ channel: 'sulla-desktop' }));
-    const before = await f.store.all();
-    expect(initial).toMatchObject({ expiresAt: expiry, enabled: true });
-    await vi.advanceTimersByTimeAsync(expiry - START - 1);
-    expect(await f.service.read('a')).toMatchObject({ enabled: true, intervalMinutes: 60, revision: initial.revision });
-    expect(await f.store.all()).toEqual(before);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(await f.service.read('a')).toMatchObject({ enabled: false, revision: initial.revision! + 1, actor: 'system' });
-  });
-
-  it('waits for a very long configured interval instead of letting Node overflow it', async() => {
-    // risk: an oversized interval is converted to a 1 ms wake by Node's setTimeout limit.
-    const timers = new NodeTimeoutHarness(() => Date.now(), time => vi.setSystemTime(time));
-    const f = new Fixture(timers);
-    const intervalMinutes = Math.floor(MAX_TIMER_DELAY_MS / MINUTE) + 1;
-    const dueAt = START + intervalMinutes * MINUTE;
-    const status = await f.write('agent', intervalMinutes);
-
-    expect(status).toMatchObject({ enabled: true, intervalMinutes, nextAt: dueAt });
-    expect(timers.requestedDelays[0]).toBe(MAX_TIMER_DELAY_MS);
-
-    await timers.fireNext();
-    expect(Date.now()).toBe(START + MAX_TIMER_DELAY_MS);
-    expect(f.deliver).not.toHaveBeenCalled();
-    expect(timers.requestedDelays[1]).toBe(dueAt - Date.now());
-
-    await timers.fireNext();
-    expect(Date.now()).toBe(dueAt);
-    await vi.waitFor(() => expect(f.deliver).toHaveBeenCalledOnce());
   });
 
   it('does not report an uncommitted human write and accepts a later retry', async() => {

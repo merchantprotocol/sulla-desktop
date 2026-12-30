@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -572,6 +572,24 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       _completed: true,
     };
     ctx.messages.push(record);
+    return;
+  }
+  if (activity?.kind === 'status_report') {
+    const clearStatusReport = data?.clearStatusReport === true;
+    const text = contentToString(data?.content ?? '').trim();
+    if (!clearStatusReport && !text) return;
+    const id = chatEventMessageId(ctx, agentId, msgThreadId, msg, 'status_report');
+    if (ctx.messages.some(message => message.id === id)) return;
+    ctx.messages.push({
+      id,
+      ...creationTime,
+      channelId: agentId,
+      threadId:  msgThreadId,
+      role:      'assistant',
+      kind:      'status_report',
+      content:   clearStatusReport ? '' : text,
+      ...(clearStatusReport ? { clearStatusReport: true } : {}),
+    });
     return;
   }
   // Only the primary orchestration loop's emissions affect run-state.

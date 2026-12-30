@@ -25,7 +25,8 @@ scope: [tool-models]
 <!-- tools:generated:start -->
 - `sulla models/list '{"provider":"<provider>"}'`: List models available for one provider using Sulla provider discovery, with static catalog fallback when live discovery is unavailable. Required: provider. Optional: none.
 - `sulla models/providers '{}'`: List AI model providers, whether each is connected/on or disconnected/off, whether any required CLI is installed in the Sulla VM, and whether Sulla can use it. Required: none. Optional: include_disconnected.
-- `sulla models/usage '{}'`: Read locally tracked usage, API-equivalent cost estimates, model breakdowns, trends, and the latest subscription limit windows emitted by provider CLIs. Required: none. Optional: provider, model, profile_id, hours.
+- `sulla models/usage '{}'`: Read locally tracked usage, API-equivalent cost estimates, model breakdowns, trends, and the latest subscription limit windows emitted by provider CLIs. Pass view:"insights" (or include_insights:true) to also get the `insights` key, which explains where tokens went: today vs yesterday (Pacific time), top agents/jobs by tokens, turns and tokens by wake reason, empty-turn share, quota used per provider (live/stale/not reported), recent runaway alarms, and plain-word headlines. Required: none. Optional: provider, model, profile_id, hours, view, include_insights.
+- `sulla models/usage_alarm_replay '{"from":"<from>"}'`: Dry-run the runaway alarm over stored history: returns which incidents (one agent over N empty turns in an hour, or the fleet over its turns/hour limit) would have fired and when. Reads only; never stops, messages or records anything. Required: from. Optional: to, step_minutes, empty_turns_per_agent_hour, fleet_turns_per_hour.
 <!-- tools:generated:end -->
 
 **Don't:**

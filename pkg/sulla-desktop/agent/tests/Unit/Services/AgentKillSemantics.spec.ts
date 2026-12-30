@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
@@ -45,7 +45,7 @@ describe('intentional kill semantics', () => {
     const notifyReady = vi.fn();
     const failed = { ...job('child', 'parent', 'child-thread'), status: 'failed' as const, results: [{ label: 'child', status: 'error' as const, output: 'provider crashed', threadId: 'child-thread', contract: 'result' }] };
     failed.tasks[0].completion = failed.results[0];
-    const recovery = new AgentCompletionRecoveryService({ pendingCompletions: async() => [failed] }, { replay, notifyReady } as any, new CompletionDeliveryPolicy());
+    const recovery = new AgentCompletionRecoveryService({ pendingCompletions: async() => [failed] }, { replay, notifyReady, isSettledOrQueuedElsewhere: () => false } as any, new CompletionDeliveryPolicy());
     await recovery.recover();
     expect(replay).toHaveBeenCalledOnce();
     expect(notifyReady).toHaveBeenCalledOnce();

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 // Story specs for the "VM disk cleanup actually frees space" epic (#4047).
@@ -164,8 +164,8 @@ describe('S3 · one pass logs exactly one line with bytes and the reason per ste
 });
 
 describe('S2 · a broken `docker system df` does not block image cleanup', () => {
-  const NEWEST_PIN_TAG = 'ghcr.io/merchantprotocol/sulla-agent:current';
-  const repo = 'ghcr.io/merchantprotocol/sulla-agent';
+  const NEWEST_PIN_TAG = 'ghcr.io/praxeic/sulla-agent:current';
+  const repo = 'ghcr.io/praxeic/sulla-agent';
   const hex = (char: string) => char.repeat(64);
   const IMAGES = [
     { id: hex('1'), tag: `${ repo }:current`, created: '2026-12-10T04:00:00Z' },
@@ -325,6 +325,57 @@ describe('S4 · low disk stops wake admission from starving the agent-container 
     const { scheduler, pruner } = build(['backlog'], 'unreadable');
     await tick(scheduler, 3);
     expect(pruner.runScheduledPass).not.toHaveBeenCalled();
+  });
+
+  // risk: disk full — crossing below the configured trigger starts the existing pruner immediately, once per low-space episode.
+  it('runs one immediate pressure pass at the free-space threshold and rearms after recovery', async() => {
+    const readings = [lowReading, lowReading, healthyReading, lowReading];
+    const pruner = { runScheduledPass: vi.fn(async() => ({}) as never) };
+    const check = { read: vi.fn(async() => readings.shift() ?? healthyReading) };
+    const timers: PruneSchedulerTimers = {
+      setTimeout: () => ({} as ReturnType<typeof setTimeout>),
+      clearTimeout: () => undefined,
+      setInterval: () => ({} as ReturnType<typeof setInterval>),
+      clearInterval: () => undefined,
+    };
+    const scheduler = new AgentContainerPruneScheduler(pruner, logger(), 300_000, 5_000, timers, () => ({ defer: false, reasons: [] }), { check });
+
+    scheduler.start();
+    await scheduler.checkForLowDisk();
+    await scheduler.checkForLowDisk();
+    expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1);
+    await scheduler.checkForLowDisk();
+    await scheduler.checkForLowDisk();
+    expect(pruner.runScheduledPass).toHaveBeenCalledTimes(2);
+    await scheduler.stop();
+  });
+
+  // risk: irreversible side effect — L1: a scheduler stopped while a low-disk check waits on the in-flight pass starts no new pass
+  it('starts no pressure pass after stop() lands while the low-disk check awaits the in-flight pass', async() => {
+    let finishPass!: () => void;
+    const firstPass = new Promise<never>(resolve => { finishPass = () => resolve({} as never) });
+    const pruner = { runScheduledPass: vi.fn().mockReturnValueOnce(firstPass).mockResolvedValue({} as never) };
+    const timers: PruneSchedulerTimers = {
+      setTimeout: () => ({} as ReturnType<typeof setTimeout>),
+      clearTimeout: () => undefined,
+      setInterval: () => ({} as ReturnType<typeof setInterval>),
+      clearInterval: () => undefined,
+    };
+    const check = { read: vi.fn(async() => lowReading) };
+    const scheduler = new AgentContainerPruneScheduler(pruner, logger(), 300_000, 5_000, timers, () => ({ defer: false, reasons: [] }), { check });
+    scheduler.start();
+    const healthyPass = scheduler.runNow();
+    await vi.waitFor(() => expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1));
+
+    const lowDisk = scheduler.checkForLowDisk();
+    await vi.waitFor(() => expect(check.read).toHaveBeenCalled());
+    // Let the check read the disk and park on the in-flight pass before stop() lands.
+    await new Promise(resolve => setImmediate(resolve));
+    const stopped = scheduler.stop();
+    finishPass();
+    await Promise.all([healthyPass, lowDisk, stopped]);
+
+    expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1);
   });
 
   describe('AgentContainerPruneLowDiskCheck', () => {

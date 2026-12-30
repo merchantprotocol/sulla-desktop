@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -22,6 +22,16 @@ const provenanceFields: Record<string, FieldSchema> = {
   from_seq:               { type: 'number', description: 'First conversation_messages.seq of the supporting material.' },
   to_seq:                 { type: 'number', description: 'Last conversation_messages.seq of the supporting material (>= from_seq).' },
   evidence:               { type: 'string', description: 'Short quote or paraphrase of the material that supports it (max 4000 chars).' },
+};
+
+const optionalProvenanceFields: Record<string, FieldSchema> = {
+  source_thread_id:       { type: 'string', optional: true, description: 'Optional; all-or-none with transcript provenance: thread id of the conversation the material came from.' },
+  source_conversation_id: { type: 'string', optional: true, description: 'Optional; all-or-none with transcript provenance: conversation_history id whose conversation_messages were reviewed.' },
+  source_agent_id:        { type: 'string', optional: true, description: 'Optional extra (only when full transcript provenance is provided): agent of that conversation, if known.' },
+  source_channel_id:      { type: 'string', optional: true, description: 'Optional extra (only when full transcript provenance is provided): channel of that conversation, if known.' },
+  from_seq:               { type: 'number', optional: true, description: 'Optional; all-or-none with transcript provenance: first conversation_messages.seq of the supporting material.' },
+  to_seq:                 { type: 'number', optional: true, description: 'Optional; all-or-none with transcript provenance: last conversation_messages.seq of the supporting material (>= from_seq).' },
+  evidence:               { type: 'string', optional: true, description: 'Optional; all-or-none with transcript provenance: short quote or paraphrase of the material that supports it (max 4000 chars).' },
 };
 
 const levelField: FieldSchema = { type: 'string', enum: ['fact', 'inference'], description: 'fact = stated or shown in the material; inference = concluded from it.' };
@@ -61,13 +71,13 @@ export const domainMemoryToolManifests: ToolManifest[] = [
   {
     name:        'add_domain_memory',
     category:    'memory',
-    description: 'Add one standalone sentence to a domain memory with its provenance (conversation + message seq range + evidence) and level (fact or inference). Retrying the same sentence from the same range returns the existing row (outcome "duplicate"). Search first; to strengthen an existing sentence use merge_domain_memory_evidence, to correct it use supersede_domain_memory.',
+    description: 'Add one standalone sentence to a domain memory with its level (fact or inference) and optional transcript provenance (all-or-none: source_thread_id, source_conversation_id, from_seq, to_seq, evidence). Provenance-less duplicates are deduped by domain and sentence (outcome "duplicate", or "archived_duplicate" if archived); with provenance, retrying the same sentence from the same range returns "duplicate". Search first; to strengthen an existing sentence use merge_domain_memory_evidence, to correct it use supersede_domain_memory.',
     schemaDef:   {
       domain:  { type: 'string', enum: DOMAINS, description: 'The memory domain.' },
       content: { type: 'string', description: 'Exactly one complete sentence on one line (max 2000 chars).' },
       level:   levelField,
       basis:   basisField,
-      ...provenanceFields,
+      ...optionalProvenanceFields,
     },
     operationTypes: ['create'],
     loader:         () => import('./add_domain_memory'),
@@ -88,7 +98,7 @@ export const domainMemoryToolManifests: ToolManifest[] = [
   {
     name:        'supersede_domain_memory',
     category:    'memory',
-    description: 'Correct a domain-memory observation: writes a new current revision and keeps the old one as history. revision_id must be the current revision you read (compare-and-set); if it changed, search again. Retrying the same correction returns outcome "duplicate".',
+    description: 'Correct a domain-memory observation: writes a new current revision and keeps the old one as history. Transcript provenance is optional (all-or-none). revision_id must be the current revision you read (compare-and-set); if it changed, search again. Retrying the same correction returns outcome "duplicate".',
     schemaDef:   {
       observation_id: { type: 'string', description: 'observation_id to correct.' },
       revision_id:    { type: 'string', description: 'The current revision_id you are replacing.' },
@@ -96,7 +106,7 @@ export const domainMemoryToolManifests: ToolManifest[] = [
       level:          levelField,
       basis:          basisField,
       reason:         { type: 'string', description: 'Why the old sentence is being replaced.' },
-      ...provenanceFields,
+      ...optionalProvenanceFields,
     },
     operationTypes: ['update'],
     loader:         () => import('./supersede_domain_memory'),

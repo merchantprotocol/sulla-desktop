@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -29,13 +29,17 @@ import { completionInboxStore } from '@pkg/agent/services/AgentCompletionInbox';
 import { PendingDecisionRepository } from '@pkg/agent/repositories/PendingDecisionRepository';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { AgentLivenessReconciler } from '@pkg/agent/app/Services/AgentLivenessReconciler';
+import { TabRuntimeOwnershipProbe } from '@pkg/agent/app/Services/TabRuntimeOwnershipProbe';
 import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
+import { remoteAccessProvider } from './remoteWeb/RemoteAccessServiceProvider';
 import { configureAgentContainerRuntimeSupervisor, probeAgentContainerRuntime, rehydrateAgentContainerRuntimes } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { RuntimeRehydrationCoordinator } from '@pkg/agent/services/RuntimeRehydrationCoordinator';
 import { AgentShutdownController } from '@pkg/agent/services/AgentShutdownController';
 import { GuestAgentContainerRuntimeSupervisor } from '@pkg/agent/services/AgentContainerLauncher';
 import { AgentStatePublisher } from './AgentStatePublisher';
 import { StrandedManagerLifecycle } from '@pkg/agent/app/Services/StrandedManagerLifecycle';
+import { runawayAlarmProvider } from '@pkg/agent/app/Providers/RunawayAlarmServiceProvider';
 
 import { AgentConversationLogReader, type AgentConversationEntry } from './agentConversationLog';
 import { ConversationHistoryReader } from '@pkg/agent/services/ConversationHistoryReader';
@@ -142,6 +146,8 @@ export interface AgentDefinitionResponse {
   status:             string;
   enabled:            boolean;
   runLocation:        'vm' | 'container';
+  /** Opt-in "Run sandboxed" mode; omitted means false (shared workspace). */
+  runSandboxed?:      boolean;
   /** Directory card fields (migration 0110_add_agent_directory_fields). */
   whenToCall:         string;
   whenNotToCall:      string;
@@ -238,6 +244,23 @@ const parentStallNotices = new ParentStallNoticeService({
   waitingForDecision: async threadId => await stallDecisions.hasPendingForConversation(threadId)
     || GraphRegistry.get(threadId)?.state.metadata.waitingForUser === true,
 }, agentStateProjector, completionInboxStore);
+const tabRuntimeOwnershipProbe = new TabRuntimeOwnershipProbe({
+  hasLiveGraph: threadId => Boolean(GraphRegistry.get(threadId)),
+  isExecutionOwned: async threadId => (await import('@pkg/agent/services/BackendGraphWebSocketService')).BackendGraphWebSocketService.isThreadExecutionOwned(threadId),
+  hasOpenTabView: (threadId) => {
+    try {
+      return InternalTabViewManager.getInstance().chatTabHosts().some((host) => {
+        const agentChat = (host.descriptor as { agentChat?: { threadId?: unknown } } | undefined)?.agentChat;
+        return typeof agentChat?.threadId === 'string' && agentChat.threadId.trim() === threadId;
+      });
+    } catch {
+      return false;
+    }
+  },
+  hasTabSnapshots: () => remoteAccessProvider.getTabRegistry().hasSnapshots(),
+  hasOpenTabSnapshot: threadId => remoteAccessProvider.getTabRegistry().findByThreadId(threadId) !== null,
+  openChildren: threadId => agentJobProvider.jobs.openChildrenForThread(threadId),
+});
 const agentLivenessReconciler = new AgentLivenessReconciler(agentJobProvider.states, {
   graph: task => Boolean(task.threadId && GraphRegistry.get(task.threadId)),
   container: (task) => {
@@ -247,6 +270,16 @@ const agentLivenessReconciler = new AgentLivenessReconciler(agentJobProvider.sta
     return Promise.resolve(alive);
   },
   lastCheckin: (jobId, taskIndex) => agentJobProvider.messaging.latestCheckinAt(jobId, taskIndex),
+  tabRuntime: task => tabRuntimeOwnershipProbe.hasLiveRuntime(task),
+  waitingForDecision: async(task) => {
+    if (!task.threadId) return false;
+    if (GraphRegistry.get(task.threadId)?.state.metadata.waitingForUser === true) return true;
+    try {
+      return await stallDecisions.hasPendingForConversation(task.threadId);
+    } catch {
+      return true;
+    }
+  },
 }, agentJobProvider.activity, Date.now, {}, undefined, undefined, {
   // Loaded on first use so the lifecycle singletons stay out of this module's load order.
   settle: async(jobId, taskIndex) => (await import('@pkg/agent/services/AgentJobLifecycleService')).returnedTaskSettlement.settle(jobId, taskIndex),
@@ -288,6 +321,7 @@ export async function listAgentDefinitions(options: AgentDefinitionsListOptions 
     status:             a.status,
     enabled:            a.enabled,
     runLocation:        a.run_location,
+    runSandboxed:       a.run_sandboxed === true,
     whenToCall:         a.when_to_call,
     whenNotToCall:      a.when_not_to_call,
     send:               a.send,
@@ -317,6 +351,8 @@ export function initAgentsIpc(): void {
   runtimeRehydration.start();
   agentLivenessReconciler.start();
   strandedManagerLifecycle.start();
+  // Runaway alarm (token insights T5/T6): every 5 min, stops runaway job tasks once and raises one human-only card. Never wakes agents.
+  runawayAlarmProvider.scheduler.start(app);
   completionInboxStore.registerStallValidator((channel, threadId, entry) => parentStallNotices.canDeliver(channel, threadId, entry));
   parentStallNotices.start();
   app.once('before-quit', () => parentStallNotices.stop());
@@ -364,6 +400,7 @@ export function initAgentsIpc(): void {
       status:        'production' as const,
       sourceKind:    'local' as const,
       runLocation:   input.runLocation ?? DEFAULT_AGENT_RUN_LOCATION,
+      runSandboxed:  input.runSandboxed === true,
     };
     if (candidates.length) {
       const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
@@ -409,7 +446,7 @@ export function initAgentsIpc(): void {
       ...patch,
       ...(patch.prompt !== undefined ? { systemPrompt: patch.prompt, promptContent: patch.prompt } : {}),
     };
-    return agentDefinitionService.update(id, definitionPatch, expectedUpdatedAt);
+    return agentDefinitionService.update(id, definitionPatch, expectedUpdatedAt, { fromEditor: true });
   });
 
   ipcMain.handle('agent-definitions:delete', async(_event, rawId: string) => {

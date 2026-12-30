@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -151,7 +151,15 @@ async function launchUnchecked(executionId: string): Promise<string> {
     if (!assignment.rowCount) throw new Error(`workflow execution ${ executionId } became inactive before runner assignment`);
     assigned = true;
     await launcher.startRunner(runnerId, { executionId, runToken: token });
-    await waitForRunnerHandshake({ db: pool, launcher, emit: emitEvent, executionId, runnerId });
+    await waitForRunnerHandshake({
+      db: pool,
+      launcher,
+      emit: emitEvent,
+      executionId,
+      runnerId,
+      timeoutMs: config.runnerHandshakeTimeoutMs,
+      logger: console,
+    });
     return runnerId;
   } catch (error) {
     if (runnerId) await launcher.stopRunner(runnerId).catch(() => {});
@@ -663,7 +671,7 @@ app.post('/v1/runs/:id/resume', requireOwner, requireMutationRole, async(request
     )).rows[0];
     if (!row) return response.status(404).json({ error: 'run not found' });
     let state = row.playbook_state as WorkflowPlaybookState;
-    if (row.wait_kind === 'user-input' && state.pendingDecision) state = resolveDecision(state, String(request.body.input ?? '')).updatedPlaybook;
+    if (row.wait_kind === 'user-input' && state.pendingDecision) state = resolveDecision(state, String(request.body.input ?? ''), { fromAgent: false }).updatedPlaybook;
     const resumed = await pool.query(
       `UPDATE workflow_executions
           SET playbook_state=$2::jsonb,resume_input=NULL,status='running',updated_at=NOW()

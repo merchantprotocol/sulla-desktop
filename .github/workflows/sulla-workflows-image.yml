@@ -8,6 +8,8 @@ on:
     paths:
       - 'services/sulla-workflows/**'
       - 'pkg/sulla-desktop/agent/workflow/**'
+      - 'packages/workflow-engine/**'
+      - 'packages/runtime-protocol/**'
       - 'pkg/sulla-desktop/runtime/containerRuntime.ts'
       - 'pkg/sulla-desktop/pages/editor/workflow/types.ts'
       - 'contracts/server-split/**'
@@ -31,7 +33,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/merchantprotocol/sulla-workflows
+          images: ghcr.io/praxeic/sulla-workflows
           tags: |
             type=sha
             type=sha,format=long
@@ -47,7 +49,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Write immutable base image metadata
-        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/merchantprotocol/sulla-workflows ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-workflows-base-image.json
+        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/praxeic/sulla-workflows ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-workflows-base-image.json
       - name: Upload immutable base image metadata
         uses: actions/upload-artifact@v4
         with:

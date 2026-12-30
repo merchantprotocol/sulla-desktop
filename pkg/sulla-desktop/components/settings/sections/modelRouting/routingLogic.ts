@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -55,7 +55,7 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   'vertex-ai':        { name: 'Google Vertex AI Express', letter: 'V' },
   opencode:           { name: 'OpenCode', letter: 'O' },
   cursor:             { name: 'Cursor CLI', letter: 'U' },
-  enterprise_gateway: { name: 'Merchant Protocol Enterprise Gateway', letter: 'M' },
+  enterprise_gateway: { name: 'Praxeic Enterprise Gateway', letter: 'P' },
   custom:             { name: 'OpenAI-compatible endpoint', letter: '·' },
   ollama:             { name: 'Ollama', letter: 'L' },
 };
@@ -406,7 +406,7 @@ export function listIsRecommended(state: ModelRoutingState, list: RoutingListKey
 // ── Defaults (new chats, heartbeat) ───────────────────────────────────────
 
 export interface DefaultResolution {
-  /** Who runs it: the chosen agent, or Sulla for a model default. */
+  /** Who runs it: the chosen agent, or the row's shipped default agent for a model default. */
   agent:  string;
   /** "Standard (default)", "Class: Coding", "its pinned model" or "a pinned model". */
   uses:   string;
@@ -417,15 +417,39 @@ export interface DefaultResolution {
   warn:   boolean;
 }
 
+export interface DefaultResolutionOptions {
+  /** How a disconnected pinned provider should be described in this defaults row. */
+  disconnectedPinBehavior?: 'warn' | 'skip';
+}
+
 /**
  * The live "→ Account Manager · Standard (default) · Opus 5.5 · Claude Code" line under a
  * Defaults row, from the same routing state and router rules as the rest of the page.
  */
-export function defaultResolution(state: ModelRoutingState, agent: string, choice: AgentModelChoice, ownChoice: boolean, now = Date.now()): DefaultResolution {
+export function defaultResolution(
+  state: ModelRoutingState,
+  agent: string,
+  choice: AgentModelChoice,
+  ownChoice: boolean,
+  now = Date.now(),
+  options: DefaultResolutionOptions = {},
+): DefaultResolution {
   if (choice.mode === 'pin') {
     const uses = ownChoice ? 'its pinned model' : 'a pinned model';
     const name = providerName(state, choice.provider); const p = findProvider(state, choice.provider);
-    if (!p?.connected) return { agent, uses, text: `${ name } isn’t connected`, warn: true };
+    if (!p || p.status === 'disconnected') {
+      if (options.disconnectedPinBehavior === 'skip') return { agent, uses, text: `Skips wakes until ${ name } is signed in`, warn: false };
+      return { agent, uses, text: `${ name } isn’t connected`, warn: true };
+    }
+    if (!p.connected) {
+      // The provider service represents a timed-out status probe as an error,
+      // not a confirmed sign-out. Runtime routing still uses its last-known-good
+      // auth state in that case, so don't claim that Heartbeat will skip.
+      if (options.disconnectedPinBehavior === 'skip' && p.status === 'error') {
+        return { agent, uses, text: `${ name } connection status is unknown; wakes will still try it`, warn: false };
+      }
+      return { agent, uses, text: `${ name } isn’t connected`, warn: true };
+    }
     const a = availability(state, choice.provider, now);
     if (a.kind === 'cool') return { agent, uses, text: `waits for ${ name } until ${ formatClock(p.coolingUntil) } (no fallback)`, warn: true };
     if (!a.ok) return { agent, uses, text: `${ name }: ${ a.why ?? 'Error' } (no fallback)`, warn: true };

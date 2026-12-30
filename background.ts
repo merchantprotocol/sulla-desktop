@@ -2,7 +2,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Portions Copyright SUSE LLC and the Rancher Desktop contributors, licensed under
 // the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-// Modifications Copyright (c) 2025-2026 Merchant Protocol LLC, licensed under the
+// Modifications Copyright (c) 2025-2026 Praxeic Inc, licensed under the
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -951,8 +951,8 @@ async function initUI() {
 
   Electron.app.setAboutPanelOptions({
     // also needs to be updated in electron-builder.yml
-    copyright:          'Copyright © 2025-2026 Merchant Protocol LLC',
-    applicationName:    `${ Electron.app.name } by Merchant Protocol`,
+    copyright:          'Copyright © 2025-2026 Praxeic Inc',
+    applicationName:    `${ Electron.app.name } by Praxeic`,
     applicationVersion: `Version ${ new BuildIdentityDisplay().withVersion(await getVersion()) }`,
     iconPath:           path.join(paths.resources, 'icons', 'sulla-app-icon.png'),
   });

@@ -12,6 +12,7 @@ vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'te
 vi.mock('@pkg/agent/services/AgentLaunchPauseService', () => ({ agentLaunchPauseService: { isPaused: () => Promise.resolve(false) } }));
 vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({ modelRouter: { resolve } }));
 // No owner worker mapping applies, so these cases exercise the explicit task pin.
+vi.mock('@pkg/agent/services/AgentDefinitionService', () => ({ agentDefinitionService: { findBySlug: () => Promise.resolve(null) } }));
 vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ installWorkerRoute: vi.fn(), workerModelRouting: { newRoute: () => Promise.resolve(undefined) } }));
 
 function harness() {

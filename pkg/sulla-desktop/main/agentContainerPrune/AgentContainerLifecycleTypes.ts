@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
@@ -8,9 +8,9 @@ import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
 export interface AgentContainerLifecycleSettings {
   enabled: boolean;
   /**
-   * C2': how long any non-running agent container (parked, finished, stopped or
-   * failed) stays idle before it is removed; also the reopen window that keeps
-   * a container reusable. Default 24 h.
+   * C2': generic idle/reopen window for legacy states. Terminal states use
+   * terminalGraceMs/recoveryGraceMs; all nonterminal/parked states are kept.
+   * Default 24 h.
    */
   idleRetentionMs: number;
   lowDiskTriggerFreeBytes: number;
@@ -23,17 +23,18 @@ export interface AgentContainerLifecycleSettings {
   pressureLowDisk?: boolean;
   /**
    * How long a container of a cleanly completed job stays after it exits
-   * before the timer removes it. Absent = idleRetentionMs.
+   * before the timer removes it. Absent = the 6 h terminal default.
    */
   terminalGraceMs?: number;
   /**
-   * How long a container of a blocked, failed, lost or stopped task stays
-   * (it is a recovery source a human may act on). Absent = idleRetentionMs.
+   * How long a container of a terminal failed/stopped task stays after it exits.
+   * Blocked/lost and all other nonterminal states are kept indefinitely. Absent = 6 h.
    */
   recoveryGraceMs?: number;
+  /** Under disk pressure, terminal containers must still have been stopped for this long. */
+  lowDiskGraceMs?: number;
   /**
-   * How long an exited generation that a newer generation of the same
-   * job/thread has replaced stays before removal. Absent = 10 minutes.
+   * Legacy persisted setting; supersession does not override the terminal-state gate.
    */
   supersededGraceMs?: number;
   /**
@@ -47,9 +48,10 @@ export type AgentContainerLifecycleMode = 'timer' | 'low-disk';
 
 /**
  * Why a container is idle. `superseded` means a newer generation of the same
- * job/thread exists, so this one can never be resumed again.
+ * job/thread exists, so this one can never be resumed again. `idle-chat` is the
+ * exited current generation of a top-level chat whose thread owns no live job.
  */
-export type AgentContainerLifecycleState = 'parked' | 'finished' | 'stopped' | 'failed' | 'superseded';
+export type AgentContainerLifecycleState = 'parked' | 'finished' | 'stopped' | 'failed' | 'superseded' | 'idle-chat';
 
 /** Pass-level facts about a container that need the whole inventory to decide. */
 export interface AgentContainerLifecycleContext {
@@ -96,5 +98,5 @@ export interface AgentContainerLifecycleCandidate {
 }
 
 export type AgentContainerRemovalOutcome =
-  | { status: 'removed'; sizeRwBytes: number | null }
+  | { status: 'removed'; sizeRwBytes: number | null; backupPath?: string }
   | { status: 'skipped'; reason: string };

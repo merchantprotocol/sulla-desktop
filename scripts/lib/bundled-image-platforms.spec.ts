@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { ImageIndexPlatformPolicy, PinnedImageSelector } from './bundled-image-platforms';
 import type { ManifestEntry } from './bundled-images';
 
-const PINNED = 'ghcr.io/merchantprotocol/sulla-tools:sha-ef2c0e008426a3437f9944f922625760a843b4ca';
+const PINNED = 'ghcr.io/praxeic/sulla-tools:sha-ef2c0e008426a3437f9944f922625760a843b4ca';
 
 class ImageIndexFixture {
   static entry(os: string, architecture: string, variant?: string): Record<string, unknown> {
@@ -65,7 +65,7 @@ describe('PinnedImageSelector.select', () => {
   it('skips on-demand images, floating tags and third-party images', () => { // risk: release integrity
     const selected = selector.select([
       entry('sulla-agent', PINNED, true),
-      entry('sulla-workflows', 'ghcr.io/merchantprotocol/sulla-workflows:latest'),
+      entry('sulla-workflows', 'ghcr.io/praxeic/sulla-workflows:latest'),
       entry('redis', 'redis:7-alpine'),
     ]);
 

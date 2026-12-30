@@ -8,6 +8,8 @@ const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.f
 vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({ getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: () => null })) }));
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({ inlineBrowserSessionService: { listForAgents: vi.fn(async() => []), getWebContents: vi.fn(() => null), waitForAgent: vi.fn(async() => true) } }));
 // This suite covers vault policy/fill behavior; caller-scoped tab access is exercised with the real registry in VaultAutofillTabAccess.spec.ts.
 vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: vi.fn(), updateMeta: vi.fn() } }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
@@ -93,6 +95,7 @@ class FakeTabViewManager {
   readonly filledFields = { username: '', password: '' };
   executeResult: unknown;
   private executionCount = 0;
+  private webContents: any;
   private readonly isolatedWorld: SyntheticLoginFillWorld;
 
   constructor(
@@ -108,7 +111,8 @@ class FakeTabViewManager {
   wakeView(_tabId: string): void {}
 
   getWebContents(tabId: string) {
-    return tabId === this.availableAssetId ? {
+    if (tabId !== this.availableAssetId) return null;
+    this.webContents ??= {
       getURL: () => this.targetUrl,
       executeJavaScriptInIsolatedWorld: async(_worldId: number, [{ code }]: Array<{ code: string }>) => {
         this.scripts.push({ tabId, script: code });
@@ -117,7 +121,8 @@ class FakeTabViewManager {
         const result = await this.isolatedWorld.run(code);
         return result && typeof result === 'object' ? JSON.parse(JSON.stringify(result)) : result;
       },
-    } : null;
+    };
+    return this.webContents;
   }
 }
 
@@ -151,6 +156,12 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
   }
 
   /** The real BaseTool entry point ToolExecutor and the relay tunnel call. */
+  async fillFromDelegatedJob(input: unknown, agentId = 'delegated-qa-agent') {
+    this.setState({ metadata: { agentId, jobId: 'job-synthetic', taskIndex: 0, visibility: 'hidden' } } as any);
+    this.executionContext = { agent_id: agentId, job_id: 'job-synthetic', task_index: 0 } as any;
+    return this._validatedCall(input);
+  }
+
   async invokeAs(input: unknown, agentId = 'qa-agent') {
     this.name = autofillManifest.name;
     this.schemaDef = autofillManifest.schemaDef ?? {};
@@ -197,6 +208,18 @@ function createWorker(options: {
     () => options.unlocked ?? true,
     credentialAccess,
     () => broker,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { resolve: async(tabId: string) => {
+      const webContents = tabs.getWebContents(tabId);
+      return webContents ? { webContents, wake: () => tabs.wakeView(tabId) } : null;
+    } } as any,
   );
   const worker = new TestVaultAutofillWorker(() => loginService as any, handlerFactory, access, undefined, undefined, tabs as any);
 
@@ -214,6 +237,20 @@ describe('VaultAutofillWorker', () => {
 
   afterEach(() => {
     toolDecisionPort.register(new UnavailableToolDecisionPort());
+  });
+
+  // Story: Jonathon can autofill from a delegated hidden job so sign-in is not limited to top-level chat.
+  // Asked: 2026-12-23 · Source: issue #4519 acceptance A3
+  // Catches: execution-context agent identity being dropped before vault authorization or fill.
+  it('fills from a delegated hidden-job execution context', async() => {
+    const { worker, tabs } = createWorker({ agents: JSON.stringify(['delegated-qa-agent']) });
+
+    const result = await worker.fillFromDelegatedJob({ assetId: 'tab-one', origin: 'https://login.example.test' });
+
+    expect(result.result).toMatchObject({ filled: true });
+    expect(tabs.filledFields).toEqual({ username, password });
+    expect(JSON.stringify(result)).not.toContain(username);
+    expect(JSON.stringify(result)).not.toContain(password);
   });
 
   // risk: sign-in and credential egress

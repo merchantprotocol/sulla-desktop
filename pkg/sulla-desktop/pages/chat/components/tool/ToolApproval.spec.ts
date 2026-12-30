@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +8,8 @@ import { mount } from '@vue/test-utils';
 
 const controller = vi.hoisted(() => ({ approveTool: vi.fn(), denyTool: vi.fn() }));
 vi.mock('../../controller/useChatController', () => ({ useChatController: () => controller }));
+// The renderer IPC bridge reaches Electron, which the agent suite installs without its binary.
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: new Proxy({}, { get: () => vi.fn() }) }));
 
 import ToolApproval from './ToolApproval.vue';
 

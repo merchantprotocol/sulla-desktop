@@ -1,10 +1,11 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
 import { StopPrincipal } from '../app/ValueObjects/StopPrincipal';
 import { stopAgentTab } from './AgentTabOpener';
+import { AgentChatTabCloser } from './AgentChatTabCloser';
 import { AgentTurnStopper, type TurnStopper } from './AgentTurnStopper';
 import { emitSubAgentExchange } from '../tools/agents/jobExchange';
 import { SULLA_DESKTOP_CHANNEL_ID } from './ChatAgentRouting';
@@ -23,6 +24,7 @@ export class AgentKillService {
     private readonly tabStopper: (threadId: string, reason: string) => Promise<void> = stopAgentTab,
     private readonly turnStopper: TurnStopper = new AgentTurnStopper(),
     private readonly publishExchange: typeof emitSubAgentExchange = emitSubAgentExchange,
+    private readonly tabCloser: Pick<AgentChatTabCloser, 'closeJob'> = new AgentChatTabCloser(),
   ) {}
 
   async liveDescendantCount(threadId: string): Promise<number> {
@@ -44,6 +46,7 @@ export class AgentKillService {
           });
           if (job.visibility === 'tab' && task.threadId) await this.tabStopper(task.threadId, 'Killed by human from Live Agents');
         }
+        this.tabCloser.closeJob(job, 'stopped');
       }
       const rootChannel = descendants.find(job => job.parentThreadId === threadId)?.parentChannel ?? SULLA_DESKTOP_CHANNEL_ID;
       await this.turnStopper.stop(rootChannel, threadId);

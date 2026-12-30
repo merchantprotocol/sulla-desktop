@@ -120,6 +120,9 @@ describe('startup-only dispatch guard', () => {
     service.recoveryCutoff = Date.now(); service.agentInbox = { replayPending: vi.fn() };
     service.subscribeToAgentChannels = vi.fn(); service.hasPendingDecision = vi.fn().mockResolvedValue(true);
     service.hasActiveRun = vi.fn((_channel: string, threadId: string) => threadId === 'busy-sibling');
+    // The restart wake audit reads live jobs from the real provider; it has its own spec, so stub it here.
+    const auditRun = vi.fn(async() => []);
+    service.parkedTaskWakeAuditFactory = () => ({ run: auditRun }) as never;
     const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
     const { agentWaitProvider } = await import('../../../services/AgentWaitServices');
     const completion = await import('../../../services/AgentCompletionRecoveryService');
@@ -139,12 +142,12 @@ describe('startup-only dispatch guard', () => {
     const newer = { ...old, jobId: 'new', createdAt: service.recoveryCutoff + 1000 };
     vi.spyOn(agentJobProvider.jobs, 'jobsForList').mockResolvedValue([old, newer]);
     vi.spyOn(agentJobProvider.jobs, 'job').mockImplementation(async id => id === old.jobId ? structuredClone(old) : undefined);
+    const claim = vi.spyOn(agentJobProvider.states, 'claimInterruptedJob');
     vi.spyOn(agentJobProvider.states, 'transition').mockImplementation(async(id, index, patch) => {
       if (id !== old.jobId) return undefined;
       Object.assign(old.tasks[index], patch);
       return structuredClone(old);
     });
-    const write = vi.spyOn(agentJobProvider.jobs, 'replaceState').mockImplementation(async next => { Object.assign(old, next); });
     const run = service.recoverRuntimeWork();
     await vi.advanceTimersByTimeAsync(0);
     expect(service.executeReadyTurn).not.toHaveBeenCalled();
@@ -155,8 +158,11 @@ describe('startup-only dispatch guard', () => {
     service.hasPendingDecision.mockResolvedValue(false);
     await vi.advanceTimersByTimeAsync(30000);
     await run;
+    expect(auditRun).toHaveBeenCalledTimes(1);
     expect(service.executeReadyTurn.mock.calls.map((args: any[]) => args[3])).toEqual(['old-thread', 'decision-sibling']);
-    expect(write).toHaveBeenCalledTimes(1);
-    expect(old.restartResumeCount).toBe(1);
+    // A live sibling makes this an already-owned job: the re-check may dispatch
+    // its abandoned siblings, but must not claim or spend its restart budget.
+    expect(claim).not.toHaveBeenCalled();
+    expect(old.restartResumeCount).toBeUndefined();
   });
 });

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { Service, type Clock } from '@sulla/foundation';
 import { AgentJobRepository } from '../Repositories/AgentJobRepository';
@@ -21,7 +21,7 @@ export interface AgentJobFailureOutcome { recorded: boolean; jobTerminal: boolea
 
 export class AgentJobService extends Service {
 
-  constructor(private readonly repository: AgentJobRepository, private readonly runtime: JobRuntimeRegistry, private readonly recovery: JobRecoveryService, private readonly clock: Clock, private readonly idGenerator: JobIdGenerator, private readonly taskLocator: JobTaskLocator, private readonly states: AgentStateService, private readonly stops: JobStopService, private readonly wrapUp: JobWrapUpService, spawnDedupe = new SpawnDedupeGuard(clock)) { super(); this.runtime.start(); this.jobCreator = new SpawnJobCreator(repository, runtime, recovery, clock, idGenerator, spawnDedupe, states); }
+  constructor(private readonly repository: AgentJobRepository, private readonly runtime: JobRuntimeRegistry, private readonly recovery: JobRecoveryService, private readonly clock: Clock, private readonly idGenerator: JobIdGenerator, private readonly taskLocator: JobTaskLocator, private readonly states: AgentStateService, private readonly stops: JobStopService, private readonly wrapUp: JobWrapUpService, spawnDedupe = new SpawnDedupeGuard(clock)) { super(); this.runtime.start(); this.jobCreator = new SpawnJobCreator(repository, runtime, recovery, clock, idGenerator, spawnDedupe, states, taskLocator); }
   private readonly jobCreator: SpawnJobCreator;
   async createJob(taskInput: number | AgentJobTask[], parentChannel?: string, parentThreadId?: string, options: CreateJobOptions = {}): Promise<AgentJob> {
     return this.jobCreator.create(taskInput, parentChannel, parentThreadId, options);
@@ -40,6 +40,7 @@ async updateJobTask(jobId: string, index: number, patch: Partial<AgentJobTask>):
       if (taskIndex !== index) return task;
       const updated: AgentJobTask = { ...task, ...nextPatch };
       if (resumingParked) {
+        this.clearNoProgressPark(task, updated);
         if (!('wakeAt' in nextPatch)) delete updated.wakeAt;
         if (!('waitReason' in nextPatch)) delete updated.waitReason;
         if (!('waitingOnChildren' in nextPatch)) delete updated.waitingOnChildren;
@@ -136,12 +137,23 @@ async resumeParkedJob(jobId: string, taskIndex: number): Promise<void> {
     const task = current.tasks[taskIndex];
     if (!task || task.status !== 'parked') return undefined;
     const resumed: AgentJobTask = { ...task, status: 'running' };
+    this.clearNoProgressPark(task, resumed);
     delete resumed.wakeAt;
     delete resumed.waitReason;
     delete resumed.waitingOnChildren;
     const tasks = current.tasks.map((item, index) => index === taskIndex ? resumed : item);
     return { ...current, waitingOnChildren: this.rollupWaitingOnChildren(tasks), finishedAt: null, tasks };
   });
+}
+
+/**
+ * A no_progress_park ends only on a genuinely new event, so resuming one
+ * clears its blocker marker: a later park alerts the manager again.
+ * waitReason itself is removed by the callers.
+ */
+private clearNoProgressPark(parked: AgentJobTask, resumed: AgentJobTask): void {
+  // Literal of DelegatedSilentTurnPolicy.WAIT_REASON; not imported to keep this service free of agent-runtime deps.
+  if (parked.waitReason === 'no_progress_park') delete resumed.noProgressBlockerPostedAt;
 }
 
 private rollupWaitingOnChildren(tasks: AgentJobTask[]): number {
@@ -305,6 +317,26 @@ async recordTaskReturn(jobId: string, taskIndex: number, patch: { result: unknow
 async markTaskPromoted(jobId: string, taskIndex: number): Promise<AgentJobTask | undefined> {
   const job = await this.states.mutateJob(jobId, current => current.tasks[taskIndex] ? { ...current, tasks: current.tasks.map((task, index) => index === taskIndex ? { ...task, promotedToTab: true } : task) } : undefined);
   return job?.tasks[taskIndex];
+}
+
+/** Clear a promoted hidden task's marker after its renderer tab closes. */
+async clearPromotedTaskForTab(contractId: string, threadId: string): Promise<boolean> {
+  const separator = contractId.lastIndexOf('#');
+  if (separator <= 0) return false;
+
+  const jobId = contractId.slice(0, separator);
+  const taskIndexText = contractId.slice(separator + 1);
+  if (!/^(0|[1-9]\d*)$/.test(taskIndexText)) return false;
+  const taskIndex = Number(taskIndexText);
+  if (!Number.isSafeInteger(taskIndex)) return false;
+
+  const job = await this.states.mutateJob(jobId, current => {
+    const task = current.tasks[taskIndex];
+    if (!task || current.visibility === 'tab' || task.visibility === 'tab' || task.threadId !== threadId || task.promotedToTab !== true) return undefined;
+    const tasks = current.tasks.map((candidate, index) => index === taskIndex ? { ...candidate, promotedToTab: false } : candidate);
+    return { ...current, tasks };
+  });
+  return Boolean(job);
 }
 
 /** Fail a whole job, or only taskIndex when one task's recovery failed. */

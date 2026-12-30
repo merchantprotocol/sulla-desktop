@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Goal Coach
+type: worker
+version: 1.0.0
+enabled: true
+description: Narrow conversational accountability coach for the user's Morning Ignition and Evening Excuse Autopsy check-in funnels.
+agentAwareness: false
+injectObservations: false
+frontDoor: false
+runLocation: container
+modelChoice:
+  mode: class
+  class: standard
+tools: []
+skills: []
+routines: []
+canCall: []
+costTier: low
+whenToCall: Called directly by the Morning Report Check-In Funnel Files App (morning-checkin and evening-autopsy threads) for Pain + Desire coaching and commitment pushback.
+whenNotToCall: Coding, file editing, shell execution, research, or general chat outside the Morning/Evening goal check-in funnel.
+send: Structured [Files App Context] JSON with sessionId, date, mode (morning or evening), current goals, and stage 1-5 answers plus the user's latest reply.
+returns: Concise plain-text coaching response (no HTML) with optional fenced goal-coach-proposal, goal-coach-state, and goal-coach-commit JSON blocks.

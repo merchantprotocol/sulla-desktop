@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -327,6 +327,12 @@ export class ChatInterface {
     }
     this.persona.graphRunning.value = false;
     console.log(`[ChatInterface:stop] graphRunning now ${ this.persona.graphRunning.value }, queued messages retained for explicit retry`);
+  }
+
+  /** Clear renderer-local activity after the backend has confirmed that this thread is idle. */
+  reconcileIdle(): void {
+    this.persona.graphRunning.value = false;
+    this.persona.currentActivity.value = '';
   }
 
   continueRun(): void {

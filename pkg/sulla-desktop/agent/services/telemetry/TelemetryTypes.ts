@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -585,3 +585,20 @@ export interface ScopeListResult {
 export interface ScopeShowResult {
   readonly scope: FrozenScopeManifest;
 }
+
+/**
+ * Why an agent turn ran, classified once from the inbound framing of the
+ * turn's prompt and stored in `agent_turn_facts.wake_reason`.
+ */
+export const WAKE_REASONS = Object.freeze([
+  'human_message',
+  'heartbeat',
+  'peer_message',
+  'orchestrator_message',
+  'wait_complete',
+  'child_result',
+  'reminder',
+  'other',
+] as const);
+
+export type WakeReason = (typeof WAKE_REASONS)[number];

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { EventEmitter } from 'node:events';
@@ -65,6 +65,9 @@ vi.mock('../../../tools/browser/screenshot_store', () => ({
   saveScreenshot: vi.fn(),
 }));
 vi.mock('@pkg/main/chromeApi', () => ({ getChromeApi: vi.fn() }));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({
+  getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: vi.fn(() => null) })),
+}));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
   createView: (assetId: string) => tabViewSlot.views.set(assetId, tabViewSlot.webContents),
   destroyView: (assetId: string) => tabViewSlot.views.delete(assetId),

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -11,11 +11,13 @@ import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 import { inlineBrowserSessionService, HUMAN_CLOSED_BROWSER_MESSAGE } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 import type { GuestBridge } from '@pkg/main/browserTabs/GuestBridge';
 import { TabCaller, type TabOwner } from '@pkg/main/browserTabs/TabCaller';
+import { BrowserTabForegroundPolicy, type BrowserTabForegroundOutcome } from './BrowserTabForegroundPolicy';
 
 export class BrowserTabWorker extends BaseTool {
   name = '';
   description = '';
   private owner: TabOwner | undefined;
+  private readonly foreground = new BrowserTabForegroundPolicy(inlineBrowserSessionService);
 
   /** Internal controller-only binding; never exposed in the public tool schema. */
   setTabOwner(owner: TabOwner): void {
@@ -29,7 +31,9 @@ export class BrowserTabWorker extends BaseTool {
     if (action === 'remove') {
       const removeId = typeof input.assetId === 'string' ? input.assetId.trim() : '';
       if (!removeId) return { successBoolean: false, responseString: 'assetId is required when action is remove.' };
+      const sessionId = inlineBrowserSessionService.findForAgent?.(removeId)?.snapshot.sessionId;
       const result = await inlineBrowserSessionService.closeForAgent(removeId);
+      if (result.closed) this.foreground.released(removeId, sessionId);
       return { successBoolean: result.closed, responseString: result.response };
     }
 
@@ -51,11 +55,22 @@ export class BrowserTabWorker extends BaseTool {
       const opened = await inlineBrowserSessionService.openOrNavigate({ caller, assetId, url, title });
       const result = await resolveBridge(opened.snapshot.sessionId, caller, opened.snapshot.lastAction);
       if (!isBridgeResolved(result)) return result;
-      return await this.readPageState(result.bridge, result.assetId, result.sessionId, title || url, url);
+      const placement = await this.foreground.apply(input, caller, assetId, opened.snapshot.sessionId);
+      const page = await this.readPageState(result.bridge, result.assetId, result.sessionId, title || url, url);
+      return this.withPlacement(page, placement);
     } catch (error) {
       const message = (error as Error).message || 'Browser session could not be opened.';
       return { successBoolean: false, responseString: message === HUMAN_CLOSED_BROWSER_MESSAGE ? message : `Browser session failed: ${ message }` };
     }
+  }
+
+  /** Tell the model where the tab landed and, on a refused foreground request, why. */
+  private withPlacement(page: ToolResponse, placement: BrowserTabForegroundOutcome): ToolResponse {
+    if (placement.kind === 'background') return page;
+    const note = placement.kind === 'granted'
+      ? `[foreground: granted] ${ placement.message }`
+      : `[foreground: refused] ${ placement.message }`;
+    return { ...page, responseString: `${ note }\n${ page.responseString }` };
   }
 
   private deriveAssetId(caller: TabCaller, url: string): string {

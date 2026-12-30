@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -366,13 +366,13 @@ export class DesktopRemoteThreadActivityProvider implements RemoteThreadActivity
     try {
       const bg = getBackendGraphWebSocketService() as any;
       for (const id of candidates) {
-        const active = typeof bg?.hasActiveOrPendingRun === 'function'
+        const activeRunState = typeof bg?.hasActiveOrPendingRun === 'function'
           ? bg.hasActiveOrPendingRun('sulla-desktop', id)
           : (
             (typeof bg?.hasActiveRun === 'function' && bg.hasActiveRun('sulla-desktop', id)) ||
             (typeof bg?.hasActiveRunOnAnotherChannel === 'function' && bg.hasActiveRunOnAnotherChannel('sulla-desktop', id))
           );
-        if (active) {
+        if (activeRunState === 'running' || activeRunState === true) {
           return { state: 'working', label: 'Working', detail: 'Agent turn in progress' };
         }
       }

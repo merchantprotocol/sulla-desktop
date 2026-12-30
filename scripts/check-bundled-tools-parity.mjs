@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { execFileSync } from 'node:child_process';
@@ -35,7 +35,7 @@ export class BundledToolsParityGuard {
   }
 
   pinnedCommit(manifest) {
-    const match = manifest.match(/name:\s*sulla-tools,\s*source:\s*ghcr\.io\/merchantprotocol\/sulla-tools:sha-([0-9a-f]{40})/);
+    const match = manifest.match(/name:\s*sulla-tools,\s*source:\s*ghcr\.io\/praxeic\/sulla-tools:sha-([0-9a-f]{40})/);
     if (!match) throw new Error('sulla-tools must use an immutable sha-<40 hex> tag');
     return match[1];
   }

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -101,6 +101,8 @@ export interface Thread {
   effort?:          string | null;
   runLocation?: 'vm' | 'container';
   remote?: RemoteThreadBinding;
+  /** Latest non-prose AGENT_CONTINUE STATUS_REPORT shown in the pinned live status strip. */
+  statusReport?: string | null;
 }
 
 /** The full saveable state of a live chat session. */

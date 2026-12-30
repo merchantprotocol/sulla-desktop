@@ -1,6 +1,6 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
@@ -218,5 +218,5 @@ function onNewChat(): void {
 .reply-metadata > :not(:first-child)::before { content: '· '; }
 .reply-metadata-standard { opacity: 0; visibility: hidden; transition: opacity .15s ease; }
 .chat-turn.sulla:hover .reply-metadata-standard,
-.chat-turn.sulla:focus-within .reply-metadata-standard { opacity: 1; visibility: visible; }
+.chat-turn.sulla:focus-within .reply-metadata-standard { opacity: 1; visibility: inherit; }
 </style>

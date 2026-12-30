@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -21,7 +21,7 @@ vi.mock('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider', () => ({
 vi.mock('@pkg/agent/tools/agents/jobRegistry', () => ({ getJob: mocks.getJob }));
 
 class Setter extends SetChatHeartbeatWorker {
-  set(intervalMinutes: number) { return this._validatedCall({ intervalMinutes }) }
+  set(intervalMinutes: number) { return this._validatedCall({ intervalMinutes, ...(intervalMinutes > 0 ? { contract: { done: 'Test work finished', maxMinutes: 1440 } } : {}) }) }
   get() { return this._validatedCall({}) }
 }
 
@@ -59,7 +59,7 @@ describe('scoped heartbeat tools', () => {
       expect(llmTool.function.parameters.required ?? []).not.toContain('intervalMinutes');
       const worker: SetChatHeartbeatWorker = await registry.createTool('set_heartbeat');
       worker.setState({ metadata: { threadId: 'installed-tool-chat', wsChannel: 'sulla-desktop' } } as any);
-      expect((await worker.call({ intervalMinutes: 10 })).success).toBe(true);
+      expect((await worker.call({ intervalMinutes: 10, contract: { done: 'Test work finished', maxMinutes: 1440 } })).success).toBe(true);
       const before = await authority.read('installed-tool-chat');
 
       // risk: BaseTool turns an empty string or false into 0 and accidentally switches the schedule off.
@@ -87,7 +87,6 @@ describe('scoped heartbeat tools', () => {
     for (const tool of [setter, getter]) tool.setState({ metadata: { threadId: 'chat', wsChannel: 'sulla-desktop' } } as any);
     const enabled = await setter.set(10);
     expect(enabled.responseString).toContain('every 10 minute(s)');
-    expect(enabled.responseString).toContain('no automatic off time');
     expect(JSON.parse((await getter.get()).responseString)).toMatchObject({ actor: 'agent', intervalMinutes: 10 });
     await authority.configure('chat', { intervalMinutes: null, setBy: 'human' }, async() => ({ channel: 'sulla-desktop' }));
     await vi.advanceTimersByTimeAsync(11 * 60_000);
@@ -217,7 +216,7 @@ describe('scoped heartbeat tools', () => {
       const worker: SetChatHeartbeatWorker = await registry.createTool('set_heartbeat');
       worker.setState({ metadata: { threadId: 'strict-validation-chat', wsChannel: 'sulla-desktop' } } as any);
 
-      const armed = await worker.call({ intervalMinutes: 15, message: 'Keep watching PR #4131.' });
+      const armed = await worker.call({ intervalMinutes: 15, message: 'Keep watching PR #4131.', contract: { done: 'Test work finished', maxMinutes: 1440 } });
       expect(armed.success).toBe(true);
       const before = await authority.read('strict-validation-chat');
 
@@ -274,7 +273,7 @@ describe('scoped heartbeat tools', () => {
       };
 
       const customMessage = `Check build 🚀 確認 ${ 'z'.repeat(1500) }`;
-      const setRes = await worker.call({ intervalMinutes: 1, message: customMessage });
+      const setRes = await worker.call({ intervalMinutes: 1, message: customMessage, contract: { done: 'Test work finished', maxMinutes: 1440 } });
       expect(setRes.success).toBe(true);
       expect(parseJsonLine(setRes.result)).toMatchObject({
         enabled: true,
@@ -283,7 +282,7 @@ describe('scoped heartbeat tools', () => {
       });
 
       // Interval-only update preserves existing message.
-      const keepMsgRes = await worker.call({ intervalMinutes: 5 });
+      const keepMsgRes = await worker.call({ intervalMinutes: 5, contract: { done: 'Test work finished', maxMinutes: 1440 } });
       expect(keepMsgRes.success).toBe(true);
       expect(parseJsonLine(keepMsgRes.result)).toMatchObject({
         enabled: true,
@@ -292,7 +291,7 @@ describe('scoped heartbeat tools', () => {
       });
 
       // Nested input wrapper updates message cleanly.
-      const nestedRes = await worker.call({ input: { intervalMinutes: 3, message: 'Nested update' } });
+      const nestedRes = await worker.call({ input: { intervalMinutes: 3, message: 'Nested update', contract: { done: 'Test work finished', maxMinutes: 1440 } } });
       expect(nestedRes.success).toBe(true);
       expect(parseJsonLine(nestedRes.result)).toMatchObject({
         enabled: true,
@@ -301,7 +300,7 @@ describe('scoped heartbeat tools', () => {
       });
 
       // Empty/whitespace message falls back to default message cleanly without crashing.
-      const whitespaceRes = await worker.call({ intervalMinutes: 2, message: '   ' });
+      const whitespaceRes = await worker.call({ intervalMinutes: 2, message: '   ', contract: { done: 'Test work finished', maxMinutes: 1440 } });
       expect(whitespaceRes.success).toBe(true);
       const whitespaceJson = parseJsonLine(whitespaceRes.result);
       expect(typeof whitespaceJson.message).toBe('string');
