@@ -97,6 +97,7 @@ export class ClipEditingService {
     if (!kept.length) throw new Error('cut leaves no media to write');
     const target = await this.files.allocate('cut', 'mp4', output, [media.path], 3);
     const edlPath = `${ target }.edl.json`;
+    await this.files.refuseExisting([edlPath]);
     try {
       await this.files.writeFile(edlPath, `${ JSON.stringify({ source: media.path, mode, segments: kept }, null, 2) }\n`);
       const rendered = await this.concatSegments([{ source: media.path, segments: kept }], target);
@@ -141,6 +142,7 @@ export class ClipEditingService {
     const outputFrameRate = Number(firstVideo?.frameRate || 30);
     const outputWidth = Math.max(2, Math.floor(Number(firstVideo?.width || 1280) / 2) * 2);
     const outputHeight = Math.max(2, Math.floor(Number(firstVideo?.height || 720) / 2) * 2);
+    await this.files.refuseExisting([`${ target }.concat.txt`]);
     try {
       for (const source of sources) {
         const media = await this.validation.media(source.source, 'input', 'video');

@@ -32,6 +32,7 @@ export class TranscriptService {
     const json = target.toLowerCase().endsWith('.json') ? target : `${ prefix }.json`;
     const txt = `${ prefix }.txt`;
     const srt = `${ prefix }.srt`;
+    await this.outputs.refuseExisting([wav, txt, srt, ...(json === target ? [] : [json])]);
     try {
       await this.runner.runFfmpeg(ffmpeg, ['-i', media.path, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav]);
       const args = ['-m', model, '-f', wav, '-oj', '-ojf', '-of', prefix];
