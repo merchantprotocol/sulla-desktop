@@ -96,8 +96,10 @@ describe.skipIf(!databaseUrl)('Files local source routes (real app, real Postgre
     const bytes = Buffer.from('native');
     expect(await fixture.request(`/v1/local/native-sources/ingest?collectionId=${ fixture.collectionId }&path=n.txt`, 'PUT', { body: bytes })).toMatchObject({ status: 400, body: { error: 'valid native source operation metadata is required' } });
     const metadata = { 'x-sulla-operation-id': randomUUID(), 'x-sulla-source-handle': 'a'.repeat(43), 'x-sulla-source-revision': 'b'.repeat(64), 'x-sulla-source-hash': 'c'.repeat(64) };
-    // Regression: valid metadata but no content-type leaves no raw body; refuse it with 400 instead of a 500.
-    expect(await fixture.request(`/v1/local/native-sources/ingest?collectionId=${ fixture.collectionId }&path=n.txt`, 'PUT', { body: bytes, headers: { ...metadata, 'x-sulla-source-hash': sha256(bytes) } })).toMatchObject({ status: 400, body: { error: 'request body must be raw bytes with a content-type' } });
+    // The ingest route streams the request, so a body with no content-type is valid (stored as application/octet-stream) when its hash matches.
+    expect((await fixture.request(`/v1/local/native-sources/ingest?collectionId=${ fixture.collectionId }&path=n.txt`, 'PUT', { body: bytes, headers: { ...metadata, 'x-sulla-source-hash': sha256(bytes) } })).status).toBe(201);
+    // A wrong hash is refused with 409 even when no content-type is sent.
+    expect(await fixture.request(`/v1/local/native-sources/ingest?collectionId=${ fixture.collectionId }&path=n2.txt`, 'PUT', { body: bytes, headers: metadata })).toMatchObject({ status: 409, body: { error: 'native source bytes do not match their declared hash' } });
     expect(await fixture.request(`/v1/local/native-sources/ingest?collectionId=${ fixture.collectionId }&path=n.txt`, 'PUT', { body: bytes, headers: { ...metadata, 'content-type': 'application/octet-stream' } })).toMatchObject({ status: 409, body: { error: 'native source bytes do not match their declared hash' } });
     expect(await fixture.request('/v1/local/native-sources/publications', 'POST', { body: { fileId: 'x', baseVersionId: 'y' }, headers: metadata })).toMatchObject({ status: 400, body: { error: 'valid Files publication identity is required' } });
     expect(await fixture.request(`/v1/local/native-sources/publications/${ randomUUID() }/finish`, 'POST', { body: { nextSourceRevision: 'zz' } })).toMatchObject({ status: 400, body: { error: 'next source revision is invalid' } });

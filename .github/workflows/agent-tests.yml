@@ -90,6 +90,8 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Tool placement catalog is up to date
+        run: node scripts/gen-tool-placements.mjs --check
       - name: Lint touched agent-container policy files
         id: touched-lint
         if: env.WRITE_BASELINE == 'false'
