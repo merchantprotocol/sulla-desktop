@@ -54,12 +54,22 @@ export class ProbeService {
 
   async loudness(input: string): Promise<{ integratedLufs?: number; truePeakDbfs?: number; lra?: number }> {
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
-    const result = await this.runner.runFfmpeg(ffmpeg, ['-i', input, '-filter_complex', 'ebur128=peak=true:framelog=verbose', '-f', 'null', '-'], { timeoutMs: 60 * 60_000 });
-    const report = result.stderr;
+    const result = await this.runner.runFfmpeg(ffmpeg, ['-i', input, '-filter_complex', '[0:a:0]ebur128=peak=true', '-f', 'null', '-'], { timeoutMs: 60 * 60_000 });
+    return this.parseLoudnessReport(result.stderr);
+  }
+
+  /**
+   * ffmpeg 5.x configures the filter graph twice and the discarded first ebur128
+   * instance prints an empty "Summary:" (I: -70.0 LUFS) before the real one, so
+   * only the last summary block describes the measured audio.
+   */
+  parseLoudnessReport(report: string): { integratedLufs?: number; truePeakDbfs?: number; lra?: number } {
+    const start = report.lastIndexOf('Summary:');
+    const summary = start >= 0 ? report.slice(start) : report;
     return {
-      integratedLufs: this.numberFrom(report, /(?:^|\n)\s*I:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LUFS/im),
-      truePeakDbfs: this.numberFrom(report, /(?:^|\n)\s*Peak:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dBFS/im),
-      lra: this.numberFrom(report, /(?:^|\n)\s*LRA:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LU/im),
+      integratedLufs: this.numberFrom(summary, /(?:^|\n)\s*I:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LUFS/im),
+      truePeakDbfs: this.numberFrom(summary, /(?:^|\n)\s*Peak:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dBFS/im),
+      lra: this.numberFrom(summary, /(?:^|\n)\s*LRA:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LU/im),
     };
   }
 

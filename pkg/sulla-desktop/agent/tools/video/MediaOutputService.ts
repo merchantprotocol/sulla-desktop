@@ -50,9 +50,15 @@ export class MediaOutputService {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     const inputBytes = await this.inputBytes(resolvedInputs);
-    const reserveBytes = Math.max(64 * 1024 * 1024, Math.ceil(inputBytes * multiplier));
+    await this.requireFree(path.dirname(output), Math.ceil(inputBytes * multiplier), output);
+    return output;
+  }
+
+  /** Fails with a disk-full error unless the directory has room for `bytes` (at least 64 MiB). */
+  async requireFree(directory: string, bytes: number, output: string): Promise<void> {
+    const reserveBytes = Math.max(64 * 1024 * 1024, Math.ceil(bytes));
     try {
-      const free = await this.fileSystem.statfs(path.dirname(output));
+      const free = await this.fileSystem.statfs(directory);
       const available = Number(free.bavail) * Number(free.bsize);
       if (available < reserveBytes) throw new Error(`disk full at ${ output } (need about ${ reserveBytes } bytes; ${ available } available)`);
     } catch (error) {
@@ -60,7 +66,6 @@ export class MediaOutputService {
       if (error instanceof Error && error.message.startsWith('disk full at ')) throw error;
       throw new Error(`Could not check free disk space at ${ output }: ${ error instanceof Error ? error.message : String(error) }`);
     }
-    return output;
   }
 
   /** Refuses to proceed when any sidecar path already exists, so a tool never overwrites (or later cleans up) a file it did not create. */

@@ -12,7 +12,8 @@ import { ProbeService } from './ProbeService';
 import { SubtitleBuilder } from './SubtitleBuilder';
 import { TranscriptService, type TranscriptData } from './TranscriptService';
 
-interface OverlayItem { type: string; text?: string; image?: string; start: number; end: number; position?: string | { x?: number; y?: number }; style?: Record<string, unknown>; duration?: number }
+interface CaptionLayout { forceStyle: string; fontPixels: number; marginPixels: number; maxCharsPerLine: number }
+interface OverlayItem { type: string; text?: string; subtext?: string; image?: string; start: number; end: number; position?: string | { x?: number; y?: number }; style?: Record<string, unknown>; duration?: number }
 
 export class VisualToolService {
   constructor(
@@ -60,13 +61,14 @@ export class VisualToolService {
     const output = await this.files.allocate('background', 'mp4', options.output, [media.path], 3);
     const temp = `${ output }.segmented.mp4`;
     const segment = await this.toolchain.requireBinary('sulla-segment');
+    const python = await this.toolchain.requirePython();
     await this.toolchain.requireModel('selfie_multiclass_256x256.tflite');
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
     try {
-      const args = ['--input', media.path, '--output', temp, '--mode', options.mode];
+      const args = [segment, '--input', media.path, '--output', temp, '--mode', options.mode];
       if (options.background) args.push('--background', options.background);
       if (options.blur !== undefined) args.push('--blur', String(Math.max(0, Math.min(100, Number(options.blur)))));
-      const result = await this.runner.run(segment, args, { timeoutMs: 60 * 60_000, inactivityMs: 60 * 60_000 });
+      const result = await this.runner.run(python, args, { timeoutMs: 60 * 60_000, inactivityMs: 60 * 60_000 });
       let segmentation: Record<string, unknown> = {};
       try { segmentation = JSON.parse(result.stdout.trim().split('\n').at(-1) || '{}'); } catch { throw new Error(`sulla-segment returned invalid JSON verification: ${ result.stdout.slice(-1000) }`); }
       const tempProbe = await this.validation.media(temp, 'segmentation output', 'video');
@@ -81,7 +83,23 @@ export class VisualToolService {
     }
   }
 
-  async captions(input: string, options: { output?: string; burnIn?: boolean; video?: string; maxCharsPerLine?: number; maxLines?: number; style?: Record<string, unknown> } = {}): Promise<Record<string, unknown>> {
+  async captions(input: string, options: { output?: string; srtOutput?: string; burnIn?: boolean; video?: string; maxCharsPerLine?: number; maxLines?: number; style?: Record<string, unknown> } = {}): Promise<Record<string, unknown>> {
+    const subtitleExtension = /\.srt$/i;
+    const warnings: string[] = [];
+    let videoTarget = options.burnIn ? options.output : undefined;
+    let srtTarget = options.burnIn ? options.srtOutput : (options.srtOutput || options.output);
+    if (options.burnIn && options.output && subtitleExtension.test(options.output.trim())) {
+      // Legacy callers passed the SRT path as `output` with burnIn; keep honoring that and put the video at a generated path.
+      if (options.srtOutput) throw new Error('with burnIn:true, output is the burned video; it cannot be a .srt path when srtOutput is also set');
+      srtTarget = options.output;
+      videoTarget = undefined;
+      warnings.push('output ending in .srt with burnIn:true is deprecated; pass the video path as output and the SRT path as srtOutput');
+    }
+    if (srtTarget && !subtitleExtension.test(srtTarget.trim())) {
+      throw new Error(options.burnIn || options.srtOutput
+        ? 'srtOutput must be a .srt subtitle path such as captions.srt'
+        : 'captions output is the SRT file unless burnIn is true; use a .srt output, or set burnIn:true to write the burned video there');
+    }
     let transcript: TranscriptData;
     let sourceVideo = options.video;
     try {
@@ -93,28 +111,36 @@ export class VisualToolService {
       const generated = await this.transcripts.transcribe(media.path, { wordTimestamps: true });
       transcript = generated.transcript as TranscriptData;
     }
-    const captionSegments = this.subtitles.build(transcript.segments, Number(options.maxCharsPerLine || 42), Number(options.maxLines || 2));
+    const maxLines = Math.max(1, Math.min(4, Math.round(Number(options.maxLines || 2))));
+    let maxChars = Math.max(12, Math.min(80, Math.round(Number(options.maxCharsPerLine || 42))));
+    let media: Awaited<ReturnType<MediaValidationService['media']>> | undefined;
+    let layout: CaptionLayout | undefined;
+    if (options.burnIn) {
+      if (!sourceVideo) throw new Error('burnIn requires video when input is a transcript JSON file');
+      media = await this.validation.media(sourceVideo, 'video', 'video');
+      const stream = media.probe.streams.find(item => item.type === 'video');
+      layout = this.captionLayout(Number(stream?.width || 1920), Number(stream?.height || 1080), options.style || {});
+      maxChars = Math.min(maxChars, layout.maxCharsPerLine);
+    }
+    const captionSegments = this.subtitles.build(transcript.segments, maxChars, maxLines);
     if (!captionSegments.length) throw new Error('No transcript segments were available for captions');
-    const srt = await this.files.allocate('captions', 'srt', options.output, [], 0.1);
+    const srt = await this.files.allocate('captions', 'srt', srtTarget, [], 0.1);
     const outputs = [srt];
     let videoOutput: string | undefined;
     try {
       await this.files.writeFile(srt, this.subtitles.toSrt(captionSegments));
-      let verification: Record<string, unknown> = { captionSegments: captionSegments.length, durationCovered: captionSegments.at(-1)?.end, maxCharsPerLine: options.maxCharsPerLine || 42, maxLines: options.maxLines || 2 };
-      if (options.burnIn) {
-        if (!sourceVideo) throw new Error('burnIn requires video when input is a transcript JSON file');
-        const media = await this.validation.media(sourceVideo, 'video', 'video');
-        videoOutput = await this.files.allocate('captions-burned', 'mp4', undefined, [media.path, srt]);
-        outputs.push(videoOutput);
+      let verification: Record<string, unknown> = { captionSegments: captionSegments.length, durationCovered: captionSegments.at(-1)?.end, maxCharsPerLine: maxChars, maxLines, linesPerCaptionMax: Math.max(...captionSegments.map(caption => caption.text.split('\n').length)), srt };
+      if (options.burnIn && media && layout) {
+        videoOutput = await this.files.allocate('captions-burned', 'mp4', videoTarget, [media.path, srt]);
+        outputs.unshift(videoOutput);
         const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
-        const style = this.captionStyle(options.style || {});
         const filterPath = srt.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/:/g, '\\:');
         const frameRate = Number(media.probe.streams.find(stream => stream.type === 'video')?.frameRate || 30);
-        await this.runner.runFfmpeg(ffmpeg, ['-i', media.path, '-vf', `subtitles='${ filterPath }':force_style='${ style }'`, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-fps_mode', 'cfr', '-r', String(frameRate), '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', videoOutput]);
-        verification = { ...verification, burnIn: true, burnedVideo: videoOutput, video: (await this.results.output(videoOutput)).verification };
+        await this.runner.runFfmpeg(ffmpeg, ['-i', media.path, '-vf', `subtitles='${ filterPath }':force_style='${ layout.forceStyle }'`, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-fps_mode', 'cfr', '-r', String(frameRate), '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', videoOutput]);
+        verification = { ...verification, burnIn: true, burnedVideo: videoOutput, fontPixels: layout.fontPixels, bottomMarginPixels: layout.marginPixels, video: (await this.results.output(videoOutput)).verification };
       }
       const srtStat = await this.files.stat(srt);
-      return { ok: true, outputs, verification: { ...verification, subtitleFileSize: srtStat.size }, warnings: [] };
+      return { ok: true, output: videoOutput || srt, outputs, verification: { ...verification, subtitleFileSize: srtStat.size }, warnings };
     } catch (error) {
       await this.files.cleanup(outputs);
       throw this.diskError(error, videoOutput || srt);
@@ -155,8 +181,8 @@ export class VisualToolService {
           const style = item.style || {};
           const position = this.position(item.position, item.type);
           let chain = '';
-          if (item.type === 'lower_third') chain += `drawbox=x=0:y=h*0.72:w=iw:h=ih*0.2:color=black@0.65:t=fill:${ enable },`;
-          if (item.type === 'end_card') {
+          if (item.type === 'lower_third') chain = this.lowerThird(item, Number(media.probe.streams.find(stream => stream.type === 'video')?.height || 1080), Number(media.probe.streams.find(stream => stream.type === 'video')?.width || 1920), enable);
+          else if (item.type === 'end_card') {
             const start = media.probe.duration;
             const end = start + endCardDuration;
             chain += `drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='between(t,${ start },${ end })',`;
@@ -229,11 +255,98 @@ export class VisualToolService {
     return rounded - rounded % 2;
   }
 
-  private captionStyle(style: Record<string, unknown>): string {
-    const size = Math.max(12, Math.min(96, Number(style.size || 28)));
-    const position = style.position === 'top' ? 8 : 2;
-    const outline = Math.max(0, Math.min(8, Number(style.outline || 2)));
-    return `FontName=${ String(style.font || 'Arial').replace(/[,'\\]/g, '') },FontSize=${ size },PrimaryColour=${ this.assColor(String(style.color || 'white')) },OutlineColour=&H00000000,BorderStyle=1,Outline=${ outline },Alignment=${ position }`;
+  /**
+   * libass renders SRT on a 288-line script canvas (PlayResY), so every size here is
+   * converted from output pixels to script units. WrapStyle=2 stops libass from
+   * re-wrapping lines, which keeps SubtitleBuilder's maxLines the real limit.
+   */
+  captionLayout(width: number, height: number, style: Record<string, unknown>): CaptionLayout {
+    const scriptHeight = 288;
+    const scriptWidth = 384; // ffmpeg's default SRT script header uses PlayResX=384
+    const toScript = (pixels: number) => Math.round(pixels * scriptHeight / height * 10) / 10;
+    const requested = Number(style.size);
+    const fontPixels = Math.round(Number.isFinite(requested) && requested > 0 ? Math.max(height * 0.025, Math.min(height * 0.1, requested)) : height * 0.05);
+    const marginPixels = Math.round(height * 0.07);
+    const sidePixels = Math.round(width * 0.06);
+    const outlinePixels = Math.max(0, Math.min(8, Number(style.outline ?? Math.max(2, fontPixels / 18))));
+    const font = String(style.font || 'DejaVu Sans').replace(/[,'\\:=]/g, '');
+    const alignment = style.position === 'top' ? 8 : 2;
+    const maxCharsPerLine = Math.max(12, Math.floor((width - 2 * sidePixels) / (fontPixels * 0.58)));
+    const forceStyle = [
+      `FontName=${ font }`, `FontSize=${ toScript(fontPixels) }`, `PrimaryColour=${ this.assColor(String(style.color || 'white')) }`,
+      'OutlineColour=&H00000000', 'BackColour=&H80000000', 'BorderStyle=1', `Outline=${ toScript(outlinePixels) }`, `Shadow=${ toScript(Math.max(1, fontPixels / 27)) }`,
+      `Alignment=${ alignment }`, `MarginV=${ toScript(marginPixels) }`, `MarginL=${ Math.round(sidePixels * scriptWidth / width) }`, `MarginR=${ Math.round(sidePixels * scriptWidth / width) }`, 'WrapStyle=2',
+    ].join(',');
+    return { forceStyle, fontPixels, marginPixels, maxCharsPerLine };
+  }
+
+  /** Upper-bound advance width of one glyph in em for DejaVu Sans (Bold), so fitted text never overruns. */
+  private glyphEm(ch: string): number {
+    const cp = ch.codePointAt(0) || 0;
+    // Non-ASCII (accented Latin ligatures, symbols, CJK, emoji) and the widest ASCII letters reach up to ~1.17em.
+    if ((cp >= 0x1C4 && cp <= 0x1CC) || (cp >= 0x1F1 && cp <= 0x1F3) || cp === 0x1F6) return 1.6;
+    if (cp >= 0xC0 || 'WMmw@%'.includes(ch)) return 1.2;
+    if (/[A-Z0-9#&+<=>^~]/.test(ch)) return 0.9;
+    if (ch === ' ' || /[.,:;'|ijlI]/.test(ch)) return 0.45;
+    return 0.72;
+  }
+
+  /**
+   * Broadcast-style lower third: bottom-left inside the 90% title-safe area, name over
+   * subtext on a translucent panel with an accent bar, sitting above the caption zone
+   * (captions occupy roughly the bottom 20% of the frame).
+   */
+  private lowerThird(item: OverlayItem, height: number, width: number, enable: string): string {
+    const style = item.style || {};
+    const minSize = Math.max(12, Math.round(height * 0.025));
+    const requestedSize = Math.max(height * 0.03, Math.min(height * 0.09, Number(style.size) || height * 0.055));
+    // Shrink long text to fit the title-safe width (90% of frame), then ellipsize what still does not fit.
+    const usable = width * 0.9;
+    const name = [...(item.text || '')];
+    const rawSub = [...(item.subtext?.trim() || '')];
+    // Conservative per-glyph advances (em) for DejaVu Sans: wide/fullwidth glyphs count a full em or more.
+    const em = (chars: string[]) => chars.reduce((sum, ch) => sum + this.glyphEm(ch), 0);
+    const barAt = (size: number) => Math.max(4, size * 0.12);
+    const widthAt = (size: number) => Math.max(em(name) * size, em(rawSub) * size * 0.62) + size * 0.9 + barAt(size);
+    const nameSize = Math.round(Math.max(minSize, Math.min(requestedSize, requestedSize * usable / widthAt(requestedSize))));
+    const subSize = Math.round(nameSize * 0.62);
+    const pad = Math.round(nameSize * 0.45);
+    const gap = Math.round(nameSize * 0.25);
+    const room = usable - pad * 2 - barAt(nameSize);
+    const fit = (chars: string[], size: number) => {
+      if (em(chars) * size <= room) return chars.join('');
+      const budget = room - this.glyphEm('…') * size;
+      const kept: string[] = [];
+      let used = 0;
+      for (const ch of chars) {
+        const w = this.glyphEm(ch) * size;
+        if (used + w > budget) break;
+        kept.push(ch);
+        used += w;
+      }
+      return `${ kept.join('').trimEnd() }…`;
+    };
+    const nameText = fit(name, nameSize);
+    const subtext = rawSub.length ? fit(rawSub, subSize) : undefined;
+    const panelHeight = pad * 2 + nameSize + (subtext ? gap + subSize : 0);
+    const bottom = Math.round(height * 0.76);
+    const top = bottom - panelHeight;
+    const left = Math.round(width * 0.05);
+    const bar = Math.max(4, Math.round(nameSize * 0.12));
+    const estimate = Math.max(em([...nameText]) * nameSize, em([...(subtext || '')]) * subSize);
+    const panelWidth = Math.round(Math.min(width * 0.9, estimate + pad * 2 + bar));
+    const color = this.filterText(String(style.color || 'white'));
+    const accent = this.filterText(String(style.accent || '0x3B82F6'));
+    const bold = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf';
+    const regular = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf';
+    const textX = left + bar + pad;
+    const parts = [
+      `drawbox=x=${ left }:y=${ top }:w=${ panelWidth }:h=${ panelHeight }:color=black@0.6:t=fill:${ enable }`,
+      `drawbox=x=${ left }:y=${ top }:w=${ bar }:h=${ panelHeight }:color=${ accent }@1:t=fill:${ enable }`,
+      `drawtext=fontfile=${ bold }:text='${ this.filterText(nameText) }':x=${ textX }:y=${ top + pad }:fontsize=${ nameSize }:fontcolor=${ color }:${ enable }`,
+    ];
+    if (subtext) parts.push(`drawtext=fontfile=${ regular }:text='${ this.filterText(subtext) }':x=${ textX }:y=${ top + pad + nameSize + gap }:fontsize=${ subSize }:fontcolor=${ color }@0.85:${ enable }`);
+    return parts.join(',');
   }
 
   private assColor(value: string): string {

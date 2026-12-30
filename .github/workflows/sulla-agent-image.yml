@@ -54,7 +54,6 @@ jobs:
             export PATH=/opt/sulla-media/bin:$PATH
             ffmpeg -hide_banner -filters | grep -q loudnorm
             whisper-cli --help >/dev/null 2>&1 || whisper-cli -h >/dev/null 2>&1
-            sulla-segment --help >/dev/null
             test -s /opt/sulla-media/models/ggml-base.en.bin
             # Synthetic clip: a 2 s test pattern + tone, in a folder whose name has a space and an emoji.
             d="$(mktemp -d)/Demo 🎬 session"; mkdir -p "$d"; cd "$d"
@@ -70,6 +69,12 @@ jobs:
             ffmpeg -hide_banner -loglevel error -i clip.mp4 -ar 16000 -ac 1 audio.wav
             whisper-cli -m /opt/sulla-media/models/ggml-base.en.bin -f audio.wav -osrt -of out >/dev/null 2>&1
             test -f out.srt
+            # sulla-segment must run without the venv on PATH: the video tool calls it as
+            # "<venv>/bin/python3 sulla-segment", and its shebang must also resolve the venv.
+            env -i PATH=/usr/bin:/bin /opt/sulla-media/venv/bin/python3 /opt/sulla-media/bin/sulla-segment --input clip.mp4 --output segmented.mp4 --mode replace --background "#FFFFFF" | grep -q "\"frames\""
+            test -s segmented.mp4
+            env -i PATH=/usr/bin:/bin /opt/sulla-media/bin/sulla-segment --input clip.mp4 --output blurred.mp4 --mode blur | grep -q "\"frames\""
+            test -s blurred.mp4
           '
       - name: Write immutable base image metadata
         run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/praxeic/sulla-agent ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-agent-base-image.json

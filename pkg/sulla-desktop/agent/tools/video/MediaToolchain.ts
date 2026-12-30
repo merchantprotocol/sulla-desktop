@@ -42,6 +42,18 @@ export class MediaToolchain {
     }
   }
 
+  /** The bundled venv interpreter: sulla-segment needs its numpy/Pillow/LiteRT, which system python3 lacks. */
+  async requirePython(): Promise<string> {
+    const target = path.join(await this.mediaHome(), 'venv', 'bin', 'python3');
+    try {
+      await this.files.access(target);
+      return target;
+    } catch (error) {
+      if (error instanceof VideoContainerExecutionError) throw error;
+      throw new Error(`Missing media runtime component python3 at ${ target }; agent image too old; rebuild ghcr.io/praxeic/sulla-agent`);
+    }
+  }
+
   private async mediaHome(): Promise<string> {
     return (await this.files.environment('SULLA_MEDIA_HOME'))?.trim() || this.home;
   }
