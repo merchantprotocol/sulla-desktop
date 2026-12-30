@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { readFile, writeFile } from 'node:fs/promises';
-import path from 'node:path';
+import path from 'node:path/posix';
 import { MediaOutputService } from './MediaOutputService';
 import { MediaProcessRunner } from './MediaProcessRunner';
 import { MediaToolchain } from './MediaToolchain';
@@ -38,13 +37,13 @@ export class TranscriptService {
       const args = ['-m', model, '-f', wav, '-oj', '-ojf', '-of', prefix];
       if (options.language) args.push('-l', options.language);
       await this.runner.run(whisper, args, { timeoutMs: 15 * 60_000, inactivityMs: 180_000 });
-      const raw = JSON.parse(await readFile(json, 'utf8'));
-      const duration = await this.wavDuration(wav);
+      const raw = JSON.parse(await this.outputs.readFile(json));
+      const duration = await this.outputs.wavDuration(wav);
       const segments = this.normalizeSegments(raw, options.wordTimestamps !== false);
       const data: TranscriptData = { language: options.language || 'en', duration, segments, model: path.basename(model) };
-      await writeFile(json, `${ JSON.stringify(data, null, 2) }\n`, 'utf8');
-      await writeFile(txt, segments.map(segment => segment.text).join(' ').trim() + '\n', 'utf8');
-      await writeFile(srt, this.toSrt(segments), 'utf8');
+      await this.outputs.writeFile(json, `${ JSON.stringify(data, null, 2) }\n`);
+      await this.outputs.writeFile(txt, segments.map(segment => segment.text).join(' ').trim() + '\n');
+      await this.outputs.writeFile(srt, this.toSrt(segments));
       return { ok: true, transcript: data, outputs: [json, txt, srt], verification: { segmentCount: segments.length, durationCovered: segments.length ? segments[segments.length - 1].end : 0, model: data.model }, warnings: [] };
     } catch (error) {
       await this.outputs.cleanup([json, txt, srt]);
@@ -101,11 +100,4 @@ export class TranscriptService {
     return `${ String(hours).padStart(2, '0') }:${ String(minutes).padStart(2, '0') }:${ String(secs).padStart(2, '0') },${ String(milliseconds % 1000).padStart(3, '0') }`;
   }
 
-  private async wavDuration(wav: string): Promise<number> {
-    const bytes = await readFile(wav);
-    const dataSize = bytes.readUInt32LE(40);
-    const sampleRate = bytes.readUInt32LE(24);
-    const blockAlign = bytes.readUInt16LE(32);
-    return sampleRate && blockAlign ? dataSize / (sampleRate * blockAlign) : 0;
-  }
 }

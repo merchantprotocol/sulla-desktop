@@ -1,15 +1,22 @@
 # Video tools
 
 The `video` category runs against media binaries inside the calling agent's
-container. It does not execute on the Mac. Runtime assets are expected under
+container. It does not execute on the Mac; if no agent-container binding is
+available, every video tool fails with `video tools run only inside an agent
+container` instead of falling back to host paths. Set `target:"vm"` only when
+you explicitly want a tool to run against the Sulla VM. Paths always belong to
+the selected execution target; a host path supplied to the default container
+target is never read from the Mac. `list_recordings` defaults to
+`/mnt/sulla-files/Recordings` inside the selected target. Runtime assets are expected under
 `/opt/sulla-media`; set `SULLA_MEDIA_HOME` only when an agent image uses another
 mounted media root. A missing binary/model reports that the agent image is too
 old instead of attempting an install.
 
 Every tool returns JSON with `ok`, output paths, verification data and warnings.
 Unless a tool has a read-only result, outputs default to the caller's
-`video-out/` directory. All file paths are passed as process arguments rather
-than shell text, so spaces and emoji filenames are supported.
+`video-out/` directory inside the selected target. All file paths are passed as
+argument-array values rather than shell text, so spaces and emoji filenames are
+supported without shell injection.
 
 ## Examples
 

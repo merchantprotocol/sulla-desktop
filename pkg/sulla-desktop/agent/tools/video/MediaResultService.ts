@@ -3,14 +3,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { stat } from 'node:fs/promises';
+import { MediaOutputService } from './MediaOutputService';
 import { ProbeService } from './ProbeService';
 
 export class MediaResultService {
-  constructor(private readonly probes = new ProbeService()) {}
+  constructor(
+    private readonly probes = new ProbeService(),
+    private readonly files = new MediaOutputService(),
+  ) {}
 
   async output(file: string, checks: Record<string, unknown> = {}, warnings: string[] = []): Promise<Record<string, unknown>> {
-    const [probe, info] = await Promise.all([this.probes.inspect(file, true), stat(file)]);
+    const [probe, info] = await Promise.all([this.probes.inspect(file, true), this.files.stat(file)]);
     return {
       ok: true,
       outputs: [file],

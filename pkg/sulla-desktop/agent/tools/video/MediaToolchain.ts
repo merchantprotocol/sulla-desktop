@@ -3,15 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import path from 'node:path';
-import { access } from 'node:fs/promises';
+import path from 'node:path/posix';
+import { MediaOutputService } from './MediaOutputService';
+import { VideoContainerExecutionError } from './MediaCommandRunner';
 
 export class MediaToolchain {
-  readonly home: string;
+  readonly home = '/opt/sulla-media';
 
-  constructor(environment: NodeJS.ProcessEnv = process.env) {
-    this.home = environment.SULLA_MEDIA_HOME?.trim() || '/opt/sulla-media';
-  }
+  constructor(private readonly files = new MediaOutputService()) {}
 
   binary(name: 'ffmpeg' | 'ffprobe' | 'whisper-cli' | 'sulla-segment'): string {
     return path.join(this.home, 'bin', name);
@@ -22,22 +21,28 @@ export class MediaToolchain {
   }
 
   async requireBinary(name: 'ffmpeg' | 'ffprobe' | 'whisper-cli' | 'sulla-segment'): Promise<string> {
-    const target = this.binary(name);
+    const target = path.join(await this.mediaHome(), 'bin', name);
     try {
-      await access(target);
+      await this.files.access(target);
       return target;
-    } catch {
+    } catch (error) {
+      if (error instanceof VideoContainerExecutionError) throw error;
       throw new Error(`Missing media runtime component ${ name } at ${ target }; agent image too old; rebuild ghcr.io/praxeic/sulla-agent`);
     }
   }
 
   async requireModel(name: 'ggml-base.en.bin' | 'rnnoise/std.rnnn' | 'selfie_multiclass_256x256.tflite'): Promise<string> {
-    const target = this.model(name);
+    const target = path.join(await this.mediaHome(), 'models', name);
     try {
-      await access(target);
+      await this.files.access(target);
       return target;
-    } catch {
+    } catch (error) {
+      if (error instanceof VideoContainerExecutionError) throw error;
       throw new Error(`Missing media runtime component model ${ name } at ${ target }; agent image too old; rebuild ghcr.io/praxeic/sulla-agent`);
     }
+  }
+
+  private async mediaHome(): Promise<string> {
+    return (await this.files.environment('SULLA_MEDIA_HOME'))?.trim() || this.home;
   }
 }
