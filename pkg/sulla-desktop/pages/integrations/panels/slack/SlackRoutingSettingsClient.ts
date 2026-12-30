@@ -13,7 +13,8 @@ export interface SlackAgentOption { slug: string; name: string }
 export interface SlackRoutingEvent { at: string; channelName?: string; summary: string; status?: string }
 
 /** Read-only intake status from the Slack backend (`slack-routing:status`). */
-export interface SlackRoutingStatus { signingSecretConfigured: boolean; workspaceRegistered: boolean; lastRegistrationError?: string }
+export type SlackClaimStatus = 'pending' | 'verified' | 'unknown';
+export interface SlackRoutingStatus { signingSecretConfigured: boolean; workspaceRegistered: boolean; claimStatus: SlackClaimStatus; lastRegistrationError?: string }
 
 export interface RendererIpc { invoke(channel: string, ...args: any[]): Promise<any> }
 
@@ -78,10 +79,19 @@ export class SlackRoutingSettingsClient {
       const value = await this.ipc.invoke('slack-routing:status');
       if (!value || typeof value !== 'object' || typeof value.signingSecretConfigured !== 'boolean') return null;
       const lastRegistrationError = typeof value.lastRegistrationError === 'string' && value.lastRegistrationError.trim() ? value.lastRegistrationError.trim() : undefined;
-      return { signingSecretConfigured: value.signingSecretConfigured, workspaceRegistered: value.workspaceRegistered === true, lastRegistrationError };
+      return {
+        signingSecretConfigured: value.signingSecretConfigured,
+        workspaceRegistered: value.workspaceRegistered === true,
+        claimStatus: this.normalizeClaimStatus(value.claimStatus),
+        lastRegistrationError,
+      };
     } catch {
       return null;
     }
+  }
+
+  private normalizeClaimStatus(value: unknown): SlackClaimStatus {
+    return value === 'pending' || value === 'verified' ? value : 'unknown';
   }
 
   /** `null` (or the fallback) when the backend hasn't registered the handler yet or the list can't be read. */

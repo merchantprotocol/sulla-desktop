@@ -110,4 +110,15 @@ describe('Slack Routing tab', () => {
     expect(wrapper.find('[data-testid="slack-routing-signing-secret-banner"]').text()).toBe('Add your Slack signing secret (Account tab) to receive Slack messages');
     expect(wrapper.find('[data-testid="slack-routing-registration-error"]').text()).toContain('invalid_auth');
   });
+
+  it('shows the workspace verification hint while the first Slack event is pending', async() => {
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async(channel: string, ...args: unknown[]) => channel === 'slack-routing:status'
+      ? { signingSecretConfigured: true, workspaceRegistered: false, claimStatus: 'pending' }
+      : base(channel, ...args));
+    const wrapper = mount(SlackRoutingSettings);
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="slack-routing-claim-status"]').text()).toBe('Waiting for the first Slack event to verify this workspace');
+  });
 });

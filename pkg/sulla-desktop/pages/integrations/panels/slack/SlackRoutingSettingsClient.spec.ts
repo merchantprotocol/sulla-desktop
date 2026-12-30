@@ -111,4 +111,17 @@ describe('SlackRoutingSettingsClient', () => {
     expect(await client.listChannels()).toBeNull();
     expect(await client.listAgents()).toEqual([{ slug: 'a', name: 'Alpha' }, { slug: 'b', name: 'Beta' }]);
   });
+
+  it('normalizes Slack workspace claim status and defaults unknown values safely', async() => {
+    const statuses = [
+      { signingSecretConfigured: true, workspaceRegistered: false, claimStatus: 'pending' },
+      { signingSecretConfigured: true, workspaceRegistered: true, claimStatus: 'verified' },
+      { signingSecretConfigured: true, workspaceRegistered: false, claimStatus: 'unexpected' },
+    ];
+    const client = new SlackRoutingSettingsClient({ invoke: vi.fn(async() => statuses.shift()) });
+
+    await expect(client.status()).resolves.toMatchObject({ claimStatus: 'pending' });
+    await expect(client.status()).resolves.toMatchObject({ claimStatus: 'verified' });
+    await expect(client.status()).resolves.toMatchObject({ claimStatus: 'unknown' });
+  });
 });

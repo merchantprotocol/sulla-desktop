@@ -45,6 +45,14 @@
       >
         Add your Slack signing secret (Account tab) to receive Slack messages
       </div>
+      <p
+        v-if="status?.claimStatus === 'pending'"
+        role="status"
+        data-testid="slack-routing-claim-status"
+        class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-sm text-[var(--text-secondary)]"
+      >
+        Waiting for the first Slack event to verify this workspace
+      </p>
       <div
         v-if="status?.lastRegistrationError"
         role="alert"
