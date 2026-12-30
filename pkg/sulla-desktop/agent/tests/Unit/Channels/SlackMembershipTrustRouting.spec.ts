@@ -71,7 +71,7 @@ describe('Slack inbound normalization and deduplication', () => {
     const receipts = new InMemoryConversationBindingRepository();
     const threads = envelopeAdapter();
     const router = new InboundRouterService(receipts, { allows: async() => true }, { create: async() => 'unused' } as any,
-      context, undefined, settings({ channels: [channelRule] }), undefined, threads.adapter);
+      context, undefined, settings({ channels: [channelRule] }), threads.adapter);
     const received: string[] = [];
     const a2a = { receiveRemoteA2a: vi.fn(async(envelope: any) => {
       const eventId = envelope.origin.eventId;
@@ -124,7 +124,7 @@ describe('Slack inbound normalization and deduplication', () => {
     accounts.register('T1', 'account-1', 'UBOT', 'BBOT');
     const router = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => true },
       { create: async() => 'unused' } as any, context, accounts,
-      settings({ channels: [{ ...channelRule, replyWhen: 'mentions_only' }] }), undefined, envelopeAdapter().adapter);
+      settings({ channels: [{ ...channelRule, replyWhen: 'mentions_only' }] }), envelopeAdapter().adapter);
     const received: unknown[] = [];
     const a2a = { receiveRemoteA2a: vi.fn(async(envelope: unknown) => { received.push(envelope); return 'queued' as const; }) };
     const processor = new InboundEventProcessor(new SlackChannelAdapter(accounts), new InMemoryConversationBindingRepository(), router as any,
@@ -146,7 +146,7 @@ describe('Slack inbound normalization and deduplication', () => {
       target: { kind: 'chat', threadId: 'legacy-thread' } });
     const threads = envelopeAdapter();
     const router = new InboundRouterService(bindings, { allows: async() => true }, { create: async() => 'unused' } as any,
-      context, undefined, settings({ channels: [channelRule] }), undefined, threads.adapter);
+      context, undefined, settings({ channels: [channelRule] }), threads.adapter);
 
     const result = await router.route({ ...message, conversationId: 'C1', threadKey: '1', isDirectMessage: false });
 
@@ -256,8 +256,7 @@ describe('Slack routing settings and inbound agent routing', () => {
     const created: unknown[] = [];
     const threads = envelopeAdapter();
     const router = new InboundRouterService(bindings, { allows: async() => true }, { create: async(...args: unknown[]) => { created.push(args); return 'unused'; } } as any,
-      context, undefined, settings({ channels: [channelRule], askWhenRepoUnclear: true }),
-      new SlackRoutingDeliveryObserver(new ConversationServersA2aDeliveryEventStore()), threads.adapter);
+      context, undefined, settings({ channels: [channelRule], askWhenRepoUnclear: true }), threads.adapter);
     const result = await router.route({ ...message, conversationId: 'C1', threadKey: '1', isDirectMessage: false });
     expect(result?.binding).toBeUndefined();
     expect(result?.a2aEnvelope).toMatchObject({ recipientLocalAgentId: 'factory-agent', localThreadId: 'local:factory-agent', origin: { channel: 'slack', trustLevel: 'directive' } });
@@ -274,7 +273,7 @@ describe('Slack routing settings and inbound agent routing', () => {
     const settingsForMentions = settings({ channels: [{ ...channelRule, replyWhen: 'mentions_only' as const }] });
     const create = vi.fn(async() => `thread-${create.mock.calls.length}`);
     const router = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => true }, { create } as any,
-      context, accounts, settingsForMentions, undefined, threads.adapter);
+      context, accounts, settingsForMentions, threads.adapter);
     const ordinary = await router.route({ ...message, conversationId: 'C1', isDirectMessage: false });
     expect(ordinary?.binding).toMatchObject({ kind: 'inbox', target: { kind: 'chat' } });
     expect(ordinary?.binding?.agentId).toBeUndefined();
@@ -290,7 +289,7 @@ describe('Slack routing settings and inbound agent routing', () => {
     const threads = envelopeAdapter();
     const router = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => true },
       { create: async() => 'legacy-inbox' } as any, context, undefined,
-      settings({ channels: [{ ...channelRule, replyWhen: 'mentions_only' }] }), undefined, threads.adapter, undefined, ledger);
+      settings({ channels: [{ ...channelRule, replyWhen: 'mentions_only' }] }), threads.adapter, undefined, ledger);
 
     const result = await router.route({ ...message, conversationId: 'C1', threadKey: 'root-ts', isDirectMessage: false, isAppMention: false });
 
@@ -303,14 +302,14 @@ describe('Slack routing settings and inbound agent routing', () => {
     // risk: owner directives and teammate trust boundaries must route to the intended agent
     const ownerThreads = envelopeAdapter();
     const ownerRouter = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => false }, { create: async() => 'unused' } as any,
-      context, undefined, settings({}, 'U1'), undefined, ownerThreads.adapter);
+      context, undefined, settings({}, 'U1'), ownerThreads.adapter);
     const owner = await ownerRouter.route(message);
     expect(owner?.trustLevel).toBe('directive');
     expect(owner?.a2aEnvelope?.recipientLocalAgentId).toBe('sulla');
 
     const teammateThreads = envelopeAdapter();
     const teammateRouter = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => false }, { create: async() => 'unused' } as any,
-      context, undefined, settings({ teammateDms: { agentId: 'triage-agent', notify: 'when_needed' } }), undefined, teammateThreads.adapter);
+      context, undefined, settings({ teammateDms: { agentId: 'triage-agent', notify: 'when_needed' } }), teammateThreads.adapter);
     const teammate = await teammateRouter.route({ ...message, senderId: 'U2' });
     expect(teammate?.trustLevel).toBe('information_only');
     expect(teammate?.a2aEnvelope?.recipientLocalAgentId).toBe('triage-agent');

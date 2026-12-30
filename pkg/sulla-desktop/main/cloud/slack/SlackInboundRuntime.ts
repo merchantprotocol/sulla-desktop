@@ -56,7 +56,7 @@ export class SlackInboundRuntime {
         conversationServerA2aThreadLedgerProvider.get().getOrCreateLocalThreadId(serverId, channelId, threadRootId, localAgentId),
     });
     const router = new InboundRouterService(bindings, trust, new ConversationHistorySlackThreadFactory(), context, this.accountsByTeam,
-      routingSettings, routingEvents, a2aEnvelope, undefined, conversationServerA2aThreadLedgerProvider.get());
+      routingSettings, a2aEnvelope, undefined, conversationServerA2aThreadLedgerProvider.get());
     this.workspaceRegistrar = new SlackWorkspaceRegistrar(cloud, this.accountsByTeam, integrations, issuer, api);
     void this.registerWorkspacesBestEffort();
     const delivery = new ChannelInboundDelivery(new LocalSlackChatSender(), new ExistingSlackJobSender());

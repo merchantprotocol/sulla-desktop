@@ -107,7 +107,7 @@ describe('Slack factory routing contracts', () => {
       getTrustMode: async() => 'workspace_members' as const,
     };
     const router = new InboundRouterService(bindings, { allows: async() => true }, { create: vi.fn() },
-      { fetchRecent: async() => [] }, undefined, routing, events, a2a);
+      { fetchRecent: async() => [] }, undefined, routing, a2a);
     const result = await router.route({ ...message, conversationId: 'C1', threadKey: 'root', isDirectMessage: false, eventId: 'followup-1' });
 
     expect(result?.binding).toBeUndefined();

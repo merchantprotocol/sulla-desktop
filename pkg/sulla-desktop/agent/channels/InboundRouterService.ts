@@ -4,7 +4,6 @@
 import type { A2aInboundEnvelope } from '../../shared/conversationServerA2a';
 import type { ConversationBinding, ConversationBindingRepository, InboundMessage, InboundRouter, PersistentThreadFactory, SenderAllowlist, SlackChannelRoutingRule, SlackRoutingSettings, SlackRoutingSettingsProvider, ThreadContextSource } from './types';
 import type { SlackWorkspaceAccountRegistry } from './SlackWorkspaceAccountRegistry';
-import type { SlackRoutingDeliveryObserver } from './SlackRoutingDeliveryObserver';
 import { LocalA2aAgentIdentity } from '../services/LocalA2aAgentIdentity';
 
 interface SlackA2aEnvelopePort {
@@ -33,7 +32,6 @@ export class InboundRouterService implements InboundRouter {
     private readonly context: ThreadContextSource,
     private readonly accountsByTeam?: SlackWorkspaceAccountRegistry,
     private readonly routing?: SlackRoutingSettingsProvider,
-    private readonly events?: SlackRoutingDeliveryObserver,
     private readonly a2aEnvelope?: SlackA2aEnvelopePort,
     private readonly logger: WarningLogger = console,
     private readonly a2aThreads?: SlackA2aThreadLedgerPort,
@@ -74,7 +72,6 @@ export class InboundRouterService implements InboundRouter {
     const a2aEnvelope = selection.useA2a && selection.agentId
       ? await this.a2aEnvelope!.create({ message, agentId: selection.agentId, body: `${routingLine ? `${routingLine}\n` : ''}${content}${notifyNote}`, trustLevel: trusted ? 'directive' : 'information_only' })
       : undefined;
-    if (binding) this.events?.recordInbox(channelName, status);
     return {
       ...(binding ? { binding } : {}),
       ...(a2aEnvelope ? { a2aEnvelope } : {}),
