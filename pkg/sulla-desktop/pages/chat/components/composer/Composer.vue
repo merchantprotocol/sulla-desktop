@@ -439,11 +439,15 @@ const activeMacLinkDevice = computed(() => {
   const deviceId = remoteChat.bound.value?.deviceId ?? remoteChat.selected.value?.id;
   return remoteDevices.value.find(device => device.id === deviceId) as MacLinkUiDevice | undefined;
 });
+const selectedMacOffline = computed(() => {
+  const device = activeMacLinkDevice.value;
+  return Boolean(device && (!device.online || device.route === 'offline'));
+});
 const macLinkBannerState = computed<MacLinkUiDevice['linkState'] | 'fallback' | 'offline' | undefined>(() => {
   const device = activeMacLinkDevice.value;
-  if (!device || device.source !== 'mac-link') return undefined;
+  if (!device || (device.source === undefined && device.route === undefined)) return undefined;
   if (device.linkState) return device.linkState;
-  if (device.route === 'cloud') return 'fallback';
+  if (device.route === 'cloud' || (!device.route && device.source === 'cloud')) return 'fallback';
   if (!device.online || device.route === 'offline') return 'offline';
   return undefined;
 });
@@ -545,7 +549,7 @@ const placeholder = computed(() => {
 });
 
 const canSendDraft = computed(() => !filesImporting.value && (remoteChat.remote.value
-  ? !!draft.value.trim() && !controller.staged.value.length && !useCases.intent.value && !replyTo.value && remoteChat.canSend()
+  ? !selectedMacOffline.value && !!draft.value.trim() && !controller.staged.value.length && !useCases.intent.value && !replyTo.value && remoteChat.canSend()
   : (draft.value.trim().length > 0 || controller.staged.value.length > 0 || !!useCases.intent.value)));
 // Unsent composer state lives only in this renderer. Hidden-tab release reads this
 // bit (via the data-sulla-draft-dirty attribute) so it never closes a tab with typed
@@ -708,6 +712,8 @@ function onSend(text: string): void {
   // An import is not an attachment until Files returns a durable identity.
   // Holding send here prevents a draft from racing ahead without the file.
   if (filesImporting.value) return;
+  // Offline Mac drafts stay local; only an explicit send after reconnection may deliver them.
+  if (selectedMacOffline.value) return;
   const trimmed = text.trim();
   if (remoteChat.remote.value) {
     if (controller.staged.value.length || useCases.intent.value || replyTo.value) {

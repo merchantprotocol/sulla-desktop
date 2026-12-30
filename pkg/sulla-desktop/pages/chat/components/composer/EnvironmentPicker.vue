@@ -86,10 +86,7 @@ const selectedDisplay = computed(() => {
 });
 
 const selectedRoute = computed<MacLinkRoute | 'reconnecting' | undefined>(() => {
-  const device = selectedDisplay.value;
-  if (!device || device.source !== 'mac-link') return undefined;
-  if (device.linkState === 'reconnecting') return 'reconnecting';
-  return device.route ?? (device.online ? 'cloud' : 'offline');
+  return selectedDisplay.value ? routeFor(selectedDisplay.value) : undefined;
 });
 
 let unsubscribe: (() => void) | undefined;
@@ -98,9 +95,10 @@ async function refreshPeers(): Promise<void> {
 }
 
 function routeFor(device: PickerDevice): MacLinkRoute | 'reconnecting' | undefined {
-  if (device.source !== 'mac-link') return undefined;
   if (device.linkState === 'reconnecting') return 'reconnecting';
-  return device.route ?? (device.online ? 'cloud' : 'offline');
+  if (device.route) return device.route;
+  if (device.source !== undefined) return device.online ? 'cloud' : 'offline';
+  return undefined;
 }
 
 function routeLabel(device: PickerDevice): string {

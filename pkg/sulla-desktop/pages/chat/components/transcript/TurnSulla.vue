@@ -57,6 +57,7 @@
       @fork="onFork"
     >
       <span :class="['reply-metadata', 'reply-metadata-standard']">
+        <span v-if="remoteDeviceName">on {{ remoteDeviceName }}</span>
         <time v-if="replyTime" :datetime="replyTime.iso">{{ replyTime.label }}</time>
         <span v-else>Time not recorded</span>
         <span>{{ msg.replyAttribution?.agent || 'Agent not recorded' }}</span>
@@ -90,6 +91,7 @@ defineEmits<{
 }>();
 
 const controller = useChatController();
+const remoteDeviceName = computed(() => controller.thread.value.remote?.name);
 const ctxMenu = ref<InstanceType<typeof ChatContextMenu> | null>(null);
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });

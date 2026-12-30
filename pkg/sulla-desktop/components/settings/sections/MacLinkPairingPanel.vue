@@ -5,7 +5,7 @@
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import PrefCard from '../PrefCard.vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { MacLinkPeersClient, type MacLinkDiscovery, type MacLinkPairCode, type MacLinkPeer, type MacLinkPairResult } from '@pkg/pages/chat/services/MacLinkPeersClient';
@@ -14,6 +14,7 @@ const client = new MacLinkPeersClient(ipcRenderer as unknown as ConstructorParam
 const discovery = ref<MacLinkDiscovery>();
 const peers = ref<MacLinkPeer[]>([]);
 const selectedDnsName = ref('');
+const targetAddress = ref('');
 const joinCode = ref('');
 const pairCode = ref<MacLinkPairCode>();
 const busy = ref(false);
@@ -28,10 +29,10 @@ let timer: ReturnType<typeof setInterval> | undefined;
 const availableMacs = computed(() => discovery.value?.macs.filter(mac => !mac.paired) ?? []);
 const tailnetGuidance = computed(() => {
   switch (discovery.value?.tailscale) {
-    case 'not-installed': return 'Tailscale is not installed. Install Tailscale on both Macs, then open it and sign in to the same tailnet.';
-    case 'not-running': return 'Tailscale is installed but not running. Open Tailscale on this Mac, then refresh the tailnet list.';
-    case 'logged-out': return 'Tailscale is signed out. Sign in to the same tailnet on both Macs, then refresh the list.';
-    case 'ok': return 'Both Macs need Sulla open and Tailscale on.';
+    case 'not-installed': return 'Tailscale isn’t installed here. You can still pair using a .local name or LAN address when both Macs share a network.';
+    case 'not-running': return 'Tailscale isn’t running here. Use a .local or LAN address if both Macs share a network, or start Tailscale on both.';
+    case 'logged-out': return 'This Mac isn’t signed in to your tailnet as you. Sign in to pair by tailnet name, or use a local-network address.';
+    case 'ok': return 'Both Macs need Sulla open and reachable over the same network or tailnet.';
     default: return 'Checking Tailscale and the Macs on your tailnet…';
   }
 });
@@ -65,9 +66,10 @@ function showPairError(result: Extract<MacLinkPairResult, { ok: false }>): strin
   const messages: Record<typeof result.reason, string> = {
     'bad-code': 'That code doesn’t match. Check the other Mac and try again.',
     expired: 'That code expired. Ask the other Mac to show a new one.',
+    locked: 'Too many wrong codes. Ask the other Mac to show a new code.',
     'different-login': 'These Macs are signed in to different Tailscale accounts. Sign in to the same account on both.',
-    unreachable: 'That Mac isn’t reachable right now. Check Tailscale on both Macs and try again.',
-    'tailscale-missing': 'Tailscale must be installed, running, and signed in on both Macs before pairing.',
+    unreachable: 'That Mac isn’t reachable. Check that Sulla is open on it and both Macs are on the same network or tailnet.',
+    'tailscale-missing': 'No shared route was found. Check the local network, or sign in to Tailscale on both Macs.',
     'already-paired': 'These Macs are already paired.',
     error: result.message || 'Pairing didn’t finish. Check both Macs and try again.',
   };
@@ -77,13 +79,18 @@ function showPairError(result: Extract<MacLinkPairResult, { ok: false }>): strin
 async function joinMac(): Promise<void> {
   errorText.value = '';
   notice.value = '';
-  if (!selectedDnsName.value || !joinCode.value.trim()) {
-    errorText.value = 'Choose a Mac and enter the code shown on it.';
+  const normalizedCode = joinCode.value.replace(/[-\s]/g, '').toUpperCase();
+  if (!targetAddress.value.trim() || !normalizedCode) {
+    errorText.value = 'Choose a Mac or enter its address, then enter the code shown on it.';
+    return;
+  }
+  if (!/^[0-9A-HJKMNP-TV-Z]{8}$/.test(normalizedCode)) {
+    errorText.value = 'Enter the 8-character code shown on that Mac.';
     return;
   }
   busy.value = true;
   try {
-    const result = await client.joinPair(selectedDnsName.value, joinCode.value.trim().toUpperCase());
+    const result = await client.joinPair(targetAddress.value.trim(), normalizedCode);
     if (!result.ok) { errorText.value = showPairError(result); return; }
     notice.value = `Paired with ${ result.peer.name }. It’s in your device capsule now.`;
     joinCode.value = '';
@@ -113,7 +120,7 @@ async function cancelCode(): Promise<void> {
 
 async function copyCode(): Promise<void> {
   if (!pairCode.value) return;
-  try { await navigator.clipboard.writeText(pairCode.value.code); notice.value = 'Pairing code copied.'; }
+  try { await navigator.clipboard.writeText(formatCode(pairCode.value.code)); notice.value = 'Pairing code copied.'; }
   catch { errorText.value = 'Could not copy the pairing code.'; }
 }
 
@@ -153,6 +160,13 @@ function lastSeen(value: string | number): string {
   return new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(-Math.floor(seconds / divisor), unit);
 }
 
+function formatCode(code: string): string {
+  const normalized = code.replace(/[-\s]/g, '').toUpperCase();
+  return normalized.length === 8 ? `${ normalized.slice(0, 4) }-${ normalized.slice(4) }` : code;
+}
+
+watch(selectedDnsName, address => { targetAddress.value = address; });
+
 onMounted(() => {
   unsubscribe = client.subscribe(nextPeers => { peers.value = nextPeers; });
   timer = setInterval(() => { now.value = Date.now(); }, 1000);
@@ -167,16 +181,16 @@ onBeforeUnmount(() => {
 <template>
   <PrefCard title="Pair a Mac">
     <div class="mac-link-pairing">
-      <p class="mac-link-intro">Let another of your Macs chat with this one and run agents here. Pair with a one-time code; the phone QR pairing remains in the mobile access card below.</p>
+      <p class="mac-link-intro">Let another of your Macs chat with this one and run agents here. Pair with a one-time code over your tailnet or local network; the phone QR pairing remains in the mobile access card below.</p>
       <div class="mac-link-columns">
         <section class="mac-link-side" aria-labelledby="mac-link-show-title">
           <div class="mac-link-side-heading">
             <div><h3 id="mac-link-show-title">Show a pairing code</h3><p>On this Mac, show a code for the other Mac to enter.</p></div>
-            <span class="mac-link-pill" :class="discovery?.tailscale === 'ok' ? 'ok' : 'warn'">{{ discovery?.tailscale === 'ok' ? 'Ready' : 'Tailscale needed' }}</span>
+            <span class="mac-link-pill" :class="discovery?.tailscale === 'ok' ? 'ok' : 'warn'">{{ discovery?.tailscale === 'ok' ? 'Tailnet ready' : 'Local address available' }}</span>
           </div>
           <p v-if="!pairCode" class="mac-link-guidance">{{ tailnetGuidance }}</p>
           <template v-else>
-            <span class="mac-link-code" aria-label="One-time pairing code">{{ pairCode.code }}</span>
+            <span class="mac-link-code" aria-label="One-time pairing code">{{ formatCode(pairCode.code) }}</span>
             <div class="mac-link-actions">
               <button type="button" class="mac-link-button" @click="copyCode">Copy code</button>
               <button type="button" class="mac-link-button" :disabled="busy" @click="startCode">New code</button>
@@ -184,30 +198,36 @@ onBeforeUnmount(() => {
             </div>
             <small class="mac-link-muted">One-time code · expires in <span class="mac-link-numeric">{{ codeRemaining }}</span></small>
           </template>
-          <button v-if="!pairCode" type="button" class="mac-link-button primary" :disabled="busy || discovery?.tailscale !== 'ok'" @click="startCode">{{ busy ? 'Checking…' : 'Show pairing code' }}</button>
+          <button v-if="!pairCode" type="button" class="mac-link-button primary" :disabled="busy" @click="startCode">{{ busy ? 'Checking…' : 'Show pairing code' }}</button>
         </section>
 
         <section class="mac-link-side" aria-labelledby="mac-link-join-title">
           <div class="mac-link-side-heading">
-            <div><h3 id="mac-link-join-title">Pair another Mac</h3><p>Choose a tailnet Mac, then enter the code it shows.</p></div>
+            <div><h3 id="mac-link-join-title">Pair another Mac</h3><p>Choose a tailnet Mac or enter its local address, then enter the code it shows.</p></div>
             <button type="button" class="mac-link-button" :disabled="busy" @click="refresh">Refresh list</button>
           </div>
           <p v-if="discovery?.tailscale !== 'ok'" class="mac-link-guidance" role="status">{{ tailnetGuidance }}</p>
-          <template v-else>
-            <label class="mac-link-label" for="mac-link-target">Macs on your tailnet</label>
-            <select id="mac-link-target" v-model="selectedDnsName" class="mac-link-select" :disabled="busy || availableMacs.length === 0">
-              <option value="" disabled>Select a Mac</option>
-              <option v-for="mac in availableMacs" :key="mac.dnsName" :value="mac.dnsName" :disabled="!mac.online">
-                {{ mac.name }} · {{ mac.online ? mac.dnsName : 'Offline' }}
-              </option>
-            </select>
-            <label class="mac-link-label" for="mac-link-code">Code shown on that Mac</label>
-            <div class="mac-link-code-entry">
-              <input id="mac-link-code" v-model="joinCode" maxlength="9" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false" :aria-invalid="Boolean(errorText)" @keyup.enter="joinMac" />
-              <button type="button" class="mac-link-button primary" :disabled="busy || discovery?.tailscale !== 'ok'" @click="joinMac">{{ busy ? 'Pairing…' : 'Pair' }}</button>
+          <div class="mac-link-address-fields">
+            <div class="mac-link-field">
+              <label class="mac-link-label" for="mac-link-target">Macs on your tailnet</label>
+              <select id="mac-link-target" v-model="selectedDnsName" class="mac-link-select" :disabled="busy || availableMacs.length === 0">
+                <option value="">{{ availableMacs.length ? 'Select a Mac' : 'No Macs discovered' }}</option>
+                <option v-for="mac in availableMacs" :key="mac.dnsName" :value="mac.dnsName" :disabled="!mac.online">
+                  {{ mac.name }} · {{ mac.online ? mac.dnsName : 'Offline' }}
+                </option>
+              </select>
             </div>
-            <p v-if="availableMacs.length === 0" class="mac-link-muted">No unpaired Macs were found on this tailnet.</p>
-          </template>
+            <div class="mac-link-field">
+              <label class="mac-link-label" for="mac-link-address">Mac address</label>
+              <input id="mac-link-address" v-model="targetAddress" class="mac-link-select" autocomplete="off" spellcheck="false" placeholder="imac.local or 192.168.1.42" />
+            </div>
+          </div>
+          <label class="mac-link-label" for="mac-link-code">Code shown on that Mac</label>
+          <div class="mac-link-code-entry">
+            <input id="mac-link-code" v-model="joinCode" maxlength="12" placeholder="XXXX-XXXX" autocomplete="off" spellcheck="false" :aria-invalid="Boolean(errorText)" @keyup.enter="joinMac" />
+            <button type="button" class="mac-link-button primary" :disabled="busy || !targetAddress.trim() || !joinCode.trim()" @click="joinMac">{{ busy ? 'Pairing…' : 'Pair' }}</button>
+          </div>
+          <p v-if="availableMacs.length === 0" class="mac-link-muted">No unpaired Macs were discovered. You can still enter a .local name or LAN address.</p>
         </section>
       </div>
 
@@ -235,6 +255,8 @@ onBeforeUnmount(() => {
 .mac-link-intro { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.45; }
 .mac-link-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .mac-link-side { display: grid; align-content: start; gap: 8px; min-width: 0; }
+.mac-link-address-fields { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 8px; }
+.mac-link-field { display: grid; gap: 5px; min-width: 0; }
 .mac-link-side-heading, .mac-link-peers-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .mac-link-side-heading h3, .mac-link-peers-heading h3 { margin: 0; font-size: 13px; font-weight: 600; }
 .mac-link-side-heading p, .mac-link-peers-heading p { margin: 2px 0 0; color: var(--text-secondary); font-size: 12px; }
@@ -271,5 +293,5 @@ onBeforeUnmount(() => {
 .mac-link-message { margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12px; }
 .mac-link-message.error { background: var(--bg-error); color: var(--text-error); }
 .mac-link-message.success { background: var(--bg-success); color: var(--text-success); }
-@media (max-width: 760px) { .mac-link-columns { grid-template-columns: 1fr; } }
+@media (max-width: 760px) { .mac-link-columns { grid-template-columns: 1fr; } .mac-link-address-fields { grid-template-columns: 1fr; } }
 </style>

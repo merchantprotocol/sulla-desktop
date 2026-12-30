@@ -25,7 +25,7 @@ export type MacLinkDiscovery = {
 export type MacLinkPairCode = { code: string; expiresAt: string | number };
 export type MacLinkPairResult =
   | { ok: true; peer: MacLinkPeer }
-  | { ok: false; reason: 'bad-code' | 'expired' | 'different-login' | 'unreachable' | 'tailscale-missing' | 'already-paired' | 'error'; message: string };
+  | { ok: false; reason: 'bad-code' | 'expired' | 'locked' | 'different-login' | 'unreachable' | 'tailscale-missing' | 'already-paired' | 'error'; message: string };
 
 export interface MacLinkIpc {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>;
@@ -49,8 +49,9 @@ export class MacLinkPeersClient {
     return this.ipc.invoke('mac-link:pair-code-cancel') as Promise<void>;
   }
 
-  joinPair(dnsName: string, code: string): Promise<MacLinkPairResult> {
-    return this.ipc.invoke('mac-link:pair-join', { dnsName, code }) as Promise<MacLinkPairResult>;
+  joinPair(address: string, code: string): Promise<MacLinkPairResult> {
+    const normalizedCode = code.replace(/[-\s]/g, '').toUpperCase();
+    return this.ipc.invoke('mac-link:pair-join', { address, code: normalizedCode }) as Promise<MacLinkPairResult>;
   }
 
   peers(): Promise<MacLinkPeer[]> {

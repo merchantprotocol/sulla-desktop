@@ -24,6 +24,15 @@
         <span aria-hidden="true">↩</span>
         <span class="ch-origin-t">Launched by {{ origin.name }}</span>
       </button>
+      <span
+        v-if="remoteDeviceName"
+        class="ch-remote-device"
+        :aria-label="`Chat running on ${remoteDeviceName}`"
+        :title="`Chat running on ${remoteDeviceName}`"
+      >
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2.5h12v9H2zM8 12v2M5 14h6" /></svg>
+        <span>On {{ remoteDeviceName }}</span>
+      </span>
     </div>
 
     <div class="ch-center" />
@@ -69,6 +78,7 @@
 import { computed, inject, nextTick, ref, type Ref } from 'vue';
 
 import type { ReportingLevel } from '../../models/ReportingLevel';
+import { useChatController } from '../../controller/useChatController';
 
 withDefaults(defineProps<{ drawerOpen?: boolean }>(), { drawerOpen: false });
 const emit = defineEmits<{ 'toggle-drawer': [] }>();
@@ -82,6 +92,8 @@ const activeReportingLevel = computed(() =>
   reportingModes.some(({ value }) => value === reportingLevel.value) ? reportingLevel.value : 'info',
 );
 const reportingGroup = ref<HTMLDivElement | null>(null);
+const controller = useChatController();
+const remoteDeviceName = computed(() => controller.thread.value.remote?.name);
 /** Set when this chat is an agent's own tab: who launched it, and a way back. */
 const origin = inject<Ref<{ name: string; back: () => void } | null>>('chat:agent-origin', ref(null));
 
@@ -127,7 +139,7 @@ async function onReportingKeydown(event: KeyboardEvent): Promise<void> {
   font-family: var(--font-body);
   pointer-events: none;
 }
-.ch-left { display: flex; flex: 0 1 auto; min-width: 0; max-width: 32%; }
+.ch-left { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; max-width: 32%; }
 .ch-center { display: flex; flex: 1 1 0; min-width: 4rem; }
 .ch-origin {
   pointer-events: auto;
@@ -139,6 +151,12 @@ async function onReportingKeydown(event: KeyboardEvent): Promise<void> {
 .ch-origin:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .ch-origin > [aria-hidden] { flex: none; }
 .ch-origin-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ch-remote-device {
+  pointer-events: auto; display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; height: 28px; padding: 0 8px;
+  border: 1px solid var(--border-default); border-radius: 999px; background: var(--bg-surface); color: var(--text-secondary); font-size: 11.5px; white-space: nowrap;
+}
+.ch-remote-device svg { width: 13px; height: 13px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.ch-remote-device span { overflow: hidden; text-overflow: ellipsis; }
 .ch-reporting {
   pointer-events: auto;
   display: flex; align-items: center; gap: 2px; min-width: 0; padding: 2px;
