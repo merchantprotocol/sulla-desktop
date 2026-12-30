@@ -80,6 +80,22 @@ export class MediaOutputService {
     await Promise.all(paths.map(file => this.fileSystem.remove([file]).catch(() => undefined)));
   }
 
+  rename(source: string, destination: string, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+    return this.fileSystem.rename(source, destination, options);
+  }
+
+  acquireLock(lockPath: string, token: string, staleAfterMs: number, options?: { timeoutMs?: number }): Promise<boolean> {
+    return this.fileSystem.acquireLock(lockPath, token, staleAfterMs, options);
+  }
+
+  refreshLock(lockPath: string, token: string, options?: { timeoutMs?: number }): Promise<boolean> {
+    return this.fileSystem.refreshLock(lockPath, token, options);
+  }
+
+  releaseLock(lockPath: string, token: string, options?: { timeoutMs?: number }): Promise<void> {
+    return this.fileSystem.releaseLock(lockPath, token, options);
+  }
+
   async inputBytes(paths: string[]): Promise<number> {
     let size = 0;
     for (const file of paths) {

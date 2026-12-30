@@ -14,9 +14,13 @@ export class BackgroundRemovalPreflight {
   assertFits(probe: MediaProbe): void {
     const stream = probe.streams.find(item => item.type === 'video');
     const duration = Number(probe.duration);
-    const frameRate = Number(stream?.frameRate) || 30;
-    const width = Number(stream?.width) || 1920;
-    const height = Number(stream?.height) || 1080;
+    if (!Number.isFinite(duration) || duration <= 0) throw new Error('Could not determine input video duration for background-removal preflight.');
+    const rawFrameRate = Number(stream?.frameRate);
+    const rawWidth = Number(stream?.width);
+    const rawHeight = Number(stream?.height);
+    const frameRate = Number.isFinite(rawFrameRate) && rawFrameRate > 0 ? rawFrameRate : 30;
+    const width = Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 1920;
+    const height = Number.isFinite(rawHeight) && rawHeight > 0 ? rawHeight : 1080;
     const pixelScale = Math.max(1, width * height / (1920 * 1080));
     const estimatedSeconds = duration * frameRate / this.framesPerSecondAt1080p * pixelScale;
     const safeSeconds = this.deadlineMs * this.safeDeadlineFraction / 1000;
