@@ -21,6 +21,15 @@ async function createIntakeHarness() {
   service.wsService = { send: (target: string, msg: any) => { sent.push({ channelId: target, msg }); return true } };
   service.activeAborts = new Map([[`${ channelId }|${ threadId }`, new AbortController()]]);
   service.humanSendReceipts = new Map();
+  service.humanSendDurability = new Map();
+  service.pendingChatTurns = {
+    accept: vi.fn(async() => ({ accepted: true, dispatch: true, durable: true, status: 'pending' })),
+    markCompleted: vi.fn(async() => undefined),
+    markFailed: vi.fn(async() => undefined),
+    cancel: vi.fn(async() => undefined),
+    cancelOwned: vi.fn(async() => undefined),
+  };
+  service.runtimeLeaseService = { runtimeId: 'test-runtime', start() {}, stop: async() => {} };
   service.cancelledHumanSends = new Set();
   service.humanSendInFlight = new Set();
   service.humanSendWaitRecorder = { accepted: vi.fn() };
@@ -34,6 +43,41 @@ async function createIntakeHarness() {
 afterEach(() => vi.restoreAllMocks());
 
 describe('human message acceptance during an active run', () => {
+  // Story: Jonathon's waiting chat is answered once after restart even when its former owner's lease is still live.
+  // Asked: 2026-12-23 · Source: A9 review finding MF1 / acceptance A9
+  // Catches: a lease-blocked resend being cached as accepted and therefore never retried after the owner dies.
+  it('MF1 defers a live-owner resend without caching acceptance, then dispatches it once after recovery', async() => {
+    const { service, state, sent, handle } = await createIntakeHarness();
+    service.pendingChatTurns.accept
+      .mockResolvedValueOnce({ accepted: false, dispatch: false, durable: true, status: 'pending', deferred: true })
+      .mockResolvedValueOnce({ accepted: true, dispatch: true, durable: true, status: 'pending' });
+    const packet = { content: 'recover once', threadId, metadata: {}, humanSend: { sendId: 'mf1', route: 'steer', enqueuedAtMs: 1 } };
+
+    await handle('inject_message', packet);
+    await handle('inject_message', packet);
+
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt').map(item => item.msg.data.status)).toEqual(['deferred', 'accepted']);
+    expect(state.messages.filter(message => message.id === 'user_mf1')).toHaveLength(1);
+    expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|mf1`)).toBeTruthy();
+  });
+
+  // Story: Jonathon can keep chatting when durable acceptance storage is unavailable.
+  // Asked: 2026-12-23 · Source: A9 review finding MF2 / acceptance A9
+  // Catches: a database acceptance failure dropping or indefinitely blocking the live message.
+  it('MF2 fails open exactly once when durable acceptance times out', async() => {
+    const { service, state, sent, handle } = await createIntakeHarness();
+    service.pendingChatTurns.accept.mockRejectedValueOnce(new Error('statement timeout'));
+
+    await handle('inject_message', {
+      content: 'send during outage', threadId, metadata: {},
+      humanSend: { sendId: 'mf2', route: 'steer', enqueuedAtMs: 2 },
+    });
+
+    expect(state.messages.filter(message => message.id === 'user_mf2')).toHaveLength(1);
+    expect(sent.filter(item => item.msg.type === 'human_send_receipt').map(item => item.msg.data))
+      .toEqual([expect.objectContaining({ sendId: 'mf2', status: 'accepted', durable: false })]);
+  });
+
   it('steers a deterministic decision answer through the ordinary user-message route exactly once', async() => {
     // risk: decision liveness — answering a card must reach an in-flight asker without starting a competing run or duplicating the steer.
     const { service, state, handle } = await createIntakeHarness();
