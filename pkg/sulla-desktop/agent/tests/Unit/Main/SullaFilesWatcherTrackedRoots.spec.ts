@@ -269,13 +269,13 @@ describe('SullaFilesWatcherTrackedRoots scan resilience', () => {
       }
       return realStat(target);
     });
-    const realReadFile = fs.promises.readFile.bind(fs.promises);
-    const readSpy = vi.spyOn(fs.promises, 'readFile').mockImplementation(async(target, ...rest) => {
+    const realOpen = fs.promises.open.bind(fs.promises);
+    const readSpy = vi.spyOn(fs.promises, 'open').mockImplementation((async(target: any, ...rest: any[]) => {
       if (String(target) === unreadable) {
         throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
       }
-      return realReadFile(target, ...(rest as []));
-    });
+      return (realOpen as any)(target, ...rest);
+    }) as any);
 
     try {
       const { watcher, scanStates, uploadedPaths } = createHarness(relative => okUpload(`v-${ relative }`));
