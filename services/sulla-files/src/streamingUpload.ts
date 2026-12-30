@@ -1,3 +1,10 @@
+File: services/sulla-files/src/streamingUpload.ts
+Size: 10679 bytes
+SHA: 0c18cc32de00054527407f489add86075c218783
+Encoding: base64
+Ref: epic/recordings-agents-edit
+
+Content:
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -30,6 +37,8 @@ interface StreamingUploadInput {
   expectedBytes?: number;
   maxBytes?: number;
   versionId?: string;
+  /** Target file id, informational only; updates are keyed by `existingFile`. */
+  fileId?:       string;
   actor:         FilesIdentity;
   body:          Readable;
   intentDb:      pg.Pool;
