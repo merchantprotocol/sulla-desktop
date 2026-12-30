@@ -43,7 +43,7 @@ export class AgentJobRemoteLinkReader {
     const rows = await this.database.query<AgentJobRemoteLinkRecord>(`
       SELECT local_job_id, local_task_index, peer_device_id, peer_device_name, link_state, stop_sent_at, stop_receipt
       FROM agent_job_remote_links
-      WHERE local_job_id = ANY($1::text[])
+      WHERE local_job_id = ANY($1::text[]) AND role = 'mirror'
     `, [jobIds]);
     const peers = typeof this.peerSource === 'function' ? this.peerSource() : this.peerSource;
     const links = new Map<string, AgentJobRemoteLinkSnapshot>();
