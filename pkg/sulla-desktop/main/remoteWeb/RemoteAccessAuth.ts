@@ -27,6 +27,8 @@ export interface RemoteAuthState {
   pairingToken:     string;
   /** ISO time the current pairing token was minted; tokens expire PAIRING_TOKEN_TTL_MS later. */
   pairingIssuedAt?: string | null;
+  pairingKind?: 'remote' | 'mac-link';
+  pairingAttempts?: number;
   sessions:         RemoteSessionRecord[];
 }
 
@@ -74,6 +76,8 @@ export class RemoteAccessAuth {
     config:          { ...DEFAULT_CONFIG },
     pairingToken:    '',
     pairingIssuedAt: null,
+    pairingKind:     'remote',
+    pairingAttempts: 0,
     sessions:        [],
   };
   private initialized = false;
@@ -106,6 +110,8 @@ export class RemoteAccessAuth {
       config,
       pairingToken:    this.generateToken(24),
       pairingIssuedAt: this.now().toISOString(),
+      pairingKind:     'remote',
+      pairingAttempts: 0,
       sessions,
     };
     this.initialized = true;
@@ -183,6 +189,49 @@ export class RemoteAccessAuth {
     return this.getActivePairing()!;
   }
 
+  /** Mint a six-character Mac-to-Mac code using this same one-time pairing state. */
+  async startMacPairing(): Promise<ActivePairing> {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    this.state.pairingToken = Array.from({ length: 6 }, () => alphabet[crypto.randomInt(alphabet.length)]).join('');
+    this.state.pairingIssuedAt = this.now().toISOString();
+    this.state.pairingKind = 'mac-link';
+    this.state.pairingAttempts = 0;
+    await this.persist();
+    return this.getActivePairing()!;
+  }
+
+  /** Cancels the currently displayed Mac code without retaining a usable token. */
+  async cancelMacPairing(): Promise<void> {
+    if (this.state.pairingKind !== 'mac-link') return;
+    this.clearPairingToken();
+    await this.persist();
+  }
+
+  /** Checks and consumes a Mac code; five mismatches invalidate it. */
+  async consumeMacPairingCode(code: string): Promise<'accepted' | 'bad-code' | 'expired'> {
+    const active = this.getActivePairing();
+    if (this.state.pairingKind !== 'mac-link' || !active) return 'expired';
+    if (!this.timingSafeEquals(code.trim().toUpperCase(), active.token)) {
+      this.state.pairingAttempts = (this.state.pairingAttempts ?? 0) + 1;
+      if (this.state.pairingAttempts >= 5) this.clearPairingToken();
+      await this.persist();
+      return 'bad-code';
+    }
+    this.clearPairingToken();
+    await this.persist();
+    return 'accepted';
+  }
+
+  getTailscaleLoginHeader(headers: Record<string, string | string[] | undefined>): string | null {
+    const raw = this.headerValue(headers, 'tailscale-user-login');
+    const login = raw?.trim().toLowerCase();
+    return login || null;
+  }
+
+  getOwnerTailscaleLogin(): string | null {
+    return this.ownerTailscaleLogin;
+  }
+
   async pairDevice(
     token: string,
     deviceName: string,
@@ -193,7 +242,7 @@ export class RemoteAccessAuth {
       return { ok: false, reason: loginCheck.reason ?? 'Tailscale user not permitted', status: 403 };
     }
     const active = this.getActivePairing();
-    if (!active || !this.timingSafeEquals(token.trim(), active.token)) {
+    if (this.state.pairingKind === 'mac-link' || !active || !this.timingSafeEquals(token.trim(), active.token)) {
       return { ok: false, reason: active ? 'Invalid pairing code' : 'Pairing code expired', status: 401 };
     }
     // Single use: rotate synchronously, before any await, so a concurrent request
@@ -420,6 +469,15 @@ export class RemoteAccessAuth {
   private mintPairingToken(): void {
     this.state.pairingToken = this.generateToken(24);
     this.state.pairingIssuedAt = this.now().toISOString();
+    this.state.pairingKind = 'remote';
+    this.state.pairingAttempts = 0;
+  }
+
+  private clearPairingToken(): void {
+    this.state.pairingToken = '';
+    this.state.pairingIssuedAt = null;
+    this.state.pairingKind = 'remote';
+    this.state.pairingAttempts = 0;
   }
 
   private stripPort(host: string): string {
@@ -461,6 +519,8 @@ export class RemoteAccessAuth {
       config:          this.getConfig(),
       pairingToken:    this.state.pairingToken,
       pairingIssuedAt: this.state.pairingIssuedAt ?? null,
+      pairingKind:     this.state.pairingKind ?? 'remote',
+      pairingAttempts: this.state.pairingAttempts ?? 0,
       sessions:        this.state.sessions.map(s => ({ ...s })),
     });
   }

@@ -13,6 +13,7 @@ import type { AuthVerificationResult, RemoteAccessAuth } from './RemoteAccessAut
 import type { RemoteHeartbeatController } from './RemoteHeartbeatAdapter';
 import type { RemoteChatBridge } from './RemoteChatBridge';
 import type { RemoteTabRegistry } from './RemoteTabRegistry';
+import { MacLinkServices } from '../macLink/pairing/MacLinkServices';
 
 export type AuthenticatedRequest = Request & { remoteAuth?: AuthVerificationResult };
 
@@ -33,6 +34,8 @@ export interface RemoteAccessRoutesDeps {
  * pairing, 4-point Tailscale diagnostics, open chat tabs, messages, and approvals.
  */
 export class RemoteAccessRoutes {
+  private readonly macPairRateBuckets = new Map<string, { startedAt: number; count: number }>();
+
   constructor(private readonly deps: RemoteAccessRoutesDeps) {}
 
   mount(app: Express): void {
@@ -78,6 +81,37 @@ export class RemoteAccessRoutes {
       }
       res.setHeader('Set-Cookie', this.deps.auth.buildSetCookieHeader(result.cookieValue, this.deps.isSecureRequest(req)));
       res.json({ ok: true, session: result.session });
+    });
+
+    // Mac pairing is intentionally sessionless: the short-lived, single-use code and the
+    // Tailscale-injected owner login are the gates. Do not place this behind requireAuth.
+    app.post('/api/remote/v1/mac-pair', async(req: Request, res: Response) => {
+      if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, reason: 'error', message: 'Too many pairing attempts. Wait one minute and retry.' }); return; }
+      const services = MacLinkServices.current();
+      if (!services) { res.status(503).json({ ok: false, reason: 'error', message: 'Mac pairing is not initialized on this Mac.' }); return; }
+      try {
+        const result = await services.pairing.acceptIncomingPair(req.body, req.headers);
+        if (!result.ok) {
+          const status = result.reason === 'bad-code' ? 401 : result.reason === 'expired' ? 410 : result.reason === 'different-login' ? 403 : result.reason === 'already-paired' ? 409 : 400;
+          res.status(status).json(result);
+          return;
+        }
+        res.json({ ok: true, ...result.peer });
+      } catch (error) {
+        res.status(500).json({ ok: false, reason: 'error', message: error instanceof Error ? error.message : 'Mac pairing failed.' });
+      }
+    });
+
+    app.post('/api/remote/v1/mac-unpair', async(req: Request, res: Response) => {
+      if (!this.allowMacPairRequest(req)) { res.status(429).json({ ok: false, error: 'Too many requests' }); return; }
+      const services = MacLinkServices.current();
+      if (!services) { res.status(503).json({ ok: false, error: 'Mac pairing is not initialized on this Mac.' }); return; }
+      try {
+        const accepted = await services.pairing.acceptUnpair(req.body, req.headers);
+        res.status(accepted ? 200 : 403).json({ ok: accepted });
+      } catch {
+        res.status(403).json({ ok: false });
+      }
     });
 
     app.post('/api/remote/v1/auth/logout', requireAuth, async(req: AuthenticatedRequest, res: Response) => {
@@ -314,5 +348,23 @@ export class RemoteAccessRoutes {
       callerLogin:  loginCheck.tailscaleLogin,
       loginMatched: loginCheck.ok,
     };
+  }
+
+  private allowMacPairRequest(req: Request): boolean {
+    const login = this.deps.auth.getTailscaleLoginHeader(req.headers) ?? 'missing-login';
+    const address = req.socket.remoteAddress ?? 'unknown-address';
+    const key = `${login}:${address}`;
+    const now = Date.now();
+    const existing = this.macPairRateBuckets.get(key);
+    if (existing && now - existing.startedAt < 60_000) {
+      if (existing.count >= 10) return false;
+      existing.count++;
+      return true;
+    }
+    if (this.macPairRateBuckets.size > 256) {
+      for (const [bucketKey, bucket] of this.macPairRateBuckets) if (now - bucket.startedAt >= 60_000) this.macPairRateBuckets.delete(bucketKey);
+    }
+    this.macPairRateBuckets.set(key, { startedAt: now, count: 1 });
+    return true;
   }
 }
