@@ -1,0 +1,25 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
+
+export const TAILSCALE_ENABLED_SETTING = 'tailscaleEnabled';
+
+/** Narrow persistence port for the user's built-in Tailscale enabled preference. */
+export interface TailscaleEnabledStore {
+  getEnabled(): Promise<boolean>;
+  setEnabled(enabled: boolean): Promise<void>;
+}
+
+/** Stores the toggle in Sulla's authoritative settings model. */
+export class SullaSettingsTailscaleStore implements TailscaleEnabledStore {
+  async getEnabled(): Promise<boolean> {
+    return await SullaSettingsModel.get(TAILSCALE_ENABLED_SETTING, false) === true;
+  }
+
+  async setEnabled(enabled: boolean): Promise<void> {
+    await SullaSettingsModel.set(TAILSCALE_ENABLED_SETTING, enabled, 'boolean');
+  }
+}

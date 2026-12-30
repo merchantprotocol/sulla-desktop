@@ -1,0 +1,233 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Praxeic Inc.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
+
+import { TailscaleError } from './TailscaleError';
+
+import type { TailnetDialOptions } from '@pkg/shared/tailscale';
+import type { ClientRequestArgs } from 'node:http';
+
+export type TailnetDialRoute =
+  | { mode: 'system' }
+  | { mode: 'built-in'; socks5Port: number };
+
+/** Routes direct system-mode or loopback SOCKS5 connections into the current tailnet. */
+export class TailnetDialer {
+  constructor(private readonly route: () => TailnetDialRoute | null) {}
+
+  /** Opens a TCP socket to a peer, resolving MagicDNS names inside SOCKS5 when built-in. */
+  async dial(host: string, port: number, options: TailnetDialOptions = {}): Promise<net.Socket> {
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65_535) {
+      throw new TailscaleError('peer_unreachable', 'A valid tailnet peer host and port are required');
+    }
+    const route = this.route();
+    if (!route) throw new TailscaleError('not_enabled', 'Tailscale is not enabled');
+    const timeoutMs = Math.max(250, Math.min(options.timeoutMs ?? 10_000, 120_000));
+    try {
+      if (route.mode === 'system') return await this.connectDirect(host, port, timeoutMs);
+      return await this.connectSocks5(route.socks5Port, host, port, timeoutMs);
+    } catch (error) {
+      if (error instanceof TailscaleError) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new TailscaleError('peer_unreachable', `Could not connect to tailnet peer ${ host }:${ port }`, { cause: new Error(detail) });
+    }
+  }
+
+  /** Returns a Node HTTP(S) agent only for tailnet addresses in built-in mode. */
+  agentFor(urlValue: string): http.Agent | https.Agent | undefined {
+    const route = this.route();
+    if (!route || route.mode !== 'built-in') return undefined;
+    let url: URL;
+    try { url = new URL(urlValue) } catch { return undefined }
+    const protocol = url.protocol.toLowerCase();
+    if (!['http:', 'https:'].includes(protocol) || !this.isTailnetHost(url.hostname)) return undefined;
+    return protocol === 'https:' ? new TailnetHttpsAgent(this) : new TailnetHttpAgent(this);
+  }
+
+  private connectDirect(host: string, port: number, timeoutMs: number): Promise<net.Socket> {
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection({ host, port });
+      const timer = setTimeout(() => socket.destroy(new TailscaleError('timeout', 'Timed out connecting to tailnet peer')), timeoutMs);
+      const onError = (error: Error): void => {
+        clearTimeout(timer);
+        socket.off('connect', onConnect);
+        reject(error);
+      };
+      const onConnect = (): void => {
+        clearTimeout(timer);
+        socket.off('error', onError);
+        resolve(socket);
+      };
+      socket.once('connect', onConnect);
+      socket.once('error', onError);
+    });
+  }
+
+  private async connectSocks5(proxyPort: number, host: string, port: number, timeoutMs: number): Promise<net.Socket> {
+    const socket = net.createConnection({ host: '127.0.0.1', port: proxyPort });
+    try {
+      await this.waitForConnect(socket, timeoutMs);
+      socket.setTimeout(timeoutMs, () => socket.destroy(new TailscaleError('timeout', 'Timed out connecting through the Tailscale SOCKS5 proxy')));
+      await this.write(socket, Buffer.from([5, 1, 0]));
+      const method = await this.readExactly(socket, 2);
+      if (method[0] !== 5 || method[1] !== 0) throw new TailscaleError('peer_unreachable', 'Tailscale SOCKS5 proxy rejected an unauthenticated connection');
+      await this.write(socket, this.connectRequest(host, port));
+      const response = await this.readExactly(socket, 4);
+      if (response[0] !== 5 || response[1] !== 0) throw new TailscaleError('peer_unreachable', `Tailscale SOCKS5 proxy could not reach ${ host }:${ port }`);
+      await this.readSocksAddress(socket, response[3]);
+      socket.setTimeout(0);
+      return socket;
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
+  }
+
+  private waitForConnect(socket: net.Socket, timeoutMs: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => socket.destroy(new TailscaleError('timeout', 'Timed out opening the Tailscale SOCKS5 proxy')), timeoutMs);
+      const onError = (error: Error): void => {
+        clearTimeout(timer);
+        socket.off('connect', onConnect);
+        reject(error);
+      };
+      const onConnect = (): void => {
+        clearTimeout(timer);
+        socket.off('error', onError);
+        resolve();
+      };
+      socket.once('connect', onConnect);
+      socket.once('error', onError);
+    });
+  }
+
+  private write(socket: net.Socket, value: Buffer): Promise<void> {
+    return new Promise((resolve, reject) => {
+      socket.write(value, error => error ? reject(error) : resolve());
+    });
+  }
+
+  private readExactly(socket: net.Socket, size: number): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      let buffer = Buffer.alloc(0);
+      const onData = (chunk: Buffer): void => {
+        buffer = Buffer.concat([buffer, chunk]);
+        if (buffer.length < size) return;
+        cleanup();
+        if (buffer.length > size) socket.unshift(buffer.subarray(size));
+        resolve(buffer.subarray(0, size));
+      };
+      const onError = (error: Error): void => { cleanup(); reject(error) };
+      const cleanup = (): void => {
+        socket.off('data', onData);
+        socket.off('error', onError);
+      };
+      socket.on('data', onData);
+      socket.once('error', onError);
+    });
+  }
+
+  private connectRequest(host: string, port: number): Buffer {
+    const addressType = net.isIP(host);
+    let address: Buffer;
+    let type: number;
+    if (addressType === 4) {
+      type = 1;
+      address = Buffer.from(host.split('.').map(value => Number(value)));
+    } else if (addressType === 6) {
+      type = 4;
+      address = this.ipv6Bytes(host);
+    } else {
+      const domain = Buffer.from(host, 'utf8');
+      if (domain.length > 255) throw new TailscaleError('peer_unreachable', 'Tailnet DNS name is too long');
+      type = 3;
+      address = Buffer.concat([Buffer.from([domain.length]), domain]);
+    }
+    const portBytes = Buffer.from([(port >> 8) & 0xff, port & 0xff]);
+    return Buffer.concat([Buffer.from([5, 1, 0, type]), address, portBytes]);
+  }
+
+  private ipv6Bytes(host: string): Buffer {
+    const halves = host.toLowerCase().split('::');
+    const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+    const right = halves[1] ? halves[1].split(':').filter(Boolean) : [];
+    const expandIpv4 = (values: string[]): string[] => {
+      if (!values.length || !values[values.length - 1].includes('.')) return values;
+      const parts = values.pop()!.split('.').map(Number);
+      return [...values, ((parts[0] << 8) | parts[1]).toString(16), ((parts[2] << 8) | parts[3]).toString(16)];
+    };
+    const fullLeft = expandIpv4(left);
+    const fullRight = expandIpv4(right);
+    const groups = halves.length === 2 ? [...fullLeft, ...Array(8 - fullLeft.length - fullRight.length).fill('0'), ...fullRight] : fullLeft;
+    if (groups.length !== 8) throw new TailscaleError('peer_unreachable', 'Invalid IPv6 tailnet address');
+    return Buffer.from(groups.flatMap(group => {
+      const value = Number.parseInt(group || '0', 16);
+      return [(value >> 8) & 0xff, value & 0xff];
+    }));
+  }
+
+  private async readSocksAddress(socket: net.Socket, addressType: number): Promise<void> {
+    if (addressType === 1) await this.readExactly(socket, 4 + 2);
+    else if (addressType === 4) await this.readExactly(socket, 16 + 2);
+    else if (addressType === 3) {
+      const length = await this.readExactly(socket, 1);
+      await this.readExactly(socket, length[0] + 2);
+    } else throw new TailscaleError('peer_unreachable', 'Tailscale SOCKS5 proxy returned an invalid address');
+  }
+
+  private isTailnetHost(host: string): boolean {
+    const normalized = host.toLowerCase().replace(/\.$/, '');
+    if (normalized.endsWith('.ts.net')) return true;
+    if (net.isIP(normalized) !== 4) return false;
+    const [first, second] = normalized.split('.').map(Number);
+    return first === 100 && second >= 64 && second <= 127;
+  }
+}
+
+/** HTTP agent that opens each Node request through the current Tailscale route. */
+class TailnetHttpAgent extends http.Agent {
+  constructor(private readonly dialer: TailnetDialer) { super({ keepAlive: false }) }
+
+  override createConnection(options: ClientRequestArgs, callback?: (error: Error | null, socket?: net.Socket) => void): net.Socket | undefined {
+    const host = String(options.hostname ?? options.host ?? '');
+    const port = Number(options.port ?? 80);
+    void this.dialer.dial(host, port).then(socket => callback?.(null, socket), error => callback?.(error instanceof Error ? error : new Error(String(error))));
+    return undefined;
+  }
+}
+
+/** HTTPS agent that wraps the proxy-created TCP socket in a normal verified TLS session. */
+class TailnetHttpsAgent extends https.Agent {
+  constructor(private readonly dialer: TailnetDialer) { super({ keepAlive: false }) }
+
+  override createConnection(options: ClientRequestArgs, callback?: (error: Error | null, socket?: tls.TLSSocket) => void): tls.TLSSocket | undefined {
+    const host = String(options.hostname ?? options.host ?? '');
+    const port = Number(options.port ?? 443);
+    void this.dialer.dial(host, port).then(rawSocket => {
+      const socket = tls.connect({
+        host,
+        port,
+        servername: typeof options.servername === 'string' ? options.servername : host,
+        rejectUnauthorized: true,
+        socket: rawSocket,
+      });
+      const onError = (error: Error): void => {
+        socket.off('secureConnect', onSecureConnect);
+        callback?.(error);
+      };
+      const onSecureConnect = (): void => {
+        socket.off('error', onError);
+        callback?.(null, socket);
+      };
+      socket.once('secureConnect', onSecureConnect);
+      socket.once('error', onError);
+    }, error => callback?.(error instanceof Error ? error : new Error(String(error))));
+    return undefined;
+  }
+}
