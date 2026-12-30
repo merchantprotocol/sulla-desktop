@@ -64,7 +64,13 @@ export class BrokeredModelCatalogService extends Service {
         return { value: body, ttlMs: SUCCESS_TTL_MS };
       } catch (error) {
         const code = (error as { code?: string })?.code;
-        const reason = code ?? (error instanceof Error ? error.message : 'unknown');
+        const message = error instanceof Error ? error.message : 'unknown';
+        const reason = code ?? message;
+        if (request.providerId === 'grok' && (String(code) === '426' || /\bHTTP 426\b/i.test(message))) {
+          // Grok callers need to surface a client-version rejection instead
+          // of mistaking it for an empty model catalog.
+          throw new Error(`HTTP 426: ${ String(reason) }`);
+        }
         this.logger.warn(`[brokeredModelList] ${request.providerId} model list unavailable (${String(reason).slice(0, 80)}); returning no models`);
         // Codex can be queried during cold startup before the vault broker is ready.
         // Do not let that transient failure poison the first post-readiness request.

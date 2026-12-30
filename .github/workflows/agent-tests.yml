@@ -344,6 +344,8 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Install Electron binary for agent runtime specs
+        run: node node_modules/electron/install.js
       - name: Install BusyBox for guest disk characterization
         if: needs.changes.outputs.needs_busybox == 'true'
         run: sudo apt-get update && sudo apt-get install -y busybox
@@ -578,6 +580,8 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Install Electron binary for agent runtime specs
+        run: node node_modules/electron/install.js
       - name: Install BusyBox for guest disk characterization
         run: |
           for attempt in 1 2 3; do
@@ -650,6 +654,8 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Install Electron binary for agent runtime specs
+        run: node node_modules/electron/install.js
       - name: Dependency boundary
         if: always()
         env:

@@ -7,6 +7,12 @@ export type ProviderCliId = typeof PROVIDER_CLI_IDS[number];
 export const VERSIONED_PROVIDER_CLI_IDS = ['claude-code', 'codex'] as const;
 export type VersionedProviderCliId = typeof VERSIONED_PROVIDER_CLI_IDS[number];
 
+/** Image and VM defaults; Dockerfiles mirror these values because they cannot import TypeScript. */
+export const PROVIDER_CLI_PINS: Readonly<Record<VersionedProviderCliId, string>> = Object.freeze({
+  'claude-code': '2.1.358',
+  codex:         '0.180.0',
+});
+
 export type ProviderCliSelection =
   | { mode: 'image-default' }
   | { mode: 'versioned'; version: string };

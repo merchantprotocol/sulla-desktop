@@ -67,7 +67,7 @@ Violation of this trademark policy may result in:
 ## Questions and Permissions
 
 For questions about this policy or to request permission for uses not
-covered here, contact: jonathonbyrd@gmail.com
+covered here, contact: info@praxeic.com
 
 ## Changes
 
