@@ -1,0 +1,29 @@
+name: bundle-diag
+on:
+  pull_request:
+    paths: ['.github/workflows/bundle-diag.yml']
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - name: bundle
+        env:
+          NODE_OPTIONS: --max-old-space-size=12288
+        run: |
+          set +e
+          node scripts/ts-wrapper.js scripts/check-agent-production-bundle.ts > /tmp/b.log 2>&1
+          s=$?
+          grep -nE "ERROR|rror" /tmp/b.log | head -40 | while IFS= read -r l; do echo "::error title=bundle::${l:0:400}"; done
+          tail -30 /tmp/b.log | while IFS= read -r l; do echo "::warning title=bundletail::${l:0:300}"; done
+          exit $s
