@@ -6,6 +6,7 @@ import { computed, ref } from 'vue';
 import type { A2aInboundEnvelope } from '@pkg/shared/conversationServerA2a';
 import { AgentPersonaRegistry, type ChatMessage as BackendChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import { createMessageDispatcher, type DispatchContext } from '@pkg/agent/database/models/MessageDispatcher';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { PersonaAdapter } from './PersonaAdapter';
 import { ChatController } from '../controller/ChatController';
 import A2aMessage from '../components/channel/A2aMessage.vue';
@@ -40,6 +41,10 @@ function fakeChatInterface(messages: BackendChatMessage[]) {
 describe('PersonaAdapter human-send cancellation', () => {
   it('waits for durable cancellation before dispatching an attachment-only retry', async() => {
     // risk: retrying before the old durable send is retired can duplicate or lose an attachment turn
+    // Keep the adapter's connection gate open so the retry reaches the mocked backend transport.
+    vi.mocked(ipcRenderer.invoke).mockImplementation(((channel: string) => Promise.resolve(
+      channel === 'first-run-ai:connection-status' ? { connected: true, loading: false } : [],
+    )) as never);
     let resolveCancellation!: (cancelled: boolean) => void;
     const cancellation = new Promise<boolean>(resolve => { resolveCancellation = resolve; });
     const controller = new ChatController();
@@ -47,7 +52,11 @@ describe('PersonaAdapter human-send cancellation', () => {
     ci.cancelHumanSends = vi.fn(() => cancellation);
     ci.send = vi.fn().mockResolvedValue('sent_fresh');
     const adapter = new PersonaAdapter(controller, {}, ci);
-    const image = { id: newAttachmentId(), name: 'diagram.png', kind: 'image', size: '8 B' };
+    const imageBytes = new Uint8Array([0, 1, 2]);
+    const image = {
+      id: newAttachmentId(), name: 'diagram.png', kind: 'image', size: '3 B',
+      file: { type: 'image/png', arrayBuffer: async() => imageBytes.buffer } as any,
+    };
     controller.transitionRun({ type: 'send', messageId: newMessageId() });
     controller.send('', [image as any]);
     const queued = controller.queue.value[0];
@@ -63,6 +72,7 @@ describe('PersonaAdapter human-send cancellation', () => {
     await retry;
     await vi.waitFor(() => expect(ci.send).toHaveBeenCalledTimes(1));
     expect(ci.send.mock.calls[0][2].sendId).not.toBe(queued.sendId);
+    expect(ci.send.mock.calls[0][1]).toEqual([{ mediaType: 'image/png', base64: 'AAEC' }]);
 
     adapter.dispose();
     controller.dispose();
