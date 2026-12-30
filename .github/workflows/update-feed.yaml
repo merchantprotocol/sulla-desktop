@@ -17,6 +17,10 @@ name: Update feed
 # leaves a nightly-promotion artifact naming the staged version, and the
 # workflow_run trigger below promotes that version to channels/nightly/.
 # Manual nightly-staged builds carry no such artifact and stay staged.
+# Set the repo variable NIGHTLY_AUTO_PROMOTE=false to pause that automatic
+# promotion (for example while a staged release awaits acceptance); the
+# scheduled Package build still runs and stages. Unset it or set it to true
+# to resume. Release and manual dispatch promotion are unaffected.
 #
 # The channel is a pair (latest.json + latest-mac.yml, plus nightly-mac.yml on
 # nightly) written as separate objects. Before writing, the job snapshots the
@@ -70,7 +74,8 @@ jobs:
       ${{ github.event_name != 'workflow_run'
       || (github.event.workflow_run.conclusion == 'success'
           && github.event.workflow_run.event == 'schedule'
-          && github.event.workflow_run.head_branch == 'main') }}
+          && github.event.workflow_run.head_branch == 'main'
+          && vars.NIGHTLY_AUTO_PROMOTE != 'false') }}
     permissions:
       actions: read
     outputs:
