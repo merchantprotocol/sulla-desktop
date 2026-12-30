@@ -123,15 +123,15 @@ describe('Slack workspace registration is best-effort', () => {
     await runtime.handle(frame);
     expect(processor.handle).toHaveBeenCalledWith(frame);
   });
-  it('runs registration at most once per minute', async() => {
-    // risk: Cloud and vault hammered on every inbound frame
+  it('rechecks registration after a previous check completes so credential changes are observed', async() => {
+    // risk: a runtime throttle must not hide a newly saved signing secret from the fingerprint-aware registrar
     getAccounts.mockReset();
     getAccounts.mockResolvedValue([]);
     const processor = { handle: vi.fn(async() => {}) };
     const runtime = new SlackInboundRuntime({ ack: vi.fn(), pending: vi.fn(async() => []) } as any, processor as any);
     await runtime.handle(frame);
     await runtime.handle({ ...frame, eventId: 'e2' });
-    expect(getAccounts).toHaveBeenCalledTimes(1);
+    expect(getAccounts).toHaveBeenCalledTimes(2);
     expect(processor.handle).toHaveBeenCalledTimes(2);
   });
 });

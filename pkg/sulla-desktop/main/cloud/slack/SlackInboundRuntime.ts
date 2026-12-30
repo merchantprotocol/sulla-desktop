@@ -27,8 +27,6 @@ import { conversationServerA2aThreadLedgerProvider } from '../ConversationServer
 import { ConversationServersA2aDeliveryEventStore } from '../ConversationServersA2aDeliveryObserver';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 
-const REGISTRATION_MIN_INTERVAL_MS = 60_000;
-
 /** Wires Cloud push and offline-drain events into the durable local channel pipeline. */
 export class SlackInboundRuntime {
   private readonly processor: InboundEventProcessor;
@@ -36,7 +34,6 @@ export class SlackInboundRuntime {
   private readonly workspaceRegistrar: SlackWorkspaceRegistrar;
   private draining: Promise<void> | null = null;
   private workspaceRegistration: Promise<void> | null = null;
-  private lastRegistrationAt = 0;
 
   constructor(
     private readonly cloud: SlackCloudClient,
@@ -85,8 +82,6 @@ export class SlackInboundRuntime {
   /** Registration is best-effort: a failure is logged and never blocks inbound processing. */
   private async registerWorkspacesBestEffort(): Promise<void> {
     if (this.workspaceRegistration) return this.workspaceRegistration;
-    if (Date.now() - this.lastRegistrationAt < REGISTRATION_MIN_INTERVAL_MS) return;
-    this.lastRegistrationAt = Date.now();
     const registration = this.workspaceRegistrar.registerConnectedWorkspaces().catch(error => {
       console.warn('[SlackInboundRuntime] Workspace registration failed; continuing with inbound processing', {
         errorName: (error as Error)?.name ?? 'unknown',
