@@ -44,7 +44,7 @@ describe('withGitHubBrokerRemote response headers', () => {
 
     const hostname = await withGitHubBrokerRemote(
       {} as never,
-      'https://github.com/merchantprotocol/sulla-desktop.git',
+      'https://github.com/praxeic/sulla-desktop.git',
       async proxyUrl => new URL(proxyUrl).hostname,
     );
 
@@ -69,7 +69,7 @@ describe('withGitHubBrokerRemote response headers', () => {
       executeStream: mocks.executeStream,
     });
 
-    const result = await withGitHubBrokerRemote({} as never, 'https://github.com/merchantprotocol/sulla-desktop.git', async(proxyUrl) => {
+    const result = await withGitHubBrokerRemote({} as never, 'https://github.com/praxeic/sulla-desktop.git', async(proxyUrl) => {
       const target = new URL(proxyUrl);
       target.hostname = '127.0.0.1';
       target.pathname += '/info/refs';

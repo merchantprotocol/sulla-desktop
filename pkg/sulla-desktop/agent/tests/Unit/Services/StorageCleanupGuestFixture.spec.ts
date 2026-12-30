@@ -68,7 +68,7 @@ async function repository(root:string):Promise<string> {
   await git(root, 'commit', '-m', 'fixture source');
   await git(root, 'branch', '-M', 'feature/fixture');
   await git(root, 'tag', 'fixture-v1');
-  await git(root, 'remote', 'add', 'origin', 'git@github.com:merchantprotocol/sulla-desktop.git');
+  await git(root, 'remote', 'add', 'origin', 'git@github.com:praxeic/sulla-desktop.git');
   return root;
 }
 
@@ -379,7 +379,7 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
       prove: repositoryState => Promise.resolve({
         status:   'verified',
         evidence: repositoryState.localBranches.map(item => ({
-          repository:      'merchantprotocol/sulla-desktop',
+          repository:      'praxeic/sulla-desktop',
           localCommitSha:  item.commitSha,
           remoteRef:       `refs/heads/${ item.name }`,
           remoteCommitSha: item.commitSha,

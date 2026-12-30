@@ -1,0 +1,121 @@
+{
+  "description": "Reviewed exceptions to the rebrand guard (MerchantProtocolGuard.mjs). Entries are narrow: path glob + line pattern + reason. A stale entry fails the guard. Tighten to exact hits as the rebrand lands; never add a folder-wide pass.",
+  "entries": [
+    {
+      "path": "CHANGELOG*",
+      "reason": "Release history is not rewritten.",
+      "optional": true
+    },
+    {
+      "path": "**/CHANGELOG*",
+      "reason": "Release history is not rewritten.",
+      "optional": true
+    },
+    {
+      "path": "scripts/architecture-guard/MerchantProtocolGuard*",
+      "reason": "The guard and its test name themselves."
+    },
+    {
+      "path": ".github/workflows/architecture-guard.yml",
+      "pattern": "MerchantProtocolGuard",
+      "reason": "Workflow step invokes the guard by file name."
+    },
+    {
+      "path": "scripts/architecture-guard/merchantprotocol-allowlist.json",
+      "reason": "The allowlist itself names the old org."
+    },
+    {
+      "path": "pkg/sulla-desktop/utils/cloudOrigin.ts",
+      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
+      "reason": "Cloud host, single Desktop definition site; Epic C moves it."
+    },
+    {
+      "path": "services/sulla-vault/src/sullaCloudRelay.ts",
+      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
+      "reason": "Cloud host, single vault definition site; Epic C moves it."
+    },
+    {
+      "path": "services/sulla-files/src/config.ts",
+      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
+      "reason": "Cloud host, single files-service definition site; Epic C moves it."
+    },
+    {
+      "path": "services/sulla-threat-proxy/**",
+      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
+      "reason": "Cloud host, single threat-proxy definition site; Epic C moves it."
+    },
+    {
+      "path": "installer/lib/01-errors.sh",
+      "pattern": "error-reports\\.merchantprotocol\\.",
+      "reason": "Error-report host, single installer definition site; Epic C moves it."
+    },
+    {
+      "path": "pkg/sulla-desktop/main/errorReporter.ts",
+      "pattern": "error-reports\\.merchantprotocol\\.",
+      "reason": "Error-report host, single Desktop definition site; Epic C moves it."
+    },
+    {
+      "path": "background.ts",
+      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
+      "reason": "Cloud reachability probe still points at the Cloud host until Epic C (story 2 should route it through cloudOrigin)."
+    },
+    {
+      "path": "pkg/sulla-desktop/backend/FilesFuseConfigHashLabel.ts",
+      "pattern": "com\\.merchantprotocol\\.sulla\\.files-fuse-config-hash",
+      "reason": "LEGACY_KEY only: 1.8.2 containers carry this label and must be read on upgrade."
+    },
+    {
+      "path": "pkg/sulla-desktop/backend/FilesFuseConfigHashLabel.spec.ts",
+      "pattern": "com\\.merchantprotocol\\.sulla\\.files-fuse-config-hash",
+      "reason": "Upgrade spec pins the legacy key value."
+    },
+    {
+      "path": "pkg/sulla-desktop/agent/tests/Support/E9Legacy/**",
+      "reason": "Intentional legacy fixtures that exercise the old Cloud host and the legacy server split."
+    },
+    {
+      "path": "pkg/sulla-desktop/agent/tests/Feature/Cloud/CloudAuthCallSites.spec.ts",
+      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
+      "reason": "Asserts an auth call to the Cloud host (host unchanged until Epic C)."
+    },
+    {
+      "path": "pkg/sulla-desktop/agent/tests/Feature/ServerEnrollment/fixtures/device-proof-vectors.json",
+      "pattern": "sulla-server",
+      "reason": "Vectors copied verbatim from the separate sulla-server repo; provenance note."
+    },
+    {
+      "path": "pkg/sulla-desktop/agent/tests/Feature/Architecture/DesktopNeverRunsAsServer.spec.ts",
+      "pattern": "merchantprotocol/sulla-server",
+      "reason": "Comment naming the separate sulla-server repo."
+    },
+    {
+      "path": "pkg/sulla-desktop/agent/tests/Feature/Vault/DesktopOnlyVaultService.spec.ts",
+      "pattern": "merchantprotocol/sulla-server",
+      "reason": "Comment naming the separate sulla-server repo."
+    },
+    {
+      "path": "pkg/sulla-desktop/utils/__tests__/cloudOrigin.spec.ts",
+      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
+      "reason": "Asserts the production Cloud origin (unchanged until Epic C)."
+    },
+    {
+      "path": "pkg/sulla-desktop/agent/tests/Unit/DesktopRelay/DesktopRelayClient.characterization.spec.ts",
+      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
+      "reason": "Relay URL on the Cloud host (unchanged until Epic C)."
+    },
+    {
+      "path": "pkg/sulla-desktop/agent/tests/Unit/Tools/Mail/*.spec.ts",
+      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev|ceo@merchantprotocol\\.com",
+      "reason": "Mail tests call the Cloud host and use an external-address fixture."
+    },
+    {
+      "path": "pkg/sulla-desktop/agent/tests/Unit/ExtensionServiceInstalledList.spec.ts",
+      "pattern": "docker\\.io/merchantprotocol/vaultwarden",
+      "reason": "Fixture recipe id on Docker Hub; registry namespace is not renamed by this epic."
+    },
+    {
+      "path": "examples/marketplace-packages/morning-report-goal-journal/tests/**",
+      "reason": "Personal-data sweeper deliberately detects the old org name; its tests plant it."
+    }
+  ]
+}

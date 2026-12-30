@@ -63,6 +63,10 @@ jobs:
         run: node --test scripts/architecture-guard/FrozenFileGuard.test.mjs
       - name: Architecture guard regression test (long files)
         run: node --test scripts/architecture-guard/guard.test.mjs
+      - name: Rebrand guard tests (old org name)
+        run: node --test scripts/architecture-guard/MerchantProtocolGuard.test.mjs
+      - name: Rebrand guard (no new references to the old org name)
+        run: node scripts/architecture-guard/MerchantProtocolGuard.mjs
       - name: Architecture guard
         env:
           GUARD_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
