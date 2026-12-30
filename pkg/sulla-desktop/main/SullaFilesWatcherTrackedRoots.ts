@@ -9,6 +9,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 
 import { FilesListingPager } from '../agent/files/FilesListingPager';
+import { FileHandleRangeReader } from './FileHandleRangeReader';
 import { sullaAppGroupDefaultsDomain } from './sullaAppGroup';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { spawnFile } from '@pkg/utils/childProcess';
@@ -169,7 +170,7 @@ export class SullaFilesWatcherTrackedRoots {
       }
       const digest = crypto.createHash('sha256');
       let total = 0;
-      const stream = fs.createReadStream(absolute, { fd:file.fd, autoClose:false, start:0, highWaterMark:SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES });
+      const stream = new FileHandleRangeReader(file, 0, Number.POSITIVE_INFINITY, SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES).stream();
       try {
         for await (const part of stream) {
           total += part.byteLength;
@@ -372,7 +373,7 @@ export class SullaFilesWatcherTrackedRoots {
               continue;
             }
             const base = remote && baseVersionId ? `&baseVersionId=${ encodeURIComponent(baseVersionId) }` : '';
-            const localStream = opened.size ? fs.createReadStream(absolute, { fd:opened.file.fd, autoClose:false, start:0, end:opened.size - 1, highWaterMark:SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES }) : Readable.from([]);
+            const localStream = opened.size ? new FileHandleRangeReader(opened.file, 0, opened.size, SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES).stream() : Readable.from([]);
             try {
               const body = Readable.toWeb(localStream);
               const init = { method:'PUT', headers:{
