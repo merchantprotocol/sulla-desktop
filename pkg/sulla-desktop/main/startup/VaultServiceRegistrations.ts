@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import path from 'node:path';
+
 import type { ServiceLifecycleManager } from '@pkg/agent/services/ServiceLifecycleManager';
 import { SullaIntegrations } from '@pkg/agent/integrations';
 import Logging from '@pkg/utils/logging';
@@ -58,6 +60,18 @@ export class VaultServiceRegistrations implements LifecycleRegistrationProvider 
           const { awaitWithBudget } = await import('@pkg/utils/awaitWithBudget');
           const { traceAsync, traceEvent } = await import('@pkg/utils/startupTrace');
           const filesStartup = (async() => {
+            const { CaptureSessionRecovery } = await import('@pkg/pages/capture-studio/services/CaptureSessionRepository');
+            const { BuiltInRecordingsRootRegistrar } = await import('@pkg/main/BuiltInRecordingsRootRegistrar');
+            const { getSullaFilesRootRegistry } = await import('@pkg/main/sullaFilesRootRegistry');
+            const paths = (await import('@pkg/utils/paths')).default;
+            const capturesRoot = path.join(paths.sullaHome, 'captures');
+            await traceAsync('startup: recover interrupted capture sessions', async() => {
+              const recovered = new CaptureSessionRecovery(capturesRoot).recover();
+              if (recovered) console.log(`[Capture Studio] recovered ${ recovered } interrupted session(s)`);
+            }).catch(error => console.warn('[Capture Studio] interrupted session recovery failed:', error));
+            await traceAsync('startup: register built-in Recordings root', () => new BuiltInRecordingsRootRegistrar(
+              getSullaFilesRootRegistry(), watcher,
+            ).register()).catch(error => console.warn('[SullaFiles] built-in Recordings root registration failed:', error));
             await traceAsync('startup: watcher.initialize', () => watcher.initialize());
             const { getVaultKeyService } = await import('@pkg/agent/services/VaultKeyService');
             if (getVaultKeyService().isUnlocked()) await traceAsync('startup: watcher.unlockService', () => watcher.unlockServiceWithRetry());
