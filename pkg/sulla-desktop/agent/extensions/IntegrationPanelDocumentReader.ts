@@ -27,8 +27,9 @@ export interface IntegrationPanelDocumentReaderOptions {
  *
  * Only a registered `integration_panel` contribution can be read, its file must resolve inside its
  * own function folder (symlinks included), and the returned document carries a Content Security
- * Policy that blocks network subresources. Host policy reduces WebRTC egress but does not fully
- * block it. Main-process frame navigation and popup guards also block document escapes; the frame
+ * Policy that blocks network subresources. Host policy reduces WebRTC egress but does not block
+ * it; full WebRTC isolation is a follow-up. Main-process frame navigation and popup guards also
+ * block document escapes; the frame
  * runs with `sandbox="allow-scripts"` (opaque origin) and can only communicate through the panel's
  * constrained postMessage bridge.
  */
@@ -54,7 +55,7 @@ export class IntegrationPanelDocumentReader {
     return { ok: false, error: 'The panel file is missing from the plugin.' };
   }
 
-  /** Wraps plugin HTML with the no-network policy as the first thing the parser sees. */
+  /** Inserts CSP before plugin HTML to block network subresources; WebRTC egress remains reduced, not blocked. */
   wrap(html: string): string {
     const meta = `<meta http-equiv="Content-Security-Policy" content="${ IntegrationPanelDocumentReader.CONTENT_SECURITY_POLICY }">`;
     return `<!doctype html>${ meta }${ html.replace(/<!doctype[^>]*>/i, '') }`;

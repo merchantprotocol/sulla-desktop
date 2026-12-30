@@ -24,8 +24,8 @@
     </p>
     <!--
       Isolation: opaque origin (no allow-same-origin), network subresources blocked by CSP, and
-      WebRTC egress reduced by host policy (not fully blocked). No camera/microphone/geolocation/
-      display-capture permissions, no IPC, no vault. The panel
+      WebRTC egress reduced by host policy, not blocked; full WebRTC isolation is a follow-up. No
+      camera/microphone/geolocation/display-capture permissions, no IPC, no vault. The panel
       can only resize itself and read/write its own namespaced settings through PluginIntegrationPanelBridge.
     -->
     <iframe
