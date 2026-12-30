@@ -23,6 +23,7 @@
       class="qitem"
     >
       <span class="text">{{ q.text || (q.attachments.length ? 'Attachment waiting' : '') }}</span>
+      <span v-if="q.resumedAfterRestart" class="resumed">Resumed after restart</span>
       <span
         :class="['delivery', `is-${ controller.queuedDelivery(q.id).kind }`]"
         role="status"
@@ -50,20 +51,20 @@
         @click="controller.moveQueuedMessage(q.id, 'down')"
       >↓</button>
       <button
-        class="inject"
+        :class="['inject', { 'is-resume': q.requiresResumeConfirmation }]"
         type="button"
         :title="controller.injectBlockedReason(q.id) ?? 'Send now'"
         :aria-label="controller.injectBlockedReason(q.id) ?? 'Send now'"
         :disabled="!controller.canInjectQueuedMessage(q.id)"
         @click="controller.injectQueuedMessage(q.id)"
-      >▶</button>
+      >{{ q.requiresResumeConfirmation ? 'Send' : '▶' }}</button>
       <button
         v-if="q.deliveryStatus !== 'delivered'"
         class="rm"
         type="button"
-        title="Remove"
+        :title="q.requiresResumeConfirmation ? 'Discard this interrupted message' : 'Remove'"
         @click="controller.removeQueuedMessage(q.id)"
-      >✕</button>
+      >{{ q.requiresResumeConfirmation ? 'Discard' : '✕' }}</button>
     </div>
   </div>
 </template>
@@ -108,6 +109,7 @@ const queue = computed(() => controller.visibleQueue.value);
 }
 .qitem:first-of-type { border-top: none; padding-top: 4px; }
 .qitem .text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qitem .resumed { color: var(--text-muted); font: 9px var(--font-mono); font-style: normal; white-space: nowrap; }
 .qitem .delivery { color: var(--text-dim, var(--text-muted)); font: 10px var(--font-mono); font-style: normal; white-space: nowrap; }
 .qitem button {
   background: transparent; border: none; color: var(--text-muted, var(--text-muted));
@@ -124,6 +126,8 @@ const queue = computed(() => controller.visibleQueue.value);
 .qitem .retry { width: auto; padding: 0 6px; font-size: 10px; color: var(--status-error); }
 .qitem .inject           { color: var(--status-success); font-size: 10px; }
 .qitem .inject:hover     { color: var(--status-success); background: var(--status-success-soft); }
+.qitem .inject.is-resume { width: auto; padding: 0 8px; font-weight: 700; }
+.qitem .resumed + .delivery { color: var(--accent); }
 .qitem .rm:hover         { color: var(--status-error); background: var(--status-warning-soft); }
 .queue {
   margin: 10px 0 0; padding: 8px 12px; border: 0; border-radius: 14px;
