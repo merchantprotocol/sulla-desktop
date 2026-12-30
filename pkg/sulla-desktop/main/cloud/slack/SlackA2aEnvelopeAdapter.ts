@@ -28,11 +28,12 @@ export class SlackA2aEnvelopeAdapter {
     const { message } = input;
     const serverId = `slack:${message.workspaceId}`;
     const threadRootId = message.threadKey || message.messageTs;
+    const eventId = message.deduplicationKey || message.eventId;
     const localAgentId = this.identity.registrableId(input.agentId);
     const localThreadId = await this.threads.getOrCreateLocalThreadId(serverId, message.conversationId, threadRootId, localAgentId);
     const displayName = message.displayName || message.senderId;
     return {
-      cloudMessageId: message.eventId,
+      cloudMessageId: eventId,
       serverId,
       channelId: message.conversationId,
       threadRootId,
@@ -56,7 +57,7 @@ export class SlackA2aEnvelopeAdapter {
         workspaceId: message.workspaceId,
         conversationId: message.conversationId,
         threadKey: threadRootId,
-        eventId: message.eventId,
+        eventId,
         senderId: message.senderId,
         trustLevel: input.trustLevel,
       },

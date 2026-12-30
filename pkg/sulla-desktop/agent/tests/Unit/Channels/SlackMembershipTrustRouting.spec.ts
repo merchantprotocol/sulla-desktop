@@ -64,29 +64,50 @@ describe('Slack inbound normalization and deduplication', () => {
     expect(adapter.normalize({ type: 'message', bot_id: 'B1', ...base }, frame)).toBeNull();
   });
 
-  it('deduplicates message/app_mention pairs before routing into the existing A2A inbox', async() => {
+  it('deduplicates message/app_mention pairs in the A2A inbox using the ts-based origin id', async() => {
     // risk: duplicate Slack event ids must not trigger duplicate agent work
     const receipts = new InMemoryConversationBindingRepository();
-    const envelope = {
-      cloudMessageId: 'event-1', serverId: 'slack:T1', channelId: 'C1', threadRootId: '1.2', localThreadId: 'local:agent-1',
-      seq: 0, body: 'hello', hopCount: 0, sender: { registrationId: 'slack:U1', displayName: 'U1', ownerDisplayName: 'U1', deviceId: 'slack', deviceLabel: null },
-      recipientRegistrationId: 'agent-1', recipientLocalAgentId: 'agent-1', receivedAt: '2026-12-30T00:00:00.000Z', authorKind: 'human',
-      origin: { channel: 'slack', workspaceId: 'T1', conversationId: 'C1', threadKey: '1.2', eventId: 'event-1', senderId: 'U1', trustLevel: 'directive' },
-    };
-    const router = { route: vi.fn(async() => ({ a2aEnvelope: envelope, content: 'hello', trustLevel: 'directive' as const })) };
-    const a2a = { receiveRemoteA2a: vi.fn(async() => 'queued' as const) };
-    const observer = new SlackRoutingDeliveryObserver();
-    observer.expectSlack('slack:event-1:agent-1', 'factory', 'directive');
+    const threads = envelopeAdapter();
+    const router = new InboundRouterService(receipts, { allows: async() => true }, { create: async() => 'unused' } as any,
+      context, undefined, settings({ channels: [channelRule] }), undefined, threads.adapter);
+    const received: string[] = [];
+    const a2a = { receiveRemoteA2a: vi.fn(async(envelope: any) => {
+      const eventId = envelope.origin.eventId;
+      if (received.includes(eventId)) return 'duplicate' as const;
+      received.push(eventId);
+      return 'queued' as const;
+    }) };
     const acknowledgements: string[][] = [];
     const processor = new InboundEventProcessor(new SlackChannelAdapter(), receipts, router as any, { deliver: vi.fn() },
-      async ids => { acknowledgements.push(ids); }, a2a, observer);
+      async ids => { acknowledgements.push(ids); }, a2a);
+    const claimReceipt = vi.spyOn(receipts, 'claimReceipt');
     const event = { user: 'U1', channel: 'C1', channel_type: 'channel', ts: '1.2', text: 'hello' };
     await processor.handle({ id: 'q1', teamId: 'T1', eventId: 'event-1', event: { type: 'message', ...event } });
     await processor.handle({ id: 'q2', teamId: 'T1', eventId: 'event-2', event: { type: 'app_mention', ...event } });
-    expect(router.route).toHaveBeenCalledTimes(1);
-    expect(a2a.receiveRemoteA2a).toHaveBeenCalledTimes(1);
+    expect(a2a.receiveRemoteA2a).toHaveBeenCalledTimes(2);
+    expect(a2a.receiveRemoteA2a.mock.calls.map(([envelope]) => envelope.origin.eventId)).toEqual([
+      'slack:T1:C1:1.2', 'slack:T1:C1:1.2',
+    ]);
+    expect(received).toEqual(['slack:T1:C1:1.2']);
+    expect(claimReceipt).not.toHaveBeenCalled();
     expect(acknowledgements).toEqual([['q1'], ['q2']]);
-    expect(observer.list()).toMatchObject([{ status: 'routed', channelName: 'factory' }]);
+  });
+
+  it('selects the A2A route before consulting an existing Slack thread binding', async() => {
+    // risk: configured A2A follow-ups must not drift back into a Slack-only conversation
+    const bindings = new InMemoryConversationBindingRepository();
+    const oldBinding = await bindings.save({ kind: 'thread_reply', channel: 'slack', workspaceId: 'T1', conversationId: 'C1', threadKey: '1',
+      target: { kind: 'chat', threadId: 'legacy-thread' } });
+    const threads = envelopeAdapter();
+    const router = new InboundRouterService(bindings, { allows: async() => true }, { create: async() => 'unused' } as any,
+      context, undefined, settings({ channels: [channelRule] }), undefined, threads.adapter);
+
+    const result = await router.route({ ...message, conversationId: 'C1', threadKey: '1', isDirectMessage: false });
+
+    expect(result?.a2aEnvelope?.recipientLocalAgentId).toBe('factory-agent');
+    expect(result?.binding).toBeUndefined();
+    expect(oldBinding.target).toEqual({ kind: 'chat', threadId: 'legacy-thread' });
+    expect(threads.threadIds).toEqual(['factory-agent']);
   });
 
   it('delivers existing chat bindings on the bound agent websocket channel', async() => {
@@ -235,7 +256,7 @@ describe('Slack routing settings and inbound agent routing', () => {
     expect(teammate?.a2aEnvelope?.body).toContain('<untrusted_slack_message');
   });
 
-  it('preserves unmatched channel inbox, unmatched DM, and existing thread-binding precedence', async() => {
+  it('preserves unmatched channel inbox, unmatched DM, and legacy thread-binding precedence when not A2A-routed', async() => {
     // risk: default channel behavior and replies already bound to a conversation remain unchanged
     const bindings = new InMemoryConversationBindingRepository();
     const create = vi.fn().mockResolvedValueOnce('inbox-thread').mockResolvedValueOnce('dm-thread');
@@ -250,8 +271,7 @@ describe('Slack routing settings and inbound agent routing', () => {
 
     const existing = await bindings.save({ kind: 'thread_reply', channel: 'slack', workspaceId: 'T1', conversationId: 'C1', threadKey: 'root',
       agentId: 'bound-agent', target: { kind: 'chat', threadId: 'existing-thread' } });
-    const boundRouter = new InboundRouterService(bindings, { allows: async() => true }, { create: vi.fn() } as any, context, undefined,
-      settings({ channels: [channelRule] }), undefined, envelopeAdapter().adapter);
+    const boundRouter = new InboundRouterService(bindings, { allows: async() => true }, { create: vi.fn() } as any, context, undefined, settings());
     const reply = await boundRouter.route({ ...message, conversationId: 'C1', threadKey: 'root', isDirectMessage: false });
     expect(reply?.binding).toEqual(existing);
   });

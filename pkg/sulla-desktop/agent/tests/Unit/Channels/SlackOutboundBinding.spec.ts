@@ -32,7 +32,7 @@ describe('Slack outbound binding and thread context', () => {
   it('binds a chat-origin send to its Slack thread, then routes a reply to that chat', async() => {
     // risk: reply routing
     const repository = new InMemoryConversationBindingRepository();
-    const observer = new OutboundSlackMessageObserver(repository);
+    const observer = new OutboundSlackMessageObserver(repository, { getLocalThreadId: async() => undefined } as any);
     await observer.onSent({ account: 'a1', teamId: 'T1', channel: 'C1', ts: 'root', threadTs: null,
       executionContext: { thread_id: 'chat-1', agent_id: 'agent-1' } as any });
     const router = new InboundRouterService(repository, { allows: async() => true }, { create: async() => 'wrong' }, { fetchRecent: async() => [] });
@@ -43,12 +43,22 @@ describe('Slack outbound binding and thread context', () => {
   it('binds an agent job with its signed task index and ignores sends without caller context', async() => {
     // risk: tenant/job attribution
     const repository = new InMemoryConversationBindingRepository();
-    const observer = new OutboundSlackMessageObserver(repository);
+    const observer = new OutboundSlackMessageObserver(repository, { getLocalThreadId: async() => undefined } as any);
     await observer.onSent({ account: 'a1', teamId: 'T1', channel: 'C1', ts: '2', threadTs: 'root',
       executionContext: { job_id: 'job-1', task_index: 3, agent_id: 'agent-2' } as any });
     await observer.onSent({ account: 'a1', teamId: 'T1', channel: 'C1', ts: '3', threadTs: null });
     const routed = await new InboundRouterService(repository, { allows: async() => true }, { create: async() => 'wrong' }, { fetchRecent: async() => [] }).route(inbound);
     expect(routed?.binding.target).toEqual({ kind: 'job', jobId: 'job-1', taskIndex: 3 });
+  });
+  it('does not create a Slack binding for a thread already owned by the A2A ledger', async() => {
+    // risk: A2A follow-ups must stay on the durable A2A route instead of drifting into Slack-only bindings
+    const repository = new InMemoryConversationBindingRepository();
+    const a2aThreads = { getLocalThreadId: vi.fn(async() => 'a2a-local-thread') };
+    const observer = new OutboundSlackMessageObserver(repository, a2aThreads as any);
+    await observer.onSent({ account: 'a1', teamId: 'T1', channel: 'C1', ts: 'reply-ts', threadTs: 'root-ts',
+      executionContext: { thread_id: 'a2a-local-thread', agent_id: 'sulla-desktop' } as any });
+    expect(a2aThreads.getLocalThreadId).toHaveBeenCalledWith('slack:T1', 'C1', 'root-ts', 'sulla');
+    await expect(repository.findThread('slack', 'T1', 'C1', 'root-ts')).resolves.toBeNull();
   });
   it('routes concurrent fallback creation through the binding returned by the repository', async() => {
     // risk: duplicate fallback conversations under inbound event races

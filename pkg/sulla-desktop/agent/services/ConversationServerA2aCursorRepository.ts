@@ -149,6 +149,14 @@ export class ConversationServerA2aThreadLedgerRepository {
     });
   }
 
+  async getLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string | undefined> {
+    this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
+    return this.withLock(this.channelLockKey(serverId, channelId), async() => {
+      const state = await this.load(serverId, channelId, threadRootId);
+      return state.localThreadIds[localAgentId];
+    });
+  }
+
   /** Seeds a sender's existing chat thread before its first Cloud post is observed as an echo. */
   async bindLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string, localThreadId: string): Promise<string> {
     this.assertThreadKey(serverId, channelId, threadRootId, localAgentId);
