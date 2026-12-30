@@ -123,16 +123,6 @@
       "reason": "Local filesystem path in a PRD example, not a repo or URL."
     },
     {
-      "path": "docs/extensions/manifest-yaml.md",
-      "pattern": "raw\\.githubusercontent\\.com/merchantprotocol/sulla-recipes",
-      "reason": "Placeholder recipe URL in extension docs; recipes repo rename is separate."
-    },
-    {
-      "path": "docs/extensions/submitting.md",
-      "pattern": "raw\\.githubusercontent\\.com/merchantprotocol/sulla-recipes",
-      "reason": "Placeholder recipe URLs in extension docs; recipes repo rename is separate."
-    },
-    {
       "path": "docs/routines/schema/examples/fetch-stripe-invoice/routine.yaml",
       "pattern": "author: .*@merchantprotocol\\.com",
       "reason": "Example routine author email, not a link."
@@ -166,11 +156,6 @@
       "path": "services/sulla-accounts/README.md",
       "pattern": "ghcr\\.io/merchantprotocol/sulla-server-accounts",
       "reason": "Private server-image name; separate repo rename not in Epic B."
-    },
-    {
-      "path": "scripts/fetch-sulla-runtime.sh",
-      "pattern": "SULLA_RUNTIME_REPO:-merchantprotocol/sulla-desktop",
-      "reason": "FOUND MISS from story 1 (B3): default runtime repo still old org; GitHub redirect works. Remove entry when builder fixes."
     }
   ]
 }
