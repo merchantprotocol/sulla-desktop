@@ -168,14 +168,16 @@ export class PromptSnapshotDeduplicator {
 
       const rowMetadata: Record<string, unknown> = { ...event };
       delete rowMetadata.event;
-      records.push({
+      const snapshot: CliPromptSnapshotRecord = {
         ...rowMetadata,
+        ts: event.ts,
         type: 'prompt_snapshot',
         snapshotId,
         snapshotSource: 'cli_event_prompt',
         snapshotField: field,
         payload: { [field]: value },
-      });
+      };
+      records.push(snapshot);
     }
 
     const promptRef = refs.prompt;
