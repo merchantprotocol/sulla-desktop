@@ -11,7 +11,7 @@ import * as fs from 'fs/promises';
 import { ServiceSecretGenerator } from '../../app/Services/ServiceSecret/ServiceSecretGenerator';
 import { assertWorkflowWrite } from '../../services/WorkflowWriteAuthority';
 import { assertWorkerBindingsUnchanged } from '../../languagemodels/workerBindingAuthority';
-import { assertConfirmedCliUpdate } from '../../../shared/providerCliUpdateAuthority';
+import { assertConfirmedCliUpdate, assertProviderCliSelectionWriteAllowed } from '../../../shared/providerCliUpdateAuthority';
 import { BaseModel } from '../BaseModel';
 import { redisClient } from '../RedisClient';
 import { PRIMARY_COLOR_SETTING_KEY, sanitizePrimaryColor } from '@pkg/config/primaryColor';
@@ -653,7 +653,7 @@ export class SullaSettingsModel extends BaseModel<SettingsAttributes> {
       cast = 'string';
     }
     assertWorkflowWrite(property);
-    if (property === 'approvedProviderCliVersions') assertConfirmedCliUpdate();
+    if (property === 'approvedProviderCliVersions') assertProviderCliSelectionWriteAllowed();
     if (property === 'modelRouting') {
       const previous = await this.get(property, null);
       assertWorkerBindingsUnchanged(previous?.workerBindings, value?.workerBindings);

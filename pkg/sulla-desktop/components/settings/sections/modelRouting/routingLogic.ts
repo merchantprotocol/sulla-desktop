@@ -61,8 +61,11 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
 };
 
 const MODEL_NAMES: Record<string, string> = {
-  'claude-opus-5-5': 'Claude Opus 5.5', 'claude-sonnet-5-5': 'Claude Sonnet 5.5', 'claude-haiku-5-5': 'Claude Haiku 5.5',
+  'claude-fable-5-2': 'Claude Fable 5.2', 'claude-opus-5-6': 'Claude Opus 5.6', 'claude-sonnet-5-6': 'Claude Sonnet 5.6', 'claude-haiku-5-5': 'Claude Haiku 5.5',
+  'claude-opus-5-5': 'Claude Opus 5.5', 'claude-sonnet-5-5': 'Claude Sonnet 5.5',
   'claude-opus-5': 'Claude Opus 5', 'claude-sonnet-5': 'Claude Sonnet 5',
+  'gpt-6.3-astra': 'GPT-6.3 Astra', 'gpt-6.2-sol': 'GPT-6.2 Sol', 'gpt-6.1-terra': 'GPT-6.1 Terra', 'gpt-6-luna': 'GPT-6 Luna',
+  'gemini-4-neon': 'Gemini 4 Neon', 'gemini-4-carbon': 'Gemini 4 Carbon', 'gemini-4-hydrogen': 'Gemini 4 Hydrogen', 'gemini-helium': 'Gemini Helium',
   'gpt-5.5': 'GPT-5.5', 'gpt-5.5-pro': 'GPT-5.5 Pro', 'gpt-5.4': 'GPT-5.4', 'gpt-5.3': 'GPT-5.3', 'gpt-5.3-codex': 'GPT-5.3 Codex',
   'gpt-5.1-codex-mini': 'GPT-5.1 Codex mini', 'gpt-5-mini': 'GPT-5 mini', 'gpt-5.6-luna': 'GPT-5.6 Luna', 'gpt-5.6-sol': 'GPT-5.6 Sol',
   'grok-4.6': 'Grok 4.6', 'grok-4.5': 'Grok 4.5', 'grok-4.1-fast': 'Grok 4.1 Fast', 'grok-code-fast-1': 'Grok Code Fast 1', 'grok-composer-2.5-fast': 'Grok Composer 2.5 Fast',
