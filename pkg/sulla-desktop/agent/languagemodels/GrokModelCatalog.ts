@@ -6,7 +6,7 @@
 import { usesContainerVaultAuthority } from '../../vault-broker';
 import { getIntegrationService } from '../services/IntegrationService';
 import { clearBrokeredModelListCache, listProviderModelsBrokered } from '../services/brokeredModelList';
-import { GROK_SUBSCRIPTION_BASE_URL, grokCliHeaders } from './GrokService';
+import { GROK_SUBSCRIPTION_BASE_URL, GrokClientVersionRejectedError, grokCliHeaders } from './GrokService';
 import { SingleFlightTtlCache } from './SingleFlightTtlCache';
 
 export interface GrokCatalogModel {
@@ -28,7 +28,14 @@ const EFFORT_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'
 const defaultTransport: GrokModelCatalogTransport = {
   async getModels(url, accountId) {
     if (usesContainerVaultAuthority()) {
-      return (await listProviderModelsBrokered<unknown>('grok', accountId ?? 'oauth', () => grokCliHeaders(), () => url)).body;
+      try {
+        return (await listProviderModelsBrokered<unknown>('grok', accountId ?? 'oauth', () => grokCliHeaders(), () => url)).body;
+      } catch (error) {
+        if (error instanceof Error && /^HTTP 426:/i.test(error.message)) {
+          throw new GrokClientVersionRejectedError(error.message);
+        }
+        throw error;
+      }
     }
 
     let token: string | undefined;
@@ -48,6 +55,9 @@ const defaultTransport: GrokModelCatalogTransport = {
       headers: { Authorization: `Bearer ${ token }`, ...grokCliHeaders() },
       signal:  AbortSignal.timeout(10_000),
     });
+    if (response.status === 426) {
+      throw new GrokClientVersionRejectedError('HTTP 426 from the subscription model-list endpoint.');
+    }
     return response.ok ? await response.json() : null;
   },
 };
@@ -145,7 +155,8 @@ export class GrokModelCatalog {
         let models: GrokCatalogModel[] = [];
         try {
           models = GrokModelCatalog.parseModelsResponse(await this.transport.getModels(url, options.accountId));
-        } catch {
+        } catch (error) {
+          if (error instanceof GrokClientVersionRejectedError) throw error;
           console.warn('[GrokModelCatalog] Live Grok subscription model discovery unavailable');
         }
         if (models.length) {
