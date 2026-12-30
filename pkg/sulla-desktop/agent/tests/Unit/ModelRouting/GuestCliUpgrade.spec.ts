@@ -46,7 +46,7 @@ vi.mock('@pkg/utils/firstRunTraceSink', () => ({ firstRunTrace: vi.fn() }));
 vi.mock('@pkg/utils/logging', () => ({ default: { background: { log: vi.fn(), warn: vi.fn() } } }));
 vi.mock('@pkg/backend/sullaRuntime/artifacts', () => ({ sullaRuntimeDirectory: () => '/fixture/sulla-runtime-dir' }));
 
-import { ensureGuestCli, prepareGuestClis } from '@pkg/backend/guestClis';
+import { beginGuestCliBackendStart, ensureGuestCli, prepareGuestClis } from '@pkg/backend/guestClis';
 import { PROVIDER_CLI_PINS } from '@pkg/shared/providerCliSelection';
 import { ANTIGRAVITY_MIN_VERSION } from '@pkg/agent/languagemodels/antigravityCliConfig';
 
@@ -197,7 +197,9 @@ describe('Antigravity at startup', () => {
     // Claude and Codex already on their pins so startup only has Antigravity work to do.
     fakeCli(path.join(mocks.sandbox.bin, 'claude'), CLAUDE_PIN);
     fakeCli(path.join(mocks.sandbox.bin, 'codex'), CODEX_PIN);
-    prepareGuestClis();
+    // Each test is a fresh backend start; the warm-up guard otherwise runs startup once per backend.
+    beginGuestCliBackendStart();
+    expect(prepareGuestClis()).toBe(true);
     await vi.waitFor(() => expect(mocks.closed).toBe(3), { timeout: 20_000, interval: 25 });
   }
 
