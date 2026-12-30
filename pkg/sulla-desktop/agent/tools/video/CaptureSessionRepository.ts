@@ -111,7 +111,7 @@ export class CaptureSessionRepository {
     const startedAt = Number.isFinite(Date.parse(manifestStartedAt)) ? manifestStartedAt : new Date(directoryInfo.mtimeMs).toISOString();
     const item: Record<string, unknown> = {
       sessionId: String(manifest.sessionId || id), name: String(manifest.name || id), status, startedAt,
-      duration: Number(manifest.duration ?? (Number(manifest.durationMs) / 1000) ?? 0) || undefined,
+      duration: Number(manifest.duration ?? Number(manifest.durationMs) / 1000) || undefined,
       streams, manifest: manifestPath, eventCounts,
     };
     if (includeEvents) item.events = events;
