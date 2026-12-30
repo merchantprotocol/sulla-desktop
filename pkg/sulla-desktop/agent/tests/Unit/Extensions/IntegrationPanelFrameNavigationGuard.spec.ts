@@ -98,8 +98,8 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
     })).toBe(true);
   });
 
-  // risk: popup escape — Electron omits the source frame; a no-referrer panel popup must not reach host URL routing.
-  it('blocks an unreferenced popup while a tracked plugin frame is mounted', () => {
+  // risk: host popup compatibility — Sulla's own noreferrer links remain usable with a plugin frame mounted.
+  it('allows a host noreferrer popup while a plugin frame is mounted', () => {
     const pluginFrame = { name: INTEGRATION_PANEL_FRAME_NAME, processId: 7, routingId: 9, url: 'about:srcdoc' };
     const trustedHostFrame = {
       processId: 3,
@@ -116,7 +116,7 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
     expect(guard.shouldBlockWindowOpen(webContents as never, {
       url: 'https://example.com',
       referrer: { url: '' },
-    })).toBe(true);
+    })).toBe(false);
     expect(guard.shouldBlockWindowOpen(webContents as never, {
       url: 'https://example.com',
       referrer: { url: 'app://./index.html' },

@@ -54,14 +54,7 @@ export class IntegrationPanelFrameNavigationGuard {
   shouldBlockWindowOpen(webContents: Pick<WebContents, 'mainFrame' | 'on'>, details: IntegrationPanelWindowOpenDetails): boolean {
     const state = this.frameTracking.get(webContents as object);
     if (!state) return false;
-    if (details.frame) return this.isPluginFrame(details.frame, state);
-
-    // Electron's HandlerDetails does not identify the source frame. The plugin iframe
-    // explicitly suppresses referrers, so treat an unreferenced popup as plugin-originated
-    // while a tracked plugin frame is mounted. Trusted host-frame opens retain their URL.
-    if (details.referrer?.url) return false;
-    return webContents.mainFrame?.framesInSubtree?.some(frame =>
-      state.pluginFrameIds.has(this.frameId(frame.processId, frame.routingId))) ?? false;
+    return details.frame ? this.isPluginFrame(details.frame, state) : false;
   }
 
   private isPluginFrame(frame: FrameIdentity | null | undefined, state: FrameTrackingState): boolean {
