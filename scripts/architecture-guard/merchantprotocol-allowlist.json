@@ -118,11 +118,6 @@
       "reason": "Upgrade spec asserts the legacy label key and the 1.8.2 image org on purpose."
     },
     {
-      "path": "docs/PRD_MCP_STDIO_AND_PROJECT_DISCOVERY.md",
-      "pattern": "Sites/merchantprotocol/",
-      "reason": "Local filesystem path in a PRD example, not a repo or URL."
-    },
-    {
       "path": "docs/routines/schema/examples/fetch-stripe-invoice/routine.yaml",
       "pattern": "author: .*@merchantprotocol\\.com",
       "reason": "Example routine author email, not a link."
