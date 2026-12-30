@@ -13,7 +13,19 @@ export interface ProviderBridgeLeasePoolOptions {
   /** Maps a CLI launch model to the model id that keys its lease (undefined = CLI default). */
   pinFor(provider: ProviderName, model: string | null | undefined): string | undefined;
   /** Mints one bridge lease for `pinnedModel` (or the CLI default). */
-  create(provider: ProviderName, pinnedModel: string | undefined): Promise<ProviderCliBridgeLease>;
+  create(provider: ProviderName, pinnedModel: string | undefined, purpose: ProviderBridgeLeasePurpose): Promise<ProviderCliBridgeLease>;
+}
+
+/** The only non-provider-run lease currently supported is a vault-only shell child Claude CLI. */
+export type ProviderBridgeLeasePurpose = 'provider-run' | 'container-shell-claude';
+
+export const CLAUDE_CODE_VAULT_NOT_CONNECTED_MESSAGE = "Claude Code isn't connected in the vault";
+
+export class ClaudeCodeVaultNotConnectedError extends Error {
+  constructor() {
+    super(CLAUDE_CODE_VAULT_NOT_CONNECTED_MESSAGE);
+    this.name = 'ClaudeCodeVaultNotConnectedError';
+  }
 }
 
 /**
@@ -26,12 +38,12 @@ export class ProviderBridgeLeasePool {
   constructor(private readonly options: ProviderBridgeLeasePoolOptions) {}
 
   /** `launchModel` is the model passed to the CLI; omit it to use the job's own model. */
-  lease(provider: ProviderName, launchModel?: string): Promise<ProviderCliBridgeLease> {
+  lease(provider: ProviderName, launchModel?: string, purpose: ProviderBridgeLeasePurpose = 'provider-run'): Promise<ProviderCliBridgeLease> {
     const pinnedModel = this.pinnedModelFor(provider, launchModel);
-    const key = `${ provider }\u0000${ pinnedModel ?? '' }`;
+    const key = `${ provider }\u0000${ pinnedModel ?? '' }\u0000${ purpose }`;
     const existing = this.leases.get(key);
     if (existing) return existing;
-    const created = this.options.create(provider, pinnedModel);
+    const created = this.options.create(provider, pinnedModel, purpose);
     this.leases.set(key, created);
     created.catch(() => {
       if (this.leases.get(key) === created) this.leases.delete(key);
