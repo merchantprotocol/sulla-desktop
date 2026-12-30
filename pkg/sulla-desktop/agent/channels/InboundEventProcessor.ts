@@ -13,25 +13,6 @@ export class InboundEventProcessor implements ChannelEventHandler {
     if (!event) { await this.ackFrame(frame); return; }
     const message = this.adapter.normalize(event, frame);
     if (!message) { await this.ackFrame(frame); return; }
-    const route = await this.router.route(message);
-    if (route?.a2aEnvelope) {
-      if (!this.a2a) throw new Error('Slack A2A inbound sink is unavailable');
-      const envelope = route.a2aEnvelope;
-      const result = await this.a2a.receiveRemoteA2a(envelope);
-      this.a2aObserver?.dispatched({
-        serverId: envelope.serverId,
-        channelId: envelope.channelId,
-        messageId: envelope.origin
-          ? `${envelope.origin.channel}:${envelope.origin.eventId}:${envelope.recipientLocalAgentId}`
-          : envelope.cloudMessageId,
-        seq: envelope.seq,
-        recipientRegistrationId: envelope.recipientRegistrationId,
-        localAgentId: envelope.recipientLocalAgentId,
-        result,
-      });
-      await this.ackFrame(frame);
-      return;
-    }
     if (!(await this.receipts.claimReceipt(message.channel, message.eventId))) {
       if (await this.receipts.isReceiptComplete(message.channel, message.eventId)) await this.ackFrame(frame);
       return;
@@ -50,7 +31,26 @@ export class InboundEventProcessor implements ChannelEventHandler {
           return;
         }
       }
-      if (route?.binding) await this.delivery.deliver(route.binding, message, route.content, route.trustLevel);
+
+      const route = await this.router.route(message);
+      if (route?.a2aEnvelope) {
+        if (!this.a2a) throw new Error('Slack A2A inbound sink is unavailable');
+        const envelope = route.a2aEnvelope;
+        const result = await this.a2a.receiveRemoteA2a(envelope);
+        this.a2aObserver?.dispatched({
+          serverId: envelope.serverId,
+          channelId: envelope.channelId,
+          messageId: envelope.origin
+            ? `${envelope.origin.channel}:${envelope.origin.eventId}:${envelope.recipientLocalAgentId}`
+            : envelope.cloudMessageId,
+          seq: envelope.seq,
+          recipientRegistrationId: envelope.recipientRegistrationId,
+          localAgentId: envelope.recipientLocalAgentId,
+          result,
+        });
+      } else if (route?.binding) {
+        await this.delivery.deliver(route.binding, message, route.content, route.trustLevel);
+      }
       if (deduplicationReceiptClaimed && message.deduplicationKey) {
         await this.receipts.completeReceipt(message.channel, message.deduplicationKey);
       }

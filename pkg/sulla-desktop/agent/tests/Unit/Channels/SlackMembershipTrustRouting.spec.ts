@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Praxeic Inc.
+// Copyright (c) 2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 import { ChannelInboundDelivery } from '../../../channels/ChannelInboundDelivery';
@@ -7,11 +7,12 @@ import { InboundEventProcessor } from '../../../channels/InboundEventProcessor';
 import { InboundRouterService } from '../../../channels/InboundRouterService';
 import { InMemoryConversationBindingRepository } from '../../../channels/InMemoryConversationBindingRepository';
 import { SlackChannelAdapter } from '../../../channels/SlackChannelAdapter';
-import { SlackRoutingEventBuffer } from '../../../channels/SlackRoutingEventBuffer';
+import { SlackRoutingDeliveryObserver } from '../../../channels/SlackRoutingDeliveryObserver';
 import { SlackRoutingSettingsService } from '../../../channels/SlackRoutingSettingsService';
 import { SlackWorkspaceAccountRegistry } from '../../../channels/SlackWorkspaceAccountRegistry';
 import { SlackWorkspaceMemberTrust } from '../../../channels/SlackWorkspaceMemberTrust';
 import type { InboundMessage } from '../../../channels/types';
+import { SlackA2aEnvelopeAdapter } from '../../../../main/cloud/slack/SlackA2aEnvelopeAdapter';
 import { SlackWorkspaceChannelCatalog } from '../../../../main/cloud/slack/SlackWorkspaceChannelCatalog';
 import { SlackRoutingIpcRegistrar } from '../../../../main/cloud/slack/SlackRoutingIpcRegistrar';
 import { SlackWorkspaceRegistrar } from '../../../../main/cloud/slack/SlackWorkspaceRegistrar';
@@ -27,6 +28,26 @@ const channelRule = {
   repo: 'praxeic/sulla-desktop', stagingUrl: 'https://staging.example.test/',
 };
 
+function envelopeAdapter() {
+  const threadIds: string[] = [];
+  return {
+    threadIds,
+    adapter: new SlackA2aEnvelopeAdapter({
+      getOrCreateLocalThreadId: async(_serverId, _channelId, _threadRootId, agentId) => {
+        threadIds.push(agentId);
+        return `local:${agentId}`;
+      },
+    }),
+  };
+}
+
+function settings(overrides: Record<string, unknown> = {}, ownerUserId?: string) {
+  return {
+    getSettings: async() => ({ channels: [], askWhenRepoUnclear: false, ...overrides }),
+    getOwnerUserId: async() => ownerUserId,
+  };
+}
+
 describe('Slack inbound normalization and deduplication', () => {
   it('accepts message, app_mention, thread_broadcast, and file_share; ignores edits and bot messages', () => {
     // risk: inbound message integrity and duplicate event delivery
@@ -41,41 +62,49 @@ describe('Slack inbound normalization and deduplication', () => {
     expect(adapter.normalize({ type: 'message', bot_id: 'B1', ...base }, frame)).toBeNull();
   });
 
-  it('delivers a message/app_mention pair once even with different Slack event ids', async() => {
-    // risk: duplicate messages triggering duplicate agent work
+  it('deduplicates message/app_mention pairs before routing into the existing A2A inbox', async() => {
+    // risk: duplicate Slack event ids must not trigger duplicate agent work
     const receipts = new InMemoryConversationBindingRepository();
-    const router = { route: vi.fn(async() => ({ binding: { kind: 'inbox', channel: 'slack', workspaceId: 'T1', conversationId: 'C1', target: { kind: 'chat', threadId: 'thread-1' } }, content: 'hello', trustLevel: 'directive' as const })) };
-    const delivery = { deliver: vi.fn(async() => {}) };
-    const processor = new InboundEventProcessor(new SlackChannelAdapter(), receipts, router as any, delivery);
+    const envelope = {
+      cloudMessageId: 'event-1', serverId: 'slack:T1', channelId: 'C1', threadRootId: '1.2', localThreadId: 'local:agent-1',
+      seq: 0, body: 'hello', hopCount: 0, sender: { registrationId: 'slack:U1', displayName: 'U1', ownerDisplayName: 'U1', deviceId: 'slack', deviceLabel: null },
+      recipientRegistrationId: 'agent-1', recipientLocalAgentId: 'agent-1', receivedAt: '2026-12-30T00:00:00.000Z', authorKind: 'human',
+      origin: { channel: 'slack', workspaceId: 'T1', conversationId: 'C1', threadKey: '1.2', eventId: 'event-1', senderId: 'U1', trustLevel: 'directive' },
+    };
+    const router = { route: vi.fn(async() => ({ a2aEnvelope: envelope, content: 'hello', trustLevel: 'directive' as const })) };
+    const a2a = { receiveRemoteA2a: vi.fn(async() => 'queued' as const) };
+    const observer = new SlackRoutingDeliveryObserver();
+    observer.expectSlack('slack:event-1:agent-1', 'factory', 'directive');
+    const acknowledgements: string[][] = [];
+    const processor = new InboundEventProcessor(new SlackChannelAdapter(), receipts, router as any, { deliver: vi.fn() },
+      async ids => { acknowledgements.push(ids); }, a2a, observer);
     const event = { user: 'U1', channel: 'C1', channel_type: 'channel', ts: '1.2', text: 'hello' };
-    await processor.handle({ id: 'q1', teamId: 'T1', eventId: 'e1', event: { type: 'message', ...event } });
-    await processor.handle({ id: 'q2', teamId: 'T1', eventId: 'e2', event: { type: 'app_mention', ...event } });
+    await processor.handle({ id: 'q1', teamId: 'T1', eventId: 'event-1', event: { type: 'message', ...event } });
+    await processor.handle({ id: 'q2', teamId: 'T1', eventId: 'event-2', event: { type: 'app_mention', ...event } });
     expect(router.route).toHaveBeenCalledTimes(1);
-    expect(delivery.deliver).toHaveBeenCalledTimes(1);
+    expect(a2a.receiveRemoteA2a).toHaveBeenCalledTimes(1);
+    expect(acknowledgements).toEqual([['q1'], ['q2']]);
+    expect(observer.list()).toMatchObject([{ status: 'routed', channelName: 'factory' }]);
   });
 
-  it('delivers chat messages on the bound agent websocket channel', async() => {
-    // risk: replies reaching the wrong agent conversation
-    const bus = { send: vi.fn(async() => true) };
+  it('delivers existing chat bindings on the bound agent websocket channel', async() => {
+    // risk: existing Slack replies must not land in the default agent conversation
     const chat = { send: vi.fn(async() => {}) };
     await new ChannelInboundDelivery(chat, { send: vi.fn(async() => {}) }).deliver({
-      kind: 'channel', channel: 'slack', workspaceId: 'T1', conversationId: 'C1', agentId: 'specialist-agent',
+      kind: 'inbox', channel: 'slack', workspaceId: 'T1', conversationId: 'C1', agentId: 'specialist-agent',
       target: { kind: 'chat', threadId: 'thread-1' },
     }, message, 'content', 'directive');
     expect(chat.send).toHaveBeenCalledWith('thread-1', 'content', expect.any(Object), 'specialist-agent');
-    expect(bus.send).not.toHaveBeenCalled();
   });
 });
 
 describe('Slack workspace membership trust', () => {
-  const activeMember = { id: 'U1', team_id: 'T1' };
-
-  it('trusts active and matching enterprise members but rejects guests, external users, bots, and deleted accounts', async() => {
-    // risk: only members of the Slack workspace can obtain directive authority
+  it('trusts active members and enterprise members; rejects guests, external users, bots, and deleted users', async() => {
+    // risk: only active members of this Slack workspace get directive authority
     const accounts = new SlackWorkspaceAccountRegistry();
     accounts.register('T1', 'account-1');
     const api = { userInfo: vi.fn()
-      .mockResolvedValueOnce({ user: activeMember })
+      .mockResolvedValueOnce({ user: { id: 'U1', team_id: 'T1' } })
       .mockResolvedValueOnce({ user: { id: 'U2', team_id: 'T2', enterprise_user: { teams: ['T1', 'T2'] } } })
       .mockResolvedValueOnce({ user: { id: 'U3', team_id: 'T1', is_restricted: true } })
       .mockResolvedValueOnce({ user: { id: 'U4', team_id: 'T1', is_ultra_restricted: true } })
@@ -105,146 +134,128 @@ describe('Slack workspace membership trust', () => {
     expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('opaque private details');
   });
 
-  it.each([
-    ['workspace_members', false, 'workspace_members'],
-    ['anyone', true, 'anyone'],
-    ['picked_users', false, 'picked_users'],
-  ] as const)('applies trustMode=%s to nonmember senders', async(_label, expected, trustMode) => {
-    // risk: trust settings must not accidentally grant or remove directive authority
+  it('caches positive membership and treats the configured owner or legacy director allowlist as trusted', async() => {
+    // risk: stable membership cache and explicit owner compatibility path
     const accounts = new SlackWorkspaceAccountRegistry();
     accounts.register('T1', 'account-1');
-    const trust = new SlackWorkspaceMemberTrust({ userInfo: vi.fn(async() => ({ user: { id: 'U1', team_id: 'T2' } })) } as any,
-      accounts, { issue: async() => ({} as any) }, { allows: async() => false }, { getOwnerUserId: async() => undefined, getTrustMode: async() => trustMode });
-    expect(await trust.allows(message)).toBe(expected);
-  });
-
-  it('uses directorUserIds in picked_users mode and treats the configured owner as trusted', async() => {
-    // risk: explicit user picks and owner authority remain deterministic
-    const settings = { getOwnerUserId: async() => 'U1', getTrustMode: async() => 'picked_users' as const };
-    const trust = new SlackWorkspaceMemberTrust({ userInfo: vi.fn() } as any, new SlackWorkspaceAccountRegistry(), { issue: vi.fn() } as any,
-      { allows: async(candidate: InboundMessage) => candidate.senderId === 'U2' }, settings);
+    const api = { userInfo: vi.fn(async() => ({ user: { id: 'U1', team_id: 'T1' } })) };
+    const trust = new SlackWorkspaceMemberTrust(api as any, accounts, { issue: vi.fn(async() => ({} as any)) }, { allows: async(candidate: InboundMessage) => candidate.senderId === 'U2' },
+      { getOwnerUserId: async() => 'OWNER' });
     expect(await trust.allows(message)).toBe(true);
+    expect(await trust.allows(message)).toBe(true);
+    expect(api.userInfo).toHaveBeenCalledTimes(1);
+    expect(await trust.allows({ ...message, senderId: 'OWNER' })).toBe(true);
     expect(await trust.allows({ ...message, senderId: 'U2' })).toBe(true);
   });
 });
 
 describe('Slack routing settings and inbound agent routing', () => {
-  it('creates a per-channel agent thread and emits the stable routing line', async() => {
-    // risk: channel-specific work must reach its configured agent with stable routing metadata
+  it('routes a watched channel into its configured agent A2A thread with safe routing metadata', async() => {
+    // risk: channel-specific work must reach the configured agent without changing A2A ledger semantics
     const bindings = new InMemoryConversationBindingRepository();
-    const create = vi.fn(async(_title: string, metadata: { conversationId: string; kind: string; agentId?: string }) => `thread-${metadata.kind}-${metadata.conversationId}`);
-    const settings = {
-      getSettings: async() => ({ channels: [channelRule], askWhenRepoUnclear: true }),
-      getOwnerUserId: async() => undefined,
-      getTrustMode: async() => 'workspace_members' as const,
-    };
-    const events = new SlackRoutingEventBuffer();
-    const router = new InboundRouterService(bindings, { allows: async() => true }, { create } as any, context, undefined, settings, events);
+    const created: unknown[] = [];
+    const threads = envelopeAdapter();
+    const router = new InboundRouterService(bindings, { allows: async() => true }, { create: async(...args: unknown[]) => { created.push(args); return 'unused'; } } as any,
+      context, undefined, settings({ channels: [channelRule], askWhenRepoUnclear: true }), new SlackRoutingDeliveryObserver(), threads.adapter);
     const result = await router.route({ ...message, conversationId: 'C1', threadKey: '1', isDirectMessage: false });
-    expect(result?.binding).toMatchObject({ kind: 'channel', agentId: 'factory-agent', target: { kind: 'chat', threadId: 'thread-channel-C1' } });
-    expect(result?.content).toContain('Routing: repo=praxeic/sulla-desktop; stagingUrl=https://staging.example.test/; replyWhen=every_message; askWhenRepoUnclear=true');
-    expect(result?.content.indexOf('repo=')).toBeLessThan(result?.content.indexOf('stagingUrl='));
-    expect(create).toHaveBeenCalledWith('Slack · factory', expect.objectContaining({ kind: 'channel', agentId: 'factory-agent' }));
-    expect(events.list()).toMatchObject([{ status: 'routed', channelName: 'factory', summary: 'Slack channel message routed' }]);
+    expect(result?.binding).toBeUndefined();
+    expect(result?.a2aEnvelope).toMatchObject({ recipientLocalAgentId: 'factory-agent', localThreadId: 'local:factory-agent', origin: { channel: 'slack', trustLevel: 'directive' } });
+    expect(result?.a2aEnvelope?.body).toContain('Routing: repo=praxeic/sulla-desktop; stagingUrl=https://staging.example.test/; replyWhen=every_message; askWhenRepoUnclear=true');
+    expect(threads.threadIds).toEqual(['factory-agent']);
+    expect(created).toEqual([]);
   });
 
-  it('applies mentions_only to app_mention or an explicit bot mention only', async() => {
-    // risk: the agent must not wake on ordinary channel traffic when configured for mentions
+  it('routes only mentions when configured and preserves the inbox fallback for other channel messages', async() => {
+    // risk: a mentions-only channel rule must not wake the custom agent for every message
     const accounts = new SlackWorkspaceAccountRegistry();
     accounts.register('T1', 'account-1', 'B1');
-    const settings = { getSettings: async() => ({ channels: [{ ...channelRule, replyWhen: 'mentions_only' as const }], askWhenRepoUnclear: false }), getOwnerUserId: async() => undefined };
-    const create = vi.fn(async(_title: string, metadata: { kind: string; conversationId: string }) => `${metadata.kind}-${metadata.conversationId}-${create.mock.calls.length}`);
-    const router = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => true }, { create } as any, context, accounts, settings as any);
+    const threads = envelopeAdapter();
+    const settingsForMentions = settings({ channels: [{ ...channelRule, replyWhen: 'mentions_only' as const }] });
+    const create = vi.fn(async() => `thread-${create.mock.calls.length}`);
+    const router = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => true }, { create } as any,
+      context, accounts, settingsForMentions, undefined, threads.adapter);
     const ordinary = await router.route({ ...message, conversationId: 'C1', isDirectMessage: false });
-    expect(ordinary?.binding.kind).toBe('inbox');
-    expect(ordinary?.binding.agentId).toBeUndefined();
+    expect(ordinary?.binding).toMatchObject({ kind: 'inbox', target: { kind: 'chat' } });
+    expect(ordinary?.binding?.agentId).toBeUndefined();
     const mention = await router.route({ ...message, conversationId: 'C1', isDirectMessage: false, isAppMention: true, eventId: 'event-2' });
-    expect(mention?.binding).toMatchObject({ kind: 'channel', agentId: 'factory-agent' });
-    const botMention = await router.route({ ...message, conversationId: 'C2', isDirectMessage: false, text: 'please <@B1> help', eventId: 'event-3' });
-    expect(botMention?.binding.kind).toBe('inbox');
-    const secondRuleSettings = { getSettings: async() => ({ channels: [{ ...channelRule, channelId: 'C2', replyWhen: 'mentions_only' as const }], askWhenRepoUnclear: false }), getOwnerUserId: async() => undefined };
-    const mentionRouter = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => true }, { create: async() => 'mention-thread' }, context, accounts, secondRuleSettings as any);
-    const botMentionRouted = await mentionRouter.route({ ...message, conversationId: 'C2', isDirectMessage: false, text: 'please <@B1> help', eventId: 'event-4' });
-    expect(botMentionRouted?.binding).toMatchObject({ kind: 'channel', agentId: 'factory-agent' });
+    expect(mention?.a2aEnvelope?.recipientLocalAgentId).toBe('factory-agent');
+    expect(threads.threadIds).toEqual(['factory-agent']);
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
-  it('routes owner DMs to ownerDms.agentId as directives and teammate DMs with notify policy', async() => {
-    // risk: owner instructions and teammate escalation policy must use separate destinations
-    const ownerRouter = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => false }, { create: async() => 'owner-thread' }, context,
-      undefined, { getSettings: async() => ({ channels: [], ownerDms: { agentId: 'owner-agent' }, askWhenRepoUnclear: true }), getOwnerUserId: async() => 'U1' } as any);
+  it('routes owner DMs to default Sulla and other configured DMs to their custom agent as information-only', async() => {
+    // risk: owner directives and teammate trust boundaries must route to the intended agent
+    const ownerThreads = envelopeAdapter();
+    const ownerRouter = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => false }, { create: async() => 'unused' } as any,
+      context, undefined, settings({}, 'U1'), undefined, ownerThreads.adapter);
     const owner = await ownerRouter.route(message);
-    expect(owner?.binding).toMatchObject({ kind: 'dm_person', agentId: 'owner-agent' });
     expect(owner?.trustLevel).toBe('directive');
-    const teammateRouter = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => false }, { create: async() => 'teammate-thread' }, context,
-      undefined, { getSettings: async() => ({ channels: [], teammateDms: { agentId: 'triage-agent', notify: 'when_needed' }, askWhenRepoUnclear: false }), getOwnerUserId: async() => 'OWNER' } as any);
-    const teammate = await teammateRouter.route(message);
-    expect(teammate?.binding).toMatchObject({ agentId: 'triage-agent' });
+    expect(owner?.a2aEnvelope?.recipientLocalAgentId).toBe('sulla');
+
+    const teammateThreads = envelopeAdapter();
+    const teammateRouter = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => false }, { create: async() => 'unused' } as any,
+      context, undefined, settings({ teammateDms: { agentId: 'triage-agent', notify: 'when_needed' } }), undefined, teammateThreads.adapter);
+    const teammate = await teammateRouter.route({ ...message, senderId: 'U2' });
     expect(teammate?.trustLevel).toBe('information_only');
-    expect(teammate?.content).toContain('Routing: notify=when_needed; askWhenRepoUnclear=false');
-    expect(teammate?.content).toContain('notify/notify_user');
+    expect(teammate?.a2aEnvelope?.recipientLocalAgentId).toBe('triage-agent');
+    expect(teammate?.a2aEnvelope?.body).toContain('notify/user');
+    expect(teammate?.a2aEnvelope?.body).toContain('<untrusted_slack_message');
   });
 
-  it('preserves unmatched channel inbox and unmatched DM behavior', async() => {
-    // risk: unconfigured Slack sources must preserve existing fallback behavior
+  it('preserves unmatched channel inbox, unmatched DM, and existing thread-binding precedence', async() => {
+    // risk: default channel behavior and replies already bound to a conversation remain unchanged
     const bindings = new InMemoryConversationBindingRepository();
-    const router = new InboundRouterService(bindings, { allows: async() => true }, { create: vi.fn()
-      .mockResolvedValueOnce('inbox-thread').mockResolvedValueOnce('dm-thread') } as any, context,
-    undefined, { getSettings: async() => ({ channels: [], askWhenRepoUnclear: false }), getOwnerUserId: async() => undefined } as any);
+    const create = vi.fn().mockResolvedValueOnce('inbox-thread').mockResolvedValueOnce('dm-thread');
+    const router = new InboundRouterService(bindings, { allows: async() => true }, { create } as any, context, undefined, settings());
     const first = await router.route({ ...message, conversationId: 'C1', threadKey: '1', isDirectMessage: false });
     const second = await router.route({ ...message, conversationId: 'C2', threadKey: '1', isDirectMessage: false });
     const direct = await router.route(message);
     expect(first?.binding).toMatchObject({ kind: 'inbox', target: { kind: 'chat', threadId: 'inbox-thread' } });
-    expect(second?.binding.target).toEqual(first?.binding.target);
+    expect(second?.binding?.target).toEqual(first?.binding?.target);
     expect(direct?.binding).toMatchObject({ kind: 'dm_person', target: { kind: 'chat', threadId: 'dm-thread' } });
-    expect(direct?.binding.agentId).toBeUndefined();
-  });
+    expect(direct?.binding?.agentId).toBeUndefined();
 
-  it('keeps existing thread bindings ahead of new routing rules', async() => {
-    // risk: Slack replies must continue the original agent/job conversation
-    const bindings = new InMemoryConversationBindingRepository();
-    const binding = await bindings.save({ kind: 'thread_reply', channel: 'slack', workspaceId: 'T1', conversationId: 'C1', threadKey: 'root',
+    const existing = await bindings.save({ kind: 'thread_reply', channel: 'slack', workspaceId: 'T1', conversationId: 'C1', threadKey: 'root',
       agentId: 'bound-agent', target: { kind: 'chat', threadId: 'existing-thread' } });
-    const create = vi.fn(async() => 'should-not-create');
-    const router = new InboundRouterService(bindings, { allows: async() => true }, { create } as any, context, undefined,
-      { getSettings: async() => ({ channels: [channelRule], askWhenRepoUnclear: false }), getOwnerUserId: async() => undefined } as any);
-    const result = await router.route({ ...message, conversationId: 'C1', threadKey: 'root', isDirectMessage: false });
-    expect(result?.binding).toEqual(binding);
-    expect(create).not.toHaveBeenCalled();
+    const boundRouter = new InboundRouterService(bindings, { allows: async() => true }, { create: vi.fn() } as any, context, undefined,
+      settings({ channels: [channelRule] }), undefined, envelopeAdapter().adapter);
+    const reply = await boundRouter.route({ ...message, conversationId: 'C1', threadKey: 'root', isDirectMessage: false });
+    expect(reply?.binding).toEqual(existing);
   });
 
-  it('drops malformed routing values once and retains the valid entries', async() => {
+  it('drops malformed routing settings once and retains valid entries', async() => {
     // risk: malformed persisted settings must not route to an unintended agent
-    const settingsData = {
-      channels: [channelRule, { channelId: '', agentId: 'bad', replyWhen: 'every_message' }],
-      teammateDms: { agentId: 'bad', notify: 'maybe' }, ownerDms: { agentId: '' }, askWhenRepoUnclear: 'yes',
-    };
-    const settings = { get: vi.fn(async(property: string) => property === 'channels.slack.routing' ? settingsData : undefined) };
+    const settingsData = { channels: [channelRule, { channelId: '', agentId: 'bad', replyWhen: 'every_message' }], askWhenRepoUnclear: 'yes' };
+    const model = { get: vi.fn(async(property: string) => property === 'channels.slack.routing' ? settingsData : undefined) };
     const logger = { warn: vi.fn() };
-    const service = new SlackRoutingSettingsService(settings as any, logger);
+    const service = new SlackRoutingSettingsService(model as any, logger);
     expect(await service.getSettings()).toEqual({ channels: [channelRule], askWhenRepoUnclear: false });
     await service.getSettings();
     expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 });
 
-describe('Slack settings read-only IPC and data sources', () => {
-  it('registers only the four requested read-only routes', async() => {
-    // risk: routing configuration changes remain on the existing settings IPC
+describe('Slack settings IPC and data sources', () => {
+  it('registers read-only picker, events and registration-status routes', async() => {
+    // risk: the future settings panel gets bounded metadata only, never message text or credentials
     const handlers = new Map<string, (...args: any[]) => any>();
     const ipc = { handle: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler) };
     const registrar = { status: () => ({ signingSecretConfigured: true, workspaceRegistered: true }) };
-    const events = new SlackRoutingEventBuffer();
-    events.record('factory', 'Slack channel message routed', 'routed');
-    new SlackRoutingIpcRegistrar({ listChannels: async() => [{ id: 'C1', name: 'factory', isMember: true }], listUsers: async() => [{ id: 'U1', name: 'owner' }] }, events, registrar as any).register(ipc as any);
-    expect([...handlers.keys()]).toEqual(['slack-routing:list-channels', 'slack-routing:list-users', 'slack-routing:recent-events', 'slack-routing:status']);
-    expect(await handlers.get('slack-routing:list-channels')?.()).toEqual([{ id: 'C1', name: 'factory', isMember: true }]);
-    expect(await handlers.get('slack-routing:list-users')?.()).toEqual([{ id: 'U1', name: 'owner' }]);
+    const events = new SlackRoutingDeliveryObserver();
+    events.expectSlack('slack:event-1:agent-1', 'factory', 'directive');
+    events.dispatched({ serverId: 'slack:T1', channelId: 'C1', messageId: 'slack:event-1:agent-1', seq: 0,
+      recipientRegistrationId: 'agent-1', localAgentId: 'agent-1', result: 'queued' });
+    new SlackRoutingIpcRegistrar({ listChannels: async() => [{ id: 'C1', name: 'factory', workspaceId: 'T1', isMember: true, isPrivate: false }], listUsers: async() => [{ id: 'U1', name: 'owner', workspaceId: 'T1' }], listAgents: async() => [{ id: 'agent-1', slug: 'agent-1', name: 'Agent One' }] }, events, registrar as any).register(ipc as any);
+    expect([...handlers.keys()]).toEqual(['slack-routing:list-channels', 'slack-routing:list-users', 'slack-routing:list-agents', 'slack-routing:recent-events', 'slack-routing:status']);
+    expect(await handlers.get('slack-routing:list-channels')?.()).toEqual([{ id: 'C1', name: 'factory', workspaceId: 'T1', isMember: true, isPrivate: false }]);
+    expect(await handlers.get('slack-routing:list-users')?.()).toEqual([{ id: 'U1', name: 'owner', workspaceId: 'T1' }]);
+    expect(await handlers.get('slack-routing:list-agents')?.()).toEqual([{ id: 'agent-1', slug: 'agent-1', name: 'Agent One' }]);
     expect(await handlers.get('slack-routing:recent-events')?.()).toMatchObject([{ status: 'routed' }]);
     expect(await handlers.get('slack-routing:status')?.()).toMatchObject({ signingSecretConfigured: true, workspaceRegistered: true });
   });
 
-  it('paginates public/private channels and users for credential-capable accounts even when their connected flag is false', async() => {
-    // risk: settings pickers must use all vault-backed Slack credential accounts and avoid truncation
+  it('paginates public/private channels and users for credential-capable accounts even when connected=false', async() => {
+    // risk: routing pickers must not truncate large workspaces or silently hide a usable account
     const api = {
       authTest: vi.fn(async() => ({ team_id: 'T1' })),
       conversationsList: vi.fn().mockResolvedValueOnce({ channels: [{ id: 'C1', name: 'factory', is_member: true, is_private: false }], response_metadata: { next_cursor: 'next' } })
@@ -254,47 +265,48 @@ describe('Slack settings read-only IPC and data sources', () => {
     };
     const catalog = new SlackWorkspaceChannelCatalog(api as any,
       { getAccounts: async() => [{ account_id: 'a1', connected: false, credentialRequired: true }] } as any,
-      { issue: async() => ({} as any) }, { warn: vi.fn() });
-    expect(await catalog.listChannels()).toEqual([{ id: 'C1', name: 'factory', isMember: true }, { id: 'C2', name: 'private', isMember: false }]);
-    expect(await catalog.listUsers()).toEqual([{ id: 'U1', name: 'owner' }, { id: 'U2', name: 'teammate' }]);
+      { issue: async() => ({} as any) }, { warn: vi.fn() }, { list: async() => [
+        { id: '1', slug: 'agent-one', name: 'Agent One', enabled: true, status: 'production' },
+        { id: '2', slug: 'agent-two', name: 'Agent Two', enabled: false, status: 'production' },
+        { id: '3', slug: 'archived', name: 'Archived', enabled: true, status: 'archive' },
+      ] } as any);
+    expect(await catalog.listChannels()).toEqual([{ id: 'C1', name: 'factory', workspaceId: 'T1', isMember: true, isPrivate: false }, { id: 'C2', name: 'private', workspaceId: 'T1', isMember: false, isPrivate: true }]);
+    expect(await catalog.listUsers()).toEqual([{ id: 'U1', name: 'owner', workspaceId: 'T1' }, { id: 'U2', name: 'teammate', workspaceId: 'T1' }]);
+    expect(await catalog.listAgents()).toEqual([{ id: 'agent-one', slug: 'agent-one', name: 'Agent One' }]);
     expect(api.conversationsList).toHaveBeenNthCalledWith(2, 'next', {}, 'a1');
     expect(api.usersList).toHaveBeenNthCalledWith(2, 'next', {}, 'a1');
   });
 
-  it('passes a changed signing secret to registration and never includes it in log output', async() => {
-    // risk: Slack signing secret must reach Cloud in the signed registration body but never application logs
-    const secret = 'fake-signing-secret-0000';
+  it('passes only a Slack account reference to Vault-mediated registration', async() => {
+    // risk: Slack signing secrets must never enter Desktop memory or the JSON request body
     const logger = { warn: vi.fn(), info: vi.fn() };
     const cloud = { registerWorkspace: vi.fn(async() => ({ ok: true as const, signingSecretStored: true })) };
     const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), {
       getAccounts: async() => [{ account_id: 'a1', connected: false, credentialRequired: true }],
-      getIntegrationValue: async() => null,
     } as any, { issue: async() => ({} as any) }, {
       authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
       botsInfo: async() => ({ bot: { app_id: 'A1' } }),
-    } as any, { read: async() => secret }, logger);
+    } as any, logger);
     await registrar.registerConnectedWorkspaces();
-    expect(cloud.registerWorkspace).toHaveBeenCalledWith('A1', 'T1', secret);
+    expect(cloud.registerWorkspace).toHaveBeenCalledWith('A1', 'T1', 'a1');
     expect(registrar.status()).toMatchObject({ signingSecretConfigured: true, workspaceRegistered: true });
-    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain(secret);
-    expect(JSON.stringify(logger.info.mock.calls)).not.toContain(secret);
-    expect(JSON.stringify(logger.warn.mock.calls)).toContain('connection_status_false_credential_account_attempted');
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('secret');
+    expect(JSON.stringify(logger.info.mock.calls)).not.toContain('secret');
   });
 
-  it('logs a reason code for accounts skipped before Slack API registration', async() => {
-    // risk: misconfigured/unsupported accounts cannot silently prevent webhook registration
+  it('logs a reason for accounts skipped before Slack API registration', async() => {
+    // risk: unsupported accounts must not look like successful webhook registrations
     const logger = { warn: vi.fn(), info: vi.fn() };
     const registrar = new SlackWorkspaceRegistrar({ registerWorkspace: vi.fn() } as any, new SlackWorkspaceAccountRegistry(), {
       getAccounts: async() => [{ account_id: 'empty', connected: false, credentialRequired: false }],
-      getIntegrationValue: async() => null,
-    } as any, { issue: async() => ({} as any) }, {} as any, { read: async() => undefined }, logger);
+    } as any, { issue: async() => ({} as any) }, {} as any, logger);
     await registrar.registerConnectedWorkspaces();
     expect(logger.warn).toHaveBeenCalledWith('[SlackWorkspaceRegistrar] workspace_registration_skipped', expect.objectContaining({ reason: 'credential_not_required', accountId: 'empty' }));
     expect(registrar.status()).toMatchObject({ signingSecretConfigured: false, workspaceRegistered: false });
   });
 
-  it('sends Slack API list methods through their normal broker-backed Web API shape', async() => {
-    // risk: routing API calls must remain account-scoped and omit archived channels
+  it('uses account-scoped broker-backed Slack Web API list methods', async() => {
+    // risk: workspace metadata reads must use the mapped Slack credential and exclude archived channels
     const transport = { call: vi.fn(async() => ({ status: 200, body: { ok: true, channels: [] } })) };
     const api = new SlackWebApiClient(transport as any, { resolve: vi.fn(async() => 'a1') } as any);
     await api.conversationsList('next', {} as any, 'a1');

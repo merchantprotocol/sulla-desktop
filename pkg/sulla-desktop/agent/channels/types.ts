@@ -71,11 +71,9 @@ export interface SlackRoutingSettings {
   ownerDms?: { agentId: string };
   askWhenRepoUnclear: boolean;
 }
-export type SlackTrustMode = 'workspace_members' | 'anyone' | 'picked_users';
 export interface SlackRoutingSettingsProvider {
   getSettings(): Promise<SlackRoutingSettings>;
   getOwnerUserId(): Promise<string | undefined>;
-  getTrustMode(): Promise<SlackTrustMode>;
 }
 
 export type SlackRoutingEventStatus = 'routed' | 'inbox' | 'untrusted' | 'ignored';

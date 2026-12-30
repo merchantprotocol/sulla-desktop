@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { SlackSystemContextIssuer } from '../integrations/slack/SlackSystemContextIssuer';
 import type { SlackWebApiClient } from '../integrations/slack/SlackWebApiClient';
-import type { InboundMessage, SenderAllowlist, SlackRoutingSettingsProvider, SlackTrustMode } from './types';
+import type { InboundMessage, SenderAllowlist, SlackRoutingSettingsProvider } from './types';
 import type { SlackWorkspaceAccountRegistry } from './SlackWorkspaceAccountRegistry';
 
 interface CachedTrust { trusted: boolean; expiresAt: number }
@@ -21,22 +21,13 @@ export class SlackWorkspaceMemberTrust implements SenderAllowlist {
     private readonly accounts: SlackWorkspaceAccountRegistry,
     private readonly issuer: Pick<SlackSystemContextIssuer, 'issue'>,
     private readonly legacyAllowlist: LegacyAllowlist,
-    private readonly routingSettings?: Pick<SlackRoutingSettingsProvider, 'getOwnerUserId' | 'getTrustMode'>,
+    private readonly routingSettings?: Pick<SlackRoutingSettingsProvider, 'getOwnerUserId'>,
     private readonly now: () => number = Date.now,
     private readonly logger: TrustLogger = console,
   ) {}
 
   async allows(message: InboundMessage): Promise<boolean> {
     if (message.channel !== 'slack' || !message.workspaceId || !message.senderId || message.senderId === 'USLACKBOT') return false;
-    let trustMode: SlackTrustMode = 'workspace_members';
-    try { trustMode = await this.routingSettings?.getTrustMode() ?? 'workspace_members' }
-    catch (error) {
-      this.logger.warn('[SlackWorkspaceMemberTrust] Slack trust mode lookup failed; using workspace membership', {
-        workspaceId: message.workspaceId,
-        errorName: error instanceof Error ? error.name : 'unknown',
-      });
-    }
-    if (trustMode === 'anyone') return true;
     try {
       if (await this.routingSettings?.getOwnerUserId() === message.senderId) return true;
     } catch (error) {
@@ -54,7 +45,6 @@ export class SlackWorkspaceMemberTrust implements SenderAllowlist {
       });
     }
 
-    if (trustMode === 'picked_users') return false;
     const key = `${message.workspaceId}:${message.senderId}`;
     const cached = this.cache.get(key);
     if (cached && cached.expiresAt > this.now()) {

@@ -2,11 +2,13 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { SlackSystemContextIssuer } from '@pkg/agent/integrations/slack/SlackSystemContextIssuer';
+import { AgentDefinitionModel } from '@pkg/agent/database/models/AgentDefinitionModel';
 import type { SlackWebApiClient } from '@pkg/agent/integrations/slack/SlackWebApiClient';
 import type { IntegrationService } from '@pkg/agent/services/IntegrationService';
 
-export interface SlackWorkspaceChannel { id: string; name: string; isMember: boolean }
-export interface SlackWorkspaceUser { id: string; name: string }
+export interface SlackWorkspaceChannel { id: string; name: string; workspaceId: string; isMember: boolean; isPrivate: boolean }
+export interface SlackWorkspaceUser { id: string; name: string; workspaceId: string }
+export interface SlackEnabledAgent { id: string; slug: string; name: string }
 
 /** Lists Slack channel and user picker data without returning message contents or credential values. */
 export class SlackWorkspaceChannelCatalog {
@@ -15,6 +17,7 @@ export class SlackWorkspaceChannelCatalog {
     private readonly integrations: Pick<IntegrationService, 'getAccounts'>,
     private readonly issuer: Pick<SlackSystemContextIssuer, 'issue'>,
     private readonly logger: Pick<Console, 'warn'> = console,
+    private readonly agents: Pick<typeof AgentDefinitionModel, 'list'> = AgentDefinitionModel,
   ) {}
 
   async listChannels(): Promise<SlackWorkspaceChannel[]> {
@@ -35,7 +38,7 @@ export class SlackWorkspaceChannelCatalog {
           const response = await this.api.conversationsList(cursor, context, account.account_id);
           for (const item of Array.isArray(response.channels) ? response.channels : []) {
             if (typeof item?.id !== 'string' || typeof item.name !== 'string') continue;
-            channels.set(item.id, { id: item.id, name: item.name, isMember: item.is_member === true });
+            channels.set(`${workspaceId}:${item.id}`, { id: item.id, name: item.name, workspaceId, isMember: item.is_member === true, isPrivate: item.is_private === true });
           }
           const next = response.response_metadata?.next_cursor;
           cursor = typeof next === 'string' && next ? next : undefined;
@@ -44,7 +47,7 @@ export class SlackWorkspaceChannelCatalog {
         this.warn('channel_list_failed', account.account_id, error);
       }
     }
-    return [...channels.values()].sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
+    return [...channels.values()].sort((left, right) => left.workspaceId.localeCompare(right.workspaceId) || left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
   }
 
   async listUsers(): Promise<SlackWorkspaceUser[]> {
@@ -66,7 +69,7 @@ export class SlackWorkspaceChannelCatalog {
           for (const item of Array.isArray(response.members) ? response.members : []) {
             const id = typeof item?.id === 'string' ? item.id : '';
             const name = typeof item?.name === 'string' ? item.name : '';
-            if (id && name && !users.has(id)) users.set(id, { id, name });
+            if (id && name) users.set(`${workspaceId}:${id}`, { id, name, workspaceId });
           }
           const next = response.response_metadata?.next_cursor;
           cursor = typeof next === 'string' && next ? next : undefined;
@@ -75,7 +78,15 @@ export class SlackWorkspaceChannelCatalog {
         this.warn('user_list_failed', account.account_id, error);
       }
     }
-    return [...users.values()].sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
+    return [...users.values()].sort((left, right) => left.workspaceId.localeCompare(right.workspaceId) || left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
+  }
+
+
+  async listAgents(): Promise<SlackEnabledAgent[]> {
+    const definitions = await this.agents.list();
+    return definitions.filter(agent => agent.enabled && agent.status !== 'archive' && typeof agent.slug === 'string' && agent.slug.trim())
+      .map(agent => ({ id: agent.slug, slug: agent.slug, name: agent.name }))
+      .sort((left, right) => left.name.localeCompare(right.name) || left.slug.localeCompare(right.slug));
   }
 
   private async routableAccounts(): Promise<Awaited<ReturnType<IntegrationService['getAccounts']>>> {
