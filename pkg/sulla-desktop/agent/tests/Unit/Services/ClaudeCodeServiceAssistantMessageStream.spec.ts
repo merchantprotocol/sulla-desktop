@@ -286,7 +286,7 @@ describe('ClaudeCodeService assistant message stream reconciliation', () => {
 });
 
 
-describe('Claude Code 2.1.347 launch contract', () => {
+describe('Claude Code pinned-CLI launch contract', () => {
   // Story: Jonathon can still launch Claude Code after its CLI is upgraded
   // Asked: 2026-12-14 · Source: Sulla chat and ACCEPTANCE A7
   // Catches: Sulla emitting an obsolete or incomplete streaming argv that the upgraded CLI rejects

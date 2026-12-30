@@ -91,4 +91,25 @@ describe('BrokeredModelCatalogService', () => {
     await expect(service.fetch(request('account-b'))).resolves.toEqual({ account: 'account-b' });
     expect(calls).toBe(2);
   });
+  // Story: When xAI raises its minimum Grok client version, Jonathon sees a clear "needs a version bump" error
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-f (epic review fix)
+  // Catches: the vault-broker path swallowing a Grok 426 as "no models" so the version-bump error never reaches the picker
+  it('rethrows a Grok 426 as an HTTP 426 error without caching it, while other providers still get no models', async() => {
+    let calls = 0;
+    const warnings: string[] = [];
+    const service = new BrokeredModelCatalogService(
+      new ProviderCatalogStrategyRegistry([]),
+      accounts,
+      { execute: async() => { calls += 1; throw new Error('upstream HTTP 426'); } },
+      new ExpiringRequestCache(new FixedClock(), 3),
+      { warn: message => warnings.push(message) },
+    );
+    const request = (providerId: string) => ({ providerId, accountId: 'synthetic-account', url: 'https://example.invalid/models', injections: [] });
+
+    await expect(service.fetch(request('grok'))).rejects.toThrow(/^HTTP 426:/);
+    await expect(service.fetch(request('grok'))).rejects.toThrow(/^HTTP 426:/);
+    expect(calls).toBe(2);
+    await expect(service.fetch(request('openai'))).resolves.toBeNull();
+    expect(warnings).toHaveLength(1);
+  });
 });

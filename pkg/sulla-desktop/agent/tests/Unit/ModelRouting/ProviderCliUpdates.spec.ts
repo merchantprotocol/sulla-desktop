@@ -6,8 +6,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildProviderCliInstallCommand, checkProviderCliVersions, newerCliRelease, installConfirmedProviderCli,
   getWorkerImageCliVersion, ProviderCliUpdateError, providerCliUpdateStageFromOutput,
+  ProviderCliSelectionStartupReconciler, clearStaleApprovedProviderCliSelections,
 } from '@pkg/backend/providerCliUpdates';
-import { assertConfirmedCliUpdate, withConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
+import { PROVIDER_CLI_PINS } from '@pkg/shared/providerCliSelection';
+import {
+  assertConfirmedCliUpdate, assertProviderCliSelectionWriteAllowed, withConfirmedCliUpdate,
+} from '@pkg/shared/providerCliUpdateAuthority';
 
 const mocks = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), run: vi.fn(), cliStatus: vi.fn(), fenceRun: vi.fn() }));
 // The install joins the provider CLI cache lease fence; here it is a pass-through spy (no database).
@@ -50,7 +54,8 @@ describe('provider CLI inventory and confirmed versioned updates', () => {
     const rows = await checkProviderCliVersions(['claude-code', 'codex', 'opencode', 'cursor', 'not-a-provider']);
     expect(rows.map(row => row.provider)).toEqual(['claude-code', 'codex', 'opencode', 'cursor']);
     expect(rows[0]).toMatchObject({ vmInstalled: 'claude-code 2.1.9', imageInstalled: 'claude 2.1.9', installedVersion: '2.1.9', latest: '2.2.0', updateAvailable: true, updateSupported: true });
-    expect(rows[1]).toMatchObject({ vmInstalled: 'codex 2.1.9', imageInstalled: 'codex 2.1.9', latest: '0.163.0', updateSupported: true });
+    // npm's `latest` (0.163.0 here) lags the checked-in pin, so the pin is the floor.
+    expect(rows[1]).toMatchObject({ vmInstalled: 'codex 2.1.9', imageInstalled: 'codex 2.1.9', latest: PROVIDER_CLI_PINS.codex, updateSupported: true });
     expect(rows[2]).toMatchObject({ vmInstalled: 'opencode 2.1.9', updateSupported: false, updateAvailable: false });
     expect(rows[3]).toMatchObject({ vmInstalled: 'cursor 2.1.9', updateSupported: false, updateAvailable: false });
     expect(rows[2].error).toMatch(/no safe versioned worker package update path/);
@@ -172,5 +177,112 @@ describe('provider CLI inventory and confirmed versioned updates', () => {
     await expect(withConfirmedCliUpdate(() => installConfirmedProviderCli('claude-code', '2.2.0'))).rejects.toThrow('release changed');
     expect(mocks.run).not.toHaveBeenCalled();
     expect(mocks.set).not.toHaveBeenCalled();
+  });
+});
+
+describe('latest provider CLI release never reports below the shipped pin', () => {
+  // Story: AI Models never offers a provider CLI older than the one Sulla 1.9.0 ships
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), S1 pin floor
+  // Catches: a lagging npm `latest` tag being offered as the newest release (a downgrade)
+  it('reports the npm release when it is newer than the pin', async() => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(() => ({ ok: true, json: () => ({ name: '@openai/codex', version: '9.0.0' }) })));
+    const [row] = await checkProviderCliVersions(['codex']);
+    expect(row).toMatchObject({ latest: '9.0.0' });
+  });
+});
+
+describe('startup clears approved CLI selections superseded by the image default', () => {
+  function reconciler(saved: unknown, imageDefaults: Record<string, string | undefined | Error>) {
+    const writes: Record<string, unknown>[] = [];
+    const logger = { log: vi.fn(), warn: vi.fn() };
+    const instance = new ProviderCliSelectionStartupReconciler({
+      settings: {
+        read: async() => {
+          if (saved instanceof Error) throw saved;
+          return saved;
+        },
+        write: async(value) => {
+          // The settings model refuses this key outside an approved update or image-default reconciliation.
+          assertProviderCliSelectionWriteAllowed();
+          writes.push(value);
+        },
+      },
+      readImageDefault: async(provider) => {
+        const value = imageDefaults[provider];
+        if (value instanceof Error) throw value;
+        return value;
+      },
+      pins:   PROVIDER_CLI_PINS,
+      logger: logger as unknown as Pick<Console, 'log' | 'warn'>,
+    });
+    return { instance, writes, logger };
+  }
+
+  // Story: Existing users move onto the newer image-default CLI instead of staying pinned to an older approval
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-e
+  // Catches: an old approved codex/claude version overriding the newer CLI baked into the 1.9.0 image
+  it('clears only approvals strictly older than the image default and keeps everything else', async() => {
+    const { instance, writes } = reconciler(
+      { codex: '0.170.0', 'claude-code': '2.1.358', opencode: '1.0.0' },
+      { codex: '0.180.0', 'claude-code': '2.1.358' },
+    );
+
+    await instance.clearSupersededApprovals();
+
+    expect(writes).toEqual([{ 'claude-code': '2.1.358', opencode: '1.0.0' }]);
+  });
+
+  // Story: A user's confirmed newer CLI update survives restart
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-e
+  // Catches: startup reconciliation wiping an approval that is newer than the image default
+  it('writes nothing when every approval is equal to or newer than the image default', async() => {
+    const { instance, writes } = reconciler({ codex: '0.181.0', 'claude-code': '2.1.358' }, { codex: '0.180.0', 'claude-code': '2.1.358' });
+
+    await instance.clearSupersededApprovals();
+
+    expect(writes).toEqual([]);
+  });
+
+  // Story: Stale approvals are still cleared when the worker image cannot be inspected
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-e
+  // Catches: an image probe failure leaving an approval older than the shipped pin in force
+  it('falls back to the checked-in pin when the image default is unreadable', async() => {
+    const { instance, writes } = reconciler(
+      { codex: '0.170.0', 'claude-code': PROVIDER_CLI_PINS['claude-code'] },
+      { codex: new Error('docker unavailable'), 'claude-code': undefined },
+    );
+
+    await instance.clearSupersededApprovals();
+
+    expect(writes).toEqual([{ 'claude-code': PROVIDER_CLI_PINS['claude-code'] }]);
+  });
+
+  // Story: A settings read or write failure at startup never loses the user's approved CLI versions
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-e
+  // Catches: startup rejecting, or treating an unreadable setting as empty and overwriting it
+  it('preserves the saved setting and resolves when reading or writing fails', async() => {
+    const unreadable = reconciler(new Error('db down'), { codex: '0.180.0' });
+    await expect(unreadable.instance.clearSupersededApprovals()).resolves.toBeUndefined();
+    expect(unreadable.writes).toEqual([]);
+
+    const failingWrite = new ProviderCliSelectionStartupReconciler({
+      settings:         { read: async() => ({ codex: '0.170.0' }), write: async() => { throw new Error('db down') } },
+      readImageDefault: async() => '0.180.0',
+      pins:             PROVIDER_CLI_PINS,
+      logger:           { log: vi.fn(), warn: vi.fn() } as unknown as Pick<Console, 'log' | 'warn'>,
+    });
+    await expect(failingWrite.clearSupersededApprovals()).resolves.toBeUndefined();
+  });
+
+  // Story: Clearing stale approvals touches only the approved-versions setting, never task CLI snapshots
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-e
+  // Catches: the startup sweep rewriting other settings or a task's pinned CLI snapshot
+  it('writes only the approved-versions setting from the startup entry point', async() => {
+    mocks.get.mockResolvedValue({ codex: '0.0.1', 'claude-code': '99.0.0' });
+
+    await clearStaleApprovedProviderCliSelections();
+
+    expect(mocks.set).toHaveBeenCalledTimes(1);
+    expect(mocks.set).toHaveBeenCalledWith('approvedProviderCliVersions', { 'claude-code': '99.0.0' }, 'json');
   });
 });
