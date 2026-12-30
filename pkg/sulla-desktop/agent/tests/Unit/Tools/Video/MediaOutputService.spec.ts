@@ -61,4 +61,16 @@ describe('MediaOutputService', () => {
     await writeFile(input, 'x');
     await expect(hostOutputService(dir).allocate('trim', 'mp4', path.join(dir, 'o.mp4'), [input], 1e15)).rejects.toThrow(/disk full at/);
   });
+
+  // Story: Transcript/caption/EDL/concat sidecars never overwrite a file the user already has
+  // Asked: 2026-12-29 · Source: Coding Manager brief (#4807 sidecar overwrite guard)
+  // Catches: a video tool silently clobbering (or later cleaning up) an existing .srt/.txt/.edl.json
+  it('refuseExisting rejects when any sidecar exists and passes when none do', async() => {
+    const svc = hostOutputService(dir);
+    const txt = path.join(dir, 'a.txt');
+    const srt = path.join(dir, 'a.srt');
+    await expect(svc.refuseExisting([txt, srt])).resolves.toBeUndefined();
+    await writeFile(srt, 'x');
+    await expect(svc.refuseExisting([txt, srt])).rejects.toThrow(/output already exists/);
+  });
 });
