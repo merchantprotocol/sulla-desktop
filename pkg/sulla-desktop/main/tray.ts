@@ -16,6 +16,7 @@ import Electron from 'electron';
 import { State, VMBackend } from '@pkg/backend/backend';
 import { DataDiskHealthParser, DataDiskHealthService, type DataDiskHealthStatus } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
 import { Settings } from '@pkg/config/settings';
+import { PublicLinks } from '@pkg/config/publicLinks';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import mainEvents from '@pkg/main/mainEvents';
 import { checkConnectivity } from '@pkg/main/networking';
@@ -119,7 +120,7 @@ export class Tray {
           label: 'Documentation',
           icon:  path.join(paths.resources, 'icons', 'book-open-16.png'),
           click() {
-            openUrlInApp('https://sulladesktop.com/docs');
+            openUrlInApp(PublicLinks.documentation);
           },
         },
         {
@@ -127,7 +128,7 @@ export class Tray {
           label: 'Discussions',
           icon:  path.join(paths.resources, 'icons', 'messages-circle-16.png'),
           click() {
-            openUrlInApp('https://sulladesktop.com/support');
+            openUrlInApp(PublicLinks.support);
           },
         },
         { type: 'separator' },
@@ -136,7 +137,7 @@ export class Tray {
           label: 'Issues',
           icon:  path.join(paths.resources, 'icons', 'issue-opened-16.png'),
           click() {
-            openUrlInApp('https://sulladesktop.com/support');
+            openUrlInApp(PublicLinks.support);
           },
         },
         { type: 'separator' },
