@@ -32,6 +32,8 @@ export class TrackedFileChangedDuringScanError extends Error {
 
 export class SullaFilesWatcherTrackedRoots {
   private static readonly MAX_CONSECUTIVE_FILE_FAILURES = 25;
+  private static readonly CHANGED_FILE_RESCAN_INITIAL_DELAY_MS = 5_000;
+  private static readonly CHANGED_FILE_RESCAN_MAX_DELAY_MS = 5 * 60_000;
   private static readonly PER_FILE_HTTP_STATUSES = new Set([400, 409, 412, 413, 422, 428]);
   private static readonly MAX_ERROR_BODY_CHARS = 240;
   private static readonly MAX_TRACKED_FILE_BYTES = 16 * 1024 * 1024 * 1024;
@@ -42,7 +44,12 @@ export class SullaFilesWatcherTrackedRoots {
   private readonly failedFileStamps = new Map<string, { stamp:string; reason:string }>();
   private readonly scans = new Map<string, Promise<void>>();
   private readonly queuedRescans = new Set<string>();
+  private readonly changedFileRescanTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly changedFileRescanDelays = new Map<string, number>();
+  private readonly changedFileRescanSkippedRoots = new Set<string>();
+  private readonly removedRoots = new Set<string>();
   private fingerprintsLoaded = false;
+  private stopped = false;
 
   constructor(private readonly context:{
     filesRequests:SullaFilesWatcherRequestService;
@@ -62,6 +69,9 @@ export class SullaFilesWatcherTrackedRoots {
   }
 
   watchRoot(id:string, rootPath:string):void {
+    this.stopped = false;
+    this.removedRoots.delete(id);
+    this.clearChangedFileRescan(id, true);
     this.watchers.get(id)?.close();
     try {
       this.watchers.set(id, fs.watch(rootPath, { recursive: process.platform !== 'linux', persistent: false }, () => {
@@ -83,6 +93,10 @@ export class SullaFilesWatcherTrackedRoots {
   }
 
   async forgetRoot(id:string):Promise<void> {
+    this.removedRoots.add(id);
+    this.clearChangedFileRescan(id, true);
+    this.changedFileRescanSkippedRoots.delete(id);
+    this.queuedRescans.delete(id);
     this.watchers.get(id)?.close();
     this.watchers.delete(id);
     this.clearFailedFiles(id);
@@ -92,9 +106,40 @@ export class SullaFilesWatcherTrackedRoots {
   }
 
   shutdown():void {
+    this.stopped = true;
+    for (const id of new Set([...this.watchers.keys(), ...this.scans.keys()])) this.removedRoots.add(id);
     for (const watcher of this.watchers.values()) watcher.close();
     this.watchers.clear();
     this.failedFileStamps.clear();
+    for (const timer of this.changedFileRescanTimers.values()) clearTimeout(timer);
+    this.changedFileRescanTimers.clear();
+    this.changedFileRescanDelays.clear();
+    this.changedFileRescanSkippedRoots.clear();
+    this.queuedRescans.clear();
+  }
+
+  private clearChangedFileRescan(id:string, resetDelay = false):void {
+    const timer = this.changedFileRescanTimers.get(id);
+    if (timer) clearTimeout(timer);
+    this.changedFileRescanTimers.delete(id);
+    if (resetDelay) this.changedFileRescanDelays.delete(id);
+  }
+
+  private scheduleChangedFileRescan(id:string, rootPath:string):void {
+    if (this.stopped || this.removedRoots.has(id)) return;
+    this.clearChangedFileRescan(id);
+    const previous = this.changedFileRescanDelays.get(id) ?? 0;
+    const delay = Math.min(previous ? previous * 2 : SullaFilesWatcherTrackedRoots.CHANGED_FILE_RESCAN_INITIAL_DELAY_MS,
+      SullaFilesWatcherTrackedRoots.CHANGED_FILE_RESCAN_MAX_DELAY_MS);
+    this.changedFileRescanDelays.set(id, delay);
+    const timer = setTimeout(() => {
+      if (this.changedFileRescanTimers.get(id) !== timer) return;
+      this.changedFileRescanTimers.delete(id);
+      if (this.stopped || this.removedRoots.has(id)) return;
+      this.scanBrokeredRoot(id, rootPath).catch(error => console.warn(`[SullaFiles] tracked root ${ id } delayed scan failed:`, error));
+    }, delay);
+    timer.unref?.();
+    this.changedFileRescanTimers.set(id, timer);
   }
 
   private clearFailedFiles(id:string):void {
@@ -164,11 +209,24 @@ export class SullaFilesWatcherTrackedRoots {
   }
 
   private scanBrokeredRoot(id:string, rootPath:string):Promise<void> {
+    if (this.stopped || this.removedRoots.has(id)) return Promise.resolve();
+    this.clearChangedFileRescan(id);
     const running = this.scans.get(id);
     if (running) { this.queuedRescans.add(id); return running }
     const scan = this.scanBrokeredRootNow(id, rootPath).finally(() => {
       if (this.scans.get(id) === scan) this.scans.delete(id);
-      if (this.queuedRescans.delete(id)) this.scanBrokeredRoot(id, rootPath).catch(error => console.warn(`[SullaFiles] tracked root ${ id } scan failed:`, error));
+      const changedFileWasSkipped = this.changedFileRescanSkippedRoots.delete(id);
+      if (this.stopped || this.removedRoots.has(id)) {
+        this.queuedRescans.delete(id);
+        return;
+      }
+      if (this.queuedRescans.delete(id)) {
+        this.scanBrokeredRoot(id, rootPath).catch(error => console.warn(`[SullaFiles] tracked root ${ id } scan failed:`, error));
+      } else if (changedFileWasSkipped) {
+        this.scheduleChangedFileRescan(id, rootPath);
+      } else {
+        this.changedFileRescanDelays.delete(id);
+      }
     });
     this.scans.set(id, scan);
     return scan;
@@ -291,7 +349,7 @@ export class SullaFilesWatcherTrackedRoots {
 
             if (error instanceof TrackedFileChangedDuringScanError || code === 'ENOENT') {
               failures.push(`${ relative } changed during inspection and was skipped for a later scan`);
-              this.queuedRescans.add(id);
+              this.changedFileRescanSkippedRoots.add(id);
               consecutiveFailures = 0;
               continue;
             }
@@ -346,7 +404,7 @@ export class SullaFilesWatcherTrackedRoots {
               } catch (error) {
                 if (!(error instanceof TrackedFileChangedDuringScanError)) throw error;
                 failures.push(`${ relative } changed after Files accepted the upload; it was recorded and queued for a later scan`);
-                this.queuedRescans.add(id);
+                this.changedFileRescanSkippedRoots.add(id);
                 consecutiveFailures = 0;
                 continue;
               }
