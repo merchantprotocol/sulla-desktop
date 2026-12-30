@@ -77,4 +77,16 @@ describe.skipIf(!databaseUrl)('Files has no 64 MiB file cap (real app, real Post
     const reply = await raw('GET', `/v1/fuse/files/${ fileId }/content`, { range: `bytes=${ SIZE + 5 }-${ SIZE + 10 }` });
     expect(reply.status).toBe(416);
   });
+
+  // Catches: a stale mount handle reading a newer version's bytes (the FUSE client maps this 412 to ESTALE) or a valid pin being refused.
+  it('honors If-Match: the current version is served, a stale one gets 412 with the current ETag', async() => {
+    const head = await raw('GET', `/v1/fuse/files/${ fileId }/content`, { range: 'bytes=0-3' });
+    const etag = head.headers.etag as string;
+    expect(etag).toMatch(/^"[0-9a-f-]{36}"$/);
+    const pinned = await raw('GET', `/v1/fuse/files/${ fileId }/content`, { range: 'bytes=0-3', 'if-match': etag });
+    expect(pinned.status).toBe(206);
+    const stale = await raw('GET', `/v1/fuse/files/${ fileId }/content`, { range: 'bytes=0-3', 'if-match': '"00000000-0000-4000-8000-000000000000"' });
+    expect(stale.status).toBe(412);
+    expect(stale.headers.etag).toBe(etag);
+  });
 });
