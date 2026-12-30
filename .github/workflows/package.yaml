@@ -250,7 +250,13 @@ jobs:
       # the other — each architecture stands on its own.
       fail-fast: false
       matrix: ${{ fromJson(needs.ref-guard.outputs.matrix) }}
-    runs-on: ${{ matrix.runs-on }}
+    # GitHub's standard arm64 macOS pool (macos-15) often fails to hand out a
+    # runner within ~15 minutes, and the job is then cancelled ("not acquired
+    # by Runner of type hosted"). Package runner retry re-runs only that leg;
+    # on a re-run attempt the arm64 leg moves to the separate macos-26 arm64
+    # pool (also a free standard runner) so it does not wait on the same
+    # exhausted queue again. x64 and the first attempt are unchanged.
+    runs-on: ${{ (matrix.arch == 'aarch64' && github.run_attempt > 1) && 'macos-26' || matrix.runs-on }}
     steps:
     # A mac leg can't package without its runtime bundle. Stop at once when
     # the runtime build failed or was never picked up by a runner, instead of
