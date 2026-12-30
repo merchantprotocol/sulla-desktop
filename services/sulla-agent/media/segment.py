@@ -32,6 +32,10 @@ class SegmentArgumentParser(argparse.ArgumentParser):
 class MediaProbe:
     """Read source dimensions and the nominal video frame rate via ffprobe."""
 
+    MIN_FPS = Fraction(1)
+    MAX_FPS = Fraction(120)
+    DEFAULT_FPS = Fraction(30)
+
     def __init__(self, ffprobe: str) -> None:
         self.ffprobe = ffprobe
 
@@ -66,13 +70,22 @@ class MediaProbe:
         try:
             width = int(stream["width"])
             height = int(stream["height"])
-            rate_text = stream.get("avg_frame_rate") or stream.get("r_frame_rate")
-            rate = Fraction(rate_text)
-        except (KeyError, TypeError, ValueError, ZeroDivisionError) as error:
-            raise ValueError("input video has invalid dimensions or frame rate") from error
-        if width < 1 or height < 1 or rate <= 0:
-            raise ValueError("input video has invalid dimensions or frame rate")
-        return width, height, rate
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("input video has invalid dimensions") from error
+        if width < 1 or height < 1:
+            raise ValueError("input video has invalid dimensions")
+        return width, height, self._usable_rate(stream)
+
+    def _usable_rate(self, stream: dict) -> Fraction:
+        """Pick a sane constant rate; MediaRecorder WebM often reports avg 0/0 and r 1000/1."""
+        for key in ("avg_frame_rate", "r_frame_rate"):
+            try:
+                rate = Fraction(stream.get(key) or "0/1")
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+            if self.MIN_FPS <= rate <= self.MAX_FPS:
+                return rate
+        return self.DEFAULT_FPS
 
 
 class PersonMaskModel:
@@ -188,7 +201,7 @@ class FFmpegFramePipe:
         self.decoder_errors: BinaryIO | None = None
         self.encoder_errors: BinaryIO | None = None
 
-    def start_decoder(self, input_path: Path) -> None:
+    def start_decoder(self, input_path: Path, frame_rate: Fraction) -> None:
         self.decoder_errors = tempfile.TemporaryFile()
         command = [
             self.ffmpeg,
@@ -201,7 +214,9 @@ class FFmpegFramePipe:
             "-map",
             "0:v:0",
             "-fps_mode",
-            "passthrough",
+            "cfr",
+            "-r",
+            f"{frame_rate.numerator}/{frame_rate.denominator}",
             "-pix_fmt",
             "rgb24",
             "-f",
@@ -373,7 +388,7 @@ class SegmentationEngine:
         frame_bytes = width * height * 3
         frames = 0
         try:
-            self.pipe.start_decoder(input_path)
+            self.pipe.start_decoder(input_path, frame_rate)
             self.pipe.start_encoder(input_path, output_path, width, height, frame_rate)
             while True:
                 raw_frame = self.pipe.read_frame(frame_bytes)
