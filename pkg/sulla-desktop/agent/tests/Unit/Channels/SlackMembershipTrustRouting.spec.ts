@@ -478,9 +478,12 @@ describe('Slack settings IPC and data sources', () => {
     expect(registrar.status()).toMatchObject({ workspaceRegistered: false, claimStatus: 'unknown', lastRegistrationError: 'workspace_claimed' });
   });
 
-  it.each(['ownership_mismatch', 'slack_verification_unavailable'] as const)(
-    'keeps Cloud %s visible without counting the workspace as registered', async(reason) => {
-      const registrar = new SlackWorkspaceRegistrar({ registerWorkspace: async() => { throw new Error(reason) } } as any,
+  it.each([[403, 'ownership_mismatch'], [502, 'verification_unavailable']] as const)(
+    'maps Cloud HTTP %s to lastRegistrationError %s', async(status, reason) => {
+      const requestCloud = vi.fn(async() => new Response(JSON.stringify({ error: reason }), { status }));
+      const cloud = new SlackCloudClient(requestCloud as any, async() => 'device-1', async() => 'user-1',
+        async() => ({ ts: 10, signature: 'device-proof' } as any));
+      const registrar = new SlackWorkspaceRegistrar(cloud as any,
         new SlackWorkspaceAccountRegistry(), { getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }] } as any,
         { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
           botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any, { warn: vi.fn(), info: vi.fn() });
@@ -579,13 +582,14 @@ describe('Slack Cloud workspace registration contract', () => {
   });
 
   it.each([
-    [403, 'ownership_mismatch'],
-    [409, 'workspace_claimed'],
-    [502, 'slack_verification_unavailable'],
-  ] as const)('preserves the recognized Cloud %s ownership error', async(status, error) => {
+    [403, 'ownership_mismatch', 'ownership_mismatch'],
+    [409, 'workspace_claimed', 'workspace_claimed'],
+    [502, 'verification_unavailable', 'verification_unavailable'],
+    [502, 'slack_verification_unavailable', 'verification_unavailable'],
+  ] as const)('preserves Cloud %s error %s as %s', async(status, cloudError, expectedError) => {
     // risk: Cloud ownership outcomes must be mapped explicitly so registration status stays truthful
-    const requestCloud = vi.fn(async() => new Response(JSON.stringify({ error }), { status }));
+    const requestCloud = vi.fn(async() => new Response(JSON.stringify({ error: cloudError }), { status }));
     const cloud = new SlackCloudClient(requestCloud as any, async() => 'device-1', async() => 'user-1', async() => ({ ts: 10, signature: 'device-proof' } as any));
-    await expect(cloud.registerWorkspace('A1', 'T1', 'slack-account-1')).rejects.toThrow(error);
+    await expect(cloud.registerWorkspace('A1', 'T1', 'slack-account-1')).rejects.toThrow(expectedError);
   });
 });

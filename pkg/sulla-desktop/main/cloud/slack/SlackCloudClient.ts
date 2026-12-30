@@ -51,15 +51,16 @@ export class SlackCloudClient {
     });
     if (!response.ok) {
       const result = await response.json().catch(() => ({})) as { error?: string };
-      const cloudErrors: Record<number, string> = {
-        409: 'workspace_claimed',
-        403: 'ownership_mismatch',
-        502: 'slack_verification_unavailable',
+      const cloudErrors: Record<number, Record<string, string>> = {
+        409: { workspace_claimed: 'workspace_claimed' },
+        403: { ownership_mismatch: 'ownership_mismatch' },
+        502: {
+          verification_unavailable: 'verification_unavailable',
+          slack_verification_unavailable: 'verification_unavailable',
+        },
       };
-      const expectedError = cloudErrors[response.status];
-      throw new Error(expectedError && result.error === expectedError
-        ? expectedError
-        : `Slack workspace registration failed (${response.status})`);
+      const mappedError = typeof result.error === 'string' ? cloudErrors[response.status]?.[result.error] : undefined;
+      throw new Error(mappedError ?? `Slack workspace registration failed (${response.status})`);
     }
     if (method === 'DELETE') return { ok: true, signingSecretStored: false, claimStatus: 'unknown' };
     const result = await response.json().catch(() => ({})) as { ok?: unknown; signingSecretStored?: unknown; claimStatus?: unknown };
