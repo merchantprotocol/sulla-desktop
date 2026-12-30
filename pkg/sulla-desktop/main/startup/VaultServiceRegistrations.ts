@@ -48,7 +48,29 @@ export class VaultServiceRegistrations implements LifecycleRegistrationProvider 
       },
     );
 
-    lifecycle.registerOnce('sulla-files-runtime', ['vault'],
+    // Recovery is a process-start operation, not a vault lifecycle operation.
+    // In particular, a later unlock must never rename a session Capture Studio
+    // is currently writing into .in-progress.
+    lifecycle.registerOnce('capture-session-recovery', [],
+      async() => {
+        const { markCaptureSessionRecoveryComplete } = await import('@pkg/main/captureStudioRpc');
+        try {
+          const { CaptureSessionRecovery } = await import('@pkg/pages/capture-studio/services/CaptureSessionRepository');
+          const paths = (await import('@pkg/utils/paths')).default;
+          const capturesRoot = path.join(paths.sullaHome, 'captures');
+          const recovered = new CaptureSessionRecovery(capturesRoot).recover();
+          if (recovered) console.log(`[Capture Studio] recovered ${ recovered } interrupted session(s)`);
+        } catch (error) {
+          console.warn('[Capture Studio] interrupted session recovery failed:', error);
+        } finally {
+          markCaptureSessionRecoveryComplete();
+        }
+      },
+      async() => { /* one process-start recovery pass; no teardown */ },
+      { persistOnRestart: true, retry: false },
+    );
+
+    lifecycle.registerOnce('sulla-files-runtime', ['vault', 'capture-session-recovery'],
       async() => {
         const { startSullaFilesSourceGateway, stopSullaFilesSourceGateway } = await import('@pkg/main/sullaFilesSourceGateway');
         const { getSullaFilesWatcher } = await import('@pkg/main/sullaFilesWatcher');
@@ -60,15 +82,8 @@ export class VaultServiceRegistrations implements LifecycleRegistrationProvider 
           const { awaitWithBudget } = await import('@pkg/utils/awaitWithBudget');
           const { traceAsync, traceEvent } = await import('@pkg/utils/startupTrace');
           const filesStartup = (async() => {
-            const { CaptureSessionRecovery } = await import('@pkg/pages/capture-studio/services/CaptureSessionRepository');
             const { BuiltInRecordingsRootRegistrar } = await import('@pkg/main/BuiltInRecordingsRootRegistrar');
             const { getSullaFilesRootRegistry } = await import('@pkg/main/sullaFilesRootRegistry');
-            const paths = (await import('@pkg/utils/paths')).default;
-            const capturesRoot = path.join(paths.sullaHome, 'captures');
-            await traceAsync('startup: recover interrupted capture sessions', async() => {
-              const recovered = new CaptureSessionRecovery(capturesRoot).recover();
-              if (recovered) console.log(`[Capture Studio] recovered ${ recovered } interrupted session(s)`);
-            }).catch(error => console.warn('[Capture Studio] interrupted session recovery failed:', error));
             await traceAsync('startup: register built-in Recordings root', () => new BuiltInRecordingsRootRegistrar(
               getSullaFilesRootRegistry(), watcher,
             ).register()).catch(error => console.warn('[SullaFiles] built-in Recordings root registration failed:', error));
