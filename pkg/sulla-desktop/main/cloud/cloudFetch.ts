@@ -25,6 +25,8 @@ export async function cloudRequest(method: string, path: string, options: {
   headers?: Record<string, string>;
   body?: BodyInit | null;
   responseType?: 'json' | 'text';
+  /** Account reference only: Vault resolves the Slack signing secret and injects it on its fixed registration route. */
+  vaultSlackSigningSecretAccountId?: string;
 } = {}): Promise<Response> {
   if (!path.startsWith('/') || path.startsWith('//')) throw new Error('Sulla Cloud path must be relative');
   // First run holds the Cloud session in main-process memory until the vault
@@ -33,6 +35,7 @@ export async function cloudRequest(method: string, path: string, options: {
   // whether a vault already exists). Use the in-memory session directly.
   const firstRunToken = usesContainerVaultAuthority() ? getPendingCredential('sulla-cloud')?.values.access_token : undefined;
   if (!usesContainerVaultAuthority() || firstRunToken) {
+    if (options.vaultSlackSigningSecretAccountId) throw new Error('Slack signing-secret injection requires the Vault broker');
     const token = firstRunToken || await getCurrentAccessToken();
     if (!token) throw new Error('Not signed in to Sulla Cloud');
     return fetch(`${ CLOUD_ORIGIN }${ path }`, {
@@ -64,6 +67,7 @@ export async function cloudRequest(method: string, path: string, options: {
     const result = await client.sullaCloudRequest({
       method, path, headers: options.headers, body, bodyEncoding,
       responseType: options.responseType ?? 'json',
+      ...(options.vaultSlackSigningSecretAccountId ? { slackSigningSecretAccountId: options.vaultSlackSigningSecretAccountId } : {}),
     });
     const responseBody = typeof result.body === 'string' ? result.body : JSON.stringify(result.body ?? null);
     return new Response(responseBody, { status: result.status, headers: result.headers });

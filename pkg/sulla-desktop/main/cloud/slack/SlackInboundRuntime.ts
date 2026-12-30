@@ -20,7 +20,6 @@ import { SlackRoutingSettingsService } from '@pkg/agent/channels/SlackRoutingSet
 import { SlackRoutingDeliveryObserver } from '@pkg/agent/channels/SlackRoutingDeliveryObserver';
 import { ExistingSlackJobSender, LocalSlackChatSender, ConversationHistorySlackThreadFactory } from './SlackInboundServices';
 import { SlackA2aEnvelopeAdapter } from './SlackA2aEnvelopeAdapter';
-import { SlackA2aInboundDelivery } from './SlackA2aInboundDelivery';
 import { SlackCloudClient, type SlackInboundFrame } from './SlackCloudClient';
 import { SlackWorkspaceChannelCatalog } from './SlackWorkspaceChannelCatalog';
 import { SlackRoutingIpcRegistrar } from './SlackRoutingIpcRegistrar';
@@ -55,10 +54,10 @@ export class SlackInboundRuntime {
     this.workspaceRegistrar = new SlackWorkspaceRegistrar(cloud, this.accountsByTeam, integrations, issuer, api);
     void this.registerWorkspacesBestEffort();
     const delivery = new ChannelInboundDelivery(new LocalSlackChatSender(), new ExistingSlackJobSender());
-    const a2aDelivery = new SlackA2aInboundDelivery({
+    const a2aInbox = {
       receiveRemoteA2a: async envelope => (await import('@pkg/agent/services/BackendGraphWebSocketService')).getBackendGraphWebSocketService().receiveRemoteA2a(envelope),
-    }, routingEvents);
-    this.processor = processor ?? new InboundEventProcessor(new SlackChannelAdapter(this.accountsByTeam), bindings, router, delivery, ids => cloud.ack(ids), a2aDelivery);
+    };
+    this.processor = processor ?? new InboundEventProcessor(new SlackChannelAdapter(this.accountsByTeam), bindings, router, delivery, ids => cloud.ack(ids), a2aInbox, routingEvents);
     if (!processor) {
       const channels = new SlackWorkspaceChannelCatalog(api, integrations, issuer);
       new SlackRoutingIpcRegistrar(channels, routingEvents, this.workspaceRegistrar).register(getIpcMainProxy());

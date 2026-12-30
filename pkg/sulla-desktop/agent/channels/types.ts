@@ -35,7 +35,7 @@ export interface ConversationBinding {
 }
 export interface ConversationBindingRepository {
   findThread(channel: ChannelName, workspaceId: string, conversationId: string, threadKey: string): Promise<ConversationBinding | null>;
-  findFallback(kind: 'dm_person' | 'inbox' | 'channel', channel: ChannelName, workspaceId: string, senderId?: string, conversationId?: string): Promise<ConversationBinding | null>;
+  findFallback(kind: 'dm_person' | 'inbox', channel: ChannelName, workspaceId: string, senderId?: string): Promise<ConversationBinding | null>;
   save(binding: ConversationBinding): Promise<ConversationBinding>;
   claimReceipt(channel: ChannelName, eventId: string): Promise<boolean>;
   completeReceipt(channel: ChannelName, eventId: string): Promise<void>;
@@ -50,7 +50,7 @@ export interface RemoteA2aInboundSink { receiveRemoteA2a(envelope: A2aInboundEnv
 export interface SenderAllowlist { allows(message: InboundMessage): Promise<boolean> }
 export interface ThreadContextSource { fetchRecent(workspaceId: string, conversationId: string, threadKey: string, limit: number): Promise<string[]> }
 export interface PersistentThreadFactory {
-  create(title: string, metadata: { channel: ChannelName; workspaceId: string; conversationId: string; senderId?: string; kind: BindingKind; agentId?: string }): Promise<string>;
+  create(title: string, metadata: { channel: ChannelName; workspaceId: string; conversationId: string; senderId?: string }): Promise<string>;
 }
 export interface ChannelEventHandler { handle(frame: Record<string, unknown>): Promise<void> }
 

@@ -1,7 +1,6 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { createHash } from 'node:crypto';
 import { getIntegrationService, type IntegrationService } from '@pkg/agent/services/IntegrationService';
 import { SlackAccountResolver } from '@pkg/agent/integrations/slack/SlackAccountResolver';
 import { BrokerSlackApiTransport } from '@pkg/agent/integrations/slack/BrokerSlackApiTransport';
@@ -16,21 +15,10 @@ export interface SlackWorkspaceRegistrationStatus {
   lastRegistrationError?: string;
 }
 interface WarningLogger { warn(message: string, detail?: unknown): void; info(message: string, detail?: unknown): void }
-interface SlackSigningSecretReader { read(accountId: string): Promise<string | undefined> }
-
-/** Reads the optional integration credential through the integration service without logging it. */
-export class IntegrationServiceSlackSigningSecretReader implements SlackSigningSecretReader {
-  constructor(private readonly integrations: Pick<IntegrationService, 'getIntegrationValue'>) {}
-  async read(accountId: string): Promise<string | undefined> {
-    const value = await this.integrations.getIntegrationValue('slack', 'signing_secret', accountId);
-    return typeof value?.value === 'string' && value.value.trim() ? value.value.trim() : undefined;
-  }
-}
-
 /** Registers each credential-capable Slack workspace and detects signing-secret changes without retaining plaintext. */
 export class SlackWorkspaceRegistrar {
   private readonly api: SlackWebApiClient;
-  private readonly registeredSecretHashes = new Map<string, string>();
+  private readonly registeredAccounts = new Map<string, { registeredAt: number; signingSecretStored: boolean }>();
   private readonly registeringAccounts = new Set<string>();
   private readonly warnedReasons = new Set<string>();
   private signingSecretConfigured = false;
@@ -39,10 +27,9 @@ export class SlackWorkspaceRegistrar {
   constructor(
     private readonly cloud: SlackCloudClient,
     private readonly accountsByTeam: SlackWorkspaceAccountRegistry,
-    private readonly integrations: Pick<IntegrationService, 'getAccounts' | 'getIntegrationValue'> = getIntegrationService(),
+    private readonly integrations: Pick<IntegrationService, 'getAccounts'> = getIntegrationService(),
     private readonly issuer: Pick<SlackSystemContextIssuer, 'issue'> = new SlackSystemContextIssuer(),
     api?: SlackWebApiClient,
-    private readonly secrets: SlackSigningSecretReader = new IntegrationServiceSlackSigningSecretReader(integrations),
     private readonly logger: WarningLogger = console,
   ) {
     this.api = api ?? new SlackWebApiClient(new BrokerSlackApiTransport(), new SlackAccountResolver(integrations));
@@ -76,12 +63,9 @@ export class SlackWorkspaceRegistrar {
       }
       this.registeringAccounts.add(account.account_id);
       try {
-        const signingSecret = await this.readSigningSecret(account.account_id);
-        this.signingSecretConfigured = this.signingSecretConfigured || Boolean(signingSecret);
-        if (!signingSecret) this.warnOnce(`${account.account_id}:signing_secret_missing`, 'signing_secret_missing', account.account_id);
-        const signingSecretHash = this.fingerprint(signingSecret);
-        if (this.registeredSecretHashes.get(account.account_id) === signingSecretHash) {
-          this.warnOnce(`${account.account_id}:already_registered`, 'workspace_already_registered', account.account_id);
+        const prior = this.registeredAccounts.get(account.account_id);
+        if (prior && Date.now() - prior.registeredAt < 5 * 60 * 1000) {
+          this.signingSecretConfigured = this.signingSecretConfigured || prior.signingSecretStored;
           continue;
         }
         const context = await this.issuer.issue(account.account_id);
@@ -103,24 +87,19 @@ export class SlackWorkspaceRegistrar {
           this.skip('missing_app_id', account.account_id);
           continue;
         }
-        const result = await this.cloud.registerWorkspace(apiAppId, teamId, signingSecret);
-        if (signingSecret && !result.signingSecretStored) {
-          this.lastRegistrationError = 'signing_secret_not_stored';
-          this.warnOnce(`${account.account_id}:signing_secret_not_stored`, 'signing_secret_not_stored', account.account_id);
-          continue;
-        } else {
-          this.lastRegistrationError = undefined;
-        }
-        this.registeredSecretHashes.set(account.account_id, signingSecretHash);
+        const result = await this.cloud.registerWorkspace(apiAppId, teamId, account.account_id);
+        this.signingSecretConfigured = this.signingSecretConfigured || result.signingSecretStored;
+        this.lastRegistrationError = undefined;
+        this.registeredAccounts.set(account.account_id, { registeredAt: Date.now(), signingSecretStored: result.signingSecretStored });
         this.logger.info('[SlackWorkspaceRegistrar] workspace_registered', {
           teamId,
           accountId: account.account_id,
-          signingSecretConfigured: Boolean(signingSecret),
+          signingSecretConfigured: result.signingSecretStored,
           signingSecretStored: result.signingSecretStored,
         });
       } catch (error) {
         if (error instanceof Error && error.message === 'workspace_claimed') {
-          this.registeredSecretHashes.set(account.account_id, this.fingerprint(undefined));
+          this.registeredAccounts.set(account.account_id, { registeredAt: Date.now(), signingSecretStored: false });
           this.lastRegistrationError = undefined;
           this.warnOnce(`${account.account_id}:workspace_claimed`, 'workspace_claimed', account.account_id);
           continue;
@@ -140,21 +119,9 @@ export class SlackWorkspaceRegistrar {
   status(): SlackWorkspaceRegistrationStatus {
     return {
       signingSecretConfigured: this.signingSecretConfigured,
-      workspaceRegistered: this.registeredSecretHashes.size > 0,
+      workspaceRegistered: this.registeredAccounts.size > 0,
       ...(this.lastRegistrationError ? { lastRegistrationError: this.lastRegistrationError } : {}),
     };
-  }
-
-  private async readSigningSecret(accountId: string): Promise<string | undefined> {
-    try { return await this.secrets.read(accountId) }
-    catch (error) {
-      this.warnOnce(`${accountId}:signing_secret_unavailable`, 'signing_secret_unavailable', accountId, error);
-      return undefined;
-    }
-  }
-
-  private fingerprint(secret: string | undefined): string {
-    return secret ? createHash('sha256').update(secret, 'utf8').digest('hex') : 'none';
   }
 
   private skip(reason: string, accountId: string): void {

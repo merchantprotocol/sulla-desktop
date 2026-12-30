@@ -2,10 +2,12 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { ChannelAdapter, ChannelEventHandler, ConversationBindingRepository, InboundMessageDelivery, InboundRouter, RemoteA2aInboundSink } from './types';
+import type { ConversationServersA2aDeliveryObserver } from '../../main/cloud/ConversationServersA2aDeliveryObserver';
 export class InboundEventProcessor implements ChannelEventHandler {
   constructor(private readonly adapter: ChannelAdapter<Record<string, unknown>>, private readonly receipts: ConversationBindingRepository,
     private readonly router: InboundRouter, private readonly delivery: InboundMessageDelivery,
-    private readonly acknowledge?: (ids: string[]) => Promise<void>, private readonly a2a?: RemoteA2aInboundSink) {}
+    private readonly acknowledge?: (ids: string[]) => Promise<void>, private readonly a2a?: RemoteA2aInboundSink,
+    private readonly a2aObserver?: ConversationServersA2aDeliveryObserver) {}
   async handle(frame: Record<string, unknown>): Promise<void> {
     const event = frame.event as Record<string, unknown>;
     if (!event) { await this.ackFrame(frame); return; }
@@ -14,7 +16,19 @@ export class InboundEventProcessor implements ChannelEventHandler {
     const route = await this.router.route(message);
     if (route?.a2aEnvelope) {
       if (!this.a2a) throw new Error('Slack A2A inbound sink is unavailable');
-      await this.a2a.receiveRemoteA2a(route.a2aEnvelope);
+      const envelope = route.a2aEnvelope;
+      const result = await this.a2a.receiveRemoteA2a(envelope);
+      this.a2aObserver?.dispatched({
+        serverId: envelope.serverId,
+        channelId: envelope.channelId,
+        messageId: envelope.origin
+          ? `${envelope.origin.channel}:${envelope.origin.eventId}:${envelope.recipientLocalAgentId}`
+          : envelope.cloudMessageId,
+        seq: envelope.seq,
+        recipientRegistrationId: envelope.recipientRegistrationId,
+        localAgentId: envelope.recipientLocalAgentId,
+        result,
+      });
       await this.ackFrame(frame);
       return;
     }

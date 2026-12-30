@@ -11,22 +11,22 @@ export interface SlackInboundFrame { id: string; eventId: string; apiAppId: stri
 export interface SlackWorkspaceRegistrationResponse { ok: true; signingSecretStored: boolean }
 
 export class SlackCloudClient {
-  async register(apiAppId: string, teamSlackId: string, signingSecret?: string): Promise<SlackWorkspaceRegistrationResponse> {
-    return this.workspaceRequest('POST', apiAppId, teamSlackId, 'register', signingSecret);
+  async register(apiAppId: string, teamSlackId: string, signingSecretAccountId?: string): Promise<SlackWorkspaceRegistrationResponse> {
+    return this.workspaceRequest('POST', apiAppId, teamSlackId, 'register', signingSecretAccountId);
   }
 
-  async registerWorkspace(apiAppId: string, teamSlackId: string, signingSecret?: string): Promise<SlackWorkspaceRegistrationResponse> {
-    return this.register(apiAppId, teamSlackId, signingSecret);
+  async registerWorkspace(apiAppId: string, teamSlackId: string, signingSecretAccountId?: string): Promise<SlackWorkspaceRegistrationResponse> {
+    return this.register(apiAppId, teamSlackId, signingSecretAccountId);
   }
 
   async unregister(apiAppId: string, teamSlackId: string): Promise<void> {
     await this.workspaceRequest('DELETE', apiAppId, teamSlackId, 'unregister');
   }
 
-  private async workspaceRequest(method: 'POST' | 'DELETE', apiAppId: string, teamSlackId: string, op: 'register' | 'unregister', signingSecret?: string): Promise<SlackWorkspaceRegistrationResponse> {
+  private async workspaceRequest(method: 'POST' | 'DELETE', apiAppId: string, teamSlackId: string, op: 'register' | 'unregister', signingSecretAccountId?: string): Promise<SlackWorkspaceRegistrationResponse> {
     const deviceId = await getDesktopDeviceId();
     const userId = await getCurrentUserId();
-    const body = JSON.stringify({ apiAppId, teamSlackId, ...(method === 'POST' && signingSecret ? { signingSecret } : {}) });
+    const body = JSON.stringify({ apiAppId, teamSlackId });
     const proof = await signDeviceMessage('slack-workspace-v1', [userId, deviceId, op, this.hash(body)]);
     const response = await cloudRequest(method, `/slack/workspaces?deviceId=${encodeURIComponent(deviceId)}`, {
       headers: {
@@ -35,6 +35,7 @@ export class SlackCloudClient {
         'X-Sulla-Device-Signature': proof.signature,
       },
       body,
+      ...(method === 'POST' && signingSecretAccountId ? { vaultSlackSigningSecretAccountId: signingSecretAccountId } : {}),
     });
     if(!response.ok) {
       const result = await response.json().catch(() => ({})) as { error?: string };
