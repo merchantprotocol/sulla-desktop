@@ -48,11 +48,14 @@ export const CODEX_MEMORY_CONFIG_OVERRIDES = [
  * `--dangerously-bypass-approvals-and-sandbox` because the isolated non-root
  * container is the sandbox, while disabling Codex's native apps, shell/PTY,
  * image, browser, computer-use, sleep, and web-search tool surfaces.
+ * `unified_exec=false` is kept as defense in depth: codex 0.180.0 reports
+ * it stable-on regardless, but older or newer builds may honor it.
  */
 export const CODEX_MCP_ONLY_CONFIG_OVERRIDES: readonly string[] = Object.freeze([
   'features.apps=false',
   'features.browser_annotation_api=false',
   'features.shell_tool=false',
+  'features.unified_exec=false',
   'features.unified_exec_tty=false',
   'features.view_image=false',
   'features.browser_use=false',
