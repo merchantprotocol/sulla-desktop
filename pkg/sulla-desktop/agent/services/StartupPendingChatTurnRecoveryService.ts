@@ -89,7 +89,12 @@ export class StartupPendingChatTurnRecoveryService {
       // SQL's status/owner/attempt CAS makes repeated sweeps safe. Avoid a
       // process-local settled set: another runtime can reclaim this row and
       // die later while this recovery watcher is still alive.
-      await this.settle(row);
+      try {
+        await this.settle(row);
+      } catch (error) {
+        if (this.controller.signal.aborted) return;
+        console.warn('[StartupPendingChatTurnRecovery] Failed to settle one pending chat turn; continuing sweep:', error);
+      }
     }
   }
 

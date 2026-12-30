@@ -469,6 +469,8 @@ export class BackendGraphWebSocketService {
     runStartMessageIds: ReadonlySet<string>,
     runStartPendingSteerIds: ReadonlySet<string>,
     currentSendIds: readonly string[],
+    durability: 'durable' | 'non-durable' = 'durable',
+    onlyPending = true,
   ): Promise<string[]> {
     const metadata = state.metadata as any;
     const answered = new Set<string>([
@@ -477,7 +479,9 @@ export class BackendGraphWebSocketService {
     ].filter((id: unknown): id is string => typeof id === 'string'));
     const currentIds = new Set(currentSendIds);
     const candidates = (state.messages as any[]).flatMap(message => {
-      if (message?.role !== 'user' || message?.metadata?.steerPending === true || message?.metadata?.humanSendDurable === false) return [];
+      const nonDurable = message?.metadata?.humanSendDurable === false;
+      if (message?.role !== 'user' || message?.metadata?.steerPending === true
+        || (durability === 'durable' && nonDurable) || (durability === 'non-durable' && !nonDurable)) return [];
       const messageId = typeof message?.id === 'string' ? message.id : '';
       const ids = Array.isArray(message?.metadata?.humanSendIds)
         ? message.metadata.humanSendIds
@@ -497,11 +501,11 @@ export class BackendGraphWebSocketService {
     });
     const ids = [...new Set(candidates)];
     if (!ids.length) return [];
+    if (!onlyPending) return ids;
     try {
       return await this.pendingChatTurns.findPendingSendIds(channelId, threadId, ids, this.runtimeLeaseService.runtimeId);
     } catch (error) {
-      // A timeout must not suppress proof for the current durable input. New
-      // fail-open sends are marked humanSendDurable=false and excluded above.
+      // A timeout must not suppress proof for the current durable input.
       console.warn('[BackendGraphWS] Could not filter pending human-turn proofs:', error);
       return ids;
     }
@@ -4687,7 +4691,9 @@ export class BackendGraphWebSocketService {
     const loopGuardInputMessageIds = new Set<string>();
     let runStartMessageIds = new Set<string>();
     let runStartPendingSteerIds = new Set<string>();
-    let turnHumanSendIds: string[] = [];
+    let turnHumanSendIds: string[] = metadata?.humanSend
+      ? this.humanSendIds(metadata.humanSend as HumanSendDispatch)
+      : [];
     let turnTiming: TurnTiming | undefined;
     let turnTimingLifecycle: TurnTimingDispatchLifecycle | undefined;
     let turnOutcome: TurnTimingOutcome = 'ok';
@@ -5388,6 +5394,14 @@ export class BackendGraphWebSocketService {
             runEnded:  true,
           });
         }
+        // The error has been surfaced to this chat. Keep this send terminal
+        // without adding it to the failed-resume list, which would surface the
+        // same error again after restart. Aborts take a separate path above.
+        try {
+          await this.pendingChatTurns.markCompleted(channelId, threadId, turnHumanSendIds, this.runtimeLeaseService.runtimeId);
+        } catch (error) {
+          console.warn('[BackendGraphWS] Could not settle errored human sends:', error);
+        }
       }
     } finally {
       try { turnTimingLifecycle?.finish() } catch { /* perf logging must not change turn settlement */ }
@@ -5476,6 +5490,12 @@ export class BackendGraphWebSocketService {
               state, channelId, threadId, runStartMessageIds, runStartPendingSteerIds, turnHumanSendIds,
             )
             : [];
+          const completedFailOpenSendIds = state && turnOutcome === 'ok' && turnConsumedInput
+            && !parkedForQuotaWait && !runAbort?.signal.aborted
+            ? await this.pendingHumanTurnIds(
+              state, channelId, threadId, runStartMessageIds, runStartPendingSteerIds, turnHumanSendIds, 'non-durable', false,
+            )
+            : [];
           if (state && answeredSendIds.length) this.stampPendingTurnProof(state, 'answeredPendingUserTurnIds', answeredSendIds);
           if (state) await this.compactPendingTurnProof(state, channelId, threadId);
           let threadStateSaved = false;
@@ -5493,6 +5513,16 @@ export class BackendGraphWebSocketService {
             } catch (error) {
               // The same saved turn-end proof lets the next boot settle this row.
               console.warn('[BackendGraphWS] Could not settle answered human sends:', error);
+            }
+          }
+          if (completedFailOpenSendIds.length) {
+            // Fail-open acceptance can race its 2.5s timeout after COMMIT. The
+            // message is consumed, but excluded from transcript proof; this
+            // direct settle is a no-op when no ledger row exists.
+            try {
+              await this.pendingChatTurns.markCompleted(channelId, threadId, completedFailOpenSendIds, this.runtimeLeaseService.runtimeId);
+            } catch (error) {
+              console.warn('[BackendGraphWS] Could not settle fail-open human sends:', error);
             }
           }
           if (state && await this.compactPendingTurnProof(state, channelId, threadId)) {
