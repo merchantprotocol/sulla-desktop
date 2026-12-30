@@ -93,7 +93,7 @@ export class SlackRoutingSettingsService implements SlackRoutingSettingsProvider
   private normalizeTeammateDms(value: unknown): SlackDmRouting | undefined {
     if (!this.isRecord(value)) return undefined;
     const agentId = this.normalizeAgentId(value.agentId);
-    const notify = value.notify as SlackNotifyPolicy;
+    const notify = (value.notify === undefined ? 'when_needed' : value.notify) as SlackNotifyPolicy;
     if (!agentId || !['always', 'when_needed', 'never'].includes(notify)) return undefined;
     return { agentId, notify };
   }

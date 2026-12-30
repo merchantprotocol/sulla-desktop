@@ -107,7 +107,7 @@ export class SlackWorkspaceRegistrar {
       } catch (error) {
         if (error instanceof Error && error.message === 'workspace_claimed') {
           this.registeredAccounts.set(account.account_id, { registeredAt: Date.now(), registered: false, signingSecretStored: false, claimStatus: 'unknown' });
-          this.lastRegistrationError = undefined;
+          this.lastRegistrationError = 'workspace_claimed';
           this.warnOnce(`${account.account_id}:workspace_claimed`, 'workspace_claimed', account.account_id);
           continue;
         }
