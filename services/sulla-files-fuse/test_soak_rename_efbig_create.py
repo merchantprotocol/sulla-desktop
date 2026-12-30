@@ -37,6 +37,10 @@ class Api:
         self.replaced = []
         self.replace_error = None
 
+    async def roots(self):
+        # No tracked roots in this fixture: only the home collection is mounted.
+        return []
+
     def add(self, path, file_id, content=b"", kind="file"):
         self.rows[path] = {"id": file_id, "kind": kind, "size": len(content), "versionId": "v1", "collection_id": "home"}
         self.contents[file_id] = content
