@@ -120,8 +120,9 @@ export class CaptureSessionRepository {
       const info = await stat(path.join(root, entry.name)).catch(() => undefined);
       if (!info) continue;
       const startedAt = String(capture.startedAt || new Date(info.mtimeMs).toISOString());
-      const item = { sessionId: capture.sessionId, name: base, status: 'complete', startedAt, duration: capture.duration, streams, manifest: capturePath, eventCounts: {} };
-      result.push({ startedAt, modifiedAt: info.mtimeMs, id: String(capture.sessionId || base), item });
+      const sessionId = capture.sessionId || capture.originalSessionId || capture.original?.sessionId;
+      const item = { sessionId, name: base, status: 'complete', startedAt, duration: capture.duration, streams, manifest: capturePath, eventCounts: {} };
+      result.push({ startedAt, modifiedAt: info.mtimeMs, id: String(sessionId || base), item });
     }
     return result;
   }

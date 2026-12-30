@@ -38,6 +38,12 @@ export class MediaOutputService {
     output = path.resolve(output);
     if (inputPaths.some(input => path.resolve(input) === output)) throw new Error(`output must not overwrite an input file: ${ output }`);
     await mkdir(path.dirname(output), { recursive: true });
+    try {
+      await stat(output);
+      throw new Error(`output already exists; choose a new path: ${ output }`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
     const inputBytes = await this.inputBytes(inputPaths);
     const reserveBytes = Math.max(64 * 1024 * 1024, Math.ceil(inputBytes * multiplier));
     try {

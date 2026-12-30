@@ -129,7 +129,8 @@ export class VisualToolService {
     const inputs: string[] = [];
     const filters: string[] = [];
     const endCard = items.find(item => item.type === 'end_card');
-    const endCardDuration = endCard ? Math.max(1, Math.min(30, Number(endCard.duration || 5))) : 0;
+    const requestedEndCardDuration = Number(endCard?.duration || 5);
+    const endCardDuration = endCard ? Math.max(1, Math.min(30, Number.isFinite(requestedEndCardDuration) ? requestedEndCardDuration : 5)) : 0;
     let current = '[0:v]';
     let count = 0;
     try {
@@ -181,6 +182,7 @@ export class VisualToolService {
 
   async export(input: string, preset: 'youtube_1080p' | 'vertical_1080x1920' | 'web_preview', output?: string, allowInProgress = false): Promise<Record<string, unknown>> {
     const media = await this.validation.media(input, 'input', 'video', allowInProgress);
+    const sourceDuration = this.validation.duration(media.probe, 'video');
     const target = await this.files.allocate('export', 'mp4', output, [media.path], 3);
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
     const config = preset === 'youtube_1080p'
@@ -189,7 +191,10 @@ export class VisualToolService {
         ? { width: 1080, height: 1920, filter: 'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1', crf: 18, maxrate: '12M', bufsize: '24M', audio: '192k' }
       : { width: 1280, height: 720, filter: 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1', crf: 28, maxrate: '4M', bufsize: '8M', audio: '128k' };
     try {
-      const args = ['-i', media.path, '-map', '0:v:0', '-map', '0:a:0?', '-vf', config.filter, '-c:v', 'libx264', ...(preset === 'youtube_1080p' ? ['-profile:v', 'high'] : []), '-preset', 'medium', '-crf', String(config.crf), '-maxrate', config.maxrate, '-bufsize', config.bufsize, '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', config.audio, '-ar', '48000', '-ac', '2', '-movflags', '+faststart', target];
+      const hasAudio = media.probe.streams.some(stream => stream.type === 'audio');
+      const args = ['-i', media.path];
+      if (!hasAudio) args.push('-f', 'lavfi', '-t', String(sourceDuration), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
+      args.push('-map', '0:v:0', '-map', hasAudio ? '0:a:0?' : '1:a:0', '-vf', config.filter, '-c:v', 'libx264', ...(preset === 'youtube_1080p' ? ['-profile:v', 'high'] : []), '-preset', 'medium', '-crf', String(config.crf), '-maxrate', config.maxrate, '-bufsize', config.bufsize, '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', config.audio, '-ar', '48000', '-ac', '2', '-movflags', '+faststart', target);
       await this.runner.runFfmpeg(ffmpeg, args, { timeoutMs: 60 * 60_000 });
       const probe = await this.probes.inspect(target, true);
       const video = probe.streams.find(stream => stream.type === 'video');
@@ -197,9 +202,11 @@ export class VisualToolService {
       const faststart = await this.hasFaststart(target);
       if (Number(video?.width) !== config.width || Number(video?.height) !== config.height) throw new Error(`export resolution mismatch for ${ preset }: got ${ video?.width }x${ video?.height }`);
       if (video?.codec !== 'h264') throw new Error(`export expected H.264 but produced ${ video?.codec || 'no video' }`);
-      if (media.probe.streams.some(stream => stream.type === 'audio') && (!audio || audio.codec !== 'aac')) throw new Error('export expected an AAC audio stream');
+      if (!audio || audio.codec !== 'aac' || Number(audio.sampleRate) !== 48000 || Number(audio.channels) !== 2) throw new Error('export expected AAC 48 kHz stereo audio');
+      if (preset === 'youtube_1080p' && String(video.profile || '').toLowerCase() !== 'high') throw new Error(`export expected H.264 High profile but produced ${ video?.profile || 'unknown' }`);
+      if (video.pixelFormat !== 'yuv420p') throw new Error(`export expected yuv420p but produced ${ video.pixelFormat || 'unknown' }`);
       if (!faststart) throw new Error('export did not place the MP4 moov atom before media data');
-      return await this.results.output(target, { preset, expectedResolution: `${ config.width }x${ config.height }`, faststart, audioPresent: Boolean(audio), loudness: probe.loudness });
+      return await this.results.output(target, { preset, expectedResolution: `${ config.width }x${ config.height }`, expectedProfile: preset === 'youtube_1080p' ? 'High' : undefined, expectedPixelFormat: 'yuv420p', expectedAudio: 'AAC 48 kHz stereo', faststart, audioPresent: Boolean(audio), loudness: probe.loudness });
     } catch (error) {
       await this.files.cleanup([target]);
       throw this.diskError(error, target);
@@ -237,7 +244,12 @@ export class VisualToolService {
   }
 
   private position(position: OverlayItem['position'], type: string): { x: string; y: string } {
-    if (typeof position === 'object' && position) return { x: String(position.x ?? '(w-text_w)/2'), y: String(position.y ?? '(h-text_h)/2') };
+    if (typeof position === 'object' && position) {
+      const x = Number(position.x);
+      const y = Number(position.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('overlay position object must contain numeric x and y coordinates');
+      return { x: String(Math.round(x)), y: String(Math.round(y)) };
+    }
     if (position === 'top') return { x: '(w-text_w)/2', y: 'h*0.08' };
     if (position === 'center') return { x: '(w-text_w)/2', y: '(h-text_h)/2' };
     if (position === 'left') return { x: 'w*0.06', y: 'h*0.88' };
