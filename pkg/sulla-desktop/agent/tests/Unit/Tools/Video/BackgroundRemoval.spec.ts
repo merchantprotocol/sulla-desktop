@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -82,6 +82,28 @@ describe('background removal safety', () => {
     const service = new VisualToolService(toolchain as any, runner as any, files, validation as any);
     await expect(service.removeOrBlurBackground(input, { mode: 'remove', output }, controller.signal)).rejects.toThrow(/cancel/i);
     await expect(files.access(output)).rejects.toThrow();
+    expect((await readdir(dir)).some(name => name.includes('.partial-') || name.includes('.segmented-'))).toBe(false);
+  });
+
+  // Story: Jonathon's background-removal output is never overwritten or removed if another writer creates it during processing.
+  // Asked: 2026-12-30 · Source: Coding Manager follow-up after review fix #4834
+  // Catches: publishing over, or failure cleanup deleting, a file this call did not create
+  it('refuses an output created during processing and leaves the other writer file untouched', async() => {
+    dir = await mkdtemp(path.join(tmpdir(), 'bg-race-'));
+    const input = path.join(dir, 'input.mp4');
+    const output = path.join(dir, 'final.mp4');
+    await writeFile(input, 'synthetic input');
+    const files = hostOutputService(dir);
+    const validation = { media: async() => ({ path: input, probe: { container: 'mp4', duration: 37, streams: [{ type: 'video', width: 1920, height: 1080, frameRate: 30 }] } }) };
+    const toolchain = { requireBinary: async(name: string) => `/synthetic/${name}`, requirePython: async() => '/synthetic/python', requireModel: async() => '/synthetic/model' };
+    const runner = {
+      run: async() => ({ stdout: '{"frames":1}', stderr: '' }),
+      runFfmpeg: async(_command: string, args: string[]) => { await writeFile(args.at(-1)!, 'synthetic encoded output'); return { stdout: '', stderr: '' }; },
+    };
+    const results = { output: async() => { await writeFile(output, 'created by another writer'); return { ok: true }; } };
+    const service = new VisualToolService(toolchain as any, runner as any, files, validation as any, undefined, results as any);
+    await expect(service.removeOrBlurBackground(input, { mode: 'remove', output })).rejects.toThrow(/output already exists/i);
+    expect(await readFile(output, 'utf8')).toBe('created by another writer');
     expect((await readdir(dir)).some(name => name.includes('.partial-') || name.includes('.segmented-'))).toBe(false);
   });
 });
