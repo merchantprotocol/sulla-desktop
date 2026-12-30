@@ -263,7 +263,8 @@ export class PersonaAdapter {
     this.controller.setRunHandlers({
       onStop:     (sendIds) => this.ci.stop(sendIds),
       onContinue: () => this.ci.continueRun(),
-      onCancelSends: (sendIds) => { void this.ci.cancelHumanSends(sendIds) },
+      // Explicit retries must wait for the backend's terminal cancellation receipt before using a fresh send ID.
+      onCancelSends: (sendIds) => this.ci.cancelHumanSends(sendIds),
       onReconcileIdle: () => this.ci.reconcileIdle(),
     });
     this.controller.setResumeSnapshotRequester(threadId => this.ci.requestResumeSnapshot(threadId));
