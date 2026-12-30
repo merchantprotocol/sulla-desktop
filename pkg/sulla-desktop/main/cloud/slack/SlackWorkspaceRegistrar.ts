@@ -28,6 +28,8 @@ interface RegisteredWorkspace {
 }
 /** Registers each credential-capable Slack workspace and detects signing-secret changes without retaining plaintext. */
 export class SlackWorkspaceRegistrar {
+  private static readonly REGISTERED_CACHE_MS = 5 * 60 * 1000;
+  private static readonly FAILED_CACHE_MS = 60_000;
   private readonly api: SlackWebApiClient;
   private readonly registeredAccounts = new Map<string, RegisteredWorkspace>();
   private readonly registeringAccounts = new Set<string>();
@@ -77,9 +79,12 @@ export class SlackWorkspaceRegistrar {
       try {
         secretFingerprint = await this.signingSecretFingerprint(account.account_id);
         const prior = this.registeredAccounts.get(account.account_id);
-        if (prior?.registered && secretFingerprint !== undefined && prior.secretFingerprint === secretFingerprint &&
-            Date.now() - prior.registeredAt < 5 * 60 * 1000) {
-          continue;
+        if (prior && secretFingerprint !== undefined && prior.secretFingerprint === secretFingerprint) {
+          const ageMs = Date.now() - prior.registeredAt;
+          if ((prior.registered && ageMs < SlackWorkspaceRegistrar.REGISTERED_CACHE_MS) ||
+              (!prior.registered && ageMs < SlackWorkspaceRegistrar.FAILED_CACHE_MS)) {
+            continue;
+          }
         }
         const context = await this.issuer.issue(account.account_id);
         const auth = await this.api.authTest(context, account.account_id);
@@ -124,7 +129,7 @@ export class SlackWorkspaceRegistrar {
         });
       } catch (error) {
         const cloudError = error instanceof Error ? error.message : '';
-        if (['workspace_claimed', 'ownership_mismatch', 'verification_unavailable', 'slack_verification_unavailable'].includes(cloudError)) {
+        if (['workspace_claimed', 'ownership_mismatch', 'slack_verification_unavailable'].includes(cloudError)) {
           this.recordFailure(account.account_id, cloudError, secretFingerprint);
           this.warnOnce(`${account.account_id}:${cloudError}`, cloudError, account.account_id);
           continue;

@@ -43,9 +43,10 @@ export class InboundRouterService implements InboundRouter {
     const ownerUserId = this.routing ? await this.routing.getOwnerUserId() : undefined;
     const isOwner = message.isDirectMessage && ownerUserId === message.senderId;
     const selection = await this.selectRoute(message, settings, isOwner);
-    const useA2a = selection.useA2a === true && this.a2aEnvelope !== undefined;
+    const useA2a = selection.useA2a === true;
     let binding: ConversationBinding | undefined;
     if (useA2a) {
+      if (!this.a2aEnvelope) throw new Error('Slack A2A routing is selected but unavailable; retry inbound delivery.');
       if (!selection.agentId) throw new Error('Slack A2A routing is configured without an agent');
     } else {
       binding = await this.bindings.findThread(message.channel, message.workspaceId, message.conversationId, message.threadKey);

@@ -27,6 +27,36 @@ import { conversationServerA2aThreadLedgerProvider } from '../ConversationServer
 import { ConversationServersA2aDeliveryEventStore } from '../ConversationServersA2aDeliveryObserver';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 
+class SlackA2aThreadLedgerUnavailableError extends Error {
+  readonly retryable = true;
+
+  constructor() {
+    super('Slack A2A thread ledger is not configured yet; retry inbound delivery after A2A startup.');
+    this.name = 'SlackA2aThreadLedgerUnavailableError';
+  }
+}
+
+/** Resolves the shared ledger at use time so channel startup can precede A2A startup. */
+class SlackA2aThreadLedgerProviderAdapter {
+  constructor(
+    private readonly provider: Pick<typeof conversationServerA2aThreadLedgerProvider, 'getIfConfigured'>,
+  ) {}
+
+  async getOrCreateLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string> {
+    return this.requireLedger().getOrCreateLocalThreadId(serverId, channelId, threadRootId, localAgentId);
+  }
+
+  async getLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string | undefined> {
+    return this.requireLedger().getLocalThreadId(serverId, channelId, threadRootId, localAgentId);
+  }
+
+  private requireLedger() {
+    const ledger = this.provider.getIfConfigured();
+    if (!ledger) throw new SlackA2aThreadLedgerUnavailableError();
+    return ledger;
+  }
+}
+
 /** Wires Cloud push and offline-drain events into the durable local channel pipeline. */
 export class SlackInboundRuntime {
   private readonly processor: InboundEventProcessor;
@@ -48,11 +78,8 @@ export class SlackInboundRuntime {
     const routingEvents = new SlackRoutingDeliveryObserver(this.sharedDeliveries);
     const context = new SlackThreadContextSource(api, this.accountsByTeam, issuer);
     const trust = new SlackWorkspaceMemberTrust(api, this.accountsByTeam, issuer, new SlackSenderAllowlist(), routingSettings);
-    const a2aThreadLedger = conversationServerA2aThreadLedgerProvider.getIfConfigured();
-    const a2aEnvelope = a2aThreadLedger ? new SlackA2aEnvelopeAdapter({
-      getOrCreateLocalThreadId: (serverId, channelId, threadRootId, localAgentId) =>
-        a2aThreadLedger.getOrCreateLocalThreadId(serverId, channelId, threadRootId, localAgentId),
-    }) : undefined;
+    const a2aThreadLedger = new SlackA2aThreadLedgerProviderAdapter(conversationServerA2aThreadLedgerProvider);
+    const a2aEnvelope = new SlackA2aEnvelopeAdapter(a2aThreadLedger);
     const router = new InboundRouterService(bindings, trust, new ConversationHistorySlackThreadFactory(), context, this.accountsByTeam,
       routingSettings, a2aEnvelope, undefined, a2aThreadLedger);
     this.workspaceRegistrar = new SlackWorkspaceRegistrar(cloud, this.accountsByTeam, integrations, issuer, api);
