@@ -45,6 +45,18 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+      - name: Smoke-test bundled media runtime
+        run: |
+          img=ghcr.io/praxeic/sulla-agent@${{ steps.build.outputs.digest }}
+          docker pull "$img"
+          docker run --rm --entrypoint sh "$img" -c '
+            set -e
+            export PATH=/opt/sulla-media/bin:$PATH
+            ffmpeg -hide_banner -filters | grep -q loudnorm
+            whisper-cli --help >/dev/null 2>&1 || whisper-cli -h >/dev/null 2>&1
+            sulla-segment --help >/dev/null
+            test -s /opt/sulla-media/models/ggml-base.en.bin
+          '
       - name: Write immutable base image metadata
         run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/praxeic/sulla-agent ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-agent-base-image.json
       - name: Upload immutable base image metadata
