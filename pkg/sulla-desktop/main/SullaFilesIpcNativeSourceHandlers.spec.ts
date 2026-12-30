@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -19,7 +20,7 @@ const VERSION_ID = '22222222-2222-4222-8222-222222222222';
 const BYTES = Buffer.from('published bytes');
 const BYTES_HASH = createHash('sha256').update(BYTES).digest('hex');
 
-function harness(options:{ ready?:boolean; mas?:boolean; bookmarks?:string[]; sourceRevision?:string; writeHash?:string } = {}) {
+function harness(options:{ ready?:boolean; mas?:boolean; bookmarks?:string[]; sourceRevision?:string; writeHash?:string; response?:Response } = {}) {
   const handlers = new Map<string, (...args:any[]) => any>();
   const watcher = {
     prepareNativeSourceSession: vi.fn(async() => undefined),
@@ -30,11 +31,12 @@ function harness(options:{ ready?:boolean; mas?:boolean; bookmarks?:string[]; so
   };
   const gateway = {
     registerExactFile: vi.fn(async() => HANDLE),
-    read:              vi.fn(async() => ({ revision: options.sourceRevision ?? REVISION, contentHash: 'before-hash', bytes: Buffer.from('x') })),
-    write:             vi.fn(async() => ({ revision: 'b'.repeat(64), contentHash: options.writeHash ?? BYTES_HASH })),
+    read:              vi.fn(async() => ({ revision: options.sourceRevision ?? REVISION, contentHash: 'before-hash', size: 1 })),
+    createReadStream:  vi.fn(async() => Readable.from([Buffer.from('x')])),
+    write:             vi.fn(async(_h:string, _r:string, body:Readable) => { for await (const _chunk of body) { /* drain like the real gateway */ } return { revision: 'b'.repeat(64), contentHash: options.writeHash ?? BYTES_HASH } }),
     revoke:            vi.fn(),
   };
-  const client = { stream: vi.fn(async() => new Response(BYTES, { status: 200 })) };
+  const client = { stream: vi.fn(async() => options.response ?? new Response(BYTES, { status: 200 })) };
   const desktop = {
     ownerWindow:                          vi.fn(() => undefined),
     showOpenDialog:                       vi.fn(async() => ({ canceled: false, filePaths: ['/Users/me/linked.txt'], bookmarks: options.bookmarks })),
@@ -92,7 +94,9 @@ describe('SullaFilesIpcNativeSourceHandlers', () => {
     // risk: irreversible side effect — the host file is overwritten only with the verified version bytes.
     const { call, gateway, watcher } = harness();
     const result = await call('files-experiment:publish-native-source', { handle: HANDLE, sourceRevision: REVISION, fileId: FILE_ID, versionId: VERSION_ID });
-    expect(gateway.write).toHaveBeenCalledWith(HANDLE, REVISION, BYTES);
+    // Streamed, not buffered: the gateway gets a stream plus the expected hash, never a Buffer.
+    expect(gateway.write).toHaveBeenCalledWith(HANDLE, REVISION, expect.any(Readable), BYTES_HASH);
+    expect(Buffer.isBuffer(gateway.write.mock.calls[0][2])).toBe(false);
     expect(result).toMatchObject({ sourceRevision: 'b'.repeat(64), contentHash: BYTES_HASH });
     expect(watcher.finishNativePublication).toHaveBeenCalledWith(result.operationId, expect.objectContaining({ originalSourceHash: 'before-hash', currentSourceHash: BYTES_HASH, filesBaseVersionId: VERSION_ID }));
   });
@@ -103,5 +107,24 @@ describe('SullaFilesIpcNativeSourceHandlers', () => {
     await expect(call('files-experiment:publish-native-source', { handle: HANDLE, sourceRevision: REVISION, fileId: FILE_ID, versionId: VERSION_ID })).rejects.toThrow('Native source changed before publication');
     expect(gateway.write).not.toHaveBeenCalled();
     expect(watcher.finishNativePublication).toHaveBeenCalledWith(expect.any(String), { error: 'Native source changed before publication' });
+  });
+
+  it('has no 64 MiB cap on publish: only the configured source bound applies', async() => {
+    // risk: Jonathon asked (2026-12-29) to remove the 64 MiB cap; a declared 100 MiB body must not be rejected for size.
+    const response = new Response(BYTES, { status: 200, headers: { 'content-length': String(BYTES.byteLength) } });
+    Object.defineProperty(response.headers, 'get', { value: (k:string) => (k === 'content-length' ? String(100 * 1024 * 1024) : null) });
+    const { call, gateway } = harness({ response });
+    // Declared length disagrees with the body, so it fails on length mismatch, never on a 64 MiB limit.
+    await expect(call('files-experiment:publish-native-source', { handle: HANDLE, sourceRevision: REVISION, fileId: FILE_ID, versionId: VERSION_ID })).rejects.toThrow(/length changed|declared size/);
+    expect(gateway.write).not.toHaveBeenCalled();
+  });
+
+  it('refuses a body larger than it declared and leaves the host file alone', async() => {
+    // risk: data loss — a lying or truncated download must never be written over the host file.
+    const response = new Response(BYTES, { status: 200 });
+    Object.defineProperty(response.headers, 'get', { value: (k:string) => (k === 'content-length' ? '3' : null) });
+    const { call, gateway } = harness({ response });
+    await expect(call('files-experiment:publish-native-source', { handle: HANDLE, sourceRevision: REVISION, fileId: FILE_ID, versionId: VERSION_ID })).rejects.toThrow('Files content exceeded its declared size');
+    expect(gateway.write).not.toHaveBeenCalled();
   });
 });
