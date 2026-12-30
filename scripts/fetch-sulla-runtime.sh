@@ -20,7 +20,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 arch=${1:-$(uname -m)}
 case "$arch" in arm64|x86_64) ;; *) echo "usage: $0 [arm64|x86_64]" >&2; exit 2 ;; esac
-repo=${SULLA_RUNTIME_REPO:-merchantprotocol/sulla-desktop}
+repo=${SULLA_RUNTIME_REPO:-praxeic/sulla-desktop}
 base=${SULLA_RUNTIME_BASE_URL:-"https://github.com/$repo/releases/download/sulla-runtime-latest"}
 name="sulla-runtime-darwin-$arch"
 out="$root/resources/darwin/sulla-runtime"

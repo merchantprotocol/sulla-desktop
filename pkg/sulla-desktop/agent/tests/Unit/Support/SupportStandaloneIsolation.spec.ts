@@ -86,8 +86,8 @@ const mocks = vi.hoisted(() => {
   const githubStarDefault = vi.fn(async() => ({
     starred:         true as const,
     method:          'github_api' as const,
-    repository:      'merchantprotocol/sulla-desktop',
-    url:             'https://github.com/merchantprotocol/sulla-desktop',
+    repository:      'praxeic/sulla-desktop',
+    url:             'https://github.com/praxeic/sulla-desktop',
     stargazersCount: 999,
   }));
   const createGitHubServiceOctokit = vi.fn(async(_scope: string) => ({ rest: {} }));
@@ -257,15 +257,15 @@ describe('D2 & D3: SupportGitHubStarBridge, StandaloneSupportGitHubStarProvider,
 
     const result = await controller.handleStarGithub(FAKE_EVENT);
 
-    expect(mocks.openExternal).toHaveBeenCalledWith('https://github.com/merchantprotocol/sulla-desktop');
+    expect(mocks.openExternal).toHaveBeenCalledWith('https://github.com/praxeic/sulla-desktop');
     expect(mocks.githubStarCtor).not.toHaveBeenCalled();
     expect(mocks.createGitHubServiceOctokit).not.toHaveBeenCalled();
     expect(result).toEqual({
       starred:        false,
       method:         'browser_fallback',
       fallbackOpened: true,
-      repository:     'merchantprotocol/sulla-desktop',
-      url:            'https://github.com/merchantprotocol/sulla-desktop',
+      repository:     'praxeic/sulla-desktop',
+      url:            'https://github.com/praxeic/sulla-desktop',
       reason:         'github_not_connected',
       hint:           StandaloneSupportGitHubStarProvider.FALLBACK_HINT,
     });
@@ -284,8 +284,8 @@ describe('D2 & D3: SupportGitHubStarBridge, StandaloneSupportGitHubStarProvider,
       starred:        false,
       method:         'browser_fallback',
       fallbackOpened: false,
-      repository:     'merchantprotocol/sulla-desktop',
-      url:            'https://github.com/merchantprotocol/sulla-desktop',
+      repository:     'praxeic/sulla-desktop',
+      url:            'https://github.com/praxeic/sulla-desktop',
       reason:         'github_not_connected',
       hint:           StandaloneSupportGitHubStarProvider.FALLBACK_HINT,
     });
@@ -318,8 +318,8 @@ describe('D2 & D3: SupportGitHubStarBridge, StandaloneSupportGitHubStarProvider,
     const apiResult = {
       starred:         true as const,
       method:          'github_api' as const,
-      repository:      'merchantprotocol/sulla-desktop',
-      url:             'https://github.com/merchantprotocol/sulla-desktop',
+      repository:      'praxeic/sulla-desktop',
+      url:             'https://github.com/praxeic/sulla-desktop',
       stargazersCount: 420,
     };
     const providerStar = vi.fn(async() => apiResult);
@@ -361,8 +361,8 @@ describe('D2 & D3: SupportGitHubStarBridge, StandaloneSupportGitHubStarProvider,
     expect(starResult).toEqual({
       starred:         true,
       method:          'github_api',
-      repository:      'merchantprotocol/sulla-desktop',
-      url:             'https://github.com/merchantprotocol/sulla-desktop',
+      repository:      'praxeic/sulla-desktop',
+      url:             'https://github.com/praxeic/sulla-desktop',
       stargazersCount: 999,
     });
     expect(mocks.githubStarCtor).toHaveBeenCalledOnce();
@@ -497,10 +497,10 @@ describe('D4: SupportWindowHost standalone lifecycle & navigation guards', () =>
     expect(mocks.openExternal).not.toHaveBeenCalled();
 
     win.webContents.loadURL.mockClear();
-    const externalPopup = win.webContents.windowOpenHandler!({ url: 'https://github.com/merchantprotocol/sulla-desktop' });
+    const externalPopup = win.webContents.windowOpenHandler!({ url: 'https://github.com/praxeic/sulla-desktop' });
     expect(externalPopup).toEqual({ action: 'deny' });
     expect(win.webContents.loadURL).not.toHaveBeenCalled();
-    expect(mocks.openExternal).toHaveBeenCalledWith('https://github.com/merchantprotocol/sulla-desktop');
+    expect(mocks.openExternal).toHaveBeenCalledWith('https://github.com/praxeic/sulla-desktop');
 
     mocks.openExternal.mockClear();
     const unsafePopup = win.webContents.windowOpenHandler!({ url: 'javascript:alert(1)' });

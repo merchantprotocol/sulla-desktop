@@ -159,10 +159,10 @@ describe('sulla-tools catalog narrow missing-GitHub-account pass-through', () =>
     expect(scoped).toBe(ctx);
   });
 
-  // Story: When a GitHub account IS configured, sulla-tools catalog scopes github_star_repo to the resolved repository (defaulting to merchantprotocol/sulla-desktop)
+  // Story: When a GitHub account IS configured, sulla-tools catalog scopes github_star_repo to the resolved repository (defaulting to praxeic/sulla-desktop)
   // Asked: 2026-12-18 · Source: Epic PR #4242 (Sulla Cloud Feedback, Open GitHub Star, Testimonial & Referral Funnels)
   // Catches: github_star_repo skipping credential scoping when GitHub is connected
-  it('scopes github_star_repo to merchantprotocol/sulla-desktop by default when GitHub account exists', async() => {
+  it('scopes github_star_repo to praxeic/sulla-desktop by default when GitHub account exists', async() => {
     mocks.getActiveAccountId.mockResolvedValueOnce('github-synthetic-account');
     const ctx = makeBaseContext();
 
@@ -171,7 +171,7 @@ describe('sulla-tools catalog narrow missing-GitHub-account pass-through', () =>
     expect(scoped.credential_scope).toEqual({
       integration_id: 'github',
       account_id:     'github-synthetic-account',
-      repository:     'merchantprotocol/sulla-desktop',
+      repository:     'praxeic/sulla-desktop',
     });
   });
 
@@ -187,7 +187,7 @@ describe('sulla-tools catalog narrow missing-GitHub-account pass-through', () =>
     mocks.getActiveAccountId.mockRejectedValueOnce(MISSING_GITHUB_ACCOUNT_ERROR);
     const ctx = makeBaseContext({ credential_scope: scope });
 
-    await expect(scopeCatalogToolExecutionContext(ctx, starTool, { owner: 'merchantprotocol', repo: 'sulla-desktop' }))
+    await expect(scopeCatalogToolExecutionContext(ctx, starTool, { owner: 'praxeic', repo: 'sulla-desktop' }))
       .rejects.toThrow('Verified credential scope does not match the selected tool target');
   });
 
@@ -198,7 +198,7 @@ describe('sulla-tools catalog narrow missing-GitHub-account pass-through', () =>
     mocks.getActiveAccountId.mockRejectedValueOnce(MISSING_GITHUB_ACCOUNT_ERROR);
     const ctx = makeBaseContext();
 
-    await expect(scopeCatalogToolExecutionContext(ctx, issueTool, { owner: 'merchantprotocol', repo: 'sulla-desktop', issue_number: 1 }))
+    await expect(scopeCatalogToolExecutionContext(ctx, issueTool, { owner: 'praxeic', repo: 'sulla-desktop', issue_number: 1 }))
       .rejects.toThrow(GitHubStarRepoService.MISSING_ACCOUNT_ERROR_MESSAGE);
   });
 });
@@ -266,10 +266,10 @@ describe('ChatCompletionsServer narrow missing-GitHub-account pass-through', () 
         starred:        false,
         method:         'browser_fallback',
         fallbackOpened: true,
-        repository:     'merchantprotocol/sulla-desktop',
+        repository:     'praxeic/sulla-desktop',
         reason:         'github_not_connected',
       });
-      expect(mocks.openUrlInApp).toHaveBeenCalledWith('https://github.com/merchantprotocol/sulla-desktop');
+      expect(mocks.openUrlInApp).toHaveBeenCalledWith('https://github.com/praxeic/sulla-desktop');
     } finally {
       session.revoke();
     }
@@ -297,7 +297,7 @@ describe('ChatCompletionsServer narrow missing-GitHub-account pass-through', () 
 
     try {
       const response = await invokeInternalTool('star_repo', session.id, {
-        owner: 'merchantprotocol',
+        owner: 'praxeic',
         repo:  'sulla-desktop',
       });
       expect(response.statusCode).toBe(403);
@@ -329,7 +329,7 @@ describe('ChatCompletionsServer narrow missing-GitHub-account pass-through', () 
 
     try {
       const response = await invokeInternalTool('get_issue', session.id, {
-        owner:        'merchantprotocol',
+        owner:        'praxeic',
         repo:         'sulla-desktop',
         issue_number: 1,
       });
