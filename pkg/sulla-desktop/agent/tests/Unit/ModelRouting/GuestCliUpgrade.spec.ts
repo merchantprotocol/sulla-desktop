@@ -97,7 +97,13 @@ beforeEach(() => {
   fs.mkdirSync(mocks.sandbox.log, { recursive: true });
   fs.mkdirSync(mocks.sandbox.home, { recursive: true });
   writeExecutable(path.join(mocks.sandbox.bin, 'sudo'), 'exec "$@"');
-  writeExecutable(path.join(mocks.sandbox.bin, 'curl'), 'echo "$@" >> "$FAKE_LOG/curl"; exit 1');
+  // Fake curl: fails unless a test supplies FAKE_AGY_INSTALL_SOURCE, then serves an installer that copies it to --dir.
+  writeExecutable(path.join(mocks.sandbox.bin, 'curl'), [
+    'echo "$@" >> "$FAKE_LOG/curl"',
+    '[ -n "${FAKE_AGY_INSTALL_SOURCE:-}" ] || exit 1',
+    'out=; while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done',
+    'printf \'mkdir -p "$2" && cp "%s" "$2/agy" && chmod +x "$2/agy"\\n\' "$FAKE_AGY_INSTALL_SOURCE" > "$out"',
+  ].join('\n'));
   // Fake npm: `npm prefix -g` and `npm install --global --prefix <stage> ... <spec>`.
   writeExecutable(path.join(mocks.sandbox.bin, 'npm'), [
     'if [ "$1" = prefix ]; then echo "$FAKE_GLOBAL_PREFIX"; exit 0; fi',
@@ -189,6 +195,24 @@ describe('pinned provider CLIs in the VM', () => {
 
     expect(run(path.join(mocks.sandbox.bin, 'claude'), '--version')).toContain(CLAUDE_PIN);
     expect(npmInstalls()).toEqual([`@anthropic-ai/claude-code@${ CLAUDE_PIN }`]);
+  });
+});
+
+describe('Antigravity install coalescing', () => {
+  // Story: Picking Antigravity in a chat installs it even while Sulla's startup check is running
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-c/E-d (epic review must-fix)
+  // Catches: a plain ensure joining the in-flight startup only-if-installed run and resolving with nothing installed
+  it('installs a missing Antigravity for a plain ensure that arrives during the startup only-if-installed check', async() => {
+    const source = path.join(mocks.sandbox.root, 'agy-download');
+    fakeAgy(source, ANTIGRAVITY_MIN_VERSION);
+    mocks.sandbox.env.FAKE_AGY_INSTALL_SOURCE = source;
+
+    const startupCheck = ensureGuestCli('antigravity', { upgradeExisting: true, onlyIfInstalled: true });
+    const chatEnsure = ensureGuestCli('antigravity');
+    await expect(Promise.all([startupCheck, chatEnsure])).resolves.toEqual([undefined, undefined]);
+
+    expect(fs.existsSync(agyPath())).toBe(true);
+    expect(run(agyPath(), '--version')).toContain(ANTIGRAVITY_MIN_VERSION);
   });
 });
 
