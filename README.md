@@ -11,7 +11,7 @@
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg" alt="GPL-2.0-or-later" />
     </a>
-    <a href="https://github.com/merchantprotocol/sulla-desktop/stargazers">
+    <a href="https://github.com/praxeic/sulla-desktop/stargazers">
       <img src="https://img.shields.io/github/stars/praxeic/sulla-desktop?style=flat&color=yellow" alt="GitHub Stars" />
     </a>
   </p>
