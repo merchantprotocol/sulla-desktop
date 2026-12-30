@@ -39,10 +39,16 @@ export class SlackRoutingSettingsClient {
   async save(state: SlackRoutingState): Promise<string[]> {
     const errors = this.config.validate(state);
     if (errors.length) return errors;
-    await this.ipc.invoke('sulla-settings-set', SLACK_ROUTING_SETTING_KEYS.routing, this.config.toStoredRouting(state), 'json');
-    await this.ipc.invoke('sulla-settings-set', SLACK_ROUTING_SETTING_KEYS.ownerUserId, state.ownerUserId.trim(), 'string');
-    await this.ipc.invoke('sulla-settings-set', SLACK_ROUTING_SETTING_KEYS.trustMode, state.trustMode, 'string');
-    await this.ipc.invoke('sulla-settings-set', SLACK_ROUTING_SETTING_KEYS.pickedUserIds, state.pickedUserIds, 'json');
+    // Build every payload before the first asynchronous write; later edits must not
+    // produce a partially old, partially new save across the separate settings keys.
+    const routing = this.config.toStoredRouting(state);
+    const ownerUserId = state.ownerUserId.trim();
+    const trustMode = state.trustMode;
+    const pickedUserIds = [...state.pickedUserIds];
+    await this.ipc.invoke('sulla-settings-set', SLACK_ROUTING_SETTING_KEYS.routing, routing, 'json');
+    await this.ipc.invoke('sulla-settings-set', SLACK_ROUTING_SETTING_KEYS.ownerUserId, ownerUserId, 'string');
+    await this.ipc.invoke('sulla-settings-set', SLACK_ROUTING_SETTING_KEYS.trustMode, trustMode, 'string');
+    await this.ipc.invoke('sulla-settings-set', SLACK_ROUTING_SETTING_KEYS.pickedUserIds, pickedUserIds, 'json');
     return [];
   }
 

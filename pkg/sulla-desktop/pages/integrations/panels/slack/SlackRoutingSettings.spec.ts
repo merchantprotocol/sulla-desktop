@@ -13,6 +13,10 @@ import SlackRoutingSettings from './SlackRoutingSettings.vue';
 
 const invoke = vi.fn();
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: (...args: unknown[]) => invoke(...args) } }));
+vi.mock('@pkg/composables/useTheme', async() => {
+  const { ref } = await import('vue');
+  return { useTheme: () => ({ isDark: ref(false) }) };
+});
 
 const stored = { channels: [{ channelId: 'C1', channelName: 'factory', agentId: 'slack-product-owner', replyWhen: 'every_message' }] };
 
@@ -20,7 +24,10 @@ describe('Slack Routing tab', () => {
   beforeEach(() => {
     invoke.mockReset();
     invoke.mockImplementation(async(channel: string, key?: string) => {
-      if (channel === 'sulla-settings-get') return key === 'channels.slack.routing' ? stored : undefined;
+      if (channel === 'sulla-settings-get') {
+        if (key === 'channels.slack.routing') return stored;
+        if (key === 'channels.slack.ownerUserId') return 'U1';
+      }
       if (channel === 'agent-definitions:list') return [{ slug: 'slack-product-owner', name: 'Slack Product Owner', status: 'active' }];
       if (channel === 'slack-routing:list-channels') return [{ id: 'C1', name: 'factory', isMember: true }, { id: 'C2', name: 'support', isMember: false }];
       if (channel === 'slack-routing:list-users') throw new Error("No handler registered for 'slack-routing:list-users'");
@@ -54,6 +61,32 @@ describe('Slack Routing tab', () => {
     const routing = invoke.mock.calls.find(call => call[0] === 'sulla-settings-set' && call[1] === 'channels.slack.routing')?.[2];
     expect(routing.channels[1]).toEqual({ channelId: 'C2', channelName: 'support', agentId: '', replyWhen: 'mentions_only', repo: 'praxeic/sulla-desktop', stagingUrl: 'https://staging.example.com' });
     expect(wrapper.text()).toContain('Routing saved.');
+  });
+
+  // risk: settings integrity — a save stays on one complete snapshot and controls cannot be edited while IPC writes are in flight.
+  it('saves the pre-submit snapshot and disables every routing field until the writes finish', async() => {
+    let resolveRoutingWrite!: () => void;
+    const routingWrite = new Promise<void>(resolve => { resolveRoutingWrite = resolve });
+    const getBaseImplementation = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async(channel: string, ...args: unknown[]) => {
+      if (channel === 'sulla-settings-set' && args[0] === 'channels.slack.routing') return routingWrite;
+      return getBaseImplementation(channel, ...args);
+    });
+
+    const wrapper = mount(SlackRoutingSettings);
+    await flushPromises();
+    const ownerInput = wrapper.get('input[placeholder^="Your Slack member ID"]');
+    await ownerInput.setValue('U9');
+    await wrapper.get('form').trigger('submit');
+
+    expect((wrapper.get('[data-testid="slack-routing-fields"]').element as HTMLFieldSetElement).disabled).toBe(true);
+    await ownerInput.setValue('U10');
+    resolveRoutingWrite();
+    await flushPromises();
+
+    const savedOwner = invoke.mock.calls.find(call => call[0] === 'sulla-settings-set' && call[1] === 'channels.slack.ownerUserId')?.[2];
+    expect(savedOwner).toBe('U9');
+    expect((wrapper.get('[data-testid="slack-routing-fields"]').element as HTMLFieldSetElement).disabled).toBe(false);
   });
 
   it('shows no status banner when the status handler is missing', async() => {

@@ -65,6 +65,32 @@ describe('SlackRoutingSettingsClient', () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  // risk: settings integrity — an edit during sequential IPC writes cannot mix two versions of the routing state.
+  it('captures all setting values before the first asynchronous write', async() => {
+    let resolveRoutingWrite!: () => void;
+    const routingWrite = new Promise<void>(resolve => { resolveRoutingWrite = resolve });
+    const invoke = vi.fn(async(channel: string, key?: string) => channel === 'sulla-settings-set' && key === 'channels.slack.routing' ? routingWrite : undefined);
+    const client = new SlackRoutingSettingsClient({ invoke });
+    const state = new SlackRoutingConfig().defaults();
+    state.ownerUserId = 'U9';
+    state.trustMode = 'picked_users';
+    state.pickedUserIds = ['U1'];
+
+    const saving = client.save(state);
+    state.ownerUserId = 'U10';
+    state.trustMode = 'anyone';
+    state.pickedUserIds[0] = 'U2';
+    resolveRoutingWrite();
+    await saving;
+
+    expect(invoke.mock.calls.map(call => call.slice(1, 3))).toEqual([
+      ['channels.slack.routing', expect.any(Object)],
+      ['channels.slack.ownerUserId', 'U9'],
+      ['channels.slack.trustMode', 'picked_users'],
+      ['channels.slack.directorUserIds', ['U1']],
+    ]);
+  });
+
   it('falls back to typed ids when the backend has no channel list yet', async() => {
     const client = new SlackRoutingSettingsClient({
       invoke: vi.fn(async(channel: string) => {
