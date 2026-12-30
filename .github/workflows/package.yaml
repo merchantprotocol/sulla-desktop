@@ -422,6 +422,27 @@ jobs:
             binary_details="$(codesign --display --verbose=4 "$binary" 2>&1)"
             grep -Fq "TeamIdentifier=$APPLE_TEAM_ID" <<<"$binary_details"
             grep -Eiq '^Flags=.*runtime' <<<"$binary_details"
+            build_info="$(vtool -show-build "$binary")"
+            printf '%s\n' "$build_info"
+            if ! awk -v binary="$binary" '
+              $1 == "minos" {
+                found = 1
+                split($2, version, ".")
+                if (version[1] + 0 > 13 || (version[1] + 0 == 13 && version[2] + 0 > 0)) {
+                  printf "::error::%s has macOS minos %s; maximum supported is 13.0\n", binary, $2
+                  invalid = 1
+                }
+              }
+              END {
+                if (!found) {
+                  printf "::error::vtool found no LC_BUILD_VERSION minos for %s\n", binary
+                  exit 2
+                }
+                if (invalid) exit 1
+              }
+            ' <<<"$build_info"; then
+              exit 1
+            fi
           done
           for asset in LICENSE NOTICE CHECKSUMS.json; do
             if [[ ! -s "$app/Contents/Resources/resources/darwin/tailscale/$asset" ]]; then

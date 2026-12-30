@@ -14,6 +14,7 @@ import { spawnFile } from '@pkg/utils/childProcess';
 
 interface TailscaleVersionPin {
   version: string;
+  commit: string;
   goVersion: string;
 }
 
@@ -29,7 +30,7 @@ interface TailscaleChecksumManifest {
   version?: string;
   goVersion?: string;
   target?: { os?: string, arch?: string };
-  source?: { module?: string, version?: string, goModuleSum?: string, goModSum?: string };
+  source?: { module?: string, version?: string, commit?: string, goModuleSum?: string, goModSum?: string };
   binaries?: Record<string, { sha256?: string, sizeBytes?: number }>;
   license?: { path?: string, sha256?: string };
 }
@@ -94,6 +95,7 @@ export class TailscaleBinaryBundler {
         CGO_ENABLED: '0',
         GOARCH: targetArch,
         GOOS: 'darwin',
+        GOWORK: 'off',
         GOBIN: stage,
         GOSUMDB: 'sum.golang.org',
         GOTOOLCHAIN: 'local',
@@ -113,9 +115,17 @@ export class TailscaleBinaryBundler {
         throw new Error(`Go checksum database did not verify the pinned Tailscale module ${ pin.version }.`);
       }
 
+      const version = pin.version.slice(1);
+      const longStamp = `${ version }-t${ pin.commit.slice(0, 9) }`;
+      const ldflags = [
+        '-s', '-w',
+        `-X tailscale.com/version.longStamp=${ longStamp }`,
+        `-X tailscale.com/version.shortStamp=${ version }`,
+      ].join(' ');
+
       for (const command of ['tailscale', 'tailscaled']) {
         await this.runner.run(
-          ['install', '-trimpath', '-ldflags=-s -w', `tailscale.com/cmd/${ command }@${ pin.version }`],
+          ['install', '-trimpath', `-ldflags=${ ldflags }`, `tailscale.com/cmd/${ command }@${ pin.version }`],
           { cwd: this.root, env, capture: false },
         );
       }
@@ -134,6 +144,7 @@ export class TailscaleBinaryBundler {
         source: {
           module: 'tailscale.com',
           version: pin.version,
+          commit: pin.commit,
           goModuleSum: source.Sum,
           goModSum: source.GoModSum,
         },
@@ -178,6 +189,7 @@ export class TailscaleBinaryBundler {
     if (manifest.schema !== 1 || manifest.version !== pin.version || manifest.goVersion !== pin.goVersion ||
       manifest.target?.os !== 'darwin' || manifest.target?.arch !== targetArch ||
       manifest.source?.module !== 'tailscale.com' || manifest.source?.version !== pin.version ||
+      manifest.source?.commit !== pin.commit ||
       !manifest.source?.goModuleSum?.startsWith('h1:') || !manifest.source?.goModSum?.startsWith('h1:')) {
       problems.push(`tailscale/CHECKSUMS.json does not match the pinned ${ pin.version } darwin/${ targetArch } build`);
     }
@@ -219,8 +231,9 @@ export class TailscaleBinaryBundler {
   private readPin(): TailscaleVersionPin {
     const pin = JSON.parse(fs.readFileSync(this.pinPath, 'utf8')) as TailscaleVersionPin;
 
-    if (!/^v\d+\.\d+\.\d+$/.test(pin.version) || !/^\d+\.\d+\.\d+$/.test(pin.goVersion)) {
-      throw new Error(`${ this.pinPath } must pin a Tailscale release tag and exact Go toolchain version.`);
+    if (!/^v\d+\.\d+\.\d+$/.test(pin.version) || !/^[0-9a-f]{40}$/.test(pin.commit) ||
+      !/^\d+\.\d+\.\d+$/.test(pin.goVersion)) {
+      throw new Error(`${ this.pinPath } must pin a Tailscale release tag, full commit, and exact Go toolchain version.`);
     }
 
     return pin;
