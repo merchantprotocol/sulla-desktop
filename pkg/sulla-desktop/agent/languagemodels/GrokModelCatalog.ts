@@ -76,6 +76,9 @@ function effortToken(value: unknown): string | undefined {
 
 export class GrokModelCatalog {
   private cache = new SingleFlightTtlCache<GrokCatalogModel[]>(CATALOG_TTL_MS);
+  // Keep the last successful same-account catalog across forced refreshes so
+  // a version rejection can be reported without blanking the model picker.
+  private lastGoodModels: { accountId: string; models: GrokCatalogModel[] } | null = null;
 
   constructor(private readonly transport: GrokModelCatalogTransport = defaultTransport) {}
 
@@ -149,6 +152,8 @@ export class GrokModelCatalog {
     const cache = this.cache;
     const fresh = cache.fresh();
     if (fresh) return fresh;
+    const accountId = options.accountId ?? 'oauth';
+    const fallback = this.lastGoodModels?.accountId === accountId ? this.lastGoodModels.models : undefined;
     return cache.join(async() => {
       const urls = [`${ GROK_SUBSCRIPTION_BASE_URL }/models-v2`, `${ GROK_SUBSCRIPTION_BASE_URL }/models`];
       for (const url of urls) {
@@ -156,11 +161,18 @@ export class GrokModelCatalog {
         try {
           models = GrokModelCatalog.parseModelsResponse(await this.transport.getModels(url, options.accountId));
         } catch (error) {
-          if (error instanceof GrokClientVersionRejectedError) throw error;
+          if (error instanceof GrokClientVersionRejectedError) {
+            if (fallback?.length) {
+              console.warn(`[GrokModelCatalog] ${ error.message } Using the last successful model list.`);
+              return fallback;
+            }
+            throw error;
+          }
           console.warn('[GrokModelCatalog] Live Grok subscription model discovery unavailable');
         }
         if (models.length) {
           cache.store(models);
+          this.lastGoodModels = { accountId, models };
           return models;
         }
       }
