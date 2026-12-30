@@ -6,7 +6,7 @@ import type { SlackWorkspaceAccountRegistry } from './SlackWorkspaceAccountRegis
 
 interface SlackEvent { type?: string; user?: string; text?: string; channel?: string; channel_type?: string; ts?: string; thread_ts?: string; bot_id?: string; subtype?: string }
 export class SlackChannelAdapter implements ChannelAdapter<SlackEvent> {
-  constructor(private readonly accounts?: Pick<SlackWorkspaceAccountRegistry, 'botId'>) {}
+  constructor(private readonly accounts?: Pick<SlackWorkspaceAccountRegistry, 'mentionUserId'>) {}
 
   normalize(event: SlackEvent, frame: Record<string, unknown>): InboundMessage | null {
     if (!event || !['message', 'app_mention'].includes(event.type ?? '') || !event.user || !event.channel || !event.ts || typeof event.text !== 'string') return null;
@@ -14,11 +14,11 @@ export class SlackChannelAdapter implements ChannelAdapter<SlackEvent> {
     const workspaceId = typeof frame.teamId === 'string' ? frame.teamId : '';
     const eventId = typeof frame.eventId === 'string' ? frame.eventId : '';
     if (!workspaceId || !eventId) return null;
-    const botId = this.accounts?.botId(workspaceId);
-    if (event.user === 'USLACKBOT' || (botId && event.user === botId)) return null;
+    const botUserId = this.accounts?.mentionUserId(workspaceId);
+    if (event.user === 'USLACKBOT' || (botUserId && event.user === botUserId)) return null;
     // Slack emits a parallel app_mention event for channel messages that mention this bot.
     // Prefer app_mention so the routed A2A inbox id remains a single Slack event id.
-    if (event.type === 'message' && event.channel_type !== 'im' && botId && event.text.includes(`<@${botId}>`)) return null;
+    if (event.type === 'message' && event.channel_type !== 'im' && botUserId && event.text.includes(`<@${botUserId}>`)) return null;
     return { channel: 'slack', workspaceId, conversationId: event.channel, threadKey: event.thread_ts || event.ts,
       messageTs: event.ts, senderId: event.user, text: event.text,
       isDirectMessage: event.channel_type === 'im' || event.channel.startsWith('D'), eventId,

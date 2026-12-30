@@ -92,8 +92,8 @@ export class InboundRouterService implements InboundRouter {
     }
     const rule = settings.channels.find(candidate => candidate.channelId === message.conversationId);
     const hasBotMention = message.isAppMention === true || Boolean(
-      this.accountsByTeam?.botId(message.workspaceId) &&
-      message.text.includes(`<@${this.accountsByTeam.botId(message.workspaceId)}>`),
+      this.accountsByTeam?.mentionUserId(message.workspaceId) &&
+      message.text.includes(`<@${this.accountsByTeam.mentionUserId(message.workspaceId)}>`),
     );
     if (rule && (rule.replyWhen === 'every_message' || hasBotMention)) {
       return { bindingKind: 'inbox', agentId: rule.agentId, channelName: rule.channelName ?? message.conversationId, rule, useA2a: true };

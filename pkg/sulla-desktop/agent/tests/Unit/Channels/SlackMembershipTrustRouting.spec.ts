@@ -93,6 +93,27 @@ describe('Slack inbound normalization and deduplication', () => {
     expect(acknowledgements).toEqual([['q1'], ['q2']]);
   });
 
+  it('delivers a mentions-only bot mention once when Slack sends both message and app_mention copies', async() => {
+    // risk: Slack's parallel message/app_mention events must not create duplicate agent work
+    const accounts = new SlackWorkspaceAccountRegistry();
+    accounts.register('T1', 'account-1', 'UBOT', 'BBOT');
+    const router = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => true },
+      { create: async() => 'unused' } as any, context, accounts,
+      settings({ channels: [{ ...channelRule, replyWhen: 'mentions_only' }] }), undefined, envelopeAdapter().adapter);
+    const received: unknown[] = [];
+    const a2a = { receiveRemoteA2a: vi.fn(async(envelope: unknown) => { received.push(envelope); return 'queued' as const; }) };
+    const processor = new InboundEventProcessor(new SlackChannelAdapter(accounts), new InMemoryConversationBindingRepository(), router as any,
+      { deliver: vi.fn() }, undefined, a2a);
+    const event = { user: 'U1', channel: 'C1', channel_type: 'channel', ts: '1.2', text: '<@UBOT> please help' };
+
+    await processor.handle({ id: 'message-copy', teamId: 'T1', eventId: 'event-message', event: { type: 'message', ...event } });
+    await processor.handle({ id: 'mention-copy', teamId: 'T1', eventId: 'event-mention', event: { type: 'app_mention', ...event } });
+
+    expect(a2a.receiveRemoteA2a).toHaveBeenCalledTimes(1);
+    expect(received).toHaveLength(1);
+    expect((received[0] as any).origin.eventId).toBe('slack:T1:C1:1.2');
+  });
+
   it('selects the A2A route before consulting an existing Slack thread binding', async() => {
     // risk: configured A2A follow-ups must not drift back into a Slack-only conversation
     const bindings = new InMemoryConversationBindingRepository();
@@ -368,7 +389,7 @@ describe('Slack settings IPC and data sources', () => {
     const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), {
       getAccounts: async() => [{ account_id: 'a1', connected: false, credentialRequired: true }],
     } as any, { issue: async() => ({} as any) }, {
-      authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }),
+      authTest: async() => ({ team_id: 'T1', user_id: 'UBOT', bot_id: 'B1' }),
       botsInfo: async() => ({ bot: { app_id: 'A1' } }),
     } as any, logger);
     await registrar.registerConnectedWorkspaces();

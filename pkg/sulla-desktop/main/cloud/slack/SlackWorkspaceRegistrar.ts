@@ -73,8 +73,9 @@ export class SlackWorkspaceRegistrar {
         const context = await this.issuer.issue(account.account_id);
         const auth = await this.api.authTest(context, account.account_id);
         const teamId = typeof auth.team_id === 'string' ? auth.team_id : '';
+        const botUserId = typeof auth.user_id === 'string' ? auth.user_id : '';
         const botId = typeof auth.bot_id === 'string' ? auth.bot_id : '';
-        if (teamId) this.accountsByTeam.register(teamId, account.account_id, botId || undefined);
+        if (teamId) this.accountsByTeam.register(teamId, account.account_id, botUserId || undefined, botId || undefined);
         if (!teamId) {
           this.skip('missing_team_id', account.account_id);
           continue;
