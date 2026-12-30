@@ -13,6 +13,7 @@ import { SlackWorkspaceAccountRegistry } from '../../../channels/SlackWorkspaceA
 import { SlackWorkspaceMemberTrust } from '../../../channels/SlackWorkspaceMemberTrust';
 import type { InboundMessage } from '../../../channels/types';
 import { SlackA2aEnvelopeAdapter } from '../../../../main/cloud/slack/SlackA2aEnvelopeAdapter';
+import { SlackCloudClient } from '../../../../main/cloud/slack/SlackCloudClient';
 import { SlackWorkspaceChannelCatalog } from '../../../../main/cloud/slack/SlackWorkspaceChannelCatalog';
 import { SlackRoutingIpcRegistrar } from '../../../../main/cloud/slack/SlackRoutingIpcRegistrar';
 import { SlackWorkspaceRegistrar } from '../../../../main/cloud/slack/SlackWorkspaceRegistrar';
@@ -240,7 +241,7 @@ describe('Slack settings IPC and data sources', () => {
     // risk: the future settings panel gets bounded metadata only, never message text or credentials
     const handlers = new Map<string, (...args: any[]) => any>();
     const ipc = { handle: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler) };
-    const registrar = { status: () => ({ signingSecretConfigured: true, workspaceRegistered: true }) };
+    const registrar = { status: () => ({ signingSecretConfigured: true, workspaceRegistered: true, claimStatus: 'pending' as const }) };
     const events = new SlackRoutingDeliveryObserver();
     events.expectSlack('slack:event-1:agent-1', 'factory', 'directive');
     events.dispatched({ serverId: 'slack:T1', channelId: 'C1', messageId: 'slack:event-1:agent-1', seq: 0,
@@ -251,7 +252,7 @@ describe('Slack settings IPC and data sources', () => {
     expect(await handlers.get('slack-routing:list-users')?.()).toEqual([{ id: 'U1', name: 'owner', workspaceId: 'T1' }]);
     expect(await handlers.get('slack-routing:list-agents')?.()).toEqual([{ id: 'agent-1', slug: 'agent-1', name: 'Agent One' }]);
     expect(await handlers.get('slack-routing:recent-events')?.()).toMatchObject([{ status: 'routed' }]);
-    expect(await handlers.get('slack-routing:status')?.()).toMatchObject({ signingSecretConfigured: true, workspaceRegistered: true });
+    expect(await handlers.get('slack-routing:status')?.()).toMatchObject({ signingSecretConfigured: true, workspaceRegistered: true, claimStatus: 'pending' });
   });
 
   it('paginates public/private channels and users for credential-capable accounts even when connected=false', async() => {
@@ -280,7 +281,7 @@ describe('Slack settings IPC and data sources', () => {
   it('passes only a Slack account reference to Vault-mediated registration', async() => {
     // risk: Slack signing secrets must never enter Desktop memory or the JSON request body
     const logger = { warn: vi.fn(), info: vi.fn() };
-    const cloud = { registerWorkspace: vi.fn(async() => ({ ok: true as const, signingSecretStored: true })) };
+    const cloud = { registerWorkspace: vi.fn(async() => ({ ok: true as const, signingSecretStored: true, claimStatus: 'pending' as const })) };
     const registrar = new SlackWorkspaceRegistrar(cloud as any, new SlackWorkspaceAccountRegistry(), {
       getAccounts: async() => [{ account_id: 'a1', connected: false, credentialRequired: true }],
     } as any, { issue: async() => ({} as any) }, {
@@ -289,9 +290,19 @@ describe('Slack settings IPC and data sources', () => {
     } as any, logger);
     await registrar.registerConnectedWorkspaces();
     expect(cloud.registerWorkspace).toHaveBeenCalledWith('A1', 'T1', 'a1');
-    expect(registrar.status()).toMatchObject({ signingSecretConfigured: true, workspaceRegistered: true });
+    expect(registrar.status()).toMatchObject({ signingSecretConfigured: true, workspaceRegistered: true, claimStatus: 'pending' });
     expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('secret');
     expect(JSON.stringify(logger.info.mock.calls)).not.toContain('secret');
+  });
+
+  it('maps a missing older-Cloud claim status to unknown', async() => {
+    // risk: older Cloud responses must not be mistaken for a verified workspace claim
+    const registrar = new SlackWorkspaceRegistrar({ registerWorkspace: async() => ({ ok: true, signingSecretStored: true } as any) } as any,
+      new SlackWorkspaceAccountRegistry(), { getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }] } as any,
+      { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }), botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any,
+      { warn: vi.fn(), info: vi.fn() });
+    await registrar.registerConnectedWorkspaces();
+    expect(registrar.status()).toMatchObject({ workspaceRegistered: true, claimStatus: 'unknown' });
   });
 
   it('logs a reason for accounts skipped before Slack API registration', async() => {
@@ -316,5 +327,22 @@ describe('Slack settings IPC and data sources', () => {
     }));
     await api.usersList('next', {} as any, 'a1');
     expect(transport.call).toHaveBeenLastCalledWith(expect.objectContaining({ method: 'users.list', body: { limit: 200, cursor: 'next' } }));
+  });
+});
+
+describe('Slack Cloud workspace registration contract', () => {
+  it.each([
+    ['pending', 'pending'],
+    ['verified', 'verified'],
+    [undefined, 'unknown'],
+  ] as const)('normalizes claim status %s and always gives Vault the account reference', async(claimStatus, expected) => {
+    // risk: signing secrets stay in Vault and unknown Cloud claims never appear verified
+    const requestCloud = vi.fn(async() => new Response(JSON.stringify({ ok: true, signingSecretStored: true, ...(claimStatus ? { claimStatus } : {}) }), { status: 200 }));
+    const cloud = new SlackCloudClient(requestCloud as any, async() => 'device-1', async() => 'user-1', async() => ({ ts: 10, signature: 'device-proof' } as any));
+    const result = await cloud.registerWorkspace('A1', 'T1', 'slack-account-1');
+    expect(result).toEqual({ ok: true, signingSecretStored: true, claimStatus: expected });
+    expect(requestCloud).toHaveBeenCalledWith('POST', '/slack/workspaces?deviceId=device-1', expect.objectContaining({
+      vaultSlackSigningSecretAccountId: 'slack-account-1',
+    }));
   });
 });

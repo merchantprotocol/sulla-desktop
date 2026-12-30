@@ -7,18 +7,20 @@ import { BrokerSlackApiTransport } from '@pkg/agent/integrations/slack/BrokerSla
 import { SlackSystemContextIssuer } from '@pkg/agent/integrations/slack/SlackSystemContextIssuer';
 import { SlackWebApiClient } from '@pkg/agent/integrations/slack/SlackWebApiClient';
 import type { SlackWorkspaceAccountRegistry } from '@pkg/agent/channels/SlackWorkspaceAccountRegistry';
-import type { SlackCloudClient } from './SlackCloudClient';
+import type { SlackCloudClient, SlackWorkspaceClaimStatus } from './SlackCloudClient';
 
 export interface SlackWorkspaceRegistrationStatus {
   signingSecretConfigured: boolean;
   workspaceRegistered: boolean;
+  claimStatus: SlackWorkspaceClaimStatus;
   lastRegistrationError?: string;
 }
 interface WarningLogger { warn(message: string, detail?: unknown): void; info(message: string, detail?: unknown): void }
+interface RegisteredWorkspace { registeredAt: number; signingSecretStored: boolean; claimStatus: SlackWorkspaceClaimStatus }
 /** Registers each credential-capable Slack workspace and detects signing-secret changes without retaining plaintext. */
 export class SlackWorkspaceRegistrar {
   private readonly api: SlackWebApiClient;
-  private readonly registeredAccounts = new Map<string, { registeredAt: number; signingSecretStored: boolean }>();
+  private readonly registeredAccounts = new Map<string, RegisteredWorkspace>();
   private readonly registeringAccounts = new Set<string>();
   private readonly warnedReasons = new Set<string>();
   private signingSecretConfigured = false;
@@ -90,7 +92,11 @@ export class SlackWorkspaceRegistrar {
         const result = await this.cloud.registerWorkspace(apiAppId, teamId, account.account_id);
         this.signingSecretConfigured = this.signingSecretConfigured || result.signingSecretStored;
         this.lastRegistrationError = undefined;
-        this.registeredAccounts.set(account.account_id, { registeredAt: Date.now(), signingSecretStored: result.signingSecretStored });
+        this.registeredAccounts.set(account.account_id, {
+          registeredAt: Date.now(),
+          signingSecretStored: result.signingSecretStored,
+          claimStatus: result.claimStatus ?? 'unknown',
+        });
         this.logger.info('[SlackWorkspaceRegistrar] workspace_registered', {
           teamId,
           accountId: account.account_id,
@@ -99,7 +105,7 @@ export class SlackWorkspaceRegistrar {
         });
       } catch (error) {
         if (error instanceof Error && error.message === 'workspace_claimed') {
-          this.registeredAccounts.set(account.account_id, { registeredAt: Date.now(), signingSecretStored: false });
+          this.registeredAccounts.set(account.account_id, { registeredAt: Date.now(), signingSecretStored: false, claimStatus: 'unknown' });
           this.lastRegistrationError = undefined;
           this.warnOnce(`${account.account_id}:workspace_claimed`, 'workspace_claimed', account.account_id);
           continue;
@@ -117,9 +123,16 @@ export class SlackWorkspaceRegistrar {
   }
 
   status(): SlackWorkspaceRegistrationStatus {
+    const registrations = [...this.registeredAccounts.values()];
+    const claimStatus: SlackWorkspaceClaimStatus = registrations.some(registration => registration.claimStatus === 'pending')
+      ? 'pending'
+      : registrations.length > 0 && registrations.every(registration => registration.claimStatus === 'verified')
+        ? 'verified'
+        : 'unknown';
     return {
       signingSecretConfigured: this.signingSecretConfigured,
       workspaceRegistered: this.registeredAccounts.size > 0,
+      claimStatus,
       ...(this.lastRegistrationError ? { lastRegistrationError: this.lastRegistrationError } : {}),
     };
   }

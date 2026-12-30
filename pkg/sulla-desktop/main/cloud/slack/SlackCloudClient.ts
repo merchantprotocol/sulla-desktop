@@ -8,14 +8,22 @@ import { signDeviceMessage } from '../deviceKey';
 import { createHash } from 'crypto';
 
 export interface SlackInboundFrame { id: string; eventId: string; apiAppId: string; teamId: string; receivedAt: string; event: Record<string, unknown> }
-export interface SlackWorkspaceRegistrationResponse { ok: true; signingSecretStored: boolean }
+export type SlackWorkspaceClaimStatus = 'pending' | 'verified' | 'unknown';
+export interface SlackWorkspaceRegistrationResponse { ok: true; signingSecretStored: boolean; claimStatus: SlackWorkspaceClaimStatus }
 
 export class SlackCloudClient {
-  async register(apiAppId: string, teamSlackId: string, signingSecretAccountId?: string): Promise<SlackWorkspaceRegistrationResponse> {
+  constructor(
+    private readonly requestCloud: typeof cloudRequest = cloudRequest,
+    private readonly getDeviceId: typeof getDesktopDeviceId = getDesktopDeviceId,
+    private readonly getUserId: typeof getCurrentUserId = getCurrentUserId,
+    private readonly signDevice: typeof signDeviceMessage = signDeviceMessage,
+  ) {}
+
+  async register(apiAppId: string, teamSlackId: string, signingSecretAccountId: string): Promise<SlackWorkspaceRegistrationResponse> {
     return this.workspaceRequest('POST', apiAppId, teamSlackId, 'register', signingSecretAccountId);
   }
 
-  async registerWorkspace(apiAppId: string, teamSlackId: string, signingSecretAccountId?: string): Promise<SlackWorkspaceRegistrationResponse> {
+  async registerWorkspace(apiAppId: string, teamSlackId: string, signingSecretAccountId: string): Promise<SlackWorkspaceRegistrationResponse> {
     return this.register(apiAppId, teamSlackId, signingSecretAccountId);
   }
 
@@ -24,26 +32,30 @@ export class SlackCloudClient {
   }
 
   private async workspaceRequest(method: 'POST' | 'DELETE', apiAppId: string, teamSlackId: string, op: 'register' | 'unregister', signingSecretAccountId?: string): Promise<SlackWorkspaceRegistrationResponse> {
-    const deviceId = await getDesktopDeviceId();
-    const userId = await getCurrentUserId();
+    if (method === 'POST' && !signingSecretAccountId) throw new Error('Slack signing-secret account reference is required');
+    const deviceId = await this.getDeviceId();
+    const userId = await this.getUserId();
     const body = JSON.stringify({ apiAppId, teamSlackId });
-    const proof = await signDeviceMessage('slack-workspace-v1', [userId, deviceId, op, this.hash(body)]);
-    const response = await cloudRequest(method, `/slack/workspaces?deviceId=${encodeURIComponent(deviceId)}`, {
+    const proof = await this.signDevice('slack-workspace-v1', [userId, deviceId, op, this.hash(body)]);
+    const response = await this.requestCloud(method, `/slack/workspaces?deviceId=${encodeURIComponent(deviceId)}`, {
       headers: {
         'Content-Type': 'application/json',
         'X-Sulla-Timestamp': String(proof.ts),
         'X-Sulla-Device-Signature': proof.signature,
       },
       body,
-      ...(method === 'POST' && signingSecretAccountId ? { vaultSlackSigningSecretAccountId: signingSecretAccountId } : {}),
+      ...(method === 'POST' ? { vaultSlackSigningSecretAccountId: signingSecretAccountId } : {}),
     });
     if(!response.ok) {
       const result = await response.json().catch(() => ({})) as { error?: string };
       throw new Error(result.error === 'workspace_claimed' ? 'workspace_claimed' : `Slack workspace registration failed (${response.status})`);
     }
-    if (method === 'DELETE') return { ok: true, signingSecretStored: false };
-    const result = await response.json().catch(() => ({})) as { ok?: unknown; signingSecretStored?: unknown };
-    return { ok: true, signingSecretStored: result.signingSecretStored === true };
+    if (method === 'DELETE') return { ok: true, signingSecretStored: false, claimStatus: 'unknown' };
+    const result = await response.json().catch(() => ({})) as { ok?: unknown; signingSecretStored?: unknown; claimStatus?: unknown };
+    const claimStatus: SlackWorkspaceClaimStatus = result.claimStatus === 'pending' || result.claimStatus === 'verified'
+      ? result.claimStatus
+      : 'unknown';
+    return { ok: true, signingSecretStored: result.signingSecretStored === true, claimStatus };
   }
 
   async pending(): Promise<SlackInboundFrame[]> {
@@ -63,10 +75,10 @@ export class SlackCloudClient {
   }
 
   private async request<T>(method: 'GET' | 'POST', path: string, op: 'pull' | 'ack', body?: string): Promise<T> {
-    const deviceId = await getDesktopDeviceId();
-    const userId = await getCurrentUserId();
-    const proof = await signDeviceMessage('slack-inbound-v1', [userId, deviceId, op, this.hash(body ?? '')]);
-    const response = await cloudRequest(method, `${path}?deviceId=${encodeURIComponent(deviceId)}`, {
+    const deviceId = await this.getDeviceId();
+    const userId = await this.getUserId();
+    const proof = await this.signDevice('slack-inbound-v1', [userId, deviceId, op, this.hash(body ?? '')]);
+    const response = await this.requestCloud(method, `${path}?deviceId=${encodeURIComponent(deviceId)}`, {
       headers: {
         'Content-Type': 'application/json',
         'X-Sulla-Timestamp': String(proof.ts),
