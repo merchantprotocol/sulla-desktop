@@ -65,6 +65,7 @@ export interface SlackChannelRoutingRule {
   stagingUrl?: string;
 }
 export interface SlackDmRouting { agentId: string; notify: SlackNotifyPolicy }
+export type SlackTrustMode = 'workspace_members' | 'anyone' | 'picked_users';
 export interface SlackRoutingSettings {
   channels: SlackChannelRoutingRule[];
   teammateDms?: SlackDmRouting;
@@ -74,6 +75,7 @@ export interface SlackRoutingSettings {
 export interface SlackRoutingSettingsProvider {
   getSettings(): Promise<SlackRoutingSettings>;
   getOwnerUserId(): Promise<string | undefined>;
+  getTrustMode(): Promise<SlackTrustMode>;
 }
 
 export type SlackRoutingEventStatus = 'routed' | 'inbox' | 'untrusted' | 'ignored';

@@ -46,6 +46,7 @@ function settings(overrides: Record<string, unknown> = {}, ownerUserId?: string)
   return {
     getSettings: async() => ({ channels: [], askWhenRepoUnclear: false, ...overrides }),
     getOwnerUserId: async() => ownerUserId,
+    getTrustMode: async() => 'workspace_members' as const,
   };
 }
 
@@ -141,12 +142,43 @@ describe('Slack workspace membership trust', () => {
     accounts.register('T1', 'account-1');
     const api = { userInfo: vi.fn(async() => ({ user: { id: 'U1', team_id: 'T1' } })) };
     const trust = new SlackWorkspaceMemberTrust(api as any, accounts, { issue: vi.fn(async() => ({} as any)) }, { allows: async(candidate: InboundMessage) => candidate.senderId === 'U2' },
-      { getOwnerUserId: async() => 'OWNER' });
+      { getOwnerUserId: async() => 'OWNER', getTrustMode: async() => 'workspace_members' as const });
     expect(await trust.allows(message)).toBe(true);
     expect(await trust.allows(message)).toBe(true);
     expect(api.userInfo).toHaveBeenCalledTimes(1);
     expect(await trust.allows({ ...message, senderId: 'OWNER' })).toBe(true);
     expect(await trust.allows({ ...message, senderId: 'U2' })).toBe(true);
+  });
+
+  it('uses only the owner and director allowlist in picked_users mode without Slack membership lookup', async() => {
+    // risk: picked-users mode must not implicitly trust other workspace members
+    const api = { userInfo: vi.fn(async() => ({ user: { id: 'U3', team_id: 'T1' } })) };
+    const trust = new SlackWorkspaceMemberTrust(api as any, new SlackWorkspaceAccountRegistry(), { issue: vi.fn(async() => ({} as any)) },
+      { allows: async(candidate: InboundMessage) => candidate.senderId === 'DIRECTOR' },
+      { getOwnerUserId: async() => 'OWNER', getTrustMode: async() => 'picked_users' });
+    expect(await trust.allows({ ...message, senderId: 'OWNER' })).toBe(true);
+    expect(await trust.allows({ ...message, senderId: 'DIRECTOR' })).toBe(true);
+    expect(await trust.allows({ ...message, senderId: 'U3' })).toBe(false);
+    expect(api.userInfo).not.toHaveBeenCalled();
+  });
+
+  it('allows external human members in anyone mode but still rejects bot and app users', async() => {
+    // risk: anyone mode must widen membership without admitting bots as directives
+    const accounts = new SlackWorkspaceAccountRegistry();
+    accounts.register('T1', 'account-1');
+    const api = { userInfo: vi.fn(async(userId: string) => ({ user: {
+      id: userId,
+      team_id: userId === 'EXTERNAL' ? 'T2' : 'T1',
+      ...(userId === 'BOT' ? { is_bot: true } : {}),
+      ...(userId === 'APP' ? { is_app_user: true } : {}),
+    } })) };
+    const trust = new SlackWorkspaceMemberTrust(api as any, accounts, { issue: vi.fn(async() => ({} as any)) }, { allows: async() => false },
+      { getOwnerUserId: async() => undefined, getTrustMode: async() => 'anyone' });
+    expect(await trust.allows({ ...message, senderId: 'EXTERNAL' })).toBe(true);
+    expect(await trust.allows({ ...message, senderId: 'BOT' })).toBe(false);
+    expect(await trust.allows({ ...message, senderId: 'APP' })).toBe(false);
+    expect(await trust.allows({ ...message, senderId: 'USLACKBOT' })).toBe(false);
+    expect(api.userInfo).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -232,6 +264,16 @@ describe('Slack routing settings and inbound agent routing', () => {
     const service = new SlackRoutingSettingsService(model as any, logger);
     expect(await service.getSettings()).toEqual({ channels: [channelRule], askWhenRepoUnclear: false });
     await service.getSettings();
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads trustMode from the UI-owned setting and defaults missing or invalid values to workspace_members', async() => {
+    // risk: an unrecognized trust setting must never silently widen directive authority
+    const selected = new SlackRoutingSettingsService({ get: async(property: string) => property === 'channels.slack.trustMode' ? 'picked_users' : undefined } as any);
+    expect(await selected.getTrustMode()).toBe('picked_users');
+    const logger = { warn: vi.fn() };
+    const fallback = new SlackRoutingSettingsService({ get: async() => 'unexpected' } as any, logger);
+    expect(await fallback.getTrustMode()).toBe('workspace_members');
     expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 });

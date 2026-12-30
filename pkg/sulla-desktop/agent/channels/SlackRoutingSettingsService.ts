@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
-import type { SlackChannelRoutingRule, SlackDmRouting, SlackNotifyPolicy, SlackReplyWhen, SlackRoutingSettings, SlackRoutingSettingsProvider } from './types';
+import type { SlackChannelRoutingRule, SlackDmRouting, SlackNotifyPolicy, SlackReplyWhen, SlackRoutingSettings, SlackRoutingSettingsProvider, SlackTrustMode } from './types';
 
 interface SettingsAccessor { get(property: string, defaultValue?: unknown): Promise<unknown> }
 interface WarningLogger { warn(message: string, detail?: unknown): void }
@@ -56,6 +56,13 @@ export class SlackRoutingSettingsService implements SlackRoutingSettingsProvider
     const value = await this.settings.get('channels.slack.ownerUserId', '');
     const ownerUserId = this.normalizeString(value, 128);
     return ownerUserId && ownerUserId !== 'USLACKBOT' ? ownerUserId : undefined;
+  }
+
+  async getTrustMode(): Promise<SlackTrustMode> {
+    const value = await this.settings.get('channels.slack.trustMode', 'workspace_members');
+    if (value === 'workspace_members' || value === 'anyone' || value === 'picked_users') return value;
+    if (value !== undefined && value !== null) this.warnMalformed();
+    return 'workspace_members';
   }
 
   private defaults(): SlackRoutingSettings {

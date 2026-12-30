@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { SlackSystemContextIssuer } from '../integrations/slack/SlackSystemContextIssuer';
 import type { SlackWebApiClient } from '../integrations/slack/SlackWebApiClient';
-import type { InboundMessage, SenderAllowlist, SlackRoutingSettingsProvider } from './types';
+import type { InboundMessage, SenderAllowlist, SlackRoutingSettingsProvider, SlackTrustMode } from './types';
 import type { SlackWorkspaceAccountRegistry } from './SlackWorkspaceAccountRegistry';
 
 interface CachedTrust { trusted: boolean; expiresAt: number }
@@ -21,13 +21,31 @@ export class SlackWorkspaceMemberTrust implements SenderAllowlist {
     private readonly accounts: SlackWorkspaceAccountRegistry,
     private readonly issuer: Pick<SlackSystemContextIssuer, 'issue'>,
     private readonly legacyAllowlist: LegacyAllowlist,
-    private readonly routingSettings?: Pick<SlackRoutingSettingsProvider, 'getOwnerUserId'>,
+    private readonly routingSettings?: Pick<SlackRoutingSettingsProvider, 'getOwnerUserId' | 'getTrustMode'>,
     private readonly now: () => number = Date.now,
     private readonly logger: TrustLogger = console,
   ) {}
 
   async allows(message: InboundMessage): Promise<boolean> {
     if (message.channel !== 'slack' || !message.workspaceId || !message.senderId || message.senderId === 'USLACKBOT') return false;
+    let trustMode: SlackTrustMode = 'workspace_members';
+    try {
+      trustMode = await this.routingSettings?.getTrustMode() ?? 'workspace_members';
+    } catch (error) {
+      this.logger.warn('[SlackWorkspaceMemberTrust] Slack trust-mode lookup failed; treating sender as untrusted', {
+        workspaceId: message.workspaceId,
+        errorName: error instanceof Error ? error.name : 'unknown',
+      });
+      return false;
+    }
+    if (trustMode === 'picked_users') return this.isExplicitlyTrusted(message);
+    if (trustMode === 'workspace_members' && await this.isExplicitlyTrusted(message)) return true;
+
+    const trusted = await this.lookupUser(message, trustMode);
+    return trusted;
+  }
+
+  private async isExplicitlyTrusted(message: InboundMessage): Promise<boolean> {
     try {
       if (await this.routingSettings?.getOwnerUserId() === message.senderId) return true;
     } catch (error) {
@@ -36,16 +54,22 @@ export class SlackWorkspaceMemberTrust implements SenderAllowlist {
         errorName: error instanceof Error ? error.name : 'unknown',
       });
     }
-    try {
-      if (await this.legacyAllowlist.allows(message)) return true;
-    } catch (error) {
+    return this.isInLegacyAllowlist(message);
+  }
+
+  private async isInLegacyAllowlist(message: InboundMessage): Promise<boolean> {
+    try { return await this.legacyAllowlist.allows(message) }
+    catch (error) {
       this.logger.warn('[SlackWorkspaceMemberTrust] Explicit Slack allowlist lookup failed', {
         workspaceId: message.workspaceId,
         errorName: error instanceof Error ? error.name : 'unknown',
       });
+      return false;
     }
+  }
 
-    const key = `${message.workspaceId}:${message.senderId}`;
+  private async lookupUser(message: InboundMessage, trustMode: SlackTrustMode): Promise<boolean> {
+    const key = `${trustMode}:${message.workspaceId}:${message.senderId}`;
     const cached = this.cache.get(key);
     if (cached && cached.expiresAt > this.now()) {
       this.cache.delete(key);
@@ -59,7 +83,9 @@ export class SlackWorkspaceMemberTrust implements SenderAllowlist {
     try {
       const context = await this.issuer.issue(accountId);
       const response = await this.api.userInfo(message.senderId, context, accountId);
-      const trusted = this.isWorkspaceMember(response?.user, message.workspaceId, message.senderId);
+      const trusted = trustMode === 'anyone'
+        ? this.isNonBotUser(response?.user, message.senderId)
+        : this.isWorkspaceMember(response?.user, message.workspaceId, message.senderId);
       this.remember(key, trusted);
       return trusted;
     } catch (error) {
@@ -83,6 +109,12 @@ export class SlackWorkspaceMemberTrust implements SenderAllowlist {
       ? (enterpriseUser as Record<string, unknown>).teams as unknown[]
       : [];
     return teamIdMatches || enterpriseTeams.includes(workspaceId);
+  }
+
+  private isNonBotUser(user: unknown, senderId: string): boolean {
+    if (!user || typeof user !== 'object') return false;
+    const record = user as Record<string, unknown>;
+    return record.id === senderId && record.is_bot !== true && record.is_app_user !== true && record.deleted !== true;
   }
 
   private remember(key: string, trusted: boolean): void {
