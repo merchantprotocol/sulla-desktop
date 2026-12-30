@@ -8,10 +8,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { PluginIntegrationPanelBridge } from './PluginIntegrationPanelBridge';
+import type { PanelBridgeIpc } from './PluginIntegrationPanelBridge';
 
 const ref = { extensionId: 'function:repo-map', integrationId: 'slack', panelId: 'repos' };
 
-function makeBridge(invoke = vi.fn(async(_channel: string, ..._args: unknown[]) => ({ ok: true, values: { a: 1 } }))) {
+function makeBridge(invoke: PanelBridgeIpc['invoke'] = vi.fn(async(_channel: string, ..._args: unknown[]) => ({ ok: true, values: { a: 1 } })) as PanelBridgeIpc['invoke']) {
   const frame = { postMessage: vi.fn() };
   const onResize = vi.fn();
   const bridge = new PluginIntegrationPanelBridge({ ref: () => ref, frameWindow: () => frame, ipc: { invoke }, onResize });
