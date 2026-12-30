@@ -24,8 +24,8 @@
     </p>
     <!--
       Isolation: opaque origin (no allow-same-origin), no network (CSP added by the main process),
-      no IPC, no vault. The panel can only resize itself and read/write its own namespaced
-      settings through PluginIntegrationPanelBridge.
+      no camera/microphone/geolocation/display-capture permissions, no IPC, no vault. The panel
+      can only resize itself and read/write its own namespaced settings through PluginIntegrationPanelBridge.
     -->
     <iframe
       v-else
@@ -33,6 +33,7 @@
       :name="INTEGRATION_PANEL_FRAME_NAME"
       :title="title"
       sandbox="allow-scripts"
+      allow="camera 'none'; microphone 'none'; geolocation 'none'; display-capture 'none'"
       referrerpolicy="no-referrer"
       :srcdoc="html"
       class="w-full border-0"

@@ -23,7 +23,9 @@ export interface IntegrationPanelWindowOpenDetails {
 export class IntegrationPanelFrameNavigationGuard {
   private readonly frameTracking = new WeakMap<object, FrameTrackingState>();
 
-  attach(webContents: Pick<WebContents, 'mainFrame' | 'on'>): void {
+  attach(webContents: Pick<WebContents, 'mainFrame' | 'on' | 'setWebRTCIPHandlingPolicy'>): void {
+    webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+
     const state: FrameTrackingState = {
       pluginFrameIds: new Set<string>(),
       trustedHostFrame: webContents.mainFrame,

@@ -9,10 +9,18 @@ import { describe, expect, it, vi } from 'vitest';
 import { INTEGRATION_PANEL_FRAME_NAME } from '../../../extensions/IntegrationPanelFrameContract';
 import { IntegrationPanelFrameNavigationGuard } from '@pkg/main/IntegrationPanelFrameNavigationGuard';
 
+class FakeWebContents extends EventEmitter {
+  readonly setWebRTCIPHandlingPolicy = vi.fn();
+
+  constructor(readonly mainFrame?: { processId: number; routingId: number; name: string; url: string }) {
+    super();
+  }
+}
+
 describe('IntegrationPanelFrameNavigationGuard', () => {
   // risk: plugin escape — a sandboxed panel cannot navigate itself to an external document.
   it('prevents a plugin panel self-navigation to an external URL in the main process', () => {
-    const webContents = new EventEmitter() as EventEmitter & { mainFrame?: unknown };
+    const webContents = new FakeWebContents();
     const guard = new IntegrationPanelFrameNavigationGuard();
     guard.attach(webContents as never);
     const preventDefault = vi.fn();
@@ -30,7 +38,7 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
   // risk: mutable frame name — a plugin cannot clear window.name after frame creation to evade navigation checks.
   it('keeps the frame id recorded when plugin code changes its name after creation', () => {
     const trustedHostFrame = { processId: 3, routingId: 4, name: '', url: 'app://./index.html' };
-    const webContents = Object.assign(new EventEmitter(), { mainFrame: trustedHostFrame });
+    const webContents = new FakeWebContents(trustedHostFrame);
     const guard = new IntegrationPanelFrameNavigationGuard();
     guard.attach(webContents as never);
     const frame = {
@@ -58,7 +66,7 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
   // risk: missed initial commit — a srcdoc plugin frame with a cleared name is still recognized without a prior frame-created record.
   it('recognizes an opaque srcdoc child when its name is empty at navigation time', () => {
     const trustedHostFrame = { processId: 3, routingId: 4, name: '', url: 'app://./index.html' };
-    const webContents = Object.assign(new EventEmitter(), { mainFrame: trustedHostFrame });
+    const webContents = new FakeWebContents(trustedHostFrame);
     const guard = new IntegrationPanelFrameNavigationGuard();
     guard.attach(webContents as never);
     const preventDefault = vi.fn();
@@ -75,7 +83,7 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
 
   // risk: popup escape — a panel's window.open cannot be routed through the host app's URL handler.
   it('identifies plugin-panel popups for explicit denial before host URL routing', () => {
-    const webContents = new EventEmitter();
+    const webContents = new FakeWebContents();
     const guard = new IntegrationPanelFrameNavigationGuard();
     guard.attach(webContents as never);
 
@@ -86,7 +94,7 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
 
   // risk: redirect escape — a response redirect cannot move a known panel frame to a network document.
   it('blocks redirects initiated by a previously identified plugin panel frame', () => {
-    const webContents = new EventEmitter();
+    const webContents = new FakeWebContents();
     const guard = new IntegrationPanelFrameNavigationGuard();
     guard.attach(webContents as never);
     webContents.emit('will-frame-navigate', {
@@ -100,5 +108,14 @@ describe('IntegrationPanelFrameNavigationGuard', () => {
     webContents.emit('will-redirect', { preventDefault }, 'https://example.com/redirect', false, false, 7, 9);
 
     expect(preventDefault).toHaveBeenCalledOnce();
+  });
+
+  // risk: network leaks — panels cannot expose direct WebRTC UDP addresses.
+  it('restricts WebRTC IP handling for the panel host contents', () => {
+    const webContents = new FakeWebContents();
+    const guard = new IntegrationPanelFrameNavigationGuard();
+    guard.attach(webContents as never);
+
+    expect(webContents.setWebRTCIPHandlingPolicy).toHaveBeenCalledWith('disable_non_proxied_udp');
   });
 });
