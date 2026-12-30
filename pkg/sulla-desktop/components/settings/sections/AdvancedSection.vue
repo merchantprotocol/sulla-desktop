@@ -197,7 +197,7 @@ onBeforeUnmount(() => {
               <input
                 v-model="newAllowed"
                 class="inp wide mono"
-                placeholder="docker.io/merchantprotocol/plane"
+                placeholder="docker.io/<namespace>/<image>"
                 aria-label="Extension to allow"
                 :disabled="isLocked('application.extensions.allowed.list')"
                 @keydown.enter="addAllowed"

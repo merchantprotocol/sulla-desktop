@@ -28,7 +28,7 @@ triggers:
   - "get stripe invoice"
   - "look up invoice"
 
-author: jonathon@merchantprotocol.com
+author: you@example.com
 license: proprietary
 locked: false
 trust: verified
