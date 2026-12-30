@@ -36,6 +36,11 @@ class DisposableVaultDatabase {
     const target = new URL(url);
     target.pathname = `/${ this.name }`;
     this.pool = new pg.Pool({ connectionString: target.toString(), max: 4 });
+    // drop() force-drops the database, which can terminate a connection pool.end() is still closing. pg-pool
+    // then emits that 57P01 on the pool; unheard, it fails the whole run although every test passed.
+    this.pool.on('error', (error: Error & { code?: string }) => {
+      if (error.code !== '57P01') throw error;
+    });
   }
 
   async drop(): Promise<void> {
