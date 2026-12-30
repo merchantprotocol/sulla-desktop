@@ -55,6 +55,8 @@ export interface SecureChannelStatus {
 
 export type PairingPrompt = (req: { label: string; surface: string; code: string }) => Promise<boolean>;
 
+export interface MacLinkClientFrame { clientId: string; to: string; frame: unknown }
+
 interface Deps {
   prompt:   PairingPrompt;
   serverDispatch?: (frame: Record<string, any>) => Promise<void>;
@@ -77,6 +79,7 @@ export class SecureDesktopChannel {
   // conversationId → clients following it (they get every frame for it).
   private subscribers = new Map<string, Set<string>>();
   private listeners:       ((s: SecureChannelStatus) => void)[] = [];
+  private readonly macLinkListeners = new Set<(frame: MacLinkClientFrame) => Promise<void> | void>();
   private deviceId = '';
   private userId = '';
 
@@ -111,6 +114,12 @@ export class SecureDesktopChannel {
   onStatus(l: (s: SecureChannelStatus) => void): () => void {
     this.listeners.push(l);
     return () => { this.listeners = this.listeners.filter(x => x !== l) };
+  }
+
+  /** Receives signed, Cloud-authenticated frames from paired Mac device keys only. */
+  onMacLinkFrame(listener: (frame: MacLinkClientFrame) => Promise<void> | void): () => void {
+    this.macLinkListeners.add(listener);
+    return () => this.macLinkListeners.delete(listener);
   }
 
   /** Revoke an approved browser/phone: forget its key and kick its socket. */
@@ -247,6 +256,19 @@ export class SecureDesktopChannel {
 
     ApprovedClients.touch(clientId);
     const { body } = result.command;
+    if (body.type === 'mac_link') {
+      if (body.to !== this.deviceId || !body.frame || typeof body.frame !== 'object' || Array.isArray(body.frame)) {
+        this.deliver(clientId, { type: 'error', reason: 'invalid_mac_link_frame' });
+        return;
+      }
+      const event: MacLinkClientFrame = { clientId, to: this.deviceId, frame: body.frame };
+      try {
+        for (const listener of this.macLinkListeners) await listener(event);
+      } catch (err) {
+        this.deps.audit?.('mac_link_dispatch_failed', { clientId, message: err instanceof Error ? err.message : 'unknown error' });
+      }
+      return;
+    }
     const conversationId = typeof body.conversationId === 'string'
       ? body.conversationId
       : typeof body.params?.conversationId === 'string' ? body.params.conversationId : '';
