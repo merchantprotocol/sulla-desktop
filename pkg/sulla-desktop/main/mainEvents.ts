@@ -145,6 +145,8 @@ interface MainEventNames {
   'first-run-backend-booted'(): void;
   /** Postgres and Redis are healthy, so first-run AI sign-in can persist state. */
   'first-run-ai-runtime-ready'(): void;
+  /** The Welcome window loaded while startup is intentionally deferring the backend. */
+  'first-run-awaiting-welcome'(): void;
 
   /** Emitted after the current backend generation reconciles managed services. */
   'sulla-managed-services-ready'(): void;

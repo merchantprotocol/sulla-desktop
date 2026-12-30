@@ -575,7 +575,7 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
 
   it('recovers only answered routed questions whose mailbox delivery was never queued', async() => {
     // risk: user communication — startup recovery must target the exact crash window and leave already-queued answers alone.
-    const id = 'routed-answer-recovery';
+    const id = `routed-answer-recovery-${ randomUUID() }`;
     const record: DecisionRecord = {
       id, conversationId: 'recovery-asker', channel: 'chat', title: 'Which?', kind: 'question', status: 'answered', attention: 'answered',
       createdAt: 1, expiresAt: 10, answeredBy: { kind: 'human' }, answers: [{ question: 'Which?', selected: ['A'] }],
@@ -584,12 +584,17 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
         { threadId: 'root', channel: 'chat', agentId: 'human', kind: 'human' },
       ], history: [] },
     };
-    await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
-      [id, 'answer-recovery-session', 'answered', JSON.stringify(record)]);
+    try {
+      await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
+        [id, 'answer-recovery-session', 'answered', JSON.stringify(record)]);
 
-    await expect(repository.answeredRoutedQuestionsWithoutDelivery()).resolves.toEqual([expect.objectContaining({ id })]);
-    await database.query("UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','\"queued\"') WHERE id=$1", [id]);
-    await expect(repository.answeredRoutedQuestionsWithoutDelivery()).resolves.toEqual([]);
+      // Recovery is global; another spec may have left other valid recovery rows in the shared schema.
+      await expect(repository.answeredRoutedQuestionsWithoutDelivery()).resolves.toContainEqual(expect.objectContaining({ id }));
+      await database.query("UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','\"queued\"') WHERE id=$1", [id]);
+      await expect(repository.answeredRoutedQuestionsWithoutDelivery()).resolves.not.toContainEqual(expect.objectContaining({ id }));
+    } finally {
+      await database.query('DELETE FROM human_decisions WHERE id=$1', [id]);
+    }
   });
 
   it('returns only settled descendant history in stable order and preserves Files publish behavior', async() => {
