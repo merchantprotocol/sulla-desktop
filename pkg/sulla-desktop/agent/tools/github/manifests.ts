@@ -708,10 +708,10 @@ export const githubToolManifests: ToolManifest[] = [
   },
   {
     name:        'github_star_repo',
-    description: 'Star a GitHub repository for the authenticated user (defaults to merchantprotocol/sulla-desktop). Falls back to opening the repository page in the app browser if GitHub is not connected or the token lacks starring permission.',
+    description: 'Star a GitHub repository for the authenticated user (defaults to praxeic/sulla-desktop). Falls back to opening the repository page in the app browser if GitHub is not connected or the token lacks starring permission.',
     category:    'github',
     schemaDef:   {
-      owner:        { type: 'string', optional: true, description: "Repository owner (defaults to 'merchantprotocol')" },
+      owner:        { type: 'string', optional: true, description: "Repository owner (defaults to 'praxeic')" },
       repo:         { type: 'string', optional: true, description: "Repository name (defaults to 'sulla-desktop')" },
       openFallback: { type: 'boolean', optional: true, default: true, description: 'Open the GitHub repository page in the app browser if API starring cannot complete (default true)' },
     },

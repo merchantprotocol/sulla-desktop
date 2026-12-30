@@ -12,7 +12,7 @@
 #
 # Usage:
 #   curl -fsSL https://sulladesktop.com/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/merchantprotocol/sulla-desktop/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/praxeic/sulla-desktop/main/install.sh | sh
 #
 # Or if you already cloned the repo:
 #   sh install.sh

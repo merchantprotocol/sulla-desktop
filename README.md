@@ -1,18 +1,18 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/merchantprotocol/sulla-desktop/main/resources/icons/logo-sulla-desktop-nobg.png" alt="Sulla Desktop" width="180" />
+  <img src="https://raw.githubusercontent.com/praxeic/sulla-desktop/main/resources/icons/logo-sulla-desktop-nobg.png" alt="Sulla Desktop" width="180" />
   <h1>Set up an automation once. Never babysit it again.</h1>
   <p><strong>Sulla is an AI executive assistant that lives on your computer.</strong><br/>
   Tell it what you want done in plain English. It builds the automation, runs it on schedule,<br/>
   and keeps it working when your apps and websites change.</p>
   <p>
-    <a href="https://github.com/merchantprotocol/sulla-desktop/releases/latest">
-      <img src="https://img.shields.io/github/v/release/merchantprotocol/sulla-desktop?label=Latest&color=3d7fa0" alt="Latest Release" />
+    <a href="https://github.com/praxeic/sulla-desktop/releases/latest">
+      <img src="https://img.shields.io/github/v/release/praxeic/sulla-desktop?label=Latest&color=3d7fa0" alt="Latest Release" />
     </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg" alt="GPL-2.0-or-later" />
     </a>
     <a href="https://github.com/merchantprotocol/sulla-desktop/stargazers">
-      <img src="https://img.shields.io/github/stars/merchantprotocol/sulla-desktop?style=flat&color=yellow" alt="GitHub Stars" />
+      <img src="https://img.shields.io/github/stars/praxeic/sulla-desktop?style=flat&color=yellow" alt="GitHub Stars" />
     </a>
   </p>
   <p>
@@ -32,7 +32,7 @@
 > ```bash
 > npx sulla-desktop
 > ```
-> Or grab an installer from the [latest release](https://github.com/merchantprotocol/sulla-desktop/releases/latest).
+> Or grab an installer from the [latest release](https://github.com/praxeic/sulla-desktop/releases/latest).
 
 <div align="center">
   <img src="./docs/screenshots/workflow.webp" alt="An Invoice Follow-up automation in Sulla: a Monday trigger, a QuickBooks lookup, a branch by how overdue, an approval step, and a Gmail send" width="820" />
@@ -104,7 +104,7 @@ Build skills, functions, workflows, recipes, integrations, and local agents with
 
 ## Get started
 
-1. **Install Sulla.** Use the one-line installer above or download from [Releases](https://github.com/merchantprotocol/sulla-desktop/releases/latest). The installer handles macOS Gatekeeper for you.
+1. **Install Sulla.** Use the one-line installer above or download from [Releases](https://github.com/praxeic/sulla-desktop/releases/latest). The installer handles macOS Gatekeeper for you.
 2. **Choose your AI.** Sign in to Anthropic, OpenAI, Grok or another provider, or paste an API key.
 3. **Describe your first job.** Pick a starter automation or write your own. Sulla sets it up and runs it once so you can see the result.
 
@@ -113,7 +113,7 @@ Build skills, functions, workflows, recipes, integrations, and local agents with
 ### Build from source
 
 ```bash
-git clone https://github.com/merchantprotocol/sulla-desktop.git
+git clone https://github.com/praxeic/sulla-desktop.git
 cd sulla-desktop
 yarn install
 NODE_OPTIONS="--max-old-space-size=12288" yarn build
@@ -158,7 +158,7 @@ Those tools connect apps by mapping fields, and you maintain the mappings. Sulla
 Sulla runs on your machine, so scheduled work runs while it's on. It prevents sleep during scheduled work so jobs aren't missed.
 
 **Where can I get help?**
-[GitHub Discussions](https://github.com/merchantprotocol/sulla-desktop/discussions) and [Issues](https://github.com/merchantprotocol/sulla-desktop/issues) for free community support, or see [Support](https://sulladesktop.com/support.html) for other options.
+[GitHub Discussions](https://github.com/praxeic/sulla-desktop/discussions) and [Issues](https://github.com/praxeic/sulla-desktop/issues) for free community support, or see [Support](https://sulladesktop.com/support.html) for other options.
 
 ## License
 

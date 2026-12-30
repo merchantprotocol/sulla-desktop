@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "serverVersion": "0.1.0",
-  "desktopSource": { "repository": "merchantprotocol/sulla-desktop", "commit": "1111111111111111111111111111111111111111" },
+  "desktopSource": { "repository": "praxeic/sulla-desktop", "commit": "1111111111111111111111111111111111111111" },
   "packages": { "@sulla/workflow-engine": "0.1.0", "@sulla/runtime-protocol": "0.1.0", "@sulla/relay-protocol": "0.1.0" },
   "images": {
     "workflows": { "repository": "ghcr.io/praxeic/sulla-workflows", "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111" },

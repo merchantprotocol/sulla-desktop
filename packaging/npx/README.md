@@ -36,7 +36,7 @@ No `sudo` and no admin prompt. It installs where your user account can write:
 
 ## Safe by default
 
-- Downloads come only from the official [GitHub releases](https://github.com/merchantprotocol/sulla-desktop/releases).
+- Downloads come only from the official [GitHub releases](https://github.com/praxeic/sulla-desktop/releases).
 - Every download is checked against the sha256 digest GitHub publishes for that file. If it doesn't match, nothing is installed.
 - If Sulla is running, it's never replaced or closed. You'll see "update available"; quit Sulla and run `npx sulla-desktop --update`.
 - The new version is unpacked next to the old one and swapped in at the end, so a failed download never leaves you with a broken app.

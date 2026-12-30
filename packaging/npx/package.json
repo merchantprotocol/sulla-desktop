@@ -26,11 +26,11 @@
   "homepage": "https://sulladesktop.com",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/merchantprotocol/sulla-desktop.git",
+    "url": "git+https://github.com/praxeic/sulla-desktop.git",
     "directory": "packaging/npx"
   },
   "bugs": {
-    "url": "https://github.com/merchantprotocol/sulla-desktop/issues"
+    "url": "https://github.com/praxeic/sulla-desktop/issues"
   },
   "author": "Jonathon Byrdziak",
   "license": "MIT"

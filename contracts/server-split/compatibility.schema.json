@@ -8,7 +8,7 @@
   "properties": {
     "schemaVersion": { "const": 1 },
     "serverVersion": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$" },
-    "desktopSource": { "type": "object", "additionalProperties": false, "required": ["repository", "commit"], "properties": { "repository": { "const": "merchantprotocol/sulla-desktop" }, "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" } } },
+    "desktopSource": { "type": "object", "additionalProperties": false, "required": ["repository", "commit"], "properties": { "repository": { "const": "praxeic/sulla-desktop" }, "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" } } },
     "packages": { "type": "object", "additionalProperties": false, "required": ["@sulla/workflow-engine", "@sulla/runtime-protocol", "@sulla/relay-protocol"], "properties": { "@sulla/workflow-engine": { "$ref": "#/$defs/version" }, "@sulla/runtime-protocol": { "$ref": "#/$defs/version" }, "@sulla/relay-protocol": { "$ref": "#/$defs/version" } } },
     "images": { "type": "object", "minProperties": 1, "additionalProperties": { "$ref": "#/$defs/image" } },
     "protocols": { "type": "object", "additionalProperties": false, "required": ["workflow", "capability", "relay"], "properties": { "workflow": { "type": "integer", "minimum": 1 }, "capability": { "type": "integer", "minimum": 1 }, "relay": { "type": "integer", "minimum": 1 } } },

@@ -8,7 +8,7 @@ import { GitHubStarRepoService, type GitHubStarRepoInput } from './GitHubStarRep
 
 export class GitHubStarRepoWorker extends BaseTool {
   name = 'github_star_repo';
-  description = 'Star a GitHub repository (defaults to merchantprotocol/sulla-desktop), falling back to opening the repository page if GitHub is not connected or lacks star permissions.';
+  description = 'Star a GitHub repository (defaults to praxeic/sulla-desktop), falling back to opening the repository page if GitHub is not connected or lacks star permissions.';
 
   private readonly service: GitHubStarRepoService;
 

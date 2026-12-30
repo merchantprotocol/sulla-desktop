@@ -92,4 +92,4 @@ formatters:
       sections:
       - standard
       - default
-      - prefix(github.com/merchantprotocol/sulla-desktop) # localmodule for go.work
+      - prefix(github.com/praxeic/sulla-desktop) # localmodule for go.work

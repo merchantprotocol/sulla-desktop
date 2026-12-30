@@ -3,14 +3,14 @@ slug: sulla-repository
 kind: system
 name: Sulla Desktop repository
 parent: sulla
-aliases: [sulla-desktop repo, merchantprotocol/sulla-desktop, source code, repository]
+aliases: [sulla-desktop repo, praxeic/sulla-desktop, source code, repository]
 ---
 
 ## Overview
 The Sulla Desktop repository is the source for the Electron desktop app, its agent harness, VM runtime integration, bundled services, and packaging. The main application code is under `pkg/sulla-desktop`; container services are under `services`; documentation and the memory seed are under `resources`. Use `yarn`, not npm, for repository commands. Sulla Desktop is licensed GPL-2.0-or-later across the whole repository; third-party files keep their own notices. Sulla Server (team seats, the admin console and server accounts) lives in the separate private repository merchantprotocol/sulla-server under its own license.
 
 ## Building plugins against this repo
-The canonical plugin contract is `docs/extension-contract-v1.md`; the practical guides are under `docs/extensions/`. Copy a matching starter from `examples/extensions/hello-*` or a complete pattern from `examples/use-cases/`, then verify every field against the current loader and tool manifests. Marketplace authoring tools live in `pkg/sulla-desktop/agent/tools/marketplace/`; recipe lifecycle tools live in `pkg/sulla-desktop/agent/tools/extensions/`; hooks and UI registries live in `pkg/sulla-desktop/agent/extensions/`; signed integration loading lives in `pkg/sulla-desktop/agent/integrations/`. To improve Sulla itself, create a branch, make the smallest scoped change, validate it, push it, and open a pull request to `merchantprotocol/sulla-desktop` without pushing directly to the target branch.
+The canonical plugin contract is `docs/extension-contract-v1.md`; the practical guides are under `docs/extensions/`. Copy a matching starter from `examples/extensions/hello-*` or a complete pattern from `examples/use-cases/`, then verify every field against the current loader and tool manifests. Marketplace authoring tools live in `pkg/sulla-desktop/agent/tools/marketplace/`; recipe lifecycle tools live in `pkg/sulla-desktop/agent/tools/extensions/`; hooks and UI registries live in `pkg/sulla-desktop/agent/extensions/`; signed integration loading lives in `pkg/sulla-desktop/agent/integrations/`. To improve Sulla itself, create a branch, make the smallest scoped change, validate it, push it, and open a pull request to `praxeic/sulla-desktop` without pushing directly to the target branch.
 
 ## Facts
 - `pkg/sulla-desktop/agent` contains agent nodes, prompts, tools, memory, workflows, integrations, built-in agents and skills, database migrations, and agent services.
