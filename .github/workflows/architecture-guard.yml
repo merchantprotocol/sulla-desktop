@@ -71,3 +71,19 @@ jobs:
         env:
           GUARD_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
         run: node scripts/architecture-guard/guard.mjs
+
+  # B7: sulla-runtime.yml only fires on push to main, so PRs never built the
+  # guest agent. Build it here so a Go module path break fails the PR.
+  runtime-agent-go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/runtime-agent/go.mod
+      - name: Go module path is praxeic
+        run: grep -qx 'module github.com/praxeic/sulla-desktop/src/runtime-agent' src/runtime-agent/go.mod
+      - name: Build and test runtime-agent
+        working-directory: src/runtime-agent
+        run: go build ./... && go vet ./... && go test ./...

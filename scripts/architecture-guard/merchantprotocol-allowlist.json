@@ -116,6 +116,16 @@
     {
       "path": "examples/marketplace-packages/morning-report-goal-journal/tests/**",
       "reason": "Personal-data sweeper deliberately detects the old org name; its tests plant it."
+    },
+    {
+      "path": "contracts/server-split/*",
+      "pattern": "merchantprotocol",
+      "reason": "Schemas accept enum [praxeic, merchantprotocol] for one release so already-published base-image/compat metadata still validates."
+    },
+    {
+      "path": "installer/lib/01-errors.sh",
+      "pattern": "error-reports\\.merchantprotocol\\.workers\\.dev",
+      "reason": "Installer error-report Worker host; Epic C moves it."
     }
   ]
 }

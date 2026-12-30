@@ -38,6 +38,20 @@ describe('files-fuse config-hash label across the 1.8.2 upgrade', () => {
     })).toBe('none');
   });
 
+  // A real 1.8.2 -> 1.9.0 upgrade moves the image (ghcr.io/merchantprotocol -> ghcr.io/praxeic), so exactly one recreate is expected;
+  // the new label is then written and the next reconcile must leave it alone. Volumes are kept (recreate never means down -v).
+  it('recreates once on upgrade (image moved), then the new label makes the next reconcile a no-op', () => {
+    const wanted = hashFilesFuseServiceDefinition(definition);
+    const base = { containerState: 'running' as const, mountDead: false, nowMs: 1, restartCooldownMs: 1 };
+    const upgrade = decideFilesFuseRecovery({ ...base, imageChanged: true, configChanged: false });
+    const written = FilesFuseConfigHashLabel.labelsFor(wanted);
+    const after = FilesFuseConfigHashLabel.parse(`running ${ written[FilesFuseConfigHashLabel.KEY] }`);
+
+    expect(upgrade).toBe('recreate');
+    expect(Object.keys(written)).toEqual([FilesFuseConfigHashLabel.KEY]);
+    expect(decideFilesFuseRecovery({ ...base, imageChanged: false, configChanged: after.hash !== wanted })).toBe('none');
+  });
+
   it('treats a container with neither label (docker prints <no value>) as hash-less, not as the literal text', () => {
     expect(FilesFuseConfigHashLabel.parse('running <no value>')).toEqual({ status: 'running', hash: '' });
   });
