@@ -85,7 +85,7 @@ export const videoToolManifests: ToolManifest[] = [
   },
   {
     name: 'remove_or_blur_background', category, operationTypes: ['update'], sideEffect: 'write',
-    description: `Apply the local segmentation runtime to blur, remove or replace the background while restoring source audio. Example: sulla video/remove_or_blur_background '{"input":"clip.mp4","mode":"blur","blur":18}'`,
+    description: `Synchronously apply local segmentation to blur, remove or replace a video background and restore source audio (30-minute deadline). A conservative duration/frame-rate/resolution estimate rejects work above 27 minutes; trim longer videos into parts with sulla video/trim, process each part, then join with sulla video/concat. Concurrent calls to the same output path are refused; cancellation terminates media processes and removes partial files. Example: sulla video/remove_or_blur_background '{"input":"clip.mp4","mode":"blur","blur":18}'`,
     deadlineMs: 30 * 60_000,
     schemaDef: { ...executionTargetSchema, input: { type: 'string', description: 'Readable video path.' }, mode: { type: 'enum', enum: ['blur', 'remove', 'replace'], description: 'Background action.' }, background: { type: 'string', optional: true, description: 'Replacement image path or #RRGGBB color.' }, blur: { type: 'number', optional: true, default: 18, description: 'Blur amount.' }, output: { type: 'string', optional: true, description: 'MP4 destination.' } },
     loader: () => import('./workers/remove_or_blur_background'), executionTarget: 'agent-local',

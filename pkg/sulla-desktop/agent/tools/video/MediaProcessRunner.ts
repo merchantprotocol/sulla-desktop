@@ -17,6 +17,7 @@ export interface ProcessOptions {
   cwd?: string;
   maxOutputChars?: number;
   signal?: AbortSignal;
+  terminateVmCommandOnAbort?: boolean;
 }
 
 /** Runs media binaries inside the caller's agent container and bounds output, inactivity and total runtime. */
@@ -45,6 +46,7 @@ export class MediaProcessRunner {
         timeoutMs,
         maxOutputChars,
         signal,
+        terminateVmCommandOnAbort: options.terminateVmCommandOnAbort ?? Boolean(options.signal),
         onOutput: () => { lastActivityAt = Date.now(); },
       });
       if (options.signal?.aborted) throw new Error('Action cancelled; media process terminated.');

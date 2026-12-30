@@ -57,7 +57,20 @@ the bottom 7% safe margin, and never exceed `maxLines` (libass auto-wrap is off;
 bottom-left of the title-safe area, above the caption zone; long text shrinks
 to fit the safe width, then ellipsizes.
 
-`remove_or_blur_background` runs `sulla-segment` with the bundled venv Python
+`remove_or_blur_background` is synchronous and has a 30-minute tool deadline.
+Before segmentation it probes the video and estimates work at a conservative
+~3 processed frames/second for 1080p, adjusting for source frame rate and larger
+pixel dimensions. Jobs estimated above 27 minutes fail early; trim the source
+into shorter parts with `sulla video/trim`, process each part, then join the outputs
+with `sulla video/concat`. A concurrent background-removal call targeting the same
+output path is refused. Segmentation and muxing use unique temporary files in
+the output directory; only a verified result is atomically renamed to the final
+path. For either execution target, cancellation/deadline kills the media
+process group and removes temporary outputs. The same-output lock is renewed
+every 30 seconds and a stale lock is reclaimed after 120 seconds without a
+renewal.
+
+The tool runs `sulla-segment` with the bundled venv Python
 (`/opt/sulla-media/venv/bin/python3`), never the system `python3`. `sync_audio`
 uses the mic/video `startOffset` difference from the capture manifest when the
 caller omits `offsetMs`. `cut` writes an adjacent `.edl.json`, and `concat` can
