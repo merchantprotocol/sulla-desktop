@@ -8,7 +8,7 @@ import { MediaOutputService } from './MediaOutputService';
 
 export class BackgroundOutputLockedError extends Error {
   constructor(output: string) {
-    super(`Another background-removal call is already writing ${ output }; choose a different output path.`);
+    super(`Another background-removal call is already writing ${ output }; choose a different output path. If a previous call just timed out or was cancelled, retry in a few seconds.`);
     this.name = 'BackgroundOutputLockedError';
   }
 }
