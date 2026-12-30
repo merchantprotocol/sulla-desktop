@@ -165,7 +165,12 @@ dbDescribe('A9 restart-resume behavioral acceptance T1-T12', () => {
     const waits: number[] = [];
     const service = new StartupPendingChatTurnRecoveryService(turns, 'boot', proofs(), {
       random: () => 0,
-      wait: async(milliseconds: number) => { waits.push(milliseconds) },
+      // After the third (successful) sweep the service enters its poll phase;
+      // stop it there so an instant fake wait cannot spin the loop forever.
+      wait: async(milliseconds: number) => {
+        if (attempts >= 3) { service.stop(); return }
+        waits.push(milliseconds);
+      },
     });
     let liveSendAccepted = false;
     const recovery = service.start();
