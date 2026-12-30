@@ -6,7 +6,7 @@ import { getGuestRuntimeIdentity } from '@pkg/agent/services/GuestRuntimeTranspo
 import { getCliStatus, CLI_PROVIDERS } from '@pkg/agent/tools/models/shared';
 import { runCommand } from '@pkg/agent/tools/util/CommandRunner';
 import {
-  PROVIDER_CLI_IDS, VERSIONED_PROVIDER_CLI_IDS, providerCliContainerSettings, providerCliPrefix,
+  PROVIDER_CLI_IDS, PROVIDER_CLI_PINS, VERSIONED_PROVIDER_CLI_IDS, providerCliContainerSettings, providerCliPrefix,
   providerCliSnapshotForSelection, type ProviderCliSnapshot,
 } from '@pkg/shared/providerCliSelection';
 import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
@@ -202,7 +202,10 @@ async function latestVersion(provider: string): Promise<string> {
     if (!response.ok) throw new Error('unavailable');
     const body = await response.json() as { name?: string; version?: string };
     if (body.name !== packageName || !body.version || !VERSION.test(body.version)) throw new Error('invalid');
-    return body.version;
+    // npm's `latest` dist-tag can briefly lag a version already baked into our
+    // image. Treat the checked-in default pin as a floor, never a downgrade.
+    const pinned = PROVIDER_CLI_PINS[provider as keyof typeof PROVIDER_CLI_PINS];
+    return pinned && newerCliRelease(body.version, pinned) ? pinned : body.version;
   } catch (error) {
     if (error instanceof Error && (error.message === 'invalid')) throw new Error('The publisher returned an invalid CLI release.');
     throw new Error('The publisher version check is unavailable.');

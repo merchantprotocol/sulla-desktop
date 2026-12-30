@@ -105,7 +105,8 @@ export class TeamsListEditor {
     const agent = this.agent(slug);
 
     if (!(agent?.isCodex ?? /codex/i.test(slug))) return options;
-    const preferred = options.find(option => (option.model ?? option.id) === 'gpt-6.2-sol');
+    const preferred = options.find(option => (option.model ?? option.id) === 'gpt-6.3-astra') ??
+      options.find(option => (option.model ?? option.id) === 'gpt-6.2-sol');
     return preferred ? [preferred, ...options.filter(option => option !== preferred)] : options;
   }
 

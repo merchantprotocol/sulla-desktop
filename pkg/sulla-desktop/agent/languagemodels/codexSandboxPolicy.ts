@@ -43,7 +43,7 @@ export const CODEX_MEMORY_CONFIG_OVERRIDES = [
 ];
 
 /**
- * Verified config overrides (pinned codex 0.177.4) applied when a turn is
+ * Verified config overrides (pinned codex 0.180.0) applied when a turn is
  * locked down to MCP-only tools (`metadata.mcpOnlyTools === true`). Keeps
  * `--dangerously-bypass-approvals-and-sandbox` because the isolated non-root
  * container is the sandbox, while disabling Codex's native shell/exec/image/
