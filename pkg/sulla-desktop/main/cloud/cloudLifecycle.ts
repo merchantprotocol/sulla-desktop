@@ -389,7 +389,11 @@ export async function getCloudConnectionStatus(): Promise<CloudConnectionStatus>
     channel:         channel?.getStatus() ?? null,
     device:          DevicesCloudApi.getState(),
     keyFingerprint:  fingerprint,
-    approvedClients: ApprovedClients.list().map(({ publicKey: _pk, ...rest }) => rest),
+    // Paired Macs use the same internal trust store for the Cloud transport,
+    // but they are managed through MacLink pairing, not the browser/phone UI.
+    approvedClients: ApprovedClients.list()
+      .filter(client => client.surface !== 'mac-link' && client.surface !== 'desktop')
+      .map(({ publicKey: _pk, ...rest }) => rest),
     objectSync:      [...VaultSyncV3.getStatus(), ...CloudDataSync.getStatus()],
   };
 }

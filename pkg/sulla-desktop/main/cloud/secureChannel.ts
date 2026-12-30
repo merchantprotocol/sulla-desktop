@@ -108,7 +108,8 @@ export class SecureDesktopChannel {
   }
 
   getStatus(): SecureChannelStatus {
-    return { state: this.state, lastError: this.lastError || undefined, approvedClients: ApprovedClients.list().length };
+    const visibleClients = ApprovedClients.list().filter(client => client.surface !== 'mac-link' && client.surface !== 'desktop');
+    return { state: this.state, lastError: this.lastError || undefined, approvedClients: visibleClients.length };
   }
 
   onStatus(l: (s: SecureChannelStatus) => void): () => void {
@@ -124,6 +125,11 @@ export class SecureDesktopChannel {
 
   /** Revoke an approved browser/phone: forget its key and kick its socket. */
   revokeClient(clientId: string): boolean {
+    const client = ApprovedClients.get(clientId);
+    if (client?.surface === 'mac-link' || client?.surface === 'desktop') {
+      this.deps.audit?.('client_revocation_rejected', { clientId, reason: 'mac_link_peer_managed_separately' });
+      return false;
+    }
     const removed = ApprovedClients.remove(clientId);
     for (const subs of this.subscribers.values()) subs.delete(clientId);
     this.sendRaw({ type: 'revoke_client', clientId });
@@ -254,8 +260,22 @@ export class SecureDesktopChannel {
       return;
     }
 
-    ApprovedClients.touch(clientId);
     const { body } = result.command;
+    const approvedClient = ApprovedClients.get(clientId);
+    const isMacLinkClient = approvedClient?.surface === 'mac-link' || approvedClient?.surface === 'desktop';
+    const isMacLinkBody = body.type === 'mac_link';
+    if (isMacLinkClient !== isMacLinkBody) {
+      this.deliver(clientId, { type: 'error', reason: 'forbidden_body_type' });
+      this.deps.audit?.('command_rejected', {
+        clientId,
+        reason: 'forbidden_body_type',
+        bodyType: body.type,
+        surface: approvedClient?.surface ?? 'unknown',
+      });
+      return;
+    }
+
+    ApprovedClients.touch(clientId);
     if (body.type === 'mac_link') {
       if (body.to !== this.deviceId || !body.frame || typeof body.frame !== 'object' || Array.isArray(body.frame)) {
         this.deliver(clientId, { type: 'error', reason: 'invalid_mac_link_frame' });

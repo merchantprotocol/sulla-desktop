@@ -8,10 +8,9 @@ import { clientIdFromPublicKey, isRawEd25519Key } from '../../cloud/secureChanne
 import type { ApprovedClient } from '../../cloud/secureChannelProtocol';
 import type { PairedPeerRecord, PeerDirectory } from '../PeerDirectory';
 
-/** Keeps paired Mac public keys in the existing inbound DesktopChannel trust store. */
+/** Keeps paired Mac public keys in the inbound DesktopChannel trust store with MacLink-only rights. */
 export class ApprovedClientsPeerDirectoryAdapter {
   private readonly unsubscribe: () => void;
-  private current = new Map<string, string>();
 
   constructor(private readonly peers: PeerDirectory) {
     this.unsubscribe = peers.onChange(records => this.synchronize(records));
@@ -23,20 +22,25 @@ export class ApprovedClientsPeerDirectoryAdapter {
   private synchronize(records: PairedPeerRecord[]): void {
     const next = new Map<string, ApprovedClient>();
     for (const peer of records) {
-      if (!isRawEd25519Key(peer.publicKey)) continue;
+      if (peer.revokedAt || !isRawEd25519Key(peer.publicKey)) continue;
       const clientId = clientIdFromPublicKey(peer.publicKey);
       next.set(clientId, {
         clientId,
         publicKey: peer.publicKey,
         label: peer.name,
-        surface: 'desktop',
+        surface: 'mac-link',
         approvedAt: new Date(peer.pairedAt).toISOString(),
       });
     }
 
     const nextIds = new Set(next.keys());
-    for (const clientId of this.current.keys()) {
-      if (!nextIds.has(clientId)) ApprovedClients.remove(clientId);
+    // Reconcile the durable store rather than only this instance's additions:
+    // after a restart, revoked peers are absent from `records` but their old
+    // approvals may still be persisted. `desktop` is the legacy MacLink label.
+    for (const client of ApprovedClients.list()) {
+      if ((client.surface === 'mac-link' || client.surface === 'desktop') && !nextIds.has(client.clientId)) {
+        ApprovedClients.remove(client.clientId);
+      }
     }
     for (const [clientId, client] of next) {
       const existing = ApprovedClients.get(clientId);
@@ -45,6 +49,5 @@ export class ApprovedClientsPeerDirectoryAdapter {
         ApprovedClients.add(client);
       }
     }
-    this.current = new Map([...next].map(([clientId]) => [clientId, clientId]));
   }
 }

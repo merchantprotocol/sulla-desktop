@@ -146,6 +146,9 @@ export function verifySignedFrame(
   if (typeof payload.ts !== 'number' || Math.abs(now - payload.ts) > FRAME_WINDOW_MS) return { ok: false, reason: 'stale' };
   if (typeof payload.nonce !== 'string' || payload.nonce.length < 16 || payload.nonce.length > 64) return { ok: false, reason: 'bad_nonce' };
   const body = payload.body;
+  const isMacLinkClient = client.surface === 'mac-link' || client.surface === 'desktop';
+  const isMacLinkBody = !!body && typeof body === 'object' && !Array.isArray(body) && body.type === 'mac_link';
+  if (isMacLinkClient !== isMacLinkBody) return { ok: false, reason: 'forbidden_body_type' };
   if (!body || typeof body !== 'object' || !REMOTE_BODY_TYPES.has(body.type)) return { ok: false, reason: 'unsupported_command' };
   // Claim the nonce last so a rejected frame can't burn a legitimate one.
   if (!ctx.nonces.claim(`${ stampedClient }:${ payload.nonce }`, now)) return { ok: false, reason: 'replay' };
