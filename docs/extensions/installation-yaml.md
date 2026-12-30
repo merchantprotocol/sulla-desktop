@@ -266,13 +266,13 @@ Auto-resolved from the user's operating system. Directories are created automati
 
 | Variable | macOS Example | Description |
 |----------|---------------|-------------|
-| `{{path.home}}` | `/Users/jonathon` | User's home directory |
-| `{{path.documents}}` | `/Users/jonathon/Documents` | Documents folder |
-| `{{path.downloads}}` | `/Users/jonathon/Downloads` | Downloads folder |
-| `{{path.desktop}}` | `/Users/jonathon/Desktop` | Desktop folder |
-| `{{path.movies}}` | `/Users/jonathon/Movies` | Movies folder |
-| `{{path.music}}` | `/Users/jonathon/Music` | Music folder |
-| `{{path.pictures}}` | `/Users/jonathon/Pictures` | Pictures folder |
+| `{{path.home}}` | `/Users/you` | User's home directory |
+| `{{path.documents}}` | `/Users/you/Documents` | Documents folder |
+| `{{path.downloads}}` | `/Users/you/Downloads` | Downloads folder |
+| `{{path.desktop}}` | `/Users/you/Desktop` | Desktop folder |
+| `{{path.movies}}` | `/Users/you/Movies` | Movies folder |
+| `{{path.music}}` | `/Users/you/Music` | Music folder |
+| `{{path.pictures}}` | `/Users/you/Pictures` | Pictures folder |
 | `{{path.data}}` | `<extension_dir>/data` | Extension's persistent data directory (survives uninstall) |
 | `{{path.appdir}}` | `<extension_dir>` | Extension's install directory (same as `${APP_DIR}`) |
 

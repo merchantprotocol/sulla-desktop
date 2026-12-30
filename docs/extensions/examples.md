@@ -286,7 +286,7 @@ services:
 ```
 
 **Key points:**
-- `{{path.movies}}` resolves to the user's Movies folder (e.g. `/Users/jonathon/Movies`)
+- `{{path.movies}}` resolves to the user's Movies folder (e.g. `/Users/you/Movies`)
 - `{{path.music}}` and `{{path.pictures}}` similarly resolve to system directories
 - `{{path.data}}/config` uses the extension's persistent data directory — survives uninstall
 - Sulla auto-creates any path directories that don't already exist

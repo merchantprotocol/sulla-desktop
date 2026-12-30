@@ -2415,12 +2415,6 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
-    "scripts/gen-tool-catalog.mjs": {
-      "rules": {
-        "mutable-state": 2
-      },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
-    },
     "scripts/lib/dependencies.ts": {
       "rules": {
         "mutable-state": 2
