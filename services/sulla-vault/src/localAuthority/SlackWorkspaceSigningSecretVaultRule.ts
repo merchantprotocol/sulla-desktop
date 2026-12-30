@@ -28,7 +28,7 @@ export class SlackWorkspaceSigningSecretVaultRule {
     let target: URL;
     try { target = new URL(input.url); }
     catch { throw new LocalVaultError('invalid_operation', 400, 'Slack registration target is invalid'); }
-    if (input.method.trim().toUpperCase() !== 'POST' || target.origin !== this.cloudOrigin || target.pathname !== '/slack/workspaces') {
+    if (input.method.trim().toUpperCase() !== 'POST' || target.protocol !== 'https:' || target.origin !== this.cloudOrigin || target.pathname !== '/slack/workspaces') {
       throw new LocalVaultError('destination_denied', 403, 'Slack signing secret is restricted to Cloud workspace registration');
     }
     const secret = await this.secrets.read(input.accountId);
