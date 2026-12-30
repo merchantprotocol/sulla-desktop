@@ -55,4 +55,23 @@ describe('ContainerMediaFileSystem wavDuration', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  // Catches: a truncated WAV (declared data size past EOF) silently reporting a shorter, plausible duration
+  it('rejects a data chunk that declares more bytes than the file holds', async() => {
+    const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const path = await import('node:path');
+    const { hostFileSystem } = await import('./hostMedia');
+    const dir = await mkdtemp(path.join(tmpdir(), 'wav-'));
+    try {
+      const fmt = Buffer.alloc(24);
+      fmt.write('fmt ', 0, 'latin1'); fmt.writeUInt32LE(16, 4); fmt.writeUInt16LE(1, 8); fmt.writeUInt16LE(1, 10); fmt.writeUInt32LE(16000, 12); fmt.writeUInt32LE(32000, 16); fmt.writeUInt16LE(2, 20); fmt.writeUInt16LE(16, 22);
+      const data = Buffer.alloc(8); data.write('data', 0, 'latin1'); data.writeUInt32LE(64000, 4);
+      const file = path.join(dir, 'truncated.wav');
+      await writeFile(file, Buffer.concat([Buffer.from('RIFF\0\0\0\0WAVE', 'latin1'), fmt, data, Buffer.alloc(1000)]));
+      await expect(hostFileSystem().wavDuration(file)).rejects.toThrow('truncated WAV data chunk');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

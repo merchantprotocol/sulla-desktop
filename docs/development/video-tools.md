@@ -41,16 +41,21 @@ sulla video/export '{"input":"clip.mp4","preset":"youtube_1080p"}'
 `clean_audio` denoises and gently compresses speech, then applies a measured gain
 through a limiter (1 dB under `truePeak`), remeasuring until integrated loudness
 is within 0.4 LU of the target (up to 4 tries). It fails when the final file is
-more than 1 LU from the requested target. Loudness readings use the last
+more than 1 LU from the requested target or more than 0.5 dB over `truePeak`.
+Intermediates use unique temp names and only files the call created are
+removed. `lra` is deprecated and ignored (reported back as `measuredLra`).
+Video length is preserved even when the audio stream ends early. Loudness readings use the last
 ebur128 summary, because ffmpeg 5.x prints an empty first one (-70 LUFS).
 
 `captions` writes the SRT to `output` unless `burnIn` is true; then `output` is
-the burned MP4 and `srtOutput` (optional) is the SRT. A video path as the SRT
-`output` is rejected. Burned captions are sized at ~5% of frame height, sit in
+the burned MP4 and `srtOutput` (optional) is the SRT. SRT destinations must end
+in `.srt`; a legacy `burnIn` call with a `.srt` `output` still writes the SRT
+there (the video goes to `video-out/`, with a deprecation warning). Burned captions are sized at ~5% of frame height, sit in
 the bottom 7% safe margin, and never exceed `maxLines` (libass auto-wrap is off;
 `maxCharsPerLine` is capped to what fits the frame width). `overlay`
 `lower_third` draws name over optional `subtext` on a translucent panel at the
-bottom-left of the title-safe area, above the caption zone.
+bottom-left of the title-safe area, above the caption zone; long text shrinks
+to fit the safe width, then ellipsizes.
 
 `remove_or_blur_background` runs `sulla-segment` with the bundled venv Python
 (`/opt/sulla-media/venv/bin/python3`), never the system `python3`. `sync_audio`

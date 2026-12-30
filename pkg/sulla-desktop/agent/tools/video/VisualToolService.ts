@@ -84,11 +84,22 @@ export class VisualToolService {
   }
 
   async captions(input: string, options: { output?: string; srtOutput?: string; burnIn?: boolean; video?: string; maxCharsPerLine?: number; maxLines?: number; style?: Record<string, unknown> } = {}): Promise<Record<string, unknown>> {
-    const videoExtension = /\.(?:mp4|mov|m4v|mkv|webm)$/i;
-    if (!options.burnIn && options.output && videoExtension.test(options.output)) {
-      throw new Error('captions output is the SRT file unless burnIn is true; use a .srt output, or set burnIn:true to write the burned video there');
+    const subtitleExtension = /\.srt$/i;
+    const warnings: string[] = [];
+    let videoTarget = options.burnIn ? options.output : undefined;
+    let srtTarget = options.burnIn ? options.srtOutput : (options.srtOutput || options.output);
+    if (options.burnIn && options.output && subtitleExtension.test(options.output.trim())) {
+      // Legacy callers passed the SRT path as `output` with burnIn; keep honoring that and put the video at a generated path.
+      if (options.srtOutput) throw new Error('with burnIn:true, output is the burned video; it cannot be a .srt path when srtOutput is also set');
+      srtTarget = options.output;
+      videoTarget = undefined;
+      warnings.push('output ending in .srt with burnIn:true is deprecated; pass the video path as output and the SRT path as srtOutput');
     }
-    if (options.srtOutput && videoExtension.test(options.srtOutput)) throw new Error('srtOutput must be a subtitle path such as captions.srt, not a video file');
+    if (srtTarget && !subtitleExtension.test(srtTarget.trim())) {
+      throw new Error(options.burnIn || options.srtOutput
+        ? 'srtOutput must be a .srt subtitle path such as captions.srt'
+        : 'captions output is the SRT file unless burnIn is true; use a .srt output, or set burnIn:true to write the burned video there');
+    }
     let transcript: TranscriptData;
     let sourceVideo = options.video;
     try {
@@ -113,14 +124,14 @@ export class VisualToolService {
     }
     const captionSegments = this.subtitles.build(transcript.segments, maxChars, maxLines);
     if (!captionSegments.length) throw new Error('No transcript segments were available for captions');
-    const srt = await this.files.allocate('captions', 'srt', options.burnIn ? options.srtOutput : (options.srtOutput || options.output), [], 0.1);
+    const srt = await this.files.allocate('captions', 'srt', srtTarget, [], 0.1);
     const outputs = [srt];
     let videoOutput: string | undefined;
     try {
       await this.files.writeFile(srt, this.subtitles.toSrt(captionSegments));
       let verification: Record<string, unknown> = { captionSegments: captionSegments.length, durationCovered: captionSegments.at(-1)?.end, maxCharsPerLine: maxChars, maxLines, linesPerCaptionMax: Math.max(...captionSegments.map(caption => caption.text.split('\n').length)), srt };
       if (options.burnIn && media && layout) {
-        videoOutput = await this.files.allocate('captions-burned', 'mp4', options.output, [media.path, srt]);
+        videoOutput = await this.files.allocate('captions-burned', 'mp4', videoTarget, [media.path, srt]);
         outputs.unshift(videoOutput);
         const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
         const filterPath = srt.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/:/g, '\\:');
@@ -129,7 +140,7 @@ export class VisualToolService {
         verification = { ...verification, burnIn: true, burnedVideo: videoOutput, fontPixels: layout.fontPixels, bottomMarginPixels: layout.marginPixels, video: (await this.results.output(videoOutput)).verification };
       }
       const srtStat = await this.files.stat(srt);
-      return { ok: true, output: videoOutput || srt, outputs, verification: { ...verification, subtitleFileSize: srtStat.size }, warnings: [] };
+      return { ok: true, output: videoOutput || srt, outputs, verification: { ...verification, subtitleFileSize: srtStat.size }, warnings };
     } catch (error) {
       await this.files.cleanup(outputs);
       throw this.diskError(error, videoOutput || srt);
@@ -276,17 +287,29 @@ export class VisualToolService {
    */
   private lowerThird(item: OverlayItem, height: number, width: number, enable: string): string {
     const style = item.style || {};
-    const nameSize = Math.round(Math.max(height * 0.03, Math.min(height * 0.09, Number(style.size) || height * 0.055)));
+    const minSize = Math.max(12, Math.round(height * 0.025));
+    const requestedSize = Math.max(height * 0.03, Math.min(height * 0.09, Number(style.size) || height * 0.055));
+    // Shrink long text to fit the title-safe width (90% of frame), then ellipsize what still does not fit.
+    const usable = width * 0.9;
+    const name = [...(item.text || '')];
+    const rawSub = [...(item.subtext?.trim() || '')];
+    const widthAt = (size: number) => Math.max(name.length * size * 0.62, rawSub.length * size * 0.62 * 0.56) + size * 0.9 + Math.max(4, size * 0.12);
+    const nameSize = Math.round(Math.max(minSize, Math.min(requestedSize, requestedSize * usable / widthAt(requestedSize))));
     const subSize = Math.round(nameSize * 0.62);
     const pad = Math.round(nameSize * 0.45);
     const gap = Math.round(nameSize * 0.25);
-    const subtext = item.subtext?.trim();
+    const fit = (chars: string[], charWidth: number) => {
+      const max = Math.max(1, Math.floor((usable - pad * 2 - Math.max(4, nameSize * 0.12)) / charWidth));
+      return chars.length > max ? `${ chars.slice(0, Math.max(1, max - 1)).join('').trimEnd() }…` : chars.join('');
+    };
+    const nameText = fit(name, nameSize * 0.62);
+    const subtext = rawSub.length ? fit(rawSub, subSize * 0.56) : undefined;
     const panelHeight = pad * 2 + nameSize + (subtext ? gap + subSize : 0);
     const bottom = Math.round(height * 0.76);
     const top = bottom - panelHeight;
     const left = Math.round(width * 0.05);
     const bar = Math.max(4, Math.round(nameSize * 0.12));
-    const estimate = Math.max([...(item.text || '')].length * nameSize * 0.62, [...(subtext || '')].length * subSize * 0.56);
+    const estimate = Math.max([...nameText].length * nameSize * 0.62, [...(subtext || '')].length * subSize * 0.56);
     const panelWidth = Math.round(Math.min(width * 0.9, estimate + pad * 2 + bar));
     const color = this.filterText(String(style.color || 'white'));
     const accent = this.filterText(String(style.accent || '0x3B82F6'));
@@ -296,7 +319,7 @@ export class VisualToolService {
     const parts = [
       `drawbox=x=${ left }:y=${ top }:w=${ panelWidth }:h=${ panelHeight }:color=black@0.6:t=fill:${ enable }`,
       `drawbox=x=${ left }:y=${ top }:w=${ bar }:h=${ panelHeight }:color=${ accent }@1:t=fill:${ enable }`,
-      `drawtext=fontfile=${ bold }:text='${ this.filterText(item.text || '') }':x=${ textX }:y=${ top + pad }:fontsize=${ nameSize }:fontcolor=${ color }:${ enable }`,
+      `drawtext=fontfile=${ bold }:text='${ this.filterText(nameText) }':x=${ textX }:y=${ top + pad }:fontsize=${ nameSize }:fontcolor=${ color }:${ enable }`,
     ];
     if (subtext) parts.push(`drawtext=fontfile=${ regular }:text='${ this.filterText(subtext) }':x=${ textX }:y=${ top + pad + nameSize + gap }:fontsize=${ subSize }:fontcolor=${ color }@0.85:${ enable }`);
     return parts.join(',');

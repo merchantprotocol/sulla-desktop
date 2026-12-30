@@ -54,8 +54,13 @@ process.stdin.on('data',chunk=>input+=chunk).on('end',()=>{
           for(let offset=12; offset+8<=size && dataSize<0;){
             fs.readSync(fd,chunk,0,8,offset);
             const id=chunk.toString('latin1',0,4), length=chunk.readUInt32LE(4);
-            if(id==='fmt '){ if(fs.readSync(fd,fmt,0,16,offset+8)<16) throw new Error('truncated WAV fmt chunk'); sampleRate=fmt.readUInt32LE(4); blockAlign=fmt.readUInt16LE(12); }
-            else if(id==='data') dataSize=(length===0||length===0xFFFFFFFF||offset+8+length>size)?size-offset-8:length;
+            if(id==='fmt '){ if(length<16||offset+8+length>size||fs.readSync(fd,fmt,0,16,offset+8)<16) throw new Error('truncated WAV fmt chunk'); sampleRate=fmt.readUInt32LE(4); blockAlign=fmt.readUInt16LE(12); }
+            else if(id==='data'){
+              // Only 0xFFFFFFFF means "size unknown" (streamed writer); a finite size past EOF is a truncated file.
+              if(length===0xFFFFFFFF) dataSize=size-offset-8;
+              else if(offset+8+length>size) throw new Error('truncated WAV data chunk ('+length+' bytes declared, '+(size-offset-8)+' present)');
+              else dataSize=length;
+            }
             offset+=8+length+(length%2);
           }
         } finally { fs.closeSync(fd); }
