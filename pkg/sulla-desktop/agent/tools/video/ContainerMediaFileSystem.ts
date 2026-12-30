@@ -12,6 +12,12 @@ export interface MediaFileInfo {
   isDirectory: boolean;
 }
 
+export interface MediaFileIdentity {
+  dev: number;
+  ino: number;
+  size: number;
+}
+
 export interface MediaDirectoryEntry {
   name: string;
   isFile: boolean;
@@ -31,12 +37,26 @@ process.stdin.on('data',chunk=>input+=chunk).on('end',()=>{
       case 'environment': value=process.env[String(args.name||'')]||null; break;
       case 'access': fs.accessSync(resolved,fs.constants.R_OK); value=true; break;
       case 'stat': { const info=fs.statSync(resolved); value={size:info.size,mtimeMs:info.mtimeMs,isFile:info.isFile(),isDirectory:info.isDirectory()}; break; }
+      case 'exists': { try { fs.lstatSync(resolved); value=true; } catch(error) { if(error&&error.code==='ENOENT') value=false; else throw error; } break; }
       case 'statfs': { const info=fs.statfsSync(resolved); value={bavail:info.bavail,bsize:info.bsize}; break; }
       case 'mkdir': fs.mkdirSync(resolved,{recursive:true}); value=true; break;
       case 'read': value=fs.readFileSync(resolved,'utf8'); break;
       case 'write': fs.mkdirSync(path.dirname(resolved),{recursive:true}); fs.writeFileSync(resolved,String(args.content??''),'utf8'); value=true; break;
       case 'rm': for(const file of args.paths||[]) fs.rmSync(path.resolve(String(file)),{force:true}); value=true; break;
       case 'rename': fs.renameSync(path.resolve(String(args.source)),path.resolve(String(args.destination))); value=true; break;
+      case 'publish': {
+        const source=path.resolve(String(args.source)), destination=path.resolve(String(args.destination)), info=fs.lstatSync(source);
+        fs.linkSync(source,destination);
+        try { fs.unlinkSync(source); } catch {}
+        value={dev:info.dev,ino:info.ino,size:info.size}; break;
+      }
+      case 'removeIfMatches': {
+        try {
+          const info=fs.lstatSync(resolved);
+          if(info.dev===Number(args.dev)&&info.ino===Number(args.ino)&&info.size===Number(args.size)){fs.unlinkSync(resolved);value=true;}else value=false;
+        } catch(error) { if(error&&error.code==='ENOENT') value=false; else throw error; }
+        break;
+      }
       case 'lockAcquire': {
         const token=String(args.token||''), staleAfterMs=Math.max(0,Number(args.staleAfterMs)||0);
         const create=()=>{try{fs.writeFileSync(resolved,JSON.stringify({token}),{flag:'wx',mode:0o600});return true;}catch(error){if(error&&error.code==='EEXIST')return false;try{fs.rmSync(resolved,{force:true});}catch{}throw error;}};
@@ -44,12 +64,34 @@ process.stdin.on('data',chunk=>input+=chunk).on('end',()=>{
         let snapshotStat, snapshotToken;
         try{snapshotStat=fs.statSync(resolved);try{snapshotToken=JSON.parse(fs.readFileSync(resolved,'utf8')).token;}catch{snapshotToken=null;}}catch(error){if(error&&error.code==='ENOENT'){value=create();break;}throw error;}
         if(Date.now()-snapshotStat.mtimeMs<=staleAfterMs){value=false;break;}
+        const reclaimPath=`${resolved}.reclaim`, reclaimToken=String(args.token||''), reclaimStaleAfterMs=10_000;
+        const acquireReclaim=()=>{
+          try{fs.writeFileSync(reclaimPath,JSON.stringify({token:reclaimToken}),{flag:'wx',mode:0o600});return true;}
+          catch(error){
+            if(!(error&&error.code==='EEXIST'))throw error;
+            let reclaimStat;
+            try{reclaimStat=fs.statSync(reclaimPath);}catch(statError){if(statError&&statError.code==='ENOENT')return false;throw statError;}
+            if(Date.now()-reclaimStat.mtimeMs<=reclaimStaleAfterMs)return false;
+            try{
+              const currentReclaimStat=fs.statSync(reclaimPath);
+              if(currentReclaimStat.dev!==reclaimStat.dev||currentReclaimStat.ino!==reclaimStat.ino||currentReclaimStat.mtimeMs!==reclaimStat.mtimeMs||Date.now()-currentReclaimStat.mtimeMs<=reclaimStaleAfterMs)return false;
+              fs.unlinkSync(reclaimPath);
+            }catch(reclaimError){if(reclaimError&&reclaimError.code==='ENOENT')return false;throw reclaimError;}
+            try{fs.writeFileSync(reclaimPath,JSON.stringify({token:reclaimToken}),{flag:'wx',mode:0o600});return true;}
+            catch(retryError){if(retryError&&retryError.code==='EEXIST')return false;throw retryError;}
+          }
+        };
+        if(!acquireReclaim()){value=false;break;}
         try{
-          const currentStat=fs.statSync(resolved);let currentToken;
-          try{currentToken=JSON.parse(fs.readFileSync(resolved,'utf8')).token;}catch{currentToken=null;}
+          let currentStat,currentToken;
+          try{currentStat=fs.statSync(resolved);try{currentToken=JSON.parse(fs.readFileSync(resolved,'utf8')).token;}catch{currentToken=null;}}
+          catch(currentError){if(currentError&&currentError.code==='ENOENT'){value=create();break;}throw currentError;}
           if(currentStat.mtimeMs!==snapshotStat.mtimeMs||currentToken!==snapshotToken||Date.now()-currentStat.mtimeMs<=staleAfterMs){value=false;break;}
           fs.unlinkSync(resolved);value=create();
         }catch(error){if(error&&error.code==='ENOENT'){value=create();break;}throw error;}
+        finally{
+          try{if(JSON.parse(fs.readFileSync(reclaimPath,'utf8')).token===reclaimToken)fs.unlinkSync(reclaimPath);}catch(error){if(!(error&&error.code==='ENOENT'))throw error;}
+        }
         break;
       }
       case 'lockRefresh': {
@@ -119,12 +161,15 @@ export class ContainerMediaFileSystem {
   async environment(name: string, options?: FileSystemOptions): Promise<string | null> { return this.operation<string | null>('environment', { name }, options); }
   async access(filePath: string, options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('access', { path: filePath }, options); }
   async stat(filePath: string, options?: FileSystemOptions): Promise<MediaFileInfo> { return this.operation<MediaFileInfo>('stat', { path: filePath }, options); }
+  async exists(filePath: string, options?: FileSystemOptions): Promise<boolean> { return this.operation<boolean>('exists', { path: filePath }, options); }
   async statfs(filePath: string, options?: FileSystemOptions): Promise<{ bavail: number; bsize: number }> { return this.operation('statfs', { path: filePath }, options); }
   async mkdir(directory: string, options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('mkdir', { path: directory }, options); }
   async readFile(filePath: string, options?: FileSystemOptions): Promise<string> { return this.operation<string>('read', { path: filePath }, options); }
   async writeFile(filePath: string, content: string, options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('write', { path: filePath, content }, options); }
   async remove(paths: string[], options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('rm', { paths }, options); }
   async rename(source: string, destination: string, options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('rename', { source, destination }, options); }
+  async publish(source: string, destination: string, options?: FileSystemOptions): Promise<MediaFileIdentity> { return this.operation<MediaFileIdentity>('publish', { source, destination }, options); }
+  async removeIfMatches(filePath: string, identity: MediaFileIdentity, options?: FileSystemOptions): Promise<boolean> { return this.operation<boolean>('removeIfMatches', { path: filePath, ...identity }, options); }
   async acquireLock(lockPath: string, token: string, staleAfterMs: number, options?: FileSystemOptions): Promise<boolean> { return this.operation<boolean>('lockAcquire', { path: lockPath, token, staleAfterMs }, options); }
   async refreshLock(lockPath: string, token: string, options?: FileSystemOptions): Promise<boolean> { return this.operation<boolean>('lockRefresh', { path: lockPath, token }, options); }
   async releaseLock(lockPath: string, token: string, options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('lockRelease', { path: lockPath, token }, options); }
@@ -147,7 +192,10 @@ export class ContainerMediaFileSystem {
       throw new Error(command.stderr || command.stdout || 'Container media filesystem returned invalid JSON');
     }
     if (command.exitCode !== 0 || !result.ok) {
-      const error = new Error(result.message || command.stderr || 'Container media filesystem operation failed') as NodeJS.ErrnoException;
+      const message = operation === 'publish' && result.code === 'EEXIST'
+        ? `Output already exists: ${ String(values.destination) }. Choose a new output path; this tool never overwrites.`
+        : result.message || command.stderr || 'Container media filesystem operation failed';
+      const error = new Error(message) as NodeJS.ErrnoException;
       if (result.code) error.code = result.code;
       if (error.code === 'ERR_VIDEO_CONTAINER_REQUIRED' || error.message.includes('video tools run only inside an agent container')) throw new VideoContainerExecutionError();
       throw error;

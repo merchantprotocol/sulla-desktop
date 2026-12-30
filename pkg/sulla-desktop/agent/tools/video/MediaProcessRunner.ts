@@ -49,7 +49,11 @@ export class MediaProcessRunner {
         terminateVmCommandOnAbort: options.terminateVmCommandOnAbort ?? Boolean(options.signal),
         onOutput: () => { lastActivityAt = Date.now(); },
       });
-      if (options.signal?.aborted) throw new Error('Action cancelled; media process terminated.');
+      if (options.signal?.aborted) {
+        const reason = options.signal.reason;
+        const message = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
+        throw new Error(message || 'Action cancelled; media process terminated.');
+      }
       if (inactivityError) throw new Error(inactivityError);
       if (result.exitCode !== 0) {
         if (result.exitCode === -1) throw new Error(`${ command } exceeded the ${ Math.round(timeoutMs / 1000) } second time limit`);
