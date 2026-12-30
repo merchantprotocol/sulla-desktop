@@ -34,8 +34,9 @@ prompt-once encoding, shared with the Postgres transcript writer).
 
 | `type` | What it holds |
 |---|---|
-| `prompt_snapshot` | A full prompt: `snapshotId`, `messages`, and `system` / `tools` when the call had them. |
+| `prompt_snapshot` | A full model prompt (`snapshotId`, `messages`, and `system` / `tools`) or a full CLI prompt (`snapshotId`, `snapshotSource: "cli_event_prompt"`, and `payload`). |
 | `llm_call` with `direction: "request"` | One model call: `promptRef`, `promptBase`, `baseMessageCount`, `newMessages`, plus the call's own fields (`model`, `provider`, `nodeName`, `maxTokens`, `temperature`, `format`, `streaming`, prompt metrics). No full prompt. |
+| `cli_event` whose nested `event.type` is `prompt` | The CLI event metadata plus `promptRef` / `promptBase`; the large `prompt`, `system_prompt`, and `stdin` fields live in the referenced snapshot. Older full rows remain readable. |
 | anything else | Written unchanged, as SullaLogger records it (`llm_call` responses, `message`, `tool_call`, `graph_started`, `graph_completed`, …). |
 
 ### `prompt_snapshot`
@@ -59,6 +60,14 @@ snapshot already written in the file is referenced again instead of repeated.
 A run starts over with a fresh snapshot after `graph_completed`,
 `graph_aborted` or `workflow_completed`, after the switch is turned back on,
 after the folder changes, and after a write fails.
+
+CLI prompt events use the same content-addressed reference shape, but keep the
+three large fields together in `payload` so readers can restore the original
+nested `cli_event.event` object. Only one CLI payload snapshot is emitted for
+each distinct hash within a conversation; each `cli_event` still carries its
+own timestamp, provider/model, CLI session, job/task, agent, and sequence
+metadata. `TrainingLogPromptRebuilder.cliPrompts()` yields full CLI prompt
+events from old full rows and new snapshot references.
 
 ## Rebuilding a call's full prompt
 
