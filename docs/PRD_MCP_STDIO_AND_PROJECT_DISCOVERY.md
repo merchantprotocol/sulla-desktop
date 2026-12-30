@@ -594,7 +594,7 @@ A user with this `.mcp.json` in their project root:
     },
     "simply-static": {
       "command": "node",
-      "args": ["/Users/jonathonbyrdziak/Sites/praxeic/mcp-simply-static/index.js"],
+      "args": ["/Users/jonathonbyrdziak/Sites/merchantprotocol/mcp-simply-static/index.js"],
       "env": {
         "WP_SITE_URL": "https://localhost",
         "WP_USER": "jonathonbyrd@gmail.com",
