@@ -51,7 +51,7 @@ export interface SullaFilesIpcServices {
   isProtectedTrackedPath(value:string):boolean;
   linkService():LinkService;
   capture():Pick<SullaFilesCaptureService, 'screenshot' | 'toggleRecording'>;
-  sourceGateway():Pick<SullaFilesSourceGateway, 'registerExactFile' | 'read' | 'write' | 'revoke'>;
+  sourceGateway():Pick<SullaFilesSourceGateway, 'registerExactFile' | 'read' | 'createReadStream' | 'write' | 'revoke'>;
   fileProvider():Pick<SullaFileProviderService, 'start' | 'stop' | 'status' | 'setEnabled'>;
   mountManager():Pick<SullaFilesMountManager, 'on' | 'status'>;
   backups():{ remove(id:string):unknown };

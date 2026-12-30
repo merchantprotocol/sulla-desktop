@@ -6,9 +6,11 @@
 import crypto from 'node:crypto';
 import fs, { constants } from 'node:fs';
 
-export const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
+export const MAX_SOURCE_BYTES = Math.max(16 * 1024 * 1024 * 1024,
+  Number.isSafeInteger(Number(process.env.SULLA_FILES_NATIVE_SOURCE_MAX_BYTES)) ? Number(process.env.SULLA_FILES_NATIVE_SOURCE_MAX_BYTES) : 0);
 export const MAX_CONCURRENT_REQUESTS = 4;
-export const MAX_TOTAL_INFLIGHT_BYTES = MAX_CONCURRENT_REQUESTS * MAX_SOURCE_BYTES;
+export const MAX_SOURCE_REQUEST_BUFFER_BYTES = 4 * 1024 * 1024;
+export const MAX_TOTAL_INFLIGHT_BYTES = MAX_CONCURRENT_REQUESTS * MAX_SOURCE_REQUEST_BUFFER_BYTES;
 export const MAX_CAPABILITY_TTL_MS = 5 * 60_000;
 export const BIND_HOST = '127.0.0.1';
 
@@ -68,15 +70,15 @@ export class SullaFilesSourceGatewayRequestBudget {
   private readonly drainWaiters = new Set<() => void>();
 
   reserve():boolean {
-    if (this.activeRequests >= MAX_CONCURRENT_REQUESTS || this.reservedBytes + MAX_SOURCE_BYTES > MAX_TOTAL_INFLIGHT_BYTES) return false;
+    if (this.activeRequests >= MAX_CONCURRENT_REQUESTS || this.reservedBytes + MAX_SOURCE_REQUEST_BUFFER_BYTES > MAX_TOTAL_INFLIGHT_BYTES) return false;
     this.activeRequests++;
-    this.reservedBytes += MAX_SOURCE_BYTES;
+    this.reservedBytes += MAX_SOURCE_REQUEST_BUFFER_BYTES;
     return true;
   }
 
   release():void {
     this.activeRequests = Math.max(0, this.activeRequests - 1);
-    this.reservedBytes = Math.max(0, this.reservedBytes - MAX_SOURCE_BYTES);
+    this.reservedBytes = Math.max(0, this.reservedBytes - MAX_SOURCE_REQUEST_BUFFER_BYTES);
     if (!this.activeRequests) {
       for (const resolve of this.drainWaiters) resolve();
       this.drainWaiters.clear();

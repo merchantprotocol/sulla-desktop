@@ -5,6 +5,7 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 
 export interface NativePublicationAction {
   operationId:    string;
@@ -28,7 +29,7 @@ export interface NativeSourceRecord {
 }
 
 export interface NativeSourceSnapshot {
-  bytes:       Buffer;
+  size:        number;
   contentHash: string;
   revision:    string;
 }
@@ -39,7 +40,8 @@ export interface NativeSourceIngestInput {
   sourceRevision: string;
   contentHash:    string;
   name:           string;
-  bytes:          Buffer;
+  size:           number;
+  body:           Readable;
   fileId?:        string;
   baseVersionId?: string;
   filesPath?:     string;
@@ -53,9 +55,10 @@ export interface NativeSourceIngestResult {
 export interface NativeSourceBrokerDependencies {
   actions:  () => Promise<NativePublicationAction[]>;
   sources:  () => Promise<NativeSourceRecord[]>;
-  content:  (operationId:string) => Promise<Buffer>;
+  content:  (operationId:string) => Promise<Readable>;
   read:     (handle:string) => Promise<NativeSourceSnapshot>;
-  write:    (handle:string, expectedRevision:string, bytes:Buffer) => Promise<Omit<NativeSourceSnapshot, 'bytes'>>;
+  stream:   (handle:string) => Promise<Readable>;
+  write:    (handle:string, expectedRevision:string, body:Readable, expectedContentHash:string) => Promise<NativeSourceSnapshot>;
   ingest:   (input:NativeSourceIngestInput) => Promise<NativeSourceIngestResult>;
   finish:   (operationId:string, result:{ nextSourceRevision?: string; originalSourceRevision?: string; originalSourceHash?: string; currentSourceHash?: string; filesBaseVersionId?: string; currentFilesVersionId?: string; error?: string; conflictFileId?: string; currentSourceRevision?: string }) => Promise<void>;
   logError: (message:string, error:unknown) => void;
@@ -175,42 +178,46 @@ export class SullaFilesNativeBroker {
 
     this.assertCurrent(generation);
     if (snapshot.revision === source.sourceRevision) return;
-    await this.dependencies.ingest({
-      operationId:    crypto.randomUUID(),
-      handle:         source.handle,
-      sourceRevision: snapshot.revision,
-      contentHash:    snapshot.contentHash,
-      name:           source.name,
-      bytes:          snapshot.bytes,
-      fileId:         source.fileId,
-      baseVersionId:  source.versionId,
-      filesPath:      source.path,
-    });
+    const body = await this.dependencies.stream(source.handle);
+    try {
+      await this.dependencies.ingest({
+        operationId:    crypto.randomUUID(),
+        handle:         source.handle,
+        sourceRevision: snapshot.revision,
+        contentHash:    snapshot.contentHash,
+        name:           source.name,
+        size:           snapshot.size,
+        body,
+        fileId:         source.fileId,
+        baseVersionId:  source.versionId,
+        filesPath:      source.path,
+      });
+    } finally { body.destroy() }
     this.assertCurrent(generation);
   }
 
   private async publish(action:NativePublicationAction, generation:number):Promise<void> {
     try {
-      const bytes = await this.dependencies.content(action.operationId);
+      const body = await this.dependencies.content(action.operationId);
 
-      this.assertCurrent(generation);
-      if (crypto.createHash('sha256').update(bytes).digest('hex') !== action.desiredHash) {
-        throw new Error('Files publication bytes changed after the durable action was read');
-      }
-      const before = await this.dependencies.read(action.handle);
-
-      this.assertCurrent(generation);
-      if (before.contentHash === action.desiredHash) {
-        await this.dependencies.finish(action.operationId, this.completionProof(action, before.revision));
+      try {
         this.assertCurrent(generation);
-        return;
-      }
-      const result = await this.dependencies.write(action.handle, action.sourceRevision, bytes);
+        const before = await this.dependencies.read(action.handle);
 
-      this.assertCurrent(generation);
-      if (result.contentHash !== action.desiredHash) throw new Error('Native source publication returned an unexpected content hash');
-      await this.dependencies.finish(action.operationId, this.completionProof(action, result.revision));
-      this.assertCurrent(generation);
+        this.assertCurrent(generation);
+        if (before.contentHash === action.desiredHash) {
+          body.destroy();
+          await this.dependencies.finish(action.operationId, this.completionProof(action, before.revision));
+          this.assertCurrent(generation);
+          return;
+        }
+        const result = await this.dependencies.write(action.handle, action.sourceRevision, body, action.desiredHash);
+
+        this.assertCurrent(generation);
+        if (result.contentHash !== action.desiredHash) throw new Error('Native source publication returned an unexpected content hash');
+        await this.dependencies.finish(action.operationId, this.completionProof(action, result.revision));
+        this.assertCurrent(generation);
+      } finally { body.destroy() }
     } catch (error) {
       if (error instanceof StaleNativeBrokerOperationError) throw error;
       let publicationError = error;
@@ -232,31 +239,41 @@ export class SullaFilesNativeBroker {
           const conflict = await this.dependencies.read(conflictHandle);
 
           this.assertCurrent(generation);
-          const conflictFile = await this.dependencies.ingest({
-            operationId:    crypto.randomUUID(),
-            handle:         conflictHandle,
-            sourceRevision: conflict.revision,
-            contentHash:    conflict.contentHash,
-            name:           path.basename(conflictPath),
-            filesPath:      conflictPath,
-            bytes:          conflict.bytes,
-          });
+          const conflictBody = await this.dependencies.stream(conflictHandle);
+          let conflictFile:NativeSourceIngestResult;
+          try {
+            conflictFile = await this.dependencies.ingest({
+              operationId:    crypto.randomUUID(),
+              handle:         conflictHandle,
+              sourceRevision: conflict.revision,
+              contentHash:    conflict.contentHash,
+              name:           path.basename(conflictPath),
+              size:           conflict.size,
+              body:           conflictBody,
+              filesPath:      conflictPath,
+            });
+          } finally { conflictBody.destroy() }
 
           this.assertCurrent(generation);
           const external = await this.dependencies.read(source.handle);
 
           this.assertCurrent(generation);
-          const currentFile = await this.dependencies.ingest({
-            operationId:    crypto.randomUUID(),
-            handle:         source.handle,
-            sourceRevision: external.revision,
-            contentHash:    external.contentHash,
-            name:           source.name,
-            filesPath:      source.path,
-            bytes:          external.bytes,
-            fileId:         source.fileId,
-            baseVersionId:  source.versionId,
-          });
+          const externalBody = await this.dependencies.stream(source.handle);
+          let currentFile:NativeSourceIngestResult;
+          try {
+            currentFile = await this.dependencies.ingest({
+              operationId:    crypto.randomUUID(),
+              handle:         source.handle,
+              sourceRevision: external.revision,
+              contentHash:    external.contentHash,
+              name:           source.name,
+              size:           external.size,
+              body:           externalBody,
+              filesPath:      source.path,
+              fileId:         source.fileId,
+              baseVersionId:  source.versionId,
+            });
+          } finally { externalBody.destroy() }
 
           this.assertCurrent(generation);
           await this.dependencies.finish(action.operationId, {

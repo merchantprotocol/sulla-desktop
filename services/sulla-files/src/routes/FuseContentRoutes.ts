@@ -5,6 +5,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import express from 'express';
+import { Readable } from 'node:stream';
 import type pg from 'pg';
 
 import type { Config } from '../config.js';
@@ -13,7 +14,6 @@ import { sendFileStream, streamFileContent } from '../fileStream.js';
 import type { TransactionRunner } from '../FilesTransaction.js';
 import type { FilesAccessGate, RequestWithIdentity } from '../Http/FilesAccessGate.js';
 import { HttpError } from '../Http/HttpError.js';
-import type { LocalManagerGate } from '../Http/LocalManagerGate.js';
 import type { RequestAuditLog } from '../Http/RequestAuditLog.js';
 import type { FilesMetrics } from '../FilesMetrics.js';
 import type { FuseWriteRepository } from '../Repositories/FuseWriteRepository.js';
@@ -26,8 +26,6 @@ import { beginUploadIntent, completeUploadIntent } from '../uploadCleanup.js';
 
 import { FilesRequestInput } from '../Http/FilesRequestInput.js';
 
-const FUSE_MAX_FILE_BYTES = 64 * 1024 * 1024;
-
 /**
  * Files-mount content (moved from app.ts): hashed reads, streamed and small version-checked writes
  * and replace-from-another-file. Every write reads and
@@ -39,7 +37,6 @@ export class FuseContentRoutes {
     private readonly config:Config,
     private readonly store:Store,
     private readonly access:FilesAccessGate,
-    private readonly managers:LocalManagerGate,
     private readonly versions:VersionWriter,
     private readonly transactions:TransactionRunner,
     private readonly writes:FuseWriteRepository,
@@ -59,14 +56,14 @@ export class FuseContentRoutes {
         let file = await this.access.requireFile(request, request.params.id, 'view');
         if(this.live.sessions.has(file.id)){await this.live.flushForRead(file.id);file=await this.access.requireFile(request,file.id,'view');}
         readVersionId = file.current_version_id;
-        const stream = await streamFileContent(this.db,this.config,this.store,file.id,file.current_version_id,undefined,controller.signal);
-        if (!stream) return response.sendStatus(404);
-        const hash=createHash('sha256');
-        for await (const part of stream.body) { controller.signal.throwIfAborted(); hash.update(part) }
-        const content = await streamFileContent(this.db,this.config,this.store,file.id,file.current_version_id,undefined,controller.signal);
+        const requestedVersion=request.header('if-match')?.replace(/^W\//,'').replace(/^"|"$/g,'');
+        if(requestedVersion && requestedVersion!=='*' && requestedVersion!==file.current_version_id) {
+          response.setHeader('ETag',`"${file.current_version_id}"`);
+          return response.sendStatus(412);
+        }
+        const content = await streamFileContent(this.db,this.config,this.store,file.id,file.current_version_id,request.header('range'),controller.signal);
         if (!content) return response.sendStatus(404);
         response.setHeader('ETag', `"${ file.current_version_id }"`);
-        response.setHeader('X-Sulla-Source-Hash', hash.digest('hex'));
         await sendFileStream(request,response,content);
       } catch(error) {
         if (!controller.signal.aborted && ContentReadFailureLog.isServerFailure(error)) this.contentReadFailures.report(error, { route: 'fuse-read', fileId: request.params.id, versionId: readVersionId });
@@ -81,7 +78,6 @@ export class FuseContentRoutes {
         const { match, sourceHash } = this.writeBase(request);
         const declaredBytes=Number(request.header('content-length'));
         if(!Number.isSafeInteger(declaredBytes)||declaredBytes<0) throw new HttpError(400,'valid content-length is required');
-        if(declaredBytes>FUSE_MAX_FILE_BYTES) throw new HttpError(413,'Files mount writes are limited to 64 MiB');
         const actor=this.access.identity(request);
         const contentHash=request.header('x-sulla-content-hash')?.toLowerCase();
         // Identical content is a no-op: a write of the bytes the head already holds (including a retried
@@ -124,7 +120,7 @@ export class FuseContentRoutes {
         response.json({id:result.id,collectionId:result.collection_id,path:result.path,mime:result.mime,size:result.size,versionId:result.current_version_id,sourceHash:hash,mtimeMs:Date.now()});
       } catch(error) { next(error) }
     });
-    app.put(['/v1/fuse/files/:id/content', '/v1/fuse/files/:id/content-cas'], express.raw({ type: '*/*', limit: '64mb' }), async(request:RequestWithIdentity, response, next) => { try {
+    app.put(['/v1/fuse/files/:id/content', '/v1/fuse/files/:id/content-cas'], express.raw({ type: '*/*', limit: '4mb' }), async(request:RequestWithIdentity, response, next) => { try {
       const routeStarted = performance.now();
       const { match, sourceHash } = this.writeBase(request);
       const written = await this.contentWrite(request, request.params.id, match, sourceHash, Buffer.from(request.body as Buffer))
@@ -144,15 +140,19 @@ export class FuseContentRoutes {
       const targetBase=this.ifMatch(request);
       const suppliedSource=request.body.sourceVersionId;
       if(suppliedSource!==undefined&&suppliedSource!==null&&(typeof suppliedSource!=='string'||!FilesRequestInput.UUID.test(suppliedSource))) throw new HttpError(400,'sourceVersionId must be a version id');
-      const manager=this.managers.fuseExperiment();
-      // Read and encrypt from a snapshot first; the transaction only re-checks it and records the version.
+      // Stream and encrypt the immutable source version first; no whole-file Buffer is held in memory.
       const target=await this.access.requireFile(request,request.params.id,'edit'); const source=await this.access.requireFile(request,sourceFileId,'edit');
       if(target.collection_id!==source.collection_id) throw new HttpError(400,'replacement source must be in the target collection');
       const sourceBase:string=typeof suppliedSource==='string'?suppliedSource:source.current_version_id;
       if((targetBase!==undefined&&target.current_version_id!==targetBase)||source.current_version_id!==sourceBase)
         throw new HttpError(409,'Files changed since the replacement was prepared');
-      const bytes=await manager.readStoredVersion(source.id,sourceBase);
-      const staged=await this.versions.stage(target.collection_id,bytes);
+      const content=await streamFileContent(this.db,this.config,this.store,source.id,sourceBase,undefined,new AbortController().signal);
+      if(!content) throw new HttpError(404,'Files replacement source version is unavailable');
+      const uploadId=randomUUID();
+      await beginUploadIntent(this.db,uploadId,target.collection_id);
+      const body=Readable.from(content.body);
+      const streamed=await streamUploadChunks(this.config,this.store,{uploadId,collectionId:target.collection_id,expectedBytes:content.size,body,intentDb:this.db})
+        .finally(()=>body.destroy());
       const result=await this.transactions.run('fuse-replace',async client=>{
         // The collection stays shared (only broad renames/moves exclude it); the target and source
         // paths are locked exclusively, so creates elsewhere in the collection run in parallel.
@@ -161,14 +161,16 @@ export class FuseContentRoutes {
         const lockedTarget=await this.access.requireFile(request,target.id,'edit',client); const lockedSource=await this.access.requireFile(request,source.id,'edit',client);
         if(lockedTarget.current_version_id!==target.current_version_id||lockedTarget.path!==target.path||lockedSource.current_version_id!==source.current_version_id||lockedSource.path!==source.path||lockedSource.collection_id!==source.collection_id||lockedSource.deleted_at)
           throw new HttpError(409,'Files changed concurrently or are busy; retry the replace');
-        const result=await this.versions.insert(client,{collectionId:target.collection_id,fileId:target.id,path:target.path,mime:source.mime,bytes,staged,
-          actor,createdByType:actor.agentId?'agent':'agent-run',createdById:actor.agentId??actor.jobId??actor.userId,message:'Replaced through the Files mount',baseVersionId:lockedTarget.current_version_id});
+        const result=await commitStreamedUpload(client,{uploadId,collectionId:target.collection_id,fileId:target.id,path:target.path,mime:source.mime,
+          expectedBytes:content.size,actor,body,intentDb:this.db,existingFile:{id:lockedTarget.id,current_version_id:lockedTarget.current_version_id},
+          message:'Replaced through the Files mount'},streamed);
         await this.writes.trash(client,source.id);
         await this.audit.record(request,'fuse-write',result,{versionId:result.current_version_id,replacedSourceFileId:source.id},client);
         return result;
       });
+      await completeUploadIntent(this.db,uploadId).catch(()=>undefined);
       this.metrics?.observeFuseRoute(performance.now() - routeStarted);
-      const nextHash=staged.sourceHash;
+      const nextHash=streamed.sourceHash;
       response.setHeader('ETag',`"${result.current_version_id}"`); response.setHeader('X-Sulla-Source-Hash',nextHash);
       response.json({id:result.id,collectionId:result.collection_id,path:result.path,mime:result.mime,size:result.size,versionId:result.current_version_id,sourceHash:nextHash,mtimeMs:Date.now()});
     } catch(error){next(error)} });
@@ -208,6 +210,14 @@ export class FuseContentRoutes {
     return currentHash.digest('hex')===contentHash;
   }
 
+  private async storedContentHash(fileId:string,versionId:string):Promise<string> {
+    const content=await streamFileContent(this.db,this.config,this.store,fileId,versionId,undefined,new AbortController().signal);
+    if(!content) throw new HttpError(409,'Files version content is unavailable');
+    const hash=createHash('sha256');
+    for await(const part of content.body) hash.update(part);
+    return hash.digest('hex');
+  }
+
   /** Buffered mount writes are full replacements, never inferred editor intent. A missing base writes on the current head. */
   private async contentWrite(request:RequestWithIdentity, fileId:string, match:string | undefined, sourceHash:string | undefined, submitted:Buffer) {
     const actor = this.access.identity(request);
@@ -218,8 +228,7 @@ export class FuseContentRoutes {
     // Read the head only when a check needs it: a stale base, a supplied source hash, or a write whose
     // size matches the head (the identical-content no-op).
     if (stale || (match !== undefined && sourceHash !== undefined) || Number(file.size) === submitted.length) {
-      const currentBytes = await this.managers.fuseExperiment().readStoredVersion(file.id, file.current_version_id);
-      const currentHash = sha256(currentBytes);
+      const currentHash = await this.storedContentHash(file.id, file.current_version_id);
       // Identical content (or a replay of an already-committed write) is a no-op; never move the head.
       if (currentHash === submittedHash) return { result: file, sourceHash: submittedHash };
       if (stale) throw new HttpError(409, 'Files mount version changed');

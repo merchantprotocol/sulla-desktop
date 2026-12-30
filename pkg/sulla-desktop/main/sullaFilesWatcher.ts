@@ -6,13 +6,13 @@
 import { traceAsync, traceEvent } from '@pkg/utils/startupTrace';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { app } from 'electron';
 
 import { SullaFilesBootstrapFacade } from './sullaFilesBootstrapFacade';
 import { NativeSourceRevalidator } from './NativeSourceRevalidator';
 import { VaultFilesStartup, type VaultFilesStartupSnapshot } from './VaultFilesStartup';
-import { boundedFilesResponseReader } from './sullaFilesBoundedResponse';
 import { getSullaFilesMountManager } from './sullaFilesMountManager';
 import { SullaFilesNativeBroker } from './sullaFilesNativeBroker';
 import { getSullaFilesSourceGateway, lockSullaFilesSourceGateway, unlockSullaFilesSourceGateway } from './sullaFilesSourceGateway';
@@ -86,13 +86,15 @@ export class SullaFilesWatcher {
     },
     sources: () => this.filesRequests.listNativeSourcesRaw(),
     content: async(operationId) => {
-      const response = await this.filesRequests.rawLocalRequest(`/v1/local/native-sources/actions/${ encodeURIComponent(operationId) }/content`);
-
-      return boundedFilesResponseReader.read(response);
+      const response = await this.filesRequests.rawLocalRequest(`/v1/local/native-sources/actions/${ encodeURIComponent(operationId) }/content`, {}, 15 * 60_000);
+      if (!response.ok) throw new Error(`Native publication content failed (${ response.status })`);
+      if (!response.body) return Readable.from([]);
+      return Readable.fromWeb(response.body as import('node:stream/web').ReadableStream);
     },
     read:      handle => getSullaFilesSourceGateway().read(handle),
+    stream:    handle => getSullaFilesSourceGateway().createReadStream(handle),
     signature: handle => getSullaFilesSourceGateway().signature(handle),
-    write:    (handle, expectedRevision, bytes) => getSullaFilesSourceGateway().write(handle, expectedRevision, bytes),
+    write:    (handle, expectedRevision, body, expectedContentHash) => getSullaFilesSourceGateway().write(handle, expectedRevision, body, expectedContentHash),
     ingest:   input => this.ingestNativeSource(input),
     finish:   (operationId, result) => this.finishNativePublication(operationId, result),
     logError: (message, error) => console.debug(`[SullaFiles] ${ message }:`, error),
