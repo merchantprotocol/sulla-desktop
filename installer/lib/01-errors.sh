@@ -10,8 +10,7 @@
 # Fail-loud error handling, fallback declarations, and error reporting.
 # ============================================================================
 
-# Epic C: flip this one line to the new Sulla Cloud domain.
-ERROR_REPORT_URL="https://error-reports.merchantprotocol.workers.dev"
+ERROR_REPORT_URL="https://error-reports.sulladesktop.com"
 
 # ---------------------------------------------------------------------------
 # Submit an error report to the Cloudflare worker

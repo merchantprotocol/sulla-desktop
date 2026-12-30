@@ -25,26 +25,6 @@
       "reason": "The allowlist itself names the old org."
     },
     {
-      "path": "pkg/sulla-desktop/utils/cloudOrigin.ts",
-      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
-      "reason": "Cloud host, single Desktop definition site; Epic C moves it."
-    },
-    {
-      "path": "services/sulla-vault/src/sullaCloudRelay.ts",
-      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
-      "reason": "Cloud host, single vault definition site; Epic C moves it."
-    },
-    {
-      "path": "services/sulla-files/src/config.ts",
-      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
-      "reason": "Cloud host, single files-service definition site; Epic C moves it."
-    },
-    {
-      "path": "services/sulla-threat-proxy/**",
-      "pattern": "sulla-workers\\.merchantprotocol\\.workers\\.dev",
-      "reason": "Cloud host, single threat-proxy definition site; Epic C moves it."
-    },
-    {
       "path": "pkg/sulla-desktop/backend/FilesFuseConfigHashLabel.ts",
       "pattern": "com\\.merchantprotocol\\.sulla\\.files-fuse-config-hash",
       "reason": "LEGACY_KEY only: 1.8.2 containers carry this label and must be read on upgrade."
@@ -108,19 +88,9 @@
       "reason": "Schemas accept enum [praxeic, merchantprotocol] for one release so already-published base-image/compat metadata still validates."
     },
     {
-      "path": "installer/lib/01-errors.sh",
-      "pattern": "error-reports\\.merchantprotocol\\.workers\\.dev",
-      "reason": "Installer error-report Worker host; Epic C moves it."
-    },
-    {
       "path": "pkg/sulla-desktop/backend/FilesFuseConfigHashLabel.spec.ts",
       "pattern": "merchantprotocol",
       "reason": "Upgrade spec asserts the legacy label key and the 1.8.2 image org on purpose."
-    },
-    {
-      "path": "pkg/sulla-desktop/utils/cloudOrigin.ts",
-      "pattern": "error-reports\\.merchantprotocol\\.com",
-      "reason": "Error-report host, single Desktop definition site; Epic C moves it."
     },
     {
       "path": "services/sulla-accounts/entrypoint.sh",
