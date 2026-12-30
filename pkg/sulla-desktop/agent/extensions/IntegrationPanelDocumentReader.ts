@@ -27,9 +27,10 @@ export interface IntegrationPanelDocumentReaderOptions {
  *
  * Only a registered `integration_panel` contribution can be read, its file must resolve inside its
  * own function folder (symlinks included), and the returned document carries a Content Security
- * Policy that blocks network subresources. Main-process frame navigation and popup guards also
- * block document escapes; the frame runs with `sandbox="allow-scripts"` (opaque origin) and can
- * only communicate through the panel's constrained postMessage bridge.
+ * Policy that blocks network subresources. Host policy reduces WebRTC egress but does not fully
+ * block it. Main-process frame navigation and popup guards also block document escapes; the frame
+ * runs with `sandbox="allow-scripts"` (opaque origin) and can only communicate through the panel's
+ * constrained postMessage bridge.
  */
 export class IntegrationPanelDocumentReader {
   static readonly CONTENT_SECURITY_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'";
