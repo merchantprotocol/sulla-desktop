@@ -14,7 +14,7 @@ describe('MediaOutputService', () => {
   // Story: Agents never edit a recording that is still being captured
   // Asked: 2026-12-29 · Source: Product Owner chat (in-progress sessions distinguishable) + break-it cases
   // Catches: editing a half-written file under .in-progress or a manifest with status "recording"
-  it('refuses in-progress sessions unless explicitly allowed', async() => {
+  it('refuses in-progress sessions always (no override)', async() => {
     const staged = path.join(dir, '.in-progress', 'S1');
     await mkdir(staged, { recursive: true });
     await writeFile(path.join(staged, 'screen.mp4'), 'x');
@@ -25,7 +25,6 @@ describe('MediaOutputService', () => {
     const svc = new MediaOutputService(dir);
     await expect(svc.validateInput(path.join(staged, 'screen.mp4'))).rejects.toThrow(/still recording/);
     await expect(svc.validateInput(path.join(flat, 'screen.mp4'))).rejects.toThrow(/still recording/);
-    await expect(svc.validateInput(path.join(flat, 'screen.mp4'), 'input', true)).resolves.toBe(path.join(flat, 'screen.mp4'));
   });
 
   // Story: A finished recording with spaces/emoji in its name can be opened; a missing one errors clearly

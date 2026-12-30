@@ -34,7 +34,7 @@ describe('CaptureSessionRepository.list', () => {
 
     const items = await new CaptureSessionRepository(noProbe).list(root);
     expect(items.map(i => [i.sessionId, i.status])).toEqual([
-      ['live', 'recording'],
+      ['live', 'in_progress'],
       ['broken', 'interrupted'],
       ['done', 'complete'],
       ['gone', 'deleted-missing-tracks'],
