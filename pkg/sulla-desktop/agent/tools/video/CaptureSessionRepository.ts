@@ -118,6 +118,15 @@ export class CaptureSessionRepository {
     return { startedAt, modifiedAt: directoryInfo.mtimeMs, id: String(item.sessionId), item };
   }
 
+  /** Legacy flat copies are named "Recording YYYY-MM-DD at HH.mm.ss"; their file mtime is the import time, so prefer the name. */
+  private legacyNameStartedAt(base: string): string | undefined {
+    const match = /^Recording (\d{4})-(\d{2})-(\d{2}) at (\d{2})\.(\d{2})\.(\d{2})/.exec(base);
+    if (!match) return undefined;
+    const [, year, month, day, hour, minute, second] = match.map(Number);
+    const parsed = new Date(year, month - 1, day, hour, minute, second);
+    return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : undefined;
+  }
+
   private async readLegacy(root: string): Promise<Array<{ startedAt: string; modifiedAt: number; id: string; item: Record<string, unknown> }>> {
     const files = await this.readdirOrEmpty(root);
     const seen = new Set<string>();
@@ -142,7 +151,7 @@ export class CaptureSessionRepository {
       }));
       const info = await this.statOrUndefined(path.join(root, entry.name));
       if (!info) continue;
-      const startedAt = String(capture.startedAt || new Date(info.mtimeMs).toISOString());
+      const startedAt = String(capture.startedAt || this.legacyNameStartedAt(base) || new Date(info.mtimeMs).toISOString());
       const sessionId = capture.sessionId || capture.originalSessionId || capture.original?.sessionId;
       const item = { sessionId, name: base, status: 'complete', startedAt, duration: capture.duration, streams, manifest: capturePath, eventCounts: {} };
       result.push({ startedAt, modifiedAt: info.mtimeMs, id: String(sessionId || base), item });
