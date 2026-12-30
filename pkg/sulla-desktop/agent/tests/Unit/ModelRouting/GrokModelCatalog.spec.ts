@@ -14,7 +14,7 @@ vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ getPendingCredential: 
 vi.mock('@pkg/utils/firstRunTraceSink', () => ({ firstRunTrace: vi.fn() }));
 
 import { GrokModelCatalog } from '../../../languagemodels/GrokModelCatalog';
-import { GROK_CLI_VERSION, GrokService } from '../../../languagemodels/GrokService';
+import { GrokService } from '../../../languagemodels/GrokService';
 import { effectiveModelChoice } from '../../../languagemodels/threadModelChoice';
 
 describe('GrokModelCatalog', () => {
@@ -98,9 +98,7 @@ describe('GrokModelCatalog', () => {
     warn.mockRestore();
   });
 
-  it('sends reasoning.effort on Responses API, reasoning_effort on Chat Completions, bumps CLI version, and allows per-job Grok effort', async() => {
-    expect(GROK_CLI_VERSION).toBe('1.0.92');
-
+  it('sends reasoning.effort on Responses API, reasoning_effort on Chat Completions, and allows per-job Grok effort', async() => {
     const responsesBody = vi.fn(async(url: string, _init: RequestInit) => url.endsWith('/responses')
       ? Response.json({ output_text: 'ok', status: 'completed' })
       : Response.json({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }));
@@ -126,5 +124,46 @@ describe('GrokModelCatalog', () => {
     expect(effectiveModelChoice({ provider: 'grok', model: 'grok-4.6', effort: 'xhigh' })).toEqual({
       mode: 'pin', provider: 'grok', model: 'grok-4.6', effort: 'xhigh',
     });
+  });
+
+  // Story: Jonathon's Grok subscription keeps working because Sulla identifies as the current Grok CLI (2.0.31)
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-f
+  // Catches: subscription requests sent with an old client version that xAI's proxy rejects or answers with a shorter model list
+  it('identifies subscription chat and model-list requests as Grok CLI 2.0.31', async() => {
+    const fetchMock = vi.fn(async(url: string, _init: RequestInit) => url.includes('/models')
+      ? Response.json({ data: [{ id: 'grok-4.6' }] })
+      : Response.json({ output_text: 'ok', status: 'completed' }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const svc = new GrokService({ id: 'grok', model: 'grok-4.6', baseUrl: 'https://cli-chat-proxy.grok.com/v1', apiKey: 'synthetic-token', accountId: 'oauth' }, true, false, 'high');
+      await svc.chat([{ role: 'user', content: 'hi' }]);
+      await new GrokModelCatalog().list({ forceRefresh: true });
+
+      expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+      for (const [, init] of fetchMock.mock.calls) {
+        const headers = new Headers(init.headers);
+        expect(headers.get('x-grok-client-version')).toBe('2.0.31');
+        expect(headers.get('x-grok-client-identifier')).toBe('grok-shell');
+        expect(headers.get('user-agent')).toContain('grok-shell/2.0.31');
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // Story: When xAI raises its minimum Grok client version, Jonathon sees a clear "needs a version bump" error
+  // Asked: 2026-12-29 · Source: 1.9.0 brief E (provider CLIs on latest), story E-f
+  // Catches: a 426 from the subscription proxy surfacing as a generic failure or an empty model list
+  it('turns an HTTP 426 from the subscription proxy into a version-bump error for chat and model discovery', async() => {
+    vi.stubGlobal('fetch', vi.fn(async() => new Response('client version too old', { status: 426 })));
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const svc = new GrokService({ id: 'grok', model: 'grok-4.6', baseUrl: 'https://cli-chat-proxy.grok.com/v1', apiKey: 'synthetic-token', accountId: 'oauth' }, true, false, 'high');
+      await expect(svc.chat([{ role: 'user', content: 'hi' }])).rejects.toThrow(/version needs a bump/i);
+      await expect(new GrokModelCatalog().list({ forceRefresh: true })).rejects.toThrow(/version needs a bump/i);
+    } finally {
+      error.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });
