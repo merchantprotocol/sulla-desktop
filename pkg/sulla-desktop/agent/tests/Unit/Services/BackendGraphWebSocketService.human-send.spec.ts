@@ -22,8 +22,13 @@ async function createIntakeHarness() {
   service.activeAborts = new Map([[`${ channelId }|${ threadId }`, new AbortController()]]);
   service.humanSendReceipts = new Map();
   service.humanSendDurability = new Map();
+  const acceptedSendIds = new Set<string>();
   service.pendingChatTurns = {
-    accept: vi.fn(async() => ({ accepted: true, dispatch: true, durable: true, status: 'pending' })),
+    accept: vi.fn(async(turn: { sendId: string }) => {
+      const dispatch = !acceptedSendIds.has(turn.sendId);
+      acceptedSendIds.add(turn.sendId);
+      return { accepted: true, dispatch, durable: true, status: 'pending' };
+    }),
     markCompleted: vi.fn(async() => undefined),
     markFailed: vi.fn(async() => undefined),
     cancel: vi.fn(async() => undefined),
@@ -273,6 +278,7 @@ describe('human message acceptance during an active run', () => {
     // Duplicate cancel_human_send after promotion also reflects deliveredLive: true
     await handle('cancel_human_send', { threadId, sendIds: ['hs-direct'] });
 
+    expect(service.pendingChatTurns.cancel).not.toHaveBeenCalled();
     expect(sent.filter(item => item.msg.type === 'human_send_receipt').map(item => [item.msg.data.sendId, item.msg.data.deliveredLive]))
       .toEqual([['hs-direct', false], ['hs-direct', true], ['hs-direct', true]]);
     expect(service.humanSendReceipts.get(`${ channelId }|${ threadId }|hs-direct`)?.deliveredLive).toBe(true);
@@ -340,6 +346,7 @@ describe('human message acceptance during an active run', () => {
 
     // Duplicate cancel_human_send after promotion also reports deliveredLive: true
     await handle('cancel_human_send', { threadId, sendIds: ['hs-leftover-1', 'hs-leftover-2'] });
+    expect(service.pendingChatTurns.cancel).not.toHaveBeenCalled();
     expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-leftover-1')
       .map(item => item.msg.data.deliveredLive)).toEqual([false, true, true]);
     expect(sent.filter(item => item.msg.type === 'human_send_receipt' && item.msg.data.sendId === 'hs-leftover-2')

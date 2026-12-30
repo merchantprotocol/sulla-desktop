@@ -578,7 +578,11 @@ export class BackendGraphWebSocketService {
     const prior = this.humanSendReceipts.get(key);
     if (prior) {
       const durable = this.humanSendDurability.get(key) ?? prior.durable;
-      this.humanSendDurability.delete(key);
+      for (const sendId of this.humanSendIds(send)) {
+        const sendKey = this.humanSendKey(channelId, threadId, sendId);
+        this.humanSendInFlight.delete(sendKey);
+        this.humanSendDurability.delete(sendKey);
+      }
       this.humanSendReceipts.set(key, { ...prior, durable });
       if (deliveredLive === undefined && send.route !== 'steer') {
         const hasDeferred = this.humanSendIds(send).some(sendId =>
@@ -3955,23 +3959,32 @@ export class BackendGraphWebSocketService {
       const threadId = humanThreadId;
       const sendIds = Array.isArray(humanData?.sendIds) ? humanData.sendIds : [];
       if (!threadId) return;
-      const validSendIds = sendIds.filter((id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id));
+      const validSendIds = [...new Set(sendIds.filter((id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(id)))];
+      const cancellableSendIds = validSendIds.filter(sendId => !this.humanSendReceipts.has(this.humanSendKey(channelId, threadId, sendId)));
       let durableCancellation = true;
-      try {
-        await this.pendingChatTurns.cancel(channelId, threadId, validSendIds);
-      } catch (error) {
-        durableCancellation = false;
-        console.warn('[BackendGraphWS] Could not persist human-send cancellation:', error);
+      if (cancellableSendIds.length) {
+        try {
+          await this.pendingChatTurns.cancel(channelId, threadId, cancellableSendIds);
+        } catch (error) {
+          durableCancellation = false;
+          console.warn('[BackendGraphWS] Could not persist human-send cancellation:', error);
+        }
       }
-      for (const rawId of sendIds) {
-        if (typeof rawId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(rawId)) continue;
-        const key = this.humanSendKey(channelId, threadId, rawId);
+      for (const sendId of validSendIds) {
+        const key = this.humanSendKey(channelId, threadId, sendId);
+        const prior = this.humanSendReceipts.get(key);
         const cancelledSend: HumanSendDispatch = {
-          sendId: rawId,
-          route: rawHumanSend?.route === 'new_turn' ? 'new_turn' : 'steer',
-          path: rawHumanSend?.path === 'queued' ? 'queued' : 'injected',
+          sendId,
+          route: prior?.route ?? (rawHumanSend?.route === 'new_turn' ? 'new_turn' : 'steer'),
+          path: prior?.path ?? (rawHumanSend?.path === 'queued' ? 'queued' : 'injected'),
           enqueuedAtMs,
         };
+        if (prior) {
+          // Cancellation can race an already accepted send. Acceptance owns the
+          // stable ID now; replay its receipt rather than cancelling its ledger row.
+          this.emitHumanSendReceipt(channelId, cancelledSend, threadId, 'accepted', prior.deliveredLive, prior.durable ?? true);
+          continue;
+        }
         if (!durableCancellation) {
           this.emitHumanSendReceipt(channelId, cancelledSend, threadId, 'deferred');
           continue;
@@ -3985,6 +3998,17 @@ export class BackendGraphWebSocketService {
           if (oldest) this.cancelledHumanSends.delete(oldest);
         }
         this.emitHumanSendReceipt(channelId, cancelledSend, threadId, 'cancelled');
+      }
+      return;
+    }
+
+    if (send && humanThreadId && msg.type !== 'user_message' && msg.type !== 'inject_message') {
+      const key = this.humanSendKey(channelId, humanThreadId, send.sendId);
+      const prior = this.humanSendReceipts.get(key);
+      if (prior) {
+        this.emitHumanSendReceipt(channelId, { ...send, route: prior.route, path: prior.path }, humanThreadId, 'accepted', prior.deliveredLive, prior.durable ?? true);
+      } else {
+        this.emitHumanSendReceipt(channelId, send, humanThreadId, 'rejected');
       }
       return;
     }

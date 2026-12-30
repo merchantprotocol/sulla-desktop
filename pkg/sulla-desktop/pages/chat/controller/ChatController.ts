@@ -783,6 +783,16 @@ export class ChatController {
     });
     if (hasPendingGate) return;
     const firstIndex = this.queue.value.findIndex(message => message.deliveryStatus === 'pending' && !message.cancelledByStop && !message.deliveryError && !message.requiresResumeConfirmation);
+    const pendingResumeConfirmationIndex = this.queue.value.findIndex(message =>
+      message.deliveryStatus === 'pending'
+      && message.requiresResumeConfirmation
+      && !message.cancelledByStop
+      && !message.deliveryError,
+    );
+    // A later fresh composer send must not pass a recovered turn that the user
+    // still needs to confirm. The stale row remains the ordering owner until it
+    // is explicitly sent, removed, or rejected.
+    if (pendingResumeConfirmationIndex >= 0 && (firstIndex < 0 || pendingResumeConfirmationIndex < firstIndex)) return;
     const first = firstIndex >= 0 ? this.queue.value[firstIndex] : undefined;
     if (!first) return;
     if (first.inputSource === 'voice' && first.attachments.length === 0) {
