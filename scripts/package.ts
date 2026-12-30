@@ -234,6 +234,7 @@ class Builder {
     await this.checkBundledAssets(context);
     this.checkNativeArchitectures(context);
     this.checkNativeAbi(context);
+    await this.signTailscaleBinaries(context);
   }
 
   /** Node ABI of the Electron being packaged; resolved once, before electron-builder rebuilds native modules. */
@@ -394,6 +395,28 @@ class Builder {
     await spawnFile('codesign', [...args, '--entitlements', entitlements, binary], { stdio: 'inherit' });
   }
 
+  /** Pre-sign the bundled Tailscale tools with empty entitlements before electron-builder seals the app. */
+  protected async signTailscaleBinaries(context:AfterPackContext):Promise<void> {
+    const { MacPackager } = await import('app-builder-lib/out/macPackager');
+
+    if (context.electronPlatformName !== 'darwin' || !(context.packager instanceof MacPackager)) return;
+    const appPath = path.join(context.appOutDir, `${ context.packager.appInfo.productFilename }.app`);
+    const resourceDirectory = path.join(appPath, 'Contents', 'Resources', 'resources', 'darwin', 'tailscale');
+    const binaries = ['tailscale', 'tailscaled'].map(file => path.join(resourceDirectory, file));
+    const entitlements = path.join(process.cwd(), 'packaging', 'entitlements.tailscale.plist');
+    const { keychainFile } = await context.packager.codeSigningInfo.value;
+    const identity = await findIdentity('Developer ID Application', context.packager.platformSpecificBuildOptions.identity, keychainFile);
+    const signingArgs = identity
+      ? ['--force', '--options', 'runtime', '--timestamp', '--sign', identity.hash!, ...(keychainFile ? ['--keychain', keychainFile] : [])]
+      : ['--force', '--options', 'runtime', '--sign', '-'];
+
+    if (!identity) log.warn('No Developer ID identity; bundled Tailscale tools are ad-hoc signed for this local build.');
+    for (const binary of binaries) {
+      await spawnFile('codesign', [...signingArgs, '--entitlements', entitlements, binary], { stdio: 'inherit' });
+      await spawnFile('codesign', ['--verify', '--strict', '--verbose=2', binary], { stdio: 'inherit' });
+    }
+  }
+
   /**
    * Builds and signs SullaFinderSync.appex, SullaFileProvider.appex and
    * SullaFileProviderHelper with scripts/build-macos-native.sh, then embeds
@@ -451,9 +474,10 @@ class Builder {
       // codesigning each one would only add extended attributes.
       '/Contents/Resources/resources/darwin/images/', '/Contents/Resources/resources/darwin/whisper/',
       '/Contents/Resources/resources/darwin/audio-driver/[^/]+\\.pkg$',
+      // Pre-signed with an empty plist in afterPack; keep electron-builder's
+      // inherited full app entitlements off these two user-space tools.
+      '/Contents/Resources/resources/darwin/tailscale/(tailscale|tailscaled)$',
     ];
-    // Tailscale's CLI and daemon are intentionally not ignored: electron-builder
-    // signs each resource Mach-O with the hardened runtime before notarization.
     const profile = process.env.SULLA_MAC_PROVISIONING_PROFILE_APP?.trim();
     if (!profile) return;
     const { stdout } = await spawnFile('/usr/bin/security', ['cms', '-D', '-i', profile], { stdio: ['ignore', 'pipe', 'inherit'] });

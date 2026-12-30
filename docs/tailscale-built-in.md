@@ -11,6 +11,12 @@ Epic C ships Tailscale inside Sulla Desktop and gives everything else one main-p
 ## Where to get it
 Main process only: `SullaTailscale.instance()`. Renderer code uses IPC (`tailscale:status`, `tailscale:login`, `tailscale:logout`, `tailscale:set-enabled`, event `tailscale:status-changed`).
 
+## Bundled macOS binaries and compatibility
+- The pinned upstream source is Tailscale `v1.106.8` at commit `0b1472be1ee128b85c6214f3076941d7ac5f877e`; the pinned Go toolchain is `1.27.4`. `packaging/tailscale-version.json` is the single update point for the tag, full commit SHA, and toolchain.
+- Each signed macOS package builds its matching target (`darwin/arm64` or `darwin/amd64`) with `GOWORK=off`, `CGO_ENABLED=0`, `-trimpath`, and Tailscale's `longStamp`/`shortStamp` linker fields. The default feature set is kept; `--extra-small` and `--min` are not used.
+- In the installed app, the CLI and daemon are `Contents/Resources/resources/darwin/tailscale/tailscale` and `Contents/Resources/resources/darwin/tailscale/tailscaled`. Each architecture-specific app contains only its own pair. The same folder contains the BSD-3 `LICENSE`, `NOTICE`, and `CHECKSUMS.json` with Go checksum-database module sums and binary/license SHA-256 digests.
+- Both Mach-O files are signed with the hardened runtime and an empty, per-binary entitlements plist before electron-builder seals the app. The build and package workflow reject either binary if `vtool -show-build` reports an `LC_BUILD_VERSION` minimum OS above macOS `13.0`, preserving support for the Intel iMac on macOS 13.7.8. CI then verifies each binary's signature, team, and runtime flag, plus the app's notarization ticket and Gatekeeper assessment.
+
 ## API (TypeScript, main process)
 - `status(): Promise<TailnetStatus>`
   `{ mode: 'built-in'|'system'|'off', enabled, backendState: 'NoState'|'NeedsLogin'|'NeedsMachineAuth'|'Starting'|'Running'|'Stopped', loggedIn, authUrl: string|null, self: { nodeId, hostName, dnsName, ips: string[] } | null, tailnetName: string|null, userLogin: string|null, httpsCertsEnabled, version }`
