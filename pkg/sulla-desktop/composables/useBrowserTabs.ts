@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -97,6 +97,8 @@ export interface BrowserTab {
     parentAgentName: string;
     contractId:      string;
     depth:           number;
+    /** True when an agent opened the tab: it opens in the background and auto-closes (AgentChatTabCommandHandler). */
+    openedByAgent?:  boolean;
   };
 }
 

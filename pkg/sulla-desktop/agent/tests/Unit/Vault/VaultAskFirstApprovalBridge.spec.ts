@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -24,6 +24,8 @@ vi.mock('@pkg/agent/services/WebSocketClientService', () => ({
 
 const dbMock = vi.hoisted(() => ({
   query: vi.fn(async() => []),
+  isConnected: () => true,
+  onAvailable: () => () => undefined,
 }));
 vi.mock('../../../database/PostgresClient', () => ({
   postgresClient: dbMock,

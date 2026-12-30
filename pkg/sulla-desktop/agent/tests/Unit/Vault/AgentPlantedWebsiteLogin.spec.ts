@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { runInNewContext } from 'node:vm';
@@ -7,6 +7,19 @@ import { webcrypto } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// The default tab resolver reaches Electron-backed registries. These unit specs
+// supply their own synthetic tab boundary, so keep those outside dependencies inert.
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  inlineBrowserSessionService: {
+    listForAgents: vi.fn(async () => []),
+    getWebContents: vi.fn(() => null),
+    waitForAgent: vi.fn(async () => false),
+  },
+}));
+vi.mock('@pkg/main/chromeApi/ChromeApiService', () => ({
+  getChromeApi: vi.fn(() => ({ getHiddenTabWebContents: vi.fn(() => null) })),
+}));
 
 import { SyntheticLoginFillWorld } from '../../Support/Vault/SyntheticLoginFillWorld';
 
@@ -284,6 +297,7 @@ class SyntheticTabViewManager {
   readonly filledFields = { username: '', password: '' };
   private readonly isolatedForm: SyntheticLoginFillWorld;
   private readonly pageWindow: Record<string, any>;
+  private readonly stableWebContents: Record<string, any>;
 
   get submissionCount(): number { return this.isolatedForm.submissionCount; }
 
@@ -317,6 +331,15 @@ class SyntheticTabViewManager {
         },
       },
     };
+    this.stableWebContents = {
+      id: 741,
+      getURL: () => this.url,
+      mainFrame: { origin: new URL(this.url).origin },
+      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
+        this.isolatedScripts.push(scripts[0].code);
+        return this.isolatedForm.run(scripts[0].code);
+      },
+    };
   }
 
   currentUrl(): string { return this.url; }
@@ -325,14 +348,7 @@ class SyntheticTabViewManager {
   wakeView(_tabId: string): void {}
 
   getWebContents(_tabId: string) {
-    return {
-      getURL: () => this.url,
-      mainFrame: { origin: new URL(this.url).origin },
-      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
-        this.isolatedScripts.push(scripts[0].code);
-        return this.isolatedForm.run(scripts[0].code);
-      },
-    };
+    return this.stableWebContents;
   }
 
   async executeJavaScript(_tabId: string, script: string): Promise<unknown> {
@@ -676,6 +692,9 @@ describe('agent logins saved with vault/create_password (A13)', () => {
     };
     const approval = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
     const load = vi.spyOn(toolRegistry, 'createTool').mockImplementation(name => registry.createTool(name));
+    // S3b (#4688): the workflow resolves tools canonically and checks isRegistered before createTool, so the
+    // synthetic registry answers that check too.
+    const registered = vi.spyOn(toolRegistry, 'isRegistered').mockImplementation(name => registry.isRegistered(name));
     try {
       broker.integrationMetadata.mockClear();
       broker.issueLocalBrokerContext.mockReset();
@@ -707,6 +726,7 @@ describe('agent logins saved with vault/create_password (A13)', () => {
     } finally {
       approval.mockRestore();
       load.mockRestore();
+      registered.mockRestore();
       broker.issueLocalBrokerContext.mockReset();
     }
   });

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -177,7 +177,7 @@ export class DecisionService {
   private questionWrites = Promise.resolve();
   /** Human questions outlive tool transports; answers always use the durable mailbox. */
   requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>, signal?: AbortSignal,
-    options: { reuseOpenQuestion?: boolean } = {}): Promise<{ record: DecisionRecord; reused: boolean }> {
+    options: { reuseOpenQuestion?: boolean; retireSuperseded?: boolean; asker?: NonNullable<DecisionRecord['requestedBy']> } = {}): Promise<{ record: DecisionRecord; reused: boolean }> {
     const operation = this.questionWrites.then(async() => {
       if (signal?.aborted) throw new Error('Request cancelled');
       if (!input.conversationId || !input.channel || !input.questions?.length) throw new Error('A question requires its original conversation and options.');
@@ -185,7 +185,8 @@ export class DecisionService {
       if (input.questions.some(question => !question?.question?.trim() || (question.freeText !== true && !question.options?.length))) {
         throw new Error('Each question needs its text and options, or must be an open-text question.');
       }
-      const asker = await this.pendingDecisions.taskForThread?.(input.conversationId);
+      const suppliedAsker = options.asker?.jobId && Number.isSafeInteger(options.asker.taskIndex) ? options.asker : undefined;
+      const asker = suppliedAsker ?? await this.pendingDecisions.taskForThread?.(input.conversationId);
       const existing = options.reuseOpenQuestion === false ? undefined : await this.pendingDecisions.findOpenQuestion(input);
       if (existing) {
         const startEscalation = existing.kind === 'question' && existing.route?.authority === 'any' && existing.route.chain[existing.route.holderIndex]?.kind === 'agent';
@@ -214,7 +215,9 @@ export class DecisionService {
       };
       const card = await this.cardFor(record);
       await this.decisions.insert(record, this.session, card);
-      const retired = await this.questionChatSync.retireSuperseded(record).catch(error => {
+      // A system notice (e.g. the runaway alarm card) is not the agent moving on from an
+      // earlier question, so it opts out and never auto-closes the human's open question.
+      const retired = options.retireSuperseded === false ? [] : await this.questionChatSync.retireSuperseded(record).catch(error => {
         console.warn('[DecisionService] Could not auto-retire superseded questions:', error instanceof Error ? error.message : String(error));
         return [];
       });

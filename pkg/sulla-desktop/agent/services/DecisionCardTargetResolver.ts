@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -8,8 +8,8 @@ import type { DecisionCardTarget } from './DecisionChatCard';
 
 /** One step of delegated-job ancestry for a thread; null for a chat the human talks to directly. */
 export interface DecisionCardHop {
-  /** True when the thread is shown to the human in its own tab. */
-  visible:         boolean;
+  /** True only when a hidden task was promoted into a human-facing tab. */
+  promotedToTab:   boolean;
   parentThreadId?: string | null;
   parentChannel?:  string | null;
 }
@@ -20,14 +20,17 @@ export interface DecisionCardHopReader {
 
 type ResolvableRecord = Pick<DecisionRecord, 'conversationId' | 'channel'>;
 
-/** Places task-originated decision cards in the immediate parent's thread, hidden or visible. */
+/** Places a promoted hidden task's decision card in its own tab; other tasks stay with their immediate parent. */
 export class DecisionCardTargetResolver {
   constructor(private readonly hops: DecisionCardHopReader) {}
 
   async resolve(record: ResolvableRecord): Promise<DecisionCardTarget> {
-    const parent = await this.hop(record.conversationId);
-    return parent?.parentThreadId
-      ? { threadId: parent.parentThreadId, channel: parent.parentChannel || record.channel }
+    const hop = await this.hop(record.conversationId);
+    if (hop?.promotedToTab) {
+      return { threadId: record.conversationId, channel: record.channel };
+    }
+    return hop?.parentThreadId
+      ? { threadId: hop.parentThreadId, channel: hop.parentChannel || record.channel }
       : { threadId: record.conversationId, channel: record.channel };
   }
 

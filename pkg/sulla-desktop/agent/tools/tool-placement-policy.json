@@ -37,7 +37,7 @@
       "relayable": true
     },
     "desktopLocal": {
-      "categories": ["applescript", "desktop", "fs", "function", "kubectl", "pg", "redis", "support", "workspace"],
+      "categories": ["applescript", "desktop", "desktop_tabs", "fs", "function", "kubectl", "pg", "redis", "support", "workspace", "workspaces"],
       "placements": ["desktop"],
       "relayable": false
     }
@@ -184,6 +184,7 @@
       "chat/artifact_update",
       "chat/launch_agent_tab",
       "chat/message_tab",
+      "chat/publish_playbook",
       "chat/return_contract",
       "chat/set_heartbeat",
       "desktop/act",
@@ -272,7 +273,9 @@
       "workflow/catch_up_schedules",
       "workflow/import_workflow",
       "workflow/refresh_schedules",
-      "workflow/set_workflow_status"
+      "workflow/set_workflow_status",
+      "workspaces/reset_workspace",
+      "workspaces/run_branch_tests"
     ],
     "irreversible": [
       "bookmarks/bookmarks_remove",

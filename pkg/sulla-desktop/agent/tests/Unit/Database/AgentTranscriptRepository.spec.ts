@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { PGlite } from '@electric-sql/pglite';
@@ -286,6 +286,54 @@ it('trims a freshly ingested old-event backfill', async() => {
   expect((await repository.getStorageStats()).rowCount).toBe(0);
 });
 
+// risk: transcript data loss — a CLI prompt snapshot must outlive the retention horizon by the full reuse window.
+it('keeps a CLI prompt snapshot until every reference can age out of retention', async() => {
+  const { db, repository } = await fixture();
+  const snapshotId = 'cli-prompt-snapshot';
+  const snapshot = {
+    ...message(0, {
+      type: 'prompt_snapshot', snapshotId, snapshotSource: 'cli_event_prompt',
+      snapshotField: 'prompt', payload: { prompt: 'reused prompt' },
+    }),
+    event_type: 'prompt_snapshot',
+  };
+  const reference = {
+    ...message(20, {
+      type: 'cli_event', direction: 'prompt', promptRef: snapshotId,
+      promptFieldRefs: { prompt: snapshotId }, event: { type: 'prompt' },
+    }),
+    event_type: 'cli_event',
+  };
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 40, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [snapshot, reference],
+  });
+  await db.exec(`
+    UPDATE agent_transcript_messages
+    SET event_at = CASE
+      WHEN event_type = 'prompt_snapshot' THEN now() - interval '3 days 23 hours'
+      ELSE now() - interval '2 days 23 hours'
+    END
+  `);
+
+  await repository.pruneOldest({ retentionAgeDays: 3, limit: 10 });
+  const retained = (await db.query<{ event_type: string | null; raw_event: Record<string, unknown> }>(
+    'SELECT event_type, raw_event FROM agent_transcript_messages ORDER BY id',
+  )).rows;
+  expect(retained.map(row => row.event_type)).toEqual(['prompt_snapshot', 'cli_event']);
+  expect(retained[0].raw_event.snapshotId).toBe(snapshotId);
+
+  await db.exec(`
+    UPDATE agent_transcript_messages
+    SET event_at = CASE
+      WHEN event_type = 'prompt_snapshot' THEN now() - interval '4 days 1 hour'
+      ELSE now() - interval '3 days 1 hour'
+    END
+  `);
+  expect((await repository.pruneOldest({ retentionAgeDays: 3, limit: 10 })).deletedRows).toBe(2);
+});
+
 // Story: A restart between bounded retention batches leaves live row and byte accounting exact
 // Asked: 2026-12-15 · Source: ACCEPTANCE-transcript-rolling-trim.md A9
 // Catches: restart-mid-sweep counter drift or a later reconciling sweep double-decrementing prior deletes
@@ -376,4 +424,35 @@ it('uses and decrements drifted stored counters when reconciliation is disabled'
   expect(state.liveBytes).toBe(driftBytes);
   expect(state.rowCount).toBe(driftRows);
   expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(0);
+});
+
+// Story: Agent transcript lines are saved exactly once and retention accounting stays exact when the DB is slow
+// Asked: 2026-12-23 · Source: slow-backend follow-ups epic, PR #4492 test brief
+// Catches: batched JSONB decoding losing NULLs/tags, duplicate hashes inserting twice, or storage deltas disagreeing with inserted rows
+it('inserts a 200-row direct batch idempotently with exact storage deltas', async() => {
+  const { db, repository } = await fixture();
+  const rows = Array.from({ length: 200 }, (_, index): AgentTranscriptMessageInput => ({
+    ...message(index, { type: 'message', content: `row-${ index }` }),
+    line_sha256: `hash-${ Math.floor(index / 2) }`,
+    event_at: index % 2 ? null : '2026-12-23T00:00:00.000Z',
+    role: index % 3 ? 'assistant' : null,
+    job_id: null,
+    task_index: null,
+    agent_id: null,
+    model: null,
+    provider: null,
+    raw_line: index % 5 ? null : Buffer.from(`row-${ index }`).toString('base64'),
+    tags: index % 2 ? ['slow', 'backend'] : [],
+  }));
+  const batch = { threadId: 'thread-1', messages: rows, walletCallIds: [], skippedWallet: 0 };
+
+  const inserted = await repository.insertDirectBatch(batch);
+  const firstDelta = (await db.query<{ rows: string }>('SELECT COALESCE(sum(delta_rows), 0)::text AS rows FROM agent_transcript_storage_deltas')).rows[0];
+  expect(inserted).toBe(100);
+  expect(Number(firstDelta.rows)).toBe(inserted);
+  expect((await db.query<{ tags: string[] }>("SELECT tags FROM agent_transcript_messages WHERE line_sha256='hash-0'")).rows[0].tags).toEqual([]);
+
+  expect(await repository.insertDirectBatch(batch)).toBe(0);
+  const afterReplay = (await db.query<{ rows: string }>('SELECT COALESCE(sum(delta_rows), 0)::text AS rows FROM agent_transcript_storage_deltas')).rows[0];
+  expect(Number(afterReplay.rows)).toBe(inserted);
 });

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -42,6 +42,15 @@ export interface WorkflowPlaybookState {
     nodeId:      string;
     subtype:     WorkflowNodeSubtype;
     prompt:      string;
+    /**
+     * For response nodes: the response text with every resolvable {{...}}
+     * reference filled in. Runtimes emit this as the node output instead of
+     * starting an Agent unless `respondWithAgent` is true. Checkpoints written
+     * before this field existed lack it; re-render them with ResponseNodeRenderer.
+     */
+    renderedResponse?: string;
+    /** For response nodes: the author opted into an Agent-written response. */
+    respondWithAgent?: boolean;
     /** For user-input nodes: the human decision whose answer resumes this node. */
     humanDecisionId?: string;
     /** For routers: the available routes */
@@ -114,6 +123,8 @@ export interface PlaybookNodeOutput {
   result:      unknown;
   threadId?:   string;
   completedAt: string;
+  /** The node failed but its config set `continueOnError`; `result` holds the failure text. */
+  failed?:     boolean;
 }
 
 // ── Node execution status (pushed to UI via WebSocket) ──

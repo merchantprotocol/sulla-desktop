@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -485,6 +485,12 @@ export class IntegrationService {
     const { integrations } = await import('../integrations/catalog');
     const integration = integrations[integrationId];
     if (integration?.category === 'AI Infrastructure') {
+      try {
+        const { getModelProviderService } = await import('./ModelProviderService');
+        await getModelProviderService().notifyProviderConnectionChanged(integrationId);
+      } catch (err) {
+        console.warn('[IntegrationService] Could not clear provider status memory:', err);
+      }
       try {
         const { getModelProviderService } = await import('./ModelProviderService');
         await getModelProviderService().reconcilePrimaryProvider(false, connected ? integrationId : '');

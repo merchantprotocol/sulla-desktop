@@ -1,18 +1,19 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { BaseNode } from './BaseNode';
 import { runSubconsciousMiddleware } from '../middleware/SubconsciousMiddleware';
 import { throwIfAborted } from '../services/AbortService';
-import { AGENT_ERROR_MESSAGE_PREFIX } from '../workflow/agentNodeError';
+import { AGENT_ERROR_MESSAGE_PREFIX, detectAgentNodeError } from '../workflow/agentNodeError';
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { QuotaWaitParkingPolicy } from '../services/QuotaWaitParkingPolicy';
 import { TurnOutputCounter } from '../services/TurnOutputCounter';
 import { OverheardTurnPolicy } from '../utils/OverheardTurnPolicy';
 import { isOverheardProtocolTurn, stripProtocolTags, stripProtocolTagsForUi, unwrapFormattedDoneReply } from '../utils/stripProtocolTags';
-import { requeuePendingSteers } from '../utils/steerChannel';
+import { DeliveredSteerLedger } from '../utils/DeliveredSteerLedger';
+import { markSteerDelivered, pendingSteers, requeuePendingSteers } from '../utils/steerChannel';
 import { logVoiceSpan } from '../utils/voiceTurn';
 import { TurnHopTiming } from '../utils/turnHopTiming';
 import Logging from '@pkg/utils/logging';
@@ -175,8 +176,23 @@ export class AgentNode extends BaseNode {
     throwIfAborted(state, 'Agent execution aborted after LLM response');
 
     const agentResultText = typeof agentResult === 'string' ? agentResult : '';
-    const agentOutcome = this.extractAgentOutcome(agentResultText);
-    let userVisibleResultText = this.toUserVisibleAgentMessage(agentResultText, agentOutcome, state);
+    const lastMessage = Array.isArray(state.messages) ? state.messages[state.messages.length - 1] : undefined;
+    const executionError = detectAgentNodeError(
+      lastMessage?.role === 'assistant' ? lastMessage : undefined,
+      agentResultText,
+    );
+    const agentOutcome = executionError
+      ? {
+        status:              'blocked' as const,
+        summary:             executionError,
+        statusReport:        null,
+        blockerReason:       (state.metadata as any).agent?.blocker_reason ?? executionError,
+        unblockRequirements: null,
+      }
+      : this.extractAgentOutcome(agentResultText);
+    let userVisibleResultText = executionError
+      ? agentResultText
+      : this.toUserVisibleAgentMessage(agentResultText, agentOutcome, state);
     const replyTurnStartIndex = this.getReplyTurnStartIndex(state);
     const replyTurnMessage = replyTurnStartIndex === null ? null : state.messages[replyTurnStartIndex - 1] as any;
     const replyTurnId = typeof replyTurnMessage?.id === 'string' && replyTurnMessage.id.trim()
@@ -204,6 +220,23 @@ export class AgentNode extends BaseNode {
         });
       } catch (error) {
         console.warn('[AgentNode] Failed to emit missing-reply diagnostic:', error);
+      }
+    }
+
+    if (agentOutcome.status === 'continue' && agentOutcome.statusReport) {
+      try {
+        await this.wsChatMessage(state, agentOutcome.statusReport, 'assistant', 'status_report');
+      } catch (error) {
+        console.warn('[AgentNode] Failed to emit status_report:', error);
+      }
+    } else if (
+      (agentOutcome.status === 'done' || agentOutcome.status === 'blocked')
+      && !isOverheardProtocolTurn(agentResultText)
+    ) {
+      try {
+        await this.wsChatMessage(state, '', 'assistant', 'status_report', { clearStatusReport: true });
+      } catch (error) {
+        console.warn('[AgentNode] Failed to clear status_report:', error);
       }
     }
 
@@ -295,10 +328,22 @@ export class AgentNode extends BaseNode {
       // Text already dispatched to UI in executeAgent() before tool execution
     }
 
+    // Backstop against replaying delivered input: a pending steer that is a
+    // copy of something an earlier prompt already delivered (same job message,
+    // inbox message, wait wake or human send id) is settled as
+    // delivered here instead of forcing another turn that re-sends it.
+    const deliveredSteers = DeliveredSteerLedger.of(state as any);
+    deliveredSteers.recordDelivered(state.messages as ChatMessage[]);
+    const { replayed } = deliveredSteers.partition(pendingSteers(state as any));
+    for (const steer of replayed) markSteerDelivered(steer);
+    if (replayed.length) {
+      console.log(`[AgentNode] ${ replayed.length } steer message(s) were already delivered in an earlier prompt — not replaying them`);
+    }
+
     // A "Send now" steer the model never saw (it raced the final answer, or
     // the provider can't take input mid-turn) must not die here. Put it after
     // the reply and go around again so the next turn answers it.
-    const unseenSteers = requeuePendingSteers(state as any);
+    const unseenSteers = executionError ? 0 : requeuePendingSteers(state as any);
     if (unseenSteers > 0) {
       console.log(`[AgentNode] ${ unseenSteers } steer message(s) not yet seen by the model — continuing the run`);
       agentOutcome.status = 'continue';
@@ -617,7 +662,7 @@ export class AgentNode extends BaseNode {
         ? stripProtocolTagsForUi(formattedReply)
         : visibleProse || extractedOverheard || sanitizedSummary || '';
     } else if (outcome.status === 'continue') {
-      visibleMessage = visibleProse || extractedOverheard || sanitizedStatusReport || sanitizedSummary || 'Continuing.';
+      visibleMessage = visibleProse || extractedOverheard;
     } else if (outcome.status === 'blocked') {
       // Preserve any prose the agent wrote before the AGENT_BLOCKED wrapper —
       // this is the agent's explanation or question to the user, critical for

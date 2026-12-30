@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -197,6 +197,8 @@ export class PersonaAdapter {
   get backendThreadId(): string | undefined { return this.ci.threadId.value }
   /** Backend ids we've seen (so we don't re-append duplicates on watcher fires). */
   private seen = new Set<string>();
+  /** Backend status_report message ids already applied to ChatController.statusReport. */
+  private seenStatusReports?: Set<string>;
   /** Pre-existing cached persona ids observed at construction; never replayed unless they mutate post-mount. */
   private preExistingBackendIds = new Set<string>();
   private disposed = false;
@@ -261,7 +263,8 @@ export class PersonaAdapter {
     this.controller.setRunHandlers({
       onStop:     (sendIds) => this.ci.stop(sendIds),
       onContinue: () => this.ci.continueRun(),
-      onCancelSends: (sendIds) => this.ci.cancelHumanSends(sendIds),
+      onCancelSends: (sendIds) => { void this.ci.cancelHumanSends(sendIds) },
+      onReconcileIdle: () => this.ci.reconcileIdle(),
     });
     this.controller.setResumeSnapshotRequester(threadId => this.ci.requestResumeSnapshot(threadId));
     this.stopWatchers.push(() => this.controller.setResumeSnapshotRequester(undefined));
@@ -863,6 +866,7 @@ export class PersonaAdapter {
     this.loadPersistentArtifacts(this.ci.threadId.value ?? '').catch(err =>
       console.warn('[PersonaAdapter] artifact load failed:', err));
     this.seen.clear();
+    this.seenStatusReports?.clear();
     this.preExistingBackendIds.clear();
     this.firstSeenAt.clear();
     this.firstCompletedAt.clear();
@@ -894,6 +898,7 @@ export class PersonaAdapter {
     this.staticWorkflowArtifacts.clear();
     this.persistentArtifacts.clear();
     this.seen.clear();
+    this.seenStatusReports?.clear();
     this.preExistingBackendIds.clear();
     this.ci.dispose();
   }
@@ -1065,6 +1070,7 @@ export class PersonaAdapter {
     let supersessionSeen = false;
     const liveIds = new Set(backend.filter(message => message?.id).map(message => message.id));
     for (const id of this.seen) if (!liveIds.has(id)) this.seen.delete(id);
+    if (this.seenStatusReports) for (const id of this.seenStatusReports) if (!liveIds.has(id)) this.seenStatusReports.delete(id);
     if (this.preExistingBackendIds) {
       for (const id of this.preExistingBackendIds) if (!liveIds.has(id)) this.preExistingBackendIds.delete(id);
     }
@@ -1402,6 +1408,16 @@ export class PersonaAdapter {
   }
 
   private mapBackendMessage(b: BackendMessage): Message | null {
+    if (b.kind === 'status_report') {
+      this.seenStatusReports ??= new Set<string>();
+      if (!this.seenStatusReports.has(b.id)) {
+        this.seenStatusReports.add(b.id);
+        const next = b.clearStatusReport ? null : ((b.content ?? '').trim() || null);
+        this.controller.setStatusReport(next);
+      }
+      return null;
+    }
+
     const projected = this.backendMessageProjector.project(b, {
       graphRunning: this.ci?.graphRunning?.value ?? false,
       stableCreatedAt: (backendId, createdAt) => this.stableCreatedAt(backendId, createdAt),

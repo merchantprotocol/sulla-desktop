@@ -1,10 +1,11 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { spawn } from 'child_process';
 
+import { AgentContainerExecArgs } from '../../services/AgentContainerExecTarget';
 import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
 
 import paths from '@pkg/utils/paths';
@@ -145,7 +146,8 @@ export async function runCommand(
     const rawScript = args.length === 0
       ? command
       : [command, ...args.map(arg => quoteShellArg(arg))].join(' ');
-    const dockerArgs = ['exec', '--', 'docker', 'exec', '-i', runtime.podId, '/bin/bash', '-lc', rawScript];
+    // A shared-workspace session runs in its own worktree with its own HOME; a sandboxed binding is `-i <podId>` as before.
+    const dockerArgs = ['exec', '--', 'docker', 'exec', ...new AgentContainerExecArgs().dockerExecArgs(runtime), '/bin/bash', '-lc', rawScript];
 
     return executeSpawn(resolveRuntimePath(options), dockerArgs, options);
   }

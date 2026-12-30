@@ -50,7 +50,7 @@ jobs:
         uses: docker/metadata-action@v5
         env: {DOCKER_METADATA_SHORT_SHA_LENGTH: 12}
         with:
-          images: ghcr.io/merchantprotocol/sulla-relay
+          images: ghcr.io/praxeic/sulla-relay
           tags: |
             type=sha
             type=sha,format=long
@@ -67,7 +67,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
       - name: Write immutable base image metadata
         if: github.event_name != 'pull_request'
-        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/merchantprotocol/sulla-relay ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-relay-base-image.json
+        run: node scripts/contracts/write-base-image-metadata.mjs ghcr.io/praxeic/sulla-relay ${{ steps.build.outputs.digest }} ${{ github.sha }} sulla-relay-base-image.json
       - name: Upload immutable base image metadata
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4

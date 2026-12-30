@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import assert from 'node:assert/strict';
@@ -7,7 +7,7 @@ import test from 'node:test';
 import { BundledToolsParityGuard } from './check-bundled-tools-parity.mjs';
 
 const sha = '7'.repeat(40);
-const manifest = `- { name: sulla-tools, source: ghcr.io/merchantprotocol/sulla-tools:sha-${ sha } }`;
+const manifest = `- { name: sulla-tools, source: ghcr.io/praxeic/sulla-tools:sha-${ sha } }`;
 
 class FakeRepository {
   constructor({ ancestor = true, distance = 1, bundled = ['wait'], current = ['wait'] } = {}) {

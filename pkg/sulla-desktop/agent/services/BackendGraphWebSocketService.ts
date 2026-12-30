@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -14,7 +14,10 @@ import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { CompletionKey } from '../app/Services/CompletionKey';
 import { InputProducerId } from '../types/InputProducerId';
 import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
+import { ActiveContainerRecoveryRegistry } from '../app/Services/ActiveContainerRecoveryRegistry';
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
+import { CapabilityRevocationDetector } from './CapabilityRevocationDetector';
+import { LifecycleReconnectLogger } from './AgentLifecycleLivenessVerifier';
 import { AmbientAgentScope } from './AmbientAgentScope';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
@@ -27,6 +30,8 @@ import { QuotaWaitNotifier } from './QuotaWaitNotifier';
 import { QuotaWaitParkingPolicy, type QuotaWaitContext } from './QuotaWaitParkingPolicy';
 import { QuotaWaitResumeCoordinator } from './QuotaWaitResumeCoordinator';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
+import { getHeartbeatService } from './HeartbeatService';
+import { HeartbeatThreadIdentity, type HeartbeatWakeRequester } from './HeartbeatThreadIdentity';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
 import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryService';
@@ -35,6 +40,9 @@ import { AgentWaitRequest } from './AgentWaitRequest';
 import { RunActivity } from './RunActivity';
 import { ChatRunLoopGuard, type ChatRunCompletionDecision, type ChatRunStartDecision } from './ChatRunLoopGuard';
 import { TurnOutputCounter } from './TurnOutputCounter';
+import { DormantSilentTurnSettler } from './DormantSilentTurnSettler';
+import { DelegatedDescendantCounter } from './DelegatedDescendantCounter';
+import { ParkedTaskWakeAudit } from './ParkedTaskWakeAudit';
 import { agentJobLifecycle, returnedTaskSettlement } from './AgentJobLifecycleService';
 import { delegatedThreadPersistenceKey } from './DelegatedContainerKey';
 import { AgentJobTaskStatusPolicy } from './AgentJobTaskStatusPolicy';
@@ -49,6 +57,11 @@ import { completionInboxStore, enqueueAgentCompletion, formatCompletionBatch, re
 import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService';
 import { agentCompletionProvider } from '../app/Providers/AgentCompletionServiceProvider';
 import { agentDefinitionService } from './AgentDefinitionService';
+import { LaunchWorkspaceDecider } from './workspaces/LaunchWorkspaceDecider';
+import { LegacyTaskWorkspaceMode } from './workspaces/LegacyTaskWorkspaceMode';
+import { SharedWorkspaceHolderEvidence } from './workspaces/SharedWorkspaceHolderEvidence';
+import { TaskWorkspacePin, type PinnedWorkspaceMode } from './workspaces/TaskWorkspacePin';
+import type { WorkspaceNeedDecision } from './workspaces/WorkspaceNeedPolicy';
 import { chatHeartbeatProvider } from '../app/Providers/ChatHeartbeatServiceProvider';
 import type { ChatHeartbeatDeliveryOptions } from './ChatHeartbeatScheduler';
 import { agentExecutionReadiness, executionAbort, waitForAutomaticAgentExecution } from './AgentExecutionReadiness';
@@ -56,6 +69,7 @@ import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPrevent
 import { inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
 import { loadThreadState, saveThreadState } from '../nodes/ThreadStateStore';
 import { awaitSteerAcknowledgements, injectSteer, markSteerDelivered, steerText, takePendingSteers } from '../utils/steerChannel';
+import { DeliveredSteerLedger } from '../utils/DeliveredSteerLedger';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { cleanVoiceTurnId } from '../utils/voiceTurn';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
@@ -65,7 +79,8 @@ import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingMode
 import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxEntryDeliveryOutcome, type AgentInboxRepository, type AgentInboxTarget, type AgentInboxWakeContext, type RemoteA2aStopEnvelope } from './AgentInbox';
 import type { A2aInboundEnvelope, AgentDmScope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
-import { AmbiguousAgentInboxTargetError, NoAgentInboxTargetError, DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
+import { DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
+import { PeerInboxMessageHandler } from './PeerInboxMessageHandler';
 import { DesktopPostgresConnection } from '../app/Database/DesktopPostgresConnection';
 import { postgresClient } from '../database/PostgresClient';
 import { PendingChatTurnRepository, type PendingChatTurnRecord } from '../database/repositories/PendingChatTurnRepository';
@@ -115,6 +130,7 @@ import type { ModelCandidate } from '../languagemodels/modelRouter';
 
 import type { CalendarEventData } from './CalendarClient';
 import type { AgentGraphState } from '../nodes/Graph';
+import { TurnCancellationPolicy } from './AgentContainerStartupRetry';
 
 const HEARTBEAT_CHANNEL_ID = 'heartbeat';
 const PROCESS_RUNTIME_ID = randomUUID();
@@ -178,7 +194,9 @@ let backendGraphWebSocketServiceInstance: BackendGraphWebSocketService | null = 
 export function getBackendGraphWebSocketService(): BackendGraphWebSocketService {
   if (!backendGraphWebSocketServiceInstance) {
     if (agentExecutionReadiness.draining) throw executionAbort();
-    backendGraphWebSocketServiceInstance = new BackendGraphWebSocketService();
+    backendGraphWebSocketServiceInstance = new BackendGraphWebSocketService(undefined, {
+      heartbeatWakeRequester: getHeartbeatService(),
+    });
   }
   return backendGraphWebSocketServiceInstance;
 }
@@ -353,6 +371,15 @@ export class BackendGraphWebSocketService {
   private readonly completionWakeFlights = new Map<string, CompletionWakeFlight>();
   /** Keeps post-start receipt settlement visible to drain after coalescing is released. */
   private readonly completionWakeSettlements = new Set<Promise<void>>();
+  private heartbeatThreadIdentityInstance?: HeartbeatThreadIdentity;
+  /**
+   * Stateless identity helper, created on first use so a prototype-built service
+   * (no constructor/field initializers) still routes Heartbeat messages.
+   */
+  private get heartbeatThreadIdentity(): HeartbeatThreadIdentity {
+    return this.heartbeatThreadIdentityInstance ??= new HeartbeatThreadIdentity();
+  }
+  private readonly heartbeatWakeRequester?: HeartbeatWakeRequester;
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
   private decisionAnswerRetrying = false;
   private decisionAnswerGeneration = 0;
@@ -387,6 +414,18 @@ export class BackendGraphWebSocketService {
     idleTimer:         ReturnType<typeof setTimeout>;
   }>();
   private conversationContainerStarts = new Map<string, Promise<import('./AgentContainerLauncher').AgentContainerLifecycle>>();
+  /** Delegated wakes (dormant/tab) reuse the task's stored workspace decision and mode, like spawn_agent. */
+  private readonly workspacePin = new TaskWorkspacePin(new LaunchWorkspaceDecider(agentDefinitionService), {
+    update: (jobId, taskIndex, patch) => import('../tools/agents/jobRegistry').then(registry => registry.updateJobTask(jobId, taskIndex, patch)),
+  });
+
+  /** An unpinned delegated task with lifecycle history wakes sandboxed (the upgrade rule). */
+  private readonly legacyWorkspaceMode = new LegacyTaskWorkspaceMode();
+
+  /** An unpinned task whose own session still holds its shared writer lease wakes shared (its pin write failed). */
+  private readonly sharedHolderEvidence = new SharedWorkspaceHolderEvidence();
+  private readonly capabilityRevocationDetector = new CapabilityRevocationDetector();
+  private readonly lifecycleReconnectLogger = new LifecycleReconnectLogger(Logging.background);
 
   hasActiveRunOnAnotherChannel(channelId: string, threadId: string): boolean {
     const currentKey = this.abortKey(channelId, threadId);
@@ -645,6 +684,14 @@ export class BackendGraphWebSocketService {
     }, CONVERSATION_CONTAINER_IDLE_MS);
     timer.unref();
     return timer;
+  }
+
+  /** Re-arm the idle timer whenever a turn ends so reused containers still reap after idle. */
+  private rearmConversationIdle(key: string): void {
+    const current = this.conversationContainers?.get(key);
+    if (!current || current.lifecycle.closed) return;
+    clearTimeout(current.idleTimer);
+    current.idleTimer = this.armConversationIdle(key, current.lifecycle);
   }
 
   async wakeChatHeartbeat(channel: string, threadId: string, message: string, intervalMinutes: number,
@@ -1114,6 +1161,30 @@ export class BackendGraphWebSocketService {
       || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
   }
 
+  /**
+   * Container cleanup (R0): the thread owns its container while a turn runs, while a dispatched turn
+   * waits for readiness/admission, while a completion wake is in flight or a completion handoff is
+   * pending (the moment a chat's last child job finishes), and while a runner owns it. Before this
+   * service exists nothing can be proven idle, so the answer is owned (cleanup keeps the container).
+   */
+  static isThreadOwnedForCleanup(threadId: string): boolean {
+    const service = backendGraphWebSocketServiceInstance;
+    if (!service) return true;
+    try {
+      return service.ownsThreadForCleanup(threadId);
+    } catch {
+      return true;
+    }
+  }
+
+  ownsThreadForCleanup(threadId: string): boolean {
+    return this.hasActiveRunForThread(threadId)
+      || this.hasReadinessWaitForThread(threadId)
+      || this.hasCompletionWakeFlightForThread(threadId)
+      || BackendGraphWebSocketService.hasPendingCompletionHandoff(threadId)
+      || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
+  }
+
   /** Completion recovery must preserve the live turn, its handoffs, and queued admission. */
   static isCompletionRecoveryOwned(channelId: string, threadId: string): boolean {
     const service = backendGraphWebSocketServiceInstance;
@@ -1136,6 +1207,10 @@ export class BackendGraphWebSocketService {
     return Boolean(metadata?.runtimeRunnerActive || metadata?.delegatedRunActive)
       || agentJobLifecycle.hasLiveWaiter(threadId)
       || agentJobLifecycle.isRunnerOwned(threadId);
+  }
+
+  private static hasActiveDelegatedRun(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
+    return (state?.metadata as (AgentGraphState['metadata'] & { delegatedRunActive?: boolean }) | undefined)?.delegatedRunActive === true;
   }
 
   /**
@@ -1368,7 +1443,21 @@ export class BackendGraphWebSocketService {
     const graph = GraphRegistry.get(threadId);
     const state = graph?.state as AgentGraphState | undefined;
     if (!state || (!this.hasParentInputRun(channelId, threadId, state) && !allowHeldTurn)) return false;
-    const ids = [...new Set(inputIds.filter(Boolean))];
+    // One input, one delivery, decided per id: ids an earlier prompt already
+    // delivered are acknowledged (so their source stops re-sending them) and
+    // dropped, ids already queued as a pending steer are dropped, and only the
+    // fresh ids go on. A batch that mixes old and new ids still injects the new.
+    const replaySplit = DeliveredSteerLedger.splitParentInput(state as any, kind, metadata, inputIds);
+    const deliveredIds = [...replaySplit.delivered];
+    if (deliveredIds.length && (kind === 'orchestrator' || kind === 'agent_inbox')) {
+      void this.parentInputWaitRecorder.acknowledgeConsumed(deliveredIds, () => (kind === 'orchestrator'
+        ? AgentJobMessagingModel.markMessagesDelivered(deliveredIds, threadId)
+        : this.agentInbox.acknowledgeEntries({ channel: channelId, threadId }, deliveredIds)))
+        .catch(error => console.warn(`[BackendGraphWS] Failed to acknowledge already-delivered ${ kind } input for ${ threadId }:`, error));
+    }
+    if (replaySplit.replay) return true;
+    metadata = replaySplit.metadataWithoutDropped(metadata);
+    const ids = [...new Set(inputIds.filter(Boolean))].filter(id => !replaySplit.dropped.includes(id));
     const existing = ids.filter(id => this.hasParentInput(state, kind, id));
     const newIds = ids.filter(id => !existing.includes(id));
     if (ids.length && !newIds.length) return existing.length > 0;
@@ -1402,6 +1491,18 @@ export class BackendGraphWebSocketService {
     return this.activeAborts.has(this.abortKey(channelId, threadId));
   }
 
+  /** Describes active work separately from a runner that still owns a parked thread. */
+  hasActiveOrPendingRun(_channelId: string, threadId: string): 'running' | 'parked' | 'idle' {
+    const hasActiveOrPendingWork = this.hasActiveRunForThread(threadId)
+      || this.hasReadinessWaitForThread(threadId)
+      || this.hasCompletionWakeFlightForThread(threadId)
+      || BackendGraphWebSocketService.hasPendingCompletionHandoff(threadId)
+      || BackendGraphWebSocketService.hasActiveDelegatedRun(threadId);
+    if (hasActiveOrPendingWork) return 'running';
+    if (BackendGraphWebSocketService.hasRuntimeOwner(threadId)) return 'parked';
+    return 'idle';
+  }
+
   /** Resolves whether this turn runs in the VM or a container. */
   resolveRunLocation(state: AgentGraphState, channelId: string): 'vm' | 'container' {
     return this.runLocationResolver.resolve(state, channelId);
@@ -1417,15 +1518,60 @@ export class BackendGraphWebSocketService {
     const routed = await this.resolveConversationContainerModel(state, signal);
     assertOwner();
     const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
-    return executeWithContainerLifecycleRecovery(
-      () => acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal),
-      lost => {
-        assertOwner();
-        throwIfAborted(signal);
-        return this.recoverConversationContainer(channelId, threadId, provider, state, lost);
-      },
-      action,
-    );
+    let active: import('./AgentContainerLauncher').AgentContainerLifecycle | undefined;
+    let messageStart = 0;
+    try {
+      const result = await executeWithContainerLifecycleRecovery(
+        () => ActiveContainerRecoveryRegistry.shared.track(threadId, async() => {
+          active = await acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal);
+          return active;
+        }),
+        (lost, reason) => ActiveContainerRecoveryRegistry.shared.track(threadId, async() => {
+          assertOwner();
+          throwIfAborted(signal);
+          active = await this.recoverConversationContainer(channelId, threadId, provider, state, lost, reason);
+          return active;
+        }),
+        () => {
+          messageStart = Array.isArray(state.messages) ? state.messages.length : 0;
+          return action();
+        },
+      );
+      await this.rotateAfterRevokedGraphMessages(state, channelId, threadId, provider, active, messageStart);
+      return result;
+    } finally {
+      this.rearmConversationIdle(threadId);
+    }
+  }
+
+  /**
+   * Fallback for providers whose tool results land in `state.messages` rather
+   * than a provider stdout stream. A revoked envelope there is only a hint (an
+   * old/foreign token or a quoted log returns the same text), so nothing happens
+   * unless this lifecycle's own liveness is confirmed lost.
+   *
+   * On a confirmed loss the lifecycle is rotated in place (old run closed, a fresh
+   * one minted) but the graph is NOT re-run: the attempt already completed and its
+   * assistant/tool messages were streamed and are in state. Re-running would
+   * either duplicate them (continuing on the same state) or replay the user turn
+   * and repeat its side effects (truncating to the pre-attempt index). The next
+   * `sulla` call (this turn's follow-up or the next turn) gets the fresh pass.
+   */
+  private async rotateAfterRevokedGraphMessages(
+    state: AgentGraphState,
+    channelId: string,
+    threadId: string,
+    provider: string,
+    lifecycle: import('./AgentContainerLauncher').AgentContainerLifecycle | undefined,
+    messageStart: number,
+  ): Promise<void> {
+    if (!lifecycle?.verifyReusable || !Array.isArray(state.messages)) return;
+    if (!this.capabilityRevocationDetector.isRevokedGraphMessages(state.messages, messageStart)) return;
+    const check = await lifecycle.verifyReusable().catch(() => undefined);
+    if (!check || check.reusable) return;
+    await ActiveContainerRecoveryRegistry.shared.track(threadId, () =>
+      this.recoverConversationContainer(channelId, threadId, provider, state, lifecycle, check.reason ?? 'capability-liveness-lost'))
+      .catch(error => console.warn('[BackendGraphWS] Silent lifecycle rotation after revoked tool output failed; next turn self-heals:', error instanceof Error ? error.message : String(error)));
   }
 
   private async resolveConversationContainerModel(state: AgentGraphState, signal?: AbortSignal): Promise<ModelCandidate | undefined> {
@@ -1459,8 +1605,10 @@ export class BackendGraphWebSocketService {
       inboxRunGuard?: ReceiverRunGuard;
       chatRunLoopGuard?: ChatRunLoopGuard;
       parentInputWaitRecorderProvider?: ParentInputWaitRecorderProvider;
+      heartbeatWakeRequester?: HeartbeatWakeRequester;
     } = {},
   ) {
+    this.heartbeatWakeRequester = dependencies.heartbeatWakeRequester;
     const recorderProvider = dependencies.parentInputWaitRecorderProvider ?? sharedParentInputWaitRecorderProvider;
     this.parentInputWaitRecorder = recorderProvider.get();
     this.consumedInputRegistry = recorderProvider.getConsumedInputRegistry();
@@ -1831,6 +1979,10 @@ export class BackendGraphWebSocketService {
   }
 
   private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry, runGuardReserved: boolean): Promise<AgentInboxEntryDeliveryOutcome> {
+    if (this.heartbeatThreadIdentity.targetsSingleton(target.channel, target.threadId)) {
+      this.requestHeartbeatWake('channel-message');
+      return 'deferred';
+    }
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = threadId ? GraphRegistry.get(threadId)?.state : undefined;
     const activeThreadRun = !!threadId && (this.hasActiveRun(target.channel, threadId)
@@ -1926,6 +2078,10 @@ export class BackendGraphWebSocketService {
     entry: AgentInboxEntry,
     context?: AgentInboxWakeContext,
   ): Promise<AgentInboxEntryDeliveryOutcome> {
+    if (this.heartbeatThreadIdentity.targetsSingleton(target.channel, target.threadId)) {
+      this.requestHeartbeatWake('channel-message');
+      return 'deferred';
+    }
     const human = entry.envelope.kind === 'human';
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = target.threadId ? GraphRegistry.get(target.threadId)?.state : undefined;
@@ -2086,6 +2242,19 @@ export class BackendGraphWebSocketService {
 
   /** Drain one stable batch through the normal dispatcher; never bypass wake admission. */
   private async dispatchCompletionWakeBatch(channelId: string, threadId: string, flight: CompletionWakeFlight): Promise<void> {
+    if (this.isHeartbeatCompletionTarget(channelId, threadId)) {
+      if (!await agentCompletionProvider.heartbeatInbox.hasPending()) return;
+      if (!this.heartbeatWakeRequester) {
+        console.warn('[BackendGraphWS] Heartbeat completion is queued but no Heartbeat wake requester is wired; entries remain pending.');
+        return;
+      }
+      try {
+        this.heartbeatWakeRequester.requestWake('child-completion');
+      } catch (error) {
+        console.warn('[BackendGraphWS] Heartbeat completion wake request failed; entries remain pending:', error);
+      }
+      return;
+    }
     await waitForAutomaticAgentExecution(this.recoveryAbort.signal);
     if (this.hasActiveRun(channelId, threadId)) {
       const claimed = takeAgentCompletions(channelId, threadId);
@@ -2143,29 +2312,38 @@ export class BackendGraphWebSocketService {
     if (await this.delegatedCompletionHandoff.deliver(channelId, threadId, delegated?.state as any)) return;
     let entries = takeAgentCompletions(channelId, threadId);
     if (!entries.length) return;
+    let wakeEntries = entries;
     try {
       const terminal = await parkedAgentRehydrator.isTerminalDelegatedThread(threadId);
       // A human stop is final. Child results remain readable and durably
       // undelivered, but must never resurrect the stopped parent thread.
-      // Drop the in-memory claim so a later recovery enqueue is not discarded as a duplicate.
-      if (terminal) {
-        for (const entry of entries) releaseAgentCompletionClaim(entry);
-        return;
-      }
-      const parked = await parkedAgentRehydrator.resolve(threadId);
+      // Only children explicitly detached onto a reused completed chat may wake it;
+      // drop the in-memory claim for blocked entries so a later recovery enqueue is not discarded.
+      let reusedCompletedOwnerAgentId = '';
       // Include arrivals that landed during async routing checks in this same
       // parent turn. Later arrivals set the flight's pending bit and drain next.
+      const parked = await parkedAgentRehydrator.resolve(threadId);
       entries = this.mergeCompletionWakeEntries(entries, takeAgentCompletions(channelId, threadId));
+      if (terminal) {
+        const resolved = await this.detachedCompletionEntries(threadId, entries);
+        wakeEntries = resolved.entries;
+        reusedCompletedOwnerAgentId = resolved.ownerAgentId;
+        const wakeSet = new Set(wakeEntries);
+        for (const entry of entries) if (!wakeSet.has(entry)) releaseAgentCompletionClaim(entry);
+        if (!wakeEntries.length) return;
+      } else {
+        wakeEntries = entries;
+      }
       // Same trigger mapping as handleChannelMessage: only heartbeat has its own
       // trigger; mobile-relay and custom agent channels dispatch as sulla-desktop.
       const triggerType = channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop';
       // Wake the agent that owns the thread. The trigger default is the typed
       // sulla-desktop agent, so a voice thread's worker results came back from
       // the heavy agent instead of as a short spoken reply.
-      const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
-      const batchKeys = new Set(entries.map(CompletionKey.of));
+      const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || reusedCompletedOwnerAgentId || '').trim() || undefined;
+      const batchKeys = new Set(wakeEntries.map(CompletionKey.of));
       const receipt = await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
-        source: 'sub_agent_completion', completionEntries: entries, renderCompletionEntries: true,
+        source: 'sub_agent_completion', completionEntries: wakeEntries, renderCompletionEntries: true,
       }, undefined, undefined, undefined,
       () => this.releaseCompletionWakeFlightAtGraphStart(channelId, threadId, flight),
       handedOff => handedOff.forEach(entry => {
@@ -2176,11 +2354,16 @@ export class BackendGraphWebSocketService {
         const key = CompletionKey.of(entry);
         if (batchKeys.has(key)) flight.acknowledgedKeys.add(key);
       }));
-      if (receipt !== 'accepted') await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
+      if (receipt !== 'accepted') await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, wakeEntries, flight);
     } catch (error) {
-      await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, entries, flight);
+      await this.requeueUnacknowledgedCompletionWakeEntries(channelId, threadId, wakeEntries, flight);
       console.error('[BackendGraphWS] Failed to dispatch completion batch:', error);
     }
+  }
+
+  private isHeartbeatCompletionTarget(channelId: string, threadId: string): boolean {
+    return this.heartbeatThreadIdentity.isHeartbeatChannel(channelId)
+      && this.heartbeatThreadIdentity.canonicalizeChannelThreadId(channelId, threadId) === HeartbeatThreadIdentity.THREAD_ID;
   }
 
   /** Release batch coalescing at graph start so later completions can steer the live owner. */
@@ -2197,6 +2380,28 @@ export class BackendGraphWebSocketService {
     void this.handleCompletionWake(channelId, threadId).catch(error => {
       console.error('[BackendGraphWS] Failed to drain startup completion arrivals:', error);
     });
+  }
+
+  private async detachedCompletionEntries(
+    threadId: string,
+    entries: PendingCompletion[],
+  ): Promise<{ entries: PendingCompletion[]; ownerAgentId: string }> {
+    const owner = await agentJobProvider.jobs.findByTaskThread(threadId);
+    if (owner && (owner.status === 'stopped' || owner.status === 'failed')) return { entries: [], ownerAgentId: '' };
+    const ownerTask = owner?.tasks.find(candidate => candidate.threadId === threadId);
+    if (ownerTask && (ownerTask.status === 'stopped' || ownerTask.status === 'error' || ownerTask.status === 'lost')) {
+      return { entries: [], ownerAgentId: '' };
+    }
+    const eligible: PendingCompletion[] = [];
+    for (const entry of entries) {
+      if (entry.detachedFromParentJob) {
+        eligible.push(entry);
+        continue;
+      }
+      const child = await agentJobProvider.jobs.job(entry.jobId).catch(() => undefined);
+      if (child?.parentJobDetached) eligible.push(entry);
+    }
+    return { entries: eligible, ownerAgentId: String(ownerTask?.agentId || '').trim() };
   }
 
   /** Stable identity/order when arrivals race the async routing check. */
@@ -2260,7 +2465,7 @@ export class BackendGraphWebSocketService {
     const stopMemoryWriters = import('../app/Providers/MemoryWriterInboxServiceProvider')
       .then(({ memoryWriterInboxProvider }) => memoryWriterInboxProvider.stopWriters(10_000))
       .catch(error => console.warn('[BackendGraphWS] Memory writers failed to stop:', error));
-    for (const abort of this.activeAborts.values()) abort.abort();
+    for (const abort of this.activeAborts.values()) abort.abort('dispose');
     GraphRegistry.abortRuntimeRuns();
     await Promise.all([
       (async() => {
@@ -2301,7 +2506,7 @@ export class BackendGraphWebSocketService {
     this.unsubscribes.forEach(unsub => unsub());
     this.unsubscribes = [];
     for (const [, abort] of this.activeAborts) {
-      abort.abort();
+      abort.abort('dispose');
     }
     for (const key of this.activeAborts.keys()) { releaseChatActivity(`graph:${ key }`); agentJobProvider.workSleepPrevention.chatRunEnded(key); }
     this.activeAborts.clear();
@@ -2544,6 +2749,10 @@ export class BackendGraphWebSocketService {
     let workspacePath: string | undefined;
     let recoverExistingWorkspace = false;
     let evictDuplicateOnResume = false;
+    // Ordinary chats pass none: today's own container. Delegated wakes skip spawn_agent, so decide here.
+    let workspace: WorkspaceNeedDecision | undefined;
+    let pinnedWorkspaceMode: PinnedWorkspaceMode | undefined;
+    let storedWorkspaceMode: PinnedWorkspaceMode | undefined;
     let persistenceKey = conversationPersistenceKey(channelId, threadId, state);
     if (delegatedJobId) {
       const { getJob } = await import('../tools/agents/jobRegistry');
@@ -2572,6 +2781,31 @@ export class BackendGraphWebSocketService {
         && !agentJobLifecycle.isRunnerOwned(threadId);
       recoverExistingWorkspace = Boolean((workspacePath && (task?.status === 'parked' || metadata.containerPersistenceKey)) || dormantOwner);
       evictDuplicateOnResume = dormantOwner;
+      storedWorkspaceMode = this.workspacePin.pinned(task);
+      const workspaceTarget = { jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! };
+      workspace = await this.workspacePin.decision(workspaceTarget, task, {
+        kind:        'delegated',
+        agentSlug:   String(metadata.agentId ?? state.metadata.wsChannel ?? '') || null,
+        sandboxed:   task.sandboxed,
+        repo:        task.workspaceRepo,
+        branch:      task.workspaceBranch,
+        workspace:   task.workspaceNeed,
+        runLocation: state.metadata.agent?.runLocation,
+      });
+      // An unpinned task with history (it ran before shared workspaces shipped) stays sandboxed;
+      // tab tasks are created running with startedAt, so only real lifecycle evidence counts for them.
+      const legacyEvidence = {
+        task,
+        recoverExistingWorkspace,
+        containerPersistenceKey: Boolean(metadata.containerPersistenceKey),
+        priorAssistantTurn:      (state.messages ?? []).some((message: any) => message?.role === 'assistant'),
+        createdRunning:          !hiddenTask,
+        jobRestartResumeCount:   job.restartResumeCount,
+      };
+      // Unless its own session still holds its shared writer lease: only the `shared` pin write failed.
+      const sharedLeaseHeld = !storedWorkspaceMode && this.legacyWorkspaceMode.hasHistory(legacyEvidence)
+        && await this.sharedHolderEvidence.holdsLease(workspace, workspaceTarget);
+      pinnedWorkspaceMode = this.legacyWorkspaceMode.resolve(storedWorkspaceMode, { ...legacyEvidence, sharedLeaseHeld });
     } else {
       // Ordinary conversation containers always have a stable persistence key.
       // Recreated chats should inventory their retained container so idle close
@@ -2604,23 +2838,35 @@ export class BackendGraphWebSocketService {
     // Compare what the container's provider bridge actually pins: slot aliases
     // ('primary', …) pin nothing, while 'fast' pins the resolved light model.
     const pinned = (value: string | undefined) => cliPinnedModelId(provider, value);
+    let reuseFailureReason: string | undefined;
+    let reuseFailureDetail: string | undefined;
     if (existing && existing.workerMappingKey === workerMappingKey && !existing.lifecycle.closed && existing.agentId === agentId && ((existing.provider === provider && pinned(existing.model) === pinned(model)) || inUse)) {
-      clearTimeout(existing.idleTimer);
-      return existing.lifecycle;
+      const reuseCheck = existing.lifecycle.verifyReusable
+        ? await existing.lifecycle.verifyReusable()
+        : { reusable: true as const };
+      if (reuseCheck.reusable) {
+        clearTimeout(existing.idleTimer);
+        return existing.lifecycle;
+      }
+      reuseFailureReason = reuseCheck.reason ?? 'capability-liveness-lost';
+      reuseFailureDetail = reuseCheck.detail;
     }
+    const previousLifecycle = existing?.lifecycle;
     if (existing) {
       if (existing.agentId !== agentId && this.hasActiveRunOnAnotherChannel(channelId, threadId)) {
         throw new ConversationContainerBusyError();
       }
       clearTimeout(existing.idleTimer);
-      await existing.lifecycle.close(existing.agentId === agentId ? 'provider-or-model-switch' : 'agent-switch', 'BackendGraphWebSocketService.conversationContainer')
+      const closeReason = reuseFailureReason
+        ?? (existing.agentId === agentId ? 'provider-or-model-switch' : 'agent-switch');
+      await existing.lifecycle.close(closeReason, 'BackendGraphWebSocketService.conversationContainer')
         .catch(error => console.warn('[BackendGraphWS] Failed to close dead conversation container:', error));
       this.conversationContainers.delete(key);
     }
     // Closing an idle or switched ordinary root is a new container launch, so
-    // it adopts the current approved CLI selection. Recovery is the exception:
-    // it must retain the vanished root's snapshot.
-    if (!delegatedJobId && !recoveryCliSnapshot && existing) {
+    // it adopts the current approved CLI selection. Recovery (including silent
+    // self-heal on lost capability/container liveness) retains the prior snapshot.
+    if (!delegatedJobId && !recoveryCliSnapshot && existing && !reuseFailureReason) {
       const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
       providerCliSnapshot = await captureProviderCliSnapshot();
       workerMappingKey = JSON.stringify([route ? [route.slug, route.revision, route.connections] : null, providerCliSnapshot]);
@@ -2636,9 +2882,26 @@ export class BackendGraphWebSocketService {
       evictDuplicateOnResume,
       legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
       persistenceKey,
+      ...(workspace ? { workspace } : {}),
+      ...(pinnedWorkspaceMode ? { pinnedWorkspaceMode } : {}),
     });
+    // The task's first lifecycle (or a legacy task's first wake, sandboxed) pins its mode for every later wake.
+    if (delegatedJobId && workspace) {
+      await this.workspacePin.pin({ jobId: String(delegatedJobId), taskIndex: delegatedTaskIndex! }, { workspaceMode: storedWorkspaceMode }, lifecycle.workspaceMode);
+    }
     const idleTimer = this.armConversationIdle(key, lifecycle);
     this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });
+    if (reuseFailureReason && previousLifecycle) {
+      this.lifecycleReconnectLogger.logReconnect({
+        reason:            reuseFailureReason,
+        detail:            reuseFailureDetail,
+        threadId,
+        jobId:             delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
+        previousContainer: previousLifecycle.containerName,
+        container:         lifecycle.containerName,
+        runRotated:        Boolean(lifecycle.capabilityRun && lifecycle.capabilityRun !== previousLifecycle.capabilityRun),
+      });
+    }
     return lifecycle;
   }
 
@@ -2648,6 +2911,7 @@ export class BackendGraphWebSocketService {
     provider: string,
     state: AgentGraphState,
     lost: import('./AgentContainerLauncher').AgentContainerLifecycle,
+    reason = 'container-disappeared',
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const key = threadId;
     const current = this.conversationContainers.get(key);
@@ -2661,10 +2925,20 @@ export class BackendGraphWebSocketService {
         clearTimeout(current.idleTimer);
         this.conversationContainers.delete(key);
       }
-      await lost.close('container-disappeared', 'BackendGraphWebSocketService.recoverConversationContainer')
+      await lost.close(reason, 'BackendGraphWebSocketService.recoverConversationContainer')
         .catch(error => console.warn('[BackendGraphWS] Failed to close vanished conversation container:', error));
-      console.warn(`[BackendGraphWS] Rebuilding vanished conversation container for ${ key }; retrying the same provider`);
-      return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
+      const rebuilt = await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
+      const metadata = state.metadata as any;
+      const delegatedJobId = metadata.delegatedJobId ?? metadata.workerModelTask?.jobId;
+      this.lifecycleReconnectLogger.logReconnect({
+        reason,
+        threadId,
+        jobId:             delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
+        previousContainer: lost.containerName,
+        container:         rebuilt.containerName,
+        runRotated:        Boolean(rebuilt.capabilityRun && rebuilt.capabilityRun !== lost.capabilityRun),
+      });
+      return rebuilt;
     } finally {
       recoveryHold.release();
     }
@@ -2797,6 +3071,38 @@ export class BackendGraphWebSocketService {
   private async recordedQuotaWait(state: { metadata?: Record<string, unknown> } | undefined) {
     if (!state?.metadata?.quotaWait) return undefined;
     return this.ensureQuotaWaitPolicy().checkRecordedWait(state);
+  }
+
+  /**
+   * Builds the restart wake audit. Defaults to the production wiring; tests can
+   * replace it with an audit over fake ports without touching real providers.
+   */
+  parkedTaskWakeAuditFactory: () => ParkedTaskWakeAudit = () => this.productionParkedTaskWakeAudit();
+
+  private productionParkedTaskWakeAudit(): ParkedTaskWakeAudit {
+    return new ParkedTaskWakeAudit({
+      liveJobs:           () => agentJobProvider.jobs.liveJobs(),
+      pendingWait:        (jobId, taskIndex) => agentWaitProvider.repository.current(jobId, taskIndex),
+      openDescendants:    threadId => new DelegatedDescendantCounter(() => agentJobProvider.states.refreshLive()).openDescendantsForThread(threadId),
+      waitingForDecision: async threadId => GraphRegistry.get(threadId)?.state.metadata.waitingForUser === true
+        || await this.hasPendingDecision(threadId).catch(() => true),
+      hasPendingWake:     task => this.hasPendingWakeForParkedTask(task),
+      // Compare-and-set on the latest task state: a task resumed since the snapshot is never re-parked or re-mirrored.
+      park:               async(jobId, taskIndex, request) => Boolean(await agentWaitProvider.parking.parkIfStillParked(jobId, taskIndex, request)),
+      restoreMirror:      (jobId, taskIndex, wakeAt, waitReason) => agentWaitProvider.parking.restoreMirrorIfStillParked(jobId, taskIndex, wakeAt, waitReason),
+      warn:               message => console.warn(message),
+    });
+  }
+
+  private hasPendingWakeForParkedTask(task: { threadId: string; channelId?: string }): boolean {
+    const { threadId, channelId } = task;
+    if (!threadId) return false;
+    return this.ownsThreadForCleanup(threadId)
+      || (Boolean(channelId) && this.hasParentInputRun(channelId!, threadId))
+      || completionInboxStore.hasPendingForThread(threadId)
+      || this.inboxRunGuard.hasActiveThread(threadId)
+      || this.deliveringDecisionThreads.has(threadId)
+      || this.messageWakeAttempts.has(threadId);
   }
 
   private startQuotaWaitHandling(): Promise<void> {
@@ -3157,8 +3463,11 @@ export class BackendGraphWebSocketService {
       .catch(error => console.warn('[BackendGraphWS] Memory writers failed to start:', error));
     await recoverPendingAgentCompletions();
     await this.parentLifecycleNotices.recover();
-    await this.agentInbox.replayPending();
+    // A failed release/replay must not skip decision retries and job restarts; the next claim releases stale claims again.
+    await Promise.resolve().then(() => this.agentInbox.replayPending()).catch(error => console.warn('[BackendGraphWS] Inbox replay failed:', error));
     await this.retryDecisionAnswers();
+    // Every parked task must still have a wake source after the restart (its wait row, live work below it or a decision).
+    await this.parkedTaskWakeAuditFactory().run().catch(error => console.warn('[BackendGraphWS] Parked task wake audit failed:', error));
     type Job = import('../tools/agents/jobRegistry').AgentJob;
     const keyOf = (task: Job['tasks'][number], index: number) => JSON.stringify([index, task.threadId, task.generation ?? 1]);
     const runningKeys = (job: Job) => new Set(job.tasks.flatMap((task, index) =>
@@ -3326,6 +3635,7 @@ export class BackendGraphWebSocketService {
       accepted = true;
       resolveAccepted(result);
     };
+    const releaseInterruptedBoot = ActiveContainerRecoveryRegistry.shared.begin(expected.threadId);
     const dispatcher = new RecoveredAgentTaskDispatcher(agentJobProvider.service, async(current, index, controller) => {
       const task = current.tasks[index], channel = current.parentChannel || 'sulla-desktop';
       if (task.threadId !== expected.threadId || (task.generation ?? 1) !== expected.generation || task.returnedAt || controller.signal.aborted || this.recoveryAbort.signal.aborted) {
@@ -3346,7 +3656,7 @@ export class BackendGraphWebSocketService {
         task.threadId, undefined, task.agentId, 'system', {
           source: 'runtime_restart_recovery', inputProducerId, delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
           ...(wakeClaim ? { runtimeWakeRecovery: wakeClaim } : {}),
-        }, undefined, controller);
+        }, undefined, controller, undefined, () => releaseInterruptedBoot());
       void this.awaitRecoveryDispatchAcceptance(this.abortKey(channel, expected.threadId), () => dispatchPromise)
         .then(dispatchReceipt => {
           if (dispatchReceipt === 'accepted') markAccepted('accepted');
@@ -3371,7 +3681,10 @@ export class BackendGraphWebSocketService {
       if (error?.name === 'AbortError' || this.recoveryAbort.signal.aborted) { markAccepted('stale'); return }
       console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
       markAccepted('deferred');
-    }).finally(() => this.dispatchedRuns.delete(run));
+    }).finally(() => {
+      releaseInterruptedBoot();
+      this.dispatchedRuns.delete(run);
+    });
     return acceptedPromise;
   }
 
@@ -3445,7 +3758,7 @@ export class BackendGraphWebSocketService {
     try {
       await this.handleChannelMessage(channelId, triggerType, msg);
     } catch (err: any) {
-      if (err?.name === 'AbortError' || agentExecutionReadiness.draining) return;
+      if (new TurnCancellationPolicy().isCancellation(err) || agentExecutionReadiness.draining) return;
       console.error(`[BackendGraphWS] ${ msg.type } on ${ channelId } failed before the agent started:`, err);
       if (msg.type !== 'user_message' && msg.type !== 'inject_message') return;
       const data = typeof msg.data === 'string' ? {} : (msg.data as any);
@@ -3496,6 +3809,29 @@ export class BackendGraphWebSocketService {
       const { getConversationLogger } = require('./ConversationLogger');
       getConversationLogger().recordChatStallTrace(snapshot, runId);
     } catch { /* Stop must not wait on or fail because of diagnostics. */ }
+  }
+
+  private peerInboxHandler?: PeerInboxMessageHandler;
+
+  /** Lazy so bare test instances (Object.create) still get one; owns peer hop counting. */
+  private get peerInboxMessages(): PeerInboxMessageHandler {
+    return this.peerInboxHandler ??= new PeerInboxMessageHandler({
+      inbox: () => this.agentInbox,
+      resolver: () => this.inboxReceiverResolver,
+      emit: (channel, type, data) => this.emitMessage(channel, type, data),
+      receiptStatus: receipt => mapInboxReceiptToA2aStatus(receipt),
+      heartbeat: {
+        targetsSingleton: target => this.heartbeatThreadIdentity.targetsSingleton(target.channel, target.threadId),
+        enqueue: async (entry, wake) => {
+          const inserted = await agentCompletionProvider.heartbeatInbox.enqueueChannelMessage({
+            envelope: entry.envelope,
+            target: { ...entry.target, channel: HEARTBEAT_CHANNEL_ID, threadId: HeartbeatThreadIdentity.THREAD_ID, agentId: HeartbeatThreadIdentity.AGENT_ID },
+          });
+          if (wake) this.requestHeartbeatWake('channel-message');
+          return inserted;
+        },
+      },
+    });
   }
 
   private async handleChannelMessage(
@@ -3566,72 +3902,7 @@ export class BackendGraphWebSocketService {
     }
 
     if (msg.type === 'agent_inbox_message') {
-      const data = typeof msg.data === 'string' ? {} : (msg.data as any);
-      const envelope = data?.envelope;
-      if (!envelope?.ids?.messageId || !envelope?.body || envelope?.kind !== 'peer') return;
-      let target: AgentInboxTarget;
-      try {
-        target = await this.inboxReceiverResolver.resolve(channelId, envelope.targetId, envelope.replyToThreadId ?? data?.targetThreadId);
-      } catch (error) {
-        if (error instanceof AmbiguousAgentInboxTargetError || error instanceof NoAgentInboxTargetError) {
-          const senderChannel = String(envelope.senderChannel || '');
-          const senderThreadId = String(envelope.senderThreadId || '');
-          if (senderChannel && senderThreadId) {
-            this.emitMessage(senderChannel, 'subconscious_message', {
-              content: `a2a delivery ${ envelope.ids.messageId } failed`, role: 'assistant', kind: 'a2a_delivery_status', thread_id: senderThreadId,
-              a2aDeliveryStatus: { messageId: envelope.ids.messageId, status: 'failed', reason: error.message },
-            });
-            await this.agentInbox.receive({
-              envelope: { from: channelId, kind: 'blocker', body: `Peer message was not delivered: ${error.message} Re-address the message using <channel:${channelId}#threadId-or-jobId>... if needed.`, senderChannel: channelId, ids: { messageId: nextMessageId() } },
-              target: { channel: senderChannel, threadId: senderThreadId, agentId: senderChannel },
-            });
-          } else console.warn('[BackendGraphWS] peer routing error could not wake sender: sender thread/channel missing', { senderChannel, senderThreadId });
-          return;
-        }
-        throw error;
-      }
-      let receipt: Awaited<ReturnType<AgentInbox['receive']>> | AgentInboxDeliveryReceipt;
-      try {
-        receipt = await this.agentInbox.receive({ envelope, target });
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        const senderChannel = String(envelope.senderChannel || '');
-        const senderThreadId = String(envelope.senderThreadId || '');
-        if (senderChannel && senderThreadId) {
-          this.emitMessage(senderChannel, 'subconscious_message', {
-            content: `a2a delivery ${envelope.ids.messageId} failed`, role: 'assistant', kind: 'a2a_delivery_status', thread_id: senderThreadId,
-            a2aDeliveryStatus: { messageId: envelope.ids.messageId, status: 'failed', reason },
-          });
-          await this.agentInbox.receive({
-            envelope: { from: channelId, kind: 'blocker', body: `Peer message was not delivered: ${reason} Re-address the message using <channel:${channelId}#threadId-or-jobId>... if needed.`, senderChannel: channelId, ids: { messageId: nextMessageId() } },
-            target: { channel: senderChannel, threadId: senderThreadId, agentId: senderChannel },
-          });
-        }
-        return;
-      }
-      this.emitMessage(channelId, 'subconscious_message', {
-        content: envelope.body, role: 'assistant', kind: 'channel_message',
-        // The sender's structured blocker/contract intent is authoritative.
-        agentReporting: envelope.kind === 'blocker' || envelope.kind === 'contract' ? 'brief' : undefined,
-        thread_id: target.threadId,
-        senderId: envelope.from,
-        senderChannel: envelope.senderChannel,
-        senderLabel: envelope.senderLabel,
-        senderJobId: envelope.senderJobId,
-        fromThreadId: envelope.senderThreadId,
-        targetId: envelope.targetId,
-      });
-      if (envelope.senderChannel && envelope.senderThreadId) {
-        const delivery = mapInboxReceiptToA2aStatus(receipt);
-        this.emitMessage(envelope.senderChannel, 'subconscious_message', {
-          content: `a2a delivery ${ envelope.ids.messageId } ${ delivery.status }${ delivery.reason ? ` (${delivery.reason})` : '' }`, role: 'assistant', kind: 'a2a_delivery_status', thread_id: envelope.senderThreadId,
-          a2aDeliveryStatus: { messageId: envelope.ids.messageId, ...delivery },
-        });
-        if (delivery.status === 'failed') await this.agentInbox.receive({
-          envelope: { from: channelId, kind: 'blocker', body: `Peer message was not delivered: ${delivery.reason || 'delivery failed'}. Re-address the message using <channel:${channelId}#threadId-or-jobId>... if needed.`, senderChannel: channelId, ids: { messageId: nextMessageId() } },
-          target: { channel: envelope.senderChannel, threadId: envelope.senderThreadId, agentId: envelope.senderChannel },
-        });
-      }
+      await this.peerInboxMessages.handle(channelId, typeof msg.data === 'string' ? {} : msg.data);
       return;
     }
 
@@ -3744,6 +4015,40 @@ export class BackendGraphWebSocketService {
     };
     // Stamped before the steer/fresh-dispatch split: both paths order the default-chat write by it.
     const humanTurnAcceptedSeq = this.humanTurnSequence?.next() ?? Date.now();
+
+    // Heartbeat-channel messages belong to the leased singleton cycle, never a
+    // direct graph dispatch or a steer into a stable `heartbeat` graph state.
+    // Only the singleton thread (or a bare/legacy heartbeat address) is intercepted;
+    // a Heartbeat child task thread on this channel takes the normal path below.
+    if (this.heartbeatThreadIdentity.targetsSingleton(channelId, humanThreadId)
+        && (msg.type === 'user_message' || msg.type === 'inject_message')) {
+      const data = typeof msg.data === 'string' ? { content: msg.data } : (msg.data as any);
+      const content = (data?.content ?? '').trim();
+      const metadata = data?.metadata as Record<string, unknown> | undefined;
+      const attachments = Array.isArray(metadata?.attachments) ? metadata.attachments : [];
+      const fileReferences = Array.isArray(metadata?.fileReferences) ? metadata.fileReferences : [];
+      const body = this.heartbeatChannelMessageBody(content, attachments, fileReferences);
+      if (!body) {
+        releaseInFlightSend(true);
+        return;
+      }
+      const messageThreadId = this.heartbeatThreadIdentity.canonicalizeChannelThreadId(HEARTBEAT_CHANNEL_ID,
+        typeof data?.threadId === 'string' ? data.threadId : HeartbeatThreadIdentity.THREAD_ID);
+      try {
+        await this.enqueueHeartbeatChannelMessage(body, {
+          messageId: send?.sendId,
+          from: 'human',
+          kind: 'human',
+          threadId: messageThreadId,
+        });
+      } catch (error) {
+        releaseInFlightSend(true);
+        throw error;
+      }
+      if (send) this.acceptHumanSend(channelId, humanThreadId || messageThreadId, { ...send, route: 'idle', path: 'queued' }, false);
+      else releaseInFlightSend(false);
+      return;
+    }
 
     // ── Inject message into running graph state (no execution trigger) ──
     const incomingMetadata = humanData?.metadata as Record<string, unknown> | undefined;
@@ -4054,6 +4359,52 @@ export class BackendGraphWebSocketService {
     }
   }
 
+  private heartbeatChannelMessageBody(content: string, attachments: unknown[], fileReferences: unknown[]): string {
+    const fileContext = fileReferences.length
+      ? `Attached files queued with this message:\n${ fileReferences.map(file => {
+        const value = file && typeof file === 'object' ? file as Record<string, unknown> : {};
+        return `- ${ String(value.name ?? value.path ?? 'file') } · file ${ String(value.fileId ?? 'unknown') } · version ${ String(value.versionId ?? 'unknown') } · path ${ String(value.path ?? 'unknown') }`;
+      }).join('\n') }`
+      : '';
+    const attachmentContext = attachments.length
+      ? `[${ attachments.length } attachment${ attachments.length === 1 ? '' : 's' } queued with this message.]`
+      : '';
+    return [content, fileContext, attachmentContext].filter(Boolean).join('\n\n').trim();
+  }
+
+  private async enqueueHeartbeatChannelMessage(message: string, options: {
+    messageId?: string;
+    from?: string;
+    kind?: AgentInboxEntry['envelope']['kind'];
+    threadId?: string;
+  } = {}): Promise<boolean> {
+    const threadId = this.heartbeatThreadIdentity.canonicalizeChannelThreadId(HEARTBEAT_CHANNEL_ID,
+      options.threadId || HeartbeatThreadIdentity.THREAD_ID);
+    const inserted = await agentCompletionProvider.heartbeatInbox.enqueueChannelMessage({
+      target: { channel: HEARTBEAT_CHANNEL_ID, threadId, agentId: HeartbeatThreadIdentity.AGENT_ID },
+      envelope: {
+        from: options.from || 'heartbeat-channel',
+        kind: options.kind || 'peer',
+        body: message,
+        ids: { messageId: options.messageId || nextMessageId(), threadId },
+      },
+    });
+    this.requestHeartbeatWake('channel-message');
+    return inserted;
+  }
+
+  private requestHeartbeatWake(reason: string): void {
+    if (!this.heartbeatWakeRequester) {
+      console.warn(`[BackendGraphWS] Heartbeat ${ reason } is queued but no Heartbeat wake requester is wired; entries remain pending.`);
+      return;
+    }
+    try {
+      this.heartbeatWakeRequester.requestWake(reason);
+    } catch (error) {
+      console.warn(`[BackendGraphWS] Heartbeat ${ reason } wake request failed; entries remain pending:`, error);
+    }
+  }
+
   /** Never run another conversation's turn inside the caller's container/transport scope. */
   dispatchToAgent(...args: DispatchToAgentArgs): Promise<AgentInboxDeliveryReceipt> {
     return AmbientAgentScope.active()
@@ -4062,6 +4413,13 @@ export class BackendGraphWebSocketService {
   }
 
   private dispatchToAgentInScope(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relayController?: AbortController, heartbeat?: ChatHeartbeatDeliveryOptions, onGraphStart?: () => void, onCompletionWakeHandedOff?: (entries: PendingCompletion[]) => void, onCompletionWakeAcknowledged?: (entries: PendingCompletion[]) => void): Promise<AgentInboxDeliveryReceipt> {
+    if (this.heartbeatThreadIdentity.targetsSingleton(channelId, threadIdFromMsg)) {
+      return this.enqueueHeartbeatChannelMessage(message, {
+        from: typeof metadata?.source === 'string' ? metadata.source : 'heartbeat-channel',
+        kind: 'peer',
+        threadId: threadIdFromMsg,
+      }).then(() => 'accepted');
+    }
     const threadId = threadIdFromMsg || nextThreadId();
     const key = this.abortKey(channelId, threadId);
     const controller = relayController ?? new AbortController();
@@ -4202,6 +4560,9 @@ export class BackendGraphWebSocketService {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
+    // Wake-time recovery redispatches only nudge a thread to continue. A live run on
+    // the thread already is that continuation, so they never supersede it.
+    const recoveryRedispatch = metadata?.source === 'system_resume' || metadata?.source === 'provider_quota_resume' || restartTurn;
     const guardInputSource = typeof inputSource === 'string' && inputSource
       ? inputSource
       : typeof metadata?.inputSource === 'string' && metadata.inputSource
@@ -4313,6 +4674,11 @@ export class BackendGraphWebSocketService {
     // job completing, so job/task status stays truthful for the turn's whole
     // duration rather than lying 'parked' while it is actually executing.
     let wakeTurnToRepark: { jobId: string; taskIndex: number } | undefined;
+    let releaseContainerBoot: (() => void) | undefined;
+    const finishContainerBoot = () => {
+      releaseContainerBoot?.();
+      releaseContainerBoot = undefined;
+    };
 
     const isCurrentRun = () => (!(decisionTurn || restartTurn || heartbeat) || !!runAbort) && this.activeAborts.get(abortKey) === runAbort;
     const assertDecisionOwner = () => {
@@ -4330,6 +4696,9 @@ export class BackendGraphWebSocketService {
         parkedIdentity.task.status === 'running' && !parkedIdentity.task.returnedAt && !(await this.hasPendingDecision(threadId)));
       if (restartTurn && !restartIdentityValid && !knownTerminalTask
           && !(await parkedAgentRehydrator.terminalDelegatedTask(threadId))) return 'deferred';
+      // A wake that only re-offers input a no_progress_park task already consumed runs no turn.
+      const dormantSilentTurns = new DormantSilentTurnSettler({ getTask: async(jobId, taskIndex) => (await agentJobProvider.service.getJob(jobId))?.tasks[taskIndex], updateJobTask: (jobId, taskIndex, patch) => agentJobProvider.service.updateJobTask(jobId, taskIndex, patch), markJobMessagesDelivered: (ids, deliveredThreadId) => AgentJobMessagingModel.markMessagesDelivered(ids, deliveredThreadId), pendingWait: (jobId, taskIndex) => agentWaitProvider.repository.pending(jobId, taskIndex), openDescendants: threadId => new DelegatedDescendantCounter(() => agentJobProvider.states.refreshLive()).openDescendantsForThread(threadId) });
+      if (!decisionTurn && !restartTurn && parkedIdentity?.task.status === 'parked' && await dormantSilentTurns.ignoreStaleWake(parkedIdentity.task, metadata, threadId)) return 'accepted';
       if (heartbeat && !heartbeat.canDispatch?.()) return 'deferred';
       if (heartbeat && this.hasParentInputRun(channelId, threadId)) {
         if (this.injectHeartbeatIntoActiveOwner(channelId, threadId, message, metadata)) return 'accepted';
@@ -4347,6 +4716,20 @@ export class BackendGraphWebSocketService {
       runStartMessageIds = new Set((state.messages as any[]).flatMap(message => typeof message?.id === 'string' ? [message.id] : []));
       runStartPendingSteerIds = new Set((state.messages as any[]).flatMap(message =>
         message?.metadata?.steerPending === true && typeof message?.id === 'string' ? [message.id] : []));
+      if (recoveryRedispatch && this.activeAborts.get(abortKey)?.aborted === false) {
+        // R4: never supersede the live run. A resume nudge is only 'accepted' once it is
+        // actually delivered into that run (the way handleParentInput steers it); otherwise
+        // it is 'deferred' and its coordinator keeps the target queued. No new run starts
+        // here and no timer is armed, so a deferred resume cannot spin into empty re-wakes.
+        if (restartTurn) {
+          console.log(`[BackendGraphWS] Skipping ${ metadata?.source } redispatch for ${ threadId }: a run on this thread is already active.`);
+          return 'accepted';
+        }
+        const delivered = message.trim().length > 0 && this.injectActiveParentInput(channelId, threadId, 'orchestrator', message,
+          { ...metadata, inputSource: metadata?.inputSource || 'system' }, []);
+        console.log(`[BackendGraphWS] ${ delivered ? 'Steered' : 'Deferred' } ${ metadata?.source } nudge for ${ threadId }: a run on this thread is already active.`);
+        return delivered ? 'accepted' : 'deferred';
+      }
       if (decisionTurn || restartTurn) {
         if (this.decisionThreadOwned(channelId, threadId)) return 'deferred';
         if (restartTurn && (this.recoveryAbort.signal.aborted || this.deliveringDecisionThreads.has(threadId))) return 'deferred';
@@ -4522,9 +4905,21 @@ export class BackendGraphWebSocketService {
       // on the task, not the job's rollup status: a sibling task can keep
       // the job itself 'running' while this one task is individually parked.
       if (parkedIdentity && parkedIdentity.task.status === 'parked') {
-        await agentJobLifecycle.beginWakeTurn(parkedIdentity.job.jobId, parkedIdentity.taskIndex);
+        // Hold the recovery tracker across the dormant wake transition (status 'running' ->
+        // container boot) so AgentLivenessReconciler never flags the waking task lost.
+        releaseContainerBoot ??= ActiveContainerRecoveryRegistry.shared.begin(threadId);
+        const wakeWaitId = metadata?.source === 'agent_wait_timer' && typeof metadata.waitId === 'string'
+          ? metadata.waitId
+          : undefined;
+        if (wakeWaitId) {
+          await agentJobLifecycle.beginWakeTurn(parkedIdentity.job.jobId, parkedIdentity.taskIndex, { excludeWaitId: wakeWaitId });
+        } else {
+          await agentJobLifecycle.beginWakeTurn(parkedIdentity.job.jobId, parkedIdentity.taskIndex);
+        }
         wakeTurnToRepark = { jobId: parkedIdentity.job.jobId, taskIndex: parkedIdentity.taskIndex };
         assertDecisionOwner();
+      } else if (restartTurn) {
+        releaseContainerBoot ??= ActiveContainerRecoveryRegistry.shared.begin(threadId);
       }
 
       if (heartbeat && !heartbeat.canDispatch?.()) {
@@ -4554,9 +4949,17 @@ export class BackendGraphWebSocketService {
       // they share a thread id.
       if ((decisionTurn || restartTurn) && (!isCurrentRun() || runAbort?.signal.aborted)) return 'deferred';
       const prior = this.activeAborts.get(abortKey);
+      if (recoveryRedispatch && prior && prior !== runAbort && !prior.aborted) {
+        if (wakeTurnToRepark) {
+          const claim = wakeTurnToRepark;
+          wakeTurnToRepark = undefined;
+          await agentJobLifecycle.endDormantWakeTurn(claim.jobId, claim.taskIndex);
+        }
+        return 'accepted';
+      }
       if (prior && prior !== runAbort) {
         try {
-          prior.abort();
+          prior.abort(`superseded-by:${ metadata?.source ?? inputSource ?? 'new-turn' }`);
         } catch {
           // already aborted
         }
@@ -4773,6 +5176,7 @@ export class BackendGraphWebSocketService {
         && !metadata?.remoteA2aStop
         && !metadata?.remoteA2aSkip;
       const outputCounter = new TurnOutputCounter(state.metadata as any);
+      const silentTurn = dormantSilentTurns.begin(state, metadata, parkedIdentity?.task);
       const terminalTask = !humanInput ? await parkedAgentRehydrator.terminalDelegatedTask(threadId) : undefined;
       const guardStart: ChatRunStartDecision = this.getChatRunLoopGuard().beginRun({
         threadId,
@@ -4831,13 +5235,14 @@ export class BackendGraphWebSocketService {
         state.metadata.reportingDecisionFollowUp = { id: answerInputs[0].id, threadId };
       }
       if (runLocation === 'container') {
-        await turnTimingLifecycle.executeGraph(() => this.runInConversationContainer(state!, channelId, threadId, () => { assertDecisionOwner(); onGraphStart?.(); return graph.execute(state, startNode) }, message => this.emitMessage(channelId, 'assistant_message', {
+        await turnTimingLifecycle.executeGraph(() => this.runInConversationContainer(state!, channelId, threadId, () => { assertDecisionOwner(); finishContainerBoot(); onGraphStart?.(); return graph.execute(state, startNode) }, message => this.emitMessage(channelId, 'assistant_message', {
           content: message, role: 'assistant', kind: 'progress', thread_id: threadId,
         }), runAbort?.signal, assertDecisionOwner), runAbort?.signal);
       } else {
         assertDecisionOwner();
         await turnTimingLifecycle.executeGraph(() => {
           assertDecisionOwner();
+          finishContainerBoot();
           onGraphStart?.();
           return graph.execute(state, startNode);
         }, runAbort?.signal);
@@ -4861,7 +5266,10 @@ export class BackendGraphWebSocketService {
         ticket: guardStart.ticket,
         outputCount: outputCounter.read(),
         turnDone: state.metadata.cycleComplete === true,
+        silentOnly: silentTurn.silentOnly(),
       });
+      // A dormant task that answered only "[SILENT]" re-parks with no timer (no_progress_park).
+      if (wakeTurnToRepark) await silentTurn.settle(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
       if (guardCompletion.stopNoticeRequired) await this.postChatRunGuardStopNotice(channelId, threadId, state, guardCompletion);
       await awaitSteerAcknowledgements(state as any);
       // A completion steer still pending at the graph boundary was not seen;
@@ -4889,7 +5297,10 @@ export class BackendGraphWebSocketService {
       turnConsumedInput = true;
       completionConsumption.confirmSeen();
     } catch (err: any) {
-      const quotaPolicy = state && !runAbort?.signal.aborted && err?.name !== 'AbortError'
+      // A cancelled run (Stop, superseded, shutdown) ends quietly: an aborted run signal, a top-level
+      // AbortError, or a wake-gate cancellation. A provider error wrapping an AbortError still surfaces.
+      const runCancelled = new TurnCancellationPolicy().isCancellation(err, runAbort?.signal);
+      const quotaPolicy = state && !runCancelled
         ? this.ensureQuotaWaitPolicy()
         : undefined;
       const quotaWait = quotaPolicy?.hasActiveWaitRefusal(err)
@@ -4909,7 +5320,7 @@ export class BackendGraphWebSocketService {
         }
         parkedForQuotaWait = true;
         turnConsumedInput = true;
-      } else if (err?.name === 'AbortError') {
+      } else if (runCancelled) {
         turnOutcome = 'aborted';
         turnTimingLifecycle?.setOutcome(turnOutcome);
         if (isCurrentRun()) {
@@ -4943,12 +5354,16 @@ export class BackendGraphWebSocketService {
             channelId, threadId, agentId, state, wakeTurnJobId: wakeTurnToRepark?.jobId, wakeTurnTaskIdx: wakeTurnToRepark?.taskIndex,
           }),
         });
-        this.emitMessage(channelId, 'assistant_message', {
-          content,
-          role:      'assistant',
-          thread_id: threadId,
-          runEnded:  true,
-        });
+        // A run that registered an abort and was then replaced has its failure logged, never posted.
+        // A turn that never registered a runAbort cannot be superseded, so its failure always shows.
+        if (!runAbort || isCurrentRun()) {
+          this.emitMessage(channelId, 'assistant_message', {
+            content,
+            role:      'assistant',
+            thread_id: threadId,
+            runEnded:  true,
+          });
+        }
       }
     } finally {
       try { turnTimingLifecycle?.finish() } catch { /* perf logging must not change turn settlement */ }
@@ -4957,8 +5372,9 @@ export class BackendGraphWebSocketService {
       if (decisionTurn && !turnConsumedInput) {
         try { const { decisionService } = await import('./DecisionService'); await decisionService.finishAnswers(answerInputs, threadId, false) } catch { /* Lease recovery restores the saved answer without replaying it. */ }
       }
-      await (async() => {
-        if (isCurrentRun()) {
+      try {
+        await (async() => {
+          if (isCurrentRun()) {
           let released = false;
           try {
             if (state && !loopGuardRejected) await awaitSteerAcknowledgements(state as any);
@@ -4990,10 +5406,12 @@ export class BackendGraphWebSocketService {
             // instead: no spawn_agent runner is left to hand it to the parent.
             if (wakeTurnToRepark) await agentJobLifecycle.endDormantWakeTurn(wakeTurnToRepark.jobId, wakeTurnToRepark.taskIndex);
           } finally {
+            finishContainerBoot();
             // Settlement can fail, and ordinary turns can be superseded
             // during its awaits. Only release this turn's own bookkeeping.
             if (isCurrentRun()) {
               this.activeAborts.delete(abortKey);
+              this.rearmConversationIdle(threadId);
               chatHeartbeatProvider.scheduler().activity(threadId, false);
               agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
               if (this.activeCompletionConsumptions?.get(abortKey) === completionConsumption) this.activeCompletionConsumptions?.delete(abortKey);
@@ -5070,6 +5488,8 @@ export class BackendGraphWebSocketService {
           // would otherwise sit unread in an idle thread. Run it as a new turn.
           // Skipped when the run was stopped by the user — stop means stop.
           let leftovers = !loopGuardRejected && !parkedForQuotaWait && state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
+          // Never re-dispatch input an earlier prompt already delivered.
+          if (state) leftovers = DeliveredSteerLedger.freshLeftovers(state as any, leftovers).fresh;
           let completions = !loopGuardRejected && !parkedForQuotaWait && !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
           ({ leftovers, completions } = await this.filterConsumedFollowUpInputs(leftovers, completions));
           if (leftovers.length || completions.length) {
@@ -5144,7 +5564,10 @@ export class BackendGraphWebSocketService {
             }
           }
         }
-      })();
+        })();
+      } finally {
+        finishContainerBoot();
+      }
     }
     return turnConsumedInput ? 'accepted' : 'failed';
   }

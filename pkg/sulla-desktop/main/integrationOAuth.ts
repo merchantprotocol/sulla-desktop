@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -349,7 +349,8 @@ function registerAntigravityLogin(): void {
   };
   const connected = async() => {
     const { getModelProviderService } = await import('@pkg/agent/services/ModelProviderService');
-    await getModelProviderService().notifyProviderConnectionChanged();
+    // status() already cleared and re-probed the CLI; keep that fresh definite result.
+    await getModelProviderService().notifyProviderConnectionChanged('antigravity', { keepCliStatus: true });
   };
 
   ipcMain.handle('antigravity-login:disconnect', async(event) => {

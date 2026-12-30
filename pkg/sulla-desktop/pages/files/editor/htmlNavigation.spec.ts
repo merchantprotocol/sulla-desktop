@@ -1,6 +1,6 @@
 /*
  * Sulla Desktop · https://sulladesktop.com
- * Copyright (c) 2025-2026 Merchant Protocol LLC.
+ * Copyright (c) 2025-2026 Praxeic Inc.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -64,5 +64,27 @@ describe('HtmlNavigation',()=>{
     expect(nav.current).toBe('other/start.html');
     expect(nav.canBack).toBe(false);
     expect(nav.canForward).toBe(false);
+  });
+
+  // Story: Relative ../ links between job pages and the site index navigate, and no link can escape the collection
+  // Asked: 2026-12-28 · Source: chat 1:04 PM PT / ACCEPTANCE FP2, FP5
+  // Catches: ../ links failing to resolve against the current page's folder, or encoded/absolute/scheme hrefs resolving to a path
+  describe('FP2/FP5 ../ link resolution',()=>{
+    const nav=new HtmlNavigation();
+    const cur='Projects/site/2026-12-28-bath/index.html';
+    it('resolves up to the index, to siblings and into child media',()=>{
+      expect(nav.resolve(cur,'../index.html')).toBe('Projects/site/index.html');
+      expect(nav.resolve(cur,'../2026-12-28-roof/inputs.html')).toBe('Projects/site/2026-12-28-roof/inputs.html');
+      expect(nav.resolve('Projects/site/index.html','2026-12-28-bath/index.html#top')).toBe('Projects/site/2026-12-28-bath/index.html');
+      expect(nav.resolve(cur,'../../../index.html')).toBe('index.html');
+      expect(nav.resolve(cur,' ../index.html ')).toBe('Projects/site/index.html');
+    });
+    it.each([
+      '../../../../x.html','../../../../../etc/passwd',' /etc/passwd','/etc/passwd','\\x.html','a\\b.html','x%00.html','x\0.html',
+      'file:///etc/passwd','javascript:alert(1)','//evil.example/x.html',
+      '%2e%2e','%2e%2e/x.html','a/%2e%2e/x.html','.%2e/x.html','%2e./x.html','..%2fx.html','a%2f..%2f..%2fx.html','a%5cb.html','%2E%2E/x.html',
+    ])('refuses %j at nested depth',href=>{
+      expect(nav.resolve(cur,href)).toBeNull();
+    });
   });
 });

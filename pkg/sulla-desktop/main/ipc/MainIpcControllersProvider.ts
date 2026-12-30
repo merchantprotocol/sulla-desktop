@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -11,6 +11,7 @@ import { BookmarksIpcController } from '../bookmarksIpc';
 import { TabsIpcController } from '../browserTabs/tabsIpc';
 import { ChatArtifactsIpcController } from '../chatArtifactsIpc';
 import { ChatHeartbeatIpcController } from '../chatHeartbeatIpc';
+import { HeartbeatAdminIpcController } from '../heartbeatAdminIpc';
 import { ChatWindowHistoryRecorder } from '../ChatWindowHistoryRecorder';
 import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationToolPayloadStore } from '../conversationToolPayloadStore';
@@ -44,6 +45,7 @@ import { ChatArtifactModel } from '@pkg/agent/database/models/ChatArtifactModel'
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
 import { ConversationMessagesModel } from '@pkg/agent/database/models/ConversationMessagesModel';
 import { ConversationThreadStore } from '@pkg/agent/database/models/ConversationThreadStore';
+import { clearPromotedTaskForTab } from '@pkg/agent/tools/agents/jobRegistry';
 import { modelDefaultsState, resetModelDefaults, setModelDefaults } from '@pkg/agent/languagemodels/modelDefaults';
 import { initializeMainClaudeModelCatalogBoundary } from '@pkg/agent/languagemodels/claudeModelCatalog';
 import { modelRouter, recommendedState } from '@pkg/agent/languagemodels/modelRouter';
@@ -53,7 +55,7 @@ import { chatHeartbeatProvider } from '@pkg/agent/app/Providers/ChatHeartbeatSer
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import { IpcMessageBus } from '@pkg/agent/services/IpcMessageBus';
 import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
-import { getAgentThreadTokenUsageSummary, getUsageSummary } from '@pkg/agent/usage/providerUsage';
+import { getAgentThreadTokenUsageSummary, getTokenInsights, getUsageSummary } from '@pkg/agent/usage/providerUsage';
 import { getArtifactBookmarkSync } from '@pkg/main/bookmarks/artifactBookmarkSync';
 import { bookmarkService } from '@pkg/main/bookmarks/bookmarkService';
 import { getChatArtifactFilesRegistration } from '@pkg/main/chatArtifactFilesRegistration';
@@ -90,6 +92,7 @@ export class MainIpcControllersProvider {
   readonly conversationMessages: ConversationMessagesIpcController;
   readonly chatArtifacts:        ChatArtifactsIpcController;
   readonly chatHeartbeat:        ChatHeartbeatIpcController;
+  readonly heartbeatAdmin:       HeartbeatAdminIpcController;
   readonly chatWindowHistory:    ChatWindowHistoryRecorder;
   readonly usage:                UsageIpcController;
   readonly sullaBundle:          SullaBundleIpcController;
@@ -128,7 +131,11 @@ export class MainIpcControllersProvider {
     });
     this.integrationGrant = new IntegrationGrantIpcController(raw, new IntegrationGrantPackageStore());
     this.supportSession = new SupportSessionIpcController(proxy, new SupportSessionCloudClient((method, path, init) => cloudRequest(method, path, init)), (message, details) => log.error(message, details));
-    this.agentTabContract = new AgentTabContractIpcController(raw, { acknowledgeReady: acknowledgeAgentTabReady, snapshot: getAgentTabThreadSnapshot });
+    this.agentTabContract = new AgentTabContractIpcController(raw, {
+      acknowledgeReady: acknowledgeAgentTabReady,
+      snapshot: getAgentTabThreadSnapshot,
+      clearPromotion: clearPromotedTaskForTab,
+    });
     this.tabs = new TabsIpcController(raw, tabRegistry as any, {
       allWebContents: () => webContents.getAllWebContents(),
       browserSession: () => getBrowserSession(),
@@ -201,8 +208,10 @@ export class MainIpcControllersProvider {
     });
     this.chatHeartbeat = new ChatHeartbeatIpcController(raw, () => chatHeartbeatProvider.scheduler(),
       async(threadId, channel) => ({ ...await chatHeartbeatProvider.route(threadId, channel), minimumMinutes: 0.1 }));
+    this.heartbeatAdmin = new HeartbeatAdminIpcController(raw, () => chatHeartbeatProvider.admin(), channel => broadcastToWindows(channel, null));
     this.usage = new UsageIpcController(proxy, {
       summary:            (hours, profileId) => getUsageSummary(hours, profileId),
+      insights:           (hours, profileId) => getTokenInsights({ windowHours: hours, profileId }),
       agentThreadSummary: threadId => getAgentThreadTokenUsageSummary(threadId),
       activeContractorId: async() => (await import('../sullaCloudAuth')).getActiveContractorId(),
     });

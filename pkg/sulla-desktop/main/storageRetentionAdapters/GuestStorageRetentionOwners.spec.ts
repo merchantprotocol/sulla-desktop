@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -20,9 +20,9 @@ import type { RetentionAdapterContext } from './StorageRetentionAdapterPort';
 const NOW = Date.parse('2026-12-04T12:00:00.000Z');
 const IMAGE_ID = 'b'.repeat(64);
 const CONTAINER_ID = 'c'.repeat(64);
-const REFERENCE = `ghcr.io/merchantprotocol/sulla-agent@sha256:${ 'a'.repeat(64) }`;
-const TAG = 'ghcr.io/merchantprotocol/sulla-agent:sha-older';
-const LOCAL_ALIAS = 'ghcr.io/merchantprotocol/sulla-agent:local';
+const REFERENCE = `ghcr.io/praxeic/sulla-agent@sha256:${ 'a'.repeat(64) }`;
+const TAG = 'ghcr.io/praxeic/sulla-agent:sha-older';
+const LOCAL_ALIAS = 'ghcr.io/praxeic/sulla-agent:local';
 const OLD = new Date(NOW - 60 * 24 * 60 * 60 * 1000).toISOString();
 const UNIQUE_BYTES = 2_000_000_000;
 
@@ -51,7 +51,7 @@ class FakeStorageRetentionRuntime implements StorageRetentionRuntime {
     this.pins = options.pins ?? {
       complete: true,
       references: [],
-      managedRepositories: ['ghcr.io/merchantprotocol/sulla-agent'],
+      managedRepositories: ['ghcr.io/praxeic/sulla-agent'],
       imageIds: [],
     };
     this.containerState = options.containerState;
@@ -86,7 +86,7 @@ class FakeStorageRetentionRuntime implements StorageRetentionRuntime {
     if (dockerArgs[0] === 'container' && dockerArgs[1] === 'ls') return this.invalidContainerInventory ? 'not-a-container-id\n' : this.containerState ? `sha256:${ CONTAINER_ID }\n` : '';
     if (dockerArgs[0] === 'system' && dockerArgs[1] === 'df' && dockerArgs[2] === '--verbose') {
       return this.imagePresent
-        ? `Images space usage:\n\nREPOSITORY  TAG  IMAGE ID  CREATED  SIZE  SHARED SIZE  UNIQUE SIZE  CONTAINERS\nghcr.io/merchantprotocol/sulla-agent  sha-older  ${ IMAGE_ID.slice(0, 12) }  60 days ago  2GB  0B  2GB  0\n\nContainers space usage:\n`
+        ? `Images space usage:\n\nREPOSITORY  TAG  IMAGE ID  CREATED  SIZE  SHARED SIZE  UNIQUE SIZE  CONTAINERS\nghcr.io/praxeic/sulla-agent  sha-older  ${ IMAGE_ID.slice(0, 12) }  60 days ago  2GB  0B  2GB  0\n\nContainers space usage:\n`
         : 'Images space usage:\n\nREPOSITORY  TAG  IMAGE ID  CREATED  SIZE  SHARED SIZE  UNIQUE SIZE  CONTAINERS\n\nContainers space usage:\n';
     }
     if (dockerArgs[0] === 'system' && dockerArgs[1] === 'df') {

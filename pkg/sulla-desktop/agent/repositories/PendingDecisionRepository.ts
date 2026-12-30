@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
@@ -132,14 +132,15 @@ export class PendingDecisionRepository {
     return rows.map(row => row.id);
   }
 
-  /** One ancestry step for card placement: whether this delegated thread has its own visible tab, and its parent chat. */
+  /** One ancestry step for card placement: whether this hidden task was promoted to a tab, and its parent chat. */
   async cardHop(threadId: string): Promise<DecisionCardHop | null> {
     const rows = await this.client.query<DecisionCardHop>(`WITH candidate_tasks AS MATERIALIZED (
         SELECT job_id, task_index, visibility FROM agent_job_tasks
         WHERE thread_id = $1 AND thread_id IS NOT NULL
       )
       SELECT j.parent_thread_id AS "parentThreadId", j.parent_channel AS "parentChannel",
-        (j.visibility = 'tab' OR candidate.visibility = 'tab' OR COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE)) AS visible
+        (j.visibility IS DISTINCT FROM 'tab' AND COALESCE(candidate.visibility, 'hidden') <> 'tab'
+          AND COALESCE(((j.tasks -> candidate.task_index)->>'promotedToTab')::boolean, FALSE)) AS "promotedToTab"
       FROM candidate_tasks candidate JOIN agent_jobs j ON j.job_id = candidate.job_id
       ORDER BY j.created_at DESC, candidate.task_index ASC LIMIT 1`, [threadId]);
     return rows[0] ?? null;
@@ -234,7 +235,7 @@ export class PendingDecisionRepository {
     const rows = await this.client.query<{ record: DecisionRecord }>(`WITH interrupted AS (
       UPDATE agent_inbox_messages SET delivered_at=NOW(),lease_owner=NULL,lease_expires_at=NULL
       WHERE kind IN ('human','decision') AND message_id LIKE 'decision-answer:%' AND delivered_at IS NULL
-        AND NOT (receiver_thread_id=ANY($1::text[])) AND ids->>'decisionDelivery'='processing' AND (lease_expires_at IS NULL OR lease_expires_at < NOW()) RETURNING message_id
+        AND NOT (receiver_thread_id=ANY($1::text[])) AND ids->>'decisionDelivery'='processing' AND lease_owner IS NULL RETURNING message_id
     ) UPDATE human_decisions SET record=record || '{"answerDelivery":"interrupted","attention":"active"}'::jsonb,updated_at=NOW()
       WHERE ('decision-answer:' || id) IN (SELECT message_id FROM interrupted) RETURNING record`, [locallyOwnedThreads]);
     return rows.map(row => row.record);

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -16,8 +16,8 @@ import type { RetentionAdapterContext } from './StorageRetentionAdapterPort';
 
 const NOW = Date.parse('2026-12-04T12:00:00.000Z');
 const OLD = new Date(NOW - 30 * 24 * 60 * 60 * 1000).toISOString();
-const DIGEST = `ghcr.io/merchantprotocol/sulla-agent@sha256:${ 'a'.repeat(64) }`;
-const TAG = 'ghcr.io/merchantprotocol/sulla-agent:sha-older';
+const DIGEST = `ghcr.io/praxeic/sulla-agent@sha256:${ 'a'.repeat(64) }`;
+const TAG = 'ghcr.io/praxeic/sulla-agent:sha-older';
 const IMAGE_ID = 'b'.repeat(64);
 
 const image = (overrides: Partial<DockerImageRetentionImage> = {}): DockerImageRetentionImage => ({
@@ -42,7 +42,7 @@ const snapshot = (overrides: Partial<DockerImageRetentionSnapshot> = {}): Docker
   usedBytes: 1000,
   images: [image()],
   containers: [],
-  pins: { complete: true, references: [], managedRepositories: ['ghcr.io/merchantprotocol/sulla-agent'] },
+  pins: { complete: true, references: [], managedRepositories: ['ghcr.io/praxeic/sulla-agent'] },
   ...overrides,
 });
 
@@ -74,11 +74,11 @@ describe('DockerImageRetentionAdapter', () => {
   // risk: data-loss — an eligible-looking digest must remain protected if a
   // running/stopped container or any deployment/rollback pin references it.
   it('plans only a re-pullable managed digest that no container or pin references', async() => {
-    const pinned = image({ id: 'c'.repeat(64), repoDigests: [`ghcr.io/merchantprotocol/sulla-agent@sha256:${ 'c'.repeat(64) }`], repoTags: ['ghcr.io/merchantprotocol/sulla-agent:rollback'] });
-    const local = image({ id: 'd'.repeat(64), repoDigests: [`ghcr.io/merchantprotocol/sulla-agent@sha256:${ 'd'.repeat(64) }`], repoTags: ['ghcr.io/merchantprotocol/sulla-agent:local-debug'] });
-    const ambiguous = image({ id: 'e'.repeat(64), repoDigests: [DIGEST, `ghcr.io/merchantprotocol/sulla-agent@sha256:${ 'e'.repeat(64) }`] });
-    const running = image({ id: 'f'.repeat(64), repoDigests: [`ghcr.io/merchantprotocol/sulla-agent@sha256:${ 'f'.repeat(64) }`], repoTags: ['ghcr.io/merchantprotocol/sulla-agent:running'] });
-    const stopped = image({ id: '1'.repeat(64), repoDigests: [`ghcr.io/merchantprotocol/sulla-agent@sha256:${ '1'.repeat(64) }`], repoTags: ['ghcr.io/merchantprotocol/sulla-agent:stopped'] });
+    const pinned = image({ id: 'c'.repeat(64), repoDigests: [`ghcr.io/praxeic/sulla-agent@sha256:${ 'c'.repeat(64) }`], repoTags: ['ghcr.io/praxeic/sulla-agent:rollback'] });
+    const local = image({ id: 'd'.repeat(64), repoDigests: [`ghcr.io/praxeic/sulla-agent@sha256:${ 'd'.repeat(64) }`], repoTags: ['ghcr.io/praxeic/sulla-agent:local-debug'] });
+    const ambiguous = image({ id: 'e'.repeat(64), repoDigests: [DIGEST, `ghcr.io/praxeic/sulla-agent@sha256:${ 'e'.repeat(64) }`] });
+    const running = image({ id: 'f'.repeat(64), repoDigests: [`ghcr.io/praxeic/sulla-agent@sha256:${ 'f'.repeat(64) }`], repoTags: ['ghcr.io/praxeic/sulla-agent:running'] });
+    const stopped = image({ id: '1'.repeat(64), repoDigests: [`ghcr.io/praxeic/sulla-agent@sha256:${ '1'.repeat(64) }`], repoTags: ['ghcr.io/praxeic/sulla-agent:stopped'] });
     const owner = new FakeDockerImageOwner(snapshot({
       images: [image(), pinned, local, ambiguous, running, stopped],
       containers: [
@@ -87,8 +87,8 @@ describe('DockerImageRetentionAdapter', () => {
       ],
       pins: {
         complete: true,
-        references: ['ghcr.io/merchantprotocol/sulla-agent:rollback'],
-        managedRepositories: ['ghcr.io/merchantprotocol/sulla-agent'],
+        references: ['ghcr.io/praxeic/sulla-agent:rollback'],
+        managedRepositories: ['ghcr.io/praxeic/sulla-agent'],
       },
     }));
     const cleanup = adapter(owner);
@@ -161,7 +161,7 @@ describe('DockerImageRetentionAdapter', () => {
   // risk: data-loss — immutable bundled image IDs remain protected even when a tag changes.
   it('protects a config-digest image ID recorded in the bundled pin inventory', async() => {
     const owner = new FakeDockerImageOwner(snapshot({ pins: {
-      complete: true, references: [], managedRepositories: ['ghcr.io/merchantprotocol/sulla-agent'], imageIds: [IMAGE_ID],
+      complete: true, references: [], managedRepositories: ['ghcr.io/praxeic/sulla-agent'], imageIds: [IMAGE_ID],
     } }));
     const cleanup = adapter(owner);
     const usage = await cleanup.inspect(context());

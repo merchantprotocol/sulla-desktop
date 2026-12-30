@@ -16,7 +16,7 @@
   },
   "$defs": {
     "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?$" },
-    "image": { "type": "object", "additionalProperties": false, "required": ["repository", "digest"], "properties": { "repository": { "type": "string", "pattern": "^ghcr\\.io/merchantprotocol/sulla-[a-z0-9-]+$" }, "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } } },
+    "image": { "type": "object", "additionalProperties": false, "required": ["repository", "digest"], "properties": { "repository": { "type": "string", "pattern": "^ghcr\\.io/praxeic/sulla-[a-z0-9-]+$" }, "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } } },
     "range": { "type": "object", "additionalProperties": false, "required": ["min", "max"], "properties": { "min": { "type": "integer", "minimum": 0 }, "max": { "type": "integer", "minimum": 0 } } }
   }
 }

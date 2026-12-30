@@ -1,12 +1,14 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import Module from 'node:module';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatRunStateIpcController } from '@pkg/main/chatRunStateIpc';
+import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { GraphRegistry } from '../../../services/GraphRegistry';
 import { SullaLogger, type ConversationEvent, type TrainingLogExportPort } from '../../../services/SullaLogger';
 import type { AgentTranscriptRuntimePort } from '../../../services/AgentTranscriptRuntime';
@@ -14,15 +16,10 @@ import type { TranscriptAcceptOutcome } from '../../../services/AgentTranscriptD
 import type { SealedTranscriptEvent } from '../../../services/AgentTranscriptWalletSeal';
 import type { LegacyTranscriptImportCounts } from '../../../services/LegacyTranscriptImporter';
 
-const stopLoggerRef = vi.hoisted(() => ({ current: null as any, useActualLogger: false }));
+const stopLoggerRef = { current: null as any, useActualLogger: false };
+let actualGetConversationLogger: null | (() => any) = null;
+const originalModuleLoad = (Module as any)._load;
 
-vi.mock('../../../services/ConversationLogger', async() => {
-  const actual = await vi.importActual<typeof import('../../../services/ConversationLogger')>('../../../services/ConversationLogger');
-  return {
-    ...actual,
-    getConversationLogger: () => stopLoggerRef.useActualLogger ? actual.getConversationLogger() : stopLoggerRef.current,
-  };
-});
 vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/sulla-chat-stall-stop-unit-logs' }));
 
 vi.mock('../../../tools/agents/jobRegistry', async() => {
@@ -52,6 +49,7 @@ class RecordingTranscriptRuntime implements AgentTranscriptRuntimePort {
   }
 
   async flushThread(): Promise<boolean> { return true }
+  async flushAll(): Promise<boolean> { return true }
   forgetPromptState(): void {}
   async backfill(): Promise<LegacyTranscriptImportCounts> {
     return { files: 0, lines: 0, inserted: 0, skipped: 0, malformed: 0, errors: 0 };
@@ -70,6 +68,18 @@ class ThrowingTrainingLogExport implements TrainingLogExportPort {
 
   forgetConversation(): void {}
 }
+
+beforeEach(async() => {
+  actualGetConversationLogger ??= (await vi.importActual<typeof import('../../../services/ConversationLogger')>(
+    '../../../services/ConversationLogger'
+  )).getConversationLogger;
+  (vi.spyOn as any)(Module, '_load').mockImplementation((request: string, parent: unknown, isMain: boolean) => {
+    if (request === './ConversationLogger') {
+      return { getConversationLogger: () => stopLoggerRef.useActualLogger ? actualGetConversationLogger!() : stopLoggerRef.current };
+    }
+    return originalModuleLoad.call(Module, request, parent, isMain);
+  });
+});
 
 afterEach(() => {
   stopLoggerRef.current = null;
@@ -134,15 +144,48 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
     service.activeAborts = new Map([['mobile-relay|cross-channel-thread', {}]]);
+    service.completionWakeFlights = new Map();
+    service.readinessWaits = new Map();
     const handlers = new Map<string, (...args: any[]) => any>();
     const ipc = { handle: (channel: string, handler: (...args: any[]) => any) => handlers.set(channel, handler) };
     const agentWindows = { isAgentWebContents: (sender: unknown) => sender === 'agent-window' };
     new ChatRunStateIpcController(ipc, agentWindows, () => service).register();
     const runState = handlers.get('chat:run-state')!;
 
-    expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'cross-channel-thread')).toBe(true);
-    expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'idle-thread')).toBe(false);
+    expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'cross-channel-thread')).toBe('running');
+    expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'idle-thread')).toBe('idle');
     expect(await runState({ sender: 'desktop-window' }, 'sulla-desktop', 'cross-channel-thread')).toBeNull();
+  });
+
+  it('reports a turn admitted at dispatch while readiness is still pending and before activeAborts is set', async() => {
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    let releaseReadiness!: () => void;
+    const readiness = new Promise<void>(resolve => { releaseReadiness = resolve; });
+    const wait = vi.spyOn(AgentReadinessStatus, 'wait').mockImplementation(() => readiness);
+    const service = Object.create(BackendGraphWebSocketService.prototype) as any;
+    Object.assign(service, {
+      activeAborts: new Map(),
+      completionWakeFlights: new Map(),
+      dispatchedRuns: new Set(),
+      heartbeatTurnGates: new Map(),
+      readinessWaits: new Map(),
+      executeReadyTurn: vi.fn(async() => 'accepted'),
+    });
+    const dispatch = service.dispatchToAgent('desktop', 'sulla-desktop', 'hello', 'pending-thread');
+
+    expect(service.activeAborts.size).toBe(0);
+    const handlers = new Map<string, (...args: any[]) => any>();
+    const ipc = { handle: (channel: string, handler: (...args: any[]) => any) => handlers.set(channel, handler) };
+    const agentWindows = { isAgentWebContents: (sender: unknown) => sender === 'agent-window' };
+    new ChatRunStateIpcController(ipc, agentWindows, () => service).register();
+
+    await expect(handlers.get('chat:run-state')!({ sender: 'agent-window' }, 'desktop', 'pending-thread')).resolves.toBe('running');
+    expect(wait).toHaveBeenCalledOnce();
+
+    releaseReadiness();
+    await expect(dispatch).resolves.toBe('accepted');
+    expect(await handlers.get('chat:run-state')!({ sender: 'agent-window' }, 'desktop', 'pending-thread')).toBe('idle');
+    wait.mockRestore();
   });
 
   it('snapshots immutable Stop diagnostics, aborts before deferred persistence, and contains writer rejection', async() => {

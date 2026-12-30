@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -86,6 +86,12 @@ export interface ToolCallNodeConfig {
   toolName: string;
   /** Default parameter values — keys are param names, values support {{variable}} syntax */
   defaults: Record<string, string>;
+  /**
+   * When true, a failed call (non-zero exit, success:false, error payload)
+   * records the failure text as this node's output (marked `failed: true`) and
+   * the run continues. When false/omitted the run fails.
+   */
+  continueOnError?: boolean;
 }
 
 export interface IntegrationCallNodeConfig {
@@ -107,7 +113,11 @@ export interface FunctionNodeConfig {
    * derived from the function's own function.yaml — not picked here.
    */
   functionRef:         string;
-  /** Input value bindings. Values support {{variable}} template syntax. */
+  /**
+   * Input value bindings. Values support {{variable}} template syntax. Hand-written
+   * YAML may also carry typed JSON values (e.g. `prod: true`); the walker passes
+   * those through unchanged.
+   */
   inputs:              Record<string, string>;
   /**
    * Integration → account binding. Keys are integration slugs the function declared.
@@ -118,6 +128,8 @@ export interface FunctionNodeConfig {
   integrationAccounts: Record<string, string | null>;
   /** Override the function's declared timeout (e.g. "60s"). Null = use function default. */
   timeoutOverride:     string | null;
+  /** Same as ToolCallNodeConfig.continueOnError: record the failure and keep going instead of failing the run. */
+  continueOnError?:    boolean;
 }
 
 export interface RouterNodeConfig {
@@ -170,6 +182,11 @@ export interface UserInputNodeConfig {
 export interface ResponseNodeConfig {
   /** Template string for the response. Supports {{variable}} syntax. When empty, passes through upstream output. */
   responseTemplate: string;
+  /**
+   * Opt into an Agent-written response. Default false: the runtime emits the
+   * rendered template (or upstream passthrough) directly without starting an Agent.
+   */
+  respondWithAgent?: boolean;
 }
 
 export interface TransferNodeConfig {

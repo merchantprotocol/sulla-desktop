@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -43,7 +43,7 @@ export class ImageIndexPlatformPolicy {
 /** Selects the entries the platform check applies to: pinned, always-loaded GHCR images. */
 export class PinnedImageSelector {
   static readonly registry = 'ghcr.io';
-  static readonly namespace = 'merchantprotocol/';
+  static readonly namespace = 'praxeic/';
 
   select(images: ManifestEntry[]): ManifestEntry[] {
     return images.filter(image => !image.onDemand && this.isPinned(image.source));

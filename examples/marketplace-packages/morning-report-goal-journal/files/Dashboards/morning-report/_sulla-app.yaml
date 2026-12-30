@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+version: 1
+name: Morning Report & Goal Journal
+description: Daily operational briefing, 12-week to daily Rule-of-3 goal progress, and live Morning/Evening accountability check-in funnel.
+entry: index.html
+pages:
+  - index.html
+  - checkin-funnel.html
+files:
+  enabled: true
+  read:
+    - ".json"
+    - ".md"
+  write:
+    - ".json"
+  maxFileBytes: 1048576
+chat:
+  enabled: true
+  agentId: goal-coach
+  allowedThreadKeys:
+    - morning-checkin
+    - evening-autopsy
+    - default
+  maxTurnsPerMinute: 10
+  maxMessageBytes: 32768

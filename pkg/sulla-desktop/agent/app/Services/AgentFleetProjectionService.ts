@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
@@ -27,6 +27,12 @@ export interface AgentFleetRequest {
   callerThreadId?: string;
   limit?: number;
   includeFinished?: boolean;
+  /**
+   * Presentation reads (per-turn sub-agent directory, check_agent_jobs list) may reuse a lineage
+   * snapshot up to PRESENTATION_MAX_STALE_MS old even after unrelated job writes. Lifecycle and
+   * by-id reads omit it and keep the strict write-version check.
+   */
+  presentation?: boolean;
 }
 
 type FleetObject = Record<string, unknown>;
@@ -44,6 +50,11 @@ interface FleetReadContext {
 
 /** Authoritative, lineage-enriched fleet read model consumed by agent supervision tools. */
 export class AgentFleetProjectionService {
+  /** Status changes reach presentation readers within this bound; every job write would otherwise miss the cache. */
+  static readonly PRESENTATION_MAX_STALE_MS = 5_000;
+  /** The ` account=<ref>` part of a QuotaWaitParkingPolicy `[quota-wait provider=… account=…]` marker. */
+  private static readonly QUOTA_WAIT_ACCOUNT = /(?<=\[quota-wait provider=[^\s\]]+) account=[^\]]*/gi;
+
   constructor(
     private readonly states: AgentStateService,
     private readonly telemetry: AgentFleetTelemetryReader,
@@ -56,7 +67,10 @@ export class AgentFleetProjectionService {
 
   async list(request: AgentFleetRequest): Promise<FleetJobView[]> {
     const all = request.scope === 'mine'
-      ? await this.states.descendants(this.requiredCaller(request.callerThreadId), { includeReports: true })
+      ? await this.states.descendants(this.requiredCaller(request.callerThreadId), {
+        includeReports: true,
+        ...(request.presentation ? { maxStaleMs: AgentFleetProjectionService.PRESENTATION_MAX_STALE_MS } : {}),
+      })
       // The user-facing all-jobs list is a compact projection. `jobs()` hydrates the entire
       // durable table (including inline result JSON) and is reserved for reconciliation.
       : await this.states.list(request.limit ?? 25, request.includeFinished ?? true, true);
@@ -215,6 +229,7 @@ export class AgentFleetProjectionService {
       latestCheckin: this.checkin(latestCheckin, !detailed),
       descendantsRunning: context.waits.runningDescendantsOf(task),
       wakeAt: task.wakeAt ? new Date(task.wakeAt).toISOString() : null,
+      ...this.waitReasonField(task),
       stranded: stranded ? { ...stranded, detectedAt: 0, alertedAt: 0 } : null,
       result: task.result,
       completion: task.completion,
@@ -223,6 +238,18 @@ export class AgentFleetProjectionService {
       openReviewItems: this.openReviewItemsFor(context.reviews[job.jobId] ?? [], taskIndex),
       ...(detailed ? { checkins: (telemetry?.checkins ?? []).map(item => this.checkin(item, false)) } : {}),
     };
+  }
+
+  /**
+   * The durable wait reason, only while the task is parked, so readers (e.g.
+   * the workflow service's AgentJobOutcomeExtractor) can see a
+   * `[quota-wait provider=…]` park and fail fast with the reset time. The
+   * marker's `account=` reference (a hash of the account key) is removed:
+   * it identifies the account and no reader of this view needs it.
+   */
+  private waitReasonField(task: AgentJobTask): { waitReason?: string } {
+    if (task.status !== 'parked' || typeof task.waitReason !== 'string' || !task.waitReason.trim()) return {};
+    return { waitReason: task.waitReason.replace(AgentFleetProjectionService.QUOTA_WAIT_ACCOUNT, '') };
   }
 
   private openReviewItemsFor(items: AgentJobReviewItem[], taskIndex: number): FleetReviewItemView[] {

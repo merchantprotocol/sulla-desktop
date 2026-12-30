@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -77,6 +77,27 @@ describe('DecisionRouteResolver', () => {
 
     await expect(resolver.resolve('a', 'channel-a')).resolves.toEqual([
       { threadId: 'b', channel: 'channel-b', agentId: 'human', kind: 'human' },
+    ]);
+  });
+
+  it('walks a hidden sub-agent past its promoted-tab parent to the originating root and human', async() => {
+    // risk: routing — a promoted-tab ancestor must not truncate the escalation chain.
+    const resolver = new DecisionRouteResolver(new TaskMap(new Map([
+      ['hidden-worker', {
+        jobId: 'job-worker', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
+        parentThreadId: 'promoted-tab', parentChannel: 'sulla-desktop', parentJobId: 'job-tab',
+      }],
+      ['promoted-tab', {
+        jobId: 'job-tab', taskIndex: 0, jobStatus: 'running', taskStatus: 'running',
+        agentId: 'delivery-lead', label: 'Delivery lead',
+        parentThreadId: 'origin-root', parentChannel: 'sulla-desktop', parentJobId: null,
+      }],
+    ])));
+
+    await expect(resolver.resolve('hidden-worker', 'worker-channel')).resolves.toEqual([
+      { threadId: 'promoted-tab', channel: 'sulla-desktop', agentId: 'delivery-lead', label: 'Delivery lead', jobId: 'job-tab', taskIndex: 0, kind: 'agent' },
+      { threadId: 'origin-root', channel: 'sulla-desktop', agentId: 'sulla-desktop', kind: 'agent' },
+      { threadId: 'origin-root', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
     ]);
   });
 });

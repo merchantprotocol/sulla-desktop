@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -18,7 +18,7 @@ export interface HeartbeatAgentModelOwnership {
   modelChoice?: AgentModelChoice;
 }
 
-/** One definition of whether an agent owns its Heartbeat model, shared by runtime and Preferences. */
+/** One definition of whether an agent owns a model route, shared by runtime and Preferences. */
 export class HeartbeatModelOwnershipPolicy {
   isExplicitNonDefaultChoice(value: unknown): value is AgentModelChoice {
     if (!isAgentModelChoice(value)) return false;
@@ -44,9 +44,5 @@ export class HeartbeatModelOwnershipPolicy {
     }
 
     return { hasOwnModel: false };
-  }
-
-  effectiveChoice(heartbeatDefault: AgentModelChoice, agentChoice: AgentModelChoice | undefined, hasOwnModel: boolean): AgentModelChoice {
-    return hasOwnModel && agentChoice ? agentChoice : heartbeatDefault;
   }
 }

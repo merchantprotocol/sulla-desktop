@@ -1,6 +1,6 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
@@ -68,6 +68,18 @@
               />
             </div>
             <div
+              v-else-if="entry.kind === 'milestone'"
+              :ref="el => registerStandardRow(entry.id, el)"
+              class="report-entry milestone-report-entry"
+            >
+              <ChildJobMilestonePill
+                :milestone="entry.milestone"
+                :root-thread-id="rootThreadId"
+                :expanded="entry.expanded"
+                @toggle="milestoneExpansion.toggle($event)"
+              />
+            </div>
+            <div
               v-else
               :ref="el => registerStandardRow(entry.id, el)"
               class="report-entry"
@@ -118,8 +130,11 @@
           v-if="typingIndicator.shouldRender"
           :state="typingIndicator"
           :can-stop="controller.isRunning.value"
+          :can-check-status="!controller.remoteRunning.value"
+          :checking-status="manualChecking"
           @stop="controller.stop()"
           @retry="resend"
+          @check-status="checkRunState"
         />
       </div>
     </div>
@@ -141,6 +156,8 @@ import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import AgentBrowserCard from '../browser/AgentBrowserCard.vue';
+import ChildJobMilestonePill from './ChildJobMilestonePill.vue';
+import { ChildJobMilestoneExpansionState, ChildJobMilestoneProjection, type StandardTranscriptEntry } from './ChildJobMilestoneProjection';
 import MessageRouter from './MessageRouter.vue';
 import DetailedTimeline from './DetailedTimeline.vue';
 import CitationRow from '../citation/CitationRow.vue';
@@ -161,6 +178,7 @@ import { useResultActivity } from '../../composables/useResultActivity';
 import { THREAD_AGENT_ACTIVITY_KEY } from '../../composables/useThreadAgentActivity';
 import { ChatDecisions } from '../../composables/useChatDecisions';
 import { ApprovalTranscriptProjector } from '../../services/ApprovalTranscriptProjector';
+import { CHAT_RUN_STATE_RECONCILER_KEY } from '../../services/ChatRunStateReconciler';
 import { useScrollAnchor } from '../../composables/useScrollAnchor';
 import { useChatController } from '../../controller/useChatController';
 import { LineTimeKey, LineTimes } from '../../messages/lineTime';
@@ -173,21 +191,28 @@ import { TypingIndicatorInputBuilder } from './TypingIndicatorInputBuilder';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
 import { CHAT_ACTION_TOAST_KEY } from '../../services/browser/ChatActionToastController';
 import { INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
-import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection, type RenderedTranscriptEntry } from '../../services/browser/InlineBrowserTranscriptProjection';
+import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } from '../../services/browser/InlineBrowserTranscriptProjection';
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
+const reconciler = inject(CHAT_RUN_STATE_RECONCILER_KEY, null);
 const browserSessions = inject(INLINE_BROWSER_SESSION_STORE_KEY);
 if (!browserSessions) throw new Error('Transcript requires the ChatPage inline browser session store.');
 const actionToasts = inject(CHAT_ACTION_TOAST_KEY);
 if (!actionToasts) throw new Error('Transcript requires the ChatPage chat action toast controller.');
 const browserExpansion = new InlineBrowserCardExpansionState();
 const browserProjection = new InlineBrowserTranscriptProjection();
+const milestoneExpansion = new ChildJobMilestoneExpansionState();
+const milestoneProjection = new ChildJobMilestoneProjection();
 const rootThreadId = computed(() => controller.thread.value.backendThreadId ?? controller.thread.value.id);
 const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadId.value));
-watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
+watch(rootThreadId, rootId => {
+  milestoneExpansion.sync(rootId);
+  void browserSessions.load(rootId);
+}, { immediate: true });
 watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThreadId.value), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
+const manualChecking = computed(() => reconciler?.checking.value ?? false);
 const dialogue = ref<HTMLElement | null>(null);
 const inheritedScrollMemory = inject<TranscriptScrollMemory | undefined>(TRANSCRIPT_SCROLL_MEMORY_KEY, undefined);
 const scrollMemory = inheritedScrollMemory ?? new TranscriptScrollMemory(typeof window === 'undefined' ? undefined : window.localStorage);
@@ -228,11 +253,22 @@ const transcriptEntries = computed(() => reporting.standardEntries(
   controller.isRunning.value,
 ));
 const transcriptEntryIndex = computed(() => new Map(transcriptEntries.value.map((entry, index) => [entry.id, index] as const)));
-const renderedEntries = computed(() => browserProjection.project(
-  transcriptEntries.value,
-  chatBrowserSessions.value,
-  rootThreadId.value,
-  browserExpansion,
+const milestoneAgents = computed(() => threadAgentActivity?.projection.value.agents.map(agent => agent.row) ?? agentState?.snapshot.value.rows ?? []);
+const renderedEntries = computed<StandardTranscriptEntry[]>(() => milestoneProjection.project(
+  browserProjection.project(
+    transcriptEntries.value,
+    chatBrowserSessions.value,
+    rootThreadId.value,
+    browserExpansion,
+  ),
+  {
+    rootThreadId: rootThreadId.value,
+    agents: milestoneAgents.value,
+    traceHistories: threadAgentActivity?.traceHistories.value,
+    messages: transcriptMessages.value,
+    alreadyScoped: Boolean(threadAgentActivity),
+  },
+  milestoneExpansion,
 ));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {
@@ -289,6 +325,7 @@ watch(() => controller.thread.value.id, (_, previousThreadId) => {
   pendingRestoreThreadId = null;
   loadingOlder = false;
   historyExhausted = false;
+  reconciler?.setStalled(false);
   resetWindowingControllers();
   void nextTick().then(() => restoreSavedScrollPosition(controller.thread.value.id));
 }, { flush: 'sync' });
@@ -404,16 +441,17 @@ const detailedWindowEntries = computed<DetailedWindowEntry[]>(() => {
   }));
 });
 const standardWindowEntries = computed(() => renderedEntries.value.filter(entry =>
-  entry.kind === 'browser' || !replyCitations.value.attached.has(entry.id)));
+  entry.kind === 'browser' || entry.kind === 'milestone' || !replyCitations.value.attached.has(entry.id)));
 const windowingRevision = ref(0);
 const resizeObserverFactory = typeof ResizeObserver === 'undefined'
   ? undefined
   : (callback: ResizeObserverCallback) => new ResizeObserver(callback);
-const standardWindowing = new TranscriptWindowingController<RenderedTranscriptEntry>({
+const standardWindowing = new TranscriptWindowingController<StandardTranscriptEntry>({
   idOf: entry => entry.id,
-  anchorMessageIdOf: entry => entry.kind === 'browser' ? undefined : entry.sourceId,
+  anchorMessageIdOf: entry => (entry.kind === 'browser' || entry.kind === 'milestone') ? undefined : entry.sourceId,
   estimateHeightOf: entry => {
     if (entry.kind === 'browser') return entry.expanded ? 320 : 74;
+    if (entry.kind === 'milestone') return entry.expanded ? 220 : 52;
     if (entry.kind === 'activity') return 36;
     switch (entry.message.kind) {
       case 'user': return 68;
@@ -489,7 +527,7 @@ function detailedListStart(): number {
   return root.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop + paddingTop;
 }
 
-function activeWindowing(): TranscriptWindowingController<RenderedTranscriptEntry> | TranscriptWindowingController<DetailedWindowEntry> {
+function activeWindowing(): TranscriptWindowingController<StandardTranscriptEntry> | TranscriptWindowingController<DetailedWindowEntry> {
   return props.reportingLevel === 'debug' ? detailedWindowing : standardWindowing;
 }
 
@@ -705,6 +743,17 @@ const typingInput = computed(() => typingInputBuilder.build({
   retryAvailable: canRetryLatestUserMessage.value,
 }));
 watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
+async function checkRunState(): Promise<void> {
+  if (controller.remoteRunning.value) return;
+  await reconciler?.checkNow({ manual: true });
+}
+watch(() => typingInput.value.needsRunStateVerification, needsVerification => {
+  if (needsVerification && !controller.remoteRunning.value) void reconciler?.checkNow();
+}, { immediate: true, flush: 'sync' });
+watch(() => typingIndicator.kind === 'stalled' && !controller.remoteRunning.value, stalled => {
+  reconciler?.setStalled(stalled);
+  if (stalled) void reconciler?.checkNow();
+}, { immediate: true, flush: 'sync' });
 // The detailed timeline reads typingIndicator, so its eager window watcher must run after
 // typingIndicator is declared; registering it earlier threw a TDZ ReferenceError on mount.
 watch(detailedWindowEntries, entries => detailedWindowing.setItems(entries), { immediate: true, flush: 'sync' });
@@ -723,7 +772,11 @@ const stopSnapshotUnsubscribe = controller.on('stopRequested', () => {
     at: now,
   });
 });
-onBeforeUnmount(() => { typingState.dispose(); stopSnapshotUnsubscribe(); });
+onBeforeUnmount(() => {
+  reconciler?.setStalled(false);
+  typingState.dispose();
+  stopSnapshotUnsubscribe();
+});
 
 const showTodayMarker = computed(() => controller.messages.value.length > 0);
 const todayLabel = computed(() => {

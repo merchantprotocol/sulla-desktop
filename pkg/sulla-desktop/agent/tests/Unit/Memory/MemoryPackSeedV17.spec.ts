@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -103,13 +103,13 @@ describe('core memory seed v18 pack contract and v16 -> v18 upgrade safety', () 
     const loader = new MemoryPackLoader(parser, new MemoryPackDomainEntryBuilder(), undefined, undefined, undefined, () => seedDir);
     const builder = new MemoryPackDomainEntryBuilder();
 
-    expect(MEMORY_SEED_VERSION).toBe(18);
+    expect(MEMORY_SEED_VERSION).toBe(21);
 
     const files = parser.readDirectory(seedDir);
     expect(loader.validate(files, MEMORY_SEED_WORKER)).toEqual([]);
 
     const pack = parser.parse(files, MEMORY_SEED_WORKER);
-    expect(pack.version).toBe(18);
+    expect(pack.version).toBe(21);
 
     const filesMemorySubject = pack.subjects.find(subject => subject.slug === 'sulla-files-memory');
     expect(filesMemorySubject).toBeDefined();

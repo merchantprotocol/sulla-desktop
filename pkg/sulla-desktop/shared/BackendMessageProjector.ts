@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -214,7 +214,7 @@ export class BackendMessageProjector {
       } as SullaMessage };
     }
     if (b.kind === 'html') return { handled: true, message: { id, kind: 'html', createdAt, html: b.content ?? '', agentReporting: b.agentReporting } as HtmlMessage };
-    if (b.kind === 'speak') return { handled: true, message: null };
+    if (b.kind === 'speak' || b.kind === 'status_report') return { handled: true, message: null };
     if (b.kind === 'notice' && b.memoryWaitNoticeId) return { handled: true, message: {
       id, kind: 'notice', createdAt, text: b.content ?? '', title: 'Status', memoryWait: true,
     } as NoticeMessage };

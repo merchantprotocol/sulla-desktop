@@ -1,9 +1,19 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 export type AgentContainerPruneTrigger = 'timer' | 'pressure' | 'manual';
 export type AgentContainerPrunePath = 'timer' | 'pressure';
+export type AgentContainerRecoveryBackupFailureCode =
+  | 'headroom'
+  | 'copy-cap'
+  | 'bundle-create'
+  | 'bundle-verify'
+  | 'diff'
+  | 'ls-files'
+  | 'status'
+  | 'timeout'
+  | 'unknown';
 
 export interface DiskUsageReading {
   usedPercent: number;
@@ -47,12 +57,25 @@ export type AgentContainerJobState =
   | { status: 'missing-job' }
   | { status: 'unknown' };
 
-/** Docker-only evidence for chat containers, which have no durable delegated-job row. */
+/**
+ * Evidence for a top-level chat container (no delegated-job row of its own): whether its thread
+ * still owns a nonterminal delegated job. A failed lookup is `{ status: 'unknown' }`, never this.
+ */
 export interface AgentContainerChatLifecycleEvidence {
   status: 'chat-lifecycle';
+  threadActive: boolean;
 }
 
-export type AgentContainerPruneEvidence = AgentContainerJobState | AgentContainerChatLifecycleEvidence;
+/**
+ * The container's chat or job is live by the runtime signals epic B uses (AgentContainerOwnerLivenessGuard).
+ * Every policy keeps it, on every path, whatever its durable status or age says (R0).
+ */
+export interface AgentContainerOwnerLiveEvidence {
+  status: 'owner-live';
+  reason: string;
+}
+
+export type AgentContainerPruneEvidence = AgentContainerJobState | AgentContainerChatLifecycleEvidence | AgentContainerOwnerLiveEvidence;
 
 export interface AgentContainerPruneDecision {
   eligible: boolean;
@@ -69,8 +92,10 @@ export interface RemovedAgentContainer {
   taskIndex?: number;
   finishedAt: string;
   sizeRwBytes: number | null;
-  /** Why the lifecycle removed it (parked/finished/stopped/failed/low-disk); absent on legacy removals. */
+  /** Why the lifecycle removed it (terminal finished/stopped/failed or low-disk); absent on legacy removals. */
   reason?: string;
+  /** Retained bundle + dirty-file backup, when the container had unsafe Git state. */
+  backupPath?: string;
 }
 
 export interface AgentContainerPruneLastResult {

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentContainerCleanupReceipt, AgentContainerLifecycle } from './AgentContainerLauncher';
@@ -16,6 +16,11 @@ export class ParkedContainerLifecycle {
   private current?: AgentContainerLifecycle;
   constructor(initial: AgentContainerLifecycle, private readonly factory: () => Promise<AgentContainerLifecycle>) {
     this.current = initial;
+  }
+
+  /** The live lifecycle's mode; `undefined` while parked (close is then a no-op). */
+  get workspaceMode(): AgentContainerLifecycle['workspaceMode'] {
+    return this.current?.workspaceMode;
   }
 
   execute<T>(action: () => T): T {

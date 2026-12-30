@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { createHash } from 'node:crypto';
@@ -258,7 +258,8 @@ export class AgentTranscriptIngestor {
     const eventTimestamp = timestamp && !Number.isNaN(Date.parse(timestamp))
       ? new Date(timestamp).toISOString()
       : null;
-    const enrichModel = eventType === 'llm_call' || eventType === 'cli_event';
+    const enrichModel = eventType === 'llm_call' || eventType === 'cli_event'
+      || (eventType === 'prompt_snapshot' && event?.snapshotSource === 'cli_event_prompt');
 
     return {
       thread_id: threadId,

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -244,8 +244,9 @@ export class ChatController {
   readonly sidebar:    Ref<SidebarState>;
   readonly connection: Ref<ConnectionState>;
   readonly model:      Ref<ModelDescriptor>;
-  readonly usage:      Ref<TokenUsage>;
-  readonly heartbeat:  Ref<ChatHeartbeatStatus | null>;
+  readonly usage:        Ref<TokenUsage>;
+  readonly heartbeat:    Ref<ChatHeartbeatStatus | null>;
+  readonly statusReport: Ref<string | null>;
 
   // Derived views — read-only computed helpers components can consume.
   readonly messages:       ComputedRef<Message[]>;
@@ -253,6 +254,10 @@ export class ChatController {
   readonly hasQueue:       ComputedRef<boolean>;
   readonly activeArtifact: ComputedRef<Artifact | null>;
   readonly canSend:        ComputedRef<boolean>;
+  /** Monotonically changes whenever a fresh local run or thread replaces the current run. */
+  get runGeneration(): number { return this.runGenerationCounter; }
+  /** Wall-clock time of the latest local composer send; used to bridge renderer/backend admission. */
+  get lastLocalSendAt(): number { return this.lastLocalSendAtValue; }
 
   // Events
   private readonly bus = new EventBus<ChatEvent>();
@@ -297,10 +302,13 @@ export class ChatController {
   private resumeSnapshotGeneration = 0;
   private resumeSnapshotTimer?: ReturnType<typeof setTimeout>;
   private resumeSnapshotRefreshTimer?: ReturnType<typeof setTimeout>;
+  private reconcileIdleHandler?: () => void;
   private queuedSendDispatch: Promise<void> | null = null;
   private readonly dispatchingQueuedIds = new Set<string>();
   /** Local tombstones prevent a racing snapshot from resurrecting retired resume ids. */
   private readonly retiredResumeSendIds = new Set<string>();
+  private runGenerationCounter = 0;
+  private lastLocalSendAtValue = 0;
 
   // Internal timers (voice interim, thinking tick, etc.) — kept as refs
   // on the instance so dispose() can clear them.
@@ -341,6 +349,7 @@ export class ChatController {
     if (opts.threadId && !opts.hydrateFrom) this.liveEdits.begin();
     this.usage = ref(emptyTokenUsage());
     this.heartbeat = ref(null);
+    this.statusReport = ref(initial.thread.statusReport ?? null);
 
     this.messages = computed(() => this.thread.value.messages.filter(message => message.superseded !== true));
     this.isRunning = computed(() => isRunning(this.runState.value));
@@ -373,6 +382,7 @@ export class ChatController {
    * existing watchers or be notified separately.
    */
   newChat(): void {
+    this.runGenerationCounter++;
     // saveDelta writes its durable outbox synchronously before this reset clears
     // the in-memory dirty set. The old thread's outbox is intentionally retained.
     this.flushPersistence();
@@ -393,6 +403,7 @@ export class ChatController {
     this.popover.value = blank.popover;
     this.modals.value = blank.modals;
     this.heartbeat.value = null;
+    this.statusReport.value = null;
     this.bus.emit({ kind: 'threadHydrated', threadId: this.thread.value.id });
   }
 
@@ -437,6 +448,11 @@ export class ChatController {
     }
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
+    // Invalidate in-flight reconciliation before local sends or delegated handlers begin.
+    this.runGenerationCounter++;
+    this.lastLocalSendAtValue = Date.now();
+
+    this.setStatusReport(null);
 
     // Delegation mode — the backend owns message creation & runState.
     // Clear local staging so the composer resets; everything else flows
@@ -824,10 +840,11 @@ export class ChatController {
   }
 
   /** Adapter hook — set after construction so backend stop/continue flow through. */
-  setRunHandlers(handlers: { onStop?: (sendIds: string[]) => void; onContinue?: () => void; onCancelSends?: (sendIds: string[]) => void | Promise<unknown> }): void {
+  setRunHandlers(handlers: { onStop?: (sendIds: string[]) => void; onContinue?: () => void; onCancelSends?: (sendIds: string[]) => void | Promise<unknown>; onReconcileIdle?: () => void }): void {
     this.stopHandler = handlers.onStop;
     this.continueHandler = handlers.onContinue;
     this.cancelSendHandler = handlers.onCancelSends;
+    this.reconcileIdleHandler = handlers.onReconcileIdle;
   }
 
   acknowledgeHumanSend(receipt: HumanSendReceipt): void {
@@ -1112,6 +1129,15 @@ export class ChatController {
     if (current?.threadId === status.threadId && (current.revision ?? 0) > (status.revision ?? 0)) return false;
     this.heartbeat.value = status;
     return true;
+  }
+
+  setStatusReport(report: string | null): void {
+    const normalized = typeof report === 'string' ? report.trim() : '';
+    const next = normalized || null;
+    if (this.statusReport.value === next && (this.thread.value.statusReport ?? null) === next) return;
+    this.statusReport.value = next;
+    this.thread.value = { ...this.thread.value, statusReport: next };
+    this.persist();
   }
 
   setBackendThreadId(threadId: string): void {
@@ -1636,7 +1662,19 @@ export class ChatController {
     const from = this.runState.value;
     const to = nextRunState(from, ev);
     if (to === from) return;
+    const fromMessageId = 'messageId' in from ? from.messageId : undefined;
+    const toMessageId = 'messageId' in to ? to.messageId : undefined;
+    if (isRunning(to) !== isRunning(from) || (isRunning(to) && fromMessageId !== toMessageId)) {
+      this.runGenerationCounter++;
+    }
     this.runState.value = to;
+    const leftLimitPause = from.phase === 'paused' && from.reason === 'limit'
+      && (to.phase !== 'paused' || to.reason !== 'limit');
+    const clearsStatusReport = to.phase === 'idle'
+      || to.phase === 'error'
+      || (to.phase === 'paused' && to.reason !== 'limit')
+      || leftLimitPause;
+    if (clearsStatusReport) this.setStatusReport(null);
     this.bus.emit({ kind: 'runStateChanged', threadId: this.thread.value.id, from, to });
     if (!isRunning(to)) {
       const completedUnconfirmed = this.queue.value.filter(message => message.deliveryStatus === 'accepted_unconfirmed' && !message.cancelledByStop);
@@ -1676,7 +1714,24 @@ export class ChatController {
   restoreActiveRun(): void {
     if (this.isRunning.value) return;
     const lastMessage = this.thread.value.messages.at(-1);
-    this.transitionRun({ type: 'stream', messageId: lastMessage?.id ?? newMessageId() });
+    if (lastMessage?.kind === 'streaming') {
+      this.transitionRun({ type: 'stream', messageId: lastMessage.id });
+      return;
+    }
+    this.transitionRun({ type: 'think', messageId: lastMessage?.id ?? newMessageId() });
+  }
+
+  /** Apply backend-authoritative idle before settling running tool cards. */
+  reconcileIdleFromBackend(cutoff = Date.now(), tabId = this.tabId): void {
+    const wasRunning = this.isRunning.value;
+    if (wasRunning) this.transitionRun({ type: 'idle' });
+    this.reconcileIdleHandler?.();
+    this.settleInterruptedToolSteps(cutoff);
+    if (wasRunning && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sulla:chat-running', {
+        detail: { tabId, running: false },
+      }));
+    }
   }
 
   // ─── Serialization / hydration ──────────────────────────────────
@@ -1898,6 +1953,8 @@ export class ChatController {
     // The backend thread belongs to this tab's persona, not the stored blob.
     // DB-restored blobs often lack it; dropping it left per-chat features
     // (heartbeat, sub-agent cards) unable to find their backend thread.
+    const previousThreadId = this.thread.value.id;
+    const previousBackendThreadId = this.thread.value.backendThreadId;
     const backendThreadId = this.thread.value.backendThreadId ?? state.thread.backendThreadId;
     const mergedMessages = this.mergeMessagesByProducerKey(state.thread.messages, state.thread.messages);
     // Keep every row in a paged database result: its cursor is anchored before
@@ -1926,6 +1983,15 @@ export class ChatController {
     // A hydrated state is a whole thread, settings included.
     this.liveEdits.end();
     if (this.heartbeat.value?.threadId !== state.thread.backendThreadId) this.heartbeat.value = null;
+    const sameThread = previousThreadId === state.thread.id
+      && (!state.thread.backendThreadId || !previousBackendThreadId || previousBackendThreadId === state.thread.backendThreadId);
+    if (state.thread.statusReport !== undefined) {
+      this.statusReport.value = state.thread.statusReport ?? null;
+    } else if (!sameThread) {
+      this.statusReport.value = null;
+    } else if (this.statusReport.value !== null) {
+      this.thread.value = { ...this.thread.value, statusReport: this.statusReport.value };
+    }
     this.bus.emit({ kind: 'threadHydrated', threadId: state.thread.id });
   }
 

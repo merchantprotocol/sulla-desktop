@@ -1,11 +1,11 @@
 # Sulla Desktop · https://sulladesktop.com
-# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# Copyright (c) 2025-2026 Praxeic Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # "Sulla" is a trademark. See TRADEMARK.md.
 
 services:
   postgres:
-    image: ghcr.io/merchantprotocol/sulla-postgres:latest
+    image: ghcr.io/praxeic/sulla-postgres:latest
     container_name: sulla_postgres
     ports:
       - "127.0.0.1:${SULLA_PORT_30116:-30116}:5432"
@@ -88,7 +88,7 @@ services:
   # The function runtimes start on first use and stop when idle
   # (backend/onDemandServices.ts); boot does not start them.
   python_runtime:
-    image: ghcr.io/merchantprotocol/sulla-python-runtime:latest
+    image: ghcr.io/praxeic/sulla-python-runtime:latest
     container_name: sulla_python_runtime
     ports:
       - "127.0.0.1:${SULLA_PORT_30118:-30118}:8080"
@@ -108,7 +108,7 @@ services:
       start_interval: 1s
 
   shell_runtime:
-    image: ghcr.io/merchantprotocol/sulla-shell-runtime:latest
+    image: ghcr.io/praxeic/sulla-shell-runtime:latest
     container_name: sulla_shell_runtime
     ports:
       - "127.0.0.1:${SULLA_PORT_30119:-30119}:8080"
@@ -127,7 +127,7 @@ services:
       start_interval: 1s
 
   node_runtime:
-    image: ghcr.io/merchantprotocol/sulla-node-runtime:latest
+    image: ghcr.io/praxeic/sulla-node-runtime:latest
     container_name: sulla_node_runtime
     ports:
       - "127.0.0.1:${SULLA_PORT_30120:-30120}:8080"

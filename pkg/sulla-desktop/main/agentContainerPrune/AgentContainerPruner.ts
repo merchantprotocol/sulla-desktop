@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { AgentWorkspaceRemovalGateRegistry } from '@pkg/main/agentContainerLifecycle/AgentWorkspaceRemovalGate';
@@ -32,6 +32,7 @@ import { AgentContainerRemover } from './AgentContainerRemover';
 import type { AgentContainerGitSafetyPort } from './AgentContainerGitSafetyGate';
 import { AgentContainerSupersessionIndex } from './AgentContainerSupersessionIndex';
 import { AgentContainerJobIdentity } from './AgentContainerJobIdentity';
+import type { AgentContainerOwnerLivenessGuard } from './AgentContainerOwnerLivenessGuard';
 
 /** Idle-removal lifecycle (C2'/C4'/C6). No save step; removals go through the remover. */
 export interface AgentContainerLifecycleDependencies {
@@ -67,6 +68,11 @@ export interface AgentContainerPrunerDependencies {
   /** Conversation-workspace sweep run in the same single-flight pass; absent keeps container-only behavior. */
   workspaces?: AgentWorkspaceSweeper;
   lifecycle?: AgentContainerLifecycleDependencies;
+  /**
+   * R0 guard over epic B's live-runtime signals, read before every decision and every under-gate
+   * recheck. Absent = only durable job/thread state decides (tests and hosts without a launcher).
+   */
+  liveness?: AgentContainerOwnerLivenessGuard;
   /** Git-safety check for the legacy remover (used when no lifecycle remover is wired). Absent = every container is kept. */
   gitSafety?: AgentContainerGitSafetyPort;
   now?: () => number;
@@ -180,6 +186,8 @@ export class AgentContainerPruner {
       return result;
     }
 
+    if (!dryRun) await this.remover.retainRecoveryBackupBackoff(inventory.map(item => item.id));
+
     if (this.dependencies.lifecycle?.settings.enabled) {
       return this.pruneLifecycle({ ...input, inventory, lifecycle: this.dependencies.lifecycle });
     }
@@ -227,16 +235,17 @@ export class AgentContainerPruner {
         const outcome = await this.remover.remove({
           container: current.container,
           reason: path === 'pressure' ? 'low-disk' : lifecycle?.policy.stateFor(await this.readPruneEvidence(current.container)) ?? 'finished',
+          lowDisk: path === 'pressure',
           stillRemovable: async latest => this.dependencies.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), path).eligible,
         });
         if (outcome.status === 'skipped') {
           this.increment(skippedCounts, outcome.reason);
           continue;
         }
-        const record = this.removalRecord(current);
+        const record = { ...this.removalRecord(current), ...(outcome.backupPath ? { backupPath: outcome.backupPath } : {}) };
         removed.push(record);
-        sizeRwBytes += current.container.sizeRwBytes ?? 0;
-        this.dependencies.logger.info(`Removed agent container name=${ record.name } job=${ record.jobId } task=${ record.taskIndex ?? 'chat' } finishedAt=${ record.finishedAt } SizeRw=${ String(record.sizeRwBytes) }`);
+        sizeRwBytes += outcome.sizeRwBytes ?? 0;
+        this.dependencies.logger.info(`Removed agent container name=${ record.name } job=${ record.jobId } task=${ record.taskIndex ?? 'chat' } freedBytes=${ String(outcome.sizeRwBytes) } backupPath=${ outcome.backupPath ?? 'none (git clean)' }`);
         await this.sweepPrunedWorkspace(workspaces, current.container);
 
         if (path === 'pressure') {
@@ -287,7 +296,7 @@ export class AgentContainerPruner {
     const usedBefore = this.vmUsedPercent(before);
     const usedTrigger = settings.lowDiskTriggerUsedPercent;
     const overUsedTrigger = usedTrigger !== undefined && usedBefore !== undefined && usedBefore >= usedTrigger;
-    const underTrigger = (freeBefore !== undefined && freeBefore < settings.lowDiskTriggerFreeBytes) || overUsedTrigger;
+    const underTrigger = (freeBefore !== undefined && freeBefore <= settings.lowDiskTriggerFreeBytes) || overUsedTrigger;
     const mode: AgentContainerLifecycleMode = underTrigger || settings.pressureLowDisk === true ? 'low-disk' : 'timer';
     const path: AgentContainerPrunePath = mode === 'low-disk' || input.path === 'pressure' ? 'pressure' : 'timer';
     const skippedCounts: Record<string, number> = {};
@@ -306,7 +315,7 @@ export class AgentContainerPruner {
     }
     this.orderLifecycleCandidates(candidates);
     if (mode === 'low-disk') {
-      const cause = overUsedTrigger ? `VM disk ${ usedBefore }% used >= trigger ${ usedTrigger }%` : underTrigger ? `VM free ${ freeBefore } bytes < trigger ${ settings.lowDiskTriggerFreeBytes }` : `storage pressure at the 95% tier (VM free ${ freeBefore } bytes)`;
+      const cause = overUsedTrigger ? `VM disk ${ usedBefore }% used >= trigger ${ usedTrigger }%` : underTrigger ? `VM free ${ freeBefore } bytes <= trigger ${ settings.lowDiskTriggerFreeBytes }` : `storage pressure at the 95% tier (VM free ${ freeBefore } bytes)`;
       this.dependencies.logger.warn(`Low disk: ${ cause }; timers overridden until free > ${ settings.lowDiskTargetFreeBytes }.`);
     }
 
@@ -339,6 +348,7 @@ export class AgentContainerPruner {
         const outcome = await this.remover.remove({
           container: candidate.container,
           reason: candidate.decision.reason,
+          lowDisk: mode === 'low-disk',
           stillRemovable: async latest => lifecycle.policy.assess(latest, await this.readPruneEvidence(latest), this.now(), mode,
             { supersededBy: await this.confirmSupersededBy(supersession, latest) }).action === 'remove',
         });
@@ -346,14 +356,14 @@ export class AgentContainerPruner {
           this.increment(skippedCounts, outcome.reason);
           return;
         }
-        removed.push(this.lifecycleRecord(candidate));
+        removed.push(this.lifecycleRecord(candidate, outcome.backupPath));
         sizeRwBytes += outcome.sizeRwBytes ?? 0;
         await this.sweepPrunedWorkspace(workspaces, candidate.container);
         if (mode === 'low-disk') {
           after = await this.readUsage(simulatedUsagePercent);
           const freeNow = this.vmFreeBytes(after);
           const freed = freeNow !== undefined && freeBeforeRemoval !== undefined ? Math.max(0, freeNow - freeBeforeRemoval) : 0;
-          this.dependencies.logger.info(`Low disk: removed ${ candidate.container.name } (${ candidate.decision.state }) freed ${ freed } bytes (SizeRw ${ String(outcome.sizeRwBytes) }); VM free now ${ String(freeNow) } bytes.`);
+          this.dependencies.logger.info(`Low disk: removed ${ candidate.container.name } job=${ candidate.decision.jobId } (${ candidate.decision.state }) freedBytes=${ freed } estimatedLayerBytes=${ String(outcome.sizeRwBytes) } backupPath=${ outcome.backupPath ?? 'none (git clean)' }; VM free now ${ String(freeNow) } bytes.`);
         }
       };
       if (mode === 'low-disk') {
@@ -441,7 +451,7 @@ export class AgentContainerPruner {
     candidates.sort((left, right) => rank(left) - rank(right) || left.decision.idleSinceMs - right.decision.idleSinceMs);
   }
 
-  private lifecycleRecord(candidate: AgentContainerLifecycleCandidate): RemovedAgentContainer {
+  private lifecycleRecord(candidate: AgentContainerLifecycleCandidate, backupPath?: string): RemovedAgentContainer {
     return {
       id: candidate.container.id,
       name: candidate.container.name,
@@ -450,6 +460,7 @@ export class AgentContainerPruner {
       finishedAt: new Date(candidate.decision.idleSinceMs).toISOString(),
       sizeRwBytes: candidate.container.sizeRwBytes,
       reason: candidate.decision.reason,
+      ...(backupPath ? { backupPath } : {}),
     };
   }
 
@@ -531,12 +542,20 @@ export class AgentContainerPruner {
     return { container, jobId: decision.jobId, taskIndex: decision.taskIndex, finishedAtMs: decision.finishedAtMs };
   }
 
+  /** The one evidence read for every path and recheck: a live owner (R0) wins over any durable state. */
   private async readPruneEvidence(container: AgentContainerInventoryItem): Promise<AgentContainerPruneEvidence> {
+    const owner = await this.dependencies.liveness?.check(container);
+    if (owner?.live) return { status: 'owner-live', reason: owner.reason };
+
+    return this.readDurableEvidence(container);
+  }
+
+  private async readDurableEvidence(container: AgentContainerInventoryItem): Promise<AgentContainerPruneEvidence> {
     const jobId = container.labels['com.sulla.job-id'];
     // A spawned tab lead (`chat-spawn-agent-*`) is a delegated task: it follows its job's state.
     const spawnedThread = new AgentContainerJobIdentity(jobId).spawnedTabThreadId();
     if (spawnedThread) return this.readSpawnedTabEvidence(jobId!, spawnedThread);
-    if (jobId?.startsWith('chat-')) return { status: 'chat-lifecycle' };
+    if (jobId?.startsWith('chat-')) return this.readChatEvidence(container, jobId);
 
     const taskText = container.labels['com.sulla.task-index'];
     if (!jobId || taskText === undefined || !/^\d+$/.test(taskText)) return { status: 'unknown' };
@@ -544,6 +563,23 @@ export class AgentContainerPruner {
       return await this.dependencies.jobs.getTaskState(jobId, Number(taskText));
     } catch (error) {
       this.dependencies.logger.warn(`Could not read durable state for agent job ${ jobId }; keeping its container: ${ String(error) }`);
+      return { status: 'unknown' };
+    }
+  }
+
+  /**
+   * A top-level chat has no job row; its thread is active while it owns a nonterminal delegated job
+   * (that job's result wakes it). The thread id label must agree with the job id, or state is unknown.
+   */
+  private async readChatEvidence(container: AgentContainerInventoryItem, jobId: string): Promise<AgentContainerPruneEvidence> {
+    const threadId = jobId.slice('chat-'.length);
+    const labelled = container.labels['com.sulla.thread-id'];
+    const lookup = this.dependencies.jobs.hasActiveChildJob;
+    if (!threadId || (labelled !== undefined && labelled !== threadId) || !lookup) return { status: 'unknown' };
+    try {
+      return { status: 'chat-lifecycle', threadActive: await lookup.call(this.dependencies.jobs, threadId) };
+    } catch (error) {
+      this.dependencies.logger.warn(`Could not read thread activity for chat ${ jobId }; keeping its container: ${ String(error) }`);
       return { status: 'unknown' };
     }
   }
@@ -560,10 +596,11 @@ export class AgentContainerPruner {
   }
 
   private isActive(container: AgentContainerInventoryItem, evidence?: AgentContainerPruneEvidence): boolean {
-    if (container.running || !evidence || evidence.status === 'unknown') return true;
-    if (evidence.status === 'chat-lifecycle' || evidence.status === 'missing-job') return false;
-    const terminalJob = ['completed', 'failed', 'stopped'].includes(evidence.jobStatus);
-    const terminalTask = ['completed', 'blocked', 'error', 'stopped', 'lost'].includes(evidence.taskStatus);
+    if (container.running || !evidence || evidence.status === 'unknown' || evidence.status === 'owner-live') return true;
+    if (evidence.status === 'chat-lifecycle') return container.running || evidence.threadActive;
+    if (evidence.status === 'missing-job') return false;
+    const terminalJob = ['completed', 'failed', 'stopped', 'cancelled', 'canceled'].includes(evidence.jobStatus);
+    const terminalTask = ['completed', 'failed', 'error', 'stopped', 'cancelled', 'canceled'].includes(evidence.taskStatus);
 
     return !terminalJob || !terminalTask;
   }

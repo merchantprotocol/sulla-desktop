@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -10,6 +10,7 @@ import {
   type AgentTranscriptEvent,
 } from '../../database/models/AgentTranscriptQueryRepository';
 import { ConversationMessageQueryRepository } from '../../database/models/ConversationMessageQueryRepository';
+import { getSullaLogger } from '../../services/SullaLogger';
 import { BaseTool, ToolResponse } from '../base';
 import {
   ChatStallTraceRecordProjector,
@@ -51,7 +52,7 @@ export class SearchConversationLogsWorker extends BaseTool {
   private readonly formatter = new ConversationLogLineFormatter();
 
   constructor(
-    private readonly transcript: AgentTranscriptQueryRepository = new AgentTranscriptQueryRepository(),
+    private readonly transcript: AgentTranscriptQueryRepository = new AgentTranscriptQueryRepository(undefined, undefined, getSullaLogger()),
     private readonly chatMessages: ConversationMessageQueryRepository = new ConversationMessageQueryRepository(),
   ) {
     super();
@@ -136,7 +137,7 @@ export class SearchConversationLogsWorker extends BaseTool {
   }
 
   private async listWindow(cutoffMs: number | undefined, limit: number | undefined): Promise<ToolResponse> {
-    const { threads, scanCapped } = await this.transcript.listRecentThreads({ sinceMs: cutoffMs, limit });
+    const { threads, scanCapped } = await this.transcript.listRecentThreads({ sinceMs: cutoffMs, limit, readYourWrites: true });
     if (threads.length === 0) {
       return {
         successBoolean: true,

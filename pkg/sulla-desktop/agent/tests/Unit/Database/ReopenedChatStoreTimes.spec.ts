@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 //
@@ -20,7 +20,7 @@ const SCHEMA = `
     message_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now(), last_active_at TIMESTAMPTZ DEFAULT now(),
     pinned BOOLEAN DEFAULT FALSE, hidden BOOLEAN NOT NULL DEFAULT FALSE, source TEXT, last_message_preview TEXT,
     deleted_at TIMESTAMPTZ, thread_state JSONB, contractor_id TEXT, unread_count INTEGER NOT NULL DEFAULT 0,
-    archived BOOLEAN NOT NULL DEFAULT FALSE, archived_at TIMESTAMPTZ, pinned_at TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    archived BOOLEAN NOT NULL DEFAULT FALSE, archived_at TIMESTAMPTZ, pinned_at TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), tags TEXT[] NOT NULL DEFAULT '{}'
   );
   CREATE TABLE conversation_messages (
     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation_history(id) ON DELETE CASCADE,
@@ -28,7 +28,7 @@ const SCHEMA = `
     tool_name TEXT, tool_result JSONB, parts JSONB, model TEXT, status TEXT, routed_to TEXT, source TEXT, contractor_id TEXT,
     meta JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB,
-    producer_id TEXT
+    producer_id TEXT, tags TEXT[] NOT NULL DEFAULT '{}'
   );
   CREATE UNIQUE INDEX idx_conversation_messages_producer_id
     ON conversation_messages (conversation_id, producer_id)
@@ -375,7 +375,14 @@ describe('long chat paging is NULL-safe (ConversationMessagePageReader)', () => 
 });
 
 describe('question cards settle on a real human reply by original time (QuestionChatSyncRepository)', () => {
-  beforeEach(async() => { await pg.exec('CREATE TABLE IF NOT EXISTS agent_job_tasks (job_id TEXT, task_index INTEGER, thread_id TEXT)') });
+  beforeEach(async() => {
+    await pg.exec('CREATE TABLE IF NOT EXISTS agent_job_tasks (job_id TEXT, task_index INTEGER, thread_id TEXT)');
+    // hasHumanReplyAfter also reads phone-relay receipts from claude_messages.
+    await pg.exec(`CREATE TABLE IF NOT EXISTS claude_messages (
+      id TEXT PRIMARY KEY, contractor_id TEXT NOT NULL DEFAULT 'c1', conversation_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user',
+      content TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'sent', routed_to TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ)`);
+  });
   const repoOver = () => new QuestionChatSyncRepository({
     query: async<T>(sql: string, params?: unknown[]) => (await pg.query(sql, params as any[])).rows as T[],
   });

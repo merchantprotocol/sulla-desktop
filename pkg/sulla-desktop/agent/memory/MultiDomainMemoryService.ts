@@ -1,11 +1,17 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { DomainWriterIdentity } from '../../shared/DomainWriterIdentity';
 import { MultiDomainObservationReadRepository } from '../database/repositories/MultiDomainObservationReadRepository';
 import { MultiDomainObservationRepository } from '../database/repositories/MultiDomainObservationRepository';
-import type { MultiDomainObservationRecord, MultiDomainObservationWriteResult } from './MultiDomainObservationContracts';
+import type {
+  MultiDomainObservationRecord,
+  MultiDomainObservationWriteOptions,
+  MultiDomainObservationWriteResult,
+} from './MultiDomainObservationContracts';
 import { MultiDomainObservationValidator, type MultiDomainObservationRawInput } from './MultiDomainObservationValidator';
+import { DomainWriterSession } from './writers/DomainWriterSession';
 
 /** Validates untrusted domain-memory requests and hands them to the repositories. Validation failures reject (never throw synchronously). */
 export class MultiDomainMemoryService {
@@ -23,8 +29,14 @@ export class MultiDomainMemoryService {
     return this.reads.list(this.validator.validateList(raw));
   }
 
-  async add(raw: MultiDomainObservationRawInput, writtenBy: string): Promise<MultiDomainObservationWriteResult> {
-    const input = this.validator.validateAdd(raw, writtenBy);
+  async add(
+    raw: MultiDomainObservationRawInput,
+    writtenBy: string,
+    options?: MultiDomainObservationWriteOptions,
+  ): Promise<MultiDomainObservationWriteResult> {
+    const input = this.validator.validateAdd(raw, writtenBy, {
+      requireProvenance: this.requiresProvenance(writtenBy, options),
+    });
     return this.writes.add(input, this.validator.contentHash(input.content));
   }
 
@@ -32,8 +44,14 @@ export class MultiDomainMemoryService {
     return this.writes.mergeEvidence(this.validator.validateMergeEvidence(raw, writtenBy));
   }
 
-  async supersede(raw: MultiDomainObservationRawInput, writtenBy: string): Promise<MultiDomainObservationWriteResult> {
-    const input = this.validator.validateSupersede(raw, writtenBy);
+  async supersede(
+    raw: MultiDomainObservationRawInput,
+    writtenBy: string,
+    options?: MultiDomainObservationWriteOptions,
+  ): Promise<MultiDomainObservationWriteResult> {
+    const input = this.validator.validateSupersede(raw, writtenBy, {
+      requireProvenance: this.requiresProvenance(writtenBy, options),
+    });
     return this.writes.supersede(input, this.validator.contentHash(input.content));
   }
 
@@ -45,5 +63,19 @@ export class MultiDomainMemoryService {
 
   async archive(raw: MultiDomainObservationRawInput, writtenBy: string): Promise<MultiDomainObservationWriteResult> {
     return this.writes.archive(this.validator.validateArchive(raw, writtenBy));
+  }
+
+  /** Automatic per-domain writers must always attach full transcript provenance. */
+  private requiresProvenance(writtenBy: string, options?: MultiDomainObservationWriteOptions): boolean {
+    if (options?.requireProvenance) return true;
+    const threadId = options?.executionThreadId ?? this.threadIdFromActor(writtenBy);
+    return DomainWriterIdentity.isWriterThreadId(threadId) || DomainWriterSession.domainOfThread(threadId) !== null;
+  }
+
+  private threadIdFromActor(writtenBy: string): string | null {
+    const match = /(?:^|\s)thread:(\S+)/.exec(writtenBy);
+    if (match) return match[1];
+    const trimmed = writtenBy.trim();
+    return DomainWriterIdentity.isWriterThreadId(trimmed) ? trimmed : null;
   }
 }

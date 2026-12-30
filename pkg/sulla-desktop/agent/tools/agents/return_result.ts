@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -112,6 +112,10 @@ export class ReturnResultWorker extends BaseTool {
         returnedAt: recorded.tasks[taskIndex]?.returnedAt ?? Date.now(),
       };
     }
+
+    // Close the task's agent-opened chat tab (thread kept) and free its foreground lease.
+    const { AgentChatTabCloser } = await import('../../services/AgentChatTabCloser');
+    new AgentChatTabCloser().closeTask(recorded, taskIndex, 'returned');
 
     if (recorded.visibility !== 'tab') {
       // A rehydrated parked manager has no original promise chain left to

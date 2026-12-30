@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -230,8 +230,26 @@ export class Registry {
     return { body, digest, mediaType: response.headers.get('content-type')?.split(';')[0] ?? JSON.parse(body.toString()).mediaType };
   }
 
-  /** Stream a blob to `dest`, verifying its digest and size. */
+  /**
+   * Stream a blob to `dest`, verifying its digest and size. A connection that
+   * drops mid-body (undici reports "terminated") or a truncated body is
+   * retried from the start, up to three attempts.
+   */
   async blob(registry: string, repository: string, digest: string, size: number, dest: string): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.#blobOnce(registry, repository, digest, size, dest);
+
+        return;
+      } catch (error) {
+        if (attempt >= 3) throw error;
+        console.warn(`${ repository }@${ digest }: download attempt ${ attempt } failed (${ (error as Error).message }); retrying`);
+        await new Promise(resolve => setTimeout(resolve, 5_000 * attempt));
+      }
+    }
+  }
+
+  async #blobOnce(registry: string, repository: string, digest: string, size: number, dest: string): Promise<void> {
     const response = await this.request(registry, repository, `blobs/${ digest }`);
 
     if (!response.ok || !response.body) throw new Error(`${ registry }/${ repository }@${ digest }: HTTP ${ response.status }`);
@@ -353,7 +371,7 @@ export interface FetchBundledImagesOptions {
   manifestFile: string;
   imagesDir:    string;
   arch:         OciArch;
-  /** Track this registry tag for the ghcr.io/merchantprotocol images instead of the manifest's (e.g. a release). */
+  /** Track this registry tag for the ghcr.io/praxeic images instead of the manifest's (e.g. a release). */
   serviceTag?:  string;
   log?:         (message: string) => void;
 }
@@ -380,7 +398,7 @@ export async function fetchBundledImages(options: FetchBundledImagesOptions): Pr
     resolved = [];
     for (const entry of entries) {
       const ours = parseImageReference(entry.source);
-      const override = serviceTag && ours.registry === 'ghcr.io' && ours.repository.startsWith('merchantprotocol/') ? serviceTag : undefined;
+      const override = serviceTag && ours.registry === 'ghcr.io' && ours.repository.startsWith('praxeic/') ? serviceTag : undefined;
 
       resolved.push(await resolveImage(registryClient, entry, arch, override));
     }

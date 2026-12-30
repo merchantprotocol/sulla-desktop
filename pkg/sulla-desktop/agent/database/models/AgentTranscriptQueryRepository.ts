@@ -1,9 +1,10 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { postgresClient, type PostgresClient } from '../PostgresClient';
+import { PromptSnapshotReferenceResolver, type PromptReferenceRow } from '../../services/PromptSnapshotReferenceResolver';
 
 /**
  * One stored transcript event, read back from agent_transcript_messages.
@@ -80,6 +81,11 @@ const EVENT_COLUMNS = `id::text AS id, thread_id, event_type, role, event_at, ag
 
 type TranscriptDatabase = Pick<PostgresClient, 'query' | 'withStatementTimeout'>;
 
+export interface AgentTranscriptQueryReadBarrier {
+  flushThreadForRead(threadId: string): Promise<boolean>;
+  flushAllForRead(): Promise<boolean>;
+}
+
 /**
  * Read side of the Postgres agent transcript. Every reader of past
  * conversations (recall, log search, chat stall trace, Agents tab, resume,
@@ -87,12 +93,21 @@ type TranscriptDatabase = Pick<PostgresClient, 'query' | 'withStatementTimeout'>
  * `~/sulla/logs` files, so history is the same whether training logs are on
  * or off and survives those files being deleted or edited.
  *
+ * Polling and aggregate reads, plus direct readers such as
+ * ToolCallSearchRepository, SessionTelemetryRepository, and
+ * TranscriptReadRepository, are eventually consistent (normally up to the
+ * 250 ms batch window; longer during outages or replay). Interactive
+ * single-thread history, restart-resume recovery, and explicit
+ * search_conversation_logs reads use a best-effort barrier.
+ *
  * Every query runs under a statement time limit and a row cap.
  */
 export class AgentTranscriptQueryRepository {
   constructor(
     private readonly database: TranscriptDatabase = postgresClient,
     private readonly limits: AgentTranscriptQueryLimits = DEFAULT_AGENT_TRANSCRIPT_QUERY_LIMITS,
+    private readonly readBarrier: AgentTranscriptQueryReadBarrier | null = null,
+    private readonly promptSnapshots: PromptSnapshotReferenceResolver = new PromptSnapshotReferenceResolver(),
   ) {}
 
   /**
@@ -107,8 +122,12 @@ export class AgentTranscriptQueryRepository {
     fromEnd?:    boolean;
   } = {}): Promise<AgentTranscriptEvent[]> {
     if (!threadId) return [];
+    await this.flushBeforeRead(threadId);
     const params: unknown[] = [threadId];
-    const filters = ['thread_id = $1'];
+    const filters = [
+      'thread_id = $1',
+      "NOT (event_type = 'prompt_snapshot' AND raw_event->>'snapshotSource' = 'cli_event_prompt')",
+    ];
     if (options.eventTypes?.length) {
       params.push([...options.eventTypes]);
       filters.push(`event_type = ANY($${ params.length }::text[])`);
@@ -122,7 +141,7 @@ export class AgentTranscriptQueryRepository {
       ORDER BY ${ ORDER_KEY } ${ order }, id ${ order }
       LIMIT $${ params.length }
     `, params);
-    const events = rows.map(row => this.toEvent(row));
+    const events = await this.events(rows);
     return options.fromEnd ? events.reverse() : events;
   }
 
@@ -169,7 +188,10 @@ export class AgentTranscriptQueryRepository {
     sinceMs?:               number;
     limit?:                 number;
     excludeThreadPrefixes?: readonly string[];
+    /** Opt in only for command reads that promise to include immediately logged rows. */
+    readYourWrites?:        boolean;
   } = {}): Promise<{ threads: AgentTranscriptThreadActivity[]; scanCapped: boolean }> {
+    if (options.readYourWrites) await this.flushAllBeforeRead();
     const params: unknown[] = [];
     const filters: string[] = [];
     if (options.eventTypes?.length) {
@@ -280,29 +302,73 @@ export class AgentTranscriptQueryRepository {
   async searchEvents(options: { keyword: string; threadId?: string; sinceMs?: number; limit?: number }): Promise<AgentTranscriptEvent[]> {
     const keyword = options.keyword.trim();
     if (!keyword) return [];
+    if (options.threadId) await this.flushBeforeRead(options.threadId);
+    else await this.flushAllBeforeRead();
     const params: unknown[] = [`%${ this.escapeLike(keyword) }%`];
-    const filters = ['raw_event::text ILIKE $1'];
+    let snapshotThreadFilter = '';
+    const filters = [
+      `(
+        m.raw_event::text ILIKE $1
+        OR matched_cli_prompts.id IS NOT NULL
+      )`,
+      "NOT (m.event_type = 'prompt_snapshot' AND m.raw_event->>'snapshotSource' = 'cli_event_prompt')",
+    ];
     if (options.threadId) {
       params.push(options.threadId);
-      filters.push(`thread_id = $${ params.length }`);
+      filters.push(`m.thread_id = $${ params.length }`);
+      snapshotThreadFilter = `AND thread_id = $${ params.length }`;
     }
     if (options.sinceMs !== undefined && Number.isFinite(options.sinceMs)) {
       params.push(new Date(options.sinceMs).toISOString());
-      filters.push(`COALESCE(event_at, ingested_at) >= $${ params.length }::timestamptz`);
+      filters.push(`COALESCE(m.event_at, m.ingested_at) >= $${ params.length }::timestamptz`);
     }
     params.push(this.rowCap(options.limit));
     const rows = await this.read<TranscriptRow>(`
-      SELECT ${ EVENT_COLUMNS }
-      FROM agent_transcript_messages
+      WITH matching_prompt_snapshots AS MATERIALIZED (
+        SELECT DISTINCT thread_id, raw_event->>'snapshotId' AS snapshot_id
+        FROM agent_transcript_messages
+        WHERE event_type = 'prompt_snapshot'
+          AND raw_event->>'snapshotSource' = 'cli_event_prompt'
+          AND raw_event::text ILIKE $1
+          ${ snapshotThreadFilter }
+      )
+      SELECT m.id::text AS id, m.thread_id, m.event_type, m.role, m.event_at, m.agent_id, m.job_id, m.task_index, m.raw_event
+      FROM agent_transcript_messages m
+      LEFT JOIN (
+        SELECT DISTINCT prompt_event.id
+        FROM (
+          SELECT id, thread_id, raw_event
+          FROM agent_transcript_messages
+          WHERE event_type = 'cli_event'
+            AND raw_event->>'direction' = 'prompt'
+        ) AS prompt_event
+        CROSS JOIN LATERAL (
+          SELECT prompt_event.raw_event->>'promptRef' AS snapshot_id
+          WHERE NULLIF(prompt_event.raw_event->>'promptRef', '') IS NOT NULL
+          UNION
+          SELECT field_ref.snapshot_id
+          FROM jsonb_each_text(
+            CASE WHEN jsonb_typeof(prompt_event.raw_event->'promptFieldRefs') = 'object'
+              THEN prompt_event.raw_event->'promptFieldRefs'
+              ELSE '{}'::jsonb
+            END
+          ) AS field_ref(field_name, snapshot_id)
+        ) AS prompt_ref
+        INNER JOIN matching_prompt_snapshots AS prompt_snapshot
+          ON prompt_snapshot.thread_id = prompt_event.thread_id
+         AND prompt_snapshot.snapshot_id = prompt_ref.snapshot_id
+      ) AS matched_cli_prompts ON matched_cli_prompts.id = m.id
       WHERE ${ filters.join(' AND ') }
-      ORDER BY ${ ORDER_KEY } DESC, id DESC
+      ORDER BY COALESCE(m.event_at, m.ingested_at) DESC, m.id DESC
       LIMIT $${ params.length }
     `, params);
-    return rows.map(row => this.toEvent(row));
+    return this.events(rows);
   }
 
   /** Events of one type, newest first, optionally per thread and/or since a time. */
   async listEventsByType(eventType: string, options: { threadId?: string; sinceMs?: number; limit?: number } = {}): Promise<AgentTranscriptEvent[]> {
+    if (options.threadId) await this.flushBeforeRead(options.threadId);
+    else await this.flushAllBeforeRead();
     const params: unknown[] = [eventType];
     const filters = ['event_type = $1'];
     if (options.threadId) {
@@ -321,12 +387,13 @@ export class AgentTranscriptQueryRepository {
       ORDER BY ${ ORDER_KEY } DESC, id DESC
       LIMIT $${ params.length }
     `, params);
-    return rows.map(row => this.toEvent(row));
+    return this.events(rows);
   }
 
   /** The newest completed `tool_call` event (one carrying `result`) for a tool call id. */
   async findToolCallResult(threadId: string, toolCallId: string): Promise<AgentTranscriptEvent | null> {
     if (!threadId || !toolCallId) return null;
+    await this.flushBeforeRead(threadId);
     const rows = await this.read<TranscriptRow>(`
       SELECT ${ EVENT_COLUMNS }
       FROM agent_transcript_messages
@@ -335,7 +402,8 @@ export class AgentTranscriptQueryRepository {
       ORDER BY id DESC
       LIMIT 1
     `, [threadId, toolCallId]);
-    return rows[0] ? this.toEvent(rows[0]) : null;
+    if (!rows[0]) return null;
+    return (await this.events(rows))[0] ?? null;
   }
 
   private async edgeEventPerThread(
@@ -363,7 +431,7 @@ export class AgentTranscriptQueryRepository {
       ) edge
       ORDER BY edge.thread_id, edge.seen_at ${ order }, edge.id::bigint ${ order }
     `, params);
-    return rows.map(row => this.toEvent(row));
+    return this.events(rows);
   }
 
   private firstByThread(events: AgentTranscriptEvent[]): Map<string, AgentTranscriptEvent> {
@@ -374,6 +442,22 @@ export class AgentTranscriptQueryRepository {
 
   private read<T>(text: string, params: unknown[]): Promise<T[]> {
     return this.database.withStatementTimeout(this.limits.statementTimeoutMs, () => this.database.query<T>(text, params));
+  }
+
+  private async flushBeforeRead(threadId: string): Promise<void> {
+    try {
+      await this.readBarrier?.flushThreadForRead(threadId);
+    } catch {
+      // Read committed rows; spool-backed rows remain queued for replay.
+    }
+  }
+
+  private async flushAllBeforeRead(): Promise<void> {
+    try {
+      await this.readBarrier?.flushAllForRead();
+    } catch {
+      // Read committed rows; a retrying lane must not fail a read.
+    }
   }
 
   private rowCap(requested: number | undefined): number {
@@ -413,5 +497,25 @@ export class AgentTranscriptQueryRepository {
       taskIndex: row.task_index === null || row.task_index === undefined ? null : Number(row.task_index),
       event:     raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null,
     };
+  }
+
+  private async events(rows: readonly TranscriptRow[]): Promise<AgentTranscriptEvent[]> {
+    const events = rows.map(row => this.toEvent(row));
+    const references = this.promptSnapshots.missingSnapshots(events);
+    let snapshotRows: PromptReferenceRow[] = [];
+    if (references.length > 0) {
+      const threadIds = [...new Set(references.map(reference => reference.threadId))];
+      const snapshotIds = [...new Set(references.map(reference => reference.snapshotId))];
+      const snapshots = await this.read<{ thread_id: string; raw_event: unknown }>(`
+        SELECT thread_id, raw_event
+        FROM agent_transcript_messages
+        WHERE event_type = 'prompt_snapshot'
+          AND raw_event->>'snapshotSource' = 'cli_event_prompt'
+          AND thread_id = ANY($1::text[])
+          AND raw_event->>'snapshotId' = ANY($2::text[])
+      `, [threadIds, snapshotIds]);
+      snapshotRows = snapshots.map(snapshot => ({ threadId: snapshot.thread_id, event: snapshot.raw_event }));
+    }
+    return this.promptSnapshots.resolve(events, snapshotRows);
   }
 }

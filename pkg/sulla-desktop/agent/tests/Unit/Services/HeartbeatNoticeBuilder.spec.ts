@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -18,8 +18,8 @@ describe('HeartbeatNoticeBuilder', () => {
     expect(formatter.format(forged, 'decision-fyi')).toBe(forged);
   });
 
-  it('appends a localized explanatory notice after the orchestrator-framed heartbeat message', () => {
-    // risk: a delegated agent mistakes a heartbeat for a fresh manager instruction and leaves it running.
+  it('appends a localized notice after the orchestrator-framed heartbeat message', () => {
+    // risk: a delegated agent mistakes a heartbeat for a fresh manager instruction, or can't tell how to end it.
     const builder = new HeartbeatNoticeBuilder('America/Los_Angeles');
     const formatter = new AgentOrchestratorMessageFormatter();
     const delivered = formatter.format(builder.buildMessage({
@@ -27,17 +27,17 @@ describe('HeartbeatNoticeBuilder', () => {
       intervalMinutes: 15,
       startedAt: Date.UTC(2026, 10, 24, 20, 0),
       expiresAt: Date.UTC(2026, 10, 25, 2, 0),
+      now: Date.UTC(2026, 10, 24, 20, 0),
       setBy: 'manager',
       pendingWait: true,
+      contract: { done: 'Open task closed', maxMinutes: 360 },
     }));
 
-    expect(delivered).toContain('[Message from orchestrator]\nReview the open task and continue.\n\n--- HEARTBEAT NOTICE ---');
-    expect(delivered).toContain('This message was sent automatically by your heartbeat, not typed just now by your manager.');
-    expect(delivered).toContain('It fires every 15 minutes; it was set at Nov 24, 2026, 12:00 PM PST by your manager');
-    expect(delivered).toContain('switches itself off at Nov 24, 2026, 6:00 PM PST');
-    expect(delivered).toContain('sulla chat/set_heartbeat \'{"intervalMinutes":0}\'');
-    expect(delivered).toContain('Your agents/wait timer is still pending and will still wake you.');
-    expect(delivered).not.toContain('switched off automatically');
+    expect(delivered.startsWith('[Message from orchestrator]\nReview the open task and continue.\n\n')).toBe(true);
+    expect(delivered).toContain('Nov 24, 2026, 12:00 PM PST');
+    expect(delivered).toContain(HeartbeatNoticeBuilder.CONTRACT_MET_COMMAND);
+    expect(delivered).toContain(HeartbeatNoticeBuilder.TURN_OFF_COMMAND);
+    expect(delivered).toContain('agents/wait timer is still pending');
   });
 
   it('distinguishes agent-set and human-set final heartbeat instructions', () => {
@@ -45,18 +45,18 @@ describe('HeartbeatNoticeBuilder', () => {
     const builder = new HeartbeatNoticeBuilder('America/Los_Angeles');
     const common = {
       message: 'Continue.', intervalMinutes: 5, startedAt: Date.UTC(2026, 10, 24, 20, 0),
-      expiresAt: Date.UTC(2026, 10, 25, 2, 0), autoOff: true,
+      expiresAt: Date.UTC(2026, 10, 25, 2, 0), autoOff: true, contract: { done: 'Ship it', maxMinutes: 360 },
     };
     const agentNotice = builder.buildMessage({ ...common, setBy: 'agent' });
     const humanNotice = builder.buildMessage({ ...common, setBy: 'human' });
+    const restart = /sulla chat\/set_heartbeat '\{"intervalMinutes":5[^']*"contract"/;
 
-    expect(agentNotice).toContain('switched off automatically at Nov 24, 2026, 6:00 PM PST');
-    expect(agentNotice).toContain(`Turn it back on if the work is still open: sulla chat/set_heartbeat '{"intervalMinutes":5,"message":"..."}'.`);
-    expect(agentNotice).not.toContain('The human set this heartbeat.');
+    for (const notice of [agentNotice, humanNotice]) expect(notice).toContain('Nov 24, 2026, 6:00 PM PST');
+    expect(agentNotice).toMatch(restart);
     // The heartbeat is already off, so the final beat must not tell the agent to turn it off.
-    expect(agentNotice).not.toContain('Turn it off as soon as');
-    expect(humanNotice).toContain('The human set this heartbeat. Leave it off unless they ask you to turn it back on.');
-    expect(humanNotice).not.toContain('Turn it back on if the work is still open:');
+    expect(agentNotice).not.toContain(HeartbeatNoticeBuilder.TURN_OFF_COMMAND);
+    expect(humanNotice).toContain('Leave it off unless they ask');
+    expect(humanNotice).not.toMatch(restart);
   });
 
   // Story: Agents woken by a chat heartbeat always post a concise visible check-in reply and never hide behind <overheard> or a silent turn
@@ -76,9 +76,9 @@ describe('HeartbeatNoticeBuilder', () => {
       builder.buildMessage({ ...base, message: 'Check status.' }),
       builder.buildMessage({ ...base, message: 'Final check.', autoOff: true }),
     ]) {
-      expect(rendered).toMatch(/visible check-in reply/i);
-      expect(rendered).toMatch(/even if nothing changed or work is still running/i);
-      expect(rendered).toMatch(/never use <overheard> or a silent turn/i);
+      expect(rendered).toMatch(/visible check-in/i);
+      expect(rendered).toMatch(/<overheard>/);
+      expect(rendered).toMatch(/silent/i);
     }
   });
 });

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -8,6 +8,7 @@ import path from 'path';
 
 import yaml from 'yaml';
 
+import { CanonicalToolTargetResolver } from '../../../../../packages/runtime-protocol/src/CanonicalToolTargetResolver.js';
 import { BaseTool, ToolResponse } from '../base';
 
 import type { WorkflowNodeCategory, WorkflowNodeSubtype } from '@pkg/pages/editor/workflow/types';
@@ -78,10 +79,24 @@ const REQUIRED_CONFIG_FIELDS: Record<WorkflowNodeSubtype, string[]> = {
 const OPTIONAL_CONFIG_FIELDS: Partial<Record<WorkflowNodeSubtype, string[]>> = {
   agent:          ['inheritParentToolPolicy', 'maxAgents'],
   schedule:       ['frequency', 'intervalMinutes', 'hour', 'minute', 'dayOfWeek', 'dayOfMonth', 'timezone'],
-  function:       ['inputs', 'integrationAccounts', 'timeoutOverride'],
+  function:       ['inputs', 'integrationAccounts', 'timeoutOverride', 'continueOnError'],
   'sub-workflow': ['agentId', 'orchestratorPrompt'],
   loop:           ['loopMode', 'orchestratorPrompt'],
+  response:       ['respondWithAgent'],
+  'tool-call':    ['continueOnError'],
 };
+
+// ── Config fields that must be booleans when present ──
+
+const BOOLEAN_CONFIG_FIELDS: Partial<Record<WorkflowNodeSubtype, string[]>> = {
+  function:    ['continueOnError'],
+  response:    ['respondWithAgent'],
+  'tool-call': ['continueOnError'],
+};
+
+// ── Subtypes whose config.toolName names a registered tool ──
+
+const TOOL_REFERENCE_SUBTYPES: readonly WorkflowNodeSubtype[] = ['tool-call', 'desktop-notification'];
 
 const VALID_TOP_LEVEL_KEYS = new Set([
   'id', 'name', 'description', 'version', 'enabled', 'maxConcurrentRuns', 'concurrencyPolicy', 'auto_restart', 'preflight', 'browser',
@@ -100,7 +115,43 @@ interface ValidationIssue {
   message:  string;
 }
 
-export function validateWorkflowDefinition(def: any, filePath?: string): ValidationIssue[] {
+/**
+ * Checks a node's config.toolName against the tool catalog. A name that does
+ * not resolve is an error (the run would fail). A name that resolves but is not
+ * the canonical `category/tool` (bare `notify_user`, alias `agents/spawn_agent`)
+ * is a warning: it runs, but should be saved qualified.
+ */
+export class WorkflowToolReferenceValidator {
+  constructor(private readonly resolver: CanonicalToolTargetResolver = new CanonicalToolTargetResolver()) {}
+
+  validate(toolName: unknown, path: string): ValidationIssue[] {
+    if (typeof toolName !== 'string' || !toolName.trim()) {
+      return [{ severity: 'error', path, message: 'toolName must name a tool as "category/tool"' }];
+    }
+    const resolution = this.resolver.tryResolve(toolName);
+    if (!resolution.ok) {
+      const hint = resolution.error.suggestions.length ? ` Did you mean: ${ resolution.error.suggestions.join(', ') }?` : '';
+
+      return [{ severity: 'error', path, message: `${ resolution.error.message }${ hint }` }];
+    }
+    if (resolution.canonical) return [];
+    const shared = resolution.ambiguous.length
+      ? ` The name is shared by ${ resolution.ambiguous.join(', ') }; qualify it to pick one.`
+      : '';
+
+    return [{
+      severity: 'warning',
+      path,
+      message:  `Tool "${ toolName.trim() }" resolves to "${ resolution.target.scope }". Save the qualified name "${ resolution.target.scope }".${ shared }`,
+    }];
+  }
+}
+
+export function validateWorkflowDefinition(
+  def: any,
+  filePath?: string,
+  toolReferences: WorkflowToolReferenceValidator = new WorkflowToolReferenceValidator(),
+): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
 
   if (!def || typeof def !== 'object') {
@@ -259,6 +310,16 @@ export function validateWorkflowDefinition(def: any, filePath?: string): Validat
       if (!allowedFields.includes(key)) {
         issues.push({ severity: 'error', path: `${ np }/data/config/${ key }`, message: `Unknown config field "${ key }" for subtype "${ subtype }". Allowed: ${ allowedFields.join(', ') || '(none)' }` });
       }
+    }
+
+    for (const field of BOOLEAN_CONFIG_FIELDS[subtype] || []) {
+      if (config[field] !== undefined && typeof config[field] !== 'boolean') {
+        issues.push({ severity: 'error', path: `${ np }/data/config/${ field }`, message: `Config field "${ field }" for subtype "${ subtype }" must be a boolean` });
+      }
+    }
+
+    if (TOOL_REFERENCE_SUBTYPES.includes(subtype) && 'toolName' in config) {
+      issues.push(...toolReferences.validate(config.toolName, `${ np }/data/config/toolName`));
     }
 
     // Agent-specific: check for common wrong field names

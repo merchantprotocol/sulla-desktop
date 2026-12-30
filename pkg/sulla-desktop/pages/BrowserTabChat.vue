@@ -1,6 +1,6 @@
 <!--
   Sulla Desktop · https://sulladesktop.com
-  Copyright (c) 2025-2026 Merchant Protocol LLC.
+  Copyright (c) 2025-2026 Praxeic Inc.
   SPDX-License-Identifier: GPL-2.0-or-later
   "Sulla" is a trademark. See TRADEMARK.md.
 -->
@@ -572,8 +572,8 @@ const displayMessages = computed(() => {
       return false;
     }
 
-    // Speak messages are handled by TTS playback, not displayed in chat
-    if (m.kind === 'speak') {
+    // Speak and status_report messages are handled outside the visible chat transcript
+    if (m.kind === 'speak' || m.kind === 'status_report') {
       return false;
     }
 

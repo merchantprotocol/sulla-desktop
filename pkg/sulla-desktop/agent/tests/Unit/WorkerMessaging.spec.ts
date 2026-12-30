@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it } from 'vitest';
@@ -17,6 +17,8 @@ describe('WorkerPromptBuilder', () => {
     expect(prompt).toContain('Manager: coding-manager');
     expect(prompt).toContain('agents/return_result');
     expect(prompt).toContain('sulla agents/wait');
+    expect(prompt).toMatch(/reason.*required/i);
+    expect(prompt).not.toContain('reason optional');
     expect(prompt).toContain('[Message from orchestrator]');
     expect(prompt).toContain('report_progress blockers');
     expect(prompt).toContain("sulla agents/report_progress - <<'JSON'");

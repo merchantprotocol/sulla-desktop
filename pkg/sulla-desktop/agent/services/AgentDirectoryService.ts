@@ -7,7 +7,7 @@ import { AgentAwarenessPolicy } from './AgentAwarenessPolicy';
 import type { AgentCostTier, AgentDefinition, AgentModelSlot } from '../database/models/AgentDefinitionModel';
 import type { AgentModelChoice } from '../languagemodels/modelRoutingTypes';
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 

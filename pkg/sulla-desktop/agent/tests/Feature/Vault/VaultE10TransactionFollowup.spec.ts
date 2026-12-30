@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -95,6 +95,8 @@ class TransactionalPool {
 /** The host capabilities every service under test shares, wired to one vault pool and the real runner. */
 class FakeHost {
   generation = 1;
+  // Services key their in-memory state by profile (VaultEnrollmentService's expiry timers).
+  readonly profileContext = { profileId: 'e10-local-profile' };
   migrationState = 'migration_required';
   readonly localStore: PostgresLocalAuthorityRepository;
   readonly db: Database;

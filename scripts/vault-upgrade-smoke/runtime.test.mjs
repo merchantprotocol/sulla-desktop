@@ -22,8 +22,8 @@ test('a local image is used as is and never pulled', () => {
 
 test('a missing image is pulled once', () => {
   const docker = new RecordingDocker([]);
-  docker.ensureImage('ghcr.io/merchantprotocol/sulla-vault:sha-7f7e5a9');
-  assert.deepEqual(docker.calls.filter(args => args[0] === 'pull'), [['pull', '-q', 'ghcr.io/merchantprotocol/sulla-vault:sha-7f7e5a9']]);
+  docker.ensureImage('ghcr.io/praxeic/sulla-vault:sha-7f7e5a9');
+  assert.deepEqual(docker.calls.filter(args => args[0] === 'pull'), [['pull', '-q', 'ghcr.io/praxeic/sulla-vault:sha-7f7e5a9']]);
 });
 
 test('containers are removed together with their anonymous volumes', () => {

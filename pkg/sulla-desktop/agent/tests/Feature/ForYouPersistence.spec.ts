@@ -362,7 +362,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'old-owner');
     await decisions.startAnswers(old, record.conversationId);
     expect(await decisions.recoverInterruptedAnswers()).toEqual([]);
-    await db.query("UPDATE agent_inbox_messages SET lease_expires_at=NOW()-interval '1 second' WHERE message_id=$1", [old[0].id]);
+    // Claims never expire; the next app start frees the dead process's claim once.
+    await inbox.releaseAllClaims();
     expect(await decisions.recoverInterruptedAnswers([record.conversationId])).toEqual([]);
     expect(await decisions.recoverInterruptedAnswers()).toEqual([expect.objectContaining({ attention: 'active', answerDelivery: 'interrupted', answers: first.answers })]);
     expect((await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'new-owner')).entries).toEqual([]);
@@ -564,14 +565,14 @@ describe('Decision answer delivery behind blocked parent-lifecycle notice (PGlit
       CREATE TABLE conversation_history (
         id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, agent_id TEXT, hidden BOOLEAN DEFAULT FALSE,
         source TEXT, deleted_at TIMESTAMPTZ, last_active_at TIMESTAMPTZ DEFAULT now(),
-        message_count INTEGER DEFAULT 0, last_message_preview TEXT
+        message_count INTEGER DEFAULT 0, last_message_preview TEXT, thread_state JSONB, tags TEXT[] NOT NULL DEFAULT '{}'
       );
       CREATE TABLE human_decisions (
         id TEXT PRIMARY KEY, session_id TEXT, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT now()
       );
       CREATE TABLE conversation_messages (
         id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
-        kind TEXT NOT NULL, position INTEGER NOT NULL, payload JSONB, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL
+        kind TEXT NOT NULL, position INTEGER NOT NULL, payload JSONB, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, tags TEXT[] NOT NULL DEFAULT '{}'
       );
       CREATE TABLE agent_jobs (
         job_id TEXT PRIMARY KEY, status TEXT NOT NULL, task_count INTEGER NOT NULL DEFAULT 0,

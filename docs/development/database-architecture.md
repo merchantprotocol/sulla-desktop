@@ -8,7 +8,7 @@ Sulla uses PostgreSQL as its primary data store and Redis as a caching/pub-sub l
 
 ### PostgreSQL (Port 30116)
 
-- **Image**: `ghcr.io/merchantprotocol/sulla-postgres` (`postgres:16-alpine` + pgvector)
+- **Image**: `ghcr.io/praxeic/sulla-postgres` (`postgres:16-alpine` + pgvector)
 - **Container**: `sulla_postgres`
 - **Port mapping**: Host `30116` -> Container `5432`
 - **Database**: `sulla`

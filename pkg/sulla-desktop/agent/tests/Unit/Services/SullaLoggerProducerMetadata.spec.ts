@@ -26,6 +26,7 @@ class MemoryTranscriptRuntime implements AgentTranscriptRuntimePort {
   }
 
   async flushThread(): Promise<boolean> { return true }
+  async flushAll(): Promise<boolean> { return true }
   forgetPromptState(): void {}
   async backfill() { return { files: 0, lines: 0, inserted: 0, skipped: 0, malformed: 0, errors: 0 } }
 }

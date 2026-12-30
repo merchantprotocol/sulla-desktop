@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2026 Merchant Protocol LLC.
+// Copyright (c) 2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { TabGroupColorToken } from './TabGroupColor';
@@ -28,7 +28,7 @@ export interface TabAttentionRow {
   id:        string;
   title:     string;
   reason:    string;
-  state:     'you' | 'stalled' | 'working' | 'waiting' | 'quiet' | 'idle';
+  state:     'you' | 'stalled' | 'working' | 'waiting' | 'monitoring' | 'quiet' | 'idle';
   iconPath?: string;
 }
 

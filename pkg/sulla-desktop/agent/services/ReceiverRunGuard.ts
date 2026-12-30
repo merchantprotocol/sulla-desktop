@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentInboxTarget } from './AgentInbox';
@@ -18,6 +18,16 @@ export class ReceiverRunGuard {
 
   isActive(target: AgentInboxTarget): boolean {
     return this.active.has(this.key(target));
+  }
+
+  /** True while any channel has an active inbox flush reservation for this thread. */
+  hasActiveThread(threadId: string): boolean {
+    if (!threadId) return false;
+    const suffix = `|${ threadId }`;
+    for (const key of this.active) {
+      if (key.endsWith(suffix)) return true;
+    }
+    return false;
   }
 
   tryReserve(target: AgentInboxTarget): ReceiverRunReservation | undefined {

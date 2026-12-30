@@ -1,12 +1,12 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// C2'/C4'/C8: any non-running agent container idle for the one retention
-// (24 h by default) is removed with no save step; under low disk non-running
-// containers go oldest-idle first until free space is back over the target;
-// running agents and chats are never removed. Every removal goes through the
-// single gated AgentContainerRemover.
+// C2'/C4'/C8: only terminal agent jobs/tasks become container-removal candidates
+// after their grace period, with Git proof or a verified recovery backup. Under
+// low disk the grace shortens to one hour and rebuildable deps are reclaimed
+// first; running agents are never removed, and chats only once their thread is
+// provably idle. Every removal uses the single gated AgentContainerRemover.
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -41,8 +41,11 @@ const HOUR = 60 * MIN;
 const SETTINGS: AgentContainerLifecycleSettings = {
   enabled: true,
   idleRetentionMs: 24 * HOUR,
-  lowDiskTriggerFreeBytes: 10 * GB,
+  lowDiskTriggerFreeBytes: 8 * GB,
   lowDiskTargetFreeBytes: 15 * GB,
+  terminalGraceMs: 6 * HOUR,
+  recoveryGraceMs: 6 * HOUR,
+  lowDiskGraceMs: HOUR,
 };
 
 function hashOf(id: string): string {
@@ -196,14 +199,14 @@ class Rig {
 let rig: Rig;
 beforeEach(() => { rig = new Rig() });
 
-describe("C2' idle removal after 24 h, no save step", () => {
-  // risk: premature removal / disk bloat — the single 24 h retention applies to every non-running state.
+describe("C2' terminal removal after six hours, no save step", () => {
+  // risk: data loss — terminal containers retain a full six-hour window before safe removal.
   it.each([
     ['finished', FINISHED],
     ['stopped', STOPPED],
     ['failed', FAILED],
-  ] as const)('removes a %s container idle 24 h with docker rm only, and keeps one idle 23 h', async(state, job) => {
-    rig.world.add(agent('old', 24 * HOUR + MIN), job).add(agent('young', 23 * HOUR), job);
+  ] as const)('removes a %s container idle 7 h with docker rm only, and keeps one idle 5 h', async(state, job) => {
+    rig.world.add(agent('old', 7 * HOUR), job).add(agent('young', 5 * HOUR), job);
 
     const result = await rig.pruner().runScheduledPass();
 
@@ -211,8 +214,8 @@ describe("C2' idle removal after 24 h, no save step", () => {
     expect(rig.world.events).toEqual(['rm:old']);
     expect(rig.world.containers.has('young')).toBe(true);
     expect(result.removed).toEqual([expect.objectContaining({ id: 'old', jobId: 'old', taskIndex: 0, reason: state })]);
-    expect(result.skippedCounts[`${ state }-timer-not-met`]).toBe(1);
-    expect(rig.logs.matching(/Removed agent container sulla-agent-old-0-gen .*no save step/)).toHaveLength(1);
+    expect(result.skippedCounts[`${ state }-grace-not-met`]).toBe(1);
+    expect(rig.logs.matching(/Removed agent container name=sulla-agent-old-0-gen job=old reason=/)).toHaveLength(1);
   });
 
   // risk: data accuracy — a user-chosen retention (6 h) replaces the 24 h default for every state.
@@ -234,7 +237,7 @@ describe("C2' idle removal after 24 h, no save step", () => {
 
     expect(rig.world.removed).toEqual([]);
     expect(result.skippedCounts['container-running']).toBe(1);
-    expect(result.skippedCounts['task-not-terminal']).toBe(1);
+    expect(result.skippedCounts['job-not-terminal']).toBe(1);
   });
 
   // risk: data loss — unknown job state is never treated as removable.
@@ -260,15 +263,15 @@ describe("C2' idle removal after 24 h, no save step", () => {
 });
 
 describe("C4' low disk removes oldest idle first", () => {
-  // risk: disk full — deps first, then oldest idle first whatever the state, until free > 15 GB; running and chats untouched; bytes logged.
+  // risk: disk full — deps first, then terminal containers at least 1 h old, until free > 15 GB; running and chats untouched.
   it('reclaims deps, then removes non-running containers oldest first until free > 15 GB', async() => {
-    rig.world.freeBytes = 8 * GB;
-    rig.reclaimBytes = GB / 2;
+    rig.world.freeBytes = 7.5 * GB;
+    rig.reclaimBytes = 600 * 1024 ** 2;
     rig.world
-      .add(agent('pa', 10 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
-      .add(agent('pb', 30 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
-      .add(agent('fc', 5 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
-      .add(agent('ff', 60 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
+      .add(agent('pa', 70 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
+      .add(agent('pb', 90 * MIN, { sizeRwBytes: 2 * GB }), FAILED)
+      .add(agent('fc', 65 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
+      .add(agent('ff', 120 * MIN, { sizeRwBytes: 3 * GB }), FINISHED)
       .add(agent('rd', 0, { running: true, status: 'running', finishedAtMs: null }), RUNNING)
       .add(chat('ce', 3 * 24 * HOUR));
 
@@ -278,21 +281,21 @@ describe("C4' low disk removes oldest idle first", () => {
     const firstRemoval = rig.world.events.findIndex(event => event.startsWith('rm:'));
     expect(firstRemoval).toBeGreaterThan(0);
     expect(rig.world.events.slice(firstRemoval).some(event => event.startsWith('deps:'))).toBe(false);
-    // 8 + 2.5 (deps) = 10.5 -> ff (60 min idle) 13.5 -> pb (30 min) 15.5 > 15: stop before pa and fc.
+    // 7.5 + 5 × 600 MiB (deps) = 10.43 -> ff (2 h idle) 13.43 -> pb (90 min) 15.43 > 15: stop before pa and fc.
     expect(rig.world.removed).toEqual(['ff', 'pb']);
     expect(rig.world.containers.has('pa')).toBe(true);
     expect(rig.world.containers.has('fc')).toBe(true);
     expect(rig.world.containers.has('rd')).toBe(true);
     expect(rig.world.containers.has('ce')).toBe(true);
     expect(result.removed.map(item => item.reason)).toEqual(['low-disk', 'low-disk']);
-    expect(rig.logs.matching(/Low disk: removed sulla-agent-ff-0-gen \(finished\) freed 3221225472 bytes/)).toHaveLength(1);
-    expect(rig.logs.matching(/Low disk: removed sulla-agent-pb-0-gen \(failed\) freed 2147483648 bytes/)).toHaveLength(1);
-    expect(rig.logs.matching(/Low disk: reclaimed dependencies from sulla-agent-pa-0-gen: freed 536870912 bytes/)).toHaveLength(1);
+    expect(rig.logs.matching(/Low disk: removed sulla-agent-ff-0-gen job=ff \(finished\) freedBytes=3221225472/)).toHaveLength(1);
+    expect(rig.logs.matching(/Low disk: removed sulla-agent-pb-0-gen job=pb \(failed\) freedBytes=2147483648/)).toHaveLength(1);
+    expect(rig.logs.matching(/Low disk: reclaimed dependencies from sulla-agent-pa-0-gen: freed 629145600 bytes/)).toHaveLength(1);
   });
 
   // risk: over-deletion — when the deps step alone reaches the target, no container is removed.
   it('stops after the deps step when that alone frees enough', async() => {
-    rig.world.freeBytes = 9 * GB;
+    rig.world.freeBytes = 7.5 * GB;
     rig.reclaimBytes = 4 * GB;
     rig.world.add(agent('pa', 10 * MIN), FAILED).add(agent('pb', 20 * MIN), FAILED);
 
@@ -306,7 +309,7 @@ describe("C4' low disk removes oldest idle first", () => {
     rig.world.freeBytes = 2 * GB;
     rig.world
       .add(agent('rd', 0, { running: true, status: 'running', finishedAtMs: null }), RUNNING)
-      .add(agent('st', 5 * MIN, { sizeRwBytes: GB }), STOPPED);
+      .add(agent('st', 2 * HOUR, { sizeRwBytes: GB }), STOPPED);
 
     const result = await rig.pruner().runScheduledPass();
 
@@ -355,9 +358,9 @@ describe('Containers without a persistence hash are kept', () => {
   });
 });
 
-describe('C8 top-level chats are never removed', () => {
-  // risk: data loss — a chat waiting on the human for days keeps its container on every path.
-  it('never removes a chat container, even 30 days idle and on low disk', async() => {
+describe('C8 top-level chats are kept while their thread state cannot be read', () => {
+  // risk: data loss — with no durable thread-activity reader wired, a chat container is kept on every path, even 30 days idle on low disk.
+  it('keeps a chat container 30 days idle on low disk when thread activity is unreadable', async() => {
     rig.world.add(chat('c1', 30 * 24 * HOUR));
     rig.world.freeBytes = 2 * GB;
 
@@ -365,17 +368,17 @@ describe('C8 top-level chats are never removed', () => {
 
     expect(rig.world.containers.has('c1')).toBe(true);
     expect(rig.world.removed).toEqual([]);
-    expect(result.skippedCounts['chat-never-removed']).toBe(1);
+    expect(result.skippedCounts['chat-thread-state-unknown']).toBe(1);
   });
 
-  // risk: data loss — a chat is kept on the timer path too.
-  it('never removes a chat container on the timer path', async() => {
+  // risk: data loss — the same fail-closed rule on the timer path.
+  it('keeps a chat container on the timer path when thread activity is unreadable', async() => {
     rig.world.add(chat('c2', 30 * 24 * HOUR));
 
     const result = await rig.pruner().runScheduledPass();
 
     expect(rig.world.containers.has('c2')).toBe(true);
-    expect(result.skippedCounts['chat-never-removed']).toBe(1);
+    expect(result.skippedCounts['chat-thread-state-unknown']).toBe(1);
   });
 });
 
@@ -383,7 +386,8 @@ describe('Legacy timer/pressure path uses the same gated remover', () => {
   // risk: double ownership — with the lifecycle timers off, the pressure path still respects a launch holding the gate.
   it('pressure path removes without a save step but skips a container whose gate a launch holds', async() => {
     rig.world.freeBytes = 3 * GB; // ~95% used
-    rig.world.add(agent('lg', 10 * MIN), FINISHED).add(agent('held', 20 * MIN), FINISHED);
+    // Pressure shortens the terminal grace to 1 h; it never removes a just-finished container.
+    rig.world.add(agent('lg', 2 * HOUR), FINISHED).add(agent('held', 3 * HOUR), FINISHED);
     let releaseLaunch!: () => void;
     const launch = rig.gate.runExclusive(hashOf('held'), () => new Promise<void>(resolve => { releaseLaunch = resolve }), 'launch');
 

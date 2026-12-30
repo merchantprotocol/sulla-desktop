@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -50,6 +50,28 @@ describe.skipIf(!databaseUrl)('Files local source routes (real app, real Postgre
     expect((await fixture.pool.query("SELECT details FROM audit_log WHERE file_id=$1 AND action='spec-event'", [fileId])).rows).toEqual([{ details: { a: 1 } }]);
     expect((await fixture.request('/v1/local/system-areas/audit', 'POST', { body: { action: 'no-file' } })).status).toBe(204);
     expect(await fixture.request('/v1/local/system-areas/audit', 'POST', { body: { fileId: randomUUID() } })).toMatchObject({ status: 404, body: { error: 'Home collection file not found' } });
+  });
+
+  it('serves only published Use Cases through the local content route without recording a preview', async() => {
+    // risk: permissions / audit integrity — internal indexing must not create preview rows or read arbitrary home files.
+    const fileId = await fixture.createFile('Use Cases/agents/internal-reader/agent.json');
+    const versionId = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [fileId])).rows[0].current_version_id;
+    expect((await fixture.request(`/v1/files/${ fileId }/versions/${ versionId }/publish`, 'POST', { body: { comment:'Publish local index fixture' } })).status).toBe(200);
+
+    const readPath = `/v1/local/system-areas/use-case-content?fileId=${ fileId }&versionId=${ versionId }`;
+    expect(await fixture.request(readPath, 'GET', { token:null })).toMatchObject({ status:200, body:'body of Use Cases/agents/internal-reader/agent.json' });
+    expect((await fixture.pool.query("SELECT action FROM audit_log WHERE file_id=$1 AND action='preview'", [fileId])).rows).toEqual([]);
+    expect(await fixture.request(readPath, 'GET', { token:null, headers:{ 'x-sulla-files-token':'wrong' } })).toMatchObject({ status:401, body:{ error:'unauthorized local request' } });
+
+    const draftId = await fixture.createFile('Use Cases/agents/internal-reader/draft.md');
+    const draftVersionId = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [draftId])).rows[0].current_version_id;
+    expect(await fixture.request(`/v1/local/system-areas/use-case-content?fileId=${ draftId }&versionId=${ draftVersionId }`, 'GET', { token:null }))
+      .toMatchObject({ status:404, body:{ error:'published Use Cases file version not found' } });
+
+    const otherFileId = await fixture.createFile('notes/not-a-use-case.txt');
+    const otherVersionId = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [otherFileId])).rows[0].current_version_id;
+    expect(await fixture.request(`/v1/local/system-areas/use-case-content?fileId=${ otherFileId }&versionId=${ otherVersionId }`, 'GET', { token:null }))
+      .toMatchObject({ status:404, body:{ error:'published Use Cases file version not found' } });
   });
 
   it('moves existing home files as the local owner, refuses unknown ones and occupied targets', async() => {

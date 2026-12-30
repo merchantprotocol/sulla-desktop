@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sulla Desktop · https://sulladesktop.com
-# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# Copyright (c) 2025-2026 Praxeic Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # "Sulla" is a trademark. See TRADEMARK.md.
 # Runs inside the Desktop VM (as root, docker available). Data is restricted to one per-run
@@ -42,7 +42,7 @@ if [[ -z "$PHASE" ]]; then echo "usage: files-soak.sh <phase|all|cleanup> [--wit
 #   SOAK_RESTART_MODE (docker|fuse|both, default docker), SOAK_RESTART_LOOPS (20), SOAK_RESTART_WRITES (10 per path)
 exec python3 -I - "$PHASE" "$WITH_APP_RESTART" "${EXTRA_ARGS[@]}" <<'PYTHON'
 # Sulla Desktop · https://sulladesktop.com
-# Copyright (c) 2025-2026 Merchant Protocol LLC.
+# Copyright (c) 2025-2026 Praxeic Inc.
 # SPDX-License-Identifier: GPL-2.0-or-later
 # "Sulla" is a trademark. See TRADEMARK.md.
 """Files durability soak + kill-test harness. Standard library only; intended for the Sulla VM."""

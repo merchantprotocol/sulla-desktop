@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 // @vitest-environment jsdom
@@ -16,7 +16,7 @@ import type { AgentStateRow, AgentStateSnapshot } from '@pkg/shared/agentState/A
 
 const invoke = vi.hoisted(() => vi.fn());
 
-vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke } }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() } }));
 
 import StudioLivePage from '@pkg/components/studio/StudioLivePage.vue';
 
@@ -76,6 +76,7 @@ class LivePageFixture {
   install(): void {
     invoke.mockImplementation(async(channel: string) => {
       if (channel === 'agents:list') return this.list;
+      if (channel === 'heartbeats-admin:list') return { success: true, heartbeats: [] };
       if (channel === 'agents:conversation') {
         this.conversationReadCount += 1;
         return this.detail(this.conversationReadCount === 1 ? [this.firstEntry] : [this.firstEntry, this.appendedEntry]);

@@ -1,4 +1,4 @@
-// Copyright © 2026 Merchant Protocol, LLC.
+// Copyright © 2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 import { ProfileGeneration } from '@sulla/vault-profiles';

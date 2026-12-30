@@ -2,7 +2,7 @@
 // Sulla Desktop · https://sulladesktop.com
 // Portions Copyright SUSE LLC and the Rancher Desktop contributors, licensed under
 // the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-// Modifications Copyright (c) 2025-2026 Merchant Protocol LLC, licensed under the
+// Modifications Copyright (c) 2025-2026 Praxeic Inc, licensed under the
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -349,6 +349,9 @@ export interface IpcMainInvokeEvents {
   'chat-heartbeat:set': (input: { threadId: string; config: import('@pkg/shared/chatHeartbeat').ChatHeartbeatConfig }) =>
     { success: true; status: import('@pkg/shared/chatHeartbeat').ChatHeartbeatStatus } | { success: false; error: string };
   'chat-heartbeat:unregister': (input: { threadId: string; viewId: string }) => { success: true };
+  // heartbeats-admin:* handlers live in main/heartbeatAdminIpc.ts (HeartbeatAdminIpcController.register).
+  'heartbeats-admin:list': () => import('@pkg/main/heartbeatAdminIpc').HeartbeatAdminListResult;
+  'heartbeats-admin:turn-off': (input: { threadId: string }) => import('@pkg/main/heartbeatAdminIpc').HeartbeatAdminTurnOffResult;
   'chat-workflow:get': (threadId: string, includePreviews?: boolean, picker?: import('@pkg/shared/productOwnerWorkflow').ChatModelPickerSelection) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:save': (input: import('@pkg/shared/productOwnerWorkflow').WorkflowSaveInput) => import('@pkg/shared/productOwnerWorkflow').WorkflowPlan;
   'chat-workflow:outcomes': (threadId: string, conversationId: string) => import('@pkg/shared/productOwnerWorkflow').ChatOutcomeArchive;
@@ -359,7 +362,7 @@ export interface IpcMainInvokeEvents {
   'remote-chat:check-identity': () => void;
   'remote-chat:send': (frame: unknown) => boolean;
   'remote-chat:history': (thread: string, cursor: string, ids: string[], reconcileOnly: boolean) => unknown;
-  'chat:run-state': (channelId: string, threadId: string) => boolean | null;
+  'chat:run-state': (channelId: string, threadId: string) => 'running' | 'parked' | 'idle' | null;
   'security:run-check': () => import('@pkg/main/security/types').SecurityCheckReport;
   'security:summary': () => import('@pkg/main/security/types').SecuritySummary;
   'security:lock-vault': () => { ok: boolean; error?: string };
@@ -436,6 +439,7 @@ export interface IpcMainInvokeEvents {
       metadata?:  Record<string, unknown>;
     }[];
   };
+  'agent-tab:closed': (payload: { contractId: string; threadId: string }) => { cleared: boolean };
   /** null while the database is not reachable yet; reload on `database:available`. */
   'chat-artifacts:list': (input: { threadId: string; includeClosed?: boolean }) => import('@pkg/shared/chatArtifacts').ChatArtifactRecord[] | null;
   'chat-artifacts:get': (input: { threadId: string; idOrName: string }) => import('@pkg/shared/chatArtifacts').ChatArtifactRecord;
@@ -511,6 +515,7 @@ export interface IpcMainInvokeEvents {
   'sulla-runtime:start-failure': () => { reason: string; message: string } | undefined;
   'storage-retention:get-status': () => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionStatusView;
   'storage-retention:update-policy': (input: import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateInput) => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateResult;
+  'storage-retention:get-agent-transcript-storage-usage': () => import('@pkg/shared/storageRetentionSettingsContract').AgentTranscriptStorageUsage;
   'app-quit':               () => void;
 
   // Accounts owner sessions and authorization URLs remain main-only. These
@@ -979,6 +984,7 @@ export interface IpcMainInvokeEvents {
   'workflow-run-detail':    (executionId: string) => import('@pkg/main/workflowRunSummaries').WorkflowRunDetail | null;
 
   'usage:summary': (options?: { hours?: number; profileId?: string }) => import('@pkg/agent/usage/providerUsage').UsageSummary;
+  'usage:insights': (options?: { hours?: number; profileId?: string }) => import('@pkg/agent/usage/providerUsage').TokenInsights;
   'usage:agent-thread-summary': (threadId: string) => import('@pkg/shared/agentThreadTokenUsage').AgentThreadTokenUsageSummary;
 
   // Approval gate — renderer resolves a pending user-approval request
@@ -1569,6 +1575,8 @@ export interface IpcMainInvokeEvents {
  */
 export interface IpcRendererEvents {
   'remote-web:status-changed': (status: import('@pkg/shared/remoteAccess').RemoteAccessStatus) => void;
+  /** Any chat's heartbeat changed; Live Agents re-reads heartbeats-admin:list. */
+  'heartbeats-admin:changed': () => void;
   'remote-tabs:command': (command: import('@pkg/shared/remoteAccess').RemoteTabCommand) => void;
   'inline-browser:session-updated': (snapshot: InlineBrowserSessionSnapshot) => void;
   'remote-chat:frame': (frame: Record<string, unknown>) => void;

@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import Electron, { WebContentsView } from 'electron';
@@ -951,6 +951,13 @@ export class InternalTabViewManager {
     return hosts;
   }
 
+  /** Live renderer of one tab for the desktop tab tools. Read-only: never attaches, shows or focuses. */
+  captureSurface(tabId: string): { view: WebContentsView; owner: Electron.BrowserWindow; visible: boolean; attached: boolean; bounds: Electron.Rectangle } | null {
+    const tab = this.tabs.get(tabId);
+    if (!tab?.view || tab.crashed || tab.transferring || tab.releasing || tab.owner.isDestroyed() || tab.view.webContents.isDestroyed()) return null;
+    return { view: tab.view, owner: tab.owner, visible: tab.visible, attached: tab.attached, bounds: { ...tab.bounds } };
+  }
+
   /** Find the live host window for a tab descriptor matching the predicate. */
   ownerForDescriptor(predicate: (descriptor: unknown) => boolean): Electron.BrowserWindow | null {
     for (const tab of this.tabs.values()) {
@@ -962,6 +969,24 @@ export class InternalTabViewManager {
   resolveOwner(sender: Electron.WebContents): Electron.BrowserWindow | null {
     for (const tab of this.tabs.values()) if (tab.view?.webContents === sender && !tab.owner.isDestroyed()) return tab.owner;
     return null;
+  }
+
+  /** True when sender is a registered tab host that is currently hidden, crashed, releasing, or transferring. */
+  isHiddenHost(sender: Electron.WebContents): boolean {
+    for (const tab of this.tabs.values()) {
+      if (tab.view?.webContents === sender) return !tab.visible || tab.crashed || tab.releasing || tab.transferring;
+    }
+    return false;
+  }
+
+  /** True when another visible tab host in the same owner window currently holds keyboard focus. */
+  hasOtherFocusedVisibleHost(sender: Electron.WebContents, owner: Electron.BrowserWindow): boolean {
+    for (const tab of this.tabs.values()) {
+      if (tab.owner !== owner || !tab.visible || tab.crashed || tab.releasing || tab.transferring) continue;
+      const wc = tab.view?.webContents;
+      if (wc && wc !== sender && !wc.isDestroyed() && wc.isFocused()) return true;
+    }
+    return false;
   }
 
   /** Resolve only the registered tab host that owns this renderer. */

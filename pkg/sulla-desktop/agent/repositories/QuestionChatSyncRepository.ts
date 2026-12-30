@@ -1,5 +1,5 @@
 // Sulla Desktop · https://sulladesktop.com
-// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// Copyright (c) 2025-2026 Praxeic Inc.
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
@@ -63,6 +63,42 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
 
   constructor(private readonly client: DecisionQueryClient) {}
 
+  /**
+   * The asker thread's transcript header: the backend-keyed row, or a live
+   * Desktop chat tab explicitly linked to it through
+   * `thread_state.thread.backendThreadId` (the renderer persists a tab's turns
+   * under its own `tab_…`/`t_…` ids, never under the backend thread id).
+   */
+  private static readonly ASKER_THREAD_HEADER_PREDICATE = `
+    (
+      ch.id = $1 OR ch.thread_id = $1
+      OR (
+        ch.type = 'chat'
+        AND ch.source IS DISTINCT FROM 'thread-placeholder'
+        AND ch.thread_state->'thread'->>'backendThreadId' = $1
+      )
+    )
+  `;
+
+  /**
+   * A paired phone's turn relayed straight into this Desktop thread. The relay
+   * commits it through acceptRelayUserTurn as the acceptance receipt under the
+   * phone's own persisted message id (role='user', status='sent',
+   * routed_to='desktop'). Every other user-role row the logger mirror writes
+   * into claude_messages (keyboard sends, inbox/system inputs, decision
+   * answers) uses the derived `msg_<32 hex>` id from deriveMessageId, so a
+   * non-derived id on a `thread_…` conversation is the phone's human turn.
+   */
+  private static readonly MOBILE_RELAY_HUMAN_TURN_PREDICATE = `
+    r.conversation_id = $1
+    AND r.role = 'user'
+    AND r.status = 'sent'
+    AND r.routed_to = 'desktop'
+    AND r.deleted_at IS NULL
+    AND r.id !~ '^msg_[0-9a-f]{32}$'
+    AND ROUND((EXTRACT(EPOCH FROM r.created_at) * 1000)::numeric)::bigint > $2::bigint
+  `;
+
   async hasHumanReplyAfter(threadId: string, afterMs: number): Promise<boolean> {
     if (!threadId || !Number.isFinite(afterMs)) return false;
     // Real writers of role='user' rows in conversation_messages:
@@ -73,37 +109,49 @@ export class QuestionChatSyncRepository implements QuestionChatSyncStore {
     //     and orchestrator messages as ordinary role='user', kind='user' rows in delegated threads)
     // Exclude decision-answer/decision-follow-up synthetic ids AND delegated agent-job threads
     // (present in agent_job_tasks) so only genuine human replies match.
+    // A human answer sent from the paired phone never reaches conversation_messages for the
+    // backend thread; it is matched through its relay acceptance receipt in claude_messages.
     const rows = await this.client.query<{ matched: number }>(`
       SELECT 1 AS matched
-      FROM conversation_messages m
-      JOIN conversation_history ch ON ch.id = m.conversation_id
-      WHERE (ch.id = $1 OR ch.thread_id = $1)
-        AND ch.deleted_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM agent_job_tasks t WHERE t.thread_id = $1)
-        AND m.role = 'user'
-        AND m.deleted_at IS NULL
-        AND (m.kind IS NULL OR m.kind = 'user')
-        AND LEAST(
-              ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint,
-              CASE
-                WHEN jsonb_typeof(m.payload) = 'object'
-                THEN CASE
-                  WHEN jsonb_typeof(m.payload->'createdAt') = 'number'
-                  THEN CASE
-                    WHEN (m.payload->>'createdAt')::numeric > 0
-                     AND (m.payload->>'createdAt')::numeric <= 9223372036854775000
-                    THEN ROUND((m.payload->>'createdAt')::numeric)::bigint
-                    ELSE NULL
-                  END
-                  ELSE NULL
-                END
-                ELSE NULL
-              END
-            ) > $2::bigint
-        AND m.id NOT LIKE '%decision-answer%'
-        AND COALESCE(m.payload->>'id', '') NOT LIKE '%decision-answer%'
-        AND m.id NOT LIKE '%decision-follow-up%'
-        AND COALESCE(m.payload->>'id', '') NOT LIKE '%decision-follow-up%'
+      WHERE NOT EXISTS (SELECT 1 FROM agent_job_tasks t WHERE t.thread_id = $1)
+        AND (
+          EXISTS (
+            SELECT 1
+            FROM conversation_messages m
+            JOIN conversation_history ch ON ch.id = m.conversation_id
+            WHERE ${ QuestionChatSyncRepository.ASKER_THREAD_HEADER_PREDICATE }
+              AND ch.deleted_at IS NULL
+              AND m.role = 'user'
+              AND m.deleted_at IS NULL
+              AND (m.kind IS NULL OR m.kind = 'user')
+              AND LEAST(
+                    ROUND((EXTRACT(EPOCH FROM m.created_at) * 1000)::numeric)::bigint,
+                    CASE
+                      WHEN jsonb_typeof(m.payload) = 'object'
+                      THEN CASE
+                        WHEN jsonb_typeof(m.payload->'createdAt') = 'number'
+                        THEN CASE
+                          WHEN (m.payload->>'createdAt')::numeric > 0
+                           AND (m.payload->>'createdAt')::numeric <= 9223372036854775000
+                          THEN ROUND((m.payload->>'createdAt')::numeric)::bigint
+                          ELSE NULL
+                        END
+                        ELSE NULL
+                      END
+                      ELSE NULL
+                    END
+                  ) > $2::bigint
+              AND m.id NOT LIKE '%decision-answer%'
+              AND COALESCE(m.payload->>'id', '') NOT LIKE '%decision-answer%'
+              AND m.id NOT LIKE '%decision-follow-up%'
+              AND COALESCE(m.payload->>'id', '') NOT LIKE '%decision-follow-up%'
+          )
+          OR EXISTS (
+            SELECT 1
+            FROM claude_messages r
+            WHERE ${ QuestionChatSyncRepository.MOBILE_RELAY_HUMAN_TURN_PREDICATE }
+          )
+        )
       LIMIT 1
     `, [threadId, Math.trunc(afterMs)]);
     return rows.length > 0;

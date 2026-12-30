@@ -1,6 +1,6 @@
 {
   "name": "@sulla/vault-crypto",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "dist/index.js",
@@ -9,10 +9,15 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./memory": {
+      "types": "./dist/memory/index.d.ts",
+      "import": "./dist/memory/index.js"
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "pack": "npm run build && npm pack --pack-destination ."
   },
   "dependencies": {
     "libsodium-wrappers-sumo": "0.8.4"
@@ -20,5 +25,10 @@
   "devDependencies": {
     "@types/node": "22.19.15",
     "typescript": "5.9.3"
-  }
+  },
+  "files": [
+    "dist",
+    "MEMORY-CODEC-V2.md",
+    "src/memory/memory-codec-v2-vectors.json"
+  ]
 }
