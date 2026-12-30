@@ -180,7 +180,8 @@ export class SullaTailscale {
     try {
       if (await this.enabledStore.getEnabled()) target = await this.resolveTarget(false);
       else {
-        const system = await this.systemDetector.findSignedIn();
+        const forceBuiltIn = await this.enabledStore.getForceBuiltIn?.() ?? false;
+        const system = forceBuiltIn ? null : await this.systemDetector.findSignedIn();
         if (system) target = this.systemTarget(system);
       }
       if (target) await target.client.logout();
@@ -246,7 +247,8 @@ export class SullaTailscale {
   }
 
   private async resolveTarget(ensureBuiltIn: boolean, resetRestartBudget = false): Promise<BackendTarget | null> {
-    const system = await this.systemDetector.findSignedIn();
+    const forceBuiltIn = await this.enabledStore.getForceBuiltIn?.() ?? false;
+    const system = forceBuiltIn ? null : await this.systemDetector.findSignedIn();
     if (system) {
       await this.daemon.stop();
       this.daemon.resetRestartBudget();
