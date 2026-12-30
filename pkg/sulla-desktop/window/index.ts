@@ -39,6 +39,9 @@ import { CommandOrControl, Shortcuts } from '@pkg/utils/shortcuts';
 const console = Logging[`window_${ process.type || 'unknown' }`];
 const rendererConsoleLog = Logging['renderer-console'];
 
+/** Tracks successful first-run loads so late startup listeners can replay readiness safely. */
+type FirstRunWindowWithLoadState = Electron.BrowserWindow & { firstRunWindowLoaded?: boolean };
+
 /**
  * A mapping of window key (which is our own construct) to a window ID (which is
  * assigned by electron).
@@ -100,6 +103,8 @@ export function createWindow(name: string, url: string, options: Electron.Browse
   console.log('[createWindow] Creating NEW window:', name, 'url:', url);
 
   window = new BrowserWindow(options);
+  const firstRunWindow = name === 'first-run' ? window as FirstRunWindowWithLoadState : undefined;
+  if (firstRunWindow) firstRunWindow.firstRunWindowLoaded = false;
   const windowBootCreatedAt = Date.now(); // wall-clock timestamp for the created-at log
   const windowBootStartedAt = performance.now(); // monotonic start for elapsed durations
   const startupWindowKey = name === 'main-agent' ? 'main' : name.startsWith('agent:') ? name.slice('agent:'.length) : undefined;
@@ -111,6 +116,7 @@ export function createWindow(name: string, url: string, options: Electron.Browse
     else console.info(`[WindowBoot] ${ name } ready-to-show after ${ durationMs }ms`);
   });
   window.webContents.once('did-finish-load', () => {
+    if (firstRunWindow) firstRunWindow.firstRunWindowLoaded = true;
     const durationMs = Math.round(performance.now() - windowBootStartedAt);
     if (startupWindowKey) AppStartupTelemetry.emit('window-did-finish-load', 'end', startupWindowKey, { durationMs, elapsedSource: 'main' });
     else console.info(`[WindowBoot] ${ name } did-finish-load after ${ durationMs }ms`);

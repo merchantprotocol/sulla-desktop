@@ -1,6 +1,6 @@
 {
   "name": "sulla-desktop",
-  "version": "1.6.2",
+  "version": "1.9.0",
   "description": "Install Sulla Desktop with one npx command",
   "bin": {
     "sulla-desktop": "bin.js"

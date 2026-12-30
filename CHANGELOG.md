@@ -2,6 +2,44 @@
 
 All notable changes to Sulla Desktop will be documented in this file.
 
+## [1.9.0] - 2026-12-30
+
+### New
+
+- Pin useful shortcuts to the start page and launch dashboard actions from prompts.
+- Bring Files into a desktop bridge that remembers folders and supports live agent chat.
+- Chat from paired Desktop sessions, with the environment picker available by default.
+- Connect to Sulla remotely from another device through a private Tailscale-powered web app.
+- Connect Birch Ads with OAuth and use Birch tools from the Sulla CLI.
+- Make two-way phone calls with local speech recognition and voice playback.
+- Review agent-session summaries, timelines, and cost reports, and export portable analysis bundles.
+- Schedule workflows that can use Sulla tools.
+- Search conversation history for tool calls as well as messages.
+- See provider-started sub-agents in the activity chart.
+- Keep HTML mockups inline and view the latest version in one artifact pane.
+
+### Improved
+
+- New chat tabs open right away instead of waiting for memory to load.
+- Chats stay responsive through slow backend replies and keep follow-up messages.
+- Choose any connected provider for each assistant role.
+- Keep chat tools available when you reset a chat or open another chat tab.
+- Reopened chats keep their original message order and timestamps.
+- See live activity, countdowns, transcript milestones, and typing status that follows the agent's real run state.
+- Open documents and links faster, with smoother loading and one consistent progress bar.
+- Files previews can load relative links and assets from parent folders.
+- Agent work stays isolated in its own container, and finished containers are cleaned up.
+
+### Fixed
+
+- Workflow runs now report tool failures instead of silently showing success.
+- macOS updates verify that the new app restarted before cleaning up the old install.
+- Heartbeat replies stay visible in chat, and invalid heartbeat settings are rejected.
+- Quota notices say when a provider has run out of capacity instead of looking like a completed answer.
+- Silent agent turns stop cleanly instead of spinning without a reply.
+
+Sulla Desktop is now maintained under the Praxeic GitHub organization.
+
 ## [1.3.0] - 2026-04-09
 
 ### New Features
