@@ -28,7 +28,7 @@ export class ProbeService {
     let raw: any;
     try { raw = JSON.parse(result.stdout); } catch { throw new Error(`Could not probe ${ input }: ffprobe returned invalid JSON. ${ result.stderr.trim() }`); }
     if (!Array.isArray(raw.streams) || !raw.streams.length) throw new Error(`Could not probe ${ input }: ffprobe found no readable streams. ${ result.stderr.trim() }`);
-    const streams = raw.streams.map((stream: any) => ({
+    const streams: MediaProbe['streams'] = raw.streams.map((stream: any) => ({
       index: stream.index,
       type: stream.codec_type,
       codec: stream.codec_name,

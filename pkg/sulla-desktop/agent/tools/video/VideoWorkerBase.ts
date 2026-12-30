@@ -7,7 +7,7 @@ import { BaseTool, type ToolResponse } from '../base';
 import { MediaCatalogService } from './MediaCatalogService';
 import { VideoToolRuntime } from './VideoToolRuntime';
 
-export class VideoWorkerBase extends BaseTool {
+export abstract class VideoWorkerBase extends BaseTool {
   name = '';
   description = '';
   protected readonly catalog: MediaCatalogService;

@@ -83,7 +83,7 @@ export class SullaFilesIpcUploadService {
       if (!this.stableUploadIdentity(selected, before)) throw new Error('Selected file changed before it could be read');
       const hash = crypto.createHash('sha256');
       let total = 0;
-      const stream = before.size ? file.createReadStream({ autoClose:false, start:0, end:Number(before.size) - 1, highWaterMark:4 * 1024 * 1024 }) : Readable.from([]);
+      const stream = before.size ? fs.createReadStream(source, { fd:file.fd, autoClose:false, start:0, end:Number(before.size) - 1, highWaterMark:4 * 1024 * 1024 }) : Readable.from([]);
       try {
         for await (const part of stream) { total += part.byteLength; hash.update(part) }
       } finally { stream.destroy() }
@@ -130,7 +130,7 @@ export class SullaFilesIpcUploadService {
       const upload = await this.openStableUpload(source);
       let sourceStream:Readable | undefined;
       try {
-        sourceStream = upload.size ? upload.file.createReadStream({ start:0, end:upload.size - 1, autoClose:false }) : undefined;
+        sourceStream = upload.size ? fs.createReadStream(source, { fd:upload.file.fd, start:0, end:upload.size - 1, autoClose:false }) : undefined;
         const stream = sourceStream ? Readable.toWeb(sourceStream) : undefined;
         const init = {
           method:'PUT',

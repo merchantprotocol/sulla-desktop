@@ -169,7 +169,7 @@ export class SullaFilesWatcherTrackedRoots {
       }
       const digest = crypto.createHash('sha256');
       let total = 0;
-      const stream = file.createReadStream({ autoClose:false, start:0, highWaterMark:SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES });
+      const stream = fs.createReadStream(absolute, { fd:file.fd, autoClose:false, start:0, highWaterMark:SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES });
       try {
         for await (const part of stream) {
           total += part.byteLength;
@@ -372,7 +372,7 @@ export class SullaFilesWatcherTrackedRoots {
               continue;
             }
             const base = remote && baseVersionId ? `&baseVersionId=${ encodeURIComponent(baseVersionId) }` : '';
-            const localStream = opened.size ? opened.file.createReadStream({ autoClose:false, start:0, end:opened.size - 1, highWaterMark:SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES }) : Readable.from([]);
+            const localStream = opened.size ? fs.createReadStream(absolute, { fd:opened.file.fd, autoClose:false, start:0, end:opened.size - 1, highWaterMark:SullaFilesWatcherTrackedRoots.STREAM_CHUNK_BYTES }) : Readable.from([]);
             try {
               const body = Readable.toWeb(localStream);
               const init = { method:'PUT', headers:{
