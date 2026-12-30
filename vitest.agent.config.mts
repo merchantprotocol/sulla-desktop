@@ -107,6 +107,8 @@ if (agentTestConfig.test) {
   agentTestConfig.test.include = [
     ...(agentTestConfig.test.include ?? []),
     'services/sulla-workflows/src/toolClient.spec.ts',
+    // Mac-to-Mac link contract (epic #4829)
+    'pkg/sulla-desktop/main/macLink/*.spec.ts',
     // Workflow engine stability (epic #4677): engine core, canonical tool targets, agent-step outcomes
     'packages/workflow-engine/src/*.spec.ts',
     'packages/runtime-protocol/src/*.spec.ts',
