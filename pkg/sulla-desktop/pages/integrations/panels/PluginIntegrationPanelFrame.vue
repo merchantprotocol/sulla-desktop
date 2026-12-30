@@ -24,7 +24,8 @@
     </p>
     <!--
       Isolation: opaque origin (no allow-same-origin), no network (CSP added by the main process),
-      no IPC, no vault. The panel can only post a height message back to this frame.
+      no IPC, no vault. The panel can only resize itself and read/write its own namespaced
+      settings through PluginIntegrationPanelBridge.
     -->
     <iframe
       v-else
@@ -34,7 +35,7 @@
       referrerpolicy="no-referrer"
       :srcdoc="html"
       class="w-full border-0"
-      :style="{ height: `${ height }px` }"
+      :style="{ height: `${height}px` }"
       @load="sendTheme"
     />
   </div>
@@ -42,6 +43,8 @@
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+
+import { PluginIntegrationPanelBridge } from './PluginIntegrationPanelBridge';
 
 import { useTheme } from '@pkg/composables/useTheme';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -58,12 +61,15 @@ function sendTheme() {
   frame.value?.contentWindow?.postMessage({ type: 'sulla-integration-panel:init', integrationId: props.integrationId, isDark: isDark.value }, '*');
 }
 
+const bridge = new PluginIntegrationPanelBridge({
+  ref:         () => ({ extensionId: props.extensionId, integrationId: props.integrationId, panelId: props.panelId }),
+  frameWindow: () => frame.value?.contentWindow,
+  ipc:         ipcRenderer as any,
+  onResize:    (next) => { height.value = next },
+});
+
 function onMessage(event: MessageEvent) {
-  if (!frame.value || event.source !== frame.value.contentWindow) return;
-  const data = event.data as { type?: unknown; height?: unknown };
-  if (data?.type === 'sulla-integration-panel:resize' && typeof data.height === 'number' && Number.isFinite(data.height)) {
-    height.value = Math.min(Math.max(Math.round(data.height), 120), 4000);
-  }
+  void bridge.handle(event);
 }
 
 async function load() {

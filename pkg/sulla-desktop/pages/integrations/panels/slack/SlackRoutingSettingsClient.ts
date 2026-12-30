@@ -4,12 +4,16 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { SLACK_ROUTING_SETTING_KEYS, SlackRoutingConfig } from './SlackRoutingConfig';
+
 import type { SlackRoutingState } from './SlackRoutingConfig';
 
 export interface SlackChannelOption { id: string; name: string; isMember?: boolean }
 export interface SlackUserOption { id: string; name: string }
 export interface SlackAgentOption { slug: string; name: string }
 export interface SlackRoutingEvent { at: string; channelName?: string; summary: string; status?: string }
+
+/** Read-only intake status from the Slack backend (`slack-routing:status`). */
+export interface SlackRoutingStatus { signingSecretConfigured: boolean; workspaceRegistered: boolean; lastRegistrationError?: string }
 
 export interface RendererIpc { invoke(channel: string, ...args: any[]): Promise<any> }
 
@@ -60,6 +64,18 @@ export class SlackRoutingSettingsClient {
 
   recentEvents(): Promise<SlackRoutingEvent[] | null> {
     return this.optional('slack-routing:recent-events', null);
+  }
+
+  /** `null` when the backend doesn't offer the status handler yet or returns something unexpected. */
+  async status(): Promise<SlackRoutingStatus | null> {
+    try {
+      const value = await this.ipc.invoke('slack-routing:status');
+      if (!value || typeof value !== 'object' || typeof value.signingSecretConfigured !== 'boolean') return null;
+      const lastRegistrationError = typeof value.lastRegistrationError === 'string' && value.lastRegistrationError.trim() ? value.lastRegistrationError.trim() : undefined;
+      return { signingSecretConfigured: value.signingSecretConfigured, workspaceRegistered: value.workspaceRegistered === true, lastRegistrationError };
+    } catch {
+      return null;
+    }
   }
 
   /** `null` (or the fallback) when the backend hasn't registered the handler yet or the list can't be read. */

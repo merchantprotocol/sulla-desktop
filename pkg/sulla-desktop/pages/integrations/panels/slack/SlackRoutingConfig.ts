@@ -34,10 +34,10 @@ export interface SlackRoutingRules {
 }
 
 export interface SlackRoutingState {
-  routing:        SlackRoutingRules;
-  ownerUserId:    string;
-  trustMode:      SlackTrustMode;
-  pickedUserIds:  string[];
+  routing:       SlackRoutingRules;
+  ownerUserId:   string;
+  trustMode:     SlackTrustMode;
+  pickedUserIds: string[];
 }
 
 export const SLACK_ROUTING_SETTING_KEYS = Object.freeze({
@@ -49,8 +49,8 @@ export const SLACK_ROUTING_SETTING_KEYS = Object.freeze({
 
 /** Turns whatever is stored into a complete, valid state, and checks edits before they are saved. */
 export class SlackRoutingConfig {
-  static readonly REPLY_WHEN: readonly SlackReplyWhen[] = ['every_message', 'mentions_only'];
-  static readonly DM_NOTIFY: readonly SlackDmNotify[] = ['always', 'when_needed', 'never'];
+  static readonly REPLY_WHEN:  readonly SlackReplyWhen[] = ['every_message', 'mentions_only'];
+  static readonly DM_NOTIFY:   readonly SlackDmNotify[] = ['always', 'when_needed', 'never'];
   static readonly TRUST_MODES: readonly SlackTrustMode[] = ['workspace_members', 'anyone', 'picked_users'];
 
   defaults(): SlackRoutingState {

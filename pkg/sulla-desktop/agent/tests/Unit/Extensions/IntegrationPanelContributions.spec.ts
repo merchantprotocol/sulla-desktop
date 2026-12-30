@@ -8,13 +8,13 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../../../tools/function/function_run', () => ({ runFunctionStructured: vi.fn() }));
-vi.mock('../../../database/models/MarketplaceArtifactModel', () => ({ FunctionDefinitionModel: { list: vi.fn() } }));
-
 import { reloadExtensionHooks } from '../../../extensions/ExtensionLoader';
 import { extensionUI } from '../../../extensions/ExtensionUIRegistry';
 import { IntegrationPanelDocumentReader } from '../../../extensions/IntegrationPanelDocumentReader';
 import { isValidIntegrationPanelEntry, validateExtensionContract } from '../../../extensions/manifest';
+
+vi.mock('../../../tools/function/function_run', () => ({ runFunctionStructured: vi.fn() }));
+vi.mock('../../../database/models/MarketplaceArtifactModel', () => ({ FunctionDefinitionModel: { list: vi.fn() } }));
 
 const panel = { slot: 'integration_panel', id: 'repos', label: 'Repos', component: 'ui/panel.html', integration: 'slack' };
 

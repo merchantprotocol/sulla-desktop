@@ -4,12 +4,12 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
-
 import { BuiltInIntegrationPanels } from './BuiltInIntegrationPanels';
 import { IntegrationPanelRegistry } from './IntegrationPanelRegistry';
 
 import type { ExtensionUIContribution } from '@pkg/agent/extensions/ExtensionUIRegistry';
+
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
 
 const pluginPanel = (overrides: Partial<ExtensionUIContribution> = {}): ExtensionUIContribution => ({
   extensionId: 'function:repo-map', slot: 'integration_panel', id: 'repos', label: 'Repos', component: 'panel.html', integration: 'slack', order: 30, ...overrides,

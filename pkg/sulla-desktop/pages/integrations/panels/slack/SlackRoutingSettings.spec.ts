@@ -9,10 +9,10 @@
 import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import SlackRoutingSettings from './SlackRoutingSettings.vue';
+
 const invoke = vi.fn();
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: (...args: unknown[]) => invoke(...args) } }));
-
-import SlackRoutingSettings from './SlackRoutingSettings.vue';
 
 const stored = { channels: [{ channelId: 'C1', channelName: 'factory', agentId: 'slack-product-owner', replyWhen: 'every_message' }] };
 
@@ -54,5 +54,23 @@ describe('Slack Routing tab', () => {
     const routing = invoke.mock.calls.find(call => call[0] === 'sulla-settings-set' && call[1] === 'channels.slack.routing')?.[2];
     expect(routing.channels[1]).toEqual({ channelId: 'C2', channelName: 'support', agentId: '', replyWhen: 'mentions_only', repo: 'praxeic/sulla-desktop', stagingUrl: 'https://staging.example.com' });
     expect(wrapper.text()).toContain('Routing saved.');
+  });
+
+  it('shows no status banner when the status handler is missing', async() => {
+    const wrapper = mount(SlackRoutingSettings);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="slack-routing-signing-secret-banner"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="slack-routing-registration-error"]').exists()).toBe(false);
+  });
+
+  it('asks for the signing secret and shows the registration error plainly', async() => {
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async(channel: string, ...args: unknown[]) => channel === 'slack-routing:status'
+      ? { signingSecretConfigured: false, workspaceRegistered: false, lastRegistrationError: 'invalid_auth' }
+      : base(channel, ...args));
+    const wrapper = mount(SlackRoutingSettings);
+    await flushPromises();
+    expect(wrapper.find('[data-testid="slack-routing-signing-secret-banner"]').text()).toBe('Add your Slack signing secret (Account tab) to receive Slack messages');
+    expect(wrapper.find('[data-testid="slack-routing-registration-error"]').text()).toContain('invalid_auth');
   });
 });

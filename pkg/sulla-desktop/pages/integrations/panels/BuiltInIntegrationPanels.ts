@@ -6,7 +6,6 @@
 import { defineAsyncComponent } from 'vue';
 
 import ClerkIntegrationSettings from '../ClerkIntegrationSettings.vue';
-
 import { IntegrationPanelRegistry } from './IntegrationPanelRegistry';
 
 /** The panels Sulla ships with. Add a built-in integration screen here instead of a `v-if` on the detail page. */

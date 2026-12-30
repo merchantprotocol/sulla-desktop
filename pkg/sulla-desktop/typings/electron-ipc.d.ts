@@ -421,6 +421,8 @@ export interface IpcMainInvokeEvents {
   'use-case-recall:query': (text: string, options: Partial<import('@pkg/main/AgentUseCaseRecallQuery').AgentRecallQueryOptions>) => import('@pkg/main/AgentUseCaseRecallQuery').AgentRecallSuggestionResponse;
   'extensions-ui:list': (slot?: import('@pkg/agent/extensions/ExtensionUIRegistry').ExtensionUISlot) => readonly import('@pkg/agent/extensions/ExtensionUIRegistry').ExtensionUIContribution[];
   'extensions-ui:panel-document': (input: { extensionId: string; panelId: string }) => import('@pkg/agent/extensions/IntegrationPanelDocumentReader').IntegrationPanelDocumentResult;
+  'extensions-ui:panel-settings-get': (ref: import('@pkg/agent/extensions/IntegrationPanelSettingsStore').IntegrationPanelSettingsRef) => import('@pkg/agent/extensions/IntegrationPanelSettingsStore').IntegrationPanelSettingsResult;
+  'extensions-ui:panel-settings-set': (ref: import('@pkg/agent/extensions/IntegrationPanelSettingsStore').IntegrationPanelSettingsRef, values: unknown) => import('@pkg/agent/extensions/IntegrationPanelSettingsStore').IntegrationPanelSettingsResult;
   /** null while the database is not reachable yet; reload on `database:available`. */
   'extension-permissions:list': () => Array<{ extensionId:string; slug:string; name:string; description:string; publisher:string; version:string|null; hooks:import('@pkg/agent/extensions/HookRegistry').ExtensionHookName[]; grants:Partial<Record<import('@pkg/agent/extensions/HookRegistry').ExtensionHookName,boolean>>; ui:readonly import('@pkg/agent/extensions/ExtensionUIRegistry').ExtensionUIContribution[]; hiddenFromRail:boolean }> | null;
   /** Installed extensions read from disk (no DB, no grants). Renders before extension-permissions:list. */

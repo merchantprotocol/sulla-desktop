@@ -6,8 +6,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import type { ExtensionUIContribution } from './ExtensionUIRegistry';
 import { isValidIntegrationPanelEntry } from './manifest';
+
+import type { ExtensionUIContribution } from './ExtensionUIRegistry';
 
 export type IntegrationPanelDocumentResult =
   | { ok: true; html: string }
@@ -15,10 +16,10 @@ export type IntegrationPanelDocumentResult =
 
 export interface IntegrationPanelDocumentReaderOptions {
   /** Directories holding `<slug>/function.yaml`. The first directory that has the slug wins. */
-  functionsDirs:   readonly string[];
+  functionsDirs: readonly string[];
   /** Registered UI contributions; only registered integration panels can be read. */
-  listUi:          () => readonly ExtensionUIContribution[];
-  maxBytes?:       number;
+  listUi:        () => readonly ExtensionUIContribution[];
+  maxBytes?:     number;
 }
 
 /**

@@ -59,10 +59,11 @@
 import { onMounted, ref } from 'vue';
 
 import { SlackRoutingSettingsClient } from './SlackRoutingSettingsClient';
-import type { SlackRoutingEvent } from './SlackRoutingSettingsClient';
 
 import { formatFuzzyTime } from '@pkg/utils/dateFormat';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+
+import type { SlackRoutingEvent } from './SlackRoutingSettingsClient';
 
 const client = new SlackRoutingSettingsClient({ invoke: (channel, ...args) => (ipcRenderer as any).invoke(channel, ...args) });
 const events = ref<SlackRoutingEvent[] | null>(null);

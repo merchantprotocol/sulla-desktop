@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { Component } from 'vue';
-
 import type { ExtensionUIContribution } from '@pkg/agent/extensions/ExtensionUIRegistry';
+
+import type { Component } from 'vue';
 
 /**
  * Where a panel shows on an integration's detail page.

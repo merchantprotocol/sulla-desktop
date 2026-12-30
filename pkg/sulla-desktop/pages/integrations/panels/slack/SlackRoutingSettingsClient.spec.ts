@@ -66,10 +66,12 @@ describe('SlackRoutingSettingsClient', () => {
   });
 
   it('falls back to typed ids when the backend has no channel list yet', async() => {
-    const client = new SlackRoutingSettingsClient({ invoke: vi.fn(async(channel: string) => {
-      if (channel === 'agent-definitions:list') return [{ slug: 'b', name: 'Beta', status: 'active' }, { slug: 'a', name: 'Alpha', status: 'active' }, { slug: 'old', name: 'Old', status: 'archive' }];
-      throw new Error(`No handler registered for '${ channel }'`);
-    }) });
+    const client = new SlackRoutingSettingsClient({
+      invoke: vi.fn(async(channel: string) => {
+        if (channel === 'agent-definitions:list') return [{ slug: 'b', name: 'Beta', status: 'active' }, { slug: 'a', name: 'Alpha', status: 'active' }, { slug: 'old', name: 'Old', status: 'archive' }];
+        throw new Error(`No handler registered for '${ channel }'`);
+      }),
+    });
     expect(await client.listChannels()).toBeNull();
     expect(await client.listAgents()).toEqual([{ slug: 'a', name: 'Alpha' }, { slug: 'b', name: 'Beta' }]);
   });

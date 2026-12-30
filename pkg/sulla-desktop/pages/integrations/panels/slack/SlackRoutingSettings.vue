@@ -37,6 +37,22 @@
       >
         {{ notice }}
       </p>
+      <div
+        v-if="status && !status.signingSecretConfigured"
+        role="alert"
+        data-testid="slack-routing-signing-secret-banner"
+        class="slack-routing-warning rounded-lg px-4 py-3 text-sm font-medium"
+      >
+        Add your Slack signing secret (Account tab) to receive Slack messages
+      </div>
+      <div
+        v-if="status?.lastRegistrationError"
+        role="alert"
+        data-testid="slack-routing-registration-error"
+        class="rounded-lg border border-[var(--status-error)] bg-[var(--status-error-soft)] px-4 py-3 text-sm text-[var(--status-error)]"
+      >
+        <span class="font-medium">Slack registration failed:</span> {{ status.lastRegistrationError }}
+      </div>
 
       <!-- Watched channels -->
       <section class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
@@ -75,7 +91,7 @@
                 <select
                   v-if="channels"
                   :value="rule.channelId"
-                  :aria-label="`Channel for row ${ index + 1 }`"
+                  :aria-label="`Channel for row ${index + 1}`"
                   class="routing-input w-full"
                   @change="pickChannel(rule, ($event.target as HTMLSelectElement).value)"
                 >
@@ -93,7 +109,7 @@
                 <input
                   v-else
                   v-model.trim="rule.channelId"
-                  :aria-label="`Channel ID for row ${ index + 1 }`"
+                  :aria-label="`Channel ID for row ${index + 1}`"
                   class="routing-input w-full"
                   placeholder="Channel ID, e.g. C0123ABCD"
                 >
@@ -101,7 +117,7 @@
               <td class="py-3 pr-3">
                 <select
                   v-model="rule.agentId"
-                  :aria-label="`Agent for row ${ index + 1 }`"
+                  :aria-label="`Agent for row ${index + 1}`"
                   class="routing-input w-full"
                 >
                   <option
@@ -114,14 +130,14 @@
                 </select>
                 <input
                   :value="rule.repo || ''"
-                  :aria-label="`Repo for row ${ index + 1 }`"
+                  :aria-label="`Repo for row ${index + 1}`"
                   class="routing-input routing-input--small mt-2 w-full"
                   placeholder="Repo (optional), owner/name"
                   @input="rule.repo = ($event.target as HTMLInputElement).value.trim()"
                 >
                 <input
                   :value="rule.stagingUrl || ''"
-                  :aria-label="`Staging link for row ${ index + 1 }`"
+                  :aria-label="`Staging link for row ${index + 1}`"
                   class="routing-input routing-input--small mt-2 w-full"
                   placeholder="Staging link (optional), https://…"
                   @input="rule.stagingUrl = ($event.target as HTMLInputElement).value.trim()"
@@ -130,7 +146,7 @@
               <td class="py-3 pr-3">
                 <select
                   v-model="rule.replyWhen"
-                  :aria-label="`Reply when for row ${ index + 1 }`"
+                  :aria-label="`Reply when for row ${index + 1}`"
                   class="routing-input w-full"
                 >
                   <option value="every_message">
@@ -145,7 +161,7 @@
                 <button
                   type="button"
                   class="rounded-md px-2 py-1 text-[var(--text-muted)] hover:text-[var(--status-error)]"
-                  :aria-label="`Stop watching ${ channelLabel(rule) }`"
+                  :aria-label="`Stop watching ${channelLabel(rule)}`"
                   @click="removeChannel(index)"
                 >
                   ✕
@@ -377,11 +393,12 @@
 import { computed, onMounted, reactive, ref } from 'vue';
 
 import { SlackRoutingConfig } from './SlackRoutingConfig';
-import type { SlackChannelRule, SlackRoutingState } from './SlackRoutingConfig';
 import { SlackRoutingSettingsClient } from './SlackRoutingSettingsClient';
-import type { SlackAgentOption, SlackChannelOption, SlackUserOption } from './SlackRoutingSettingsClient';
 
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+
+import type { SlackChannelRule, SlackRoutingState } from './SlackRoutingConfig';
+import type { SlackAgentOption, SlackChannelOption, SlackRoutingStatus, SlackUserOption } from './SlackRoutingSettingsClient';
 
 const config = new SlackRoutingConfig();
 const client = new SlackRoutingSettingsClient({ invoke: (channel, ...args) => (ipcRenderer as any).invoke(channel, ...args) }, config);
@@ -390,6 +407,7 @@ const state = reactive<SlackRoutingState>(config.defaults());
 const agents = ref<SlackAgentOption[]>([]);
 const channels = ref<SlackChannelOption[] | null>(null);
 const users = ref<SlackUserOption[] | null>(null);
+const status = ref<SlackRoutingStatus | null>(null);
 const loading = ref(true);
 const saving = ref(false);
 const errors = ref<string[]>([]);
@@ -452,11 +470,12 @@ async function save() {
 
 onMounted(async() => {
   try {
-    const [loaded, agentList, channelList, userList] = await Promise.all([client.load(), client.listAgents(), client.listChannels(), client.listUsers()]);
+    const [loaded, agentList, channelList, userList, intakeStatus] = await Promise.all([client.load(), client.listAgents(), client.listChannels(), client.listUsers(), client.status()]);
     Object.assign(state, loaded);
     agents.value = agentList;
     channels.value = channelList;
     users.value = userList;
+    status.value = intakeStatus;
   } catch (cause) {
     errors.value = [cause instanceof Error ? cause.message : 'Could not load routing.'];
   } finally {
@@ -466,6 +485,11 @@ onMounted(async() => {
 </script>
 
 <style scoped>
+.slack-routing-warning {
+  border: 1px solid var(--status-warning);
+  background: color-mix(in srgb, var(--status-warning) 14%, transparent);
+  color: var(--status-warning);
+}
 .routing-input {
   border: 1px solid var(--border-subtle);
   border-radius: 0.5rem;
