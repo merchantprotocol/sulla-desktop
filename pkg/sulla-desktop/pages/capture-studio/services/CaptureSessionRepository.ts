@@ -191,7 +191,7 @@ export class CaptureSessionRecovery {
   private recoverMissingStreams(sessionDirectory: string, manifest: Record<string, unknown>): Record<string, unknown> {
     const rawStreams = Array.isArray(manifest.streams) ? manifest.streams : [];
     const declared = rawStreams.filter((stream): stream is Record<string, unknown> => !!stream && typeof stream === 'object' && !Array.isArray(stream));
-    const existing = declared.map(stream => {
+    const existing = declared.map((stream): Record<string, unknown> | undefined => {
       const filename = stream.filename;
       if (typeof filename !== 'string') return undefined;
       const file = this.trackFileStat(sessionDirectory, filename);
