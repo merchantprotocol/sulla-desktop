@@ -224,7 +224,7 @@ document.getElementById('btn-support').addEventListener('click', () => {
 });
 
 document.getElementById('btn-documentation').addEventListener('click', () => {
-  ipcRenderer.send('tray-panel:open-url', 'https://sulladesktop.com/docs');
+  ipcRenderer.send('tray-panel:open-url', 'https://docs.sulladesktop.com');
 });
 
 document.getElementById('btn-discussions').addEventListener('click', () => {

@@ -1,4 +1,4 @@
-// Sulla Desktop · https://sulla-desktop.com
+// Sulla Desktop · https://sulladesktop.com
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { withoutAgentContainerRuntime, currentAgentContainerRuntime } from './AgentContainerRuntimeRegistry';

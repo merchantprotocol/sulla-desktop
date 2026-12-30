@@ -10,6 +10,7 @@ import Electron, { BrowserWindow, Menu, MenuItem, MenuItemConstructorOptions, ip
 
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
 import type { ConversationHistoryRecord } from '@pkg/agent/database/models/ConversationHistoryModel';
+import { PublicLinks } from '@pkg/config/publicLinks';
 import mainEvents from '@pkg/main/mainEvents';
 import { requestApplicationRestart } from '@pkg/main/restartCoordinator';
 import { updateManager } from '@pkg/main/update/UpdateManager';
@@ -465,27 +466,27 @@ function getHelpMenu(isMac: boolean): MenuItem {
     {
       label: '&Documentation',
       click() {
-        openUrlInApp('https://docs.sulladesktop.com');
+        openUrlInApp(PublicLinks.documentation);
       },
     },
     {
       label: '&Release Notes',
       click() {
-        openUrlInApp('https://sulladesktop.com/release-notes');
+        openUrlInApp(PublicLinks.releaseNotes);
       },
     },
     { type: 'separator' },
     {
       label: 'Report an &Issue…',
       click() {
-        openUrlInApp('https://sulladesktop.com/support');
+        openUrlInApp(PublicLinks.support);
       },
     },
     { type: 'separator' },
     {
       label: 'P&roject Page',
       click() {
-        openUrlInApp('https://sulladesktop.com');
+        openUrlInApp(PublicLinks.website);
       },
     },
   ];

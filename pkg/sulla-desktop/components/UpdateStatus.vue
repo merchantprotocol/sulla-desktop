@@ -81,7 +81,7 @@
         <br>
         <p>
           For more information please see
-          <a href="https://sulladesktop.com/docs/getting-started/installation">the installation documentation</a>.
+          <a href="https://docs.sulladesktop.com/installation_and_setup/first-time-installation-guide">the installation documentation</a>.
         </p>
       </template>
       <template #actions>

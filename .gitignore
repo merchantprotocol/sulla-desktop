@@ -54,3 +54,14 @@ native/SullaFinderSync/build/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Tool caches (never commit: they can hold account details)
+.wrangler/
+.cache/
+.eslintcache
+*.tsbuildinfo
+.turbo/
+.parcel-cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

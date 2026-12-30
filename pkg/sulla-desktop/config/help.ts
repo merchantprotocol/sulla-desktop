@@ -6,48 +6,16 @@
 // GPL-2.0-or-later (LICENSE).
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { TransientSettings } from '@pkg/config/transientSettings';
+import { PublicLinks } from '@pkg/config/publicLinks';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-type Paths = Record<string, string>;
-
-class Url {
-  private readonly baseUrl = 'https://sulladesktop.com/docs';
-  private paths: Paths = {};
-
-  constructor(paths: Paths) {
-    this.paths = paths;
-  }
-
-  buildUrl(key: string | undefined, _version: string): string {
-    if (key) {
-      return `${ this.baseUrl }/${ this.paths[key] }`;
-    }
-
-    return '';
-  }
-}
-
+/**
+ * The docs site has no per-page Preferences help, so every Preferences help
+ * button opens the documentation home rather than a page that returns 404.
+ */
 class PreferencesHelp {
-  private readonly url = new Url({
-    'Application-behavior':            'ui/preferences/application/behavior',
-    'Application-environment':         'ui/preferences/application/environment',
-    'Application-general':             'ui/preferences/application/general',
-    'Virtual Machine-hardware':        'ui/preferences/virtual-machine/hardware',
-    'Virtual Machine-volumes':         'ui/preferences/virtual-machine/volumes',
-    'Virtual Machine-network':         'ui/preferences/virtual-machine/network',
-    'Virtual Machine-emulation':       'ui/preferences/virtual-machine/emulation',
-    'Container Engine-general':        'ui/preferences/container-engine/general',
-    'Container Engine-allowed-images': 'ui/preferences/container-engine/allowed-images',
-  });
-
-  openUrl(version: string): void {
-    const { current, currentTabs } = TransientSettings.value.preferences.navItem;
-    const tab = currentTabs[current] ? `-${ currentTabs[current] }` : '';
-
-    const url = this.url.buildUrl(`${ current }${ tab }`, version);
-
-    ipcRenderer.send('open-url-in-app', url);
+  openUrl(_version: string): void {
+    ipcRenderer.send('open-url-in-app', PublicLinks.documentation);
   }
 }
 

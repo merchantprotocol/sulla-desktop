@@ -3233,7 +3233,7 @@ setup:
           about the configuration of your installation to help make Rio better.
           Your data will not be shared with anyone else, and no information about
           what specific resources or endpoints you are deploying is included.'
-  eula: I agree to the <a href="https://sulladesktop.com/eula" target="_blank" rel="noopener noreferrer nofollow">terms and conditions</a> for using Sulla.
+  eula: I agree to the <a href="https://sulladesktop.com/terms" target="_blank" rel="noopener noreferrer nofollow">terms and conditions</a> for using Sulla.
   serverUrl:
     label: Server URL
     tip:  What URL should be used for this Sulla installation? All the nodes in your clusters will need to be able to reach this. You can skip setting this for now, and update it later in General Settings>Advanced Settings.
