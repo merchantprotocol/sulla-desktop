@@ -15,6 +15,7 @@ import { PassThrough } from 'node:stream';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { AgentContainerClaudeCliShim } from '../../../services/AgentContainerClaudeCliShim';
 import { createAgentContainerLifecycle, resetAgentContainerImageResolution, type AgentContainerLifecycle } from '../../../services/AgentContainerLauncher';
 import { agentContainerRuntimeRegistry, type AgentContainerRuntimeBinding } from '../../../services/AgentContainerRuntimeRegistry';
@@ -85,6 +86,9 @@ const state = {
   },
 } as unknown as BaseThreadState;
 
+const SECRET_MOUNT = '/run/secrets/sulla-agent';
+/** `ENV PATH` of services/sulla-agent/Dockerfile puts these ahead of the base image's PATH. */
+const MEDIA_BINS = ['/opt/sulla-media/bin', '/opt/sulla-media/venv/bin'];
 const NOT_CONNECTED = "Claude Code isn't connected in the vault";
 const host = getMCPServerHost();
 
@@ -123,9 +127,14 @@ function throughRelay(url: string): string {
 
 const endpoint = () => `http://127.0.0.1:${ host.listeningPort }/claude-code-bridge`;
 
+function envEntries(entries: string[]): Record<string, string> {
+  return Object.fromEntries(entries.map(entry => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]));
+}
+
 /** A Docker that accepts every guest command and reports the created container as running. */
 class FakeGuest {
   readonly commands: string[][] = [];
+  private readonly inputs = new Map<string[], Promise<string>>();
   private createArgs: string[] = [];
 
   constructor() {
@@ -141,8 +150,8 @@ class FakeGuest {
     });
     edges.spawn.mockImplementation((_command: string, argv: string[]) => {
       const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
-      child.stdin.on('data', () => {});
       const args = argv.slice(2);
+      this.inputs.set(args, new Promise(resolve => child.stdin.once('data', chunk => resolve(String(chunk)))));
       const output = this.respond(args);
       if (!args.includes('--attach')) queueMicrotask(() => { child.stdout.write(output); child.emit('close', 0) });
       return child;
@@ -156,6 +165,19 @@ class FakeGuest {
 
   containerEnv(name: string): string {
     return this.createFlag('--env').find(entry => entry.startsWith(`${ name }=`))?.slice(name.length + 1) ?? '';
+  }
+
+  /** The latest `docker exec` for the exec tool or a provider CLI, with what Desktop set on it and the environment line it sent on stdin. */
+  async lastShell(from: 'exec tool' | 'provider'): Promise<{ argv: string[]; env: Record<string, string>; sentEnv: Record<string, string> }> {
+    const [shell, marker] = from === 'provider' ? ['/bin/sh', 'sulla-provider'] : ['/bin/bash', '/bin/bash'];
+    const args = this.commands.findLast(entry => entry[1] === 'exec' && entry.includes(marker))!;
+    const start = args.indexOf(shell);
+    const line = from === 'provider' ? await this.inputs.get(args)! : '';
+    return {
+      argv:    args.slice(start),
+      env:     envEntries([...this.createFlag('--env'), ...args.slice(0, start).filter((_arg, index) => args[index - 1] === '--env')]),
+      sentEnv: line ? JSON.parse(Buffer.from(line.trim(), 'base64').toString()) : {},
+    };
   }
 
   private respond(args: string[]): string {
@@ -190,6 +212,8 @@ class NestedClaude {
   readonly launcher = path.join(this.root, 'secret', 'claude');
   private readonly cliDir = path.join(this.root, 'bin');
   private readonly configDir = path.join(this.root, 'empty-claude-config');
+  /** Where the image keeps node and the real Claude CLI. */
+  readonly basePath = [this.cliDir, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':');
 
   async install(): Promise<void> {
     for (const dir of ['secret', 'bin', 'home', 'empty-claude-config']) mkdirSync(path.join(this.root, dir));
@@ -198,35 +222,57 @@ class NestedClaude {
       'printf \'%s\\n\' "args=$*" "token=$CLAUDE_CODE_OAUTH_TOKEN" "base=$ANTHROPIC_BASE_URL"',
     ].join('\n'));
     chmodSync(path.join(this.cliDir, 'claude'), 0o755);
+    // Debian's /etc/profile resets PATH in the image; the CI host's does not, so the login profile does it here.
+    writeFileSync(path.join(this.root, 'home', '.bash_profile'), `export PATH='${ this.basePath }'\n`);
     // The real install command, pointed at a scratch directory (no sudo here).
     const shim = new AgentContainerClaudeCliShim(async(args, input) => execFileSync(
       args[0],
       args.slice(1).map(arg => arg === '/dev/shm/sulla-agent-secrets/fixture' ? path.dirname(this.launcher) : arg.replaceAll('sudo ', '')),
-      { input },
+      // The scratch directory stands in for the /run/secrets mount, inside the launcher too.
+      { input: Buffer.from(Buffer.from(input ?? '', 'base64').toString().replaceAll('/run/secrets/', `${ this.root }/`)).toString('base64') },
     ));
     await shim.install('/dev/shm/sulla-agent-secrets/fixture', { uid: process.getuid!(), gid: process.getgid!() });
   }
 
-  async run(args: string[], env: Record<string, string>): Promise<{ code: number | null; stderr: string; seen: Record<string, string> }> {
+  /** The container's session file, for shells that carry no session in their environment. */
+  writeSession(session: string): void { writeFileSync(path.join(path.dirname(this.launcher), 'SULLA_TOOL_SESSION'), session) }
+
+  run(args: string[], env: Record<string, string>) { return this.exec([this.launcher, ...args], env) }
+
+  /** Replays a shell Desktop started in the container: same argv, environment and stdin, on this machine's paths. */
+  async replay(shell: Awaited<ReturnType<FakeGuest['lastShell']>>, bridgeUrl: string) {
+    const local = (text: string) => text
+      .replaceAll(SECRET_MOUNT, path.dirname(this.launcher))
+      .replaceAll('/mnt/data/npm-global/bin', this.basePath)
+      .replaceAll(bridgeUrl, throughRelay(bridgeUrl));
+    const localEnv = (env: Record<string, string>) => Object.fromEntries(Object.entries(env).map(([key, value]) => [key, local(value)]));
+    return this.exec(shell.argv.map(local), {
+      PATH: [...MEDIA_BINS, this.basePath].join(':'), ...localEnv(shell.env), HOME: path.join(this.root, 'home'),
+    }, `${ Buffer.from(JSON.stringify(localEnv(shell.sentEnv))).toString('base64') }\n`);
+  }
+
+  private async exec(argv: string[], env: Record<string, string>, input = ''): Promise<{ code: number | null; stdout: string; stderr: string; seen: Record<string, string> }> {
     const { spawn } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
     return new Promise((resolve, reject) => {
-      const child = spawn(this.launcher, args, {
+      const child = spawn(argv[0], argv.slice(1), {
         env: {
-          PATH:              [path.dirname(this.launcher), this.cliDir, path.dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+          PATH:              `${ path.dirname(this.launcher) }:${ this.basePath }`,
           HOME:              path.join(this.root, 'home'),
           TMPDIR:            path.join(this.root, 'home'),
           CLAUDE_CONFIG_DIR: this.configDir,
           ...env,
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
       let stdout = '';
       let stderr = '';
       child.stdout.on('data', chunk => { stdout += chunk });
       child.stderr.on('data', chunk => { stderr += chunk });
       child.once('error', reject);
       child.once('close', code => resolve({
-        code, stderr: stderr.trim(), seen: Object.fromEntries(stdout.split('\n').filter(Boolean).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)])),
+        code, stdout: stdout.trim(), stderr: stderr.trim(), seen: Object.fromEntries(stdout.split('\n').filter(Boolean).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)])),
       }));
     });
   }
@@ -263,6 +309,7 @@ describe('nested claude in an agent container signs in through the vault', () =>
       register,
       vi.spyOn(integrations, 'getAccounts').mockImplementation(async() => accounts as any),
       vi.spyOn(integrations, 'getActiveAccountId').mockImplementation(async integration => {
+        if (integration === 'codex') return 'codex-account';
         if (integration === 'claude-code' && accounts.length) return accounts[0].account_id;
         throw new Error(`No local vault account is configured for ${ integration }`);
       }),
@@ -289,6 +336,7 @@ describe('nested claude in an agent container signs in through the vault', () =>
       containerEvents: { subscribe: () => () => {} },
     } as any);
     session = register.mock.results[0].value.id;
+    nested.writeSession(session);
     edges.vaultAuthority = true;
   });
 
@@ -309,6 +357,21 @@ describe('nested claude in an agent container signs in through the vault', () =>
     SULLA_CLAUDE_BRIDGE_URL: throughRelay(guest.containerEnv('SULLA_CLAUDE_BRIDGE_URL')),
   });
 
+  /** Runs a command the way a Codex agent's CLI process is started in the container. */
+  const fromCodex = async(executable: string, args: string[]) => {
+    await lifecycle!.execute(async() => {
+      const transport = getProviderExecutionTransport();
+      const context = await transport.context({ provider: 'codex', conversationId: 'thread' });
+      transport.spawn({ context, providerCommand: { executable, args } });
+    });
+    return nested.replay(await guest.lastShell('provider'), guest.containerEnv('SULLA_CLAUDE_BRIDGE_URL'));
+  };
+  /** Runs a command the way the Sulla exec tool does. */
+  const fromExecTool = async(command: string) => {
+    await lifecycle!.execute(() => runCommand(command, []));
+    return nested.replay(await guest.lastShell('exec tool'), guest.containerEnv('SULLA_CLAUDE_BRIDGE_URL'));
+  };
+
   // Story: `claude -p` started inside an agent container with a fresh config directory is signed in through the vault, so agents never need a separate Claude login
   // Asked: 2026-12-30 · Source: Memory/sulla/container-claude-vault-auth/BUG.md (A1)
   // Catches: "Not logged in" in a nested run, a call that skips the vault account or its token refresh, or the capability reaching disk or the command line
@@ -324,32 +387,54 @@ describe('nested claude in an agent container signs in through the vault', () =>
     expect(vaultEvents).toEqual(['refresh claude-code/oauth', 'call claude-code/oauth']);
   });
 
-  // Story: same as above, from the agent's own shell
+  // Story: same as above, from the agent's own shells
   // Asked: 2026-12-30 · Source: BUG.md (A1)
-  // Catches: the launcher missing from the container's secret mount, or a shell where plain `claude` skips it or cannot find the bridge
-  it('puts the launcher in the container and first on PATH for agent shell commands', async() => {
+  // Catches: the launcher missing from the container's secret mount, or a shell (a login shell resets PATH) where plain `claude` skips it
+  it('is what plain claude means in the exec tool and in a Codex agent\'s login shell', async() => {
     const install = guest.commands.find(args => args.includes('sulla-claude-shim'))!;
     const secretDir = install[install.indexOf('sulla-claude-shim') + 1];
-    expect(guest.createFlag('--volume')).toContain(`${ secretDir }:/run/secrets/sulla-agent:ro`);
-    expect(guest.containerEnv('PATH').split(':')[0]).toBe('/run/secrets/sulla-agent');
+    expect(guest.createFlag('--volume')).toContain(`${ secretDir }:${ SECRET_MOUNT }:ro`);
 
-    await lifecycle!.execute(() => runCommand('printf \'%s\\n\' "$PATH" "$SULLA_CLAUDE_BRIDGE_URL"', []));
-    const shell = guest.commands.findLast(args => args[1] === 'exec' && args.includes('/bin/bash'))!;
-    const [shellPath, bridgeUrl] = execFileSync('/bin/bash', ['-c', shell.at(-1)!], { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' }).split('\n');
-    expect(shellPath).toBe('/run/secrets/sulla-agent:/usr/bin:/bin');
-    expect(bridgeUrl).toBe(guest.containerEnv('SULLA_CLAUDE_BRIDGE_URL'));
+    expect(await fromExecTool('command -v claude')).toMatchObject({ code: 0, stdout: nested.launcher });
+    expect(await fromCodex('bash', ['-lc', 'command -v claude'])).toMatchObject({ code: 0, stdout: nested.launcher });
+
+    const login = await fromCodex('bash', ['-lc', 'claude -p "say ok"']);
+    expect(login).toMatchObject({ code: 0, stderr: '', seen: { args: '-p say ok' } });
+    expect(login.seen.token).toBeTruthy();
+  });
+
+  // Story: same as above, from a yarn or npm script
+  // Asked: 2026-12-30 · Source: BUG.md (A1), Opus review of #4839
+  // Catches: the launcher finding its session only when it is the first PATH entry; script runners put node_modules/.bin ahead of it
+  it('signs in when a script runner has put its own directory first on PATH', async() => {
+    const result = await nested.run(['-p', 'say ok'], {
+      SULLA_CLAUDE_BRIDGE_URL: containerEnv().SULLA_CLAUDE_BRIDGE_URL,
+      PATH:                    `/workspace/node_modules/.bin:${ path.dirname(nested.launcher) }:${ nested.basePath }`,
+    });
+    expect(result).toMatchObject({ code: 0, stderr: '', seen: { args: '-p say ok' } });
+    expect(result.seen.token).toBeTruthy();
+  });
+
+  // Story: agents keep the media tools (whisper, segmentation, their Python) the agent image puts on PATH
+  // Asked: 2026-12-30 · Source: Coding Manager, from the Opus review of #4839
+  // Catches: Desktop replacing the image's PATH with a fixed list when no pinned CLI sets one
+  it('leaves the image\'s media tools on PATH', async() => {
+    const { stdout } = await fromCodex('printenv', ['PATH']);
+    expect(stdout.split(':')).toEqual(expect.arrayContaining(MEDIA_BINS));
   });
 
   // Story: with Claude Code off in the vault, a nested claude stops at once with a message that says so
   // Asked: 2026-12-30 · Source: BUG.md (A4)
   // Catches: a hang, a generic error, or Claude starting without a credential. A timeout would print a different message.
+  // Run from the exec tool and a Codex agent: inside a Claude Code run the shell already carries that run's own capability.
   it.each([
     ['no Claude Code account', []],
     ['a disconnected Claude Code account', [{ account_id: 'oauth', connected: false }]],
   ])('stops with the not-connected message for %s', async(_case, vaultAccounts) => {
     accounts = vaultAccounts;
-    const result = await nested.run(['-p', 'say ok'], containerEnv());
-    expect(result).toEqual({ code: 1, stderr: NOT_CONNECTED, seen: {} });
+    const denied = { code: 1, stdout: '', stderr: NOT_CONNECTED };
+    expect(await fromExecTool('claude -p "say ok"')).toMatchObject(denied);
+    expect(await fromCodex('claude', ['-p', 'say ok'])).toMatchObject(denied);
   });
 
   // Story: only the agent container's own session can use the vault's Claude sign-in
