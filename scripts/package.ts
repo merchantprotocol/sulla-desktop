@@ -452,6 +452,8 @@ class Builder {
       '/Contents/Resources/resources/darwin/images/', '/Contents/Resources/resources/darwin/whisper/',
       '/Contents/Resources/resources/darwin/audio-driver/[^/]+\\.pkg$',
     ];
+    // Tailscale's CLI and daemon are intentionally not ignored: electron-builder
+    // signs each resource Mach-O with the hardened runtime before notarization.
     const profile = process.env.SULLA_MAC_PROVISIONING_PROFILE_APP?.trim();
     if (!profile) return;
     const { stdout } = await spawnFile('/usr/bin/security', ['cms', '-D', '-i', profile], { stdio: ['ignore', 'pipe', 'inherit'] });

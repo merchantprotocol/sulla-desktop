@@ -358,6 +358,18 @@ jobs:
       with:
         name: sulla-runtime-bundle-${{ matrix.arch == 'aarch64' && 'arm64' || 'x86_64' }}
         path: ${{ runner.temp }}/sulla-runtime
+    - id: tailscale-pin
+      name: Read the pinned Tailscale Go toolchain
+      if: matrix.platform == 'mac'
+      run: |
+        go_version="$(node -p 'require("./packaging/tailscale-version.json").goVersion')"
+        echo "go-version=$go_version" >> "$GITHUB_OUTPUT"
+    - name: Set up the pinned Go toolchain for Tailscale
+      if: matrix.platform == 'mac'
+      uses: actions/setup-go@v5
+      with:
+        go-version: ${{ steps.tailscale-pin.outputs.go-version }}
+        cache: false
     # Service container images and whisper go inside the app so it downloads
     # nothing after install (yarn package checks they are there). The BlackHole
     # installer is only embedded with SULLA_BUNDLE_BLACKHOLE=1 (license pending).
@@ -401,6 +413,22 @@ jobs:
             exit 1
           fi
           codesign --verify --deep --strict --verbose=2 "$app"
+          for binary in "$app/Contents/Resources/resources/darwin/tailscale/tailscale" "$app/Contents/Resources/resources/darwin/tailscale/tailscaled"; do
+            if [[ ! -s "$binary" ]]; then
+              echo "::error::Missing bundled Tailscale binary: $binary"
+              exit 1
+            fi
+            codesign --verify --strict --verbose=2 "$binary"
+            binary_details="$(codesign --display --verbose=4 "$binary" 2>&1)"
+            grep -Fq "TeamIdentifier=$APPLE_TEAM_ID" <<<"$binary_details"
+            grep -Eiq '^Flags=.*runtime' <<<"$binary_details"
+          done
+          for asset in LICENSE NOTICE CHECKSUMS.json; do
+            if [[ ! -s "$app/Contents/Resources/resources/darwin/tailscale/$asset" ]]; then
+              echo "::error::Missing bundled Tailscale notice/checksum file: $asset"
+              exit 1
+            fi
+          done
           details="$(codesign --display --verbose=4 "$app" 2>&1)"
           grep -Fq 'Identifier=io.sulla.desktop' <<<"$details"
           grep -Fq "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details"
