@@ -58,6 +58,8 @@ import trio
 # Keep per-handle data on the bounded container tmpfs, not in Python heap.
 MAX_FILE_BYTES = max(16 * 1024 * 1024 * 1024, int(os.environ.get("SULLA_FILES_FUSE_MAX_FILE_BYTES", str(16 * 1024 * 1024 * 1024))))
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# Aligned range blocks kept mount-wide (4 MiB each, LRU) so many open files stay within mem_limit.
+REMOTE_READ_CACHE_BLOCKS = 8
 MAX_OPEN_HANDLES = max(32, int(os.environ.get("SULLA_FILES_FUSE_MAX_OPEN_HANDLES", "4096")))
 # Open-file buffers spill to a disk-backed volume, never to RAM (tmpfs counts
 # against the container memory limit).
@@ -817,6 +819,7 @@ class SullaFiles(pyfuse3.Operations):
         self.path_inode = OrderedDict({"": pyfuse3.ROOT_INODE})
         self.children = OrderedDict()
         self.handles = {}
+        self.remote_blocks = OrderedDict()
         self.next_handle = 1
         self.uid = 0
         self.gid = 0
@@ -1653,11 +1656,46 @@ class SullaFiles(pyfuse3.Operations):
         if handle is None: raise pyfuse3.FUSEError(errno.EBADF)
         if handle.get("remoteRead"):
             try:
-                return await self.api.read_range(handle["fileId"], offset, length, handle["versionId"], handle["size"])
+                return await self._read_remote_blocks(handle, offset, length)
             except OSError as error:
                 fuse_errno = errno.ENOENT if getattr(error, "status", None) == 404 else error.errno or errno.EIO
                 raise pyfuse3.FUSEError(fuse_errno) from error
         return os.pread(handle["file"].fileno(), length, offset)
+
+    async def _read_remote_blocks(self, handle, offset, length):
+        """Serve a read-only handle from aligned 4 MiB range blocks.
+
+        The kernel reads in ~128 KiB pieces while Files stores 4 MiB encrypted chunks. Fetching one
+        aligned block per request and keeping recent blocks turns a sequential 2 GiB read
+        into ~512 range requests instead of ~16,000, each decrypting one stored chunk once.
+        Blocks are keyed by file, pinned version and offset in one mount-wide LRU, so memory stays
+        bounded at REMOTE_READ_CACHE_BLOCKS blocks however many files are open.
+        """
+        size = int(handle["size"])
+        if length <= 0 or offset >= size:
+            return b""
+        end = min(size, offset + length)
+        blocks = self.remote_blocks
+        output = bytearray()
+        cursor = offset
+        while cursor < end:
+            start = (cursor // MAX_RESPONSE_BYTES) * MAX_RESPONSE_BYTES
+            key = (handle["fileId"], handle["versionId"], start)
+            block = blocks.get(key)
+            if block is not None:
+                blocks.move_to_end(key)
+            else:
+                block_length = min(MAX_RESPONSE_BYTES, size - start)
+                block = await self.api.read_range(handle["fileId"], start, block_length, handle["versionId"], size)
+                if len(block) != block_length:
+                    raise OSError(errno.EIO, "Files returned a truncated byte range")
+                blocks[key] = block
+                while len(blocks) > REMOTE_READ_CACHE_BLOCKS:
+                    blocks.popitem(last=False)
+            piece_end = min(end, start + len(block))
+            output.extend(block[cursor - start:piece_end - start])
+            cursor = piece_end
+        return bytes(output)
 
     @traced("write", lambda s, a: s._handle_info(a[0]))
     async def write(self, fh, offset, buf):
