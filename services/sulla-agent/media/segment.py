@@ -10,11 +10,13 @@ import json
 import os
 import re
 import select
+import signal
 import subprocess
 import sys
 import tempfile
 from fractions import Fraction
 from pathlib import Path
+from time import perf_counter
 from typing import BinaryIO
 
 import numpy as np
@@ -27,6 +29,52 @@ class SegmentArgumentParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> None:
         raise ValueError(message)
+
+
+class SegmentCancelled(Exception):
+    """Represent a termination signal as a normal CLI error after cleanup."""
+
+
+class CancellationSignals:
+    """Raise catchable exceptions for termination signals so child pipes can be reaped."""
+
+    SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def __init__(self) -> None:
+        self.previous: dict[signal.Signals, object] = {}
+        self.cancelled = False
+
+    def __enter__(self) -> CancellationSignals:
+        for signum in self.SIGNALS:
+            self.previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, self._handle)
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        for signum, handler in self.previous.items():
+            signal.signal(signum, handler)
+
+    def _handle(self, signum: int, frame: object) -> None:
+        if self.cancelled:
+            return
+        self.cancelled = True
+        name = signal.Signals(signum).name
+        raise SegmentCancelled(f"received {name}; segmentation cancelled")
+
+
+class FrameStageTimings:
+    """Accumulate time spent at each synchronous frame-pipeline stage."""
+
+    STAGES = ("decode", "inference", "composite", "encodeWait", "finalize")
+
+    def __init__(self) -> None:
+        self.seconds = {stage: 0.0 for stage in self.STAGES}
+
+    def record(self, stage: str, started_at: float) -> None:
+        self.seconds[stage] += perf_counter() - started_at
+
+    def as_dict(self) -> dict[str, float]:
+        return {stage: round(seconds, 3) for stage, seconds in self.seconds.items()}
 
 
 class MediaProbe:
@@ -95,7 +143,9 @@ class PersonMaskModel:
         if not model_path.is_file():
             raise FileNotFoundError(f"segmentation model not found: {model_path}")
         try:
-            self.interpreter = Interpreter(model_path=str(model_path), num_threads=2)
+            self.interpreter = Interpreter(
+                model_path=str(model_path), num_threads=max(1, os.cpu_count() or 1)
+            )
             self.interpreter.allocate_tensors()
         except Exception as error:
             raise RuntimeError(f"could not load segmentation model: {error}") from error
@@ -152,9 +202,7 @@ class PersonMaskModel:
 
         if np.min(mask) < 0.0 or np.max(mask) > 1.0:
             mask = 1.0 / (1.0 + np.exp(-np.clip(mask, -30.0, 30.0)))
-        mask_image = Image.fromarray(np.uint8(np.clip(mask, 0.0, 1.0) * 255.0), mode="L")
-        mask_image = mask_image.resize((frame.shape[1], frame.shape[0]), Image.Resampling.BILINEAR)
-        return np.asarray(mask_image, dtype=np.float32) / 255.0
+        return np.asarray(mask, dtype=np.float32)
 
 
 class FrameCompositor:
@@ -165,6 +213,9 @@ class FrameCompositor:
         self.blur = blur
         self.background_spec = background
         self.background_image: Image.Image | None = None
+        self.prepared_background: Image.Image | None = None
+        self.blur_size: tuple[int, int] | None = None
+        self.blur_radius = blur
         self.background_color = (0, 255, 0) if mode == "replace" else (0, 0, 0)
         if background and background.startswith("#"):
             if not re.fullmatch(r"#[0-9a-fA-F]{6}", background):
@@ -187,18 +238,42 @@ class FrameCompositor:
         ramp = np.clip((mask - self.MATTE_LOW) / (self.MATTE_HIGH - self.MATTE_LOW), 0.0, 1.0)
         return ramp * ramp * (3.0 - 2.0 * ramp)
 
+    def prepare(self, width: int, height: int) -> None:
+        """Cache constant backgrounds and scale blur work to at most 480 px wide."""
+        if self.mode == "blur":
+            scale = min(1.0, 480.0 / max(width, height))
+            self.blur_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+            self.blur_radius = max(0.5, self.blur * scale)
+            return
+
+        if self.background_image is not None:
+            self.prepared_background = self.background_image.resize(
+                (width, height), Image.Resampling.LANCZOS
+            )
+            return
+
+        self.prepared_background = Image.new("RGB", (width, height), self.background_color)
+
+    def _background_for(self, source: Image.Image) -> Image.Image:
+        if self.mode == "blur":
+            if self.blur_size is None:
+                raise RuntimeError("frame compositor was not prepared")
+            reduced = source.resize(self.blur_size, Image.Resampling.BILINEAR)
+            blurred = reduced.filter(ImageFilter.GaussianBlur(radius=self.blur_radius))
+            return blurred.resize(source.size, Image.Resampling.BILINEAR)
+        if self.prepared_background is None:
+            raise RuntimeError("frame compositor was not prepared")
+        return self.prepared_background
+
     def compose(self, frame: np.ndarray, mask: np.ndarray) -> np.ndarray:
         source = Image.fromarray(frame, mode="RGB")
+        edge_radius = min(4.0, max(1.0, self.blur * 0.08))
+        mask_scale = min(mask.shape[1] / frame.shape[1], mask.shape[0] / frame.shape[0])
         soft_mask = Image.fromarray(np.uint8(self.refine(mask) * 255.0), mode="L")
-        soft_mask = soft_mask.filter(ImageFilter.GaussianBlur(radius=min(4.0, max(1.0, self.blur * 0.08))))
-
-        if self.mode == "blur":
-            background = source.filter(ImageFilter.GaussianBlur(radius=self.blur))
-        elif self.background_image is not None:
-            background = self.background_image.resize(source.size, Image.Resampling.LANCZOS)
-        else:
-            background = Image.new("RGB", source.size, self.background_color)
-        return np.asarray(Image.composite(source, background, soft_mask), dtype=np.uint8)
+        soft_mask = soft_mask.filter(ImageFilter.GaussianBlur(radius=max(0.5, edge_radius * mask_scale)))
+        full_mask = soft_mask.resize(source.size, Image.Resampling.BILINEAR)
+        background = self._background_for(source)
+        return np.asarray(Image.composite(source, background, full_mask), dtype=np.uint8)
 
 
 class FFmpegFramePipe:
@@ -277,6 +352,8 @@ class FFmpegFramePipe:
             "1",
             "-c:v",
             "libx264",
+            "-threads",
+            "0",
             "-preset",
             "veryfast",
             "-crf",
@@ -349,9 +426,22 @@ class FFmpegFramePipe:
     def abort(self) -> None:
         for process in (self.decoder, self.encoder):
             if process is not None and process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
-        self.close_errors()
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+        try:
+            for process in (self.decoder, self.encoder):
+                if process is not None:
+                    process.wait(timeout=5)
+        finally:
+            for stream in (
+                self.decoder.stdout if self.decoder is not None else None,
+                self.encoder.stdin if self.encoder is not None else None,
+            ):
+                if stream is not None and not stream.closed:
+                    stream.close()
+            self.close_errors()
 
     def close_errors(self) -> None:
         for file_handle in (self.decoder_errors, self.encoder_errors):
@@ -378,6 +468,7 @@ class SegmentationEngine:
         background: str | None,
         blur: float,
     ) -> None:
+        self.started_at = perf_counter()
         self.probe = MediaProbe(ffprobe)
         self.model = PersonMaskModel(model_path)
         self.compositor = FrameCompositor(mode, background, blur)
@@ -396,29 +487,48 @@ class SegmentationEngine:
             raise ValueError("H.264 yuv420p output requires even input width and height")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         frame_bytes = width * height * 3
+        self.compositor.prepare(width, height)
         frames = 0
+        timings = FrameStageTimings()
         try:
             self.pipe.start_decoder(input_path, frame_rate)
             self.pipe.start_encoder(input_path, output_path, width, height, frame_rate)
             while True:
+                stage_started = perf_counter()
                 raw_frame = self.pipe.read_frame(frame_bytes)
+                timings.record("decode", stage_started)
                 if raw_frame is None:
                     break
                 frame = np.frombuffer(raw_frame, dtype=np.uint8).reshape((height, width, 3))
+                stage_started = perf_counter()
                 mask = self.model.predict(frame)
+                timings.record("inference", stage_started)
+                stage_started = perf_counter()
                 processed = self.compositor.compose(frame, mask)
+                timings.record("composite", stage_started)
+                stage_started = perf_counter()
                 self.pipe.write_frame(processed.tobytes())
+                timings.record("encodeWait", stage_started)
                 frames += 1
             if frames < 1:
                 raise RuntimeError("ffmpeg produced no video frames")
+            stage_started = perf_counter()
             self.pipe.finish()
-        except Exception:
-            self.pipe.abort()
+            timings.record("finalize", stage_started)
+        except BaseException:
+            try:
+                self.pipe.abort()
+            finally:
+                output_path.unlink(missing_ok=True)
             raise
+        elapsed = max(perf_counter() - self.started_at, 0.000001)
         return {
             "output": str(output_path),
             "frames": frames,
             "fps": float(frame_rate),
+            "framesPerSecond": round(frames / elapsed, 3),
+            "elapsedSeconds": round(elapsed, 3),
+            "stageSeconds": timings.as_dict(),
             "width": width,
             "height": height,
             "mode": self.mode,
@@ -458,15 +568,16 @@ class SullaSegmentCLI:
             options = self.parser.parse_args(arguments)
             if options.blur <= 0:
                 raise ValueError("--blur must be greater than zero")
-            engine = SegmentationEngine(
-                ffmpeg=os.environ.get("SULLA_FFMPEG", "/opt/sulla-media/bin/ffmpeg"),
-                ffprobe=os.environ.get("SULLA_FFPROBE", "/opt/sulla-media/bin/ffprobe"),
-                model_path=options.model,
-                mode=options.mode,
-                background=options.background,
-                blur=options.blur,
-            )
-            result = engine.run(options.input, options.output)
+            with CancellationSignals():
+                engine = SegmentationEngine(
+                    ffmpeg=os.environ.get("SULLA_FFMPEG", "/opt/sulla-media/bin/ffmpeg"),
+                    ffprobe=os.environ.get("SULLA_FFPROBE", "/opt/sulla-media/bin/ffprobe"),
+                    model_path=options.model,
+                    mode=options.mode,
+                    background=options.background,
+                    blur=options.blur,
+                )
+                result = engine.run(options.input, options.output)
             print(json.dumps(result, separators=(",", ":")))
             return 0
         except Exception as error:
