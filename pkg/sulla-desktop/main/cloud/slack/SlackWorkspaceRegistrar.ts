@@ -16,7 +16,7 @@ export interface SlackWorkspaceRegistrationStatus {
   lastRegistrationError?: string;
 }
 interface WarningLogger { warn(message: string, detail?: unknown): void; info(message: string, detail?: unknown): void }
-interface RegisteredWorkspace { registeredAt: number; signingSecretStored: boolean; claimStatus: SlackWorkspaceClaimStatus }
+interface RegisteredWorkspace { registeredAt: number; registered: boolean; signingSecretStored: boolean; claimStatus: SlackWorkspaceClaimStatus }
 /** Registers each credential-capable Slack workspace and detects signing-secret changes without retaining plaintext. */
 export class SlackWorkspaceRegistrar {
   private readonly api: SlackWebApiClient;
@@ -94,6 +94,7 @@ export class SlackWorkspaceRegistrar {
         this.lastRegistrationError = undefined;
         this.registeredAccounts.set(account.account_id, {
           registeredAt: Date.now(),
+          registered: true,
           signingSecretStored: result.signingSecretStored,
           claimStatus: result.claimStatus ?? 'unknown',
         });
@@ -105,7 +106,7 @@ export class SlackWorkspaceRegistrar {
         });
       } catch (error) {
         if (error instanceof Error && error.message === 'workspace_claimed') {
-          this.registeredAccounts.set(account.account_id, { registeredAt: Date.now(), signingSecretStored: false, claimStatus: 'unknown' });
+          this.registeredAccounts.set(account.account_id, { registeredAt: Date.now(), registered: false, signingSecretStored: false, claimStatus: 'unknown' });
           this.lastRegistrationError = undefined;
           this.warnOnce(`${account.account_id}:workspace_claimed`, 'workspace_claimed', account.account_id);
           continue;
@@ -124,14 +125,15 @@ export class SlackWorkspaceRegistrar {
 
   status(): SlackWorkspaceRegistrationStatus {
     const registrations = [...this.registeredAccounts.values()];
-    const claimStatus: SlackWorkspaceClaimStatus = registrations.some(registration => registration.claimStatus === 'pending')
+    const claimedWorkspaces = registrations.filter(registration => registration.registered);
+    const claimStatus: SlackWorkspaceClaimStatus = claimedWorkspaces.some(registration => registration.claimStatus === 'pending')
       ? 'pending'
-      : registrations.length > 0 && registrations.every(registration => registration.claimStatus === 'verified')
+      : claimedWorkspaces.length > 0 && claimedWorkspaces.every(registration => registration.claimStatus === 'verified')
         ? 'verified'
         : 'unknown';
     return {
       signingSecretConfigured: this.signingSecretConfigured,
-      workspaceRegistered: this.registeredAccounts.size > 0,
+      workspaceRegistered: claimedWorkspaces.length > 0,
       claimStatus,
       ...(this.lastRegistrationError ? { lastRegistrationError: this.lastRegistrationError } : {}),
     };

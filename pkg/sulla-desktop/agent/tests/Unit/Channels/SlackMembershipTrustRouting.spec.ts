@@ -305,6 +305,16 @@ describe('Slack settings IPC and data sources', () => {
     expect(registrar.status()).toMatchObject({ workspaceRegistered: true, claimStatus: 'unknown' });
   });
 
+  it('does not report another organization’s 409 workspace claim as registered here', async() => {
+    // risk: a 409 workspace_claimed response belongs to another organization, not this Desktop account
+    const registrar = new SlackWorkspaceRegistrar({ registerWorkspace: async() => { throw new Error('workspace_claimed') } } as any,
+      new SlackWorkspaceAccountRegistry(), { getAccounts: async() => [{ account_id: 'a1', connected: true, credentialRequired: true }] } as any,
+      { issue: async() => ({} as any) }, { authTest: async() => ({ team_id: 'T1', bot_id: 'B1' }), botsInfo: async() => ({ bot: { app_id: 'A1' } }) } as any,
+      { warn: vi.fn(), info: vi.fn() });
+    await registrar.registerConnectedWorkspaces();
+    expect(registrar.status()).toMatchObject({ workspaceRegistered: false, claimStatus: 'unknown' });
+  });
+
   it('logs a reason for accounts skipped before Slack API registration', async() => {
     // risk: unsupported accounts must not look like successful webhook registrations
     const logger = { warn: vi.fn(), info: vi.fn() };
