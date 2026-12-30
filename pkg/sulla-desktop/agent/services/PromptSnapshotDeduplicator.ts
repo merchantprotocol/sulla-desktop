@@ -95,8 +95,9 @@ interface ConversationPromptState {
  */
 export class PromptSnapshotDeduplicator {
   static readonly snapshotType = 'prompt_snapshot';
+  /** A referenced CLI snapshot can be reused for this long from its first emission. */
+  static readonly cliSnapshotReuseWindowMs = 24 * 60 * 60 * 1_000;
   private static readonly cliPromptFields = ['stdin', 'prompt', 'system_prompt'] as const;
-  private static readonly cliSnapshotRetentionMs = 24 * 60 * 60 * 1_000;
   private static readonly maxCliSnapshotThreads = 512;
   private static readonly maxCliSnapshotsPerThread = 128;
   /** Events that end a conversation run; only incremental LLM request state ends. */
@@ -212,7 +213,7 @@ export class PromptSnapshotDeduplicator {
     const snapshots = this.cliSnapshotsForThread(threadId);
     const now = this.now();
     const emittedAt = snapshots.get(snapshotId);
-    if (emittedAt !== undefined && now - emittedAt <= PromptSnapshotDeduplicator.cliSnapshotRetentionMs) {
+    if (emittedAt !== undefined && now - emittedAt <= PromptSnapshotDeduplicator.cliSnapshotReuseWindowMs) {
       snapshots.delete(snapshotId);
       snapshots.set(snapshotId, emittedAt);
       return false;

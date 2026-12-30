@@ -268,7 +268,7 @@ export class TelemetryBundleExportService {
       );
 
       const safeTranscriptEntries = this.filterAndMapTranscriptRows(
-        this.resolvePromptSnapshotRows(transcriptRes.rows),
+        this.resolvePromptSnapshotRows(transcriptRes.rows).filter(row => !this.isCliPromptSnapshotRow(row)),
         prepared.canonicalMap,
         prepared.excludedThreadIds,
         prepared.excludedJobIds,
@@ -637,6 +637,12 @@ export class TelemetryBundleExportService {
       ...row,
       rawEvent: resolvedRows[index]?.event ?? row.rawEvent,
     }));
+  }
+
+  private isCliPromptSnapshotRow(row: TranscriptExportRow): boolean {
+    if (row.eventType !== 'prompt_snapshot' || !row.rawEvent || typeof row.rawEvent !== 'object' || Array.isArray(row.rawEvent)) return false;
+    const event = row.rawEvent as Record<string, unknown>;
+    return event.type === 'prompt_snapshot' && event.snapshotSource === 'cli_event_prompt';
   }
 
   private filterAndMapChatRows(

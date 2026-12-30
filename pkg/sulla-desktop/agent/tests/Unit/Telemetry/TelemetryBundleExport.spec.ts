@@ -428,6 +428,40 @@ describe('Epic C · Portable Wallet-Sealed Telemetry Bundle Export (A5, A6, A10)
         rawEvent:      { type: 'tool_call', toolCallId: 'call-1', tool: 'meta/exec' },
         rawEventError: null,
       },
+      {
+        rowId:         '11',
+        threadId:      'thread-clean',
+        jobId:         'agent-job-201',
+        taskIndex:     0,
+        agentId:       'codex-sol-worker',
+        provider:      'anthropic',
+        model:         'claude-sonnet-4-5-20250929',
+        eventType:     'prompt_snapshot',
+        role:          null,
+        at:            '2026-12-17T09:02:00.000Z',
+        rawEvent:      {
+          type: 'prompt_snapshot', snapshotId: 'cli-prompt-1', snapshotSource: 'cli_event_prompt',
+          snapshotField: 'prompt', payload: { prompt: 'synthetic prompt kept in one snapshot row' },
+        },
+        rawEventError: null,
+      },
+      {
+        rowId:         '12',
+        threadId:      'thread-clean',
+        jobId:         'agent-job-201',
+        taskIndex:     0,
+        agentId:       'codex-sol-worker',
+        provider:      'anthropic',
+        model:         'claude-sonnet-4-5-20250929',
+        eventType:     'cli_event',
+        role:          null,
+        at:            '2026-12-17T09:02:01.000Z',
+        rawEvent:      {
+          type: 'cli_event', direction: 'prompt', promptRef: 'cli-prompt-1',
+          promptFieldRefs: { prompt: 'cli-prompt-1' }, event: { type: 'prompt', sequence: 2 },
+        },
+        rawEventError: null,
+      },
     ];
     const chatRows: ChatExportRow[] = [
       {
@@ -457,7 +491,7 @@ describe('Epic C · Portable Wallet-Sealed Telemetry Bundle Export (A5, A6, A10)
       'fetchWalletCallIds' | 'fetchTranscriptExportRows' | 'fetchChatExportRows'
     > = {
       fetchWalletCallIds:        vi.fn(async () => ({ map: new Map<string, ReadonlySet<string>>(), timedOut: false })),
-      fetchTranscriptExportRows: vi.fn(async () => ({ rows: transcriptRows, scannedRows: 1, pagesRead: 1, rowCapHit: false, timedOut: false })),
+      fetchTranscriptExportRows: vi.fn(async () => ({ rows: transcriptRows, scannedRows: 3, pagesRead: 1, rowCapHit: false, timedOut: false })),
       fetchChatExportRows:       vi.fn(async () => ({ rows: chatRows, scannedRows: 1, pagesRead: 1, rowCapHit: false, timedOut: false })),
     };
 
@@ -485,7 +519,7 @@ describe('Epic C · Portable Wallet-Sealed Telemetry Bundle Export (A5, A6, A10)
     expect(jsonRes.data.schemaVersion).toBe(TELEMETRY_BUNDLE_SCHEMA_VERSION);
     expect(jsonRes.data.format).toBe('json');
     expect(jsonRes.data.counts.timelineEntries).toBe(2);
-    expect(jsonRes.data.counts.transcriptEntries).toBe(1);
+    expect(jsonRes.data.counts.transcriptEntries).toBe(2);
     expect(jsonRes.data.counts.chatEntries).toBe(1);
     expect(jsonRes.data.contentDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
 
@@ -494,6 +528,10 @@ describe('Epic C · Portable Wallet-Sealed Telemetry Bundle Export (A5, A6, A10)
     expect(parsedDoc.schemaVersion).toBe(TELEMETRY_BUNDLE_SCHEMA_VERSION);
     expect(parsedDoc.contentDigest).toBe(jsonRes.data.contentDigest);
     expect(parsedDoc.timeline.map(e => e.actionId)).toEqual([entry1.actionId, entry2.actionId]);
+    expect(parsedDoc.transcriptEntries.map(entry => entry.eventType)).toEqual(['tool_call', 'cli_event']);
+    expect(parsedDoc.transcriptEntries[1].rawEvent).toMatchObject({
+      event: { type: 'prompt', sequence: 2, prompt: 'synthetic prompt kept in one snapshot row' },
+    });
     expect(parsedDoc.summary.cost?.totalCostUsd).toBe(0.0123);
 
     // Re-export to same JSON path refuses without overwriting.
@@ -521,7 +559,7 @@ describe('Epic C · Portable Wallet-Sealed Telemetry Bundle Export (A5, A6, A10)
     expect(records[1].recordType).toBe('summary');
     expect(records[2].recordType).toBe('cost');
     expect(records.filter(r => r.recordType === 'timeline_entry')).toHaveLength(2);
-    expect(records.filter(r => r.recordType === 'transcript_entry')).toHaveLength(1);
+    expect(records.filter(r => r.recordType === 'transcript_entry')).toHaveLength(2);
     expect(records.filter(r => r.recordType === 'chat_entry')).toHaveLength(1);
     const footer = records[records.length - 1];
     expect(footer.recordType).toBe('footer');

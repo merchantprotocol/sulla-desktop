@@ -218,6 +218,7 @@ it('rejects setSetting and delete on the reserved marker key', async() => {
   expect(mocks.hdel).not.toHaveBeenCalled();
 });
 
+
 let settingsDb: PGlite | null = null;
 afterAll(async() => { await settingsDb?.close() });
 

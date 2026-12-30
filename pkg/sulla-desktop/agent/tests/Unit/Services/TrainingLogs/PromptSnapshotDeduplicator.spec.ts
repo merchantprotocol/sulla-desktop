@@ -160,12 +160,34 @@ describe('CLI prompt snapshot deduplication', () => {
     const first = dedup.encode('conversation-a', cliPrompt('2026-12-23T10:00:00Z', 'model-a')).records;
     const repeated = dedup.encode('conversation-a', cliPrompt('2026-12-23T10:01:00Z', 'model-b')).records;
     const distinct = dedup.encode('conversation-a', cliPrompt('2026-12-23T10:02:00Z', 'model-c', 'different prompt')).records;
-    expect(first.map(row => row.type)).toEqual(['prompt_snapshot', 'cli_event']);
+    const firstSnapshots = first.filter(row => row.type === 'prompt_snapshot');
+    const firstPromptSnapshot = firstSnapshots.find(row => row.snapshotField === 'prompt');
+    expect(first.map(row => row.type)).toEqual(['prompt_snapshot', 'prompt_snapshot', 'prompt_snapshot', 'cli_event']);
+    expect(firstSnapshots.map(row => row.snapshotField)).toEqual(['stdin', 'prompt', 'system_prompt']);
     expect(repeated).toHaveLength(1);
-    expect(repeated[0]).toMatchObject({ ts: '2026-12-23T10:01:00Z', model: 'model-b', agent: 'codex', type: 'cli_event', promptRef: first[0].snapshotId, event: { type: 'prompt' } });
+    expect(repeated[0]).toMatchObject({ ts: '2026-12-23T10:01:00Z', model: 'model-b', agent: 'codex', type: 'cli_event', promptRef: firstPromptSnapshot?.snapshotId, event: { type: 'prompt' } });
+    expect(repeated[0].promptFieldRefs).toEqual(Object.fromEntries(firstSnapshots.map(row => [row.snapshotField, row.snapshotId])));
     expect(JSON.stringify(repeated[0])).not.toContain('synthetic stdin');
     expect(distinct.map(row => row.type)).toEqual(['prompt_snapshot', 'cli_event']);
-    expect(distinct[0].snapshotId).not.toBe(first[0].snapshotId);
+    expect(distinct[0].snapshotField).toBe('prompt');
+    expect(distinct[0].snapshotId).not.toBe(firstPromptSnapshot?.snapshotId);
+  });
+
+  // risk: prompt retention — the dedupe cache and database retention share the exact 24-hour snapshot reuse boundary.
+  it('reuses a CLI snapshot through 24 hours and emits it again after the reuse window', () => {
+    let now = 1_000;
+    const dedup = new PromptSnapshotDeduplicator(undefined, () => now);
+    const first = dedup.encode('conversation-a', cliPrompt('2026-12-23T10:00:00Z', 'model-a')).records;
+    const expectedReuseWindowMs = 24 * 60 * 60 * 1_000;
+    expect(PromptSnapshotDeduplicator.cliSnapshotReuseWindowMs).toBe(expectedReuseWindowMs);
+    now += expectedReuseWindowMs;
+    const atBoundary = dedup.encode('conversation-a', cliPrompt('2026-12-24T10:00:00Z', 'model-b')).records;
+    now += 1;
+    const afterBoundary = dedup.encode('conversation-a', cliPrompt('2026-12-24T10:00:00.001Z', 'model-c')).records;
+
+    expect(first.map(row => row.type)).toEqual(['prompt_snapshot', 'prompt_snapshot', 'prompt_snapshot', 'cli_event']);
+    expect(atBoundary.map(row => row.type)).toEqual(['cli_event']);
+    expect(afterBoundary.map(row => row.type)).toEqual(['prompt_snapshot', 'prompt_snapshot', 'prompt_snapshot', 'cli_event']);
   });
 
   // Story: Identical prompts in different conversations never reuse another conversation's stored snapshot.
@@ -175,8 +197,8 @@ describe('CLI prompt snapshot deduplication', () => {
     const dedup = new PromptSnapshotDeduplicator();
     const a = dedup.encode('conversation-a', cliPrompt('2026-12-23T10:00:00Z', 'model-a')).records;
     const b = dedup.encode('conversation-b', cliPrompt('2026-12-23T10:00:01Z', 'model-b')).records;
-    expect(a.map(row => row.type)).toEqual(['prompt_snapshot', 'cli_event']);
-    expect(b.map(row => row.type)).toEqual(['prompt_snapshot', 'cli_event']);
+    expect(a.map(row => row.type)).toEqual(['prompt_snapshot', 'prompt_snapshot', 'prompt_snapshot', 'cli_event']);
+    expect(b.map(row => row.type)).toEqual(['prompt_snapshot', 'prompt_snapshot', 'prompt_snapshot', 'cli_event']);
   });
 
   // Story: Training-log replay returns every referenced CLI row with its original prompt fields, while legacy full rows pass through unchanged.

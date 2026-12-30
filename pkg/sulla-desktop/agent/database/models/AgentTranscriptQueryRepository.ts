@@ -305,38 +305,18 @@ export class AgentTranscriptQueryRepository {
     if (options.threadId) await this.flushBeforeRead(options.threadId);
     else await this.flushAllBeforeRead();
     const params: unknown[] = [`%${ this.escapeLike(keyword) }%`];
+    let snapshotThreadFilter = '';
     const filters = [
       `(
         m.raw_event::text ILIKE $1
-        OR (
-          m.event_type = 'cli_event'
-          AND EXISTS (
-            SELECT 1
-            FROM agent_transcript_messages prompt_snapshot
-            WHERE prompt_snapshot.thread_id = m.thread_id
-              AND prompt_snapshot.event_type = 'prompt_snapshot'
-              AND prompt_snapshot.raw_event->>'snapshotSource' = 'cli_event_prompt'
-              AND (
-                prompt_snapshot.raw_event->>'snapshotId' = m.raw_event->>'promptRef'
-                OR prompt_snapshot.raw_event->>'snapshotId' IN (
-                  SELECT field_ref.snapshot_id
-                  FROM jsonb_each_text(
-                    CASE WHEN jsonb_typeof(m.raw_event->'promptFieldRefs') = 'object'
-                      THEN m.raw_event->'promptFieldRefs'
-                      ELSE '{}'::jsonb
-                    END
-                  ) AS field_ref(field_name, snapshot_id)
-                )
-              )
-              AND prompt_snapshot.raw_event::text ILIKE $1
-          )
-        )
+        OR matched_cli_prompts.id IS NOT NULL
       )`,
       "NOT (m.event_type = 'prompt_snapshot' AND m.raw_event->>'snapshotSource' = 'cli_event_prompt')",
     ];
     if (options.threadId) {
       params.push(options.threadId);
       filters.push(`m.thread_id = $${ params.length }`);
+      snapshotThreadFilter = `AND thread_id = $${ params.length }`;
     }
     if (options.sinceMs !== undefined && Number.isFinite(options.sinceMs)) {
       params.push(new Date(options.sinceMs).toISOString());
@@ -344,10 +324,42 @@ export class AgentTranscriptQueryRepository {
     }
     params.push(this.rowCap(options.limit));
     const rows = await this.read<TranscriptRow>(`
-      SELECT ${ EVENT_COLUMNS }
+      WITH matching_prompt_snapshots AS MATERIALIZED (
+        SELECT DISTINCT thread_id, raw_event->>'snapshotId' AS snapshot_id
+        FROM agent_transcript_messages
+        WHERE event_type = 'prompt_snapshot'
+          AND raw_event->>'snapshotSource' = 'cli_event_prompt'
+          AND raw_event::text ILIKE $1
+          ${ snapshotThreadFilter }
+      )
+      SELECT m.id::text AS id, m.thread_id, m.event_type, m.role, m.event_at, m.agent_id, m.job_id, m.task_index, m.raw_event
       FROM agent_transcript_messages m
+      LEFT JOIN (
+        SELECT DISTINCT prompt_event.id
+        FROM (
+          SELECT id, thread_id, raw_event
+          FROM agent_transcript_messages
+          WHERE event_type = 'cli_event'
+            AND raw_event->>'direction' = 'prompt'
+        ) AS prompt_event
+        CROSS JOIN LATERAL (
+          SELECT prompt_event.raw_event->>'promptRef' AS snapshot_id
+          WHERE NULLIF(prompt_event.raw_event->>'promptRef', '') IS NOT NULL
+          UNION
+          SELECT field_ref.snapshot_id
+          FROM jsonb_each_text(
+            CASE WHEN jsonb_typeof(prompt_event.raw_event->'promptFieldRefs') = 'object'
+              THEN prompt_event.raw_event->'promptFieldRefs'
+              ELSE '{}'::jsonb
+            END
+          ) AS field_ref(field_name, snapshot_id)
+        ) AS prompt_ref
+        INNER JOIN matching_prompt_snapshots AS prompt_snapshot
+          ON prompt_snapshot.thread_id = prompt_event.thread_id
+         AND prompt_snapshot.snapshot_id = prompt_ref.snapshot_id
+      ) AS matched_cli_prompts ON matched_cli_prompts.id = m.id
       WHERE ${ filters.join(' AND ') }
-      ORDER BY ${ ORDER_KEY } DESC, id DESC
+      ORDER BY COALESCE(m.event_at, m.ingested_at) DESC, m.id DESC
       LIMIT $${ params.length }
     `, params);
     return this.events(rows);
