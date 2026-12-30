@@ -142,7 +142,10 @@ describe('history IPC acknowledgements', () => {
     const closeConversation = vi.fn().mockResolvedValue(undefined);
     const conversationClosed = vi.fn().mockResolvedValue(undefined);
     const modules: Record<string, any> = {
-      electron:                                              { ipcMain: { on: vi.fn(), handle: (name: string, fn: any) => handlers.set(name, fn) } },
+      electron:                                              { ipcMain: {
+        on:     (name: string, fn: any) => handlers.set(name, fn),
+        handle: (name: string, fn: any) => handlers.set(name, fn),
+      } },
       'node:fs':                                             { promises: { unlink } },
       '@pkg/agent/app/Providers/ThreadStateServiceProvider': { threadStateProvider: { repository } },
       '@pkg/agent/database/PostgresClient':                  { postgresClient: {} },
@@ -155,7 +158,14 @@ describe('history IPC acknowledgements', () => {
       '@pkg/utils/logging':                                  { background: { log: vi.fn(), warn: vi.fn(), error: vi.fn() } },
     };
     const source = fs.readFileSync(path.join(root, 'pkg/sulla-desktop/main/conversationHistoryIpc.ts'), 'utf8');
-    const code = transformSync(source, { loader: 'ts', format: 'cjs' }).code;
+    const heartbeatProviderImport = "import('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider')";
+    // Keep the async provider import on the harness's injected mock loader.
+    const testSource = source.replace(
+      heartbeatProviderImport,
+      "Promise.resolve().then(() => require('@pkg/agent/app/Providers/ChatHeartbeatServiceProvider'))",
+    );
+    if (testSource === source) throw new Error('Heartbeat provider import missing from conversation history IPC');
+    const code = transformSync(testSource, { loader: 'ts', format: 'cjs' }).code;
     const module = { exports: {} as any };
     new Function('require', 'module', 'exports', code)((name: string) => {
       if (!(name in modules)) throw new Error(`Unexpected dependency: ${ name }`);
@@ -403,10 +413,9 @@ describe('history IPC acknowledgements', () => {
   it('ends the closed chat heartbeat using both thread and history row ids', async() => {
     const context = captureHandlers();
     await context.handlers.get('conversation-history:close')!({}, 'closed-row');
-    await new Promise<void>(resolve => setImmediate(resolve));
+    await vi.waitFor(() => expect(context.conversationClosed).toHaveBeenCalledWith(['closed-thread', 'closed-row']));
     expect(context.closeConversation).toHaveBeenCalledWith('closed-row');
     expect(context.conversationClosed).toHaveBeenCalledOnce();
-    expect(context.conversationClosed).toHaveBeenCalledWith(['closed-thread', 'closed-row']);
   });
 
   it('ends the removed chat heartbeats after an acknowledged history clear', async() => {
@@ -414,9 +423,8 @@ describe('history IPC acknowledgements', () => {
       { id: 'removed-row', thread_id: 'removed-thread' },
     ]));
     await context.handlers.get('conversation-history:clear-confirmed')!({}, undefined);
-    await new Promise<void>(resolve => setImmediate(resolve));
+    await vi.waitFor(() => expect(context.conversationClosed).toHaveBeenCalledWith(['removed-thread', 'removed-row']));
     expect(context.conversationClosed).toHaveBeenCalledOnce();
-    expect(context.conversationClosed).toHaveBeenCalledWith(['removed-thread', 'removed-row']);
   });
 
   it('rejects a failed clear without broadcasting success', async() => {
