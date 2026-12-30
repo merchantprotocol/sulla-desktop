@@ -1308,7 +1308,7 @@ interface ContainerProviderTransportOptions {
   containerName: string;
   workspacePath: string;
   secretDir:     string;
-  containerPath: string;
+  containerPath?: string;
   bridgeEndpoint: string;
   /** In-container path of `secretDir`; default the per-container mount. */
   secretMountPath?: string;
@@ -2409,6 +2409,14 @@ export async function createAgentContainerLifecycle(
       launchedContainerStartedAt = sharedDetails?.State?.StartedAt;
       containerStarted = true;
     }
+    await claudeCliShim.installLoginProfile(
+      containerName,
+      sharedJoin?.session.homeDir ?? '/home/sulla',
+      containerSecretMountPath,
+      identity,
+    ).catch(() => {
+      log.warn('[AgentContainer] Claude login profile install failed; login shells may not find the nested Claude launcher');
+    });
     await launchGate?.release();
     launchGate = undefined;
     if (workspaceRecoveryNotice) {
