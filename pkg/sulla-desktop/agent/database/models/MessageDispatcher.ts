@@ -27,6 +27,7 @@ import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
 import { AgentReadinessStatus, MemoryWaitNoticeStatus } from '@pkg/shared/agentReadinessStatus';
 import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
 import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
+import { RemoteA2aOriginValidator } from '@pkg/shared/RemoteA2aOriginValidator';
 import { CloudSyncMessageId } from '@pkg/shared/CloudSyncMessageId';
 import type { ProducerIdentity, ReplyAttemptSupersededEventPayload } from '@pkg/agent/types/ProducerIdentity';
 
@@ -273,6 +274,8 @@ class ProducerIdentityReconciler {
 
 /** Accepts remote A2A provenance only on the dedicated backend event with an explicit chat thread. */
 class RemoteA2aMetadataReader {
+  constructor(private readonly originValidator = new RemoteA2aOriginValidator()) {}
+
   read(type: string, payload: unknown): RemoteA2aMetadataRead {
     if (type !== 'remote_a2a_card') return { kind: 'none' };
     const data = this.asRecord(payload);
@@ -318,11 +321,8 @@ class RemoteA2aMetadataReader {
   }
 
   private isOrigin(value: unknown): boolean {
-    const origin = this.asRecord(value);
-    return !!origin && ['slack', 'discord', 'teams', 'email'].includes(String(origin.channel)) &&
-      ['directive', 'information_only'].includes(String(origin.trustLevel)) &&
-      ['workspaceId', 'conversationId', 'threadKey', 'eventId', 'senderId'].every(field =>
-        typeof origin[field] === 'string' && (origin[field] as string).trim().length > 0 && (origin[field] as string).length <= 256);
+    try { return this.originValidator.validate(value) !== undefined }
+    catch { return false }
   }
 
   private isStop(value: unknown): value is RemoteA2aStopMetadata {

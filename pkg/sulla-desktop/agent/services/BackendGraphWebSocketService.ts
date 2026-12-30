@@ -78,6 +78,7 @@ import { agentRestartResumePacket } from './AgentRestartResumePacket';
 import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
 import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxEntryDeliveryOutcome, type AgentInboxRepository, type AgentInboxTarget, type AgentInboxWakeContext, type RemoteA2aStopEnvelope } from './AgentInbox';
 import type { A2aInboundEnvelope, AgentDmScope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
+import { RemoteA2aOriginValidator } from '../../shared/RemoteA2aOriginValidator';
 import { PostgresAgentInboxRepository } from '../app/Repositories/PostgresAgentInboxRepository';
 import { DurableAgentInboxReceiverResolver, type AgentInboxReceiverResolver } from './AgentInboxReceiverResolver';
 import { PeerInboxMessageHandler } from './PeerInboxMessageHandler';
@@ -278,6 +279,7 @@ type DispatchToAgentArgs = [channelId: string, triggerType: string, message: str
 
 export class BackendGraphWebSocketService {
   private static readonly MAX_PENDING_TURN_PROOF_IDS = 200;
+  private readonly remoteA2aOriginValidator = new RemoteA2aOriginValidator();
 
   /**
    * Update-install safety probe. It reads existing ownership signals without
@@ -1887,26 +1889,7 @@ export class BackendGraphWebSocketService {
   }
 
   private validateRemoteA2aOrigin(input: unknown): A2aInboundEnvelope['origin'] {
-    if (input === undefined || input === null) return undefined;
-    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid remote A2A origin');
-    const value = input as Record<string, unknown>;
-    const text = (field: string, maxLength = 256): string => {
-      const candidate = value[field];
-      if (typeof candidate !== 'string' || !candidate.trim() || candidate.length > maxLength) throw new Error('Invalid remote A2A origin ' + field);
-      return candidate;
-    };
-    const channel = value.channel;
-    if (channel !== 'slack' && channel !== 'discord' && channel !== 'teams' && channel !== 'email') throw new Error('Invalid remote A2A origin channel');
-    if (value.trustLevel !== 'directive' && value.trustLevel !== 'information_only') throw new Error('Invalid remote A2A origin trustLevel');
-    return {
-      channel,
-      workspaceId: text('workspaceId'),
-      conversationId: text('conversationId'),
-      threadKey: text('threadKey'),
-      eventId: text('eventId'),
-      senderId: text('senderId'),
-      trustLevel: value.trustLevel,
-    };
+    return this.remoteA2aOriginValidator.validate(input);
   }
 
   /** Human-authored rows keep their marker and, for a DM, the participant the agent answers. */

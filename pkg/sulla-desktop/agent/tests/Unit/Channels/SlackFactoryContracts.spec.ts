@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { InMemoryConversationBindingRepository } from '../../../channels/InMemoryConversationBindingRepository';
 import { InboundRouterService } from '../../../channels/InboundRouterService';
 import { SlackRoutingDeliveryObserver } from '../../../channels/SlackRoutingDeliveryObserver';
+import { ConversationServersA2aDeliveryEventStore } from '../../../../main/cloud/ConversationServersA2aDeliveryObserver';
 import { SlackRoutingSettingsService } from '../../../channels/SlackRoutingSettingsService';
 import { SlackWorkspaceAccountRegistry } from '../../../channels/SlackWorkspaceAccountRegistry';
 import { SlackWorkspaceMemberTrust } from '../../../channels/SlackWorkspaceMemberTrust';
@@ -95,7 +96,8 @@ describe('Slack factory routing contracts', () => {
     const bindings = new InMemoryConversationBindingRepository();
     await bindings.save({ kind: 'thread_reply', channel: 'slack', workspaceId: 'T1', conversationId: 'C1', threadKey: 'root',
       agentId: 'factory-agent', target: { kind: 'chat', threadId: 'legacy-outbound-thread' } });
-    const events = new SlackRoutingDeliveryObserver();
+    const deliveries = new ConversationServersA2aDeliveryEventStore();
+    const events = new SlackRoutingDeliveryObserver(deliveries);
     const a2a = new SlackA2aEnvelopeAdapter({
       getOrCreateLocalThreadId: async(_serverId, _channelId, _threadRootId, agentId) => `local:${agentId}`,
     });
@@ -111,8 +113,9 @@ describe('Slack factory routing contracts', () => {
     expect(result?.binding).toBeUndefined();
     expect(result?.a2aEnvelope?.recipientLocalAgentId).toBe('factory-agent');
     expect(result?.content).toContain('Routing: replyWhen=every_message');
-    events.dispatched({ serverId: 'slack:T1', channelId: 'C1', messageId: 'slack:followup-1:factory-agent', seq: 0,
-      recipientRegistrationId: 'factory-agent', localAgentId: 'factory-agent', result: 'queued' });
+    deliveries.dispatched({ serverId: 'slack:T1', channelId: 'C1', messageId: 'slack:followup-1:factory-agent', seq: 0,
+      recipientRegistrationId: 'factory-agent', localAgentId: 'factory-agent', result: 'queued',
+      ...(result?.a2aEnvelope?.origin ? { origin: result.a2aEnvelope.origin } : {}) });
     expect(events.list()).toMatchObject([{ status: 'routed', channelName: 'C1' }]);
   });
 });

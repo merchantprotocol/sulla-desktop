@@ -12,6 +12,7 @@ import { SlackRoutingSettingsService } from '../../../channels/SlackRoutingSetti
 import { SlackWorkspaceAccountRegistry } from '../../../channels/SlackWorkspaceAccountRegistry';
 import { SlackWorkspaceMemberTrust } from '../../../channels/SlackWorkspaceMemberTrust';
 import type { InboundMessage } from '../../../channels/types';
+import { ConversationServersA2aDeliveryEventStore } from '../../../../main/cloud/ConversationServersA2aDeliveryObserver';
 import { SlackA2aEnvelopeAdapter } from '../../../../main/cloud/slack/SlackA2aEnvelopeAdapter';
 import { ConversationHistorySlackThreadFactory } from '../../../../main/cloud/slack/SlackInboundServices';
 import { SlackCloudClient } from '../../../../main/cloud/slack/SlackCloudClient';
@@ -90,8 +91,31 @@ describe('Slack inbound normalization and deduplication', () => {
       'slack:T1:C1:1.2', 'slack:T1:C1:1.2',
     ]);
     expect(received).toEqual(['slack:T1:C1:1.2']);
-    expect(claimReceipt).not.toHaveBeenCalled();
+    expect(claimReceipt.mock.calls).toEqual([['slack', 'event-1'], ['slack', 'event-2']]);
     expect(acknowledgements).toEqual([['q1'], ['q2']]);
+  });
+
+  it('claims a legacy receipt before routing so a redelivery cannot repeat routing work', async() => {
+    // risk: duplicate legacy events must not create bindings or fetch Slack context twice
+    const receipts = new InMemoryConversationBindingRepository();
+    const route = vi.fn(async() => ({
+      binding: { kind: 'inbox' as const, channel: 'slack' as const, workspaceId: 'T1', conversationId: 'C1', target: { kind: 'chat' as const, threadId: 'thread-1' } },
+      trustLevel: 'directive' as const, content: 'message', status: 'routed' as const, channelName: 'C1',
+    }));
+    const deliver = vi.fn(async() => {});
+    const acknowledged: string[][] = [];
+    const processor = new InboundEventProcessor(new SlackChannelAdapter(), receipts, { route } as any,
+      { deliver } as any, async ids => { acknowledged.push(ids); });
+    const frame = { id: 'queue-1', teamId: 'T1', eventId: 'same-event', event: {
+      type: 'message', user: 'U1', channel: 'C1', channel_type: 'channel', ts: '1.2', text: 'hello',
+    } };
+
+    await processor.handle(frame);
+    await processor.handle(frame);
+
+    expect(route).toHaveBeenCalledTimes(1);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(acknowledged).toEqual([['queue-1'], ['queue-1']]);
   });
 
   it('delivers a mentions-only bot mention once when Slack sends both message and app_mention copies', async() => {
@@ -232,7 +256,8 @@ describe('Slack routing settings and inbound agent routing', () => {
     const created: unknown[] = [];
     const threads = envelopeAdapter();
     const router = new InboundRouterService(bindings, { allows: async() => true }, { create: async(...args: unknown[]) => { created.push(args); return 'unused'; } } as any,
-      context, undefined, settings({ channels: [channelRule], askWhenRepoUnclear: true }), new SlackRoutingDeliveryObserver(), threads.adapter);
+      context, undefined, settings({ channels: [channelRule], askWhenRepoUnclear: true }),
+      new SlackRoutingDeliveryObserver(new ConversationServersA2aDeliveryEventStore()), threads.adapter);
     const result = await router.route({ ...message, conversationId: 'C1', threadKey: '1', isDirectMessage: false });
     expect(result?.binding).toBeUndefined();
     expect(result?.a2aEnvelope).toMatchObject({ recipientLocalAgentId: 'factory-agent', localThreadId: 'local:factory-agent', origin: { channel: 'slack', trustLevel: 'directive' } });
@@ -376,10 +401,11 @@ describe('Slack settings IPC and data sources', () => {
     const handlers = new Map<string, (...args: any[]) => any>();
     const ipc = { handle: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler) };
     const registrar = { status: () => ({ signingSecretConfigured: true, workspaceRegistered: true, claimStatus: 'pending' as const }) };
-    const events = new SlackRoutingDeliveryObserver();
-    events.expectSlack('slack:event-1:agent-1', 'factory', 'directive');
-    events.dispatched({ serverId: 'slack:T1', channelId: 'C1', messageId: 'slack:event-1:agent-1', seq: 0,
-      recipientRegistrationId: 'agent-1', localAgentId: 'agent-1', result: 'queued' });
+    const deliveries = new ConversationServersA2aDeliveryEventStore();
+    const events = new SlackRoutingDeliveryObserver(deliveries);
+    deliveries.dispatched({ serverId: 'slack:T1', channelId: 'C1', messageId: 'slack:event-1:agent-1', seq: 0,
+      recipientRegistrationId: 'agent-1', localAgentId: 'agent-1', result: 'queued',
+      origin: { channel: 'slack', workspaceId: 'T1', conversationId: 'C1', threadKey: '1', eventId: 'slack:T1:C1:1', senderId: 'U1', trustLevel: 'directive' } });
     new SlackRoutingIpcRegistrar({ listChannels: async() => [{ id: 'C1', name: 'factory', workspaceId: 'T1', isMember: true, isPrivate: false }], listUsers: async() => [{ id: 'U1', name: 'owner', workspaceId: 'T1' }], listAgents: async() => [{ id: 'agent-1', slug: 'agent-1', name: 'Agent One' }] }, events, registrar as any).register(ipc as any);
     expect([...handlers.keys()]).toEqual(['slack-routing:list-channels', 'slack-routing:list-users', 'slack-routing:list-agents', 'slack-routing:recent-events', 'slack-routing:status']);
     expect(await handlers.get('slack-routing:list-channels')?.()).toEqual([{ id: 'C1', name: 'factory', workspaceId: 'T1', isMember: true, isPrivate: false }]);

@@ -14,43 +14,25 @@ export class InboundEventProcessor implements ChannelEventHandler {
     if (!event) { await this.ackFrame(frame); return; }
     const message = this.adapter.normalize(event, frame);
     if (!message) { await this.ackFrame(frame); return; }
-    const route = await this.router.route(message);
-    if (route?.a2aEnvelope) {
-      await this.deliverA2a(route.a2aEnvelope);
-      await this.ackFrame(frame);
-      return;
-    }
-    if (!route?.binding) { await this.ackFrame(frame); return; }
     if (!(await this.receipts.claimReceipt(message.channel, message.eventId))) {
       if (await this.receipts.isReceiptComplete(message.channel, message.eventId)) await this.ackFrame(frame);
       return;
     }
-    let deduplicationReceiptClaimed = false;
     try {
-      if (message.deduplicationKey) {
-        deduplicationReceiptClaimed = await this.receipts.claimReceipt(message.channel, message.deduplicationKey);
-        if (!deduplicationReceiptClaimed) {
-          if (await this.receipts.isReceiptComplete(message.channel, message.deduplicationKey)) {
-            await this.receipts.completeReceipt(message.channel, message.eventId);
-            await this.ackFrame(frame);
-          } else {
-            await this.receipts.releaseReceipt(message.channel, message.eventId);
-          }
-          return;
-        }
+      const route = await this.router.route(message);
+      if (route?.a2aEnvelope) {
+        await this.deliverA2a(route.a2aEnvelope);
+        await this.receipts.completeReceipt(message.channel, message.eventId);
+        await this.ackFrame(frame);
+        return;
       }
-
-      await this.delivery.deliver(route.binding, message, route.content, route.trustLevel);
-      if (deduplicationReceiptClaimed && message.deduplicationKey) {
-        await this.receipts.completeReceipt(message.channel, message.deduplicationKey);
+      if (route?.binding) {
+        await this.delivery.deliver(route.binding, message, route.content, route.trustLevel);
       }
       await this.receipts.completeReceipt(message.channel, message.eventId);
       await this.ackFrame(frame);
     } catch (error) {
       await this.receipts.releaseReceipt(message.channel, message.eventId);
-      if (deduplicationReceiptClaimed && message.deduplicationKey) {
-        await this.receipts.releaseReceipt(message.channel, message.deduplicationKey);
-      }
       throw error;
     }
   }
@@ -68,6 +50,7 @@ export class InboundEventProcessor implements ChannelEventHandler {
       recipientRegistrationId: envelope.recipientRegistrationId,
       localAgentId: envelope.recipientLocalAgentId,
       result,
+      ...(envelope.origin ? { origin: envelope.origin } : {}),
     });
   }
 

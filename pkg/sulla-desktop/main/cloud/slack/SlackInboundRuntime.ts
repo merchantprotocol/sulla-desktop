@@ -24,6 +24,7 @@ import { SlackCloudClient, type SlackInboundFrame } from './SlackCloudClient';
 import { SlackWorkspaceChannelCatalog } from './SlackWorkspaceChannelCatalog';
 import { SlackRoutingIpcRegistrar } from './SlackRoutingIpcRegistrar';
 import { conversationServerA2aThreadLedgerProvider } from '../ConversationServerA2aThreadLedgerProvider';
+import { ConversationServersA2aDeliveryEventStore } from '../ConversationServersA2aDeliveryObserver';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 
 const REGISTRATION_MIN_INTERVAL_MS = 60_000;
@@ -37,13 +38,17 @@ export class SlackInboundRuntime {
   private workspaceRegistration: Promise<void> | null = null;
   private lastRegistrationAt = 0;
 
-  constructor(private readonly cloud: SlackCloudClient, processor?: InboundEventProcessor) {
+  constructor(
+    private readonly cloud: SlackCloudClient,
+    processor?: InboundEventProcessor,
+    private readonly sharedDeliveries: ConversationServersA2aDeliveryEventStore = new ConversationServersA2aDeliveryEventStore(),
+  ) {
     const bindings = new PostgresConversationBindingRepository();
     const integrations = getIntegrationService();
     const issuer = new SlackSystemContextIssuer();
     const api = new SlackWebApiClient(new BrokerSlackApiTransport(), new SlackAccountResolver(integrations));
     const routingSettings = new SlackRoutingSettingsService();
-    const routingEvents = new SlackRoutingDeliveryObserver();
+    const routingEvents = new SlackRoutingDeliveryObserver(this.sharedDeliveries);
     const context = new SlackThreadContextSource(api, this.accountsByTeam, issuer);
     const trust = new SlackWorkspaceMemberTrust(api, this.accountsByTeam, issuer, new SlackSenderAllowlist(), routingSettings);
     const a2aEnvelope = new SlackA2aEnvelopeAdapter({
@@ -58,7 +63,8 @@ export class SlackInboundRuntime {
     const a2aInbox = {
       receiveRemoteA2a: async envelope => (await import('@pkg/agent/services/BackendGraphWebSocketService')).getBackendGraphWebSocketService().receiveRemoteA2a(envelope),
     };
-    this.processor = processor ?? new InboundEventProcessor(new SlackChannelAdapter(this.accountsByTeam), bindings, router, delivery, ids => cloud.ack(ids), a2aInbox, routingEvents);
+    this.processor = processor ?? new InboundEventProcessor(new SlackChannelAdapter(this.accountsByTeam), bindings, router, delivery,
+      ids => cloud.ack(ids), a2aInbox, this.sharedDeliveries);
     if (!processor) {
       const channels = new SlackWorkspaceChannelCatalog(api, integrations, issuer);
       new SlackRoutingIpcRegistrar(channels, routingEvents, this.workspaceRegistrar).register(getIpcMainProxy());

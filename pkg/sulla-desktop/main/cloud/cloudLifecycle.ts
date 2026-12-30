@@ -47,6 +47,7 @@ import { ConversationServersCloudClient } from '../ConversationServersCloudClien
 import { conversationAgentRegistrarProvider } from './ConversationAgentRegistrarProvider';
 import { conversationServerA2aThreadLedgerProvider } from './ConversationServerA2aThreadLedgerProvider';
 import { ConversationServersA2aRuntime } from './ConversationServersA2aRuntime';
+import { ConversationServersA2aDeliveryEventStore } from './ConversationServersA2aDeliveryObserver';
 import { ConversationServersA2aAgentChangeSource, ConversationServersA2aListenerFactory, ConversationServersA2aRegistrarFactory } from './ConversationServersA2aRuntimeFactories';
 import { ConversationServerA2aThreadLedgerRepository } from '@pkg/agent/services/ConversationServerA2aCursorRepository';
 import { getDesktopDeviceId } from '../deviceIdentity';
@@ -73,6 +74,7 @@ const a2aWakeAssertionService = new A2aWakeAssertionService(
 );
 
 const conversationServersA2aCloudClient = new ConversationServersCloudClient();
+const conversationServersA2aDeliveries = new ConversationServersA2aDeliveryEventStore();
 const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
   registrarFactory: new ConversationServersA2aRegistrarFactory({
     cloud: conversationServersA2aCloudClient,
@@ -94,6 +96,7 @@ const conversationServersA2aRuntime = new ConversationServersA2aRuntime({
     },
     liveConnected: () => CloudLiveEvents.isConnected(),
     logger: console,
+    deliveryObserver: conversationServersA2aDeliveries,
   }),
   registrarProvider: conversationAgentRegistrarProvider,
   bridge: conversationServersLiveEventBridge,
@@ -219,7 +222,7 @@ function getChannel(): SecureDesktopChannel {
   if (!channel) {
     const dispatch = (body: Record<string, any>, reply: (frame: Record<string, unknown>) => void, respond: (frame: Record<string, unknown>) => void) => getDesktopRelayClient().handleRemoteCommand(body as any, reply, respond);
     ConversationSyncService.setDispatcher(dispatch);
-    const slackInbound = new SlackInboundRuntime(new SlackCloudClient());
+    const slackInbound = new SlackInboundRuntime(new SlackCloudClient(), undefined, conversationServersA2aDeliveries);
     const frameRouter = new ServerFrameRouter(slackInbound, frame => ConversationSyncService.handleServerFrame(frame));
     channel = new SecureDesktopChannel({
       prompt:   promptPairing,

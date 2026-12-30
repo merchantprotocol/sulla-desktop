@@ -74,10 +74,7 @@ export class InboundRouterService implements InboundRouter {
     const a2aEnvelope = selection.useA2a && selection.agentId
       ? await this.a2aEnvelope!.create({ message, agentId: selection.agentId, body: `${routingLine ? `${routingLine}\n` : ''}${content}${notifyNote}`, trustLevel: trusted ? 'directive' : 'information_only' })
       : undefined;
-    if (a2aEnvelope?.origin) {
-      const messageId = `${a2aEnvelope.origin.channel}:${a2aEnvelope.origin.eventId}:${a2aEnvelope.recipientLocalAgentId}`;
-      this.events?.expectSlack(messageId, channelName, a2aEnvelope.origin.trustLevel);
-    } else if (binding) this.events?.recordInbox(channelName, status);
+    if (binding) this.events?.recordInbox(channelName, status);
     return {
       ...(binding ? { binding } : {}),
       ...(a2aEnvelope ? { a2aEnvelope } : {}),
