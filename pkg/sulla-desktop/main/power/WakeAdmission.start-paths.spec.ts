@@ -172,7 +172,7 @@ const KNOWN_SITES:KnownSite[] = [
   { kind: 'model-cli-spawn', file: 'agent/languagemodels/AntigravityDirectAuthService.ts', match: /childProcess\.spawn\(paths\.sullaRuntime, \['exec', '--', 'sh', '-c', script, 'sulla-antigravity-auth', \.\.\.args\]/, boundary: 'allowlisted', reason: 'Guest OAuth token sync/purge; starts no model.' },
   { kind: 'model-cli-spawn', file: 'agent/languagemodels/claudeCliModelDiscovery.ts', match: /spawn\('claude'/, boundary: 'allowlisted', reason: 'Model-list discovery, human/settings-triggered (likely dead code).' },
   { kind: 'model-cli-spawn', file: 'agent/util/codexAuthFile.ts', match: /execFile\(paths\.sullaRuntime/, boundary: 'allowlisted', reason: 'Codex auth-file staging in the guest; starts no model.' },
-  { kind: 'model-cli-spawn', file: 'backend/guestClis.ts', match: /childProcess\.spawn\(paths\.sullaRuntime, \['exec', '--', 'sh', '-lc', script\]/, boundary: 'allowlisted', reason: 'Provider CLI install/version check; starts no model turn.' },
+  { kind: 'model-cli-spawn', file: 'backend/guestClis.ts', match: /this\.dependencies\.spawn\(/, boundary: 'ModelCliStartAdmission.start', gate: /this\.dependencies\.spawnAdmission\.start\(/, gateWindow: 4 },
   { kind: 'model-cli-spawn', file: 'main/claudeCodeTest.ts', match: /childProcess\.spawn\(runtimePath, args/, boundary: 'allowlisted', reason: 'Human-pressed Claude connection test.' },
   { kind: 'model-cli-spawn', file: 'main/integrationOAuth.ts', match: /spawn\(paths\.sullaRuntime, \['exec', '--', 'sh', '-c', antigravityGuestCommand\('acp', '--login'\)/, boundary: 'allowlisted', reason: 'Human Antigravity sign-in terminal.' },
   { kind: 'model-cli-spawn', file: 'main/oauth/claude/ClaudeSetupTokenAdapter.ts', match: /pty\.spawn\(paths\.sullaRuntime|^const GUEST_PTY_RELAY = |childProcess\.spawn\(paths\.sullaRuntime, \['exec', '--', \.\.\.guestArgs\]/, boundary: 'allowlisted', reason: 'Human Claude setup-token sign-in (and its embedded Python pty relay text).' },
@@ -367,6 +367,7 @@ describe('W3 wake-admission start-path tripwire', () => {
     for (const service of ['CodexService', 'ClaudeCodeService', 'CliAgentService']) {
       expect(tree.read(`agent/languagemodels/${ service }.ts`), service).toMatch(/this\.spawnAdmission = startDependencies\.spawnAdmission \?\? new ModelCliStartAdmission\(\)/);
     }
+    expect(tree.read('backend/guestClis.ts')).toMatch(/spawnAdmission: new ModelCliStartAdmission\(\)/);
     expect(tree.read(LAUNCHER).match(/new AgentContainerStartAdmission\(getWakeAdmission\(\), new MemoryAdmissionNoticePublisher\(\)\)/g)).toHaveLength(1);
   });
 

@@ -6,11 +6,12 @@ import { computed, ref } from 'vue';
 import type { A2aInboundEnvelope } from '@pkg/shared/conversationServerA2a';
 import { AgentPersonaRegistry, type ChatMessage as BackendChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import { createMessageDispatcher, type DispatchContext } from '@pkg/agent/database/models/MessageDispatcher';
+import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { PersonaAdapter } from './PersonaAdapter';
 import { ChatController } from '../controller/ChatController';
 import A2aMessage from '../components/channel/A2aMessage.vue';
 import type { Message } from '../models/Message';
-import { asMessageId } from '../types/chat';
+import { asMessageId, newAttachmentId, newMessageId } from '../types/chat';
 
 // Electron's npm entry throws "failed to install correctly" outside Electron; PersonaAdapter's import chain reaches it.
 vi.mock('electron', () => {
@@ -36,6 +37,47 @@ function fakeChatInterface(messages: BackendChatMessage[]) {
     query: vi.fn(), newChat: vi.fn(), dispose: vi.fn(),
   };
 }
+
+describe('PersonaAdapter human-send cancellation', () => {
+  it('waits for durable cancellation before dispatching an attachment-only retry', async() => {
+    // risk: retrying before the old durable send is retired can duplicate or lose an attachment turn
+    // Keep the adapter's connection gate open so the retry reaches the mocked backend transport.
+    vi.mocked(ipcRenderer.invoke).mockImplementation(((channel: string) => Promise.resolve(
+      channel === 'first-run-ai:connection-status' ? { connected: true, loading: false } : [],
+    )) as never);
+    let resolveCancellation!: (cancelled: boolean) => void;
+    const cancellation = new Promise<boolean>(resolve => { resolveCancellation = resolve; });
+    const controller = new ChatController();
+    const ci = fakeChatInterface([]) as any;
+    ci.cancelHumanSends = vi.fn(() => cancellation);
+    ci.send = vi.fn().mockResolvedValue('sent_fresh');
+    const adapter = new PersonaAdapter(controller, {}, ci);
+    const imageBytes = new Uint8Array([0, 1, 2]);
+    const image = {
+      id: newAttachmentId(), name: 'diagram.png', kind: 'image', size: '3 B',
+      file: { type: 'image/png', arrayBuffer: async() => imageBytes.buffer } as any,
+    };
+    controller.transitionRun({ type: 'send', messageId: newMessageId() });
+    controller.send('', [image as any]);
+    const queued = controller.queue.value[0];
+
+    controller.stop();
+    const retry = controller.injectQueuedMessage(queued.id);
+    await Promise.resolve();
+
+    expect(ci.cancelHumanSends).toHaveBeenCalledWith([queued.sendId]);
+    expect(ci.send).not.toHaveBeenCalled();
+
+    resolveCancellation(true);
+    await retry;
+    await vi.waitFor(() => expect(ci.send).toHaveBeenCalledTimes(1));
+    expect(ci.send.mock.calls[0][2].sendId).not.toBe(queued.sendId);
+    expect(ci.send.mock.calls[0][1]).toEqual([{ mediaType: 'image/png', base64: 'AAEC' }]);
+
+    adapter.dispose();
+    controller.dispose();
+  });
+});
 
 describe('PersonaAdapter system-woken reply reconciliation', () => {
   // Story: Jonathon sees every heartbeat reply live in Standard view, in order, without reloading

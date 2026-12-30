@@ -14,6 +14,7 @@
  */
 import * as childProcess from 'child_process';
 
+import { ModelCliStartAdmission } from '@pkg/agent/languagemodels/ModelCliStartAdmission';
 import { ANTIGRAVITY_GUEST_BIN, ANTIGRAVITY_MIN_VERSION } from '@pkg/agent/languagemodels/antigravityCliConfig';
 import { CLI_PATH } from '@pkg/agent/tools/models/shared';
 import { PROVIDER_CLI_PINS } from '@pkg/shared/providerCliSelection';
@@ -41,6 +42,7 @@ export interface EnsureGuestCliOptions {
 
 interface GuestCliManagerDependencies {
   spawn:           typeof childProcess.spawn;
+  spawnAdmission:  Pick<ModelCliStartAdmission, 'start'>;
   runtimePath:     string;
   runtimeDirectory: typeof sullaRuntimeDirectory;
   trace:           typeof firstRunTrace;
@@ -120,10 +122,14 @@ class GuestCliManager {
       onlyIfInstalled: options.onlyIfInstalled === true,
     });
 
-    await new Promise<void>((resolve, reject) => {
-      const proc = this.dependencies.spawn(this.dependencies.runtimePath, ['exec', '--', 'sh', '-lc', script], {
+    const proc = await this.dependencies.spawnAdmission.start(
+      undefined,
+      'automatic',
+      () => this.dependencies.spawn(this.dependencies.runtimePath, ['exec', '--', 'sh', '-lc', script], {
         env: { ...process.env, SULLA_RUNTIME_DIR: this.dependencies.runtimeDirectory() },
-      });
+      }),
+    );
+    await new Promise<void>((resolve, reject) => {
       let output = '';
       let settled = false;
       const timer = setTimeout(() => {
@@ -372,6 +378,7 @@ class GuestCliManager {
 
 const guestCliManager = new GuestCliManager({
   spawn: childProcess.spawn,
+  spawnAdmission: new ModelCliStartAdmission(),
   runtimePath: paths.sullaRuntime,
   runtimeDirectory: sullaRuntimeDirectory,
   trace: firstRunTrace,

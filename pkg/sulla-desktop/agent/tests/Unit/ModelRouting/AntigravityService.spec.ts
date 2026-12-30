@@ -175,6 +175,9 @@ describe('Antigravity CLI turns', () => {
     expect(args.slice(0, 4)).toEqual(['exec', '--', 'sh', '-lc']);
     expect(args[4]).toContain('$HOME/.local/share/sulla/antigravity/bin/agy');
     expect(args[4]).toContain('https://antigravity.google/cli/install.sh');
+    // GuestCliManager awaits admission before attaching its close listener.
+    // Let that promise continuation run before this synthetic process exits.
+    await Promise.resolve();
     child.emit('close', 0);
     await expect(first).resolves.toBeUndefined();
   });

@@ -133,10 +133,13 @@ describe('ChatController "Send now" feedback', () => {
     // risk: a rejected send-now drops back to an unexplained Paused row, or retries with the rejected sendId
     const controller = runningController();
     const inject = vi.fn().mockResolvedValue(undefined);
+    const cancelSends = vi.fn(async() => true);
     controller.setInjectHandler(inject);
+    // A rejected receipt is terminal for its sendId, so retry must retire it before dispatch.
+    controller.setRunHandlers({ onCancelSends: cancelSends });
     controller.send('rejected one');
     const queued = controller.queue.value[0];
-    controller.injectQueuedMessage(queued.id);
+    await controller.injectQueuedMessage(queued.id);
     await flush();
     controller.acknowledgeHumanSend({
       sendId: queued.sendId, threadId: controller.thread.value.id,
@@ -153,6 +156,7 @@ describe('ChatController "Send now" feedback', () => {
     await flush();
     expect(inject).toHaveBeenCalledTimes(2);
     expect(inject.mock.calls[1][2].sendId).not.toBe(queued.sendId);
+    expect(cancelSends).toHaveBeenCalledWith([queued.sendId]);
     controller.dispose();
   });
 

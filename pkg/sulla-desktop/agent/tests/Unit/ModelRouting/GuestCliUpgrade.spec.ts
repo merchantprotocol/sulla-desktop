@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   spawn:  vi.fn(),
   closed: 0,
+  wakeAdmission: undefined as unknown,
   sandbox: { root: '', bin: '', home: '', log: '', env: {} as Record<string, string> },
 }));
 
@@ -45,10 +46,12 @@ vi.mock('@pkg/utils/paths', () => ({ default: { sullaRuntime: '/fixture/sulla-ru
 vi.mock('@pkg/utils/firstRunTraceSink', () => ({ firstRunTrace: vi.fn() }));
 vi.mock('@pkg/utils/logging', () => ({ default: { background: { log: vi.fn(), warn: vi.fn() } } }));
 vi.mock('@pkg/backend/sullaRuntime/artifacts', () => ({ sullaRuntimeDirectory: () => '/fixture/sulla-runtime-dir' }));
+vi.mock('@pkg/main/power/WakeAdmissionRuntime', () => ({ getWakeAdmission: () => mocks.wakeAdmission }));
 
 import { beginGuestCliBackendStart, ensureGuestCli, prepareGuestClis } from '@pkg/backend/guestClis';
 import { PROVIDER_CLI_PINS } from '@pkg/shared/providerCliSelection';
 import { ANTIGRAVITY_MIN_VERSION } from '@pkg/agent/languagemodels/antigravityCliConfig';
+import { WakeAdmission } from '@pkg/main/power/WakeAdmission';
 
 const CLAUDE_PIN = PROVIDER_CLI_PINS['claude-code'];
 const CODEX_PIN = PROVIDER_CLI_PINS.codex;
@@ -91,6 +94,8 @@ function npmInstalls(): string[] {
 const agyPath = () => path.join(mocks.sandbox.home, '.local/share/sulla/antigravity/bin/agy');
 
 beforeEach(() => {
+  mocks.spawn.mockClear();
+  mocks.wakeAdmission = new WakeAdmission({ startupProtectionMs: 0, wakeProtectionMs: 0 });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-guest-cli-'));
   mocks.sandbox = { root, bin: path.join(root, 'bin'), home: path.join(root, 'home'), log: path.join(root, 'log'), env: {} };
   mocks.closed = 0;
@@ -125,6 +130,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  (mocks.wakeAdmission as WakeAdmission | undefined)?.dispose();
+  mocks.wakeAdmission = undefined;
   fs.rmSync(mocks.sandbox.root, { recursive: true, force: true });
 });
 
@@ -139,6 +146,24 @@ describe('pinned provider CLIs in the VM', () => {
 
     expect(run(path.join(mocks.sandbox.bin, 'claude'), '--version')).toContain(CLAUDE_PIN);
     expect(npmInstalls()).toEqual([`@anthropic-ai/claude-code@${ CLAUDE_PIN }`]);
+  });
+
+  // Story: A guest CLI install cannot bypass wake admission before a provider turn starts
+  // Asked: 2026-12-30 · Source: W3 wake-admission start-path tripwire
+  // Catches: a guest runtime exec starting during suspend instead of waiting on the shared admission
+  it('waits for wake admission before spawning the guest CLI install exec', async() => {
+    const gate = mocks.wakeAdmission as WakeAdmission;
+    gate.onSuspend();
+
+    const installing = ensureGuestCli('codex');
+    await Promise.resolve();
+
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(gate.status()).toMatchObject({ powerState: 'suspended', queuedLaunches: 1 });
+
+    gate.onResume();
+    await expect(installing).resolves.toBeUndefined();
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
   });
 
   // Story: A provider CLI is never swapped out from under a running chat; upgrades wait for startup
