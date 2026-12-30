@@ -431,6 +431,7 @@ const registrationErrorMessage = computed(() => {
   switch (error) {
     case 'workspace_claimed': return 'This Slack workspace is already connected to another Sulla organization';
     case 'ownership_mismatch': return "This Slack bot doesn't belong to that workspace or app";
+    case 'slack_verification_unavailable':
     case 'verification_unavailable': return "Couldn't reach Slack to verify the workspace. Try again shortly";
     case 'registration_failed': return 'Slack could not be connected. Check the workspace details and try again.';
     case 'account_list_failed': return 'Could not load your Slack accounts. Refresh and try again.';
