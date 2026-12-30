@@ -259,6 +259,21 @@ describe('Slack routing settings and inbound agent routing', () => {
     expect(create).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps replies in an A2A-owned mentions-only thread on the configured agent without a fresh mention', async() => {
+    // risk: a reply inside an agent-owned thread must not fall into the legacy inbox
+    const ledger = { getLocalThreadId: vi.fn(async() => 'local:factory-agent') };
+    const threads = envelopeAdapter();
+    const router = new InboundRouterService(new InMemoryConversationBindingRepository(), { allows: async() => true },
+      { create: async() => 'legacy-inbox' } as any, context, undefined,
+      settings({ channels: [{ ...channelRule, replyWhen: 'mentions_only' }] }), undefined, threads.adapter, undefined, ledger);
+
+    const result = await router.route({ ...message, conversationId: 'C1', threadKey: 'root-ts', isDirectMessage: false, isAppMention: false });
+
+    expect(ledger.getLocalThreadId).toHaveBeenCalledWith('slack:T1', 'C1', 'root-ts', 'factory-agent');
+    expect(result?.a2aEnvelope?.recipientLocalAgentId).toBe('factory-agent');
+    expect(result?.binding).toBeUndefined();
+  });
+
   it('routes owner DMs to default Sulla and other configured DMs to their custom agent as information-only', async() => {
     // risk: owner directives and teammate trust boundaries must route to the intended agent
     const ownerThreads = envelopeAdapter();

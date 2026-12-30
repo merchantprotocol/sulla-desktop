@@ -5,9 +5,13 @@ import type { A2aInboundEnvelope } from '../../shared/conversationServerA2a';
 import type { ConversationBinding, ConversationBindingRepository, InboundMessage, InboundRouter, PersistentThreadFactory, SenderAllowlist, SlackChannelRoutingRule, SlackRoutingSettings, SlackRoutingSettingsProvider, ThreadContextSource } from './types';
 import type { SlackWorkspaceAccountRegistry } from './SlackWorkspaceAccountRegistry';
 import type { SlackRoutingDeliveryObserver } from './SlackRoutingDeliveryObserver';
+import { LocalA2aAgentIdentity } from '../services/LocalA2aAgentIdentity';
 
 interface SlackA2aEnvelopePort {
   create(input: { message: InboundMessage; agentId: string; body: string; trustLevel: 'directive' | 'information_only' }): Promise<A2aInboundEnvelope>;
+}
+interface SlackA2aThreadLedgerPort {
+  getLocalThreadId(serverId: string, channelId: string, threadRootId: string, localAgentId: string): Promise<string | undefined>;
 }
 
 interface RouteSelection {
@@ -32,13 +36,15 @@ export class InboundRouterService implements InboundRouter {
     private readonly events?: SlackRoutingDeliveryObserver,
     private readonly a2aEnvelope?: SlackA2aEnvelopePort,
     private readonly logger: WarningLogger = console,
+    private readonly a2aThreads?: SlackA2aThreadLedgerPort,
+    private readonly localAgentIdentity: LocalA2aAgentIdentity = new LocalA2aAgentIdentity(),
   ) {}
 
   async route(message: InboundMessage): Promise<{ binding?: ConversationBinding; a2aEnvelope?: A2aInboundEnvelope; trustLevel: 'directive' | 'information_only'; content: string; status: 'routed' | 'inbox' | 'untrusted'; channelName: string } | null> {
     const settings = this.routing ? await this.routing.getSettings() : { channels: [], askWhenRepoUnclear: true };
     const ownerUserId = this.routing ? await this.routing.getOwnerUserId() : undefined;
     const isOwner = message.isDirectMessage && ownerUserId === message.senderId;
-    const selection = this.selectRoute(message, settings, isOwner);
+    const selection = await this.selectRoute(message, settings, isOwner);
     let binding: ConversationBinding | undefined;
     if (selection.useA2a) {
       if (!this.a2aEnvelope || !selection.agentId) throw new Error('Slack A2A routing is configured without an envelope adapter');
@@ -82,7 +88,7 @@ export class InboundRouterService implements InboundRouter {
     };
   }
 
-  private selectRoute(message: InboundMessage, settings: SlackRoutingSettings, isOwner: boolean): RouteSelection {
+  private async selectRoute(message: InboundMessage, settings: SlackRoutingSettings, isOwner: boolean): Promise<RouteSelection> {
     if (message.isDirectMessage) {
       if (isOwner) {
         return { bindingKind: 'dm_person', agentId: settings.ownerDms?.agentId ?? 'sulla', channelName: 'Direct message', useA2a: true };
@@ -97,6 +103,15 @@ export class InboundRouterService implements InboundRouter {
     );
     if (rule && (rule.replyWhen === 'every_message' || hasBotMention)) {
       return { bindingKind: 'inbox', agentId: rule.agentId, channelName: rule.channelName ?? message.conversationId, rule, useA2a: true };
+    }
+    if (rule && this.a2aThreads) {
+      const localAgentId = this.localAgentIdentity.registrableId(rule.agentId);
+      const localThreadId = await this.a2aThreads.getLocalThreadId(
+        `slack:${message.workspaceId}`, message.conversationId, message.threadKey, localAgentId,
+      );
+      if (localThreadId) {
+        return { bindingKind: 'inbox', agentId: rule.agentId, channelName: rule.channelName ?? message.conversationId, rule, useA2a: true };
+      }
     }
     return { bindingKind: 'inbox', channelName: rule?.channelName ?? message.conversationId };
   }
