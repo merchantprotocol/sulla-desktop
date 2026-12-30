@@ -12,8 +12,8 @@ export class MediaResultService {
     private readonly files = new MediaOutputService(),
   ) {}
 
-  async output(file: string, checks: Record<string, unknown> = {}, warnings: string[] = []): Promise<Record<string, unknown>> {
-    const [probe, info] = await Promise.all([this.probes.inspect(file, true), this.files.stat(file)]);
+  async output(file: string, checks: Record<string, unknown> = {}, warnings: string[] = [], signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const [probe, info] = await Promise.all([this.probes.inspect(file, true, signal), this.files.stat(file)]);
     return {
       ok: true,
       outputs: [file],

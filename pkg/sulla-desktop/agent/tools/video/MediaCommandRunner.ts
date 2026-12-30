@@ -22,6 +22,7 @@ export interface MediaCommandOptions {
   stdin?: string;
   cwd?: string;
   signal?: AbortSignal;
+  terminateVmCommandOnAbort?: boolean;
   target?: 'vm';
   onOutput?: (stream: 'stdout' | 'stderr', chunk: string) => void;
 }
@@ -37,6 +38,7 @@ export class MediaCommandRunner {
       stdin: options.stdin,
       cwd: options.cwd,
       signal: options.signal,
+      terminateVmCommandOnAbort: Boolean(options.terminateVmCommandOnAbort),
       onOutput: options.onOutput,
       target: options.target ?? this.target,
       containerOnly: true,

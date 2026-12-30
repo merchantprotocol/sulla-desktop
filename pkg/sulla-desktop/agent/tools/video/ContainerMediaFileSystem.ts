@@ -36,6 +36,32 @@ process.stdin.on('data',chunk=>input+=chunk).on('end',()=>{
       case 'read': value=fs.readFileSync(resolved,'utf8'); break;
       case 'write': fs.mkdirSync(path.dirname(resolved),{recursive:true}); fs.writeFileSync(resolved,String(args.content??''),'utf8'); value=true; break;
       case 'rm': for(const file of args.paths||[]) fs.rmSync(path.resolve(String(file)),{force:true}); value=true; break;
+      case 'rename': fs.renameSync(path.resolve(String(args.source)),path.resolve(String(args.destination))); value=true; break;
+      case 'lockAcquire': {
+        const token=String(args.token||''), staleAfterMs=Math.max(0,Number(args.staleAfterMs)||0);
+        const create=()=>{try{fs.writeFileSync(resolved,JSON.stringify({token}),{flag:'wx',mode:0o600});return true;}catch(error){if(error&&error.code==='EEXIST')return false;try{fs.rmSync(resolved,{force:true});}catch{}throw error;}};
+        if(create()){value=true;break;}
+        let snapshotStat, snapshotToken;
+        try{snapshotStat=fs.statSync(resolved);try{snapshotToken=JSON.parse(fs.readFileSync(resolved,'utf8')).token;}catch{snapshotToken=null;}}catch(error){if(error&&error.code==='ENOENT'){value=create();break;}throw error;}
+        if(Date.now()-snapshotStat.mtimeMs<=staleAfterMs){value=false;break;}
+        try{
+          const currentStat=fs.statSync(resolved);let currentToken;
+          try{currentToken=JSON.parse(fs.readFileSync(resolved,'utf8')).token;}catch{currentToken=null;}
+          if(currentStat.mtimeMs!==snapshotStat.mtimeMs||currentToken!==snapshotToken||Date.now()-currentStat.mtimeMs<=staleAfterMs){value=false;break;}
+          fs.unlinkSync(resolved);value=create();
+        }catch(error){if(error&&error.code==='ENOENT'){value=create();break;}throw error;}
+        break;
+      }
+      case 'lockRefresh': {
+        try{const owner=JSON.parse(fs.readFileSync(resolved,'utf8'));if(owner.token!==String(args.token||'')){value=false;break;}const now=new Date();fs.utimesSync(resolved,now,now);value=true;}
+        catch(error){if(error&&error.code==='ENOENT'){value=false;break;}throw error;}
+        break;
+      }
+      case 'lockRelease': {
+        try{const owner=JSON.parse(fs.readFileSync(resolved,'utf8'));if(owner.token===String(args.token||''))fs.unlinkSync(resolved);value=true;}
+        catch(error){if(error&&error.code==='ENOENT'){value=true;break;}throw error;}
+        break;
+      }
       case 'readdir': value=fs.readdirSync(resolved,{withFileTypes:true}).map(entry=>({name:entry.name,isFile:entry.isFile(),isDirectory:entry.isDirectory()})); break;
       case 'recordingManifest': {
         let directory=path.dirname(resolved), recording=false;
@@ -98,6 +124,10 @@ export class ContainerMediaFileSystem {
   async readFile(filePath: string, options?: FileSystemOptions): Promise<string> { return this.operation<string>('read', { path: filePath }, options); }
   async writeFile(filePath: string, content: string, options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('write', { path: filePath, content }, options); }
   async remove(paths: string[], options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('rm', { paths }, options); }
+  async rename(source: string, destination: string, options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('rename', { source, destination }, options); }
+  async acquireLock(lockPath: string, token: string, staleAfterMs: number, options?: FileSystemOptions): Promise<boolean> { return this.operation<boolean>('lockAcquire', { path: lockPath, token, staleAfterMs }, options); }
+  async refreshLock(lockPath: string, token: string, options?: FileSystemOptions): Promise<boolean> { return this.operation<boolean>('lockRefresh', { path: lockPath, token }, options); }
+  async releaseLock(lockPath: string, token: string, options?: FileSystemOptions): Promise<void> { await this.operation<boolean>('lockRelease', { path: lockPath, token }, options); }
   async readdir(directory: string, options?: FileSystemOptions): Promise<MediaDirectoryEntry[]> { return this.operation<MediaDirectoryEntry[]>('readdir', { path: directory }, options); }
   async hasRecordingManifest(filePath: string, options?: FileSystemOptions): Promise<boolean> { return this.operation<boolean>('recordingManifest', { path: filePath }, options); }
   async wavDuration(filePath: string, options?: FileSystemOptions): Promise<number> { return this.operation<number>('wavDuration', { path: filePath }, options); }

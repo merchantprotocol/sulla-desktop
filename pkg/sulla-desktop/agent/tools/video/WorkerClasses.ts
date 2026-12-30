@@ -51,7 +51,7 @@ export class ReframeWorker extends VideoWorkerBase {
 }
 
 export class BackgroundWorker extends VideoWorkerBase {
-  protected async _validatedCall(input: any) { return this.runWithInput(input, runtime => runtime.visuals.removeOrBlurBackground(input.input, input)); }
+  protected async _validatedCall(input: any) { return this.runWithInput(input, (runtime, _catalog, signal) => runtime.visuals.removeOrBlurBackground(input.input, input, signal)); }
 }
 
 export class CaptionsWorker extends VideoWorkerBase {

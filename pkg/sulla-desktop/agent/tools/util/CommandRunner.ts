@@ -20,6 +20,8 @@ export interface CommandRunnerOptions {
   containerOnly?: boolean;
   /** Track the in-container process group so abort/timeout can kill it, not just docker exec. */
   terminateContainerCommandOnAbort?: boolean;
+  /** Track the guest process group so abort/timeout can kill it, not just `sulla-runtime exec`. */
+  terminateVmCommandOnAbort?: boolean;
   /** Abort an in-flight process, e.g. after a caller-owned inactivity watchdog fires. */
   signal?: AbortSignal;
   /** Observe all output chunks without changing the captured output. */
@@ -217,9 +219,22 @@ export async function runCommand(
     // only through Files; a failed VM lookup must never become host execution.
     const guestPath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
     const workingDirectory = options.cwd ? `cd -- ${ quoteShellArg(options.cwd) } && ` : '';
-    const script = `export PATH=${ quoteShellArg(guestPath) }; ${ workingDirectory }${ rawScript }`;
-
-    return executeSpawn(resolveRuntimePath(options), ['exec', '--', 'sh', '-lc', script], options);
+    const commandScript = `export PATH=${ quoteShellArg(guestPath) }; ${ workingDirectory }${ rawScript }`;
+    let script = commandScript;
+    let onTerminate: (() => Promise<void>) | undefined;
+    if (options.terminateVmCommandOnAbort) {
+      const pidFile = `/tmp/sulla-media-process-${ randomUUID() }.pid`;
+      const processScript = `printf '%s\\n' "$$" > ${ quoteShellArg(pidFile) }; exec /bin/bash --noprofile --norc -c ${ quoteShellArg(commandScript) }`;
+      script = `export PATH=${ quoteShellArg(guestPath) }; setsid /bin/bash --noprofile --norc -c ${ quoteShellArg(processScript) } <&0 & worker=$!; status=0; wait "$worker" || status=$?; rm -f ${ quoteShellArg(pidFile) }; exit "$status"`;
+      const killScript = [
+        `for attempt in 1 2 3 4 5 6 7 8 9 10; do if [ -r ${ quoteShellArg(pidFile) } ]; then break; fi; sleep 0.2; done`,
+        `if [ -r ${ quoteShellArg(pidFile) } ]; then pid=$(cat ${ quoteShellArg(pidFile) }); case "$pid" in ''|*[!0-9]*) exit 0;; esac; if [ "$pid" -gt 1 ]; then kill -TERM -- "-$pid" 2>/dev/null || true; sleep 1; kill -KILL -- "-$pid" 2>/dev/null || true; fi; fi`,
+      ].join('; ');
+      onTerminate = async() => {
+        await executeSpawn(resolveRuntimePath(options), ['exec', '--', 'sh', '-lc', `export PATH=${ quoteShellArg(guestPath) }; ${ killScript }`], { timeoutMs: 5_000, maxOutputChars: 1_000 });
+      };
+    }
+    return executeSpawn(resolveRuntimePath(options), ['exec', '--', 'sh', '-lc', script], options, false, onTerminate);
   }
 
   // Special handling for sh/bash -c full scripts

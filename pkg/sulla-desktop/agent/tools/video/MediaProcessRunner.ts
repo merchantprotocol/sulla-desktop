@@ -16,6 +16,8 @@ export interface ProcessOptions {
   progress?: boolean;
   cwd?: string;
   maxOutputChars?: number;
+  signal?: AbortSignal;
+  terminateVmCommandOnAbort?: boolean;
 }
 
 /** Runs media binaries inside the caller's agent container and bounds output, inactivity and total runtime. */
@@ -28,6 +30,7 @@ export class MediaProcessRunner {
     const timeoutMs = options.timeoutMs ?? 15 * 60_000;
     const actualArgs = options.progress ? ['-hide_banner', '-nostats', '-progress', 'pipe:1', ...args] : args;
     const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
     let lastActivityAt = Date.now();
     let inactivityError: string | undefined;
     const watchdog = setInterval(() => {
@@ -42,9 +45,11 @@ export class MediaProcessRunner {
         cwd: options.cwd,
         timeoutMs,
         maxOutputChars,
-        signal: controller.signal,
+        signal,
+        terminateVmCommandOnAbort: options.terminateVmCommandOnAbort ?? Boolean(options.signal),
         onOutput: () => { lastActivityAt = Date.now(); },
       });
+      if (options.signal?.aborted) throw new Error('Action cancelled; media process terminated.');
       if (inactivityError) throw new Error(inactivityError);
       if (result.exitCode !== 0) {
         if (result.exitCode === -1) throw new Error(`${ command } exceeded the ${ Math.round(timeoutMs / 1000) } second time limit`);
