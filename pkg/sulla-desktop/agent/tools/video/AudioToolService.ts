@@ -23,16 +23,16 @@ export class AudioToolService {
     private readonly sessions = new CaptureSessionRepository(),
   ) {}
 
-  async syncAudio(video: string, audio?: string, options: { offsetMs?: number; manifest?: string; replaceAudio?: boolean; output?: string; allowInProgress?: boolean } = {}): Promise<Record<string, unknown>> {
-    const source = await this.validation.media(video, 'video', 'video', options.allowInProgress);
+  async syncAudio(video: string, audio?: string, options: { offsetMs?: number; manifest?: string; replaceAudio?: boolean; output?: string } = {}): Promise<Record<string, unknown>> {
+    const discovered = await this.sessions.findManifest(video, options.manifest);
+    if (discovered?.manifest.status === 'recording') {
+      throw new Error(`Capture session is still recording; refusing to open or process ${ discovered.path }.`);
+    }
+    const source = await this.validation.media(video, 'video', 'video');
     const duration = this.validation.duration(source.probe, 'video');
     let micPath = audio;
     let offset = Number(options.offsetMs || 0);
     let sessionId: string | undefined;
-    const discovered = await this.sessions.findManifest(source.path, options.manifest);
-    if (discovered?.manifest.status === 'recording' && !options.allowInProgress) {
-      throw new Error(`Capture session is still recording; refusing to edit ${ discovered.path }. Set allowInProgress:true only if you intentionally accept an unfinished file.`);
-    }
     if (!micPath && discovered) {
       const mic = (discovered.manifest.streams || []).find((stream: any) => stream.type === 'mic');
       if (!mic?.filename) throw new Error(`no mic track in capture manifest: ${ discovered.path }`);
@@ -49,7 +49,7 @@ export class AudioToolService {
       sessionId = String(discovered.manifest.sessionId || 'unknown');
     }
     if (!micPath) throw new Error('sync_audio requires audio or a manifest with a mic track');
-    const mic = await this.validation.media(micPath, 'audio', 'audio', options.allowInProgress);
+    const mic = await this.validation.media(micPath, 'audio', 'audio');
     const output = await this.files.allocate('sync-audio', 'mp4', options.output, [source.path, mic.path]);
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
     try {
@@ -71,8 +71,8 @@ export class AudioToolService {
     }
   }
 
-  async cleanAudio(input: string, options: { denoise?: 'arnndn' | 'afftdn' | 'none'; targetLufs?: number; truePeak?: number; lra?: number; highpass?: number; output?: string; allowInProgress?: boolean } = {}): Promise<Record<string, unknown>> {
-    const source = await this.validation.media(input, 'input', 'audio', options.allowInProgress);
+  async cleanAudio(input: string, options: { denoise?: 'arnndn' | 'afftdn' | 'none'; targetLufs?: number; truePeak?: number; lra?: number; highpass?: number; output?: string } = {}): Promise<Record<string, unknown>> {
+    const source = await this.validation.media(input, 'input', 'audio');
     const target = Number(options.targetLufs ?? -14);
     const peak = Number(options.truePeak ?? -1);
     const lra = Number(options.lra ?? 11);

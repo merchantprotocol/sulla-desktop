@@ -19,8 +19,8 @@ export class MediaCatalogService {
     return { ok: true, outputs: [], recordings, verification: { count: recordings.length, sort: 'startedAt desc, mtime desc, sessionId desc' }, warnings: [] };
   }
 
-  async probe(input: string, allowInProgress = false): Promise<Record<string, unknown>> {
-    const media = await this.validation.media(input, 'input', undefined, allowInProgress);
+  async probe(input: string): Promise<Record<string, unknown>> {
+    const media = await this.validation.media(input, 'input');
     const probe = await this.probes.inspect(media.path, true);
     return { ok: true, outputs: [], probe, verification: { duration: probe.duration, streams: probe.streams, container: probe.container, loudness: probe.loudness }, warnings: [] };
   }

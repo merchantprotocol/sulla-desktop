@@ -38,7 +38,7 @@ export class ProbeService {
       pixelFormat: stream.pix_fmt,
       sampleRate: stream.sample_rate ? Number(stream.sample_rate) : undefined,
       channels: stream.channels,
-      frameRate: this.frameRate(stream.avg_frame_rate || stream.r_frame_rate),
+      frameRate: stream.codec_type === 'video' ? this.frameRate(stream.avg_frame_rate, stream.r_frame_rate) : undefined,
       rotation: this.rotation(stream),
       bitrate: stream.bit_rate ? Number(stream.bit_rate) : undefined,
     }));
@@ -63,10 +63,17 @@ export class ProbeService {
     };
   }
 
-  private frameRate(value?: string): number | undefined {
-    if (!value || value === '0/0') return undefined;
-    const [numerator, denominator] = value.split('/').map(Number);
-    return denominator ? numerator / denominator : numerator;
+  private frameRate(average?: string, nominal?: string): number {
+    for (const value of [average, nominal]) {
+      if (!value || value === '0/0') continue;
+      const [rawNumerator, rawDenominator] = value.split('/');
+      const numerator = Number(rawNumerator);
+      const denominator = rawDenominator === undefined ? undefined : Number(rawDenominator);
+      if (!Number.isFinite(numerator) || (denominator !== undefined && (!Number.isFinite(denominator) || denominator <= 0))) continue;
+      const rate = denominator === undefined ? numerator : numerator / denominator;
+      if (Number.isFinite(rate) && rate >= 1 && rate <= 240) return rate;
+    }
+    return 30;
   }
 
   private rotation(stream: any): number | undefined {

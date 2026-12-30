@@ -75,20 +75,31 @@ export class CaptureSessionRepository {
     if (!directoryInfo) return undefined;
     let manifest: any;
     try { manifest = await this.readManifest(manifestPath); } catch {
-      const tracks = (await readdir(directory).catch(() => [])).filter(name => /\.(?:mp4|webm|wav|m4a|mp3)$/i.test(name));
-      if (!tracks.length) return undefined;
-      const streams = await Promise.all(tracks.map(name => this.stream(path.join(directory, name), name, {})));
-      const item = { sessionId: id, name: id, status: 'interrupted', startedAt: new Date(directoryInfo.mtimeMs).toISOString(), duration: undefined, streams, manifest: undefined, eventCounts: {} };
+      const entries = await readdir(directory).catch(() => []);
+      const tracks = entries.filter(name => /\.(?:mp4|webm|wav|m4a|mp3)$/i.test(name));
+      const unreadableManifestFile = entries.find(name => /^manifest\.unreadable-\d+\.json$/.test(name));
+      const inProgress = directory.split(path.sep).includes('.in-progress');
+      if (!tracks.length && !unreadableManifestFile) return undefined;
+      const streams = inProgress
+        ? tracks.map(name => ({ type: this.typeFromFilename(name), path: path.join(directory, name) }))
+        : await Promise.all(tracks.map(name => this.stream(path.join(directory, name), name, {})));
+      const item = { sessionId: id, name: id, status: inProgress ? 'in_progress' : 'interrupted', startedAt: new Date(directoryInfo.mtimeMs).toISOString(), duration: undefined, streams, manifest: unreadableManifestFile ? path.join(directory, unreadableManifestFile) : undefined, eventCounts: {} };
       return { startedAt: String(item.startedAt), modifiedAt: directoryInfo.mtimeMs, id, item };
     }
     const declared: CaptureStream[] = Array.isArray(manifest.streams) ? manifest.streams : [];
-    const streams = await Promise.all(declared.map(stream => this.stream(path.join(directory, stream.filename || ''), stream.filename || stream.id || 'track', stream)));
+    const inProgress = manifest.status === 'recording' || directory.split(path.sep).includes('.in-progress');
+    const streams: Array<Record<string, unknown>> = inProgress
+      ? declared.map(stream => ({ type: stream.type || this.typeFromFilename(stream.filename || stream.id || 'track'), path: path.join(directory, stream.filename || ''), format: stream.format, startOffset: Number(stream.startOffset || 0), bytes: stream.bytes }))
+      : await Promise.all(declared.map(stream => this.stream(path.join(directory, stream.filename || ''), stream.filename || stream.id || 'track', stream)));
     const missingTracks = streams.some(stream => stream.missing === true);
-    const status = manifest.status === 'recording' ? 'recording' : missingTracks ? 'deleted-missing-tracks' : manifest.status === 'interrupted' ? 'interrupted' : 'complete';
+    const manifestFiles = await readdir(directory).catch(() => []);
+    const unreadableManifest = manifestFiles.some(name => /^manifest\.unreadable-\d+\.json$/.test(name));
+    const status = inProgress ? 'in_progress' : missingTracks ? 'deleted-missing-tracks' : manifest.status === 'interrupted' || unreadableManifest ? 'interrupted' : 'complete';
     const events = Array.isArray(manifest.events) ? manifest.events : [];
     const eventCounts: Record<string, number> = {};
     for (const event of events) eventCounts[String(event.type || 'unknown')] = (eventCounts[String(event.type || 'unknown')] || 0) + 1;
-    const startedAt = String(manifest.startedAt || new Date(directoryInfo.mtimeMs).toISOString());
+    const manifestStartedAt = String(manifest.startedAt || '');
+    const startedAt = Number.isFinite(Date.parse(manifestStartedAt)) ? manifestStartedAt : new Date(directoryInfo.mtimeMs).toISOString();
     const item: Record<string, unknown> = {
       sessionId: String(manifest.sessionId || id), name: String(manifest.name || id), status, startedAt,
       duration: Number(manifest.duration ?? (Number(manifest.durationMs) / 1000) ?? 0) || undefined,
@@ -130,7 +141,7 @@ export class CaptureSessionRepository {
   private async stream(file: string, filename: string, declared: CaptureStream): Promise<Record<string, unknown>> {
     const base: Record<string, unknown> = { type: declared.type || this.typeFromFilename(filename), path: file, format: declared.format, startOffset: Number(declared.startOffset || 0), bytes: declared.bytes };
     try {
-      await this.files.validateInput(file, 'recording track', true);
+      await this.files.validateInput(file, 'recording track');
     } catch {
       return { ...base, missing: true };
     }
