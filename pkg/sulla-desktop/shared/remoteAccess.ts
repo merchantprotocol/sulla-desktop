@@ -44,6 +44,8 @@ export interface TailscaleStatusSnapshot {
   serveUrl:           string | null;
   reachabilityOk:     boolean;
   reachabilityError:  string | null;
+  /** Unknown means no probe result was available, such as when the built-in proxy agent is unavailable. */
+  reachabilityStatus?: 'unknown' | 'ok' | 'failed';
   checkedAt:          string;
   issues:             TailscalePreflightIssue[];
 }

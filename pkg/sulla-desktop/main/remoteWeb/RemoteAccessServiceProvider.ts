@@ -32,6 +32,7 @@ import { TailscaleServeService, type TailscaleCliProvider, type TailscaleCliProv
 interface SullaTailscaleApiContract {
   cli(): { binary: string; baseArgs: string[] } | null;
   status(): Promise<TailscaleCliProviderStatus>;
+  agentFor(url: string): Promise<import('http').Agent>;
 }
 
 interface SullaTailscaleModuleContract {
@@ -54,6 +55,12 @@ class BuiltInTailscaleCliProvider implements TailscaleCliProvider {
   async status(): Promise<TailscaleCliProviderStatus | null> {
     const instance = await this.getInstance();
     return instance ? instance.status() : null;
+  }
+
+  async agentFor(url: string): Promise<import('http').Agent> {
+    const instance = await this.getInstance();
+    if (!instance) throw new Error('Built-in Tailscale runtime is unavailable');
+    return instance.agentFor(url);
   }
 
   private getInstance(): Promise<SullaTailscaleApiContract | null> {
