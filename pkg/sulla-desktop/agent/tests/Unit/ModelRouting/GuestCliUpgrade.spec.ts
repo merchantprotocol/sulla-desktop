@@ -94,6 +94,7 @@ function npmInstalls(): string[] {
 const agyPath = () => path.join(mocks.sandbox.home, '.local/share/sulla/antigravity/bin/agy');
 
 beforeEach(() => {
+  mocks.spawn.mockClear();
   mocks.wakeAdmission = new WakeAdmission({ startupProtectionMs: 0, wakeProtectionMs: 0 });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-guest-cli-'));
   mocks.sandbox = { root, bin: path.join(root, 'bin'), home: path.join(root, 'home'), log: path.join(root, 'log'), env: {} };
