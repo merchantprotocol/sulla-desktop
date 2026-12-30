@@ -41,6 +41,11 @@ on:
         type: string
         required: false
         default: ''
+      arm64_runner:
+        description: 'Runner pool for the arm64 leg (auto = macos-15 first, macos-26 on re-run attempts)'
+        type: choice
+        options: [auto, macos-15, macos-26]
+        default: auto
 
 defaults:
   run:
@@ -256,7 +261,8 @@ jobs:
     # on a re-run attempt the arm64 leg moves to the separate macos-26 arm64
     # pool (also a free standard runner) so it does not wait on the same
     # exhausted queue again. x64 and the first attempt are unchanged.
-    runs-on: ${{ (matrix.arch == 'aarch64' && github.run_attempt > 1) && 'macos-26' || matrix.runs-on }}
+    # A manual dispatch can pin the arm64 pool with arm64_runner.
+    runs-on: ${{ (matrix.arch == 'aarch64' && inputs.arm64_runner != '' && inputs.arm64_runner != 'auto') && inputs.arm64_runner || ((matrix.arch == 'aarch64' && github.run_attempt > 1) && 'macos-26' || matrix.runs-on) }}
     steps:
     # A mac leg can't package without its runtime bundle. Stop at once when
     # the runtime build failed or was never picked up by a runner, instead of
@@ -358,6 +364,14 @@ jobs:
     - name: Embed bundled assets
       if: matrix.platform == 'mac'
       run: node scripts/ts-wrapper.js scripts/fetch-bundled-assets.ts ${{ matrix.arch == 'aarch64' && 'arm64' || 'x86_64' }}
+    # electron-builder 26.4.0 passes the .p12 password (empty for our cert) to
+    # `security set-key-partition-list -k` instead of its temporary keychain's
+    # password. macOS 15 tolerated it; macOS 26 rejects it and the arm64 re-run
+    # leg failed before signing. Apply the upstream fix (app-builder-lib
+    # 26.18.x); no-op once the installed version has it.
+    - name: Patch electron-builder signing keychain password
+      if: matrix.platform == 'mac'
+      run: node scripts/patch-electron-builder-keychain.mjs
     - run: yarn package
       env:
         SULLA_RUNTIME_ARTIFACTS_DIR: ${{ matrix.platform == 'mac' && format('{0}/sulla-runtime', runner.temp) || '' }}
