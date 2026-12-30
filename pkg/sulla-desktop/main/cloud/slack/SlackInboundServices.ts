@@ -6,7 +6,7 @@ import { SlackConversationThreadRepository } from '@pkg/agent/app/Repositories/S
 import { getWebSocketClientService } from '@pkg/agent/services/WebSocketClientService';
 import { sendJobMessage } from '@pkg/agent/tools/agents/send_job_message';
 import type { ChatChannelSender, JobChannelSender } from '@pkg/agent/channels/ChannelInboundDelivery';
-import type { PersistentThreadFactory } from '@pkg/agent/channels/types';
+import type { BindingKind, PersistentThreadFactory } from '@pkg/agent/channels/types';
 
 /** Delivers chat messages through the same local graph websocket used by Desktop chat. */
 export class LocalSlackChatSender implements ChatChannelSender {
@@ -36,7 +36,7 @@ export class ExistingSlackJobSender implements JobChannelSender {
 export class ConversationHistorySlackThreadFactory implements PersistentThreadFactory {
   constructor(private readonly threads = new SlackConversationThreadRepository()) {}
 
-  async create(title: string, metadata: { channel: 'slack'; workspaceId: string; conversationId: string; senderId?: string; kind: 'dm_person' | 'inbox' | 'channel' | 'thread_reply'; agentId?: string }): Promise<string> {
+  async create(title: string, metadata: { channel: 'slack'; workspaceId: string; conversationId: string; kind: BindingKind; senderId?: string; agentId?: string }): Promise<string> {
     const identity = metadata.kind === 'dm_person' && metadata.senderId
       ? `dm:${metadata.senderId}`
       : metadata.kind === 'channel' ? `channel:${metadata.conversationId}` : 'inbox';

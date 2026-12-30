@@ -117,6 +117,7 @@ export class InboundRouterService implements InboundRouter {
       channel: message.channel,
       workspaceId: message.workspaceId,
       conversationId: message.conversationId,
+      kind: selection.bindingKind,
       ...(selection.bindingKind === 'dm_person' ? { senderId: message.senderId } : {}),
     });
     return this.bindings.save({

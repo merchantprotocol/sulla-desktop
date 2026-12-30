@@ -50,7 +50,7 @@ export interface RemoteA2aInboundSink { receiveRemoteA2a(envelope: A2aInboundEnv
 export interface SenderAllowlist { allows(message: InboundMessage): Promise<boolean> }
 export interface ThreadContextSource { fetchRecent(workspaceId: string, conversationId: string, threadKey: string, limit: number): Promise<string[]> }
 export interface PersistentThreadFactory {
-  create(title: string, metadata: { channel: ChannelName; workspaceId: string; conversationId: string; senderId?: string }): Promise<string>;
+  create(title: string, metadata: { channel: ChannelName; workspaceId: string; conversationId: string; kind: BindingKind; senderId?: string }): Promise<string>;
 }
 export interface ChannelEventHandler { handle(frame: Record<string, unknown>): Promise<void> }
 

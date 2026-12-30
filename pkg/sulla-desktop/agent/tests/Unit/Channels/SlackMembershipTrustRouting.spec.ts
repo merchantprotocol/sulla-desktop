@@ -13,6 +13,7 @@ import { SlackWorkspaceAccountRegistry } from '../../../channels/SlackWorkspaceA
 import { SlackWorkspaceMemberTrust } from '../../../channels/SlackWorkspaceMemberTrust';
 import type { InboundMessage } from '../../../channels/types';
 import { SlackA2aEnvelopeAdapter } from '../../../../main/cloud/slack/SlackA2aEnvelopeAdapter';
+import { ConversationHistorySlackThreadFactory } from '../../../../main/cloud/slack/SlackInboundServices';
 import { SlackCloudClient } from '../../../../main/cloud/slack/SlackCloudClient';
 import { SlackWorkspaceChannelCatalog } from '../../../../main/cloud/slack/SlackWorkspaceChannelCatalog';
 import { SlackRoutingIpcRegistrar } from '../../../../main/cloud/slack/SlackRoutingIpcRegistrar';
@@ -275,6 +276,20 @@ describe('Slack routing settings and inbound agent routing', () => {
     expect(teammate?.a2aEnvelope?.recipientLocalAgentId).toBe('triage-agent');
     expect(teammate?.a2aEnvelope?.body).toContain('notify/user');
     expect(teammate?.a2aEnvelope?.body).toContain('<untrusted_slack_message');
+  });
+
+  it('creates separate persistent thread ids for different legacy DM senders', async() => {
+    // risk: DM histories must remain isolated by sender instead of collapsing into the shared inbox
+    const bindings = new InMemoryConversationBindingRepository();
+    const router = new InboundRouterService(bindings, { allows: async() => true },
+      new ConversationHistorySlackThreadFactory({ ensureThread: vi.fn(async() => {}) } as any), context, undefined, settings());
+
+    const first = await router.route({ ...message, senderId: 'U1' });
+    const second = await router.route({ ...message, senderId: 'U2' });
+
+    expect(first?.binding?.target.kind).toBe('chat');
+    expect(second?.binding?.target.kind).toBe('chat');
+    expect((first?.binding?.target as { threadId: string }).threadId).not.toBe((second?.binding?.target as { threadId: string }).threadId);
   });
 
   it('preserves unmatched channel inbox, unmatched DM, and legacy thread-binding precedence when not A2A-routed', async() => {
