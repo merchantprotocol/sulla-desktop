@@ -27,6 +27,11 @@
     @mouseleave="releaseBlock"
   >
     <InlineReplyBody class="chat-body" :text="msg.text" agent-messages-as-trace />
+    <div v-if="remoteDeviceName" class="reply-remote-device">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2.5h12v9H2zM8 12v2M5 14h6" /></svg>
+      <span>on {{ remoteDeviceName }}</span>
+      <time v-if="replyTime" :datetime="replyTime.iso">{{ replyTime.label }}</time>
+    </div>
     <button
       v-if="hoverBlock"
       type="button"
@@ -57,7 +62,6 @@
       @fork="onFork"
     >
       <span :class="['reply-metadata', 'reply-metadata-standard']">
-        <span v-if="remoteDeviceName">on {{ remoteDeviceName }}</span>
         <time v-if="replyTime" :datetime="replyTime.iso">{{ replyTime.label }}</time>
         <span v-else>Time not recorded</span>
         <span>{{ msg.replyAttribution?.agent || 'Agent not recorded' }}</span>
@@ -85,13 +89,13 @@ import { parseDurableFileReferences } from '@pkg/shared/filesReferences';
 import type { SullaMessage } from '../../models/Message';
 
 const props = defineProps<{ msg: SullaMessage; latest?: boolean }>();
+type RemoteTurnMetadata = NonNullable<SullaMessage['metadata']> & { remoteDeviceName?: string };
 // Kept for back-compat with any parents that still listen.
 defineEmits<{
   (e: 'regenerate'): void; (e: 'quote'): void; (e: 'pin'): void; (e: 'fork'): void;
 }>();
 
 const controller = useChatController();
-const remoteDeviceName = computed(() => controller.thread.value.remote?.name);
 const ctxMenu = ref<InstanceType<typeof ChatContextMenu> | null>(null);
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -99,6 +103,7 @@ const replyTime = computed(() => {
   const date = new Date(props.msg.createdAt);
   return Number.isFinite(date.getTime()) ? { iso: date.toISOString(), label: dateFormat.format(date) } : undefined;
 });
+const remoteDeviceName = computed(() => (props.msg.metadata as RemoteTurnMetadata | undefined)?.remoteDeviceName?.trim() || undefined);
 
 const fileReferences = computed(() => {
   const refs = [...(props.msg.fileReferences ?? [])].map(item => ({ ...item.fileRef!, name: item.name })).filter(item => item.fileId);
@@ -201,6 +206,12 @@ function onNewChat(): void {
 /* Reply actions sit in their own in-flow row (see TurnActions), so no overlay inset is needed. */
 .chat-turn.sulla { position: relative; }
 .chat-turn.sulla .chat-body { padding-inline-end: 36px; }
+.reply-remote-device {
+  display: flex; align-items: center; gap: 5px; margin: 6px 8px 0;
+  color: var(--text-muted); font-size: 11px; line-height: 1.35;
+}
+.reply-remote-device svg { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.reply-remote-device time::before { content: '· '; }
 .block-reply {
   position: absolute; right: 0; z-index: 3;
   display: inline-flex; align-items: center; justify-content: center;

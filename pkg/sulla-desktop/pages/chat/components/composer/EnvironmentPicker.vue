@@ -103,7 +103,7 @@ function routeFor(device: PickerDevice): MacLinkRoute | 'reconnecting' | undefin
 
 function routeLabel(device: PickerDevice): string {
   const route = routeFor(device);
-  if (route === 'direct') return 'Direct · Tailscale';
+  if (route === 'direct') return 'Direct';
   if (route === 'cloud') return 'Cloud';
   if (route === 'reconnecting') return 'Reconnecting…';
   return 'Offline';
@@ -111,7 +111,7 @@ function routeLabel(device: PickerDevice): string {
 
 function deviceTooltip(device: PickerDevice): string {
   const route = routeFor(device);
-  if (route === 'direct') return device.rttMs === undefined ? 'Direct over Tailscale' : `Direct over Tailscale · ${ device.rttMs } ms`;
+  if (route === 'direct') return device.rttMs === undefined ? 'Direct connection' : `Direct connection · ${ device.rttMs } ms`;
   if (route === 'cloud') return device.rttMs === undefined ? 'Using the Cloud relay' : `Using the Cloud relay · ${ device.rttMs } ms`;
   if (!device.online) return `Offline · last seen ${ lastSeen(device.lastSeenAt) }`;
   return device.name;

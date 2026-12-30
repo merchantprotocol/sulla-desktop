@@ -25,13 +25,15 @@
         <span class="ch-origin-t">Launched by {{ origin.name }}</span>
       </button>
       <span
-        v-if="remoteDeviceName"
-        class="ch-remote-device"
-        :aria-label="`Chat running on ${remoteDeviceName}`"
-        :title="`Chat running on ${remoteDeviceName}`"
+        v-if="remoteDevice"
+        class="ch-remote"
+        role="status"
+        :aria-label="`On ${remoteDevice.name} · ${remoteRouteLabel}`"
+        :title="remoteDeviceTitle"
       >
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2.5h12v9H2zM8 12v2M5 14h6" /></svg>
-        <span>On {{ remoteDeviceName }}</span>
+        <i class="ch-remote-dot" :class="remoteDevice.route" aria-hidden="true" />
+        <span class="ch-remote-t">On {{ remoteDevice.name }}</span>
       </span>
     </div>
 
@@ -78,7 +80,7 @@
 import { computed, inject, nextTick, ref, type Ref } from 'vue';
 
 import type { ReportingLevel } from '../../models/ReportingLevel';
-import { useChatController } from '../../controller/useChatController';
+import { RemoteChatDisplayStateKey } from '../../services/RemoteChatDisplayState';
 
 withDefaults(defineProps<{ drawerOpen?: boolean }>(), { drawerOpen: false });
 const emit = defineEmits<{ 'toggle-drawer': [] }>();
@@ -92,10 +94,21 @@ const activeReportingLevel = computed(() =>
   reportingModes.some(({ value }) => value === reportingLevel.value) ? reportingLevel.value : 'info',
 );
 const reportingGroup = ref<HTMLDivElement | null>(null);
-const controller = useChatController();
-const remoteDeviceName = computed(() => controller.thread.value.remote?.name);
 /** Set when this chat is an agent's own tab: who launched it, and a way back. */
 const origin = inject<Ref<{ name: string; back: () => void } | null>>('chat:agent-origin', ref(null));
+const remoteChatDisplayState = inject(RemoteChatDisplayStateKey, null);
+const remoteDevice = computed(() => remoteChatDisplayState?.device.value ?? null);
+const remoteRouteLabel = computed(() => {
+  const route = remoteDevice.value?.route;
+  return route === 'direct' ? 'Direct connection'
+    : route === 'cloud' ? 'Cloud relay'
+      : route === 'reconnecting' ? 'Reconnecting'
+        : 'Offline';
+});
+const remoteDeviceTitle = computed(() => {
+  const device = remoteDevice.value;
+  return device ? `${ remoteRouteLabel.value }${ device.rttMs === undefined ? '' : ` · ${ device.rttMs } ms` }` : '';
+});
 
 async function onReportingKeydown(event: KeyboardEvent): Promise<void> {
   const currentIndex = reportingModes.findIndex(({ value }) => value === activeReportingLevel.value);
@@ -139,7 +152,7 @@ async function onReportingKeydown(event: KeyboardEvent): Promise<void> {
   font-family: var(--font-body);
   pointer-events: none;
 }
-.ch-left { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; max-width: 32%; }
+.ch-left { display: flex; flex: 0 1 auto; align-items: center; gap: 8px; min-width: 0; max-width: 42%; }
 .ch-center { display: flex; flex: 1 1 0; min-width: 4rem; }
 .ch-origin {
   pointer-events: auto;
@@ -151,12 +164,19 @@ async function onReportingKeydown(event: KeyboardEvent): Promise<void> {
 .ch-origin:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .ch-origin > [aria-hidden] { flex: none; }
 .ch-origin-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ch-remote-device {
-  pointer-events: auto; display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; height: 28px; padding: 0 8px;
-  border: 1px solid var(--border-default); border-radius: 999px; background: var(--bg-surface); color: var(--text-secondary); font-size: 11.5px; white-space: nowrap;
+.ch-remote {
+  pointer-events: auto;
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: 28px; padding: 0 10px;
+  border: 1px solid var(--border-default); border-radius: 999px; background: var(--bg-surface);
+  color: var(--text-secondary); font-size: 11px; white-space: nowrap;
 }
-.ch-remote-device svg { width: 13px; height: 13px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
-.ch-remote-device span { overflow: hidden; text-overflow: ellipsis; }
+.ch-remote svg { width: 13px; height: 13px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.ch-remote-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ch-remote-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--border-strong); }
+.ch-remote-dot.direct { background: var(--status-success); }
+.ch-remote-dot.cloud { background: var(--status-warning); }
+.ch-remote-dot.reconnecting { width: 9px; height: 9px; background: transparent; border: 1.5px solid var(--border-strong); border-top-color: var(--text-secondary); animation: ch-route-spin 1s linear infinite; }
+@keyframes ch-route-spin { to { transform: rotate(360deg); } }
 .ch-reporting {
   pointer-events: auto;
   display: flex; align-items: center; gap: 2px; min-width: 0; padding: 2px;

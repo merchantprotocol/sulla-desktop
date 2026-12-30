@@ -278,6 +278,7 @@ import { VoiceSessionAdapter } from '../../services/VoiceSessionAdapter';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
 import { RemoteChatSession, type RemoteChatTransport, type RemoteDevice, type RemoteModel } from '../../services/RemoteChatSession';
 import type { MacLinkRoute } from '../../services/MacLinkPeersClient';
+import { RemoteChatDisplayStateKey } from '../../services/RemoteChatDisplayState';
 import { PENDING_THREAD_RESTORE } from '../../services/ThreadDbRestore';
 import { useBrowserTabs } from '@pkg/composables/useBrowserTabs';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
@@ -285,6 +286,7 @@ import type { SuggestedUseCase, SuggestedUseCaseType, UseCaseSuggestionResponse 
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 import { usePrimaryColor } from '@pkg/composables/usePrimaryColor';
 const controller = useChatController();
+const remoteDisplayState = inject(RemoteChatDisplayStateKey, null);
 // Injected by ChatPage when nested inside a browser tab — lets us open the
 // browser directly when the user types a bare URL instead of a chat message.
 const navigateUrl = inject<((url: string) => void) | undefined>('chat:navigate-url', undefined);
@@ -443,6 +445,17 @@ const selectedMacOffline = computed(() => {
   const device = activeMacLinkDevice.value;
   return Boolean(device && (!device.online || device.route === 'offline'));
 });
+const remoteDisplayDevice = computed(() => {
+  const device = activeMacLinkDevice.value;
+  if (!remoteChat.bound.value || !device || (device.source !== 'mac-link' && device.route === undefined)) return null;
+  const route: MacLinkRoute | 'reconnecting' = device.linkState === 'reconnecting'
+    ? 'reconnecting'
+    : device.route ?? (device.online ? 'cloud' : 'offline');
+  return { name: device.name, route, rttMs: device.rttMs };
+});
+watch(remoteDisplayDevice, device => {
+  remoteDisplayState?.update(device);
+}, { immediate: true, flush: 'sync' });
 const macLinkBannerState = computed<MacLinkUiDevice['linkState'] | 'fallback' | 'offline' | undefined>(() => {
   const device = activeMacLinkDevice.value;
   if (!device || (device.source === undefined && device.route === undefined)) return undefined;
@@ -921,6 +934,7 @@ watch(() => tabActive?.value, resumeRemote);
 onBeforeUnmount(() => {
   glowSubscriptions.forEach(unsubscribe => unsubscribe());
   glow.dispose();
+  remoteDisplayState?.update(null);
   remoteChat.dispose();
   controller.openRemoteDiscovery = undefined;
   clearInterval(remoteRefreshTimer);

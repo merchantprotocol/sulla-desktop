@@ -28,7 +28,7 @@ onBeforeUnmount(() => { if (fadeTimer) clearTimeout(fadeTimer); });
 <template>
   <div v-if="visible" class="mac-link-banner" role="status" aria-live="polite">
     <i class="banner-dot" :class="state" aria-hidden="true" />
-    <span v-if="state === 'fallback'"><b>{{ deviceName }}</b> · Tailscale isn't reachable, so this chat is going through the Cloud relay. It'll switch back to direct on its own.</span>
+    <span v-if="state === 'fallback'"><b>{{ deviceName }}</b> · The direct connection isn't reachable, so this chat is going through the Cloud relay. It'll switch back to direct on its own.</span>
     <span v-else-if="state === 'reconnecting'"><b>{{ deviceName }}</b> · Reconnecting… Your message is queued and goes out once the link is back.</span>
     <span v-else-if="state === 'offline'"><b>{{ deviceName }}</b> is offline<span v-if="lastSeen"> · last seen {{ lastSeen }}</span>. Your draft is kept. Nothing is sent until you retry.</span>
     <span v-else-if="state === 'catching-up'"><b>Link to {{ deviceName }} dropped.</b> Catching up. The Mac kept working and nothing is lost.</span>
