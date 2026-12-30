@@ -192,7 +192,8 @@ export async function runCommand(
     if (options.terminateContainerCommandOnAbort) {
       const pidFile = `/tmp/sulla-media-process-${ randomUUID() }.pid`;
       const processScript = `printf '%s\\n' "$$" > ${ quoteShellArg(pidFile) }; exec /bin/bash --noprofile --norc -c ${ quoteShellArg(script) }`;
-      containerScript = `setsid /bin/bash --noprofile --norc -c ${ quoteShellArg(processScript) } & worker=$!; status=0; wait "$worker" || status=$?; rm -f ${ quoteShellArg(pidFile) }; exit "$status"`;
+      // `<&0` keeps the caller's stdin: bash otherwise points background jobs at /dev/null.
+      containerScript = `setsid /bin/bash --noprofile --norc -c ${ quoteShellArg(processScript) } <&0 & worker=$!; status=0; wait "$worker" || status=$?; rm -f ${ quoteShellArg(pidFile) }; exit "$status"`;
       const killScript = [
         `for attempt in 1 2 3 4 5 6 7 8 9 10; do if [ -r ${ quoteShellArg(pidFile) } ]; then break; fi; sleep 0.2; done`,
         `if [ -r ${ quoteShellArg(pidFile) } ]; then pid=$(cat ${ quoteShellArg(pidFile) }); case "$pid" in ''|*[!0-9]*) exit 0;; esac; if [ "$pid" -gt 1 ]; then kill -TERM -- "-$pid" 2>/dev/null || true; sleep 1; kill -KILL -- "-$pid" 2>/dev/null || true; fi; fi`,
