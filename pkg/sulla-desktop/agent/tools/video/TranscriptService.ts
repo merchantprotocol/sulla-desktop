@@ -22,8 +22,8 @@ export class TranscriptService {
     private readonly validation = new MediaValidationService(),
   ) {}
 
-  async transcribe(input: string, options: { language?: string; wordTimestamps?: boolean; output?: string; allowInProgress?: boolean } = {}): Promise<Record<string, unknown>> {
-    const media = await this.validation.media(input, 'input', undefined, options.allowInProgress);
+  async transcribe(input: string, options: { language?: string; wordTimestamps?: boolean; output?: string } = {}): Promise<Record<string, unknown>> {
+    const media = await this.validation.media(input, 'input');
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
     const whisper = await this.toolchain.requireBinary('whisper-cli');
     const model = await this.toolchain.requireModel('ggml-base.en.bin');

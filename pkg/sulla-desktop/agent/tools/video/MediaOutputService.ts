@@ -11,23 +11,20 @@ import path from 'node:path';
 export class MediaOutputService {
   constructor(private readonly cwd: string = process.cwd()) {}
 
-  async validateInput(input: unknown, label = 'input', allowInProgress = false): Promise<string> {
+  async validateInput(input: unknown, label = 'input'): Promise<string> {
     const file = typeof input === 'string' ? input.trim() : '';
     if (!file) throw new Error(`${ label } path is required`);
+    const resolved = path.resolve(file);
+    if (resolved.split(path.sep).includes('.in-progress') || await this.hasRecordingManifest(resolved)) {
+      throw new Error(`Capture session is still recording; refusing to open or process ${ resolved }.`);
+    }
     try {
       await access(file, constants.R_OK);
       const info = await stat(file);
       if (!info.isFile()) throw new Error(`${ label } is not a regular file: ${ file }`);
-      const resolved = path.resolve(file);
-      if (!allowInProgress && resolved.split(path.sep).includes('.in-progress')) {
-        throw new Error(`Capture session is still recording; refusing to edit ${ resolved }. Set allowInProgress:true only if you intentionally accept an unfinished file.`);
-      }
-      if (!allowInProgress && await this.hasRecordingManifest(resolved)) {
-        throw new Error(`Capture session is still recording; refusing to edit ${ resolved }. Set allowInProgress:true only if you intentionally accept an unfinished file.`);
-      }
       return resolved;
     } catch (error) {
-      if (error instanceof Error && (error.message.includes('not a regular file') || error.message.includes('still recording'))) throw error;
+      if (error instanceof Error && error.message.includes('not a regular file')) throw error;
       throw new Error(`${ label } file is missing or unreadable: ${ file }`);
     }
   }

@@ -28,10 +28,12 @@ export class VisualToolService {
     private readonly subtitles = new SubtitleBuilder(),
   ) {}
 
-  async reframe(input: string, options: { aspect?: string; width?: number; height?: number; focus?: string | { x: number; y: number }; punchIn?: Array<{ start: number; end: number; zoom: number }>; output?: string; allowInProgress?: boolean } = {}): Promise<Record<string, unknown>> {
-    const media = await this.validation.media(input, 'input', 'video', options.allowInProgress);
+  async reframe(input: string, options: { aspect?: string; width?: number; height?: number; focus?: string | { x: number; y: number }; punchIn?: Array<{ start: number; end: number; zoom: number }>; output?: string } = {}): Promise<Record<string, unknown>> {
+    const media = await this.validation.media(input, 'input', 'video');
     if ((options.width === undefined) !== (options.height === undefined)) throw new Error('width and height must be supplied together');
     const [width, height] = this.dimensions(options.aspect, options.width, options.height);
+    const videoStream = media.probe.streams.find(stream => stream.type === 'video');
+    const frameRate = Number(videoStream?.frameRate || 30);
     const focus = typeof options.focus === 'object' && options.focus ? options.focus : { x: 0.5, y: 0.5 };
     const fx = Number(focus.x);
     const fy = Number(focus.y);
@@ -39,14 +41,13 @@ export class VisualToolService {
     const warnings = options.focus === 'face' ? ['Face focus is unavailable in this fallback; center focus was used.'] : [];
     let filter = `crop=w='if(gt(iw/ih,${ width }/${ height }),ih*${ width }/${ height },iw)':h='if(gt(iw/ih,${ width }/${ height }),ih,iw*${ height }/${ width })':x='(iw-ow)*${ fx }':y='(ih-oh)*${ fy }',scale=${ width }:${ height },setsar=1`;
     if (options.punchIn?.length) {
-      const fps = Number(media.probe.streams.find(stream => stream.type === 'video')?.frameRate || 30);
-      const expression = options.punchIn.map(item => `if(between(on/${ fps },${ Number(item.start) },${ Number(item.end) }),${ Math.max(1, Math.min(4, Number(item.zoom))) },`).join('') + '1' + ')'.repeat(options.punchIn.length);
-      filter += `,zoompan=z='${ expression }':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${ width }x${ height }:fps=${ fps }`;
+      const expression = options.punchIn.map(item => `if(between(on/${ frameRate },${ Number(item.start) },${ Number(item.end) }),${ Math.max(1, Math.min(4, Number(item.zoom))) },`).join('') + '1' + ')'.repeat(options.punchIn.length);
+      filter += `,zoompan=z='${ expression }':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${ width }x${ height }:fps=${ frameRate }`;
     }
     const output = await this.files.allocate('reframe', 'mp4', options.output, [media.path]);
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
     try {
-      await this.runner.runFfmpeg(ffmpeg, ['-i', media.path, '-vf', filter, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', output]);
+      await this.runner.runFfmpeg(ffmpeg, ['-i', media.path, '-vf', filter, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', '-fps_mode', 'cfr', '-r', String(frameRate), '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', output]);
       return await this.results.output(output, { requestedResolution: `${ width }x${ height }`, focus: options.focus || 'center', punchInCount: options.punchIn?.length || 0 }, warnings);
     } catch (error) {
       await this.files.cleanup([output]);
@@ -54,10 +55,10 @@ export class VisualToolService {
     }
   }
 
-  async removeOrBlurBackground(input: string, options: { mode: 'blur' | 'remove' | 'replace'; background?: string; blur?: number; output?: string; allowInProgress?: boolean }): Promise<Record<string, unknown>> {
+  async removeOrBlurBackground(input: string, options: { mode: 'blur' | 'remove' | 'replace'; background?: string; blur?: number; output?: string }): Promise<Record<string, unknown>> {
     if (options.mode === 'replace' && !options.background) throw new Error('replace mode requires background image or #RRGGBB color');
-    if (options.background && !/^#[0-9a-f]{6}$/i.test(options.background)) await this.validation.media(options.background, 'background image', undefined, options.allowInProgress);
-    const media = await this.validation.media(input, 'input', 'video', options.allowInProgress);
+    if (options.background && !/^#[0-9a-f]{6}$/i.test(options.background)) await this.validation.media(options.background, 'background image');
+    const media = await this.validation.media(input, 'input', 'video');
     const output = await this.files.allocate('background', 'mp4', options.output, [media.path], 3);
     const temp = `${ output }.segmented.mp4`;
     const segment = await this.toolchain.requireBinary('sulla-segment');
@@ -82,14 +83,14 @@ export class VisualToolService {
     }
   }
 
-  async captions(input: string, options: { output?: string; burnIn?: boolean; video?: string; maxCharsPerLine?: number; maxLines?: number; style?: Record<string, unknown>; allowInProgress?: boolean } = {}): Promise<Record<string, unknown>> {
+  async captions(input: string, options: { output?: string; burnIn?: boolean; video?: string; maxCharsPerLine?: number; maxLines?: number; style?: Record<string, unknown> } = {}): Promise<Record<string, unknown>> {
     let transcript: TranscriptData;
     let sourceVideo = options.video;
     try {
       const raw = JSON.parse(await readFile(input, 'utf8'));
       transcript = this.transcripts.parseTranscript(raw.transcript || raw, true);
     } catch {
-      const media = await this.validation.media(input, 'input', 'video', options.allowInProgress);
+      const media = await this.validation.media(input, 'input', 'video');
       sourceVideo = sourceVideo || media.path;
       const generated = await this.transcripts.transcribe(media.path, { wordTimestamps: true });
       transcript = generated.transcript as TranscriptData;
@@ -104,13 +105,14 @@ export class VisualToolService {
       let verification: Record<string, unknown> = { captionSegments: captionSegments.length, durationCovered: captionSegments.at(-1)?.end, maxCharsPerLine: options.maxCharsPerLine || 42, maxLines: options.maxLines || 2 };
       if (options.burnIn) {
         if (!sourceVideo) throw new Error('burnIn requires video when input is a transcript JSON file');
-        const media = await this.validation.media(sourceVideo, 'video', 'video', options.allowInProgress);
+        const media = await this.validation.media(sourceVideo, 'video', 'video');
         videoOutput = await this.files.allocate('captions-burned', 'mp4', undefined, [media.path, srt]);
         outputs.push(videoOutput);
         const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
         const style = this.captionStyle(options.style || {});
         const filterPath = srt.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/:/g, '\\:');
-        await this.runner.runFfmpeg(ffmpeg, ['-i', media.path, '-vf', `subtitles='${ filterPath }':force_style='${ style }'`, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', videoOutput]);
+        const frameRate = Number(media.probe.streams.find(stream => stream.type === 'video')?.frameRate || 30);
+        await this.runner.runFfmpeg(ffmpeg, ['-i', media.path, '-vf', `subtitles='${ filterPath }':force_style='${ style }'`, '-map', '0:v:0', '-map', '0:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-fps_mode', 'cfr', '-r', String(frameRate), '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', videoOutput]);
         verification = { ...verification, burnIn: true, burnedVideo: videoOutput, video: (await this.results.output(videoOutput)).verification };
       }
       const srtStat = await stat(srt);
@@ -121,8 +123,8 @@ export class VisualToolService {
     }
   }
 
-  async overlay(input: string, items: OverlayItem[], output?: string, allowInProgress = false): Promise<Record<string, unknown>> {
-    const media = await this.validation.media(input, 'input', 'video', allowInProgress);
+  async overlay(input: string, items: OverlayItem[], output?: string): Promise<Record<string, unknown>> {
+    const media = await this.validation.media(input, 'input', 'video');
     if (!Array.isArray(items) || !items.length) throw new Error('overlay requires at least one item');
     const target = await this.files.allocate('overlay', 'mp4', output, [media.path], 3);
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
@@ -171,7 +173,8 @@ export class VisualToolService {
       inputs.forEach(file => args.push('-i', file));
       args.push('-filter_complex', filters.join(';'), '-map', current, '-map', '0:a?');
       if (endCard && media.probe.streams.some(stream => stream.type === 'audio')) args.push('-af', `apad=pad_dur=${ endCardDuration }`);
-      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', target);
+      const frameRate = Number(media.probe.streams.find(stream => stream.type === 'video')?.frameRate || 30);
+      args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-fps_mode', 'cfr', '-r', String(frameRate), '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', target);
       await this.runner.runFfmpeg(ffmpeg, args);
       return await this.results.output(target, { itemCount: items.length, types: items.map(item => item.type) });
     } catch (error) {
@@ -180,8 +183,8 @@ export class VisualToolService {
     }
   }
 
-  async export(input: string, preset: 'youtube_1080p' | 'vertical_1080x1920' | 'web_preview', output?: string, allowInProgress = false): Promise<Record<string, unknown>> {
-    const media = await this.validation.media(input, 'input', 'video', allowInProgress);
+  async export(input: string, preset: 'youtube_1080p' | 'vertical_1080x1920' | 'web_preview', output?: string): Promise<Record<string, unknown>> {
+    const media = await this.validation.media(input, 'input', 'video');
     const sourceDuration = this.validation.duration(media.probe, 'video');
     const target = await this.files.allocate('export', 'mp4', output, [media.path], 3);
     const ffmpeg = await this.toolchain.requireBinary('ffmpeg');
@@ -194,7 +197,8 @@ export class VisualToolService {
       const hasAudio = media.probe.streams.some(stream => stream.type === 'audio');
       const args = ['-i', media.path];
       if (!hasAudio) args.push('-f', 'lavfi', '-t', String(sourceDuration), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
-      args.push('-map', '0:v:0', '-map', hasAudio ? '0:a:0?' : '1:a:0', '-vf', config.filter, '-c:v', 'libx264', ...(preset === 'youtube_1080p' ? ['-profile:v', 'high'] : []), '-preset', 'medium', '-crf', String(config.crf), '-maxrate', config.maxrate, '-bufsize', config.bufsize, '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', config.audio, '-ar', '48000', '-ac', '2', '-movflags', '+faststart', target);
+      const frameRate = Number(media.probe.streams.find(stream => stream.type === 'video')?.frameRate || 30);
+      args.push('-map', '0:v:0', '-map', hasAudio ? '0:a:0?' : '1:a:0', '-vf', config.filter, '-c:v', 'libx264', ...(preset === 'youtube_1080p' ? ['-profile:v', 'high'] : []), '-preset', 'medium', '-crf', String(config.crf), '-maxrate', config.maxrate, '-bufsize', config.bufsize, '-pix_fmt', 'yuv420p', '-fps_mode', 'cfr', '-r', String(frameRate), '-c:a', 'aac', '-b:a', config.audio, '-ar', '48000', '-ac', '2', '-movflags', '+faststart', target);
       await this.runner.runFfmpeg(ffmpeg, args, { timeoutMs: 60 * 60_000 });
       const probe = await this.probes.inspect(target, true);
       const video = probe.streams.find(stream => stream.type === 'video');
