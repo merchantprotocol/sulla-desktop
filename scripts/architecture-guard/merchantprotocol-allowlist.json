@@ -123,26 +123,6 @@
       "reason": "Local filesystem path in a PRD example, not a repo or URL."
     },
     {
-      "path": "docs/routines/schema/examples/fetch-stripe-invoice/routine.yaml",
-      "pattern": "author: .*@merchantprotocol\\.com",
-      "reason": "Example routine author email, not a link."
-    },
-    {
-      "path": "pkg/sulla-desktop/agent/tools/extensions/manifests.ts",
-      "pattern": "docker\\.io/merchantprotocol/",
-      "reason": "Docker Hub extension ID examples (hub org unchanged)."
-    },
-    {
-      "path": "pkg/sulla-desktop/components/settings/sections/AdvancedSection.vue",
-      "pattern": "docker\\.io/merchantprotocol/",
-      "reason": "Docker Hub extension ID placeholder (hub org unchanged)."
-    },
-    {
-      "path": "resources/memory-seed/skills/sulla-tool-extensions.md",
-      "pattern": "docker\\.io/merchantprotocol/",
-      "reason": "Docker Hub extension ID example (hub org unchanged)."
-    },
-    {
       "path": "pkg/sulla-desktop/utils/cloudOrigin.ts",
       "pattern": "error-reports\\.merchantprotocol\\.com",
       "reason": "Error-report host, single Desktop definition site; Epic C moves it."
