@@ -30,7 +30,7 @@ export class SlackRoutingSettingsService implements SlackRoutingSettingsProvider
       const seen = new Set<string>();
       for (const candidate of rawChannels) {
         const normalized = this.normalizeChannel(candidate);
-        const identity = normalized ? `${normalized.channelId}:${normalized.agentId}` : '';
+        const identity = normalized ? normalized.channelId : '';
         if (!normalized || seen.has(identity)) {
           this.warnMalformed();
           continue;
@@ -48,7 +48,7 @@ export class SlackRoutingSettingsService implements SlackRoutingSettingsProvider
       channels,
       ...(teammateDms ? { teammateDms } : {}),
       ...(ownerDms ? { ownerDms } : {}),
-      askWhenRepoUnclear: typeof raw.askWhenRepoUnclear === 'boolean' ? raw.askWhenRepoUnclear : false,
+      askWhenRepoUnclear: typeof raw.askWhenRepoUnclear === 'boolean' ? raw.askWhenRepoUnclear : true,
     };
   }
 
@@ -66,13 +66,13 @@ export class SlackRoutingSettingsService implements SlackRoutingSettingsProvider
   }
 
   private defaults(): SlackRoutingSettings {
-    return { channels: [], askWhenRepoUnclear: false };
+    return { channels: [], askWhenRepoUnclear: true };
   }
 
   private normalizeChannel(value: unknown): SlackChannelRoutingRule | null {
     if (!this.isRecord(value)) return null;
     const channelId = this.normalizeString(value.channelId, 128);
-    const agentId = this.normalizeString(value.agentId, 128);
+    const agentId = this.normalizeAgentId(value.agentId);
     const channelName = value.channelName === undefined ? undefined : this.normalizeString(value.channelName, 128);
     const replyWhen = value.replyWhen as SlackReplyWhen;
     const repo = value.repo === undefined ? undefined : this.normalizeRepo(value.repo);
@@ -92,7 +92,7 @@ export class SlackRoutingSettingsService implements SlackRoutingSettingsProvider
 
   private normalizeTeammateDms(value: unknown): SlackDmRouting | undefined {
     if (!this.isRecord(value)) return undefined;
-    const agentId = this.normalizeString(value.agentId, 128);
+    const agentId = this.normalizeAgentId(value.agentId);
     const notify = value.notify as SlackNotifyPolicy;
     if (!agentId || !['always', 'when_needed', 'never'].includes(notify)) return undefined;
     return { agentId, notify };
@@ -100,7 +100,7 @@ export class SlackRoutingSettingsService implements SlackRoutingSettingsProvider
 
   private normalizeOwnerDms(value: unknown): { agentId: string } | undefined {
     if (!this.isRecord(value)) return undefined;
-    const agentId = this.normalizeString(value.agentId, 128);
+    const agentId = this.normalizeAgentId(value.agentId);
     return agentId ? { agentId } : undefined;
   }
 
@@ -126,6 +126,11 @@ export class SlackRoutingSettingsService implements SlackRoutingSettingsProvider
     if (typeof value !== 'string') return undefined;
     const normalized = value.trim();
     return normalized.length > 0 && normalized.length <= maxLength ? normalized : undefined;
+  }
+
+  private normalizeAgentId(value: unknown): string | undefined {
+    if (value === undefined || (typeof value === 'string' && !value.trim())) return 'sulla';
+    return this.normalizeString(value, 128);
   }
 
   private isRecord(value: unknown): value is Record<string, unknown> {

@@ -258,13 +258,34 @@ describe('Slack routing settings and inbound agent routing', () => {
 
   it('drops malformed routing settings once and retains valid entries', async() => {
     // risk: malformed persisted settings must not route to an unintended agent
-    const settingsData = { channels: [channelRule, { channelId: '', agentId: 'bad', replyWhen: 'every_message' }], askWhenRepoUnclear: 'yes' };
+    const settingsData = { channels: [channelRule, { ...channelRule, agentId: 'second-agent' }, { channelId: '', agentId: 'bad', replyWhen: 'every_message' }], askWhenRepoUnclear: 'yes' };
     const model = { get: vi.fn(async(property: string) => property === 'channels.slack.routing' ? settingsData : undefined) };
     const logger = { warn: vi.fn() };
     const service = new SlackRoutingSettingsService(model as any, logger);
-    expect(await service.getSettings()).toEqual({ channels: [channelRule], askWhenRepoUnclear: false });
+    expect(await service.getSettings()).toEqual({ channels: [channelRule], askWhenRepoUnclear: true });
     await service.getSettings();
     expect(logger.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-trips the UI-shaped routing payload and defaults empty agent ids to Sulla', async() => {
+    // risk: blank UI defaults must resolve to the real default agent instead of dropping routes
+    const stored = {
+      channels: [{ channelId: 'C2', agentId: '', replyWhen: 'every_message' }],
+      teammateDms: { agentId: '', notify: 'when_needed' },
+      ownerDms: { agentId: '' },
+      askWhenRepoUnclear: true,
+    };
+    const model = { get: vi.fn(async(property: string, fallback?: unknown) => property === 'channels.slack.routing'
+      ? stored
+      : property === 'channels.slack.trustMode' ? 'picked_users' : fallback) };
+    const service = new SlackRoutingSettingsService(model as any);
+    expect(await service.getSettings()).toEqual({
+      channels: [{ channelId: 'C2', agentId: 'sulla', replyWhen: 'every_message' }],
+      teammateDms: { agentId: 'sulla', notify: 'when_needed' },
+      ownerDms: { agentId: 'sulla' },
+      askWhenRepoUnclear: true,
+    });
+    expect(await service.getTrustMode()).toBe('picked_users');
   });
 
   it('reads trustMode from the UI-owned setting and defaults missing or invalid values to workspace_members', async() => {
