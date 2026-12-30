@@ -85,10 +85,11 @@ export class AudioToolService {
     try {
       const chain: string[] = [];
       if (options.highpass !== undefined && Number(options.highpass) > 0) chain.push(`highpass=f=${ Math.min(500, Number(options.highpass)) }`);
-      if (options.denoise === 'arnndn') {
+      const denoise = options.denoise ?? 'arnndn';
+      if (denoise === 'arnndn') {
         const model = await this.toolchain.requireModel('rnnoise/std.rnnn');
         chain.push(`arnndn=m=${ this.filterValue(model) }`);
-      } else if (options.denoise === 'afftdn') chain.push('afftdn=nf=-25');
+      } else if (denoise === 'afftdn') chain.push('afftdn=nf=-25');
       const pre = chain.length ? `${ chain.join(',') },` : '';
       const first = await this.runner.runFfmpeg(ffmpeg, ['-i', source.path, '-af', `${ pre }loudnorm=I=${ target }:TP=${ peak }:LRA=${ lra }:print_format=json`, '-f', 'null', '-']);
       const measured = this.loudnormMeasurements(first.stderr);
@@ -104,7 +105,7 @@ export class AudioToolService {
       if (loudness.integratedLufs === undefined || Math.abs(loudness.integratedLufs - target) > 1) {
         throw new Error(`clean_audio measured ${ loudness.integratedLufs ?? 'unknown' } LUFS at output; target is ${ target } ±1 LU`);
       }
-      return await this.results.output(output, { denoise: options.denoise || 'arnndn', targetLufs: target, measuredIntegratedLufs: loudness.integratedLufs, measuredTruePeakDbfs: loudness.truePeakDbfs, measuredLra: loudness.lra, loudnessPass: true });
+      return await this.results.output(output, { denoise: options.denoise ?? 'arnndn', targetLufs: target, measuredIntegratedLufs: loudness.integratedLufs, measuredTruePeakDbfs: loudness.truePeakDbfs, measuredLra: loudness.lra, loudnessPass: true });
     } catch (error) {
       await this.files.cleanup([output]);
       throw this.diskError(error, output);

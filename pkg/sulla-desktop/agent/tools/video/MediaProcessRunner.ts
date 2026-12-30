@@ -71,9 +71,13 @@ export class MediaProcessRunner {
       });
       child.stdout?.on('data', chunk => {
         stdout = append(stdout, chunk);
-        if (options.progress && /(?:^|\n)(?:progress=|out_time_(?:us|ms)=)/.test(chunk.toString())) lastProgressAt = Date.now();
+        if (!options.progress || /(?:^|\n)(?:progress=|out_time_(?:us|ms)=)/.test(chunk.toString())) lastProgressAt = Date.now();
       });
-      child.stderr?.on('data', chunk => { stderr = append(stderr, chunk); });
+      child.stderr?.on('data', chunk => {
+        stderr = append(stderr, chunk);
+        // Non-ffmpeg tools (whisper-cli, sulla-segment) report progress on stderr; any output counts as activity.
+        if (!options.progress) lastProgressAt = Date.now();
+      });
       child.on('close', code => {
         if (done || timedOut) return;
         done = true;

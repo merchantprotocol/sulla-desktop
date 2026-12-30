@@ -67,7 +67,7 @@ export class VisualToolService {
       const args = ['--input', media.path, '--output', temp, '--mode', options.mode];
       if (options.background) args.push('--background', options.background);
       if (options.blur !== undefined) args.push('--blur', String(Math.max(0, Math.min(100, Number(options.blur)))));
-      const result = await this.runner.run(segment, args, { timeoutMs: 60 * 60_000, inactivityMs: 300_000 });
+      const result = await this.runner.run(segment, args, { timeoutMs: 60 * 60_000, inactivityMs: 60 * 60_000 });
       let segmentation: Record<string, unknown> = {};
       try { segmentation = JSON.parse(result.stdout.trim().split('\n').at(-1) || '{}'); } catch { throw new Error(`sulla-segment returned invalid JSON verification: ${ result.stdout.slice(-1000) }`); }
       const tempProbe = await this.validation.media(temp, 'segmentation output', 'video');
