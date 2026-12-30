@@ -8,13 +8,7 @@
 export const PRODUCTION_CLOUD_ORIGIN = 'https://sulla-workers.merchantprotocol.workers.dev';
 
 // Epic C: flip this one line to the new Sulla Cloud domain.
-export const STAGING_CLOUD_ORIGIN = 'https://sulla-workers-staging.merchantprotocol.workers.dev';
-
-// Epic C: flip this one line to the new Sulla Cloud domain.
 export const ERROR_REPORT_ORIGIN = 'https://error-reports.merchantprotocol.com';
-
-// Epic C: flip this one line to the new Sulla Cloud domain.
-export const ADMIN_ORIGIN = 'https://sulla-admin.merchantprotocol.workers.dev';
 
 /** Env var that points Desktop at a non-production Cloud (staging or a Wrangler preview). */
 export const CLOUD_ORIGIN_ENV = 'SULLA_CLOUD_ORIGIN';
