@@ -1,6 +1,6 @@
 # First-party Use Cases
 
-These fourteen additive examples are small, reviewable bundles for common solo-operator jobs. Each directory contains the runnable artifact files plus a README describing connections and permissions. They are examples only: nothing here publishes to the marketplace.
+This folder holds 55 example bundles. The fourteen listed below are the documented starter set: small, reviewable bundles for common solo-operator jobs. The other folders follow the same layout and are documented in their own READMEs. Each directory contains the runnable artifact files plus a README describing connections and permissions. They are examples only: nothing here publishes to the marketplace.
 
 | Use Case | Kind | Connected access |
 |---|---|---|

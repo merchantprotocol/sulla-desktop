@@ -30,7 +30,8 @@ separate process and does not enable the production runtime.
 
 - macOS host and a reviewed checkout of this exact PR head.
 - Native macOS dependencies already present at
-  `/Users/jonathonbyrdziak/Sites/sulla/sulla-desktop/node_modules`; do not
+  `$HOME/Sites/sulla/sulla-desktop/node_modules`
+  (override with `SULLA_FILES_PROOF_NATIVE_NODE_MODULES`); do not
   install dependencies or change the proof worktree's Linux `node_modules`
   symlink as part of the acceptance run.
 - Docker Desktop running with Linux FUSE available to a privileged container.
