@@ -59,7 +59,7 @@ export class AudioToolService {
       if (options.replaceAudio === false) args.push('-map', '[synced]');
       args.push('-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-t', String(duration), '-movflags', '+faststart', output);
       await this.runner.runFfmpeg(ffmpeg, args);
-      return await this.results.output(output, { offsetAppliedMs: offset, sessionId, audioReplaced: options.replaceAudio !== false });
+      const result = await this.results.output(output, { offsetAppliedMs: offset, sessionId, audioReplaced: options.replaceAudio !== false });
       const actualDuration = Number((result.verification as any).duration || 0);
       const durationDifference = Math.abs(actualDuration - duration);
       if (durationDifference > 0.1) throw new Error(`sync_audio output duration differs by ${ durationDifference.toFixed(3) } seconds`);

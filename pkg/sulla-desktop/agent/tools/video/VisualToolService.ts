@@ -280,6 +280,17 @@ export class VisualToolService {
     return { forceStyle, fontPixels, marginPixels, maxCharsPerLine };
   }
 
+  /** Upper-bound advance width of one glyph in em for DejaVu Sans (Bold), so fitted text never overruns. */
+  private glyphEm(ch: string): number {
+    const cp = ch.codePointAt(0) || 0;
+    // Non-ASCII (accented Latin ligatures, symbols, CJK, emoji) and the widest ASCII letters reach up to ~1.17em.
+    if ((cp >= 0x1C4 && cp <= 0x1CC) || (cp >= 0x1F1 && cp <= 0x1F3) || cp === 0x1F6) return 1.6;
+    if (cp >= 0xC0 || 'WMmw@%'.includes(ch)) return 1.2;
+    if (/[A-Z0-9#&+<=>^~]/.test(ch)) return 0.9;
+    if (ch === ' ' || /[.,:;'|ijlI]/.test(ch)) return 0.45;
+    return 0.72;
+  }
+
   /**
    * Broadcast-style lower third: bottom-left inside the 90% title-safe area, name over
    * subtext on a translucent panel with an accent bar, sitting above the caption zone
@@ -293,23 +304,36 @@ export class VisualToolService {
     const usable = width * 0.9;
     const name = [...(item.text || '')];
     const rawSub = [...(item.subtext?.trim() || '')];
-    const widthAt = (size: number) => Math.max(name.length * size * 0.62, rawSub.length * size * 0.62 * 0.56) + size * 0.9 + Math.max(4, size * 0.12);
+    // Conservative per-glyph advances (em) for DejaVu Sans: wide/fullwidth glyphs count a full em or more.
+    const em = (chars: string[]) => chars.reduce((sum, ch) => sum + this.glyphEm(ch), 0);
+    const barAt = (size: number) => Math.max(4, size * 0.12);
+    const widthAt = (size: number) => Math.max(em(name) * size, em(rawSub) * size * 0.62) + size * 0.9 + barAt(size);
     const nameSize = Math.round(Math.max(minSize, Math.min(requestedSize, requestedSize * usable / widthAt(requestedSize))));
     const subSize = Math.round(nameSize * 0.62);
     const pad = Math.round(nameSize * 0.45);
     const gap = Math.round(nameSize * 0.25);
-    const fit = (chars: string[], charWidth: number) => {
-      const max = Math.max(1, Math.floor((usable - pad * 2 - Math.max(4, nameSize * 0.12)) / charWidth));
-      return chars.length > max ? `${ chars.slice(0, Math.max(1, max - 1)).join('').trimEnd() }…` : chars.join('');
+    const room = usable - pad * 2 - barAt(nameSize);
+    const fit = (chars: string[], size: number) => {
+      if (em(chars) * size <= room) return chars.join('');
+      const budget = room - this.glyphEm('…') * size;
+      const kept: string[] = [];
+      let used = 0;
+      for (const ch of chars) {
+        const w = this.glyphEm(ch) * size;
+        if (used + w > budget) break;
+        kept.push(ch);
+        used += w;
+      }
+      return `${ kept.join('').trimEnd() }…`;
     };
-    const nameText = fit(name, nameSize * 0.62);
-    const subtext = rawSub.length ? fit(rawSub, subSize * 0.56) : undefined;
+    const nameText = fit(name, nameSize);
+    const subtext = rawSub.length ? fit(rawSub, subSize) : undefined;
     const panelHeight = pad * 2 + nameSize + (subtext ? gap + subSize : 0);
     const bottom = Math.round(height * 0.76);
     const top = bottom - panelHeight;
     const left = Math.round(width * 0.05);
     const bar = Math.max(4, Math.round(nameSize * 0.12));
-    const estimate = Math.max([...nameText].length * nameSize * 0.62, [...(subtext || '')].length * subSize * 0.56);
+    const estimate = Math.max(em([...nameText]) * nameSize, em([...(subtext || '')]) * subSize);
     const panelWidth = Math.round(Math.min(width * 0.9, estimate + pad * 2 + bar));
     const color = this.filterText(String(style.color || 'white'));
     const accent = this.filterText(String(style.accent || '0x3B82F6'));
