@@ -152,5 +152,9 @@ describe('Slack Routing tab', () => {
       messages.push(message);
     }
     expect(new Set(messages).size).toBe(codes.length);
+    // The Slack-side verification outage is the same failure to the person, so it reads the same.
+    const slackOutage = await messageFor('slack_verification_unavailable');
+    expect(slackOutage).not.toBe(fallback);
+    expect(slackOutage).toBe(await messageFor('verification_unavailable'));
   });
 });
