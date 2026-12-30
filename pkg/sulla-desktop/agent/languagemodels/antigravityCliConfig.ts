@@ -12,6 +12,7 @@ export const ANTIGRAVITY_MODEL = {
 };
 
 export const ANTIGRAVITY_GUEST_BIN = '$HOME/.local/share/sulla/antigravity/bin/agy';
+export const ANTIGRAVITY_MIN_VERSION = '1.6.5';
 export const ANTIGRAVITY_CONTAINER_BIN_DIR = '/opt/sulla-provider-clis/antigravity';
 export const ANTIGRAVITY_CONTAINER_BIN = `${ ANTIGRAVITY_CONTAINER_BIN_DIR }/agy`;
 export const ANTIGRAVITY_CONTAINER_GEMINI_DIR = '/home/sulla/.gemini';

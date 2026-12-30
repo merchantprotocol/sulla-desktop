@@ -33,15 +33,14 @@ export const GROK_METERED_BASE_URL = 'https://api.x.ai/v1';
 export const GROK_SUBSCRIPTION_BASE_URL = 'https://cli-chat-proxy.grok.com/v1';
 
 /**
- * Client version the proxy's version gate accepts. It parses the version out
- * of User-Agent and rejects requests without one via HTTP 426 "version
- * (none)". Pinned to the version the official Grok CLI emits (same value
- * pi-grok-cli ships); expect xAI to ratchet the minimum over time — a 426
- * from the proxy means bump this constant. An old version also gets a shorter
- * model list: at 1.0.13 the proxy listed only grok-4.7, while the 1.0.77 CLI
- * lists grok-4.7, grok-4.7-build-fast, grok-4.6 and grok-4.5 (2026-11-14).
+ * Current stable Grok Build CLI version. The subscription proxy requires this
+ * value in both User-Agent and x-grok-client-version; a rejected version means
+ * Sulla's Grok client version needs a bump. Keep this as the sole version
+ * source for both headers. An old version also gets a shorter model list: at
+ * 1.0.13 the proxy listed only grok-4.7, while the 1.0.77 CLI lists grok-4.7,
+ * grok-4.7-build-fast, grok-4.6 and grok-4.5 (2026-11-14).
  */
-export const GROK_CLI_VERSION = '1.0.92';
+export const GROK_CLI_VERSION = '2.0.31';
 export const GROK_CLI_USER_AGENT = `grok-pager/${ GROK_CLI_VERSION } grok-shell/${ GROK_CLI_VERSION } (macos; aarch64)`;
 
 /** xAI server-side search tools. These execute remotely and never enter Sulla's ToolExecutor. */
@@ -64,14 +63,25 @@ const GROK_SUBSCRIPTION_CONTEXT_WINDOWS: Record<string, number> = {
 export function grokCliHeaders(modelId?: string): Record<string, string> {
   return {
     'User-Agent':               GROK_CLI_USER_AGENT,
-    'x-grok-client-identifier': 'grok-pager',
+    'x-grok-client-identifier': 'grok-shell',
     'x-grok-client-version':    GROK_CLI_VERSION,
     'x-xai-token-auth':         'xai-grok-cli',
     ...(modelId ? { 'x-grok-model-override': modelId } : {}),
   };
 }
 
+export class GrokClientVersionRejectedError extends Error {
+  constructor(detail: string) {
+    super(`Sulla's Grok client version needs a bump (currently ${ GROK_CLI_VERSION }); xAI's subscription proxy rejected it. ${ detail }`);
+    this.name = 'GrokClientVersionRejectedError';
+  }
+}
+
 export class GrokService extends OpenAICompatibleService {
+  private static clientVersionGateError(detail: string): Error {
+    return new GrokClientVersionRejectedError(detail);
+  }
+
   static async create(modelOverride?: string, effort?: string): Promise<GrokService> {
     const integrationService = getIntegrationService();
     const values = await integrationService.getFormValues('grok');
@@ -128,10 +138,20 @@ export class GrokService extends OpenAICompatibleService {
           const response = await fetch(`${ GROK_SUBSCRIPTION_BASE_URL }/models`, {
             headers: { Authorization: `Bearer ${ apiKey }`, ...grokCliHeaders() },
           });
+          if (response.status === 426) {
+            throw GrokService.clientVersionGateError('HTTP 426 from the subscription model-list endpoint.');
+          }
           body = response.ok ? await response.json() as { data?: { id?: string }[] } : null;
         } else if (usesContainerVaultAuthority()) {
           const { listProviderModelsBrokered } = await import('../services/brokeredModelList');
-          body = (await listProviderModelsBrokered<{ data?: { id?: string }[] }>('grok', accountId, () => grokCliHeaders())).body;
+          try {
+            body = (await listProviderModelsBrokered<{ data?: { id?: string }[] }>('grok', accountId, () => grokCliHeaders())).body;
+          } catch (error) {
+            if (error instanceof Error && /^HTTP 426:/i.test(error.message)) {
+              throw GrokService.clientVersionGateError(error.message);
+            }
+            throw error;
+          }
         }
         model = body?.data?.find(item => typeof item.id === 'string' && item.id)?.id || '';
         if (!model) throw new Error('Grok did not return an available model');
@@ -252,6 +272,7 @@ export class GrokService extends OpenAICompatibleService {
     try {
       return await super.sendRawRequest(messages, options);
     } catch (err) {
+      this.throwIfClientVersionRejected(err);
       const message = err instanceof Error ? err.message : String(err);
       const rejectedTools = this.nativeSearchEnabled && this.nativeSearchSupported &&
         /HTTP (?:400|403|404|422):/i.test(message) &&
@@ -271,6 +292,7 @@ export class GrokService extends OpenAICompatibleService {
     try {
       return await super.sendStreamRequest(messages, options);
     } catch (err) {
+      this.throwIfClientVersionRejected(err);
       const message = err instanceof Error ? err.message : String(err);
       if (!this.nativeSearchEnabled || !this.nativeSearchSupported ||
           !/HTTP (?:400|403|404|422):/i.test(message) ||
@@ -296,6 +318,13 @@ export class GrokService extends OpenAICompatibleService {
     }
 
     return options;
+  }
+
+  private throwIfClientVersionRejected(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    if (this.oauthMode && /^HTTP 426:/i.test(message)) {
+      throw GrokService.clientVersionGateError(message);
+    }
   }
 }
 

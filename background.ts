@@ -458,6 +458,12 @@ firstRunCoordinator.registerStep(
 // Backend boot event from the Sulla runtime backend
 mainEvents.on('first-run-backend-booted', async() => {
   console.log('[FirstRunCoordinator] first-run-backend-booted event received');
+  try {
+    const { beginGuestCliBackendStart } = await import('@pkg/backend/guestClis');
+    beginGuestCliBackendStart();
+  } catch (error) {
+    console.warn('[guestClis] Could not reset the backend-start warm-up guard:', error instanceof Error ? error.message : String(error));
+  }
   await firstRunCoordinator.setCondition('backendBooted');
 });
 
@@ -465,8 +471,12 @@ mainEvents.on('first-run-backend-booted', async() => {
 // deliberately arrives before the remainder of the container fleet is ready.
 mainEvents.on('first-run-ai-runtime-ready', async() => {
   console.log('[FirstRunCoordinator] first-run-ai-runtime-ready; aiRuntimeReady=true');
-  // Install the provider CLIs (claude, codex) in the VM ahead of first use.
-  void import('@pkg/backend/guestClis').then(({ prepareGuestClis }) => prepareGuestClis());
+  // Install provider CLIs once per backend start and retire approvals superseded by the image default.
+  void Promise.all([import('@pkg/backend/guestClis'), import('@pkg/backend/providerCliUpdates')]).then(([guestClis, providerCliUpdates]) => {
+    if (guestClis.prepareGuestClis()) return providerCliUpdates.clearStaleApprovedProviderCliSelections();
+  }).catch(error => {
+    console.warn('[guestClis] Startup CLI preparation failed:', error instanceof Error ? error.message : String(error));
+  });
   await firstRunCoordinator.setCondition('aiRuntimeReady');
 });
 

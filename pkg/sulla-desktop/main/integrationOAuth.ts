@@ -146,7 +146,9 @@ API_KEY_PROVIDERS['vertex-ai' as ApiKeyProviderId] = {
   verifyUrl: values => `https://${ values.region }-aiplatform.googleapis.com/v1/projects/${ encodeURIComponent(values.project_id || '') }/locations/${ encodeURIComponent(values.region || '') }/publishers/google/models/${ encodeURIComponent(values.model || 'gemini-2.5-flash') }:generateContent`,
   headers: apiKey => ({ 'x-goog-api-key': apiKey }),
   method: 'POST', body: { contents: [{ role: 'user', parts: [{ text: 'Hi' }] }], generationConfig: { maxOutputTokens: 1 } },
-  chatModelFilter: id => /^gemini-/i.test(id), staticModels: ['gemini-2.5-flash'],
+  chatModelFilter: id => /^gemini-/i.test(id), staticModels: [
+    'gemini-4-neon', 'gemini-4-carbon', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-2.5-flash',
+  ],
 };
 
 for (const definition of OPENAI_COMPATIBLE_PROVIDERS) {

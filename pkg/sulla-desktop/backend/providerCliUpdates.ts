@@ -6,10 +6,10 @@ import { getGuestRuntimeIdentity } from '@pkg/agent/services/GuestRuntimeTranspo
 import { getCliStatus, CLI_PROVIDERS } from '@pkg/agent/tools/models/shared';
 import { runCommand } from '@pkg/agent/tools/util/CommandRunner';
 import {
-  PROVIDER_CLI_IDS, VERSIONED_PROVIDER_CLI_IDS, providerCliContainerSettings, providerCliPrefix,
+  PROVIDER_CLI_IDS, PROVIDER_CLI_PINS, VERSIONED_PROVIDER_CLI_IDS, providerCliContainerSettings, providerCliPrefix,
   providerCliSnapshotForSelection, type ProviderCliSnapshot,
 } from '@pkg/shared/providerCliSelection';
-import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
+import { assertConfirmedCliUpdate, withImageDefaultCliReconciliation } from '@pkg/shared/providerCliUpdateAuthority';
 
 import { ProviderCliPostInstallPrune } from './ProviderCliVersionPruner';
 import { WorkerImageCliVersionProbe, type WorkerImageCommandResult } from './WorkerImageCliVersionProbe';
@@ -194,6 +194,76 @@ export async function getWorkerImageCliVersion(provider: string): Promise<string
   return workerImageCliVersionProbe.read(provider);
 }
 
+interface ApprovedProviderCliSelectionStore {
+  read(): Promise<unknown>;
+  write(value: Record<string, unknown>): Promise<void>;
+}
+
+interface ProviderCliSelectionStartupDependencies {
+  settings: ApprovedProviderCliSelectionStore;
+  readImageDefault: (provider: string) => Promise<string | undefined>;
+  pins: typeof PROVIDER_CLI_PINS;
+  logger: Pick<Console, 'log' | 'warn'>;
+}
+
+/** Clears only approvals older than the immutable worker-image default; task snapshots live elsewhere. */
+export class ProviderCliSelectionStartupReconciler {
+  constructor(private readonly dependencies: ProviderCliSelectionStartupDependencies) {}
+
+  async clearSupersededApprovals(): Promise<void> {
+    let saved: unknown;
+    try {
+      saved = await this.dependencies.settings.read();
+    } catch (error) {
+      this.dependencies.logger.warn('[providerCliUpdates] Could not read approved CLI selections at startup; preserving them.', error);
+      return;
+    }
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+      this.dependencies.logger.warn('[providerCliUpdates] Saved CLI selections are invalid; preserving them.');
+      return;
+    }
+
+    const current = saved as Record<string, unknown>;
+    const next = { ...current };
+    const cleared: string[] = [];
+    for (const provider of VERSIONED_PROVIDER_CLI_IDS) {
+      const approved = current[provider];
+      if (typeof approved !== 'string' || !VERSION.test(approved)) continue;
+      let imageDefault: string | undefined;
+      try {
+        imageDefault = await this.dependencies.readImageDefault(provider);
+      } catch (error) {
+        this.dependencies.logger.warn(`[providerCliUpdates] Could not inspect the ${ provider } image default; using the checked-in pin.`, error);
+      }
+      if (!imageDefault || !VERSION.test(imageDefault)) imageDefault = this.dependencies.pins[provider];
+      if (!newerCliRelease(approved, imageDefault)) continue;
+      delete next[provider];
+      cleared.push(`${ provider } ${ approved } → image default ${ imageDefault }`);
+    }
+    if (!cleared.length) return;
+
+    try {
+      await withImageDefaultCliReconciliation(() => this.dependencies.settings.write(next));
+      this.dependencies.logger.log(`[providerCliUpdates] Cleared superseded approved CLI selections: ${ cleared.join('; ') }`);
+    } catch (error) {
+      this.dependencies.logger.warn('[providerCliUpdates] Could not clear superseded approved CLI selections; preserving the saved setting.', error);
+    }
+  }
+}
+
+/** Drop only old approvals when the default CLI in the worker image is strictly newer. */
+export async function clearStaleApprovedProviderCliSelections(): Promise<void> {
+  await new ProviderCliSelectionStartupReconciler({
+    settings: {
+      read: () => SullaSettingsModel.get(SETTING, {}),
+      write: value => SullaSettingsModel.set(SETTING, value, 'json'),
+    },
+    readImageDefault: getWorkerImageCliVersion,
+    pins: PROVIDER_CLI_PINS,
+    logger: console,
+  }).clearSupersededApprovals();
+}
+
 async function latestVersion(provider: string): Promise<string> {
   const packageName = supportedPackage(provider);
   if (!packageName) throw new Error('This CLI has no supported versioned package installer.');
@@ -202,7 +272,10 @@ async function latestVersion(provider: string): Promise<string> {
     if (!response.ok) throw new Error('unavailable');
     const body = await response.json() as { name?: string; version?: string };
     if (body.name !== packageName || !body.version || !VERSION.test(body.version)) throw new Error('invalid');
-    return body.version;
+    // npm's `latest` dist-tag can briefly lag a version already baked into our
+    // image. Treat the checked-in default pin as a floor, never a downgrade.
+    const pinned = PROVIDER_CLI_PINS[provider as keyof typeof PROVIDER_CLI_PINS];
+    return pinned && newerCliRelease(body.version, pinned) ? pinned : body.version;
   } catch (error) {
     if (error instanceof Error && (error.message === 'invalid')) throw new Error('The publisher returned an invalid CLI release.');
     throw new Error('The publisher version check is unavailable.');

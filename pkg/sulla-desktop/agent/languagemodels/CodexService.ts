@@ -59,6 +59,7 @@ import { getSullaLogger } from '../services/SullaLogger';
 import { TurnHopTiming } from '../utils/turnHopTiming';
 import paths from '@pkg/utils/paths';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
+import { PROVIDER_CLI_PINS } from '@pkg/shared/providerCliSelection';
 
 const log = Logging.background;
 const perf = Logging.perf;
@@ -1767,7 +1768,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // session must survive so the conversation resumes once codex is
         // re-provisioned).
         if (code === 127) {
-          reject(new InfrastructureFailure('codex CLI is not installed in the VM yet. Restart Sulla Desktop to re-provision, or run: npm install --prefix /mnt/data/npm-global -g @openai/codex@0.177.4'));
+          reject(new InfrastructureFailure(`codex CLI is not installed in the VM yet. Restart Sulla Desktop to re-provision, or run: npm install --force --prefix /mnt/data/npm-global -g @openai/codex@${ PROVIDER_CLI_PINS.codex }`));
           return;
         }
 

@@ -22,7 +22,7 @@ export const CLI_PROVIDERS: Record<string, { command: string; versionCommand: st
   antigravity:   { command: 'agy', versionCommand: 'agy --version' },
 };
 
-const CLI_PATH = 'export PATH="$HOME/.local/bin:/mnt/data/npm-global/bin:$PATH";';
+export const CLI_PATH = 'export PATH="$HOME/.local/bin:/mnt/data/npm-global/bin:$PATH";';
 
 const EXTRA_SUPPORTED_PROVIDER_IDS = new Set([...Object.keys(CLI_PROVIDERS), 'custom']);
 
