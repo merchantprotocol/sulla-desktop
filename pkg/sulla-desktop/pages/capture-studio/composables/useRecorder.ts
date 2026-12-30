@@ -17,10 +17,10 @@ import paths from '@pkg/utils/paths';
 
 import { SpeakerCaptureIntegrity } from '../services/SpeakerCaptureIntegrity';
 import { RecorderChunkQueue } from '../services/RecorderChunkQueue';
+import { CaptureSessionManifestWriter, CaptureSessionRepository, type StagedCaptureSession } from '../services/CaptureSessionRepository';
 import { RecordingEncoderPolicy, type RecordingContainer, type RecordingEncoderSelection } from '../services/RecordingEncoderPolicy';
 import type { QualityPreset } from './useMediaSources';
 
-const { randomUUID } = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -95,10 +95,6 @@ export interface CaptureEvent {
   bounds?: { x: number; y: number; width: number; height: number };
 }
 
-function getCapturesDir(): string {
-  return path.join(paths.sullaHome, 'captures');
-}
-
 function pickAudioMimeType(): string {
   if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) return 'audio/webm;codecs=opus';
   return 'audio/webm';
@@ -113,7 +109,7 @@ function formatBytes(bytes: number): string {
 }
 
 export function useRecorder(
-  optionsOrIntegrity: { manageUnmount?: boolean; fileSystem?: any; capturesDir?: string; encoderPolicy?: RecordingEncoderPolicy } | SpeakerCaptureIntegrity = {},
+  optionsOrIntegrity: { manageUnmount?: boolean; fileSystem?: any; capturesDir?: string; encoderPolicy?: RecordingEncoderPolicy; sessionRepository?: CaptureSessionRepository } | SpeakerCaptureIntegrity = {},
   injectedIntegrity?: SpeakerCaptureIntegrity,
 ) {
   const options = optionsOrIntegrity instanceof SpeakerCaptureIntegrity ? {} : optionsOrIntegrity;
@@ -127,10 +123,17 @@ export function useRecorder(
   const diskDisplay = ref('0 B');
   const error = ref<string | null>(null);
   const recordingFs = options.fileSystem ?? fs;
-  const capturesRoot = options.capturesDir ?? getCapturesDir();
+  const capturesRoot = options.capturesDir ?? path.join(paths.sullaHome, 'captures');
+  const sessionRepository = options.sessionRepository ?? new CaptureSessionRepository(
+    capturesRoot,
+    new CaptureSessionManifestWriter(recordingFs, path),
+    recordingFs,
+    path,
+  );
   const encoderPolicy = options.encoderPolicy ?? new RecordingEncoderPolicy();
 
   let sessionDir = '';
+  let stagedSession: StagedCaptureSession | undefined;
   let entries: StreamEntry[] = [];
   let stopping: Promise<string> | undefined;
   let externalEntries: ExternalStreamEntry[] = [];
@@ -155,12 +158,12 @@ export function useRecorder(
     }
 
     error.value = null;
-    const id = randomUUID().slice(0, 13);
-    sessionId.value = id;
-    sessionDir = path.join(capturesRoot, id);
+    const startedAtEpochMs = Date.now();
 
     try {
-      recordingFs.mkdirSync(sessionDir, { recursive: true });
+      stagedSession = sessionRepository.begin(new Date(startedAtEpochMs).toISOString());
+      sessionId.value = stagedSession.sessionId;
+      sessionDir = stagedSession.directory;
     } catch (e: any) {
       error.value = `Failed to create capture directory: ${ e.message }`;
       console.error('[useRecorder]', error.value);
@@ -260,7 +263,7 @@ export function useRecorder(
 
     // Phase 2: Start all recorders in one tight loop — same JS tick, zero offset
     sessionStartTime = performance.now();
-    sessionStartedAtEpochMs = Date.now();
+    sessionStartedAtEpochMs = startedAtEpochMs;
     for (const { entry, recorder, ws, encoding } of prepared) {
       try {
         recorder.start(250); // 250ms chunks — smoother playback, less keyframe issues
@@ -290,7 +293,7 @@ export function useRecorder(
     captureEvents = [];
     timerInterval = setInterval(() => { elapsedSeconds.value++ }, 1000);
 
-    return id;
+    return sessionId.value;
   }
 
   /**
@@ -476,6 +479,7 @@ export function useRecorder(
     const manifest = {
       sessionId: sessionId.value,
       startedAt: new Date(sessionStartedAtEpochMs).toISOString(),
+      status: 'recording' as const,
       duration:  durationMs / 1000,
       durationMs,
       totalBytes,
@@ -483,7 +487,9 @@ export function useRecorder(
       events:    captureEvents,
     };
 
-    recordingFs.writeFileSync(path.join(sessionDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+    if (!stagedSession) throw new Error('Capture session staging record is missing.');
+    sessionDir = sessionRepository.complete(stagedSession, manifest);
+    stagedSession = undefined;
 
     const returnId = sessionId.value;
     entries = [];

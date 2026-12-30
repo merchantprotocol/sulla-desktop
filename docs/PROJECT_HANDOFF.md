@@ -37,6 +37,8 @@ A concise orientation for new contributors and AI coding agents joining Sulla De
 | [`packages/`](../packages/) | Shared TypeScript packages and protocol contracts: workspace packages `workflow-engine`, `runtime-protocol`, and `relay-protocol`, plus `vault-crypto`, `vault-profiles`, and portable skeleton `agent-core`. |
 | [`scripts/`](../scripts/) & [`vendor/sulla-core/`](../vendor/sulla-core/) | Dev runner (`dev.ts`), Webpack/Vue build (`build.ts`, `lib/build-utils.ts`), packaging/signing (`package.ts`, `sign.ts`), PR test runner (`test-pr.mjs`), license & architecture guards, single-arch image builder (`build-service-image.sh`), and vendored `@sulla/foundation` / `@sulla/domain` tarballs. |
 
+Capture Studio sessions live under `~/sulla/captures` and are enrolled as the built-in local, unpaused `Recordings` tracked folder. Files shows each completed or recovered session as one `<sessionId>/` folder; `.in-progress/` is not indexed, and the older flat `Files/Recordings` items remain unchanged.
+
 ---
 
 ## 3. How to work locally

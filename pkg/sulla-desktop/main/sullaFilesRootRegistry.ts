@@ -107,6 +107,28 @@ export class SullaFilesRootRegistry {
     await SullaSettingsModel.set(FILE_ROOTS_SETTING, roots, 'json');
   }
 
+  async persistBuiltInRecordingsRoot(recordingsPath:string):Promise<StoredSullaFilesRoot> {
+    const selected = await canonical(recordingsPath);
+    const roots = await this.stored();
+    for (const existing of roots) {
+      if (existing.id === 'default' || existing.id === 'recordings') continue;
+      const existingPath = await canonical(existing.path).catch(() => path.resolve(existing.path));
+      if (contains(existingPath, selected) || contains(selected, existingPath)) {
+        throw new Error(`Recordings overlaps the existing tracked folder "${ existing.name }". Keep the existing folder unchanged and choose a separate tracked root.`);
+      }
+    }
+
+    const root:StoredSullaFilesRoot = {
+      id: 'recordings', name: 'Recordings', path: selected, syncMode: 'local', paused: false, exclusions: [],
+    };
+    const storedRoot = roots.find(existing => existing.id === root.id);
+    if (storedRoot && storedRoot.name === root.name && storedRoot.path === root.path && storedRoot.syncMode === root.syncMode && !storedRoot.paused && !storedRoot.bookmark && storedRoot.exclusions.length === 0) {
+      return storedRoot;
+    }
+    await this.persist([...roots.filter(existing => existing.id !== root.id), root]);
+    return root;
+  }
+
   async startBookmarks():Promise<void> {
     if (process.platform !== 'darwin' || typeof app.startAccessingSecurityScopedResource !== 'function') return;
     for (const root of await this.stored()) {
@@ -133,7 +155,7 @@ export class SullaFilesRootRegistry {
         ...publicRoot(root),
         ...status,
         activation: status ? 'active' : runtime ? 'pending-restart' : 'offline',
-        removable:  root.id !== 'default',
+        removable:  root.id !== 'default' && root.id !== 'recordings',
       };
     });
   }
@@ -167,6 +189,9 @@ export class SullaFilesRootRegistry {
   async update(id:string, input:{ syncMode?: 'local' | 'server'; paused?: boolean; exclusions?: string[] }):Promise<SullaFilesRootView> {
     const roots = await this.stored(); const index = roots.findIndex(root => root.id === id);
     if (index < 0) throw new Error('Tracked folder not found.');
+    if (id === 'recordings' && (input.syncMode === 'server' || input.paused === true)) {
+      throw new Error('The built-in Recordings folder must stay local and unpaused.');
+    }
     const runtimeRoots = await getSullaFilesWatcher().rootStatuses().catch(() => undefined);
     const runtimeRoot = runtimeRoots?.find(root => root.id === id);
     if (input.syncMode === 'server' && runtimeRoots && !runtimeRoots.some(root => root.serverConfigured)) throw new Error('Configure a Files server before enabling server sync.');
@@ -183,6 +208,7 @@ export class SullaFilesRootRegistry {
 
   async remove(id:string):Promise<void> {
     if (id === 'default') throw new Error('The default Sulla Files folder cannot be removed.');
+    if (id === 'recordings') throw new Error('The built-in Recordings folder cannot be removed.');
     const roots = await this.stored();
     if (!roots.some(root => root.id === id)) return;
     let runtimeRoots:SullaFilesRootStatus[];

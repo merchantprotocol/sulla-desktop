@@ -58,6 +58,11 @@ export class VaultServiceRegistrations implements LifecycleRegistrationProvider 
           const { awaitWithBudget } = await import('@pkg/utils/awaitWithBudget');
           const { traceAsync, traceEvent } = await import('@pkg/utils/startupTrace');
           const filesStartup = (async() => {
+            const { BuiltInRecordingsRootRegistrar } = await import('@pkg/main/BuiltInRecordingsRootRegistrar');
+            const { getSullaFilesRootRegistry } = await import('@pkg/main/sullaFilesRootRegistry');
+            await traceAsync('startup: register built-in Recordings root', () => new BuiltInRecordingsRootRegistrar(
+              getSullaFilesRootRegistry(), watcher,
+            ).register()).catch(error => console.warn('[SullaFiles] built-in Recordings root registration failed:', error));
             await traceAsync('startup: watcher.initialize', () => watcher.initialize());
             const { getVaultKeyService } = await import('@pkg/agent/services/VaultKeyService');
             if (getVaultKeyService().isUnlocked()) await traceAsync('startup: watcher.unlockService', () => watcher.unlockServiceWithRetry());

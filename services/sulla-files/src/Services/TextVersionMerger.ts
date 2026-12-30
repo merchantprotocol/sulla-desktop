@@ -9,7 +9,6 @@ import type pg from 'pg';
 
 import { editTextDocument, newTextDocument, utf8Text, versionCheckedTextSave, type TextDocument } from '../automergeText.js';
 import { HttpError } from '../Http/HttpError.js';
-import type { LocalManagerGate } from '../Http/LocalManagerGate.js';
 import type { LiveTextSessions } from '../liveText.js';
 import type { AutomergeDocumentRepository } from '../Repositories/AutomergeDocumentRepository.js';
 import type { AutomergeTextStore } from './AutomergeTextStore.js';
@@ -28,7 +27,6 @@ export class TextVersionMerger {
     private readonly documents:AutomergeDocumentRepository,
     private readonly texts:AutomergeTextStore,
     private readonly live:LiveTextSessions,
-    private readonly managers:LocalManagerGate,
   ) {}
 
   /** Each speculative edit needs its own Automerge actor. Reusing a persisted actor in
@@ -38,7 +36,7 @@ export class TextVersionMerger {
   }
 
   readonly merge = async(queryable:Queryable, file:any, baseVersionId:string, submitted:Buffer, currentBytes:Buffer,
-    readVersion:StoredVersionReader = (fileId, versionId) => this.managers.fuseExperiment().readStoredVersion(fileId, versionId)):Promise<MergedText> => {
+    readVersion:StoredVersionReader):Promise<MergedText> => {
     const baseBytes=baseVersionId===file.current_version_id?currentBytes:await readVersion(file.id,baseVersionId);
     const baseText=utf8Text(baseBytes),currentText=utf8Text(currentBytes),submittedText=utf8Text(submitted);
     if(this.live.has(file.id)&&(submittedText===undefined||submitted.length>8*1024*1024))throw new HttpError(415,'Cannot replace an active live document with binary or oversized content');

@@ -82,7 +82,7 @@ export class FuseFileRoutes {
   private static readonly moveAttempts = 4;
 
   register(app:express.Express):void {
-    app.post('/v1/fuse/files', express.raw({ type: '*/*', limit: '64mb' }), async(request:RequestWithIdentity, response, next) => { try {
+    app.post('/v1/fuse/files', express.raw({ type: '*/*', limit: '4mb' }), async(request:RequestWithIdentity, response, next) => { try {
       const routeStarted = performance.now();
       const collectionId = String(request.query.collectionId ?? '');
       const filePath = cleanPath(String(request.query.path ?? ''), false);

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import express from 'express';
 import type pg from 'pg';
 
@@ -18,8 +18,10 @@ import type { LocalFilesManager } from '../localManager.js';
 import type { HomeSystemFileRepository } from '../Repositories/HomeSystemFileRepository.js';
 import type { VersionWriter } from '../Services/VersionWriter.js';
 import { sendFileStream, streamFileContent } from '../fileStream.js';
+import { commitStreamedUpload, streamUploadChunks } from '../streamingUpload.js';
 import type { Store } from '../store.js';
 import { assertStoredFilePath, ensureStoredFileParents, lockStoredNamespace } from '../storedNamespace.js';
+import { beginUploadIntent, completeUploadIntent } from '../uploadCleanup.js';
 import { isSystemArea, mirrorSystemAreaFile, shouldSkipSearchIndex, SKIP_SEARCH_INDEX_HEADER } from '../systemAreaIngest.js';
 
 const { cleanPath, UUID } = FilesRequestInput;
@@ -66,24 +68,29 @@ export class LocalSourceRoutes {
     app.get('/v1/local/native-sources/collection', async(_request, response, next) => { try {
       response.json({ collectionId: await this.managers.nativeSources().nativeCollectionId() });
     } catch (error) { next(error) } });
-    app.put('/v1/local/native-sources/ingest', express.raw({ type: '*/*', limit: '64mb' }), async(request, response, next) => { try {
+    app.put('/v1/local/native-sources/ingest', async(request, response, next) => { const uploadId = randomUUID(); try {
       const metadata = this.nativeMetadata(request);
-      const bytes = this.rawBody(request);
-      if (createHash('sha256').update(bytes).digest('hex') !== metadata.desiredHash) throw new HttpError(409, 'native source bytes do not match their declared hash');
       const collectionId = String(request.query.collectionId ?? '');
       const fileId = typeof request.query.fileId === 'string' && request.query.fileId ? request.query.fileId : undefined;
       const baseVersionId = request.header('x-sulla-files-base-version') || undefined;
       const path = cleanPath(String(request.query.path ?? ''), false);
       const collection = await this.access.collectionRow(collectionId);
       if (collection.compatibility_state !== 'native') throw new HttpError(409, 'native source ingestion requires a native Files collection');
+      const lengthHeader = request.header('content-length') ?? request.header('x-sulla-expected-bytes');
+      const expectedBytes = lengthHeader === undefined ? undefined : Number(lengthHeader);
+      if (expectedBytes === undefined || !Number.isSafeInteger(expectedBytes) || expectedBytes < 0) throw new HttpError(400, 'valid content-length is required');
       const actor = this.localActor();
-      const staged=await this.versions.stage(collectionId,bytes);
+      await beginUploadIntent(this.db, uploadId, collectionId);
+      const streamed = await streamUploadChunks(this.config, this.store, { uploadId, collectionId, expectedBytes, body:request, intentDb:this.db });
+      if (streamed.sourceHash !== metadata.desiredHash) throw new HttpError(409, 'native source bytes do not match their declared hash');
       const result = await this.managers.nativeSources().ingestNativeSource({ ...metadata, fileId, baseVersionId, collectionId, path },
-        (client, versionId) => this.versions.insert(client, {
-          collectionId, fileId, versionId, path,
-          mime: request.header('content-type') ?? 'application/octet-stream', bytes, staged, actor,
-          createdByType: 'user', createdById: this.config.userId, message: 'Imported from an explicitly selected native source', baseVersionId: baseVersionId ?? null,
-        }));
+        (client, versionId) => commitStreamedUpload(client, {
+          uploadId, collectionId, fileId, versionId, path, mime: request.header('content-type') ?? 'application/octet-stream',
+          expectedBytes, actor, body:request, intentDb:this.db,
+          existingFile: fileId && baseVersionId ? { id:fileId, current_version_id:baseVersionId } : undefined,
+          message: 'Imported from an explicitly selected native source',
+        }, streamed));
+      await completeUploadIntent(this.db, uploadId).catch(() => undefined);
       response.status(201).json(result);
     } catch (error) { next(error) } });
     // Read-only system areas: plain internal ingest, no native-source rows, handles, or publication state.
@@ -208,14 +215,20 @@ export class LocalSourceRoutes {
     app.get('/v1/local/native-sources/actions/:id/content', async(request, response, next) => { try {
       const action = (await this.managers.nativeSources().nativePublicationActions()).find(item => item.operationId === request.params.id);
       if (!action) throw new HttpError(404, 'native publication action is unavailable');
-      const bytes = await this.managers.nativeSources().readStoredVersion(action.fileId, action.versionId);
-      if (createHash('sha256').update(bytes).digest('hex') !== action.desiredHash) throw new HttpError(409, 'native publication Files version does not match its durable action');
-      response.setHeader('Cache-Control', 'private, no-store');
-      response.setHeader('Content-Length', String(bytes.byteLength));
-      response.setHeader('X-Sulla-Source-Handle', action.handle);
-      response.setHeader('X-Sulla-Source-Revision', action.sourceRevision);
-      response.setHeader('X-Sulla-Source-Hash', action.desiredHash);
-      response.type('application/octet-stream').send(bytes);
+      const controller = new AbortController(); const abort = () => controller.abort();
+      request.once('aborted', abort); response.once('close', abort);
+      try {
+        const content = await streamFileContent(this.db, this.config, this.store, action.fileId, action.versionId, undefined, controller.signal);
+        if (!content) throw new HttpError(404, 'native publication Files version is unavailable');
+        response.setHeader('Content-Length', String(content.contentLength));
+        response.setHeader('X-Sulla-Source-Handle', action.handle);
+        response.setHeader('X-Sulla-Source-Revision', action.sourceRevision);
+        response.setHeader('X-Sulla-Source-Hash', action.desiredHash);
+        await sendFileStream(request, response, content);
+      } catch (error) {
+        if (!controller.signal.aborted) console.error('[SullaFiles] native publication content read failed', { operationId: action.operationId, fileId: action.fileId, versionId: action.versionId, error });
+        throw error;
+      } finally { request.off('aborted', abort); response.off('close', abort) }
     } catch (error) { next(error) } });
   }
 

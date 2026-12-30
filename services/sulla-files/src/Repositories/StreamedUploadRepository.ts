@@ -10,7 +10,7 @@ type Queryable = Pick<pg.PoolClient, 'query'>;
 export interface UploadedChunk { id:string; size:number; storedSize:number }
 export interface NewFileRow { collectionId:string; path:string; createdByType:string; createdById:string; mime:string; size:number }
 export interface NewVersionRow {
-  fileId:string; collectionId:string; parentVersionId:string | null; manifestHash:string; size:number;
+  fileId:string; collectionId:string; versionId?:string; parentVersionId:string | null; manifestHash:string; size:number;
   createdByType:string; createdById:string; message:string; deviceId:string; publicationStatus:string | null;
 }
 export interface UploadAuditRow { whoType:string; whoId:string; deviceId:string | null; fileId:string; versionId:string; action:string; path:string }
@@ -51,8 +51,8 @@ export class StreamedUploadRepository {
   }
 
   async insertVersion(client:Queryable, row:NewVersionRow):Promise<any> {
-    return (await client.query(`INSERT INTO file_versions(file_id,chunk_collection_id,parent_version_id,manifest_hash,size,created_by_type,created_by_id,message,device_id,base_server_version_id,publication_status)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$3,$10) RETURNING *`, [row.fileId, row.collectionId, row.parentVersionId, row.manifestHash, row.size, row.createdByType, row.createdById, row.message, row.deviceId, row.publicationStatus])).rows[0];
+    return (await client.query(`INSERT INTO file_versions(id,file_id,chunk_collection_id,parent_version_id,manifest_hash,size,created_by_type,created_by_id,message,device_id,base_server_version_id,publication_status)
+    VALUES(COALESCE($1::uuid,gen_random_uuid()),$2,$3,$4,$5,$6,$7,$8,$9,$10,$4,$11) RETURNING *`, [row.versionId ?? null, row.fileId, row.collectionId, row.parentVersionId, row.manifestHash, row.size, row.createdByType, row.createdById, row.message, row.deviceId, row.publicationStatus])).rows[0];
   }
 
   async setCurrentVersion(client:Queryable, fileId:string, versionId:string):Promise<void> {

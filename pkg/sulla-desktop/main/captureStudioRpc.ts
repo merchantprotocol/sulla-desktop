@@ -72,6 +72,31 @@ export class CaptureStudioRpc {
   private readonly pending = new Map<string, PendingRpc>();
   private readonly registerWaiters: Array<() => void> = [];
   private readonly recordingDocuments = new Set<RendererDocument>();
+  private sessionRecoveryComplete = false;
+  private resolveSessionRecovery?: () => void;
+  private readonly sessionRecoveryPromise = new Promise<void>(resolve => { this.resolveSessionRecovery = resolve });
+
+  markSessionRecoveryComplete(): void {
+    if (this.sessionRecoveryComplete) return;
+    this.sessionRecoveryComplete = true;
+    this.resolveSessionRecovery?.();
+    this.resolveSessionRecovery = undefined;
+  }
+
+  async waitForSessionRecovery(timeoutMs = 30_000): Promise<void> {
+    if (this.sessionRecoveryComplete) return;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.sessionRecoveryPromise,
+        new Promise<void>((_resolve, reject) => {
+          timeout = setTimeout(() => reject(new Error('Interrupted recording recovery did not finish before Capture Studio timed out.')), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
+  }
 
   getContents(): WebContents | null {
     return this.activeDocument && !this.activeDocument.contents.isDestroyed() ? this.activeDocument.contents : null;
@@ -221,19 +246,14 @@ export class CaptureStudioRpc {
   /** Wire up the register/reply IPC endpoints. Call once at app startup. */
   registerHandlers(): void {
     ipcMain.handle('capture-studio:get-sources', () => this.listSources());
+    ipcMain.handle('capture-studio:await-session-recovery', () => this.waitForSessionRecovery());
 
-    ipcMain.on(RECORDING_STATE, (event: Electron.IpcMainEvent, state: { recording?: boolean; sessionDir?: string | null }) => {
+    ipcMain.on(RECORDING_STATE, (event: Electron.IpcMainEvent, state: { recording?: boolean }) => {
       const document = this.senderDocument(event);
       if (!document) return;
-      const wasRecording = this.recordingDocuments.has(document);
       const recording = state?.recording === true;
       this.setRecording(document, recording);
       if (this.activeDocument === document) this.broadcastRecordingState(recording);
-      if (wasRecording && !recording && state?.sessionDir) {
-        import('@pkg/main/sullaFilesCapture')
-          .then(({ getSullaFilesCaptureService }) => getSullaFilesCaptureService().saveRecording(state.sessionDir!))
-          .catch(error => console.warn('[CaptureStudioRpc] could not save recording to Files:', error));
-      }
     });
 
     ipcMain.on(RPC_REGISTER, (event: Electron.IpcMainEvent) => this.registerDocument(event));
@@ -268,6 +288,7 @@ const rpc = new CaptureStudioRpc();
 export function getCaptureStudioContents(): WebContents | null { return rpc.getContents(); }
 export function isCaptureStudioReady(): boolean { return rpc.isReady(); }
 export function getCaptureStudioRecordingState(): boolean { return rpc.isRecording(); }
+export function markCaptureSessionRecoveryComplete(): void { rpc.markSessionRecoveryComplete() }
 export function registerCaptureStudioRpc(): void { rpc.registerHandlers(); }
 
 export function callCaptureStudio<T = unknown>(

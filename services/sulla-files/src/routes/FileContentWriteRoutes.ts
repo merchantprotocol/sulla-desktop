@@ -76,7 +76,9 @@ export class FileContentWriteRoutes {
       const collectionId = String(request.query.collectionId ?? ''); const path = cleanPath(String(request.query.path ?? ''), false); const actor = this.access.identity(request);
       const lengthHeader = request.header('content-length') ?? request.header('x-sulla-expected-bytes');
       const expectedBytes = lengthHeader === undefined ? undefined : Number(lengthHeader);
-      if (expectedBytes !== undefined && (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0 || expectedBytes > 2 * 1024 * 1024 * 1024)) throw new HttpError(400, 'valid content-length is required');
+      if (expectedBytes !== undefined && (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0)) throw new HttpError(400, 'valid content-length is required');
+      const expectedContentHash = request.header('x-sulla-content-hash')?.toLowerCase();
+      if (expectedContentHash !== undefined && !/^[a-f0-9]{64}$/.test(expectedContentHash)) throw new HttpError(400, 'valid x-sulla-content-hash is required');
       const baseVersionId = typeof request.query.baseVersionId === 'string' ? request.query.baseVersionId : undefined;
       const conflict = (current:any) => response.status(409).json({ code: 'VERSION_CONFLICT', error: 'The Files version this upload was based on is no longer current.', currentVersionId: current?.current_version_id ?? null });
       const authorize = async(row:any,client:pg.Pool|pg.PoolClient=this.db) => {
@@ -91,14 +93,15 @@ export class FileContentWriteRoutes {
       await authorize(before);
       if (baseVersionId && (before?.current_version_id !== baseVersionId || before?.deleted_at)) return conflict(before);
       await beginUploadIntent(this.db, uploadId, collectionId);
-      const streamed = await streamUploadChunks(this.config, this.store, { uploadId, collectionId, expectedBytes, maxBytes: 2 * 1024 * 1024 * 1024, body: request, intentDb: this.db });
+      const streamed = await streamUploadChunks(this.config, this.store, { uploadId, collectionId, expectedBytes, body: request, intentDb: this.db });
+      if (expectedContentHash && streamed.sourceHash !== expectedContentHash) throw new HttpError(409, 'uploaded bytes do not match their declared content hash');
       // Short metadata transaction: re-read under the lock and re-check what may have changed while streaming.
       const outcome=await this.transactions.run('upload',async client=>{
       await lockStoredNamespace(client, collectionId);
       const existing = await this.writes.lockFileAt(client, collectionId, path);
       if (existing?.id !== before?.id) await authorize(existing,client); else if (existing) await assertUnprotectedFile(client, existing);
       if (existing?.id !== before?.id || (existing && ((baseVersionId && existing.current_version_id !== baseVersionId) || existing.deleted_at))) { return {conflict:existing} }
-      const file = await commitStreamedUpload(client, { uploadId, collectionId, path, mime: request.header('content-type') ?? 'application/octet-stream', expectedBytes, maxBytes: 2 * 1024 * 1024 * 1024, actor, body: request, intentDb: this.db, existingFile: existing ? { id: existing.id, current_version_id: baseVersionId ?? existing.current_version_id } : undefined, message: 'Uploaded' }, streamed);
+      const file = await commitStreamedUpload(client, { uploadId, collectionId, path, mime: request.header('content-type') ?? 'application/octet-stream', expectedBytes, actor, body: request, intentDb: this.db, existingFile: existing ? { id: existing.id, current_version_id: baseVersionId ?? existing.current_version_id } : undefined, message: 'Uploaded' }, streamed);
       await this.audit.record(request,'upload',file,{},client);
       return {file}; });
       if(!outcome.file)return conflict(outcome.conflict); const file=outcome.file;
@@ -113,12 +116,15 @@ export class FileContentWriteRoutes {
       // caller-set content-length, so it declares the size in x-sulla-expected-bytes.
       // The streaming writer rejects any body that does not match the declared size.
       const declaredBytes = Number(request.header('content-length') ?? request.header('x-sulla-expected-bytes'));
-      if (!Number.isSafeInteger(declaredBytes) || declaredBytes < 0 || declaredBytes > 2 * 1024 * 1024 * 1024) throw new HttpError(400, 'valid content-length is required');
+      if (!Number.isSafeInteger(declaredBytes) || declaredBytes < 0) throw new HttpError(400, 'valid content-length is required');
+      const expectedContentHash = request.header('x-sulla-content-hash')?.toLowerCase();
+      if (expectedContentHash !== undefined && !/^[a-f0-9]{64}$/.test(expectedContentHash)) throw new HttpError(400, 'valid x-sulla-content-hash is required');
       const actor = this.access.identity(request);
       await beginUploadIntent(this.db, uploadId, collectionId);
       // Stream the body into chunks first (no transaction held during the network transfer), then
       // pick the path and write metadata in a short transaction.
       const streamed = await streamUploadChunks(this.config, this.store, { uploadId, collectionId, expectedBytes: declaredBytes, body: request, intentDb: this.db });
+      if (expectedContentHash && streamed.sourceHash !== expectedContentHash) throw new HttpError(409, 'uploaded bytes do not match their declared content hash');
       const result=await this.transactions.run('import',async client=>{
       await lockStoredNamespace(client, collectionId);
       const path = await this.availablePath(client, collectionId, requestedPath, keepBoth);

@@ -4,9 +4,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
-import { boundedFilesResponseReader } from './sullaFilesBoundedResponse';
+import { MAX_SOURCE_BYTES } from './SullaFilesSourceGatewaySupport';
 import { SULLA_FILES_UUID as UUID } from './SullaFilesIpcSupport';
 
 import type { OpenDialogOptions, WebContents } from 'electron';
@@ -59,7 +61,8 @@ export class SullaFilesIpcNativeSourceHandlers {
           sourceRevision: snapshot.revision,
           contentHash:    snapshot.contentHash,
           name:           path.basename(picked.filePaths[0]),
-          bytes:          snapshot.bytes,
+          size:           snapshot.size,
+          body:           await gateway.createReadStream(handle),
         });
         return {
           handle,
@@ -118,7 +121,8 @@ export class SullaFilesIpcNativeSourceHandlers {
         sourceRevision: snapshot.revision,
         contentHash:    snapshot.contentHash,
         name:           source.name,
-        bytes:          snapshot.bytes,
+        size:           snapshot.size,
+        body:           await gateway.createReadStream(handle),
         fileId:         source.fileId,
         baseVersionId:  source.versionId,
         filesPath:      source.path,
@@ -133,35 +137,84 @@ export class SullaFilesIpcNativeSourceHandlers {
     if (!NATIVE_HANDLE.test(input.handle) || !/^[a-f0-9]{64}$/i.test(input.sourceRevision) ||
         !UUID.test(input.fileId) || !UUID.test(input.versionId)) throw new Error('Native Files publication input is invalid');
     const response = await this.api.client.stream(`/v1/files/${ encodeURIComponent(input.fileId) }/download?versionId=${ encodeURIComponent(input.versionId) }`);
-    const bytes = await boundedFilesResponseReader.read(response);
-    const contentHash = createHash('sha256').update(bytes).digest('hex');
+    const staged = await this.stageFilesResponse(response);
     const operationId = randomUUID();
     const watcher = this.services.watcher();
-    await watcher.planNativePublication({
-      operationId,
-      handle:         input.handle,
-      sourceRevision: input.sourceRevision,
-      contentHash,
-      fileId:         input.fileId,
-      baseVersionId:  input.versionId,
-    });
+    let planned = false;
     try {
+      await watcher.planNativePublication({
+        operationId,
+        handle:         input.handle,
+        sourceRevision: input.sourceRevision,
+        contentHash:    staged.contentHash,
+        fileId:         input.fileId,
+        baseVersionId:  input.versionId,
+      });
+      planned = true;
       const before = await this.services.sourceGateway().read(input.handle);
       if (before.revision !== input.sourceRevision) throw new Error('Native source changed before publication');
-      const result = await this.services.sourceGateway().write(input.handle, input.sourceRevision, bytes);
-      if (result.contentHash !== contentHash) throw new Error('Native source publication returned an unexpected content hash');
+      const body = fs.createReadStream(staged.path, { highWaterMark:4 * 1024 * 1024 });
+      let result:{ revision:string; contentHash:string };
+      try { result = await this.services.sourceGateway().write(input.handle, input.sourceRevision, body, staged.contentHash) }
+      finally { body.destroy() }
+      if (result.contentHash !== staged.contentHash) throw new Error('Native source publication returned an unexpected content hash');
       await watcher.finishNativePublication(operationId, {
         nextSourceRevision:      result.revision,
         originalSourceRevision: input.sourceRevision,
         originalSourceHash:     before.contentHash,
-        currentSourceHash:      contentHash,
+        currentSourceHash:      staged.contentHash,
         filesBaseVersionId:     input.versionId,
         currentFilesVersionId:  input.versionId,
       });
       return { operationId, sourceRevision: result.revision, contentHash: result.contentHash };
     } catch (error) {
-      await watcher.finishNativePublication(operationId, { error: error instanceof Error ? error.message : String(error) }).catch(() => undefined);
+      if (planned) await watcher.finishNativePublication(operationId, { error: error instanceof Error ? error.message : String(error) }).catch(() => undefined);
       throw error;
+    } finally { await fs.promises.unlink(staged.path).catch(() => undefined); await fs.promises.rmdir(staged.directory).catch(() => undefined) }
+  }
+
+  private async stageFilesResponse(response:Response):Promise<{ directory:string; path:string; size:number; contentHash:string }> {
+    if (!response.ok) { await response.body?.cancel().catch(() => undefined); throw new Error(`Files content request failed (${ response.status })`) }
+    const declaredHeader = response.headers.get('content-length');
+    const declared = declaredHeader === null ? undefined : Number(declaredHeader);
+    if (declared !== undefined && (!Number.isSafeInteger(declared) || declared < 0 || declared > MAX_SOURCE_BYTES)) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error('Files content exceeds the configured native source size bound');
     }
+    const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'sulla-files-native-publish-'));
+    const stagedPath = path.join(directory, 'content');
+    let file:Awaited<ReturnType<typeof fs.promises.open>> | undefined;
+    let reader:ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      file = await fs.promises.open(stagedPath, 'wx', 0o600);
+      const hash = createHash('sha256');
+      let total = 0;
+      reader = response.body?.getReader();
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_SOURCE_BYTES || (declared !== undefined && total > declared)) throw new Error('Files content exceeded its declared size');
+          hash.update(value);
+          let offset = 0;
+          while (offset < value.byteLength) {
+            const { bytesWritten } = await file.write(value, offset, value.byteLength - offset, total - value.byteLength + offset);
+            if (!bytesWritten) throw new Error('Native publication staging made no write progress');
+            offset += bytesWritten;
+          }
+        }
+      }
+      if (declared !== undefined && declared !== total) throw new Error('Files content length changed during native publication');
+      await file.sync();
+      return { directory, path:stagedPath, size:total, contentHash:hash.digest('hex') };
+    } catch (error) {
+      await reader?.cancel().catch(() => undefined);
+      await file?.close().catch(() => undefined);
+      file = undefined;
+      await fs.promises.unlink(stagedPath).catch(() => undefined);
+      await fs.promises.rmdir(directory).catch(() => undefined);
+      throw error;
+    } finally { await file?.close() }
   }
 }

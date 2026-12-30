@@ -43,7 +43,27 @@ class MemoryRecordingFileSystem {
   readonly files = new Map<string, Buffer | string>();
   writeAttempts = 0;
   constructor(private readonly failFirstWrite = false) {}
-  mkdirSync(): void {}
+  readonly directories = new Set<string>();
+  mkdirSync(directory: string): void { this.directories.add(directory); }
+  existsSync(target: string): boolean {
+    return this.files.has(target) || this.directories.has(target) || [...this.files.keys()].some(key => key.startsWith(`${ target }/`));
+  }
+  renameSync(from: string, to: string): void {
+    for (const [key, value] of [...this.files]) {
+      if (key === from || key.startsWith(`${ from }/`)) {
+        this.files.delete(key);
+        this.files.set(to + key.slice(from.length), value);
+      }
+    }
+    if (this.directories.delete(from)) this.directories.add(to);
+  }
+  unlinkSync(target: string): void {
+    if (!this.files.delete(target)) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  }
+  /** Paths of manifests that report the session as finished, ignoring the in-progress marker manifest. */
+  completedManifests(): string[] {
+    return [...this.files].filter(([filePath, contents]) => filePath.endsWith('/manifest.json') && JSON.parse(String(contents)).status === 'complete').map(([filePath]) => filePath);
+  }
   createWriteStream(filePath: string): MemoryWriteStream {
     return new MemoryWriteStream(data => this.files.set(filePath, data), () => ++this.writeAttempts === 1 && this.failFirstWrite);
   }
@@ -160,11 +180,11 @@ describe('useRecorder finalization', () => {
 
     await new Promise(resolve => setImmediate(resolve));
     expect(finalized).toBe(false);
-    expect([...fileSystem.files.keys()].some(filePath => filePath.endsWith('manifest.json'))).toBe(false);
+    expect(fileSystem.completedManifests()).toEqual([]);
 
     finishChunk(new Uint8Array([1, 2, 3]).buffer);
     await expect(stopping).resolves.toBe(sessionId);
-    const manifestPath = [...fileSystem.files.keys()].find(filePath => filePath.endsWith('manifest.json'))!;
+    const manifestPath = fileSystem.completedManifests()[0]!;
     const manifest = JSON.parse(fileSystem.files.get(manifestPath) as string);
     expect(manifest.streams).toEqual([expect.objectContaining({ id: 'screen', bytes: 3 })]);
     expect(recorder.isRecording.value).toBe(false);
@@ -193,10 +213,10 @@ describe('useRecorder finalization', () => {
     recorder.startSession([{ id: 'screen', type: 'screen', stream: recordingStream() }]);
 
     await expect(recorder.stopSession()).rejects.toThrow('temporary disk write error');
-    expect([...fileSystem.files.keys()].some(filePath => filePath.endsWith('manifest.json'))).toBe(false);
+    expect(fileSystem.completedManifests()).toEqual([]);
     await expect(recorder.stopSession()).resolves.toBeTruthy();
 
-    const manifestPath = [...fileSystem.files.keys()].find(filePath => filePath.endsWith('manifest.json'))!;
+    const manifestPath = fileSystem.completedManifests()[0]!;
     const manifest = JSON.parse(fileSystem.files.get(manifestPath) as string);
     expect(fileSystem.writeAttempts).toBe(2);
     expect(manifest.streams).toEqual([expect.objectContaining({ id: 'screen', bytes: 2 })]);

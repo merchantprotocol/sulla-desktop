@@ -78,6 +78,14 @@ export class FuseTreeRepository {
     return String((await this.db.query(`SELECT h.id FROM collections h WHERE h.owner_user_id=$1 AND h.system_area IS NULL AND h.published=TRUE AND h.legacy_source=FALSE ORDER BY EXISTS(SELECT 1 FROM collection_acl a WHERE a.collection_id=h.id AND a.principal_type='user' AND a.principal_id=$1 AND a.role='manage') DESC,h.is_default DESC,h.created_at LIMIT 1`, [userId])).rows[0]?.id ?? '');
   }
 
+  /** Enabled tracked-root display names and collection ids for the authenticated owner's mount. */
+  async trackedRoots(userId:string):Promise<{ id:string; name:string; collectionId:string }[]> {
+    return (await this.db.query(`SELECT r.id,r.display_name AS name,r.collection_id AS "collectionId"
+      FROM file_roots r JOIN collections c ON c.id=r.collection_id
+      WHERE r.enabled=TRUE AND c.owner_user_id=$1 AND c.published=TRUE AND c.legacy_source=FALSE
+      ORDER BY r.created_at,r.id`, [userId])).rows;
+  }
+
   /**
    * The home (area '') or a system area's collections, live files and folders, read in one
    * REPEATABLE READ READ ONLY snapshot so active ingestion cannot starve or tear it.

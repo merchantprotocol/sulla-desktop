@@ -508,7 +508,7 @@ onBeforeUnmount(() => {
                 class="sel"
                 aria-label="Where this folder is stored"
                 :value="root.syncMode"
-                :disabled="busy.has(root.id)"
+                :disabled="busy.has(root.id) || root.id === 'recordings'"
                 @change="setSyncMode(root, $event)"
               >
                 <option value="local">This Mac only</option>
@@ -517,7 +517,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="btn sm"
-                :disabled="busy.has(root.id)"
+                :disabled="busy.has(root.id) || root.id === 'recordings'"
                 @click="update(root, { paused: !root.paused })"
               >{{ root.paused ? 'Resume' : 'Pause' }}</button>
               <button

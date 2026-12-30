@@ -55,7 +55,7 @@ import { registerModeRailTooltipIpc } from '@pkg/main/modeRailTooltipWindow';
 import { registerTeleprompterIpc } from '@pkg/main/teleprompterWindow';
 import { CaptureStudioDisplayMediaPolicy } from '@pkg/main/CaptureStudioDisplayMediaPolicy';
 import { PrivilegedSchemeRegistry } from '@pkg/main/PrivilegedSchemeRegistry';
-import { registerCaptureStudioRpc } from '@pkg/main/captureStudioRpc';
+import { markCaptureSessionRecoveryComplete, registerCaptureStudioRpc } from '@pkg/main/captureStudioRpc';
 import { registerTeleprompterTrackingIpc } from '@pkg/main/teleprompterTracking';
 import { agentWindowFromSender, isTrustedStartupSender } from '@pkg/window/agentWindowTrust';
 import { BROWSER_SESSION_PARTITION } from '@pkg/main/browserTabs/browserSession';
@@ -607,6 +607,17 @@ Electron.app.whenReady().then(() => {
 
 Electron.app.whenReady().then(async() => {
   e2eTrace.write('app ready; starting main startup');
+  // Interrupted captures are local main-process state. Recover them before
+  // any window can start recording; this must not wait for the VM or vault.
+  try {
+    const { CaptureSessionRecovery } = await import('@pkg/pages/capture-studio/services/CaptureSessionRepository');
+    const recovered = new CaptureSessionRecovery(path.join(paths.sullaHome, 'captures')).recover();
+    if (recovered) console.log(`[Capture Studio] recovered ${ recovered } interrupted session(s)`);
+  } catch (error) {
+    console.warn('[Capture Studio] interrupted session recovery failed:', error);
+  } finally {
+    markCaptureSessionRecoveryComplete();
+  }
   try {
     const commandLineArgs = getCommandLineArgs();
 

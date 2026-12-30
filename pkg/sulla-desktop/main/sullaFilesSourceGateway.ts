@@ -7,7 +7,9 @@ import crypto from 'node:crypto';
 import fs, { constants } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
+import { FileHandleRangeReader } from './FileHandleRangeReader';
 import { hostPort } from '@pkg/utils/instance';
 import {
   BIND_HOST,
@@ -24,12 +26,12 @@ import {
 
 export interface SullaFilesSourceSnapshot {
   handle:      string;
-  bytes:       Buffer;
+  size:        number;
   contentHash: string;
   revision:    string;
 }
 
-export interface SullaFilesSourceWriteResult extends Omit<SullaFilesSourceSnapshot, 'bytes'> {
+export interface SullaFilesSourceWriteResult extends SullaFilesSourceSnapshot {
   conflictHandle?: string;
 }
 
@@ -154,41 +156,92 @@ export class SullaFilesSourceGateway {
   private async readPinned(handle:string):Promise<SullaFilesSourceSnapshot> {
     const source = await this.requireSource(handle);
     const before = await source.file.stat({ bigint: true });
-    if (!before.isFile() || before.size > BigInt(MAX_SOURCE_BYTES)) throw new SourceGatewayError(413, 'invalid_source', 'Registered source is not a bounded regular file');
-    const bytes = Buffer.alloc(Number(before.size));
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      const { bytesRead } = await source.file.read(bytes, offset, bytes.byteLength - offset, offset);
-      if (bytesRead === 0) throw new SourceGatewayError(409, 'source_changed', 'Registered source changed while it was being read');
-      offset += bytesRead;
-    }
+    if (!before.isFile() || before.size > BigInt(MAX_SOURCE_BYTES) || before.size > BigInt(Number.MAX_SAFE_INTEGER)) throw new SourceGatewayError(413, 'invalid_source', 'Registered source is not a bounded regular file');
+    const hash = crypto.createHash('sha256');
+    let total = 0;
+    const stream = before.size === BigInt(0) ? Readable.from([])
+      : new FileHandleRangeReader(source.file, 0, Number(before.size)).stream();
+    try {
+      for await (const part of stream) {
+        total += part.byteLength;
+        if (total > MAX_SOURCE_BYTES) throw new SourceGatewayError(413, 'invalid_source', 'Registered source exceeds the configured size bound');
+        hash.update(part);
+      }
+    } finally { stream.destroy() }
     const after = await source.file.stat({ bigint: true });
-    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) {
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || total !== Number(after.size)) {
       throw new SourceGatewayError(409, 'source_changed', 'Registered source changed while it was being read');
     }
-    const contentHash = crypto.createHash('sha256').update(bytes).digest('hex');
-    return { handle, bytes, contentHash, revision: this.fingerprints.fingerprint(after, contentHash) };
+    const contentHash = hash.digest('hex');
+    return { handle, size:Number(after.size), contentHash, revision: this.fingerprints.fingerprint(after, contentHash) };
   }
 
-  async write(handle:string, expectedRevision:string, bytes:Buffer):Promise<SullaFilesSourceWriteResult> {
-    return this.requestBudget.withCapacity(() => this.writePinned(handle, expectedRevision, bytes));
+  async createReadStream(handle:string, reserveCapacity = true):Promise<Readable> {
+    if (reserveCapacity && !this.requestBudget.reserve()) throw new SourceGatewayError(503, 'gateway_busy', 'Native Files source gateway request limits are reached');
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (reserveCapacity) this.requestBudget.release();
+    };
+    try {
+      const source = await this.requireSource(handle);
+      const info = await source.file.stat({ bigint:true });
+      if (!info.isFile() || info.size > BigInt(MAX_SOURCE_BYTES) || info.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new SourceGatewayError(413, 'invalid_source', 'Registered source is not a bounded regular file');
+      }
+      const stream = info.size === BigInt(0)
+        ? Readable.from([])
+        : new FileHandleRangeReader(source.file, 0, Number(info.size)).stream();
+      stream.once('end', release);
+      stream.once('close', release);
+      stream.once('error', release);
+      return stream;
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
-  private async writePinned(handle:string, expectedRevision:string, bytes:Buffer):Promise<SullaFilesSourceWriteResult> {
+  async write(handle:string, expectedRevision:string, body:Readable, expectedContentHash?:string):Promise<SullaFilesSourceWriteResult> {
+    return this.requestBudget.withCapacity(() => this.writePinned(handle, expectedRevision, body, expectedContentHash));
+  }
+
+  private async writePinned(handle:string, expectedRevision:string, body:Readable, expectedContentHash?:string):Promise<SullaFilesSourceWriteResult> {
     if (!/^[a-f0-9]{64}$/i.test(expectedRevision)) throw new SourceGatewayError(428, 'revision_required', 'A valid source revision is required');
-    if (bytes.byteLength > MAX_SOURCE_BYTES) throw new SourceGatewayError(413, 'source_too_large', 'Source write exceeds the experimental size bound');
     const source = await this.requireSource(handle);
     const operationId = crypto.randomUUID();
     const stagedPath = path.join(source.parentPath, `.sulla-source-${ operationId }.staged`);
     const recoveryPath = path.join(source.parentPath, `.sulla-source-${ operationId }.recovery`);
     const originalInfo = await fs.promises.lstat(source.path, { bigint: true });
     const sourceMode = Number(originalInfo.mode & BigInt(0o777));
+    let desiredHash = '';
     let ownsStage = false;
     let ownsRecovery = false;
     try {
       const staged = await fs.promises.open(stagedPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, sourceMode || 0o600);
       ownsStage = true;
-      try { await staged.writeFile(bytes); await staged.sync() } finally { await staged.close() }
+      const hash = crypto.createHash('sha256');
+      let total = 0;
+      try {
+        for await (const part of body) {
+          const chunk = Buffer.isBuffer(part) ? part : Buffer.from(part as Uint8Array);
+          total += chunk.byteLength;
+          if (total > MAX_SOURCE_BYTES) throw new SourceGatewayError(413, 'source_too_large', 'Source write exceeds the configured size bound');
+          hash.update(chunk);
+          let offset = 0;
+          while (offset < chunk.byteLength) {
+            const { bytesWritten } = await staged.write(chunk, offset, chunk.byteLength - offset, total - chunk.byteLength + offset);
+            if (!bytesWritten) throw new Error('Native source staging made no write progress');
+            offset += bytesWritten;
+          }
+        }
+        await staged.sync();
+      } finally { await staged.close() }
+      desiredHash = hash.digest('hex');
+      if (expectedContentHash && !this.fingerprints.safeEqual(desiredHash, expectedContentHash.toLowerCase())) {
+        throw new SourceGatewayError(409, 'source_content_mismatch', 'Files publication bytes do not match their declared hash');
+      }
       const current = await this.readPinned(handle);
       if (!this.fingerprints.safeEqual(current.revision.toLowerCase(), expectedRevision.toLowerCase())) {
         const conflictHandle = await this.preserveConflict(source, stagedPath);
@@ -214,12 +267,11 @@ export class SullaFilesSourceGateway {
       source.dev = replacement.info.dev;
       source.ino = replacement.info.ino;
       const result = await this.readPinned(handle);
-      const desiredHash = crypto.createHash('sha256').update(bytes).digest('hex');
       if (!this.fingerprints.safeEqual(result.contentHash, desiredHash)) throw new Error('Published source does not match the staged bytes');
       await fs.promises.unlink(recoveryPath);
       ownsRecovery = false;
       await this.fileStore.syncParent(source.parentPath);
-      return { handle, contentHash: result.contentHash, revision: result.revision };
+      return { handle, size:result.size, contentHash: result.contentHash, revision: result.revision };
     } catch (error) {
       if (error instanceof SourceGatewayError) {
         if (ownsRecovery) {
@@ -230,7 +282,6 @@ export class SullaFilesSourceGateway {
       }
       if (ownsRecovery) {
         const current = await this.readPinned(handle).catch(() => undefined);
-        const desiredHash = crypto.createHash('sha256').update(bytes).digest('hex');
         if (current?.contentHash === desiredHash) {
           await fs.promises.rename(recoveryPath, source.path).then(async() => {
             ownsRecovery = false;
@@ -257,6 +308,9 @@ export class SullaFilesSourceGateway {
         .catch(error => this.sendError(response, error))
         .finally(() => this.requestBudget.release());
     });
+    server.headersTimeout = 60_000;
+    server.requestTimeout = 15 * 60_000;
+    server.timeout = 15 * 60_000;
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, BIND_HOST, () => resolve());
@@ -336,41 +390,59 @@ export class SullaFilesSourceGateway {
       const snapshot = await this.readPinned(handle);
       response.writeHead(200, {
         'cache-control':       'private, no-store',
-        'content-length':      String(snapshot.bytes.byteLength),
+        'content-length':      String(snapshot.size),
         'content-type':        'application/octet-stream',
         etag:                  `"${ snapshot.revision }"`,
         'x-sulla-source-hash': snapshot.contentHash,
       });
-      response.end(snapshot.bytes);
+      // This HTTP request already owns a reservation; do not consume a second slot for its body.
+      const source = await this.createReadStream(handle, false);
+      const hash = crypto.createHash('sha256');
+      let total = 0;
+      try {
+        for await (const part of source) {
+          if (response.destroyed) return;
+          total += part.byteLength;
+          hash.update(part);
+          if (!response.write(part)) await this.waitForDrain(response);
+        }
+        if (total !== snapshot.size || !this.fingerprints.safeEqual(hash.digest('hex'), snapshot.contentHash)) {
+          throw new SourceGatewayError(409, 'source_changed', 'Registered source changed while it was being streamed');
+        }
+      } catch (error) {
+        source.destroy();
+        throw error;
+      }
+      response.end();
       return;
     }
     if (request.method === 'PUT') {
       const expectedRevision = request.headers['if-match']?.match(/^"([a-f0-9]{64})"$/i)?.[1] ?? '';
-      const bytes = await this.readBody(request);
-      const result = await this.writePinned(handle, expectedRevision, bytes);
+      const expectedContentHash = typeof request.headers['x-sulla-source-hash'] === 'string' ? request.headers['x-sulla-source-hash'] : undefined;
+      const result = await this.writePinned(handle, expectedRevision, request, expectedContentHash);
       this.sendJson(response, 200, result);
       return;
     }
     throw new SourceGatewayError(405, 'method_not_allowed', 'Method not allowed');
   }
 
-  private readBody(request:http.IncomingMessage):Promise<Buffer> {
+  private waitForDrain(response:http.ServerResponse):Promise<void> {
     return new Promise((resolve, reject) => {
-      const chunks:Buffer[] = [];
-      let total = 0;
-      request.on('data', (chunk:Buffer) => {
-        total += chunk.byteLength;
-        if (total > MAX_SOURCE_BYTES) {
-          reject(new SourceGatewayError(413, 'source_too_large', 'Source write exceeds the experimental size bound'));
-          request.destroy();
-        } else chunks.push(chunk);
-      });
-      request.on('end', () => resolve(Buffer.concat(chunks)));
-      request.on('error', reject);
+      const cleanup = () => { response.off('drain', drained); response.off('close', closed); response.off('error', failed) };
+      const drained = () => { cleanup(); resolve() };
+      const closed = () => { cleanup(); reject(new Error('Native source stream cancelled')) };
+      const failed = (error:Error) => { cleanup(); reject(error) };
+      response.once('drain', drained);
+      response.once('close', closed);
+      response.once('error', failed);
     });
   }
 
   private sendError(response:http.ServerResponse, error:unknown):void {
+    if (response.headersSent) {
+      response.destroy(error instanceof Error ? error : undefined);
+      return;
+    }
     const known = error instanceof SourceGatewayError ? error : new SourceGatewayError(500, 'internal_error', 'Files source gateway failed');
     this.sendJson(response, known.status, { error: known.code, ...(known.conflictHandle ? { conflictHandle: known.conflictHandle } : {}) });
   }
