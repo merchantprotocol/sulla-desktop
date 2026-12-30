@@ -210,7 +210,7 @@ describe('DesktopRelayClient characterization', () => {
 
       expect(fakes.settings.set).toHaveBeenCalledWith('pairedMobileUserId', 'room 1', 'string');
       expect(FakeSocket.instances).toHaveLength(1);
-      expect(FakeSocket.instances[0].url).toBe('wss://sulla-workers.merchantprotocol.workers.dev/relay/room%201?role=desktop&deviceId=desk-1&token=test-token');
+      expect(FakeSocket.instances[0].url).toBe('wss://cloud.sulladesktop.com/relay/room%201?role=desktop&deviceId=desk-1&token=test-token');
     });
 
     it('reports status changes and unpairs by closing the socket', async() => {

@@ -24,7 +24,7 @@ import { MailReadWorker } from '../../../../tools/mail/read';
 import { MailWaitForCodeWorker } from '../../../../tools/mail/wait_for_code';
 
 const SESSION = 'eyJhbGciOiJIUzI1NiJ9.user-cloud-session.sig0123456789';
-const BASE = 'https://sulla-workers.merchantprotocol.workers.dev';
+const BASE = 'https://cloud.sulladesktop.com';
 const CTX = {
   v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: 'owner', agent_id: 'opus-worker', pod_id: 'pod-1',
   credential_scope: { integration_id: 'sulla-cloud', account_id: 'user-1' }, scopes: [], iat: 0, exp: 9e9, jti: 'j', request_id: 'r',

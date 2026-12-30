@@ -82,6 +82,9 @@ jobs:
         if: env.WRITE_BASELINE == 'false'
         continue-on-error: true
         run: node --test .github/scripts/typecheck-gate.test.mjs
+      - name: Production Cloud origin specs
+        if: env.WRITE_BASELINE == 'false'
+        run: node --experimental-strip-types --test pkg/sulla-desktop/utils/__tests__/cloudOrigin.spec.ts
       - name: Agent worker Yarn cache wrapper tests
         if: env.WRITE_BASELINE == 'false'
         run: node --test services/sulla-agent/tests/yarn-cache-wrapper.test.mjs

@@ -26,11 +26,14 @@ function resolve(raw: string | undefined) {
   return { resolver, logger };
 }
 
+// Story: Desktop signs in, syncs and connects its relay via cloud.sulladesktop.com
+// Asked: 2026-12-30 (Epic C freeze) · Source: Epic C brief, story C4
+// Catches: a release that sends Desktop back to another Cloud host
 // risk: production behaviour. Unset env must keep today's exact origins and stay silent.
 test('unset override uses the production origin, wss relay, and logs nothing', () => {
   const { resolver, logger } = resolve(undefined);
-  assert.equal(resolver.httpOrigin, 'https://sulla-workers.merchantprotocol.workers.dev');
-  assert.equal(resolver.relayOrigin, 'wss://sulla-workers.merchantprotocol.workers.dev');
+  assert.equal(resolver.httpOrigin, 'https://cloud.sulladesktop.com');
+  assert.equal(resolver.relayOrigin, 'wss://cloud.sulladesktop.com');
   assert.equal(resolver.httpOrigin, PRODUCTION_CLOUD_ORIGIN);
   assert.deepEqual(logger.infos, []);
   assert.deepEqual(logger.warnings, []);
@@ -78,7 +81,7 @@ test('http localhost and 127.0.0.1 overrides are accepted and use ws for the rel
 test('plain http to a non-local host is rejected and falls back to production with one warning', () => {
   const { resolver, logger } = resolve('http://staging-workers.example.test');
   assert.equal(resolver.httpOrigin, PRODUCTION_CLOUD_ORIGIN);
-  assert.equal(resolver.relayOrigin, 'wss://sulla-workers.merchantprotocol.workers.dev');
+  assert.equal(resolver.relayOrigin, 'wss://cloud.sulladesktop.com');
   assert.equal(logger.warnings.length, 1);
   assert.match(logger.warnings[0], /localhost or 127\.0\.0\.1/);
   assert.deepEqual(logger.infos, []);

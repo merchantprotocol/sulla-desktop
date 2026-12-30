@@ -10,8 +10,7 @@ import { deriveCapabilitySigningKey } from './auth.js';
 import type { FilesKeyring } from './keyring.js';
 import type { LegacyPreflightStatus } from './legacyPreflight.js';
 
-// Epic C: flip this one line to the new Sulla Cloud domain.
-const SULLA_CLOUD_ORIGIN = 'https://sulla-workers.merchantprotocol.workers.dev';
+const SULLA_CLOUD_ORIGIN = 'https://cloud.sulladesktop.com';
 
 export interface Config {
   keyring?: FilesKeyring;

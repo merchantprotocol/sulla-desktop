@@ -18,7 +18,7 @@ import { AgentMailAddress } from '../../../../tools/mail/AgentMailAddress';
 import { AgentMailUntrustedContent } from '../../../../tools/mail/AgentMailUntrustedContent';
 
 const TOKEN = 'agent-mail-secret-token-0123456789abcdef';
-const BASE = 'https://sulla-workers.merchantprotocol.workers.dev';
+const BASE = 'https://cloud.sulladesktop.com';
 const CTX = {
   v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: 'owner', agent_id: 'opus-worker', pod_id: 'pod-1',
   credential_scope: { integration_id: 'sulla_agent_mail', account_id: 'default' }, scopes: [], iat: 0, exp: 9e9, jti: 'j', request_id: 'r',

@@ -4,11 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /** Production Sulla Cloud origin. Used whenever no valid override is set. */
-// Epic C: flip this one line to the new Sulla Cloud domain.
-export const PRODUCTION_CLOUD_ORIGIN = 'https://sulla-workers.merchantprotocol.workers.dev';
+export const PRODUCTION_CLOUD_ORIGIN = 'https://cloud.sulladesktop.com';
 
-// Epic C: flip this one line to the new Sulla Cloud domain.
-export const ERROR_REPORT_ORIGIN = 'https://error-reports.merchantprotocol.com';
+export const ERROR_REPORT_ORIGIN = 'https://error-reports.sulladesktop.com';
 
 /** Env var that points Desktop at a non-production Cloud (staging or a Wrangler preview). */
 export const CLOUD_ORIGIN_ENV = 'SULLA_CLOUD_ORIGIN';
