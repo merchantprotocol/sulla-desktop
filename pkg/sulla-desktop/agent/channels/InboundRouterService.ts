@@ -49,7 +49,7 @@ export class InboundRouterService implements InboundRouter {
       if (!this.a2aEnvelope) throw new Error('Slack A2A routing is selected but unavailable; retry inbound delivery.');
       if (!selection.agentId) throw new Error('Slack A2A routing is configured without an agent');
     } else {
-      binding = await this.bindings.findThread(message.channel, message.workspaceId, message.conversationId, message.threadKey);
+      binding = (await this.bindings.findThread(message.channel, message.workspaceId, message.conversationId, message.threadKey)) ?? undefined;
       if (!binding) binding = await this.findOrCreateBinding(message, selection);
     }
 
